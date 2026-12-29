@@ -3,7 +3,7 @@
 //! strips come before the player that takes in what they send.
 use super::{
     Feed, Frame, MediaPool, Player, Result, Session, assets,
-    automation::{Curves, Points, Trim, Trims, Turn},
+    automation::{Points, Trim, Trims},
     plugins::Pad,
     routing, schedule, takes,
 };
@@ -141,23 +141,12 @@ impl Keys {
             }
         }
     }
-    pub fn expect_curves(&mut self) {
-        self.player.expect_curves();
+    pub fn expect_curves(&mut self) -> Result<()> {
+        self.player.expect_curves()
     }
-    /// Takes these curves along with its owner.
-    pub fn turn_over(&mut self, turn: Box<Turn>) {
-        let new = Curves {
-            own: Some(turn),
-            keys: None,
-        };
-        // It has none under way unless its owner does.
-        self.player.turn_over(new);
-    }
-    pub fn curves(&mut self) -> &mut Vec<Points> {
-        &mut self.player.curves
-    }
-    pub fn spent(&mut self) -> Option<Box<Turn>> {
-        self.player.over.take()?.own
+    /// Takes this curve along with its owner.
+    pub fn change_curve(&mut self, i: usize, new: &mut Points) {
+        self.player.change_curve(i, new);
     }
     pub fn seek(&mut self, frame: u64) {
         self.player.seek(frame);
