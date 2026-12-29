@@ -190,7 +190,7 @@ mod tests {
         for rate in [32000, 44100, 48000, 96000, 192_000] {
             for (seconds, delay) in [(1, 0), (7, 4096), (87, 0), (87, 300_000), (1800, 0)] {
                 for channels in [1, 2] {
-                    let spare = |total| crate::overdub::spare(rate, delay, true, total);
+                    let spare = |total| crate::overdub::spare(rate, delay, true, total, [0; 2]);
                     let p = Passes::endless(seconds * u64::from(rate), channels, spare);
                     let room = riff_limit(channels);
                     assert!(p.total() + spare(p.total()) <= room || p.count == 1);
@@ -200,7 +200,7 @@ mod tests {
                 }
             }
         }
-        let spare = |total| crate::overdub::spare(32000, 0, true, total);
+        let spare = |total| crate::overdub::spare(32000, 0, true, total, [0; 2]);
         assert_eq!(Passes::endless(87 * 32000, 1, spare).count, 384);
     }
     #[test]
