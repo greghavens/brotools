@@ -340,6 +340,9 @@ struct Slot {
     process: Box<dyn Process>,
     spec: &'static Spec,
     live: Arc<Live>,
+    /// What the controls were at the start of the block.
+    want: Vec<f32>,
+    on: bool,
     current: Vec<f32>,
     /// Index into the graph's key buffers.
     key: Option<usize>,
@@ -389,6 +392,8 @@ impl Rack {
                 process,
                 spec,
                 live,
+                want: values.clone(),
+                on: !insert.bypass,
                 current: values,
                 key,
                 feed: (spec.role != Role::Audio).then(|| Box::new(Feed::new(late))),
@@ -401,6 +406,24 @@ impl Rack {
             late += own;
         }
         (rack, controls)
+    }
+    /// Read the controls, for all of the next block.
+    pub fn aim(&mut self) {
+        for slot in &mut self.slots {
+            slot.on = !slot.live.bypass.load(Relaxed);
+            for (want, live) in slot.want.iter_mut().zip(&slot.live.values) {
+                *want = f32::from_bits(live.load(Relaxed));
+            }
+        }
+    }
+    /// Take what the same inserts elsewhere have read.
+    pub fn follow(&mut self, other: &Self) {
+        for (slot, other) in self.slots.iter_mut().zip(&other.slots) {
+            slot.on = other.on;
+            for (want, other) in slot.want.iter_mut().zip(&other.want) {
+                *want = *other;
+            }
+        }
     }
     /// Hand over what the session plays.
     pub fn attach(&mut self, notes: &Cues, beats: &Cues) {
@@ -428,7 +451,7 @@ impl Rack {
             slot.run(audio, keys, from);
         }
     }
-    /// Return to a freshly prepared state at the current settings.
+    /// Return to a freshly prepared state at the settings last read.
     pub fn reset(&mut self) {
         for slot in &mut self.slots {
             slot.process.reset();
@@ -463,11 +486,7 @@ fn bounded(x: f32) -> f32 {
 }
 impl Slot {
     fn target(&self) -> f32 {
-        if self.live.bypass.load(Relaxed) {
-            0.
-        } else {
-            1.
-        }
+        if self.on { 1. } else { 0. }
     }
     /// Move the controls part of the way to their live values.
     fn steer(&mut self, share: f32) {
@@ -475,10 +494,10 @@ impl Slot {
         for ((now, want), p) in self
             .current
             .iter_mut()
-            .zip(&self.live.values)
+            .zip(&self.want)
             .zip(self.spec.params)
         {
-            let want = f32::from_bits(want.load(Relaxed));
+            let want = *want;
             if *now == want || p.structural {
                 continue;
             }
