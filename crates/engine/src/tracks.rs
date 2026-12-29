@@ -30,6 +30,9 @@ pub struct TrackProps {
     pub color: Option<[u8; 3]>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub comments: String,
+    /// The keyboard and channel that a MIDI track records.
+    #[serde(skip_serializing_if = "midi_heard::Listen::is_all")]
+    pub listen: midi_heard::Listen,
     #[serde(skip)]
     pub mark: Mark,
 }
@@ -64,6 +67,7 @@ impl TrackProps {
             == Self {
                 color: self.color,
                 comments: self.comments.clone(),
+                listen: self.listen.clone(),
                 mark: self.mark,
                 ..Self::default()
             }
@@ -305,6 +309,9 @@ impl Session {
             }
             if p.over.iter().any(|(_, v)| !v.is_finite()) {
                 return Err(format!("invalid group offset on {}", t.name).into());
+            }
+            if p.listen.channel.is_some_and(|c| c > 15) {
+                return Err(format!("invalid MIDI input on {}", t.name).into());
             }
             let Some(group) = p.vca.and_then(|v| v.group) else {
                 continue;

@@ -20,13 +20,19 @@ pub struct Played {
     pub bytes: [u8; 3],
 }
 /// What a track takes: from every keyboard and channel, or from one.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
 pub struct Listen {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub port: Option<String>,
     /// 0 to 15.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub channel: Option<u8>,
 }
 impl Listen {
+    pub fn is_all(&self) -> bool {
+        *self == Self::default()
+    }
     pub fn takes(&self, played: &Played) -> bool {
         let port = self.port.as_deref().is_none_or(|p| p == &*played.port);
         port && self.channel.is_none_or(|c| c == played.bytes[0] & 15)

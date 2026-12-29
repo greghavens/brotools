@@ -345,7 +345,7 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
     } else if look.show.io && sounds {
         if slots > 0 {
             let place = at(4., x + 3., 17., 79.);
-            let choice = arm::source(ui, place, track, look.arm.width);
+            let choice = arm::source(ui, place, look.doc, look.track, look.arm.width);
             ask = choice.map(Ask::Source).or(ask);
         }
         if slots > 1 {

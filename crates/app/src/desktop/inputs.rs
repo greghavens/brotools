@@ -63,6 +63,7 @@ impl Inputs {
         if !on.is_empty() && self.keys(ctx).choose(&on, &[]).is_ok() {
             self.on = on;
         }
+        arm::show_boards(ctx, &self.on);
     }
     pub fn open(&mut self, ctx: &egui::Context) {
         // One that is ready may be old by now.
@@ -125,6 +126,7 @@ impl Inputs {
         }
         chosen?;
         self.on = on;
+        arm::show_boards(ctx, &self.on);
         Ok(())
     }
 }

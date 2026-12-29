@@ -533,6 +533,7 @@ fn track_state_the_format_does_not_get_is_reported() {
         track.props.inactive = true;
         track.props.groups.insert(1);
         track.props.within = Some(1);
+        track.props.listen.channel = Some(2);
         track.input = Some(brotools_engine::Input {
             first: 1,
             stereo: false,
@@ -545,6 +546,7 @@ fn track_state_the_format_does_not_get_is_reported() {
         "active or inactive",
         "shown or hidden",
         "comments",
+        "MIDI input",
     ];
     let (saved, lost) = desk.save();
     let all = ["Mono", "Wide"].map(|n| states.map(|s| format!("{n}: {s}")));
