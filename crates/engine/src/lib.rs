@@ -48,7 +48,7 @@ mod stretch;
 mod strips;
 pub use routing::Feed;
 pub use stereo::Side;
-pub use stretch::{Automation, Moves, Thin};
+pub use stretch::{Automation, Beats, Moves, Thin};
 pub use strips::Strips;
 mod takes;
 pub use takes::Take;
