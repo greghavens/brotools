@@ -365,6 +365,17 @@ fn automation_of_notes_fits_the_tempo_where_it_goes() -> Result<()> {
     }
     Ok(())
 }
+/// The volume of the second track.
+fn second(w: &Window, frame: u64) -> f32 {
+    let doc = doc(w);
+    let points = &doc.tracks[1].gain_points;
+    let next = points.partition_point(|p| p.frame <= frame).max(1);
+    let a = points[next - 1];
+    let Some(b) = points.get(next).filter(|_| !a.step) else {
+        return a.gain;
+    };
+    a.gain + (frame - a.frame) as f32 / (b.frame - a.frame) as f32 * (b.gain - a.gain)
+}
 #[test]
 fn a_picked_repeat_leaves_the_rest_of_shorter_tracks_alone() -> Result<()> {
     for shuffle in [false, true] {
@@ -372,25 +383,51 @@ fn a_picked_repeat_leaves_the_rest_of_shorter_tracks_alone() -> Result<()> {
         let mut was = doc(&w);
         was.tracks[0].clips = pieces(&was, 0, &[(0, 3_000)]);
         was.tracks[1].clips = pieces(&was, 1, &[(1_000, 1_000)]);
-        was.tracks[1].gain_points = was.tracks[0].gain_points.clone();
-        was.group_clips(&BTreeSet::from([0, 1]), 0..3_000, None)?;
-        // Only what is around the short clip belongs to the group.
-        show(&mut w, was.clone())?;
+        was.tracks[1].gain_points = points(&[(0, 1.), (100_000, 0.)]);
+        was.put_group(
+            brotools_engine::Group::new(1, "a"),
+            &BTreeSet::from([0, 1]),
+            None,
+            false,
+        )?;
+        show(&mut w, was)?;
         if shuffle {
             w.studio.mode = tools::Mode::Shuffle;
         }
         w.studio.span = None;
         w.studio.selection = Some((0, 0));
+        assert_eq!(w.studio.area()?.clips.len(), 2);
         w.studio.command(Command::Repeat(1))?;
-        assert_eq!(
-            heard(&w, &[3_100, 5_900]),
-            [100, 2_900],
-            "{}",
-            w.studio.status
-        );
-        let later = if shuffle { 5_000 } else { 8_000 };
-        assert_eq!(heard(&w, &[8_000]), [later]);
+        assert_eq!(doc(&w).tracks[1].clips.len(), 2, "{}", w.studio.status);
+        assert_eq!(heard(&w, &[3_100, 5_900]), [100, 2_900]);
+        // The short clip takes its own along, and around it stays what was.
+        let old = |frame: u64| 1. - frame as f32 / 100_000.;
+        let near = |frame, from| (second(&w, frame) - old(from)).abs() < 1e-4;
+        assert!(near(2_500, 2_500) && near(4_100, 1_100) && near(4_900, 1_900));
+        if shuffle {
+            // New time holds the value ahead of it.
+            assert!(near(3_500, 2_999) && near(5_500, 2_999) && near(6_500, 3_500));
+        } else {
+            assert!(near(3_500, 3_500) && near(5_500, 5_500) && near(6_500, 6_500));
+        }
     }
+    Ok(())
+}
+#[test]
+fn a_picked_repeat_counts_the_points_of_all_copies() -> Result<()> {
+    let mut w = window(true)?;
+    let mut was = doc(&w);
+    let many = (0..1_100).map(|n| (n * 2, (n % 5) as f32 / 5.));
+    was.tracks[0].clips = pieces(&was, 0, &[(0, 2_200)]);
+    was.tracks[0].gain_points = points(&many.collect::<Vec<_>>());
+    show(&mut w, was)?;
+    w.studio.span = None;
+    w.studio.selection = Some((0, 0));
+    let before = doc(&w);
+    assert!(w.studio.command(Command::Repeat(999)).is_err());
+    assert!(doc(&w) == before);
+    w.studio.command(Command::Repeat(100))?;
+    assert_eq!(doc(&w).tracks[0].clips.len(), 101);
     Ok(())
 }
 #[test]
