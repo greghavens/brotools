@@ -197,6 +197,8 @@ struct Control {
     halt: Arc<AtomicBool>,
     done: AtomicBool,
     heartbeat: AtomicU64,
+    /// Frames of the count-off that are left.
+    waits: AtomicU64,
 }
 impl Control {
     /// Ends the playback, whichever of its players is heard by now.
@@ -368,6 +370,8 @@ struct Renderer {
     share: [f32; 2],
     /// When its take lets the inputs in, if not all the time.
     cue: Option<stage::Cue>,
+    /// Frames of silence before the player starts.
+    wait: u64,
 }
 impl Renderer {
     fn new(mut player: Player, ctrl: Arc<Control>, clock: Option<Arc<overdub::Clock>>) -> Self {
@@ -388,6 +392,7 @@ impl Renderer {
             fed: false,
             share: [0.; 2],
             cue: None,
+            wait: 0,
         }
     }
     /// Between two blocks, before its first one.
@@ -396,6 +401,8 @@ impl Renderer {
             self.player.go_on(old.reached());
             self.player.play();
             self.ctrl.position.store(self.player.position(), Relaxed);
+            self.wait = old.waits.load(Relaxed);
+            self.ctrl.waits.store(self.wait, Relaxed);
         }
     }
     /// Asked to end, and silent by now.
@@ -443,6 +450,10 @@ impl Renderer {
         for command in commands {
             transport_command(&mut self.player, &mut self.playing, command);
         }
+        if self.wait > 0 && (self.retiring || !self.playing) {
+            self.wait = 0;
+            self.ctrl.waits.store(0, Relaxed);
+        }
         if self.drain_until.is_some_and(|end| time.callback >= end) {
             // Whoever sees this also sees how far it got.
             self.ctrl.done.store(true, Release)
@@ -455,7 +466,14 @@ impl Renderer {
             }
             self.fed = false;
         }
-        self.carries = goes_on && self.player.takes_live();
+        self.carries = goes_on && self.wait == 0 && self.player.takes_live();
+    }
+    /// At most this many frames before it changes from waiting to playing.
+    fn run(&self) -> usize {
+        match self.wait {
+            0 => usize::MAX,
+            wait => usize::try_from(wait).unwrap_or(usize::MAX),
+        }
     }
     fn change(&mut self) {
         self.transition.restart(self.player.sample_rate());
@@ -478,6 +496,19 @@ impl Renderer {
         live: &[&brotools_engine::Feed],
         taken: &mut [f32],
     ) {
+        if self.wait > 0 {
+            let count = frames.len() as u64;
+            frames.fill([0.; 2]);
+            self.transition.apply(frames);
+            if let Some(cue) = &mut self.cue {
+                cue.gone += count;
+            }
+            self.wait = self.wait.saturating_sub(count);
+            self.ctrl.waits.store(self.wait, Relaxed);
+            // The next chunk is the first of the player.
+            self.carries = self.wait == 0 && self.player.takes_live();
+            return;
+        }
         let live = if self.carries { live } else { &[] };
         self.fed |= !live.is_empty();
         // Plug-ins may hold them back for a while after a seek.
