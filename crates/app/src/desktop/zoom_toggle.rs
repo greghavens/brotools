@@ -136,7 +136,14 @@ impl Studio {
         };
         // With all that a pair or a group selects along.
         let own = match (&self.span, self.selection) {
-            (Some(span), _) => board::reach(doc, span.tracks()),
+            (Some(span), _) => {
+                let drawn = span.tracks().filter(|&t| t < doc.tracks.len());
+                let drawn = drawn.filter(|&t| board::seen(doc, t)).collect();
+                // All that the timeline marks, with or without audio.
+                let mut own = doc.edit_tracks(&drawn);
+                own.extend(doc.linked(own.clone()));
+                own
+            }
             (None, Some((track, _))) => match self.area() {
                 Ok(area) => area.clips.iter().map(|c| c.0).collect(),
                 Err(_) => BTreeSet::from([track]),
@@ -152,11 +159,19 @@ impl Studio {
             None => self.heights.remove(&track),
         };
     }
-    fn toggled_height(&self, tracks: usize) -> Option<f32> {
+    fn toggled_height(&self, rows: &BTreeSet<usize>) -> Option<f32> {
         match self.zooming.toggle.choices.high {
             High::LastUsed => self.zooming.toggle.kept.and_then(|k| k.high),
             High::Fixed(_, high) => Some(high),
-            High::Window => Some((self.zooming.deep / tracks.max(1) as f32).max(LEAST)),
+            High::Window => {
+                // What lies between them stays as it is.
+                let all = rows.first().copied()?..=rows.last().copied()?;
+                let doc = self.doc.as_ref()?;
+                let others = all.filter(|t| !rows.contains(t) && board::seen(doc, *t));
+                let height = |t| self.heights.get(&t).copied().unwrap_or(tracks::MEDIUM);
+                let room = self.zooming.deep - others.map(height).sum::<f32>();
+                Some((room / rows.len() as f32).max(LEAST))
+            }
         }
     }
     /// To the other view, or back from it.
@@ -197,7 +212,7 @@ impl Studio {
             }
             _ => {}
         }
-        let high = self.toggled_height(rows.len());
+        let high = self.toggled_height(&rows);
         for &track in &rows {
             inside.rows.insert(track, self.heights.get(&track).copied());
             if high.is_some() {
@@ -303,7 +318,7 @@ impl Studio {
         let old = inside.rows.clone();
         let own = old.keys().next();
         let high = own.map(|t| self.heights.get(t).copied().unwrap_or(tracks::MEDIUM));
-        let high = high.or_else(|| self.toggled_height(rows.len()));
+        let high = high.or_else(|| self.toggled_height(&rows));
         for (&track, &high) in old.iter().filter(|r| !rows.contains(r.0)) {
             self.set_height(track, high);
         }
