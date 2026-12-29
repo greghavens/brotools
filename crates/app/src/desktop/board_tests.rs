@@ -1069,6 +1069,13 @@ fn a_revert_knows_the_tracks_that_were_saved() -> Result<()> {
     let mut other = doc(&w).clone();
     other.tracks[0].clips[0].frames = 1_000;
     std::fs::write(&path, serde_json::to_vec(&other)?)?;
+    let marks = |w: &Window| {
+        let all = doc(w).tracks.iter().map(|t| t.props.mark.id());
+        all.collect::<BTreeSet<_>>()
+    };
+    let old = marks(&w);
+    span(&mut w, [0, 0], 1_000..2_000);
+    w.studio.run(Action::Copy(false))?;
     w.studio.arrange("", |d| d.set_mute(1, true))?;
     w.studio.dialog = Some(dialogs::Dialog::Revert);
     w.frame(vec![]);
@@ -1076,6 +1083,8 @@ fn a_revert_knows_the_tracks_that_were_saved() -> Result<()> {
     assert_eq!(w.studio.status, "Reverted to the saved session");
     assert_eq!(w.clips(0)[0].2, 1_000);
     assert!(!w.studio.solo.any());
+    assert!(marks(&w).is_disjoint(&old) && !marks(&w).contains(&None));
+    assert!(w.studio.clipboard.is_none());
     Ok(())
 }
 #[test]
