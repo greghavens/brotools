@@ -140,6 +140,7 @@ fn notes_follow_the_bars_and_the_map_leaves_the_tracks() -> Result<()> {
         status,
         meta,
         data: data.into(),
+        was: None,
     };
     let odd = event(7_680, 0xff, Some(0x58), &[3, 7, 12, 9]);
     let events = Arc::make_mut(&mut midi.events);
@@ -408,6 +409,7 @@ fn keys_stay_on_their_tracks_with_all_their_bytes() -> Result<()> {
         status: 0xff,
         meta: Some(0x59),
         data: data.into(),
+        was: None,
     };
     let mut doc = paced(48_000, &[])?;
     let mut other = doc.tracks[1].clone();
@@ -430,6 +432,7 @@ fn late_start() -> Result<Session> {
         status,
         meta: None,
         data: vec![key, 100],
+        was: None,
     };
     let midi = doc.tracks[1].midi.as_mut().unwrap();
     let events = Arc::make_mut(&mut midi.events);
@@ -582,6 +585,7 @@ fn repeats_count_ticks_that_share_a_frame() -> Result<()> {
         status: 0xb0,
         meta: None,
         data: vec![1, value],
+        was: None,
     };
     let events = Arc::make_mut(&mut midi.events);
     events.splice(1..1, [turn(32_007, 1), turn(32_008, 2)]);
