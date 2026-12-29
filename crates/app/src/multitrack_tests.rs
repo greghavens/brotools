@@ -1204,6 +1204,48 @@ fn a_writer_that_failed_once_writes_no_more() -> Result<()> {
 }
 
 #[test]
+fn a_fault_of_an_unwanted_file_is_told_and_the_file_deleted() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let armed = arm(dir.path(), &[Inputs::Mono(0), Inputs::Mono(1)]);
+    let shared = Shared::new(&armed, 48000, None, None);
+    let file = |(n, armed): (usize, &Armed)| {
+        let temp = tempfile::NamedTempFile::new_in(dir.path())?;
+        // The second one cannot be written.
+        let temp = match n {
+            0 => temp,
+            _ => {
+                let path = temp.into_temp_path();
+                tempfile::NamedTempFile::from_parts(std::fs::File::open(&path)?, path)
+            }
+        };
+        Ok(File {
+            temp,
+            path: armed.path.clone(),
+            channels: 1,
+        })
+    };
+    let files = armed.iter().enumerate().map(file);
+    let files = files.collect::<Result<Vec<_>>>()?;
+    let spool = files[1].temp.path().to_owned();
+    let (mut sender, mut queue) = RingBuffer::new(1024);
+    for sample in block(2, 0..100) {
+        sender.push(sample)?;
+    }
+    let _ = shared.unwanted.set(vec![false, true]);
+    shared.stop.store(true, SeqCst);
+    let (frames, written) = write(&mut queue, &shared, files, 48000);
+    assert!(frames == 100 && shared.failed());
+    assert!(written[0].is_ok());
+    let told = written[1].as_ref().err().unwrap();
+    assert!(
+        told.starts_with("recording write failed for Track 1.wav: "),
+        "{told}"
+    );
+    assert!(!spool.exists() && !armed[1].path.exists());
+    Ok(())
+}
+
+#[test]
 fn drift_too_small_to_correct_still_tells_when_capture_began() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let armed = arm(dir.path(), &[Inputs::Mono(0)]);
