@@ -700,7 +700,7 @@ impl Studio {
                 let sound = match ask {
                     sounds::Ask::Clear => None,
                     sounds::Ask::Choose => {
-                        let dialog = FileDialog::new().add_filter("WAV audio", &["wav", "bwf"]);
+                        let dialog = FileDialog::new().add_filter("Audio files", &AUDIO);
                         let Some(file) = dialog.set_title("Sound File").pick_file() else {
                             return Ok(true);
                         };
