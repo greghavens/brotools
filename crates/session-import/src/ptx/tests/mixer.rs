@@ -701,6 +701,15 @@ fn changed_faders_mutes_and_pans_are_saved_into_the_session() {
     assert!(again.tracks[wide].mute);
     assert_eq!(again.tracks[keys].gain, 0.);
 
+    // The document has no place for the clock and the depth of the pans. That
+    // is said once, and the pans go in by their positions as before.
+    let mut deep = now.clone();
+    deep.set_pan_depth(brotools_engine::PanDepth::Mono);
+    deep.timecode.start = 108_000;
+    assert_ne!(deep.tracks[mono].pan, now.tracks[mono].pan);
+    let told = ["Timecode rate and session start", "Pan depth"];
+    assert_eq!(save(&deep), (saved, told.map(String::from).into()));
+
     // Levels just past either end of the fader are not rounded onto it.
     let top = 10f64.powf(0.6) as f32;
     for gain in [4., top.next_up(), 6.2e-8] {

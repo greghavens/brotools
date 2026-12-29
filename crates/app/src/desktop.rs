@@ -33,6 +33,7 @@ mod recovery;
 mod routes;
 mod rulers;
 mod scrolling;
+mod session_setup;
 mod skin;
 mod solo;
 mod sounds;
@@ -234,6 +235,7 @@ struct Studio {
     arm: arm::Arm,
     floats: floats::Floats,
     palette: palette::Palette,
+    setup: session_setup::Setup,
     scrolling: scrolling::Scrolling,
     usage: usage::Usage,
     universe: universe::Universe,
@@ -870,6 +872,7 @@ impl Studio {
                     self.take_up(doc, p.clone(), MediaPool::default())?;
                 }
                 self.editing = Default::default();
+                self.setup.forget();
                 self.unsaved = unsaved;
                 self.original = original;
                 self.unwritten = None;
@@ -922,6 +925,8 @@ impl Studio {
                 };
                 let mut next = self.doc.clone().unwrap_or_else(|| Session {
                     grouping: Default::default(),
+                    timecode: Default::default(),
+                    pan_depth: Default::default(),
                     version: 1,
                     locations: vec![],
                     minimum_frames: None,
@@ -930,6 +935,14 @@ impl Studio {
                 });
                 if incoming.sample_rate != next.sample_rate {
                     return Err("match the session sample rate before import".into());
+                }
+                if spot {
+                    // One clip per file, still at its time of day.
+                    let clips = incoming.tracks.iter_mut().flat_map(|t| &mut t.clips);
+                    for (clip, file) in clips.zip(&files) {
+                        let at = next.timecode.place(clip.start, next.sample_rate);
+                        clip.start = at.map_err(|e| format!("{}: {e}", file.display()))?;
+                    }
                 }
                 incoming.bind_media(&path)?;
                 next.tracks.append(&mut incoming.tracks);
@@ -1461,6 +1474,10 @@ impl Studio {
             if pressed(all | Modifiers::ALT, Key::F) {
                 return self.scroll_to_track();
             }
+            if pressed(all, Key::Num2) && self.doc.is_some() {
+                self.setup.open ^= true;
+                return;
+            }
             if pressed(Modifiers::ALT, Key::Num7) {
                 self.universe.open ^= true;
                 return;
@@ -1629,6 +1646,7 @@ impl Studio {
         )?;
         if let Some(doc) = &self.doc {
             take.reserve(self.history.reserved(&self.path, doc));
+            take.clock(doc.timecode);
         }
         self.recording = Some(take);
         Ok(())
@@ -1857,6 +1875,7 @@ impl Studio {
         };
         let plain = (C::from_gray(45), C::from_gray(208));
         let none = !(self.show.minutes
+            || self.show.timecode
             || self.show.samples
             || self.show.tempo
             || self.show.meter
@@ -1871,6 +1890,10 @@ impl Studio {
         if self.show.minutes {
             let marks = rulers::seconds(view.clone(), sample_rate, most);
             ruler("Min:Secs", plain.0, plain.1, &marks);
+        }
+        if self.show.timecode {
+            let marks = rulers::timecodes(view.clone(), &bars, most);
+            ruler("Timecode", plain.0, plain.1, &marks);
         }
         if self.show.samples {
             let marks = rulers::seconds(view.clone(), sample_rate, most * 2 / 3);
@@ -2680,6 +2703,8 @@ impl Studio {
 fn blank() -> Session {
     Session {
         grouping: Default::default(),
+        timecode: Default::default(),
+        pan_depth: Default::default(),
         locations: vec![],
         minimum_frames: None,
         version: 1,
@@ -3199,6 +3224,8 @@ mod tests {
         let path = dir.path().join("next.brotools");
         Session {
             grouping: Default::default(),
+            timecode: Default::default(),
+            pan_depth: Default::default(),
             version: 1,
             sample_rate: 48000,
             locations: vec![],

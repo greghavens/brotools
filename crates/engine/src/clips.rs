@@ -348,10 +348,11 @@ impl Session {
         Ok(on)
     }
     /// Whether the other session differs, and only in the colors of tracks and
-    /// clips.
+    /// clips or in how it counts timecode. It then sounds the same.
     pub fn recolored(&self, other: &Self) -> bool {
         let plain = |doc: &Self| {
             let mut doc = doc.clone();
+            doc.timecode = Default::default();
             for track in &mut doc.tracks {
                 track.props.color = None;
                 for clip in &mut track.clips {

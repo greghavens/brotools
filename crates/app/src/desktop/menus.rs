@@ -107,6 +107,7 @@ impl Studio {
                 ui.menu_button("Rulers", |ui| {
                     ui.checkbox(&mut self.show.bars, "Bars|Beats");
                     ui.checkbox(&mut self.show.minutes, "Min:Secs");
+                    ui.checkbox(&mut self.show.timecode, "Timecode");
                     ui.checkbox(&mut self.show.samples, "Samples");
                     ui.checkbox(&mut self.show.tempo, "Tempo");
                     ui.checkbox(&mut self.show.meter, "Meter");
@@ -189,7 +190,15 @@ impl Studio {
                     ui.close();
                     self.open_routes();
                 }
-                later(ui, &["Session", "MIDI"]);
+                let setup = egui::Button::new("Session").selected(self.setup.open);
+                if ui
+                    .add_enabled(open, setup.shortcut_text("Ctrl+2"))
+                    .clicked()
+                {
+                    ui.close();
+                    self.setup.open ^= true;
+                }
+                later(ui, &["MIDI"]);
                 if ui.button("Peripherals…").clicked() {
                     ui.close();
                     self.surfaces.open();

@@ -17,8 +17,8 @@ use std::sync::{
 const MOST: usize = 8;
 /// A knob has no touch sensor. Its moves join into one edit until it rests.
 const REST: Duration = Duration::from_millis(600);
-/// How far a tap on a winding button goes, in seconds.
-const TAP: f64 = 0.5;
+/// How long a winding button is down before it goes on, like on the screen.
+const HOLD: Duration = Duration::from_millis(400);
 /// Without an answer from the session for this long, the last state is shown.
 const PATIENCE: Duration = Duration::from_millis(500);
 
@@ -231,7 +231,8 @@ pub(super) struct Surfaces {
     /// When a knob without a touch sensor last turned.
     turned: Option<Instant>,
     pub(super) wide: std::collections::BTreeMap<u64, Wide>,
-    /// The winding button that is down, and when it last moved the cursor.
+    /// The winding button that is down, and when it last moved the cursor. That
+    /// lies ahead for as long as the press may be a tap.
     winding: Option<(usize, Button, Instant)>,
     panel: Option<Panel>,
 }
@@ -385,8 +386,14 @@ impl Studio {
         let Some((_, button, since)) = &mut self.surfaces.winding else {
             return;
         };
-        let passed = since.elapsed().min(Duration::from_millis(100));
-        *since = Instant::now();
+        let now = Instant::now();
+        let early = since.saturating_duration_since(now);
+        if !early.is_zero() {
+            ctx.request_repaint_after(early);
+            return;
+        }
+        let passed = (now - *since).min(Duration::from_millis(100));
+        *since = now;
         let back = *button == Button::Rewind;
         ctx.request_repaint_after(Duration::from_millis(16));
         if free {
@@ -423,10 +430,11 @@ impl Studio {
                 if matches!(button, Button::Rewind | Button::Forward) =>
             {
                 if down {
-                    self.surfaces.winding = Some((desk, button, Instant::now()));
+                    self.surfaces.winding = Some((desk, button, Instant::now() + HOLD));
                     // A tap can be over before the next look at the clock.
                     if free {
-                        self.nudge(if button == Button::Rewind { -TAP } else { TAP });
+                        let to = self.nudged(self.cursor, button == Button::Forward);
+                        self.action(Action::Seek(to));
                     }
                 } else if self
                     .surfaces
@@ -650,6 +658,21 @@ impl Studio {
                     minutes: (ms / 60_000) as u32,
                     seconds: (ms / 1000 % 60) as u32,
                     millis: (ms % 1000) as u32,
+                }
+            }
+            rulers::Units::Timecode => {
+                let code = doc.timecode;
+                let label = code.rate.label(code.at(self.cursor, rate));
+                let [hours, minutes, seconds, mut frames] = label.map(|v| v as u8);
+                if code.rate.count() > 100 {
+                    // Desks have two digits for frames, so they count in pairs.
+                    frames /= 2;
+                }
+                Counter::Timecode {
+                    hours,
+                    minutes,
+                    seconds,
+                    frames,
                 }
             }
             rulers::Units::Samples => Counter::Samples(self.cursor),
@@ -902,6 +925,8 @@ mod tests {
         let names = ["Kick", "Vox", "Verb"];
         let doc = Session {
             grouping: Default::default(),
+            timecode: Default::default(),
+            pan_depth: Default::default(),
             version: 1,
             locations: vec![],
             minimum_frames: None,
@@ -1141,12 +1166,34 @@ mod tests {
                 studio.heed(0, Event::Button { button, down }, free);
             }
         };
+        // One unit of the counter, like a click on the screen. First bars.
         tap(&mut studio, Button::Forward, true);
-        assert_eq!(studio.cursor, 264_000);
+        assert_eq!(studio.cursor, 336_000);
         tap(&mut studio, Button::Rewind, true);
         assert_eq!(studio.cursor, 240_000);
         tap(&mut studio, Button::Forward, false);
         assert_eq!(studio.cursor, 240_000);
+        studio.units = rulers::Units::Timecode;
+        tap(&mut studio, Button::Forward, true);
+        assert_eq!(studio.cursor, 241_600);
+        // It can also last for some looks at the clock.
+        let ctx = egui::Context::default();
+        let turn = |down| Event::Button {
+            button: Button::Forward,
+            down,
+        };
+        studio.heed(0, turn(true), true);
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(5));
+            studio.wind(&ctx, true);
+        }
+        assert_eq!(studio.cursor, 243_200);
+        // Held for longer, it goes on.
+        studio.surfaces.winding.as_mut().unwrap().2 = Instant::now();
+        std::thread::sleep(Duration::from_millis(5));
+        studio.wind(&ctx, true);
+        assert!(studio.cursor > 245_000);
+        studio.heed(0, turn(false), true);
         assert!(studio.surfaces.winding.is_none());
     }
     #[test]
