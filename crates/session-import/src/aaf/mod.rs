@@ -278,6 +278,7 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
     }
     let mut session = Session {
         grouping: Default::default(),
+        timecode: Default::default(),
         version: 1,
         sample_rate: rate.ok_or("no audio rate")?,
         locations: vec![],
