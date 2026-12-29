@@ -39,7 +39,6 @@ fn play(w: &mut Shown, all: &[&[u8]]) {
     let new = |b: &&[u8]| Message::new("Keys", Instant::now(), b).unwrap();
     w.studio.editing.steps.hear(all.iter().map(new).collect());
     w.frame(vec![]);
-    w.studio.editing.steps.hear(vec![]);
 }
 fn strike(w: &mut Shown, key: u8) {
     play(w, &[&[0x90, key, 100], &[0x80, key, 0]]);
