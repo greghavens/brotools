@@ -5,6 +5,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// The highest sample rate that is read or written.
+const FASTEST: u32 = 1_920_000;
+
 /// What the COMM chunk of an AIFF or AIFF-C file tells.
 pub struct AiffFormat {
     pub rate: u32,
@@ -33,7 +36,7 @@ fn rate(data: &[u8]) -> Result<u32> {
         return Err("fractional AIFF sample rate".into());
     }
     let hz = u32::try_from(mantissa >> shift)?;
-    if hz > 1_920_000 {
+    if hz > FASTEST {
         return Err("AIFF sample rate exceeds project limits".into());
     }
     Ok(hz)
@@ -105,8 +108,8 @@ pub const TAIL: u32 = 12;
 /// All that a recording begins with, before any audio is counted, and where
 /// its number of frames stands. A time is still to be told, as is each size.
 pub fn head(channels: u16, rate: u32, depth: Depth) -> Result<(Vec<u8>, u32)> {
-    if rate == 0 || channels == 0 {
-        return Err("unsupported AIFF format".into());
+    if !(1..=FASTEST).contains(&rate) || !(1..=2).contains(&channels) {
+        return Err("expected mono or stereo and a sample rate that AIFF files are read at".into());
     }
     let float = depth == Depth::Float;
     let mut head = b"FORM\0\0\0\0AIF".to_vec();
@@ -140,7 +143,7 @@ pub fn head(channels: u16, rate: u32, depth: Depth) -> Result<(Vec<u8>, u32)> {
 /// audio begins and how many bytes that has. A recorder can fail between its
 /// sizes, or amid one of them. The smaller of the two that count audio is never
 /// more than there is.
-fn taken(file: &mut (impl Read + Seek)) -> Result<Option<(AiffFormat, u64, u64)>> {
+pub fn taken(file: &mut (impl Read + Seek)) -> Result<Option<(AiffFormat, u64, u64)>> {
     let mut found = Vec::new();
     file.seek(SeekFrom::Start(0))?;
     file.take(128).read_to_end(&mut found)?;
@@ -162,7 +165,7 @@ fn taken(file: &mut (impl Read + Seek)) -> Result<Option<(AiffFormat, u64, u64)>
         for part in [4..8, at..at + 4, size..size + 4] {
             known[part.clone()].copy_from_slice(&found[part]);
         }
-        if known != found[..len] || !(1..=2).contains(&channels) {
+        if known != found[..len] {
             continue;
         }
         let align = u64::from(channels) * u64::from(depth.bytes());
