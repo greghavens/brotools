@@ -340,6 +340,21 @@ impl Session {
         }
         Ok(on)
     }
+    /// Whether the other session differs, and only in the colors of tracks and
+    /// clips.
+    pub fn recolored(&self, other: &Self) -> bool {
+        let plain = |doc: &Self| {
+            let mut doc = doc.clone();
+            for track in &mut doc.tracks {
+                track.props.color = None;
+                for clip in &mut track.clips {
+                    clip.props.color = None;
+                }
+            }
+            doc
+        };
+        self != other && plain(self) == plain(other)
+    }
     /// Without a color clips look like their track. Locked ones may have one,
     /// since it changes neither place nor sound.
     pub fn color_clips(&mut self, clips: &Clips, color: Option<[u8; 3]>) -> Result<()> {
