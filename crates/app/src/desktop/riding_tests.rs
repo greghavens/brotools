@@ -18,7 +18,7 @@ fn pull(room: &mut Room, i: usize, gain: f32) {
 }
 /// The window lets go of the controls once no button is down.
 fn release(room: &mut Room) {
-    room.studio.settle_mix();
+    room.studio.rest_mix();
     room.studio.let_go(|hand, _| hand == Hand::Window);
 }
 /// What the strip does to the sound, once it has settled.
@@ -1366,7 +1366,8 @@ fn a_pre_roll_is_written_from_where_it_starts() -> Result<()> {
 #[test]
 fn a_group_moved_before_anything_plays_is_one_step() -> Result<()> {
     // Let go, or cut short by a command.
-    for cut in [false, true] {
+    let ways = [(TOUCH, false), (TOUCH, true), (WRITE, false), (WRITE, true)];
+    for (how, cut) in ways {
         let mut room = Room::new()?;
         let session = room.studio.doc.as_mut().unwrap();
         session.grouping.groups.push(Group::new(1, "Both"));
@@ -1375,7 +1376,7 @@ fn a_group_moved_before_anything_plays_is_one_step() -> Result<()> {
         for track in &mut session.tracks[..2] {
             track.props.groups.insert(1);
         }
-        mode(&mut room, 0, TOUCH);
+        mode(&mut room, 0, how);
         assert_eq!(
             doc(&room).tracks[1].props.automation.mode,
             AutomationMode::Read
@@ -1385,13 +1386,69 @@ fn a_group_moved_before_anything_plays_is_one_step() -> Result<()> {
         pull(&mut room, 0, 0.5);
         if !cut {
             release(&mut room);
+            // The next frame of the window.
+            room.studio.rest_mix();
         }
         room.studio.run(Action::Stop)?;
         let levels = |room: &Room| [0, 1].map(|i| doc(room).tracks[i].gain);
-        assert_eq!(levels(&room), [0.5; 2]);
+        assert_eq!(levels(&room), [0.5; 2], "{how:?} {cut}");
         assert_eq!(room.studio.history.done(), steps + 1);
         room.studio.run(Action::Undo(false))?;
         assert_eq!(levels(&room), [1.; 2]);
+    }
+    Ok(())
+}
+#[test]
+fn a_fader_let_go_before_anything_plays_is_heard_as_it_was() -> Result<()> {
+    let mut levels = vec![];
+    for pulled in [false, true] {
+        let mut room = Room::new()?;
+        room.studio.doc.as_mut().unwrap().tracks[0].gain_points =
+            points(&[(0, 0.2, false), (40_000, 1., false)]);
+        mode(&mut room, 0, TOUCH);
+        room.play()?;
+        if pulled {
+            pull(&mut room, 0, 0.9);
+            release(&mut room);
+        }
+        room.step(4);
+        levels.push(heard(&mut room, 0));
+    }
+    near(levels[1], levels[0]);
+    Ok(())
+}
+#[test]
+fn a_desk_that_feels_no_hand_keeps_the_fader_for_a_while() -> Result<()> {
+    for ridden in [false, true] {
+        let mut room = Room::new()?;
+        if ridden {
+            room.studio.doc.as_mut().unwrap().tracks[0].gain_points =
+                points(&[(0, 0.2, false), (47_000, 1., false)]);
+        }
+        mode(&mut room, 0, TOUCH);
+        let before = doc(&room).tracks[0].clone();
+        room.play()?;
+        let ctrl = room.studio.playback.as_ref().unwrap().ctrl.clone();
+        let from = ctrl.cursor();
+        let own = Hand::Desk(0, 0);
+        room.studio.riding.hand = own;
+        pull(&mut room, 0, 0.5);
+        room.studio.riding.hand = Hand::Window;
+        // Longer than this test can take.
+        let until = Instant::now() + std::time::Duration::from_secs(600);
+        let hold = &mut room.studio.riding.holds[0];
+        assert!(hold.hands.insert(own, Some(until)).flatten().is_some());
+        // No control is held, so the mixer comes to rest in the same frame.
+        room.studio.rest_mix();
+        room.step(20);
+        let to = ctrl.cursor();
+        room.studio.run(Action::Stop)?;
+        room.step(1);
+        let track = &doc(&room).tracks[0];
+        for at in [from + 1, from + 1_000, to - 1] {
+            near(track.level_at(at), 0.5);
+        }
+        near(track.level_at(47_500), before.level_at(47_500));
     }
     Ok(())
 }
