@@ -12,6 +12,8 @@ use std::collections::BTreeSet;
 
 /// Long enough for the last fade before a stream closes.
 const REST: Duration = Duration::from_millis(150);
+/// Between two tries to make the same strips while something changes.
+const AGAIN: Duration = Duration::from_millis(500);
 
 /// What the output was opened for.
 #[derive(Clone, PartialEq)]
@@ -71,15 +73,31 @@ struct Sound {
     live: (Mixer, Controls),
     stale: bool,
 }
+impl Sound {
+    /// Lets out the tracks in `on` that still come by these routes.
+    fn open(&self, routes: &[Channels], on: &BTreeSet<usize>) {
+        for (gate, route) in self.gates.iter().zip(&self.routes) {
+            let right = !self.stale && routes.contains(route) && on.contains(&route.0);
+            gate.store(right, Relaxed);
+        }
+    }
+}
+/// Strips that could not be made. They are tried again once the tracks, routes
+/// or anything in the session change, but a fader on the move does not have
+/// them made on every frame.
+struct Unmade {
+    request: (u64, BTreeSet<usize>, Vec<Channels>),
+    when: Instant,
+    changed: bool,
+}
 #[derive(Default)]
 pub(super) struct Ears {
     ear: Option<(Want, Ear)>,
     /// Outlives the players on it while anything is heard.
     out: Option<(Route, Out)>,
     sound: Option<Sound>,
-    /// Tracks and routes for which no strips could be made. They are tried
-    /// again once the session or these change.
-    unmade: Option<(u64, BTreeSet<usize>, Vec<Channels>)>,
+    /// What no strips could be made for.
+    unmade: Option<Unmade>,
     /// Tracks heard now.
     on: BTreeSet<usize>,
     /// Since when nothing was heard.
@@ -130,6 +148,12 @@ impl Ears {
             sound.stale = true;
         }
     }
+    /// A level or a plug-in changed.
+    pub fn retry(&mut self) {
+        if let Some(unmade) = &mut self.unmade {
+            unmade.changed = true;
+        }
+    }
     /// Follows faders, pans, mutes and solos.
     pub fn level(&mut self, doc: &Session, solo: &solo::Solo) {
         // Those of another session, or of other tracks, are replaced first.
@@ -156,7 +180,6 @@ impl Ears {
         let Some(sound) = self.sound.as_mut().filter(|s| !s.stale) else {
             return;
         };
-        self.unmade = None;
         for &i in &sound.reached {
             if let (Some(t), Some(made)) = (doc.tracks.get(i), sound.made.tracks.get_mut(i)) {
                 made.inserts.clone_from(&t.inserts);
@@ -273,7 +296,13 @@ impl Studio {
         };
         let routes = list.iter().filter(there).map(route).collect::<Vec<_>>();
         let request = (ear.way, ready, routes);
-        if self.ears.unmade.as_ref() == Some(&request) {
+        if let Some(unmade) = &self.ears.unmade
+            && unmade.request == request
+            && !(unmade.changed && unmade.when.elapsed() > AGAIN)
+        {
+            if let Some(old) = &self.ears.sound {
+                old.open(&request.2, on);
+            }
             return Ok(());
         }
         let (way, ready, routes) = request;
@@ -306,15 +335,17 @@ impl Studio {
             Err(e) => {
                 // Those in use go on for as much as they are still right for.
                 if let Some(old) = &self.ears.sound {
-                    for (gate, route) in old.gates.iter().zip(&old.routes) {
-                        let right = !old.stale && routes.contains(route) && on.contains(&route.0);
-                        gate.store(right, Relaxed);
-                    }
+                    old.open(&routes, on);
                 }
-                self.ears.unmade = Some((way, ready, routes));
+                self.ears.unmade = Some(Unmade {
+                    request: (way, ready, routes),
+                    when: Instant::now(),
+                    changed: false,
+                });
                 return Err(e);
             }
         };
+        self.ears.unmade = None;
         let gate = |r: &Channels| AtomicBool::new(on.contains(&r.0));
         let gates = routes.iter().map(gate).collect::<Gates>();
         let sound = Sound {
