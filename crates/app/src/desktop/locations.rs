@@ -64,11 +64,12 @@ impl Studio {
         self.recovery.changed();
         self.status = format!("{} memory locations", doc.locations.len());
     }
-    fn recall(&mut self, location: &Location) {
+    pub(super) fn recall(&mut self, location: &Location) {
         if location.start > self.end || location.end.is_some_and(|end| end > self.end) {
             self.status = "Location is beyond the available session length".into();
             return;
         }
+        self.picked();
         if location.end.is_some()
             || self
                 .cycle

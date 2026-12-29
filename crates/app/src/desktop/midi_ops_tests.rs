@@ -639,6 +639,91 @@ fn edits_elsewhere_leave_notes_the_last_choice() -> Result<()> {
     }
     Ok(())
 }
+/// Click so many times at one place, all within one frame.
+fn click(w: &mut Shown, at: egui::Pos2, times: usize, modifiers: Modifiers) {
+    let button = |pressed| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers,
+    };
+    w.run(vec![egui::Event::PointerMoved(at)], modifiers);
+    let clicks = (0..times).flat_map(|_| [button(true), button(false)]);
+    w.run(clicks.collect(), modifiers);
+    w.frame(vec![]);
+}
+fn octave_up(w: &mut Shown) -> Vec<u8> {
+    let change = Change::Transpose(brotools_engine::Pitch::By(12));
+    w.studio.action(Action::Command(Command::Notes(change)));
+    notes(w).into_iter().map(|n| n.0).collect()
+}
+#[test]
+fn a_flag_on_the_ruler_and_a_memory_location_are_choices() -> Result<()> {
+    let location = |name: &str| brotools_engine::Location {
+        number: 1,
+        name: name.into(),
+        start: 24_000,
+        end: None,
+        comments: String::new(),
+    };
+    for flag in [true, false] {
+        let mut w = window()?;
+        w.studio.doc.as_mut().unwrap().locations = vec![location("Verse")];
+        w.studio.show.markers = true;
+        w.frame(vec![]);
+        let doc = w.studio.doc.clone().unwrap();
+        (w.studio.span, w.studio.selection) = (None, None);
+        w.studio.editors.edit.choose(&doc, Notes::from([(2, 0)]));
+        choose_in_a_window(&mut w);
+        if flag {
+            // The markers are the last ruler.
+            let y = w.studio.show.rulers() - 8.;
+            let at = egui::pos2(w.at(0.5, 0, 0.).x, y);
+            click(&mut w, at, 1, Modifiers::NONE);
+        } else {
+            w.studio.recall(&location("Verse"));
+        }
+        assert_eq!(w.studio.cursor, 24_000);
+        assert_eq!(octave_up(&mut w), [72, 62, 64, 65], "{}", w.studio.status);
+    }
+    Ok(())
+}
+#[test]
+fn a_click_that_changes_no_notes_still_chooses_the_track() -> Result<()> {
+    let mut w = window()?;
+    mark(&mut w, 0..5_000, (0, 2));
+    choose_in_a_window(&mut w);
+    w.studio.tool = tools::Tool::Trim;
+    let at = w.at(0.95, 2, 0.5);
+    click(&mut w, at, 1, Modifiers::NONE);
+    assert_eq!(w.studio.paste_target, Some(2));
+    assert_eq!(octave_up(&mut w), [72, 62, 64, 65], "{}", w.studio.status);
+    Ok(())
+}
+#[test]
+fn a_clip_opened_with_alt_held_is_the_last_choice() -> Result<()> {
+    let mut w = window()?;
+    let mut doc = w.studio.doc.clone().unwrap();
+    let clip = &mut doc.tracks[0].clips[0];
+    (clip.start, clip.offset, clip.frames) = (19_000, 0, 4_000);
+    let (path, pool) = (w.studio.path.clone(), w.studio.pool.clone());
+    w.studio.refresh(doc, path, pool)?;
+    (w.studio.span, w.studio.selection) = (None, None);
+    choose_in_a_window(&mut w);
+    w.studio.tool = tools::Tool::Select;
+    let at = w.at(21_000. / 48_000., 0, 0.7);
+    click(&mut w, at, 2, Modifiers::ALT);
+    assert_eq!(w.studio.selection, Some((0, 0)));
+    assert!(w.studio.inspector.take().is_some());
+    let before = times(&w);
+    press(&mut w, Page::Quantize, |o| {
+        o.settings.note = Some((4, Shape::Straight));
+        o.settings.audio = true;
+    });
+    assert_eq!(w.studio.status, "Quantized 1 clip");
+    assert_eq!(times(&w), before);
+    Ok(())
+}
 #[test]
 fn a_clip_that_cannot_be_quantized_does_not_fall_back_on_older_notes() -> Result<()> {
     let mut w = window()?;

@@ -493,6 +493,8 @@ enum Action {
     Select(edits::Select),
     /// Duplicate the selection and select both.
     Extend,
+    /// Render from the AudioSuite window with this number.
+    AudioSuite(u64),
 }
 fn clock(frame: u64, hz: u32) -> String {
     let ms = u128::from(frame) * 1000 / u128::from(hz);
@@ -1303,6 +1305,7 @@ impl Studio {
             }
             Action::Select(how) => self.reselect(how)?,
             Action::Extend => self.duplicate_and_extend()?,
+            Action::AudioSuite(id) => self.render_audiosuite(id)?,
             Action::ClearRange | Action::SeparateRange => {
                 let before = self.doc.clone().ok_or("open a project")?;
                 let span = self.span.clone().ok_or("select a range first")?;
@@ -2180,6 +2183,7 @@ impl Studio {
                     plain.1,
                 );
                 if response.clicked() && pointer_at.is_some_and(|at| mark.contains(at)) {
+                    self.editors.picks += 1;
                     action = Some(Action::Seek(at));
                 }
             }
@@ -2848,6 +2852,11 @@ impl Studio {
                 .and_then(|d| d.tracks.get(i)?.clips.get(j))
         {
             let (fade_in, fade_out) = clip.fades.map_or((0, 0), |f| (f.fade_in, f.fade_out));
+            // As a click on the clip does, which can have set a roll instead.
+            self.editors.edit.let_go();
+            self.span = None;
+            self.paste_target = Some(i);
+            self.board.pick(i);
             self.selection = Some((i, j));
             self.inspector = Some(ClipEdit {
                 original_bounds: (clip.offset, clip.frames),

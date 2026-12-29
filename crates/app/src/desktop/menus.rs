@@ -194,8 +194,6 @@ impl Studio {
                 later(ui, &["All MIDI Notes Off"]);
             });
             ui.menu_button("AudioSuite", |ui| {
-                // Its renders are not ready for sessions yet.
-                ui.disable();
                 if let Some(plugin) = audiosuite::choose(ui) {
                     self.open_audiosuite(plugin);
                 }
