@@ -249,23 +249,30 @@ impl Shared {
         let spare = if settled { 0 } else { self.rate / 10 };
         let warp = by.map(|f| f.warp);
         let first = clock.reach(span, lead, warp).saturating_add(spare.into());
-        // Whether `most` frames hold the take itself, if it is placed by this.
-        let holds = |most: u64| {
-            let warp = warp.filter(|w| self.corrects(w, most));
-            clock.least(self.needed(), lead, warp) <= most
+        // Whether so many frames hold the take itself, if it is placed by this.
+        let holds = |frames: u64| {
+            let warp = warp.filter(|w| self.corrects(w, frames));
+            clock.least(self.needed(), lead, warp) <= frames
         };
         let mut ended = self.ended();
         let mut old = self.limit.load(Acquire);
-        // Only the callback interferes, and only once.
+        // Only the callback interferes, and only within one block.
         loop {
             let most = old & !SHUT;
-            let shut = old & SHUT != 0 || self.frames.load(Acquire) >= most;
+            let taken = self.frames.load(Acquire);
+            let shut = old & SHUT != 0 || taken >= most;
+            // A slow writer may set the end below what was captured. The last
+            // block may still be on its way, unless the take was stopped.
+            let have = match self.stop.load(SeqCst) && !self.busy.load(SeqCst) {
+                true => self.frames.load(Acquire),
+                false => taken.max(most),
+            };
             // Once capture came up to the end, what set it stays, unless a gap
             // moved the take and enough was captured for that.
             let fit = match *ended {
                 _ if !shut => by.filter(|_| settled),
-                Some(fit) if clock.still(&fit) || !holds(most) => Some(fit),
-                None if !settled || !holds(most) => None,
+                Some(fit) if clock.still(&fit) || !holds(have) => Some(fit),
+                None if !settled || !holds(have) => None,
                 _ => by,
             };
             let new = fit.map_or(first, |f| clock.reach(span, f.lead, Some(f.warp)));
@@ -305,24 +312,20 @@ impl Shared {
     }
     /// How many frames the callback, about to add `count` to those `taken`, has
     /// room for if `limit` is where it saw the end.
-    fn room(&self, mut limit: u64, taken: u64, count: u64) -> u64 {
-        for _ in 0..4 {
-            let left = (limit & !SHUT).saturating_sub(taken);
-            // Behind what was left out nothing is added, wherever the end is.
-            if count < left || limit & SHUT != 0 {
-                return left;
-            }
-            // What is left out cannot come back, so from here on the writer
-            // must not put the end off. It may just have moved it.
-            let shut = limit | SHUT;
-            match self.limit.compare_exchange(limit, shut, AcqRel, Acquire) {
-                Ok(_) => return left,
-                Err(now) => limit = now,
-            }
+    fn room(&self, limit: u64, taken: u64, count: u64) -> u64 {
+        let left = |limit: u64| (limit & !SHUT).saturating_sub(taken);
+        // Behind what was left out nothing is added, wherever the end is now.
+        if count < left(limit) || limit & SHUT != 0 {
+            return left(limit);
         }
-        // The writer looks once for many blocks, so this hardly happens. All of
-        // the block is taken and the next one looks again.
-        self.ceiling.saturating_sub(taken)
+        // What is left out cannot come back, so from here on the writer must
+        // not put the end off. This tells where it is now.
+        let left = left(self.limit.fetch_or(SHUT, AcqRel));
+        if count < left {
+            // It was just put off to behind this block, so nothing is left out.
+            self.limit.fetch_and(!SHUT, AcqRel);
+        }
+        left
     }
 }
 
