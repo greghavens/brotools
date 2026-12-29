@@ -368,6 +368,11 @@ fn lay(
     range: &Range<u64>,
     (times, step): (u64, u64),
 ) -> Result<bool> {
+    let pieces = || curves.iter().flatten().map(|p| &p.1);
+    if pieces().all(Automation::is_empty) {
+        return Ok(false);
+    }
+    Automation::fits(pieces(), times)?;
     // A side of a pair that has none counts too, or it would take the other's.
     let mut rows = Vec::new();
     for (i, own) in tracks.into_iter().zip(curves) {
@@ -382,9 +387,6 @@ fn lay(
                 }
             }
         }
-    }
-    if rows.iter().all(|r| r.2.is_empty()) {
-        return Ok(false);
     }
     let short = rows.iter().any(|(i, _, new)| new.misses(&doc.tracks[*i]));
     doc.paste_pieces(&rows)?;
@@ -591,6 +593,19 @@ impl Audio {
             clips,
             short,
         })
+    }
+    /// Refuses more copies of the automation than one edit may make.
+    pub fn fits(&self, times: u32) -> Result<()> {
+        match self {
+            Self::Range { curves, .. } => {
+                let pieces = || curves.iter().flatten().map(|p| &p.1);
+                match pieces().all(Automation::is_empty) {
+                    true => Ok(()),
+                    false => Automation::fits(pieces(), times.into()),
+                }
+            }
+            _ => Ok(()),
+        }
     }
     /// Lay copies of the automation of audio alone, from this position on.
     pub fn lay(&self, doc: &mut Session, targets: &[usize], at: u64, times: u32) -> Result<bool> {
