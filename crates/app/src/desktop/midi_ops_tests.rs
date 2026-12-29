@@ -12,6 +12,7 @@ fn event(tick: u64, status: u8, data: &[u8]) -> Event {
         status,
         meta: (status == 0xff).then_some(0x2f),
         data: data.to_vec(),
+        was: None,
     }
 }
 /// Four notes, 240 ticks apart, on a track behind the two audio ones.
