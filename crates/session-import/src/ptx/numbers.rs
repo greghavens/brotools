@@ -6,8 +6,13 @@
 //! and each belongs to one of them.
 //! This is how all strips of five real sessions are. Any other layout is an error,
 //! and keeps the tracks where they are.
+//!
+//! For some hours Bro Tools moved and deleted tracks without writing these numbers.
+//! A save puts them right again in a file like that. It cannot if a track went and
+//! left another playlist of its own behind, and then it says so. Numbers that differ
+//! in any other way are not from that, and stay as they are without a word.
 use super::{
-    container::{Block, Container, Cursor},
+    container::{Block, Container, Cursor, unmask},
     document::Document,
     mixer::{Id, Kind, TAG},
     order::{unknown, whole},
@@ -25,25 +30,30 @@ pub(super) enum Of {
 struct Number {
     at: usize,
     of: Of,
+    /// What it should be.
     old: usize,
+    /// What it is.
+    found: usize,
 }
 pub(super) struct Numbers {
     all: Vec<Number>,
     /// Strips with other playlists than their own.
     pub several: BTreeSet<usize>,
+    /// Every playlist belongs to a track.
+    owned: bool,
+    /// Some number points behind the last row.
+    beyond: bool,
 }
 /// Sizes of what follows an instrument, with its row at one place in all of them.
 const ENDS: [usize; 4] = [205, 210, 226, 235];
 const ROW: usize = 199;
 
-/// A number that has to be there, with its place in the document.
-fn known(r: &mut Cursor, end: usize, of: Of, old: usize) -> Result<Number> {
+/// A number that should be this one, with its place in the document.
+fn number(r: &mut Cursor, end: usize, of: Of, old: usize) -> Result<Number> {
     let at = end - r.rest().len();
     let first = u32::from(of == Of::Tracks);
-    match r.u32()? == u32::try_from(old)? + first {
-        true => Ok(Number { at, of, old }),
-        false => Err(unknown()),
-    }
+    let found = r.u32()?.checked_sub(first).ok_or_else(unknown)? as usize;
+    Ok(Number { at, of, old, found })
 }
 fn done(r: &Cursor) -> Result<()> {
     match r.rest() {
@@ -81,32 +91,69 @@ struct Rows {
     tracks: usize,
     all: usize,
     next: usize,
-    /// Playlists that a track was found for.
+    /// What the strips say that the rows of their tracks are, with their places.
+    own: Vec<(usize, usize)>,
+    /// Other playlists that a track was found for, by what the strips say.
     taken: BTreeSet<usize>,
 }
 impl Rows {
     /// A row, then the number of playlists and their rows, with its own among them.
     fn read(&mut self, r: &mut Cursor, end: usize, out: &mut Vec<Number>) -> Result<bool> {
-        out.push(known(r, end, self.of, self.next)?);
+        let place = out.last().ok_or_else(unknown)?.found;
+        let row = number(r, end, self.of, self.next)?;
+        let found = row.found;
+        self.own.push((place, found));
+        out.push(row);
         let count = r.u16()?;
         let mut own = 0;
         for _ in 0..count {
-            let at = end - r.rest().len();
-            let old = r.u32()? as usize;
-            let other = (self.tracks..self.all).contains(&old) && self.taken.insert(old);
-            own += usize::from(old == self.next);
-            if old != self.next && !other {
+            let mut one = number(r, end, self.of, self.next)?;
+            if one.found == found {
+                own += 1;
+            } else if self.taken.insert(one.found) {
+                one.old = one.found;
+            } else {
                 return Err(unknown());
             }
-            out.push(Number {
-                at,
-                of: self.of,
-                old,
-            });
+            out.push(one);
         }
         match own {
             1 => Ok(count > 1),
             _ => Err(unknown()),
+        }
+    }
+    /// The row once more, at the end of the strip.
+    fn again(&self, r: &mut Cursor, end: usize) -> Result<Number> {
+        let row = number(r, end, self.of, self.next)?;
+        match self.own.last().is_some_and(|own| own.1 == row.found) {
+            true => Ok(row),
+            false => Err(unknown()),
+        }
+    }
+    /// How far the rows of other playlists are behind where they should be. Each
+    /// of them belongs to a track, and they follow all rows of tracks. Tracks that
+    /// moved took place and row along, so both are in the same order. None if
+    /// there are playlists of nobody, which hide how far that is.
+    fn behind(mut self) -> Result<Option<usize>> {
+        self.own.sort_unstable();
+        let sorted = self
+            .own
+            .windows(2)
+            .all(|w| w[0].0 < w[1].0 && w[0].1 < w[1].1);
+        let last = self.own.last().map(|own| own.1);
+        let first = self.taken.first().copied().unwrap_or(self.tracks);
+        if !sorted || !self.taken.is_empty() && last >= Some(first) {
+            return Err(unknown());
+        }
+        if self.tracks + self.taken.len() < self.all {
+            return Ok(None);
+        }
+        let end = first + self.taken.len();
+        let fits =
+            self.tracks + self.taken.len() == self.all && self.taken.iter().copied().eq(first..end);
+        match fits {
+            true => first.checked_sub(self.tracks).ok_or_else(unknown).map(Some),
+            false => Err(unknown()),
         }
     }
 }
@@ -138,7 +185,7 @@ fn audio(c: &Container, strip: &Block, rows: &mut Rows, out: &mut Vec<Number>) -
     if r.i32()? != value {
         return Err(unknown());
     }
-    out.push(known(&mut r, end, rows.of, rows.next)?);
+    out.push(rows.again(&mut r, end)?);
     match r.u8()? {
         1 => Ok(more),
         _ => Err(unknown()),
@@ -167,12 +214,23 @@ fn instrument(
         return Err(unknown());
     }
     r.skip(ROW)?;
-    out.push(known(&mut r, end, rows.of, rows.next)?);
+    out.push(rows.again(&mut r, end)?);
     Ok(more)
 }
 
 impl Numbers {
+    /// The numbers of a document where they are all right.
     pub fn read(c: &Container, doc: &Document) -> Result<Self> {
+        let numbers = Self::find(c, doc)?;
+        match numbers.owned && numbers.right() {
+            true => Ok(numbers),
+            false => Err(unknown()),
+        }
+    }
+    fn right(&self) -> bool {
+        self.all.iter().all(|n| n.found == n.old)
+    }
+    fn find(c: &Container, doc: &Document) -> Result<Self> {
         let mixer = doc.mixer.as_ref().ok().and_then(|m| m.as_ref());
         let kinds = &mixer.ok_or_else(unknown)?.strips;
         let strips = &c.top(0x2624)?.ok_or_else(unknown)?.children;
@@ -184,6 +242,7 @@ impl Numbers {
             tracks: kinds.iter().filter(|s| s.kind == kind).count(),
             all,
             next: 0,
+            own: vec![],
             taken: BTreeSet::new(),
         };
         let mut sound = rows(Of::Audio, Kind::Audio, doc.tracks.len());
@@ -191,6 +250,8 @@ impl Numbers {
         let mut out = Self {
             all: vec![],
             several: BTreeSet::new(),
+            owned: true,
+            beyond: false,
         };
         for (n, (strip, own)) in strips.iter().zip(kinds).enumerate() {
             let holder = match own.kind {
@@ -208,7 +269,7 @@ impl Numbers {
                 holder.only(0x2434)?,
                 &[0x2038, 0x203a, 0x203b].map(Some),
             )?;
-            out.all.push(known(&mut r, end, Of::Tracks, n)?);
+            out.all.push(number(&mut r, end, Of::Tracks, n)?);
             done(&r)?;
             let more = match own.kind {
                 Kind::Audio => {
@@ -227,10 +288,21 @@ impl Numbers {
                 out.several.insert(n);
             }
         }
-        // Playlists of nobody could be left behind without a word.
+        let places = out.all.iter().filter(|n| n.of == Of::Tracks);
+        let single = places.map(|n| n.found).collect::<BTreeSet<_>>();
+        if single.len() != strips.len() {
+            return Err(unknown());
+        }
         for rows in [sound, notes] {
-            if rows.tracks + rows.taken.len() != rows.all {
-                return Err(unknown());
+            let (of, tracks, all) = (rows.of, rows.tracks, rows.all);
+            out.beyond |= out.all.iter().any(|n| n.of == of && n.found >= all);
+            let Some(more) = rows.behind()? else {
+                out.owned = false;
+                continue;
+            };
+            let others = out.all.iter_mut();
+            for n in others.filter(|n| n.of == of && n.old >= tracks) {
+                n.old -= more;
             }
         }
         Ok(out)
@@ -244,4 +316,36 @@ impl Numbers {
         };
         self.all.iter().map(bytes).collect()
     }
+}
+
+/// What the numbers of a document are like.
+pub(super) enum State {
+    /// Right, or not like anything known here.
+    Fine,
+    /// Wrong in the way that Bro Tools once left them. This is the document with
+    /// the right ones.
+    Mended(Vec<u8>),
+    /// Wrong in the same way, but the right ones cannot be told.
+    Wrong,
+}
+pub(super) fn state(raw: &[u8], doc: &Document) -> State {
+    let Ok(c) = Container::parse(raw) else {
+        return State::Fine;
+    };
+    let Ok(numbers) = Numbers::find(&c, doc) else {
+        return State::Fine;
+    };
+    match (numbers.right() && !numbers.beyond, numbers.owned) {
+        (true, _) => return State::Fine,
+        (false, false) => return State::Wrong,
+        (false, true) => {}
+    }
+    let Ok(new) = numbers.renewed(|_, old| old) else {
+        return State::Fine;
+    };
+    let mut data = c.into_data();
+    for (at, bytes) in new {
+        data[at..at + 4].copy_from_slice(&bytes);
+    }
+    State::Mended(unmask(&data))
 }
