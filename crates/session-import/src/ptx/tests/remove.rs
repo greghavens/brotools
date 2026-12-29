@@ -1,5 +1,5 @@
 //! Tracks taken out of a session.
-use super::super::mixer::Kind;
+use super::super::{Before, mixer::Kind};
 use super::index::{Song, tables_with};
 use super::order::{
     INPUTS, MASTER, bused, folder, group, group_of, has_master, held, indexed, instruments,
@@ -900,4 +900,39 @@ pub(super) fn rows_stay(song: &Path, audio: &Path, raw: &[u8]) {
         "as built: no track moved, none of {} deleted, other edit: {edited}",
         tried / 2
     );
+}
+/// A recovered session can belong to a file that an earlier build saved with moved
+/// and deleted tracks. The rows go back to those of the opened file, where all that
+/// names them is right, and this is said. Other edits are kept.
+#[test]
+fn rows_that_an_earlier_build_changed_go_back() {
+    let raw = document(&tables(&[]), 0xc5);
+    let song = Song::new(&raw);
+    let (first, original) = song.open();
+    let mut other = first.clone();
+    other.tracks[0].gain = 0.5;
+    let right = as_built(|| original.rewrite(&other).unwrap()).bytes;
+    let mut turned = other.clone();
+    put(&mut turned, &["Master Fader", "Wide", "Mono"]);
+    let mut shorter = other.clone();
+    delete(&mut shorter, &["Room"]);
+    let project = song.path.with_extension("brotools");
+    let back = "and what was saved of it before goes back to how it was opened";
+    for (now, what) in [(turned, "Track order"), (shorter, "Room: removed track")] {
+        let disk = original.rewrite(&now).unwrap();
+        assert!(disk.missing.is_empty() && disk.bytes != right);
+        let save = |now: &Session| {
+            let last = Before::File(&disk.bytes).into();
+            let dir = song.dir.path();
+            as_built(|| super::super::save(&raw, dir, false, &project, now, last).unwrap())
+        };
+        let out = save(&now);
+        assert_eq!(out.missing, [format!("{what}, {back}"), STAY.into()]);
+        assert_eq!(out.edits, 1);
+        assert!(out.bytes == right);
+        // With the tracks as they were opened, that is what the user sees.
+        let out = save(&other);
+        assert_eq!((out.missing.len(), out.edits), (0, 0));
+        assert!(out.bytes == right);
+    }
 }
