@@ -14,12 +14,6 @@ pub(super) enum Focus {
     Clips,
     Groups,
 }
-impl Focus {
-    /// What a click on the a–z button of this one does.
-    pub fn press(&mut self, own: Self) {
-        *self = if *self == own { Self::Off } else { own };
-    }
-}
 
 /// What a single key does.
 #[derive(Clone, Copy, Debug)]
@@ -96,7 +90,7 @@ impl Studio {
         ] {
             let held = ctx.input(|i| window::struck(i, key));
             if held.is_some_and(|m| m.matches_exact(ask)) {
-                self.board.focus = to;
+                self.board.focus_on(to);
                 return true;
             }
         }
