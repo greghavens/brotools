@@ -104,6 +104,31 @@ fn a_session_plays_every_kind_as_it_is() -> Result<()> {
 }
 
 #[test]
+fn it_is_found_again_and_collected_under_its_own_ending() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (home, moved) = (dir.path().join("Home"), dir.path().join("Moved"));
+    fs::create_dir(&home)?;
+    fs::create_dir(&moved)?;
+    let path = home.join("Horn.aiff");
+    let whole = file(None, 16, 1, 0, &[1, 2, 3, 4]);
+    fs::write(&path, &whole)?;
+    let project = home.join("Song.brotools");
+    let mut doc = Session::stems(&project, std::slice::from_ref(&path))?;
+    doc.bind_media(&project)?;
+    // Moved and renamed, it is known by what it holds.
+    fs::rename(&path, moved.join("Other.AIF"))?;
+    let to = dir.path().join("Collected");
+    assert!(doc.collect_media(&project, &to, None).is_err());
+    let made = doc.collect_media(&project, &to, Some(&moved))?;
+    let copy = Session::load(&made)?;
+    let media = &copy.tracks[0].clips[0].media;
+    assert_eq!(media, std::path::Path::new("Audio/000001.aif"));
+    assert_eq!(fs::read(to.join(media))?, whole);
+    copy.prepare(&made)?;
+    Ok(())
+}
+
+#[test]
 fn a_broken_one_is_refused() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("Broken.aiff");
