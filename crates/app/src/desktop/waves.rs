@@ -52,16 +52,22 @@ impl Sight {
     }
 }
 
-/// For the clips in view, those below them that they cross with.
-pub(super) fn crossings(
-    clips: &[Clip],
-    order: &[usize],
-    view: Range<u64>,
-) -> HashMap<usize, Vec<usize>> {
+/// Of these overlaps, those that are crossfades: the clips below each clip.
+pub(super) fn crossings(clips: &[Clip], pairs: &[(usize, usize)]) -> HashMap<usize, Vec<usize>> {
     let mut out = HashMap::<_, Vec<_>>::new();
-    for (above, below) in overlaps(clips, order, view) {
+    for &(above, below) in pairs {
         if clips[above].crossfades(&clips[below]) {
             out.entry(above).or_default().push(below);
+        }
+    }
+    out
+}
+/// Of these overlaps, those that hide a part: the clips above each clip.
+pub(super) fn covers(clips: &[Clip], pairs: &[(usize, usize)]) -> HashMap<usize, Vec<usize>> {
+    let mut out = HashMap::<_, Vec<_>>::new();
+    for &(above, below) in pairs {
+        if !clips[above].crossfades(&clips[below]) {
+            out.entry(below).or_default().push(above);
         }
     }
     out
@@ -363,7 +369,9 @@ mod tests {
         let first = clip(80, 0, 10, 0, 100, 20, 0);
         let second = clip(90, 10, 90, 0, 100, 20, 0);
         let mut clips = vec![out.clone(), first, second];
-        let found = |clips: &[Clip], view| crossings(clips, &clip_view::order(clips), view);
+        let found = |clips: &[Clip], view| {
+            crossings(clips, &overlaps(clips, &clip_view::order(clips), view))
+        };
         let all = found(&clips, 0..200);
         assert_eq!((all.len(), &all[&1], &all[&2]), (2, &vec![0], &vec![0]));
         assert!(found(&clips, 0..70).is_empty());
