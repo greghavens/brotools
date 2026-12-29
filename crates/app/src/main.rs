@@ -352,8 +352,13 @@ fn callbacks_are_measured_against_the_time_they_have() {
 /// The clicks of a count-off. They ring on into what follows.
 struct Clicks {
     player: Player,
-    /// Frames of the whole count-off.
+    /// Frames of the whole count-off, and its beats.
     all: u64,
+    beats: u64,
+    /// Frames until it is silent, once others have its next beat.
+    cut: Option<u64>,
+    /// How long it fades before that.
+    fade: u64,
     /// Frames until it starts, so that plug-ins delay it no less than the rest.
     late: u64,
     /// Stopped, and never heard again.
@@ -361,11 +366,14 @@ struct Clicks {
     spare: [[f32; 2]; overdub::CHUNK],
 }
 impl Clicks {
-    fn new(mut player: Player, all: u64, late: u64) -> Self {
+    fn new(mut player: Player, all: u64, beats: u64, late: u64) -> Self {
         player.play();
         Self {
-            player,
             all,
+            beats,
+            cut: None,
+            fade: u64::from(player.sample_rate() / 200).max(1),
+            player,
             late,
             over: false,
             spare: [[0.; 2]; overdub::CHUNK],
@@ -378,12 +386,31 @@ impl Clicks {
         self.late = self.late.saturating_sub(gone);
         self.player.play();
     }
+    /// With `gone` frames of the count-off over, others play each beat from
+    /// `from` on. What came before that is still on its way through plug-ins.
+    fn yield_to(&mut self, from: u64, gone: u64) {
+        let (all, beats) = (u128::from(self.all.max(1)), u128::from(self.beats));
+        let next = (u128::from(from) * beats).div_ceil(all);
+        if next < beats {
+            let held = self.late + self.player.latency() as u64;
+            let heard = (next * all / beats) as u64 + held;
+            self.cut = Some(heard.saturating_sub(gone).max(self.fade));
+        }
+    }
     fn add(&mut self, frames: &mut [[f32; 2]]) {
         let from = self.late.min(frames.len() as u64) as usize;
         self.late -= from as u64;
         let frames = &mut frames[from..];
         let own = &mut self.spare[..frames.len()];
         self.player.render(own);
+        if let Some(cut) = &mut self.cut {
+            for x in own.iter_mut() {
+                let gain = (*cut as f32 / self.fade as f32).min(1.);
+                *x = x.map(|x| x * gain);
+                *cut = cut.saturating_sub(1);
+            }
+            self.over |= *cut == 0;
+        }
         for (x, own) in frames.iter_mut().flatten().zip(own.iter().flatten()) {
             *x += own;
         }
@@ -413,6 +440,8 @@ struct Renderer {
     /// Frames of a count-off before the player starts.
     wait: u64,
     clicks: Option<Box<Clicks>>,
+    /// Those of the player it goes on from, until its own have a beat.
+    before: Option<Box<Clicks>>,
 }
 impl Renderer {
     fn new(mut player: Player, ctrl: Arc<Control>, clock: Option<Arc<overdub::Clock>>) -> Self {
@@ -435,14 +464,33 @@ impl Renderer {
             cue: None,
             wait: 0,
             clicks: None,
+            before: None,
         }
     }
     fn count(&mut self, count: stage::Count) {
         self.wait = count.frames;
         self.clicks = count.player.map(|player| {
             let late = self.player.latency().saturating_sub(player.latency());
-            Box::new(Clicks::new(player, count.frames, late as u64))
+            Box::new(Clicks::new(player, count.frames, count.beats, late as u64))
         });
+    }
+    /// All that reads faders for it.
+    fn players(&mut self) -> impl Iterator<Item = &mut Player> {
+        let clicks = [&mut self.clicks, &mut self.before].into_iter().flatten();
+        std::iter::once(&mut self.player).chain(clicks.map(|c| &mut c.player))
+    }
+    /// Takes along what still rings of the count-off it goes on with.
+    fn take_over(&mut self, old: &mut Self) {
+        let goes_on = |last: &Arc<Control>| Arc::ptr_eq(last, &old.ctrl);
+        if !self.follows.as_ref().is_some_and(goes_on) {
+            return;
+        }
+        std::mem::swap(&mut self.before, &mut old.clicks);
+        if let Some(before) = &mut self.before {
+            let gone = before.all.saturating_sub(self.wait);
+            let from = self.clicks.as_ref().map_or(gone, |c| c.player.position());
+            before.yield_to(from, gone);
+        }
     }
     /// Between two blocks, before its first one.
     fn catch_up(&mut self) {
@@ -551,8 +599,8 @@ impl Renderer {
         if self.wait > 0 {
             let count = frames.len() as u64;
             frames.fill([0.; 2]);
-            self.click(frames);
             self.transition.apply(frames);
+            self.click(frames);
             if let Some(cue) = &mut self.cue {
                 cue.gone += count;
             }
@@ -567,7 +615,6 @@ impl Renderer {
         // Plug-ins may hold them back for a while after a seek.
         let level = self.player.live_level();
         self.player.render_with(frames, live);
-        self.click(frames);
         if let Some(cue) = self.cue.as_mut().filter(|_| self.playing) {
             cue.gone += frames.len() as u64;
         }
@@ -578,10 +625,16 @@ impl Renderer {
             *taken += self.share[0];
         }
         self.transition.apply(frames);
+        self.click(frames);
     }
+    /// They fade by themselves, as another player may go on with them.
     fn click(&mut self, frames: &mut [[f32; 2]]) {
-        if let Some(clicks) = &mut self.clicks {
-            clicks.over |= !self.playing || self.retiring || clicks.player.finished();
+        for clicks in [&mut self.clicks, &mut self.before].into_iter().flatten() {
+            clicks.over |= clicks.player.finished();
+            if !self.playing || self.retiring {
+                let left = clicks.cut.unwrap_or(clicks.fade);
+                clicks.cut = Some(left.min(clicks.fade));
+            }
             if !clicks.over {
                 clicks.add(frames);
             }
