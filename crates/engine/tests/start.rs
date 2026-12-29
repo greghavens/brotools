@@ -69,6 +69,7 @@ fn session(rate: u32) -> Session {
         container: Default::default(),
         song: None,
         split_stereo: false,
+        bar_offset: 0,
     }
 }
 fn heard(doc: &Session) -> Vec<(u64, u64)> {
@@ -175,6 +176,104 @@ fn alone_it_passes_no_notes_and_moves_by_bars() -> Result<()> {
     assert_eq!(doc.song.as_ref().unwrap().start, 48_000);
     Ok(())
 }
+fn midi(doc: &mut Session) -> &mut MidiTrack {
+    doc.tracks[1].midi.as_mut().unwrap()
+}
+fn put(doc: &mut Session, tick: u64, meta: u8, data: Vec<u8>) {
+    let events = Arc::make_mut(&mut midi(doc).events);
+    let event = Event {
+        tick,
+        status: 0xff,
+        meta: Some(meta),
+        data,
+    };
+    events.insert(events.partition_point(|e| e.tick <= tick), event);
+}
+#[test]
+fn no_automation_is_pushed_out_of_the_session() -> Result<()> {
+    let mut doc = session(48_000);
+    doc.move_song_start(96_000, NOTES, None)?;
+    let mut points = doc.tracks[1].gain_points.to_vec();
+    let point = GainPoint {
+        frame: 12_000,
+        gain: 0.25,
+        step: true,
+    };
+    points.insert(points.partition_point(|p| p.frame < 12_000), point);
+    doc.tracks[1].gain_points = points.into();
+    let was = doc.clone();
+    let error = doc.move_song_start(48_000, NOTES, None).unwrap_err();
+    assert!(error.to_string().contains("automation on Keys"), "{error}");
+    assert_eq!(doc, was);
+    doc.move_song_start(84_000, NOTES, None)?;
+    let first = &doc.tracks[1].gain_points[0];
+    assert_eq!((first.frame, first.gain), (0, 0.25));
+    Ok(())
+}
+#[test]
+fn alone_it_passes_no_markers() -> Result<()> {
+    let mut doc = session(48_000);
+    put(&mut doc, 1920, 6, b"Verse".to_vec());
+    let was = doc.clone();
+    let error = doc.move_song_start(48_000 * 4, Along::Nothing, None);
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains("markers or lyrics on Keys"), "{error}");
+    assert_eq!(doc, was);
+    // It can go right to the marker.
+    doc.move_song_start(48_000 * 2, Along::Nothing, None)?;
+    let events = &midi(&mut doc).events;
+    assert_eq!(events.iter().find(|e| e.meta == Some(6)).unwrap().tick, 0);
+    Ok(())
+}
+#[test]
+fn alone_it_begins_bars_right_on_a_tick() -> Result<()> {
+    let mut doc = session(48_000);
+    midi(&mut doc).ppq = 101;
+    let meter = Meter { beats: 3, unit: 8 };
+    doc.change_meter(1, meter, Reach::End, Realign::Meter)?;
+    // A bar has 151.5 ticks, and two have 303.
+    let was = doc.clone();
+    let error = doc.move_song_start(36_000, Along::Nothing, None);
+    assert!(error.unwrap_err().to_string().contains("no tick"));
+    assert_eq!(doc, was);
+    doc.move_song_start(72_000, Along::Nothing, None)?;
+    assert_eq!(doc.song.as_ref().unwrap().start, 72_000);
+    doc.move_song_start(0, Along::Nothing, None)?;
+    assert_eq!(heard(&doc), heard(&was));
+    Ok(())
+}
+#[test]
+fn the_closest_bar_may_follow_one_cut_short() -> Result<()> {
+    let mut doc = session(48_000);
+    // Four beats to the bar, and a new meter one beat in.
+    put(&mut doc, 480, 0x58, vec![3, 2, 24, 8]);
+    doc.move_song_start(50 * 432, Along::Nothing, None)?;
+    let song = doc.song.as_ref().unwrap();
+    assert_eq!(song.start, 24_000);
+    let meters = song.events.iter().filter(|e| e.meta == Some(0x58));
+    assert_eq!(
+        meters.map(|e| (e.tick, e.data[0])).collect::<Vec<_>>(),
+        [(0, 3)]
+    );
+    Ok(())
+}
+#[test]
+fn new_numbers_leave_midi_as_it_was() -> Result<()> {
+    let mut doc = session(48_000);
+    midi(&mut doc).format = 0;
+    for micros in [[7, 161, 32], [6, 26, 128]] {
+        put(&mut doc, 960, 0x51, micros.to_vec());
+    }
+    let was = doc.clone();
+    doc.renumber_bars(1, 1)?;
+    assert_eq!(doc, was);
+    doc.renumber_bars(1, 9)?;
+    assert_eq!((&doc.tracks, &doc.song), (&was.tracks, &was.song));
+    doc.move_song_start(0, ALL, Some(3))?;
+    assert_eq!((&doc.tracks, &doc.song), (&was.tracks, &was.song));
+    assert_eq!(doc.first_bar(), 3);
+    Ok(())
+}
 #[test]
 fn bars_get_other_numbers_and_nothing_moves() -> Result<()> {
     let was = session(48_000);
@@ -193,12 +292,14 @@ fn bars_get_other_numbers_and_nothing_moves() -> Result<()> {
     let text = serde_json::to_string(&doc)?;
     assert_eq!(serde_json::from_str::<Session>(&text)?, doc);
     let before = doc.clone();
-    assert!(doc.renumber_bars(1, i64::MAX).is_err());
-    assert!(doc.renumber_bars(1, 2_000_000).is_err());
+    assert!(doc.renumber_bars(17, i64::MAX).is_err());
+    assert!(doc.renumber_bars(17, 2_000_000).is_err());
+    // There is no such bar.
+    assert!(doc.renumber_bars(16, 1).is_err());
     assert_eq!(doc, before);
     // A first bar with the number one is not written.
     doc.renumber_bars(17, 1)?;
-    let song = serde_json::to_string(&doc.song)?;
-    assert!(!song.contains("number"), "{song}");
+    let text = serde_json::to_string(&doc)?;
+    assert!(!text.contains("bar_offset"), "{text}");
     Ok(())
 }
