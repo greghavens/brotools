@@ -286,9 +286,11 @@ fn notes_go_up_and_down_and_along_the_scale() -> Result<()> {
         let mut doc = doc.clone();
         let was = notes(&doc);
         doc.transpose_notes(&all(&doc), pitch)?;
-        let same =
-            |(a, b): (&(u64, u64, u8, u8), &(u64, u64, u8, u8))| (a.0, a.1, a.3) == (b.0, b.1, b.3);
-        assert!(was.iter().zip(&notes(&doc)).all(same));
+        let rest = |all: Vec<(u64, u64, u8, u8)>| {
+            let all = all.into_iter().map(|n| (n.0, n.1, n.3));
+            all.collect::<Vec<_>>()
+        };
+        assert_eq!(rest(was), rest(notes(&doc)));
         Ok(pitches(&doc))
     };
     let doc = four();
@@ -362,6 +364,8 @@ fn everything_else_stays_as_it_was() -> Result<()> {
                 &[[1, 64][roll(2) as usize], roll(128) as u8],
             )
         });
+        // The pedal goes up in the end, or the last note would say when.
+        let more = more.chain([event(5_000, 0xb0, &[64, 0])]);
         let more = more.collect::<Vec<_>>();
         let was = session(&played, &more);
         let picked = all(&was)
@@ -402,6 +406,18 @@ fn everything_else_stays_as_it_was() -> Result<()> {
             rest
         };
         assert_eq!(rest(&doc, &now), rest(&was, &picked));
+        // It also sounds as it did, whatever the pedal holds.
+        let heard = |doc: &Session, picked: &Notes| {
+            let score = Score::compile(doc).unwrap();
+            let all = score.notes[0].iter();
+            let all = all.filter(|n| !picked.contains(&(0, n.on)));
+            let mut all = all
+                .map(|n| (n.start, n.stop, n.key, n.velocity))
+                .collect::<Vec<_>>();
+            all.sort();
+            all
+        };
+        assert_eq!(heard(&doc, &now), heard(&was, &picked));
         let again = doc.clone().transpose_notes(&now, Pitch::By(0));
         assert_eq!(again.ok(), Some(now).filter(|n| !n.is_empty()));
         let text = serde_json::to_string(&doc)?;
@@ -517,5 +533,27 @@ fn a_rolled_chord_ends_as_one() -> Result<()> {
     doc.tracks[0].midi.as_mut().unwrap().ppq = 24;
     doc.change_duration(&all(&doc), length(Length::Legato(0)), 1)?;
     assert_eq!(lengths(&doc), [1, 4]);
+    Ok(())
+}
+#[test]
+fn a_pedal_holds_the_notes_beside_as_before() -> Result<()> {
+    let heard = |doc: &Session| {
+        let score = Score::compile(doc).unwrap();
+        let first = score.notes[0].iter().find(|n| n.velocity == 80).unwrap();
+        (first.start, first.stop)
+    };
+    // The pedal goes down just ahead of the end of the first note.
+    let pedal = |tick, value| event(tick, 0xb0, &[64, value]);
+    let played = [(0, 100, 60, 80), (50, 200, 60, 90)];
+    let mut was = session(&played, &[pedal(300, 0)]);
+    let events = Arc::make_mut(&mut was.tracks[0].midi.as_mut().unwrap().events);
+    let end = events.iter().position(|e| e.tick == 100).unwrap();
+    events.insert(end, pedal(100, 127));
+    let second = notes(&was).iter().position(|n| n.3 == 90).unwrap();
+    let second = Notes::from([*all(&was).iter().nth(second).unwrap()]);
+    let mut doc = was.clone();
+    doc.change_duration(&second, length(Length::Set(100)), 1)?;
+    assert_eq!(heard(&doc), heard(&was));
+    assert_eq!(lengths(&doc), [100, 50]);
     Ok(())
 }
