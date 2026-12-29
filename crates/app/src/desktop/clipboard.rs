@@ -15,8 +15,8 @@ pub(super) enum Audio {
     },
 }
 pub(super) struct Lane {
-    /// The track it came from.
-    name: String,
+    /// The mark of the track it came from.
+    from: Option<u64>,
     /// Left or right side of a stereo track, or 0.
     side: u8,
     clips: Vec<Clip>,
@@ -25,8 +25,7 @@ pub(super) struct Lane {
 pub(super) struct Pasted {
     /// Selects the same again, if any selection does.
     pub span: Option<tools::Span>,
-    /// A clip that stands for all that was pasted, if they are one group.
-    pub clip: Option<(usize, usize)>,
+    pub clips: Clips,
 }
 /// The audio tracks that show, from this one on.
 fn below(doc: &Session, first: usize) -> impl Iterator<Item = usize> {
@@ -64,7 +63,7 @@ impl Audio {
         }
         let lanes = tracks.iter().map(|&i| {
             Ok(Lane {
-                name: doc.tracks[i].name.clone(),
+                from: doc.tracks[i].props.mark.id(),
                 side: side(&doc.tracks[i]),
                 clips: doc.copy_range(i, range.clone())?,
             })
@@ -88,7 +87,7 @@ impl Audio {
                 clip
             });
             Lane {
-                name: doc.tracks[i].name.clone(),
+                from: doc.tracks[i].props.mark.id(),
                 side: side(&doc.tracks[i]),
                 clips: clips.collect(),
             }
@@ -102,10 +101,10 @@ impl Audio {
     pub fn is_range(&self) -> bool {
         matches!(self, Self::Range { .. })
     }
-    /// The tracks that the lanes go to: the edit group of this track if it
-    /// has as many, this track and the ones below it, or the tracks that the
-    /// lanes came from.
-    fn targets(&self, doc: &Session, track: usize) -> Result<BTreeSet<usize>> {
+    /// The track that each lane goes to: where it came from, if that is the
+    /// edit group of this track or begins with it, another edit group of as
+    /// many tracks, or this track and the ones below it.
+    fn targets(&self, doc: &Session, track: usize) -> Result<Vec<usize>> {
         let Self::Range { lanes, dense, .. } = self else {
             return Err("copy a range first".into());
         };
@@ -114,26 +113,25 @@ impl Audio {
         let first = doc.linked([track]).first().copied();
         let first = first.filter(|i| own.contains(i));
         let first = first.ok_or("paste into an audio lane")?;
+        let old = lanes.iter().map(|l| {
+            let mut all = doc.tracks.iter();
+            let i = all.position(|t| l.from.is_some() && t.props.mark.id() == l.from)?;
+            (!board::reach(doc, [i]).is_empty()).then_some(i)
+        });
+        let old = old.collect::<Option<Vec<_>>>().unwrap_or_default();
+        let same = old.iter().copied().collect::<BTreeSet<_>>() == own;
         let targets = match own.len() == lanes.len() {
-            true => own,
+            true if same => old,
+            true => own.into_iter().collect(),
             false if *dense => below(doc, first).take(lanes.len()).collect(),
-            false => {
-                let named = |name: &String| {
-                    let mut all = doc.tracks.iter().enumerate();
-                    let mut all = all.by_ref().filter(|(_, t)| t.name == *name);
-                    let one = all.next().filter(|_| all.next().is_none())?.0;
-                    (!board::reach(doc, [one]).is_empty()).then_some(one)
-                };
-                let old = lanes.iter().map(|l| named(&l.name));
-                let old = old.collect::<Option<BTreeSet<_>>>();
-                old.filter(|t| t.first() == Some(&first))
-                    .unwrap_or_default()
-            }
+            false if old.first() == Some(&first) => old,
+            false => vec![],
         };
+        let all = targets.iter().copied().collect::<BTreeSet<_>>();
         let mut rows = targets.iter().zip(lanes);
         let fits = rows.all(|(&i, l)| side(&doc.tracks[i]) == l.side);
         // Lone sides gain a twin here.
-        if !fits || targets.len() != lanes.len() || doc.linked(targets.iter().copied()) != targets {
+        if !fits || all.len() != lanes.len() || doc.linked(targets.iter().copied()) != all {
             return Err("the tracks here do not match the copied ones".into());
         }
         Ok(targets)
@@ -144,29 +142,25 @@ impl Audio {
         self.put(doc, &targets, at)
     }
     /// The same on tracks that are known to fit.
-    pub fn put(&self, doc: &mut Session, targets: &BTreeSet<usize>, at: u64) -> Result<Pasted> {
+    pub fn put(&self, doc: &mut Session, targets: &[usize], at: u64) -> Result<Pasted> {
         let Self::Range { frames, lanes, .. } = self else {
             return Err("copy a range first".into());
         };
         let end = at.checked_add(*frames).ok_or("paste exceeds timeline")?;
-        doc.clear_range(targets, at..end, false)?;
+        let all = targets.iter().copied().collect::<BTreeSet<_>>();
+        doc.clear_range(&all, at..end, false)?;
         let mut copies = lanes.iter().map(|l| l.clips.clone()).collect::<Vec<_>>();
         doc.renew_groups(copies.iter_mut().flatten())?;
-        let mut clip = None;
+        let mut made = Clips::new();
         for (&i, clips) in targets.iter().zip(copies) {
             for mut new in clips {
                 new.start += at;
                 doc.tracks[i].clips.push(new);
-                clip = Some((i, doc.tracks[i].clips.len() - 1));
+                made.insert((i, doc.tracks[i].clips.len() - 1));
             }
         }
-        let count = lanes.iter().map(|l| l.clips.len()).sum::<usize>();
-        let clip = clip.filter(|one| {
-            let whole = doc.whole_clips(&Clips::from([*one]));
-            whole.is_ok_and(|w| w.len() == count)
-        });
         // A range must not take in tracks between or around them.
-        let (first, last) = (targets.first(), targets.last());
+        let (first, last) = (all.first(), all.last());
         let spans = [(first, last), (first, first), (last, last)];
         let spans = spans.into_iter().filter_map(|(a, b)| {
             let mut span = tools::Span::new(*a?, at);
@@ -175,8 +169,8 @@ impl Audio {
         });
         let span = spans
             .into_iter()
-            .find(|s| board::reach(doc, s.tracks()) == *targets);
-        Ok(Pasted { span, clip })
+            .find(|s| board::reach(doc, s.tracks()) == all);
+        Ok(Pasted { span, clips: made })
     }
 
     pub fn paste(&self, doc: &mut Session, destination: usize, at: u64) -> Result<(usize, usize)> {
