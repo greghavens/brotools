@@ -445,6 +445,37 @@ fn a_rest_past_the_end_ends_a_pause_and_is_not_played() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_revert_takes_rests_at_the_end_back() -> Result<()> {
+    let mut w = window()?;
+    silent(&mut w);
+    let doc = w.studio.doc.clone().unwrap();
+    w.studio.path = w.studio.path.with_file_name("Rests.json");
+    doc.save_new(&w.studio.path)?;
+    w.studio.saved = Some(doc.clone());
+    let music = w.studio.end;
+    w.studio.action(Action::Seek(music - 100));
+    for _ in 0..2 {
+        w.studio.step_press(Press::Next)?;
+    }
+    assert!(w.studio.cursor > music && w.studio.end > music);
+    // Only a color changes, so the timeline is not measured anew.
+    let mut next = doc.clone();
+    next.tracks[0].props.color = Some([1, 2, 3]);
+    let (path, pool) = (w.studio.path.clone(), w.studio.pool.clone());
+    w.studio.refresh(next, path, pool)?;
+    assert!(w.studio.end > w.studio.music_end());
+    w.studio.revert()?;
+    assert_eq!((w.studio.end, w.studio.music_end()), (music, music));
+    assert!(w.studio.cursor <= music);
+    w.studio.cycle = Default::default();
+    w.studio.cycle.resize(w.studio.music_end());
+    w.studio.cycle.enabled = true;
+    w.studio.run(Action::Play)?;
+    assert!(w.studio.playback.is_some(), "{}", w.studio.status);
+    w.studio.end_playback("Stopped");
+    Ok(())
+}
+#[test]
 fn a_new_destination_counts_at_once() -> Result<()> {
     for held in [false, true] {
         let mut w = window()?;
