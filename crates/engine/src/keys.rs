@@ -13,8 +13,6 @@ use std::{
 pub(super) struct Keys {
     /// Follows the faders and the plug-in controls of the one it belongs to.
     player: Player,
-    /// The tracks that it has the plug-ins of.
-    kept: Vec<bool>,
     /// These come as late as they are heard.
     pads: Vec<(usize, Pad)>,
     /// Nobody listens to its mix.
@@ -115,7 +113,6 @@ impl Session {
         own.tap = Some(Feed::new(doc.tracks.len(), sources, most));
         player.keys = Some(Box::new(Keys {
             player: own,
-            kept: (0..doc.tracks.len()).map(|i| kept.contains(&i)).collect(),
             pads,
             spare: vec![[0.; 2]; most],
         }));
@@ -152,49 +149,23 @@ impl Keys {
     pub fn enable_monitoring(&mut self) {
         self.player.enable_monitoring();
     }
-    fn note_from(&mut self, base: usize) {
-        if let Some(tap) = &mut self.player.tap {
-            tap.base = base;
-        }
-    }
 }
 impl Player {
     /// What it will play into key inputs in the next `count` frames. Render
-    /// those right after, and say whether that is with `live` inputs, with
-    /// which it goes on after the end.
-    pub fn render_keys(&mut self, count: usize, live: bool) -> Option<&Feed> {
+    /// those right after, with live inputs, as it goes on after the end only
+    /// with those. The keys go on there in any case.
+    pub fn render_keys(&mut self, count: usize) -> Option<&Feed> {
         self.keys.as_mut()?.player.tap.as_mut()?.clear();
-        let mut due = count as u64;
-        let (left, late) = (self.end - self.pos, self.latency() as u64);
-        let runs = self.playing || live && self.finished();
+        let runs = self.playing || self.finished();
         if runs {
             self.aim();
             self.aimed = true;
-            if self.repeat.is_none() && !live {
-                due = due.min(left + self.rest.saturating_sub(self.drained));
-            }
         }
-        // Its owner has these while it asks how long to go on.
-        let mut keys = self.keys.take()?;
+        let keys = self.keys.as_mut()?;
         let count = count.min(keys.spare.len());
         keys.follow(self.graph.as_ref(), self.monitor.as_deref());
         keys.player.playing = runs;
-        // All of the block, to be in step if its owner goes on after all.
-        let mut done = 0;
-        if runs && self.repeat.is_none() && left > 0 && left <= count as u64 {
-            done = left as usize;
-            keys.player.render(&mut keys.spare[..done]);
-            // The last frames may have opened up a reverb.
-            // Plug-ins behind the keys count as they were before this block, so
-            // one that is turned in it can put the end off by part of a block.
-            let now = keys.player.graph.as_ref();
-            let tail = self.tail_with(now.map(|graph| (graph, &keys.kept[..])));
-            due = due.max(left + late + tail).min(count as u64);
-        }
-        keys.note_from(done);
-        keys.player.render(&mut keys.spare[done..count]);
-        keys.note_from(0);
-        let keys = self.keys.insert(keys);
+        keys.player.render(&mut keys.spare[..count]);
         let tap = keys.player.tap.as_mut()?;
         if runs {
             for (i, pad) in keys.pads.iter_mut().filter(|p| !p.1.is_empty()) {
@@ -203,7 +174,6 @@ impl Player {
                 }
             }
         }
-        tap.end(due.min(count as u64) as usize);
         Some(tap)
     }
 }
