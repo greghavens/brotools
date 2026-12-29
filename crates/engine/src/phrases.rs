@@ -477,9 +477,9 @@ impl Session {
             let mut same = (None, false);
             let events = placed.iter().map(|&(tick, i)| {
                 let own = &new.events[i].0;
-                if same.0 != Some(tick) {
+                if same.0 != Some((tick, own.tick)) {
                     let around = new.around.get(&own.tick);
-                    same = (Some(tick), sheet.holds(tick, around));
+                    same = (Some((tick, own.tick)), sheet.holds(tick, around));
                 }
                 let event = Event {
                     tick,
