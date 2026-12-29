@@ -737,7 +737,8 @@ fn small_moves_on_a_generated_track_are_not_taken_for_saved() {
     let project = Desk::at(&desk.dir);
     let nothing = super::super::Before::Nothing;
     let folder = desk.dir.path();
-    let out = super::super::save(&desk.raw, folder, true, &project, &desk.now, nothing).unwrap();
+    let out =
+        super::super::save(&desk.raw, folder, true, &project, &desk.now, nothing, None).unwrap();
     assert!(out.bytes == desk.raw);
     assert_eq!(out.missing, ["Tempo: fader", "Tempo: volume automation"]);
     // What counts as saved is what the file has.
