@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::sync::{
     Mutex, MutexGuard, PoisonError,
     atomic::AtomicBool,
-    mpsc::{Receiver, Sender, channel},
+    mpsc::{Receiver, Sender, TryRecvError, channel},
 };
 
 const MOST: usize = 8;
@@ -168,6 +168,8 @@ fn connect(name: &str, main: u8, pairs: &[Pair], ctx: &egui::Context) -> Result<
     Worker::start(ports, &profile, pairs, ctx)
 }
 
+/// A list of ports that was asked for. A system can take its time.
+type Asked = Option<Receiver<std::result::Result<Names, String>>>;
 struct Panel {
     profiles: Vec<Profile>,
     picked: usize,
@@ -186,16 +188,42 @@ impl Panel {
             names: Names::default(),
             error: String::new(),
         };
-        panel.look();
         panel.fit();
         panel
     }
-    fn look(&mut self) {
-        self.error.clear();
-        match Midi::default().names() {
-            Ok(names) => self.names = names,
-            Err(e) => self.error = e,
+    /// Asks for the ports, unless an answer is still to come.
+    fn look(
+        &mut self,
+        asked: &mut Asked,
+        ctx: &egui::Context,
+        names: impl FnOnce() -> std::result::Result<Names, String> + Send + 'static,
+    ) {
+        if asked.is_some() {
+            return;
         }
+        self.error.clear();
+        let (to, from) = std::sync::mpsc::sync_channel(1);
+        let ctx = ctx.clone();
+        let thread = std::thread::Builder::new().name("MIDI ports".into());
+        let work = move || {
+            let _ = to.send(names());
+            ctx.request_repaint();
+        };
+        match thread.spawn(work) {
+            Ok(_) => *asked = Some(from),
+            Err(e) => self.error = e.to_string(),
+        }
+    }
+    fn seen(&mut self, asked: &mut Asked) {
+        match asked.as_ref().map(Receiver::try_recv) {
+            None | Some(Err(TryRecvError::Empty)) => return,
+            Some(Ok(Ok(names))) => self.names = names,
+            Some(Ok(Err(e))) => self.error = e,
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.error = "the MIDI system failed".into();
+            }
+        }
+        *asked = None;
     }
     fn fit(&mut self) {
         let Some(profile) = self.profiles.get(self.picked) else {
@@ -235,10 +263,17 @@ pub(super) struct Surfaces {
     /// lies ahead for as long as the press may be a tap.
     winding: Option<(usize, Button, Instant)>,
     panel: Option<Panel>,
+    /// One at a time, also if the window closes and opens again.
+    asked: Asked,
 }
 impl Surfaces {
-    pub fn open(&mut self) {
-        self.panel = Some(Panel::new());
+    pub fn open(&mut self, ctx: &egui::Context) {
+        // One that is ready may be old by now.
+        let waits = |a: &Receiver<_>| matches!(a.try_recv(), Err(TryRecvError::Empty));
+        self.asked.take_if(|a| !waits(a));
+        let mut panel = Panel::new();
+        panel.look(&mut self.asked, ctx, || Midi::default().names());
+        self.panel = Some(panel);
     }
     pub fn is_open(&self) -> bool {
         self.panel.is_some()
@@ -268,13 +303,27 @@ impl Surfaces {
     fn track(&self, id: u64) -> Option<usize> {
         self.ids.iter().position(|&n| n == id)
     }
-    fn file() -> Result<PathBuf> {
-        let folder = recovery::root()?;
-        Ok(folder.with_file_name("surfaces.json"))
+    #[cfg(test)]
+    pub fn occupy(&mut self, profile: &str, input: &str) {
+        let pair = Pair {
+            input: input.into(),
+            output: "Desk out".into(),
+        };
+        self.desks.push(Desk {
+            profile: profile.into(),
+            main: 0,
+            pairs: vec![pair],
+            worker: Err("not started".into()),
+        });
+    }
+    /// The surface that listens to an input.
+    pub fn user(&self, input: &str) -> Option<&str> {
+        let desk = |d: &&Desk| d.pairs.iter().any(|p| p.input == input);
+        self.desks.iter().find(desk).map(|d| &*d.profile)
     }
     /// Reconnects what was set up before.
     pub fn load(&mut self, ctx: &egui::Context) {
-        let Ok(bytes) = Self::file().and_then(|f| Ok(std::fs::read(f)?)) else {
+        let Ok(bytes) = settings("surfaces.json").and_then(|f| Ok(std::fs::read(f)?)) else {
             return;
         };
         let read = serde_json::from_slice::<Value>(&bytes).unwrap_or_default();
@@ -285,14 +334,7 @@ impl Surfaces {
         }
     }
     fn save(&self) -> Result<()> {
-        let file = Self::file()?;
-        let folder = file.parent().ok_or("no settings folder")?;
-        std::fs::create_dir_all(folder)?;
-        let mut temp = tempfile::NamedTempFile::new_in(folder)?;
-        serde_json::to_writer_pretty(temp.as_file_mut(), &self.written())?;
-        temp.as_file().sync_all()?;
-        temp.persist(file)?;
-        Ok(())
+        keep(&settings("surfaces.json")?, &self.written())
     }
     fn written(&self) -> Value {
         let pair = |p: &Pair| json!([p.input, p.output]);
@@ -302,6 +344,19 @@ impl Surfaces {
         };
         self.desks.iter().map(desk).collect()
     }
+}
+/// A file beside the autosaves.
+pub(super) fn settings(name: &str) -> Result<PathBuf> {
+    Ok(recovery::root()?.with_file_name(name))
+}
+pub(super) fn keep(file: &Path, value: &Value) -> Result<()> {
+    let folder = file.parent().ok_or("no settings folder")?;
+    std::fs::create_dir_all(folder)?;
+    let mut temp = tempfile::NamedTempFile::new_in(folder)?;
+    serde_json::to_writer_pretty(temp.as_file_mut(), value)?;
+    temp.as_file().sync_all()?;
+    temp.persist(file)?;
+    Ok(())
 }
 fn understood(file: &Value) -> Vec<(String, u8, Vec<Pair>)> {
     let word = |v: &Value| v.as_str().map(str::to_owned);
@@ -718,6 +773,7 @@ impl Studio {
         let Some(mut panel) = self.surfaces.panel.take() else {
             return;
         };
+        panel.seen(&mut self.surfaces.asked);
         let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let (mut remove, mut add) = (None, false);
         egui::Modal::new("peripherals".into()).show(ctx, |ui| {
@@ -799,7 +855,8 @@ impl Studio {
                     ui.label("Bro Tools listens to this device only.");
                 }
                 let ready = |p: &Pair| !p.input.is_empty() && (network || !p.output.is_empty());
-                let clash = clash(&panel.pairs, &self.surfaces.desks, network);
+                let clash = clash(&panel.pairs, &self.surfaces.desks, network)
+                    .or_else(|| played(&panel.pairs, self.inputs.on()));
                 if let Some(e) = &clash {
                     ui.colored_label(C::LIGHT_RED, e);
                 }
@@ -810,7 +867,8 @@ impl Studio {
                         .add_enabled(ready, egui::Button::new("Connect"))
                         .clicked();
                     if ui.button("Refresh").clicked() {
-                        panel.look();
+                        let names = || Midi::default().names();
+                        panel.look(&mut self.surfaces.asked, ctx, names);
                     }
                 });
             }
@@ -901,6 +959,16 @@ fn clash(pairs: &[Pair], desks: &[Desk], network: bool) -> Option<String> {
         let (port, user) = here.or_else(|| others.next())?;
         Some(format!("{port} is already used by {user}"))
     })
+}
+/// An input of a setup that already plays notes.
+pub(super) fn played(pairs: &[Pair], keyboards: &[String]) -> Option<String> {
+    let input = pairs
+        .iter()
+        .map(|p| &p.input)
+        .find(|i| keyboards.contains(i))?;
+    Some(format!(
+        "{input} is already used for notes. Switch it off in Setup → MIDI → Input Devices"
+    ))
 }
 fn port(ui: &mut egui::Ui, label: &str, picked: &mut String, all: &[String]) {
     ui.label(label);
@@ -1228,6 +1296,43 @@ mod tests {
         assert!(studio.surfaces.turned.is_none());
     }
     #[test]
+    fn a_slow_list_of_ports_does_not_hold_the_window() {
+        let ctx = egui::Context::default();
+        let (mut panel, mut asked) = (Panel::new(), None);
+        let until = |panel: &mut Panel, asked: &mut Asked| {
+            let end = Instant::now() + Duration::from_secs(20);
+            while asked.is_some() {
+                assert!(Instant::now() < end);
+                panel.seen(asked);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        panel.look(&mut asked, &ctx, move || {
+            let _ = wait.recv();
+            Ok(Names {
+                inputs: vec!["Desk".into()],
+                outputs: vec![],
+            })
+        });
+        panel.seen(&mut asked);
+        // Another click does not start another one, nor does another window.
+        panel.look(&mut asked, &ctx, || panic!("asked twice"));
+        assert!(asked.is_some() && panel.names.inputs.is_empty());
+        let mut surfaces = Surfaces {
+            asked,
+            ..Default::default()
+        };
+        surfaces.open(&ctx);
+        let (mut panel, mut asked) = (surfaces.panel.unwrap(), surfaces.asked);
+        drop(go);
+        until(&mut panel, &mut asked);
+        assert_eq!(panel.names.inputs, ["Desk"]);
+        panel.look(&mut asked, &ctx, || Err("no ports".into()));
+        until(&mut panel, &mut asked);
+        assert_eq!(panel.error, "no ports");
+    }
+    #[test]
     fn a_port_belongs_to_one_unit() {
         let pair = |input: &str, output: &str| Pair {
             input: input.into(),
@@ -1257,6 +1362,11 @@ mod tests {
         };
         let said = clash(&[pair("C in", "B out")], &[desk], false);
         assert_eq!(said.unwrap(), "B out is already used by HUI");
+        // Nor does it serve a keyboard at the same time.
+        let keyboards = ["B in".to_owned()];
+        let said = played(&one, &keyboards).unwrap();
+        assert!(said.starts_with("B in is already used for notes"), "{said}");
+        assert_eq!(played(&one[..1], &keyboards), None);
     }
     #[test]
     fn setups_survive_a_restart() {

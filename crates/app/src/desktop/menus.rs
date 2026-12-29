@@ -267,14 +267,20 @@ impl Studio {
                     ui.close();
                     self.setup.open ^= true;
                 }
-                later(ui, &["MIDI"]);
+                ui.menu_button("MIDI", |ui| {
+                    if ui.button("Input Devices…").clicked() {
+                        ui.close();
+                        self.inputs.open(ui.ctx());
+                    }
+                    later(ui, &["Input Filter…", "MIDI Beat Clock…"]);
+                });
                 if ui.button("Click/Countoff…").clicked() {
                     ui.close();
                     self.open_count();
                 }
                 if ui.button("Peripherals…").clicked() {
                     ui.close();
-                    self.surfaces.open();
+                    self.surfaces.open(ui.ctx());
                 }
                 if ui.button("Preferences…").clicked() {
                     ui.close();

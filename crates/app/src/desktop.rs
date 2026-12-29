@@ -25,6 +25,7 @@ mod freeze;
 mod groups;
 mod hear;
 mod icons;
+mod inputs;
 mod lanes;
 mod live;
 mod locations;
@@ -107,6 +108,9 @@ pub fn launch(path: Option<PathBuf>) -> Result<()> {
             cc.egui_ctx.set_style(style);
             let mut studio = Studio::default();
             studio.surfaces.load(&cc.egui_ctx);
+            let surfaces = &studio.surfaces;
+            let used = |name: &str| surfaces.user(name).is_some();
+            studio.inputs.load(&cc.egui_ctx, used);
             studio.rack.shelf.load();
             if let Some(p) = path {
                 studio.action(Action::Open(p));
@@ -273,6 +277,7 @@ struct Studio {
     universe: universe::Universe,
     dialog: Option<dialogs::Dialog>,
     surfaces: surfaces::Surfaces,
+    inputs: inputs::Inputs,
     zoom: f32,
     zooming: zooming::Zooming,
     /// Position of the scroll bar, 0 to 1.
@@ -3058,6 +3063,7 @@ impl eframe::App for Studio {
         self.poll_collection(ctx);
         self.poll_scan(ctx);
         self.poll_audiosuite(ctx);
+        self.inputs.hear();
         self.editors.sweep();
         if !self.editors.ringing.is_empty() {
             // Nothing else wakes an idle window to close the output.
@@ -3203,6 +3209,8 @@ impl eframe::App for Studio {
             self.preflight_window(ctx);
         } else if self.surfaces.is_open() {
             self.peripherals(ctx);
+        } else if self.inputs.is_open() {
+            self.input_window(ctx);
         } else if self.suites.busy() {
             self.audiosuite_progress(ctx);
         } else if self.dialog.is_some() {
@@ -3369,6 +3377,7 @@ impl Studio {
             || self.unwritten.is_some()
             || self.preflight.is_some()
             || self.surfaces.is_open()
+            || self.inputs.is_open()
             || self.dialog.is_some()
             || self.freezer.busy()
             || self.board.dialog.is_some()
