@@ -451,6 +451,38 @@ impl Sheet {
             e.tick == old
         });
         self.merge(moved);
+        self.pair(notes);
+    }
+    /// The first end of a key is that of its first note. Where several of a key
+    /// begin or end at one tick, put them in the order that says so.
+    fn pair(&mut self, notes: &BTreeSet<usize>) {
+        let keys = notes.iter().map(|&n| self.notes[n].key);
+        let keys = keys.collect::<BTreeSet<_>>();
+        let (mut ons, mut ends) = (BTreeMap::new(), BTreeMap::new());
+        for (i, (e, n)) in self.events.iter().enumerate() {
+            let Some(n) = n.filter(|n| keys.contains(&self.notes[*n].key)) else {
+                continue;
+            };
+            let all = if e.on() { &mut ons } else { &mut ends };
+            let tied: &mut Vec<_> = all.entry((self.notes[n].key, e.tick)).or_default();
+            tied.push((i, n));
+        }
+        let mut rank = vec![0; self.notes.len()];
+        for tied in ons.values_mut() {
+            let places = tied.iter().map(|x| x.0).collect::<Vec<_>>();
+            tied.sort_by_key(|x| self.notes[x.1].stop);
+            for (i, &(_, n)) in places.into_iter().zip(&*tied) {
+                self.events[i] = (self.notes[n].on(), Some(n));
+                rank[n] = i;
+            }
+        }
+        for tied in ends.values_mut() {
+            let places = tied.iter().map(|x| x.0).collect::<Vec<_>>();
+            tied.sort_by_key(|x| rank[x.1]);
+            for (i, &(_, n)) in places.into_iter().zip(&*tied) {
+                self.events[i] = (self.notes[n].end(), Some(n));
+            }
+        }
     }
     /// Add events that keep their own order too. At one tick, those up to the
     /// last end of a note go ahead of what was there and the rest behind it.
