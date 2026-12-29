@@ -202,6 +202,7 @@ impl Studio {
         let (from, to) = one.filter(|&t| t <= last).map_or((0, last), |t| (t, t));
         let mut span = tools::Span::new(from, 0);
         span.extend(to, self.end);
+        self.picked();
         self.selection = None;
         self.editing.made = None;
         self.span = Some(span);
@@ -515,6 +516,7 @@ impl Studio {
             Dialog::Scroll { typed, at } => {
                 let found = self.doc.as_ref().map_or(vec![], |d| matching(d, typed));
                 if let Some((track, _)) = found.get(*at) {
+                    self.picked();
                     self.pick(*track);
                     self.reveal = Some(*track);
                 }

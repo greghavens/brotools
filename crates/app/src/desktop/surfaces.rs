@@ -541,6 +541,7 @@ impl Studio {
             StripKey::Mute => self.turn(id, |t| t.mute = !t.mute),
             StripKey::Solo => self.answer(i, tracks::Ask::Solo(solo::Press::Toggle)),
             StripKey::Select => {
+                self.picked();
                 self.pick(i);
                 self.reveal = Some(i);
             }

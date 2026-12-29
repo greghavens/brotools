@@ -84,10 +84,10 @@ fn own(ticks: u64, ppq: u16) -> u64 {
     u64::try_from(ticks).unwrap_or(u64::MAX)
 }
 /// The same numbers for the same seed, on any machine.
-struct Dice(u64);
+pub(super) struct Dice(pub(super) u64);
 impl Dice {
     /// From -1 to 1.
-    fn roll(&mut self) -> f64 {
+    pub(super) fn roll(&mut self) -> f64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -268,7 +268,7 @@ impl Session {
         Ok(*first..*last)
     }
     /// Change these notes, all or none.
-    fn perform_on(
+    pub(super) fn perform_on(
         &mut self,
         notes: &Notes,
         mut change: impl FnMut(&str, u16, &mut Sheet, &BTreeSet<usize>) -> Result<()>,
