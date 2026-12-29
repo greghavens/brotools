@@ -674,6 +674,15 @@ impl Studio {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Groups List menu")
         });
         icons::mark(ui, place, "menu-round", LABEL);
+        let place = place.translate(vec2(-22., 0.)).shrink2(vec2(-2., 3.));
+        let focus = tracks::field(
+            ui,
+            place,
+            "Groups List Keyboard Focus",
+            "a–z",
+            self.board.keys,
+        );
+        self.board.keys ^= focus.clicked();
         egui::Popup::menu(&press).show(|ui| {
             if ui.button("New Group…").clicked() {
                 act = Some(Do::Group(Act::New));
