@@ -9,6 +9,7 @@ use super::{
     names,
     order::{self, Order},
     recordings::{self, New, Shelf},
+    remove,
     tree::{Document, Node},
 };
 use brotools_engine::{
@@ -304,7 +305,15 @@ pub(super) fn rewrite(
             .map(|(media, what)| Lost::file(media, what)),
     );
     markers::write(&mut tree, clock, before, now);
-    let bytes = tree.write()?;
+    let mut bytes = tree.write()?;
+    let shorter = remove::tracks(&bytes, doc, homes, now)?;
+    let (doc, homes) = match &shorter {
+        Some((_, doc, homes)) => (doc, homes),
+        None => (doc, homes),
+    };
+    if let Some((shorter, _, _)) = &shorter {
+        bytes.clone_from(shorter);
+    }
     // Tracks that cannot move stay, and the comparison afterwards says so.
     let moved = order::arrange(&bytes, doc, homes, order);
     let stuck = moved.is_err();
@@ -580,6 +589,10 @@ pub(super) fn fall_back(now: &Session, last: &Session, lost: &[Lost]) -> Session
     }
     for old in &last.tracks {
         let Some(origin) = old.origin else { continue };
+        let gone = |l: &Lost| l.meets(&Lost::of(old, "removed track"));
+        if !used.contains_key(&origin) && !lost.iter().any(gone) {
+            continue;
+        }
         if used.get(&origin) != Some(&1) {
             // Removed, or copied so that none of them is the original. `Order`
             // says where it goes.
