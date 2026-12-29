@@ -1045,10 +1045,11 @@ pub(super) fn save(
         most,
     };
     let write = |now: &Session| -> Result<(Vec<u8>, Session, Vec<save::Lost>)> {
-        let (bytes, refused) =
+        let (bytes, mut refused) =
             save::rewrite(raw, &doc, &clock, from, &before.session, now, &shelf)?;
         let mut reopened = read(&bytes)?.1.session;
         recognize(&mut reopened, &before.session, project)?;
+        unnamed(&mut refused, &reopened);
         save::settle(&mut reopened, now, &before.session, &refused);
         Ok((bytes, reopened, refused))
     };
@@ -1075,15 +1076,7 @@ pub(super) fn save(
             .iter()
             .filter(|l| l.file.is_some() && !refused.contains(l));
         refused.extend(files.cloned().collect::<Vec<_>>());
-        // Others were only in the way of what is not written now.
-        let clips = parted.tracks.iter().flat_map(|t| &t.clips);
-        let there = clips.flat_map(|c| c.files()).map(|f| f.0);
-        let there = there.collect::<BTreeSet<_>>();
-        refused.retain(|l| {
-            l.file
-                .as_ref()
-                .is_none_or(|f: &PathBuf| !there.contains(f.as_path()))
-        });
+        unnamed(&mut refused, &parted);
         lost = save::with_refused(save::unwritten(now, &parted, &before.session), &refused);
         undone = save::with_refused(save::unwritten(last, &parted, &before.session), &again);
     }
@@ -1095,6 +1088,14 @@ pub(super) fn save(
         reopened,
         parted,
     })
+}
+/// Some recordings were only refused next to others that are not written now.
+/// Those that are in the session are not named as lost.
+fn unnamed(refused: &mut Vec<save::Lost>, session: &Session) {
+    let clips = session.tracks.iter().flat_map(|t| &t.clips);
+    let there = clips.flat_map(|c| c.files()).map(|f| f.0);
+    let there = there.collect::<BTreeSet<_>>();
+    refused.retain(|l| l.file.as_deref().is_none_or(|f| !there.contains(f)));
 }
 /// Gives recordings the identities that were just found for the same files.
 fn recognize(session: &mut Session, known: &Session, project: &Path) -> Result<()> {
