@@ -959,6 +959,10 @@ impl Player {
     }
     /// Let latency and tails sound after the last source, then stop.
     fn drain(&mut self, out: &mut [Frame], mut from: usize, live: &[&Feed]) {
+        if self.tap.is_some() && self.drained == 0 {
+            // Its owner goes on for at least as long after its last source.
+            self.rest = if self.fed { self.tail() } else { 0 };
+        }
         // The owner of a player for keys tells when it is over.
         let total = match (&self.tap, self.fed) {
             (Some(_), _) => u64::MAX,
