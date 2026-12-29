@@ -55,6 +55,8 @@ pub(super) struct StepInput {
     walk: Option<Walk>,
     /// What came since the last frame.
     played: Vec<Message>,
+    /// The page took part in this frame. Behind a dialog it does not.
+    seen: bool,
 }
 impl Default for StepInput {
     fn default() -> Self {
@@ -72,6 +74,7 @@ impl Default for StepInput {
             learning: None,
             walk: None,
             played: vec![],
+            seen: false,
         }
     }
 }
@@ -99,6 +102,9 @@ impl StepInput {
     /// Takes what was played since the last frame.
     pub fn hear(&mut self, played: Vec<Message>) {
         self.played = played;
+        if !std::mem::take(&mut self.seen) {
+            self.let_go();
+        }
     }
     fn step(&self) -> Step {
         Step {
@@ -268,6 +274,10 @@ impl Studio {
     /// Enters what came from the keyboards, the buttons and the keypad. The
     /// page shows a value that cannot be read if `wrong`.
     pub(super) fn step_input(&mut self, ctx: &egui::Context, press: Option<usize>, wrong: bool) {
+        self.editing.steps.seen = true;
+        if !self.editing.steps.on {
+            self.editing.steps.let_go();
+        }
         let mut presses = self.editing.steps.keys(ctx);
         presses.extend(press.map(|n| PRESSES[n]));
         let played = std::mem::take(&mut self.editing.steps.played);
@@ -278,6 +288,14 @@ impl Studio {
             let steps = &mut self.editing.steps;
             let bytes = message.bytes();
             let new = trigger(bytes);
+            let (channel, status) = (bytes[0] & 15, bytes[0] >> 4);
+            // A key can come up at any time, also while a trigger is chosen.
+            if let (8 | 9, &[_, key, hard]) = (status, bytes)
+                && (status == 8 || hard == 0)
+            {
+                self.step_said(false, |s| s.step_walk(|w, _| w.release(channel, key)));
+                continue;
+            }
             if let Some((_, waiting)) = &mut steps.learning {
                 if new.is_some() {
                     *waiting = new;
@@ -292,13 +310,9 @@ impl Studio {
                 self.step_said(wrong, |s| s.step_press(PRESSES[n]));
                 continue;
             }
-            let (channel, status) = (bytes[0] & 15, bytes[0] >> 4);
             match (status, bytes) {
                 (9, &[_, key, hard @ 1..=127]) => {
                     self.step_said(wrong, |s| s.step_key(channel, key, hard));
-                }
-                (8 | 9, &[_, key, _]) => {
-                    self.step_said(false, |s| s.step_walk(|w, _| w.release(channel, key)));
                 }
                 _ => {}
             }
