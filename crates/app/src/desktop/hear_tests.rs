@@ -518,6 +518,30 @@ fn strips_that_cannot_be_made_silence_only_what_changed() -> Result<()> {
     Ok(())
 }
 #[test]
+fn arming_a_track_again_tries_its_strips_again() -> Result<()> {
+    use brotools_engine::plugins::Insert;
+    for other in [true, false] {
+        let mut room = Room::new()?;
+        if other {
+            room.press(1, arm::Press::Record);
+            room.step(12);
+        }
+        room.studio.doc.as_mut().unwrap().tracks[2].inserts = vec![Insert::new("gone")];
+        room.studio.ears.stale();
+        room.press(2, arm::Press::Record);
+        room.step(12);
+        assert!(room.studio.ears.unmade.is_some());
+        // What was missing is back, which nothing tells the app.
+        room.press(2, arm::Press::Record);
+        room.step(1);
+        room.studio.doc.as_mut().unwrap().tracks[2].inserts.clear();
+        room.press(2, arm::Press::Record);
+        let sum = if other { [0.4, 0.5] } else { [0.3, 0.4] };
+        assert!(every(&room.step(12), sum), "{other}");
+    }
+    Ok(())
+}
+#[test]
 fn an_input_on_a_shared_bus_goes_on_through_play_and_stop() -> Result<()> {
     use brotools_engine::plugins::Insert;
     for insert in [None, Some("signal")] {
