@@ -16,9 +16,6 @@ struct Strip {
     level: AtomicU64,
     /// Where the left and right inputs go.
     places: [AtomicU64; 2],
-    /// A fader that is held, and whether it takes the place of what the
-    /// automation and the plain fader make together. In one word too.
-    held: AtomicU64,
     /// Loudest samples since the last look, ahead of the fader and behind it.
     peaks: [[AtomicU32; 2]; 2],
 }
@@ -41,7 +38,6 @@ impl Mixer {
             asleep,
             level: Default::default(),
             places: Default::default(),
-            held: Default::default(),
             peaks: Default::default(),
         };
         let m = Self(tracks.iter().zip(asleep).map(strip).collect());
@@ -76,14 +72,6 @@ impl Mixer {
         strip.level.store(level, Relaxed);
         true
     }
-    /// While `held`, this is the volume of the strip whatever its automation
-    /// says. Tell it the level ahead of that too, so it can start there.
-    pub fn hold(&self, i: usize, level: f32, held: bool) {
-        if let Some(strip) = self.0.get(i).filter(|_| level.is_finite()) {
-            let on = if held { 1. } else { 0. };
-            strip.held.store(pack([level, on]), Relaxed);
-        }
-    }
     /// Called while the device plays. Peaks are magnitudes, and the bits of
     /// those sort like the numbers.
     pub(super) fn meter(&self, i: usize, peaks: [Frame; 2]) {
@@ -104,13 +92,12 @@ impl Mixer {
         let strip = &self.0[i];
         let [left, right] = strip.places.each_ref().map(|p| unpack(p.load(Relaxed)));
         let level = strip.level.load(Relaxed);
-        let [held, on] = unpack(strip.held.load(Relaxed));
         if level == MUTED {
-            return [[0.; 2], [0.; 2], left, right, [0.; 2], [0., on]];
+            return [[0.; 2], [0.; 2], left, right];
         }
         let [gain, balance] = unpack(level);
-        let pair = |gain: f32| [gain * (1. - balance.max(0.)), gain * (1. + balance.min(0.))];
-        [pair(gain), [1., gain], left, right, pair(held), [held, on]]
+        let pair = [gain * (1. - balance.max(0.)), gain * (1. + balance.min(0.))];
+        [pair, [1., gain], left, right]
     }
 }
 
@@ -718,6 +705,9 @@ pub struct History {
     undo: VecDeque<Past>,
     redo: Vec<Past>,
     revision: u64,
+    /// The session ahead of an operation that still goes on, such as writing
+    /// automation. It becomes a step before any other does.
+    open: Option<Session>,
 }
 impl History {
     /// Every file the session or a step of its history plays.
@@ -751,7 +741,30 @@ impl History {
         Ok(())
     }
 
+    /// An operation begins that changes the session for a while. The first
+    /// one counts until `close`.
+    pub fn open(&mut self, before: impl FnOnce() -> Session) {
+        self.open.get_or_insert_with(before);
+    }
+    /// It has come this far, or is over. Returns whether that made a step.
+    pub fn close(&mut self, current: &Session) -> bool {
+        match self.open.take() {
+            Some(before) if before != *current => {
+                self.push(before);
+                true
+            }
+            _ => false,
+        }
+    }
+    pub fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
     pub fn record(&mut self, before: Session) {
+        // `before` holds all that the open one has done.
+        self.close(&before);
+        self.push(before);
+    }
+    fn push(&mut self, before: Session) {
         if self.full() {
             self.undo.pop_front();
         }
@@ -777,6 +790,7 @@ impl History {
     pub fn clear(&mut self) {
         self.undo.clear();
         self.redo.clear();
+        self.open = None;
         self.revision += 1;
     }
     /// Every operation from the oldest to the last one that can be redone.
