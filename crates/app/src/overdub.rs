@@ -1364,6 +1364,28 @@ mod tests {
         }
     }
     #[test]
+    fn a_gap_right_behind_a_short_take_leaves_it_in_place() {
+        for input in [false, true] {
+            let mut clock = Clock::new(48000, 480, false);
+            clock.rolls = [96_000; 2];
+            // The take itself is one block long.
+            clock.plan(192_480);
+            let time = |ms| clock.base + Duration::from_millis(ms);
+            for n in 0..420u64 {
+                let late = 20 * u64::from(n >= 202);
+                if n == 202 && input {
+                    clock.missed_input(n * 480);
+                } else if n == 202 {
+                    clock.missed_output();
+                }
+                let [taken, heard] = if input { [late, 0] } else { [0, late] };
+                clock.captured(n * 480, time(n * 10 + taken), Duration::ZERO);
+                clock.playing(480, time(n * 10 + heard), Duration::ZERO);
+            }
+            assert_eq!(clock.lead(), Some(480), "{input}");
+        }
+    }
+    #[test]
     fn a_gap_just_inside_the_take_moves_it_and_still_counts() {
         let clock = Clock::new(48000, 0, true);
         let at = |ms| clock.base + Duration::from_millis(ms);
