@@ -123,6 +123,7 @@ fn parse(bytes: &[u8], rate: u32) -> Result<Session> {
             take: None,
             routing: Default::default(),
             gain_points: Default::default(),
+            input: None,
             origin: None,
             pan_points: Default::default(),
             inserts: vec![],

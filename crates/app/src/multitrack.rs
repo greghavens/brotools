@@ -4,9 +4,11 @@
 use super::*;
 use brotools_engine::Reserved;
 use cpal::Sample;
-use overdub::{Clock, MonitorIn, Tap};
+use listen::Ear;
+use overdub::Clock;
 use record::Passes;
 use rtrb::{Consumer, Producer, RingBuffer};
+use stage::Line;
 use std::{
     io::{BufWriter, Seek, Write},
     sync::{
@@ -25,6 +27,12 @@ pub enum Inputs {
     Stereo(u16, u16),
 }
 impl Inputs {
+    pub fn highest(self) -> u16 {
+        match self {
+            Self::Mono(n) => n,
+            Self::Stereo(left, right) => left.max(right),
+        }
+    }
     fn list(self) -> Vec<u16> {
         match self {
             Self::Mono(n) => vec![n],
@@ -51,11 +59,10 @@ pub struct Armed {
     pub inputs: Inputs,
     /// A new WAV file. A free name beside it is used if it appears meanwhile.
     pub path: PathBuf,
-    /// Left and right monitor gain. Zero leaves the input unheard.
-    pub monitor: [f32; 2],
 }
 
-struct Shared {
+/// What one take shares between its callback, its writer and the desktop.
+pub struct Shared {
     passes: Option<Passes>,
     clock: Option<Arc<Clock>>,
     /// Captured frames after which the take is complete.
@@ -69,7 +76,6 @@ struct Shared {
     high_water: AtomicU64,
     /// Two per track.
     peaks: Vec<AtomicU32>,
-    gains: Vec<AtomicU32>,
     notices: Notices,
     failed: AtomicBool,
     stop: AtomicBool,
@@ -77,6 +83,10 @@ struct Shared {
     busy: AtomicBool,
     /// The driver never returned from its last block.
     stalled: AtomicBool,
+    /// The writer deletes its files, however late it gets to it.
+    cancelled: AtomicBool,
+    /// The output that the session plays on.
+    output: OnceLock<Arc<Line>>,
     /// Names no take may get. The callback never reads them.
     reserved: OnceLock<Reserved>,
 }
@@ -99,17 +109,14 @@ impl Shared {
             frames: AtomicU64::new(0),
             high_water: AtomicU64::new(0),
             peaks: (0..2 * armed.len()).map(|_| AtomicU32::new(0)).collect(),
-            gains: armed
-                .iter()
-                .flat_map(|a| a.monitor)
-                .map(|g| AtomicU32::new(g.to_bits()))
-                .collect(),
             notices: Notices::default(),
             failed: AtomicBool::new(false),
             stop: AtomicBool::new(false),
+            output: OnceLock::new(),
             reserved: OnceLock::new(),
             busy: AtomicBool::new(false),
             stalled: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
         }
     }
     /// Heard frames the take may cover.
@@ -121,7 +128,14 @@ impl Shared {
         self.clock.as_ref().and_then(|c| c.lead()).unwrap_or(0)
     }
     /// The device reported trouble, which no longer matters after the end.
-    fn fault(&self, kind: cpal::ErrorKind) {
+    pub fn fault(&self, kind: cpal::ErrorKind) {
+        self.faults(kind, 1);
+    }
+    /// So many of one kind since the last block.
+    pub fn faults(&self, kind: cpal::ErrorKind, count: u64) {
+        if self.stop.load(SeqCst) {
+            return;
+        }
         let frames = self.frames.load(Relaxed);
         // Even then, a gap would bend the measured drift.
         if let Some(clock) = &self.clock
@@ -129,13 +143,16 @@ impl Shared {
         {
             clock.missed_input(frames);
         }
-        if frames < self.limit.load(Relaxed) && !self.notices.recoverable(kind, frames) {
+        if frames < self.limit.load(Relaxed) && !self.notices.add(kind, count, frames) {
             self.failed.store(true, Release);
         }
     }
     /// Follow the clock from the writer thread.
     fn bound(&self) {
         let Some(clock) = &self.clock else { return };
+        if let Some(at) = self.output.get().and_then(|line| line.lost()) {
+            clock.lose(at);
+        }
         clock.follow();
         if clock.cut(self.passes.map_or(u64::MAX, Passes::total)) {
             self.failed.store(true, Release);
@@ -160,33 +177,18 @@ impl Shared {
     }
 }
 
-struct Monitor {
-    out: MonitorIn,
-    /// Gains reached by the last block, ramped to the new ones over the next.
-    last: Vec<[f32; 2]>,
-    next: Vec<[f32; 2]>,
-}
 /// Everything the input callback owns.
-struct Capture {
+pub struct Capture {
     queue: Producer<f32>,
-    shared: Arc<Shared>,
+    pub shared: Arc<Shared>,
     /// Device channels in queue order, and the meter each one feeds.
     lanes: Vec<(usize, usize)>,
-    /// Left and right device channel per track.
-    pairs: Vec<[usize; 2]>,
     peaks: Vec<f32>,
     channels: usize,
     seen: u64,
-    monitor: Option<Monitor>,
 }
 impl Capture {
-    fn new(
-        armed: &[Armed],
-        channels: usize,
-        shared: Arc<Shared>,
-        queue: Producer<f32>,
-        monitor: Option<MonitorIn>,
-    ) -> Self {
+    fn new(armed: &[Armed], channels: usize, shared: Arc<Shared>, queue: Producer<f32>) -> Self {
         let lanes = armed
             .iter()
             .enumerate()
@@ -195,26 +197,16 @@ impl Capture {
                 list.map(move |(side, c)| (usize::from(c), 2 * i + side))
             })
             .collect::<Vec<_>>();
-        let pairs = armed.iter().map(|a| match a.inputs {
-            Inputs::Mono(n) => [usize::from(n); 2],
-            Inputs::Stereo(l, r) => [usize::from(l), usize::from(r)],
-        });
         Self {
             queue,
             shared,
             peaks: vec![0.; lanes.len()],
             lanes,
-            pairs: pairs.collect(),
             channels,
             seen: 0,
-            monitor: monitor.map(|out| Monitor {
-                out,
-                last: vec![[0.; 2]; armed.len()],
-                next: vec![[0.; 2]; armed.len()],
-            }),
         }
     }
-    fn push<T: SizedSample>(&mut self, data: &[T], now: Instant, latency: Duration)
+    pub(crate) fn push<T: SizedSample>(&mut self, data: &[T], now: Instant, latency: Duration)
     where
         f32: FromSample<T>,
     {
@@ -222,55 +214,20 @@ impl Capture {
             self.shared.failed.store(true, Release);
             return;
         }
-        if let Some(clock) = &self.shared.clock {
-            clock.captured(self.seen, now, latency);
-        }
-        self.seen += (data.len() / self.channels) as u64;
-        self.hear(data);
-        self.keep(data);
-    }
-    fn hear<T: SizedSample>(&mut self, data: &[T])
-    where
-        f32: FromSample<T>,
-    {
-        let Some(Monitor { out, last, next }) = &mut self.monitor else {
-            return;
-        };
-        for (i, gain) in next.iter_mut().enumerate() {
-            *gain = [0, 1].map(|s| f32::from_bits(self.shared.gains[2 * i + s].load(Relaxed)));
-        }
-        let count = data.len() / self.channels;
-        let (pairs, from, to) = (&self.pairs, &*last, &*next);
-        let mixed = data
-            .chunks_exact(self.channels)
-            .enumerate()
-            .map(|(n, frame)| {
-                let ramp = (n + 1) as f32 / count as f32;
-                let mut sum = [0.; 2];
-                for ((pair, from), to) in pairs.iter().zip(from).zip(to) {
-                    if *from == [0.; 2] && *to == [0.; 2] {
-                        continue;
-                    }
-                    for side in 0..2 {
-                        let gain = from[side] + (to[side] - from[side]) * ramp;
-                        sum[side] += f32::from_sample(frame[pair[side]]) * gain;
-                    }
-                }
-                sum
-            });
-        out.push(count, mixed);
-        last.copy_from_slice(next);
-    }
-    fn keep<T: SizedSample>(&mut self, data: &[T])
-    where
-        f32: FromSample<T>,
-    {
         // Either this sees the stop, or the writer sees and awaits the block.
         self.shared.busy.store(true, SeqCst);
-        if !self.shared.stop.load(SeqCst) {
+        if !self.over() {
+            if let Some(clock) = &self.shared.clock {
+                clock.captured(self.seen, now, latency);
+            }
+            self.seen += (data.len() / self.channels) as u64;
             self.commit(data);
         }
         self.shared.busy.store(false, SeqCst);
+    }
+    /// The take was asked to stop, so nothing more is added.
+    pub fn over(&self) -> bool {
+        self.shared.stop.load(SeqCst)
     }
     fn commit<T: SizedSample>(&mut self, data: &[T])
     where
@@ -339,6 +296,29 @@ impl Capture {
     }
 }
 
+/// The best way to open an input that has channel `must`, and as many of the
+/// others as it can.
+pub fn suit(
+    device: &cpal::Device,
+    rate: u32,
+    block: Option<u32>,
+    must: Option<u16>,
+    wishes: impl IntoIterator<Item = u16>,
+) -> Result<cpal::SupportedStreamConfig> {
+    let native = device.default_input_config()?.channels();
+    let configs = device.supported_input_configs()?.collect::<Vec<_>>();
+    let chosen = audio_io::choose_reach(&configs, rate, block, native, must, wishes);
+    let what = must.map_or("these inputs".into(), |first| {
+        let reach = audio_io::Pick {
+            first,
+            stereo: false,
+        };
+        format!("input {reach}")
+    });
+    Ok(chosen.ok_or_else(|| {
+        format!("device cannot open {what} at {rate} Hz and requested buffer size")
+    })?)
+}
 fn capacity(rate: u32, width: usize) -> usize {
     // Ten seconds, up to 64 MB. Whole frames only.
     let most = (16_000_000 / width).max(16384);
@@ -374,6 +354,12 @@ fn write(
     }
     let publish = |(file, fault): (File, Option<String>)| {
         let retained = file.temp.path().to_owned();
+        if shared.cancelled.load(Acquire) {
+            let gone = file.temp.close();
+            return gone
+                .map(|()| retained.clone())
+                .map_err(|e| format!("could not delete {}: {e}", retained.display()));
+        }
         if let Some(e) = fault {
             let kept = retained.display();
             return Err(format!(
@@ -541,7 +527,6 @@ pub struct Placement {
 /// One track's finished recording.
 #[derive(Clone, Debug)]
 pub struct TrackTake {
-    #[allow(dead_code)] // The editor arms one track.
     pub track: usize,
     pub path: PathBuf,
     /// The recording as captured, if `path` holds a copy with drift removed.
@@ -650,6 +635,7 @@ pub struct Multitrack {
     pub input_label: String,
     pub start: u64,
     pub rate: u32,
+    /// A stream of its own, which only a take without playback has.
     stream: Option<cpal::Stream>,
     writer: Option<thread::JoinHandle<(u64, Written)>>,
     shared: Arc<Shared>,
@@ -657,6 +643,8 @@ pub struct Multitrack {
     /// Where each file is written until it gets its name.
     spools: Vec<PathBuf>,
     playback: Option<Arc<Control>>,
+    /// Set once the shared input that this take is recorded from has failed.
+    source: Option<Arc<Line>>,
     capacity: usize,
 }
 impl Multitrack {
@@ -684,53 +672,51 @@ impl Multitrack {
         block: Option<u32>,
         passes: Option<Passes>,
     ) -> Result<Self> {
-        let take = Self::open(device, armed, rate, start, block, passes, None)?;
+        let take = Self::open(device, armed, rate, start, block, passes)?;
         take.begin()?;
         Ok(take)
     }
-    /// Record while `player` plays from `start`. Keep the playback open until
-    /// the take is finished. A pause, stop or seek through it ends the take.
-    /// With passes, first loop the player over the same range.
-    #[allow(dead_code)] // The editor still records with playback stopped.
+    /// Record from the open input while `player` plays from `start`. Keep the
+    /// playback until the take is finished. A pause, stop or seek through it
+    /// ends the take. With passes, first loop the player over the same range.
     pub fn overdub(
         armed: &[Armed],
+        ear: &mut Ear,
+        out: &mut Out,
         mut player: Player,
         start: u64,
-        setup: &audio_io::Setup,
         passes: Option<Passes>,
     ) -> Result<(Self, Playback)> {
-        let (input, output) = audio_io::pair(setup)?;
-        let (rate, block) = (player.sample_rate(), setup.block);
-        let ids = (input.id()?.to_string(), output.id()?.to_string());
-        let independent = !audio_io::one_clock(&ids.0, &ids.1);
+        let rate = player.sample_rate();
+        let independent = !audio_io::one_clock(&ear.id, &out.id);
         player.seek(start);
         let clock = Arc::new(Clock::new(rate, player.latency() as u64, independent));
-        let (sender, monitor) = overdub::monitor(rate);
-        let duplex = Some((clock.clone(), sender));
-        let mut take = Self::open(&input, armed, rate, start, block, passes, duplex)?;
-        let playback = open_output(
-            player,
-            &output,
-            block,
-            setup.output_pick,
-            Some(Tap { clock, monitor }),
-        )?;
-        take.playback = Some(playback.ctrl.clone());
-        take.begin()?;
+        let tied = Some(clock.clone());
+        let (mut take, capture) =
+            Self::prepare(armed, ear.channels, rate, start, passes, tied.clone())?;
+        take.source = Some(ear.attach(capture)?);
         // Capture must already be running when the first note is heard.
         let since = Instant::now();
-        while take.frames() == 0 && !take.failed() && since.elapsed() < Duration::from_millis(500) {
+        let deaf = |take: &Self| ear.runs && take.frames() == 0;
+        while deaf(&take) && !take.failed() && since.elapsed() < Duration::from_millis(500) {
             thread::sleep(Duration::from_millis(1));
         }
-        if let Err(e) = playback._stream.play() {
-            return Err(take.abandon(&e.to_string()));
+        if take.failed() || deaf(&take) {
+            return Err(take.abandon("the input delivers no audio"));
         }
-        Ok((take, playback))
+        match out.play(player, tied) {
+            Ok(playback) => {
+                let _ = take.shared.output.set(playback.line());
+                take.playback = Some(playback.ctrl.clone());
+                Ok((take, playback))
+            }
+            Err(e) => Err(take.abandon(&e.to_string())),
+        }
     }
-    /// Playback never started. Say where everything captured is kept.
+    /// Nothing was played. Say where everything captured is kept.
     fn abandon(self, cause: &str) -> Box<dyn std::error::Error> {
         let done = self.finish();
-        let mut parts = vec![format!("playback could not start: {cause}")];
+        let mut parts = vec![format!("recording could not start: {cause}")];
         for take in done.takes {
             parts.push(format!("Partial audio kept at {}", take.path.display()));
         }
@@ -744,24 +730,14 @@ impl Multitrack {
         start: u64,
         block: Option<u32>,
         passes: Option<Passes>,
-        duplex: Option<(Arc<Clock>, MonitorIn)>,
     ) -> Result<Self> {
         let highest = armed.iter().flat_map(|a| a.inputs.list()).max();
-        let reach = audio_io::Pick {
-            first: highest.unwrap_or(0),
-            stereo: false,
-        };
-        let native = device.default_input_config()?.channels();
-        let configs = device.supported_input_configs()?;
-        let chosen = audio_io::choose_input(configs, rate, block, Some(reach), native);
-        let (config, _) = chosen.ok_or_else(|| {
-            format!("device cannot record input {reach} at {rate} Hz and requested buffer size")
-        })?;
+        let config = suit(device, rate, block, highest.or(Some(0)), [])?;
         let name = device.description().map(|d| d.name().to_owned());
         let format = config.sample_format();
         let input_label = format!("{} · {format:?}", name.unwrap_or("Input".into()));
         let channels = usize::from(config.channels());
-        let (mut take, capture) = Self::prepare(armed, channels, rate, start, passes, duplex)?;
+        let (mut take, capture) = Self::prepare(armed, channels, rate, start, passes, None)?;
         let config = audio_io::stream_config(config, block);
         let stream = match format {
             SampleFormat::F32 => input::<f32>(device, config, capture)?,
@@ -776,13 +752,13 @@ impl Multitrack {
         Ok(take)
     }
     /// Everything but the device: files, queue, writer and callback state.
-    fn prepare(
+    pub(crate) fn prepare(
         armed: &[Armed],
         channels: usize,
         rate: u32,
         start: u64,
         passes: Option<Passes>,
-        duplex: Option<(Arc<Clock>, MonitorIn)>,
+        clock: Option<Arc<Clock>>,
     ) -> Result<(Self, Capture)> {
         if armed.is_empty() || armed.len() > 256 {
             return Err("arm between 1 and 256 tracks".into());
@@ -800,7 +776,7 @@ impl Multitrack {
         if let Some(p) = passes {
             let width = widths.clone().max().unwrap_or(1);
             // An overdub also holds what was captured before playback.
-            let spare = duplex.as_ref().map_or(0, |d| d.0.spare(p.total()));
+            let spare = clock.as_ref().map_or(0, |c| c.spare(p.total()));
             if p.limit(width)?.saturating_add(spare) > record::riff_limit(width) {
                 return Err("choose passes fitting a single WAV recording".into());
             }
@@ -824,12 +800,11 @@ impl Multitrack {
         let width = files.iter().map(|f| usize::from(f.channels)).sum();
         let capacity = capacity(rate, width);
         let (sender, mut queue) = RingBuffer::new(capacity);
-        let (clock, monitor) = duplex.unzip();
         if let (Some(clock), Some(p)) = (&clock, passes) {
             clock.plan(p.total());
         }
         let shared = Arc::new(Shared::new(armed, rate, passes, clock));
-        let capture = Capture::new(armed, channels, shared.clone(), sender, monitor);
+        let capture = Capture::new(armed, channels, shared.clone(), sender);
         let spools = files.iter().map(|f| f.temp.path().to_owned()).collect();
         let status = shared.clone();
         let writer = thread::Builder::new()
@@ -845,6 +820,7 @@ impl Multitrack {
             tracks: armed.iter().map(|a| a.track).collect(),
             spools,
             playback: None,
+            source: None,
             capacity,
         };
         Ok((take, capture))
@@ -866,13 +842,6 @@ impl Multitrack {
     /// Tell it before the take ends. Only the first call counts.
     pub fn reserve(&self, names: Reserved) {
         let _ = self.shared.reserved.set(names);
-    }
-    /// Change what is heard of the nth armed track during an overdub.
-    #[allow(dead_code)] // See `overdub`.
-    pub fn monitor(&self, n: usize, gains: [f32; 2]) {
-        for (slot, gain) in self.shared.gains.iter().skip(2 * n).zip(gains) {
-            slot.store(gain.to_bits(), Relaxed);
-        }
     }
     pub fn frames(&self) -> u64 {
         self.shared.frames.load(Acquire)
@@ -897,6 +866,10 @@ impl Multitrack {
     }
     /// Overload, disconnection or a write error stopped the take.
     pub fn failed(&self) -> bool {
+        let gone = self.source.as_ref().is_some_and(|s| s.lost().is_some());
+        if gone && !self.shared.failed.load(Acquire) {
+            self.shared.fault(cpal::ErrorKind::DeviceNotAvailable);
+        }
         self.shared.failed.load(Acquire)
     }
     pub fn notices(&self) -> String {
@@ -920,6 +893,7 @@ impl Multitrack {
         self.shared.high_water.load(Relaxed) * 100 / self.capacity as u64
     }
     fn close(&mut self) -> Option<(u64, Written)> {
+        self.failed();
         drop(self.stream.take());
         self.shared.stop.store(true, SeqCst);
         let writer = self.writer.take()?;
@@ -931,6 +905,21 @@ impl Multitrack {
             thread::sleep(Duration::from_millis(1));
         }
         writer.join().ok()
+    }
+    /// Stop, and have the writer delete everything this take wrote. Returns
+    /// what is left.
+    pub fn cancel(mut self) -> Vec<String> {
+        self.shared.cancelled.store(true, Release);
+        let Some((_, written)) = self.close() else {
+            let left = |spool: &PathBuf| {
+                format!(
+                    "{} is deleted once the driver answers again",
+                    spool.display()
+                )
+            };
+            return self.spools.iter().map(left).collect();
+        };
+        written.into_iter().filter_map(|w| w.err()).collect()
     }
     /// Stop, and wait for every file to reach the disk. Takes from separate
     /// devices are resampled here, so a long one needs a moment.
@@ -991,16 +980,21 @@ impl Multitrack {
                 };
                 let mut total = frames;
                 if let Some(warp) = warp {
-                    let slip = warp.slip(frames) * 1000. / f64::from(self.rate);
-                    let mut fate = "not corrected";
+                    // Two devices always drift a little. Once corrected, that
+                    // is no news.
                     if let Some((path, length)) = fixed {
                         take.original = Some(std::mem::replace(&mut take.path, path));
-                        (take.lead, total, fate) = (warp.lead, length, "removed");
+                        (take.lead, total) = (warp.lead, length);
+                    } else if warp.plausible() {
+                        let slip = warp.slip(frames) * 1000. / f64::from(self.rate);
+                        let note = format!("{slip:.1} ms of clock drift not corrected");
+                        add(&mut take.notices, &note);
+                    } else {
+                        add(
+                            &mut take.notices,
+                            "input and output ran at different speeds, check the sample rate of both devices",
+                        );
                     }
-                    add(
-                        &mut take.notices,
-                        &format!("{slip:.1} ms of clock drift {fate}"),
-                    );
                 }
                 // A take that ended itself must hold all that was heard.
                 let held = i128::from(total) - i128::from(take.lead);
@@ -1104,4 +1098,4 @@ where
 
 #[cfg(test)]
 #[path = "multitrack_tests.rs"]
-mod tests;
+pub(crate) mod tests;

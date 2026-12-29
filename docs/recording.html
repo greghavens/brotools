@@ -67,19 +67,27 @@
 <ul>
   <li><p>Use <strong>Audio I/O</strong> to choose a recording input, playback output and requested buffer size. Changes apply when the next stream opens. Refresh the list after connecting devices.</p>
 <p>Settings are local to the running instance.</p></li>
-  <li><p><strong>Record</strong> opens a new take destination. Confirming the filename starts capture from the selected input at the cursor. <kbd>Space</kbd> finalizes the file. Playback stops during capture.</p>
-<p>The writer updates the WAV header each second. On a write failure the status shows the retained file path. A damaged file can require manual recovery.</p>
-<p>A recoverable partial take or a failed timeline insertion produces a separate <code>Take.wav.recovery.brotools</code> session when possible. Open it to inspect the recording at its original frame.</p>
-<p>Watch the queue peak and xrun warnings. Missing samples are not reconstructed.</p>
-<p>No input monitoring, latency calibration or synchronized overdub yet.</p></li>
+  <li><p>On each track you want to record, choose the input in its <strong>I/O</strong> section, then press its <strong>Record Enable</strong> button. Mono tracks take one input, stereo tracks a pair. Every armed track records at once, each to its own file.</p></li>
+  <li><p>Press <strong>Record</strong> in the transport, then <strong>Play</strong>. <kbd>F12</kbd> or <kbd>Ctrl+Space</kbd> starts recording at once. <kbd>Space</kbd> or <strong>Stop</strong> ends the take.</p>
+<p>Recording starts at the cursor and runs until you stop it. With a range selected, it covers exactly that range.</p></li>
+  <li><p>While stopped, armed tracks let you hear and meter their inputs. During ordinary playback they play their recordings. Press <strong>Input Monitor</strong> on a track to hear only its input at all times, armed or not. The sound of an input does not break off when playback or a take starts or stops.</p></li>
+  <li><p>The rest of the session plays while you record. You hear and meter the inputs of the armed tracks through their plug-ins, sends, faders and pans. The recording itself stays dry. Faders, pans, mutes and solos work during the take. Other edits wait until it ends.</p></li>
+  <li><p>Takes land on their tracks in time with what you heard, in place of the clips they cover. A locked clip stays, with the take on a layer above it. One <strong>Undo</strong> removes the whole take from the session. The files stay in <code>Audio Files</code> beside the session.</p>
+<p>If a take is cut short, or cannot be placed, the status says what was kept and where. A take that cannot be placed gets a <code>.recovery.brotools</code> session beside its file when possible. Open it to find the recording at its original position.</p>
+<p>Missing samples are reported, not reconstructed.</p></li>
+  <li><p><kbd>Ctrl+.</kbd> (<kbd>Command+.</kbd> on a Mac) cancels a running take. Its audio is deleted and the session stays as it was.</p></li>
+  <li><p>With no session open, <strong>Record</strong> asks for a file name and records the input chosen in <strong>Audio I/O</strong> until you press <kbd>Space</kbd>.</p></li>
 </ul>
+<h2 id="loop-record">Loop record</h2>
+<p>Choose <strong>Options → Loop Record</strong>, or right-click <strong>Record</strong> in the transport and choose <strong>Loop</strong>. Select at least one second, arm your tracks and record. The selection repeats, and every pass is a new take, until you stop.</p>
+<p>The latest take plays on the track. Earlier takes land in muted lanes beside it, ready for a comp. If you stop in the first half of a pass, that pass is left out unless it is the only one. One <strong>Undo</strong> removes them all.</p>
 <h2 id="record-loop-passes">Record loop passes</h2>
 <p>Define the in and exclusive out points in <strong>Loop</strong>, enable repeat, then choose <strong>Media → Record loop passes…</strong>. Set 1 to 128 passes. Choose a new WAV.</p>
 <p>This records the selected input continuously with playback stopped. Each pass begins at the loop in point on a separate linked take lane. The first pass is audible. Choose <strong>T</strong> on a lane to audition alternatives or build a comp.</p>
 <p>A single pass gives a fixed-length recording at the in point. Press <kbd>Space</kbd> to stop early and keep the shorter last pass.</p>
 <p>The capture clock starts at the first delivered input frame. Timing against an external performance requires a reference measurement.</p>
 <p>The current mode is input only. Monitor through the interface if appropriate. The app checks that the planned recording fits one RIFF WAV.</p>
-<p>Keep the shared WAV with the project. Regular <strong>Record</strong> uses the cursor and manual stop.</p>
+<p>Keep the shared WAV with the project.</p>
 <h2 id="takes-and-comping">Takes and comping</h2>
 <p>Open a host snapshot to bring in alternate playlists. Each alternate opens muted beside its main track. Stereo audio can be a matching pair of mono files with .L.wav and .R.wav endings. Check the mapping in Import.json.</p>
 <p>Open <strong>T</strong> in an audio track header. <strong>Duplicate as muted take</strong> makes an editable copy sharing the original recordings. <strong>Play this take exclusively in group</strong> unmutes that lane and mutes its siblings.</p>
@@ -92,6 +100,7 @@
     <nav class="toc" aria-label="On this page">
       <p>On this page</p>
       <a href="#record-a-take">Record a take</a>
+      <a href="#loop-record">Loop record</a>
       <a href="#record-loop-passes">Record loop passes</a>
       <a href="#takes-and-comping">Takes and comping</a>
     </nav>

@@ -35,16 +35,17 @@ fn float(
 
 impl Studio {
     /// `free` is false while a dialog or a recording holds the session. Returns
-    /// whether Space was pressed in one of these windows then.
+    /// whether a key that stops a recording was pressed in one of them then.
     pub(super) fn floats(&mut self, ctx: &egui::Context, free: bool) -> bool {
         let mut act = None;
         let mut keys = [None, None, None, None, None, None];
-        let free = free && !self.taken();
+        // It also stops a take on armed tracks.
+        let open = free && !self.asked();
         if self.floats.transport {
             let size = vec2(317., 84.);
             (self.floats.transport, keys[0]) = float(ctx, "Transport", size, size, |ui| {
                 let (all, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                ui.add_enabled_ui(free, |ui| self.transport(ui, all.min));
+                ui.add_enabled_ui(open, |ui| self.transport(ui, all.min));
             });
         }
         // The Transport may just have started a take, or opened a dialog.
@@ -76,9 +77,15 @@ impl Studio {
             self.floats.seen = None;
             self.floats.steps.clear();
         }
-        let key = keys.into_iter().flatten().next();
+        let mut key = keys.into_iter().flatten().next();
+        if matches!(key, Some(Action::Cancel))
+            && let Some(action) = key.take()
+        {
+            // Even while a dialog holds the session.
+            self.action(action);
+        }
         if !free {
-            return matches!(key, Some(Action::Play));
+            return matches!(key, Some(Action::Play | Action::Record));
         }
         if let Some(action) = act.or(paint).or(key) {
             self.action(action);
@@ -287,26 +294,22 @@ mod tests {
         assert!(seen);
         Ok(())
     }
-    #[test]
-    fn space_in_a_window_of_its_own_reaches_a_recording() -> Result<()> {
-        let (mut studio, _dir) = studio()?;
-        studio.floats.counter = true;
-        let ctx = egui::Context::default();
-        ctx.set_embed_viewports(false);
+    fn press_in_windows(key: egui::Key, modifiers: egui::Modifiers) {
         // Every window but the main one receives the key.
-        egui::Context::set_immediate_viewport_renderer(|ctx, window| {
+        egui::Context::set_immediate_viewport_renderer(move |ctx, window| {
             let id = window.ids.this;
             let mut input = egui::RawInput {
                 viewport_id: id,
+                modifiers,
                 ..Default::default()
             };
             input.viewports.insert(id, Default::default());
             input.events.push(egui::Event::Key {
-                key: egui::Key::Space,
+                key,
                 physical_key: None,
                 pressed: true,
                 repeat: false,
-                modifiers: Default::default(),
+                modifiers,
             });
             let mut show = Some(window.viewport_ui_cb);
             let _ = ctx.run(input, |ctx| {
@@ -315,12 +318,38 @@ mod tests {
                 }
             });
         });
+    }
+    #[test]
+    fn space_in_a_window_of_its_own_reaches_a_recording() -> Result<()> {
+        let (mut studio, _dir) = studio()?;
+        studio.floats.counter = true;
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        press_in_windows(egui::Key::Space, Default::default());
         let mut heard = false;
         let _ = ctx.run(Default::default(), |ctx| heard = studio.floats(ctx, false));
         assert!(heard && studio.playback.is_none());
         studio.floats.counter = false;
         let _ = ctx.run(Default::default(), |ctx| heard = studio.floats(ctx, false));
         assert!(!heard);
+        Ok(())
+    }
+    #[test]
+    fn the_keys_that_record_work_in_a_window_of_its_own() -> Result<()> {
+        for (key, held) in [
+            (egui::Key::F12, egui::Modifiers::NONE),
+            (egui::Key::Space, egui::Modifiers::COMMAND),
+        ] {
+            let (mut studio, _dir) = studio()?;
+            studio.floats.transport = true;
+            let ctx = egui::Context::default();
+            ctx.set_embed_viewports(false);
+            press_in_windows(key, held);
+            let _ = ctx.run(Default::default(), |ctx| _ = studio.floats(ctx, true));
+            // Nothing is armed, so no device is asked for.
+            assert_eq!(studio.status, "Error · record-enable a track first");
+            assert!(studio.playback.is_none());
+        }
         Ok(())
     }
     #[test]
