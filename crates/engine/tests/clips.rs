@@ -1,4 +1,5 @@
 //! Clip commands, checked against samples that carry their own position.
+use brotools_engine::timecode::Rate;
 use brotools_engine::{
     Clip, Clips, FadeShape, Fades, GainPoint, History, Locked, LoopTo, MediaPool, Naming, Quiet,
     Result, Session, Side, Snap, Strip, Take, Track, Trim, Unloop, midi::Grid,
@@ -512,6 +513,29 @@ fn clip_gain_and_its_line_are_exact() -> Result<()> {
     b.heard()?;
     // The other side cannot reach frames before its recording.
     assert!(b.doc.set_clip_gain_line((1, 0), &[point(9, 1.)]).is_err());
+    Ok(())
+}
+#[test]
+fn timecode_loops_last_as_many_frames_wherever_they_start() -> Result<()> {
+    let mut b = bench(48_000, &[(3_204, 0, 1_000), (4_805, 0, 1_000)])?;
+    let find = Rate::ALL.into_iter().find(|r| r.1 == "29.97");
+    b.doc.timecode.rate = find.unwrap().0;
+    // These frames last 1601 and 1602 samples.
+    for (n, start, end) in [(0, 3_204, 4_805), (1, 4_805, 6_407)] {
+        let mut doc = b.doc.clone();
+        doc.loop_clips(&at(&[n]), LoopTo::Timecode(1), None)?;
+        let last = sorted(&doc).into_iter().filter(|c| c.0 == start + 1_000);
+        assert_eq!(last.map(|c| c.0 + c.2).collect::<Vec<_>>(), [end]);
+    }
+    let kept = b.doc.clone();
+    for n in [0, u64::MAX] {
+        assert!(
+            b.doc
+                .loop_clips(&at(&[0]), LoopTo::Timecode(n), None)
+                .is_err()
+        );
+    }
+    assert_eq!(b.doc, kept);
     Ok(())
 }
 #[test]
