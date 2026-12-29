@@ -153,7 +153,19 @@ impl Studio {
         }
     }
     pub(super) fn ask_repeat(&mut self) {
-        self.open_edit(Dialog::Repeat(1));
+        // Notes repeat too.
+        let notes = self
+            .doc
+            .as_ref()
+            .zip(self.span.as_ref())
+            .is_some_and(|(doc, span)| {
+                let all = clipboard::Holds::Notes.reach(doc, span.tracks());
+                self.ranged() && !all.is_empty()
+            });
+        match notes {
+            true => self.editing.dialog = Some(Dialog::Repeat(1)),
+            false => self.open_edit(Dialog::Repeat(1)),
+        }
     }
     pub(super) fn ask_shift(&mut self) {
         let from = self.area().map_or(0, |a| a.range.start);
