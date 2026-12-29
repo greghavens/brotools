@@ -1,7 +1,7 @@
 //! Cut, Copy, Paste and Clear Special: automation and controllers without the
 //! clips and notes they belong to.
 use super::*;
-use brotools_engine::{Automation, Kind, Moves, Phrase, Thin};
+use brotools_engine::{Automation, Kind, Moves, Paste, Phrase, Thin};
 use std::{collections::BTreeSet, ops::Range};
 
 /// What an edit of automation alone does.
@@ -12,6 +12,8 @@ pub(super) enum Special {
     Paste {
         fill: bool,
     },
+    /// Add copied notes and controllers to those that are there.
+    Merge,
     Thin,
 }
 /// Automation and controllers of a stretch, by track.
@@ -113,6 +115,17 @@ impl Curves {
         }
         Ok(())
     }
+    pub fn steers(&self) -> bool {
+        self.rows.iter().any(|r| r.controllers.is_some())
+    }
+    fn merge(&self, doc: &mut Session, tracks: &BTreeSet<usize>, at: u64) -> Result<()> {
+        for (i, row) in self.fit(doc, tracks)? {
+            if let Some(new) = &row.controllers {
+                doc.paste_phrase(i, at, new, Paste::Merge)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Studio {
@@ -152,6 +165,23 @@ impl Studio {
     pub(super) fn holds_curves(&self) -> bool {
         matches!(self.clipboard, Some(clipboard::Audio::Curves(_)))
     }
+    pub(super) fn holds_tune(&self) -> bool {
+        self.clipboard.as_ref().is_some_and(|c| c.is_tune())
+    }
+    /// The tracks that automation is pasted on, and where.
+    fn landing(&self, doc: &Session) -> Result<(BTreeSet<usize>, u64)> {
+        let (tracks, at) = match &self.span {
+            Some(span) => (reach(doc, span.tracks()), span.range().start),
+            None => {
+                let own = self.selection.map(|s| s.0).or(self.paste_target);
+                (reach(doc, own), self.cursor)
+            }
+        };
+        match tracks.is_empty() {
+            true => Err("click the target track first".into()),
+            false => Ok((tracks, at)),
+        }
+    }
     /// Edit the session as told, and say what was done.
     pub(super) fn special(&self, doc: &mut Session, how: Special) -> Result<&'static str> {
         Ok(match how {
@@ -174,6 +204,39 @@ impl Studio {
                 doc.thin_automation(&tracks, range, Moves::All, Thin::default())?;
                 "Thinned automation"
             }
+            Special::Merge => {
+                let held = self.clipboard.as_ref().ok_or("copy notes first")?;
+                if let clipboard::Audio::Curves(held) = held {
+                    let (tracks, at) = self.landing(doc)?;
+                    held.merge(doc, &tracks, at)?;
+                } else {
+                    let track = self.span.as_ref().map(|s| held.upper(doc, s));
+                    let track = track.or(self.selection.map(|s| s.0));
+                    let track = track.or(self.paste_target);
+                    let track = track.ok_or("click the target track first")?;
+                    let at = self.span.as_ref().map_or(self.cursor, |s| s.range().start);
+                    let copies = held.tunes(doc, track)?;
+                    if copies.is_empty() {
+                        return Err("copy notes first".into());
+                    }
+                    for (i, new) in copies {
+                        doc.paste_phrase(i, at, new, Paste::Merge)?;
+                    }
+                }
+                "Merged MIDI"
+            }
+            Special::Paste { fill: true } if self.holds_tune() => {
+                let held = self.clipboard.as_ref().ok_or("copy notes first")?;
+                let span = self.span.as_ref().filter(|_| self.ranged());
+                let span = span.ok_or("select a range to fill first")?;
+                if !doc.holds_ticks(&span.range())? {
+                    return Err(clipboard::SHORT.into());
+                }
+                for (i, new) in held.tunes(doc, held.upper(doc, span))? {
+                    doc.paste_notes(i, span.range(), new, Paste::Replace)?;
+                }
+                "Pasted notes"
+            }
             Special::Paste { fill } => {
                 let Some(clipboard::Audio::Curves(held)) = &self.clipboard else {
                     return Err("copy automation first".into());
@@ -182,16 +245,7 @@ impl Studio {
                     let (tracks, range) = self.stretch()?;
                     held.paste(doc, &tracks, range)?;
                 } else {
-                    let (tracks, at) = match &self.span {
-                        Some(span) => (reach(doc, span.tracks()), span.range().start),
-                        None => {
-                            let own = self.selection.map(|s| s.0).or(self.paste_target);
-                            (reach(doc, own), self.cursor)
-                        }
-                    };
-                    if tracks.is_empty() {
-                        return Err("click the target track first".into());
-                    }
+                    let (tracks, at) = self.landing(doc)?;
                     let end = at.checked_add(held.frames);
                     let end = end.ok_or("paste exceeds the timeline")?;
                     held.paste(doc, &tracks, at..end)?;

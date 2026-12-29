@@ -2,18 +2,22 @@
 //! what changed are touched, and the result is read again before it counts.
 use super::{
     Clock, Placed, Position,
-    clips::{self, Heard},
+    clips::{self, Changes, Heard, Unit, Written},
     desk::level,
     document, lanes, markers,
     mixer::{Feed, Mixer, Strip},
     names,
+    recordings::{self, New, Shelf},
     tree::{Document, Node},
 };
 use brotools_engine::{
     Clip, Pan, Result, Session, Track, TrackProps,
     midi::{self, MidiTrack},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 /// What a track of ours is in the original document.
 #[derive(Clone, Copy)]
@@ -241,9 +245,11 @@ pub(super) fn rewrite(
     (homes, lanes): (&Homes, &[Placed]),
     before: &Session,
     now: &Session,
+    shelf: &Shelf,
 ) -> Result<(Vec<u8>, Vec<Lost>)> {
     let mut refused = Vec::new();
     let mut tree = Document::read(raw)?;
+    tree.most = shelf.most;
     let tracks = Tracks::of(now);
     let mut reached = BTreeSet::new();
     if let Ok(Some(mixer)) = &doc.mixer {
@@ -251,9 +257,83 @@ pub(super) fn rewrite(
     }
     refused.extend(stranded(before, now, &reached));
     names::rename(&mut tree, doc, homes, before, &tracks)?;
-    clips::relay(&mut tree, doc, lanes, clock, before, &tracks)?;
+    let changes = Changes::between(lanes, before, &tracks);
+    let units = changes.units();
+    let mut new = changes.recordings(&units, before);
+    let attempt = |units: &[Unit], new: &BTreeMap<PathBuf, New>| -> Result<Round> {
+        let mut trial = tree.clone();
+        let room = trial.room().unwrap_or(0);
+        let (added, files) = recordings::add(&mut trial, doc, new, shelf, room);
+        // The new rows count like those that were there.
+        let longer = match added.is_empty() {
+            true => None,
+            false => Some(document::Document::decode(&trial.write()?)?),
+        };
+        let doc = longer.as_ref().unwrap_or(doc);
+        let from = (lanes, before);
+        let mut written = clips::relay(&mut trial, doc, from, clock, &changes, units, &added)?;
+        written.short |= files.iter().any(|f| f.1 == recordings::LARGE);
+        Ok(Round {
+            tree: trial,
+            files,
+            written,
+        })
+    };
+    // A recording has no place in the list if its track cannot be written. Only
+    // the last round counts, as one that goes can make way for another of the
+    // same name.
+    let last = loop {
+        let round = attempt(&units, &new)?;
+        if round.written.short {
+            break fit(units, |units| {
+                attempt(units, &changes.recordings(units, before))
+            })?;
+        }
+        if round.written.unused.is_empty() {
+            break round;
+        }
+        new.retain(|media, _| !round.written.unused.contains(media));
+    };
+    tree = last.tree;
+    let files = last.files;
+    refused.extend(
+        files
+            .into_iter()
+            .map(|(media, what)| Lost::file(media, what)),
+    );
     markers::write(&mut tree, clock, before, now);
     Ok((tree.write()?, refused))
+}
+/// The document after one attempt.
+struct Round {
+    tree: Document,
+    files: recordings::Refused,
+    written: Written,
+}
+/// Takes in tracks as long as there is room. A group of them comes in if all of
+/// it is written next to those that are in already, and is split otherwise. So
+/// only tracks stay out that cannot be written next to those.
+fn fit(units: Vec<Unit>, attempt: impl Fn(&[Unit]) -> Result<Round>) -> Result<Round> {
+    let mut taken = Vec::new();
+    let mut best = attempt(&taken)?;
+    let mut files = Vec::new();
+    let mut groups = vec![units];
+    while let Some(mut group) = groups.pop() {
+        let all = [&taken[..], &group].concat();
+        let round = attempt(&all)?;
+        if all.iter().all(|unit| round.written.units.contains(unit)) {
+            (taken, best) = (all, round);
+        } else if group.len() > 1 {
+            let rest = group.split_off(group.len().div_ceil(2));
+            groups.extend([rest, group]);
+        } else {
+            files.extend(round.files);
+        }
+    }
+    files.sort();
+    files.dedup();
+    best.files = files;
+    Ok(best)
 }
 fn faders(
     tree: &mut Document,
@@ -349,12 +429,23 @@ fn same_clips(a: &[Clip], b: &[Clip]) -> bool {
 pub(super) struct Lost {
     /// The track, or None for the session.
     track: Option<(Option<u64>, String)>,
+    /// The recording, if this is about one.
+    pub file: Option<PathBuf>,
     what: &'static str,
 }
 impl Lost {
     fn of(track: &Track, what: &'static str) -> Self {
         Self {
             track: Some((track.origin, track.name.clone())),
+            file: None,
+            what,
+        }
+    }
+    fn file(media: PathBuf, what: &'static str) -> Self {
+        let name = media.file_name().unwrap_or_default();
+        Self {
+            track: Some((None, name.to_string_lossy().into_owned())),
+            file: Some(media),
             what,
         }
     }
@@ -367,7 +458,11 @@ impl Lost {
 }
 impl From<&'static str> for Lost {
     fn from(what: &'static str) -> Self {
-        Self { track: None, what }
+        Self {
+            track: None,
+            file: None,
+            what,
+        }
     }
 }
 impl std::fmt::Display for Lost {

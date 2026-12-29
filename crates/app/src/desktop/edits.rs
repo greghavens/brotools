@@ -644,6 +644,7 @@ impl Studio {
                 Command::Strip(..) => "No silence to strip in the selection",
                 Command::Front(_) => "The clip overlaps no other",
                 Command::Clock(..) => "Nothing to change",
+                Command::Special(special::Special::Merge) => "Nothing to merge here",
                 Command::Special(_) => "No automation to change in the selection",
                 _ => "Nothing to change in the selection",
             }

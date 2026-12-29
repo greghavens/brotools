@@ -8,6 +8,7 @@ mod markers;
 mod mixer;
 mod names;
 pub(crate) mod original;
+mod recordings;
 mod save;
 mod settings;
 #[cfg(test)]
@@ -427,17 +428,36 @@ impl Sources<'_> {
                 target
             }
             Place::Keep(project) => {
-                let file = from
-                    .canonicalize()
-                    .map_err(|e| super::source_error(&from, e))?;
-                let home = project.parent().unwrap_or(Path::new("")).canonicalize();
-                home.ok()
-                    .and_then(|home| file.strip_prefix(home).ok().map(Path::to_owned))
-                    .unwrap_or(file)
+                kept(project, &from).map_err(|e| super::source_error(&from, e))?
             }
         };
         self.mapped.insert(index, target.clone());
         Ok(target)
+    }
+}
+
+/// How a session names a recording that stays where it is.
+fn kept(project: &Path, file: &Path) -> std::io::Result<PathBuf> {
+    let file = file.canonicalize()?;
+    let home = project.parent().unwrap_or(Path::new("")).canonicalize();
+    let inside = home.ok().and_then(|home| {
+        let inside = file.strip_prefix(home).ok()?;
+        Some(inside.to_owned())
+    });
+    Ok(inside.unwrap_or(file))
+}
+/// Gives recordings the paths that opening the session again will. Those that
+/// are not there keep theirs.
+fn settle_paths(session: &mut Session, project: &Path) {
+    let home = project.parent().unwrap_or(Path::new(""));
+    let mut known = HashMap::new();
+    let clips = session.tracks.iter_mut().flat_map(|t| &mut t.clips);
+    for (media, _) in clips.flat_map(|c| c.files_mut()) {
+        let path = known.entry(media.clone()).or_insert_with(|| {
+            let found = kept(project, &home.join(&*media));
+            found.unwrap_or_else(|_| media.clone())
+        });
+        media.clone_from(path);
     }
 }
 
@@ -977,6 +997,22 @@ pub(super) enum Before<'a> {
     Known(&'a Session),
     File(&'a [u8]),
 }
+pub(super) struct Earlier<'a> {
+    pub last: Before<'a>,
+    /// The file as that save left it.
+    pub disk: Option<&'a [u8]>,
+    /// Bytes the document may take.
+    pub most: usize,
+}
+impl<'a> From<Before<'a>> for Earlier<'a> {
+    fn from(last: Before<'a>) -> Self {
+        Self {
+            last,
+            disk: None,
+            most: container::MAX_BYTES as usize,
+        }
+    }
+}
 /// The document `raw` with the edits in `now`, and any it could not take.
 pub(super) fn save(
     raw: &[u8],
@@ -984,8 +1020,9 @@ pub(super) fn save(
     chosen: bool,
     project: &Path,
     now: &Session,
-    last: Before,
+    earlier: Earlier,
 ) -> Result<original::Rewritten> {
+    let Earlier { last, disk, most } = earlier;
     let read = |raw: &[u8]| -> Result<(Document, Assembled)> {
         let doc = Document::decode(raw)?;
         let out = assemble(&doc, folder, chosen, Place::Keep(project))?;
@@ -997,17 +1034,26 @@ pub(super) fn save(
     let whole = now.whole_tracks(&before.session);
     let mut now = now.part_sides(&before.session);
     save::follow(&mut now, &before.session);
+    settle_paths(&mut now, project);
     let now = &now;
     let clock = Clock::new(doc.rate, &doc.tempos);
     let from = (&before.homes, before.lanes.as_slice());
+    let shelf = recordings::Shelf {
+        home: project.parent().unwrap_or(Path::new("")),
+        local: local_audio(folder)?,
+        times: disk.map_or(Ok(Default::default()), recordings::times)?,
+        most,
+    };
     let write = |now: &Session| -> Result<(Vec<u8>, Session, Vec<save::Lost>)> {
-        let (bytes, refused) = save::rewrite(raw, &doc, &clock, from, &before.session, now)?;
+        let (bytes, mut refused) =
+            save::rewrite(raw, &doc, &clock, from, &before.session, now, &shelf)?;
         let mut reopened = read(&bytes)?.1.session;
         recognize(&mut reopened, &before.session, project)?;
+        unnamed(&mut refused, &reopened);
         save::settle(&mut reopened, now, &before.session, &refused);
         Ok((bytes, reopened, refused))
     };
-    let (mut bytes, mut parted, refused) = write(now)?;
+    let (mut bytes, mut parted, mut refused) = write(now)?;
     let mut lost = save::with_refused(save::unwritten(now, &parted, &before.session), &refused);
     let mut undone = vec![];
     let held;
@@ -1025,6 +1071,12 @@ pub(super) fn save(
     if let Some(last) = last {
         let again;
         (bytes, parted, again) = write(&save::fall_back(now, last, &lost))?;
+        // Recordings of the earlier save can be gone by now.
+        let files = again
+            .iter()
+            .filter(|l| l.file.is_some() && !refused.contains(l));
+        refused.extend(files.cloned().collect::<Vec<_>>());
+        unnamed(&mut refused, &parted);
         lost = save::with_refused(save::unwritten(now, &parted, &before.session), &refused);
         undone = save::with_refused(save::unwritten(last, &parted, &before.session), &again);
     }
@@ -1036,6 +1088,14 @@ pub(super) fn save(
         reopened,
         parted,
     })
+}
+/// Some recordings were only refused next to others that are not written now.
+/// Those that are in the session are not named as lost.
+fn unnamed(refused: &mut Vec<save::Lost>, session: &Session) {
+    let clips = session.tracks.iter().flat_map(|t| &t.clips);
+    let there = clips.flat_map(|c| c.files()).map(|f| f.0);
+    let there = there.collect::<BTreeSet<_>>();
+    refused.retain(|l| l.file.as_deref().is_none_or(|f| !there.contains(f)));
 }
 /// Gives recordings the identities that were just found for the same files.
 fn recognize(session: &mut Session, known: &Session, project: &Path) -> Result<()> {
