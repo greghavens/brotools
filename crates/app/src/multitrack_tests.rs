@@ -939,29 +939,53 @@ fn audio_is_kept_when_playback_cannot_start() -> Result<()> {
 
 #[test]
 fn a_lost_output_ends_an_overdub_as_partial() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (_, player) = backing(dir.path(), 48000, 40000)?;
-    let mut rig = Rig::new(2, 48000, 128);
-    let armed = arm(dir.path(), &[Inputs::Mono(0)]);
-    let (take, mut capture, mut renderer) = duplex(&armed, &rig, player, 0, None)?;
-    for _ in 0..80 {
-        rig.step(&mut capture, Some(&mut renderer));
+    // A bad block may come as well, just before that or behind it.
+    for bad in [None, Some(false), Some(true)] {
+        let dir = tempfile::tempdir()?;
+        let (_, player) = backing(dir.path(), 48000, 40000)?;
+        let mut rig = Rig::new(2, 48000, 128);
+        let armed = arm(dir.path(), &[Inputs::Mono(0)]);
+        let (take, mut capture, mut renderer) = duplex(&armed, &rig, player, 0, None)?;
+        for _ in 0..80 {
+            rig.step(&mut capture, Some(&mut renderer));
+        }
+        let lost = rig.now;
+        let clock = take.shared.clock.clone().unwrap();
+        // The writer learns of nothing until both have happened.
+        take.shared.hold(bad.is_some());
+        let since = Instant::now();
+        while bad.is_some() && !take.shared.waits.load(Acquire) {
+            assert!(since.elapsed() < Duration::from_secs(20));
+            thread::sleep(Duration::from_millis(1));
+        }
+        if bad == Some(false) {
+            push(&mut capture, &[0.; 3]);
+        }
+        clock.lose(rig.epoch + rig.time(lost));
+        if bad == Some(true) {
+            push(&mut capture, &[0.; 3]);
+        }
+        take.shared.hold(false);
+        while !take.failed() {
+            assert!(rig.now < 40000);
+            rig.step(&mut capture, None);
+            thread::sleep(Duration::from_micros(200));
+        }
+        let take = takes(take.finish()).remove(0);
+        let first = bad == Some(false);
+        let wanted = if first { "incomplete block" } else { OUTPUT };
+        assert!(
+            take.partial && take.cause.contains(wanted),
+            "{}",
+            take.cause
+        );
+        let placed = take.placements(samples(&take.path).len() as u64);
+        assert_eq!(placed[0].frames, take.kept);
+        if bad.is_none() {
+            // Playback was heard `late` frames after each block was asked for.
+            assert_eq!(take.kept, (lost - rig.late[1]) as u64);
+        }
     }
-    let lost = rig.now;
-    let clock = take.shared.clock.clone().unwrap();
-    clock.lose(rig.epoch + rig.time(lost));
-    while !take.failed() {
-        assert!(rig.now < 40000);
-        rig.step(&mut capture, None);
-        thread::sleep(Duration::from_micros(200));
-    }
-    let take = takes(take.finish()).remove(0);
-    assert!(take.partial && take.notices.contains("playback device failed"));
-    // That says it already.
-    assert_eq!((take.cause, take.kept), ("", (lost - rig.late[1]) as u64));
-    let placed = take.placements(samples(&take.path).len() as u64);
-    // Playback was heard `late` frames after each block was asked for.
-    assert_eq!(placed[0].frames, (lost - rig.late[1]) as u64);
     Ok(())
 }
 
@@ -1042,7 +1066,10 @@ fn drifted(ppm: f64, passes: Option<Passes>, gap: Option<u32>) -> Result<()> {
             playback: zero + Duration::from_millis(10),
         };
         let now = Duration::from_secs_f64(from / 48000.);
-        renderer.render(&mut out, [2, 0], time, epoch + now);
+        // The input has a little more to tell after the last block played.
+        if n < 1190 {
+            renderer.render(&mut out, [2, 0], time, epoch + now);
+        }
         thread::sleep(Duration::from_micros(200));
         // In real time the writer keeps the queue near empty, and sets the end
         // long before capture gets there. It may have hardly run yet here.
@@ -2090,10 +2117,11 @@ fn both_files_of_a_drifting_take_are_corrected_alike() -> Result<()> {
     let (take, mut capture) = Multitrack::prepare(&armed, 2, 48000, 90_000, None, link)?;
     let epoch = Instant::now() + Duration::from_secs(1);
     let data = [0.25, 0.5].repeat(480);
-    for n in 0..1100u64 {
+    for n in 0..1110u64 {
         let at = epoch + Duration::from_secs_f64((n * 480) as f64 / 48048.);
         capture.push(&data, at, Duration::ZERO);
-        if n >= 100 {
+        // The input has a little more to tell after the last block played.
+        if (100..1100).contains(&n) {
             clock.playing(480, epoch + Duration::from_millis(n * 10), Duration::ZERO);
         }
         thread::sleep(Duration::from_micros(100));
