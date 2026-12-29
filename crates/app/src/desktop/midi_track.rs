@@ -57,7 +57,7 @@ impl Strip<'_> {
             },
             shape: self.shape,
             snap: gridded.then_some(&nearest),
-            line: &|tick| after(self.grid, tick, self.bars, rate),
+            line: &|tick| after(self.grid, tick, self.score, self.bars, rate),
             length: Value::new(4),
             velocity: 80,
         };
@@ -139,7 +139,7 @@ fn value(grid: Grid) -> Value {
 }
 /// The first tick behind a place that a line of the Edit window's grid falls
 /// on. Its lines run through every bar, as `Score::snap` has them.
-fn after(grid: Grid, tick: u64, bars: &Bars, rate: u32) -> u64 {
+fn after(grid: Grid, tick: u64, score: &Score, bars: &Bars, rate: u32) -> u64 {
     let parts = match grid {
         Grid::Slip | Grid::Quarter => 1,
         Grid::Eighth => 2,
@@ -165,8 +165,13 @@ fn after(grid: Grid, tick: u64, bars: &Bars, rate: u32) -> u64 {
     let mut count = u128::from(tick) * parts / ppq;
     loop {
         let there = (count * ppq * 2 + parts) / (parts * 2);
-        let there = u64::try_from(there).unwrap_or(u64::MAX);
-        if there > tick || there == u64::MAX {
+        let Ok(there) = u64::try_from(there) else {
+            return u64::MAX;
+        };
+        // A stroke begins on a tick that was found by way of its sample, so
+        // the lines behind it are found the same way.
+        let there = bars.tick(score.snap(bars.frame(there), rate, grid));
+        if there > tick {
             return there;
         }
         count += 1;
@@ -296,5 +301,36 @@ impl Studio {
         let tracks = self.doc.iter().flat_map(|d| d.tracks.iter().enumerate());
         let own = tracks.filter(|(_, t)| t.midi.is_some());
         own.map(|(i, _)| i).collect()
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brotools_engine::midi::Event;
+    use std::sync::Arc;
+
+    #[test]
+    fn a_row_goes_on_from_the_tick_its_first_note_was_given() {
+        let mut studio = Studio::default();
+        studio.add_midi(None).unwrap();
+        let mut doc = studio.doc.take().unwrap();
+        doc.sample_rate = 48_000;
+        let song = doc.tracks[0].midi.as_mut().unwrap();
+        song.ppq = 481;
+        // 666,667 microseconds put the first eighth between two ticks.
+        let tempo = Event {
+            tick: 0,
+            status: 0xff,
+            meta: Some(0x51),
+            data: vec![0x0a, 0x2c, 0x2b],
+        };
+        Arc::make_mut(&mut song.events).insert(0, tempo);
+        let score = Score::compile(&doc).unwrap();
+        let bars = Bars::new(&doc, &score);
+        let grid = Grid::Eighth;
+        let first = bars.tick(score.snap(bars.frame(241), 48_000, grid));
+        assert_eq!(first, 240);
+        assert_eq!(after(grid, 0, &score, &bars, 48_000), first);
+        assert_eq!(after(grid, first, &score, &bars, 48_000), 481);
     }
 }
