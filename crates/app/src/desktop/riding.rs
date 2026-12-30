@@ -1482,9 +1482,11 @@ impl Studio {
         let moves = |t: &Track| {
             let sends = &t.routing.sends;
             let own = !t.gain_points.is_empty() || !t.pan_points.is_empty();
-            own || sends
-                .iter()
-                .any(|s| !s.gain_points.is_empty() || !s.pan_points.is_empty())
+            let plugins = t.inserts.iter().any(|i| i.is_ridden());
+            own || plugins
+                || sends
+                    .iter()
+                    .any(|s| !s.gain_points.is_empty() || !s.pan_points.is_empty())
         };
         let mut pairs = before.tracks.iter().zip(&next.tracks);
         let heard = pairs.any(|(a, b)| a.is_automation_off() != b.is_automation_off() && moves(a));
@@ -1534,6 +1536,9 @@ fn new(track: usize, what: What, level: At, at: u64) -> Hold {
     }
 }
 
+#[cfg(test)]
+#[path = "moving_tests.rs"]
+mod moving;
 #[cfg(test)]
 #[path = "pan_tests.rs"]
 mod pans;
