@@ -38,6 +38,10 @@ pub(super) struct Inputs {
     /// Where the choice is kept.
     file: Option<PathBuf>,
     pub take: keytake::KeyTake,
+    /// Leads what is played to the tracks that are heard live.
+    pub thru: thru::Thru,
+    /// MIDI Thru was switched off.
+    pub thru_off: bool,
 }
 impl Inputs {
     /// The names of the keyboards that are switched on.
@@ -49,7 +53,9 @@ impl Inputs {
     }
     fn keys(&mut self, ctx: &egui::Context) -> &mut Keyboards {
         let ctx = ctx.clone();
-        let new = || Keyboards::new(MidiKeys, move || ctx.request_repaint());
+        let thru = self.thru.clone();
+        let tap = Arc::new(move |port: &Arc<str>, bytes| thru.play(port, bytes));
+        let new = || Keyboards::tapped(MidiKeys, move || ctx.request_repaint(), tap);
         self.keys.get_or_insert_with(new)
     }
     /// Opens the keyboards chosen before, without those `used` elsewhere now.
