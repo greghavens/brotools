@@ -37,6 +37,25 @@ impl Transition {
     }
 }
 
+/// The same for the outputs of a player beside the master, one for each.
+#[derive(Default)]
+pub(crate) struct Beside(Vec<Transition>);
+impl Beside {
+    /// Has the player keep them for blocks of up to `most` frames.
+    pub fn new(player: &mut brotools_engine::Player, most: usize) -> Self {
+        player.open_outputs(most);
+        Self(player.placed().map(|_| Transition::default()).collect())
+    }
+    pub fn restart(&mut self, rate: u32) {
+        self.0.iter_mut().for_each(|t| t.restart(rate));
+    }
+    pub fn apply(&mut self, player: &mut brotools_engine::Player) {
+        for (own, frames) in self.0.iter_mut().zip(player.placed_mut()) {
+            own.apply(frames);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
