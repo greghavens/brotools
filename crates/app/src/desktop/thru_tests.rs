@@ -915,3 +915,63 @@ fn a_key_is_heard_at_once_while_another_track_leaves() -> Result<()> {
     assert!(run(false)? == run(true)?);
     Ok(())
 }
+#[test]
+fn a_track_that_waits_for_none_follows_its_controls_meanwhile() -> Result<()> {
+    use brotools_engine::plugins::{Insert, spec};
+    // Others wait for room, or their strips cannot be made at all.
+    for fails in [false, true] {
+        let mut keys = Keys::new()?;
+        let other = second(&mut keys, vec![]);
+        let doc = keys.room.studio.doc.as_mut().unwrap();
+        doc.tracks[keys.synth].inserts = vec![Insert::new("trim")];
+        keys.room.studio.ears.stale();
+        keys.room.press(other, arm::Press::Record);
+        keys.room.step(FADED);
+        keys.play([0x90, 60, 100]);
+        keys.room.step(FADED);
+        let loud = |k: &mut Keys| {
+            k.room.stall(20);
+            let out = (0..20).flat_map(|_| k.room.stall(1)).collect::<Vec<_>>();
+            out.iter().fold(0f32, |m, x| m.max(x.abs()))
+        };
+        let full = loud(&mut keys);
+        assert!(full > 0.01);
+        let changes = if fails { vec!["gone"] } else { vec!["trim"; 3] };
+        for name in changes {
+            let doc = keys.room.studio.doc.as_mut().unwrap();
+            doc.tracks[other].inserts.push(Insert::new(name));
+            keys.room.studio.ears.stale();
+            keys.room.studio.poll_playback(&keys.room.ctx.clone());
+        }
+        let sound = |k: &Keys| k.room.studio.ears.sound.as_ref().unwrap().stale;
+        assert!(sound(&keys));
+        assert_eq!(keys.room.studio.ears.unmade.is_some(), fails);
+        // Its plug-in, its mute and its meter, while the note is held.
+        let gain = spec("trim").unwrap().params.iter().find(|p| p.id == "gain");
+        for db in [-20., 0.] {
+            let doc = keys.room.studio.doc.as_mut().unwrap();
+            doc.tracks[keys.synth].inserts[0].set(gain.unwrap(), db);
+            keys.room.studio.update_inserts();
+            assert_eq!(loud(&mut keys) < full * 0.5, db < 0., "{fails} {db}");
+        }
+        for mute in [true, false] {
+            let doc = keys.room.studio.doc.as_mut().unwrap();
+            doc.tracks[keys.synth].mute = mute;
+            keys.room.studio.mix();
+            assert_eq!(loud(&mut keys) == 0., mute, "{fails}");
+        }
+        assert!(sound(&keys));
+        // It goes on once the others are there, or have been mended.
+        if fails {
+            let doc = keys.room.studio.doc.as_mut().unwrap();
+            doc.tracks[other].inserts.clear();
+            keys.room.studio.ears.stale();
+        }
+        keys.room.step(FADED);
+        assert!(!sound(&keys) && keys.sounds());
+        assert!(keys.room.level(keys.synth)[0][0] > 0.);
+        keys.play([0x80, 60, 0]);
+        assert!(keys.silent());
+    }
+    Ok(())
+}
