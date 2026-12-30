@@ -32,118 +32,165 @@ pub enum PointEdit {
 const GONE: &str = "this automation point is gone";
 const WRONG: &str = "this automation cannot be edited";
 
-/// What a control allows and how it is trimmed.
-struct Rule<'a> {
-    fits: &'a dyn Fn(f32) -> bool,
-    trim: &'a dyn Fn(f32) -> f32,
+const THERE: &str = "there is an automation point here already";
+const THERE_TOO: &str = "another track of the group has a point here already";
+const SHUT: &str = "the fader is all the way down, raise it to edit its automation";
+const LOUD: &str = "without this point it could not be as loud as it is";
+const NO_SHARE: &str =
+    "a level that is all the way down cannot take its group along, suspend the group to raise it";
+/// So quiet that no share of it tells how far the others go.
+const FLOOR: f32 = 1e-6;
+/// A little over is only what a division left.
+const OVER: f32 = 1. + 1e-6;
+
+/// Which points an edit touches. All others stay as they are, to the last digit.
+#[derive(Clone, Debug)]
+enum Place {
+    Add(u64),
+    Move(u64, u64),
+    Remove(u64),
+    Trim(Range<u64>, bool),
 }
-/// `still` is where the control is without any points.
-fn edited(line: &[Held], still: f32, edit: &PointEdit, rule: &Rule) -> Result<Vec<Held>> {
-    let mut out = line.to_vec();
-    let value = |line: &[Held], frame| match line.is_empty() {
+/// What becomes of the values of these points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Turn {
+    Same,
+    /// The level or the place of the whole control.
+    To(f32),
+    /// A level this many times, a pan this much further.
+    By(f32),
+}
+impl PointEdit {
+    fn parts(&self) -> (Place, Turn) {
+        match *self {
+            Self::Add { frame, at } => (Place::Add(frame), at.map_or(Turn::Same, Turn::To)),
+            Self::Move { from, to, at } => (Place::Move(from, to), Turn::To(at)),
+            Self::Remove { frame } => (Place::Remove(frame), Turn::Same),
+            Self::Trim {
+                ref range,
+                by,
+                anchors,
+            } => (Place::Trim(range.clone(), anchors), Turn::By(by)),
+        }
+    }
+}
+fn find(line: &[Held], frame: u64) -> std::result::Result<usize, usize> {
+    line.binary_search_by_key(&frame, |p| p.0.0)
+}
+/// The value here. `still` is where the control is without any points.
+fn value(line: &[Held], still: f32, frame: u64) -> f32 {
+    match line.is_empty() {
         true => still,
         false => on_side(line, frame),
-    };
-    let find = |line: &[Held], frame| line.binary_search_by_key(&frame, |p| p.0.0);
-    let put = |line: &mut Vec<Held>, frame, at: Option<f32>| {
-        let own = [at.unwrap_or_else(|| value(line, frame)); 2];
-        match find(line, frame) {
-            Ok(n) => line[n].0.1 = own,
-            // Between two points it goes on as it was, held or not.
-            Err(n) => {
-                let held = n.checked_sub(1).is_some_and(|n| line[n].1);
-                line.insert(n, ((frame, own), held));
+    }
+}
+/// Puts a point on the curve, unless one is here.
+fn put(line: &mut Vec<Held>, still: f32, frame: u64) {
+    if let Err(n) = find(line, frame) {
+        let own = [value(line, still, frame); 2];
+        // Between two points it goes on as it was, held or not.
+        let held = n.checked_sub(1).is_some_and(|n| line[n].1);
+        line.insert(n, ((frame, own), held));
+    }
+}
+/// How far a point can go to both sides without meeting another one.
+fn room(frames: &[u64], n: usize) -> (u64, u64) {
+    let low = n.checked_sub(1).map_or(0, |n| frames[n] + 1);
+    (low, frames.get(n + 1).map_or(u64::MAX, |f| f - 1))
+}
+fn edited(line: &[Held], still: f32, place: &Place, new: &dyn Fn(f32) -> f32) -> Result<Vec<Held>> {
+    let mut out = line.to_vec();
+    match *place {
+        Place::Add(frame) => {
+            if find(&out, frame).is_ok() {
+                return Err(THERE.into());
             }
+            put(&mut out, still, frame);
+            let n = find(&out, frame).map_err(|_| GONE)?;
+            out[n].0.1 = [new(out[n].0.1[0]); 2];
         }
-    };
-    match *edit {
-        PointEdit::Add { frame, at } => {
-            if !at.is_none_or(rule.fits) {
-                return Err(WRONG.into());
-            }
-            put(&mut out, frame, at);
-        }
-        PointEdit::Move { from, to, at } => {
+        Place::Move(from, to) => {
             let n = find(&out, from).map_err(|_| GONE)?;
-            if !(rule.fits)(at) {
-                return Err(WRONG.into());
-            }
-            let low = n.checked_sub(1).map_or(0, |n| out[n].0.0 + 1);
-            let high = out.get(n + 1).map_or(u64::MAX, |p| p.0.0 - 1);
-            out[n].0 = (to.clamp(low, high), [at; 2]);
+            let frames = out.iter().map(|p| p.0.0).collect::<Vec<_>>();
+            let (low, high) = room(&frames, n);
+            out[n].0 = (to.clamp(low, high), [new(out[n].0.1[0]); 2]);
         }
-        PointEdit::Remove { frame } => {
+        Place::Remove(frame) => {
             out.remove(find(&out, frame).map_err(|_| GONE)?);
         }
-        PointEdit::Trim {
-            ref range,
-            by,
-            anchors,
-        } => {
-            if !by.is_finite() || range.is_empty() {
+        Place::Trim(ref range, anchors) => {
+            if range.is_empty() {
                 return Err(WRONG.into());
             }
             if anchors {
                 // Only the last frame ahead and the first one behind.
                 if let Some(before) = range.start.checked_sub(1) {
-                    put(&mut out, before, None);
+                    put(&mut out, still, before);
                 }
-                put(&mut out, range.start, None);
-                put(&mut out, range.end, None);
-                put(&mut out, range.end - 1, None);
+                for frame in [range.start, range.end, range.end - 1] {
+                    put(&mut out, still, frame);
+                }
             }
             for ((_, at), _) in out.iter_mut().filter(|p| range.contains(&p.0.0)) {
-                *at = [(rule.trim)(at[0]); 2];
+                *at = [new(at[0]); 2];
             }
         }
     }
     Ok(out)
 }
 /// Changes the points of a volume.
-pub fn edit_volume((own, old): &Volume, edit: &PointEdit) -> Result<Volume> {
+pub fn edit_volume(old: &Volume, edit: &PointEdit) -> Result<Volume> {
+    let (place, turn) = edit.parts();
+    turn_volume(old, &place, turn)
+}
+fn turn_volume((own, old): &Volume, place: &Place, turn: Turn) -> Result<Volume> {
     let line = |p: &GainPoint| ((p.frame, [p.gain; 2]), p.step);
     let line = old.iter().map(line).collect::<Vec<_>>();
-    // The points multiply the fader. All the way down it leaves nothing to
-    // multiply, so then they have the levels.
-    let silent = *own <= 0.;
-    let own = if silent { 1. } else { *own };
-    let line = line
-        .into_iter()
-        .map(|((frame, at), step)| ((frame, if silent { [0.; 2] } else { at }), step))
-        .collect::<Vec<_>>();
-    let still = if silent { 0. } else { 1. };
-    let edit = match edit.clone() {
-        PointEdit::Add { frame, at } => PointEdit::Add {
-            frame,
-            at: at.map(|at| at / own),
-        },
-        PointEdit::Move { from, to, at } => PointEdit::Move {
-            from,
-            to,
-            at: at / own,
-        },
-        other => other,
-    };
-    let by = match edit {
-        PointEdit::Trim { by, .. } if by < 0. => return Err(WRONG.into()),
-        PointEdit::Trim { by, .. } => by,
-        _ => 1.,
-    };
-    // A little over is only what the division left.
-    let most = MAX_GAIN / own;
-    let out = edited(
-        &line,
-        still,
-        &edit,
-        &Rule {
-            fits: &|at| (0.0..=most * (1. + 1e-6)).contains(&at),
+    let mut own = *own;
+    // The points multiply the fader, also while it is all the way down. Then
+    // they are kept for when it comes up again.
+    let still = 1.;
+    let most = if own > 0. { MAX_GAIN / own } else { MAX_GAIN };
+    let new: Box<dyn Fn(f32) -> f32> = match turn {
+        Turn::Same => Box::new(|at| at),
+        Turn::To(goal) => {
+            let peak = line.iter().map(|p| p.0.1[0] * own).fold(MAX_GAIN, f32::max);
+            if !(0.0..=peak * OVER).contains(&goal) {
+                return Err(WRONG.into());
+            }
+            let now = match *place {
+                Place::Add(frame) | Place::Move(frame, _) => own * value(&line, still, frame),
+                _ => return Err(WRONG.into()),
+            };
+            if goal == now {
+                Box::new(|at| at)
+            } else if own > 0. {
+                Box::new(move |_| goal / own)
+            } else {
+                let touched = |p: &&Held| !matches!(*place, Place::Move(from, _) if from == p.0.0);
+                if line.iter().filter(touched).any(|p| p.0.1[0] > 0.) {
+                    return Err(SHUT.into());
+                }
+                // Nothing is lost if the fader goes up and the points stay down.
+                own = 1.;
+                Box::new(move |_| goal)
+            }
+        }
+        Turn::By(by) => {
+            if !(0.0..f32::INFINITY).contains(&by) {
+                return Err(WRONG.into());
+            }
             // One that is louder already is not pulled down by a push up.
-            trim: &|at| (at * by).min(most.max(at)),
-        },
-    )?;
+            Box::new(move |at| (at * by).min(most.max(at)))
+        }
+    };
+    let out = edited(&line, still, place, &new)?;
     if out.is_empty() {
-        let last = line.first().map_or(still, |p| p.0.1[0]);
-        return Ok(((own * last).min(MAX_GAIN), Points::default()));
+        let last = own * line.first().map_or(still, |p| p.0.1[0]);
+        if last > MAX_GAIN * OVER {
+            return Err(LOUD.into());
+        }
+        return Ok((last.min(MAX_GAIN), Points::default()));
     }
     let peak = out.iter().map(|p| p.0.1[0]).fold(0., f32::max);
     let share = (peak / MAX_GAIN).max(1.);
@@ -159,6 +206,10 @@ pub fn edit_volume((own, old): &Volume, edit: &PointEdit) -> Result<Volume> {
 }
 /// Changes the points of one side of a pan. The other side stays where it is.
 pub fn edit_pan(path: &Path, side: PanSide, edit: &PointEdit) -> Result<Path> {
+    let (place, turn) = edit.parts();
+    turn_pan(path, side, &place, turn)
+}
+fn turn_pan(path: &Path, side: PanSide, place: &Place, turn: Turn) -> Result<Path> {
     let (own, points) = path;
     let still = side.of(*own).filter(|_| own.valid()).ok_or(WRONG)?;
     if !valid_pans(points, Some(*own)) {
@@ -168,33 +219,40 @@ pub fn edit_pan(path: &Path, side: PanSide, edit: &PointEdit) -> Result<Path> {
         true => Vec::new(),
         false => one_side(path, side).ok_or(WRONG)?,
     };
-    let by = match *edit {
-        PointEdit::Trim { by, .. } => by,
-        _ => 0.,
+    let new = |at: f32| match turn {
+        Turn::Same => at,
+        Turn::To(goal) => goal,
+        Turn::By(by) => (at + by).clamp(-1., 1.),
     };
-    let rule = Rule {
-        fits: &|at| (-1.0..=1.).contains(&at),
-        trim: &|at| (at + by).clamp(-1., 1.),
+    let fits = match turn {
+        Turn::Same => true,
+        Turn::To(goal) => (-1.0..=1.).contains(&goal),
+        Turn::By(by) => by.is_finite(),
     };
-    let mut out = edited(&line, still, edit, &rule)?;
+    if !fits {
+        return Err(WRONG.into());
+    }
+    let mut out = edited(&line, still, place, &new)?;
     let bare = out.is_empty();
+    // A side that stands still has one point, and what comes behind it later
+    // does not begin with a jump.
     if bare {
         let last = line.first().map_or(still, |p| p.0.1[0]);
-        out.push(((0, [last; 2]), true));
+        out.push(((0, [last; 2]), false));
     }
     let mut other = match points.is_empty() {
         // It has no point of its own, so it takes part in the first new one.
         true => side
             .other()
             .of(*own)
-            .map(|at| vec![((out[0].0.0, [at; 2]), true)]),
+            .map(|at| vec![((out[0].0.0, [at; 2]), false)]),
         false => one_side(path, side.other()),
     };
     // Both sides have a point where one of them needs it. The one that went away
     // here goes there as well, if it changes nothing there.
-    if let PointEdit::Move { from: gone, .. } | PointEdit::Remove { frame: gone } = *edit
+    if let Place::Move(gone, _) | Place::Remove(gone) = *place
         && let Some(other) = &mut other
-        && let Ok(n) = other.binary_search_by_key(&gone, |p| p.0.0)
+        && let Ok(n) = find(other, gone)
         && is_spare(other, n)
     {
         other.remove(n);
@@ -226,58 +284,77 @@ fn is_spare(line: &[Held], n: usize) -> bool {
 impl Session {
     /// Changes the points of a control on a track, and those of the others in
     /// relation to it: a level by the same share, a pan by the same way. Only a
-    /// point at the same place goes away or moves in time with it.
+    /// point at the same place goes away or moves in time with it, and no
+    /// further than all of them can. A track without the control or the point
+    /// takes no part, as in a mix group. Returns how many did not. If one of the
+    /// others cannot go along, nothing changes at all.
     pub fn edit_points(
         &mut self,
         track: usize,
         others: &BTreeSet<usize>,
         control: Control,
         edit: &PointEdit,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let lead = self.tracks.get(track).ok_or("unknown track")?;
         let old = Own::of(lead, control).ok_or("this track has no such control")?;
-        let new = old.edited(edit)?;
-        // What each frame of the lead stood at, and stands at now.
-        let turn = |at: f32, was: f32, now: f32| match control.attribute() {
-            Attribute::Volume | Attribute::SendLevel(_) if was == now => at,
-            Attribute::Volume | Attribute::SendLevel(_) if now == 0. => 0.,
-            Attribute::Volume | Attribute::SendLevel(_) => {
-                (at.max(FLOOR) * (now / was.max(FLOOR))).min(MAX_GAIN)
-            }
-            _ => (at + now - was).clamp(-1., 1.),
-        };
-        let mut done = vec![(track, new)];
+        let (mut place, turn) = edit.parts();
+        let mut apart = 0;
+        let mut group = Vec::new();
         for &i in others.iter().filter(|&&i| i != track) {
-            let Some(own) = self.tracks.get(i).and_then(|t| Own::of(t, control)) else {
-                continue;
-            };
-            let edit = match *edit {
-                PointEdit::Add { frame, at } => PointEdit::Add {
-                    frame,
-                    at: at.map(|at| turn(own.at(frame), old.at(frame), at)),
-                },
-                PointEdit::Move { from, .. } | PointEdit::Remove { frame: from }
-                    if !own.has(from) =>
-                {
+            let own = self.tracks.get(i).and_then(|t| Own::of(t, control));
+            match own.filter(|own| match place {
+                Place::Move(from, _) | Place::Remove(from) => own.has(from),
+                _ => true,
+            }) {
+                Some(own) => group.push((i, own)),
+                None => apart += 1,
+            }
+        }
+        // What is together stays together.
+        if let Place::Move(from, to) = &mut place {
+            for own in std::iter::once(&old).chain(group.iter().map(|g| &g.1)) {
+                let (low, high) = own.room(*from).ok_or(GONE)?;
+                *to = (*to).clamp(low, high);
+            }
+        }
+        // How the others go along.
+        let along = match (turn, &place) {
+            (Turn::To(goal), &Place::Add(frame) | &Place::Move(frame, _)) => {
+                let was = old.at(frame);
+                match old {
+                    _ if goal == was => Turn::Same,
+                    Own::Side(..) => Turn::By(goal - was),
+                    Own::Level(_) if was <= FLOOR && !group.is_empty() => {
+                        return Err(NO_SHARE.into());
+                    }
+                    Own::Level(_) => Turn::By(goal / was),
+                }
+            }
+            _ => turn,
+        };
+        let mut done = vec![(track, old.turned(&place, turn)?)];
+        for (i, own) in group {
+            if let Place::Add(frame) = place
+                && own.has(frame)
+            {
+                if along == Turn::Same {
                     continue;
                 }
-                PointEdit::Move { from, to, at } => PointEdit::Move {
-                    from,
-                    to,
-                    at: turn(own.at(from), old.at(from), at),
-                },
-                ref same => same.clone(),
-            };
-            done.push((i, own.edited(&edit)?));
+                return Err(THERE_TOO.into());
+            }
+            done.push((i, own.turned(&place, along)?));
         }
         for (i, own) in done {
             own.put(&mut self.tracks[i], control);
         }
-        Ok(())
+        Ok(apart)
+    }
+    /// Whether this control has a point at exactly this frame.
+    pub fn has_point(&self, track: usize, control: Control, frame: u64) -> bool {
+        let own = self.tracks.get(track).and_then(|t| Own::of(t, control));
+        own.is_some_and(|own| own.has(frame))
     }
 }
-/// A level all the way down still knows how far it is from the others.
-const FLOOR: f32 = 1e-7;
 /// The points of one control.
 enum Own {
     Level(Volume),
@@ -299,10 +376,10 @@ impl Own {
             Control::SendRight(n) => side(send(n)?.path(), PanSide::Right),
         }
     }
-    fn edited(&self, edit: &PointEdit) -> Result<Self> {
+    fn turned(&self, place: &Place, turn: Turn) -> Result<Self> {
         Ok(match self {
-            Self::Level(own) => Self::Level(edit_volume(own, edit)?),
-            Self::Side(side, own) => Self::Side(*side, edit_pan(own, *side, edit)?),
+            Self::Level(own) => Self::Level(turn_volume(own, place, turn)?),
+            Self::Side(side, own) => Self::Side(*side, turn_pan(own, *side, place, turn)?),
         })
     }
     fn at(&self, frame: u64) -> f32 {
@@ -314,11 +391,19 @@ impl Own {
             }
         }
     }
-    fn has(&self, frame: u64) -> bool {
+    fn frames(&self) -> Vec<u64> {
         match self {
-            Self::Level((_, p)) => p.binary_search_by_key(&frame, |p| p.frame).is_ok(),
-            Self::Side(_, (_, p)) => p.binary_search_by_key(&frame, |p| p.frame).is_ok(),
+            Self::Level((_, p)) => p.iter().map(|p| p.frame).collect(),
+            Self::Side(_, (_, p)) => p.iter().map(|p| p.frame).collect(),
         }
+    }
+    fn has(&self, frame: u64) -> bool {
+        self.frames().binary_search(&frame).is_ok()
+    }
+    /// Where the point here can go without meeting another one.
+    fn room(&self, frame: u64) -> Option<(u64, u64)> {
+        let frames = self.frames();
+        Some(room(&frames, frames.binary_search(&frame).ok()?))
     }
     fn put(self, track: &mut Track, control: Control) {
         let send = match control {
@@ -365,7 +450,7 @@ mod tests {
     fn a_new_point_leaves_the_curve_as_it_is() -> Result<()> {
         // Held at first, then a ramp, and nothing moves behind it.
         let old = volume(0.5, &[(100, 1., true), (200, 0., false), (300, 2., false)]);
-        for frame in [0, 50, 100, 150, 250, 300, 900] {
+        for frame in [0, 50, 99, 101, 150, 250, 301, 900] {
             let new = edit_volume(&old, &add(frame, None))?;
             assert!(frames(&new).contains(&frame));
             for f in 0..1_000 {
@@ -444,10 +529,63 @@ mod tests {
         assert!(new.1.iter().all(|p| p.gain <= MAX_GAIN));
         close(at(&new, 200), 4.);
         close(at(&new, 100), 0.1);
-        // A fader that is all the way down still takes points.
-        let new = edit_volume(&volume(0., &[(10, 3., false)]), &add(50, Some(1.)))?;
-        assert_eq!((at(&new, 10), at(&new, 50)), (0., 1.));
+        // One that is this loud already can go to another place.
+        let old = volume(4., &[(10, 4., false), (90, 1., false)]);
+        let new = edit_volume(
+            &old,
+            &PointEdit::Move {
+                from: 10,
+                to: 20,
+                at: 16.,
+            },
+        )?;
+        assert_eq!(new, volume(4., &[(20, 4., false), (90, 1., false)]));
         Ok(())
+    }
+    #[test]
+    fn a_curve_below_a_fader_that_is_down_is_kept() -> Result<()> {
+        let old = volume(0., &[(100, 0.5, false), (300, 2., false)]);
+        let new = edit_volume(&old, &add(200, None))?;
+        assert_eq!((new.0, frames(&new)), (0., vec![100, 200, 300]));
+        // As it is heard once the fader is up.
+        for f in 0..400 {
+            close(at(&(1., new.1.clone()), f), at(&(1., old.1.clone()), f));
+        }
+        let moved = |from, to, at| PointEdit::Move { from, to, at };
+        let new = edit_volume(&old, &moved(100, 150, 0.))?;
+        assert_eq!(new, volume(0., &[(150, 0.5, false), (300, 2., false)]));
+        let trim = |by, anchors| PointEdit::Trim {
+            range: 120..200,
+            by,
+            anchors,
+        };
+        assert_eq!(edit_volume(&old, &trim(0.5, false))?, old);
+        let new = edit_volume(&old, &trim(0.5, true))?;
+        for f in 0..400 {
+            let by = if (120..200).contains(&f) { 0.5 } else { 1. };
+            close(
+                at(&(1., new.1.clone()), f),
+                at(&(1., old.1.clone()), f) * by,
+            );
+        }
+        // To raise a point would cost the others.
+        for edit in [moved(100, 100, 0.5), add(200, Some(0.5))] {
+            assert_eq!(edit_volume(&old, &edit).unwrap_err().to_string(), SHUT);
+        }
+        // With nothing to lose it can.
+        let one = edit_volume(&volume(0., &[]), &add(50, None))?;
+        assert_eq!((one.0, frames(&one)), (0., vec![50]));
+        let new = edit_volume(&one, &moved(50, 60, 0.5))?;
+        assert_eq!(new, volume(1., &[(60, 0.5, false)]));
+        Ok(())
+    }
+    #[test]
+    fn a_point_is_never_put_over_another_one() {
+        let old = volume(1., &[(100, 0.5, false), (300, 2., false)]);
+        for at in [None, Some(0.5), Some(1.)] {
+            let refused = edit_volume(&old, &add(300, at)).unwrap_err();
+            assert_eq!(refused.to_string(), THERE);
+        }
     }
     #[test]
     fn the_last_point_leaves_the_control_where_it_was() -> Result<()> {
@@ -457,6 +595,13 @@ mod tests {
         let none = edit_volume(&one, &PointEdit::Remove { frame: 100 })?;
         assert_eq!(none, volume(0.25, &[]));
         assert!(edit_volume(&none, &PointEdit::Remove { frame: 100 }).is_err());
+        // Louder than a fader goes, it needs the point.
+        let old = volume(4., &[(100, 4., false)]);
+        let refused = edit_volume(&old, &PointEdit::Remove { frame: 100 });
+        assert_eq!(refused.unwrap_err().to_string(), LOUD);
+        let old = volume(2., &[(100, 2., false)]);
+        let none = edit_volume(&old, &PointEdit::Remove { frame: 100 })?;
+        assert_eq!(none, volume(4., &[]));
         Ok(())
     }
     #[test]
@@ -570,6 +715,21 @@ mod tests {
                 Default::default()
             )
         );
+        // One new point after another makes a ramp, and the other side stays.
+        for begin in [None, Some(right)] {
+            let mut path = (own, Default::default());
+            if let Some(side) = begin {
+                // Also when a side has just lost its last point.
+                path = edit_pan(&path, side, &add(70, Some(0.25)))?;
+                path = edit_pan(&path, left, &PointEdit::Remove { frame: 70 })?;
+            }
+            let stays = |p: &Path, f| side(p, right, f);
+            let before = path.clone();
+            path = edit_pan(&path, left, &add(100, Some(-1.)))?;
+            path = edit_pan(&path, left, &add(300, Some(1.)))?;
+            close(side(&path, left, 200), 0.);
+            assert!((0..400).all(|f| stays(&path, f) == stays(&before, f)));
+        }
         // A mono strip has one side.
         let mono = (Pan { right: None, ..own }, Default::default());
         assert!(edit_pan(&mono, right, &add(5, None)).is_err());
