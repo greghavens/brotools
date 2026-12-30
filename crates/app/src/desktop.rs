@@ -3420,8 +3420,8 @@ impl Studio {
         if let Some(hand) = &self.auto_lanes.hand {
             lane_edit::tell(ui, &hand.reads);
         }
-        // It was let go where its lane is not in sight.
-        if tools::let_go(ui.ctx()) {
+        // It was let go where its lane is not in sight. Other buttons end nothing.
+        if !ui.input(|i| i.pointer.primary_down()) {
             self.auto_lanes.hand = None;
         }
         self.auto_lanes.tidy();
