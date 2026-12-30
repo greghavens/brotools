@@ -103,6 +103,7 @@ pub(super) struct Tape {
     /// The next Play records.
     pub ready: bool,
     pub live: Option<Live>,
+    pub wait: wait::Wait,
 }
 struct Lane {
     track: usize,
@@ -677,6 +678,7 @@ impl Studio {
             return Err("stop playback before recording".into());
         } else {
             self.tape.ready ^= true;
+            self.drop_wait();
         }
         Ok(())
     }
@@ -726,13 +728,22 @@ impl Studio {
     }
     /// Plays from the cursor and records in the background, for punches.
     pub(super) fn begin_punches(&mut self) -> Result<()> {
-        self.take(self.tape.ready)?;
-        self.tape.ready = false;
-        Ok(())
+        self.begin(self.tape.ready)
     }
     /// Record now, at the selection or from the cursor on.
     pub(super) fn record(&mut self) -> Result<()> {
-        self.take(true)?;
+        self.begin(true)
+    }
+    fn begin(&mut self, at_once: bool) -> Result<()> {
+        match self.tape.wait.on {
+            true => self.begin_wait(at_once),
+            false => self.begin_recording(at_once, None),
+        }
+    }
+    /// `first` was played at that time and began it.
+    pub(super) fn begin_recording(&mut self, at_once: bool, first: Option<Instant>) -> Result<()> {
+        self.tape.wait.first = first;
+        self.take(at_once)?;
         // Until then another try still records.
         self.tape.ready = false;
         Ok(())
@@ -740,6 +751,8 @@ impl Studio {
     /// Starts a take. One for punches is recorded into the session `at_once`,
     /// or once the Record button is pressed.
     fn take(&mut self, at_once: bool) -> Result<()> {
+        // Of this take alone, even if it cannot begin.
+        let first = self.tape.wait.first.take();
         if self.recording.is_some() || self.tape.live.is_some() {
             return Err("a recording is already running".into());
         }
@@ -759,7 +772,9 @@ impl Studio {
         }
         let armed = self.armed(&doc)?;
         let [before, after] = self.rolls.active();
-        let before = before.min(start);
+        // Whoever has begun to play is not kept waiting.
+        let waited = first.is_some();
+        let before = if waited { 0 } else { before.min(start) };
         let length = range.as_ref().map(|r| r.end - r.start);
         // The new take is heard in place of what the tracks hold there.
         let tracks = armed.iter().map(|a| a.track).collect::<BTreeSet<_>>();
@@ -894,7 +909,7 @@ impl Studio {
         Ok(())
     }
     /// The armed tracks with a new file for each, beside the session.
-    fn armed(&self, doc: &Session) -> Result<Vec<Armed>> {
+    pub(super) fn armed(&self, doc: &Session) -> Result<Vec<Armed>> {
         let tracks = match self.tape.mode {
             Mode::Track => doc.linked(self.arm.punchable()),
             _ => self.armed_lanes(),
