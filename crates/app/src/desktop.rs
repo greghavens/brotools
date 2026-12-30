@@ -1129,6 +1129,7 @@ impl Studio {
                     self.take_up(doc, p.clone(), MediaPool::default())?;
                 }
                 self.give_up_wait();
+                self.arm.end_monitor();
                 self.editing = Default::default();
                 self.setup.forget();
                 self.unsaved = unsaved;
@@ -2038,6 +2039,7 @@ impl Studio {
         self.quiet_auditions();
         self.end_playback("Stopped");
         self.ears.close();
+        self.end_thru();
         let take = record::Recording::begin(
             path,
             self.doc.as_ref().map(|s| s.sample_rate),
