@@ -731,27 +731,33 @@ fn placed(right: Option<f32>) -> (tempfile::TempDir, std::path::PathBuf, Session
 }
 #[test]
 fn a_pan_fades_without_monitoring_and_through_a_pause() -> Result<()> {
-    let (_dir, path, doc) = placed(None);
-    let change = |player: &crate::Player, left: f32| {
-        let same = crate::Curves::new(vec![doc.tracks[0].gain_points.clone()]);
-        same.pans(&player.delays(), [(0, &pinned(left)[..], 0.)])
-    };
-    for stops in [None, Some(0), Some(60), Some(300)] {
+    let (_dir, path, late) = placed(None);
+    let mut bare = late.clone();
+    bare.tracks[0].inserts.clear();
+    let pauses = [None, Some(0), Some(60), Some(120), Some(300)];
+    for (doc, stops) in [late, bare].iter().flat_map(|d| pauses.map(|p| (d, p))) {
+        let change = |player: &crate::Player, left: f32| {
+            let same = crate::Curves::new(vec![doc.tracks[0].gain_points.clone()]);
+            same.pans(&player.delays(), [(0, &pinned(left)[..], 0.)])
+        };
         let mut player = doc.metered(&path, &mut MediaPool::default())?;
         player.expect_curves()?;
         player.play();
         let mut out = vec![[0.; 2]; 4_096];
         player.render(&mut out);
         let (full, late) = (out[4_095][0], player.latency());
-        assert!(full > 0.5 && late > 0);
+        assert!(full > 0.5 && (late > 0) != doc.tracks[0].inserts.is_empty());
         assert!(player.turn_over(&mut change(&player, 1.)?));
         let mut heard = vec![];
         let mut next = change(&player, 0.)?;
         while heard.len() < late + 480 {
-            if stops == Some(heard.len()) {
+            if stops.filter(|&s| s < late + 240) == Some(heard.len()) {
                 player.pause();
-                // The rest of the fade is still to come.
-                assert!(!player.turn_over(&mut next));
+                // The rest of the fade is still to come, however often it is asked.
+                for _ in 0..3 {
+                    assert!(!player.turn_over(&mut next));
+                    player.render(&mut [[0.; 2]; 60]);
+                }
                 player.play();
             }
             let mut block = [[0.; 2]; 60];
@@ -764,7 +770,35 @@ fn a_pan_fades_without_monitoring_and_through_a_pause() -> Result<()> {
             assert!(off.iter().all(|o| o.abs() < 1e-5), "{stops:?} {n} {x:?}");
         }
         assert!(player.turn_over(&mut next));
+        // It ends in the middle of the next one, and nothing waits for that.
+        player.seek(player.end() - 60);
+        player.render(&mut [[0.; 2]; 30]);
+        assert!(player.turn_over(&mut change(&player, 1.)?));
+        let mut next = change(&player, 0.)?;
+        player.render(&mut [[0.; 2]; 10]);
+        assert!(!player.turn_over(&mut next));
+        for _ in 0..200 {
+            player.render(&mut [[0.; 2]; 4_096]);
+        }
+        assert!(player.finished() && player.turn_over(&mut next));
     }
+    Ok(())
+}
+#[test]
+fn curves_are_expected_before_anything_is_heard() -> Result<()> {
+    let (_dir, path, doc) = placed(None);
+    let mut player = doc.metered(&path, &mut MediaPool::default())?;
+    player.play();
+    player.render(&mut [[0.; 2]; 60]);
+    assert!(player.expect_curves().is_err());
+    // This one knows what was heard.
+    let mut player = doc.metered(&path, &mut MediaPool::default())?;
+    player.enable_monitoring();
+    player.play();
+    player.render(&mut [[0.; 2]; 60]);
+    let since = player.since;
+    player.expect_curves()?;
+    assert_eq!(player.since, since);
     Ok(())
 }
 #[test]
