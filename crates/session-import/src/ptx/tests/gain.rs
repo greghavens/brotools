@@ -835,7 +835,12 @@ fn opening_names_the_clips_whose_gain_is_not_heard() {
 #[test]
 fn both_sides_of_a_stereo_clip_are_named_once() {
     // Clips at one place with the names of two sides, on a track of its own too.
+    // A quarter is 24,000 samples of 40 ticks.
+    let tick = |n: u64| MUSICAL | (ORIGIN + n);
     let sides = [
+        [("Low.L", 24_000, 0), ("Low.R", tick(960_000), 0)],
+        [("Mid.L", 48_000, 0), ("Mid.R", tick(1_920_040), 0)],
+        [("Top.L", tick(2_880_000), 0), ("Top.R", tick(2_880_010), 0)],
         [("Vox.L", 0, 0), ("Vox.R", 0, 0)],
         [("Air.L", 50_000, 0), ("Air.R", 50_000, NONE)],
         [("Tom.L", 100_000, 0), ("Tom.R", 100_009, 0)],
@@ -865,10 +870,14 @@ fn both_sides_of_a_stereo_clip_are_named_once() {
     all[2] = list(0x262a, &rows);
     all[4] = list(0x1054, &lists);
     all[5] = list(0x1015, &[track("Wide", &[0, 1]), track("Own", &[2])]);
-    let lines = told(&Song::new(&all));
-    let want = "some: Air, Bell.R, Hat.L, Kick.L, Pad.L, Pad.R, Tom.L, Tom.R, Vox, Vox.R";
+    let song = Song::new(&all);
+    let lines = told(&song);
+    let want = "some: Air, Bell.R, Hat.L, Kick.L, Low, Mid.L, Mid.R, Pad.L, Pad.R, Tom.L, Tom.R, Top and 2 more";
     assert_eq!(lines.len(), 2);
     assert!(lines[0].ends_with(want), "{lines:?}");
+    // The check of real sessions agrees with that.
+    let file = song.file("Song.ptx");
+    is_told(&file, file.parent().unwrap(), &song.raw);
 }
 
 /// Opening a real session names the clips that have a gain and their recordings.
