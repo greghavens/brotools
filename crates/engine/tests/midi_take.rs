@@ -2188,3 +2188,37 @@ fn strikes_around_the_edges_of_a_part_keep_their_sounds() {
         }
     }
 }
+#[test]
+fn a_strike_stays_ahead_of_an_edge_at_a_faster_tempo() {
+    // From tick 16000 on there are several ticks to a frame.
+    let old: [(u64, &[u8]); 4] = [
+        (0, &[0xb0, 7, 100]),
+        (10_000, &[0xb0, 7, 20]),
+        (16_001, &[0x90, 60, 1]),
+        (16_100, &[0x80, 60, 0]),
+    ];
+    let mut doc = session(48_000, 9600, &old);
+    let midi = doc.tracks[0].midi.as_mut().unwrap();
+    let tempo = Event {
+        tick: 16_000,
+        status: 0xff,
+        meta: Some(0x51),
+        data: 60_000u32.to_be_bytes()[1..].to_vec(),
+        was: None,
+    };
+    let at = midi.events.partition_point(|e| e.tick < tempo.tick);
+    Arc::make_mut(&mut midi.events).insert(at, tempo);
+    let mut take = round(200, 1200, &[]);
+    let played = [(39_999, [0x90, 60, 90]), (45_000, [0x80, 60, 0])];
+    take.played = played
+        .map(|(frame, bytes)| Struck { frame, bytes })
+        .to_vec();
+    let part = 20_000..40_000;
+    take.gone = vec![part];
+    for how in [LATCH, NEXT] {
+        let mut doc = doc.clone();
+        doc.record_midi(0, &[take.clone()], how).unwrap();
+        assert_eq!(sounds(&doc)[&90].1, 100, "{how:?}");
+        assert_eq!(heard(&doc).len(), 2);
+    }
+}
