@@ -224,6 +224,8 @@ struct Hold {
     fresh: bool,
     /// It was moved meanwhile, and that is no edit of its own.
     moved: bool,
+    /// The step that is open was begun for this one and its group.
+    grouped: bool,
     /// Until then a control without automation is moved in the session itself.
     /// This is where it stood, unless that edit is done.
     stood: Option<At>,
@@ -402,7 +404,7 @@ impl Riding {
     }
     /// What was set is an edit already, as nothing can be written with it.
     pub fn is_done(&self) -> bool {
-        self.bare && self.holds.is_empty()
+        self.bare && !self.holds.iter().any(|h| h.grouped)
     }
     /// Those moves are part of an edit that is done.
     pub fn settle(&mut self) {
@@ -723,7 +725,7 @@ impl Studio {
         let mut kept = None;
         let group = doc.followers(i, what.attribute());
         let writes = group.iter().any(|&n| self.riding.open(n, what).is_some());
-        for n in group {
+        for &n in &group {
             let track = &mut doc.tracks[n];
             let Some(level) = what.rest(&moved.tracks[n]) else {
                 // It has a balance instead, which nothing writes.
@@ -752,22 +754,26 @@ impl Studio {
             }
             track.props.over.clone_from(&moved.tracks[n].props.over);
         }
-        self.keep_step(before, writes);
+        if self.keep_step(before, writes) {
+            let own = |h: &&mut Hold| h.open && group.contains(&h.track) && h.what == what;
+            let holds = self.riding.holds.iter_mut().filter(own);
+            holds.for_each(|h| h.grouped = true);
+        }
         if let Some(n) = kept {
             self.tell_kept(n, what);
         }
         Ok(())
     }
     /// A group was moved. What was simply set goes into one step with what the
-    /// others write, also if that begins later.
-    fn keep_step(&mut self, before: Session, writes: bool) {
+    /// others write, also if that begins later. Returns whether it did.
+    fn keep_step(&mut self, before: Session, writes: bool) -> bool {
         if self.doc.as_ref() == Some(&before) {
-            return;
+            return false;
         }
         self.recovery.changed();
         if !writes {
             self.mix_before.get_or_insert(before);
-            return;
+            return false;
         }
         // Whatever else was set until now is an edit of its own.
         if let Some(other) = self.mix_before.take().filter(|other| *other != before) {
@@ -775,8 +781,10 @@ impl Studio {
         }
         if !self.history.is_open() {
             self.riding.bare = true;
+            self.riding.holds.iter_mut().for_each(|h| h.grouped = false);
             self.history.open(|| before);
         }
+        true
     }
     fn tell_kept(&mut self, i: usize, what: What) {
         let how = match self.tape.live {
@@ -884,12 +892,16 @@ impl Studio {
                 let same = hold.waits.iter().map(|w| w.0);
                 let same = same.take_while(|&mark| began(mark) == Some(from));
                 hold.hear(same.last().unwrap_or(0), from.1, near);
-                let track = &mut doc.tracks[hold.track];
-                if let Some(level) = hold.stood.take()
-                    && !hold.what.moves(track)
-                    && hold.what.rest(track) == Some(hold.level)
-                {
-                    level.set(track);
+                let Some(level) = hold.stood.take() else {
+                    continue;
+                };
+                // Another edit that still goes on has found it moved.
+                let mix = self.mix_before.as_mut();
+                let old = mix.and_then(|d| d.tracks.get_mut(hold.track));
+                for track in doc.tracks.get_mut(hold.track).into_iter().chain(old) {
+                    if !hold.what.moves(track) && hold.what.rest(track) == Some(hold.level) {
+                        level.set(track);
+                    }
                 }
             }
         }
@@ -1382,6 +1394,7 @@ fn new(track: usize, what: What, level: At, at: u64) -> Hold {
         open: true,
         fresh: false,
         moved: false,
+        grouped: false,
         stood: None,
         wrote: None,
     }
