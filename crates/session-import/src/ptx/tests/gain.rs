@@ -1301,9 +1301,10 @@ fn a_gain_that_cannot_be_written_is_named() {
         c.props.line = vec![point(0, 1.), point(90_000, 0.5)].into();
     };
     type Edit<'a> = (&'a str, &'a dyn Fn(&mut Clip));
-    let edits: [Edit; 3] = [
+    let edits: [Edit; 4] = [
         ("silent", &|c| c.gain = 0.),
         ("too quiet", &|c| c.gain = 1e-6),
+        ("just too quiet", &|c| c.gain = 1e-5_f32.next_down()),
         ("line", &bend),
     ];
     for (name, edit) in edits {
@@ -1841,6 +1842,61 @@ fn a_small_change_that_is_refused_is_named() {
             let opened = song.reopened();
             let one = opened.tracks.iter().find(|t| t.name == "One").unwrap();
             assert_eq!(one.clips[n].gain, was);
+        }
+    }
+}
+/// Decibels are rounded to -100 on both sides of the lowest gain that is read.
+#[test]
+fn the_lowest_gain_is_told_from_the_next_one() {
+    use super::super::levels::{flat, kept};
+    let (lowest, below) = (1e-5_f32, 1e-5_f32.next_down());
+    assert_eq!((20. * f64::from(below).log10()) as f32, -100.);
+    assert_eq!(kept(lowest), Some(lowest));
+    assert!(flat(0, lowest).is_some());
+    assert!(kept(below).is_none() && flat(0, below).is_none());
+    assert!(kept(f32::NAN).is_none());
+    let two = [(0, PART, NONE)];
+    let mut song = song(&[level(0, -100.)], [&[(0, PART, 0)], &two], &[0; 2]);
+    assert_eq!(song.track("One").clips[0].gain, lowest);
+    song.track("One").clips[0].gain = below;
+    let (saved, lost) = song.save();
+    assert_eq!(lost, ["One: clips"]);
+    assert!(saved == song.raw);
+    song.track("One").clips[0].gain = lowest;
+    song.track("Two").clips[0].gain = lowest;
+    let (saved, lost) = song.save();
+    assert_eq!(lost, Vec::<String>::new());
+    assert_eq!([0, 1].map(|n| named(&saved, n)), [[0], [0]]);
+}
+/// Names count up from the clip that was cut. The reader takes 4,096 bytes.
+#[test]
+fn a_refused_track_gives_its_names_back() {
+    for (length, fits) in [(1, true), (4_093, true), (4_094, false)] {
+        let name = "x".repeat(length);
+        let mut all = all(&[level(0, 3.)], [&[], &[]], &[0; 2]);
+        all[2] = list(0x262a, &[row(&name, PART, NONE, &[0; 2])]);
+        let one = (0..120).map(|n| At(0, n * 100_000, PLAIN));
+        let one = one.collect::<Vec<_>>();
+        let lists = [&one[..], &[At(0, 0, PLAIN)]];
+        all[4] = list(0x1054, &lists.map(|e| playlist(0x1052, 0x1050, "", e)));
+        let mut song = Song::new(&all);
+        // Each of these gets a name before the last clip is refused.
+        let clips = &mut song.track("One").clips;
+        for (n, clip) in clips.iter_mut().enumerate() {
+            clip.frames -= 1 + n as u64;
+        }
+        clips.last_mut().unwrap().gain = 0.;
+        song.track("Two").clips[0].frames = 12_000;
+        let (saved, lost) = song.save();
+        let doc = Document::decode(&saved).unwrap();
+        let names = doc.clips.iter().map(|c| c.name.clone());
+        let names = names.collect::<Vec<_>>();
+        if fits {
+            assert_eq!(lost, ["One: clips"], "{length}");
+            assert!(names == [name.clone(), format!("{name}-01")], "{length}");
+        } else {
+            assert_eq!(lost, ["One: clips", "Two: clips"], "{length}");
+            assert!(saved == song.raw);
         }
     }
 }
