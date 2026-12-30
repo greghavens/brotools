@@ -307,6 +307,7 @@ impl Studio {
             (all, Key::K, ask(|s| s.rolls.switch())),
             (all, Key::U, ask(Self::open_strip)),
             (all, Key::Num0, Command::Quantize.into()),
+            (all, Key::Num8, ask(Self::open_detective)),
             (all | alt, Key::Num0, ask(Self::quantize_now)),
             (
                 alt,

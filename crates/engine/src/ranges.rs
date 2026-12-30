@@ -369,6 +369,59 @@ mod tests {
         assert_eq!(doc, was);
     }
     #[test]
+    fn beats_cut_all_tracks_and_mark_the_attacks() {
+        let mut doc = session();
+        doc.tracks.push({
+            let mut own = Track::auxiliary("Room".into());
+            own.routing.auxiliary = false;
+            own.clips = vec![clip(0, 200)];
+            own
+        });
+        let cuts = beat_cuts([20, 60, 170], &(10..190), 10);
+        let before = doc.clone();
+        doc.separate_beats(&BTreeSet::from([1, 3]), &cuts).unwrap();
+        for t in [0, 1] {
+            let wanted = [(0, 10), (10, 40), (50, 50), (150, 10), (160, 30), (190, 10)];
+            let wanted = wanted.map(|(at, frames)| (at, 1_000 + at, frames));
+            assert_eq!(spans(&doc.tracks[t]), wanted);
+        }
+        for t in [0, 1, 3] {
+            let marks = doc.tracks[t].clips.iter().filter_map(Clip::sync_point);
+            assert_eq!(marks.collect::<Vec<_>>(), [20, 60, 170]);
+        }
+        // A clip that begins between the cut and the beat has the beat in it.
+        let mut doc = before.clone();
+        doc.tracks[3].clips = vec![clip(0, 55), clip(55, 145)];
+        doc.separate_beats(&BTreeSet::from([3]), &cuts).unwrap();
+        let marks = doc.tracks[3].clips.iter().filter_map(Clip::sync_point);
+        assert_eq!(marks.collect::<Vec<_>>(), [20, 60, 170]);
+        assert!(doc.tracks[3].clips.iter().any(|c| c.start == 55));
+        // So has one that begins on the beat, whatever it had before.
+        let mut doc = before.clone();
+        doc.tracks[3].clips = vec![clip(0, 60), clip(60, 140)];
+        doc.tracks[3].clips[1].props.sync = Some(doc.tracks[3].clips[1].offset + 30);
+        doc.separate_beats(&BTreeSet::from([3]), &cuts).unwrap();
+        let marks = doc.tracks[3].clips.iter().filter_map(Clip::sync_point);
+        assert_eq!(marks.collect::<Vec<_>>(), [20, 60, 170]);
+        // Clips of a group are cut, and keep having no sync point.
+        let mut doc = before.clone();
+        doc.group_clips(&BTreeSet::from([3]), 0..200, None).unwrap();
+        doc.separate_beats(&BTreeSet::from([3]), &cuts).unwrap();
+        assert_eq!(doc.tracks[3].clips.len(), 5);
+        assert!(doc.tracks[3].clips.iter().all(|c| c.props.sync.is_none()));
+        // With a lock on one of them, all tracks stay.
+        let mut doc = before;
+        doc.tracks[3].clips[0].props.lock.edit = true;
+        let was = doc.clone();
+        assert!(doc.separate_beats(&BTreeSet::from([0, 3]), &cuts).is_err());
+        assert_eq!(doc, was);
+        // Too many are refused before any is made.
+        let most = (0..10_001).map(|at| (at, None)).collect();
+        let error = doc.separate_beats(&BTreeSet::from([0]), &most).unwrap_err();
+        assert!(error.to_string().contains("10000 is the most"), "{error}");
+        assert_eq!(doc, was);
+    }
+    #[test]
     fn cuts_at_transients_keep_to_the_clip_the_range_and_the_limit() {
         let mut doc = session();
         doc.sample_rate = 1_000;
