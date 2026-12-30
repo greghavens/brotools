@@ -471,6 +471,26 @@ fn a_rest_past_the_end_makes_the_session_longer() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_rest_moves_a_pause_along() -> Result<()> {
+    for lent in [false, true] {
+        let mut w = window()?;
+        silent(&mut w);
+        w.studio.run(Action::Play)?;
+        w.studio.run(Action::Pause)?;
+        if lent {
+            w.studio.lend_output();
+        }
+        let end = w.studio.end;
+        w.studio.step_press(Press::Next)?;
+        let at = w.studio.cursor;
+        assert!(at > 0 && w.studio.end == end, "{lent}");
+        assert!(w.studio.aside && w.studio.playback.is_none(), "{lent}");
+        w.studio.run(Action::Stop)?;
+        assert_eq!(w.studio.cursor, at);
+    }
+    Ok(())
+}
+#[test]
 fn a_note_and_the_rest_of_its_step_are_one_edit() -> Result<()> {
     let mut w = window()?;
     let music = w.studio.end;
