@@ -28,10 +28,18 @@ pub struct Routing {
     /// comes after it moves with the clock, so it must not hear it sooner.
     #[serde(skip)]
     pub(super) printed: usize,
-    /// A take lane that is not chosen. Nothing leaves it, while a track that is
-    /// only muted still feeds its sends ahead of the fader. Set by `heard`.
+    /// A take lane that is not chosen, or a strip with something else heard in its
+    /// place. Nothing leaves it, while a track that is only muted still feeds its
+    /// sends ahead of the fader. Only set for playback.
     #[serde(skip)]
     pub(super) shut: bool,
+}
+impl Track {
+    /// For the live mixer: nothing leaves this strip, also not ahead of the fader,
+    /// as something else is heard in its place.
+    pub fn shut_off(&mut self) {
+        self.routing.shut = true;
+    }
 }
 impl Routing {
     pub fn direct(&self) -> bool {
