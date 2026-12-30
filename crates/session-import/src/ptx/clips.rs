@@ -732,7 +732,13 @@ pub(super) type Unit = std::result::Result<(u32, u32), usize>;
 /// The lanes that are different from what the session has.
 pub(super) struct Changes<'a>(BTreeMap<Unit, Vec<Lane<'a>>>);
 impl<'a> Changes<'a> {
-    pub fn between(lanes: &'a [Placed], before: &'a Session, now: &Tracks<'a>) -> Self {
+    /// `locked` has the origins of tracks that keep their clips.
+    pub fn between(
+        lanes: &'a [Placed],
+        before: &'a Session,
+        now: &Tracks<'a>,
+        locked: &BTreeSet<u64>,
+    ) -> Self {
         let mut users = BTreeMap::<_, usize>::new();
         for placed in lanes {
             *users.entry(placed.list).or_default() += 1;
@@ -747,7 +753,8 @@ impl<'a> Changes<'a> {
             let unit = pair.map_or(Err(n), |t| Ok((t.group, t.lane)));
             // An edit to one track would show on every track that shares the
             // list, and a side that is gone or there twice has no list of its own.
-            let new = now.get(placed.origin).filter(|_| users[&placed.list] == 1);
+            let free = users[&placed.list] == 1 && !locked.contains(&placed.origin);
+            let new = now.get(placed.origin).filter(|_| free);
             let Some(new) = new else {
                 barred.insert(unit);
                 continue;
