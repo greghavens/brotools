@@ -1418,6 +1418,33 @@ fn points_that_change_nothing_go_unless_they_were_there() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_long_pan_is_thinned_in_one_go() {
+    // One side stays and the other one has a corner everywhere.
+    let line = |at: fn(u64) -> f32| {
+        let point = |n: u64| ((n * 256, [at(n); 2]), false);
+        (0..200_000).map(point).collect::<Vec<_>>()
+    };
+    let still = thinned(line(|_| -0.8), &[]);
+    assert_eq!(still.len(), 1);
+    let ramp = line(|n| n as f32 / 200_000.);
+    let thin = thinned(ramp.clone(), &[]);
+    assert!(thin.len() < 100, "{}", thin.len());
+    for n in (0..200_000).step_by(997) {
+        let (frame, was) = (n * 256 + 100, on_side(&ramp, n * 256 + 100));
+        assert!((on_side(&thin, frame) - was).abs() < 2e-6);
+    }
+    let bent = line(|n| (n % 2) as f32 / 2.);
+    assert_eq!(thinned(bent.clone(), &[]), bent);
+    // Right next to a side is not all the way there, and the other way round.
+    let near = 1. - f32::EPSILON;
+    for (all, one) in [(1., near), (near, 1.), (-1., -near), (-near, -1.)] {
+        let brief = [all, one, all].into_iter().zip([0, 256, 512]);
+        let brief = brief.map(|(at, frame)| ((frame, [at; 2]), false));
+        let brief = brief.collect::<Vec<_>>();
+        assert_eq!(thinned(brief.clone(), &[]), brief);
+    }
+}
+#[test]
 fn a_pan_that_leaves_the_far_end_for_a_moment_is_heard_again() -> Result<()> {
     for (end, near) in [(-1., -0.997), (1., 0.997)] {
         let own = Pan {
