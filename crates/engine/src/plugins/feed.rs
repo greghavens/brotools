@@ -188,18 +188,51 @@ pub fn beats(list: &[(u64, bool)]) -> Cues {
     })
 }
 
-const NONE: u64 = u64::MAX;
-/// Follows the session frame of every sample a plug-in works on. Delayed audio
-/// takes its frame numbers along, through loops too.
-pub struct Feed {
-    pub cues: Cues,
-    next: usize,
-    last: u64,
+pub const NONE: u64 = u64::MAX;
+/// The session frame of every sample a plug-in works on. Delayed audio takes
+/// its frame numbers along, through loops too.
+pub struct Times {
     line: Vec<u64>,
     at: usize,
     /// Frames that arrived since the last reset. Older ones do not count.
     valid: usize,
-    times: [u64; TILE],
+    pub now: [u64; TILE],
+}
+impl Times {
+    pub fn new(late: usize) -> Self {
+        Self {
+            line: vec![NONE; late],
+            at: 0,
+            valid: 0,
+            now: [NONE; TILE],
+        }
+    }
+    pub fn enter(&mut self, from: u64, count: usize) {
+        for (time, frame) in self.now[..count].iter_mut().zip(from..) {
+            if self.line.is_empty() {
+                *time = frame;
+                continue;
+            }
+            let old = std::mem::replace(&mut self.line[self.at], frame);
+            self.at = (self.at + 1) % self.line.len();
+            *time = if self.valid < self.line.len() {
+                self.valid += 1;
+                NONE
+            } else {
+                old
+            };
+        }
+    }
+    pub fn reset(&mut self) {
+        self.valid = 0;
+    }
+}
+/// Follows what a plug-in plays.
+pub struct Feed {
+    pub cues: Cues,
+    next: usize,
+    last: u64,
+    times: Times,
     held: Held,
     /// Frames since the last jump, and where it led. Repeats shorter than the
     /// window stay silent.
@@ -216,10 +249,7 @@ impl Feed {
             cues: Arc::default(),
             next: 0,
             last: NONE,
-            line: vec![NONE; late],
-            at: 0,
-            valid: 0,
-            times: [NONE; TILE],
+            times: Times::new(late),
             held: Held {
                 notes: Vec::with_capacity(TOGETHER),
                 ..Held::default()
@@ -276,24 +306,11 @@ impl Feed {
         }
     }
     pub fn enter(&mut self, from: u64, count: usize) {
-        for (time, frame) in self.times[..count].iter_mut().zip(from..) {
-            if self.line.is_empty() {
-                *time = frame;
-                continue;
-            }
-            let old = std::mem::replace(&mut self.line[self.at], frame);
-            self.at = (self.at + 1) % self.line.len();
-            *time = if self.valid < self.line.len() {
-                self.valid += 1;
-                NONE
-            } else {
-                old
-            };
-        }
+        self.times.enter(from, count);
     }
     /// Pass on what happens at this sample.
     pub fn play(&mut self, at: usize, to: &mut dyn Process) {
-        let time = self.times[at];
+        let time = self.times.now[at];
         if time == NONE {
             return;
         }
@@ -345,7 +362,7 @@ impl Feed {
         };
         let mut n = 1;
         while n < most {
-            let (before, time) = (self.times[at + n - 1], self.times[at + n]);
+            let (before, time) = (self.times.now[at + n - 1], self.times.now[at + n]);
             if (time == next || time == self.until) && time != NONE
                 || time != before.wrapping_add(u64::from(before != NONE))
             {
@@ -353,15 +370,15 @@ impl Feed {
             }
             n += 1;
         }
-        if self.times[at] != NONE {
-            self.last = self.times[at + n - 1];
+        if self.times.now[at] != NONE {
+            self.last = self.times.now[at + n - 1];
             self.ran = self.ran.saturating_add(n as u64);
         }
         n
     }
     pub fn reset(&mut self) {
         self.last = NONE;
-        self.valid = 0;
+        self.times.reset();
         (self.ran, self.entry, self.idle) = (0, NONE, false);
     }
 }
