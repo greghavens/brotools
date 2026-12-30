@@ -337,7 +337,7 @@ pub(super) struct Settings {
     keep: bool,
     audio: bool,
     /// The grid of the session, if there is none.
-    note: Option<(u8, Shape)>,
+    pub note: Option<(u8, Shape)>,
     tuplet: (bool, (u8, u8)),
     pub offset: (bool, i16),
     pub swing: (bool, u16),
@@ -403,17 +403,13 @@ impl Settings {
             _ => note_name(self.note),
         }
     }
-    /// Its symbol, for the values that have one.
+    /// The symbol next to its name.
     pub fn grid_art(&self) -> Option<&'static str> {
-        Some(match self.note {
-            None => "timebase-ticks",
-            Some((4, _)) => "note-quarter",
-            Some((8, Shape::Triplet)) => "note-eighth-triplet",
-            Some((8, _)) => "note-eighth",
-            Some((16, _)) => "note-sixteenth",
-            Some((32, _)) => "note-thirtysecond",
-            Some(_) => return None,
-        })
+        let Some((part, shape)) = self.note else {
+            return Some("timebase-ticks");
+        };
+        let (dotted, triplet) = (shape == Shape::Dotted, shape == Shape::Triplet);
+        icons::note_beside(part.into(), dotted, triplet)
     }
     /// The entries of the Quantize Grid menu. True if another one was chosen.
     pub fn grids(&mut self, ui: &mut egui::Ui) -> bool {
