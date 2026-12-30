@@ -872,38 +872,117 @@ fn sends_are_heard_as_they_are_turned() -> Result<()> {
 }
 #[test]
 fn a_track_that_starts_silent_keeps_the_sends_it_is_held_at() -> Result<()> {
+    for punched in [false, true] {
+        let mut room = Room::new()?;
+        change(&mut room, |doc| {
+            doc.tracks.push(Track::auxiliary("Verb".into()));
+            doc.tracks[1].routing.sends = vec![brotools_engine::Send {
+                bus: "Verb".into(),
+                gain: 1.,
+                pre_fader: true,
+                ..Default::default()
+            }];
+        })?;
+        mode(&mut room, 1, AutomationMode::Off);
+        let mut send = groups::resting(&doc(&room).tracks[1].routing.sends[0]);
+        send.gain = 0.;
+        room.studio.answer(1, tracks::Ask::Send(0, send));
+        room.studio.rest_mix();
+        let send = &doc(&room).tracks[1].routing.sends[0];
+        assert_eq!((send.gain, send.still.unwrap().gain), (1., 0.));
+        let solo = |room: &mut Room| {
+            room.studio
+                .answer(0, tracks::Ask::Solo(solo::Press::Toggle))
+        };
+        if punched {
+            room.press(1, arm::Press::Record);
+            room.studio.tape.mode = live::Mode::Quick;
+            room.studio.press_record()?;
+            // One block is played before the levels are set, and none between
+            // that and the punch out.
+            room.play_into_take();
+            room.play()?;
+            assert!(room.studio.silent(1, &doc(&room).tracks[1]));
+            room.studio.press_record()?;
+        } else {
+            solo(&mut room);
+            room.play()?;
+            room.step(6);
+            assert!(room.studio.silent(1, &doc(&room).tracks[1]));
+            solo(&mut room);
+        }
+        assert_eq!(room.studio.tape.live.is_some(), punched);
+        assert!(!room.studio.silent(1, &doc(&room).tracks[1]));
+        // Nothing gets to the reverb, not even as the track is heard again.
+        for _ in 0..4 {
+            room.step(1);
+            assert_eq!(room.level(3), [[0.; 2]; 2], "{punched}");
+        }
+        assert!(room.level(1)[1][0] > 0.);
+        if punched {
+            room.studio.run(Action::Cancel)?;
+            for _ in 0..2_000 {
+                room.step(1);
+                if room.studio.tape.live.is_none() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+    Ok(())
+}
+#[test]
+fn a_fader_that_moves_while_a_send_is_given_up_keeps_its_group() -> Result<()> {
     let mut room = Room::new()?;
     change(&mut room, |doc| {
         doc.tracks.push(Track::auxiliary("Verb".into()));
-        doc.tracks[1].routing.sends = vec![brotools_engine::Send {
-            bus: "Verb".into(),
-            gain: 1.,
-            pre_fader: true,
-            ..Default::default()
-        }];
+        for (track, gain) in doc.tracks[..2].iter_mut().zip([1., 0.25]) {
+            track.gain = gain;
+            track.props.groups.insert(1);
+            let send = |gain| brotools_engine::Send {
+                bus: "Verb".into(),
+                gain,
+                ..Default::default()
+            };
+            track.routing.sends = vec![send(gain), send(gain)];
+        }
+        let mut group = brotools_engine::Group::new(1, "Band");
+        let all = [Attribute::Volume, Attribute::SendLevel(0)];
+        group.attributes = Some(BTreeSet::from(all));
+        doc.grouping.groups.push(group);
     })?;
-    mode(&mut room, 1, AutomationMode::Off);
-    let mut send = groups::resting(&doc(&room).tracks[1].routing.sends[0]);
-    send.gain = 0.;
-    room.studio.answer(1, tracks::Ask::Send(0, send));
-    room.studio.rest_mix();
-    let send = &doc(&room).tracks[1].routing.sends[0];
-    assert_eq!((send.gain, send.still.unwrap().gain), (1., 0.));
-    let solo = |room: &mut Room| {
-        room.studio
-            .answer(0, tracks::Ask::Solo(solo::Press::Toggle))
+    let turn = |room: &mut Room, track: usize, gain: f32| {
+        let mut send = doc(room).tracks[track].routing.sends[0].clone();
+        send.gain = gain;
+        room.studio.answer(track, tracks::Ask::Send(0, send));
     };
-    solo(&mut room);
-    room.play()?;
-    room.step(6);
-    assert!(room.studio.silent(1, &doc(&room).tracks[1]));
-    solo(&mut room);
-    // Nothing gets to the reverb, not even as the track is heard again.
-    for _ in 0..4 {
-        room.step(1);
-        assert_eq!(room.level(3), [[0.; 2]; 2]);
-    }
-    assert!(room.level(1)[1][0] > 0.);
+    // Both ways round: the follower is told apart from silence by its offset.
+    turn(&mut room, 0, 0.);
+    pull(&mut room, 0, 0.);
+    let gains = |room: &Room| [0, 1].map(|i| doc(room).tracks[i].gain);
+    assert_eq!(gains(&room), [0.; 2]);
+    room.studio.answer(0, tracks::Ask::Unturn(0));
+    let sends = [0, 1].map(|i| doc(&room).tracks[i].routing.sends[0].gain);
+    assert_eq!((sends, gains(&room)), ([1., 0.25], [0.; 2]));
+    pull(&mut room, 0, 1.);
+    assert!((gains(&room)[1] - 0.25).abs() < 1e-6, "{:?}", gains(&room));
+    // The send has no offset left from the move that was given up.
+    turn(&mut room, 0, 0.5);
+    let sent = |room: &Room, i: usize| doc(room).tracks[i].routing.sends[0].gain;
+    assert!((sent(&room, 1) - 0.125).abs() < 1e-6);
+    // One that ran into its end returns to where it would have been before
+    // the move that was given up, not after it.
+    turn(&mut room, 1, 2.);
+    room.studio.rest_mix();
+    let top = sent(&room, 0);
+    assert!(top < 6., "{top}");
+    turn(&mut room, 1, 1.5);
+    assert_eq!(sent(&room, 0), top);
+    room.studio.answer(1, tracks::Ask::Unturn(0));
+    assert_eq!([0, 1].map(|i| sent(&room, i)), [top, 2.]);
+    turn(&mut room, 1, 0.5);
+    assert!((sent(&room, 0) - 2.).abs() < 1e-5, "{}", sent(&room, 0));
     Ok(())
 }
 #[test]
