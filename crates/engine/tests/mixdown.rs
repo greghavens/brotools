@@ -1,7 +1,7 @@
 //! Files of the master, outputs and buses.
 use brotools_engine::{
     Depth, Format, HardwareOutput, MediaPool, MixSource, Mixdown, Reserved, Result, Send, Session,
-    Track, Watch, plugins::Insert,
+    Take, Track, Watch, plugins::Insert,
 };
 use std::path::{Path, PathBuf};
 
@@ -461,5 +461,105 @@ fn a_selection_at_the_end_of_time_is_refused() -> Result<()> {
     let names = files.map(|f| Ok(f?.file_name().into_string().unwrap()));
     let names = names.collect::<Result<Vec<_>>>()?;
     assert!(!names.iter().any(|n| n.starts_with("Last")), "{names:?}");
+    Ok(())
+}
+/// What a bounce gives the Clip List, and where it can go from there.
+#[test]
+fn bounced_files_become_clips_that_can_be_laid_on_tracks() -> Result<()> {
+    let (dir, path, mut doc) = session()?;
+    let mut all = options(dir.path(), "Song", vec![MixSource::Master]);
+    all.format = Format::MultipleMono;
+    all.range = Some(1_000..3_000);
+    let (reserved, watch) = (Reserved::default(), Watch::default());
+    let mut pool = MediaPool::default();
+    let files = doc.bounce_mix(&path, &mut pool, &all, &reserved, &watch)?;
+    let clips = doc.clips_of(&path, &files, 1_000, true)?;
+    let [clip] = &clips[..] else {
+        panic!("{clips:?}")
+    };
+    assert_eq!((clip.start, clip.offset, clip.frames), (1_000, 0, 2_000));
+    assert_eq!(clip.media, Path::new("out/Song.L.wav"));
+    assert_eq!(
+        clip.right.as_ref().unwrap().media,
+        Path::new("out/Song.R.wav")
+    );
+    assert_eq!(doc.clips_of(&path, &files, 0, false)?.len(), 2);
+    // It changes nothing that is heard, and is saved with the session.
+    let before = play(&doc, &path, 4_800, 256)?;
+    doc.loose = clips.clone();
+    near(&before[0], &play(&doc, &path, 4_800, 256)?[0]);
+    doc.save_new(&path)?;
+    assert_eq!(Session::load(&path)?, doc);
+    // A copy of the project takes the files along.
+    let copy = doc.collect_as(&path, &dir.path().join("Copy"), "Copy.brotools", None, None)?;
+    let copied = Session::load(&copy)?;
+    for (media, sha256) in copied.loose[0].files() {
+        assert!(sha256.is_some() && copy.parent().unwrap().join(media).is_file());
+    }
+    // On a track it takes the place of what was there.
+    let master = play(&doc, &path, 4_800, 256)?;
+    let mut laid = doc.clone();
+    laid.tracks[1].mute = true;
+    assert_eq!(laid.lay_clip(clip, 0, 2_000, false)?, 2_000);
+    let mut spans = laid.tracks[0].clips.iter().map(|c| (c.start, c.frames));
+    let mut spans = spans.by_ref().collect::<Vec<_>>();
+    spans.sort();
+    assert_eq!(spans, [(0, 2_000), (2_000, 2_000), (4_000, 800)]);
+    let heard = play(&laid, &path, 4_800, 256)?;
+    near(&heard[0][2_000..4_000], &master[0][1_000..3_000]);
+    // Shuffle makes room at the nearest edge.
+    let mut laid = doc.clone();
+    assert_eq!(laid.lay_clip(clip, 0, 1_500, true)?, 0);
+    assert_eq!(laid.tracks[0].clips[0].start, 2_000);
+    assert_eq!(laid.lay_clip(clip, 0, 6_000, true)?, 6_800);
+    // Nothing else takes audio.
+    laid.tracks.push(Track::auxiliary("Room".into()));
+    let kept = laid.clone();
+    assert!(laid.lay_clip(clip, 2, 0, false).is_err());
+    assert!(laid.lay_clip(clip, 9, 0, false).is_err());
+    assert!(laid.lay_clip(clip, 0, u64::MAX, false).is_err());
+    assert_eq!(laid, kept);
+    // On a linked pair each side gets its own side of the sound, and a mono
+    // recording goes to both.
+    let mut pair = doc.clone();
+    for (i, side) in [(0, 1), (1, 2)] {
+        pair.tracks[i].take = Some(Take {
+            group: 1,
+            lane: 0,
+            side,
+        });
+        pair.tracks[i].clips.clear();
+    }
+    let mut stereo = pair.clone();
+    assert_eq!(stereo.lay_clip(clip, 1, 0, false)?, 0);
+    let sides = [0, 1].map(|i| stereo.tracks[i].clips[0].media.clone());
+    assert_eq!(
+        sides,
+        ["out/Song.L.wav", "out/Song.R.wav"].map(PathBuf::from)
+    );
+    play(&stereo, &path, 4_800, 256)?;
+    let mono = doc.clips_of(&path, &files, 0, false)?.remove(0);
+    pair.lay_clip(&mono, 0, 0, false)?;
+    let [left, right] = [0, 1].map(|i| {
+        let mut one = pair.clone();
+        one.tracks[1 - i].mute = true;
+        one
+    });
+    let [left, right] = [
+        play(&left, &path, 2_000, 256)?,
+        play(&right, &path, 2_000, 256)?,
+    ];
+    let loud = |all: &[Frame]| all.iter().any(|f| f[0].abs().max(f[1].abs()) > 0.01);
+    assert!(loud(&left[0]) && loud(&right[0]));
+    // A clip without a length, or longer than its file, would never have been one.
+    doc.loose[0].frames = 0;
+    assert!(doc.prepare(&path).is_err());
+    doc.loose[0].frames = 2_001;
+    let copy = dir.path().join("Again");
+    assert!(
+        doc.collect_as(&path, &copy, "Again.brotools", None, None)
+            .is_err()
+    );
+    assert!(!copy.exists());
     Ok(())
 }
