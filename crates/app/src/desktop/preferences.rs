@@ -9,6 +9,8 @@ use zoom_toggle::{Choices, SIZE};
 
 const FILE: &str = "preferences.json";
 pub(super) const FOLLOWS: &str = "Insertion Follows Playback";
+const KEYPAD: &str = "numeric_keypad_mode";
+const APART: &str = "separate_play_and_stop_keys";
 const MONITOR: &str = "input_monitoring_follows_selected_track";
 
 /// An object with its values as they are written, which may be more than can be
@@ -53,6 +55,7 @@ pub(super) enum Page {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Draft {
     pub follows: bool,
+    pub keypad: keypad::Choices,
     pub monitor: bool,
     pub zoom: Choices,
 }
@@ -70,7 +73,7 @@ pub(super) struct Preferences {
 }
 impl Preferences {
     /// Reads what an earlier run kept. What cannot be read stays as it is.
-    pub fn load(&mut self, zoom: &mut Choices, thru_off: &mut bool) {
+    pub fn load(&mut self, zoom: &mut Choices, thru_off: &mut bool, keypad: &mut keypad::Choices) {
         self.file = self.file.take().or_else(|| surfaces::settings(FILE).ok());
         let Some(Ok(bytes)) = self.file.as_ref().map(std::fs::read) else {
             return;
@@ -78,6 +81,12 @@ impl Preferences {
         let saved = known(std::str::from_utf8(&bytes).unwrap_or_default(), 3);
         let follows = &saved["operation"]["insertion_follows_playback"];
         self.follows = follows.as_bool().unwrap_or(self.follows);
+        let named = |m: &&(keypad::Mode, &str)| saved["operation"][KEYPAD] == m.1;
+        if let Some(mode) = keypad::Mode::ALL.iter().find(named) {
+            keypad.mode = mode.0;
+        }
+        let apart = &saved["operation"][APART];
+        keypad.apart = apart.as_bool().unwrap_or(keypad.apart);
         let monitor = &saved["midi"][MONITOR];
         self.monitor = monitor.as_bool().unwrap_or(self.monitor);
         *thru_off = !saved["midi"]["thru"].as_bool().unwrap_or(!*thru_off);
@@ -123,6 +132,7 @@ impl Studio {
     pub(super) fn open_preferences(&mut self) {
         let now = Draft {
             follows: self.preferences.follows,
+            keypad: self.keypad.choices,
             monitor: self.preferences.monitor,
             zoom: self.zooming.toggle.choices,
         };
@@ -132,6 +142,15 @@ impl Studio {
         // What was not touched here may have changed elsewhere since.
         if now.follows != was.follows {
             self.follow_playback(now.follows);
+        }
+        if now.keypad.mode != was.keypad.mode {
+            self.keypad.choices.mode = now.keypad.mode;
+            let own = keypad::Mode::ALL.iter().find(|m| m.0 == now.keypad.mode);
+            self.keep_preference("operation", KEYPAD, own.map(|m| m.1).into());
+        }
+        if now.keypad.apart != was.keypad.apart {
+            self.keypad.choices.apart = now.keypad.apart;
+            self.keep_preference("operation", APART, now.keypad.apart.into());
         }
         if now.monitor != was.monitor {
             self.follow_selected(now.monitor);
@@ -203,6 +222,7 @@ pub(super) fn face(ui: &mut egui::Ui, page: &mut Page, draft: &mut Draft) -> Opt
             let place = at(64., 14., 20., 530.);
             let name = "Timeline Insertion/Play Start Marker Follows Playback";
             check(ui, place, &mut draft.follows, name);
+            keypad::page(ui, all, &mut draft.keypad);
         }
         Page::Editing => zoom_toggle::page(ui, all, &mut draft.zoom),
         Page::Midi => {
