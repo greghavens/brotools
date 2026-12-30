@@ -1472,8 +1472,12 @@ impl Studio {
                     self.cursor = to;
                     return self.play_on();
                 }
-                if self.paused && (part || self.prepared != self.setup()) {
-                    // This stream still folds positions into its old loop.
+                // From its start a selection plays alone, with its pre-roll.
+                let alone = self.loopable().filter(|_| self.cycle.active().is_none());
+                let alone = alone.is_some_and(|r| r.start == self.cursor);
+                if self.paused && (part || alone || self.prepared != self.setup()) {
+                    // This stream still folds positions into its old loop, or
+                    // was not made for that.
                     self.release("Paused");
                 }
                 if self.playback.is_some() {
@@ -1483,11 +1487,13 @@ impl Studio {
                     (self.aside, self.halt) = (true, None);
                 }
                 self.began = self.began.map(|_| self.cursor);
+                if halted || self.playback.is_some() {
+                    self.inputs.thru.hush();
+                }
                 if let Some(p) = &self.playback {
                     // What is written there is heard from its first frame on.
                     let _together = self.ears.change();
                     p.ctrl.seek(self.cursor);
-                    self.inputs.thru.hush();
                     self.ready_writes();
                 }
                 self.settle_point();
@@ -2199,7 +2205,9 @@ impl Studio {
     }
     /// Places what was recorded and leaves the cursor as Stop does.
     fn conclude(&mut self, start: u64, take: Result<record::Take>) -> Result<()> {
-        let at = self.cursor;
+        // The window may not have seen the last block.
+        let end = take.as_ref().ok().filter(|t| t.kept > 0);
+        let at = end.map_or(self.cursor, record::Take::end);
         let done = take.and_then(|take| self.place_or_recover(&take));
         let to = if self.preferences.follows { at } else { start };
         self.cursor = to.min(self.end);
