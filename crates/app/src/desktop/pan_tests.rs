@@ -215,10 +215,20 @@ fn a_knob_that_never_tells_lets_go_by_itself() -> Result<()> {
     // Neither the mouse nor another desk ends it.
     release(&mut room);
     room.step(1);
-    assert!(room.studio.riding.open(0, What::Pan).is_some());
+    assert!(
+        room.studio
+            .riding
+            .open(0, What::Pan(PanSide::Left))
+            .is_some()
+    );
     thread::sleep(surfaces::REST + Duration::from_millis(20));
     room.step(1);
-    assert!(room.studio.riding.open(0, What::Pan).is_none());
+    assert!(
+        room.studio
+            .riding
+            .open(0, What::Pan(PanSide::Left))
+            .is_none()
+    );
     room.step(60);
     sounds(&mut room, 0, 0., 1.);
     assert!(!doc(&room).tracks[0].pan_points.is_empty());
@@ -290,10 +300,254 @@ fn the_knob_of_a_desk_keeps_its_own_hand() -> Result<()> {
         // The mouse was never on it, so that does not end it.
         release(&mut room);
         room.step(1);
-        let hold = room.studio.riding.open(0, What::Pan).unwrap();
+        let hold = room
+            .studio
+            .riding
+            .open(0, What::Pan(PanSide::Left))
+            .unwrap();
         let hands = hold.hands.keys().copied().collect::<Vec<_>>();
         assert_eq!(hands, [Hand::Knob(0, track)]);
         assert_eq!(room.studio.riding.hand, Hand::Window);
     }
+    Ok(())
+}
+/// Both tracks have a pan with two sides, and the right one goes across.
+fn wide(room: &mut Room) -> Result<Arc<[PanPoint]>> {
+    let point = |frame, right| PanPoint {
+        frame,
+        left: -0.5,
+        right: Some(right),
+        step: false,
+    };
+    let old = Arc::<[PanPoint]>::from([point(0, 1.), point(40_000, -1.)]);
+    change(room, |doc| {
+        doc.tracks[0].pan = Some(Pan {
+            right: Some(1.),
+            ..at(-0.5)
+        });
+        doc.tracks[0].pan_points = old.clone();
+    })?;
+    Ok(old)
+}
+#[test]
+fn one_side_is_written_and_the_other_goes_on() -> Result<()> {
+    let mut room = room()?;
+    let old = wide(&mut room)?;
+    let still = doc(&room).tracks[0].pan;
+    let right = |pan: Option<Pan>| pan.unwrap().right.unwrap();
+    let was = |frame| right(pan_at(still, &old, frame));
+    mode(&mut room, 0, TOUCH);
+    room.play()?;
+    room.step(10);
+    let from = room.studio.cursor;
+    for left in [0.1, 0.4, 0.7] {
+        turn(&mut room, 0, left);
+        room.step(6);
+        let now = room.studio.cursor;
+        near(shown(&room, 0), left);
+        assert!((right(shown(&room, 0)) - was(now)).abs() < 0.01);
+    }
+    let holds = room.studio.riding.holds.iter().map(|h| h.what);
+    assert_eq!(holds.collect::<Vec<_>>(), [What::Pan(PanSide::Left)]);
+    let to = room.studio.cursor;
+    release(&mut room);
+    room.step(20);
+    room.studio.run(Action::Stop)?;
+    let track = &doc(&room).tracks[0];
+    near(track.place_at(to), 0.7);
+    for frame in (0..40_000).step_by(500) {
+        assert!(
+            (right(track.place_at(frame)) - was(frame)).abs() < 0.01,
+            "{frame}"
+        );
+    }
+    near(track.place_at(from - 600), -0.5);
+    Ok(())
+}
+#[test]
+fn both_sides_are_written_over_each_other() -> Result<()> {
+    let mut room = room()?;
+    wide(&mut room)?;
+    mode(&mut room, 0, LATCH);
+    room.play()?;
+    room.step(10);
+    turn(&mut room, 0, 0.6);
+    room.step(10);
+    let now = room.studio.cursor;
+    let mut next = room.studio.riding.shown(doc(&room), 0, now).into_owned();
+    next.pan.as_mut().unwrap().right = Some(0.2);
+    room.studio.answer(0, tracks::Ask::Mix(Box::new(next)));
+    room.step(10);
+    let between = room.studio.cursor;
+    turn(&mut room, 0, -0.3);
+    room.step(10);
+    let last = room.studio.cursor;
+    room.studio.run(Action::Stop)?;
+    let track = &doc(&room).tracks[0];
+    for (frame, left) in [(now, 0.6), (between, 0.6), (last - 100, -0.3)] {
+        near(track.place_at(frame), left);
+    }
+    for frame in [between, last - 100] {
+        let right = track.place_at(frame).unwrap().right.unwrap();
+        assert!((right - 0.2).abs() < 0.01, "{right}");
+    }
+    Ok(())
+}
+/// Holds both sides of a pan still, with so many edits of another track, and
+/// returns where the hand let go.
+fn hold_both(edits: usize) -> Result<(Room, u64)> {
+    let mut room = room()?;
+    change(&mut room, |doc| {
+        doc.tracks[0].pan = Some(Pan {
+            right: Some(0.),
+            ..at(0.)
+        });
+    })?;
+    mode(&mut room, 0, TOUCH);
+    room.play()?;
+    room.step(10);
+    let mut next = doc(&room).tracks[0].clone();
+    next.pan = Some(Pan {
+        right: Some(0.8),
+        ..at(-0.8)
+    });
+    room.studio.answer(0, tracks::Ask::Mix(Box::new(next)));
+    // The window looks and writes after every block.
+    for n in 0..40 {
+        room.step(1);
+        if n % 10 == 5 && n / 10 < edits {
+            room.studio.editing.carry = true;
+            change(&mut room, |doc| doc.tracks[1].name = format!("Edit {n}"))?;
+        }
+    }
+    release(&mut room);
+    let to = room.studio.cursor;
+    room.studio.run(Action::Stop)?;
+    Ok((room, to))
+}
+#[test]
+fn both_sides_held_still_take_few_points_and_go_straight_back() -> Result<()> {
+    for edits in 0..4 {
+        let (room, to) = hold_both(edits)?;
+        let track = &doc(&room).tracks[0];
+        let count = track.pan_points.len();
+        assert!(count < 12, "{edits}: {count}");
+        for ahead in [3_000, 6_000, 9_000] {
+            let is = track.place_at(to + ahead).unwrap();
+            let far = 0.8 * (1. - ahead as f32 / 12_000.);
+            for (is, was) in [(is.left, -far), (is.right.unwrap(), far)] {
+                assert!((is - was).abs() < 0.05, "{edits} {ahead}: {is}, not {was}");
+            }
+        }
+    }
+    Ok(())
+}
+/// The first tracks pan together, in modes of their own.
+fn band(room: &mut Room, change_more: impl FnOnce(&mut Session)) -> Result<()> {
+    change(room, |doc| {
+        let mut group = Group::new(1, "Band");
+        group.attributes = Some(BTreeSet::from([Attribute::Pan]));
+        doc.grouping.groups.push(group);
+        for track in &mut doc.tracks {
+            track.props.groups.insert(1);
+        }
+        change_more(doc);
+    })
+}
+#[test]
+fn a_right_knob_holds_no_mono_track_of_its_group() -> Result<()> {
+    let mut room = room()?;
+    wide(&mut room)?;
+    band(&mut room, |doc| {
+        doc.tracks[1].pan_points = path(&[(0, -1.), (40_000, 1.)]);
+        for track in &mut doc.tracks[..2] {
+            track.props.automation.mode = TOUCH;
+        }
+    })?;
+    room.play()?;
+    room.step(10);
+    room.studio.touch(0, What::Pan(PanSide::Right));
+    assert!(room.studio.riding.is_held(0, What::Pan(PanSide::Right)));
+    assert!(room.studio.riding.holds.iter().all(|h| h.track == 0));
+    // Nor does the desk that turns both sides hold them for a mono one.
+    release(&mut room);
+    room.step(4);
+    assert!(!room.studio.riding.is_held(0, What::Pan(PanSide::Right)));
+    room.studio.touch(1, What::Pan(PanSide::Right));
+    assert!(!room.studio.riding.is_held(0, What::Pan(PanSide::Right)));
+    Ok(())
+}
+#[test]
+fn a_balance_leads_the_pans_that_are_written() -> Result<()> {
+    let mut room = room()?;
+    band(&mut room, |doc| {
+        doc.tracks[0].pan_points = path(&[(0, 0.), (40_000, 0.)]);
+        doc.tracks[0].props.automation.mode = TOUCH;
+    })?;
+    room.play()?;
+    room.step(10);
+    let mut next = doc(&room).tracks[2].clone();
+    next.balance = 0.5;
+    room.studio.answer(2, tracks::Ask::Mix(Box::new(next)));
+    room.step(10);
+    near(shown(&room, 0), 0.5);
+    let at = room.studio.cursor;
+    let tracks = &doc(&room).tracks;
+    assert!((tracks[2].balance - 0.5).abs() < 1e-6);
+    near(tracks[1].pan, 0.5);
+    release(&mut room);
+    room.studio.run(Action::Stop)?;
+    near(doc(&room).tracks[0].place_at(at - 600), 0.5);
+    Ok(())
+}
+#[test]
+fn a_group_that_is_partly_written_is_one_step() -> Result<()> {
+    let mut room = room()?;
+    band(&mut room, |doc| {
+        doc.tracks[0].props.automation.mode = LATCH;
+    })?;
+    let before = doc(&room).clone();
+    room.play()?;
+    room.step(10);
+    turn(&mut room, 0, 0.4);
+    room.step(10);
+    release(&mut room);
+    room.studio.rest_mix();
+    room.step(20);
+    room.studio.run(Action::Stop)?;
+    near(doc(&room).tracks[1].pan, 0.4);
+    assert!(!doc(&room).tracks[0].pan_points.is_empty());
+    room.studio.run(Action::Undo(false))?;
+    assert_eq!(doc(&room), &before);
+    Ok(())
+}
+#[test]
+fn a_knob_that_turns_on_at_its_end_is_still_held() -> Result<()> {
+    use brotools_surface::Event;
+    let mut room = room()?;
+    mode(&mut room, 0, TOUCH);
+    room.play()?;
+    room.step(10);
+    let track = room.studio.surfaces.ids[0];
+    let held = |room: &Room| room.studio.riding.is_held(0, What::Pan(PanSide::Left));
+    // A desk that repeats where the pan is has no hand on it.
+    room.studio.heed(0, Event::PanTo { track, at: 0. }, true);
+    assert!(!held(&room));
+    for event in [
+        Event::Pan { track, ticks: 60 },
+        Event::PanTo { track, at: 1. },
+    ] {
+        room.studio.heed(0, event, true);
+        for _ in 0..4 {
+            thread::sleep(surfaces::REST / 2);
+            room.studio.heed(0, event, true);
+            room.step(1);
+            assert!(held(&room));
+        }
+        near(shown(&room, 0), 1.);
+    }
+    thread::sleep(surfaces::REST + Duration::from_millis(20));
+    room.step(1);
+    assert!(!held(&room));
     Ok(())
 }
