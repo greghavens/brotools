@@ -332,6 +332,8 @@ struct Studio {
     close_cleanup_failed: bool,
     allow_close: bool,
     drag: Option<tools::Drag>,
+    /// A clip on its way from the Clip List to a track.
+    held_clip: Option<brotools_engine::Clip>,
     show: tracks::Show,
     mixer_show: mix::Show,
     units: rulers::Units,
@@ -1375,6 +1377,7 @@ impl Studio {
                     bar_offset: 0,
                     container: Default::default(),
                     outputs: vec![],
+                    loose: vec![],
                     version: 1,
                     locations: vec![],
                     minimum_frames: None,
@@ -3295,6 +3298,11 @@ impl Studio {
             }
         }
         let names = Rect::from_min_max(r.left_bottom(), pos2(left, r.bottom() + below));
+        if let Some(at) = pointer.filter(|_| self.held_clip.is_some()) {
+            let to = pointer_frame(at.x);
+            let lanes = Rect::from_min_max(pos2(left, r.bottom()), pos2(r.right(), names.bottom()));
+            self.drop_clip(ui, lanes, &rows, (x(to), to, scale));
+        }
         self.drop_tracks(ui, names, &rows, false);
         if !ui.input(|i| i.pointer.primary_down()) {
             // It was let go where no track can land.
@@ -3462,6 +3470,7 @@ pub(crate) fn blank() -> Session {
         bar_offset: 0,
         container: Default::default(),
         outputs: vec![],
+        loose: vec![],
         locations: vec![],
         minimum_frames: None,
         version: 1,
@@ -4021,6 +4030,7 @@ mod tests {
             bar_offset: 0,
             container: Default::default(),
             outputs: vec![],
+            loose: vec![],
             version: 1,
             sample_rate: 48000,
             locations: vec![],
