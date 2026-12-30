@@ -210,6 +210,8 @@ struct Voice {
     set: u64,
     /// Frames of a change to or from it, and how many are left.
     fade: [usize; 2],
+    /// Fades ahead of those that go on with what it plays.
+    parting: bool,
 }
 /// A track, and the input channels of its left and right side.
 pub type Channels = (usize, [usize; 2]);
@@ -302,6 +304,7 @@ impl Voice {
                     }
                 }
             });
+        let into = into && !self.parting;
         let [length, left] = self.fade;
         let gain = |n: usize| {
             let gone = left.saturating_sub(n + 1) as f32 / length as f32;
@@ -401,10 +404,28 @@ impl Stage {
             }
         }
         if let Some(mut new) = self.fresh.take() {
+            let old = self.voice.as_mut();
+            let follows = old.and_then(|old| Some((new.strips.follows(&old.strips)?, old)));
+            if let Some((false, old)) = &follows
+                && (!old.parting || old.fade[1] > 0)
+            {
+                // What sounds there would jump, so it fades first.
+                if let Some(old) = self.voice.as_mut().filter(|v| !v.parting) {
+                    (old.parting, old.fade[1]) = (true, old.fade[0]);
+                }
+                self.fresh = Some(new);
+                return;
+            }
             // The gates may have moved while it waited.
             new.start();
+            if let Some((at_once, old)) = follows {
+                new.strips.take_over(&mut old.strips, at_once);
+                if at_once {
+                    new.fade[1] = 0;
+                }
+            }
             self.before = self.voice.replace(new);
-            if let Some(old) = &mut self.before {
+            if let Some(old) = self.before.as_mut().filter(|v| !v.parting) {
                 old.fade[1] = old.fade[0];
             }
         }
@@ -789,6 +810,7 @@ impl Out {
             way,
             set: self.set + 1,
             fade: [fade; 2],
+            parting: false,
         }))?;
         self.set += 1;
         Ok(())

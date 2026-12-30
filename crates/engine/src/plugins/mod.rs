@@ -346,6 +346,9 @@ impl Pad {
     pub fn is_empty(&self) -> bool {
         self.data.is_empty()
     }
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
     #[inline]
     pub fn step(&mut self, x: Frame) -> Frame {
         if self.data.is_empty() {
@@ -488,6 +491,28 @@ impl Rack {
             if let Some(feed) = &mut slot.feed {
                 feed.cues = cues.clone();
             }
+        }
+    }
+    /// Whether this is made of the same plug-ins, prepared in the same way.
+    pub fn alike(&self, other: &Self) -> bool {
+        let same = |(a, b): (&Slot, &Slot)| {
+            let mut fixed = a.spec.params.iter().zip(a.current.iter().zip(&b.current));
+            a.spec.id == b.spec.id
+                && a.key.is_some() == b.key.is_some()
+                && fixed.all(|(p, (x, y))| !p.structural || x == y)
+        };
+        self.slots.len() == other.slots.len() && self.slots.iter().zip(&other.slots).all(same)
+    }
+    /// Goes on with all that sounds in one that is `alike`, which gets what is
+    /// here. Each keeps its own controls and its place in its graph.
+    pub fn trade(&mut self, other: &mut Self) {
+        for (a, b) in self.slots.iter_mut().zip(&mut other.slots) {
+            std::mem::swap(a, b);
+            std::mem::swap(&mut a.live, &mut b.live);
+            std::mem::swap(&mut a.key, &mut b.key);
+            std::mem::swap(&mut a.feed, &mut b.feed);
+            std::mem::swap(&mut a.late, &mut b.late);
+            std::mem::swap(&mut a.until, &mut b.until);
         }
     }
     /// Something is played by hand, now.

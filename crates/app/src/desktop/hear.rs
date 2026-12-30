@@ -74,9 +74,30 @@ struct Sound {
     made: Session,
     live: (Mixer, Controls),
     cuts: brotools_engine::Cuts,
+    /// See `Strips::since`.
+    since: Option<u64>,
+    /// The set before, and what went on from there.
+    kept: (u64, BTreeSet<usize>),
     stale: bool,
 }
 impl Sound {
+    /// What sounds in the same way through others, so it can go on there.
+    fn same(
+        &self,
+        (made, reached): (&Session, &BTreeSet<usize>),
+        (way, routes): (u64, &[Channels]),
+    ) -> BTreeSet<usize> {
+        let mut same = self.made.same_strips(made);
+        let of = |routes: &[Channels], i| routes.iter().find(|r| r.0 == i).map(|r| r.1);
+        same.retain(|i| {
+            let (old, new) = (of(&self.routes, *i), of(routes, *i));
+            let there = self.reached.contains(i) && reached.contains(i);
+            // The same channels of another device are not the same.
+            let inputs = old.is_some_and(|r| r != KEYS);
+            there && old == new && (!inputs || self.way == way)
+        });
+        same
+    }
     /// Lets out the tracks in `on` that still come by these routes.
     fn open(&self, routes: &[Channels], on: &BTreeSet<usize>) {
         for (gate, route) in self.gates.iter().zip(&self.routes) {
@@ -417,7 +438,8 @@ impl Studio {
             return Ok(());
         }
         let (made, reached) = made.unwrap_or_else(|| doc.stripped(&ready));
-        let strips = match made.live_strips(&self.path, &mut self.pool, &ready, overdub::CHUNK) {
+        let mut strips = match made.live_strips(&self.path, &mut self.pool, &ready, overdub::CHUNK)
+        {
             Ok(strips) => strips,
             Err(e) => {
                 // Those in use go on for as much as they are still right for.
@@ -435,6 +457,15 @@ impl Studio {
         self.ears.unmade = None;
         let gate = |r: &Channels| AtomicBool::new(on.contains(&r.0));
         let gates = routes.iter().map(gate).collect::<Gates>();
+        let mut kept = Default::default();
+        if let Some(old) = &self.ears.sound {
+            let same = old.same((&made, &reached), (way, &routes));
+            if !same.is_empty() {
+                let since = old.since.unwrap_or(old.set);
+                strips.keep(&same, old.cuts.clone(), since);
+                kept = (old.set, same);
+            }
+        }
         let sound = Sound {
             tracks: ready,
             reached,
@@ -445,6 +476,8 @@ impl Studio {
             made,
             live: (strips.mixer(), strips.controls()),
             cuts: strips.cuts(),
+            since: strips.since,
+            kept,
             stale: false,
         };
         // Solos are in place before the first block.
@@ -645,7 +678,11 @@ impl Studio {
         let sound = self.ears.sound.as_ref().filter(|s| out && !s.stale);
         let mut tracks = self.thru_tracks();
         tracks.retain(|t| sound.is_some_and(|s| s.tracks.contains(&t.0)));
-        let strips = sound.map(|s| (s.set, s.cuts.clone()));
+        let strips = sound.map(|s| crate::thru::Through {
+            set: s.set,
+            cuts: s.cuts.clone(),
+            kept: s.kept.clone(),
+        });
         self.inputs.thru.turn(strips, tracks, self.cursor);
     }
     /// The tracks whose inputs are to be heard.
