@@ -2450,6 +2450,81 @@ fn an_input_that_falls_silent_in_the_pre_roll_is_told() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_take_that_ends_in_its_first_block_is_kept() -> Result<()> {
+    use crate::multitrack::tests::{await_that, break_off, midway, noted};
+    let begin = || -> Result<Desk> {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        rolled(&mut desk, 10_240..20_480, [1024, 0])?;
+        Ok(desk)
+    };
+    let early = |desk: &Desk| desk.studio.tape.live.as_ref().unwrap().early;
+    let mut desk = begin()?;
+    let mut ahead = 0;
+    while early(&desk) {
+        desk.step(1);
+        ahead += 1;
+    }
+    desk.studio.run(Action::Cancel)?;
+    desk.land();
+    // Something else may fail too while that block is being added.
+    for beside in [false, true] {
+        let mut desk = begin()?;
+        desk.step(ahead - 1);
+        assert!(early(&desk));
+        let mut intake = desk.ends.borrow_mut().1.take().unwrap();
+        let mut block = None;
+        let ends = desk.ends.clone();
+        desk.rig.turn(
+            |out, time, now| {
+                if let Some(stage) = &mut ends.borrow_mut().0 {
+                    stage.render(out, time, now);
+                }
+            },
+            |data, now, late| block = Some((data.to_vec(), now, late)),
+        );
+        let (mut data, now, late) = block.unwrap();
+        let last = data.len() - 4;
+        data[last..].fill(f32::NAN);
+        let take = |desk: &mut Desk, act: &dyn Fn(&Multitrack)| {
+            act(desk
+                .studio
+                .tape
+                .live
+                .as_ref()
+                .unwrap()
+                .take
+                .as_ref()
+                .unwrap())
+        };
+        take(&mut desk, &|t| midway(t).store(true, SeqCst));
+        let adds = thread::spawn(move || {
+            intake.push(&data, now, late);
+            intake
+        });
+        take(&mut desk, &|t| {
+            await_that(|| noted(t));
+            if beside {
+                break_off(t);
+            }
+        });
+        desk.poll();
+        desk.poll();
+        take(&mut desk, &|t| midway(t).store(false, SeqCst));
+        let intake = adds.join().unwrap();
+        desk.ends.borrow_mut().1 = Some(intake);
+        desk.land();
+        assert!(
+            desk.studio.status.contains("no sound"),
+            "{}",
+            desk.studio.status
+        );
+        let clips = desk.clips(1);
+        assert!(clips.len() == 1 && clips[0].start == 10_240 && clips[0].frames < 256);
+    }
+    Ok(())
+}
+#[test]
 fn a_loop_is_led_into_once() -> Result<()> {
     let mut desk = Desk::new()?;
     desk.arm(&[1]);
