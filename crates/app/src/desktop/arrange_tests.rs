@@ -1319,9 +1319,83 @@ fn a_latched_wind_goes_on_until_something_else_is_asked_for() {
     }
 }
 #[test]
+fn a_press_that_was_answered_begins_no_other_wind() {
+    use brotools_surface::Button as Desk;
+    // Before a press counts as a hold, and after that.
+    for early in [3, 12] {
+        for (name, view, places) in WINDS {
+            for (forward, at) in [false, true].into_iter().zip(places) {
+                for other in [Desk::Stop, Desk::Play, Desk::Record, Desk::Forward] {
+                    let mut bar = latched(view, 1000);
+                    bar.frame(vec![Event::PointerMoved(at)]);
+                    bar.button(at, PointerButton::Primary, true);
+                    bar.wait(early);
+                    let turned = matches!(other, Desk::Forward);
+                    match turned {
+                        true => bar.studio.latch_winding(!forward),
+                        false => bar.studio.button(other),
+                    }
+                    let told = format!("{name} {early} {forward} {other:?}");
+                    bar.wait(20);
+                    assert!(!bar.studio.latched(forward), "{told}");
+                    assert_eq!(bar.studio.latched(!forward), turned, "{told}");
+                    // Letting go is a click only if it was no hold yet, and the
+                    // next press counts again.
+                    bar.button(at, PointerButton::Primary, false);
+                    assert!(!bar.studio.latched(forward), "{told}");
+                    bar.wait(20);
+                    bar.button(at, PointerButton::Primary, true);
+                    bar.wait(12);
+                    assert!(bar.studio.latched(forward), "{told}");
+                }
+            }
+        }
+    }
+}
+#[test]
+fn a_wind_ends_at_the_edge_of_a_loop_that_plays() -> Result<()> {
+    for latch in [true, false] {
+        for forward in [true, false] {
+            let mut room = hear::tests::Room::new()?;
+            room.studio.preferences.winding = winding::Choices { latch, speed: 100 };
+            room.studio.cycle.recall(Some(10_000..30_000));
+            room.studio.run(Action::Seek(20_000))?;
+            room.play()?;
+            room.step(3);
+            if latch {
+                room.studio.latch_winding(forward);
+            }
+            let mut last = room.studio.cursor;
+            let mut on = true;
+            for _ in 0..200 {
+                on = on && room.studio.wind_by(forward, 0.01);
+                if !on {
+                    break;
+                }
+                let now = room.studio.cursor;
+                assert!((now > last) == forward && (10_000..30_000).contains(&now));
+                last = now;
+            }
+            assert!(!on);
+            // It stopped short of the edge without a jump, and plays on.
+            assert_eq!(room.studio.cursor, last);
+            let edge = if forward { 30_000 } else { 10_000 };
+            assert!(last.abs_diff(edge) <= 480);
+            let ctx = egui::Context::default();
+            for _ in 0..3 {
+                _ = ctx.run(Default::default(), |ctx| room.studio.wind_on(ctx, true));
+            }
+            assert!(room.studio.winding_is_over() && room.studio.cursor == last);
+            room.step(2);
+            assert!(room.studio.playback.is_some());
+        }
+    }
+    Ok(())
+}
+#[test]
 fn what_ends_a_latched_wind() -> Result<()> {
     let stays = |bar: &mut Bar, what: &str| {
-        assert!(bar.studio.latched.is_none(), "{what}");
+        assert!(bar.studio.winding_is_over(), "{what}");
         let last = bar.studio.cursor;
         assert_eq!(bar.wait(10), last, "{what}");
     };
@@ -1359,7 +1433,7 @@ fn what_ends_a_latched_wind() -> Result<()> {
         let mut bar = latched(mix::View::Edit, 1000);
         bar.click(REWIND);
         _ = bar.studio.run(a);
-        assert!(bar.studio.latched.is_none());
+        assert!(bar.studio.winding_is_over());
     }
     let mut bar = latched(mix::View::Edit, 1000);
     bar.click(REWIND);
@@ -1402,12 +1476,12 @@ fn a_latched_wind_and_playback() -> Result<()> {
     let last = bar.studio.cursor;
     assert!(bar.wait(3) > last && bar.studio.playback.is_some());
     bar.click(play);
-    assert!(bar.studio.latched.is_none() && bar.studio.playback.is_some());
+    assert!(bar.studio.winding_is_over() && bar.studio.playback.is_some());
     // Stop ends both.
     bar.click(forward);
     assert!(bar.studio.latched(true));
     bar.click(stop);
-    assert!(bar.studio.latched.is_none() && bar.studio.playback.is_none());
+    assert!(bar.studio.winding_is_over() && bar.studio.playback.is_none());
     Ok(())
 }
 #[test]
