@@ -223,8 +223,12 @@ impl Turning {
         for (old, known) in &self.moved {
             let places = solo::Solo::places(old, before);
             for &(i, control) in known {
-                if let Some(place) = places.get(i).copied().flatten() {
-                    fresh.remove(&(place, control));
+                let place = places.get(i).copied().flatten();
+                let what = place.and_then(|n| {
+                    riding::What::of(control).after(&old.tracks[i], &before.tracks[n])
+                });
+                if let Some((place, what)) = place.zip(what) {
+                    fresh.remove(&(place, what.knob()));
                 }
             }
         }
@@ -238,25 +242,32 @@ impl Turning {
             for &(i, control) in moved {
                 let place = places.get(i).copied().flatten();
                 if let Some(track) = place.and_then(|n| doc.tracks.get_mut(n)) {
-                    self.undo_one(control, &before.tracks[i], track);
+                    Self::undo_one(control, &before.tracks[i], track);
                 }
             }
         }
     }
-    fn undo_one(&self, control: Knob, old: &Track, track: &mut Track) {
-        let send = track.routing.sends.get_mut(self.slot);
-        let Some((send, was)) = send.zip(old.routing.sends.get(self.slot)) else {
+    /// The send may be in another slot by now.
+    fn undo_one(control: Knob, old: &Track, track: &mut Track) {
+        let from = riding::What::of(control);
+        let Some(to) = from.after(old, track) else {
             return;
         };
-        if send.mark.id() != was.mark.id() || !groups::put_back(control, was, send) {
+        let send = to.slot().and_then(|n| track.routing.sends.get_mut(n));
+        let was = from.slot().and_then(|n| old.routing.sends.get(n));
+        if !send
+            .zip(was)
+            .is_some_and(|(send, was)| groups::put_back(control, was, send))
+        {
             return;
         }
+        let to = to.knob();
         // All other offsets stay, and in their order, as this is no change then.
         let mut now = std::mem::take(&mut track.props.over);
-        now.retain(|o| o.0 != control);
+        now.retain(|o| o.0 != to);
         for own in &old.props.over {
             if own.0 == control {
-                track.props.over.push(*own);
+                track.props.over.push((to, own.1));
             } else if let Some(at) = now.iter().position(|o| o.0 == own.0) {
                 track.props.over.push(now.remove(at));
             }
