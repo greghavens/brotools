@@ -530,7 +530,7 @@ impl Studio {
                 });
             if !ctx.wants_keyboard_input() {
                 *act = ctx.input(|i| {
-                    if i.key_pressed(egui::Key::Space) {
+                    if window::space(i) {
                         Some(Action::Play)
                     } else if i.modifiers.command && i.key_pressed(egui::Key::Z) {
                         Some(Action::Undo(i.modifiers.shift))
