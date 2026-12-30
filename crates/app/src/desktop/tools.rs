@@ -880,8 +880,12 @@ pub(super) mod tests {
             let to = from - vec2(25., 0.);
             window.frame(vec![egui::Event::PointerMoved(to)]);
             window.frame(vec![]);
+            // It is heard while the hand is still on it.
+            assert!(send(&window) > quiet);
+            assert_eq!(window.studio.history.done(), steps);
             if escapes {
                 window.frame(escape());
+                assert_eq!(send(&window), quiet);
             }
             window.button(to, false);
             window.frame(vec![]);
