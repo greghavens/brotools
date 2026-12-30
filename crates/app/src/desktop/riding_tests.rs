@@ -2797,3 +2797,43 @@ fn a_send_that_is_given_up_keeps_what_an_edit_did_meanwhile() -> Result<()> {
     assert!(sends.iter().all(|s| s.gain_points.is_empty()));
     Ok(())
 }
+#[test]
+fn a_track_that_joins_a_drag_of_sends_is_given_up_too() -> Result<()> {
+    let mut room = Room::new()?;
+    change(&mut room, |doc| {
+        doc.tracks.push(Track::auxiliary("Verb".into()));
+        for track in &mut doc.tracks[..2] {
+            track.props.groups.insert(1);
+            track.routing.sends = vec![brotools_engine::Send {
+                bus: "Verb".into(),
+                gain: 0.25,
+                ..Default::default()
+            }];
+        }
+        let mut group = brotools_engine::Group::new(1, "Band");
+        group.attributes = Some(BTreeSet::from([Attribute::SendLevel(0)]));
+        group.mix_on = false;
+        doc.grouping.groups.push(group);
+    })?;
+    let turn = |room: &mut Room, gain: f32| {
+        let mut send = doc(room).tracks[0].routing.sends[0].clone();
+        send.gain = gain;
+        room.studio.answer(0, tracks::Ask::Send(0, send));
+    };
+    let gains = |room: &Room| [0, 1].map(|i| doc(room).tracks[i].routing.sends[0].gain);
+    turn(&mut room, 0.5);
+    assert_eq!(gains(&room), [0.5, 0.25]);
+    room.studio
+        .doc
+        .as_mut()
+        .unwrap()
+        .switch_group(1, None, Some(true))?;
+    turn(&mut room, 1.);
+    turn(&mut room, 2.);
+    assert_eq!(gains(&room), [2., 1.]);
+    room.studio.answer(0, tracks::Ask::Unturn(0));
+    assert_eq!(gains(&room), [0.25; 2]);
+    // The group stays on.
+    assert!(doc(&room).group(1).unwrap().mix_on);
+    Ok(())
+}
