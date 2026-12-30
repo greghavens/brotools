@@ -13,7 +13,10 @@ use brotools_engine::{
 };
 use std::{
     borrow::Cow,
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
+    ops::Range,
+    rc::Rc,
 };
 
 /// Whose hand is on a control.
@@ -149,8 +152,9 @@ impl What {
         }
     }
     /// There are points that move it, here or anywhere.
-    pub fn is_automated(self, track: &Track, within: Option<&std::ops::Range<u64>>) -> bool {
-        self.line(track).is_some_and(|line| line.moves(within))
+    pub fn is_automated(self, track: &Track, within: Option<&Range<u64>>, sums: &Sums) -> bool {
+        self.line(track)
+            .is_some_and(|line| line.moves(&sums.of(&line), within))
     }
     fn side(self) -> Option<PanSide> {
         match self {
@@ -296,37 +300,153 @@ impl Line {
             Self::Pan(_, (_, points)) => points.partition_point(|p| p.frame < frame),
         }
     }
+    /// What a point says, for one side of a pan.
+    fn value(&self, side: PanSide, n: usize) -> f32 {
+        match (self, side) {
+            (Self::Volume((_, points)), _) => points[n].gain,
+            (Self::Pan(_, (_, points)), PanSide::Left) => points[n].left,
+            (Self::Pan(_, (_, points)), PanSide::Right) => points[n].right.unwrap_or(0.),
+        }
+    }
+    fn side(&self) -> PanSide {
+        match self {
+            Self::Volume(_) => PanSide::Left,
+            Self::Pan(side, _) => *side,
+        }
+    }
     /// A pan has its points for both sides, and one of them can rest.
-    fn moves(&self, within: Option<&std::ops::Range<u64>>) -> bool {
+    fn moves(&self, sum: &Sum, within: Option<&Range<u64>>) -> bool {
         if self.len() == 0 {
             return false;
         }
-        if let Self::Pan(side, (pan, points)) = self
+        let own = self.side();
+        if let Self::Pan(_, (pan, _)) = self
             && pan.right.is_some()
         {
             let rests = |side: PanSide| {
-                let at = |p: &PanPoint| match side {
-                    PanSide::Left => Some(p.left),
-                    PanSide::Right => p.right,
-                };
-                points.iter().all(|p| at(p) == at(&points[0]))
+                let [low, high] = sum.over(self, side, 0..self.len());
+                self.value(side, low) == self.value(side, high)
             };
-            let other = match side {
+            let other = match own {
                 PanSide::Left => PanSide::Right,
                 PanSide::Right => PanSide::Left,
             };
-            if rests(*side) && !rests(other) {
+            if rests(own) && !rests(other) {
                 return false;
             }
         }
-        // A point counts, and so does a ramp that only passes through.
+        // A point counts, and so does a ramp that only passes through. A jump
+        // where the range ends does not.
         within.is_none_or(|r| {
-            self.before(r.start) < self.before(r.end) || self.at(r.start) != self.at(r.end)
+            let next = self.before(r.start);
+            let passes = || {
+                let last = next.checked_sub(1).filter(|n| !self.is_step(*n));
+                let last = last.filter(|_| next < self.len());
+                last.is_some_and(|n| self.value(own, n) != self.value(own, next))
+            };
+            next < self.before(r.end) || passes()
         })
     }
 }
+/// So many points or groups are in a group.
+const GROUP: usize = 16;
+/// Where the lowest and the highest point of every group of points is, then of
+/// every group of groups, and so on. It finds those of any range in a few steps.
+#[derive(Debug)]
+pub(super) struct Sum([Vec<Vec<[u32; 2]>>; 2]);
+impl Sum {
+    fn new(line: &Line) -> Self {
+        let levels = |side| {
+            let mut levels = Vec::<Vec<[u32; 2]>>::new();
+            let mut size = line.len();
+            while size > GROUP {
+                let ends = |n| levels.last().map_or([n as u32; 2], |l| l[n]);
+                let group = |from| {
+                    let all = from..size.min(from + GROUP);
+                    Self::widest(line, side, all.map(ends))
+                };
+                let next = (0..size).step_by(GROUP).map(group).collect::<Vec<_>>();
+                size = next.len();
+                levels.push(next);
+            }
+            levels
+        };
+        let right = matches!(line, Line::Pan(_, (pan, _)) if pan.right.is_some());
+        let right = right.then(|| levels(PanSide::Right));
+        Self([levels(PanSide::Left), right.unwrap_or_default()])
+    }
+    fn widest(line: &Line, side: PanSide, all: impl Iterator<Item = [u32; 2]>) -> [u32; 2] {
+        let value = |n: u32| line.value(side, n as usize);
+        let wider = |a: [u32; 2], b: [u32; 2]| {
+            let low = if value(b[0]) < value(a[0]) { b } else { a };
+            let high = if value(b[1]) > value(a[1]) { b } else { a };
+            [low[0], high[1]]
+        };
+        all.reduce(wider).unwrap_or_default()
+    }
+    /// The numbers of the lowest and the highest of these points.
+    fn over(&self, line: &Line, side: PanSide, range: Range<usize>) -> [usize; 2] {
+        let levels = match side {
+            PanSide::Left => &self.0[0],
+            PanSide::Right => &self.0[1],
+        };
+        let (mut a, mut b) = (range.start, range.end);
+        let mut found = Vec::new();
+        for level in 0..=levels.len() {
+            let ends = |n: usize| match level.checked_sub(1) {
+                None => [n as u32; 2],
+                Some(l) => levels[l][n],
+            };
+            // What fills no group of the next level is looked at here.
+            let last = level == levels.len();
+            while a < b && (last || a % GROUP != 0) {
+                found.push(ends(a));
+                a += 1;
+            }
+            while a < b && b % GROUP != 0 {
+                b -= 1;
+                found.push(ends(b));
+            }
+            if a == b {
+                break;
+            }
+            (a, b) = (a / GROUP, b / GROUP);
+        }
+        Self::widest(line, side, found.into_iter()).map(|n| n as usize)
+    }
+}
+/// The sums of the curves in sight. Points never change in place, so each is
+/// worked out once and kept for as long as anything else holds the points.
+#[derive(Default)]
+pub(super) struct Sums(RefCell<BTreeMap<usize, (Line, Rc<Sum>)>>);
+impl Sums {
+    fn of(&self, line: &Line) -> Rc<Sum> {
+        let place = match line {
+            Line::Volume((_, points)) => points.as_ptr() as usize,
+            Line::Pan(_, (_, points)) => points.as_ptr() as usize,
+        };
+        let mut all = self.0.borrow_mut();
+        // The points are held here, so nothing else can be in their place.
+        if let Some((held, sum)) = all.get(&place)
+            && held.len() == line.len()
+            && matches!(
+                (held, line),
+                (Line::Volume(_), Line::Volume(_)) | (Line::Pan(..), Line::Pan(..))
+            )
+        {
+            return sum.clone();
+        }
+        all.retain(|_, (held, _)| match held {
+            Line::Volume((_, points)) => Arc::strong_count(points) > 1,
+            Line::Pan(_, (_, points)) => Arc::strong_count(points) > 1,
+        });
+        let sum = Rc::new(Sum::new(line));
+        all.insert(place, (line.clone(), sum.clone()));
+        sum
+    }
+}
 /// The curve of a control for a lane, from 0 at its foot to 1 at its top.
-pub(super) struct Trace(Line);
+pub(super) struct Trace(Line, Rc<Sum>);
 impl Trace {
     fn part(at: At) -> f32 {
         match at {
@@ -345,6 +465,10 @@ impl Trace {
     pub fn point(&self, n: usize) -> (u64, f32) {
         let frame = self.0.frame(n);
         (frame, self.at(frame))
+    }
+    /// The numbers of the lowest and the highest of these points.
+    pub fn ends(&self, points: Range<usize>) -> [usize; 2] {
+        self.1.over(&self.0, self.0.side(), points)
     }
     /// Where the curve stood until this point, if it jumps there.
     pub fn held(&self, n: usize) -> Option<f32> {
@@ -669,8 +793,10 @@ impl Riding {
         Some(now)
     }
     /// Its curve for a lane, with all that was written.
-    pub fn trace(&self, doc: &Session, i: usize, what: What) -> Option<Trace> {
-        self.line(doc, i, what).map(Trace)
+    pub fn trace(&self, doc: &Session, i: usize, what: What, sums: &Sums) -> Option<Trace> {
+        let line = self.line(doc, i, what)?;
+        let sum = sums.of(&line);
+        Some(Trace(line, sum))
     }
     /// Where it stands, in words.
     pub fn reads(&self, doc: &Session, i: usize, what: What, at: u64) -> Option<String> {
