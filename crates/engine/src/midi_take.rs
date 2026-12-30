@@ -184,27 +184,21 @@ impl Writer<'_> {
     }
     fn pass(&mut self, sheet: &mut Sheet, round: &Round, how: Overdub) -> Result<()> {
         self.cleared.clear();
+        // A pass that replaces all it covers has no parts.
         let all = std::slice::from_ref(&round.range);
-        if how != Overdub::Replace && round.gone != all {
-            let end = self.room(&round.range)?.1.end;
-            let was = (force(sheet, end), voices(sheet, end));
-            self.how = Overdub::Replace;
-            for part in &round.gone {
-                self.clear(sheet, round, part, how)?;
-            }
-            self.how = how;
-            self.round(sheet, round, Some(was))
-        } else {
-            self.how = Overdub::Replace;
-            self.round(sheet, round, None)
-        }
+        self.how = match round.gone == all {
+            true => Overdub::Replace,
+            false => how,
+        };
+        self.round(sheet, round)
     }
     /// Take out what is there in a part of a pass that merges elsewhere. What
-    /// the take has set by then counts on.
+    /// the take has set by then counts on: what it `held` as the pass began, and
+    /// what is `new`, where that has come to lie.
     fn clear(
         &mut self,
         sheet: &mut Sheet,
-        round: &Round,
+        (held, new): (&BTreeMap<Kind, Vec<u8>>, &[Part]),
         part: &Range<u64>,
         how: Overdub,
     ) -> Result<()> {
@@ -214,28 +208,18 @@ impl Writer<'_> {
         }
         // The last value of each kind ahead of a tick, and when it was set.
         // What comes at that tick follows in the order it was played.
-        let first = round.range.start.max(self.score.start());
-        let own = |end: u64| -> Result<BTreeMap<Kind, (u64, Vec<u8>)>> {
-            let held = self.set.iter().filter(|x| rest(*x.0).as_ref() != Some(x.1));
-            let held = held.map(|(kind, data)| (*kind, (0, data.clone())));
-            let mut all = held.collect::<BTreeMap<_, _>>();
-            for m in &round.played {
-                let part = (event(0, m.bytes), None);
-                if !steers(&part) {
-                    continue;
-                }
-                let frame = u64::try_from(m.frame).unwrap_or(0).max(first);
-                let tick = self.score.tick_at_frame(frame)?;
-                if tick >= end {
-                    break;
-                }
-                all.insert(kind(&part.0), (tick, part.0.data));
+        let own = |end: u64| {
+            let all = held.iter().map(|x| (*x.0, (0, x.1.clone())));
+            let mut all = all.collect::<BTreeMap<_, _>>();
+            let new = new.iter().take_while(|x| x.0.tick < end);
+            for (e, _) in new.filter(|x| steers(x)) {
+                all.insert(kind(e), (e.tick, e.data.clone()));
             }
-            Ok(all)
+            all
         };
         let before = force(sheet, room.start);
-        let now = own(room.start)?;
-        let mut new = vec![];
+        let now = own(room.start);
+        let mut set = vec![];
         for (kind, (_, old)) in &before {
             if old.status >> 4 == 0xc || is_bank(old) {
                 continue;
@@ -248,12 +232,12 @@ impl Writer<'_> {
                     was: None,
                     ..old.clone()
                 };
-                new.push(((event, None), None));
+                set.push(((event, None), None));
             }
         }
         let was = (force(sheet, room.end), voices(sheet, room.end));
         let mut there = set_first(sheet, room.end);
-        for (kind, (tick, _)) in own(room.end)? {
+        for (kind, (tick, _)) in own(room.end) {
             if kind.0 >> 4 == 0xc {
                 // One of the track can have come after it.
                 let last = before.get(&kind).map_or(0, |x| x.1.tick);
@@ -265,9 +249,9 @@ impl Writer<'_> {
             there.insert(kind);
         }
         self.make_room(sheet, &room, room.end, &BTreeMap::new());
-        let set = new.iter().map(|((e, _), _)| (e.tick, e.status & 15));
-        self.cleared.extend(set);
-        sheet.add(vec![], new);
+        let own = set.iter().map(|((e, _), _)| (e.tick, e.status & 15));
+        self.cleared.extend(own);
+        sheet.add(vec![], set);
         self.end(sheet, was, &there, room.end);
         Ok(())
     }
@@ -289,12 +273,7 @@ impl Writer<'_> {
         Ok((room, ticks))
     }
     /// `was` is what counted at the end before anything was taken out.
-    fn round(
-        &mut self,
-        sheet: &mut Sheet,
-        round: &Round,
-        was: Option<(Force, [Voice; 16])>,
-    ) -> Result<()> {
+    fn round(&mut self, sheet: &mut Sheet, round: &Round) -> Result<()> {
         let Range { start, end } = round.range;
         self.out.left_out += round.left_out;
         let from = start.max(self.score.start());
@@ -336,13 +315,10 @@ impl Writer<'_> {
             played.iter().for_each(|m| self.turn(m.1));
             return Ok(());
         }
-        let was = was.unwrap_or_else(|| (force(sheet, ticks.end), voices(sheet, ticks.end)));
-        let there = set_first(sheet, ticks.end);
+        let was = (force(sheet, ticks.end), voices(sheet, ticks.end));
         // Pedals and wheels that are held count from the start.
-        let held = self.set.iter().filter(|x| rest(*x.0).as_ref() != Some(x.1));
-        let mut first = held
-            .map(|x| (*x.0, ticks.start))
-            .collect::<BTreeMap<_, _>>();
+        let mut held = self.set.clone();
+        held.retain(|kind, data| rest(*kind).as_ref() != Some(data));
         let mut new = self.begin(&force(sheet, ticks.start), ticks.start);
         let mut notes = Vec::<Held>::new();
         // The number of the note that each key plays.
@@ -466,6 +442,18 @@ impl Writer<'_> {
         self.out.notes += notes.len();
         let mut i = 0..;
         new.retain(|_| !undone.contains(&i.next().unwrap_or(0)));
+        // A channel that waits can be behind what others played after it.
+        new.sort_by_key(|x| x.0.tick);
+        let how = std::mem::replace(&mut self.how, Overdub::Replace);
+        if how != Overdub::Replace {
+            for part in &round.gone {
+                self.clear(sheet, (&held, &new), part, how)?;
+            }
+        }
+        self.how = how;
+        let there = set_first(sheet, ticks.end);
+        let first = held.into_keys().map(|kind| (kind, ticks.start));
+        let mut first = first.collect::<BTreeMap<_, _>>();
         for (e, _) in new.iter().filter(|x| steers(x)) {
             first.entry(kind(e)).or_insert(e.tick);
         }
@@ -474,8 +462,6 @@ impl Writer<'_> {
             *tick += u64::from(self.cleared.contains(&(*tick, kind.0 & 15)));
         }
         self.make_room(sheet, &room, ticks.end, &first);
-        // A channel that waits can be behind what others played after it.
-        new.sort_by_key(|x| x.0.tick);
         let bounds = bounds(&new, notes.len());
         settle(self.score, sheet, &mut notes, &bounds)?;
         for (e, n) in &mut new {
