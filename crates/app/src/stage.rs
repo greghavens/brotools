@@ -208,8 +208,11 @@ struct Voice {
     way: u64,
     /// See `Out::set`.
     set: u64,
-    /// Frames of a change to or from it, and how many are left.
+    /// Frames of a change to or from it, and how many are left. New ones stay
+    /// silent for as long as nothing can have come through them.
     fade: [usize; 2],
+    /// Fades ahead of those that go on with what it plays.
+    parting: bool,
 }
 /// A track, and the input channels of its left and right side.
 pub type Channels = (usize, [usize; 2]);
@@ -302,9 +305,10 @@ impl Voice {
                     }
                 }
             });
+        let into = into && !self.parting;
         let [length, left] = self.fade;
         let gain = |n: usize| {
-            let gone = left.saturating_sub(n + 1) as f32 / length as f32;
+            let gone = left.saturating_sub(n + 1).min(length) as f32 / length as f32;
             if into { 1. - gone } else { gone }
         };
         for (to, from) in [(&mut *mix, own), (buses, bus)] {
@@ -401,10 +405,28 @@ impl Stage {
             }
         }
         if let Some(mut new) = self.fresh.take() {
+            let old = self.voice.as_mut();
+            let follows = old.and_then(|old| Some((new.strips.follows(&old.strips)?, old)));
+            if let Some((false, old)) = &follows
+                && (!old.parting || old.fade[1] > 0)
+            {
+                // What sounds there would jump, so it fades first.
+                if let Some(old) = self.voice.as_mut().filter(|v| !v.parting) {
+                    (old.parting, old.fade[1]) = (true, old.fade[0]);
+                }
+                self.fresh = Some(new);
+                return;
+            }
             // The gates may have moved while it waited.
             new.start();
+            if let Some((at_once, old)) = follows {
+                new.strips.take_over(&mut old.strips, at_once);
+                if at_once {
+                    new.fade[1] = 0;
+                }
+            }
             self.before = self.voice.replace(new);
-            if let Some(old) = &mut self.before {
+            if let Some(old) = self.before.as_mut().filter(|v| !v.parting) {
                 old.fade[1] = old.fade[0];
             }
         }
@@ -781,6 +803,7 @@ impl Out {
         let of = |i| routes.iter().position(|r| r.0 == i);
         strips.lead(|i| of(i).is_some_and(|n| gates[n].load(Relaxed)));
         let fade = (strips.sample_rate() as usize / 200).max(1);
+        let late = strips.latency();
         self.voices.send(Box::new(Voice {
             routes_of: (0..strips.count()).map(of).collect(),
             strips,
@@ -788,7 +811,8 @@ impl Out {
             gates,
             way,
             set: self.set + 1,
-            fade: [fade; 2],
+            fade: [fade, fade + late],
+            parting: false,
         }))?;
         self.set += 1;
         Ok(())
