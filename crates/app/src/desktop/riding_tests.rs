@@ -2948,3 +2948,40 @@ fn a_lane_shows_moves_as_they_are_written() -> Result<()> {
     assert_eq!(words.as_deref(), Some("-12.0 dB"));
     Ok(())
 }
+#[test]
+fn outputs_beside_the_master_take_part_in_playback() -> Result<()> {
+    let mut room = Room::new()?;
+    change(&mut room, |doc| {
+        let output = |name: &str, first| brotools_engine::HardwareOutput {
+            name: name.into(),
+            first,
+            stereo: true,
+        };
+        doc.outputs = vec![output("Cans", 2), output("Desk", 4)];
+        doc.tracks[0].routing.output = Some("Desk".into());
+        doc.tracks[1].routing.sends = vec![brotools_engine::Send {
+            bus: "Cans".into(),
+            gain: 1.,
+            pre_fader: true,
+            ..Default::default()
+        }];
+    })?;
+    let count = doc(&room).tracks.len();
+    for press in [solo::Press::Toggle, solo::Press::Safe] {
+        room.studio.answer(1, tracks::Ask::Solo(press));
+        room.play()?;
+        room.step(3);
+        let levels = room.studio.levels(doc(&room))?;
+        assert_eq!(levels.len(), count + 2);
+        assert!(levels[count..].iter().all(|t| !t.mute && t.gain == 1.));
+        // Faders and mutes are followed without a stop.
+        let mut next = doc(&room).tracks[1].clone();
+        (next.gain, next.mute) = (0.5, !next.mute);
+        room.studio.answer(1, tracks::Ask::Mix(Box::new(next)));
+        room.step(3);
+        assert!(room.studio.playback.is_some(), "{}", room.studio.status);
+        room.studio.run(Action::Stop)?;
+        room.step(2);
+    }
+    Ok(())
+}

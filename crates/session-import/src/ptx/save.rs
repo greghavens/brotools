@@ -870,6 +870,9 @@ pub(super) fn unwritten(now: &Session, reopened: &Session, before: &Session) -> 
     if now.split_stereo != reopened.split_stereo {
         out.push("Interleaving of new recordings".into());
     }
+    if now.outputs != reopened.outputs {
+        out.push("Outputs".into());
+    }
     let mut left = (0..reopened.tracks.len()).collect::<BTreeSet<_>>();
     let mut last = None;
     let mut sorted = true;

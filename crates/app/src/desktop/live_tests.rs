@@ -5359,3 +5359,42 @@ fn a_chosen_take_lane_can_be_muted_during_a_take() -> Result<()> {
     desk.land();
     Ok(())
 }
+#[test]
+fn a_take_goes_on_with_outputs_beside_the_master() -> Result<()> {
+    let mut desk = Desk::new()?;
+    let doc = desk.studio.doc.as_mut().unwrap();
+    doc.outputs = vec![brotools_engine::HardwareOutput {
+        name: "Cans".into(),
+        first: 2,
+        stereo: true,
+    }];
+    for i in [0, 1] {
+        doc.tracks[i].routing.sends = vec![brotools_engine::Send {
+            bus: "Cans".into(),
+            gain: 1.,
+            pre_fader: true,
+            ..Default::default()
+        }];
+    }
+    desk.arm(&[1]);
+    desk.record()?;
+    desk.step(10);
+    for i in [0, 1] {
+        let mut next = desk.studio.doc.as_ref().unwrap().tracks[i].clone();
+        (next.gain, next.mute) = (0.5, true);
+        desk.studio.answer(i, tracks::Ask::Mix(Box::new(next)));
+        desk.studio
+            .answer(i, tracks::Ask::Solo(solo::Press::Toggle));
+        desk.step(5);
+        assert!(desk.studio.tape.live.is_some(), "{}", desk.studio.status);
+        assert!(
+            !desk.studio.status.starts_with("Error"),
+            "{}",
+            desk.studio.status
+        );
+    }
+    desk.studio.run(Action::Stop)?;
+    desk.land();
+    assert_eq!(desk.clips(1).len(), 1);
+    Ok(())
+}

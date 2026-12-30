@@ -626,7 +626,10 @@ impl Studio {
                 ..Default::default()
             }),
             Wire::Bus(i) => {
-                let taken = |name: &String| next.tracks.iter().any(|t| t.name == *name);
+                let taken = |name: &String| {
+                    let mut outputs = next.outputs.iter();
+                    next.tracks.iter().any(|t| t.name == *name) || outputs.any(|o| o.name == *name)
+                };
                 let mut names = (1..).map(|n| format!("Aux {n}"));
                 let bus = names.find(|n| !taken(n)).ok_or("no name left")?;
                 next.tracks.push(Track::auxiliary(bus.clone()));

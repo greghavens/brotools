@@ -132,6 +132,10 @@ impl Sound {
                 None => own.next(),
             };
             let Some((n, t)) = own else { continue };
+            if n >= doc.tracks.len() {
+                // An output has no fader.
+                continue;
+            }
             let mut level = t.clone();
             // An input does not follow automation, nor what that did to the fader.
             level.gain = doc.fader(n);

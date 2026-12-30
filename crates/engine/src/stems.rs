@@ -20,7 +20,12 @@ impl Session {
         let heard = self.heard()?;
         let doc = heard.played()?;
         // Whole sessions include plug-in tails. A chosen range stays exact.
-        let limit = player.end() + if range.is_none() { player.tail() } else { 0 };
+        let limit = player.end()
+            + if range.is_none() {
+                player.master_tail()
+            } else {
+                0
+            };
         let range = range.unwrap_or(0..limit);
         if range.is_empty()
             || range.end > limit

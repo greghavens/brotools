@@ -297,7 +297,9 @@ impl Session {
             if name.is_empty() {
                 return Err("type a track name".into());
             }
-            if count[name.as_str()] > 1 || bus && name.eq_ignore_ascii_case("master") {
+            let output = self.outputs.iter().any(|o| o.name == *name);
+            let reserved = output || name.eq_ignore_ascii_case("master");
+            if count[name.as_str()] > 1 || bus && reserved {
                 return Err(format!("the name {name} is taken").into());
             }
         }
