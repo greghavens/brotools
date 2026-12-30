@@ -17,6 +17,7 @@ mod recordings;
 mod remove;
 mod save;
 pub(crate) mod seconds;
+mod seen;
 mod settings;
 pub(crate) mod stale;
 #[cfg(test)]

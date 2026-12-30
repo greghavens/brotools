@@ -339,7 +339,7 @@ pub(super) struct Settings {
     keep: bool,
     audio: bool,
     /// The grid of the session, if there is none.
-    note: Option<(u8, Shape)>,
+    pub note: Option<(u8, Shape)>,
     tuplet: (bool, (u8, u8)),
     pub offset: (bool, i16),
     pub swing: (bool, u16),
@@ -405,17 +405,13 @@ impl Settings {
             _ => note_name(self.note),
         }
     }
-    /// Its symbol, for the values that have one.
+    /// The symbol next to its name.
     pub fn grid_art(&self) -> Option<&'static str> {
-        Some(match self.note {
-            None => "timebase-ticks",
-            Some((4, _)) => "note-quarter",
-            Some((8, Shape::Triplet)) => "note-eighth-triplet",
-            Some((8, _)) => "note-eighth",
-            Some((16, _)) => "note-sixteenth",
-            Some((32, _)) => "note-thirtysecond",
-            Some(_) => return None,
-        })
+        let Some((part, shape)) = self.note else {
+            return Some("timebase-ticks");
+        };
+        let (dotted, triplet) = (shape == Shape::Dotted, shape == Shape::Triplet);
+        icons::note_beside(part.into(), dotted, triplet)
     }
     /// The entries of the Quantize Grid menu. True if another one was chosen.
     pub fn grids(&mut self, ui: &mut egui::Ui) -> bool {
@@ -671,6 +667,23 @@ impl Typed {
         Some((field, changed))
     }
 }
+/// A field keeps what was written in it as long as its own window has the
+/// keyboard there, and writes it once more when it is left. A value that came
+/// from another window since replaces that. Returns the field if one did.
+fn renew(ui: &egui::Ui, key: egui::Id, now: f64) -> Option<egui::Id> {
+    let last = ui.data(|d| d.get_temp::<(egui::Id, f64)>(key.with("drawn")));
+    let (field, _) = last.filter(|(_, value)| *value != now)?;
+    forget(ui, field);
+    Some(field)
+}
+/// What `renew` compares with.
+fn drawn(ui: &egui::Ui, key: egui::Id, field: egui::Id, value: f64) {
+    ui.data_mut(|d| d.insert_temp(key.with("drawn"), (field, value)));
+}
+/// Drops the text that the toolkit keeps for a field.
+fn forget(ui: &egui::Ui, field: egui::Id) {
+    ui.data_mut(|d| d.remove::<String>(field));
+}
 /// The field on the page of a value that the toolbars show as well.
 fn shared(ui: &egui::Ui, name: &str) -> egui::Id {
     egui::Id::new(("quantize value", name, Typed::of(ui.ctx()).page))
@@ -716,20 +729,36 @@ pub(super) fn typed_in_bar<T: egui::emath::Numeric>(
         return (field, changed);
     }
     let last = std::cell::RefCell::new(None);
-    let drag = egui::DragValue::new(value).range(range).suffix("%");
+    let key = ui.id().with(of);
+    if let Some(old) = renew(ui, key, value.to_f64()) {
+        all.bar.take_if(|b| b.field == old);
+    }
+    let drag = egui::DragValue::new(&mut *value).range(range).suffix("%");
     let field = drag.custom_parser(|text| {
         let new = read_percent(text);
         *last.borrow_mut() = Some((text.to_owned(), new.is_some()));
         new
     });
     let field = ui.put(place, field);
+    drawn(ui, key, field.id, value.to_f64());
     let mut changed = field.changed();
     if let Some((text, fine)) = last.into_inner() {
         // A new text alone is no new value.
         changed &= fine;
         all.bar.take_if(|b| b.field == field.id);
+        // It replaces what another toolbar still has for this value. One that is
+        // only read again as its field is left does not.
+        if field.changed()
+            && let Some(bar) = all.bar.take_if(|b| b.of == of)
+        {
+            forget(ui, bar.field);
+        }
         // Another one that was left without a word.
         all.left_bar();
+        // It replaces what the page still has for this value.
+        if field.changed() && all.editing.take_if(|e| e.0 == of).is_some() {
+            all.own.take().inspect(|own| forget(ui, *own));
+        }
         all.bar = (!fine).then_some(InBar {
             field: field.id,
             of,
@@ -786,18 +815,28 @@ fn typed_as<T: egui::emath::Numeric>(
         field.lost_focus()
     } else {
         let last = std::cell::RefCell::new(None);
-        let field = egui::DragValue::new(value).range(range).speed(speed);
+        if renew(ui, id, value.to_f64()).is_some() {
+            all.editing.take_if(|e| e.0 == id);
+        }
+        let field = egui::DragValue::new(&mut *value).range(range).speed(speed);
         let field = field.custom_formatter(|v, _| show(v));
         let field = ui.add(field.custom_parser(|text| {
             let new = read(text);
             *last.borrow_mut() = Some((id, text.to_owned(), new.is_some(), all.page));
             new
         }));
+        drawn(ui, id, field.id, value.to_f64());
         changed |= field.changed();
         if let Some(last) = last.into_inner() {
             // A new text alone is no new value.
             changed &= last.2;
             (all.editing, all.own) = (Some(last), Some(field.id));
+            // It replaces what another window still has for this value.
+            if field.changed()
+                && let Some(bar) = all.bar.take_if(|b| b.of == id)
+            {
+                forget(ui, bar.field);
+            }
         }
         if field.lost_focus()
             && let Some((_, text, fine, _)) = all.editing.take_if(|e| e.0 == id)

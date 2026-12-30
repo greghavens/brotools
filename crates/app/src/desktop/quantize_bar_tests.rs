@@ -22,6 +22,8 @@ struct Desk {
     bar: bool,
     /// Whether it is another window with that toolbar that gets the events.
     other: bool,
+    /// Whether the one that gets no events is drawn as often, as in the app.
+    both: bool,
     /// The keys that were lit in the last frame.
     lit: Vec<Rect>,
 }
@@ -54,6 +56,7 @@ impl Desk {
             high: 1_000.,
             bar: true,
             other: false,
+            both: false,
             lit: vec![],
         };
         desk.frame(vec![]);
@@ -61,6 +64,14 @@ impl Desk {
         desk
     }
     fn frame(&mut self, events: Vec<Event>) -> Vec<(String, Pos2)> {
+        if std::mem::take(&mut self.both) {
+            self.other ^= true;
+            self.frame(vec![]);
+            self.other ^= true;
+            let shown = self.frame(events);
+            self.both = true;
+            return shown;
+        }
         self.time += 0.05;
         let mut input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1_920., self.high))),
@@ -340,6 +351,99 @@ fn a_value_left_for_another_window_is_not_forgotten() {
     assert!(shown.iter().any(|w| w.0 == "soft" && w.1.y < 100.));
 }
 #[test]
+fn the_latest_text_counts_when_two_toolbars_write_one_value() {
+    for first in [false, true] {
+        for (old, text) in [("soft", "100"), ("soft", "60"), ("30", "100")] {
+            let mut desk = Desk::new();
+            desk.both = true;
+            desk.settings().strength = (true, 60);
+            desk.other = first;
+            desk.write(STRONG, old);
+            // The first field keeps the keyboard in its own window.
+            desk.other = !first;
+            desk.write(STRONG, text);
+            for other in [first, !first] {
+                desk.other = other;
+                let shown = desk.frame(vec![]);
+                assert!(!shown.iter().any(|w| w.0 == old), "{old} {text} {shown:?}");
+            }
+            // Leaving it does not bring its text back either.
+            desk.other = first;
+            desk.click(SWUNG);
+            desk.other = false;
+            desk.frame(vec![]);
+            assert_eq!(desk.settings().strength, (true, text.parse().unwrap()));
+            assert!(!desk.blocked(), "{old} {text}");
+        }
+        // A text that cannot be read is the one that is marked.
+        let mut desk = Desk::new();
+        desk.both = true;
+        desk.other = first;
+        desk.write(STRONG, "soft");
+        desk.other = !first;
+        desk.write(STRONG, "half");
+        desk.click(SWUNG);
+        for other in [first, !first] {
+            desk.other = other;
+            let shown = desk.frame(vec![]);
+            assert!(shown.iter().any(|w| w.0 == "half"), "{shown:?}");
+            assert!(!shown.iter().any(|w| w.0 == "soft"), "{shown:?}");
+        }
+        desk.other = false;
+        assert!(desk.blocked());
+    }
+}
+#[test]
+fn a_text_that_comes_with_enter_counts_as_well() {
+    // Both reach the field in one frame, so it has lost the keyboard by then.
+    let enter = |desk: &mut Desk, at, text: &str| {
+        desk.click(at);
+        desk.key(egui::Key::A, Modifiers::COMMAND);
+        let key = Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        desk.frame(vec![Event::Text(text.into()), key]);
+    };
+    let page = |desk: &mut Desk| {
+        desk.settings().strength = (true, 60);
+        desk.click(PAGE);
+        let shown = desk.frame(vec![]);
+        let value = shown.iter().find(|w| w.0 == "60%" && w.1.y > 100.);
+        value.unwrap().1
+    };
+    for text in ["100", "60"] {
+        // From one toolbar to the other, then from the page, then to it.
+        for (from, to) in [
+            ((false, false), (true, false)),
+            ((true, false), (false, false)),
+            ((false, true), (true, false)),
+            ((true, false), (false, true)),
+        ] {
+            let mut desk = Desk::new();
+            let field = page(&mut desk);
+            desk.both = true;
+            let at = |on_page| if on_page { field } else { STRONG };
+            desk.other = from.0;
+            desk.write(at(from.1), "soft");
+            desk.other = to.0;
+            enter(&mut desk, at(to.1), text);
+            for other in [true, false] {
+                desk.other = other;
+                let shown = desk.frame(vec![]);
+                let old = shown.iter().any(|w| w.0 == "soft");
+                assert!(!old, "{from:?} {to:?} {text} {shown:?}");
+            }
+            let number = text.parse().unwrap();
+            assert_eq!(desk.settings().strength, (true, number));
+            assert!(!desk.blocked(), "{from:?} {to:?} {text}");
+        }
+    }
+}
+#[test]
 fn apply_waits_for_what_is_being_written_in_a_toolbar() {
     for other in [false, true] {
         let mut desk = Desk::new();
@@ -379,6 +483,132 @@ fn apply_waits_for_what_is_being_written_in_a_toolbar() {
         desk.click(apply);
         assert_eq!(desk.starts(), [0, 240, 480, 720]);
     }
+}
+#[test]
+fn the_latest_text_counts_when_two_windows_write_one_value() {
+    let page = |desk: &mut Desk| {
+        desk.settings().strength = (true, 60);
+        desk.click(PAGE);
+        let shown = desk.frame(vec![]);
+        let value = shown.iter().find(|w| w.0 == "60%" && w.1.y > 100.);
+        value.unwrap().1
+    };
+    // Both draw in turn, as in the app.
+    let there = |desk: &mut Desk| {
+        desk.other = true;
+        let shown = desk.frame(vec![]);
+        desk.other = false;
+        shown
+    };
+    let pressed = |key, modifiers| Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    let has = |shown: &[(String, Pos2)], text| shown.iter().any(|w| w.0 == text);
+    for (old, text, starts) in [
+        ("soft", "half", PLAYED),
+        ("soft", "100", [0, 240, 480, 720]),
+        ("soft", "60", [12, 252, 492, 732]),
+        ("30", "100", [0, 240, 480, 720]),
+    ] {
+        let mut desk = Desk::new();
+        let field = page(&mut desk);
+        desk.other = true;
+        desk.write(STRONG, old);
+        desk.other = false;
+        for events in [vec![Event::PointerMoved(field)], vec![]] {
+            desk.frame(events);
+            there(&mut desk);
+        }
+        for pressed in [true, false] {
+            desk.button(field, pressed);
+            there(&mut desk);
+        }
+        desk.mods = Modifiers::COMMAND;
+        desk.frame(vec![pressed(egui::Key::A, Modifiers::COMMAND)]);
+        desk.mods = Modifiers::NONE;
+        there(&mut desk);
+        desk.frame(vec![Event::Text(text.into())]);
+        there(&mut desk);
+        desk.frame(vec![pressed(egui::Key::Enter, Modifiers::NONE)]);
+        there(&mut desk);
+        let shown = [desk.frame(vec![]), there(&mut desk)];
+        assert_eq!(desk.starts(), starts, "{text}");
+        assert!(!has(&shown[0], old) && !has(&shown[1], old), "{shown:?}");
+        if text == "half" {
+            assert!(has(&shown[0], text) && has(&shown[1], text), "{shown:?}");
+            continue;
+        }
+        assert!(has(&shown[1], text), "{shown:?}");
+        // Leaving the older field does not bring its text back.
+        desk.other = true;
+        desk.click(SWUNG);
+        desk.other = false;
+        assert_eq!(desk.settings().strength, (true, text.parse().unwrap()));
+        assert!(!desk.blocked());
+    }
+    // And the other way round, from the page to a toolbar.
+    for (old, text) in [("soft", "100"), ("soft", "60"), ("30", "100")] {
+        let mut desk = Desk::new();
+        let field = page(&mut desk);
+        desk.write(field, old);
+        desk.other = true;
+        desk.write(STRONG, text);
+        desk.other = false;
+        let shown = desk.frame(vec![]);
+        assert!(!has(&shown, old), "{old} {text} {shown:?}");
+        desk.click(SWUNG);
+        assert_eq!(desk.settings().strength, (true, text.parse().unwrap()));
+        assert!(!desk.blocked(), "{old} {text}");
+    }
+    // A value that is dragged replaces a text as well.
+    for on_page in [true, false] {
+        let mut desk = Desk::new();
+        let field = page(&mut desk);
+        let (first, then) = if on_page {
+            (field, STRONG)
+        } else {
+            (STRONG, field)
+        };
+        desk.other = !on_page;
+        desk.write(first, "soft");
+        // Both are drawn in turn.
+        let mut turn = |events| {
+            desk.other = on_page;
+            desk.frame(events);
+            desk.other = !on_page;
+            desk.frame(vec![]);
+            desk.other = false;
+        };
+        let press = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        turn(vec![Event::PointerMoved(then)]);
+        turn(vec![press(then, true)]);
+        for by in [10., 20.] {
+            turn(vec![Event::PointerMoved(then + vec2(by, 0.))]);
+        }
+        turn(vec![press(then + vec2(20., 0.), false)]);
+        let shown = [desk.frame(vec![]), there(&mut desk)];
+        assert!(!shown.iter().any(|s| has(s, "soft")), "{on_page} {shown:?}");
+        assert_ne!(desk.settings().strength.1, 60);
+        assert!(!desk.blocked(), "{on_page}");
+    }
+    // A field that is only left has written nothing.
+    let mut desk = Desk::new();
+    let field = page(&mut desk);
+    desk.click(field);
+    desk.other = true;
+    desk.write(STRONG, "soft");
+    desk.other = false;
+    desk.click(SWUNG);
+    assert!(desk.blocked());
 }
 #[test]
 fn escape_gives_up_a_marked_value_too() {
@@ -425,8 +655,18 @@ fn every_grid_can_be_reached_in_a_low_window() {
     let first = shown.iter().find(|w| w.0 == "1/1").unwrap().1;
     desk.click(first);
     assert_eq!(desk.settings().grid_name(), "1/1 note");
-    // There is no symbol for this one, rather than a wrong one.
-    assert_eq!(desk.settings().grid_art(), None);
+    assert_eq!(desk.settings().grid_art(), Some("note-whole"));
+    // The Quantize page and the toolbars take it from the same place as others.
+    use brotools_engine::Shape;
+    for part in [1, 2, 4, 8, 16, 32, 64] {
+        for shape in [Shape::Straight, Shape::Dotted, Shape::Triplet] {
+            desk.settings().note = Some((part, shape));
+            let (dotted, triplet) = (shape == Shape::Dotted, shape == Shape::Triplet);
+            let art = icons::note_beside(part.into(), dotted, triplet);
+            assert!(art.is_some());
+            assert_eq!(desk.settings().grid_art(), art);
+        }
+    }
 }
 #[test]
 fn the_button_quantizes_with_these_settings_in_one_step() {
