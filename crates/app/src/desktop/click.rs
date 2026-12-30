@@ -64,19 +64,16 @@ impl Click {
         }
         insert
     }
-    /// The session with its clicks as they are to be heard.
-    pub fn apply<'a>(&self, doc: &'a Session) -> Cow<'a, Session> {
-        let changes = |i: &Insert| matches!(self.heard(i), Cow::Owned(_));
-        if !doc.tracks.iter().flat_map(|t| &t.inserts).any(changes) {
-            return Cow::Borrowed(doc);
-        }
-        let mut doc = doc.clone();
-        for insert in doc.tracks.iter_mut().flat_map(|t| &mut t.inserts) {
-            if let Cow::Owned(quiet) = self.heard(insert) {
-                *insert = quiet;
+    /// Has a player that has not begun yet sound its clicks as they are to be
+    /// heard. They can still be turned on or off while it plays.
+    pub fn wire(&self, doc: &Session, all: &brotools_engine::plugins::Controls) {
+        for (track, live) in doc.tracks.iter().zip(all.iter()) {
+            for (insert, live) in track.inserts.iter().zip(live) {
+                if let Some(live) = live.as_ref().filter(|_| insert.role() == Some(Role::Beats)) {
+                    live.update(&self.heard(&track.insert_heard(insert)));
+                }
             }
         }
-        Cow::Owned(doc)
     }
 }
 /// Without its click, if `off`.
