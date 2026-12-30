@@ -975,3 +975,151 @@ fn a_track_that_waits_for_none_follows_its_controls_meanwhile() -> Result<()> {
     }
     Ok(())
 }
+/// Two instruments that sound, the first of them with a note held, and whether
+/// changes find no room or cannot be made at all.
+fn waiting(change: &dyn Fn(&mut Session, usize), fails: bool) -> Result<(Keys, usize)> {
+    use brotools_engine::plugins::Insert;
+    let mut keys = Keys::new()?;
+    let other = second(&mut keys, vec![]);
+    let synth = keys.synth;
+    change(keys.room.studio.doc.as_mut().unwrap(), synth);
+    keys.room.studio.ears.stale();
+    keys.room.press(other, arm::Press::Record);
+    keys.room.step(FADED);
+    keys.play([0x90, 60, 100]);
+    keys.room.step(FADED);
+    let changes = if fails { vec!["gone"] } else { vec!["trim"; 3] };
+    for name in changes {
+        let doc = keys.room.studio.doc.as_mut().unwrap();
+        doc.tracks[other].inserts.push(Insert::new(name));
+        keys.room.studio.ears.stale();
+        keys.room.studio.poll_playback(&keys.room.ctx.clone());
+    }
+    assert!(keys.room.studio.ears.sound.as_ref().unwrap().stale);
+    Ok((keys, other))
+}
+/// How loud it is while the window does nothing.
+fn hung(keys: &mut Keys) -> f32 {
+    keys.room.stall(20);
+    let out = (0..20).flat_map(|_| keys.room.stall(1)).collect::<Vec<_>>();
+    out.iter().fold(0f32, |m, x| m.max(x.abs()))
+}
+#[test]
+fn a_plug_in_turned_right_after_another_change_ends_no_note() -> Result<()> {
+    use brotools_engine::plugins::{Insert, spec};
+    let gain = spec("trim").unwrap().params.iter().find(|p| p.id == "gain");
+    for fails in [false, true] {
+        let trim =
+            |d: &mut Session, synth: usize| d.tracks[synth].inserts = vec![Insert::new("trim")];
+        let (mut keys, other) = waiting(&trim, fails)?;
+        // No frame of the window comes between the two.
+        let doc = keys.room.studio.doc.as_mut().unwrap();
+        doc.tracks[other].inserts.push(Insert::new("trim"));
+        keys.room.studio.ears.stale();
+        let doc = keys.room.studio.doc.as_mut().unwrap();
+        doc.tracks[keys.synth].inserts[0].set(gain.unwrap(), -20.);
+        keys.room.studio.update_inserts();
+        keys.room.studio.poll_playback(&keys.room.ctx.clone());
+        let quiet = hung(&mut keys);
+        let doc = keys.room.studio.doc.as_mut().unwrap();
+        doc.tracks[keys.synth].inserts[0].set(gain.unwrap(), 0.);
+        keys.room.studio.update_inserts();
+        let full = hung(&mut keys);
+        assert!(quiet > 0. && quiet < full * 0.2, "{fails} {quiet} {full}");
+        // So it is with settings that come with a whole session, as by undo.
+        let doc = keys.room.studio.doc.as_mut().unwrap();
+        doc.tracks[keys.synth].inserts[0].set(gain.unwrap(), -20.);
+        doc.tracks[other].inserts.clear();
+        keys.room.studio.ears.stale();
+        keys.room.step(FADED);
+        let quiet = hung(&mut keys);
+        assert!(quiet > 0. && quiet < full * 0.2, "{fails} {quiet} {full}");
+        keys.play([0x80, 60, 0]);
+        assert!(keys.silent());
+    }
+    Ok(())
+}
+#[test]
+fn a_changed_bus_is_muted_while_its_strips_wait() -> Result<()> {
+    use brotools_engine::plugins::Insert;
+    for fails in [false, true] {
+        let through = |doc: &mut Session, synth: usize| {
+            doc.tracks.push(Track::auxiliary("Hall".into()));
+            doc.tracks[synth].routing.output = Some("Hall".into());
+        };
+        let (mut keys, _) = waiting(&through, fails)?;
+        assert!(hung(&mut keys) > 0.01);
+        let doc = keys.room.studio.doc.as_mut().unwrap();
+        let hall = doc.tracks.len() - 1;
+        doc.tracks[hall].inserts = vec![Insert::new("trim")];
+        doc.tracks[hall].mute = true;
+        keys.room.studio.ears.stale();
+        // Nothing may hold the change up for longer than it takes to make it.
+        if !fails {
+            for _ in 0..2 {
+                let doc = keys.room.studio.doc.as_mut().unwrap();
+                doc.tracks[hall].inserts.push(Insert::new("trim"));
+                keys.room.studio.ears.stale();
+                keys.room.studio.poll_playback(&keys.room.ctx.clone());
+            }
+        }
+        keys.room.studio.poll_playback(&keys.room.ctx.clone());
+        assert_eq!(hung(&mut keys), 0., "{fails}");
+        // The note is still there.
+        keys.room.studio.doc.as_mut().unwrap().tracks[hall].mute = false;
+        keys.room.studio.mix();
+        keys.room.step(FADED);
+        assert!(hung(&mut keys) > 0.01, "{fails}");
+        keys.play([0x80, 60, 0]);
+        assert!(keys.silent());
+    }
+    Ok(())
+}
+#[test]
+fn settings_never_reach_the_plug_in_that_had_the_place_before() -> Result<()> {
+    use brotools_engine::plugins::{Insert, spec};
+    let gain = spec("trim").unwrap().params.iter().find(|p| p.id == "gain");
+    // Two on a bus, of which the first goes while others wait.
+    let through = |doc: &mut Session, synth: usize| {
+        let mut hall = Track::auxiliary("Hall".into());
+        let mut low = Insert::new("trim");
+        low.set(gain.unwrap(), -20.);
+        hall.inserts = vec![Insert::new("trim"), low];
+        doc.tracks.push(hall);
+        doc.tracks[synth].routing.output = Some("Hall".into());
+    };
+    let (mut keys, _) = waiting(&through, true)?;
+    let before = hung(&mut keys);
+    let doc = keys.room.studio.doc.as_mut().unwrap();
+    doc.tracks.last_mut().unwrap().inserts.remove(0);
+    keys.room.studio.ears.stale();
+    keys.room.studio.poll_playback(&keys.room.ctx.clone());
+    keys.room.studio.update_inserts();
+    let after = hung(&mut keys);
+    assert!(
+        before > 0. && (after / before - 1.).abs() < 0.05,
+        "{before} {after}"
+    );
+    Ok(())
+}
+#[test]
+fn a_track_never_gets_the_note_of_one_that_looks_the_same() -> Result<()> {
+    let mut keys = Keys::new()?;
+    let other = second(&mut keys, vec![]);
+    let doc = keys.room.studio.doc.as_mut().unwrap();
+    doc.tracks[other].name = doc.tracks[keys.synth].name.clone();
+    doc.mark_tracks();
+    keys.room.studio.ears.stale();
+    keys.room.press(other, arm::Press::Record);
+    keys.room.step(FADED);
+    keys.play([0x90, 60, 100]);
+    keys.room.step(FADED);
+    // Both are armed, and only their marks tell that they changed places.
+    let doc = keys.room.studio.doc.as_mut().unwrap();
+    doc.tracks.swap(keys.synth, other);
+    let listen = doc.tracks[keys.synth].props.listen.clone();
+    assert!(listen.port.is_some());
+    keys.room.studio.ears.stale();
+    assert!(keys.silent());
+    Ok(())
+}
