@@ -468,6 +468,52 @@ fn a_mute_that_comes_with_other_changes_is_as_fast_as_ever() -> Result<()> {
     }
     Ok(())
 }
+/// The strip of a bus does not fit any more and a new one cannot be made, so the
+/// old one has to do.
+#[test]
+fn a_bus_that_is_muted_with_other_changes_leaves_the_headphones_alone() -> Result<()> {
+    use brotools_engine::{Pan, plugins::Insert};
+    // Its sends go on, unless they are taken away too or go elsewhere.
+    for (how, left) in [0.1, 0., 0., 0.].into_iter().enumerate() {
+        let mut room = Room::new()?;
+        let doc = room.studio.doc.as_mut().unwrap();
+        doc.tracks[1].routing.output = Some("Group".into());
+        let mut group = Track::auxiliary("Group".into());
+        group.routing.sends = vec![brotools_engine::Send {
+            bus: "Phones".into(),
+            gain: 1.,
+            pre_fader: true,
+            ..Default::default()
+        }];
+        doc.tracks.push(group);
+        doc.tracks.push(Track::auxiliary("Phones".into()));
+        doc.tracks.push(Track::auxiliary("Other".into()));
+        room.press(1, arm::Press::Record);
+        assert!(every(&room.step(12), [0.2; 2]));
+        let group = &mut room.studio.doc.as_mut().unwrap().tracks[3];
+        assert_eq!(group.name, "Group");
+        group.pan = Some(Pan {
+            left: -1.,
+            right: Some(1.),
+            center: 0.,
+        });
+        group.inserts = vec![Insert::new("gone")];
+        group.mute = true;
+        match how {
+            0 => {}
+            1 => group.props.inactive = true,
+            2 => group.routing.sends.clear(),
+            _ => group.routing.sends[0].bus = "Other".into(),
+        }
+        room.studio.ears.stale();
+        let heard = room.step(12);
+        // What is inactive has no plug-ins that could be missing.
+        assert_eq!(room.studio.ears.unmade.is_some(), how != 1);
+        assert!(every(&heard, [left; 2]), "{how}: {:?}", &heard[..2]);
+        assert!(every(&room.step(60), [left; 2]), "{how}");
+    }
+    Ok(())
+}
 #[test]
 fn an_input_the_device_lacks_costs_no_other() -> Result<()> {
     let mut room = Room::new()?;
