@@ -328,6 +328,22 @@ macro_rules! controls {
 controls!(Track, props.automation.still);
 controls!(Send, still);
 
+impl Send {
+    /// Play at this level and nothing else. Louder than the control alone can be,
+    /// a point makes up for it.
+    pub fn hold(&mut self, level: f32) {
+        (self.gain, self.gain_points) = (level, Default::default());
+        if level > MAX_GAIN {
+            self.gain = level / MAX_GAIN;
+            self.gain_points = vec![GainPoint {
+                frame: 0,
+                gain: MAX_GAIN,
+                step: true,
+            }]
+            .into();
+        }
+    }
+}
 impl Track {
     /// Take automation that is off away, with the controls where they rest.
     pub fn rest(&mut self) {
@@ -340,16 +356,7 @@ impl Track {
         for send in &mut self.routing.sends {
             (send.gain_points, send.pan_points) = Default::default();
             if let Some(still) = send.still.take() {
-                // Louder than the control alone can be, a point makes up for it.
-                send.gain = still.gain.min(MAX_GAIN);
-                if still.gain > MAX_GAIN {
-                    send.gain_points = vec![GainPoint {
-                        frame: 0,
-                        gain: still.gain / MAX_GAIN,
-                        step: true,
-                    }]
-                    .into();
-                }
+                send.hold(still.gain);
                 send.pan = still.pan;
             }
         }
