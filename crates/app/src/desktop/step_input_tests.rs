@@ -603,5 +603,17 @@ fn a_wait_for_a_note_forgets_the_keys_that_are_down() -> Result<()> {
     // Its end was heard by the wait alone.
     strike(&mut w, 62);
     assert_eq!(notes(&w, 2), [(0, 62, 100, 240)]);
+    // One that was struck before the wait, but is only heard now.
+    let at = |bytes: &[u8]| Message::new("Keys", Instant::now(), bytes).unwrap();
+    let down = at(&[0x90, 64, 90]);
+    w.studio.begin_wait(true)?;
+    let up = at(&[0x80, 64, 0]);
+    w.studio.run(Action::Stop)?;
+    let [_, rest] = w.studio.part_played(vec![down, up]);
+    assert!(rest.is_empty());
+    let bytes = rest.iter().map(Message::bytes).collect::<Vec<_>>();
+    play(&mut w, &bytes);
+    strike(&mut w, 65);
+    assert_eq!(notes(&w, 2).len(), 2);
     Ok(())
 }
