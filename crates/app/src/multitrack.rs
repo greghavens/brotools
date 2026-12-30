@@ -1506,10 +1506,14 @@ impl Multitrack {
                     let given = clock.is_none_or(|c| c.given(take.span));
                     (!given).then(|| "playback stopped before its end".into())
                 };
-                take.partial = cause.is_some();
-                take.cause = cause.unwrap_or_default();
                 // From here on only the take itself counts.
                 let before = self.shared.rolls()[0];
+                // The end alone does not tell that its beginning is there.
+                let late = i128::from(take.lead) + i128::from(before) < 0;
+                let late = late.then(|| "the input began too late".to_owned());
+                let causes = late.into_iter().chain(cause).collect::<Vec<_>>();
+                take.partial = !causes.is_empty();
+                take.cause = causes.join(" and ");
                 if take.span != u64::MAX {
                     take.span = take.span.saturating_sub(before);
                 }
