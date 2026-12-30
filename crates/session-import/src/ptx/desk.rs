@@ -189,10 +189,16 @@ fn mutes(
         return Ok((feed.mute, out.into()));
     }
     spend(budget, feed.mutes.points.len())?;
-    let (mut before, mut backwards) = (0, false);
+    let (mut before, mut backwards) = (None, false);
     for &(at, v) in &feed.mutes.points {
         let (frame, mute) = (frame(at, clock)?, v != 0);
-        backwards |= std::mem::replace(&mut before, frame) > frame;
+        // Places that differ can be the same frame, so they are compared as stored.
+        backwards |= match (before.replace(at), at) {
+            (Some(Position::Ticks(a)), Position::Ticks(b)) => a > b,
+            (Some(Position::Samples(a)), Position::Samples(b)) => a > b,
+            (Some(a), _) => self::frame(a, clock)? > frame,
+            (None, _) => false,
+        };
         // The last one of several at one place counts.
         while out.last().is_some_and(|p| p.frame >= frame) {
             out.pop();
@@ -214,8 +220,9 @@ fn mutes(
         out.insert(0, anchor);
     }
     // All of the moves can lie ahead of the session.
-    if let [one] = out[..] {
-        return Ok((one.mute, Default::default()));
+    // One that differs from the button stays, as live inputs follow the button.
+    if matches!(out[..], [one] if one.mute == feed.mute) {
+        out.clear();
     }
     Ok((feed.mute, out.into()))
 }
