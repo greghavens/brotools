@@ -331,6 +331,7 @@ impl StepInput {
         if !self.keypad || !self.on {
             return presses;
         }
+        keypad::untype(ctx);
         for (note, key) in NOTES.into_iter().zip(DIGITS) {
             if hit(key) {
                 self.note = note;
