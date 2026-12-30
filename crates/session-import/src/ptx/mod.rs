@@ -1,4 +1,5 @@
 //! Independent PTX session import. The source document is never modified.
+mod add;
 mod clips;
 mod container;
 mod desk;
@@ -12,6 +13,7 @@ mod markers;
 mod marks;
 mod mixer;
 mod names;
+mod newcomers;
 mod numbers;
 mod order;
 pub(crate) mod original;
@@ -1009,11 +1011,13 @@ pub(super) fn open(
 }
 
 /// What an earlier save put into the file.
+#[derive(Clone, Copy)]
 pub(super) enum Before<'a> {
     Nothing,
     Known(&'a Session),
     File(&'a [u8]),
 }
+#[derive(Clone, Copy)]
 pub(super) struct Earlier<'a> {
     pub last: Before<'a>,
     /// The file as that save left it.
@@ -1022,6 +1026,8 @@ pub(super) struct Earlier<'a> {
     pub most: usize,
     /// Puts wrong track numbers in strips right. Only the user can decide that.
     pub repair: bool,
+    /// The number for the next track that the opened file does not have.
+    pub next: u64,
 }
 impl<'a> From<Before<'a>> for Earlier<'a> {
     fn from(last: Before<'a>) -> Self {
@@ -1030,11 +1036,13 @@ impl<'a> From<Before<'a>> for Earlier<'a> {
             disk: None,
             most: container::MAX_BYTES as usize,
             repair: false,
+            next: 0,
         }
     }
 }
-/// The document `raw` with the edits in `now`, and any it could not take.
-pub(super) fn save(
+pub(super) use newcomers::save_all as save;
+/// The same for a session that has only tracks of the document.
+fn write_edits(
     raw: &[u8],
     folder: &Path,
     chosen: bool,
@@ -1047,6 +1055,7 @@ pub(super) fn save(
         disk,
         most,
         repair,
+        next,
     } = earlier;
     let doc = Document::decode(raw)?;
     let shown = |doc: &Document| assemble(doc, folder, chosen, Place::Keep(project));
@@ -1198,6 +1207,8 @@ pub(super) fn save(
         stale: Default::default(),
         reopened,
         parted,
+        numbers: vec![],
+        next,
     })
 }
 /// Some recordings were only refused next to others that are not written now.
