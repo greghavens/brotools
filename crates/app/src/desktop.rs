@@ -1860,6 +1860,10 @@ impl Studio {
         let ctrl = self.playback.as_ref().map(|p| p.ctrl.clone());
         if let Some(ctrl) = &ctrl {
             self.cursor = ctrl.cursor();
+            #[cfg(test)]
+            if let Some(meddle) = crate::LOOKED.take() {
+                meddle();
+            }
         }
         self.end_playback("Stopped");
         let ctrl = ctrl.filter(|_| self.preferences.follows);
@@ -1867,7 +1871,12 @@ impl Studio {
     }
     /// A block may have played since the cursor was read for a stop.
     fn land(&mut self) {
-        let at = self.landing.as_ref().and_then(|l| l.0.stopped());
+        let at = self.landing.as_ref().and_then(|(ctrl, _)| {
+            // One that is over or lost by then answers no more.
+            let same = |r: &(Playback, Instant)| Arc::ptr_eq(&r.0.ctrl, ctrl) && !r.0.failed();
+            let gone = ctrl.done.load(Acquire) || !self.retiring.as_ref().is_some_and(same);
+            ctrl.stopped().or_else(|| gone.then(|| ctrl.cursor()))
+        });
         if let Some(at) = at
             && let Some((_, was)) = self.landing.take()
             && self.playback.is_none()
@@ -1902,7 +1911,7 @@ impl Studio {
         self.aside = false;
         if let Some(p) = self.playback.take() {
             self.playback_warning = p.ctrl.notices.summary();
-            if !p.failed() && !p.ctrl.done.load(Relaxed) {
+            if !p.failed() && !p.ctrl.done.load(Acquire) {
                 p.ctrl.end();
                 self.retiring = Some((p, Instant::now()));
             }
@@ -1923,7 +1932,11 @@ impl Studio {
         let how = |p: &Playback| (p.failed(), p.ctrl.done.load(Acquire));
         let (lost, over) = self.playback.as_ref().map(how).unwrap_or_default();
         if let Some(p) = &self.playback {
-            self.cursor = p.ctrl.cursor();
+            let at = p.ctrl.cursor();
+            if std::mem::replace(&mut self.cursor, at) != at {
+                // A block may have played since the pause.
+                self.settle_point();
+            }
             #[cfg(test)]
             if let Some(meddle) = crate::LOOKED.take() {
                 meddle();
