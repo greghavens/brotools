@@ -245,7 +245,11 @@ fn a_curve_glides_and_jumps_where_its_points_say() -> Result<()> {
     track.gain_points = points(&[(100, 2., true), (200, 0., false), (300, 1., false)]);
     let lane = Rect::from_min_size(pos2(0., 0.), vec2(400., 100.));
     let line = |w: &Window| {
-        let trace = w.studio.riding.trace(doc(w), 0, What::Volume).unwrap();
+        let trace = w
+            .studio
+            .riding
+            .trace(doc(w), 0, What::Volume, &Default::default())
+            .unwrap();
         drawn(&trace, lane, &|f| f as f32, &|x| x as u64)
     };
     let (all, dots) = line(&w);
@@ -263,7 +267,11 @@ fn a_curve_glides_and_jumps_where_its_points_say() -> Result<()> {
     let many = (0..200_000).map(|n| (n, (n % 2) as f32, false));
     let track = &mut w.studio.doc.as_mut().unwrap().tracks[0];
     track.gain_points = points(&many.collect::<Vec<_>>());
-    let trace = w.studio.riding.trace(doc(&w), 0, What::Volume).unwrap();
+    let trace = w
+        .studio
+        .riding
+        .trace(doc(&w), 0, What::Volume, &Default::default())
+        .unwrap();
     let (all, dots) = drawn(&trace, lane, &|f| f as f32 / 500., &|x| (x * 500.) as u64);
     assert!(dots.is_empty() && all.len() < 5_000, "{}", all.len());
     Ok(())
@@ -322,5 +330,117 @@ fn a_track_is_dropped_below_the_lanes_of_the_last_one() -> Result<()> {
     w.drag(name, pos2(60., top() + MEDIUM * 2. + USUAL / 2.));
     assert_eq!(doc(&w).tracks[1].name, was);
     assert_eq!(whats(&w, 0), [What::Volume]);
+    Ok(())
+}
+#[test]
+fn a_track_is_dropped_on_lanes_whose_track_is_out_of_sight() -> Result<()> {
+    let mut w = Window::new()?;
+    edit(&mut w, |d| {
+        let mut folder = Track::auxiliary("Folder".into());
+        let id = 1;
+        folder.props.folder = Some(brotools_engine::Folder { id, closed: false });
+        d.tracks.truncate(1);
+        d.tracks.insert(0, folder);
+        d.tracks[1].props.within = Some(id);
+        for name in ["Last", "Held"] {
+            d.tracks.push(Track::auxiliary(name.into()));
+        }
+        Ok(())
+    })?;
+    w.studio.do_lanes(1, Do::Toggle);
+    w.studio.do_lanes(1, Do::High(None, 577.));
+    w.studio.reveal = Some(3);
+    for _ in 0..3 {
+        w.frame(vec![]);
+    }
+    // Only its lanes are left of the track in the folder. Below them are two rows.
+    let foot = 600. - super::super::BOTTOM - 2. * MEDIUM;
+    let pos = pos2(60., foot - 60.);
+    // Nothing holds it, so it is let go right there.
+    w.studio.board.drag = Some(3);
+    w.frame(vec![Event::PointerMoved(pos)]);
+    let names = doc(&w).tracks.iter().map(|t| t.name.clone());
+    let at = names.into_iter().position(|n| n == "Held").unwrap();
+    let folder = doc(&w).tracks[0].props.folder.unwrap().id;
+    assert_eq!((at, doc(&w).tracks[at].props.within), (2, Some(folder)));
+    Ok(())
+}
+#[test]
+fn a_lower_edge_that_is_held_still_keeps_its_height() -> Result<()> {
+    let mut w = Window::new()?;
+    with_send(&mut w)?;
+    w.studio.do_lanes(0, Do::All);
+    w.frame(vec![]);
+    let count = whats(&w, 0).len() as f32;
+    let first = top() + MEDIUM;
+    for (nth, to, high) in [(2., 122., 61.), (3., 3. * 43., 43.), (2., 194., 97.)] {
+        let from = pos2(60., first + w.studio.auto_lanes.high(0) / count * nth - 1.);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        w.frame(vec![Event::PointerMoved(from)]);
+        w.frame(vec![button(from, true)]);
+        let to = pos2(60., first + to);
+        w.frame(vec![Event::PointerMoved(to)]);
+        w.frame(vec![]);
+        for _ in 0..6 {
+            w.frame(vec![]);
+            assert_eq!(w.studio.auto_lanes.high(0), high * count, "{nth}");
+        }
+        w.frame(vec![button(to, false)]);
+    }
+    Ok(())
+}
+#[test]
+fn a_curve_is_right_at_every_zoom() -> Result<()> {
+    let mut w = Window::new()?;
+    let set = |w: &mut Window, all: &[(u64, f32, bool)]| {
+        w.studio.doc.as_mut().unwrap().tracks[0].gain_points = points(all);
+        let sums = riding::Sums::default();
+        w.studio
+            .riding
+            .trace(doc(w), 0, What::Volume, &sums)
+            .unwrap()
+    };
+    let lane = Rect::from_min_size(pos2(0., 0.), vec2(1_000., 100.));
+    let y = |gain: f32| height(lane, mix::throw(gain));
+    // Ten pixels for each frame, and a jump at the fiftieth.
+    let trace = set(&mut w, &[(10, 1., true), (50, 0.25, false)]);
+    let place = |x: f32| (x / 10.).round() as u64;
+    let (all, _) = drawn(&trace, lane, &|f| f as f32 * 10., &place);
+    assert!(all.windows(2).all(|p| p[0].x <= p[1].x));
+    for p in &all {
+        assert!(p.x >= 500. || p.y == y(1.), "{p:?}");
+        assert!(p.x <= 500. || p.y == y(0.25), "{p:?}");
+    }
+    assert!(all[0].x <= 0. && all.last().unwrap().x >= 1_000.);
+    // So many points that not all can be drawn still show how far they reach.
+    let many = (0..16_000).map(|n| (n, (n % 2) as f32, false));
+    let trace = set(&mut w, &many.collect::<Vec<_>>());
+    let place = |x: f32| (x * 16.) as u64;
+    let (all, _) = drawn(&trace, lane, &|f| f as f32 / 16., &place);
+    assert!(all.len() < 5_000 && all.windows(2).all(|p| p[0].x <= p[1].x));
+    for from in (0..998).step_by(2).map(|x| x as f32) {
+        let part = all.iter().filter(|p| (from..from + 2.).contains(&p.x));
+        let part = part.map(|p| p.y).collect::<Vec<_>>();
+        assert!(part.contains(&y(0.)) && part.contains(&y(1.)), "{from}");
+    }
+    Ok(())
+}
+#[test]
+fn a_jump_at_the_end_of_a_selection_is_not_in_it() -> Result<()> {
+    let mut w = Window::new()?;
+    for (step, inside) in [(true, false), (false, true)] {
+        let track = &mut w.studio.doc.as_mut().unwrap().tracks[0];
+        track.gain_points = points(&[(100, 1., step), (200, 0., false)]);
+        let sums = riding::Sums::default();
+        let track = &doc(&w).tracks[0];
+        let there = |range| What::Volume.is_automated(track, Some(&range), &sums);
+        assert_eq!(there(120..200), inside);
+        assert!(there(120..201) && there(100..101) && !there(10..100) && !there(201..300));
+    }
     Ok(())
 }
