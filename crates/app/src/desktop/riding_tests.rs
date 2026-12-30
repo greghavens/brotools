@@ -2755,3 +2755,45 @@ fn an_undo_takes_back_a_move_that_waits_through_a_turn() -> Result<()> {
     assert_eq!(doc(&room), &passed);
     Ok(())
 }
+#[test]
+fn a_send_that_is_given_up_keeps_what_an_edit_did_meanwhile() -> Result<()> {
+    let mut room = Room::new()?;
+    let ramp = points(&[(0, 1., false), (9_000, 0.5, false), (20_000, 1., false)]);
+    change(&mut room, |doc| {
+        doc.tracks.push(Track::auxiliary("Verb".into()));
+        for track in &mut doc.tracks[..2] {
+            track.routing.sends = vec![brotools_engine::Send {
+                bus: "Verb".into(),
+                gain: 0.5,
+                gain_points: ramp.clone(),
+                pan: Some(brotools_engine::Pan {
+                    left: 0.,
+                    right: None,
+                    center: 0.,
+                }),
+                ..Default::default()
+            }];
+        }
+    })?;
+    let turn = |room: &mut Room, gain: f32| {
+        let mut send = doc(room).tracks[0].routing.sends[0].clone();
+        send.gain = gain;
+        room.studio.answer(0, tracks::Ask::Send(0, send));
+    };
+    turn(&mut room, 0.75);
+    room.studio.commit_pending_mix();
+    // Another send in the same slot, whose level moves too.
+    change(&mut room, |doc| {
+        for track in &mut doc.tracks[..2] {
+            track.routing.sends[0].gain_points = Default::default();
+        }
+        doc.tracks[0].routing.sends[0].pan.as_mut().unwrap().left = 0.3;
+        doc.tracks[1].routing.sends[0].gain = 0.1;
+    })?;
+    room.studio.answer(0, tracks::Ask::Unturn(0));
+    let sends = [0, 1].map(|i| doc(&room).tracks[i].routing.sends[0].clone());
+    assert_eq!(sends.each_ref().map(|s| s.gain), [0.5, 0.1]);
+    assert_eq!(sends[0].pan.unwrap().left, 0.3);
+    assert!(sends.iter().all(|s| s.gain_points.is_empty()));
+    Ok(())
+}
