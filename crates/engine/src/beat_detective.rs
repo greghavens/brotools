@@ -230,7 +230,8 @@ impl Session {
                 for clip in &mut doc.tracks[t].clips {
                     // The clip can also have begun between the cut and the beat.
                     let last = cuts.range(..=clip.start).next_back();
-                    let Some(beat) = last.and_then(|c| *c.1).filter(|b| clip.holds(*b)) else {
+                    let within = |b: &u64| clip.start <= *b && *b < clip.end();
+                    let Some(beat) = last.and_then(|c| *c.1).filter(within) else {
                         continue;
                     };
                     let sync = clip.offset + (beat - clip.start);
