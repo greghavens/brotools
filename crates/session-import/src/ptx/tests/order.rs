@@ -38,7 +38,8 @@ pub(super) fn group_of(name: &str, tracks: &[u16], master: u16) -> Vec<u8> {
     body.extend([1, 2, 0, 0, 0, 0, 0]);
     body.extend((tracks.len() as u32).to_le_bytes());
     tracks.iter().for_each(|t| body.extend(t.to_le_bytes()));
-    body.extend([0xfe, 0xff, 0x10, 0x80, 1, 0, 0, 0, 0, 0]);
+    let led = if master == u16::MAX { 0x10 } else { 0x19 };
+    body.extend([0xfe, 0xff, led, 0x80, 1, 0, 0, 0, 0, 0]);
     body.extend(master.to_le_bytes());
     body.extend(block(0x258e, 1, &[0; 62]));
     block(0x202a, 1, &body)
@@ -226,6 +227,27 @@ fn folders_keep_their_tracks() {
     }
 }
 
+#[test]
+fn a_held_row_is_no_reason_if_a_folder_is_one() {
+    // Hall holds Mono and Room, and stays in its row.
+    let mut blocks = tables(&[folder(1, &[2, 3, 4]), folder(4, &[5])]);
+    into_strips(&mut blocks, |_| super::held(0, u16::MAX));
+    let (song, raw) = song(&blocks);
+    for (first, why) in [("Hall", None), ("Master Fader", Some(HELD))] {
+        let (mut now, original) = song.open();
+        let order = match why {
+            None => ["Hall", "Mono", "Room", "Keys", "Master Fader", "Wide"],
+            Some(_) => ["Master Fader", "Hall", "Mono", "Wide", "Room", "Keys"],
+        };
+        assert_eq!(order[0], first);
+        put(&mut now, &order);
+        let out = original.rewrite(&now).unwrap();
+        let lost = [Some("Track order"), why];
+        assert_eq!(out.missing, lost.into_iter().flatten().collect::<Vec<_>>());
+        assert!(out.bytes == raw);
+    }
+}
+
 /// Leaves one marker, with less rows than there are tracks.
 fn fewer_in_a_marker(b: &mut Vec<u8>) {
     let kids = check::blocks(b, (9, b.len()));
@@ -301,7 +323,9 @@ fn an_unknown_layout_keeps_its_order() {
         now.tracks[0].gain = 0.5;
         let out = original.rewrite(&now).unwrap();
         // The other edits go in all the same.
-        assert_eq!(out.missing, ["Track order"], "{what}");
+        let why = (kind == 0x202b).then_some(GROUPS);
+        let named = ["Track order"].into_iter().chain(why);
+        assert_eq!(out.missing, named.collect::<Vec<_>>(), "{what}");
         assert!(out.bytes != raw && out.bytes.len() == raw.len());
     }
 }
@@ -369,11 +393,96 @@ fn tracks_with_one_identifier_stay() {
     keeps_its_order(&blocks);
 }
 
-pub(super) const INPUTS: &str = "Instrument tracks cannot be moved or removed yet in a Pro Tools \
-                                 file that links them to MIDI inputs";
-pub(super) const MASTER: &str =
-    "Tracks cannot be moved or removed yet in a Pro Tools file with a VCA master";
-/// Two instruments, and this many rows of inputs for them.
+pub(super) const PORTS: &str = "Tracks that a list of MIDI inputs or outputs names cannot be \
+                                removed yet in a Pro Tools file";
+pub(super) const MASTER: &str = "Tracks cannot be moved or removed in this Pro Tools file, because \
+                                 its VCA master does not match its groups";
+/// A row with a MIDI input or output, as real sessions have it.
+pub(super) fn port(output: bool, number: u32, id: &[u8; 16]) -> Vec<u8> {
+    ports(
+        output,
+        &[(
+            0x2097,
+            [&[1][..], &number.to_le_bytes(), &[0; 8], id].concat(),
+        )],
+    )
+}
+/// A row with ports that have these blocks at their ends.
+fn ports(output: bool, ends: &[(u16, Vec<u8>)]) -> Vec<u8> {
+    // The name is at each level, with other bytes around it.
+    let (out, name) = (u8::from(output), text("Port 1"));
+    let one = |(kind, body): &(u16, Vec<u8>)| {
+        let end = block(*kind, 1, body);
+        let end = block(0x208c, 1, &[&[0; 2], &name[..], &[1], &end].concat());
+        let end = [&[0], &name[..], &[out, 0, 0, 0], &end].concat();
+        let end = block(0x2086, 1, &end);
+        block(
+            0x2006,
+            1,
+            &[&[0xff; 2], &name[..], &[0xff * out], &end, &[0; 4]].concat(),
+        )
+    };
+    let all = ends.iter().flat_map(one).collect::<Vec<_>>();
+    let count = (ends.len() as u32).to_le_bytes();
+    block(0x2005, 1, &[&[0; 4][..], &count, &all].concat())
+}
+/// The list of outputs, with two others ahead of its three rows.
+fn outputs(rows: &[Vec<u8>]) -> Vec<u8> {
+    let ahead = [
+        vec![2; 111],
+        block(0x2434, 1, &[0; 9]),
+        vec![1],
+        block(0x2435, 1, &[0; 75]),
+        vec![0xfa, 0],
+    ];
+    let body = [ahead.concat(), rows.concat(), vec![0, 1, 1, 1]].concat();
+    block(0x2023, 1, &body)
+}
+pub(super) const LISTS: &str = "Tracks cannot be moved or removed in this Pro Tools file, because \
+                                its lists of MIDI inputs and outputs have an unknown layout";
+pub(super) const GROUPS: &str = "Tracks cannot be moved or removed in this Pro Tools file, because \
+                                 its groups have an unknown layout";
+/// Where the strip in this row starts in the table of the mixer, and where it ends.
+pub(super) fn strip(mixer: &[u8], row: usize) -> (usize, usize) {
+    check::blocks(mixer, (9, mixer.len()))[row].1
+}
+/// Two instruments, with an input that Bass is named by and rows without one.
+pub(super) fn linked(table: u16) -> Vec<Vec<u8>> {
+    let mut blocks = instruments(0);
+    let mixer = blocks.iter_mut().find(|b| b[7..9] == [0x24, 0x26]).unwrap();
+    let (a, z) = strip(mixer, 2);
+    let own = check::blocks(mixer, (a, z));
+    let at = own.iter().rfind(|b| b.0 == 0x2611).unwrap().1.1 + 38;
+    let id = [0xb5; 16];
+    mixer[at..at + 16].copy_from_slice(&id);
+    let output = table == 0x2023;
+    let rows = [
+        ports(output, &[(0x208e, vec![3; 8]), (0x208e, vec![4; 8])]),
+        port(output, 7, &[0xa4; 16]),
+        port(output, 9, &id),
+    ];
+    if output {
+        blocks.push(outputs(&rows));
+        return blocks;
+    }
+    // There is an empty list of inputs already.
+    blocks.retain(|b| b[7..9] != table.to_le_bytes());
+    let none = [block(0x2005, 1, &[0; 8])];
+    blocks.push(super::list(table, &[&none[..], &rows].concat()));
+    blocks
+}
+pub(super) const HELD: &str = "Some tracks have to keep their place in this Pro Tools file, \
+                               because it may name them by their number";
+/// Two instruments, where Bass has to stay in its row.
+fn held_in_place() -> Vec<Vec<u8>> {
+    let mut blocks = instruments(0);
+    into_strips(&mut blocks, |n| match n {
+        0 => super::held(2, u16::MAX),
+        _ => super::held(u16::MAX, u16::MAX),
+    });
+    blocks
+}
+/// Two instruments, and this many rows of inputs that cannot be read.
 pub(super) fn instruments(count: u8) -> Vec<Vec<u8>> {
     let order = [("Keys", 1), ("Mono", 2), ("Bass", 3), ("Wide", 4)];
     let midi = |name| playlist(0x1057, 0x1056, name, &[At(0, MUSICAL | ORIGIN, PLAIN)]);
@@ -386,27 +495,165 @@ pub(super) fn instruments(count: u8) -> Vec<Vec<u8>> {
 }
 #[test]
 fn instruments_have_lists_of_their_own() {
-    for (count, lost) in [
-        (0, &[][..]),
-        (2, &["Track order", INPUTS]),
-        (3, &["Track order", INPUTS]),
-    ] {
+    // Rows that cannot be read could name any track.
+    for (count, lost) in [(0, &[][..]), (2, &["Track order", LISTS])] {
         let (song, raw) = song(&instruments(count));
+        let (mut now, original) = song.open();
+        for wish in [
+            ["Bass", "Mono", "Keys", "Wide"],
+            ["Mono", "Keys", "Bass", "Wide"],
+        ] {
+            put(&mut now, &wish);
+            let out = original.rewrite(&now).unwrap();
+            assert_eq!(out.missing, lost);
+            assert_eq!(out.bytes == raw, count > 0);
+            if count == 0 {
+                assert_eq!(check::order::reordered(&raw, &out.bytes), 2);
+                assert!(indexed(&out.bytes) == out.bytes);
+            }
+        }
+    }
+}
+
+#[test]
+fn lists_of_ports_stay_when_instruments_move() {
+    for table in [0x2004, 0x2023] {
+        let (song, raw) = song(&linked(table));
         let (mut now, original) = song.open();
         put(&mut now, &["Bass", "Mono", "Keys", "Wide"]);
         let out = original.rewrite(&now).unwrap();
-        assert_eq!(out.missing, lost);
-        assert_eq!(out.bytes == raw, count > 0);
-        if count == 0 {
-            assert_eq!(check::order::reordered(&raw, &out.bytes), 2);
-            assert!(indexed(&out.bytes) == out.bytes);
-        }
-        // Their own order has not changed here, so the list does not matter.
-        put(&mut now, &["Mono", "Keys", "Bass", "Wide"]);
-        let out = original.rewrite(&now).unwrap();
         assert_eq!(out.missing, Vec::<String>::new());
         assert_eq!(check::order::reordered(&raw, &out.bytes), 2);
+        assert!(indexed(&out.bytes) == out.bytes);
     }
+    // They are sorted by number, and have no other rows and no other bytes.
+    let good = port(false, 7, &[1; 16]);
+    let out = port(true, 7, &[1; 16]);
+    let framed = outputs(&[
+        out.clone(),
+        port(true, 8, &[2; 16]),
+        port(true, 9, &[3; 16]),
+    ]);
+    let body = &framed[9..];
+    let mut swapped = body.to_vec();
+    let at = |kind: u16| {
+        let kind = kind.to_le_bytes();
+        let at = body.windows(3).position(|w| w[0] == 0 && w[1..] == kind);
+        at.unwrap() + 1
+    };
+    swapped[at(0x2434)..][..2].copy_from_slice(&0x2435u16.to_le_bytes());
+    swapped[at(0x2435)..][..2].copy_from_slice(&0x2434u16.to_le_bytes());
+    let with = |at: usize| [&body[..at], &[0], &body[at..]].concat();
+    let ends = [
+        with(0),
+        // Between the two ahead of the rows, and behind them.
+        with(111 + 18),
+        with(111 + 18 + 1 + 84),
+        with(body.len()),
+        swapped,
+        outputs(std::slice::from_ref(&out))[9..].to_vec(),
+        outputs(&[&out[..], &[0]].map(|b| b.to_vec()))[9..].to_vec(),
+        // One that has the form of an input.
+        outputs(&[out, port(false, 8, &[2; 16]), port(true, 9, &[3; 16])])[9..].to_vec(),
+    ];
+    let count = |n: u32, rows: &[&[u8]]| [&n.to_le_bytes()[..], &rows.concat()].concat();
+    let row = |body: &[&[u8]]| count(1, &[&block(0x2005, 1, &body.concat())]);
+    let own = &good[9..];
+    let other = |kind: u16| {
+        let mut port = own[8..].to_vec();
+        let at = port.windows(2).position(|w| w == kind.to_le_bytes());
+        port[at.unwrap()] ^= 1;
+        port
+    };
+    let mut skipped = good.clone();
+    skipped[0] = 0;
+    let starts = [
+        // Fewer rows than it says, or one that is no block.
+        count(1, &[]),
+        count(2, &[&good]),
+        count(0, &[&good]),
+        count(3, &[&good, &skipped, &port(false, 9, &[3; 16])]),
+        count(1, &[&good, &[0]]),
+        // The same for the ports in a row, which has no name.
+        row(&[&[0, 0, 0, 0, 1, 0, 0, 0]]),
+        row(&[&[0, 0, 0, 0, 0, 0, 0, 0], &own[8..]]),
+        row(&[&[1, 0, 0, 0, 1, 0, 0, 0], &own[8..]]),
+        row(&[own, &[0]]),
+        // Other kinds of blocks on the way to an identifier.
+        row(&[&own[..8], &block(0x2007, 1, &own[17..])]),
+        row(&[&own[..8], &other(0x2086)]),
+        row(&[&own[..8], &other(0x208c)]),
+        // Something else than four zeros at the end of a port.
+        row(&[&own[..own.len() - 1], &[1]]),
+        row(&[&own[..8], &block(0x2006, 1, &own[17..own.len() - 4])]),
+        row(&[&own[..8], &block(0x2006, 1, &[&own[17..], &[0]].concat())]),
+    ];
+    // A block that cannot be read ahead of a good one, and other bytes around the name.
+    let spots = [0x2006, 0x2086, 0x208c].map(|kind: u16| {
+        let at = good.windows(2).position(|w| w == kind.to_le_bytes());
+        at.unwrap() + 2
+    });
+    let ahead = [0x2086, 0x208c, 0x2097].map(|kind: u16| {
+        let at = good.windows(2).position(|w| w == kind.to_le_bytes());
+        at.unwrap() - 7
+    });
+    let mut damaged = block(0x2097, 1, &[1; 29]);
+    damaged[0] = 0;
+    let mut levels = Vec::new();
+    for (level, (spot, ahead)) in spots.into_iter().zip(ahead).enumerate() {
+        let mut port = good.clone();
+        port.splice(ahead..ahead, damaged.iter().copied());
+        // The sizes of all blocks around it, the row included.
+        for at in [2].into_iter().chain(spots[..=level].iter().map(|s| s - 6)) {
+            let at = if at == 2 { 3 } else { at };
+            let size = u32::from_le_bytes(port[at..at + 4].try_into().unwrap());
+            let size = size + damaged.len() as u32;
+            port[at..at + 4].copy_from_slice(&size.to_le_bytes());
+        }
+        levels.push(count(1, &[&port]));
+        for at in [spot, ahead - 1] {
+            let mut port = good.clone();
+            port[at] ^= 1;
+            levels.push(count(1, &[&port]));
+        }
+    }
+    assert_eq!(levels.len(), 9);
+    let starts = starts.into_iter().chain(levels);
+    let ends = ends.into_iter().map(|b| (0x2023, b));
+    let starts = starts.into_iter().map(|b| (0x2004, b));
+    let bad = [
+        (
+            0x2004,
+            vec![port(false, 9, &[1; 16]), port(false, 7, &[2; 16])],
+        ),
+        (0x2004, vec![good.clone(), port(false, 7, &[2; 16])]),
+        (0x2004, vec![block(0x2005, 1, &[0; 9])]),
+        (0x2004, vec![block(0x2005, 1, &[1; 8])]),
+        (0x2004, vec![block(0x2006, 1, &[0; 8])]),
+        (0x2004, vec![block(0x2005, 1, &block(0x2097, 1, &[1; 29]))]),
+        (0x2004, vec![ports(false, &[(0x2097, vec![1; 30])])]),
+        (0x2004, vec![ports(false, &[(0x208e, vec![1; 9])])]),
+        (0x2004, vec![ports(false, &[(0x208f, vec![1; 8])])]),
+    ];
+    let bad = bad.map(|(table, rows)| (table, super::list(table, &rows)[9..].to_vec()));
+    for (n, (table, body)) in bad.into_iter().chain(starts).chain(ends).enumerate() {
+        let mut blocks = instruments(0);
+        blocks.retain(|b| b[7..9] != u16::to_le_bytes(table));
+        blocks.push(block(table, 1, &body));
+        let (song, raw) = song(&blocks);
+        let (mut now, original) = song.open();
+        put(&mut now, &["Bass", "Mono", "Keys", "Wide"]);
+        let out = original.rewrite(&now).unwrap();
+        assert_eq!(out.missing, ["Track order", LISTS], "case {n}");
+        assert!(out.bytes == raw);
+    }
+}
+
+#[test]
+fn no_master_can_have_the_row_that_says_none() {
+    use super::super::order::master_row;
+    assert_eq!(master_row(65_534).unwrap(), [0xfe, 0xff]);
+    assert!(master_row(65_535).is_err() && master_row(65_536).is_err());
 }
 
 /// What saving over an earlier save leaves, however that one is known.
@@ -514,13 +761,13 @@ fn a_kept_track_holds_up_no_other() {
 
 #[test]
 fn an_order_that_cannot_be_saved_leaves_the_one_before() {
-    let (song, raw) = song(&instruments(3));
+    let (song, raw) = song(&held_in_place());
     let first = ["Mono", "Keys", "Bass", "Wide"];
     let left = over(&song, &raw, &first, |now| {
         put(now, &["Mono", "Bass", "Keys", "Wide"]);
     });
     assert_eq!(left[..4], first);
-    assert_eq!(left[4..], ["Track order", INPUTS]);
+    assert_eq!(left[4..], ["Track order", HELD]);
 }
 
 #[test]
@@ -540,10 +787,10 @@ fn a_kept_track_stays_among_its_own() {
 }
 #[test]
 fn a_kept_track_can_be_what_stops_an_order() {
-    // Keys stays behind the track ahead of it, which would put it behind Bass.
-    let (song, raw) = song(&instruments(3));
+    // Keys stays behind the track ahead of it, which would put Bass in another row.
+    let (song, raw) = song(&held_in_place());
     for (first, then) in [
-        (["Mono", "Keys", "Bass", "Wide"], ["Bass", "Mono", "Wide"]),
+        (["Mono", "Keys", "Bass", "Wide"], ["Wide", "Bass", "Mono"]),
         // Without Keys this is how the file was opened, so nothing else shows it.
         (["Wide", "Keys", "Bass", "Mono"], ["Mono", "Bass", "Wide"]),
     ] {
@@ -554,7 +801,7 @@ fn a_kept_track_can_be_what_stops_an_order() {
         assert_eq!(left[..4], first);
         let mut named = left[4..].to_vec();
         named.sort_unstable();
-        assert_eq!(named, [INPUTS, "Keys: removed track", "Track order"]);
+        assert_eq!(named, ["Keys: removed track", HELD, "Track order"]);
     }
 }
 
@@ -585,7 +832,7 @@ fn an_order_that_goes_back_to_the_first_is_named() {
 }
 
 /// Puts more into the block of each track in the mixer, ahead of what it has.
-fn into_strips(blocks: &mut [Vec<u8>], more: impl Fn(u8) -> Vec<u8>) {
+pub(super) fn into_strips(blocks: &mut [Vec<u8>], more: impl Fn(u8) -> Vec<u8>) {
     let strips = blocks.iter_mut().find(|b| b[7..9] == [0x24, 0x26]).unwrap();
     let kids = check::blocks(strips, (9, strips.len()));
     let rows = (0..)
@@ -668,25 +915,19 @@ pub(super) fn has_master(raw: &[u8]) -> bool {
 /// Turns the tracks of a real session around, with folders as they are.
 pub(super) fn survives_saving(song: &Path, audio: &Path, raw: &[u8]) {
     let project = song.with_extension("brotools");
-    let read = check::order::tracks(raw);
-    let (bytes, lost) = saved(raw, audio, &project, &turned(song, audio, raw, false));
-    if has_master(raw) {
-        assert_eq!(lost, ["Track order", MASTER]);
-        assert!(bytes == raw);
-        println!("tracks stay beside a VCA master");
-        return;
-    }
-    if read.inputs.0 == 0 || read.instruments.len() < 2 {
+    let last = check::order::tracks(raw).held.last().copied();
+    for calm in [false, true] {
+        let now = turned(song, audio, raw, calm, last);
+        let (bytes, lost) = saved(raw, audio, &project, &now);
         assert_eq!(lost, Vec::<String>::new());
         written(audio, raw, &bytes);
-        return;
+        if last.is_some() {
+            let now = turned(song, audio, raw, calm, None);
+            let (bytes, lost) = saved(raw, audio, &project, &now);
+            assert_eq!(lost, ["Track order", HELD]);
+            assert!(bytes == raw);
+        }
     }
-    assert_eq!(lost, ["Track order", INPUTS]);
-    assert!(bytes == raw);
-    println!("instruments stay beside their inputs");
-    let (bytes, lost) = saved(raw, audio, &project, &turned(song, audio, raw, true));
-    assert_eq!(lost, Vec::<String>::new());
-    written(audio, raw, &bytes);
 }
 fn written(audio: &Path, raw: &[u8], bytes: &[u8]) {
     let moved = check::order::reordered(raw, bytes);
@@ -701,8 +942,14 @@ fn written(audio: &Path, raw: &[u8], bytes: &[u8]) {
     check::matches(bytes, &folder, audio);
 }
 /// The session with the last track first. `keep` leaves instruments, and the
-/// folders that have some, in their order behind all others.
-pub(super) fn turned(song: &Path, audio: &Path, raw: &[u8], keep: bool) -> Session {
+/// folders that have some, in their order behind all others. Tracks up to `held` stay.
+pub(super) fn turned(
+    song: &Path,
+    audio: &Path,
+    raw: &[u8],
+    keep: bool,
+    held: Option<usize>,
+) -> Session {
     let project = song.with_extension("brotools");
     let doc = Document::decode(raw).unwrap();
     let opened = super::super::assemble(&doc, audio, true, super::super::Place::Keep(&project));
@@ -721,8 +968,9 @@ pub(super) fn turned(song: &Path, audio: &Path, raw: &[u8], keep: bool) -> Sessi
     }
     let count = read.order.len();
     let key = |at: usize| match still.contains(&at) {
-        true => count + at,
-        false => count - at,
+        _ if held.is_some_and(|last| at <= last) => at,
+        true => 3 * count + at,
+        false => 2 * count - at,
     };
     // The folders around a strip, and the strip itself.
     let path = |strip: usize| {
