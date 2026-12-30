@@ -2,6 +2,7 @@
 mod arm;
 mod arrange;
 mod audiosuite;
+mod auto_lanes;
 mod automation;
 mod beats;
 mod board;
@@ -340,6 +341,7 @@ struct Studio {
     sub_units: rulers::Units,
     /// Track heights that differ from the usual one.
     heights: std::collections::BTreeMap<usize, f32>,
+    auto_lanes: auto_lanes::Lanes,
     /// Bring this track into view.
     reveal: Option<usize>,
     /// Where the pointer is on the timeline.
@@ -897,10 +899,12 @@ impl Studio {
                 let place = |(i, high)| Some((places.get(i).copied().flatten()?, high));
                 let heights = std::mem::take(&mut self.heights).into_iter();
                 self.heights = heights.filter_map(place).collect();
+                self.auto_lanes.follow(old, &doc, &places);
                 self.zooming.toggle.move_rows(&places);
             }
             None => {
                 self.heights.clear();
+                self.auto_lanes.clear();
                 self.zooming.toggle.forget_rows();
             }
         }
@@ -2839,9 +2843,25 @@ impl Studio {
         };
         let folders = board::Folders::new(doc);
         let mut rows = Vec::new();
+        let mut drops = Vec::new();
         let mut ghosts = Vec::new();
         let mut under = None;
         let mut asked = None;
+        let mut lanes_asked = None;
+        let beside = auto_lanes::Sight {
+            doc,
+            riding: &self.riding,
+            cursor: self.cursor,
+            left,
+            width: width + head,
+            x: &x,
+            frame: &frame,
+            lines: match self.show.grid {
+                true => lines.iter().map(|l| x(l.1)).collect(),
+                false => Vec::new(),
+            },
+            divisions: &divisions,
+        };
         let paths = paths::Names::of(doc);
         self.hover = pointer
             .filter(|p| p.x >= left && p.x <= r.right() && ui.max_rect().contains(*p))
@@ -2865,12 +2885,25 @@ impl Studio {
                 let high = self.heights.get(&i).copied().unwrap_or(tracks::MEDIUM);
                 let (row, _) =
                     ui.allocate_exact_size(vec2(width + head, high), egui::Sense::hover());
+                let range = self.span.as_ref().map(tools::Span::range);
+                let range = range.filter(|r| !r.is_empty() && marked.contains(&i));
+                let (act, on) = self.auto_lanes.show(ui, i, &beside, range);
+                lanes_asked = act.map(|act| (i, act)).or(lanes_asked);
+                if on {
+                    under = Some(i);
+                }
                 if self.reveal == Some(i) {
                     self.reveal = None;
                     // One that fills the window shows nothing of the others.
                     let top = std::mem::take(&mut self.zooming.toggle.top);
                     let full = top || high >= self.zooming.deep - 1.;
                     ui.scroll_to_rect(row, full.then_some(egui::Align::Min));
+                }
+                // The lanes of a track belong to it, also when only they are in sight.
+                let mut whole = row;
+                whole.max.y += self.auto_lanes.high(i);
+                if ui.is_rect_visible(whole) {
+                    drops.push((i, whole));
                 }
                 if !ui.is_rect_visible(row) {
                     continue;
@@ -2921,6 +2954,10 @@ impl Studio {
                         tracks::header(ui, header, &self.riding.shown(doc, i, self.cursor), &look)
                     })
                     .inner;
+                let act = ui.push_id(("lanes", i), |ui| {
+                    self.auto_lanes.button(ui, header, doc, i)
+                });
+                lanes_asked = act.inner.map(|act| (i, act)).or(lanes_asked);
                 // The lower edge of the header changes the height.
                 let edge = Rect::from_min_max(
                     pos2(row.left(), row.bottom() - 3.),
@@ -3319,7 +3356,7 @@ impl Studio {
             }
         }
         let names = Rect::from_min_max(r.left_bottom(), pos2(left, r.bottom() + below));
-        self.drop_tracks(ui, names, &rows, false);
+        self.drop_tracks(ui, names, &drops, false);
         if !ui.input(|i| i.pointer.primary_down()) {
             // It was let go where no track can land.
             self.board.drag = None;
@@ -3360,6 +3397,9 @@ impl Studio {
         }
         if let Some((i, ask)) = asked {
             self.answer_mouse(i, ask);
+        }
+        if let Some((i, act)) = lanes_asked {
+            self.do_lanes(i, act);
         }
         if tools::let_go(ui.ctx()) && !self.holding() {
             self.rest_mix();
