@@ -588,7 +588,7 @@ impl Studio {
         let open = self.doc.is_some();
         let rolling = self.tape.live.is_some();
         let playing = rolling || (self.playback.is_some() && !self.paused);
-        let rate = self.doc.as_ref().map_or(48_000, |d| d.sample_rate.max(1));
+        let latch = self.preferences.winding.latch;
         let mut act = None;
         let mut winds = vec![];
         for (left, name, art, help, action) in [
@@ -616,8 +616,9 @@ impl Studio {
             ),
         ] {
             let place = spot(left);
-            let press = key(ui, place, Key::new(name, help).enabled(open));
-            icons::mark(ui, place, art, LABEL);
+            let on = action.is_none() && self.latched(name == "Fast Forward");
+            let press = key(ui, place, Key::new(name, help).lit(on, BLUE).enabled(open));
+            icons::mark(ui, place, art, if on { C::WHITE } else { LABEL });
             match action {
                 Some(action) if press.clicked() => act = Some(action),
                 None => {
@@ -658,12 +659,22 @@ impl Studio {
                     if !long {
                         ui.data_mut(|d| d.remove::<u64>(name));
                     }
-                    if presses > 0 {
+                    if latch && (presses > 0 || long) {
+                        // Once for each time it is held, or Stop would not end
+                        // it while the button is still down.
+                        let begun = ui.data(|d| d.get_temp::<u64>(name)).is_some();
+                        if presses > 0 || !begun {
+                            self.latch_winding(forward);
+                        }
+                        if long {
+                            ui.data_mut(|d| d.insert_temp(name, self.cursor));
+                        }
+                    } else if presses > 0 {
                         let to = (0..presses).fold(self.cursor, |at, _| self.nudged(at, forward));
                         act = Some(Action::Seek(to));
                     } else if long {
-                        // Ten times the normal speed for as long as it is held.
-                        let step = (spent * 10. * f64::from(rate)) as u64;
+                        // For as long as it is held.
+                        let step = self.wound(spent);
                         // From where it was itself: the cursor may play on.
                         let at = ui.data(|d| d.get_temp(name)).unwrap_or(self.cursor);
                         let to = match forward {
@@ -686,7 +697,9 @@ impl Studio {
             found.map(|w| w.1)
         });
         let clicks: Vec<_> = clicks.collect();
-        if !clicks.is_empty() {
+        if let Some(forward) = clicks.last().filter(|_| latch) {
+            self.latch_winding(*forward);
+        } else if !clicks.is_empty() {
             let to = clicks
                 .iter()
                 .fold(self.cursor, |at, to| self.nudged(at, *to).min(self.end));
@@ -703,6 +716,7 @@ impl Studio {
         let press = key(ui, place, Key::new("Stop", "Stop · Space").enabled(open));
         icons::mark(ui, place, "stop", LABEL);
         if press.clicked() {
+            self.latched = None;
             self.tape.ready = false;
             self.quiet_auditions();
             if self.playback.is_some() || self.aside || rolling {
@@ -725,6 +739,7 @@ impl Studio {
         icons::mark(ui, place, art, if lit { C::WHITE } else { NUMBER });
         // Play also ends a running take.
         if press.clicked() {
+            self.latched = None;
             let alt = zooming::clicked_with(ui.ctx()).alt && !rolling;
             act = match (alt, playing && !rolling) {
                 (true, _) => Some(Action::Pause),
