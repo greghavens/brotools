@@ -321,3 +321,104 @@ fn the_output_closes_without_anyone_touching_the_window() -> Result<()> {
     assert_eq!(keys.room.open(), [false; 2]);
     Ok(())
 }
+#[test]
+fn a_held_note_goes_on_while_a_send_is_turned() -> Result<()> {
+    type Begin = fn(&mut Room) -> Result<()>;
+    let begins: [(&str, Begin); 3] = [
+        ("stopped", |_| Ok(())),
+        ("playing", |r| r.play()),
+        ("recording", |r| r.studio.record()),
+    ];
+    for (name, begin) in begins {
+        let mut keys = Keys::new()?;
+        let doc = keys.room.studio.doc.as_mut().unwrap();
+        // Longer than all that is turned below.
+        doc.minimum_frames = Some(20 * u64::from(RATE));
+        doc.tracks.push(Track::auxiliary("Echo".into()));
+        doc.tracks[keys.synth].routing.sends = vec![brotools_engine::Send {
+            bus: "Echo".into(),
+            // Whether it has its own pan is a switch, and not turned.
+            pan: Some(brotools_engine::Pan {
+                left: -1.,
+                right: Some(1.),
+                center: 0.,
+            }),
+            ..Default::default()
+        }];
+        keys.room.studio.ears.stale();
+        keys.room.studio.selection = None;
+        begin(&mut keys.room)?;
+        keys.room.step(FADED);
+        keys.play([0x90, 60, 100]);
+        keys.room.step(FADED);
+        let sides = |k: &mut Keys| {
+            let out = k.room.step(20);
+            let side = |n| {
+                out.iter()
+                    .skip(n)
+                    .step_by(2)
+                    .fold(0f32, |m, x| m.max(x.abs()))
+            };
+            [side(0), side(1)]
+        };
+        let dry = sides(&mut keys);
+        assert!(dry[0] > 0. && dry[1] > 0., "{name}");
+        let turn = |k: &mut Keys, change: &dyn Fn(&mut brotools_engine::Send)| {
+            let mut send = k.room.studio.doc.as_ref().unwrap().tracks[k.synth]
+                .routing
+                .sends[0]
+                .clone();
+            change(&mut send);
+            k.room.studio.answer(k.synth, tracks::Ask::Send(0, send));
+            // The session changed, which must not make the strips anew.
+            k.room.studio.ears.stale();
+            // The note never stops in between.
+            for _ in 0..3 {
+                let out = k.room.step(4);
+                assert!(out.iter().any(|x| *x != 0.), "{name}");
+            }
+        };
+        let strips = keys.room.studio.ears.gates().unwrap();
+        for n in 1..=10 {
+            turn(&mut keys, &|s| s.gain = n as f32 / 10.);
+        }
+        let both = sides(&mut keys);
+        assert!(
+            both[0] > dry[0] * 1.5 && both[1] > dry[1] * 1.5,
+            "{name} {dry:?} {both:?}"
+        );
+        for n in 0..=10 {
+            let right = Some(1. - n as f32 / 5.);
+            turn(&mut keys, &|s| {
+                s.pan = Some(brotools_engine::Pan {
+                    left: -1.,
+                    right,
+                    center: 0.,
+                })
+            });
+        }
+        let left = sides(&mut keys);
+        assert!(left[0] > dry[0] * 1.5, "{name} {dry:?} {left:?}");
+        assert!(
+            (left[1] - dry[1]).abs() < dry[1] * 0.1,
+            "{name} {dry:?} {left:?}"
+        );
+        // One more key joins it, and what is written down changes nothing.
+        keys.play([0x90, 64, 100]);
+        keys.room.studio.rest_mix();
+        keys.room.step(4);
+        assert!(
+            Arc::ptr_eq(&strips, &keys.room.studio.ears.gates().unwrap()),
+            "{name}"
+        );
+        keys.play([0x80, 60, 0]);
+        assert!(!keys.silent(), "{name}");
+        keys.play([0x80, 64, 0]);
+        assert!(keys.silent(), "{name}");
+        // It really was playing or recording all along.
+        let studio = &keys.room.studio;
+        assert_eq!(studio.tape.live.is_some(), name == "recording", "{name}");
+        assert_eq!(studio.playback.is_none(), name == "stopped", "{name}");
+    }
+    Ok(())
+}
