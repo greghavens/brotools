@@ -319,8 +319,14 @@ impl Session {
             if self.is_led_mute(job.track) && job.mute {
                 (line.mute, line.mute_points) = (true, Default::default());
             }
-            if !line.stays_mute() {
-                line.take_mutes(self.led_mutes(job.track), false)?;
+            // This strip is only for the file, so it takes them in any mode.
+            let led = match (job.mute, job.switched) {
+                (true, _) if !line.stays_mute() => self.led_mutes(job.track),
+                (false, true) => self.led_moves(job.track),
+                _ => Default::default(),
+            };
+            if !led.is_empty() {
+                line.mute_points = automation::any_mute(&[&line.mute_points, &led]);
             }
         }
         if !job.volume {
