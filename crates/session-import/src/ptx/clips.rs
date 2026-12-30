@@ -121,6 +121,8 @@ pub(super) struct Book<'a> {
     room: usize,
     /// Whether that was not enough at any time.
     short: bool,
+    /// The same for anything else that all tracks share.
+    limited: bool,
 }
 /// A name up to its number, and the side behind that. Both sides of a stereo clip
 /// share a name up to there.
@@ -215,6 +217,7 @@ impl<'a> Book<'a> {
             clip_rows,
             room,
             short: false,
+            limited: false,
         }
     }
     /// Makes sure there is room for a row before it is made.
@@ -271,11 +274,13 @@ impl<'a> Book<'a> {
     pub fn name(&mut self, base: usize) -> Option<String> {
         let stem = stem(&self.doc.clips.get(base)?.name);
         let last = self.numbers.entry(stem).or_default();
-        let next = self.taken.next(stem, *last)?;
-        let name = format!("{}-{next:02}{}", stem.0, stem.1);
-        if name.len() > MAX_NAME {
+        let next = self.taken.next(stem, *last);
+        let name = next.map(|n| format!("{}-{n:02}{}", stem.0, stem.1));
+        // Names of other tracks can have made the number longer.
+        let Some((next, name)) = next.zip(name.filter(|n| n.len() <= MAX_NAME)) else {
+            self.limited = true;
             return None;
-        }
+        };
         *last = next;
         self.given.push((stem, next));
         Some(name)
@@ -778,7 +783,9 @@ impl Lane<'_> {
             }
         }
         order.retain(|&n| fresh(n));
-        let parents = self.parents(&order, &mut book.looks)?;
+        let parents = self.parents(&order, &mut book.looks);
+        book.limited |= parents.is_none();
+        let parents = parents?;
         for &n in &order {
             let clip = Heard::of(&self.now[n])?;
             let look = parents.get(&n).map(|&p| self.placed.events[p]);
@@ -943,6 +950,8 @@ pub(super) struct Written {
     pub units: BTreeSet<Unit>,
     /// Whether any of the others lacked room.
     pub short: bool,
+    /// Whether any lacked something else that all tracks share.
+    pub limited: bool,
     /// New recordings that no playlist took.
     pub unused: BTreeSet<PathBuf>,
 }
@@ -1053,6 +1062,7 @@ pub(super) fn relay(
         };
         let (written, played): (Vec<_>, Vec<_>) = written.into_iter().unzip();
         if !book.gains.play(&played) {
+            book.limited |= book.gains.counts();
             book.rewind(mark);
             continue;
         }
@@ -1069,7 +1079,7 @@ pub(super) fn relay(
             });
         }
     }
-    out.short = book.short;
+    (out.short, out.limited) = (book.short, book.limited);
     book.gains.write(tree)?;
     if !book.clips.is_empty() {
         tree.table(0x262a)?.refill(0, 0x2629, book.clips, false)?;
