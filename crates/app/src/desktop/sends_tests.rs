@@ -302,3 +302,215 @@ fn an_open_menu_does_not_pass_to_the_next_send() -> Result<()> {
     assert!(window.word("no send").is_none());
     Ok(())
 }
+/// The two sends of a copied track have the marks of the first.
+#[test]
+fn a_copied_track_has_links_of_its_own() -> Result<()> {
+    let mut window = window()?;
+    change(&mut window, |doc| {
+        let copy = doc.tracks[0].clone();
+        doc.tracks.insert(1, copy);
+    })?;
+    let marks = |w: &Window, t: usize| {
+        let track = &w.studio.doc.as_ref().unwrap().tracks[t];
+        (track.props.mark.id(), track.routing.sends[0].mark.id())
+    };
+    let (first, copy) = (marks(&window, 0), marks(&window, 1));
+    assert!(first.0 != copy.0 && first.1 == copy.1, "{first:?} {copy:?}");
+    window.studio.sends.show(1, 0);
+    for _ in 0..2 {
+        window.frame(vec![]);
+    }
+    // Linked on the copy alone.
+    click(&mut window, 198., 54.);
+    window.studio.sends.show(0, 0);
+    window.frame(vec![]);
+    let right = |w: &Window, t| sent(w, t, 0).pan.unwrap().right.unwrap();
+    let [left, _] = window.knobs();
+    for (track, joined) in [(0, false), (1, true)] {
+        window.studio.sends.show(track, 0);
+        change(&mut window, |doc| {
+            doc.tracks[track].routing.sends[0].pan = Some(both(-0.5, 0.25));
+        })?;
+        for _ in 0..2 {
+            window.frame(vec![]);
+        }
+        drag(&mut window, left, 40.);
+        window.button(left + vec2(40., 0.), false);
+        window.frame(vec![]);
+        assert_eq!(right(&window, track) != 0.25, joined, "track {track}");
+    }
+    // Nor does a menu of one stay open for the other.
+    click(&mut window, 91., 34.);
+    window.frame(vec![]);
+    assert!(window.word("no send").is_some());
+    window.studio.sends.show(0, 0);
+    for _ in 0..2 {
+        window.frame(vec![]);
+    }
+    assert!(window.word("no send").is_none());
+    Ok(())
+}
+#[test]
+fn the_free_slot_stays_where_it_is_shown() -> Result<()> {
+    let mut window = window()?;
+    // Two sends on the first track, one on the second.
+    window.studio.sends.show(0, 2);
+    window.frame(vec![]);
+    let view = window.studio.sends.open[0];
+    window.studio.grant_send(view, None, Wish::Track(1));
+    assert_eq!(open(&window), [(1, 1)]);
+    // The next one shows up there, and further ones do not move it.
+    for _ in 0..2 {
+        window.studio.rewire(mix::Wire::Bus(1))?;
+        assert_eq!(open(&window), [(1, 1)]);
+    }
+    // The window of the same free slot gives way to this one.
+    window.studio.sends.beside(0, 2);
+    window.studio.sends.beside(0, 0);
+    let view = window.studio.sends.open[0];
+    window.studio.grant_send(view, None, Wish::Slot(3));
+    let view = window.studio.sends.open[0];
+    window.studio.grant_send(view, None, Wish::Track(0));
+    assert_eq!(open(&window), [(0, 2), (0, 0)]);
+    // One fewer before it takes the free slot along.
+    window.studio.rewire(mix::Wire::Unsend(0, 1))?;
+    assert_eq!(open(&window), [(0, 1), (0, 0)]);
+    window.studio.rewire(mix::Wire::Bus(0))?;
+    window.studio.rewire(mix::Wire::Bus(0))?;
+    assert_eq!(open(&window), [(0, 1), (0, 0)]);
+    Ok(())
+}
+
+thread_local! {
+    static HEARD: std::cell::RefCell<Vec<egui::Event>> = const { std::cell::RefCell::new(vec![]) };
+}
+/// The main window and a Send window of its own, each with its own input, in the
+/// order of a real frame.
+fn apart(window: &mut Window, events: Vec<egui::Event>) {
+    HEARD.with(|h| *h.borrow_mut() = events);
+    let input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1_200., 600.))),
+        ..Default::default()
+    };
+    let studio = &mut window.studio;
+    let _ = window.ctx.run(input, |ctx| {
+        studio.heed_escape(ctx);
+        egui::CentralPanel::default().show(ctx, |ui| match studio.view {
+            mix::View::Edit => studio.timeline(ui),
+            mix::View::Mix => studio.mix_window(ui),
+        });
+        studio.send_windows(ctx, true);
+        studio.surfaces(ctx, true);
+    });
+}
+fn apart_window() -> Result<Window> {
+    let window = {
+        let mut window = window()?;
+        window.studio.sends.show(0, 0);
+        window
+    };
+    window.ctx.set_embed_viewports(false);
+    egui::Context::set_immediate_viewport_renderer(|ctx, mut viewport| {
+        let mut input = egui::RawInput {
+            viewport_id: viewport.ids.this,
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE)),
+            events: HEARD.with(|h| std::mem::take(&mut *h.borrow_mut())),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .insert(viewport.ids.this, Default::default());
+        let _ = ctx.run(input, |ctx| (viewport.viewport_ui_cb)(ctx));
+    });
+    Ok(window)
+}
+fn pressed(pos: Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    }
+}
+fn escape() -> egui::Event {
+    egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Default::default(),
+    }
+}
+#[test]
+fn a_drag_beside_an_idle_surface_is_one_step() -> Result<()> {
+    for escapes in [false, true] {
+        let mut window = apart_window()?;
+        window.studio.surfaces.occupy("Mackie", "Desk in");
+        for _ in 0..3 {
+            apart(&mut window, vec![]);
+        }
+        let first = sent(&window, 0, 0).gain;
+        let steps = window.studio.history.done();
+        let cap = |part| window.cap(part);
+        let (from, spots) = (cap(0.3), [0.4, 0.5, 0.6, 0.7].map(cap));
+        apart(&mut window, vec![egui::Event::PointerMoved(from)]);
+        apart(&mut window, vec![pressed(from, true)]);
+        for to in spots {
+            apart(&mut window, vec![egui::Event::PointerMoved(to)]);
+            assert_eq!(window.studio.history.done(), steps);
+        }
+        assert!(sent(&window, 0, 0).gain != first);
+        if escapes {
+            apart(&mut window, vec![escape()]);
+            assert_eq!(sent(&window, 0, 0).gain, first);
+        }
+        apart(&mut window, vec![pressed(spots[3], false)]);
+        for _ in 0..2 {
+            apart(&mut window, vec![]);
+        }
+        assert_eq!(sent(&window, 0, 0).gain == first, escapes);
+        let done = window.studio.history.done() - steps;
+        assert_eq!(done, usize::from(!escapes));
+    }
+    Ok(())
+}
+#[test]
+fn escape_and_the_release_count_in_their_order() -> Result<()> {
+    for first_escape in [true, false] {
+        let mut window = apart_window()?;
+        for _ in 0..3 {
+            apart(&mut window, vec![]);
+        }
+        let first = sent(&window, 0, 0).gain;
+        let steps = window.studio.history.done();
+        let (from, to, last) = (window.cap(0.3), window.cap(0.6), window.cap(0.8));
+        apart(&mut window, vec![egui::Event::PointerMoved(from)]);
+        apart(&mut window, vec![pressed(from, true)]);
+        apart(&mut window, vec![egui::Event::PointerMoved(to)]);
+        assert!(sent(&window, 0, 0).gain != first);
+        let mut events = vec![egui::Event::PointerMoved(last)];
+        match first_escape {
+            true => events.extend([escape(), pressed(last, false)]),
+            false => events.extend([pressed(last, false), escape()]),
+        }
+        apart(&mut window, events);
+        for _ in 0..2 {
+            apart(&mut window, vec![]);
+        }
+        assert_eq!(sent(&window, 0, 0).gain == first, first_escape);
+        let done = window.studio.history.done() - steps;
+        assert_eq!(done, usize::from(!first_escape));
+        // The next drag moves it again.
+        let before = sent(&window, 0, 0).gain;
+        let (from, to) = match first_escape {
+            true => (window.cap(0.3), window.cap(0.5)),
+            false => (window.cap(0.8), window.cap(0.5)),
+        };
+        apart(&mut window, vec![egui::Event::PointerMoved(from)]);
+        apart(&mut window, vec![pressed(from, true)]);
+        apart(&mut window, vec![egui::Event::PointerMoved(to)]);
+        apart(&mut window, vec![pressed(to, false)]);
+        assert!(sent(&window, 0, 0).gain != before);
+    }
+    Ok(())
+}
