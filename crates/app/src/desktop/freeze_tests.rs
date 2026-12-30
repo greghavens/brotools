@@ -230,6 +230,23 @@ fn all_tracks_means_the_takes_that_play() -> Result<()> {
     w.studio.press_render(1, Press::Every);
     assert_eq!(wait(&mut w), "Frozen");
     assert_eq!(frozen(&w), plays);
+    // A mute of the whole track changes nothing about that.
+    let every = w.studio.every_track(Kinds::ALL, true);
+    w.studio.rework("", |d, _, _| {
+        d.set_mute(
+            d.tracks
+                .iter()
+                .position(|t| t.take.is_some() && !t.mute)
+                .unwrap(),
+            true,
+        )?;
+        Ok(set([0]))
+    })?;
+    assert_eq!(w.studio.every_track(Kinds::ALL, true), every);
+    w.studio.rework("", |d, _, _| {
+        d.set_mutes(false);
+        Ok(set([0]))
+    })?;
     // One that no longer plays keeps the light on, and is reached by it.
     w.studio.rework("", |d, _, _| {
         d.select_take(0)?;
