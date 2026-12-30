@@ -773,12 +773,13 @@ impl Studio {
                 let gain = self.riding.fader(doc, i, self.cursor);
                 let meter = self.meters.strips.get(i).copied().unwrap_or_default();
                 let bars = meter.level[usize::from(!self.meters.ahead)];
+                let pan = t.props.automation.still.map_or(t.pan, |s| s.pan);
                 brotools_surface::Track {
                     id,
                     name: t.name.clone(),
                     value: mix::written(gain),
                     fader: mix::throw(gain),
-                    pot: match t.pan {
+                    pot: match pan {
                         Some(p) => match p.right {
                             Some(right) => Pot::Pan((p.left + right) / 2.),
                             None => Pot::Pan(p.left),
@@ -931,7 +932,7 @@ impl Studio {
 }
 /// Moves both sides of a strip together. Automation keeps its own way.
 fn shift(track: &mut Track, step: f32) {
-    if groups::follows_pan(track) {
+    if track.is_panned() {
         return;
     }
     let Some(pan) = &mut track.pan else {
@@ -946,7 +947,7 @@ fn shift(track: &mut Track, step: f32) {
 /// Puts the middle of a strip at a place, with each side `apart` from it as
 /// far as there is room.
 fn place(track: &mut Track, at: f32, apart: f32) {
-    if groups::follows_pan(track) {
+    if track.is_panned() {
         return;
     }
     let at = at.clamp(-1., 1.);
@@ -1166,6 +1167,12 @@ mod tests {
         // It keeps the width that it is heard with.
         to(&mut studio, 0.25);
         assert_eq!(sides(&studio), (-0.25, 0.75));
+        // The knob shows that place too, and not the one of the automation.
+        let pot = |studio: &Studio| {
+            let state = studio.shown();
+            state.tracks.into_iter().find(|t| t.id == id).unwrap().pot
+        };
+        assert_eq!(pot(&studio), Pot::Pan(0.25));
         turn(&mut studio);
         let (left, right) = sides(&studio);
         assert!((left + 0.15).abs() < 1e-6 && (right - 0.85).abs() < 1e-6);
