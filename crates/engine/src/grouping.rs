@@ -404,7 +404,7 @@ impl Session {
                     0
                 };
                 let members = known.entry((id, kind)).or_insert_with(|| {
-                    let group = self.group(id).filter(&shares)?;
+                    let group = self.group(id).filter(shares)?;
                     Some(self.group_peers(&group, i))
                 });
                 let Some(count) = members.as_ref().map(BTreeSet::len) else {
