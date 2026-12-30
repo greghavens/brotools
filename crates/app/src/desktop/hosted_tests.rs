@@ -46,7 +46,15 @@ fn a_take_goes_on_whatever_a_plug_in_does() -> Result<()> {
         desk.record()?;
         let since = Instant::now();
         let mut heard = 0;
-        while since.elapsed() < Duration::from_millis(time) {
+        // A crash is only seen once the system has let go of the process, which
+        // can write a dump of it first.
+        let waits = || {
+            let playing = all[0].statuses();
+            again && playing.last().is_none_or(|p| p.restarts() == 0)
+        };
+        while since.elapsed() < Duration::from_millis(time)
+            || (waits() && since.elapsed() < Duration::from_secs(30))
+        {
             // The callbacks alone, as if the window hung as well.
             for _ in 0..4 {
                 heard += usize::from(desk.turn() > 0.);
