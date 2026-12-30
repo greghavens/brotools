@@ -2314,6 +2314,66 @@ fn a_file_that_failed_is_the_reason_before_it_is_repaired() -> Result<()> {
 }
 
 #[test]
+#[cfg(unix)]
+fn a_file_that_cannot_begin_is_the_reason_before_the_next_begins() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let armed = arm(dir.path(), &[Inputs::Mono(0), Inputs::Mono(1)]);
+    let (_capture, mut queue, shared, files) = queued(&armed, 9000);
+    let line = Arc::new(Line::default());
+    assert!(shared.input.set(line.clone()).is_ok());
+    // The first one cannot be written, and the second one takes its time.
+    let (reader, pipe) = std::io::pipe()?;
+    let mut full = pipe.try_clone()?;
+    let fills = thread::spawn(move || while full.write_all(&[0; 4096]).is_ok() {});
+    thread::sleep(Duration::from_millis(50));
+    let mut slow = Some(std::fs::File::from(std::os::fd::OwnedFd::from(pipe)));
+    let mut swapped = Vec::new();
+    for (n, file) in files.into_iter().enumerate() {
+        let path = file.temp.into_temp_path();
+        let out = match n {
+            0 => std::fs::File::open(&path)?,
+            _ => slow.take().unwrap(),
+        };
+        let temp = tempfile::NamedTempFile::from_parts(out, path);
+        swapped.push(File { temp, ..file });
+    }
+    let own = shared.clone();
+    let writes = thread::spawn(move || write(&mut queue, &own, swapped, 48000));
+    let since = Instant::now();
+    while !shared.failed() && since.elapsed() < Duration::from_secs(5) {
+        thread::sleep(Duration::from_millis(1));
+    }
+    line.report(cpal::ErrorKind::DeviceNotAvailable);
+    shared.stop.store(true, SeqCst);
+    drop(reader);
+    fills.join().unwrap();
+    let (_, written) = writes.join().unwrap();
+    assert!(written.iter().all(|w| w.is_err()));
+    assert_eq!(shared.why(), WHY[Cause::File as usize]);
+    Ok(())
+}
+
+/// Nothing can be synced to the null device, though it takes all that is
+/// written.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_file_that_fails_as_it_is_closed_is_no_reason_for_the_others() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let armed = arm(dir.path(), &[Inputs::Mono(0), Inputs::Mono(1)]);
+    let (mut capture, mut queue, shared, mut files) = queued(&armed, 9000);
+    let bad = files.pop().unwrap();
+    let path = bad.temp.into_temp_path();
+    let null = std::fs::File::options().write(true).open("/dev/null")?;
+    let temp = tempfile::NamedTempFile::from_parts(null, path);
+    files.push(File { temp, ..bad });
+    push(&mut capture, &block(4, 0..500));
+    let (_, written) = finish(capture, &mut queue, &shared, files);
+    assert!(written[0].is_ok() && written[1].is_err());
+    assert!(!shared.failed());
+    Ok(())
+}
+
+#[test]
 fn a_fault_of_an_unwanted_file_is_told_and_the_file_deleted() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let armed = arm(dir.path(), &[Inputs::Mono(0), Inputs::Mono(1)]);
