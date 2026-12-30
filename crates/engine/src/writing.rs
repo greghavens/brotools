@@ -113,7 +113,12 @@ impl Ride {
         };
         let any = (f64::NEG_INFINITY, f64::INFINITY);
         let (mut low, mut high) = self.now.slopes.unwrap_or(any);
-        if !(low..=high).contains(&slope(from, 0.)) {
+        // A pan all the way to a side silences the other one, however near to that
+        // it was before.
+        let end = |v: f32| self.slack.is_some() && v.abs() == 1.;
+        let ends =
+            (end(from.1) || end(last.1) || end(next.1)) && !(from.1 == last.1 && last.1 == next.1);
+        if ends || !(low..=high).contains(&slope(from, 0.)) {
             self.corners.push(last);
             from = last;
             (low, high) = any;
@@ -147,76 +152,66 @@ impl Ride {
         out
     }
 }
-/// The same for a pan, whose sides stay within 0.005 of where they were.
+/// A side of a pan. A mono strip has only the left one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PanSide {
+    Left,
+    Right,
+}
+impl PanSide {
+    fn other(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+    pub fn of(self, pan: Pan) -> Option<f32> {
+        match self {
+            Self::Left => Some(pan.left),
+            Self::Right => pan.right,
+        }
+    }
+    /// A pan without this side stays as it is.
+    pub fn set(self, pan: &mut Pan, at: f32) {
+        match self {
+            Self::Left => pan.left = at,
+            Self::Right => pan.right = pan.right.map(|_| at),
+        }
+    }
+}
+/// The same for one side of a pan, which stays within 0.005 of where it was.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PanRide {
-    left: Ride,
-    right: Option<Ride>,
+    ride: Ride,
     /// It was somewhere no pan can be, before the last frame or in it.
     wrong: [bool; 2],
 }
 impl PanRide {
-    /// The pan stands there at this frame, and has as many sides from then on.
-    pub fn new(frame: u64, pan: Pan) -> Self {
-        let side = || Ride {
-            slack: Some(0.005),
-            ..Ride::default()
-        };
+    pub fn new(frame: u64, at: f32) -> Self {
         let mut ride = Self {
-            left: side(),
-            right: pan.right.map(|_| side()),
+            ride: Ride {
+                slack: Some(0.005),
+                ..Ride::default()
+            },
             wrong: [false; 2],
         };
-        ride.note(frame, pan);
+        ride.note(frame, at);
         ride
     }
-    pub fn note(&mut self, frame: u64, pan: Pan) {
+    pub fn note(&mut self, frame: u64, at: f32) {
         // Thinning may drop this one, so it is remembered here.
         if self.last().is_some_and(|last| last < frame) {
             self.wrong[0] |= self.wrong[1];
         }
-        let sides = [Some(pan.left), pan.right];
-        let fine = |v: &f32| (-1.0..=1.0).contains(v);
-        self.wrong[1] =
-            pan.right.is_some() != self.right.is_some() || !sides.iter().flatten().all(fine);
-        self.left.note(frame, pan.left);
-        if let Some(ride) = &mut self.right {
-            ride.note(frame, pan.right.unwrap_or(pan.left));
-        }
+        self.wrong[1] = !(-1.0..=1.0).contains(&at);
+        self.ride.note(frame, at);
     }
     pub fn restart(&mut self) {
-        self.left.restart();
-        self.right.iter_mut().for_each(Ride::restart);
+        self.ride.restart();
         self.wrong[0] = false;
     }
     pub fn last(&self) -> Option<u64> {
-        self.left.last().map(|l| l.0)
-    }
-    /// Both sides wherever a line of either ends.
-    fn lines(&self) -> Vec<Knot> {
-        let left = self.left.lines();
-        let right = self.right.as_ref().map(Ride::lines);
-        let sides = [Some(&left), right.as_ref()];
-        let frames = sides.into_iter().flatten().flatten().map(|l| l.0);
-        let on = |line: &[(u64, f32)], frame: u64| {
-            let next = line.partition_point(|l| l.0 < frame);
-            let to = line[next.min(line.len() - 1)];
-            let from = line[next.saturating_sub(1)];
-            if to.0 <= from.0 || frame >= to.0 {
-                return to.1;
-            }
-            let part = (frame - from.0) as f64 / (to.0 - from.0) as f64;
-            (f64::from(from.1) + f64::from(to.1 - from.1) * part) as f32
-        };
-        let knot = |frame| {
-            let side = on(&left, frame);
-            (frame, [side, right.as_ref().map_or(side, |r| on(r, frame))])
-        };
-        frames
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .map(knot)
-            .collect()
+        self.ride.last().map(|l| l.0)
     }
 }
 /// Both values of a control at a frame. Those with one value have it twice.
@@ -272,6 +267,34 @@ impl Track {
     pub fn stand_at(&mut self, pan: Pan) {
         self.set_place(pan);
         self.pan_points = Default::default();
+    }
+    /// The same for one side of it. The other one keeps its own moves.
+    pub fn stand_side(&mut self, side: PanSide, at: f32) {
+        let Some(mut pan) = self.place() else { return };
+        side.set(&mut pan, at);
+        self.set_place(pan);
+        if let Some(path) = self.path().filter(|p| !p.1.is_empty()) {
+            let (_, points) = with_side(&path, side, &[((0, [at; 2]), true)]);
+            let first = points[0];
+            let alike = |p: &PanPoint| (p.left, p.right) == (first.left, first.right);
+            self.pan_points = match points.iter().all(alike) {
+                true => {
+                    self.set_place(first.at(pan.center));
+                    Default::default()
+                }
+                false => points,
+            };
+        }
+    }
+    /// Take one side of a path over, and leave the other one as it is.
+    pub fn put_side(&mut self, side: PanSide, from: &Path) {
+        if let (Some(own), Some(line)) = (self.path(), one_side(from, side)) {
+            let bare = own.1.is_empty() && from.1.is_empty();
+            match (bare, &mut self.pan) {
+                (true, Some(pan)) => side.set(pan, line[0].0.1[0]),
+                _ => self.pan_points = with_side(&own, side, &line).1,
+            }
+        }
     }
     /// Where the automation has the pan at this frame.
     pub fn place_at(&self, frame: u64) -> Option<Pan> {
@@ -407,30 +430,143 @@ pub fn write((own, old): &Volume, ride: &Ride, back: u64) -> Result<Volume> {
 }
 /// The positions of a pan: where it stands and the points that move it instead.
 pub type Path = (Pan, Arc<[PanPoint]>);
-/// Put what a pan did into its path, by the rules of `write`.
-pub fn write_pan((own, old): &Path, ride: &PanRide, back: u64) -> Result<Path> {
-    let sides = own.right.is_some();
-    let fine = own.valid() && valid_pans(old, Some(*own));
-    if !fine || ride.right.is_some() != sides || ride.wrong != [false; 2] {
+/// Put what one side of a pan did into its path, by the rules of `write`. That
+/// side was moved over `old`, and the other one is as in `now`.
+pub fn write_pan(old: &Path, now: &Path, side: PanSide, ride: &PanRide, back: u64) -> Result<Path> {
+    let fine = |(own, points): &Path| own.valid() && valid_pans(points, Some(*own));
+    let line = one_side(old, side).filter(|_| fine(old) && fine(now));
+    let Some(line) = line.filter(|_| ride.wrong == [false; 2]) else {
         return Err("this pan move cannot be written".into());
+    };
+    let moves = ride.ride.lines();
+    let moves = moves.iter().map(|&(frame, at)| (frame, [at; 2]));
+    let at = |frame| [on_side(&line, frame); 2];
+    let limits = (-1., 1.);
+    let all = lay(&line, &moves.collect::<Vec<_>>(), back, at, limits)?;
+    let other = one_side(now, side.other()).map(|line| thinned(line, &old.1));
+    Ok((now.0, join(side, &all, other.as_deref())))
+}
+/// Without the points that change nothing. They are there for the other side,
+/// which may be elsewhere by now. Those of `old` stay in any case.
+fn thinned(line: Vec<Held>, old: &[PanPoint]) -> Vec<Held> {
+    let known = |frame: u64| old.binary_search_by_key(&frame, |p| p.frame).is_ok();
+    let mut out = Vec::<Held>::with_capacity(line.len());
+    // Left out since the last one that stays.
+    let mut gone = Vec::<Held>::new();
+    for (n, &point) in line.iter().enumerate() {
+        let next = line.get(n + 1);
+        let spare = !known(point.0.0) && {
+            let ends = [out.last(), next];
+            let ends = ends.into_iter().flatten().copied().collect::<Vec<_>>();
+            let same = |p: &Held| {
+                let (is, was) = (on_side(&ends, p.0.0), p.0.1[0]);
+                // All the way to a side is something else than next to it.
+                is == was || is.abs() < 1. && was.abs() < 1. && (is - was).abs() < 1e-6
+            };
+            let held = |p: &Held| p.1 && next.is_some_and(|n| n.0.1 != p.0.1);
+            let from = ends.first().is_some_and(held);
+            let fits = gone
+                .iter()
+                .chain([&point])
+                .all(|p| same(p) && held(p) == from);
+            !ends.is_empty() && fits
+        };
+        match spare {
+            true => gone.push(point),
+            false => {
+                out.push(point);
+                gone.clear();
+            }
+        }
     }
-    let pair = |left, right: Option<f32>| [left, right.unwrap_or(left)];
-    let at = |frame| {
-        let pan = pan_at(Some(*own), old, frame).unwrap_or(*own);
-        pair(pan.left, pan.right)
+    out
+}
+/// The points of one side of a pan, or where it stands. None if it has no such
+/// side.
+fn one_side((own, points): &Path, side: PanSide) -> Option<Vec<Held>> {
+    let still = side.of(*own)?;
+    if points.is_empty() {
+        return Some(vec![((0, [still; 2]), true)]);
+    }
+    let of = |p: &PanPoint| Some(((p.frame, [side.of(p.at(own.center))?; 2]), p.step));
+    points.iter().map(of).collect()
+}
+/// Where such a side is at this frame.
+fn on_side(line: &[Held], frame: u64) -> f32 {
+    let next = line.partition_point(|p| p.0.0 <= frame);
+    let Some(((from, [at, _]), step)) = line.get(next.saturating_sub(1)).copied() else {
+        return 0.;
     };
-    let knots = old
-        .iter()
-        .map(|p| ((p.frame, pair(p.left, p.right)), p.step));
-    let knots = knots.collect::<Vec<_>>();
-    let all = lay(&knots, &ride.lines(), back, at, (-1., 1.))?;
-    let point = |((frame, [left, right]), step): Held| PanPoint {
-        frame,
-        left,
-        right: sides.then_some(right),
-        step,
+    match line.get(next).filter(|_| !step && next > 0) {
+        Some(((to, [goal, _]), _)) => {
+            let part = (frame - from) as f64 / (to - from) as f64;
+            (at + (goal - at) * part as f32).clamp(-1., 1.)
+        }
+        None => at,
+    }
+}
+/// A path with one side of it as in `line`, and the other one as it is.
+fn with_side(path: &Path, side: PanSide, line: &[Held]) -> Path {
+    let other = one_side(path, side.other());
+    (path.0, join(side, line, other.as_deref()))
+}
+/// The points of this side and of the other one, if there is one.
+fn join(side: PanSide, line: &[Held], other: Option<&[Held]>) -> Arc<[PanPoint]> {
+    let Some(other) = other else {
+        let point = |&((frame, [left, _]), step): &Held| PanPoint {
+            frame,
+            left,
+            right: None,
+            step,
+        };
+        return line.iter().map(point).collect();
     };
-    Ok((*own, all.into_iter().map(point).collect()))
+    let point = |frame, at: [f32; 2], step| {
+        let [left, right] = match side {
+            PanSide::Left => at,
+            PanSide::Right => [at[1], at[0]],
+        };
+        PanPoint {
+            frame,
+            left,
+            right: Some(right),
+            step,
+        }
+    };
+    let both = [line, other];
+    let frames = both.into_iter().flatten().map(|p| p.0.0);
+    let frames = frames.collect::<BTreeSet<_>>().into_iter();
+    let frames = frames.collect::<Vec<_>>();
+    let mut out = Vec::with_capacity(frames.len());
+    for (n, &frame) in frames.iter().enumerate() {
+        let at = both.map(|line| on_side(line, frame));
+        // Held from here on up to the next point of its own.
+        let held = both.map(|line| {
+            let next = line.partition_point(|p| p.0.0 <= frame);
+            next.checked_sub(1).is_none_or(|n| line[n].1) || next == line.len()
+        });
+        let step = both.iter().any(|line| {
+            let next = line.partition_point(|p| p.0.0 <= frame);
+            next.checked_sub(1).is_some_and(|n| line[n].1)
+        });
+        let Some(&next) = frames.get(n + 1) else {
+            out.push(point(frame, at, step));
+            break;
+        };
+        let to = both.map(|line| on_side(line, next));
+        let still = [0, 1].map(|n| held[n] || at[n] == to[n]);
+        if still == [true; 2] {
+            out.push(point(frame, at, step));
+            continue;
+        }
+        out.push(point(frame, at, false));
+        // One side jumps at the next point while the other one moves up to it.
+        if (0..2).any(|n| held[n] && at[n] != to[n]) && next - 1 > frame {
+            let last = both.map(|line| on_side(line, next - 1));
+            out.push(point(next - 1, last, false));
+        }
+    }
+    out.into()
 }
 /// Moves in place of a part of a curve. `at` tells what the curve is anywhere.
 /// Behind the moves, what they are off by fades within `back` frames.
