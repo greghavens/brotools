@@ -21,6 +21,8 @@ const RECORD: u16 = 0x1003;
 const CLIPS: u16 = 0x262a;
 const CLIP: u16 = 0x2629;
 const ALONE: &str = "new recording, the session has none of the same kind to go by";
+/// A new clip is made after another one, and may not get the gain of that.
+const RAISED: &str = "new recording, every clip it could be made after has clip gain";
 pub(super) const LARGE: &str = "new recording, the session file would get too large";
 /// Records and clips that new ones are made from are not larger. The records of
 /// five real sessions take 329 bytes at most.
@@ -492,17 +494,22 @@ pub(super) fn add(
     for (media, facts) in &taken {
         let number = doc.media.len() + added.len();
         let alike = |n: &usize| facts.like(doc, &rows, *n, shelf);
-        let made = || {
+        let mut why = ALONE;
+        let mut made = || {
             // The last ones are the closest in time.
             let small = |n: &usize| rows[*n].size() <= LARGEST;
             let all = (0..rows.len()).rev().filter(small).filter(alike);
             let mut all = all.filter_map(|n| Some((n, Layout::of(rows[n], n)?)));
             let (n, layout) = all.next()?;
             let record = facts.record(rows[n], &layout, number)?;
-            let mut fit = doc.clips.iter().zip(&cuts);
-            let model = fit
-                .find(|(c, row)| row.size() <= LARGEST && ordinary(row) && alike(&c.media))?
-                .1;
+            let fit = doc.clips.iter().zip(&cuts).enumerate();
+            let mut fit = fit
+                .filter(|(_, (c, row))| row.size() <= LARGEST && ordinary(row) && alike(&c.media));
+            let first = fit.next()?;
+            why = RAISED;
+            let mut fit = std::iter::once(first).chain(fit);
+            let (_, (_, model)) = fit.find(|(n, _)| doc.is_level(*n))?;
+            why = ALONE;
             let clips = facts.clips(model, number, &used)?;
             Some((record, clips))
         };
@@ -523,7 +530,7 @@ pub(super) fn add(
                     clips.push(row);
                 }
             }
-            None => refused.push((media.to_path_buf(), ALONE)),
+            None => refused.push((media.to_path_buf(), why)),
         }
     }
     if !added.is_empty() && put(tree, &listed, records, clips).is_none() {
