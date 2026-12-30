@@ -340,6 +340,6 @@ fn levels(
     }
 }
 /// A strip that is not heard never has a level to lose.
-fn shut([_, _, left, right]: Levels) -> Levels {
-    [[0.; 2], [0.; 2], left, right]
+fn shut([_, _, left, right, _]: Levels) -> Levels {
+    [[0.; 2], [0.; 2], left, right, [0.; 2]]
 }
