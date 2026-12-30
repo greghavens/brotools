@@ -470,12 +470,6 @@ impl Sheet {
     /// keep their place too. Others end notes ahead of what is at the new tick,
     /// and begin them behind it.
     pub fn renew(&mut self, notes: &BTreeSet<usize>) {
-        let changed = self.place(notes);
-        self.pair(&changed);
-    }
-    /// The same without putting ties of one key in order. Returns the notes
-    /// that changed their place or key.
-    pub fn place(&mut self, notes: &BTreeSet<usize>) -> BTreeSet<usize> {
         let mut moved = Vec::new();
         let mut changed = BTreeSet::new();
         self.events.retain_mut(|(e, n)| {
@@ -498,7 +492,7 @@ impl Sheet {
             e.tick == old
         });
         self.merge(moved);
-        changed
+        self.pair(&changed);
     }
     /// The first end of a key is that of its first note. Where several of a key
     /// begin or end at one tick, put them in the order that says so.
