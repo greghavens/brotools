@@ -6,7 +6,7 @@ use edits::Command;
 use rulers::Bars;
 use skin::*;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     ops::Range,
     sync::atomic::AtomicBool,
     thread,
@@ -136,32 +136,33 @@ enum Press {
     Separate,
 }
 
-/// What is heard on a track in a range, each with a clip that plays it.
+/// What is heard on a track in a range, each with a clip that plays it. Where
+/// a recording plays more than once at a time, only how often counts.
 fn heard(track: &brotools_engine::Track, range: &Range<u64>) -> Vec<(Stretch, usize)> {
     let clips = track.sounding();
-    let mut out = Vec::<(Stretch, usize)>::new();
-    // Those that end at a frame, and can go on there.
-    let mut ends = HashMap::<(Tape, u64), Vec<usize>>::new();
+    // How many more or fewer play from a frame on.
+    let mut tapes = BTreeMap::<Tape, (usize, BTreeMap<u64, i64>)>::new();
     for part in track.heard_in(range) {
         let clip: &Clip = &clips[part.clip];
         let behind = i128::from(part.at.start) - i128::from(part.from);
         let right = clip.right.as_ref().map(|r| r.media.clone());
         let tape = (clip.media.clone(), right, clip.props.channel, behind);
-        let last = ends
-            .get_mut(&(tape.clone(), part.at.start))
-            .and_then(Vec::pop);
-        let n = last.unwrap_or(out.len());
-        match out.get_mut(n) {
-            Some(own) => own.0.0.end = part.at.end,
-            None => out.push(((part.at.clone(), tape.clone()), part.clip)),
-        }
-        ends.entry((tape, part.at.end)).or_default().push(n);
+        let own = tapes.entry(tape).or_insert((part.clip, BTreeMap::new()));
+        *own.1.entry(part.at.start).or_default() += 1;
+        *own.1.entry(part.at.end).or_default() -= 1;
     }
-    // Clips that begin together can come in any order.
-    out.sort_by(|a, b| {
-        let key = |s: &Stretch| (s.0.start, s.0.end);
-        (key(&a.0), &a.0.1).cmp(&(key(&b.0), &b.0.1))
-    });
+    let mut out = Vec::new();
+    for (tape, (clip, changes)) in tapes {
+        let mut open = Vec::new();
+        for (at, more) in changes {
+            for _ in 0..more {
+                open.push(at);
+            }
+            for start in (more..0).filter_map(|_| open.pop()) {
+                out.push(((start..at, tape.clone()), clip));
+            }
+        }
+    }
     out
 }
 
