@@ -1552,6 +1552,81 @@ fn a_seek_out_of_a_loop_is_never_seen_outside() -> Result<()> {
     assert_eq!(room.studio.cursor, 20_000);
     Ok(())
 }
+/// Nothing opens until this is put back.
+fn refuse(room: &mut Room) -> Option<Ports> {
+    let bad = Ports {
+        output: Box::new(|_| Err("no such output".into())),
+        input: Box::new(|_, _, _| Err("no such input".into())),
+    };
+    room.studio.ears.shut();
+    room.studio.ears.ports.replace(bad)
+}
+#[test]
+fn a_moved_pause_stays_moved_through_what_fails() -> Result<()> {
+    for take in [false, true] {
+        for (looped, edit) in [(true, false), (false, true), (true, true)] {
+            for goes_on in [false, true] {
+                let mut room = Room::new()?;
+                if looped {
+                    room.studio.cycle.recall(Some(20_000..30_000));
+                    room.studio.run(Action::Seek(22_000))?;
+                } else {
+                    rolled(&mut room, 9000..14_000, [0; 2]);
+                }
+                room.play()?;
+                room.step(4);
+                room.studio.run(Action::Pause)?;
+                room.studio.lend_output();
+                let to = if looped { 1000 } else { 16_000 };
+                match edit {
+                    true => room.studio.cursor = to,
+                    false => room.studio.run(Action::Seek(to))?,
+                }
+                room.studio.span = None;
+                let good = refuse(&mut room);
+                if take {
+                    room.studio.arm(1, arm::Press::Record(arm::Reach::One));
+                    assert!(room.studio.record().is_err());
+                    room.studio.arm(1, arm::Press::Record(arm::Reach::One));
+                } else {
+                    assert!(room.studio.run(Action::Pause).is_err());
+                }
+                let name = format!("{take} {looped} {edit} {goes_on}");
+                assert!(room.studio.aside && room.studio.cursor == to, "{name}");
+                room.studio.ears.ports = good;
+                let mut back = to;
+                if goes_on {
+                    room.studio.run(Action::Pause)?;
+                    back = if looped { 20_000 } else { to };
+                    let from = room.studio.playback.as_ref().unwrap().ctrl.cursor();
+                    assert_eq!(from, back, "{name}");
+                    room.step(20);
+                    assert!(room.studio.playback.is_some(), "{name}");
+                }
+                room.studio.run(Action::Stop)?;
+                assert_eq!(room.studio.cursor, back, "{name}");
+            }
+        }
+    }
+    Ok(())
+}
+#[test]
+fn a_pause_outlives_a_session_without_anything_in_it() -> Result<()> {
+    let mut room = begun(false, 5000)?;
+    room.studio.run(Action::Pause)?;
+    let there = room.studio.cursor;
+    room.studio.lend_output();
+    let end = std::mem::take(&mut room.studio.end);
+    room.studio.run(Action::Pause)?;
+    assert!(room.studio.aside && room.studio.playback.is_none());
+    room.studio.end = end;
+    room.studio.run(Action::Pause)?;
+    let from = room.studio.playback.as_ref().unwrap().ctrl.cursor();
+    assert_eq!(from, there);
+    room.studio.run(Action::Stop)?;
+    assert_eq!(room.studio.cursor, 5000);
+    Ok(())
+}
 #[test]
 fn a_location_keeps_a_pause() -> Result<()> {
     let mut room = begun(false, 5000)?;
