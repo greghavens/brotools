@@ -541,20 +541,65 @@ impl Writer<'_> {
         new.push((note.end(), Some(n)));
         Ok(())
     }
-    /// A note of the track can stay behind a new one of its key and tick. Its
-    /// end, which is the first, has to let the new one be heard.
+    /// A note of the track can stay behind a new one of its key and frame. Its
+    /// end, which is the first, would leave the new one silent if it comes at
+    /// once. Then the old one is silent too and can go ahead, unless a pedal
+    /// holds it: then its end moves.
     fn let_sound(&self, sheet: &mut Sheet, own: usize) -> Result<()> {
-        let mut last = BTreeMap::new();
-        let mut short = BTreeMap::new();
-        for (e, n) in sheet.events.iter().filter(|x| x.0.on()) {
-            let Some(n) = *n else { continue };
+        // For each key the first new strike of a frame, and the first tick
+        // where an end lets it be heard.
+        let mut first = BTreeMap::new();
+        let mut open = BTreeMap::new();
+        let (mut early, mut short) = (BTreeMap::new(), BTreeMap::new());
+        let mut down = [[None; PEDALS.len()]; 16];
+        for (i, (e, n)) in sheet.events.iter().enumerate() {
+            let down = &mut down[usize::from(e.status & 15)];
+            let Some(n) = *n else {
+                let foot = PEDALS.iter().position(|p| e.data.first() == Some(p));
+                if let Some(foot) = foot.filter(|_| e.meta.is_none() && e.status >> 4 == 0xb) {
+                    let on = e.data[1] >= 64;
+                    down[foot] = on.then(|| down[foot].unwrap_or(i));
+                }
+                continue;
+            };
             let note = &sheet.notes[n];
-            if n >= own {
-                last.insert(note.key, e.tick);
-            } else if last.get(&note.key) == Some(&e.tick) {
-                let least = self.least(e.tick)?;
-                if note.stop < least {
-                    short.insert(n, least);
+            if !e.on() {
+                if let Some((on, (at, least))) = open.remove(&n) {
+                    // The middle pedal only holds what is down as it is pressed.
+                    let [sustain, middle, hold] = *down;
+                    if sustain.is_some() || hold.is_some() || middle.is_some_and(|i| i > on) {
+                        short.insert(n, least);
+                    } else {
+                        early.insert(n, at);
+                    }
+                }
+            } else if n >= own {
+                if first
+                    .get(&note.key)
+                    .is_none_or(|x: &(usize, u64)| x.1 <= e.tick)
+                {
+                    first.insert(note.key, (i, self.least(e.tick)?));
+                }
+            } else if let Some(at) = first.get(&note.key).filter(|x| note.stop < x.1) {
+                open.insert(n, (i, *at));
+            }
+        }
+        let mut ahead = BTreeMap::<usize, Vec<Part>>::new();
+        for (n, at) in &early {
+            let start = sheet.events[*at].0.tick;
+            let note = &mut sheet.notes[*n];
+            if note.stop != start {
+                (note.start, note.stop) = (start, start);
+            }
+            let pair = [(note.on(), Some(*n)), (note.end(), Some(*n))];
+            ahead.entry(*at).or_default().extend(pair);
+        }
+        if !early.is_empty() {
+            let old = std::mem::take(&mut sheet.events);
+            for (i, x) in old.into_iter().enumerate() {
+                sheet.events.extend(ahead.remove(&i).unwrap_or_default());
+                if x.1.is_none_or(|n| !early.contains_key(&n)) {
+                    sheet.events.push(x);
                 }
             }
         }
@@ -562,7 +607,8 @@ impl Writer<'_> {
             sheet.notes[*n].shorten(*stop);
         }
         let short = short.into_keys().collect();
-        sheet.renew(&short);
+        // Their beginnings stay behind the programs they sound with.
+        sheet.place(&short);
         sheet.order(&short, false, false);
         Ok(())
     }
@@ -915,7 +961,7 @@ fn settle(score: &Score, sheet: &mut Sheet, notes: &mut [Held], bounds: &[Bounds
     let mut cut = BTreeSet::new();
     for (key, own) in own {
         let old = old.remove(&key).unwrap_or_default();
-        let (mut from, mut longer) = (0, 0);
+        let mut from = 0;
         for i in own {
             let note = &mut notes[i];
             let frame = score.frame_at_tick(note.start)?;
@@ -938,18 +984,6 @@ fn settle(score: &Score, sheet: &mut Sheet, notes: &mut [Held], bounds: &[Bounds
                 to = to.min(start(n));
             }
             note.start = to.clamp(bounds[i].0.unwrap_or(0), bounds[i].1);
-            if note.start < to {
-                // It cannot pass a controller, so it can get the end of one that
-                // begins behind it. That end has to let it be heard.
-                let later = old.partition_point(|&n| sheet.notes[n].start <= note.start);
-                for &n in old.get(later.max(longer)..behind).unwrap_or_default() {
-                    if sheet.notes[n].stop < next {
-                        sheet.notes[n].shorten(next);
-                        cut.insert(n);
-                    }
-                }
-                longer = behind;
-            }
             // Those that began since the last one was struck.
             for &n in &old[from.min(ahead)..ahead] {
                 if sheet.notes[n].stop > note.start {
