@@ -421,14 +421,23 @@ impl Clock {
     /// began and below zero ahead of it. All it tells comes from one look at the
     /// estimates, so notes keep their distance. Not for a callback.
     pub fn place(&self) -> Option<impl Fn(Instant) -> i64 + use<>> {
-        let (zero, slope) = self.view(|v| {
-            let run = v.heard(self.planned.load(Relaxed).min(v.span()))?;
+        let period = 1e9 / f64::from(self.rate);
+        // For each run its first frame, when that was heard, when frame zero
+        // would have been, and how long a frame takes.
+        let runs = self.view(|v| {
+            let main = v.heard(self.planned.load(Relaxed).min(v.span()))?;
             // Keyboards go by the computer, so drift counts even if input and
             // output share a converter.
-            let line = run.line(self.rate);
-            Some(line.unwrap_or((run.zero() as f64, 0.)))
+            let slope = main.line(self.rate).map_or(0., |l| l.1);
+            let all = v.output.iter().map(|run| {
+                let middle = (run.from + run.until) as f64 / 2.;
+                let line = run.line(self.rate);
+                let (zero, slope) = line.unwrap_or((run.zero() as f64 - slope * middle, slope));
+                let (first, step) = (run.began as f64, period + slope);
+                (first, zero + first * step, zero, step)
+            });
+            Some(all.collect::<Vec<_>>())
         })?;
-        let step = 1e9 / f64::from(self.rate) + slope;
         let (base, before) = (self.base, self.delay.saturating_add(self.rolls[0]));
         Some(move |at: Instant| {
             // Keys can be down since before there was a clock.
@@ -436,8 +445,24 @@ impl Clock {
                 Some(after) => after.as_nanos() as f64,
                 None => -(base.duration_since(at).as_nanos() as f64),
             };
-            let frame = ((since - zero) / step).round() as i64;
+            let n = runs.iter().rposition(|r| r.1 <= since).unwrap_or(0);
+            let (_, _, zero, step) = runs[n];
+            let frame = (since - zero) / step;
+            // The take stands still while playback does.
+            let most = runs.get(n + 1).map_or(f64::INFINITY, |r| r.0);
+            let frame = frame.min(most).round() as i64;
             frame.saturating_sub_unsigned(before)
+        })
+    }
+    /// Playback stood still within the take itself.
+    pub fn stalled(&self) -> bool {
+        self.view(|v| {
+            let own = v.own(self.planned.load(Relaxed).min(v.span()));
+            let inside = |r: &Run| {
+                let at = r.began.saturating_sub(self.delay);
+                own.start < at && at < own.end
+            };
+            v.output.iter().skip(1).any(inside)
         })
     }
     /// The output has been given the first `span` timeline frames. Until then
@@ -1538,6 +1563,45 @@ mod tests {
                 let wanted = -(50.27 * real + before);
                 assert!((early as f64 - wanted).abs() < f64::from(rate) * 1e-3);
             }
+        }
+    }
+    #[test]
+    fn notes_follow_playback_through_a_gap() {
+        for (ppm, seconds) in [(0., 4), (100., 4), (-100., 60)] {
+            let clock = Clock::new(48_000, 0, false);
+            clock.plan(seconds * 48_000);
+            let real = 48_000. * (1. + ppm * 1e-6);
+            let at = |s: f64| clock.base + Duration::from_secs_f64(s);
+            // Playback stands still for 100 ms after two seconds.
+            let gap = 96_000;
+            for n in 0..seconds * 100 {
+                let frame = n * 480;
+                if frame == gap {
+                    assert!(!clock.stalled());
+                    clock.missed_output();
+                }
+                let late = if frame >= gap { 0.1 } else { 0. };
+                clock.playing(480, at(1. + frame as f64 / real + late), Duration::ZERO);
+                if n % 50 == 0 {
+                    clock.follow();
+                }
+            }
+            assert!(clock.stalled());
+            let place = clock.place().unwrap();
+            let end = seconds as f64;
+            for heard in [0.1, 1., 1.99, 2.01, 3., end - 0.05] {
+                let late = if heard > 2. { 0.1 } else { 0. };
+                let told = place(at(1. + heard * 48_000. / real + late));
+                assert!(
+                    (told as f64 - heard * 48_000.).abs() < 10.,
+                    "{ppm} {heard} {told}"
+                );
+            }
+            // It never goes back.
+            let all = (0..4000).map(|n| place(at(n as f64 / 1000.)));
+            assert!(all.collect::<Vec<_>>().is_sorted());
+            let still = place(at(1. + 96_000. / real + 0.05));
+            assert!(still.abs_diff(96_000) < 10, "{still}");
         }
     }
     #[test]
