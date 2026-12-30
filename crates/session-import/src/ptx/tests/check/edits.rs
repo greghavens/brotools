@@ -12,6 +12,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// No clip can be placed behind this one, and all up to it are exact as `f64`.
+const LAST: u64 = 1 << 53;
 /// The converted position may be either neighbour for an exact half only.
 fn rounds_to(at: f64, got: i64) -> bool {
     (at - got as f64).abs() <= 0.5 + 1e-6
@@ -130,10 +132,11 @@ pub fn audio(
                 let fresh = heard.insert((clip.gain.as_ptr(), native));
                 let points = if fresh { &clip.gain[..] } else { &[] };
                 *counts.entry("gain points").or_default() += points.len();
-                let points = points.iter().flat_map(|p| [p.0 - 1, p.0, p.0 + 1]);
-                let way = (0..=64).map(|n| first + (end - 1) * n / 64);
-                // Nothing is ahead of a recording.
-                for at in points.chain(way).filter(|at| *at >= 0) {
+                // Nothing is ahead of a recording, and no clip is behind the last place.
+                let near = |p: &(u64, f64)| p.0.saturating_sub(1)..=p.0.saturating_add(1);
+                let points = points.iter().flat_map(near).filter(|at| *at <= LAST);
+                let way = (0..=64).map(|n| u64::try_from(first + (end - 1) * n / 64).unwrap());
+                for at in points.chain(way) {
                     let drawn = curve(line, "gain", at as f64).unwrap_or(1.);
                     let level = c["gain"].as_f64().unwrap() * drawn;
                     assert!(
