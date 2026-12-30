@@ -444,3 +444,40 @@ fn a_jump_at_the_end_of_a_selection_is_not_in_it() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn lanes_are_drawn_beside_outputs_that_tracks_play_into() -> Result<()> {
+    let mut w = Window::new()?;
+    edit(&mut w, |d| {
+        let output = |name: &str, first| brotools_engine::HardwareOutput {
+            name: name.into(),
+            first,
+            stereo: true,
+        };
+        d.outputs = vec![output("Cans", 2), output("Desk", 4)];
+        d.tracks[0].routing.sends = vec![Send {
+            bus: "Cans".into(),
+            gain: 0.5,
+            pre_fader: true,
+            ..Default::default()
+        }];
+        let last = d.tracks.len() - 1;
+        d.tracks[last].routing.output = Some("Desk".into());
+        Ok(())
+    })?;
+    let count = doc(&w).tracks.len();
+    // As they play there are more of them than the session has.
+    assert_eq!(doc(&w).heard()?.tracks.len(), count + 2);
+    for i in 0..count {
+        w.studio.do_lanes(i, Do::All);
+    }
+    w.frame(vec![]);
+    let send = What::Send(0);
+    assert!(whats(&w, 0).contains(&send));
+    assert!(send.name(&doc(&w).tracks[0]).contains("Cans"));
+    assert!((0..count).all(|i| w.studio.auto_lanes.high(i) > 0.));
+    // There is no track behind the last one to open lanes for.
+    w.studio.do_lanes(count, Do::All);
+    w.frame(vec![]);
+    assert_eq!(w.studio.auto_lanes.high(count), 0.);
+    Ok(())
+}
