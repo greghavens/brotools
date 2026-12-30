@@ -260,7 +260,6 @@ impl<'a> Bars<'a> {
         let place = self.edge(to) + (fine(tick) - self.edge(bar));
         self.frame(narrow(place.min(self.edge(to + 1)).div_ceil(FINE)))
     }
-    /// The signature in force at a frame.
     /// Whether tempo and meter stay the same between two frames. Tempos that
     /// were rounded to fit bars count as the same.
     pub fn even(&self, range: &std::ops::Range<u64>) -> bool {
@@ -272,14 +271,18 @@ impl<'a> Bars<'a> {
         let own = self.score.tempo_events().into_iter();
         let own = own.filter(|t| within(t.0)).map(|t| t.2);
         let (least, most) = own.fold((first, first), |(a, b), t| (a.min(t), b.max(t)));
-        let mut meters = self.meters.windows(2).filter(|m| within(m[1].tick));
+        // One right at the end can still cut the last bar short.
+        let near = |tick: u64| within(tick) || self.frame(tick) == range.end;
+        let mut meters = self.meters.windows(2).filter(|m| near(m[1].tick));
         most - least <= 2
             && meters.all(|m| {
                 let long = fine(m[1].tick) - fine(m[0].tick);
                 let whole = long.is_multiple_of(m[0].length(self.ppq));
-                whole && (m[0].beats, m[0].unit) == (m[1].beats, m[1].unit)
+                let same = (m[0].beats, m[0].unit) == (m[1].beats, m[1].unit);
+                whole && (same || !within(m[1].tick))
             })
     }
+    /// The signature in force at a frame.
     pub fn signature(&self, frame: u64) -> (u8, u32) {
         let m = self.meter(self.bar(self.tick(frame)));
         (m.beats, m.unit)
@@ -619,6 +622,9 @@ mod tests {
         assert!(of(&[(0, 4, 2), (4, 3, 2), (7, 4, 2)], &[], 4, 7));
         assert!(!of(&[(0, 4, 2), (6, 4, 2)], &[], 0, 14));
         assert!(of(&[(0, 4, 2), (8, 4, 2)], &[], 0, 16));
+        // The same right at the end.
+        assert!(!of(&[(0, 4, 2), (6, 3, 2)], &[], 0, 6));
+        assert!(of(&[(0, 4, 2), (8, 3, 2)], &[], 0, 8));
     }
     #[test]
     fn a_length_ends_where_it_was_read() {
