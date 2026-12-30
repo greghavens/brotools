@@ -73,6 +73,57 @@ impl Track {
         }
     }
 }
+impl Track {
+    /// Mute it all the time.
+    pub(super) fn silence(&mut self) {
+        (self.mute, self.mute_points) = (true, Default::default());
+    }
+    /// Mute it where these do as well.
+    pub(super) fn take_mutes(&mut self, moving: Arc<[MutePoint]>) -> Result<()> {
+        if moving.is_empty() || self.stays_mute() {
+            return Ok(());
+        }
+        if self.is_automation_off() {
+            return Err(format!(
+                "{} has its automation off and cannot take over mutes that move. Set it to read first.",
+                self.name
+            )
+            .into());
+        }
+        self.mute_points = match self.is_switched() {
+            true => automation::any_mute(&[&self.mute_points, &moving]),
+            false => moving,
+        };
+        Ok(())
+    }
+    /// Have the volume close where the mutes do, for the track and its sends. Sends
+    /// ahead of the fader do not follow the mute of the track.
+    pub(super) fn fold_mutes(&mut self, rate: u32, made: &mut automation::Products) -> Result<()> {
+        // Five milliseconds do not click.
+        let glide = u64::from(rate / 200).max(1);
+        let mut fold = |mutes: Arc<[MutePoint]>, gain: &mut f32, line: &mut automation::Points| {
+            if mutes.is_empty() {
+                return Ok::<_, Box<dyn std::error::Error>>(());
+            }
+            let gate = automation::gate(&mutes, glide);
+            let lanes = [line.clone(), gate].into_iter().filter(|l| !l.is_empty());
+            let (share, points) = made.of(lanes.collect())?;
+            *gain *= share;
+            *line = points;
+            Ok(())
+        };
+        let mutes = std::mem::take(&mut self.mute_points);
+        fold(mutes, &mut self.gain, &mut self.gain_points)?;
+        for send in &mut self.routing.sends {
+            let mutes = std::mem::take(&mut send.mute_points);
+            if !mutes.is_empty() {
+                send.mute = false;
+            }
+            fold(mutes, &mut send.gain, &mut send.gain_points)?;
+        }
+        Ok(())
+    }
+}
 impl TrackProps {
     pub fn is_plain(&self) -> bool {
         *self == Self::default()
@@ -216,7 +267,12 @@ impl Session {
     pub fn heard(&self) -> Result<Cow<'_, Self>> {
         let shut = takes::shut(&self.tracks);
         let known = shut.iter().zip(&self.tracks);
-        let mut known = known.map(|(&s, t)| s == t.routing.shut && t.props.is_silent());
+        let switched = |t: &Track| {
+            let mut sends = t.routing.sends.iter();
+            !t.mute_points.is_empty() || sends.any(|s| !s.mute_points.is_empty())
+        };
+        let mut known =
+            known.map(|(&s, t)| s == t.routing.shut && t.props.is_silent() && !switched(t));
         if known.all(|same| same) {
             return Ok(Cow::Borrowed(self));
         }
@@ -235,12 +291,19 @@ impl Session {
                 track.routing.output = None;
                 track.gain_points = Default::default();
                 track.pan_points = Default::default();
+                track.mute_points = Default::default();
                 continue;
             }
             track.rest();
-            track.mute |= self.is_muted(i);
+            // The mutes of a take that is not chosen do not open it.
+            track.mute = track.routing.shut || self.is_muted(i);
             let masters = self.masters(i);
             self.apply(track, &masters, &mut made)?;
+            track.mute_points = match track.mute {
+                true => Default::default(),
+                false => self.joined_mutes(&self.reaching(i)),
+            };
+            track.fold_mutes(self.sample_rate, &mut made)?;
         }
         Ok(Cow::Owned(out))
     }
@@ -285,19 +348,49 @@ impl Session {
     }
     /// The tracks with a mute of their own that reaches this one.
     pub(super) fn muters(&self, i: usize) -> BTreeSet<usize> {
+        let mut seen = self.reaching(i);
+        seen.retain(|&n| self.tracks[n].stays_mute());
+        seen
+    }
+    /// The track itself and all others whose mute reaches it.
+    pub(super) fn reaching(&self, i: usize) -> BTreeSet<usize> {
         let mut seen = BTreeSet::from([i]);
         let mut open = vec![i];
         while let Some(i) = open.pop() {
             open.extend(self.mutes(i).into_iter().filter(|&n| seen.insert(n)));
         }
-        seen.retain(|&n| self.tracks[n].mute);
         seen
+    }
+    /// Those that reach it through a VCA master, and not only through a folder
+    /// both are in.
+    fn leading(&self, i: usize) -> BTreeSet<usize> {
+        let own = self.folder_chain(i).unwrap_or_default();
+        let by = self.vcas(i).flat_map(|v| self.reaching(v));
+        by.filter(|m| !own.contains(m)).collect()
+    }
+    /// Where mutes that move silence what all of these reach. Nothing if one of
+    /// them is muted all the time.
+    pub(super) fn joined_mutes(&self, by: &BTreeSet<usize>) -> Arc<[MutePoint]> {
+        let by = by.iter().map(|&n| &self.tracks[n]);
+        if by.clone().any(Track::stays_mute) {
+            return Default::default();
+        }
+        let moving = by.filter(|t| t.is_switched()).map(|t| &*t.mute_points);
+        automation::any_mute(&moving.collect::<Vec<_>>())
     }
     /// Silent by a VCA master, and not only by a folder both are in.
     pub(super) fn is_led_mute(&self, i: usize) -> bool {
-        let own = self.folder_chain(i).unwrap_or_default();
-        let mut by = self.vcas(i).flat_map(|v| self.muters(v));
-        by.any(|m| !own.contains(&m))
+        self.leading(i).iter().any(|&m| self.tracks[m].stays_mute())
+    }
+    /// Where the mutes of VCA masters move, for a track that leaves them.
+    pub(super) fn led_mutes(&self, i: usize) -> Arc<[MutePoint]> {
+        self.joined_mutes(&self.leading(i))
+    }
+    /// The tracks whose mute moves and reaches this one.
+    pub(super) fn switchers(&self, i: usize) -> BTreeSet<usize> {
+        let mut seen = self.reaching(i);
+        seen.retain(|&n| self.tracks[n].is_switched());
+        seen
     }
     /// The masters and basic folders whose mute reaches this track. Routing
     /// folders mute what plays through them, not what is in them.
@@ -319,6 +412,12 @@ impl Session {
             };
             if t.recordings().any(stray) {
                 return Err(format!("invalid clip in {}", t.name).into());
+            }
+            // These are part of the volume by the time it is checked.
+            let mut mutes = t.routing.sends.iter().map(|s| &s.mute_points);
+            let valid = automation::valid_mutes(&t.mute_points);
+            if !valid || !mutes.all(|points| automation::valid_mutes(points)) {
+                return Err(format!("invalid mute automation in {}", t.name).into());
             }
             if let Some(frozen) = &t.frozen
                 && (t.is_control() || frozen.inserts > t.inserts.len())
@@ -666,7 +765,7 @@ impl Session {
             doc.tracks.append(&mut made);
             for (n, by) in silent {
                 if !by.is_subset(&doc.muters(n)) {
-                    doc.tracks[n].mute = true;
+                    doc.tracks[n].silence();
                 }
             }
             if doc.tracks[count..].iter().any(|t| t.midi.is_some()) {
@@ -708,6 +807,7 @@ impl Session {
             if !what.groups {
                 if what.automation {
                     self.apply(&mut t, &self.masters(i), lanes)?;
+                    t.take_mutes(self.led_mutes(i))?;
                 } else {
                     t.set_level(self.fader(i));
                 }
@@ -717,9 +817,11 @@ impl Session {
                 t.rest();
                 t.gain_points = Default::default();
                 t.pan_points = Default::default();
+                t.mute_points = Default::default();
                 for send in &mut t.routing.sends {
                     send.gain_points = Default::default();
                     send.pan_points = Default::default();
+                    send.mute_points = Default::default();
                 }
             }
             if !what.inserts {
