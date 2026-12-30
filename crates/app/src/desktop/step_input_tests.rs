@@ -961,3 +961,37 @@ fn the_page_keeps_the_keyboard_from_the_selected_track() -> Result<()> {
     assert_eq!(w.studio.follows(), Some(2));
     Ok(())
 }
+#[test]
+fn step_input_comes_before_the_transport_on_the_keypad() -> Result<()> {
+    let mut w = window()?;
+    let ctx = egui::Context::default();
+    let studio = &mut w.studio;
+    studio.editing.midi_ops.open = true;
+    studio.editing.midi_ops.page = midi_ops::Page::Step;
+    studio.click.on = false;
+    let steps = &mut studio.editing.steps;
+    (steps.on, steps.keypad, steps.note) = (true, true, 1);
+    let mut time = 1.;
+    let mut press = |studio: &mut Studio, name| {
+        time += 0.1;
+        keypad::tests::frame(&ctx, studio, time, vec![keypad::tests::key(name)]);
+    };
+    press(studio, '5');
+    press(studio, '7');
+    assert_eq!(studio.editing.steps.note, 32);
+    press(studio, '.');
+    assert!(studio.editing.steps.dotted);
+    assert!(studio.tape.mode == live::Mode::Normal && !studio.click.on);
+    let (at, places) = (studio.cursor, studio.doc.as_ref().unwrap().locations.len());
+    press(studio, 'E');
+    assert!(studio.cursor > at, "a step");
+    assert_eq!(studio.doc.as_ref().unwrap().locations.len(), places);
+    // It has no use for this one.
+    let merge = studio.inputs.take.merge;
+    press(studio, '9');
+    assert_ne!(studio.inputs.take.merge, merge);
+    studio.editing.steps.keypad = false;
+    press(studio, '7');
+    assert!(studio.click.on);
+    Ok(())
+}
