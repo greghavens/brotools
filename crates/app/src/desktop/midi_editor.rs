@@ -514,6 +514,7 @@ impl Studio {
                 .show(ctx, |ui| {
                     ui.add_enabled_ui(free, |ui| self.midi_editor(ui, ed));
                 });
+            keypad::claim(ctx);
             let key = ctx.input_mut(window::tape_key);
             if key.is_some() {
                 self.editors.pending = key;
