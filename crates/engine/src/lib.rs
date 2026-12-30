@@ -28,6 +28,7 @@ pub use grouping::{Attribute, Control, Group, Grouping};
 mod groups;
 pub use groups::{ClipGroup, LoopTo, Origin, Pass, Unloop};
 mod keys;
+mod loose;
 pub mod midi;
 pub mod midi_heard;
 pub mod midi_take;
@@ -143,6 +144,9 @@ pub struct Session {
     /// Outputs beside the stereo master.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<HardwareOutput>,
+    /// Clips of the Clip List that were never on a track.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loose: Vec<Clip>,
 }
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
@@ -349,6 +353,7 @@ impl Session {
             bar_offset: 0,
             container: Default::default(),
             outputs: vec![],
+            loose: vec![],
         })
     }
     pub fn load(path: &Path) -> Result<Self> {
