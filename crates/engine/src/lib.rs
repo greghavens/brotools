@@ -1046,16 +1046,22 @@ impl Player {
             graph.aim();
             let glide = self.monitor.as_ref().filter(|_| !fresh);
             let length = glide.map(|_| (self.rate / 200).max(1));
-            graph.draw(length, |n| match &self.seen {
-                Some(seen) => seen.sends[0][n],
-                None => self.mixer.send(n),
-            });
+            self.draw_sends(length);
         }
         // Nothing sounds on if it starts at the end.
         self.rest = match self.fed || self.processed() && self.pos < self.end {
             true => self.latency() as u64 + self.tail(),
             false => 0,
         };
+    }
+    /// Has all sends go to where they were set, at once without a `length`.
+    fn draw_sends(&mut self, length: Option<u32>) {
+        if let Some(graph) = &mut self.graph {
+            graph.draw(length, |n| match &self.seen {
+                Some(seen) => seen.sends[0][n],
+                None => self.mixer.send(n),
+            });
+        }
     }
     fn locate(&self, frame: u64) -> u64 {
         match &self.repeat {
