@@ -70,7 +70,8 @@ impl Track {
         track.props.mark = Mark::default();
         track.props.folder = None;
         if options.volume {
-            (track.gain, track.gain_points, track.mute) = (1., Default::default(), false);
+            (track.gain, track.gain_points) = (1., Default::default());
+            (track.mute, track.mute_points) = (false, Default::default());
             if let Some(still) = &mut track.props.automation.still {
                 still.gain = 1.;
             }
@@ -182,7 +183,7 @@ impl Session {
             if shut[i] {
                 // A lane that is not chosen is silent, and stays so without the
                 // others. A mute alone would let its sends sound.
-                new.props.inactive |= new.mute;
+                new.props.inactive |= new.mute || new.is_switched();
             } else if options.source == Source::Mute {
                 // The source goes on with these, all along the timeline.
                 new.keep_sends(|s| !s.pre_fader);
@@ -191,7 +192,10 @@ impl Session {
             if !options.groups {
                 if !options.volume {
                     self.apply(&mut new, &self.masters(i), &mut lanes)?;
-                    new.mute |= self.is_led_mute(i);
+                    new.take_mutes(self.led_mutes(i))?;
+                    if self.is_led_mute(i) {
+                        new.silence();
+                    }
                 }
                 new.props.groups.clear();
             }
@@ -211,7 +215,7 @@ impl Session {
             Source::Inactive => doc.set_active(old, false)?,
             Source::Mute => {
                 takes::remember(&mut doc.tracks);
-                old.iter().for_each(|&i| doc.tracks[i].mute = true);
+                old.iter().for_each(|&i| doc.tracks[i].silence());
             }
             Source::Delete => {
                 // Finds them again wherever they end up.
