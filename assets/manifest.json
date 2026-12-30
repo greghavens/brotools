@@ -1680,6 +1680,13 @@
     "sha256": "aec835cdbce79ae323c66f81c4f464c1baa3e1126131ce3dd6443229571629c6"
   },
   {
+    "file": "toolbar/input-quantize.svg",
+    "purpose": "Vector toolbar icon for input-quantize",
+    "width": 31,
+    "height": 20,
+    "sha256": "f222ab75e1c4509c0995475c3bde8322e98c63635cfcff40261f916bfd760990"
+  },
+  {
     "file": "toolbar/insertion-follows-playback.svg",
     "purpose": "Vector toolbar icon for insertion-follows-playback",
     "width": 31,
@@ -2350,6 +2357,13 @@
     "width": 52,
     "height": 52,
     "sha256": "5480afea958bc4b4279e2463f269388054c36cb3018619483c1761ec46141fd1"
+  },
+  {
+    "file": "toolbar/input-quantize.png",
+    "purpose": "Raster toolbar icon for input-quantize",
+    "width": 124,
+    "height": 80,
+    "sha256": "02a39d359648494677839346c1a295d62247b68583f346e59351a235ac55185b"
   },
   {
     "file": "toolbar/insertion-follows-playback.png",
