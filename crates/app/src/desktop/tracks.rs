@@ -858,7 +858,9 @@ impl Studio {
         }
         for c in &doc.loose {
             let key = (title(c), &c.media, c.right.as_ref().map(|r| &r.media));
-            names.entry(key).or_insert((None, c));
+            // The whole recording is what gets dragged, not a trimmed copy.
+            let row = names.entry(key).or_insert((None, c));
+            row.1 = c;
         }
         let names = names.into_iter().collect::<Vec<_>>();
         // Recordings of the same name also show their folder.
@@ -881,38 +883,53 @@ impl Studio {
                 None => name.clone(),
             }
         };
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show_rows(ui, 16., names.len(), |ui, seen| {
-                ui.spacing_mut().item_spacing.y = 0.;
-                for n in seen {
-                    let (spot, clip) = names[n].1;
-                    let name = &label(n);
-                    let on = spot.is_some() && self.selection == spot;
-                    let (r, press) = row(ui, n, on);
-                    let icon = Rect::from_min_size(r.min, vec2(18., r.height()));
-                    let ink = spot.map_or(LABEL, |(i, j)| clip_color(doc, i, j));
-                    icons::mark(ui, icon, "track-audio", ink);
-                    let place = Rect::from_min_max(r.min + vec2(20., 0.), r.max);
-                    fitted(ui, place, 11., C::WHITE, name);
-                    press.widget_info(|| {
-                        egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, name)
-                    });
-                    if press.clicked() {
-                        go = Some((spot, clip.start));
-                    }
-                    if press.drag_started() {
-                        held = Some(clip.clone());
-                    }
+        let sought = self.board.sought.as_ref();
+        let is_sought = |c: &brotools_engine::Clip| sought.is_some_and(|s| s.0 == c.media);
+        let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        if sought.is_some_and(|s| s.1)
+            && let Some(n) = names.iter().position(|n| is_sought(n.1.1))
+        {
+            area = area.vertical_scroll_offset(n as f32 * 16.);
+        }
+        area.show_rows(ui, 16., names.len(), |ui, seen| {
+            ui.spacing_mut().item_spacing.y = 0.;
+            for n in seen {
+                let (spot, clip) = names[n].1;
+                let name = &label(n);
+                let on = match spot {
+                    Some(_) => self.selection == spot,
+                    None => is_sought(clip),
+                };
+                let (r, press) = row(ui, n, on);
+                let icon = Rect::from_min_size(r.min, vec2(18., r.height()));
+                let ink = spot.map_or(LABEL, |(i, j)| clip_color(doc, i, j));
+                icons::mark(ui, icon, "track-audio", ink);
+                let place = Rect::from_min_max(r.min + vec2(20., 0.), r.max);
+                fitted(ui, place, 11., C::WHITE, name);
+                press.widget_info(|| {
+                    egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, name)
+                });
+                if press.clicked() {
+                    go = Some((spot, clip.start, clip.media.clone()));
                 }
-            });
+                if press.drag_started() {
+                    held = Some(whole(doc, clip));
+                }
+            }
+        });
         if held.is_some() {
             self.held_clip = held;
         }
-        if let Some((None, _)) = go {
-            self.status = "Drag this clip onto an audio track".into();
+        if let Some((_, first)) = &mut self.board.sought {
+            *first = false;
         }
-        if let Some((Some((i, j)), start)) = go {
+        if let Some((None, _, media)) = &go {
+            self.picked();
+            self.selection = None;
+            self.board.sought = Some((media.clone(), false));
+            self.status = LOOSE.into();
+        }
+        if let Some((Some((i, j)), start, _)) = go {
             if self.doc.as_ref().is_some_and(|d| board::seen(d, i)) {
                 self.picked();
                 self.pick_clip(i, j);
@@ -942,34 +959,66 @@ impl Studio {
         let (at, down) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down()));
         let at = at.filter(|p| lanes.contains(*p));
         let row = at.and_then(|p| rows.iter().find(|(_, r)| r.y_range().contains(p.y)));
-        let Some((track, row)) = row else {
-            if !down {
-                self.held_clip = None;
-            }
-            return;
-        };
+        // `settle_drag` forgets a clip that is let go anywhere else.
+        let Some((track, row)) = row else { return };
+        let (track, shuffle) = (*track, self.mode == tools::Mode::Shuffle);
+        let lands = self.doc.as_ref();
+        let lands = lands.map_or(to.1, |d| d.landing(track, to.1, shuffle));
+        let left = to.0 + ((lands as f64 - to.1 as f64) * to.2) as f32;
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         let width = (clip.frames as f64 * to.2) as f32;
-        let ghost = Rect::from_min_size(pos2(to.0, row.top()), vec2(width, row.height()));
+        let ghost = Rect::from_min_size(pos2(left, row.top()), vec2(width, row.height()));
         let p = ui.painter().with_clip_rect(lanes);
         let edge = Stroke::new(2_f32, C::WHITE);
         p.rect_stroke(ghost, 0., edge, egui::StrokeKind::Inside);
-        if down {
+        if down || !ui.input(|i| i.pointer.primary_released()) {
             return;
         }
-        let (track, shuffle) = (*track, self.mode == tools::Mode::Shuffle);
+        let how = (shuffle, !self.editing.apart);
         let Some(clip) = self.held_clip.take() else {
             return;
         };
         let done = format!("Placed {}", title(&clip));
-        let done = self.rework(&done, |doc, _, _| {
-            doc.lay_clip(&clip, track, to.1, shuffle)?;
+        let done = self.rework(&done, |doc, path, _| {
+            doc.lay_clip(path, &clip, track, to.1, how)?;
             Ok([track].into())
         });
         if let Err(e) = done {
             self.status = format!("Error · {e}");
         }
     }
+    /// A clip from the Clip List is let go wherever the button comes up, also
+    /// where no track could take it.
+    pub(super) fn settle_drag(&mut self, ctx: &egui::Context) {
+        let down = ctx.input(|i| i.pointer.primary_down());
+        if !down || self.view != mix::View::Edit {
+            self.held_clip = None;
+        }
+    }
+    /// Says which files are out of order that only the Clip List uses.
+    pub(super) fn tell_loose(&mut self) {
+        let Some(doc) = &self.doc else { return };
+        let bad = doc.check_loose(&self.path);
+        if !bad.is_empty() {
+            self.status = format!("{} · Clip List: {}", self.status, bad.join(", "));
+        }
+    }
+}
+pub(super) const LOOSE: &str = "Drag this clip onto an audio track";
+/// What a row of the Clip List stands for. Where each side of a pair plays its
+/// own channel of one recording, that is both of them.
+fn whole(doc: &brotools_engine::Session, clip: &brotools_engine::Clip) -> brotools_engine::Clip {
+    let mut out = clip.clone();
+    let twin = |c: &brotools_engine::Clip| {
+        (&c.media, c.start, c.offset, c.frames)
+            == (&clip.media, clip.start, clip.offset, clip.frames)
+            && c.props.channel.is_some()
+            && c.props.channel != clip.props.channel
+    };
+    if clip.props.channel.is_some() && doc.tracks.iter().flat_map(|t| &t.clips).any(twin) {
+        out.props.channel = None;
+    }
+    out
 }
 /// A clip's own name, or that of its recording, or of both when each side has
 /// its own.
