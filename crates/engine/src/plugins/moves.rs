@@ -132,6 +132,8 @@ struct Line {
     /// The place of a control among the others, or none for the bypass.
     place: Option<usize>,
     points: Points,
+    /// Whether it is ever above the middle.
+    opens: bool,
     /// It goes by its setting instead, for now.
     held: bool,
 }
@@ -143,6 +145,7 @@ impl Lines {
             (place.is_some() || id == BYPASS).then(|| Line {
                 place,
                 points: points.clone(),
+                opens: points.iter().any(|p| p.gain > 0.5),
                 held: false,
             })
         };
@@ -169,9 +172,8 @@ impl Lines {
     }
     /// Whether it is ever above the middle.
     pub fn opens(&self, place: usize) -> bool {
-        let own = self.0.iter();
-        let own = own.filter(|l| !l.held && l.place == Some(place));
-        own.flat_map(|l| l.points.iter()).any(|p| p.gain > 0.5)
+        let mut own = self.0.iter();
+        own.any(|l| !l.held && l.place == Some(place) && l.opens)
     }
     /// Where all of them are at this frame.
     pub fn read(&self, frame: u64, params: &[Param], want: &mut [f32], on: &mut bool) {
