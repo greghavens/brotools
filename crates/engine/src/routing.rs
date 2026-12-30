@@ -1,7 +1,7 @@
 //! Feed-forward stereo graph. All storage and scheduling are prepared before playback.
 use super::{
     Frame, GainPoint, Mixer, Pan, PanPoint, Result, Still, Track,
-    automation::{Curve, Drawn, Lane, Lanes, MAX_GAIN, Moving, Trim, Trims},
+    automation::{Curve, Drawn, Lane, Lanes, MAX_GAIN, Moving, Path, Trim, Trims},
     keys,
     pan::place,
     plugins::{self, Controls, Cues, MAX_TAIL, Pad, Plan, Rack},
@@ -170,7 +170,7 @@ struct Node {
     /// Automation travels with the audio it belongs to, through loops too.
     level: Pad,
     /// Automation of the placement, in place of the live pan.
-    path: Lane,
+    path: Path,
     master: Option<Pad>,
     edges: Vec<Edge>,
 }
@@ -192,6 +192,8 @@ pub(super) struct Graph {
     pub metered: bool,
     /// Bytes of all delay lines.
     pub storage: f64,
+    /// There is room in that for other pans.
+    roomy: bool,
     pub latency: usize,
     /// Frames each strip trails the timeline after its inserts.
     pub late: Vec<usize>,
@@ -462,7 +464,7 @@ impl Graph {
                 arrive: 0,
                 entry: Pad::new(0),
                 level: Pad::new(0),
-                path: lanes.pan(&t.pan_points, t.pan.map_or(0., |p| p.center))?,
+                path: Path::from(lanes.pan(&t.pan_points, t.pan.map_or(0., |p| p.center))?),
                 master: t.routing.output.is_none().then(|| Pad::new(0)),
                 edges,
             });
@@ -542,7 +544,7 @@ impl Graph {
                 frames += (tracks[i].inserts.len() * late[i]) as f64;
             }
             let lanes = node.edges.iter().flat_map(|e| [&e.level, &e.path]);
-            let lanes = lanes.chain([&node.path]).filter(|l| !l.is_empty());
+            let lanes = lanes.chain([node.path.lane()]).filter(|l| !l.is_empty());
             frames += (lanes.count() * 2 * late[i]) as f64;
             for edge in &node.edges {
                 let extra = edge.key.map_or(0, |k| ahead[k]);
@@ -589,6 +591,7 @@ impl Graph {
                 processed,
                 metered: false,
                 storage,
+                roomy: false,
                 latency,
                 late,
                 nodes,
@@ -643,9 +646,33 @@ impl Graph {
             }
         }
     }
-    /// A send is on its way to another level or place.
+    /// A send is on its way to another level or place, or a strip from one pan
+    /// to another.
     pub fn glides(&self) -> bool {
-        self.nodes.iter().flat_map(|n| &n.edges).any(Edge::glides)
+        let moves = |n: &Node| n.path.fades() || n.edges.iter().any(Edge::glides);
+        self.nodes.iter().any(moves)
+    }
+    /// Whether this strip still changes from one pan to another.
+    pub fn pans_over(&self, strip: usize) -> bool {
+        self.nodes.get(strip).is_some_and(|n| n.path.fades())
+    }
+    /// See `Path::turn`.
+    pub fn turn_pan(&mut self, strip: usize, new: &mut Lane, was: Option<[Frame; 2]>, start: u64) {
+        if let Some(node) = self.nodes.get_mut(strip).filter(|n| n.placed) {
+            node.path.turn(new, was, start);
+        }
+    }
+    /// Forgets the pans that have faded by this time.
+    pub fn settle(&mut self, clock: u64, length: usize) {
+        for (node, late) in self.nodes.iter_mut().zip(&self.late) {
+            if clock - node.path.start >= (late + length) as u64 {
+                node.path.settle();
+            }
+        }
+    }
+    /// Nothing is left that could fade.
+    pub fn rest_pans(&mut self) {
+        self.nodes.iter_mut().for_each(|n| n.path.settle());
     }
     pub fn advance(&mut self, frames: usize) {
         let edges = self.nodes.iter_mut().flat_map(|n| &mut n.edges);
@@ -664,7 +691,15 @@ impl Graph {
         let bare = |n: &Node| n.level.is_empty();
         let more = self.nodes.iter().zip(&self.late);
         let more = more.filter(|(n, _)| bare(n)).map(|(_, &late)| late);
-        self.storage += (more.sum::<usize>() * size_of::<Frame>()) as f64;
+        let mut more = more.sum::<usize>();
+        if !std::mem::replace(&mut self.roomy, true) {
+            // Two paths for each side, while one takes the place of the other.
+            let placed = self.nodes.iter().zip(&self.late);
+            more += placed
+                .map(|(n, late)| usize::from(n.placed) * 4 * late)
+                .sum::<usize>();
+        }
+        self.storage += (more * size_of::<Frame>()) as f64;
         plugins::check_storage(self.storage)?;
         for (node, &late) in self.nodes.iter_mut().zip(&self.late) {
             if bare(node) {
@@ -901,6 +936,10 @@ impl Graph {
             let period = (timeline.end - timeline.start) as usize;
             let held = (period == 1).then(|| both().0.sample());
             let mut wrap = period;
+            let panned = node.path.fades().then(|| Entry {
+                since: moving.now - node.path.start,
+                length: moving.length,
+            });
             node.seek(timeline.start);
             for n in 0..out.len() {
                 let src = buffers[i][n];
@@ -931,10 +970,13 @@ impl Graph {
                     1. => now * level,
                     _ => now * level * share + was * old * (1. - share),
                 };
-                let set = match node.path.sample() {
-                    Some(spot) => place(src, spot),
-                    None if node.placed => place(src, [left.at(at), right.at(at)]),
-                    None => src,
+                let set = match node.placed {
+                    true => {
+                        let share = panned.map_or(1., |p| p.at(n + 1, late[i]));
+                        let live = [left.at(at), right.at(at)];
+                        place(src, node.path.sample(live, share))
+                    }
+                    false => src,
                 };
                 let whole = past.map_or([gain, [0., open.at(at)[1]]], |p| p.1);
                 let mixed = [0, 1].map(|ch| set[ch] * over(gain[ch], whole[0][ch]));
