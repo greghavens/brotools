@@ -1,0 +1,394 @@
+//! Playback through real helper processes that crash, hang and are late.
+use brotools_engine::{MediaPool, Player, Session};
+use brotools_hosting::{
+    Frame, Helper, Hosting, Result, State, Status,
+    wire::{BLOCK, Block},
+};
+use std::{
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    thread,
+    time::{Duration, Instant},
+};
+
+const RATE: u32 = 48_000;
+/// Frames of a callback.
+const PART: usize = 256;
+
+fn helper() -> Helper {
+    Helper::new(env!("CARGO_BIN_EXE_brotools-plugin-helper"))
+}
+/// One at a time plays, or they make the helpers of each other late.
+static ALONE: Mutex<()> = Mutex::new(());
+struct Room {
+    _alone: MutexGuard<'static, ()>,
+    dir: tempfile::TempDir,
+    doc: Session,
+    music: Vec<Frame>,
+}
+impl Room {
+    /// Noise on one track, never close to zero.
+    fn new(seconds: usize) -> Self {
+        let alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("Noise.wav");
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: RATE,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut file = hound::WavWriter::create(&wav, spec).unwrap();
+        let mut seed = 1u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            0.1 + (seed >> 16) as f32 / 65_536. * 0.4
+        };
+        let music = (0..seconds * RATE as usize).map(|_| [next(), next()]);
+        let music = music.collect::<Vec<Frame>>();
+        for x in music.iter().flatten() {
+            file.write_sample(*x).unwrap();
+        }
+        file.finalize().unwrap();
+        let doc = Session::stems(&dir.path().join("Room.brotools"), &[wav]).unwrap();
+        Self {
+            _alone: alone,
+            dir,
+            doc,
+            music,
+        }
+    }
+    fn player(&mut self, hosting: &Arc<Hosting>) -> Player {
+        self.doc.tracks[0].inserts = vec![hosting.insert()];
+        let path = self.dir.path().join("Room.brotools");
+        let mut player = self.doc.compile(&path, &mut MediaPool::default()).unwrap();
+        player.play();
+        player
+    }
+}
+/// Renders as a device would that is this many times slower than real time.
+/// Returns the longest that a callback took.
+fn play(player: &mut Player, out: &mut Vec<Frame>, frames: usize, slow: f64) -> Duration {
+    let begun = Instant::now();
+    let mut longest = Duration::ZERO;
+    for n in 0..frames.div_ceil(PART) {
+        let mut part = [[0.; 2]; PART];
+        let at = Instant::now();
+        player.render(&mut part);
+        longest = longest.max(at.elapsed());
+        out.extend(part);
+        let due = Duration::from_secs_f64((n + 1) as f64 * PART as f64 * slow / f64::from(RATE));
+        thread::sleep(due.saturating_sub(begun.elapsed()));
+    }
+    longest
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Heard {
+    /// Half as loud, as the plug-in makes it.
+    Made,
+    /// As it went in.
+    Dry,
+    /// On the way from one to the other.
+    Between,
+}
+/// What was heard in each frame, from the first that can be. Nothing else may
+/// be there: no gap, no repetition and nothing from another place.
+fn heard(out: &[Frame], music: &[Frame], late: usize) -> Vec<Heard> {
+    assert!(out[..late].iter().flatten().all(|x| *x == 0.));
+    assert!(out.len() > late, "nothing can be heard yet");
+    let all = out[late..].iter().zip(music);
+    let each = all.enumerate().map(|(n, (x, m))| {
+        let near = |part: f32| [0, 1].iter().all(|&c| (x[c] - m[c] * part).abs() < 1e-5);
+        if near(0.5) {
+            Heard::Made
+        } else if near(1.) {
+            Heard::Dry
+        } else {
+            // The step that fades is at most as large as both signals.
+            assert!(x.iter().all(|x| x.is_finite() && x.abs() < 1.), "{n} {x:?}");
+            Heard::Between
+        }
+    });
+    let all = each.collect::<Vec<_>>();
+    let mut run = 0;
+    for h in &all {
+        run = if *h == Heard::Between { run + 1 } else { 0 };
+        // Two fades can follow each other, and no more.
+        assert!(run <= 3 * BLOCK, "neither for {run} frames");
+    }
+    all
+}
+fn count(all: &[Heard], what: Heard) -> usize {
+    all.iter().filter(|h| **h == what).count()
+}
+/// Waits for a state, while nobody plays.
+fn until(status: &Status, done: impl Fn(&Status) -> bool) {
+    let since = Instant::now();
+    while !done(status) {
+        assert!(since.elapsed() < Duration::from_secs(30), "{status:?}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+/// A busy computer can make any helper late. `run` plays that many times slower
+/// than real time, and returns how many blocks were late. Once none may be.
+fn calm(mut run: impl FnMut(f64) -> u64) {
+    let mut late = vec![];
+    for slow in [2., 8., 32.] {
+        late.push(run(slow));
+        if late.last() == Some(&0) {
+            return;
+        }
+    }
+    panic!("so many blocks were late in each try: {late:?}");
+}
+
+#[test]
+fn a_plug_in_is_heard_as_late_as_it_says() -> Result<()> {
+    for (id, own) in [("test/half", 0), ("test/late/1000", 1000)] {
+        calm(|slow| {
+            let mut room = Room::new(1);
+            let hosting = Hosting::open(helper(), id, RATE).unwrap();
+            let mut player = room.player(&hosting);
+            let late = player.latency();
+            assert_eq!(late, brotools_hosting::LEAD * BLOCK + own);
+            let status = hosting.statuses()[0].clone();
+            let mut out = vec![];
+            play(&mut player, &mut out, 40_000, slow);
+            let all = heard(&out, &room.music, late);
+            let missed = status.missed();
+            if missed == 0 {
+                assert_eq!(count(&all, Heard::Made), all.len());
+                assert_eq!((status.state(), status.told()), (State::Running, None));
+            }
+            // Nobody plays it any more, so nobody hears of it either.
+            drop(player);
+            assert!(hosting.statuses().is_empty());
+            missed
+        });
+    }
+    Ok(())
+}
+#[test]
+fn nothing_is_heard_from_before_a_jump() -> Result<()> {
+    let mut room = Room::new(2);
+    let hosting = Hosting::open(helper(), "test/late/300", RATE)?;
+    let mut player = room.player(&hosting);
+    let late = player.latency();
+    let mut out = vec![];
+    play(&mut player, &mut out, 10_000, 1.);
+    // Again and again, also before anything came back.
+    for (n, at) in [40_000, 0, 60_001, 30_000, 5].into_iter().enumerate() {
+        player.seek(at as u64);
+        out.clear();
+        play(&mut player, &mut out, [300, 20_000][n % 2], 1.);
+        if out.len() > late {
+            heard(&out, &room.music[at..], late);
+        }
+    }
+    Ok(())
+}
+#[test]
+fn a_crash_leaves_playback_running() -> Result<()> {
+    let mut room = Room::new(4);
+    let hosting = Hosting::open(helper(), "test/crash/100", RATE)?;
+    let mut player = room.player(&hosting);
+    let (late, status) = (player.latency(), hosting.statuses()[0].clone());
+    let mut out = vec![];
+    play(&mut player, &mut out, 4 * RATE as usize, 1.);
+    let all = heard(&out, &room.music, late);
+    // It is started again, and heard again, until that is of no use.
+    assert!(count(&all, Heard::Made) > 0 && count(&all, Heard::Dry) > 0);
+    assert!(status.missed() > 0 && status.restarts() > 0, "{status:?}");
+    until(&status, |s| s.state() == State::Off);
+    assert_eq!(status.restarts(), 3);
+    assert!(status.told().unwrap().contains("off"));
+    // Somebody asks for it once more.
+    status.retry();
+    until(&status, |s| {
+        s.restarts() == 4 && s.state() == State::Running
+    });
+    Ok(())
+}
+#[test]
+fn a_hang_leaves_playback_running() -> Result<()> {
+    let mut room = Room::new(5);
+    let hosting = Hosting::open(helper(), "test/hang/100", RATE)?;
+    let mut player = room.player(&hosting);
+    let (late, status) = (player.latency(), hosting.statuses()[0].clone());
+    let mut out = vec![];
+    play(&mut player, &mut out, 4 * RATE as usize, 1.);
+    let all = heard(&out, &room.music, late);
+    assert!(count(&all, Heard::Made) > 0 && count(&all, Heard::Dry) > 0);
+    until(&status, |s| s.restarts() > 0);
+    // The callback does not wait for it. This plays as fast as it can, and one
+    // that waited for each block would take minutes.
+    let begun = Instant::now();
+    player.seek(0);
+    let mut out = vec![];
+    play(&mut player, &mut out, 4 * RATE as usize, 0.);
+    assert!(begun.elapsed() < Duration::from_secs(20));
+    heard(&out, &room.music, late);
+    // It ends with its player, although it hangs.
+    drop(player);
+    assert!(hosting.statuses().is_empty());
+    Ok(())
+}
+#[test]
+fn a_late_block_is_replaced_and_told() -> Result<()> {
+    let mut room = Room::new(2);
+    let hosting = Hosting::open(helper(), "test/slow/100/400", RATE)?;
+    let mut player = room.player(&hosting);
+    let (late, status) = (player.latency(), hosting.statuses()[0].clone());
+    let mut out = vec![];
+    play(&mut player, &mut out, 2 * RATE as usize, 1.);
+    let all = heard(&out, &room.music, late);
+    assert!(count(&all, Heard::Made) > 0 && count(&all, Heard::Dry) > 0);
+    // It was only late, and is heard again.
+    assert_eq!((status.state(), status.restarts()), (State::Running, 0));
+    assert!(status.missed() > 0 && status.told().unwrap().contains("late"));
+    calm(|slow| {
+        player.seek(0);
+        let (mut out, before) = (vec![], status.missed());
+        play(&mut player, &mut out, 20_000, slow);
+        let all = heard(&out, &room.music, late);
+        let missed = status.missed() - before;
+        assert_eq!(missed == 0, count(&all, Heard::Made) == all.len());
+        missed
+    });
+    Ok(())
+}
+#[test]
+fn what_is_no_number_is_not_heard() -> Result<()> {
+    calm(|slow| {
+        let mut room = Room::new(1);
+        let hosting = Hosting::open(helper(), "test/nonsense/50", RATE).unwrap();
+        let mut player = room.player(&hosting);
+        let (late, status) = (player.latency(), hosting.statuses()[0].clone());
+        let mut out = vec![];
+        play(&mut player, &mut out, 30_000, slow);
+        let all = heard(&out, &room.music, late);
+        // Only the one block, and the two fades around it.
+        let missed = status.missed();
+        assert!(missed > 0);
+        if missed == 1 {
+            assert_eq!(all.len() - count(&all, Heard::Made), 2 * BLOCK);
+        }
+        missed - 1
+    });
+    Ok(())
+}
+#[test]
+fn another_delay_takes_a_new_start() -> Result<()> {
+    let mut room = Room::new(1);
+    let hosting = Hosting::open(helper(), "test/shift/50/77", RATE)?;
+    let mut player = room.player(&hosting);
+    let (late, status) = (player.latency(), hosting.statuses()[0].clone());
+    let mut out = vec![];
+    play(&mut player, &mut out, 40_000, 1.);
+    let all = heard(&out, &room.music, late);
+    // Nothing is heard from the block on that has another delay.
+    assert_eq!(count(&all[50 * BLOCK..], Heard::Made), 0);
+    let rest = &all[51 * BLOCK..];
+    assert_eq!(count(rest, Heard::Dry), rest.len());
+    until(&status, |s| s.state() == State::Changed);
+    assert!(status.told().unwrap().contains("delay"));
+    // The delay it was prepared with stays as it is meanwhile.
+    assert_eq!(player.latency(), late);
+    Ok(())
+}
+#[test]
+fn one_that_is_always_too_slow_counts_as_hung() -> Result<()> {
+    let mut room = Room::new(5);
+    let hosting = Hosting::open(helper(), "test/drag/50/100", RATE)?;
+    let mut player = room.player(&hosting);
+    let (late, status) = (player.latency(), hosting.statuses()[0].clone());
+    let mut out = vec![];
+    // It answers again and again, but each time later.
+    play(&mut player, &mut out, 4 * RATE as usize, 1.);
+    heard(&out, &room.music, late);
+    until(&status, |s| s.restarts() > 0);
+    Ok(())
+}
+#[test]
+fn a_delayed_plug_in_that_starts_again_brings_no_silence() -> Result<()> {
+    let mut room = Room::new(3);
+    let hosting = Hosting::open(helper(), "test/crash/100/1000", RATE)?;
+    let mut player = room.player(&hosting);
+    let late = player.latency();
+    assert_eq!(late, brotools_hosting::LEAD * BLOCK + 1000);
+    let mut out = vec![];
+    play(&mut player, &mut out, 3 * RATE as usize, 1.);
+    let all = heard(&out, &room.music, late);
+    assert!(count(&all, Heard::Made) > 0 && count(&all, Heard::Dry) > 0);
+    Ok(())
+}
+#[test]
+fn a_session_with_one_is_not_saved_without_it() -> Result<()> {
+    let mut room = Room::new(1);
+    let hosting = Hosting::open(helper(), "test/half", RATE)?;
+    let (path, before) = (room.dir.path().join("Room.brotools"), room.doc.clone());
+    before.save_new(&path).map_err(|e| e.to_string())?;
+    let bytes = std::fs::read(&path)?;
+    room.doc.tracks[0].inserts = vec![hosting.insert()];
+    let (new, copy) = (
+        path.with_file_name("New.brotools"),
+        path.with_file_name("Copy.brotools"),
+    );
+    let mut pool = MediaPool::default();
+    let all = [
+        room.doc.save_new(&new).map_err(|e| e.to_string()),
+        room.doc
+            .save_recovery_copy(&path, &copy)
+            .map_err(|e| e.to_string()),
+        room.doc
+            .save_revision(&path, &before, &mut pool)
+            .map(drop)
+            .map_err(|e| e.to_string()),
+    ];
+    for told in all {
+        assert!(told.unwrap_err().contains("cannot be saved yet"));
+    }
+    assert!(!new.exists() && !copy.exists());
+    assert_eq!(std::fs::read(&path)?, bytes);
+    Ok(())
+}
+#[test]
+fn what_cannot_be_opened_says_why() {
+    let why = |helper, id: &str| match Hosting::open(helper, id, RATE) {
+        Ok(_) => panic!("{id} opened"),
+        Err(e) => e.to_string(),
+    };
+    assert!(why(helper(), "test/none").contains("no plug-in"));
+    assert!(why(helper(), "other/half").contains("no plug-in"));
+    assert!(why(helper(), "test/late/9999999").contains("too late"));
+    assert!(why(helper(), "test/stillborn").contains("failed"));
+    assert!(why(helper(), "test/asleep").contains("in time"));
+    assert!(why(Helper::new("/no/such/program"), "test/half").contains("cannot start"));
+}
+#[test]
+fn a_helper_ends_with_bro_tools_even_if_it_hangs() -> Result<()> {
+    use brotools_hosting::wire::{Ask, VERSION};
+    use std::process::{Command, Stdio};
+    for id in ["test/half", "test/hang/0"] {
+        let mut child = Command::new(helper().program)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?;
+        let mut ask = child.stdin.take().unwrap();
+        let open = Ask::Open {
+            version: VERSION,
+            rate: RATE,
+            id: id.into(),
+        };
+        open.write(&mut ask)?;
+        Ask::Audio(Block::default()).write(&mut ask)?;
+        thread::sleep(Duration::from_millis(100));
+        assert!(child.try_wait()?.is_none(), "{id} ended early");
+        drop(ask);
+        let since = Instant::now();
+        while child.try_wait()?.is_none() {
+            assert!(since.elapsed() < Duration::from_secs(20), "{id} goes on");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    Ok(())
+}

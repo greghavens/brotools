@@ -236,6 +236,7 @@ impl Studio {
             split_stereo: !fresh.interleaved,
             bar_offset: 0,
             container: fresh.container,
+            outputs: vec![],
             version: 1,
             locations: vec![],
             minimum_frames: None,

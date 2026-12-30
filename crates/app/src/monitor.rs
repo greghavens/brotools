@@ -32,7 +32,28 @@ impl Transition {
             }
         }
         if let Some(last) = frames.last() {
-            self.last = last.map(|x| if x.is_finite() { x.clamp(-1., 1.) } else { 0. });
+            // Without a limit: only what the device gets in the end is held at full
+            // scale, and that can be less once sides or outputs come together.
+            self.last = last.map(|x| if x.is_finite() { x } else { 0. });
+        }
+    }
+}
+
+/// The same for the outputs of a player beside the master, one for each.
+#[derive(Default)]
+pub(crate) struct Beside(Vec<Transition>);
+impl Beside {
+    /// Has the player keep them for blocks of up to `most` frames.
+    pub fn new(player: &mut brotools_engine::Player, most: usize) -> Self {
+        player.open_outputs(most);
+        Self(player.placed().map(|_| Transition::default()).collect())
+    }
+    pub fn restart(&mut self, rate: u32) {
+        self.0.iter_mut().for_each(|t| t.restart(rate));
+    }
+    pub fn apply(&mut self, player: &mut brotools_engine::Player) {
+        for (own, frames) in self.0.iter_mut().zip(player.placed_mut()) {
+            own.apply(frames);
         }
     }
 }
@@ -40,6 +61,29 @@ impl Transition {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sides_beyond_full_scale_fade_from_where_they_were() {
+        for sides in [[1.5, -0.5], [17., -16.], [1000., -999.]] {
+            fades_from_half(sides);
+        }
+    }
+    /// A device with one channel for both sides hears a level of 0.5 of these.
+    fn fades_from_half(sides: [f32; 2]) {
+        let mut f = Transition::default();
+        f.apply(&mut [sides]);
+        f.restart(48000);
+        let mut silence = [[0.; 2]; 240];
+        f.apply(&mut silence);
+        let heard = silence.map(|x| (x[0] + x[1]) / 2.);
+        assert!((heard[0] - 0.5).abs() < 0.01);
+        assert!(heard.windows(2).all(|w| (w[1] - w[0]).abs() < 0.01));
+        assert_eq!(heard[239], 0.);
+        f.apply(&mut [[f32::INFINITY, f32::NAN]]);
+        f.restart(48000);
+        let mut silence = [[0.; 2]; 240];
+        f.apply(&mut silence);
+        assert_eq!(silence, [[0.; 2]; 240]);
+    }
     #[test]
     fn crossfade_preserves_progress_through_repeated_commands() {
         let mut f = Transition::default();

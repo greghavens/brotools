@@ -1637,9 +1637,10 @@ fn copies_of_a_line_leave_room_for_the_others() {
     song.track("One").clips[0].start += 5;
     assert_eq!(song.save().1, Vec::<String>::new());
 }
-/// A clip finds its line among many of one length in no more time than others.
+/// A clip finds its line among many of one length without going through them.
 #[test]
 fn a_line_is_found_quickly_among_many() {
+    use super::super::gain::Entries;
     const MANY: u32 = 30_000;
     let levels = (0..MANY).map(|n| super::levels::raw(0, &[(0, 0.), (9, 0.5 + n as f32 / 1e6)]));
     let levels = levels.collect::<Vec<_>>();
@@ -1651,21 +1652,31 @@ fn a_line_is_found_quickly_among_many() {
         .props
         .line
         .clone();
-    let mut times = Vec::new();
+    let entry = MANY - 1;
     for line in [Default::default(), line] {
         for clip in &mut song.track("Two").clips {
             clip.start += 5;
             clip.props.line = std::sync::Arc::clone(&line);
         }
-        let clock = std::time::Instant::now();
         let (saved, lost) = song.save();
-        times.push(clock.elapsed());
         assert_eq!(lost, Vec::<String>::new());
-        let entry = if line.is_empty() { NONE } else { MANY - 1 };
+        let entry = if line.is_empty() { NONE } else { entry };
         assert!(named(&saved, 1).iter().all(|n| *n == entry));
     }
-    println!("{times:?}");
-    assert!(times[1] < times[0] * 2, "{times:?}");
+    // A whole save takes too long, and never the same, to show what this costs.
+    let doc = Document::decode(&song.raw).unwrap();
+    let (gain, line) = doc.sounds(entry).unwrap();
+    let clock = std::time::Instant::now();
+    let mut entries = Entries::of(&doc);
+    for _ in 0..MANY {
+        // Each is a copy, so that it is told by what is in it.
+        let own = (gain, line[..].into());
+        let place = (0, u64::from(PART.0));
+        assert_eq!(entries.find(place, Some(NONE), &own), Some(entry));
+    }
+    println!("{:?}", clock.elapsed());
+    // Going through them all takes 900 million steps.
+    assert!(clock.elapsed().as_secs() < 5, "{:?}", clock.elapsed());
 }
 /// This clip row on a channel of another recording.
 fn on(mut row: Vec<u8>, media: u8, channel: u8) -> Vec<u8> {
