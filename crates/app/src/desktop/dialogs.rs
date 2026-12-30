@@ -248,6 +248,7 @@ impl Studio {
         Ok(())
     }
     pub(super) fn revert(&mut self) -> Result<()> {
+        self.give_up_wait();
         self.commit_pending_mix();
         let known = if self.original.is_some() {
             self.reopen_pro_tools()?
