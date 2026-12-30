@@ -88,7 +88,7 @@ impl Hold {
         let base = match &self.wrote {
             Some((base, done)) if done == now => base.clone(),
             Some(_) => {
-                ride.restart();
+                ride = self.rest.clone();
                 now.clone()
             }
             None => now.clone(),
@@ -97,10 +97,39 @@ impl Hold {
         Ok((base, ride, done))
     }
 }
+/// A playback that is written, and where the tracks of its mixer are by now.
+#[derive(Clone)]
+struct Stream {
+    ctrl: Arc<Control>,
+    mixer: brotools_engine::Mixer,
+    places: Option<Vec<Option<usize>>>,
+}
+impl Stream {
+    fn place(&self, i: usize) -> Option<usize> {
+        match &self.places {
+            Some(places) => places.get(i).copied().flatten(),
+            None => Some(i),
+        }
+    }
+    /// The marks that were heard on each of so many tracks.
+    fn taken(&self, tracks: usize, side: usize) -> Vec<Heard> {
+        let mut all = vec![Heard::new(); tracks];
+        let count = self.places.as_ref().map_or(tracks, Vec::len);
+        for i in 0..count {
+            if let Some(own) = self.place(i).and_then(|n| all.get_mut(n)) {
+                own.extend(self.mixer.taken(i, side).iter().filter(|t| t[0] > 0));
+            }
+        }
+        all
+    }
+}
+/// Marks that were heard on a strip, with the frame and the turn of each.
+type Heard = Vec<[u64; 3]>;
 #[derive(Clone, Default)]
 pub(super) struct Riding {
-    /// The playback that can be written.
-    of: Option<Arc<Control>>,
+    /// The playback that can be written, after those that it goes on from. What
+    /// was heard of them counts until it has begun.
+    streams: Vec<Stream>,
     /// An undo ended the pass. Tracks in write mode wait for the next one.
     spent: bool,
     /// In the order they began. A track has at most one that is open.
@@ -133,8 +162,15 @@ impl Riding {
         self.late = false;
     }
     /// This stream plays, in place of another one if that `goes_on` in it.
-    pub fn begin(&mut self, ctrl: &Arc<Control>, goes_on: bool) {
-        self.of = Some(ctrl.clone());
+    pub fn begin(&mut self, play: &Playback, goes_on: bool) {
+        if !goes_on {
+            self.streams.clear();
+        }
+        self.streams.push(Stream {
+            ctrl: play.ctrl.clone(),
+            mixer: play.mixer.clone(),
+            places: None,
+        });
         if !goes_on {
             (self.place, self.first, self.spent) = (None, None, false);
         }
@@ -148,10 +184,16 @@ impl Riding {
             there.is_some()
         });
         self.punched = self.punched.iter().filter_map(|&i| place(i)).collect();
+        for stream in &mut self.streams {
+            stream.places = Some(match &stream.places {
+                Some(old) => old.iter().map(|p| p.and_then(place)).collect(),
+                None => places.to_vec(),
+            });
+        }
     }
     /// Another session.
     pub fn forget(&mut self) {
-        (self.of, self.holds, self.place) = Default::default();
+        (self.streams, self.holds, self.place) = Default::default();
         self.punched.clear();
     }
     /// There are moves that the session does not have yet.
@@ -298,7 +340,7 @@ impl Studio {
     }
     /// The playback if it can be written, and is not that of a take.
     fn ridden(&self) -> Option<&Playback> {
-        let of = self.riding.of.as_ref()?;
+        let of = &self.riding.streams.last()?.ctrl;
         self.playback.as_ref().filter(|p| Arc::ptr_eq(&p.ctrl, of))
     }
     /// Whether a fader can be moved now. One that follows its automation can
@@ -462,45 +504,73 @@ impl Studio {
     fn drop_fresh(&mut self, which: impl Fn(&Hold) -> bool) {
         self.riding.holds.retain(|h| !h.fresh || !which(h));
     }
-    /// Where the stream is, and what is heard on each strip since when.
-    fn hear_holds(&self) -> Option<(Moment, Vec<[u64; 3]>)> {
+    /// Where the stream is, and what was heard on each strip up to there. Also
+    /// how many of the streams before it have nothing more to tell.
+    fn hear_holds(&self) -> Option<(Moment, Vec<Heard>, usize)> {
         let play = self.ridden()?;
-        let mut taken = vec![[0; 3]; self.doc.as_ref()?.tracks.len()];
+        let tracks = self.doc.as_ref()?.tracks.len();
+        let streams = &self.riding.streams;
+        // Whatever these were heard with was told before the next one began.
+        let begun = |s: &Stream| s.ctrl.begun.load(Acquire);
+        let over = streams.iter().rposition(begun).unwrap_or(0);
+        let mut own = vec![];
         let now = play.ctrl.moment_with(&mut |side| {
-            let all = taken.iter_mut().enumerate();
-            all.for_each(|(i, t)| *t = play.mixer.taken(i, side));
+            own = streams.last().map_or(vec![], |s| s.taken(tracks, side));
         })?;
-        Some((now, taken))
+        let mut taken = vec![Heard::new(); tracks];
+        let mut add = |heard: Vec<Heard>| {
+            // One that is told of by now may be further on than this look.
+            let by_now = |t: &[u64; 3]| (t[2], t[1]) <= (now.turns, now.at);
+            for (all, new) in taken.iter_mut().zip(heard) {
+                all.extend(new.into_iter().filter(by_now));
+            }
+        };
+        add(own);
+        for stream in streams.iter().rev().skip(1) {
+            let mut old = vec![];
+            stream
+                .ctrl
+                .told_with(&mut |side| old = stream.taken(tracks, side))?;
+            add(old);
+        }
+        Some((now, taken, over))
     }
-    /// The turn and the frame that something new of a hold is heard from on, if
-    /// it is, and the mark of that.
-    fn began(doc: &Session, hold: &Hold, taken: &[[u64; 3]]) -> Option<(u64, u64, u64)> {
-        let first = hold.waits.first()?.0;
-        let strips = doc.led_by(&BTreeSet::from([hold.track]));
-        let heard = strips.iter().map(|&i| taken[i]);
-        let mark = heard.clone().map(|t| t[0]).min()?;
-        // Strips that follow each other over take the same block.
-        let (turn, at) = heard.map(|[_, at, turn]| (turn, at)).max()?;
-        (mark >= first).then_some((turn, at, mark))
+    /// The turn and the frame from which on all these strips are heard with what
+    /// has this mark, or with something newer. A stream that goes on from
+    /// another one tells of the same marks again, so the first time counts.
+    fn began(strips: &BTreeSet<usize>, mark: u64, taken: &[Heard]) -> Option<(u64, u64)> {
+        let first = |&i: &usize| {
+            let all = taken[i].iter().filter(|t| t[0] >= mark);
+            all.map(|&[_, at, turn]| (turn, at)).min()
+        };
+        let all = strips.iter().map(first).collect::<Option<Vec<_>>>()?;
+        all.into_iter().max()
     }
     /// What is heard by this turn of the loop begins at the very frame where
     /// that did. Faders without automation go back to where they were before, as
     /// the moves are written now.
-    fn begin_holds(&mut self, taken: &[[u64; 3]], turn: u64) {
+    fn begin_holds(&mut self, taken: &[Heard], turn: u64) {
         let Some(doc) = &mut self.doc else { return };
         let near = near(doc);
         for hold in self.riding.holds.iter_mut().filter(|h| h.open) {
-            let began = Self::began(doc, hold, taken).filter(|b| b.0 <= turn);
-            let Some((_, at, mark)) = began else { continue };
-            if !hold.hear(mark, at, near) {
+            if hold.waits.is_empty() {
                 continue;
             }
-            let track = &mut doc.tracks[hold.track];
-            if let Some(level) = hold.stood.take()
-                && !track.is_ridden()
-                && track.level() == hold.level
-            {
-                track.set_level(level);
+            let strips = doc.led_by(&BTreeSet::from([hold.track]));
+            let began = |mark| Self::began(&strips, mark, taken).filter(|b| b.0 <= turn);
+            // One level after the other. Of those that came at once, only the
+            // last one was heard.
+            while let Some(from) = hold.waits.first().and_then(|w| began(w.0)) {
+                let same = hold.waits.iter().map(|w| w.0);
+                let same = same.take_while(|&mark| began(mark) == Some(from));
+                hold.hear(same.last().unwrap_or(0), from.1, near);
+                let track = &mut doc.tracks[hold.track];
+                if let Some(level) = hold.stood.take()
+                    && !track.is_ridden()
+                    && track.level() == hold.level
+                {
+                    track.set_level(level);
+                }
             }
         }
     }
@@ -524,7 +594,7 @@ impl Studio {
     }
     /// Notes all that the transport went through since the last time.
     fn advance(&mut self) {
-        let Some((now, taken)) = self.hear_holds() else {
+        let Some((now, taken, over)) = self.hear_holds() else {
             return;
         };
         self.riding.first.get_or_insert((now.began, 0));
@@ -550,10 +620,12 @@ impl Studio {
             // but for the first and the last, and where something begins.
             let mut turns = BTreeSet::from([before, now.turns - 1]);
             if let Some(doc) = &self.doc {
-                let open = self.riding.holds.iter().filter(|h| h.open);
-                let began = open.filter_map(|h| Self::began(doc, h, &taken));
-                let missed = |turn: &u64| (before..now.turns).contains(turn);
-                turns.extend(began.map(|b| b.0).filter(missed));
+                for hold in self.riding.holds.iter().filter(|h| h.open) {
+                    let strips = doc.led_by(&BTreeSet::from([hold.track]));
+                    let began = |w: &(u64, f32)| Self::began(&strips, w.0, &taken);
+                    let began = hold.waits.iter().filter_map(began).map(|b| b.0);
+                    turns.extend(began.filter(|turn| (before..now.turns).contains(turn)));
+                }
             }
             for turn in turns {
                 self.begin_holds(&taken, turn);
@@ -564,6 +636,7 @@ impl Studio {
                     let mut hold = new(held.track, held.heard, range.start);
                     // What nobody has heard begins with the turn that has it.
                     hold.fresh = held.hands.is_empty();
+                    hold.moved = hold.fresh;
                     (hold.level, hold.waits) = (held.level, held.waits);
                     hold.hands = held.hands;
                     self.riding.holds.push(hold);
@@ -572,6 +645,7 @@ impl Studio {
             changed = true;
         }
         self.begin_holds(&taken, now.turns);
+        self.riding.streams.drain(..over);
         let near = self.doc.as_ref().map_or(0, near);
         let open = self.riding.holds.iter_mut().filter(|h| h.open);
         open.for_each(|h| h.note(now.at, near));
@@ -674,7 +748,8 @@ impl Studio {
         // The stream may begin with these at any time now. A move in a pass is
         // the step that is taken back.
         let at = self.riding.place.map_or(self.cursor, |p| p.0);
-        for hold in self.riding.holds.iter_mut().filter(|h| h.moved) {
+        let moved = |h: &&mut Hold| h.moved || !h.fresh && !h.waits.is_empty();
+        for hold in self.riding.holds.iter_mut().filter(moved) {
             hold.hear(u64::MAX, at, 0);
         }
         self.drop_fresh(|_| true);
@@ -704,7 +779,7 @@ impl Studio {
             true => self.follow_ride(),
             false => {
                 self.finish_pass();
-                self.riding.of = None;
+                self.riding.streams.clear();
             }
         }
         let tails = self.riding.tails.take().unwrap_or_default();
