@@ -2686,6 +2686,38 @@ fn a_punch_in_the_count_off_begins_with_the_pass() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_punch_that_never_began_is_told_with_its_reason() -> Result<()> {
+    for (lost, told) in [
+        (false, "Stopped before the take began"),
+        (true, "Error · the input device stopped"),
+    ] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        count(&mut desk);
+        desk.studio.tape.mode = Mode::Quick;
+        desk.studio.cursor = 6000;
+        let before = desk.studio.doc.clone();
+        desk.studio.run(Action::Play)?;
+        desk.step(20);
+        desk.studio.run(Action::Record)?;
+        desk.step(4);
+        match lost {
+            true => desk.studio.ears.unplug(),
+            false => desk.studio.run(Action::Play)?,
+        }
+        desk.land();
+        assert!(
+            desk.studio.status.starts_with(told),
+            "{}",
+            desk.studio.status
+        );
+        assert!(desk.studio.doc == before && desk.studio.cursor == 6000);
+        let folder = desk.dir.path().join("Audio Files");
+        assert_eq!(std::fs::read_dir(folder)?.count(), 0);
+    }
+    Ok(())
+}
+#[test]
 fn a_silent_input_is_no_trouble_of_a_pass_without_a_punch() -> Result<()> {
     let mut desk = Desk::new()?;
     desk.arm(&[1]);
