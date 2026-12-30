@@ -527,16 +527,17 @@ fn no_strip_waits_for_the_fade_of_another() -> Result<()> {
     }
     player.look();
     assert!(!player.turn_over(&mut next));
-    assert_eq!(next.own.waits, [true, false, false, false]);
-    player.accept_with(Some(&next));
-    let seen = player.seen.as_ref().unwrap();
-    // The fader of the one that waits does too.
-    assert_eq!([0, 1].map(|i| seen.now[i][1][1]), [1., 0.5]);
+    // All of them wait for the last one.
+    for i in 0..3 {
+        assert_eq!(player.curves[i][0].gain, 0.2);
+        assert_eq!(next.own.curves[i][0].gain, 0.8);
+    }
     player.render(&mut out[..late + 240]);
     assert!(player.turn_over(&mut next));
-    player.accept_with(Some(&next));
+    player.accept();
+    assert!((0..3).all(|i| player.curves[i][0].gain == 0.8));
     let seen = player.seen.as_ref().unwrap();
-    assert_eq!(seen.now[0][1][1], 0.5);
+    assert_eq!([0, 1].map(|i| seen.now[i][1][1]), [0.5, 0.5]);
     Ok(())
 }
 #[test]
