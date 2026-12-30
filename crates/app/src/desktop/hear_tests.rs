@@ -1917,9 +1917,12 @@ fn a_stop_that_the_output_never_answers_ends_where_it_got() -> Result<()> {
     }
     Ok(())
 }
-#[test]
-fn a_block_that_plays_into_a_pause_takes_the_insertion_point_along() -> Result<()> {
+/// Paused before the end of a loop, with a block that has played past it since.
+/// No frame of the window has seen that yet.
+fn paused_late() -> Result<(Room, u64)> {
     let mut room = Room::new()?;
+    room.press(1, arm::Press::Record);
+    room.step(2);
     room.studio.cycle.recall(Some(20_000..30_000));
     room.studio.span = Some(tools::Span::over(1..=1, &(20_000..20_000)));
     room.studio.run(Action::Seek(20_000))?;
@@ -1934,11 +1937,40 @@ fn a_block_that_plays_into_a_pause_takes_the_insertion_point_along() -> Result<(
     ctrl.command.store(0, SeqCst);
     room.stall(1);
     ctrl.command.store(PAUSE, SeqCst);
-    room.step(2);
-    let at = room.studio.cursor;
-    assert!(room.studio.paused && at < 21_000, "{at}");
+    room.stall(2);
+    let at = ctrl.cursor();
+    assert!(room.studio.cursor > 29_000 && at < 21_000, "{at}");
+    Ok((room, at))
+}
+#[test]
+fn a_block_that_plays_into_a_pause_takes_the_insertion_point_along() -> Result<()> {
+    let (mut room, at) = paused_late()?;
+    room.studio.poll_playback(&room.ctx);
+    assert!(room.studio.paused && room.studio.cursor == at);
     assert_eq!(room.studio.span.as_ref().unwrap().range(), at..at);
     Ok(())
+}
+#[test]
+fn a_take_right_after_a_pause_begins_where_that_is() -> Result<()> {
+    let (mut room, at) = paused_late()?;
+    room.studio.tape.ready = true;
+    room.play()?;
+    assert!(room.studio.tape.live.is_some());
+    assert_eq!(room.studio.began, Some(at));
+    // A wait for a note.
+    let (mut room, at) = paused_late()?;
+    room.studio.tape.ready = true;
+    room.studio.tape.wait.on = true;
+    room.studio.inputs.pretend("Keys");
+    room.play()?;
+    assert!(room.studio.waiting());
+    assert_eq!(room.studio.place().0, at);
+    // The recorder of loop passes takes no action to begin.
+    let (mut room, at) = paused_late()?;
+    room.studio.or_pause(|s| {
+        assert_eq!(s.cursor, at);
+        Ok(())
+    })
 }
 #[test]
 fn a_late_answer_to_a_stop_moves_nothing_done_since() -> Result<()> {
