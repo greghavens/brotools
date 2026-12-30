@@ -1461,3 +1461,60 @@ fn moves_at_the_last_frames_there_are_fail_or_fit() -> Result<()> {
     assert_eq!(far.level_at(0), 0.);
     Ok(())
 }
+#[test]
+fn a_bus_that_live_inputs_play_changes_without_a_jump_after_the_end() -> Result<()> {
+    let (_dir, path, mut doc) = steady(1);
+    let mut bus = Track::blank("Bus");
+    bus.routing.auxiliary = true;
+    bus.pan = Some(pan(0., None));
+    bus.pan_points = pinned(-1.).into();
+    doc.tracks.push(bus);
+    doc.tracks[0].mute = true;
+    let mut feed = crate::routing::Feed::new(2, &BTreeSet::from([1]), 60);
+    feed.part(1, 0, 60).unwrap().fill([0.5; 2]);
+    let full = 0.5;
+    for (left, gain) in [(1., 1.), (-1., 0.25)] {
+        let mut player = doc.metered(&path, &mut MediaPool::default())?;
+        player.enable_monitoring();
+        player.expect_curves()?;
+        let level = |gain| GainPoint {
+            frame: 0,
+            gain,
+            step: false,
+        };
+        let change = |player: &crate::Player, left: f32, gain: f32| {
+            let own = doc.tracks[0].gain_points.clone();
+            let all = crate::Curves::new(vec![own, vec![level(gain)].into()]);
+            all.pans(&player.delays(), [(1, &pinned(left)[..], 0.)])
+        };
+        player.seek(player.end() - 600);
+        player.play();
+        let mut block = [[0.; 2]; 60];
+        while !player.finished() {
+            player.render_with(&mut block, &[&feed]);
+        }
+        player.render_with(&mut block, &[&feed]);
+        assert!(near(block[59], [full, 0.], 1e-5), "{:?}", block[59]);
+        assert!(player.turn_over(&mut change(&player, left, gain)?));
+        let mut last = block[59];
+        for _ in 0..5 {
+            player.render_with(&mut block, &[&feed]);
+            for x in block {
+                assert!(near(x, last, full / 100.), "{left} {gain} {last:?} {x:?}");
+                last = x;
+            }
+        }
+        let goal = if left > 0. {
+            [0., full]
+        } else {
+            [full * gain, 0.]
+        };
+        assert!(near(last, goal, 1e-5), "{last:?}");
+        // Once the inputs are gone, nothing is left to fade from.
+        player.render(&mut block);
+        assert!(player.turn_over(&mut change(&player, -1., 1.)?));
+        player.render_with(&mut block, &[&feed]);
+        assert!(near(block[0], [full, 0.], 1e-5), "{:?}", block[0]);
+    }
+    Ok(())
+}
