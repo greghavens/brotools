@@ -493,10 +493,6 @@ impl Stage {
             meddle();
         }
         let count = out.len() / self.channels;
-        if let Some(voice) = &mut self.voice {
-            let at = self.now.as_ref().map(|p| p.player.position());
-            self.hands.play(voice.set, &mut voice.strips, at, count);
-        }
         for p in [&mut self.now, &mut self.leaving].into_iter().flatten() {
             let line = &self.line;
             let settled = || seen.is_some_and(|s| line.settled(s));
@@ -514,6 +510,11 @@ impl Stage {
                     p.begin_if(count, time, now, settled, None);
                 }
             }
+        }
+        // A jump has been made by now, so notes go by where this block plays.
+        if let Some(voice) = &mut self.voice {
+            let at = self.now.as_ref().map(|p| p.player.position());
+            self.hands.play(voice.set, &mut voice.strips, at, count);
         }
         if let Some(heard) = &mut self.heard {
             heard.begin(count);
