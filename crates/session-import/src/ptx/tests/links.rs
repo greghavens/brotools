@@ -270,7 +270,7 @@ fn a_track_that_lost_its_place_is_not_a_new_one_of_that_name() {
     let mut now = before.clone();
     let hall = now.tracks.iter_mut().find(|t| t.name == "Hall").unwrap();
     hall.origin = None;
-    let lost = save::unwritten(&now, &read, &before);
+    let lost = save::unwritten(&now, &read, &before, &Default::default());
     let lost = lost.iter().map(|l| l.to_string()).collect::<Vec<_>>();
     assert_eq!(lost, ["Hall: new track", "Hall: removed track"]);
 }
