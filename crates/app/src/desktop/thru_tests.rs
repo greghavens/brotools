@@ -1,6 +1,6 @@
 //! Keyboards that are heard while they are played, on the simulated devices.
 use super::*;
-use brotools_engine::midi_heard::Listen;
+use brotools_engine::{midi, midi_heard::Listen};
 
 /// Blocks in which any note has faded, once it was let go.
 const FADED: usize = 100;
@@ -420,5 +420,172 @@ fn a_held_note_goes_on_while_a_send_is_turned() -> Result<()> {
         assert_eq!(studio.tape.live.is_some(), name == "recording", "{name}");
         assert_eq!(studio.playback.is_none(), name == "stopped", "{name}");
     }
+    Ok(())
+}
+/// Input Monitor of a track that is not armed.
+fn monitored() -> Result<Keys> {
+    let mut keys = Keys::new()?;
+    keys.room.press(keys.synth, arm::Press::Record);
+    keys.room.studio.choose(BTreeSet::new());
+    keys.room.step(4);
+    keys.play([0x90, 60, 100]);
+    assert!(!keys.sounds());
+    Ok(keys)
+}
+#[test]
+fn a_monitored_track_is_heard_without_being_armed() -> Result<()> {
+    let mut keys = monitored()?;
+    let before = keys.room.studio.doc.clone();
+    let lamp = |k: &Keys| {
+        let l = k.room.studio.arm.lamp(k.synth, None);
+        (l.on, l.input)
+    };
+    keys.room.press(keys.synth, arm::Press::Input);
+    keys.room.step(4);
+    assert_eq!(lamp(&keys), (false, true));
+    assert_eq!(keys.room.studio.arm.any(), [false, true]);
+    // It is no track in Input Only, which would not play its recording.
+    assert!(keys.room.studio.arm.only().is_empty());
+    keys.play([0x90, 60, 100]);
+    assert!(keys.sounds() && !keys.silent());
+    // MIDI Thru is the switch for all that is heard live.
+    keys.room.studio.inputs.thru_off = true;
+    assert!(keys.silent());
+    keys.room.studio.inputs.thru_off = false;
+    keys.room.step(4);
+    keys.play([0x90, 60, 100]);
+    assert!(keys.sounds());
+    // Switched off with the key down, no note is left.
+    keys.room.press(keys.synth, arm::Press::Input);
+    assert!(keys.silent());
+    keys.play([0x90, 60, 100]);
+    assert!(!keys.sounds());
+    assert_eq!(lamp(&keys), (false, false));
+    // None of it is part of the session, so Save has nothing to write.
+    assert_eq!(keys.room.studio.doc, before);
+    Ok(())
+}
+#[test]
+fn armed_and_monitored_is_heard_once() -> Result<()> {
+    let level = |arm: bool, monitor: bool, follow: bool| -> Result<Vec<f32>> {
+        let mut keys = monitored()?;
+        if arm {
+            keys.room.press(keys.synth, arm::Press::Record);
+        }
+        if monitor {
+            keys.room.press(keys.synth, arm::Press::Input);
+        }
+        keys.room.studio.inputs.follow = follow;
+        keys.room.studio.choose([keys.synth].into());
+        keys.room.step(4);
+        let heard = keys.room.studio.thru_tracks();
+        assert_eq!(heard.len(), 1, "{arm} {monitor} {follow}");
+        keys.play([0x90, 60, 100]);
+        Ok(keys.room.step(FADED))
+    };
+    let once = level(true, false, false)?;
+    assert!(once.iter().any(|x| *x != 0.));
+    for (arm, monitor, follow) in [
+        (false, true, false),
+        (true, true, false),
+        (false, false, true),
+        (true, true, true),
+    ] {
+        assert_eq!(
+            level(arm, monitor, follow)?,
+            once,
+            "{arm} {monitor} {follow}"
+        );
+    }
+    Ok(())
+}
+#[test]
+fn monitoring_follows_the_selected_track() -> Result<()> {
+    let mut keys = monitored()?;
+    let first = keys.synth;
+    let second = instrument(&mut keys.room, 480)?;
+    keys.room.studio.doc.as_mut().unwrap().tracks[second].name = "Second".into();
+    keys.room.studio.ears.stale();
+    let heard = |k: &Keys| {
+        let all = k.room.studio.thru_tracks();
+        all.into_iter().map(|t| t.0).collect::<Vec<_>>()
+    };
+    let choose = |k: &mut Keys, tracks: &[usize]| {
+        k.room.studio.choose(tracks.iter().copied().collect());
+        k.room.step(4);
+    };
+    // It is off at first.
+    choose(&mut keys, &[first]);
+    assert!(heard(&keys).is_empty());
+    keys.room.studio.inputs.follow = true;
+    keys.room.step(4);
+    assert_eq!(heard(&keys), [first]);
+    // The topmost track of notes counts, whatever else is selected.
+    choose(&mut keys, &[0, first, second]);
+    assert_eq!(heard(&keys), [first]);
+    choose(&mut keys, &[0]);
+    assert!(heard(&keys).is_empty());
+    // Its keyboard and channel are those of the track.
+    for t in [first, second] {
+        let doc = keys.room.studio.doc.as_mut().unwrap();
+        doc.tracks[t].props.listen.channel = Some((t - first) as u8);
+    }
+    choose(&mut keys, &[first]);
+    keys.play([0x90, 60, 100]);
+    assert!(keys.sounds() && !keys.silent());
+    // The key is still down, and the other track does not take it over.
+    choose(&mut keys, &[second]);
+    assert_eq!(heard(&keys), [second]);
+    assert!(keys.silent());
+    keys.play([0x80, 60, 0]);
+    keys.play([0x91, 60, 100]);
+    assert!(keys.sounds() && !keys.silent());
+    choose(&mut keys, &[]);
+    assert!(keys.silent());
+    // What was switched on by hand stays, wherever the selection goes.
+    keys.room.press(first, arm::Press::Input);
+    choose(&mut keys, &[second]);
+    assert_eq!(heard(&keys), [first, second]);
+    // Step Input has the keyboard for itself while its page is there.
+    keys.room.studio.editing.steps.pretend_shown(true);
+    assert_eq!(heard(&keys), [first]);
+    keys.room.studio.editing.steps.pretend_shown(false);
+    assert_eq!(heard(&keys), [first, second]);
+    // One that cannot play is passed over.
+    let doc = keys.room.studio.doc.as_mut().unwrap();
+    doc.tracks[second].props.inactive = true;
+    assert_eq!(heard(&keys), [first]);
+    Ok(())
+}
+#[test]
+fn a_monitored_track_goes_on_playing_its_notes() -> Result<()> {
+    let run = |monitor: bool, live: bool| -> Result<Vec<f32>> {
+        let mut keys = monitored()?;
+        let doc = keys.room.studio.doc.as_mut().unwrap();
+        let new = midi::NoteEdit {
+            channel: 0,
+            key: 64,
+            velocity: 100,
+            tick: 0,
+            length: 4 * 480,
+        };
+        midi_edit::write(doc, vec![(keys.synth, (None, Some(new)))])?;
+        doc.minimum_frames = Some(4 * u64::from(RATE));
+        if monitor {
+            keys.room.press(keys.synth, arm::Press::Input);
+        }
+        keys.room.studio.selection = None;
+        keys.room.step(4);
+        keys.room.play()?;
+        keys.room.step(20);
+        if live {
+            keys.play([0x90, 72, 100]);
+        }
+        Ok(keys.room.step(FADED))
+    };
+    let alone = run(false, false)?;
+    assert!(alone.iter().any(|x| *x != 0.));
+    assert_eq!(run(true, false)?, alone);
+    assert_ne!(run(true, true)?, alone);
     Ok(())
 }
