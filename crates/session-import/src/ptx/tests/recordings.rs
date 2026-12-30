@@ -434,6 +434,11 @@ impl Song {
         let out = self.original.rewrite(&self.now).unwrap();
         (out.bytes, out.missing)
     }
+    /// Puts what can be written in place of the file, as the app does.
+    pub(super) fn replace(&mut self) {
+        let out = self.original.rewrite(&self.now).unwrap();
+        self.original.replace(out).unwrap();
+    }
     /// Saves everything and has the separate reading confirm it.
     pub(super) fn kept(&self) -> Vec<u8> {
         let (saved, lost) = self.save();
