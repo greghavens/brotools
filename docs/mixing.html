@@ -83,12 +83,21 @@
 <h2 id="fit-more-strips">Fit more strips on the screen</h2>
 <p>Choose <strong>View → Narrow Mix</strong> or press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>M</kbd> for slim strips. <strong>View → Mix Window Views</strong> shows or hides inserts, sends, I/O, and the meters and faders.</p>
 <h2 id="route-a-mix">Route a mix</h2>
-<p>Open a project and press <kbd>R</kbd> or choose <strong>Routing</strong>.</p>
+<p>Open a project and press <kbd>R</kbd>, or choose <strong>Setup → I/O</strong> and its <strong>Bus</strong> page.</p>
 <figure class="shot"><img src="img/routing-1800.webp" srcset="img/routing-900.webp 900w, img/routing-1800.webp 1800w" sizes="(max-width: 860px) 92vw, 720px" width="1942" height="1574" alt="The routing window with vocal sends to reverb and echo, and the drums feeding a drum bus." loading="lazy"></figure>
 <p>Name a bus and choose <strong>+ Auxiliary</strong>. Use each strip's Output to feed the bus or Master. Use <strong>+ Send</strong> for a parallel path.</p>
 <p>Set its linear gain above zero to hear it. Pre sends bypass the source fader, balance and automation. Mute silences the output and the post sends. Pre sends go on when their track is muted or another one is soloed, so a headphone mix keeps playing.</p>
 <p>Apply to stop playback and commit the graph as one undo step. Control the auxiliary level, pan and automation in its timeline lane.</p>
 <p>Source solo preserves the auxiliary path. Solo is monitor-only. Disconnect a bus before removing it.</p>
+<h2 id="headphone-mixes">Give musicians their own headphone mix</h2>
+<p>An interface with more than two outputs can play a separate mix on each pair, such as one for every musician's headphones.</p>
+<ol>
+  <li>Choose <strong>Setup → I/O</strong>. On the <strong>Output</strong> page, click <strong>New Path</strong> and type a name, such as the singer's.</li>
+  <li>Click the grid at the channel its left side goes to. Choose <strong>Mono</strong> for a path with one channel.</li>
+  <li>Click <strong>Apply</strong>. Then choose the path under <strong>output</strong> in a send of each track, and tick <strong>Pre-fader</strong> so that your own mix leaves the headphones alone.</li>
+</ol>
+<p>A track can play into such an output directly too: click its Output and choose the path. <strong>Default</strong> makes a stereo path for every other pair of the interface. <strong>Delete Path</strong> removes the path you touched last. Sends to it go with it, and tracks that played into it go to Master.</p>
+<p>The channels of Master are chosen in <strong>Setup → Playback Engine</strong>.</p>
 <h2 id="freeze-commit-and-bounce">Freeze, commit and bounce tracks</h2>
 <p>Click the snowflake on a track to <strong>freeze</strong> it. Its clips, notes and plug-ins are rendered into a new file that plays in their place, so the plug-ins take no more processing power. The fader, pan, mute, sends and automation stay live. Click again to bring everything back as it was.</p>
 <ul>
