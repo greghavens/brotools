@@ -1,5 +1,5 @@
 //! Track-relative gain applied at absolute session frames.
-use super::{Frame, Pan, Result, plugins::Pad};
+use super::{Frame, Pan, Result, Send, plugins::Pad};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -520,6 +520,8 @@ pub(super) struct Turn {
     pub curves: Vec<Points>,
     /// The same for the pans of these strips.
     pub paths: Vec<(usize, Lane)>,
+    /// The levels and the pans of these sends.
+    pub sends: Vec<(usize, [Lane; 2])>,
 }
 /// By how many frames each strip of a player trails the timeline, and each strip
 /// of what plays into its key inputs.
@@ -529,12 +531,24 @@ pub struct Delays {
     pub(super) keys: Option<Vec<usize>>,
     /// Which strips have a pan of their own, and whether with two sides.
     pub(super) sides: Vec<Option<bool>>,
+    /// The same for its sends, and those of what plays into its key inputs.
+    pub(super) sends: [Vec<Tail>; 2],
+}
+/// A send of a player.
+#[derive(Clone, Copy)]
+pub(super) struct Tail {
+    pub number: usize,
+    /// By how many frames its level and its pan trail the timeline.
+    pub late: [usize; 2],
+    /// Whether it has a pan of its own, and whether with two sides.
+    pub wide: Option<bool>,
 }
 impl Curves {
     pub fn new(all: Vec<Points>) -> Self {
         let turn = |curves| Turn {
             curves,
             paths: vec![],
+            sends: vec![],
         };
         Self {
             own: turn(all.clone()),
@@ -575,6 +589,45 @@ impl Curves {
             self.own.paths.push(delayed(&delays.own));
             if let Some(late) = &delays.keys {
                 self.keys.paths.push(delayed(late));
+            }
+        }
+        Ok(self)
+    }
+    /// Has these sends move by the points they have here too, together with the
+    /// levels and places that the mixer has for them by then. They go by their
+    /// number among all sends of the session.
+    pub fn sends<'a>(
+        mut self,
+        delays: &Delays,
+        all: impl IntoIterator<Item = (usize, &'a Send)>,
+    ) -> Result<Self> {
+        let mut lanes = Lanes::default();
+        for (number, send) in all {
+            if self.own.sends.iter().any(|s| s.0 == number) {
+                return Err("a send changes twice at once".into());
+            }
+            let tails = delays.sends.each_ref();
+            let tails = tails.map(|all| all.iter().find(|t| t.number == number));
+            if tails[0].is_none() {
+                return Err("there is no such send".into());
+            }
+            if tails.iter().flatten().any(|t| {
+                t.wide != send.pan.map(|p| p.right.is_some())
+                    || !valid(&send.gain_points, MAX_GAIN)
+                    || !valid_pans(&send.pan_points, send.pan)
+            }) {
+                return Err("this automation does not fit its send".into());
+            }
+            let center = send.pan.map_or(0., |p| p.center);
+            for (turn, tail) in [&mut self.own, &mut self.keys].into_iter().zip(tails) {
+                let Some(tail) = tail else { continue };
+                let mut made = [
+                    lanes.gain(send.curve())?,
+                    lanes.pan(&send.pan_points, center)?,
+                ];
+                let late = made.iter_mut().zip(tail.late);
+                late.for_each(|(lane, late)| lane.delay(late));
+                turn.sends.push((number, made));
             }
         }
         Ok(self)
