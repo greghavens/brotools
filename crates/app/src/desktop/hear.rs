@@ -22,6 +22,17 @@ pub(super) struct Route {
     pub block: Option<u32>,
     pub pick: Option<audio_io::Pick>,
     pub rate: u32,
+    /// The channels of outputs beside the master.
+    pub reach: BTreeSet<u16>,
+}
+impl Route {
+    /// Whether an output that was opened for this will do for the other. More
+    /// channels than it needs do no harm.
+    fn serves(&self, other: &Self) -> bool {
+        let mut own = self.clone();
+        own.reach.clone_from(&other.reach);
+        own == *other && other.reach.is_subset(&self.reach)
+    }
 }
 /// What the input was opened for.
 #[derive(Clone, PartialEq)]
@@ -345,7 +356,13 @@ impl Ears {
     }
     #[cfg(not(test))]
     fn output(&self, route: &Route) -> Result<Out> {
-        Out::open(route.device.as_deref(), route.rate, route.block, route.pick)
+        Out::open(
+            route.device.as_deref(),
+            route.rate,
+            route.block,
+            route.pick,
+            &route.reach,
+        )
     }
     #[cfg(not(test))]
     fn input(&self, want: &Want, list: &[Inputs], out: &mut Out) -> Result<Ear> {
@@ -417,6 +434,13 @@ fn missing(doc: &Session, tracks: &[usize], io: &audio_io::Setup) -> String {
 fn unmixed(e: &dyn std::error::Error) -> String {
     format!("Error · inputs are not heard as they are mixed: {e}")
 }
+/// The channels that it plays on.
+fn spot(o: &brotools_engine::HardwareOutput) -> audio_io::Pick {
+    audio_io::Pick {
+        first: o.first,
+        stereo: o.stereo,
+    }
+}
 impl Studio {
     fn route(&self, rate: u32) -> Route {
         Route {
@@ -424,6 +448,12 @@ impl Studio {
             block: self.io.block,
             pick: self.io.output_pick,
             rate,
+            reach: self
+                .doc
+                .iter()
+                .flat_map(|d| &d.outputs)
+                .map(|o| spot(o).last())
+                .collect(),
         }
     }
     fn want(&self, rate: u32) -> Want {
@@ -571,7 +601,7 @@ impl Studio {
     /// The output as now set up. One that is open already stays as it is.
     pub(super) fn open_out(&mut self, rate: u32) -> Result<&mut Out> {
         let route = self.route(rate);
-        let fits = |o: &(Route, Out)| o.0 == route && !o.1.failed();
+        let fits = |o: &(Route, Out)| o.0.serves(&route) && !o.1.failed();
         if !self.ears.out.as_ref().is_some_and(fits) {
             // A device may allow one output stream only.
             self.retiring = None;
@@ -579,6 +609,21 @@ impl Studio {
             let out = self.ears.output(&route);
             let mut out = out.map_err(|e| format!("{}: {e}", self.io.called(false)))?;
             self.inputs.thru.connect(out.wire.take());
+            let lost =
+                |o: &&brotools_engine::HardwareOutput| usize::from(spot(o).last()) >= out.channels;
+            let lost = self.doc.iter().flat_map(|d| &d.outputs).filter(lost);
+            let device = self.io.called(false);
+            let lost = lost.map(|o| {
+                format!(
+                    "{} is not heard: {device} has no output {}",
+                    o.name,
+                    spot(o)
+                )
+            });
+            let lost = lost.collect::<Vec<_>>();
+            if !lost.is_empty() {
+                self.status = format!("Error · {}", lost.join(" · "));
+            }
             self.ears.out = Some((route, out));
         }
         Ok(&mut self.ears.out.as_mut().ok_or("no output")?.1)
@@ -871,7 +916,7 @@ impl Studio {
             let (name, chosen) = match (lost[1], &self.ears.out, &self.ears.ear) {
                 (true, Some((route, _)), _) => {
                     let name = self.io.label(route.device.as_deref(), false);
-                    (name, *route == now.route)
+                    (name, route.serves(&now.route))
                 }
                 (_, _, Some((want, _))) => {
                     let name = self.io.label(want.device.as_deref(), true);
@@ -887,7 +932,11 @@ impl Studio {
             return false;
         }
         let plays = self.playback.is_some();
-        let moved = self.ears.out.as_ref().is_some_and(|o| o.0 != now.route);
+        let moved = self
+            .ears
+            .out
+            .as_ref()
+            .is_some_and(|o| !o.0.serves(&now.route));
         if moved && !plays {
             if self.retiring.is_some() {
                 return false;
