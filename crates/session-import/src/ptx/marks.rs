@@ -136,6 +136,8 @@ pub(super) fn owners(c: &Container) -> Result<BTreeSet<Id>> {
             0x1059 => owners.push(block),
             // What looks like blocks in there is data of a plug-in.
             0x1038 => continue,
+            // Neither this nor what looks for other kinds after it would see the rest.
+            _ if block.cut => return Err(unknown()),
             _ => {}
         }
         // Only a path right in the list at the top is one of these.
