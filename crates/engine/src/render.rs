@@ -103,7 +103,7 @@ const QUIET: f32 = 6.309_573e-8;
 /// An echo may take this long to come back, in seconds.
 const HOLD: u64 = 60;
 /// Frames in one stereo float file, at most.
-const LONGEST: u64 = (u32::MAX as u64 - 128) / 8;
+pub(super) const LONGEST: u64 = (u32::MAX as u64 - 128) / 8;
 
 /// A stereo float file in the making, and what the timeline shows of it.
 pub(super) struct Piece {
@@ -568,6 +568,8 @@ pub(super) enum Mode {
     Left,
     Right,
     Sum,
+    /// What an output with one channel plays.
+    Mean,
 }
 /// Size of the samples in a file.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -656,11 +658,53 @@ impl Piece {
                 Mode::Right => put(right)?,
                 // Both sides at -3 dB reach full scale together.
                 Mode::Sum => put((left + right) * std::f32::consts::FRAC_1_SQRT_2)?,
+                Mode::Mean => put((left + right) * 0.5)?,
             }
         }
         writer.finalize()?;
         Ok(file)
     }
+}
+
+/// The files that a bounce under this name may write: all of it, or its sides. None of
+/// them is there yet.
+pub(super) fn claim(folder: &Path, name: &str, reserved: &Reserved) -> Result<[PathBuf; 3]> {
+    let paths = [".wav", ".L.wav", ".R.wav"].map(|end| folder.join(format!("{name}{end}")));
+    if let Some(path) = paths.iter().find(|p| p.symlink_metadata().is_ok()) {
+        return Err(format!("{} already exists", path.display()).into());
+    }
+    let needed = |p: &&PathBuf| reserved.contains(&editor::whole(p));
+    if let Some(path) = paths.iter().find(needed) {
+        return Err(format!("{} is still needed by this session", path.display()).into());
+    }
+    Ok(paths)
+}
+/// A name that a user chose for files.
+pub(super) fn base(name: &str) -> Result<&str> {
+    let base = name.trim();
+    let odd = |c: char| c.is_control() || r#"\/:*?"<>|"#.contains(c);
+    if base.is_empty() || base.starts_with('.') || base.contains(odd) {
+        return Err("this name cannot be used for a file".into());
+    }
+    Ok(base)
+}
+/// Put finished files in their places, all of them or none.
+pub(super) fn publish_all(
+    ready: Vec<(tempfile::NamedTempFile, PathBuf)>,
+    watch: &Watch,
+) -> Result<Vec<NewFile>> {
+    let mut files = Vec::new();
+    for (file, path) in ready {
+        let made = watch.go_on().and_then(|()| {
+            let made = NewFile::publish(file, path.clone());
+            Ok(made.map_err(|e| format!("{}: {}", path.display(), e.error))?)
+        });
+        match made {
+            Ok(made) => files.push(made),
+            Err(e) => return Err(discard(&files, e)),
+        }
+    }
+    Ok(files)
 }
 
 /// Characters every system takes in a file name.
