@@ -2,9 +2,7 @@
 use super::super::{
     Before, Earlier,
     clips::Book,
-    document,
-    gain::Levels,
-    local_audio, recordings as writer,
+    document, local_audio, recordings as writer,
     tree::{self, Node, Part},
 };
 use super::*;
@@ -424,14 +422,6 @@ impl Song {
             now: opened.session,
             original: opened.original.unwrap(),
         }
-    }
-    /// Opens another file in its place.
-    pub(super) fn reopen(&mut self, raw: Vec<u8>) {
-        let path = self.dir.path().join("Song/Song.ptx");
-        fs::write(&path, &raw).unwrap();
-        let opened = open(&path, &Choices::default()).unwrap();
-        (self.raw, self.now) = (raw, opened.session);
-        self.original = opened.original.unwrap();
     }
     pub(super) fn file(&self, name: &str) -> std::path::PathBuf {
         self.dir.path().join("Song/Audio Files").join(name)
@@ -1077,13 +1067,7 @@ fn absolute_paths_lead_to_the_same_recordings() {
 fn fades_are_paid_for_before_they_are_made() {
     let raw = document(&blocks(0), 0xc5);
     let doc = Document::decode(&raw).unwrap();
-    let mut book = Book::new(
-        &doc,
-        Levels::new(&doc, std::iter::empty()),
-        vec![],
-        3,
-        1_000,
-    );
+    let mut book = Book::new(&doc, &[], vec![], 3, 1_000);
     let made = (0..10).map_while(|_| book.fade(document::FadeKind::In, 0, 10));
     assert_eq!(made.collect::<Vec<_>>(), [3, 4, 5]);
 }
