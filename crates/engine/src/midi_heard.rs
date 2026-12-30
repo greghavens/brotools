@@ -368,7 +368,6 @@ pub fn passes(
 ) -> Result<Vec<Round>> {
     cut(take, from, passes, bar, clock, MOST)
 }
-/// `most` limits what is held at the starts of all passes together.
 fn cut(
     take: &[Played],
     from: &Listen,
@@ -377,6 +376,34 @@ fn cut(
     clock: impl Fn(Instant) -> Option<i64>,
     most: usize,
 ) -> Result<Vec<Round>> {
+    let mut rounds = Vec::with_capacity(passes.len());
+    let all = passes.iter().cloned();
+    each(take, from, all, bar, clock, most, |_, round| {
+        rounds.push(round)
+    })?;
+    Ok(rounds)
+}
+/// The same one by one, as a short loop can go round very often.
+pub fn each_pass(
+    take: &[Played],
+    from: &Listen,
+    passes: impl IntoIterator<Item = Pass>,
+    bar: u64,
+    clock: impl Fn(Instant) -> Option<i64>,
+    give: impl FnMut(&Pass, Round),
+) -> Result<()> {
+    each(take, from, passes, bar, clock, MOST, give)
+}
+/// `most` limits what is held at the starts of all passes together.
+fn each(
+    take: &[Played],
+    from: &Listen,
+    passes: impl IntoIterator<Item = Pass>,
+    bar: u64,
+    clock: impl Fn(Instant) -> Option<i64>,
+    most: usize,
+    mut give: impl FnMut(&Pass, Round),
+) -> Result<()> {
     let all = take.iter().filter(|p| from.takes(p));
     let all = all.map(|p| Some((clock(p.at)?, p)));
     let all = all.collect::<Option<Vec<_>>>();
@@ -384,7 +411,6 @@ fn cut(
     all.sort_by_key(|p| p.0);
     let mut all = all.into_iter().peekable();
     let mut hands = Hands::default();
-    let mut rounds = Vec::with_capacity(passes.len());
     let (mut last, mut held) = (None, 0);
     // Expression is a volume, and only followed for the sake of resets.
     let expression = |d: &&Down<i64>| d.bytes[0] >> 4 == 0xb && d.bytes[1] == 11;
@@ -438,13 +464,15 @@ fn cut(
             hands.play(&p.port, at, p.bytes, say);
         }
         last = Some(pass.end());
-        rounds.push(Round {
+        let round = Round {
             range: pass.range.clone(),
             played,
             left_out,
-        });
+            gone: vec![],
+        };
+        give(&pass, round);
     }
-    Ok(rounds)
+    Ok(())
 }
 
 #[cfg(test)]
