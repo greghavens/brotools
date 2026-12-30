@@ -58,46 +58,80 @@ fn value(r: &mut Cursor) -> Result<f32> {
 fn gain(db: f64) -> f32 {
     (10f64.powf(db / 20.) as f32).min(MAX_CLIP_GAIN)
 }
+/// A place in the recording, with the decibels up to it and from it on.
+type Knot = (u64, f64, f64);
+/// How many pieces a ramp to the next place takes, and whether a point has to
+/// keep it up to the sample ahead of a jump there.
+fn pieces(from: Knot, to: Knot) -> (u64, bool) {
+    let span = to.0 - from.0;
+    let change = (to.1 - from.2).abs() / PIECE;
+    // Whole samples, so that no piece is longer than it may be.
+    let most = (span as f64 / change).min(span as f64) as u64;
+    let pieces = match change > 0. {
+        true => span.div_ceil(most.max(1)).max(1),
+        false => 1,
+    };
+    let last = from.0 + span * (pieces - 1) / pieces;
+    (pieces, to.1 != to.2 && last + 1 < to.0)
+}
 impl Level {
+    /// Of more values at one place the first counts ahead of it, the last after.
+    fn knots(&self) -> impl Iterator<Item = Knot> {
+        let same = |a: &(u64, f32), b: &(u64, f32)| a.0 == b.0;
+        let ends = |all: &[(u64, f32)]| (all[0].0, all[0].1, all[all.len() - 1].1);
+        let all = self.0.chunk_by(same).map(ends);
+        all.map(|(at, a, b)| (at, a.into(), b.into()))
+    }
+    fn is_flat(&self) -> bool {
+        self.0.iter().all(|p| p.1 == self.0[0].1)
+    }
+    /// How many points the engine needs for it.
+    pub fn points(&self) -> u64 {
+        if self.is_flat() {
+            return 0;
+        }
+        let mut last = None;
+        let count = |knot: Knot| match last.replace(knot) {
+            None => 1 + u64::from(knot.1 != knot.2 && knot.0 > 0),
+            Some(from) => {
+                let (pieces, keep) = pieces(from, knot);
+                pieces + u64::from(keep)
+            }
+        };
+        self.knots().map(count).sum()
+    }
     /// What the engine plays. It goes straight in level from point to point, so
     /// ramps get more points than the session has.
-    /// None if it takes more points than are left.
-    pub fn heard(&self, left: usize) -> Option<Heard> {
-        let first = self.0[0].1;
-        if self.0.iter().all(|p| p.1 == first) {
-            return Some((gain(first.into()), Arc::default()));
+    pub fn heard(&self) -> Heard {
+        if self.is_flat() {
+            return (gain(self.0[0].1.into()), Arc::default());
         }
         let mut out = Vec::<GainPoint>::new();
-        let mut last = self.0[0];
-        for (n, &(at, db)) in self.0.iter().enumerate() {
-            let (from, to) = (f64::from(last.1), f64::from(db));
-            let span = at - last.0;
-            let pieces = match n {
-                0 => 1,
-                _ => (((to - from).abs() / PIECE).ceil().max(1.) as u64).min(span),
-            };
-            if out.len() + pieces as usize > left {
-                return None;
+        let mut last = None;
+        for to in self.knots() {
+            match last.replace(to) {
+                None if to.1 != to.2 && to.0 > 0 => out.push(point(to.0 - 1, to.1)),
+                None => {}
+                Some(from) => {
+                    let span = to.0 - from.0;
+                    let on = |frame: u64| {
+                        let part = (frame - from.0) as f64 / span as f64;
+                        point(frame, from.2 + (to.1 - from.2) * part)
+                    };
+                    let (pieces, keep) = pieces(from, to);
+                    out.extend((1..pieces).map(|n| on(from.0 + span * n / pieces)));
+                    out.extend(keep.then(|| on(to.0 - 1)));
+                }
             }
-            for piece in 1..pieces {
-                let frame = last.0 + span * piece / pieces;
-                let part = (frame - last.0) as f64 / span as f64;
-                out.push(point(frame, gain(from + (to - from) * part)));
-            }
-            // Of two values at one place the last one counts from there on.
-            if out.last().is_some_and(|p| p.frame == at) {
-                out.pop();
-            }
-            out.push(point(at, gain(to)));
-            last = (at, db);
+            out.push(point(to.0, to.2));
         }
-        Some((1., out.into()))
+        (1., out.into())
     }
 }
-fn point(frame: u64, gain: f32) -> GainPoint {
+fn point(frame: u64, db: f64) -> GainPoint {
     GainPoint {
         frame,
-        gain,
+        gain: gain(db),
         step: false,
     }
 }
