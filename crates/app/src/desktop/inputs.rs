@@ -37,6 +37,9 @@ pub(super) struct Inputs {
     asked: Option<Receiver<Names>>,
     /// Where the choice is kept.
     file: Option<PathBuf>,
+    /// Played on no keyboard at all.
+    #[cfg(test)]
+    pub fake: Vec<brotools_surface::keys::Message>,
 }
 impl Inputs {
     /// The names of the keyboards that are switched on.
@@ -46,6 +49,10 @@ impl Inputs {
     #[cfg(test)]
     pub fn pretend(&mut self, on: &str) {
         self.on = vec![on.into()];
+    }
+    #[cfg(test)]
+    pub fn unplug(&mut self) {
+        self.on.clear();
     }
     pub fn is_open(&self) -> bool {
         self.panel.is_some()
@@ -85,6 +92,10 @@ impl Inputs {
     }
     /// Takes what was played, so the keyboards never wait for a reader.
     pub fn hear(&mut self) -> Vec<brotools_surface::keys::Message> {
+        #[cfg(test)]
+        if !self.fake.is_empty() {
+            return std::mem::take(&mut self.fake);
+        }
         self.keys.as_ref().map(Keyboards::hear).unwrap_or_default()
     }
     fn look(&mut self, panel: &mut Panel, ctx: &egui::Context) {
