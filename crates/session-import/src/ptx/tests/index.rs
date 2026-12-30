@@ -94,8 +94,9 @@ fn marked(own: &[u8], count: usize, seed: u8) -> Vec<u8> {
         &[]
     };
     let first = [if long { 9 } else { 1 }];
-    // Real ones have numbers on both sides of zero there.
-    let signed = if long { -2i16 } else { 19 }.to_le_bytes();
+    // Real ones have a number below zero or past the last track there.
+    let signed = if long { -2 } else { 19.max(count as i16) };
+    let signed = signed.to_le_bytes();
     let fixed = [&[0xff; 4][..], &[0; 12], &[0xff; 4], &[0; 12], &signed].concat();
     [
         &ahead[..],

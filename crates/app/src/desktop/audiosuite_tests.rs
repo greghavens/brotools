@@ -435,3 +435,35 @@ fn every_plugin_has_a_category() {
         assert!(CATEGORIES.iter().any(|c| c.1 == s.family), "{}", s.id);
     }
 }
+#[test]
+fn a_space_that_is_held_down_counts_once() -> Result<()> {
+    let mut w = Rig::new("trim");
+    w.ctx.set_embed_viewports(false);
+    window::space_once(&w.ctx);
+    egui::Context::set_immediate_viewport_renderer(|ctx, window| {
+        let id = window.ids.this;
+        let mut input = egui::RawInput {
+            viewport_id: id,
+            events: vec![window::space_event()],
+            ..Default::default()
+        };
+        input.viewports.insert(id, Default::default());
+        let mut show = Some(window.viewport_ui_cb);
+        let _ = ctx.run(input, |ctx| {
+            if let Some(mut show) = show.take() {
+                show(ctx);
+            }
+        });
+    });
+    for n in 0..3 {
+        let mut act = None;
+        let mut own = w.studio.suites.open.remove(0);
+        let studio = &mut w.studio;
+        let _ = w.ctx.run(Default::default(), |ctx| {
+            studio.audiosuite_viewport(ctx, &mut own, true, &mut act);
+        });
+        w.studio.suites.open.insert(0, own);
+        assert_eq!(matches!(act, Some(Action::Play)), n == 0);
+    }
+    Ok(())
+}

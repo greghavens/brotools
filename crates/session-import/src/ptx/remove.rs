@@ -14,11 +14,12 @@ use super::{
     container::{Block, Container, unmask},
     desk,
     document::Document,
-    index,
+    index, marks,
     mixer::{Id, Kind, TAG},
     numbers::{Numbers, Of},
     order::{self, unknown, whole},
     save::{Home, Homes, Origin, origin},
+    seen,
 };
 use brotools_engine::{Result, Session};
 use std::collections::{BTreeMap, BTreeSet};
@@ -300,6 +301,16 @@ pub(super) fn with_ports(c: &Container) -> Result<BTreeSet<usize>> {
     let named = named.filter(|(_, strip)| order::has_port(c, strip, &ports));
     Ok(named.map(|(n, _)| n).collect())
 }
+/// Strips that own paths of the session. Those would be left without their track.
+pub(super) fn with_paths(c: &Container, doc: &Document) -> Result<BTreeSet<usize>> {
+    let owners = marks::owners(c)?;
+    let mixer = doc.mixer.as_ref().ok().and_then(|m| m.as_ref());
+    let strips = mixer.ok_or_else(unknown)?.strips.iter().enumerate();
+    Ok(strips
+        .filter(|(_, s)| owners.contains(&s.id))
+        .map(|(n, _)| n)
+        .collect())
+}
 /// Groups can lose tracks, but none was ever seen without any. Nor was one that had
 /// lost its VCA master.
 fn groups(c: &Container, doc: &Document, stay: &[bool], cuts: &mut Cuts) -> Result<()> {
@@ -374,7 +385,11 @@ fn possible(c: &Container, doc: &Document, missing: &[usize]) -> Result<BTreeSet
     let groups = order::linked_groups(c, doc)?;
     // A list that cannot be read could name any track.
     let ports = with_ports(c)?;
+    let paths = with_paths(c, doc)?;
     // No track ahead of such a row can go without another one in it.
+    if seen::unseen(c).is_some() {
+        return Err(unknown());
+    }
     let held = order::held_rows(c)?.last().copied();
     let mut whole = vec![false; count];
     missing.iter().for_each(|&n| whole[n] = true);
@@ -392,7 +407,7 @@ fn possible(c: &Container, doc: &Document, missing: &[usize]) -> Result<BTreeSet
             Kind::Instrument => midi && Some(n) != first,
             _ => true,
         };
-        whole[n] &= !several.contains(&n) && !ports.contains(&n);
+        whole[n] &= !several.contains(&n) && !ports.contains(&n) && !paths.contains(&n);
         whole[n] &= held.is_none_or(|last| n > last);
     }
     let ids = strips.iter().map(|s| s.id).collect::<Vec<_>>();
@@ -493,6 +508,13 @@ fn without(c: &Container, doc: &Document, gone: &BTreeSet<usize>) -> Result<Vec<
     };
     for (at, bytes) in numbers.renewed(left)? {
         cuts.put(at, &bytes);
+    }
+    for at in marks::places(c, ids.len())? {
+        let left = stay.iter().filter(|s| **s).count();
+        cuts.count(at - 4, stay.len(), left)?;
+        for (n, _) in stay.iter().enumerate().filter(|(_, stay)| !**stay) {
+            cuts.spans.insert(at + n, at + n + 1);
+        }
     }
     for (list, rows) in order::marks_and_layouts(c, ids.len())? {
         if rows.iter().any(|r| r.kind == order::LAYOUT) {
