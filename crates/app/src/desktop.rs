@@ -1684,10 +1684,21 @@ impl Studio {
             self.io.output_pick,
         )
     }
-    /// Whether a recording is kept from sounding by other than its own mute.
-    fn silent(&self, i: usize, t: &brotools_engine::Track) -> bool {
+    /// Whether the input of a track is heard in place of its recording.
+    fn replaced(&self, i: usize) -> bool {
         let live = self.tape.live.as_ref();
-        self.solo.hides(i, t) || self.arm.only().contains(&i) || live.is_some_and(|l| l.punched(i))
+        self.arm.only().contains(&i) || live.is_some_and(|l| l.punched(i))
+    }
+    /// The strips of a session as they are heard: under masters, folders, solos and
+    /// the input buttons.
+    fn levels(&self, doc: &Session) -> Result<Vec<brotools_engine::Track>> {
+        let mut levels = groups::levels(doc, &self.solo)?;
+        for (i, level) in levels.iter_mut().enumerate() {
+            if self.replaced(i) {
+                level.shut_off();
+            }
+        }
+        Ok(levels)
     }
     /// The session as the solo and input buttons leave it.
     fn player(&mut self, doc: &Session) -> Result<Player> {
@@ -1697,10 +1708,8 @@ impl Studio {
         self.riding.fresh(&*doc.heard()?, player.delays());
         self.meters.clear();
         let m = player.mixer();
-        for (i, t) in doc.tracks.iter().enumerate() {
-            if self.silent(i, t) {
-                m.mute(i);
-            }
+        for (i, level) in self.levels(doc)?.iter().enumerate() {
+            m.set(i, level);
         }
         Ok(player)
     }
