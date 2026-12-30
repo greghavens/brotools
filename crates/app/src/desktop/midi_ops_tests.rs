@@ -972,3 +972,90 @@ fn notes_that_could_not_be_pasted_are_not_cut() -> Result<()> {
     assert_eq!(w.studio.status, "Cut 4 notes");
     Ok(())
 }
+
+#[test]
+fn a_field_left_with_its_page_or_window_keeps_what_was_written() -> Result<()> {
+    // Another page, the window closed, and the key while it is written in.
+    for how in 0..3 {
+        let mut w = window()?;
+        mark(&mut w, 12_000..36_000, (2, 2));
+        w.studio.editing.midi_ops.settings.note = Some((1, Shape::Straight));
+        w.studio.open_midi_ops(Some(Page::Quantize));
+        w.studio.editing.midi_ops.settings.tuplet = (true, (3, 2));
+        w.frame(vec![]);
+        w.frame(vec![]);
+        let before = w.studio.doc.clone();
+        write(&mut w, 1, "many");
+        match how {
+            0 => w.studio.open_midi_ops(Some(Page::Transpose)),
+            1 => w.studio.editing.midi_ops.open = false,
+            _ => {}
+        }
+        if how < 2 {
+            w.frame(vec![]);
+            w.frame(vec![]);
+        }
+        w.studio.editing.midi_ops.now = true;
+        w.frame(vec![]);
+        assert_eq!(w.studio.doc, before, "{how}");
+        assert!(w.studio.status.starts_with("Error"), "{how}");
+        let ops = &w.studio.editing.midi_ops;
+        assert!(ops.open && ops.page == Page::Quantize, "{how}");
+        w.frame(vec![]);
+        assert!(wrong(&w), "{how}");
+        // The text is still there to be put right.
+        if how < 2 {
+            let all = Typed::of(&w.ctx).wrong;
+            assert!(all.values().any(|w| w.0 == "many"), "{how}");
+            go(&mut w, 1);
+        }
+        rewrite(&mut w, "5");
+        key(&mut w, Key::Enter, Modifiers::NONE);
+        w.frame(vec![]);
+        assert!(!wrong(&w), "{how}");
+        assert_eq!(w.studio.editing.midi_ops.settings.tuplet.1, (5, 2), "{how}");
+    }
+    // Escape takes it back, and a page left after that has nothing to keep.
+    let mut w = window()?;
+    w.studio.open_midi_ops(Some(Page::Quantize));
+    w.studio.editing.midi_ops.settings.tuplet = (true, (3, 2));
+    w.frame(vec![]);
+    w.frame(vec![]);
+    write(&mut w, 1, "many");
+    key(&mut w, Key::Escape, Modifiers::NONE);
+    w.studio.open_midi_ops(Some(Page::Transpose));
+    w.frame(vec![]);
+    w.studio.open_midi_ops(Some(Page::Quantize));
+    w.frame(vec![]);
+    w.frame(vec![]);
+    assert!(!wrong(&w));
+    assert_eq!(w.studio.editing.midi_ops.settings.tuplet.1, (3, 2));
+    Ok(())
+}
+
+#[test]
+fn a_mark_on_another_page_does_not_stop_the_quantize_key() -> Result<()> {
+    for left in [false, true] {
+        let mut w = window()?;
+        mark(&mut w, 12_000..36_000, (2, 2));
+        let before = w.studio.doc.clone();
+        w.studio.editing.midi_ops.settings.note = Some((1, Shape::Straight));
+        w.studio.open_midi_ops(Some(Page::Velocity));
+        w.frame(vec![]);
+        w.frame(vec![]);
+        write(&mut w, 1, "many");
+        if left {
+            w.studio.editing.midi_ops.open = false;
+            w.frame(vec![]);
+        }
+        w.studio.quantize_now();
+        w.frame(vec![]);
+        assert_ne!(w.studio.doc, before, "{left} {}", w.studio.status);
+        // It still waits on its own page.
+        w.studio.open_midi_ops(Some(Page::Velocity));
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert!(wrong(&w), "{left}");
+    }
+    Ok(())
+}
