@@ -972,3 +972,26 @@ fn notes_that_could_not_be_pasted_are_not_cut() -> Result<()> {
     assert_eq!(w.studio.status, "Cut 4 notes");
     Ok(())
 }
+
+#[test]
+fn the_toolbar_tells_of_every_option_it_does_not_show() {
+    let shown = Settings {
+        strength: (true, 50),
+        swing: (true, 50),
+        note: None,
+        ..Default::default()
+    };
+    assert!(!shown.has_more());
+    let turn: [fn(&mut Settings); 5] = [
+        |s| s.tuplet.0 = true,
+        |s| s.offset.0 = true,
+        |s| s.include.0 = true,
+        |s| s.exclude.0 = true,
+        |s| s.random.0 = true,
+    ];
+    for (n, turn) in turn.into_iter().enumerate() {
+        let mut more = shown.clone();
+        turn(&mut more);
+        assert!(more.has_more(), "{n}");
+    }
+}
