@@ -20,10 +20,9 @@ pub(super) fn raw(first: u64, points: &[(u32, f32)]) -> Vec<u8> {
     row
 }
 fn heard(row: &[u8]) -> (f32, Vec<GainPoint>) {
-    let (gain, line) = entry(&mut Cursor::new(row))
-        .unwrap()
-        .heard(1 << 20)
-        .unwrap();
+    let level = entry(&mut Cursor::new(row)).unwrap();
+    let (gain, line) = level.heard();
+    assert_eq!(level.points(), line.len() as u64);
     (gain, line.to_vec())
 }
 /// Decibels of a line at a place, the way the engine plays it.
@@ -79,9 +78,43 @@ fn a_ramp_is_straight_in_decibels() {
 }
 #[test]
 fn two_values_at_one_place_are_a_jump() {
-    let (_, line) = heard(&raw(10, &[(0, 0.), (5, 0.), (5, 6.), (9, 6.)]));
-    assert!(at(&line, 14).abs() > -1e-6 && (at(&line, 15) - 6.).abs() < 1e-3);
-    assert!(line.windows(2).all(|w| w[0].frame < w[1].frame));
+    // After a level, on the slope of a ramp, right behind another point, three at
+    // one place, and at the start.
+    type Jump = (&'static [(u32, f32)], u64, [f64; 2]);
+    let jumps: [Jump; 5] = [
+        (&[(0, 0.), (5, 0.), (5, 6.), (9, 6.)], 15, [0., 6.]),
+        (&[(0, 0.), (100, 10.), (100, -20.)], 110, [9.9, -20.]),
+        (&[(0, 0.), (1, 3.), (1, 6.), (2, 0.), (2, 9.)], 12, [6., 9.]),
+        (&[(0, 0.), (50, 0.), (50, 30.), (50, 6.)], 60, [0., 6.]),
+        (&[(0, -12.), (0, 6.), (9, 6.)], 10, [-12., 6.]),
+    ];
+    for (points, place, [before, after]) in jumps {
+        let (_, line) = heard(&raw(10, points));
+        assert!((at(&line, place - 1) - before).abs() < 1e-3, "{points:?}");
+        assert!((at(&line, place) - after).abs() < 1e-3, "{points:?}");
+        assert!(line.windows(2).all(|w| w[0].frame < w[1].frame));
+    }
+    // Nothing comes ahead of the start of a recording.
+    let (_, line) = heard(&raw(0, &[(0, 0.), (0, 6.)]));
+    assert_eq!((line.len(), line[0].frame), (1, 0));
+}
+#[test]
+fn short_ramps_are_straight_as_well() {
+    for (span, change) in [
+        (21, 20.),
+        (3, 20.),
+        (1, 36.),
+        (199, 100.),
+        (150, 136.),
+        (50, 0.5),
+    ] {
+        let (_, line) = heard(&raw(7, &[(0, -100.), (span, change - 100.)]));
+        for n in 0..=span {
+            let want = -100. + f64::from(change) * f64::from(n) / f64::from(span);
+            let is = at(&line, 7 + u64::from(n));
+            assert!((is - want).abs() < 0.05, "{span} {change} {n}: {is}");
+        }
+    }
 }
 #[test]
 fn unknown_forms_are_refused() {
@@ -102,17 +135,10 @@ fn unknown_forms_are_refused() {
     assert!(refused(&raw(u64::MAX, &[(0, 0.), (5, 1.)])));
 }
 #[test]
-fn lines_take_no_more_points_than_are_left() {
-    let level = |row: &[u8]| entry(&mut Cursor::new(row)).unwrap();
-    // Ten steps up, and one point ahead of them.
-    let ramp = level(&raw(0, &[(0, 0.), (1_000, 10.)]));
-    let takes = ramp.heard(100).unwrap().1.len();
-    assert!(ramp.heard(takes).is_some() && ramp.heard(takes - 1).is_none());
-    let steps = level(&raw(0, &[(0, 0.), (1, 6.), (2, 0.), (3, 6.)]));
-    assert!(steps.heard(4).is_some() && steps.heard(3).is_none());
-    // A jump at the very start is one point.
-    let jump = level(&raw(0, &[(0, 0.), (0, 6.)]));
-    assert!(jump.heard(1).is_some() && jump.heard(0).is_none());
-    // One gain takes none.
-    assert!(level(&raw(0, &[(0, 6.)])).heard(0).is_some());
+fn points_are_counted_ahead_of_time() {
+    // Up and down by all there is, 136 pieces each, without making one of them.
+    let steps = (0..60_000).map(|n| (n * 1_000, if n % 2 == 0 { 36. } else { -100. }));
+    let row = raw(0, &steps.collect::<Vec<_>>());
+    let level = entry(&mut Cursor::new(&row)).unwrap();
+    assert!((8_000_000..9_000_000).contains(&level.points()));
 }
