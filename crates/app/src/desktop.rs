@@ -940,7 +940,7 @@ impl Studio {
             .and_then(|()| self.start_after(p, last, count));
         let playback = playback.inspect_err(|_| self.disarm_rides())?;
         let counting = playback.ctrl.waits.load(Relaxed) > 0;
-        self.riding.begin(&playback.ctrl, goes_on);
+        self.riding.begin(&playback, goes_on);
         self.playback = Some(playback);
         self.paused = false;
         self.aside = false;
