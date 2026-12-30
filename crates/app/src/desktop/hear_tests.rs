@@ -122,6 +122,18 @@ impl Room {
     pub fn play_into_take(&self) {
         TAKEN.set(Some(self.block()));
     }
+    /// The next frame of the window is followed by so many at once, before it
+    /// has looked at anything but the cursor.
+    pub fn play_into_look(&mut self, blocks: u32) {
+        let all: Vec<_> = (0..blocks)
+            .map(|_| {
+                let block = self.block();
+                self.now += Duration::from_secs_f64(BLOCK as f64 / f64::from(RATE));
+                block
+            })
+            .collect();
+        LOOKED.set(Some(Box::new(move || all.into_iter().for_each(|b| b()))));
+    }
     fn block(&self) -> Box<dyn FnOnce()> {
         let (hardware, callback) = (self.hardware.clone(), StreamInstant::ZERO + self.now);
         Box::new(move || {
@@ -1702,6 +1714,59 @@ fn a_pause_at_the_end_goes_on_from_the_start() -> Result<()> {
         room.studio.run(Action::Stop)?;
         assert_eq!(room.studio.cursor, 0, "{lent}");
     }
+    Ok(())
+}
+#[test]
+fn a_pause_at_the_end_goes_past_a_selection_at_the_start() -> Result<()> {
+    for lent in [false, true] {
+        let mut room = begun(false, 20_000)?;
+        room.studio.span = Some(tools::Span::over(1..=1, &(0..9000)));
+        room.studio.run(Action::Pause)?;
+        if lent {
+            room.studio.lend_output();
+        }
+        room.studio.run(Action::Seek(room.studio.end))?;
+        room.studio.run(Action::Pause)?;
+        room.step(60);
+        assert!(room.studio.playback.is_some(), "{lent}");
+        assert!(room.studio.cursor > 9000);
+    }
+    Ok(())
+}
+#[test]
+fn a_selection_moved_in_a_pause_plays_alone() -> Result<()> {
+    for lent in [false, true] {
+        let mut room = begun(false, 20_000)?;
+        rolled(&mut room, 9000..14_000, [4000, 0]);
+        room.studio.run(Action::Pause)?;
+        if lent {
+            room.studio.lend_output();
+        }
+        // As a nudge does it: the cursor moves before the selection.
+        room.studio
+            .mark(tools::Span::over(1..=1, &(10_000..15_000)))?;
+        room.studio.run(Action::Pause)?;
+        let from = room.studio.playback.as_ref().unwrap().ctrl.cursor();
+        assert_eq!(from, 6000, "{lent}");
+        room.step(60);
+        assert_eq!(room.studio.transport_status, "End of selection");
+        assert_eq!(room.studio.cursor, 10_000);
+    }
+    Ok(())
+}
+#[test]
+fn an_end_between_two_looks_leaves_the_cursor_there() -> Result<()> {
+    let mut room = Room::new()?;
+    rolled(&mut room, 9000..14_000, [0; 2]);
+    room.studio.preferences.follows = true;
+    room.play()?;
+    room.step(2);
+    room.play_into_look(60);
+    for _ in 0..2 {
+        room.studio.poll_playback(&room.ctx);
+    }
+    assert_eq!(room.studio.transport_status, "End of selection");
+    assert_eq!(room.studio.cursor, 14_000);
     Ok(())
 }
 #[test]
