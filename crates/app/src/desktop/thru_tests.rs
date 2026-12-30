@@ -306,7 +306,9 @@ fn an_input_is_tried_again_once_it_is_wanted_again() -> Result<()> {
 fn the_output_closes_without_anyone_touching_the_window() -> Result<()> {
     let mut keys = Keys::new()?;
     keys.room.press(keys.synth, arm::Press::Record);
-    for _ in 0..200 {
+    // The last frames follow each other at once, as many as fit in.
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(10) {
         let (studio, ctx) = (&mut keys.room.studio, &keys.room.ctx);
         let out = ctx.run(Default::default(), |ctx| studio.poll_playback(ctx));
         let next = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
