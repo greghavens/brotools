@@ -1850,7 +1850,7 @@ fn a_send_changes_over_to_a_hand_and_back_without_a_jump() -> Result<()> {
         assert_eq!(late > delays.sends[0][0].late[1], other, "{name}");
         let gains = doc.tracks.iter().map(|t| t.gain_points.clone());
         let gains = gains.collect::<Vec<_>>();
-        let curves = |send: &Send| crate::Curves::new(gains.clone()).sends(&delays, [(0, send)]);
+        let curves = |send: &Send| crate::Curves::new(gains.clone()).sends(&delays, [(0, 0, send)]);
         let mut change = |player: &mut crate::Player, doc: &Session, was: f32, now: f32| {
             let send = &doc.tracks[0].routing.sends[0];
             assert!(player.mixer().set(0, &doc.tracks[0]));
@@ -1909,33 +1909,115 @@ fn automation_that_does_not_fit_its_send_is_refused() -> Result<()> {
     let player = doc.metered(&path, &mut MediaPool::default())?;
     let delays = player.delays();
     let new = || crate::Curves::new(vec![Default::default(); 2]);
-    assert!(new().sends(&delays, [(0, &send)]).is_ok());
-    assert!(new().sends(&delays, [(0, &send), (0, &send)]).is_err());
+    assert!(new().sends(&delays, [(0, 0, &send)]).is_ok());
+    assert!(
+        new()
+            .sends(&delays, [(0, 0, &send), (0, 0, &send)])
+            .is_err()
+    );
     let placed = Send {
         pan: Some(pan(0., None)),
         ..send.clone()
     };
-    assert!(new().sends(&delays, [(0, &placed)]).is_err());
-    assert!(new().sends(&delays, [(1, &send)]).is_err());
+    assert!(new().sends(&delays, [(0, 0, &placed)]).is_err());
+    assert!(new().sends(&delays, [(0, 1, &send)]).is_err());
+    // One without any is left out.
+    assert!(new().sends(&delays, [(1, 0, &send)]).is_ok());
     let loud = Send {
         gain_points: vec![point(0, 1e9)].into(),
         ..send
     };
-    assert!(new().sends(&delays, [(0, &loud)]).is_err());
+    assert!(new().sends(&delays, [(0, 0, &loud)]).is_err());
     // A pan with one side is not one with two.
     doc.tracks[0].routing.sends = vec![placed.clone()];
     let player = doc.metered(&path, &mut MediaPool::default())?;
     let delays = player.delays();
-    assert!(new().sends(&delays, [(0, &placed)]).is_ok());
+    assert!(new().sends(&delays, [(0, 0, &placed)]).is_ok());
     let both = Send {
         pan: Some(pan(0., Some(0.))),
         ..placed.clone()
     };
-    assert!(new().sends(&delays, [(0, &both)]).is_err());
+    assert!(new().sends(&delays, [(0, 0, &both)]).is_err());
     let nowhere = Send {
         pan_points: pinned(2.).into(),
         ..placed
     };
-    assert!(new().sends(&delays, [(0, &nowhere)]).is_err());
+    assert!(new().sends(&delays, [(0, 0, &nowhere)]).is_err());
+    Ok(())
+}
+#[test]
+fn a_send_is_found_behind_a_track_that_is_off() -> Result<()> {
+    let (_dir, path, mut doc) = steady(2);
+    let send = |bus: &str| Send {
+        bus: bus.into(),
+        gain: 1.,
+        pre_fader: true,
+        ..Default::default()
+    };
+    doc.tracks[0].props.inactive = true;
+    doc.tracks[0].routing.sends = vec![send("Heard")];
+    doc.tracks[1].gain = 0.;
+    doc.tracks[1].routing.sends = vec![send("Quiet"), send("Heard")];
+    doc.tracks.push(Track::auxiliary("Heard".into()));
+    doc.tracks.push(Track::auxiliary("Quiet".into()));
+    doc.tracks[3].gain = 0.;
+    let mut player = doc.metered(&path, &mut MediaPool::default())?;
+    player.expect_curves()?;
+    player.play();
+    let mut out = vec![[0.; 2]; 4_096];
+    player.render(&mut out);
+    let full = out[4_095][0];
+    assert!(full > 0.);
+    let low = Send {
+        gain_points: vec![point(0, 0.25), point(1, 0.25)].into(),
+        ..send("Heard")
+    };
+    let delays = player.delays();
+    let turn = |player: &mut crate::Player, strip, place| -> Result<bool> {
+        let new = crate::Curves::new(vec![Default::default(); 4]);
+        Ok(player.turn_over(&mut new.sends(&delays, [(strip, place, &low)])?))
+    };
+    // The one that is off, and the one to the quiet bus, are not heard.
+    for (strip, place, level) in [(0, 0, 1.), (1, 0, 1.), (1, 1, 0.25)] {
+        assert!(turn(&mut player, strip, place)?);
+        player.render(&mut out);
+        let now = out[4_095][0];
+        assert!((now - full * level).abs() < 1e-5, "{strip} {place} {now}");
+    }
+    assert!(turn(&mut player, 1, 2).is_err());
+    Ok(())
+}
+#[test]
+fn a_hand_glides_after_a_change_ahead_of_the_first_block() -> Result<()> {
+    let (_dir, path, mut doc) = steady(1);
+    doc.tracks[0].gain = 0.;
+    doc.tracks[0].routing.sends = vec![Send {
+        bus: "Bus".into(),
+        gain: 1.,
+        pre_fader: true,
+        gain_points: vec![point(0, 0.5), point(1, 0.5)].into(),
+        ..Default::default()
+    }];
+    doc.tracks.push(Track::auxiliary("Bus".into()));
+    let mut player = doc.metered(&path, &mut MediaPool::default())?;
+    player.lead();
+    player.expect_curves()?;
+    player.play();
+    let mut hand = doc.tracks[0].routing.sends[0].clone();
+    hand.gain_points = Default::default();
+    let new = crate::Curves::new(vec![Default::default(); 2]);
+    let mut new = new.sends(&player.delays(), [(0, 0, &hand)])?;
+    assert!(player.turn_over(&mut new));
+    let mut out = vec![[0.; 2]; 4_096];
+    player.render(&mut out);
+    let full = out[4_095][0];
+    hand.gain = 0.5;
+    doc.tracks[0].routing.sends = vec![hand];
+    assert!(player.mixer().set(0, &doc.tracks[0]));
+    player.look();
+    player.accept();
+    player.render(&mut out[..480]);
+    assert!(out[0][0] > full * 0.99, "{} {full}", out[0][0]);
+    assert!((out[479][0] - full / 2.).abs() < 1e-5);
     Ok(())
 }
