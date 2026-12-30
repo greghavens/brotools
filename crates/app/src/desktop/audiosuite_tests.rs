@@ -439,6 +439,7 @@ fn every_plugin_has_a_category() {
 fn a_space_that_is_held_down_counts_once() -> Result<()> {
     let mut w = Rig::new("trim");
     w.ctx.set_embed_viewports(false);
+    window::space_once(&w.ctx);
     egui::Context::set_immediate_viewport_renderer(|ctx, window| {
         let id = window.ids.this;
         let mut input = egui::RawInput {
