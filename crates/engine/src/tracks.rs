@@ -30,6 +30,8 @@ pub struct TrackProps {
     pub color: Option<[u8; 3]>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub comments: String,
+    #[serde(skip_serializing_if = "Automated::is_plain")]
+    pub automation: Automated,
     #[serde(skip)]
     pub mark: Mark,
 }
@@ -65,6 +67,10 @@ impl TrackProps {
                 color: self.color,
                 comments: self.comments.clone(),
                 mark: self.mark,
+                automation: Automated {
+                    mode: self.automation.mode,
+                    still: None,
+                },
                 ..Self::default()
             }
     }
@@ -199,6 +205,7 @@ impl Session {
                 track.pan_points = Default::default();
                 continue;
             }
+            track.rest();
             track.mute |= self.is_muted(i);
             let masters = self.masters(i);
             self.apply(track, &masters, &mut made)?;
@@ -216,8 +223,20 @@ impl Session {
             return Ok(());
         }
         let masters = masters.iter().map(|&m| &self.tracks[m]);
-        track.gain *= masters.clone().map(|m| m.gain).product::<f32>();
-        let lanes = std::iter::once(&track.gain_points).chain(masters.map(|m| &m.gain_points));
+        let level = masters.clone().map(|m| m.level()).product::<f32>();
+        if let Some(still) = &mut track.props.automation.still {
+            if let Some(master) = masters.clone().find(|m| m.is_ridden()) {
+                return Err(format!(
+                    "{} has its automation off and cannot take over the moves of {}. Set it to read first.",
+                    track.name, master.name
+                )
+                .into());
+            }
+            still.gain *= level;
+        }
+        track.gain *= level;
+        let moving = masters.filter(|m| m.is_ridden()).map(|m| &m.gain_points);
+        let lanes = std::iter::once(&track.gain_points).chain(moving);
         let lanes = lanes.filter(|l| !l.is_empty()).cloned().collect();
         let (share, points) = made.of(lanes)?;
         track.gain *= share;
@@ -653,11 +672,12 @@ impl Session {
                 if what.automation {
                     self.apply(&mut t, &self.masters(i), lanes)?;
                 } else {
-                    t.gain = self.fader(i);
+                    t.set_level(self.fader(i));
                 }
                 t.props.groups.clear();
             }
             if !what.automation {
+                t.rest();
                 t.gain_points = Default::default();
                 t.pan_points = Default::default();
                 for send in &mut t.routing.sends {
@@ -868,11 +888,16 @@ fn one_sided(track: &Track, files: &BTreeMap<&Path, bool>, depth: PanDepth) -> [
             let wide = files.get(clip.media.as_path()).copied();
             clip.props.channel = wide.unwrap_or(true).then_some(side);
         }
-        out.gain *= if right {
+        let share = if right {
             1. + track.balance.min(0.)
         } else {
             1. - track.balance.max(0.)
         };
+        out.gain *= share;
+        if let Some(still) = &mut out.props.automation.still {
+            still.gain *= share;
+            still.pan = Some(still.pan.map_or(hard, pick));
+        }
         out.balance = 0.;
         out.pan = Some(track.pan.map_or(hard, pick));
         out.pan_points = points(&track.pan_points);
@@ -881,11 +906,17 @@ fn one_sided(track: &Track, files: &BTreeMap<&Path, bool>, depth: PanDepth) -> [
             if right && send.pan.is_some_and(|p| p.right.is_none()) {
                 send.gain = 0.;
                 send.gain_points = Default::default();
+                if let Some(still) = &mut send.still {
+                    still.gain = 0.;
+                }
             }
             send.pan_points = points(&send.pan_points);
             // Without a pan it leaves ahead of the pan of the track.
             let ahead = send.pre_fader.then_some(hard);
             send.pan = send.pan.map(pick).or(ahead);
+            if let Some(still) = &mut send.still {
+                still.pan = still.pan.map(pick).or(ahead);
+            }
         }
         out
     })

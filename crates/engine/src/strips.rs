@@ -1,7 +1,7 @@
 //! Live inputs through the strips of their tracks, beside any playback.
 use super::{
     Feed, Frame, MediaPool, Mixer, Player, Result, Session, Track,
-    automation::Trim,
+    automation::{Levels, Trim},
     plugins,
     routing::{Link, TILE},
 };
@@ -203,7 +203,12 @@ impl Strips {
                 self.at..next,
                 0,
                 (&player.mixer, Some(trims)),
-                &player.curves,
+                crate::automation::Moving {
+                    curves: &player.curves,
+                    fades: &player.fades,
+                    now: player.clock,
+                    length: 1,
+                },
                 Link::Give(&mut self.feed, n * TILE, bus, keys),
             );
             self.at = next;
@@ -219,7 +224,7 @@ fn levels(
     seen: Option<&super::Seen>,
     i: usize,
     closed: impl Fn() -> bool,
-) -> [Frame; 4] {
+) -> Levels {
     match seen {
         Some(seen) => seen.now[i],
         None if closed() => shut(mixer.read(i)),
@@ -227,6 +232,6 @@ fn levels(
     }
 }
 /// A strip that is not heard never has a level to lose.
-fn shut([_, _, left, right]: [Frame; 4]) -> [Frame; 4] {
+fn shut([_, _, left, right]: Levels) -> Levels {
     [[0.; 2], [0.; 2], left, right]
 }
