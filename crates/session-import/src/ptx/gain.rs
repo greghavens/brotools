@@ -10,7 +10,11 @@ use super::{
     save,
 };
 use brotools_engine::{Clip, Result, Session, Track};
-use std::{collections::BTreeSet, path::PathBuf};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeSet, HashSet},
+    path::PathBuf,
+};
 
 /// What a clip says about its gain.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -60,6 +64,23 @@ pub(super) fn any(c: &Container) -> bool {
     };
     !empty().unwrap_or(false)
 }
+/// How many gains there are, if the whole list can be read.
+pub(super) fn count(c: &Container) -> u32 {
+    let read = || -> Result<u32> {
+        let Some(list) = c.top(0x2637)? else {
+            return Ok(0);
+        };
+        let mut r = c.read(list);
+        let count = r.u32()?;
+        for _ in 0..count {
+            r.skip(4)?;
+            let size = r.u32()?;
+            r.skip(size as usize)?;
+        }
+        Ok(if r.rest().is_empty() { count } else { 0 })
+    };
+    read().unwrap_or(0)
+}
 impl Document {
     /// Whether this clip may have a gain.
     pub(super) fn raised(&self, clip: usize) -> bool {
@@ -69,6 +90,78 @@ impl Document {
             Named::Unread => self.gains,
         }
     }
+}
+/// What the user has to know of the gain that is not applied, from the clips on
+/// the tracks.
+pub(super) fn unheard(doc: &Document, lanes: &[Placed]) -> Vec<Value> {
+    let (mut named, mut unread) = (BTreeSet::new(), false);
+    let mut held = BTreeSet::new();
+    // Where the clips of a lane start, with their numbers.
+    let placed = |lane: &Placed| {
+        let all = lane.events.iter().map(|&e| (lane.starts[e], e));
+        let events = &doc.playlists[lane.list].events;
+        all.map(|(at, e)| (at, events[e].index)).collect::<Vec<_>>()
+    };
+    for (n, lane) in lanes.iter().enumerate() {
+        // Both sides of a stereo clip are one to the user.
+        let (other, own, its) = match (lane.width, lane.channel) {
+            (2, 0) => (lanes.get(n + 1), ".L", ".R"),
+            (2, _) => (lanes.get(n - 1), ".R", ".L"),
+            _ => (None, "", ""),
+        };
+        let other = other.map_or(vec![], placed).into_iter();
+        let other = other.map(|(at, clip)| (at, doc.clips[clip].name.as_str()));
+        let other = other.collect::<HashSet<_>>();
+        for (at, clip) in placed(lane) {
+            if !doc.raised(clip) {
+                continue;
+            }
+            let c = &doc.clips[clip];
+            held.insert(doc.media[c.media].name.as_str());
+            if !matches!(c.gain, Named::Row(row) if row < doc.levels) {
+                unread = true;
+                continue;
+            }
+            let name = c.name.as_str();
+            let bare = name.strip_suffix(own);
+            let bare = bare.filter(|b| other.contains(&(at, &*format!("{b}{its}"))));
+            named.insert(bare.unwrap_or(name));
+        }
+    }
+    let mut out = Vec::new();
+    if !named.is_empty() {
+        out.push(json!({"clip_gain":named}));
+    }
+    if unread {
+        out.push(json!({"clip_gain_unread":true}));
+    }
+    if !held.is_empty() {
+        out.push(json!({"clip_gain_held":held}));
+    }
+    out
+}
+/// So many names go into one line.
+const NAMES: usize = 12;
+/// The line for one of these.
+pub(super) fn describe(v: &Value) -> Option<String> {
+    let list = |k: &str, what: &str| {
+        let all = v[k].as_array()?;
+        let some = all.iter().take(NAMES).filter_map(Value::as_str);
+        let some = some.collect::<Vec<_>>().join(", ");
+        let more = match all.len().saturating_sub(NAMES) {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        Some(format!("{what}: {some}{more}"))
+    };
+    let clips = "Clip gain is not applied yet. These clips seem to have some";
+    let held = "Because of clip gain, changes to clips of these recordings cannot be saved in the Pro Tools session yet";
+    if v.get("clip_gain_unread").is_some() {
+        let unread =
+            "Clip gain is not applied yet. Some clips may have some, but it could not be read";
+        return Some(unread.into());
+    }
+    list("clip_gain", clips).or_else(|| list("clip_gain_held", held))
 }
 /// The recordings that a clip with a gain shows. Clips do not say yet which one
 /// they have, so nothing tells a copy of it from the same file imported anew.
