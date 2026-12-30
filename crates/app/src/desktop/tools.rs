@@ -261,28 +261,52 @@ pub(super) fn held(i: &egui::InputState) -> bool {
     i.pointer.any_down() || i.pointer.any_released()
 }
 
+/// Where a pass is kept in which Escape closed a menu beside a drag.
+const BESIDE: &str = "escape beside a menu";
 /// Escape closes an open menu and does nothing else, in every window and
 /// dialog. The key is gone before anything there asks for it: by the time some
-/// do, the menu would have closed itself. What the mouse holds comes first.
+/// do, the menu would have closed itself. Only what the mouse holds still
+/// hears of it, through `escaped`.
 pub(super) fn menus_first(ctx: &egui::Context) {
     let close = |ctx: &egui::Context| {
-        let own = |i: &egui::InputState| i.key_pressed(egui::Key::Escape) && !held(i);
-        if egui::Popup::is_any_open(ctx) && ctx.input(own) {
-            egui::Popup::close_all(ctx);
-            let escape = |e: &egui::Event| {
-                matches!(
-                    e,
-                    egui::Event::Key {
-                        key: egui::Key::Escape,
-                        pressed: true,
-                        ..
-                    }
-                )
-            };
-            ctx.input_mut(|i| i.events.retain(|e| !escape(e)));
+        if !egui::Popup::is_any_open(ctx) || !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            return;
         }
+        if ctx.input(held) {
+            // The menu may hold it, and is drawn once more to hear of it.
+            let pass = ctx.cumulative_pass_nr();
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new(BESIDE), pass));
+        } else {
+            egui::Popup::close_all(ctx);
+        }
+        let escape = |e: &egui::Event| {
+            matches!(
+                e,
+                egui::Event::Key {
+                    key: egui::Key::Escape,
+                    pressed: true,
+                    ..
+                }
+            )
+        };
+        ctx.input_mut(|i| i.events.retain(|e| !escape(e)));
     };
     ctx.on_begin_pass("menus first", std::sync::Arc::new(close));
+    let after = |ctx: &egui::Context| {
+        if beside(ctx) {
+            egui::Popup::close_all(ctx);
+        }
+    };
+    ctx.on_end_pass("menus after", std::sync::Arc::new(after));
+}
+fn beside(ctx: &egui::Context) -> bool {
+    let pass = ctx.data(|d| d.get_temp::<u64>(egui::Id::new(BESIDE)));
+    pass == Some(ctx.cumulative_pass_nr())
+}
+/// Whether Escape gives up what the mouse holds. Drags ask this and not for
+/// the key, which an open menu takes.
+pub(super) fn escaped(ctx: &egui::Context) -> bool {
+    beside(ctx) || ctx.input(|i| i.key_pressed(egui::Key::Escape))
 }
 
 /// A drag in progress.
@@ -833,6 +857,37 @@ pub(super) mod tests {
         assert!(window.studio.board.dialog.is_some());
         window.frame(escape());
         assert!(window.studio.board.dialog.is_none());
+        // Nor does the dialog go while a mouse button is held on the list, or
+        // comes up in the same pass.
+        for together in [false, true] {
+            window.studio.group_act(groups::Act::New)?;
+            window.frame(vec![]);
+            let list = window.word("ID:").unwrap() + vec2(60., 8.);
+            window.hit(list, egui::PointerButton::Primary);
+            assert!(window.menu());
+            let entry = list + vec2(0., 30.);
+            window.frame(vec![egui::Event::PointerMoved(entry)]);
+            window.button(entry, true);
+            let mut events = escape();
+            if together {
+                events.push(egui::Event::PointerButton {
+                    pos: entry,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                });
+            }
+            window.frame(events);
+            assert!(!window.menu());
+            assert!(window.studio.board.dialog.is_some());
+            if !together {
+                window.button(entry, false);
+            }
+            window.frame(vec![]);
+            assert!(window.studio.board.dialog.is_some());
+            window.frame(escape());
+            assert!(window.studio.board.dialog.is_none());
+        }
         Ok(())
     }
     #[test]
