@@ -664,6 +664,31 @@ fn a_bad_sample_stops_all_tracks_together() -> Result<()> {
     Ok(())
 }
 
+/// A stop or a writer that fails in between must find the reason there.
+#[test]
+fn a_bad_sample_is_told_before_what_came_ahead_of_it_is_out() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    // Many meters lie between the queue and the end of the block.
+    let armed = arm(dir.path(), &[Inputs::Stereo(0, 1); 64]);
+    let mut data = block(2, 0..4);
+    data[3 * 2] = f32::NAN;
+    for _ in 0..500 {
+        let shared = Arc::new(Shared::new(&armed, 48000, None, None));
+        let (sender, queue) = RingBuffer::new(1024);
+        let mut capture = Capture::new(&armed, 2, shared.clone(), sender);
+        let looks = thread::spawn(move || {
+            while queue.slots() == 0 {
+                std::hint::spin_loop();
+            }
+            shared.failed.load(Acquire)
+        });
+        push(&mut capture, &data);
+        assert!(looks.join().unwrap());
+        assert_eq!(capture.shared.frames.load(Relaxed), 3);
+    }
+    Ok(())
+}
+
 #[test]
 fn planned_passes_end_inside_a_block() -> Result<()> {
     for total in [5, 9] {
