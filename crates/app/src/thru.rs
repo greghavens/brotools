@@ -192,14 +192,7 @@ impl Hands {
         strips.cut();
         if lost != self.lost {
             self.lost = lost;
-            // All that came before the loss is among these.
-            self.early.clear();
-            for _ in 0..ROOM {
-                if self.queue.pop().is_err() {
-                    break;
-                }
-            }
-            return strips.hush(|_| false);
+            return self.lose(strips);
         }
         let mut left = (BLOCK, frames * WORK);
         // These came first. The messages of a track never lead back to earlier
@@ -216,17 +209,30 @@ impl Hands {
         }
         self.early.truncate(waiting);
         for _ in 0..ROOM {
-            let full = self.early.len() == ROOM;
-            let ready = self.queue.peek().is_ok_and(|i| i.set <= set || !full);
-            if !ready || left.0 == 0 || left.1 == 0 {
+            if left.0 == 0 || left.1 == 0 {
                 break;
             }
             let Ok(item) = self.queue.pop() else { break };
-            match item.set > set {
-                true => self.early.push(item),
-                false => Self::hand(item, set, strips, &mut left),
+            if item.set <= set {
+                Self::hand(item, set, strips, &mut left);
+            } else if self.early.len() < ROOM {
+                self.early.push(item);
+            } else {
+                // It could be the end of a note, as with a queue that is full.
+                return self.lose(strips);
             }
         }
+    }
+    /// Lets go of everything, as something could not be kept.
+    fn lose(&mut self, strips: &mut Strips) {
+        // All that came before the loss is among these.
+        self.early.clear();
+        for _ in 0..ROOM {
+            if self.queue.pop().is_err() {
+                break;
+            }
+        }
+        strips.hush(|_| false);
     }
     /// What is over costs nothing. A track that went on takes what was for the
     /// strips before, as long as it was not cut since.
@@ -429,6 +435,36 @@ mod tests {
         }
         assert!(hands.early.is_empty());
         assert!(last.play(1, 0, [0x80, 62, 0]) > 0);
+        Ok(())
+    }
+    #[test]
+    fn too_much_for_later_strips_leaves_no_note_behind() -> Result<()> {
+        let mut old = stacked(2, 0)?;
+        let (thru, mut hands, port) = desk(&old);
+        thru.play(&port, DOWN);
+        hands.play(0, &mut old, None, 64);
+        let mut next = stacked(2, 0)?;
+        next.keep(&[0].into(), &old.handle(), 0);
+        let turn = |tracks: &[usize]| {
+            let (live, kept) = (next.handle(), (0, [0].into()));
+            let tracks = tracks.iter().map(|t| (*t, Listen::default()));
+            thru.turn(Some(Through { set: 1, live, kept }), tracks.collect(), 0);
+        };
+        // One more than there is room for, though the queue itself never fills.
+        turn(&[0, 1]);
+        for _ in 0..=ROOM / 256 {
+            for _ in 0..256 {
+                thru.play(&port, Some([0xb0, 1, 9]));
+            }
+            hands.play(0, &mut old, None, 64);
+        }
+        assert_eq!(hands.lost, 0);
+        // The end of this note was behind all of them.
+        thru.play(&port, Some([0x80, 60, 0]));
+        hands.play(0, &mut old, None, 64);
+        assert!(hands.early.len() < ROOM);
+        assert_eq!(hands.queue.slots(), 0);
+        assert_eq!(old.play(0, 0, [0x80, 60, 0]), 0);
         Ok(())
     }
     #[test]
