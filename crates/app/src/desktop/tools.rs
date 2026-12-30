@@ -906,6 +906,46 @@ pub(super) mod tests {
         Ok(())
     }
     #[test]
+    fn the_pan_of_a_send_is_turned_in_its_menu() -> Result<()> {
+        let mut window = Window::new()?;
+        window.studio.rewire(mix::Wire::Bus(0))?;
+        let own = brotools_engine::Pan {
+            left: 0.,
+            right: None,
+            center: 0.,
+        };
+        window.studio.doc.as_mut().unwrap().tracks[0].routing.sends[0].pan = Some(own);
+        window.frame(vec![]);
+        let steps = window.studio.history.done();
+        let pan = |w: &Window| {
+            let send = &w.studio.doc.as_ref().unwrap().tracks[0].routing.sends[0];
+            send.pan.unwrap().left
+        };
+        for escapes in [true, false] {
+            let cell = pos2(142. + 75. + 30., tracks::Show::default().rulers() + 10.);
+            window.hit(cell, egui::PointerButton::Primary);
+            assert!(window.menu());
+            let from = window.word("C").unwrap() + vec2(3., 6.);
+            window.frame(vec![egui::Event::PointerMoved(from)]);
+            window.button(from, true);
+            for n in [10., 20., 30.] {
+                window.frame(vec![egui::Event::PointerMoved(from + vec2(n, 0.))]);
+            }
+            window.frame(vec![]);
+            assert!(pan(&window) > 0.05, "{}", pan(&window));
+            assert_eq!(window.studio.history.done(), steps);
+            if escapes {
+                window.frame(escape());
+                assert_eq!(pan(&window), 0.);
+            }
+            window.button(from + vec2(30., 0.), false);
+            window.frame(vec![]);
+            assert_eq!(pan(&window) == 0., escapes);
+        }
+        assert_eq!(window.studio.history.done(), steps + 1);
+        Ok(())
+    }
+    #[test]
     fn escape_in_one_window_is_none_in_another() {
         let ctx = egui::Context::default();
         menus_first(&ctx);
