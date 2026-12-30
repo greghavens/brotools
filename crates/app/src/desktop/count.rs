@@ -86,12 +86,15 @@ impl Studio {
             skin::NUMBER_DIM
         };
         write(place.right() - 2., 11., ink, &bars.text);
-        if press.double_clicked() {
-            // The first of both clicks has turned it over.
-            self.count.on = !on;
+        // It would turn that off.
+        let waits = press.clicked() && self.tape.wait.on;
+        let refused = waits && self.refuse_take(&Action::Wait);
+        if press.clicked() && !refused {
+            self.turn_count();
+        }
+        if press.double_clicked() && !refused {
+            self.keep_wait();
             self.open_count();
-        } else if press.clicked() {
-            self.count.on = !on;
         }
         press.on_hover_text("Count Off · click to turn on or off, double-click for its options");
     }

@@ -41,10 +41,9 @@ pub(super) fn show(
         // Letters typed into a field are not commands.
         let typing = ctx.wants_keyboard_input();
         ctx.input_mut(|i| {
-            let key = if live::cancel_key(i) {
-                Some(Action::Cancel)
-            } else if live::record_key(i) {
-                Some(Action::Record)
+            let key = tape_key(i);
+            let key = if key.is_some() {
+                key
             } else if typing {
                 None
             } else if live::play_key(i) {
@@ -56,6 +55,33 @@ pub(super) fn show(
             (!i.viewport().close_requested(), key)
         })
     })
+}
+/// The keys for recording, which every window of its own hears, also while
+/// something is typed.
+pub(super) fn tape_key(i: &mut egui::InputState) -> Option<Action> {
+    if live::cancel_key(i) {
+        Some(Action::Cancel)
+    } else if live::record_key(i) {
+        Some(Action::Record)
+    } else {
+        (presses(i, egui::Key::F11) > 0).then_some(Action::Wait)
+    }
+}
+impl Studio {
+    /// Does what a key asks for. `free` is false while a dialog or a recording
+    /// holds the session. Returns whether the key stops a recording then.
+    pub(super) fn window_key(&mut self, key: Action, free: bool) -> bool {
+        if self.refuse_take(&key) {
+            return false;
+        }
+        let live = self.tape.live.is_some();
+        // Cancel works even while a dialog holds the session.
+        if free || live && matches!(key, Action::Record) || matches!(key, Action::Cancel) {
+            self.action(key);
+            return false;
+        }
+        matches!(key, Action::Play | Action::Record)
+    }
 }
 /// Space counts once while it is held down, in every window and dialog, also
 /// for a button that has the focus, which egui presses with every repeat. A
@@ -105,6 +131,24 @@ pub(super) fn space_once(ctx: &egui::Context) {
         ctx.data_mut(|d| d.insert_temp(id, spent));
     };
     ctx.on_begin_pass("space once", std::sync::Arc::new(drop));
+}
+fn modal_id() -> egui::Id {
+    egui::Id::new("something modal was open")
+}
+/// Notes in every window whether anything modal was drawn in its last pass, so
+/// that a new dialog needs nothing of its own for it.
+pub(super) fn note_modals(ctx: &egui::Context) {
+    let note = |ctx: &egui::Context| {
+        if ctx.memory(|m| m.top_modal_layer().is_some()) {
+            ctx.data_mut(|d| d.insert_temp(modal_id(), true));
+        }
+    };
+    ctx.on_begin_pass("modals", std::sync::Arc::new(note));
+}
+/// Whether there was one in any window since this was last asked.
+pub(super) fn modal_shown(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|d| d.remove_temp::<bool>(modal_id()))
+        .is_some()
 }
 /// Space as it goes down, or as it repeats, which egui itself tells.
 #[cfg(test)]

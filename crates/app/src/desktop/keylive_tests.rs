@@ -492,3 +492,221 @@ fn the_release_chosen_last_counts_even_with_merge_off() -> Result<()> {
     }
     Ok(())
 }
+/// The window hears this, and what it does with it at the end of the frame.
+fn heard(room: &mut Room, all: Vec<Message>) -> bool {
+    room.0.studio.inputs.fake = all;
+    let all = room.0.studio.inputs.hear();
+    let [first, _] = room.0.studio.part_played(all);
+    room.0.studio.follow_wait(&room.0.ctx, &first)
+}
+#[test]
+fn a_take_keeps_what_ended_the_wait_and_all_after_it() -> Result<()> {
+    for audio in [false, true] {
+        let mut room = Room::new()?;
+        if audio {
+            room.0.arm(&[1]);
+        }
+        room.0.studio.cursor = 9000;
+        waits(&mut room.0, Mode::Normal)?;
+        room.0.studio.setup_open = true;
+        let behind = vec![played(&[0x90, 50, 90]), played(&[0x80, 50, 0])];
+        assert!(!heard(&mut room, behind));
+        room.0.studio.setup_open = false;
+        assert!(room.0.studio.waiting());
+        // One is over before the take has begun, the other is held into it.
+        let all = [[0x90, 64, 90], [0x90, 60, 90], [0x80, 64, 0]];
+        let all = all.iter().map(|b| played(b)).collect();
+        thread::sleep(Duration::from_millis(20));
+        room.0.rig = Rig::new(4, RATE, 256);
+        assert!(heard(&mut room, all), "{audio}");
+        room.step(4);
+        room.play(5000, [0x80, 60, 0]);
+        room.note(62, 7000..9000);
+        room.step(60);
+        room.stop()?;
+        let mut notes = room.notes();
+        notes.sort();
+        let keys = notes.iter().map(|n| n.0).collect::<Vec<_>>();
+        assert_eq!(keys, [60, 62, 64], "{audio}");
+        assert_eq!((notes[0].1, notes[2].1), (9000, 9000));
+        assert!(notes[0].2.abs_diff(5000) <= TICK && notes[2].2 <= TICK);
+        assert!(notes[1].1.abs_diff(16_000) <= TICK);
+        assert_eq!(room.0.clips(1).len(), usize::from(audio));
+        assert_eq!(room.0.studio.history.done(), 1);
+        // The next take without a wait has nothing of it.
+        room.0.studio.run(Action::Wait)?;
+        room.0.studio.cursor = 60_000;
+        room.0.record()?;
+        room.step(4);
+        room.note(65, 2000..4000);
+        room.step(40);
+        room.stop()?;
+        assert_eq!(room.notes().len(), 4);
+    }
+    Ok(())
+}
+#[test]
+fn a_wait_that_leads_to_no_take_keeps_nothing() -> Result<()> {
+    let note = || vec![played(&[0x90, 60, 90]), played(&[0x80, 60, 0])];
+    let mut room = Room::new()?;
+    for ends in [Action::Stop, Action::Record, Action::Wait] {
+        waits(&mut room.0, Mode::Normal)?;
+        room.0.studio.inputs.fake = note();
+        room.0.studio.inputs.hear();
+        room.0.studio.run(ends)?;
+        assert!(!room.0.studio.waiting());
+        assert_eq!(room.0.studio.inputs.take.kept(), 0);
+        room.0.studio.tape.ready = false;
+    }
+    // It cannot begin without a selection to go round in.
+    waits(&mut room.0, Mode::Loop)?;
+    assert!(!heard(&mut room, note()));
+    assert!(room.0.studio.status.contains("at least one second"));
+    assert_eq!(room.0.studio.inputs.take.kept(), 0);
+    Ok(())
+}
+#[test]
+fn a_wait_cannot_begin_during_a_take() -> Result<()> {
+    let mut room = Room::new()?;
+    room.0.studio.inputs.pretend("Keys");
+    room.0.record()?;
+    room.step(4);
+    room.note(60, 2000..4000);
+    room.step(20);
+    assert!(room.0.studio.begin_wait(true).is_err());
+    assert!(!room.0.studio.waiting() && room.0.studio.tape.live.is_some());
+    room.step(20);
+    room.stop()?;
+    room.wrote(&[(60, 2000..4000)]);
+    Ok(())
+}
+#[test]
+fn a_wait_goes_round_with_loop_playback_only_for_keyboards() -> Result<()> {
+    for (audio, turned) in [(false, false), (true, false), (false, true)] {
+        let mut room = Room::new()?;
+        if audio {
+            room.0.arm(&[1]);
+        }
+        room.0.studio.cursor = 3000;
+        room.0.studio.cycle.recall(Some(10_000..20_000));
+        waits(&mut room.0, Mode::Normal)?;
+        if turned {
+            room.0.studio.cycle.enabled = false;
+        }
+        let begun = heard(&mut room, vec![played(&[0x90, 60, 90])]);
+        // Another place ends the wait.
+        assert_eq!(begun, !turned, "{audio}");
+        assert!(!room.0.studio.waiting());
+        if begun {
+            let start = room.0.studio.tape.live.as_ref().unwrap().start;
+            assert_eq!(start, if audio { 3000 } else { 10_000 });
+            room.0.studio.run(Action::Cancel)?;
+            room.land();
+        }
+    }
+    Ok(())
+}
+#[test]
+fn a_track_of_notes_can_join_during_the_wait() -> Result<()> {
+    for mode in [Mode::Normal, Mode::Track] {
+        let mut room = Room::new()?;
+        room.0.studio.add_midi(None)?;
+        waits(&mut room.0, mode)?;
+        room.0.arm(&[KEYS + 1]);
+        assert!(room.0.studio.waiting() && room.0.studio.arm.ready(KEYS + 1));
+        assert!(heard(&mut room, vec![played(&[0x90, 60, 90])]));
+        let live = room.0.studio.tape.live.as_ref().unwrap();
+        assert!(live.keys.open(KEYS) && live.keys.open(KEYS + 1));
+        room.0.studio.run(Action::Cancel)?;
+        room.land();
+    }
+    Ok(())
+}
+#[test]
+fn a_slower_keyboard_keeps_what_it_played_first() -> Result<()> {
+    for audio in [false, true] {
+        let mut room = Room::new()?;
+        if audio {
+            room.0.arm(&[1]);
+        }
+        // Letting go of this during the wait begins nothing.
+        room.0.studio.inputs.fake = vec![played(&[0x90, 50, 90])];
+        room.0.studio.inputs.hear();
+        waits(&mut room.0, Mode::Normal)?;
+        let old = played(&[0x80, 50, 0]);
+        let from = |bytes: &[u8]| Message::new("Slow", Instant::now(), bytes).unwrap();
+        let slow = vec![from(&[0x90, 60, 90]), from(&[0x80, 60, 0])];
+        let fast = played(&[0x90, 64, 90]);
+        thread::sleep(Duration::from_millis(20));
+        room.0.rig = Rig::new(4, RATE, 256);
+        assert!(heard(&mut room, vec![old, fast]));
+        room.0.studio.inputs.fake = slow;
+        room.0.studio.inputs.hear();
+        room.step(4);
+        room.play(5000, [0x80, 64, 0]);
+        room.step(40);
+        room.stop()?;
+        let mut keys = room.notes().iter().map(|n| n.0).collect::<Vec<_>>();
+        keys.sort();
+        assert_eq!(keys, [60, 64], "{audio}");
+        assert!(room.notes().iter().all(|n| n.1 == 0));
+    }
+    Ok(())
+}
+#[test]
+fn a_punch_after_the_wait_leaves_out_what_was_over() -> Result<()> {
+    // Record is pressed before Play, only once the pass runs, or also let go
+    // and pressed again.
+    for presses in [0, 1, 2] {
+        let mut room = Room::new()?;
+        waits(&mut room.0, Mode::Quick)?;
+        if presses == 1 {
+            room.0.studio.run(Action::Stop)?;
+            room.0.studio.tape.ready = false;
+            room.0.studio.run(Action::Play)?;
+        }
+        let all = [[0x90, 60, 90], [0x90, 64, 90], [0x80, 60, 0]];
+        let all = all.iter().map(|b| played(b)).collect();
+        thread::sleep(Duration::from_millis(20));
+        room.0.rig = Rig::new(4, RATE, 256);
+        assert!(heard(&mut room, all));
+        for _ in 0..presses {
+            room.0.studio.press_record()?;
+        }
+        room.step(4);
+        room.play(5000, [0x80, 64, 0]);
+        room.step(40);
+        room.stop()?;
+        let mut keys = room.notes().iter().map(|n| n.0).collect::<Vec<_>>();
+        keys.sort();
+        let wanted: &[u8] = if presses == 0 { &[60, 64] } else { &[64] };
+        assert_eq!(keys, wanted, "{presses}");
+    }
+    Ok(())
+}
+#[test]
+fn a_wait_ends_when_a_selection_would_be_gone_over_in_another_way() -> Result<()> {
+    type Change = fn(&mut Desk);
+    let changes: [(bool, bool, Change); 4] = [
+        (true, true, |_| ()),
+        (true, false, |d| d.studio.cycle.enabled = false),
+        (true, false, |d| d.arm(&[1])),
+        (false, false, |d| d.studio.cycle.enabled = true),
+    ];
+    for (n, (on, stays, change)) in changes.into_iter().enumerate() {
+        let mut room = Room::new()?;
+        room.0.studio.cycle.recall(Some(0..40_000));
+        room.0.studio.cycle.enabled = on;
+        room.0.studio.span = Some(tools::Span::over(1..=1, &(10_000..20_000)));
+        waits(&mut room.0, Mode::Normal)?;
+        change(&mut room.0);
+        let begun = heard(&mut room, vec![played(&[0x90, 60, 90])]);
+        assert_eq!(begun, stays, "{n}");
+        assert!(!room.0.studio.waiting());
+        if begun {
+            room.0.studio.run(Action::Cancel)?;
+            room.land();
+        }
+    }
+    Ok(())
+}
