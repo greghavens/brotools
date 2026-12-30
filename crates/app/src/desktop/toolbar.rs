@@ -78,7 +78,8 @@ impl Studio {
         let places = self.toolbars.edit.places(wide, HIGH, size);
         let (area, _) = ui.allocate_exact_size(vec2(wide, places.high), egui::Sense::hover());
         ui.painter().rect_filled(area, 0., BAR);
-        let mut changed = self.toolbars.edit.follow(ui, area, &places);
+        let bars = &mut self.toolbars;
+        let mut changed = bars.edit.follow(&mut bars.grip, ui, area, &places);
         // The groups lie on top of it and have menus of their own.
         let back = ui.interact(area, ui.id().with("toolbar"), egui::Sense::click());
         egui::Popup::context_menu(&back)
@@ -105,9 +106,10 @@ impl Studio {
         egui::Popup::menu(&press)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| changed |= self.toolbar_menu(ui));
-        self.toolbars.edit.mark(ui, area, &places);
+        let bars = &self.toolbars;
+        bars.edit.mark(&bars.grip, ui, area, &places);
         if changed {
-            self.keep_toolbars();
+            self.keep_toolbar(arrange::Window::Edit);
         }
     }
     /// What is shown beside the groups that always are. True if the
@@ -598,8 +600,12 @@ impl Studio {
                     // With Ctrl it may become a move of the group, so that
                     // counts once it is let go.
                     let ctrl = ui.input(|i| i.modifiers.command);
-                    let held = press.is_pointer_button_down_on() && !ctrl;
+                    let moves = self.toolbars.grip.moves();
+                    let down = press.is_pointer_button_down_on() && !moves;
+                    let held = down && !ctrl;
                     let clicked = press.clicked();
+                    let kept = press.id.with("kept for later");
+                    let mut later = ui.data(|d| d.get_temp(kept)).unwrap_or(false);
                     let (presses, long, spent) = ui.input(|i| {
                         let since = i.pointer.press_start_time().unwrap_or(i.time);
                         let spent = f64::from(i.stable_dt.min(0.1));
@@ -609,15 +615,22 @@ impl Studio {
                                 pos, button: egui::PointerButton::Primary, pressed: true, ..
                             } if place.contains(*pos))
                         });
-                        let presses = match (held || clicked, i.pointer.primary_released()) {
-                            (false, _) => 0,
+                        let presses = presses.count();
+                        let presses = if !down && !clicked {
+                            later = false;
+                            0
+                        } else if clicked && !down && !i.pointer.primary_released() {
                             // A key pressed the button.
-                            (true, false) if !held => 1,
-                            (true, true) if ctrl => 1,
-                            _ => presses.count(),
+                            1
+                        } else if ctrl {
+                            later |= presses > 0;
+                            usize::from(clicked && std::mem::take(&mut later))
+                        } else {
+                            presses + usize::from(std::mem::take(&mut later))
                         };
                         (presses, held && i.time - since > 0.4, spent)
                     });
+                    ui.data_mut(|d| d.insert_temp(kept, later));
                     if presses > 0 {
                         let to = (0..presses).fold(self.cursor, |at, _| self.nudged(at, forward));
                         act = Some(Action::Seek(to));
