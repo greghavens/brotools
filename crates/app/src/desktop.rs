@@ -320,8 +320,7 @@ struct Studio {
     universe: universe::Universe,
     dialog: Option<dialogs::Dialog>,
     surfaces: surfaces::Surfaces,
-    /// Rewind or Fast Forward that goes on by itself.
-    latched: Option<winding::Latched>,
+    winding: winding::Winding,
     inputs: inputs::Inputs,
     zoom: f32,
     zooming: zooming::Zooming,
@@ -1172,7 +1171,7 @@ impl Studio {
     fn run(&mut self, a: Action) -> Result<()> {
         self.catch_up();
         if !matches!(a, Action::Save(_) | Action::RecoveryCopy) {
-            self.latched = None;
+            self.end_winding();
         }
         // Nothing moves the cursor under what is done now. A stop while nothing
         // plays still waits for where the last pause or stop was.
