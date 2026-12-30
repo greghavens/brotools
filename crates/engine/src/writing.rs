@@ -1,7 +1,7 @@
 //! Automation modes, and faders that are moved while the session plays.
 use super::{
     GainPoint, Pan, PanPoint, Result, Session, Track,
-    automation::{Curve, MAX_GAIN, Points},
+    automation::{Curve, MAX_GAIN, Points, valid_pans},
     grouping::Attribute,
 };
 use serde::{Deserialize, Serialize};
@@ -152,6 +152,8 @@ impl Ride {
 pub struct PanRide {
     left: Ride,
     right: Option<Ride>,
+    /// It was somewhere no pan can be, before the last frame or in it.
+    wrong: [bool; 2],
 }
 impl PanRide {
     /// The pan stands there at this frame, and has as many sides from then on.
@@ -163,11 +165,20 @@ impl PanRide {
         let mut ride = Self {
             left: side(),
             right: pan.right.map(|_| side()),
+            wrong: [false; 2],
         };
         ride.note(frame, pan);
         ride
     }
     pub fn note(&mut self, frame: u64, pan: Pan) {
+        // Thinning may drop this one, so it is remembered here.
+        if self.last().is_some_and(|last| last < frame) {
+            self.wrong[0] |= self.wrong[1];
+        }
+        let sides = [Some(pan.left), pan.right];
+        let fine = |v: &f32| (-1.0..=1.0).contains(v);
+        self.wrong[1] =
+            pan.right.is_some() != self.right.is_some() || !sides.iter().flatten().all(fine);
         self.left.note(frame, pan.left);
         if let Some(ride) = &mut self.right {
             ride.note(frame, pan.right.unwrap_or(pan.left));
@@ -176,6 +187,7 @@ impl PanRide {
     pub fn restart(&mut self) {
         self.left.restart();
         self.right.iter_mut().for_each(Ride::restart);
+        self.wrong[0] = false;
     }
     pub fn last(&self) -> Option<u64> {
         self.left.last().map(|l| l.0)
@@ -367,10 +379,8 @@ pub type Path = (Pan, Arc<[PanPoint]>);
 /// Put what a pan did into its path, by the rules of `write`.
 pub fn write_pan((own, old): &Path, ride: &PanRide, back: u64) -> Result<Path> {
     let sides = own.right.is_some();
-    let same = ride.right.is_some() == sides && old.iter().all(|p| p.right.is_some() == sides);
-    let ride = ride.lines();
-    let fine = |v: &f32| (-1.0..=1.0).contains(v);
-    if !same || !ride.iter().all(|r| r.1.iter().all(fine)) {
+    let fine = own.valid() && valid_pans(old, Some(*own));
+    if !fine || ride.right.is_some() != sides || ride.wrong != [false; 2] {
         return Err("this pan move cannot be written".into());
     }
     let pair = |left, right: Option<f32>| [left, right.unwrap_or(left)];
@@ -381,7 +391,8 @@ pub fn write_pan((own, old): &Path, ride: &PanRide, back: u64) -> Result<Path> {
     let knots = old
         .iter()
         .map(|p| ((p.frame, pair(p.left, p.right)), p.step));
-    let all = lay(&knots.collect::<Vec<_>>(), &ride, back, at, (-1., 1.))?;
+    let knots = knots.collect::<Vec<_>>();
+    let all = lay(&knots, &ride.lines(), back, at, (-1., 1.))?;
     let point = |((frame, [left, right]), step): Held| PanPoint {
         frame,
         left,
@@ -417,34 +428,71 @@ fn lay(
         let left = (rest - frame) as f64 / (rest - last.0) as f64;
         let side = |n: usize| {
             let off = last.1[n] - under[n];
-            let value = f64::from(value[n]) + f64::from(off) * left;
-            (value as f32).clamp(least, most)
+            f64::from(value[n]) + f64::from(off) * left
         };
-        ((frame, [side(0), side(1)]), false)
+        (frame, [side(0), side(1)])
     };
+    // It may go beyond the limits here, and is cut off where it does.
+    let mut fade = vec![(last.0, last.1.map(f64::from))];
     let mut held = old.iter().take_while(|p| p.0.0 <= last.0).last();
     let within = old.iter().filter(|p| last.0 < p.0.0 && p.0.0 < rest);
     let steps = |held: Option<&Held>| held.filter(|p| p.1).map(|p| p.0.1);
     for p in within {
         // What was held up to here fades as well.
         if let Some(value) = steps(held)
-            && p.0.0 - 1 > out.last().map_or(0, |p| p.0.0)
+            && p.0.0 - 1 > fade.last().map_or(0, |p| p.0)
         {
-            out.push(fading(p.0.0 - 1, value));
+            fade.push(fading(p.0.0 - 1, value));
         }
-        out.push(fading(p.0.0, p.0.1));
+        fade.push(fading(p.0.0, p.0.1));
         held = Some(p);
     }
     if let Some(value) = steps(held)
         && old.iter().any(|p| p.0.0 == rest)
-        && rest - 1 > out.last().map_or(0, |p| p.0.0)
+        && rest - 1 > fade.last().map_or(0, |p| p.0)
     {
-        out.push(fading(rest - 1, value));
+        fade.push(fading(rest - 1, value));
+    }
+    fade.push((rest, at(rest).map(f64::from)));
+    let limits = [least, most].map(f64::from);
+    for w in fade.windows(2) {
+        let within = |v: f64| v.clamp(limits[0], limits[1]) as f32;
+        out.extend(crossings(w[0], w[1], limits).map(|(at, to)| ((at, to.map(within)), false)));
+        if w[1].0 < rest {
+            out.push(((w[1].0, w[1].1.map(within)), false));
+        }
     }
     let step = old.iter().take_while(|p| p.0.0 <= rest).last();
     out.push(((rest, at(rest)), step.is_some_and(|p| p.1)));
     out.extend(old.iter().filter(|p| p.0.0 > rest));
     Ok(out)
+}
+/// The frames next to where a line between two knots goes over a limit.
+fn crossings(
+    from: (u64, [f64; 2]),
+    to: (u64, [f64; 2]),
+    limits: [f64; 2],
+) -> impl Iterator<Item = (u64, [f64; 2])> {
+    let span = to.0 - from.0;
+    let on = move |ahead: u64| {
+        let part = ahead as f64 / span as f64;
+        [0, 1].map(|n| from.1[n] + (to.1[n] - from.1[n]) * part)
+    };
+    let mut frames = BTreeSet::new();
+    for (a, b) in from.1.into_iter().zip(to.1) {
+        for limit in limits {
+            // Only one side of it is beyond.
+            if (a - limit) * (b - limit) < 0. {
+                let ahead = ((limit - a) / (b - a) * span as f64) as u64;
+                frames.extend(
+                    [ahead, ahead + 1]
+                        .into_iter()
+                        .filter(|&n| 0 < n && n < span),
+                );
+            }
+        }
+    }
+    frames.into_iter().map(move |n| (from.0 + n, on(n)))
 }
 impl Session {
     /// The automation mode of a track, and of its group. `frame` is where the
