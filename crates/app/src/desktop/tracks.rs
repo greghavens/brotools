@@ -611,7 +611,10 @@ fn send_level(
             }
             ui.checkbox(&mut draft.pre_fader, "Pre-fader");
             let held = level.dragged() || level.is_pointer_button_down_on();
-            if held || draft == *now {
+            // The toolkit ends a drag on Escape as if the button had been let go.
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                ui.data_mut(|d| d.remove::<brotools_engine::Send>(kept));
+            } else if held || draft == *now {
                 ui.data_mut(|d| match held {
                     true => d.insert_temp(kept, draft),
                     false => d.remove::<brotools_engine::Send>(kept),
