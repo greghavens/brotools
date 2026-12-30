@@ -237,3 +237,87 @@ fn strips_that_cannot_be_made_anew_leave_no_note() -> Result<()> {
     assert!(keys.silent());
     Ok(())
 }
+#[test]
+fn an_effect_on_notes_is_heard_as_it_is_set_now() -> Result<()> {
+    use brotools_engine::plugins::{Insert, spec};
+    let mut keys = Keys::new()?;
+    let slot = |k: &mut Keys, change: &dyn Fn(&mut Insert)| {
+        let doc = k.room.studio.doc.as_mut().unwrap();
+        change(&mut doc.tracks[k.synth].inserts[0]);
+        // As its window does it.
+        k.room.studio.update_inserts();
+        k.room.step(FADED);
+    };
+    let heard = |k: &mut Keys| {
+        k.play([0x90, 60, 100]);
+        let heard = k.sounds();
+        k.play([0x80, 60, 0]);
+        assert!(k.silent());
+        heard
+    };
+    let doc = keys.room.studio.doc.as_mut().unwrap();
+    doc.tracks[keys.synth]
+        .inserts
+        .push(Insert::new("notestack"));
+    keys.room.studio.ears.stale();
+    keys.room.step(FADED);
+    assert!(heard(&mut keys));
+    // Without its only note it leaves nothing to hear.
+    let first = &spec("notestack").unwrap().params[0];
+    slot(&mut keys, &|i| i.set(first, 0.));
+    assert!(!heard(&mut keys));
+    slot(&mut keys, &|i| i.bypass = true);
+    assert!(heard(&mut keys));
+    slot(&mut keys, &|i| i.bypass = false);
+    assert!(!heard(&mut keys));
+    Ok(())
+}
+#[test]
+fn an_input_is_tried_again_once_it_is_wanted_again() -> Result<()> {
+    let mut keys = Keys::new()?;
+    let hardware = keys.room.hardware.clone();
+    hardware.fail.set(true);
+    keys.room.press(1, arm::Press::Record);
+    keys.room.step(20);
+    // Once is enough while nothing changes, and the keyboard is heard.
+    assert_eq!(keys.room.opened()[1], 1);
+    assert_eq!(keys.room.open(), [true, false]);
+    hardware.fail.set(false);
+    keys.room.press(1, arm::Press::Record);
+    keys.room.step(4);
+    keys.room.press(1, arm::Press::Record);
+    keys.room.step(4);
+    assert_eq!(keys.room.open(), [true; 2]);
+    // An output that cannot be opened is not tried on every frame.
+    let mut keys = Keys::new()?;
+    let tries = Rc::<Cell<usize>>::default();
+    let count = tries.clone();
+    let output = move |_: &Route| {
+        count.set(count.get() + 1);
+        Err("no such output".into())
+    };
+    keys.room.studio.ears.ports.as_mut().unwrap().output = Box::new(output);
+    keys.room.studio.ears.shut();
+    keys.room.step(20);
+    assert_eq!(tries.get(), 1);
+    Ok(())
+}
+#[test]
+fn the_output_closes_without_anyone_touching_the_window() -> Result<()> {
+    let mut keys = Keys::new()?;
+    keys.room.press(keys.synth, arm::Press::Record);
+    for _ in 0..200 {
+        let (studio, ctx) = (&mut keys.room.studio, &keys.room.ctx);
+        let out = ctx.run(Default::default(), |ctx| studio.poll_playback(ctx));
+        let next = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        // The window draws only when it asked for that.
+        if next > Duration::from_secs(1) {
+            break;
+        }
+        let blocks = next.as_secs_f64() * f64::from(RATE) / BLOCK as f64;
+        keys.room.stall(blocks.ceil() as usize);
+        thread::sleep(next);
+    }
+    assert_eq!(keys.room.open(), [false; 2]);
+    Ok(())
+}
