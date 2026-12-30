@@ -107,8 +107,9 @@ enum Cause {
     Full,
     File,
 }
+pub const OUTPUT_LOST: &str = "the playback device failed";
 const WHY: [&str; 7] = [
-    "the playback device failed",
+    OUTPUT_LOST,
     "the input device stopped",
     "the input sent an incomplete block",
     "the input sent something that is no sound",
