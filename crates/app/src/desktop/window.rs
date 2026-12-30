@@ -70,9 +70,6 @@ pub(super) fn space_once(ctx: &egui::Context) {
         let focused = ctx.memory(|m| m.focused());
         let button = focused.is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_none());
         ctx.input_mut(|i| {
-            if i.events.iter().any(|e| goes_down(e, Key::Enter)) {
-                spent = false;
-            }
             // The next button gets the focus later in this pass or in the next.
             let tab = |e: &Event| {
                 matches!(
@@ -84,23 +81,30 @@ pub(super) fn space_once(ctx: &egui::Context) {
                     }
                 )
             };
-            spent |= button || i.events.iter().any(tab);
+            let ends = button || i.events.iter().any(tab);
+            spent |= ends;
             i.events.retain(|e| match e {
                 Event::Key {
-                    key,
+                    key: Key::Enter,
                     pressed: true,
-                    repeat: true,
+                    repeat,
                     ..
-                } => *key != Key::Space && !(spent && *key == Key::Enter),
+                } => {
+                    spent &= *repeat || ends;
+                    !(*repeat && spent)
+                }
+                Event::Key {
+                    key: Key::Space,
+                    pressed: true,
+                    repeat,
+                    ..
+                } => !repeat,
                 _ => true,
             });
         });
         ctx.data_mut(|d| d.insert_temp(id, spent));
     };
     ctx.on_begin_pass("space once", std::sync::Arc::new(drop));
-}
-fn goes_down(event: &egui::Event, wanted: egui::Key) -> bool {
-    matches!(event, egui::Event::Key { key, pressed: true, repeat: false, .. } if *key == wanted)
 }
 /// Space as it goes down, or as it repeats, which egui itself tells.
 #[cfg(test)]
