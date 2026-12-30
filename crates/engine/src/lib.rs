@@ -1423,9 +1423,14 @@ impl Player {
             }
             self.clock += count;
         }
-        if self.drained >= total {
+        // A plug-in that was changed since may have more to say.
+        self.over = self.drained >= total;
+        if self.over {
             self.pause();
-            self.over = true;
+            if live.is_empty() {
+                // It may be played again from here, which moves no clock.
+                self.stop_fades();
+            }
         }
     }
     /// `from` is the place of these frames in what the inputs send.
