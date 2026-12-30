@@ -1045,3 +1045,46 @@ fn the_toolbar_turns_input_quantize_and_opens_its_page() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn a_take_is_not_quantized_with_a_value_that_cannot_be_read() -> Result<()> {
+    let grid = Grid::default();
+    // Left with Enter, still being written, and with the window or page gone.
+    for how in 0..4 {
+        let mut w = window()?;
+        w.studio.open_midi_ops(Some(Page::Input));
+        w.studio.editing.midi_ops.input.0 = true;
+        w.frame(vec![]);
+        w.frame(vec![]);
+        let fine = |w: &Shown| w.studio.editing.midi_ops.input(1, grid).unwrap().is_ok();
+        assert!(fine(&w));
+        write(&mut w, 1, "many");
+        if how > 0 {
+            key(&mut w, Key::Enter, Modifiers::NONE);
+            w.frame(vec![]);
+        }
+        assert!(wrong(&w) && !fine(&w), "{how}");
+        match how {
+            2 => w.studio.editing.midi_ops.open = false,
+            3 => w.studio.open_midi_ops(Some(Page::Transpose)),
+            _ => {}
+        }
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert!(!fine(&w), "{how}");
+        // It counts again once it is put right.
+        w.studio.open_midi_ops(Some(Page::Input));
+        w.frame(vec![]);
+        if how > 0 {
+            go(&mut w, 1);
+        }
+        rewrite(&mut w, "3");
+        key(&mut w, Key::Enter, Modifiers::NONE);
+        w.frame(vec![]);
+        assert!(!wrong(&w) && fine(&w), "{how}");
+        // Off is off.
+        w.studio.editing.midi_ops.input.0 = false;
+        assert!(w.studio.editing.midi_ops.input(1, grid).is_none());
+    }
+    Ok(())
+}
