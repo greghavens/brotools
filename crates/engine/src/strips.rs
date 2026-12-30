@@ -2,14 +2,24 @@
 use super::{
     Feed, Frame, MediaPool, Mixer, Player, Result, Session, Track,
     automation::{Levels, Trim},
-    plugins,
+    midi, plugins,
     routing::{Link, TILE},
+    thru,
 };
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Acquire},
+    },
 };
+
+/// Counts for each track of the session how often it had to let go of all that
+/// is played on it. What was played before the last time is over, wherever it
+/// still waits.
+pub type Cuts = Arc<[AtomicU64]>;
 
 /// Plug-ins, faders, sends and buses of some tracks. It has no timeline, so
 /// nothing of it is disturbed when playback starts, stops or jumps.
@@ -20,6 +30,13 @@ pub struct Strips {
     pub feed: Feed,
     /// Frames rendered, for plug-ins that move by themselves.
     at: u64,
+    /// What is played on tracks of notes.
+    hands: Vec<thru::Hand>,
+    cuts: Cuts,
+    instrument: midi::Instrument,
+    scales: Vec<(u64, u16)>,
+    /// Where the timeline is, for effects that follow its keys.
+    pub now: u64,
 }
 impl Session {
     /// The same session with nothing but what these tracks sound through, and
@@ -42,7 +59,15 @@ impl Session {
             let found = names.chain(&routing.output).filter_map(|n| buses.get(n));
             next.extend(found.copied().filter(|&bus| reached.insert(bus)));
         }
+        // Only notes that follow a scale need to know the keys of the song.
+        let tuned = |i: &usize| {
+            let track = self.tracks.get(*i).filter(|t| t.midi.is_some());
+            track.is_some_and(|t| t.inserts.iter().any(|i| i.plugin == "pitchcontrol"))
+        };
+        let keys = heard.iter().any(tuned);
         let strip = |(i, track): (usize, &Track)| {
+            let midi = track.midi.as_ref();
+            let midi = midi.filter(|_| keys || heard.contains(&i));
             let mut strip = Track {
                 routing: track.routing.clone(),
                 // Without the automation that heard() may have put into it.
@@ -51,6 +76,7 @@ impl Session {
                 pan: track.pan,
                 mute: track.mute,
                 inserts: track.inserts.clone(),
+                midi: midi.map(|m| m.bare(&track.name, keys)),
                 ..Track::auxiliary(track.name.clone())
             };
             strip.routing.frozen = track.frozen.is_some();
@@ -72,7 +98,7 @@ impl Session {
             timecode: Default::default(),
             pan_depth: Default::default(),
             bit_depth: Default::default(),
-            song: None,
+            song: self.song.clone().filter(|_| keys),
             split_stereo: false,
             bar_offset: 0,
             container: Default::default(),
@@ -103,7 +129,19 @@ impl Session {
             };
             heard.iter().filter_map(|h| self.tracks.get(*h)).any(leads)
         }));
+        let mut instrument = midi::Instrument::default();
+        let own = |i: &usize| Some((*i, self.tracks.get(*i)?));
+        let own = heard.iter().filter_map(own);
+        let own = own.filter(|(_, t)| t.midi.is_some());
+        let hands = own.map(|(i, t)| thru::Hand::new(i, t, self.sample_rate, &mut instrument));
+        let hands = hands.collect();
+        let scales = player.score.scales(self)?;
         Ok(Strips {
+            hands,
+            cuts: self.tracks.iter().map(|_| AtomicU64::new(0)).collect(),
+            instrument,
+            scales,
+            now: 0,
             feed: Feed::new(self.tracks.len(), &fed.collect(), most),
             player,
             tracks: heard.iter().copied().filter(there).collect(),
@@ -129,6 +167,9 @@ impl Strips {
     pub fn controls(&self) -> plugins::Controls {
         self.player.controls()
     }
+    pub fn cuts(&self) -> Cuts {
+        self.cuts.clone()
+    }
     /// See `Player::lead`. That goes for which tracks are open as well, so
     /// `start` and `render` do not ask any more.
     pub fn lead(&mut self, open: impl Fn(usize) -> bool) {
@@ -143,6 +184,67 @@ impl Strips {
             if self.tracks.contains(&i) && !open(i) {
                 *next = shut(*next);
             }
+        }
+    }
+    /// A message of one channel from this keyboard, for one track. Safe to call
+    /// while the device plays, like all that follows. Returns how many notes
+    /// that was work for.
+    pub fn play(&mut self, track: usize, port: u16, bytes: [u8; 3]) -> usize {
+        let (now, scales) = (self.now, &self.scales);
+        let mut work = 0;
+        let Some(graph) = &mut self.player.graph else {
+            return work;
+        };
+        for hand in self.hands.iter_mut().filter(|h| h.track == track) {
+            let before = hand.work;
+            hand.play(port, bytes, now, scales, |act| graph.cue(track, act));
+            work += hand.work - before;
+        }
+        work
+    }
+    /// The keyboard has gone, and holds nothing on this track any more. Returns
+    /// how many notes that was work for.
+    pub fn leave(&mut self, track: usize, port: u16) -> usize {
+        let mut work = 0;
+        let Some(graph) = &mut self.player.graph else {
+            return work;
+        };
+        for hand in self.hands.iter_mut().filter(|h| h.track == track) {
+            let before = hand.work;
+            hand.leave(port, |act| graph.cue(track, act));
+            work += hand.work - before;
+        }
+        work
+    }
+    /// Every track lets go that was told to.
+    pub fn cut(&mut self) {
+        for i in 0..self.hands.len() {
+            let track = self.hands[i].track;
+            let cut = self.cuts.get(track).map_or(0, |c| c.load(Acquire));
+            self.reaches(track, cut);
+        }
+    }
+    /// Whether what was played on this track after so many cuts still counts.
+    /// It can bring the news of a cut itself.
+    pub fn reaches(&mut self, track: usize, cut: u64) -> bool {
+        let Some(hand) = self.hands.iter_mut().find(|h| h.track == track) else {
+            return false;
+        };
+        if cut > hand.cut {
+            hand.cut = cut;
+            self.hush(|t| t != track);
+            return true;
+        }
+        cut == hand.cut
+    }
+    /// Ends every note and pedal of the tracks that are not to go `on`.
+    pub fn hush(&mut self, on: impl Fn(usize) -> bool) {
+        let Some(graph) = &mut self.player.graph else {
+            return;
+        };
+        for hand in self.hands.iter_mut().filter(|h| !on(h.track)) {
+            hand.hush();
+            graph.hush(hand.track);
         }
     }
     pub fn accept(&mut self) {
@@ -198,6 +300,9 @@ impl Strips {
             graph.clear(count);
             for &i in &self.tracks {
                 input(i, n * TILE, &mut graph.buffers[i][..count]);
+            }
+            for hand in &mut self.hands {
+                hand.mix(&self.instrument, &mut graph.buffers[hand.track][..count]);
             }
             let next = self.at + count as u64;
             graph.sum(
