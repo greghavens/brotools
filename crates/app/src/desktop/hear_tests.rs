@@ -1442,6 +1442,123 @@ fn a_pause_in_a_selection_still_ends_with_it() -> Result<()> {
     Ok(())
 }
 #[test]
+fn going_on_after_a_pause_never_records() -> Result<()> {
+    let ways: [fn(&mut Studio); 4] = [
+        |s| s.tape.ready = true,
+        |s| (s.tape.ready, s.tape.wait.on) = (true, true),
+        |s| s.tape.mode = live::Mode::Quick,
+        |s| (s.tape.ready, s.span) = (true, Some(tools::Span::over(1..=1, &(1000..9000)))),
+    ];
+    for (n, way) in ways.into_iter().enumerate() {
+        for lent in [false, true] {
+            let mut room = begun(false, 5000)?;
+            room.studio.arm(1, arm::Press::Record(arm::Reach::One));
+            room.studio.run(Action::Pause)?;
+            if lent {
+                room.studio.lend_output();
+            }
+            way(&mut room.studio);
+            room.studio.run(Action::Pause)?;
+            assert!(room.studio.playback.is_some() && !room.studio.paused, "{n}");
+            assert!(
+                room.studio.tape.live.is_none() && !room.studio.waiting(),
+                "{n}"
+            );
+        }
+    }
+    Ok(())
+}
+#[test]
+fn a_pause_outlives_an_output_that_does_not_open() -> Result<()> {
+    let mut room = Room::new()?;
+    rolled(&mut room, 9000..14_000, [0; 2]);
+    room.play()?;
+    room.step(5);
+    room.studio.run(Action::Pause)?;
+    let there = room.studio.cursor;
+    let own = room.studio.io.block;
+    // Another setup needs another stream, and there is no sound to play.
+    room.studio.io.block = Some(512);
+    let doc = room.studio.doc.clone();
+    let good = room.studio.ears.ports.take();
+    room.studio.ears.ports = Some(Ports {
+        output: Box::new(|_| Err("no such output".into())),
+        input: Box::new(|_, _, _| Err("no such input".into())),
+    });
+    room.studio.ears.shut();
+    for _ in 0..2 {
+        assert!(room.studio.run(Action::Pause).is_err());
+        assert!(room.studio.aside && room.studio.cursor == there);
+        assert_eq!(room.studio.part, Some(9000..14_000));
+    }
+    room.studio.ears.ports = good;
+    (room.studio.io.block, room.studio.doc) = (own, doc);
+    room.studio.run(Action::Pause)?;
+    room.step(60);
+    assert_eq!(room.studio.transport_status, "End of selection");
+    assert_eq!(room.studio.cursor, 9000);
+    Ok(())
+}
+#[test]
+fn a_loop_keeps_the_place_to_go_back_to_inside() -> Result<()> {
+    for paused in [false, true] {
+        for (to, back) in [
+            (40_000, 20_000),
+            (30_000, 20_000),
+            (1000, 20_000),
+            (25_000, 25_000),
+        ] {
+            let mut room = Room::new()?;
+            room.studio.cycle.recall(Some(20_000..30_000));
+            assert!(room.studio.cycle.active().is_some());
+            room.studio.run(Action::Seek(22_000))?;
+            room.play()?;
+            room.step(4);
+            if paused {
+                room.studio.run(Action::Pause)?;
+            }
+            room.studio.run(Action::Seek(to))?;
+            if paused {
+                room.play()?;
+            }
+            room.step(4);
+            let at = room.studio.cursor;
+            assert!((back..back + 3000).contains(&at), "{to} {at}");
+            room.studio.run(Action::Stop)?;
+            assert_eq!(room.studio.cursor, back, "{to} {paused}");
+        }
+    }
+    // Begun outside, it plays from the start of the loop.
+    let mut room = Room::new()?;
+    room.studio.cycle.recall(Some(20_000..30_000));
+    room.studio.run(Action::Seek(40_000))?;
+    room.play()?;
+    room.step(4);
+    room.studio.run(Action::Stop)?;
+    assert_eq!(room.studio.cursor, 20_000);
+    Ok(())
+}
+#[test]
+fn an_edit_that_moves_the_cursor_in_a_pause_counts_as_a_seek() -> Result<()> {
+    for goes_on in [true, false] {
+        let mut room = Room::new()?;
+        rolled(&mut room, 9000..14_000, [0; 2]);
+        room.play()?;
+        room.step(5);
+        room.studio.run(Action::Pause)?;
+        room.studio.lend_output();
+        room.studio.cursor = 20_000;
+        if goes_on {
+            room.play()?;
+            room.step(20);
+            assert!(room.studio.playback.is_some() && room.studio.cursor > 22_000);
+        }
+        room.studio.run(Action::Stop)?;
+        assert_eq!(room.studio.cursor, 20_000);
+    }
+    Ok(())
+}
+#[test]
 fn another_session_has_no_pause_and_no_place_to_go_back_to() -> Result<()> {
     let mut room = begun(false, 5000)?;
     room.studio.run(Action::Pause)?;
@@ -1471,3 +1588,6 @@ fn stop_on_a_control_surface_stops_and_ends_a_pause() -> Result<()> {
     }
     Ok(())
 }
+#[cfg(test)]
+#[path = "thru_tests.rs"]
+mod thru_tests;

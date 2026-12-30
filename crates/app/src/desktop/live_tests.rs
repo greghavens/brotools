@@ -95,6 +95,14 @@ impl Desk {
     /// Both callbacks, then a frame of the window.
     fn step(&mut self, blocks: usize) {
         for _ in 0..blocks {
+            self.turn();
+            self.poll();
+        }
+    }
+    /// Only the callbacks. Returns the loudest sample.
+    fn turn(&mut self) -> f32 {
+        let mut most = 0f32;
+        {
             let ends = self.ends.clone();
             let mut ends = ends.borrow_mut();
             let (stage, intake) = &mut *ends;
@@ -103,6 +111,7 @@ impl Desk {
                     if let Some(stage) = stage {
                         stage.render(out, time, now);
                     }
+                    most = out.iter().fold(most, |m, x| m.max(x.abs()));
                 },
                 |data, now, late| {
                     if let Some(intake) = intake {
@@ -110,9 +119,8 @@ impl Desk {
                     }
                 },
             );
-            drop(ends);
-            self.poll();
         }
+        most
     }
     /// Until the take has its place.
     fn land(&mut self) {

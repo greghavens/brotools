@@ -33,7 +33,7 @@ pub(super) struct Preferences {
 }
 impl Preferences {
     /// Reads what an earlier run kept. What cannot be read stays as it is.
-    pub fn load(&mut self, zoom: &mut Choices) {
+    pub fn load(&mut self, zoom: &mut Choices, thru_off: &mut bool) {
         self.file = self.file.take().or_else(|| surfaces::settings(FILE).ok());
         let Some(Ok(bytes)) = self.file.as_ref().map(std::fs::read) else {
             return;
@@ -41,9 +41,10 @@ impl Preferences {
         let saved: Value = serde_json::from_slice(&bytes).unwrap_or_default();
         let follows = &saved["operation"]["insertion_follows_playback"];
         self.follows = follows.as_bool().unwrap_or(self.follows);
+        *thru_off = !saved["midi"]["thru"].as_bool().unwrap_or(!*thru_off);
         zoom.read(&saved["editing"]["zoom_toggle"]);
     }
-    /// Writes one setting. The others stay as another running Bro Tools may
+    /// Writes one setting, or those named of a group. The others stay as another running Bro Tools may
     /// have saved them. Leaves a file alone that is there and cannot be read.
     fn save(&self, page: &str, name: &str, value: Value) -> Result<()> {
         let file: &Path = self.file.as_deref().ok_or("no settings folder")?;
@@ -60,7 +61,10 @@ impl Preferences {
         if !own.is_object() {
             *own = json!({});
         }
-        own[name] = value;
+        match (own.get_mut(name).and_then(Value::as_object_mut), value) {
+            (Some(own), Value::Object(new)) => own.extend(new),
+            (_, value) => own[name] = value,
+        }
         surfaces::keep(file, &all.into())
     }
 }
@@ -75,12 +79,31 @@ impl Studio {
         self.preferences.follows = on;
         self.keep_preference("operation", "insertion_follows_playback", on.into());
     }
+    /// Whether armed MIDI tracks sound with what is played.
+    pub(super) fn choose_thru(&mut self, on: bool) {
+        self.inputs.thru_off = !on;
+        self.keep_preference("midi", "thru", on.into());
+    }
     pub(super) fn open_preferences(&mut self) {
         let now = Draft {
             follows: self.preferences.follows,
             zoom: self.zooming.toggle.choices,
         };
         self.preferences.open = Some((now, now));
+    }
+    fn take_preferences(&mut self, was: Draft, now: Draft) {
+        // What was not touched here may have changed elsewhere since.
+        if now.follows != was.follows {
+            self.follow_playback(now.follows);
+        }
+        if now.zoom != was.zoom {
+            self.zooming.toggle.choices = now.zoom;
+            let mut new = now.zoom.written();
+            if let (Some(new), old) = (new.as_object_mut(), was.zoom.written()) {
+                new.retain(|name, value| old[name.as_str()] != *value);
+            }
+            self.keep_preference("editing", "zoom_toggle", new);
+        }
     }
     /// The Preferences window. Returns a key meant for the session.
     pub(super) fn preferences_window(&mut self, ctx: &egui::Context) -> Option<Action> {
@@ -99,14 +122,7 @@ impl Studio {
         self.preferences.page = page;
         self.preferences.open = (open && answer.is_none()).then_some((was, now));
         if answer == Some(true) {
-            // What was not touched here may have changed elsewhere since.
-            if now.follows != was.follows {
-                self.follow_playback(now.follows);
-            }
-            if now.zoom != was.zoom {
-                self.zooming.toggle.choices = now.zoom;
-                self.keep_preference("editing", "zoom_toggle", now.zoom.written());
-            }
+            self.take_preferences(was, now);
         }
         key
     }

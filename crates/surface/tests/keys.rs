@@ -309,3 +309,32 @@ fn a_virtual_port_is_heard_and_missed() {
         matches!(keys.status(name), Some(Status::Lost(_)))
     });
 }
+/// Whoever listens on the keyboard's own thread hears it also while the window
+/// takes nothing, and hears its end.
+#[test]
+fn a_tap_hears_all_while_nobody_else_listens() {
+    type Heard = Vec<(String, Option<[u8; 3]>)>;
+    let fake = Fake::with(&["Upper"]);
+    let all = Arc::<Mutex<Heard>>::default();
+    let into = all.clone();
+    let tap = Arc::new(move |port: &Arc<str>, bytes| {
+        into.lock().unwrap().push((port.to_string(), bytes));
+    });
+    let mut keys = Keyboards::tapped(fake.clone(), || {}, tap);
+    keys.choose(&["Upper".into()], &[]).unwrap();
+    until("open", || keys.status("Upper") == Some(Status::Open));
+    let count = || all.lock().unwrap().len();
+    let before = count();
+    for n in 0..10_000 {
+        fake.play("Upper", &[0x90, 60, 100]);
+        // Its own way there is short, so it gets time.
+        if n % 100 == 99 {
+            until("heard", || count() == before + n + 1);
+        }
+    }
+    let note = ("Upper".into(), Some([0x90, 60, 100]));
+    assert!(all.lock().unwrap()[before..].iter().all(|m| *m == note));
+    fake.unplug("Upper");
+    let last = || all.lock().unwrap().last().cloned();
+    until("ended", || last() == Some(("Upper".into(), None)));
+}

@@ -206,11 +206,15 @@ struct Voice {
     routes: Vec<Channels>,
     gates: Gates,
     way: u64,
+    /// See `Out::set`.
+    set: u64,
     /// Frames of a change to or from it, and how many are left.
     fade: [usize; 2],
 }
 /// A track, and the input channels of its left and right side.
 pub type Channels = (usize, [usize; 2]);
+/// In place of those on a track that hears keyboards.
+pub const KEYS: [usize; 2] = [usize::MAX; 2];
 /// Whether each of the routes is heard now.
 pub type Gates = Arc<[AtomicBool]>;
 /// When a take lets its inputs in, exact to the sample. Before and after, the
@@ -285,6 +289,9 @@ impl Voice {
                     return;
                 };
                 let pair = routes[n].1;
+                if pair == KEYS {
+                    return;
+                }
                 for (x, own) in out.iter_mut().zip(all[from * width..].chunks_exact(width)) {
                     *x = pair.map(|c| own[c]);
                 }
@@ -341,6 +348,7 @@ pub struct Stage {
     before: Option<Box<Voice>>,
     /// Starts like `coming`.
     fresh: Option<Box<Voice>>,
+    hands: thru::Hands,
     line: Arc<Line>,
     channels: usize,
     /// First of the picked outputs.
@@ -485,6 +493,10 @@ impl Stage {
             meddle();
         }
         let count = out.len() / self.channels;
+        if let Some(voice) = &mut self.voice {
+            let at = self.now.as_ref().map(|p| p.player.position());
+            self.hands.play(voice.set, &mut voice.strips, at, count);
+        }
         for p in [&mut self.now, &mut self.leaving].into_iter().flatten() {
             let line = &self.line;
             let settled = || seen.is_some_and(|s| line.settled(s));
@@ -581,6 +593,10 @@ pub struct Out {
     curves: Feed<Turning>,
     inputs: Feed<MonitorOut>,
     voices: Feed<Box<Voice>>,
+    /// How many strips were sent. The last ones go by this number.
+    pub set: u64,
+    /// For the keyboards, until they take it.
+    pub wire: Option<thru::Wire>,
 }
 impl Out {
     /// Opens and starts the device, silent until something plays.
@@ -622,6 +638,7 @@ impl Out {
         let (inputs, heard) = slot();
         let (curves, turning) = slot_for(CURVES, PLAYERS);
         let (voices, voice) = slot();
+        let (wire, hands) = thru::wire();
         let stage = Stage {
             programs: next,
             now: None,
@@ -635,6 +652,7 @@ impl Out {
             voice: None,
             before: None,
             fresh: None,
+            hands,
             line: line.clone(),
             channels,
             first,
@@ -653,6 +671,8 @@ impl Out {
             curves,
             inputs,
             voices,
+            set: 0,
+            wire: Some(wire),
         };
         (out, stage)
     }
@@ -718,6 +738,7 @@ impl Out {
             clock: clock.clone(),
             count: count.player.as_ref().map(|p| (p.mixer(), p.controls())),
             followed: false,
+            let_go: false,
         };
         let mut program = Renderer::new(player, playback.ctrl.clone(), clock);
         program.player.expect_curves()?;
@@ -756,8 +777,11 @@ impl Out {
             routes,
             gates,
             way,
+            set: self.set + 1,
             fade: [fade; 2],
-        }))
+        }))?;
+        self.set += 1;
+        Ok(())
     }
     /// Whether the device has taken on enough of the last inputs and strips for
     /// more to be sent.
@@ -828,6 +852,8 @@ pub struct Playback {
     pub count: Option<(Mixer, brotools_engine::plugins::Controls)>,
     /// The stage ends it when the next one starts.
     followed: bool,
+    /// It was a take, which let go of all keys when it stopped.
+    pub let_go: bool,
 }
 impl Playback {
     pub fn failed(&self) -> bool {

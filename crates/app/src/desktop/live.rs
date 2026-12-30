@@ -124,6 +124,8 @@ pub(super) struct Live {
     take: Option<Reel>,
     /// Must outlive the take, so nothing else may end it.
     ctrl: Arc<Control>,
+    /// What keyboards hold ends with the take, however long its files need.
+    thru: thru::Thru,
     lanes: Vec<Lane>,
     /// The tracks that record keyboards.
     pub keys: KeyLanes,
@@ -148,6 +150,8 @@ pub(super) struct Live {
     stopping: Option<Instant>,
     /// Nothing of the take is wanted.
     cancelled: bool,
+    /// The cursor goes to the start of the session afterwards.
+    pub home: bool,
     /// Whether the Record button is down, in a pass for punches.
     button: Option<bool>,
     /// The tracks have buttons for that too.
@@ -174,6 +178,7 @@ impl Live {
                 take.leave();
             }
             self.ctrl.command.store(PAUSE, SeqCst);
+            self.thru.hush();
         }
     }
     /// The Record button or its key, with these tracks armed.
@@ -972,6 +977,7 @@ impl Studio {
         self.tape.live = Some(Live {
             take: Some(take),
             ctrl: playback.ctrl.clone(),
+            thru: self.inputs.thru.clone(),
             lanes: lanes.collect(),
             keys,
             loop_record: self.tape.mode == Mode::Loop,
@@ -986,6 +992,7 @@ impl Studio {
             end: self.end,
             stopping: None,
             cancelled: false,
+            home: false,
             button: quick.then_some(at_once),
             by_track: self.tape.mode == Mode::Track,
             trouble: String::new(),
@@ -1183,6 +1190,9 @@ impl Studio {
         }
         if live.written.as_ref().is_some_and(|w| w.is_finished()) {
             let mut live = self.tape.live.take();
+            if let Some(p) = &mut self.playback {
+                p.let_go = true;
+            }
             let written = live.as_mut().and_then(|l| l.written.take());
             let written = written.map(|w| w.join());
             // It may have ended before its start even with a punch asked for.
@@ -1195,6 +1205,7 @@ impl Studio {
                 (live.cancelled, live.early) = (lapsed, lapsed);
                 live.trouble = why.clone().unwrap_or_default();
             }
+            let home = live.as_ref().is_some_and(|l| l.home);
             let cancelled = live.as_ref().and_then(|l| l.cancelled.then_some(l.start));
             let unused = lapsed || live.as_ref().is_some_and(Live::unused);
             let ended = live.as_ref().map(|l| l.trouble.clone());
@@ -1239,6 +1250,10 @@ impl Studio {
             self.ears.renew();
             let back = cancelled.or(to).filter(|_| self.preferences.follows);
             self.cursor = back.unwrap_or(self.cursor).min(self.end);
+            if home {
+                self.cursor = 0;
+                self.settle_point();
+            }
         }
     }
     /// Says what became of the take. No audio is given up here.

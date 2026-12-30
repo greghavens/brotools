@@ -564,7 +564,7 @@ impl Studio {
                 return self.end_playback("Stopped");
             }
             self.release("Paused");
-            self.aside = true;
+            self.set_aside();
         }
     }
     fn try_sound(&mut self, track: usize, key: u8, velocity: u8) -> Result<()> {
