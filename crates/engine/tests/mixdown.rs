@@ -202,6 +202,15 @@ fn files_have_the_chosen_shape() -> Result<()> {
     let whole = bounce(&doc, &path, &wide)?;
     let master = frames(&whole[0]);
     assert!(master.iter().all(|f| f[1] == 0.) && master.iter().any(|f| f[0] != 0.));
+    // Both sides are the same there, and one channel is no louder than they are.
+    let mut stereo = doc.clone();
+    stereo.outputs[1].stereo = true;
+    let only = options(dir.path(), "Stereo", vec![MixSource::Output(1)]);
+    let sides = bounce(&stereo, &path, &only)?;
+    assert!(whole[1].iter().any(|x| x.abs() > 0.01));
+    for (x, f) in whole[1].iter().zip(frames(&sides[0])) {
+        assert!((x - (f[0] + f[1]) / 2.).abs() < 1e-6);
+    }
     // An output with one channel is one file of one channel, whatever is asked for.
     assert_eq!(whole[1].len(), master.len());
     (wide.format, wide.name) = (Format::MultipleMono, "Split".into());
@@ -251,13 +260,17 @@ fn nothing_is_written_if_a_file_is_there_or_a_choice_is_wrong() -> Result<()> {
         ("a/b", both),
         ("None", vec![]),
         ("Twice", vec![MixSource::Master; 2]),
-        ("Many", vec![MixSource::Master; 17]),
+        ("Many", (0..17).map(MixSource::Bus).collect()),
         ("Output", one(MixSource::Output(2))),
         ("Bus", one(MixSource::Bus(0))),
         ("Track", one(MixSource::Bus(9))),
     ] {
         let wrong = options(dir.path(), name, sources);
-        assert!(bounce(&doc, &path, &wrong).is_err(), "{name}");
+        let said = bounce(&doc, &path, &wrong).unwrap_err().to_string();
+        assert!(
+            name != "Many" || said.contains("between 1 and 16"),
+            "{said}"
+        );
     }
     assert_eq!(std::fs::read_dir(&good.folder)?.count(), 1);
     // Cancelled halfway, nothing stays either.
