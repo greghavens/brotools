@@ -682,9 +682,12 @@ impl Studio {
         let live = self.tape.live.as_ref();
         let records = recording && live.is_none_or(|l| l.records_now() || l.button());
         for (light, on) in [
-            (Button::Play, playing || recording),
-            (Button::Stop, !playing && !recording),
-            (Button::Record, records || self.tape.ready),
+            (Button::Play, playing || recording || self.waiting()),
+            (Button::Stop, !playing && !recording && !self.waiting()),
+            (
+                Button::Record,
+                records || self.tape.ready && self.waits_to_record(),
+            ),
             (Button::Loop, self.cycle.enabled),
             (Button::ShowMix, self.view == mix::View::Mix),
             (Button::ShowEdit, self.view == mix::View::Edit),
