@@ -83,7 +83,7 @@
 <h2 id="fit-more-strips">Fit more strips on the screen</h2>
 <p>Choose <strong>View → Narrow Mix</strong> or press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>M</kbd> for slim strips. <strong>View → Mix Window Views</strong> shows or hides inserts, sends, I/O, and the meters and faders.</p>
 <h2 id="route-a-mix">Route a mix</h2>
-<p>Open a project and press <kbd>R</kbd> or choose <strong>Routing</strong>.</p>
+<p>Open a project and press <kbd>R</kbd>, or choose <strong>Setup → I/O</strong> and its <strong>Bus</strong> page.</p>
 <figure class="shot"><img src="img/routing-1800.webp" srcset="img/routing-900.webp 900w, img/routing-1800.webp 1800w" sizes="(max-width: 860px) 92vw, 720px" width="1942" height="1574" alt="The routing window with vocal sends to reverb and echo, and the drums feeding a drum bus." loading="lazy"></figure>
 <p>Name a bus and choose <strong>+ Auxiliary</strong>. Use each strip's Output to feed the bus or Master. Use <strong>+ Send</strong> for a parallel path.</p>
 <p>Set its linear gain above zero to hear it. Pre sends bypass the source fader, balance and automation. Mute silences the output and the post sends. Pre sends go on when their track is muted or another one is soloed, so a headphone mix keeps playing.</p>
@@ -96,6 +96,15 @@
 </ul>
 <p>Apply to stop playback and commit the graph as one undo step. Control the auxiliary level, pan and automation in its timeline lane.</p>
 <p>Source solo preserves the auxiliary path. Solo is monitor-only. Disconnect a bus before removing it.</p>
+<h2 id="headphone-mixes">Give musicians their own headphone mix</h2>
+<p>An interface with more than two outputs can play a separate mix on each pair, such as one for every musician's headphones.</p>
+<ol>
+  <li>Choose <strong>Setup → I/O</strong>. On the <strong>Output</strong> page, click <strong>New Path</strong> and type a name, such as the singer's.</li>
+  <li>Click the grid at the channel its left side goes to. Choose <strong>Mono</strong> for a path with one channel.</li>
+  <li>Click <strong>Apply</strong>. Then choose the path under <strong>output</strong> in a send of each track, and click the send again. Tick <strong>Pre-fader</strong> so that your own mix leaves the headphones alone, and raise its level, for example with <strong>0 dB</strong>. A new send is silent until you do.</li>
+</ol>
+<p>A track can play into such an output directly too: click its Output and choose the path. <strong>Default</strong> makes a stereo path for every other pair of the interface. <strong>Delete Path</strong> removes the path you touched last. Sends to it go with it, and tracks that played into it go to Master.</p>
+<p>The channels of Master are chosen in <strong>Setup → Playback Engine</strong>.</p>
 <h2 id="freeze-commit-and-bounce">Freeze, commit and bounce tracks</h2>
 <p>Click the snowflake on a track to <strong>freeze</strong> it. Its clips, notes and plug-ins are rendered into a new file that plays in their place, so the plug-ins take no more processing power. The fader, pan, mute, sends and automation stay live. Click again to bring everything back as it was.</p>
 <ul>
@@ -127,6 +136,16 @@
   <li><strong>off</strong> keeps the automation but leaves the fader, the pan and the sends to you.</li>
 </ul>
 <p>A mix group is written together, a VCA master takes its tracks along, and faders and pan knobs on a control surface write too. Each pass is one step to undo, and a loop plays back what you just wrote.</p>
+<h2 id="automation-lanes">See automation in lanes</h2>
+<p>Click the small triangle at the lower left of a track in the Edit window to open its automation lanes. They lie below the track, so clips and curves are in view together. Click it again to close them.</p>
+<ul>
+  <li>Click the name of a lane to choose what it shows: volume, pan, or the level and pan of a send. The two sides of a stereo pan have a lane each. Names in orange have automation.</li>
+  <li>The same menu opens <strong>All Automation Lanes</strong>, only the <strong>Lanes with Automation</strong>, or only those with automation within the selection, and hides them all.</li>
+  <li><strong>+</strong> adds a lane and <strong>&minus;</strong> removes it. <kbd>Ctrl</kbd>-click <strong>&minus;</strong> (<kbd>Command</kbd> on a Mac) to hide the lanes of this track, or <kbd>Alt</kbd>-click it to hide those of every track.</li>
+  <li>Right-click the triangle to show a single lane in place of the others.</li>
+  <li>Drag the lower edge of a lane&rsquo;s controls to make all lanes of the track higher or lower, or right-click there and choose a height.</li>
+</ul>
+<p>Moves appear in a lane as you write them. A gray curve belongs to a track that is inactive or has its automation <strong>off</strong>. Lanes show automation but do not edit it. Which lanes are open is not saved with the session.</p>
 <h2 id="automation-and-loop-playback">Automation and loop playback</h2>
 <p>To draw a curve, choose <strong>Volume automation</strong> from the view selector of a track in the Edit window. Click the graph to add or select points, set the sample position and linear multiplier, and use <strong>Hold to next</strong> for a step. <strong>Apply curve</strong> records one undoable change.</p>
 <figure class="shot"><img src="img/automation-1800.webp" srcset="img/automation-900.webp 900w, img/automation-1800.webp 1800w" sizes="(max-width: 860px) 92vw, 720px" width="1942" height="692" alt="The automation window with a volume curve drawn over a lead vocal." loading="lazy"></figure>
@@ -154,6 +173,7 @@ brotools print-stems Song.brotools Selection 48000 144000</code></pre>
       <a href="#freeze-commit-and-bounce">Freeze, commit and bounce</a>
       <a href="#audiosuite">AudioSuite</a>
       <a href="#write-volume-moves">Write volume, pan and send moves</a>
+      <a href="#automation-lanes">See automation in lanes</a>
       <a href="#automation-and-loop-playback">Automation and loop playback</a>
       <a href="#deliver-mixes-and-stems">Deliver mixes and stems</a>
     </nav>
