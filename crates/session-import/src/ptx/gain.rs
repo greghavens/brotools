@@ -11,7 +11,10 @@ use super::{
 };
 use brotools_engine::{Clip, Result, Session, Track};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{
+    collections::{BTreeSet, HashSet},
+    path::PathBuf,
+};
 
 /// What a clip says about its gain.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -61,6 +64,23 @@ pub(super) fn any(c: &Container) -> bool {
     };
     !empty().unwrap_or(false)
 }
+/// How many gains there are, if the whole list can be read.
+pub(super) fn count(c: &Container) -> u32 {
+    let read = || -> Result<u32> {
+        let Some(list) = c.top(0x2637)? else {
+            return Ok(0);
+        };
+        let mut r = c.read(list);
+        let count = r.u32()?;
+        for _ in 0..count {
+            r.skip(4)?;
+            let size = r.u32()?;
+            r.skip(size as usize)?;
+        }
+        Ok(if r.rest().is_empty() { count } else { 0 })
+    };
+    read().unwrap_or(0)
+}
 impl Document {
     /// Whether this clip may have a gain.
     pub(super) fn raised(&self, clip: usize) -> bool {
@@ -76,21 +96,35 @@ impl Document {
 pub(super) fn unheard(doc: &Document, lanes: &[Placed]) -> Vec<Value> {
     let (mut named, mut unread) = (BTreeSet::new(), false);
     let mut held = BTreeSet::new();
-    for lane in lanes {
+    // Where the clips of a lane start, with their numbers.
+    let placed = |lane: &Placed| {
+        let all = lane.events.iter().map(|&e| (lane.starts[e], e));
         let events = &doc.playlists[lane.list].events;
-        for clip in lane.events.iter().map(|&e| events[e].index) {
+        all.map(|(at, e)| (at, events[e].index)).collect::<Vec<_>>()
+    };
+    for (n, lane) in lanes.iter().enumerate() {
+        // Both sides of a stereo clip are one to the user.
+        let (other, own, its) = match (lane.width, lane.channel) {
+            (2, 0) => (lanes.get(n + 1), ".L", ".R"),
+            (2, _) => (lanes.get(n - 1), ".R", ".L"),
+            _ => (None, "", ""),
+        };
+        let other = other.map_or(vec![], placed).into_iter();
+        let other = other.map(|(at, clip)| (at, doc.clips[clip].name.as_str()));
+        let other = other.collect::<HashSet<_>>();
+        for (at, clip) in placed(lane) {
             if !doc.raised(clip) {
                 continue;
             }
             let c = &doc.clips[clip];
             held.insert(doc.media[c.media].name.as_str());
-            if c.gain == Named::Unread {
+            if !matches!(c.gain, Named::Row(row) if row < doc.levels) {
                 unread = true;
                 continue;
             }
-            // Both sides of a stereo clip are one to the user.
             let name = c.name.as_str();
-            let bare = [".L", ".R"].iter().find_map(|s| name.strip_suffix(s));
+            let bare = name.strip_suffix(own);
+            let bare = bare.filter(|b| other.contains(&(at, &*format!("{b}{its}"))));
             named.insert(bare.unwrap_or(name));
         }
     }
