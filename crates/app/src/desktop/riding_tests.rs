@@ -2837,3 +2837,34 @@ fn a_track_that_joins_a_drag_of_sends_is_given_up_too() -> Result<()> {
     assert!(doc(&room).group(1).unwrap().mix_on);
     Ok(())
 }
+#[test]
+fn a_fader_is_let_go_though_another_button_stays_down() -> Result<()> {
+    use egui::PointerButton::{Middle, Primary};
+    let mut room = Room::new()?;
+    mode(&mut room, 0, TOUCH);
+    room.play()?;
+    room.step(10);
+    let ctx = egui::Context::default();
+    let press = |room: &mut Room, button, pressed| {
+        let events = vec![egui::Event::PointerButton {
+            pos: egui::Pos2::ZERO,
+            button,
+            pressed,
+            modifiers: Default::default(),
+        }];
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| room.studio.release_faders(ctx));
+    };
+    press(&mut room, Primary, true);
+    pull(&mut room, 0, 0.25);
+    near(heard(&mut room, 0), 0.25);
+    press(&mut room, Middle, true);
+    near(heard(&mut room, 0), 0.25);
+    press(&mut room, Primary, false);
+    room.step(60);
+    near(heard(&mut room, 0), 1.);
+    Ok(())
+}
