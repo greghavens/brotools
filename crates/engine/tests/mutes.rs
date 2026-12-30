@@ -1,8 +1,9 @@
 //! Mutes that move while a session plays.
+use brotools_engine::plugins::Insert;
 use brotools_engine::timecode::Timecode;
 use brotools_engine::{
-    Along, AutomationMode, Clip, Commit, CommitSource, Duplicate, GainPoint, Group, MediaPool,
-    Moves, MutePoint, Reserved, Result, Send, Session, Take, Track, Watch,
+    Along, AutomationMode, Bounce, Clip, Commit, CommitSource, Depth, Duplicate, GainPoint, Group,
+    MediaPool, Moves, MutePoint, Reserved, Result, Send, Session, Take, Track, Watch,
 };
 use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 
@@ -211,8 +212,23 @@ fn masters_and_folders_pass_their_moves_on() -> Result<()> {
     doc.tracks[vca].mute_points = Default::default();
     doc.tracks[vca].mute = true;
     assert!(b.play(&doc)?.iter().all(|s| *s == 0.));
+    // A track cannot have both, so nothing is thrown away, also not what is off.
+    for mode in [AutomationMode::Read, AutomationMode::Off] {
+        doc.set_automation(0, mode, 0)?;
+        let before = doc.clone();
+        assert!(doc.coalesce_vca(vca).is_err());
+        assert_eq!(doc, before);
+    }
+    doc.set_automation(0, AutomationMode::Read, 0)?;
+    doc.tracks[0].mute_points = Default::default();
     doc.coalesce_vca(vca)?;
     assert!(b.play(&doc)?.iter().all(|s| *s == 0.));
+    // The same for a track that is muted by hand and mutes that move.
+    let mut doc = led_doc.clone();
+    doc.set_mute(1, true)?;
+    let before = doc.clone();
+    assert!(doc.coalesce_vca(vca).is_err());
+    assert_eq!(doc, before);
     // A track without automation cannot follow, so that is refused.
     let mut doc = led_doc.clone();
     doc.set_automation(1, AutomationMode::Off, 0)?;
@@ -435,5 +451,228 @@ fn a_start_that_moves_takes_mutes_along() -> Result<()> {
         let text = refused.err().ok_or("went back over a mute")?.to_string();
         assert!(text.contains("automation"), "{text}");
     }
+    Ok(())
+}
+
+/// Two takes on one lane each, of which the main one is chosen.
+fn takes() -> Result<Bench> {
+    let mut b = bench()?;
+    for (i, lane) in [(0, 0), (1, 1)] {
+        let (group, side) = (1, 0);
+        b.doc.tracks[i].take = Some(Take { group, lane, side });
+    }
+    b.doc.select_take(0)?;
+    Ok(b)
+}
+fn commit(b: &mut Bench, i: usize, volume: bool, source: CommitSource) -> Result<usize> {
+    let options = Commit {
+        tracks: BTreeSet::from([i]),
+        up_to: None,
+        range: None,
+        consolidate: false,
+        volume,
+        pan: false,
+        sends: true,
+        groups: true,
+        after_last: false,
+        source,
+    };
+    let path = b.dir.path().join("song.brotools");
+    let mut pool = MediaPool::default();
+    let (reserved, watch) = (Reserved::default(), Watch::default());
+    let made = b
+        .doc
+        .commit_tracks(&path, &mut pool, &options, &reserved, &watch)?;
+    Ok(*made.tracks.iter().next().ok_or("no track")?)
+}
+#[test]
+fn switching_automation_off_does_not_choose_a_take() -> Result<()> {
+    let mut b = takes()?;
+    b.doc.tracks[1].mute_points = mutes(&[(0, false), (9_000, true)]);
+    b.doc.tracks[1].routing.sends = vec![send(true, 1.)];
+    let before = b.heard()?;
+    for mode in [AutomationMode::Off, AutomationMode::Read] {
+        b.doc.set_automation(1, mode, 0)?;
+        assert_eq!(b.doc.chosen()[..2], [true, false]);
+        same(&b.heard()?, &before);
+    }
+    // One that is chosen and muted right there stays the choice.
+    b.doc.select_take(1)?;
+    b.doc.set_automation(1, AutomationMode::Off, 9_500)?;
+    assert!(b.doc.tracks[1].mute);
+    assert_eq!(b.doc.chosen()[..2], [false, true]);
+    Ok(())
+}
+#[test]
+fn a_take_that_is_not_chosen_stays_silent_when_committed() -> Result<()> {
+    for volume in [false, true] {
+        let mut b = takes()?;
+        b.doc.tracks[1].mute_points = mutes(&[(0, false), (9_000, true)]);
+        let before = b.heard()?;
+        commit(&mut b, 1, volume, CommitSource::Keep)?;
+        same(&b.heard()?, &before);
+    }
+    Ok(())
+}
+#[test]
+fn a_committed_source_keeps_its_moves() -> Result<()> {
+    let mut b = bench()?;
+    let moves = mutes(&[(0, false), (2_000, true), (4_000, false)]);
+    b.doc.tracks[0].mute_points = moves.clone();
+    let before = b.heard()?;
+    commit(&mut b, 0, true, CommitSource::Mute)?;
+    same(&b.heard()?, &before);
+    assert!(b.doc.is_muted(0));
+    assert_eq!(b.doc.tracks[0].mute_points, moves);
+    b.doc.set_automation(0, AutomationMode::Read, 0)?;
+    assert!(!b.doc.is_muted(0) && b.doc.tracks[0].is_switched());
+    Ok(())
+}
+#[test]
+fn a_take_that_is_not_chosen_keeps_what_its_master_did() -> Result<()> {
+    let mut b = takes()?;
+    let vca = b.doc.add_vca("VCA", 3)?;
+    let kit = Group::new(1, "Kit");
+    b.doc
+        .put_group(kit, &BTreeSet::from([0, 1]), Some(vca), false)?;
+    b.doc.tracks[vca].mute_points = mutes(&[(0, false), (5_000, true)]);
+    b.doc.coalesce_vca(vca)?;
+    at(&b.heard()?, &[(1_000, 0.5), (8_000, 0.)]);
+    b.doc.select_take(1)?;
+    at(&b.heard()?, &[(1_000, 0.25), (8_000, 0.)]);
+    Ok(())
+}
+#[test]
+fn a_bounced_track_has_the_mutes_that_move() -> Result<()> {
+    let mut b = bench()?;
+    let vca = b.doc.add_vca("VCA", 3)?;
+    let kit = Group::new(1, "Kit");
+    b.doc
+        .put_group(kit, &BTreeSet::from([0]), Some(vca), false)?;
+    let moves = mutes(&[(0, false), (4_000, true), (6_000, false)]);
+    let gap = [(1_000, 0.5), (5_000, 0.), (9_000, 0.5)];
+    let full = [(1_000, 0.5), (5_000, 0.5), (9_000, 0.5)];
+    // The track itself, its master, a button, and without the volume.
+    for (n, (on, button, volume, wanted)) in [
+        (0, false, true, gap),
+        (vca, false, true, gap),
+        (vca, true, true, gap),
+        (0, false, false, full),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut doc = b.doc.clone();
+        doc.tracks[on].mute_points = moves.clone();
+        // A mute by hand does not empty the file.
+        doc.tracks[0].mute = button;
+        let options = Bounce {
+            tracks: BTreeSet::from([0]),
+            range: None,
+            volume,
+            pan: false,
+            name: format!("Out {n}"),
+            folder: b.dir.path().join("out"),
+            format: Default::default(),
+            depth: Depth::Float,
+        };
+        let path = b.dir.path().join("song.brotools");
+        let mut pool = MediaPool::default();
+        let (reserved, watch) = (Reserved::default(), Watch::default());
+        let files = doc.bounce_tracks(&path, &mut pool, &options, &reserved, &watch)?;
+        let file = hound::WavReader::open(&files[0])?;
+        let step = usize::from(file.spec().channels);
+        let all = file.into_samples::<f32>().step_by(step);
+        at(&all.collect::<std::result::Result<Vec<_>, _>>()?, &wanted);
+    }
+    Ok(())
+}
+#[test]
+fn inputs_follow_the_buttons_and_not_the_moves() -> Result<()> {
+    let mut b = bench()?;
+    b.doc.tracks[0].mute = true;
+    b.doc.tracks[0].mute_points = mutes(&[(0, true), (5_000, false)]);
+    let mut out = send(true, 0.5);
+    (out.mute, out.mute_points) = (true, mutes(&[(0, true), (5_000, false)]));
+    let open = Send {
+        mute: false,
+        ..out.clone()
+    };
+    b.doc.tracks[1].routing.sends = vec![out, open];
+    let (strips, _) = b.doc.stripped(&BTreeSet::from([0, 1]));
+    assert!(strips.tracks[0].mute && !strips.tracks[1].mute);
+    let sends = &strips.tracks[1].routing.sends;
+    assert!(sends[0].mute && !sends[1].mute);
+    assert_eq!((sends[1].gain, sends[1].gain_points.len()), (0.5, 0));
+    // The levels that the window sends to them later are the same ones.
+    let heard = b.doc.heard()?;
+    let live = b.doc.live(1, &heard.tracks[1]);
+    assert!(live.routing.sends[0].mute && !live.routing.sends[1].mute);
+    assert!(b.doc.live(0, &heard.tracks[0]).mute);
+    // So does the button of a master.
+    let vca = b.doc.add_vca("VCA", 3)?;
+    let kit = Group::new(1, "Kit");
+    b.doc
+        .put_group(kit, &BTreeSet::from([1]), Some(vca), false)?;
+    b.doc.tracks[vca].mute = true;
+    b.doc.tracks[vca].mute_points = mutes(&[(0, false), (5_000, true)]);
+    assert!(b.doc.stripped(&BTreeSet::from([1])).0.tracks[1].mute);
+    Ok(())
+}
+#[test]
+fn moves_out_of_order_are_refused_wherever_they_are_heard() -> Result<()> {
+    let wrong = mutes(&[(0, false), (20, true), (10, false)]);
+    for on_send in [false, true] {
+        let mut b = bench()?;
+        b.doc.tracks[0].routing.sends = vec![send(true, 1.)];
+        match on_send {
+            true => b.doc.tracks[0].routing.sends[0].mute_points = wrong.clone(),
+            false => b.doc.tracks[0].mute_points = wrong.clone(),
+        }
+        assert!(b.doc.heard().is_err(), "{on_send}");
+        b.doc.stripped(&BTreeSet::from([0]));
+    }
+    Ok(())
+}
+#[test]
+fn key_inputs_follow_the_moves_but_not_the_fader() -> Result<()> {
+    let mut b = bench()?;
+    let mut comp: Insert = serde_json::from_str(r#"{"plugin":"comp"}"#)?;
+    for (name, value) in [
+        ("threshold", -30.),
+        ("ratio", 100.),
+        ("attack", 0.1),
+        ("release", 5.),
+    ] {
+        comp.params.insert(name.into(), value);
+    }
+    comp.key = Some("A".into());
+    b.doc.tracks[1].inserts = vec![comp];
+    // What is listened to is not heard itself.
+    b.doc.tracks[0].gain = 0.;
+    let pressed = b.heard()?;
+    assert!(pressed[9_000] < 0.05, "{}", pressed[9_000]);
+    b.doc.tracks[0].mute_points = mutes(&[(0, false), (4_000, true)]);
+    let let_go = b.heard()?;
+    same(&let_go[..3_900], &pressed[..3_900]);
+    assert!(let_go[9_000] > 0.2, "{}", let_go[9_000]);
+    // Behind a plug-in that looks ahead, the mute is as late as the audio.
+    let gate = r#"{"plugin":"gate","params":{"look_ahead":1.0,"threshold":-80.0}}"#;
+    let path = b.dir.path().join("song.brotools");
+    let moves = std::mem::take(&mut b.doc.tracks[0].mute_points);
+    b.doc.tracks[0].inserts = vec![serde_json::from_str(gate)?];
+    let late = b.doc.prepare(&path)?.latency();
+    assert!(late > 0);
+    let pressed = b.heard()?;
+    b.doc.tracks[0].mute_points = moves;
+    let to = 4_000 + late - 2;
+    assert_eq!(b.heard()?[..to], pressed[..to]);
+    b.doc.tracks[0].inserts.clear();
+    // Closed from the start is the same as its button.
+    b.doc.tracks[0].mute_points = mutes(&[(0, true)]);
+    let closed = b.heard()?;
+    b.doc.tracks[0].mute_points = Default::default();
+    b.doc.tracks[0].mute = true;
+    same(&closed, &b.heard()?);
     Ok(())
 }
