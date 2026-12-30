@@ -68,7 +68,7 @@
   <li><p>Use <strong>Audio I/O</strong> to choose a recording input, playback output and requested buffer size. Changes apply when the next stream opens. Refresh the list after connecting devices.</p>
 <p>Settings are local to the running instance.</p></li>
   <li><p>On each track you want to record, choose the input in its <strong>I/O</strong> section, then press its <strong>Record Enable</strong> button. Mono tracks take one input, stereo tracks a pair. Every armed track records at once, each to its own file.</p></li>
-  <li><p>Press <strong>Record</strong> in the transport, then <strong>Play</strong>. <kbd>F12</kbd> or <kbd>Ctrl+Space</kbd> starts recording at once. <kbd>Space</kbd> or <strong>Stop</strong> ends the take. While a dialog is open, no recording starts. Close it first.</p>
+  <li><p>Press <strong>Record</strong> in the transport, then <strong>Play</strong>. <kbd>F12</kbd> or <kbd>Ctrl+Space</kbd> starts recording at once. <kbd>Space</kbd> or <strong>Stop</strong> ends the take, and the cursor goes back to where it began, unless <strong>Insertion Follows Playback</strong> is on. While a dialog is open, no recording starts. Close it first.</p>
 <p>Recording starts at the cursor and runs until you stop it. With a range selected, it covers exactly that range.</p></li>
   <li><p>While stopped, armed tracks let you hear and meter their inputs. During ordinary playback they play their recordings. Press <strong>Input Monitor</strong> on a track to hear only its input at all times, armed or not. The sound of an input does not break off when playback or a take starts or stops.</p></li>
   <li><p>The rest of the session plays while you record. You hear and meter the inputs of the armed tracks through their plug-ins, sends, faders and pans. The recording itself stays dry. Faders, pans, mutes and solos work during the take. Other edits wait until it ends.</p></li>
@@ -108,7 +108,7 @@
   <li><p>With the Selector, <kbd>Alt</kbd>-click a track before or after the selection to set an amount and turn it on. <kbd>Alt</kbd>-click inside the selection, nearer its start or its end, to turn that one off and set it to zero.</p></li>
 </ul>
 <p>The recording covers the selection only. Without a selection it starts at the cursor, after the pre-roll, and has no post-roll. Loop Record plays the pre-roll before the first pass and has no post-roll. A QuickPunch or TrackPunch pass begins earlier by the pre-roll, unless it begins inside a punch.</p>
-<p>With the cursor at the start of a selection and no loop on, <strong>Play</strong> plays the selection with both around it. When it reaches the end, the cursor returns to the start of the selection. <strong>Stop</strong> takes it to the start of the session. If you move the cursor away first, <strong>Play</strong> starts there, or earlier by the pre-roll, and goes on to the end of the session.</p>
+<p>With the cursor at the start of a selection and no loop on, <strong>Play</strong> plays the selection with both around it. At the end, or when you press <strong>Stop</strong>, the cursor returns to the start of the selection. With <a href="getting-started.html">Insertion Follows Playback</a> on, it stays where playback stopped. If you move the cursor away first, <strong>Play</strong> starts there, or earlier by the pre-roll, and goes on to the end of the session.</p>
 <h2 id="click">Click</h2>
 <p>Play to a metronome that follows the meter and tempo of the session.</p>
 <ul>
