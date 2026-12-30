@@ -395,7 +395,7 @@ impl Studio {
         }
         let stop = self.heed_all(heard, free);
         self.wind(ctx, free && !self.taken());
-        if !self.surfaces.holding() && !ctx.input(|i| i.pointer.primary_down()) {
+        if !self.surfaces.holding() && !ctx.input(|i| i.pointer.any_down()) {
             self.rest_mix();
         }
         if let Some(turned) = self.surfaces.turned {
@@ -1355,6 +1355,35 @@ mod tests {
         assert!(studio.cursor > 245_000);
         studio.heed(0, turn(false), true);
         assert!(studio.surfaces.winding.is_none());
+    }
+    #[test]
+    fn a_move_goes_on_while_any_mouse_button_is_down() {
+        use egui::PointerButton::{Middle, Primary, Secondary};
+        for button in [Primary, Secondary, Middle] {
+            let mut studio = studio();
+            studio.surfaces.desks.push(Desk {
+                profile: "HUI".into(),
+                main: 0,
+                pairs: vec![],
+                worker: Err("not started".into()),
+            });
+            studio.mix_before = studio.doc.clone();
+            let ctx = egui::Context::default();
+            for pressed in [true, false] {
+                let events = vec![egui::Event::PointerButton {
+                    pos: egui::Pos2::ZERO,
+                    button,
+                    pressed,
+                    modifiers: Default::default(),
+                }];
+                let input = egui::RawInput {
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| _ = studio.surfaces(ctx, true));
+                assert_eq!(studio.mix_before.is_some(), pressed, "{button:?}");
+            }
+        }
     }
     #[test]
     fn a_knob_at_rest_lets_the_window_sleep() {
