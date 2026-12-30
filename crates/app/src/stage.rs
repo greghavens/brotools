@@ -512,8 +512,10 @@ impl Stage {
             }
         }
         // A jump has been made by now, so notes go by where this block plays.
+        // One that ends has gone back to the start, which is not the cursor.
         if let Some(voice) = &mut self.voice {
-            let at = self.now.as_ref().map(|p| p.player.position());
+            let on = self.now.as_ref().filter(|p| !p.retiring);
+            let at = on.map(|p| p.player.position());
             self.hands.play(voice.set, &mut voice.strips, at, count);
         }
         if let Some(heard) = &mut self.heard {
