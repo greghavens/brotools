@@ -1,7 +1,10 @@
 //! Tracks that record keyboards during a take, and a take that records nothing
 //! else. That one has no input, so only what the output plays tells its time.
 use super::*;
-use brotools_engine::midi_heard::Pass;
+use brotools_engine::{
+    midi_heard::Pass,
+    midi_take::{Overdub, Round},
+};
 use live::FULL;
 use multitrack::Multitrack;
 use overdub::Clock;
@@ -26,6 +29,22 @@ thread_local! {
 #[cfg(test)]
 fn now() -> Instant {
     NOW.get().unwrap_or_else(Instant::now)
+}
+
+/// What a take replaces is not heard under it either.
+pub(super) fn silence(
+    rest: &mut Session,
+    tracks: &BTreeSet<usize>,
+    range: Range<u64>,
+) -> Result<()> {
+    for &i in tracks {
+        let gone = Round {
+            range: range.clone(),
+            ..Default::default()
+        };
+        rest.record_midi(i, &[gone], Overdub::Replace)?;
+    }
+    Ok(())
 }
 
 /// The part of the timeline that a take goes over.
