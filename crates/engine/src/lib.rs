@@ -541,6 +541,7 @@ impl Session {
             rate: self.sample_rate,
             fed: false,
             drained: 0,
+            over: false,
             since: u64::MAX / 2,
             keys: None,
             tap: None,
@@ -775,6 +776,8 @@ pub struct Player {
     fed: bool,
     /// Frames rendered past the end to let plug-ins finish.
     drained: u64,
+    /// All of that has sounded. A pause before that holds on to the rest.
+    over: bool,
     /// Frames rendered since all plug-ins and delays were silent.
     since: u64,
     /// Plays the key inputs of live strips ahead of the rest.
@@ -1059,6 +1062,7 @@ impl Player {
     fn silence(&mut self) {
         self.fed = false;
         self.drained = 0;
+        self.over = false;
         // Nothing is left that could fade.
         self.stop_fades();
         if self.monitor.is_some() {
@@ -1281,6 +1285,10 @@ impl Player {
         out.fill([0.; 2]);
         let aimed = std::mem::take(&mut self.aimed);
         if !self.playing && (live.is_empty() || !self.finished()) {
+            if self.over {
+                // The clock stands still, also after live inputs have gone.
+                self.stop_fades();
+            }
             return false;
         }
         if !aimed {
@@ -1417,10 +1425,7 @@ impl Player {
         }
         if self.drained >= total {
             self.pause();
-            if live.is_empty() {
-                // The clock stands still from here on.
-                self.stop_fades();
-            }
+            self.over = true;
         }
     }
     /// `from` is the place of these frames in what the inputs send.
