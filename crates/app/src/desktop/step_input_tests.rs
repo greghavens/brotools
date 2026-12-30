@@ -646,7 +646,8 @@ fn a_wait_for_a_note_forgets_the_keys_that_are_down() -> Result<()> {
     w.studio.editing.steps.hear(rest);
     w.frame(vec![]);
     assert_eq!(notes(&w, 2).len(), 1);
-    assert!(!w.studio.editing.steps.holds());
+    // It may have gone up before the wait and only be late.
+    assert!(w.studio.editing.steps.holds());
     // Struck after it, a key is whole in the same batch.
     let old = at(&[0x90, 70, 90]);
     w.studio.begin_wait(true)?;
@@ -664,5 +665,90 @@ fn a_wait_for_a_note_forgets_the_keys_that_are_down() -> Result<()> {
         w.frame(vec![]);
     }
     assert_eq!(notes(&w, 2).len(), 3);
+    Ok(())
+}
+/// What the window hears in one frame.
+fn hears(w: &mut Shown, played: Vec<Message>) {
+    let [_, rest] = w.studio.part_played(played);
+    w.studio.editing.steps.hear(rest);
+    w.frame(vec![]);
+}
+#[test]
+fn a_note_from_before_a_wait_is_whole_and_one_from_within_it_is_lost() -> Result<()> {
+    let at = |bytes: &[u8]| Message::new("Keys", Instant::now(), bytes).unwrap();
+    // The key goes up before the wait and is heard after it began, in the same
+    // frame as the key that went down, in one of its own, or after a Stop.
+    for (alone, stop) in [(false, false), (true, false), (true, true)] {
+        let mut w = window()?;
+        w.studio.doc.as_mut().unwrap().tracks[0].input = Some(brotools_engine::Input {
+            first: 0,
+            stereo: false,
+        });
+        w.studio.arm(0, arm::Press::Record(arm::Reach::One));
+        w.studio.inputs.pretend("Keys");
+        let (down, up) = (at(&[0x90, 60, 90]), at(&[0x80, 60, 0]));
+        if alone {
+            hears(&mut w, vec![down.clone()]);
+        }
+        w.studio.begin_wait(true)?;
+        if stop {
+            w.studio.run(Action::Stop)?;
+        }
+        hears(&mut w, if alone { vec![up] } else { vec![down, up] });
+        assert_eq!(notes(&w, 2).len(), 1, "{alone} {stop}");
+        assert!(!w.studio.editing.steps.holds());
+        // A key that is still down as a wait begins is dropped once anything
+        // later is heard, even if the wait keeps that.
+        hears(&mut w, vec![at(&[0x90, 62, 90])]);
+        if !stop {
+            assert!(!w.studio.editing.steps.holds());
+        } else {
+            w.studio.begin_wait(true)?;
+            hears(&mut w, vec![]);
+            assert!(w.studio.editing.steps.holds());
+            hears(&mut w, vec![at(&[0x80, 62, 0])]);
+            assert!(!w.studio.editing.steps.holds());
+        }
+        let late = [at(&[0x90, 64, 90]), at(&[0x80, 64, 0])];
+        w.studio.run(Action::Stop)?;
+        // However late, and whatever came in between, that was not for it.
+        std::thread::sleep(Duration::from_millis(1100));
+        hears(&mut w, vec![]);
+        hears(&mut w, vec![late[0].clone()]);
+        hears(&mut w, vec![late[1].clone()]);
+        assert_eq!(notes(&w, 2).len(), 1);
+        strike(&mut w, 65);
+        assert_eq!(notes(&w, 2).len(), 2);
+    }
+    Ok(())
+}
+#[test]
+fn a_key_from_before_a_wait_never_joins_a_later_chord() -> Result<()> {
+    let at = |bytes: &[u8]| Message::new("Keys", Instant::now(), bytes).unwrap();
+    let mut w = window()?;
+    w.studio.doc.as_mut().unwrap().tracks[0].input = Some(brotools_engine::Input {
+        first: 0,
+        stereo: false,
+    });
+    w.studio.arm(0, arm::Press::Record(arm::Reach::One));
+    w.studio.inputs.pretend("Keys");
+    let old = at(&[0x90, 60, 90]);
+    let gone = at(&[0x80, 64, 0]);
+    w.studio.begin_wait(true)?;
+    w.studio.run(Action::Stop)?;
+    hears(&mut w, vec![at(&[0x90, 64, 90])]);
+    // Another keyboard was slower.
+    hears(&mut w, vec![old, gone]);
+    assert!(w.studio.editing.steps.holds());
+    hears(&mut w, vec![at(&[0x80, 64, 0])]);
+    let keys = notes(&w, 2).iter().map(|n| n.1).collect::<Vec<_>>();
+    assert_eq!(keys, [64]);
+    // A button counts as later too.
+    hears(&mut w, vec![at(&[0x90, 67, 90])]);
+    w.studio.begin_wait(true)?;
+    w.studio.run(Action::Stop)?;
+    w.studio.step_input(&w.ctx.clone(), Some(0), false);
+    assert!(!w.studio.editing.steps.holds());
+    assert!(notes(&w, 2).is_empty());
     Ok(())
 }
