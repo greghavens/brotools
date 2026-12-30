@@ -641,6 +641,79 @@ fn feedback_opens_at_a_send_and_is_listed() {
     assert!(warnings.iter().any(|w| w["feedback_send"] == "Echo"));
 }
 #[test]
+fn a_loop_stays_silent_while_its_mute_moves() {
+    let mut a = strip(
+        0x261e,
+        "A",
+        vec![Feed {
+            to: ("To B", 104),
+            mutes: &[(0, 0), (48_000, 1), (50_000, 0)],
+            ..PLAIN_FEED
+        }],
+    );
+    a.input = Some(("To A", 103));
+    let mut b = strip(
+        0x261e,
+        "B",
+        vec![Feed {
+            to: ("To A", 103),
+            ..PLAIN_FEED
+        }],
+    );
+    b.input = Some(("To B", 104));
+    let feed = Feed {
+        to: ("To A", 103),
+        ..PLAIN_FEED
+    };
+    let tracks = sources(vec![feed], vec![PLAIN_FEED]);
+    // The separate reading takes no loops.
+    let tables = tables(&[&tracks[..], &[a, b]].concat());
+    let (doc, warnings) = read_back(converted(tables, |_, _, _| Default::default()).1);
+    let cut = warnings.iter().find(|w| w.get("feedback_output").is_some());
+    let cut = find(&doc, cut.unwrap()["track"].as_str().unwrap());
+    let end = find(&doc, cut.routing.output.as_deref().unwrap());
+    assert!(end.mute && end.mute_points.is_empty() && end.routing.sends.is_empty());
+}
+#[test]
+fn mutes_that_run_backwards_are_named() {
+    let odd = || Feed {
+        mutes: &[(0, 0), (48_000, 1), (24_000, 0)],
+        ..PLAIN_FEED
+    };
+    // The separate reading does not take such a lane.
+    let strips = sources(
+        vec![
+            odd(),
+            Feed {
+                to: ("Hall", 103),
+                ..odd()
+            },
+        ],
+        vec![PLAIN_FEED],
+    );
+    let (_, warnings) = read_back(converted(tables(&strips), |_, _, _| Default::default()).1);
+    let named = warnings
+        .iter()
+        .filter(|w| w.get("mute_automation_runs_backwards").is_some());
+    assert_eq!(named.count(), 2);
+}
+#[test]
+fn a_mute_that_jumps_at_its_first_point_keeps_the_time_ahead_of_it() {
+    let late = Feed {
+        mutes: &[(48_000, 0), (48_000, 1), (96_000, 0)],
+        ..PLAIN_FEED
+    };
+    let (doc, _) = opened(&sources(vec![late], vec![PLAIN_FEED]));
+    let points = find(&doc, "Mono")
+        .mute_points
+        .iter()
+        .map(|p| (p.frame, p.mute));
+    assert_eq!(
+        points.collect::<Vec<_>>(),
+        [(0, false), (48_000, true), (96_000, false)]
+    );
+}
+#[test]
 fn playlists_without_a_strip_open_muted() {
     let [mono, _, keys] = sources(vec![PLAIN_FEED], vec![]);
     let (doc, warnings) = opened(&[mono, keys]);
@@ -1098,7 +1171,7 @@ fn muted_sends_open_muted_with_their_level_and_moves() {
         volumes: &[(0, 0), (48_000, -60)],
         ..send(("Echo", 104))
     };
-    // What its mute does over time counts, not where it stood on saving.
+    // What its mute does over time counts, and the button only for live inputs.
     let switched = Feed {
         mutes: &[(0, 1), (48_000, 0)],
         ..send(("Room", 105))
@@ -1115,7 +1188,7 @@ fn muted_sends_open_muted_with_their_level_and_moves() {
     let [still, moving, switched] = &find(&doc, "Mono").routing.sends[..] else {
         panic!("three sends")
     };
-    assert!(still.mute && moving.mute && !switched.mute);
+    assert!(still.mute && moving.mute && switched.mute);
     near(still.gain, 0.5012);
     near(moving.gain * moving.gain_points[0].gain, 1.);
     near(
