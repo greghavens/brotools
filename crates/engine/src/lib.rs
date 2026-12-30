@@ -801,8 +801,10 @@ pub struct Player {
 struct Seen {
     now: Vec<automation::Levels>,
     next: Vec<automation::Levels>,
-    /// The marks that came with each, and the last one that was told of.
-    marks: Vec<[u64; 3]>,
+    /// The marks that came with each.
+    marks: Vec<[u64; 2]>,
+    /// The last one that is heard, and the frame and turn since when.
+    told: Vec<[u64; 3]>,
 }
 impl Player {
     /// From here on it reads its faders only by `look`, and follows them only
@@ -814,9 +816,13 @@ impl Player {
         let now = (0..self.curves.len()).map(|i| self.mixer.read(i));
         let now = now.collect::<Vec<_>>();
         let next = now.clone();
-        let marks = (0..now.len()).map(|i| [self.mixer.marked(i), self.mixer.marked(i), 0]);
-        let marks = marks.collect();
-        self.seen = Some(Box::new(Seen { now, next, marks }));
+        let marks = (0..now.len()).map(|i| [self.mixer.marked(i); 2]);
+        self.seen = Some(Box::new(Seen {
+            marks: marks.collect(),
+            told: vec![[0; 3]; now.len()],
+            now,
+            next,
+        }));
         // The first block starts right there.
         self.fresh = true;
     }
@@ -844,26 +850,30 @@ impl Player {
     /// stays as it was.
     pub fn accept(&mut self) {
         if let Some(seen) = &mut self.seen {
-            let Seen { now, next, marks } = &mut **seen;
+            let Seen {
+                now, next, marks, ..
+            } = &mut **seen;
             now.copy_from_slice(next);
             marks.iter_mut().for_each(|m| m[0] = m[1]);
         }
     }
     /// What `accept` took on since the last call is heard from this frame on, in
-    /// this turn of the loop. The mixer tells whoever set it.
-    pub fn tell_taken(&mut self, at: u64, turns: u64) {
-        let marks = self.seen.iter_mut().flat_map(|s| &mut s.marks);
-        for (i, [now, _, told]) in marks.enumerate() {
-            if now != told {
-                self.mixer.take(i, [*now, at, turns]);
-                *told = *now;
+    /// this turn of the loop. The mixer tells whoever set it, on this side of
+    /// the two that it has.
+    pub fn tell_taken(&mut self, at: u64, turns: u64, side: usize) {
+        let seen = self.seen.iter_mut();
+        let strips = seen.flat_map(|s| s.marks.iter().zip(&mut s.told));
+        for (i, ([now, _], told)) in strips.enumerate() {
+            if *now != told[0] {
+                *told = [*now, at, turns];
             }
+            self.mixer.take(i, side, *told);
         }
     }
     /// It goes on elsewhere, so what is heard is told of once more.
     pub fn tell_again(&mut self) {
-        let marks = self.seen.iter_mut().flat_map(|s| &mut s.marks);
-        marks.for_each(|m| m[2] = 0);
+        let told = self.seen.iter_mut().flat_map(|s| &mut s.told);
+        told.for_each(|t| *t = [0; 3]);
     }
     /// The same as `turn_over` and `accept` right ahead of a seek, which leaves
     /// nothing that could fade. So nothing waits.
