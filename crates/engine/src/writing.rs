@@ -257,6 +257,29 @@ impl Track {
             false => level_at((self.gain, &self.gain_points), frame),
         }
     }
+    /// The pan without its automation.
+    pub fn place(&self) -> Option<Pan> {
+        self.props.automation.still.map_or(self.pan, |s| s.pan)
+    }
+    /// Set the pan where it stands without its automation.
+    pub fn set_place(&mut self, pan: Pan) {
+        match &mut self.props.automation.still {
+            Some(still) => still.pan = Some(pan),
+            None => self.pan = Some(pan),
+        }
+    }
+    /// Take the pan automation away, with the pan at this place.
+    pub fn stand_at(&mut self, pan: Pan) {
+        self.set_place(pan);
+        self.pan_points = Default::default();
+    }
+    /// Where the automation has the pan at this frame.
+    pub fn place_at(&self, frame: u64) -> Option<Pan> {
+        match self.is_automation_off() {
+            true => self.place(),
+            false => pan_at(self.pan, &self.pan_points, frame),
+        }
+    }
     /// The volume moves by itself.
     pub fn is_ridden(&self) -> bool {
         !self.is_automation_off() && !self.gain_points.is_empty()
@@ -334,6 +357,10 @@ impl Track {
     }
     pub fn volume(&self) -> Volume {
         (self.gain, self.gain_points.clone())
+    }
+    /// The pan with its points, on a track that has one.
+    pub fn path(&self) -> Option<Path> {
+        Some((self.pan?, self.pan_points.clone()))
     }
 }
 /// Put what a fader did into its volume. Ahead of it nothing changes. Behind it
@@ -520,7 +547,7 @@ impl Session {
         (0..self.tracks.len()).filter(led).collect()
     }
 }
-fn pan_at(pan: Option<Pan>, points: &[PanPoint], frame: u64) -> Option<Pan> {
+pub fn pan_at(pan: Option<Pan>, points: &[PanPoint], frame: u64) -> Option<Pan> {
     let still = pan?;
     let next = points.partition_point(|p| p.frame <= frame);
     let Some(from) = next.checked_sub(1).or((!points.is_empty()).then_some(0)) else {
