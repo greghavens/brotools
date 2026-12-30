@@ -1225,6 +1225,13 @@ pub(super) mod tests {
         window.frame(vec![primary(unity, true), primary(unity, false)]);
         window.frame(vec![]);
         assert_eq!(level(&window), 1.);
+        // Nor does it hold back a click that had begun.
+        window.frame(vec![primary(unity, true)]);
+        window.studio.run(Action::Undo(false))?;
+        assert_ne!(level(&window), 1.);
+        window.frame(vec![primary(unity, false)]);
+        window.frame(vec![]);
+        assert_eq!(level(&window), 1.);
         Ok(())
     }
     #[test]
