@@ -98,8 +98,8 @@ pub(super) enum Look {
 
 /// Where the mouse button came up in this frame, and what was held then.
 /// Both can have changed again before the window is drawn.
-fn released(i: &egui::InputState) -> Option<(egui::Pos2, Modifiers)> {
-    i.events.iter().rev().find_map(|e| match e {
+fn releases(i: &egui::InputState) -> impl DoubleEndedIterator<Item = (egui::Pos2, Modifiers)> + '_ {
+    i.events.iter().filter_map(|e| match e {
         egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
@@ -108,6 +108,9 @@ fn released(i: &egui::InputState) -> Option<(egui::Pos2, Modifiers)> {
         } => Some((*pos, *modifiers)),
         _ => None,
     })
+}
+fn released(i: &egui::InputState) -> Option<(egui::Pos2, Modifiers)> {
+    releases(i).next_back()
 }
 pub(super) fn clicked_with(ctx: &egui::Context) -> Modifiers {
     ctx.input(|i| released(i).map_or(i.modifiers, |r| r.1))
@@ -393,10 +396,13 @@ impl Studio {
         let opened = press.id.with("held open");
         let mut open = press.secondary_clicked();
         let held = tools::held_on(&press);
-        let mut from_hold = ui.data(|d| d.get_temp(opened).unwrap_or(false));
+        let was = ui.data(|d| d.get_temp(opened).unwrap_or(false));
+        // The first release ends the hold. A later one is of another press.
+        let let_go = ui.input(|i| releases(i).next()).filter(|_| was);
+        let mut from_hold = was && let_go.is_none();
         if let Some(since) = held.filter(|_| !from_hold) {
-            // With Ctrl the press may still become a move of the group.
-            let free = !self.toolbars.grip.moves() && !ui.input(|i| i.modifiers.command);
+            // With Ctrl the press may be for moving the group.
+            let free = !self.toolbars.grip.keeps() && !ui.input(|i| i.modifiers.command);
             if since >= HOLD && free && press.contains_pointer() {
                 (open, from_hold) = (true, true);
             }
@@ -409,7 +415,6 @@ impl Studio {
             None => d.remove::<bool>(opened),
         });
         // Letting go over an entry chooses it, as a click there does.
-        let let_go = ui.input(released).filter(|_| from_hold);
         egui::Popup::menu(&press)
             .open_memory(open.then_some(egui::SetOpenCommand::Bool(true)))
             .show(|ui| {
