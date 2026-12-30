@@ -1158,7 +1158,6 @@ impl Studio {
             .take
             .as_ref()
             .is_some_and(|t| t.over() || live.stopping.is_some_and(overdue));
-        let ending = over || live.stopping.is_some();
         if over {
             // More may have come in since.
             live.follow();
@@ -1166,7 +1165,7 @@ impl Studio {
         }
         let unused = live.unused();
         // A pass that was never punched leaves nothing.
-        live.cancelled |= ending && unused && live.button.is_some();
+        live.cancelled |= over && unused && live.button.is_some();
         let over = over || live.cancelled;
         if over && let Some(take) = live.take.take() {
             live.stop();
