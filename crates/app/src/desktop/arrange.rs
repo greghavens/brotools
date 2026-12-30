@@ -36,7 +36,19 @@ pub(super) struct Arrangement<T: 'static> {
     /// Every group there is, also the hidden ones.
     order: Vec<usize>,
     shown: Vec<bool>,
+}
+/// What the mouse holds in the toolbar of one window.
+#[derive(Default)]
+pub(super) struct Grip {
     hold: Option<Hold>,
+    /// The last time the toolbar was drawn. A hold does not outlast a pause.
+    drawn: u64,
+}
+impl Grip {
+    /// Whether a group is being moved.
+    pub fn moves(&self) -> bool {
+        self.hold.is_some_and(|h| h.moves)
+    }
 }
 impl<T: Copy + PartialEq> Arrangement<T> {
     pub fn new(all: &'static [Group<T>]) -> Self {
@@ -44,7 +56,6 @@ impl<T: Copy + PartialEq> Arrangement<T> {
             all,
             order: (0..all.len()).collect(),
             shown: all.iter().map(|g| g.choice.is_none_or(|c| c.1)).collect(),
-            hold: None,
         }
     }
     pub fn part(&self, group: usize) -> T {
@@ -102,16 +113,36 @@ impl<T: Copy + PartialEq> Arrangement<T> {
         if group == beside {
             return false;
         }
-        let before = self.order.clone();
-        self.order.retain(|n| *n != group);
-        let at = self.order.iter().position(|n| *n == beside);
-        let at = at.map_or(self.order.len(), |n| n + usize::from(behind));
-        self.order.insert(at, group);
-        self.order != before
+        let mut order = self.order.clone();
+        order.retain(|n| *n != group);
+        let at = order.iter().position(|n| *n == beside);
+        let at = at.map_or(order.len(), |n| n + usize::from(behind));
+        order.insert(at, group);
+        // Where nothing moves in view, the hidden ones stay put as well.
+        let seen = |all: &[usize]| {
+            let all = all.iter().filter(|n| self.shown[**n]);
+            all.copied().collect::<Vec<_>>()
+        };
+        if seen(&order) == seen(&self.order) {
+            return false;
+        }
+        self.order = order;
+        true
     }
     /// Moves a group with Ctrl and the mouse. This comes ahead of the controls,
     /// so none of them is dragged as well. True if the order was changed.
-    pub fn follow(&mut self, ui: &mut egui::Ui, area: Rect, places: &Places) -> bool {
+    pub fn follow(
+        &mut self,
+        grip: &mut Grip,
+        ui: &mut egui::Ui,
+        area: Rect,
+        places: &Places,
+    ) -> bool {
+        let now = ui.ctx().cumulative_pass_nr();
+        // The button may have been let go while the toolbar was not there.
+        if std::mem::replace(&mut grip.drawn, now) + 1 < now {
+            grip.hold = None;
+        }
         let events = ui.input(|i| i.events.clone());
         let mut changed = false;
         for event in events {
@@ -121,12 +152,12 @@ impl<T: Copy + PartialEq> Arrangement<T> {
                     button: egui::PointerButton::Primary,
                     pressed: true,
                     modifiers,
-                } if self.hold.is_none() && ui.is_enabled() => {
+                } if ui.is_enabled() => {
                     let ours = ui.ctx().layer_id_at(pos).is_none_or(|l| l == ui.layer_id());
                     let near = (pos - area.min).to_pos2();
                     let mut all = places.list.iter();
                     let found = all.find(|p| p.1.contains(near) && area.contains(pos));
-                    self.hold = found
+                    grip.hold = found
                         .filter(|_| ours && modifiers.command)
                         .map(|(group, _)| Hold {
                             group: *group,
@@ -136,7 +167,7 @@ impl<T: Copy + PartialEq> Arrangement<T> {
                         });
                 }
                 egui::Event::PointerMoved(pos) => {
-                    if let Some(hold) = &mut self.hold {
+                    if let Some(hold) = &mut grip.hold {
                         hold.at = pos;
                         hold.moves |= hold.from.distance(pos) > FAR;
                     }
@@ -147,7 +178,7 @@ impl<T: Copy + PartialEq> Arrangement<T> {
                     pressed: false,
                     ..
                 } => {
-                    let hold = self.hold.take();
+                    let hold = grip.hold.take();
                     let moved = hold.filter(|h| h.moves && area.contains(pos));
                     let slot = Self::slot(places, (pos - area.min).to_pos2());
                     if let (Some(hold), Some(slot)) = (moved, slot) {
@@ -161,23 +192,23 @@ impl<T: Copy + PartialEq> Arrangement<T> {
                     key: egui::Key::Escape,
                     pressed: true,
                     ..
-                } => self.hold = None,
+                } => grip.hold = None,
                 _ => {}
             }
         }
         // Without Ctrl a press belongs to the control, unless a move has begun.
         if !ui.input(|i| i.modifiers.command) {
-            self.hold = self.hold.filter(|h| h.moves);
+            grip.hold = grip.hold.filter(|h| h.moves);
         }
-        if self.hold.is_some() {
+        if grip.hold.is_some() {
             // No field below the mouse is dragged along.
             ui.ctx().stop_dragging();
         }
         changed
     }
     /// Marks the group that moves, and where it would go.
-    pub fn mark(&self, ui: &egui::Ui, area: Rect, places: &Places) {
-        let Some(hold) = self.hold.filter(|h| h.moves) else {
+    pub fn mark(&self, grip: &Grip, ui: &egui::Ui, area: Rect, places: &Places) {
+        let Some(hold) = grip.hold.filter(|h| h.moves) else {
             return;
         };
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -242,11 +273,16 @@ impl<T: Copy + PartialEq> Arrangement<T> {
     }
 }
 
-/// The arrangements of both windows. A MIDI Editor has one of its own, and the
-/// last one that was changed is how the next opens.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Window {
+    Edit,
+    Midi,
+}
+/// The arrangement of the Edit window, and the one all MIDI Editors share.
 pub(super) struct Toolbars {
     pub edit: Arrangement<toolbar::Part>,
     pub midi: Arrangement<midi_editor::Part>,
+    pub grip: Grip,
     pub file: Option<PathBuf>,
 }
 impl Default for Toolbars {
@@ -254,6 +290,7 @@ impl Default for Toolbars {
         Self {
             edit: Arrangement::new(toolbar::GROUPS),
             midi: Arrangement::new(midi_editor::GROUPS),
+            grip: Grip::default(),
             file: None,
         }
     }
@@ -268,22 +305,35 @@ impl Toolbars {
         self.edit.read(&saved["edit"]);
         self.midi.read(&saved["midi"]);
     }
-    /// Leaves a file alone that is there and cannot be read.
-    fn save(&self) -> Result<()> {
+    /// Writes the arrangement that was changed. The other one stays as another
+    /// running Bro Tools may have saved it. Leaves a file alone that is there
+    /// and cannot be read.
+    fn save(&self, window: Window) -> Result<()> {
         let file: &Path = self.file.as_deref().ok_or("no settings folder")?;
-        match std::fs::read(file) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-            _ => {
-                let both = json!({"edit": self.edit.written(), "midi": self.midi.written()});
-                surfaces::keep(file, &both)
+        std::fs::create_dir_all(file.parent().ok_or("no settings folder")?)?;
+        // Another one that saves right now comes first.
+        let lock = std::fs::File::create(file.with_extension("lock"))?;
+        lock.lock()?;
+        let saved = match std::fs::read(file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            read => read.unwrap_or_default(),
+        };
+        let mut all: Map<_, _> = serde_json::from_slice(&saved).unwrap_or_default();
+        for (one, id, now) in [
+            (Window::Edit, "edit", self.edit.written()),
+            (Window::Midi, "midi", self.midi.written()),
+        ] {
+            if one == window || !all.contains_key(id) {
+                all.insert(id.into(), now);
             }
         }
+        surfaces::keep(file, &all.into())
     }
 }
 impl Studio {
     /// Keep the arrangement for the next start.
-    pub(super) fn keep_toolbars(&mut self) {
-        if let Err(e) = self.toolbars.save() {
+    pub(super) fn keep_toolbar(&mut self, window: Window) {
+        if let Err(e) = self.toolbars.save(window) {
             self.status = format!("Error · the toolbar is not saved for the next start: {e}");
         }
     }
