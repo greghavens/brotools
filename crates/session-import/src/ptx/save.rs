@@ -533,7 +533,7 @@ fn heard(clips: &[Clip]) -> Vec<(u64, u64, Option<Heard>, &Clip)> {
     out
 }
 /// Whether the clips `b` of a file are what `a` asks for.
-fn same_clips(a: &[Clip], b: &[Clip]) -> bool {
+pub(super) fn same_clips(a: &[Clip], b: &[Clip]) -> bool {
     let like = |a: &Option<Heard>, b: &Option<Heard>| {
         let both = a.as_ref().zip(b.as_ref());
         both.is_some_and(|(a, b)| a.is_in(b))
