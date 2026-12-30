@@ -1100,7 +1100,8 @@ pub(super) fn save(
         held: gain::held(&doc, &before.lanes, &before.session),
         known: Default::default(),
     };
-    type Written = (Vec<u8>, Session, Vec<save::Lost>, Option<save::Stuck>);
+    // The last value tells whether a limit that all tracks share kept clips out.
+    type Written = (Vec<u8>, Session, Vec<save::Lost>, Option<save::Stuck>, bool);
     // What the user did to clips that can have a gain shows only before anything
     // is taken apart, rounded or left out.
     let (doubtful, locked) = gain::touched(
@@ -1117,7 +1118,7 @@ pub(super) fn save(
             true => (&locked, &doubtful[..]),
             false => (&none, &[][..]),
         };
-        let (bytes, mut refused, stuck) = save::rewrite(
+        let (bytes, mut refused, stuck, limited) = save::rewrite(
             base,
             &doc,
             &clock,
@@ -1130,9 +1131,9 @@ pub(super) fn save(
         let mut reopened = again(&bytes)?;
         unnamed(&mut refused, &reopened);
         save::settle(&mut reopened, now, &before.session, &refused);
-        Ok((bytes, reopened, refused, stuck))
+        Ok((bytes, reopened, refused, stuck, limited))
     };
-    let (mut bytes, mut parted, mut refused, mut why) = write(now, &Order::of(now), true)?;
+    let (mut bytes, mut parted, mut refused, mut why, _) = write(now, &Order::of(now), true)?;
     let mut lost = save::with_refused(save::unwritten(now, &parted, &before.session), &refused);
     let mut undone = vec![];
     let held;
@@ -1156,8 +1157,8 @@ pub(super) fn save(
         };
         why = why.or(round.as_ref().and_then(|r| r.3));
         let round = round.filter(|r| r.3.is_none());
-        let (again, stuck);
-        (bytes, parted, again, stuck) = match round {
+        let (again, stuck, limited);
+        (bytes, parted, again, stuck, limited) = match round {
             Some(round) => round,
             None => write(&held, &Order::of(last), false)?,
         };
@@ -1174,26 +1175,17 @@ pub(super) fn save(
         if stuck.is_some() && undone.contains(&order) && !lost.contains(&order) {
             lost.push(order);
         }
-        // Limits are for all tracks together, so a new edit can take what a saved
-        // one needs. Without any new clips the saved ones fit as they did before.
-        let reverted = save::reverted(&lost, &undone);
-        if reverted > 0 {
-            let held = save::with_clips(&held, last);
-            let order = match why {
-                None => Order::after(now, last),
-                Some(_) => Order::of(last),
-            };
-            let round = write(&held, &order, false)?;
-            let mut not = refused.clone();
-            unnamed(&mut not, &round.1);
-            let new = save::with_refused(save::unwritten(now, &round.1, &before.session), &not);
-            let old = save::unwritten(last, &round.1, &before.session);
-            let old = save::with_refused(old, &round.2);
-            // It does not help if a recording is gone, for example.
-            if save::reverted(&new, &old) < reverted {
-                (bytes, parted, lost, undone) = (round.0, round.1, new, old);
-                why = why.or(round.3);
-            }
+        // All tracks share some limits, so a new edit can take the place of a saved
+        // one. The file is left alone then.
+        let back = save::set_back(now, &lost, &undone);
+        if limited && !back.is_empty() {
+            return Err(format!(
+                "nothing was saved. The new clip edits need more than one save can hold, and \
+                 clip edits that are in the file would be lost on: {}. Undo some of the new \
+                 ones and save again",
+                back.join(", ")
+            )
+            .into());
         }
     }
     let why = save::why_tracks_stay(raw, &doc, &before.homes, now, &lost, why);
