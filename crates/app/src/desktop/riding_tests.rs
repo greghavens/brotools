@@ -808,7 +808,7 @@ fn sends_are_heard_as_they_are_turned() -> Result<()> {
         turn(&mut room, 0.25);
         assert_eq!(levels(&room)[0], 0.25);
         assert_eq!(room.studio.history.done(), steps);
-        room.studio.answer(0, tracks::Ask::Unturn(0));
+        room.studio.give_up_send();
         assert_eq!(*doc(&room), before);
         room.studio.rest_mix();
         assert_eq!(room.studio.history.done(), steps);
@@ -962,7 +962,7 @@ fn a_fader_that_moves_while_a_send_is_given_up_keeps_its_group() -> Result<()> {
     pull(&mut room, 0, 0.);
     let gains = |room: &Room| [0, 1].map(|i| doc(room).tracks[i].gain);
     assert_eq!(gains(&room), [0.; 2]);
-    room.studio.answer(0, tracks::Ask::Unturn(0));
+    room.studio.give_up_send();
     let sends = [0, 1].map(|i| doc(&room).tracks[i].routing.sends[0].gain);
     assert_eq!((sends, gains(&room)), ([1., 0.25], [0.; 2]));
     pull(&mut room, 0, 1.);
@@ -979,7 +979,7 @@ fn a_fader_that_moves_while_a_send_is_given_up_keeps_its_group() -> Result<()> {
     assert!(top < 6., "{top}");
     turn(&mut room, 1, 1.5);
     assert_eq!(sent(&room, 0), top);
-    room.studio.answer(1, tracks::Ask::Unturn(0));
+    room.studio.give_up_send();
     assert_eq!([0, 1].map(|i| sent(&room, i)), [top, 2.]);
     turn(&mut room, 1, 0.5);
     assert!((sent(&room, 0) - 2.).abs() < 1e-5, "{}", sent(&room, 0));
@@ -1031,7 +1031,7 @@ fn a_send_can_be_given_up_after_the_transport_was_used() -> Result<()> {
             room.step(2);
             turn(&mut room, 0.6);
         }
-        room.studio.answer(0, tracks::Ask::Unturn(0));
+        room.studio.give_up_send();
         assert_eq!(*doc(&room), before);
         release(&mut room);
         assert_eq!(room.studio.history.done(), steps);
@@ -1041,14 +1041,14 @@ fn a_send_can_be_given_up_after_the_transport_was_used() -> Result<()> {
     turn(&mut room, 0.5);
     room.studio.commit_pending_mix();
     assert_eq!(room.studio.history.done(), steps + 1);
-    room.studio.answer(0, tracks::Ask::Unturn(0));
+    room.studio.give_up_send();
     assert_eq!(*doc(&room), before);
     release(&mut room);
     assert_eq!(room.studio.history.done(), steps + 2);
     // One that was let go is an edit like any other.
     turn(&mut room, 0.5);
     release(&mut room);
-    room.studio.answer(0, tracks::Ask::Unturn(0));
+    room.studio.give_up_send();
     assert_eq!(doc(&room).tracks[0].routing.sends[0].gain, 0.5);
     assert_eq!(room.studio.history.done(), steps + 3);
     Ok(())
@@ -1084,14 +1084,14 @@ fn a_send_that_is_given_up_leaves_all_offsets_as_they_were() -> Result<()> {
     assert_eq!(before.tracks[1].props.over.len(), 1);
     turn(&mut room, 0.);
     assert_eq!(doc(&room).tracks[1].props.over.len(), 2);
-    room.studio.answer(0, tracks::Ask::Unturn(0));
+    room.studio.give_up_send();
     assert_eq!(*doc(&room), before);
     // Now it has both, that of the send last.
     turn(&mut room, 0.);
     release(&mut room);
     let before = doc(&room).clone();
     turn(&mut room, 0.5);
-    room.studio.answer(0, tracks::Ask::Unturn(0));
+    room.studio.give_up_send();
     assert_eq!(*doc(&room), before);
     Ok(())
 }
@@ -2790,7 +2790,7 @@ fn a_send_that_is_given_up_keeps_what_an_edit_did_meanwhile() -> Result<()> {
         doc.tracks[0].routing.sends[0].pan.as_mut().unwrap().left = 0.3;
         doc.tracks[1].routing.sends[0].gain = 0.1;
     })?;
-    room.studio.answer(0, tracks::Ask::Unturn(0));
+    room.studio.give_up_send();
     let sends = [0, 1].map(|i| doc(&room).tracks[i].routing.sends[0].clone());
     assert_eq!(sends.each_ref().map(|s| s.gain), [0.5, 0.1]);
     assert_eq!(sends[0].pan.unwrap().left, 0.3);
@@ -2831,7 +2831,7 @@ fn a_track_that_joins_a_drag_of_sends_is_given_up_too() -> Result<()> {
     turn(&mut room, 1.);
     turn(&mut room, 2.);
     assert_eq!(gains(&room), [2., 1.]);
-    room.studio.answer(0, tracks::Ask::Unturn(0));
+    room.studio.give_up_send();
     assert_eq!(gains(&room), [0.25; 2]);
     // The group stays on.
     assert!(doc(&room).group(1).unwrap().mix_on);
