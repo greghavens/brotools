@@ -238,7 +238,7 @@ impl Control {
         if let Some(prior) = &self.prior
             && !self.begun.load(Acquire)
         {
-            read();
+            // This one may begin right now, so nothing of it belongs to that.
             return prior.upgrade()?.moment();
         }
         // The callback is done within a few instructions.
@@ -250,7 +250,9 @@ impl Control {
                     at: self.position.load(Relaxed),
                     turns: self.turns.load(Relaxed),
                 };
-                read();
+                if before.is_multiple_of(2) {
+                    read();
+                }
                 std::sync::atomic::fence(Acquire);
                 let whole = before.is_multiple_of(2) && self.moment.load(Relaxed) == before;
                 if !whole {
@@ -259,6 +261,12 @@ impl Control {
                 whole.then_some(now)
             })
             .filter(|_| self.requested_seek().is_none())
+    }
+    /// The callback is in the middle of telling where it is.
+    fn tells(&self) -> bool {
+        let prior = self.prior.as_ref().and_then(|p| p.upgrade());
+        let own = !self.moment.load(Acquire).is_multiple_of(2);
+        own || prior.is_some_and(|p| !p.moment.load(Acquire).is_multiple_of(2))
     }
     /// The callback's end. `tell` leaves in the mixer what belongs to it.
     fn publish(&self, now: Moment, applied: Option<u64>, tell: impl FnOnce()) {
