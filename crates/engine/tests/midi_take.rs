@@ -1883,3 +1883,77 @@ fn what_is_played_in_a_replaced_part_sounds_as_in_a_replaced_pass() {
         }
     }
 }
+#[test]
+fn a_pedal_that_waits_for_a_short_note_counts_where_it_comes_to_lie() {
+    let doc = plain(&[(100, &[0xb0, 64, 0])]);
+    let mut take = round(200, 1200, &[(600, [0xb0, 64, 0])]);
+    let short = [
+        (19_950, [0x90, 60, 90]),
+        (19_960, [0x80, 60, 0]),
+        (19_970, [0xb0, 64, 127]),
+    ];
+    let short = short.map(|(frame, bytes)| Struck { frame, bytes });
+    take.played.splice(0..0, short);
+    let part = (400 * T) as u64..(800 * T) as u64;
+    take.gone = vec![part];
+    for how in [LATCH, NEXT] {
+        let mut doc = doc.clone();
+        doc.record_midi(0, &[take.clone()], how).unwrap();
+        assert_eq!(heard(&doc), [(19_950, 20_000, 90)], "{how:?}");
+    }
+}
+#[test]
+fn a_part_that_begins_among_short_notes_changes_none_of_them() {
+    let mut dice = 13u64;
+    let mut roll = |n: u64| {
+        dice ^= dice << 13;
+        dice ^= dice >> 7;
+        dice ^= dice << 17;
+        dice % n
+    };
+    for seed in 0..3000 {
+        // Before the take all pedals are up. In the part they can be down.
+        let mut old = BTreeMap::from([(0, [0xb0, 64, 0]), (1, [0xb0, 66, 0])]);
+        for _ in 0..roll(4) {
+            let pedal = [64, 66][roll(2) as usize];
+            old.insert(100 + roll(60), [0xb0, pedal, roll(2) as u8 * 127]);
+        }
+        let old = old.iter().map(|x| (*x.0, &x.1[..])).collect::<Vec<_>>();
+        // Within a few ticks around where the part begins, and in it.
+        let mut at = (0..roll(14) + 2)
+            .map(|_| match roll(4) {
+                0 => 5000 + roll(2000) as i64,
+                _ => 4850 + roll(300) as i64,
+            })
+            .collect::<Vec<_>>();
+        at.sort();
+        let (mut down, mut played) = ([false; 4], vec![]);
+        let bytes = |n: usize, on: bool| match (n, on) {
+            (0 | 1, true) => [0x90, 60 + n as u8, 90],
+            (0 | 1, false) => [0x80, 60 + n as u8, 0],
+            _ => [0xb0, [64, 66][n - 2], on as u8 * 127],
+        };
+        for frame in at {
+            let n = roll(4) as usize;
+            down[n] = !down[n];
+            let bytes = bytes(n, down[n]);
+            played.push(Struck { frame, bytes });
+        }
+        for n in (0..4).filter(|n| down[*n]) {
+            let bytes = bytes(n, false);
+            played.push(Struck { frame: 7500, bytes });
+        }
+        let mut take = round(50, 250, &[]);
+        take.played = played;
+        for how in [LATCH, NEXT] {
+            let mut alone = plain(&[]);
+            alone.record_midi(0, &[take.clone()], how).unwrap();
+            let mut doc = plain(&old);
+            let mut take = take.clone();
+            let part = 5000..8000;
+            take.gone = vec![part];
+            doc.record_midi(0, &[take], how).unwrap();
+            assert_eq!(heard(&doc), heard(&alone), "{seed} {how:?} {old:?}");
+        }
+    }
+}
