@@ -704,6 +704,8 @@ impl Studio {
         let misfits = |doc: &Session| {
             let heard = doc.heard().ok();
             let all = heard.iter().flat_map(|d| d.tracks.iter().enumerate());
+            // The outputs behind the tracks always fit.
+            let all = all.take(doc.tracks.len());
             let held = all.filter(|(i, t)| !play.mixer.fits(*i, t));
             held.map(|(i, _)| i).collect::<Vec<_>>()
         };
