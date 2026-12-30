@@ -79,6 +79,8 @@ pub(super) struct StepInput {
     reached: Option<Instant>,
     /// The page took part in this frame. Behind a dialog it does not.
     seen: bool,
+    /// The page was there in the last frame.
+    shown: bool,
 }
 impl Default for StepInput {
     fn default() -> Self {
@@ -100,6 +102,7 @@ impl Default for StepInput {
             cut: None,
             reached: None,
             seen: false,
+            shown: false,
         }
     }
 }
@@ -142,10 +145,19 @@ impl StepInput {
             self.let_go();
         }
     }
+    #[cfg(test)]
+    pub fn pretend_shown(&mut self, shown: bool) {
+        (self.on, self.shown) = (true, shown);
+    }
+    /// Whether what is played is entered. That takes the page as well.
+    pub fn enters(&self) -> bool {
+        self.on && self.shown
+    }
     /// Takes what was played since the last frame.
     pub fn hear(&mut self, played: Vec<Message>) {
         self.played = played;
-        if !std::mem::take(&mut self.seen) {
+        self.shown = std::mem::take(&mut self.seen);
+        if !self.shown {
             self.let_go();
         }
     }
