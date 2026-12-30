@@ -2425,6 +2425,31 @@ fn a_stop_waits_for_audio_that_is_still_on_its_way() -> Result<()> {
     Ok(())
 }
 #[test]
+fn an_input_that_falls_silent_in_the_pre_roll_is_told() -> Result<()> {
+    // Playback comes a block into the take, or stops right at its start.
+    // Whoever cancels wants nothing of it.
+    let told = "Error · nothing was recorded, as the input never came in";
+    let before = "Stopped before the take began";
+    for (blocks, end, status) in [
+        (2, Action::Stop, told),
+        (1, Action::Stop, before),
+        (2, Action::Cancel, before),
+    ] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        rolled(&mut desk, 10_240..20_480, [1024, 0])?;
+        desk.step(3);
+        let intake = desk.ends.borrow_mut().1.take();
+        desk.step(blocks);
+        desk.studio.run(end)?;
+        desk.land();
+        drop(intake);
+        assert_eq!(desk.studio.status, status);
+        assert!(desk.clips(1).is_empty());
+    }
+    Ok(())
+}
+#[test]
 fn a_loop_is_led_into_once() -> Result<()> {
     let mut desk = Desk::new()?;
     desk.arm(&[1]);
