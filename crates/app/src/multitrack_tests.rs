@@ -1135,7 +1135,7 @@ fn drifted(ppm: f64, passes: Option<Passes>, gap: Option<u32>) -> Result<()> {
     if let Some(p) = passes {
         player.set_loop(Some(0..p.frames))?;
     }
-    let mut renderer = Renderer::new(player, Arc::default(), Some(clock));
+    let mut renderer = Renderer::new(player, Arc::default(), Some(clock.clone()));
     // Playback times a tone, and the input captures it at its own rate.
     let real = 48000. * (1. + ppm * 1e-6);
     let tone = |s: f64| (s * 440. * std::f64::consts::TAU).sin() as f32 * 0.5;
@@ -1157,9 +1157,11 @@ fn drifted(ppm: f64, passes: Option<Passes>, gap: Option<u32>) -> Result<()> {
             playback: zero + Duration::from_millis(10),
         };
         let now = Duration::from_secs_f64(from / 48000.);
-        // The input has a little more to tell after the last block played.
-        if n < 1190 {
-            renderer.render(&mut out, [2, 0], time, epoch + now);
+        // The input has a little more to tell after playback stopped.
+        match n {
+            0..1190 => renderer.render(&mut out, [2, 0], time, epoch + now),
+            1190 => clock.moved(),
+            _ => {}
         }
         thread::sleep(Duration::from_micros(200));
         // In real time the writer keeps the queue near empty, and sets the end
@@ -1172,7 +1174,7 @@ fn drifted(ppm: f64, passes: Option<Passes>, gap: Option<u32>) -> Result<()> {
             thread::sleep(Duration::from_millis(1));
         }
     }
-    assert_eq!(take.reached_out(), passes.is_some());
+    await_that(|| take.reached_out());
     let takes = takes(take.finish());
     for take in &takes {
         if gap.is_some_and(|n| n < 1000) {
@@ -2210,9 +2212,11 @@ fn both_files_of_a_drifting_take_are_corrected_alike() -> Result<()> {
     for n in 0..1110u64 {
         let at = epoch + Duration::from_secs_f64((n * 480) as f64 / 48048.);
         capture.push(&data, at, Duration::ZERO);
-        // The input has a little more to tell after the last block played.
-        if (100..1100).contains(&n) {
-            clock.playing(480, epoch + Duration::from_millis(n * 10), Duration::ZERO);
+        // The input has a little more to tell after playback stopped.
+        match n {
+            100..1100 => clock.playing(480, epoch + Duration::from_millis(n * 10), Duration::ZERO),
+            1100 => clock.moved(),
+            _ => {}
         }
         thread::sleep(Duration::from_micros(100));
     }
