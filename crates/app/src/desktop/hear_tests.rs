@@ -1663,6 +1663,101 @@ fn another_buffer_or_output_plays_no_pre_roll_again() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_pause_after_a_seek_to_a_selection_has_no_end_of_its_own() -> Result<()> {
+    for lent in [false, true] {
+        let mut room = Room::new()?;
+        rolled(&mut room, 9000..14_000, [4000, 0]);
+        room.play()?;
+        room.step(20);
+        room.studio.run(Action::Seek(9000))?;
+        // Before the next block.
+        room.studio.run(Action::Pause)?;
+        assert!(room.studio.paused && room.studio.part.is_none());
+        if lent {
+            room.studio.lend_output();
+        } else {
+            room.studio.io.block = Some(512);
+        }
+        room.studio.run(Action::Pause)?;
+        let from = room.studio.playback.as_ref().unwrap().ctrl.cursor();
+        assert_eq!(from, 9000);
+        room.step(40);
+        assert!(room.studio.playback.is_some() && room.studio.cursor > 15_000);
+    }
+    Ok(())
+}
+#[test]
+fn a_pause_at_the_end_goes_on_from_the_start() -> Result<()> {
+    for lent in [false, true] {
+        let mut room = begun(false, 5000)?;
+        room.studio.run(Action::Pause)?;
+        if lent {
+            room.studio.lend_output();
+        }
+        let end = room.studio.end;
+        room.studio.run(Action::Seek(end))?;
+        room.studio.run(Action::Pause)?;
+        room.step(4);
+        assert!(room.studio.playback.is_some() && room.studio.cursor < 4000);
+        room.studio.run(Action::Stop)?;
+        assert_eq!(room.studio.cursor, 0, "{lent}");
+    }
+    Ok(())
+}
+#[test]
+fn loop_passes_that_cannot_begin_leave_the_pause() -> Result<()> {
+    for lent in [false, true] {
+        let mut room = begun(false, 5000)?;
+        room.studio.run(Action::Pause)?;
+        let there = room.studio.cursor;
+        if lent {
+            room.studio.lend_output();
+        }
+        // Without a loop this fails before it asks for a device.
+        let path = room._dir.path().join("Pass.wav");
+        let passes = record::Passes {
+            frames: 48_000,
+            count: 2,
+        };
+        assert!(room.studio.record_into(path, Some(passes)).is_err());
+        assert!(room.studio.aside && room.studio.cursor == there);
+        room.studio.run(Action::Pause)?;
+        room.studio.run(Action::Stop)?;
+        assert_eq!(room.studio.cursor, 5000);
+    }
+    Ok(())
+}
+#[test]
+fn a_recorded_loop_pass_leaves_the_cursor_as_stop_does() -> Result<()> {
+    for follows in [false, true] {
+        for fails in [false, true] {
+            let mut room = Room::new()?;
+            room.studio.preferences.follows = follows;
+            room.studio.span = Some(tools::Span::over(1..=1, &(5000..5000)));
+            // Where the take is by the last frame of the window.
+            room.studio.cursor = 9000;
+            let path = room._dir.path().join("Backing.wav");
+            let take = record::Take {
+                path,
+                start: 5000,
+                rate: RATE,
+                passes: None,
+                partial: fails,
+                cause: String::new(),
+                kept: 4000,
+                notices: String::new(),
+            };
+            let done = room.studio.conclude(5000, Ok(take));
+            assert_eq!(done.is_err(), fails);
+            let at = if follows { 9000 } else { 5000 };
+            assert_eq!(room.studio.cursor, at, "{follows} {fails}");
+            let point = room.studio.span.as_ref().map(tools::Span::range);
+            assert!(point.is_none_or(|r| r == (at..at)));
+        }
+    }
+    Ok(())
+}
+#[test]
 fn a_location_keeps_a_pause() -> Result<()> {
     let mut room = begun(false, 5000)?;
     room.studio.run(Action::Pause)?;
