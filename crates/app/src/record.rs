@@ -65,6 +65,14 @@ pub struct Take {
     pub notices: String,
 }
 impl Take {
+    /// Where on the timeline the recording has ended. The end of the last pass
+    /// is not the start of another.
+    pub fn end(&self) -> u64 {
+        let before = self.passes.map_or(0, |p| {
+            (self.kept / p.frames.max(1)).min(u64::from(p.count.max(1) - 1)) * p.frames
+        });
+        self.start.saturating_add(self.kept - before)
+    }
     fn placed(&self) -> TrackTake {
         TrackTake {
             track: 0,
