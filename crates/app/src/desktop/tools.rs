@@ -261,6 +261,29 @@ pub(super) fn held(i: &egui::InputState) -> bool {
     i.pointer.any_down() || i.pointer.any_released()
 }
 
+/// Escape closes an open menu and does nothing else, in every window and
+/// dialog. The key is gone before anything there asks for it: by the time some
+/// do, the menu would have closed itself.
+pub(super) fn menus_first(ctx: &egui::Context) {
+    let close = |ctx: &egui::Context| {
+        if egui::Popup::is_any_open(ctx) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            egui::Popup::close_all(ctx);
+            let escape = |e: &egui::Event| {
+                matches!(
+                    e,
+                    egui::Event::Key {
+                        key: egui::Key::Escape,
+                        pressed: true,
+                        ..
+                    }
+                )
+            };
+            ctx.input_mut(|i| i.events.retain(|e| !escape(e)));
+        }
+    };
+    ctx.on_begin_pass("menus first", std::sync::Arc::new(close));
+}
+
 /// A drag in progress.
 #[derive(Clone, Debug)]
 pub(super) enum Drag {
@@ -416,6 +439,7 @@ pub(super) mod tests {
                 time: 0.,
                 _dir: dir,
             };
+            menus_first(&window.ctx);
             window.frame(vec![]);
             window.frame(vec![]);
             Ok(window)
@@ -665,6 +689,74 @@ pub(super) mod tests {
         window.studio.run(Action::ClearRange)?;
         assert_eq!(window.studio.end, 40_000);
         assert_eq!(window.studio.loopable(), None);
+        Ok(())
+    }
+    fn escape() -> Vec<egui::Event> {
+        vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }]
+    }
+    impl Window {
+        fn hit(&mut self, pos: Pos2, button: egui::PointerButton) {
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                self.frame(vec![egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: Default::default(),
+                }]);
+            }
+            self.frame(vec![]);
+        }
+        fn menu(&self) -> bool {
+            egui::Popup::is_any_open(&self.ctx)
+        }
+    }
+    #[test]
+    fn escape_closes_a_menu_and_keeps_the_range() -> Result<()> {
+        let mut window = Window::new()?;
+        window.drag(window.at(0.3, 0, 0.2), window.at(0.6, 0, 0.2));
+        let chosen = window.studio.span.clone();
+        assert!(chosen.is_some());
+        let name = pos2(40., tracks::Show::default().rulers() + 12.);
+        window.hit(name, egui::PointerButton::Secondary);
+        assert!(window.menu());
+        assert_eq!(window.studio.span, chosen);
+        window.frame(escape());
+        assert!(!window.menu());
+        assert_eq!(window.studio.span, chosen);
+        // The next one is for the range.
+        window.frame(escape());
+        assert!(window.studio.span.is_none());
+        Ok(())
+    }
+    #[test]
+    fn escape_closes_a_list_and_keeps_its_dialog() -> Result<()> {
+        fn find(shape: &egui::Shape, word: &str) -> Option<Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == word => Some(t.pos),
+                egui::Shape::Vec(all) => all.iter().find_map(|s| find(s, word)),
+                _ => None,
+            }
+        }
+        let mut window = Window::new()?;
+        window.studio.choose([0, 1].into());
+        window.studio.group_act(groups::Act::New)?;
+        window.frame(vec![]);
+        let shapes = window.shapes(vec![]);
+        let label = shapes.iter().find_map(|s| find(s, "ID:")).unwrap();
+        window.hit(label + vec2(60., 8.), egui::PointerButton::Primary);
+        assert!(window.menu());
+        window.frame(escape());
+        assert!(!window.menu());
+        assert!(window.studio.board.dialog.is_some());
+        window.frame(escape());
+        assert!(window.studio.board.dialog.is_none());
         Ok(())
     }
     #[test]
