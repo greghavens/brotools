@@ -1125,3 +1125,49 @@ fn a_track_never_gets_the_note_of_one_that_looks_the_same() -> Result<()> {
     assert!(keys.silent());
     Ok(())
 }
+#[test]
+fn a_bus_is_muted_in_strips_whose_successors_are_on_their_way() -> Result<()> {
+    use brotools_engine::plugins::Insert;
+    // Blocks until the mute is through, alone and with changes on their way.
+    let run = |changes: bool| -> Result<usize> {
+        let mut keys = Keys::new()?;
+        // Whatever leaves has to come through this one first.
+        let slow = second(&mut keys, vec![Insert::new("limiter"); 8]);
+        let other = second(&mut keys, vec![]);
+        let doc = keys.room.studio.doc.as_mut().unwrap();
+        doc.tracks[slow].name = "Slow".into();
+        doc.tracks.push(Track::auxiliary("Hall".into()));
+        let hall = doc.tracks.len() - 1;
+        doc.tracks[keys.synth].routing.output = Some("Hall".into());
+        keys.room.studio.ears.stale();
+        for track in [slow, other] {
+            keys.room.press(track, arm::Press::Record);
+        }
+        keys.room.step(FADED);
+        keys.play([0x90, 60, 100]);
+        keys.room.step(FADED);
+        if changes {
+            // One track leaves, and another change is sent right behind.
+            keys.room.press(other, arm::Press::Record);
+            keys.room.studio.poll_playback(&keys.room.ctx.clone());
+            keys.room.stall(1);
+            let doc = keys.room.studio.doc.as_mut().unwrap();
+            doc.tracks[hall].inserts = vec![Insert::new("trim")];
+            keys.room.studio.ears.stale();
+            keys.room.studio.poll_playback(&keys.room.ctx.clone());
+            let ears = &keys.room.studio.ears;
+            assert!(!ears.sound.as_ref().unwrap().stale && ears.past.len() > 1);
+        }
+        // The bus that sounds is not the last one that was made.
+        assert!(keys.room.stall(1).iter().any(|x| *x != 0.));
+        keys.room.studio.doc.as_mut().unwrap().tracks[hall].mute = true;
+        keys.room.studio.mix();
+        let sounds = |k: &mut Keys| k.room.stall(1).iter().any(|x| *x != 0.);
+        let blocks = (0..FADED).take_while(|_| sounds(&mut keys)).count();
+        assert!((0..FADED).all(|_| !sounds(&mut keys)));
+        Ok(blocks)
+    };
+    let (alone, behind) = (run(false)?, run(true)?);
+    assert!(alone > 0 && behind <= alone, "{alone} {behind}");
+    Ok(())
+}
