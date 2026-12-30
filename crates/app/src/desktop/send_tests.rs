@@ -651,3 +651,48 @@ fn a_held_send_keeps_its_moves_on_another_bus() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn escape_finds_a_send_in_another_slot() -> Result<()> {
+    let (mut room, _) = room()?;
+    change(&mut room, |doc| {
+        doc.tracks[0].routing.sends = vec![to("Verb", 0.4), to("Verb", 0.5)];
+    })?;
+    turn_in(&mut room, 1, 0.1);
+    change(&mut room, |doc| {
+        doc.tracks[0].routing.sends.remove(0);
+    })?;
+    near(send(&room, 0).gain, 0.1);
+    room.studio.give_up_send();
+    assert_eq!(doc(&room).tracks[0].routing.sends, [to("Verb", 0.5)]);
+    Ok(())
+}
+#[test]
+fn escape_brings_back_all_that_a_group_moved_in_one_slot() -> Result<()> {
+    let (mut room, _) = room()?;
+    change(&mut room, |doc| {
+        doc.tracks[0].routing.sends = vec![to("Verb", 1.), to("Verb", 0.8)];
+        doc.tracks[1].routing.sends = [0.4, 0.2, 0.3].map(|gain| to("Verb", gain)).into();
+        for track in &mut doc.tracks[..2] {
+            track.props.groups.insert(1);
+        }
+        let mut group = Group::new(1, "Band");
+        group.attributes = Some(BTreeSet::from([Attribute::SendLevel(1)]));
+        doc.grouping.groups.push(group);
+    })?;
+    let gains = |room: &Room, i: usize| {
+        let sends = doc(room).tracks[i].routing.sends.iter();
+        sends.map(|s| s.gain).collect::<Vec<_>>()
+    };
+    turn_in(&mut room, 1, 0.4);
+    near(gains(&room, 1)[1], 0.1);
+    // Now another send of that track is in the slot that the group moves.
+    change(&mut room, |doc| {
+        doc.tracks[1].routing.sends.remove(0);
+    })?;
+    turn_in(&mut room, 1, 0.2);
+    near(gains(&room, 1)[1], 0.15);
+    room.studio.give_up_send();
+    assert_eq!(gains(&room, 0), [1., 0.8]);
+    assert_eq!(gains(&room, 1), [0.2, 0.3]);
+    Ok(())
+}
