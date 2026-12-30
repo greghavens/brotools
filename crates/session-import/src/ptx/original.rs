@@ -4,7 +4,7 @@ use super::{
     document::Document,
     exactly, identity,
     links::Links,
-    local_audio, read, recordings,
+    local_audio, newcomers, read, recordings,
     seconds::{Answers, Seconds},
     stale::Stale,
 };
@@ -48,6 +48,11 @@ pub struct Rewritten {
     pub reopened: Session,
     /// The same with the sides of stereo tracks apart, as the document has them.
     pub(super) parted: Session,
+    /// Tracks of the session that the opened file does not have, by their place, with
+    /// the origin that they have from now on. Only for when the file is written.
+    pub numbers: Vec<(usize, u64)>,
+    /// The first number that none of them ever had.
+    pub(super) next: u64,
 }
 impl Rewritten {
     /// Repairs the second values that the user was asked about, or leaves them.
@@ -154,6 +159,9 @@ pub struct Original {
     /// What the user decided about old second values, in saves that are done. Every
     /// save starts from `raw`, which has them again.
     answers: Answers,
+    /// The number for the next track that `raw` does not have. None is used twice, also
+    /// if its track is gone.
+    next: u64,
 }
 /// Where a recovered session belongs.
 #[derive(Serialize, Deserialize)]
@@ -166,6 +174,8 @@ struct Note {
     /// The session that the file was written from.
     #[serde(default)]
     last: Option<Session>,
+    #[serde(default)]
+    next: u64,
 }
 
 fn folder(path: &Path) -> &Path {
@@ -275,6 +285,7 @@ impl Original {
             project: project.to_owned(),
             kept: false,
             answers: Answers::new(),
+            next: 0,
         }
     }
     pub fn path(&self) -> &Path {
@@ -301,7 +312,8 @@ impl Original {
     pub fn adopt(&self, session: &mut Session, other: &Self) -> Result<()> {
         if self.raw != other.raw {
             let (from, to) = (Document::decode(&other.raw)?, Document::decode(&self.raw)?);
-            Links::between(&from, &to).carry(session);
+            let new = newcomers::places(&other.raw, session, &to);
+            Links::between(&from, &to).with(new).carry(session);
         }
         Ok(())
     }
@@ -337,6 +349,7 @@ impl Original {
         let earlier = Earlier {
             disk: disk.map(|d| d.as_slice()),
             repair,
+            next: self.next,
             ..last.into()
         };
         let mut out = super::save(&self.raw, audio, picked, &self.project, session, earlier)?;
@@ -356,12 +369,14 @@ impl Original {
         if bytes == **known && read(&self.path)? == bytes {
             self.last = Some(Arc::new(out.parted));
             self.answers.extend(answers);
+            self.next = out.next;
             return Ok(None);
         }
         let backup = replace_file(&self.path, known, &bytes, ".ptx")?;
         self.disk = Some(Arc::new(bytes));
         self.last = Some(Arc::new(out.parted));
         self.answers.extend(answers);
+        self.next = out.next;
         Ok(Some(backup))
     }
     fn stays(&self, home: &Path) -> bool {
@@ -401,6 +416,7 @@ impl Original {
             mut bytes,
             mut reopened,
             mut parted,
+            next,
             ..
         } = out;
         let mut away = None;
@@ -444,6 +460,7 @@ impl Original {
             project,
             kept: self.kept,
             answers,
+            next,
         };
         Ok(Moved {
             original,
@@ -544,6 +561,7 @@ impl Original {
             opened: sha256(&self.raw),
             disk: self.disk.as_ref().map(|d| sha256(d)),
             last: self.last.as_deref().cloned(),
+            next: self.next,
         };
         publish(
             &note,
@@ -577,6 +595,7 @@ impl Original {
             project: about.project,
             kept: false,
             answers: Answers::new(),
+            next: about.next,
         }))
     }
 }
