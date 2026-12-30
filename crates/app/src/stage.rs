@@ -535,11 +535,7 @@ impl Stage {
         if let Some(voice) = &mut self.voice {
             let on = self.now.as_ref().filter(|p| !p.retiring && !p.aside);
             let at = on.map(|p| p.player.position());
-            let next = self.fresh.as_ref();
-            let next = next.filter(|n| n.strips.follows(voice.set));
-            let next = next.map(|n| (n.set, &n.strips));
-            self.hands
-                .play(voice.set, &mut voice.strips, next, at, count);
+            self.hands.play(voice.set, &mut voice.strips, at, count);
         }
         if let Some(heard) = &mut self.heard {
             heard.begin(count);
