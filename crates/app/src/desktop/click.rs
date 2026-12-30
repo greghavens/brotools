@@ -126,11 +126,10 @@ fn counting(doc: &Session, bars: &Bars, at: u64, frames: u64) -> Option<Session>
         track.frozen = None;
     }
     // It counts by a clock of its own, so what moves waits where it will begin.
-    for i in 0..doc.tracks.len() {
-        if doc.tracks[i].has_moving_plugins() {
-            let all = &mut live.to_mut().tracks[i].inserts;
-            all.iter_mut().for_each(|insert| insert.settle(at));
-        }
+    let moving = doc.tracks.iter().enumerate();
+    for (i, _) in moving.filter(|(_, t)| t.has_moving_plugins()) {
+        let all = &mut live.to_mut().tracks[i].inserts;
+        all.iter_mut().for_each(|insert| insert.settle(at));
     }
     let mut own = live.stripped(&tracks).0;
     own.song = Some(Box::new(Song {
