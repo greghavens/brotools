@@ -1338,3 +1338,128 @@ fn a_bus_is_muted_in_strips_whose_successors_are_on_their_way() -> Result<()> {
     assert!(alone > 0 && behind <= alone, "{alone} {behind}");
     Ok(())
 }
+#[test]
+fn a_held_note_goes_on_for_as_long_as_anything_has_its_track_heard() -> Result<()> {
+    use arm::Press;
+    // Another track is followed, armed and monitored, and nobody plays on it.
+    let run = |held: usize, changes: bool, playing: bool| -> Result<Vec<f32>> {
+        let mut keys = monitored()?;
+        let (synth, other) = (keys.synth, second(&mut keys, vec![]));
+        keys.room.studio.ears.stale();
+        keys.room.studio.inputs.follow = true;
+        let chosen = |on: &[usize]| on.iter().copied().collect::<BTreeSet<_>>();
+        match held {
+            0 => keys.room.press(synth, Press::Record),
+            1 => keys.room.press(synth, Press::Input),
+            _ => {}
+        }
+        keys.room.studio.choose(chosen(&[synth]));
+        if playing {
+            keys.room.studio.doc.as_mut().unwrap().minimum_frames = Some(20 * u64::from(RATE));
+            keys.room.studio.end = 20 * u64::from(RATE);
+            keys.room.play()?;
+        }
+        keys.room.step(FADED);
+        keys.play([0x90, 60, 100]);
+        let mut out = whole(&mut keys, 20);
+        for n in 0..8 {
+            if changes {
+                match (n, held) {
+                    // The selection goes and comes back. Without another switch
+                    // it is what the note hangs on, and stays on its track.
+                    (0 | 2, 0 | 1) => keys.room.studio.choose(chosen(&[other])),
+                    (1 | 3, _) => keys.room.studio.choose(chosen(&[synth])),
+                    (0 | 2, _) => keys.room.studio.choose(chosen(&[synth, other])),
+                    // Whatever takes over from the last switch is heard as well.
+                    (4, 0) => keys.room.press(synth, Press::Input),
+                    (4, _) => keys.room.press(synth, Press::Record),
+                    (5, 0) => keys.room.press(synth, Press::Record),
+                    (5, 1) => keys.room.press(synth, Press::Input),
+                    (5, _) => keys.room.studio.choose(chosen(&[other])),
+                    (6, _) => keys.room.press(other, Press::Input),
+                    _ => keys.room.press(other, Press::Record),
+                }
+            }
+            out.extend(whole(&mut keys, 20));
+        }
+        assert_eq!(keys.room.studio.playback.is_some(), playing);
+        if changes {
+            // The last one goes, and the note with it.
+            keys.room.studio.choose(chosen(&[]));
+            let armed = keys.room.studio.arm.keys().contains(&synth);
+            keys.room.step(4);
+            assert!(keys.sounds());
+            match armed {
+                true => keys.room.press(synth, Press::Record),
+                false => keys.room.press(synth, Press::Input),
+            }
+        } else {
+            keys.play([0x80, 60, 0]);
+        }
+        assert!(keys.silent(), "{held}");
+        Ok(out)
+    };
+    for playing in [false, true] {
+        let alone = run(0, false, playing)?;
+        assert!(alone.iter().any(|x| x.abs() > 0.01));
+        for held in 0..3 {
+            assert!(run(held, true, playing)? == alone, "{held} {playing}");
+        }
+    }
+    Ok(())
+}
+#[test]
+fn a_monitored_track_lets_go_like_an_armed_one() -> Result<()> {
+    // Selected or monitored, with playback that stops, and another session.
+    for follow in [false, true] {
+        let mut keys = monitored()?;
+        match follow {
+            true => {
+                keys.room.studio.inputs.follow = true;
+                keys.room.studio.choose([keys.synth].into());
+            }
+            false => keys.room.press(keys.synth, arm::Press::Input),
+        }
+        keys.room.play()?;
+        keys.room.step(4);
+        keys.play([0x90, 60, 100]);
+        assert!(keys.sounds());
+        keys.room.studio.end_playback("Stopped");
+        assert!(keys.silent());
+        // It is heard again with the next key.
+        keys.play([0x90, 62, 100]);
+        assert!(keys.sounds());
+        // One that can play no more ends its note.
+        let doc = keys.room.studio.doc.as_mut().unwrap();
+        doc.tracks[keys.synth].props.inactive = true;
+        keys.room.studio.ears.stale();
+        assert!(keys.silent());
+        // Both kinds of switch start afresh, but not the option.
+        keys.room.studio.arm.reset();
+        assert_eq!(keys.room.studio.arm.any(), [false; 2]);
+        assert_eq!(keys.room.studio.inputs.follow, follow);
+    }
+    Ok(())
+}
+#[test]
+fn two_monitored_tracks_hear_the_same_keyboard() -> Result<()> {
+    let loud = |both: bool| -> Result<f32> {
+        let mut keys = monitored()?;
+        let other = second(&mut keys, vec![]);
+        let doc = keys.room.studio.doc.as_mut().unwrap();
+        doc.tracks[other].props.listen = Listen::default();
+        keys.room.studio.ears.stale();
+        keys.room.press(keys.synth, arm::Press::Input);
+        if both {
+            keys.room.press(other, arm::Press::Input);
+        }
+        keys.room.step(FADED);
+        keys.play([0x90, 60, 100]);
+        keys.room.step(FADED);
+        let out = whole(&mut keys, 20);
+        Ok(out.iter().fold(0., |m, x| x.abs().max(m)))
+    };
+    let share = loud(true)? / loud(false)?;
+    assert!((share - 2.).abs() < 0.02, "{share}");
+    Ok(())
+}
