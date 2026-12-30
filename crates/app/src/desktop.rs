@@ -1179,6 +1179,19 @@ impl Studio {
         moved
     }
     fn run(&mut self, a: Action) -> Result<()> {
+        if self.chosen_lane().is_some() && self.is_for_clips(&a) {
+            return Err(lane_edit::CLIPS.into());
+        }
+        let puts = matches!(a, Action::Paste | Action::Duplicate);
+        let before = matches!(a, Action::Command(_)).then(|| self.span.clone());
+        self.carry_out(a)?;
+        // What such a command selects are clips, not the points of a lane.
+        if puts || before.is_some_and(|b| b != self.span) {
+            self.auto_lanes.chosen = None;
+        }
+        Ok(())
+    }
+    fn carry_out(&mut self, a: Action) -> Result<()> {
         self.catch_up();
         // Nothing moves the cursor under what is done now. A stop while nothing
         // plays still waits for where the last pause or stop was.
