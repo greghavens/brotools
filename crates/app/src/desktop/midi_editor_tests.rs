@@ -1891,6 +1891,7 @@ fn a_group_of_the_toolbar_moves_in_every_window() {
 #[test]
 fn a_space_that_is_held_down_counts_once() {
     let mut rig = Rig::new(&[note(60, 0, 960)]);
+    window::space_once(&rig.ctx);
     for n in 0..3 {
         let input = egui::RawInput {
             events: vec![window::space_event()],
