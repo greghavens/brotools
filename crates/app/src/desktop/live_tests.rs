@@ -1877,6 +1877,17 @@ fn a_cancelled_pass_returns_to_its_start_and_not_to_the_pre_roll() -> Result<()>
         desk.land();
         assert_eq!(desk.studio.status == "Recording canceled", punched);
         assert_eq!(desk.studio.cursor, 10_000, "{follows} {punched}");
+        // A mere Stop follows, also without a punch.
+        desk.studio.run(Action::Seek(10_000))?;
+        quick(&mut desk)?;
+        desk.step(60);
+        if punched {
+            punch(&mut desk, 20)?;
+        }
+        desk.studio.run(Action::Stop)?;
+        desk.land();
+        let at = desk.studio.cursor;
+        assert_eq!(at > 12_000, follows, "{at} {punched}");
     }
     Ok(())
 }
