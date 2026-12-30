@@ -83,8 +83,44 @@ fn marked(own: &[u8], count: usize, seed: u8) -> Vec<u8> {
     let heights = (0..count)
         .map(|n| seed.wrapping_add(n as u8))
         .collect::<Vec<_>>();
-    let ahead = [&own[..name], place, place, &(-1f64).to_le_bytes(), &[0; 42]].concat();
-    [&ahead[..], &number, &heights, &[0; 51], &number].concat()
+    let two = 2f64.to_le_bytes();
+    let ahead = [&own[..name], place, place, &(-1f64).to_le_bytes(), &[0; 22]].concat();
+    let ahead = [&ahead[..], &two, &two, &[0xff; 4]].concat();
+    // Every other one has the eight bytes more that newer sessions have.
+    let long = (seed / 40).is_multiple_of(2);
+    let more = if long {
+        &[0x88, 0xd1, 0xe5, 0x7c, 0xf2, 0x75, 3, 0x41][..]
+    } else {
+        &[]
+    };
+    let first = [if long { 9 } else { 1 }];
+    let fixed = [
+        &[0xff; 4][..],
+        &[0; 12],
+        &[0xff; 4],
+        &[0; 12],
+        &[0xfe, 0xff],
+    ]
+    .concat();
+    [
+        &ahead[..],
+        &number,
+        &heights,
+        &first,
+        &[0; 16],
+        more,
+        &fixed,
+        &number,
+    ]
+    .concat()
+}
+/// How far the second number of tracks is behind the bytes for them.
+pub(super) fn to_second(first: u8) -> usize {
+    match first {
+        1 => 51,
+        9 => 59,
+        _ => panic!("no marker of a real session starts like that"),
+    }
 }
 pub(super) fn tables_with(mixer: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     let mut blocks = recordings::blocks(0);
