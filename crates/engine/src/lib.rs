@@ -801,6 +801,8 @@ pub struct Player {
 struct Seen {
     now: Vec<automation::Levels>,
     next: Vec<automation::Levels>,
+    /// The marks that came with each, and the last one that was told of.
+    marks: Vec<[u64; 3]>,
 }
 impl Player {
     /// From here on it reads its faders only by `look`, and follows them only
@@ -812,7 +814,9 @@ impl Player {
         let now = (0..self.curves.len()).map(|i| self.mixer.read(i));
         let now = now.collect::<Vec<_>>();
         let next = now.clone();
-        self.seen = Some(Box::new(Seen { now, next }));
+        let marks = (0..now.len()).map(|i| [self.mixer.marked(i), self.mixer.marked(i), 0]);
+        let marks = marks.collect();
+        self.seen = Some(Box::new(Seen { now, next, marks }));
         // The first block starts right there.
         self.fresh = true;
     }
@@ -829,9 +833,11 @@ impl Player {
     }
     /// Reads all faders. Safe to call while the device plays.
     pub fn look(&mut self) {
-        let next = self.seen.iter_mut().flat_map(|s| &mut s.next);
-        for (i, next) in next.enumerate() {
+        let seen = self.seen.iter_mut();
+        let next = seen.flat_map(|s| s.next.iter_mut().zip(&mut s.marks));
+        for (i, (next, marks)) in next.enumerate() {
             *next = self.mixer.read(i);
+            marks[1] = self.mixer.marked(i);
         }
     }
     /// What was read last counts from the next block on. Without this, all
@@ -844,13 +850,38 @@ impl Player {
     pub fn accept_with(&mut self, curves: Option<&Curves>) {
         if let Some(seen) = &mut self.seen {
             let waits = |i: usize| curves.is_some_and(|c| c.own.waits.get(i) == Some(&true));
-            let Seen { now, next } = &mut **seen;
-            for (i, (now, next)) in now.iter_mut().zip(next).enumerate() {
+            let Seen { now, next, marks } = &mut **seen;
+            let strips = now.iter_mut().zip(next).zip(marks);
+            for (i, ((now, next), marks)) in strips.enumerate() {
                 if !waits(i) {
                     *now = *next;
+                    marks[0] = marks[1];
                 }
             }
         }
+    }
+    /// What `accept` took on since the last call is heard from this frame on, in
+    /// this turn of the loop. The mixer tells whoever set it.
+    pub fn tell_taken(&mut self, at: u64, turns: u64) {
+        let marks = self.seen.iter_mut().flat_map(|s| &mut s.marks);
+        for (i, [now, _, told]) in marks.enumerate() {
+            if now != told {
+                self.mixer.take(i, [*now, at, turns]);
+                *told = *now;
+            }
+        }
+    }
+    /// It goes on elsewhere, so what is heard is told of once more.
+    pub fn tell_again(&mut self) {
+        let marks = self.seen.iter_mut().flat_map(|s| &mut s.marks);
+        marks.for_each(|m| m[2] = 0);
+    }
+    /// The same as `turn_over` and `accept_with` right ahead of a seek, which
+    /// leaves nothing that could fade. So no strip waits.
+    pub fn cut_over(&mut self, new: &mut Curves) {
+        self.fades.iter_mut().for_each(|f| f.was = None);
+        self.turn_over(new);
+        self.accept_with(Some(new));
     }
     /// Has each strip play by its new curve from the next block on, with the
     /// faders that were accepted for it. Both change over within one fade. A
