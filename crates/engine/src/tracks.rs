@@ -615,6 +615,8 @@ impl Session {
             let home = doc.tracks[last].props.within;
             let mut lanes = automation::Products::default();
             let mut names = doc.names();
+            // Copies may get mutes of their own.
+            takes::remember(&mut doc.tracks);
             let count = doc.tracks.len();
             let mut anchors = Vec::new();
             let mut silent = Vec::new();
@@ -736,6 +738,7 @@ impl Session {
                     // An alternate take was silent only next to the others.
                     t.mute = false;
                 }
+                t.props.chosen &= whole;
                 let group = *takes.entry(old.group).or_insert_with(|| {
                     take = take.saturating_add(1);
                     take - 1
