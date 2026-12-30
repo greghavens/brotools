@@ -94,7 +94,7 @@ impl Studio {
     pub(super) fn floats(&mut self, ctx: &egui::Context, free: bool) -> bool {
         self.fit_grid();
         let mut act = None;
-        let mut keys = [None, None, None, None, None, None, None, None];
+        let mut keys = [const { None }; 9];
         // It also stops a take on armed tracks.
         let open = free && !self.asked();
         if self.floats.transport {
@@ -131,6 +131,8 @@ impl Studio {
         let clock;
         (keys[6], clock) = self.setup_window(ctx, free);
         keys[7] = self.preferences_window(ctx);
+        let beats;
+        (keys[8], beats) = self.detective_window(ctx, free);
         if !self.floats.undo {
             self.floats.seen = None;
             self.floats.steps.clear();
@@ -139,7 +141,7 @@ impl Studio {
         if let Some(cancel) = key.take_if(|k| matches!(k, Action::Cancel)) {
             self.window_key(cancel, free);
         }
-        let act = act.or(paint).or(clock).filter(|_| free);
+        let act = act.or(paint).or(clock).or(beats).filter(|_| free);
         act.or(key).is_some_and(|act| self.window_key(act, free))
     }
     fn transport_face(&mut self, ui: &mut egui::Ui, open: bool) {
