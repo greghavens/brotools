@@ -615,6 +615,421 @@ fn no_strip_waits_for_the_fade_of_another() -> Result<()> {
     assert_eq!([0, 1].map(|i| seen.now[i][1][1]), [0.5, 0.5]);
     Ok(())
 }
+/// A pan from this point on, all the way.
+fn pinned(left: f32) -> Vec<PanPoint> {
+    vec![PanPoint {
+        frame: 0,
+        left,
+        right: None,
+        step: false,
+    }]
+}
+#[test]
+fn a_pan_changes_over_to_a_hand_and_back_without_a_jump() -> Result<()> {
+    for (delayed, led, looped) in [
+        (false, false, false),
+        (false, true, false),
+        (true, false, false),
+        (true, true, false),
+        (false, true, true),
+        (true, true, true),
+    ] {
+        let name = format!("{delayed} {led} {looped}");
+        let (_dir, path, mut doc) = steady(1);
+        if delayed {
+            let mut limiter = crate::plugins::Insert::new("limiter");
+            limiter.bypass = true;
+            doc.tracks[0].inserts = vec![limiter];
+        }
+        doc.tracks[0].pan = Some(Pan {
+            left: 1.,
+            right: None,
+            center: 0.,
+        });
+        doc.tracks[0].pan_points = pinned(-1.).into();
+        let mut player = doc.metered(&path, &mut MediaPool::default())?;
+        let late = player.latency();
+        assert_eq!(late > 0, delayed);
+        match led {
+            true => player.lead(),
+            false => player.enable_monitoring(),
+        }
+        player.expect_curves()?;
+        if looped {
+            player.set_loop(Some(0..100))?;
+        }
+        player.play();
+        let mut out = vec![[0.; 2]; 4_096];
+        player.render(&mut out);
+        let full = out[4_095][0];
+        assert!(full > 0.5 && out[4_095][1].abs() < 1e-6, "{name}");
+        let delays = player.delays();
+        let gains = doc.tracks[0].gain_points.clone();
+        let curves = |points: &[PanPoint]| {
+            let same = crate::Curves::new(vec![gains.clone()]);
+            same.pans(&delays, [(0, points, 0.)])
+        };
+        let hand = |player: &mut crate::Player, doc: &mut Session, left: f32| {
+            doc.tracks[0].pan.as_mut().unwrap().left = left;
+            assert!(player.mixer().set(0, &doc.tracks[0]));
+            player.look();
+            player.accept();
+        };
+        let mut change = |player: &mut crate::Player, points: &[PanPoint], from: usize| {
+            let mut new = curves(points).unwrap();
+            assert!(player.turn_over(&mut new));
+            // While this fades, no other one is taken.
+            let mut next = curves(&pinned(0.5)).unwrap();
+            for (n, block) in out[..late + 480].chunks_mut(60).enumerate() {
+                if n * 60 < late + 240 {
+                    assert!(!player.turn_over(&mut next), "{name} {n}");
+                }
+                player.render(block);
+            }
+            let to = 1 - from;
+            for (n, x) in out[..late + 480].iter().enumerate() {
+                let gone = (n + 1).saturating_sub(late).min(240) as f32 / 240.;
+                assert!(
+                    (x[from] - full * (1. - gone)).abs() < 1e-5,
+                    "{name} {n} {x:?}"
+                );
+                assert!((x[to] - full * gone).abs() < 1e-5, "{name} {n} {x:?}");
+            }
+        };
+        // Nothing but the hand counts, which is all the way over already.
+        change(&mut player, &[], 0);
+        hand(&mut player, &mut doc.clone(), -1.);
+        let mut block = [[0.; 2]; 480];
+        player.render(&mut block);
+        assert!((block[479][0] - full).abs() < 1e-5, "{name}");
+        // The hand moves on in the same block that it lets go in, which the
+        // new path does not show.
+        doc.tracks[0].pan.as_mut().unwrap().left = 0.3;
+        assert!(player.mixer().set(0, &doc.tracks[0]));
+        player.look();
+        player.accept();
+        change(&mut player, &pinned(1.), 0);
+    }
+    Ok(())
+}
+/// A strip that looks ahead, with a pan of its own.
+fn placed(right: Option<f32>) -> (tempfile::TempDir, std::path::PathBuf, Session) {
+    let (dir, path, mut doc) = steady(1);
+    let mut limiter = crate::plugins::Insert::new("limiter");
+    limiter.bypass = true;
+    doc.tracks[0].inserts = vec![limiter];
+    doc.tracks[0].pan = Some(Pan {
+        left: 0.,
+        right,
+        center: 0.,
+    });
+    doc.tracks[0].pan_points = match right {
+        None => pinned(-1.).into(),
+        Some(_) => Default::default(),
+    };
+    (dir, path, doc)
+}
+#[test]
+fn a_pan_fades_without_monitoring_and_through_a_pause() -> Result<()> {
+    let (_dir, path, late) = placed(None);
+    let mut bare = late.clone();
+    bare.tracks[0].inserts.clear();
+    let pauses = [None, Some(0), Some(60), Some(120), Some(300)];
+    let lives = [0, 1, 2, 60, 0].into_iter().cycle();
+    let again = [false, true, true, false].into_iter().cycle();
+    let docs = [late, bare];
+    let all = docs.iter().flat_map(|d| pauses.map(|p| (d, p)));
+    for (((doc, stops), lives), again) in all.zip(lives).zip(again) {
+        let change = |player: &crate::Player, left: f32| {
+            let same = crate::Curves::new(vec![doc.tracks[0].gain_points.clone()]);
+            same.pans(&player.delays(), [(0, &pinned(left)[..], 0.)])
+        };
+        let mut player = doc.metered(&path, &mut MediaPool::default())?;
+        player.expect_curves()?;
+        player.play();
+        let mut out = vec![[0.; 2]; 4_096];
+        player.render(&mut out);
+        let (full, late) = (out[4_095][0], player.latency());
+        assert!(full > 0.5 && (late > 0) != doc.tracks[0].inserts.is_empty());
+        assert!(player.turn_over(&mut change(&player, 1.)?));
+        let mut heard = vec![];
+        let mut next = change(&player, 0.)?;
+        while heard.len() < late + 480 {
+            if stops.filter(|&s| s < late + 240) == Some(heard.len()) {
+                player.pause();
+                // The rest of the fade is still to come, however often it is asked.
+                for _ in 0..3 {
+                    assert!(!player.turn_over(&mut next));
+                    player.render(&mut [[0.; 2]; 60]);
+                }
+                player.play();
+            }
+            let mut block = [[0.; 2]; 60];
+            player.render(&mut block);
+            heard.extend(block);
+        }
+        for (n, x) in heard.iter().enumerate() {
+            let gone = (n + 1).saturating_sub(late).min(240) as f32 / 240.;
+            let off = [x[0] - full * (1. - gone), x[1] - full * gone];
+            assert!(off.iter().all(|o| o.abs() < 1e-5), "{stops:?} {n} {x:?}");
+        }
+        assert!(player.turn_over(&mut next));
+        // It ends in the middle of the next one, and nothing waits for that.
+        player.seek(player.end() - 60);
+        player.render(&mut [[0.; 2]; 30]);
+        assert!(player.turn_over(&mut change(&player, 1.)?));
+        let mut next = change(&player, 0.)?;
+        player.render(&mut [[0.; 2]; 10]);
+        assert!(!player.turn_over(&mut next));
+        // It may be paused in what still sounds, which goes on later. Without
+        // a delay that ends with the session.
+        let more = if late > 0 { 30 } else { 10 };
+        player.render(&mut vec![[0.; 2]; more]);
+        player.pause();
+        player.render(&mut [[0.; 2]; 20]);
+        assert!(!player.turn_over(&mut next));
+        player.play();
+        // Inputs that are live go on for a while after the end.
+        let feed = crate::routing::Feed::default();
+        for _ in 0..lives {
+            player.render_with(&mut [[0.; 2]; 60], &[&feed]);
+        }
+        assert_eq!(player.turn_over(&mut next), lives > 9);
+        for _ in 0..200 {
+            if again {
+                player.play();
+            }
+            player.render(&mut [[0.; 2]; 4_096]);
+        }
+        assert!(player.finished() && player.turn_over(&mut next));
+    }
+    Ok(())
+}
+#[test]
+fn a_tail_that_comes_after_the_end_keeps_its_fades() -> Result<()> {
+    let (_dir, path, mut doc) = placed(None);
+    let mut echo = crate::plugins::Insert::new("moddelay");
+    echo.bypass = true;
+    doc.tracks[0].inserts = vec![echo.clone()];
+    let mut player = doc.metered(&path, &mut MediaPool::default())?;
+    player.expect_curves()?;
+    let change = |player: &crate::Player, left: f32| {
+        let same = crate::Curves::new(vec![doc.tracks[0].gain_points.clone()]);
+        same.pans(&player.delays(), [(0, &pinned(left)[..], 0.)])
+    };
+    player.seek(player.end() - 6_000);
+    player.play();
+    let mut out = vec![[0.; 2]; 4_096];
+    while !player.finished() {
+        player.render(&mut out);
+    }
+    echo.bypass = false;
+    player.controls()[0][0].as_ref().unwrap().update(&echo);
+    player.play();
+    player.render(&mut [[0.; 2]; 60]);
+    assert!(!player.finished());
+    assert!(player.turn_over(&mut change(&player, 1.)?));
+    let mut next = change(&player, 0.)?;
+    player.render(&mut [[0.; 2]; 60]);
+    player.pause();
+    player.render(&mut [[0.; 2]; 60]);
+    assert!(!player.turn_over(&mut next));
+    // It goes on from there, and then the next one has its turn.
+    player.play();
+    player.render(&mut [[0.; 2]; 120]);
+    assert!(!player.turn_over(&mut next));
+    player.render(&mut [[0.; 2]; 60]);
+    assert!(player.turn_over(&mut next));
+    Ok(())
+}
+#[test]
+fn curves_are_expected_before_anything_is_heard() -> Result<()> {
+    let (_dir, path, doc) = placed(None);
+    let mut player = doc.metered(&path, &mut MediaPool::default())?;
+    player.play();
+    player.render(&mut [[0.; 2]; 60]);
+    assert!(player.expect_curves().is_err());
+    // This one knows what was heard.
+    let mut player = doc.metered(&path, &mut MediaPool::default())?;
+    player.enable_monitoring();
+    player.play();
+    player.render(&mut [[0.; 2]; 60]);
+    let since = player.since;
+    player.expect_curves()?;
+    assert_eq!(player.since, since);
+    Ok(())
+}
+#[test]
+fn a_pan_that_does_not_fit_its_strip_is_refused() -> Result<()> {
+    let wide = |points: Vec<PanPoint>| -> Vec<PanPoint> {
+        let both = |p: PanPoint| PanPoint {
+            right: Some(-p.left),
+            ..p
+        };
+        points.into_iter().map(both).collect()
+    };
+    let turned = vec![pinned(0.)[0], pinned(1.)[0]];
+    for (right, good) in [(None, pinned(0.5)), (Some(0.), wide(pinned(0.5)))] {
+        let (_dir, path, mut doc) = placed(right);
+        // The second strip has no pan of its own.
+        doc.tracks.push(Track::blank("Bare"));
+        let mut player = doc.metered(&path, &mut MediaPool::default())?;
+        player.expect_curves()?;
+        let delays = player.delays();
+        let gains = doc.tracks.iter().map(|t| t.gain_points.clone());
+        let gains = gains.collect::<Vec<_>>();
+        let make = |all: &[(usize, &[PanPoint], f32)]| {
+            crate::Curves::new(gains.clone()).pans(&delays, all.iter().copied())
+        };
+        let new = make(&[(0, &good, -3.), (1, &good, -3.), (7, &good, -3.)])?;
+        let strips = new.own.paths.iter().map(|p| p.0);
+        assert_eq!(strips.collect::<Vec<_>>(), [0]);
+        assert!(make(&[(0, &[], -3.)]).is_ok());
+        assert!(make(&[(0, &good, -3.), (0, &good, -3.)]).is_err());
+        let again = new.pans(&delays, [(0, &good[..], -3.)]);
+        assert!(again.is_err());
+        let other = match right {
+            None => wide(pinned(0.5)),
+            Some(_) => pinned(0.5),
+        };
+        assert!(make(&[(0, &other, -3.)]).is_err());
+        assert!(make(&[(0, &good, 1.)]).is_err());
+        let fit = |points: Vec<PanPoint>| match right {
+            None => points,
+            Some(_) => wide(points),
+        };
+        assert!(make(&[(0, &fit(pinned(1.2)), -3.)]).is_err());
+        assert!(make(&[(0, &fit(turned.clone()), -3.)]).is_err());
+    }
+    Ok(())
+}
+#[test]
+fn a_pan_goes_to_the_hand_that_moves_in_the_same_moment() -> Result<()> {
+    for delayed in [false, true] {
+        let (_dir, path, mut doc) = steady(1);
+        if delayed {
+            let mut limiter = crate::plugins::Insert::new("limiter");
+            limiter.bypass = true;
+            doc.tracks[0].inserts = vec![limiter];
+        }
+        doc.tracks[0].pan = Some(Pan {
+            left: 1.,
+            right: None,
+            center: -3.,
+        });
+        let mut points = pinned(-1.);
+        points.push(PanPoint {
+            frame: 100,
+            ..pinned(-0.2)[0]
+        });
+        doc.tracks[0].pan_points = points.into();
+        let ready = |lead: bool| -> Result<crate::Player> {
+            let mut player = doc.metered(&path, &mut MediaPool::default())?;
+            match lead {
+                true => player.lead(),
+                false => player.enable_monitoring(),
+            }
+            player.expect_curves()?;
+            player.set_loop(Some(0..100))?;
+            player.play();
+            player.render(&mut [[0.; 2]; 4_050]);
+            Ok(player)
+        };
+        for led in [false, true] {
+            // One goes on by its points, across the edges of the loop.
+            let (mut same, mut player) = (ready(led)?, ready(led)?);
+            let mut next = doc.tracks[0].clone();
+            next.pan.as_mut().unwrap().left = -0.6;
+            assert!(player.mixer().set(0, &next));
+            player.look();
+            player.accept();
+            let new = crate::Curves::new(vec![next.gain_points.clone()]);
+            let mut new = new.pans(&player.delays(), [(0, &[][..], -3.)])?;
+            assert!(player.turn_over(&mut new));
+            let (mut old, mut out) = ([[0.; 2]; 480], [[0.; 2]; 480]);
+            for (a, b) in old.chunks_mut(37).zip(out.chunks_mut(37)) {
+                same.render(a);
+                player.render(b);
+            }
+            let hand = next.pan.unwrap().spread()[0];
+            let late = player.latency();
+            for n in 0..480usize {
+                let gone = (n + 1).saturating_sub(late).min(240) as f32 / 240.;
+                for ch in 0..2 {
+                    let wanted = old[n][ch] * (1. - gone) + hand[ch] * gone;
+                    assert!(
+                        (out[n][ch] - wanted).abs() < 1e-5,
+                        "{delayed} {led} {n}: {:?} {wanted}",
+                        out[n]
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+#[test]
+fn a_moving_pan_is_heard_in_time_after_it_changes_over() -> Result<()> {
+    let (_dir, path, mut doc) = steady(1);
+    let mut limiter = crate::plugins::Insert::new("limiter");
+    limiter.bypass = true;
+    doc.tracks[0].inserts = vec![limiter];
+    doc.tracks[0].pan = Some(Pan {
+        left: 0.,
+        right: None,
+        center: -3.,
+    });
+    let mut moved = doc.clone();
+    let mut points = pinned(-1.);
+    points.push(PanPoint {
+        frame: 30_000,
+        ..pinned(1.)[0]
+    });
+    moved.tracks[0].pan_points = points.clone().into();
+    let render = |player: &mut crate::Player, out: &mut [crate::Frame]| {
+        // Blocks that do not fit into the tiles.
+        out.chunks_mut(333).for_each(|b| {
+            player.render(b);
+        });
+    };
+    let mut whole = moved.metered(&path, &mut MediaPool::default())?;
+    whole.enable_monitoring();
+    whole.play();
+    let mut right = vec![[0.; 2]; 40_000];
+    render(&mut whole, &mut right);
+    let mut player = doc.metered(&path, &mut MediaPool::default())?;
+    player.enable_monitoring();
+    player.expect_curves()?;
+    player.play();
+    let mut out = vec![[0.; 2]; 40_000];
+    render(&mut player, &mut out[..9_990]);
+    let old = vec![doc.tracks[0].gain_points.clone()];
+    let mut new = crate::Curves::new(old).pans(&player.delays(), [(0, &*points, -3.)])?;
+    assert!(player.turn_over(&mut new));
+    render(&mut player, &mut out[9_990..]);
+    let late = player.latency();
+    let off = |range: std::ops::Range<usize>| {
+        let pairs = out[range.clone()].iter().flatten();
+        let pairs = pairs.zip(right[range].iter().flatten());
+        pairs.map(|(a, b)| (a - b).abs()).fold(0., f32::max)
+    };
+    assert!(off(9_990 + late + 240..40_000) < 1e-6);
+    assert!(off(9_000..9_990) > 0.1);
+    // A jump leaves nothing to fade from, even while another change goes on.
+    let old = vec![doc.tracks[0].gain_points.clone()];
+    let mut again = crate::Curves::new(old).pans(&player.delays(), [(0, &pinned(-1.)[..], -3.)])?;
+    assert!(player.turn_over(&mut again));
+    render(&mut player, &mut out[..50]);
+    let mut none = crate::Curves::new(vec![doc.tracks[0].gain_points.clone()]);
+    none = none.pans(&player.delays(), [(0, &[][..], -3.)])?;
+    player.cut_over(&mut none);
+    player.seek(0);
+    render(&mut player, &mut out[..4_000]);
+    let still = out[3_999];
+    assert!((still[0] - still[1]).abs() < 1e-6);
+    assert!(out[late + 300..4_000].iter().all(|x| *x == still));
+    Ok(())
+}
 #[test]
 fn room_for_curves_counts_as_delay() -> Result<()> {
     let (_dir, path, mut doc) = steady(1);
@@ -630,6 +1045,17 @@ fn room_for_curves_counts_as_delay() -> Result<()> {
     assert_eq!(graph.storage, before + more);
     graph.storage = 2e9 + 1.;
     assert!(graph.expect_curves().is_err());
+    // A strip with a pan of its own has room for two more paths.
+    doc.tracks[0].pan = Some(Pan {
+        left: 0.,
+        right: None,
+        center: 0.,
+    });
+    let mut player = doc.metered(&path, &mut MediaPool::default())?;
+    let before = player.graph.as_ref().unwrap().storage;
+    player.expect_curves()?;
+    player.expect_curves()?;
+    assert_eq!(player.graph.as_ref().unwrap().storage, before + 5. * more);
     Ok(())
 }
 #[test]
@@ -1033,5 +1459,62 @@ fn moves_at_the_last_frames_there_are_fail_or_fit() -> Result<()> {
     let mut far = track(1., &[(0, 1.), (1, 0.), (last - 1, 1e-18)]);
     far.write_volume(&[(0, 0.)], last - 1)?;
     assert_eq!(far.level_at(0), 0.);
+    Ok(())
+}
+#[test]
+fn a_bus_that_live_inputs_play_changes_without_a_jump_after_the_end() -> Result<()> {
+    let (_dir, path, mut doc) = steady(1);
+    let mut bus = Track::blank("Bus");
+    bus.routing.auxiliary = true;
+    bus.pan = Some(pan(0., None));
+    bus.pan_points = pinned(-1.).into();
+    doc.tracks.push(bus);
+    doc.tracks[0].mute = true;
+    let mut feed = crate::routing::Feed::new(2, &BTreeSet::from([1]), 60);
+    feed.part(1, 0, 60).unwrap().fill([0.5; 2]);
+    let full = 0.5;
+    for (left, gain) in [(1., 1.), (-1., 0.25)] {
+        let mut player = doc.metered(&path, &mut MediaPool::default())?;
+        player.enable_monitoring();
+        player.expect_curves()?;
+        let level = |gain| GainPoint {
+            frame: 0,
+            gain,
+            step: false,
+        };
+        let change = |player: &crate::Player, left: f32, gain: f32| {
+            let own = doc.tracks[0].gain_points.clone();
+            let all = crate::Curves::new(vec![own, vec![level(gain)].into()]);
+            all.pans(&player.delays(), [(1, &pinned(left)[..], 0.)])
+        };
+        player.seek(player.end() - 600);
+        player.play();
+        let mut block = [[0.; 2]; 60];
+        while !player.finished() {
+            player.render_with(&mut block, &[&feed]);
+        }
+        player.render_with(&mut block, &[&feed]);
+        assert!(near(block[59], [full, 0.], 1e-5), "{:?}", block[59]);
+        assert!(player.turn_over(&mut change(&player, left, gain)?));
+        let mut last = block[59];
+        for _ in 0..5 {
+            player.render_with(&mut block, &[&feed]);
+            for x in block {
+                assert!(near(x, last, full / 100.), "{left} {gain} {last:?} {x:?}");
+                last = x;
+            }
+        }
+        let goal = if left > 0. {
+            [0., full]
+        } else {
+            [full * gain, 0.]
+        };
+        assert!(near(last, goal, 1e-5), "{last:?}");
+        // Once the inputs are gone, nothing is left to fade from.
+        player.render(&mut block);
+        assert!(player.turn_over(&mut change(&player, -1., 1.)?));
+        player.render_with(&mut block, &[&feed]);
+        assert!(near(block[0], [full, 0.], 1e-5), "{:?}", block[0]);
+    }
     Ok(())
 }
