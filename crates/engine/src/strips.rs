@@ -255,7 +255,7 @@ impl Strips {
     pub fn outputs(&self, count: usize) -> impl Iterator<Item = (usize, &[Frame])> {
         self.player.outputs(count)
     }
-    pub fn placed(&self) -> impl Iterator<Item = ((u16, bool), &[Frame])> {
+    pub fn placed(&self) -> impl Iterator<Item = (usize, (u16, bool), &[Frame])> {
         self.player.placed()
     }
     pub fn placed_mut(&mut self) -> impl Iterator<Item = &mut [Frame]> {
