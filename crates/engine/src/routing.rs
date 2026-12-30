@@ -1,6 +1,6 @@
 //! Feed-forward stereo graph. All storage and scheduling are prepared before playback.
 use super::{
-    Frame, GainPoint, Mixer, Pan, PanPoint, Result, Still, Track,
+    Frame, GainPoint, Mixer, MutePoint, Pan, PanPoint, Result, Still, Track,
     automation::{Curve, Drawn, Lane, Lanes, MAX_GAIN, Moving, Path, Tail, Trim, Trims},
     keys,
     pan::place,
@@ -43,6 +43,10 @@ pub struct Routing {
     /// sends ahead of the fader. Only set for playback.
     #[serde(skip)]
     pub(super) shut: bool,
+    /// Where a mute that moves lets key inputs hear the strip. The fader has it too,
+    /// but keys are taken ahead of that. Only set for playback.
+    #[serde(skip)]
+    pub(super) gate: crate::Points,
 }
 impl Track {
     /// For the live mixer: nothing leaves this strip, also not ahead of the fader,
@@ -72,6 +76,9 @@ pub struct Send {
     /// Multiplies the gain over time.
     #[serde(default, skip_serializing_if = "<[GainPoint]>::is_empty")]
     pub gain_points: Arc<[GainPoint]>,
+    /// Mutes over time, in place of the mute button.
+    #[serde(default, skip_serializing_if = "<[MutePoint]>::is_empty")]
+    pub mute_points: Arc<[MutePoint]>,
     /// Moves the pan over time, in place of its positions.
     #[serde(default, skip_serializing_if = "<[PanPoint]>::is_empty")]
     pub pan_points: Arc<[PanPoint]>,
@@ -95,6 +102,7 @@ impl Track {
             mute: false,
             midi: None,
             gain_points: Default::default(),
+            mute_points: Default::default(),
             input: None,
             inserts: vec![],
             props: Default::default(),
@@ -215,6 +223,8 @@ struct Node {
     level: Pad,
     /// Automation of the placement, in place of the live pan.
     path: Path,
+    /// The mute that key inputs hear, late like the audio.
+    gate: Lane,
     master: Option<Pad>,
     /// It plays into this one of the exits in place of the master.
     exit: Option<usize>,
@@ -344,6 +354,8 @@ pub(super) struct Graph {
     keys: Vec<[Frame; TILE]>,
     /// What live strips let a listener have of each key.
     own: Vec<[Frame; TILE]>,
+    /// The mute that moves of the strip at hand, for its keys.
+    gates: [f32; TILE],
     pub buffers: Vec<[Frame; TILE]>,
     /// The outputs beside the master, in the order of their strips.
     pub exits: Vec<crate::outputs::Exit>,
@@ -654,6 +666,7 @@ impl Graph {
                 entry: Pad::new(0),
                 level: Pad::new(0),
                 path: Path::from(lanes.pan(&t.pan_points, t.pan.map_or(0., |p| p.center))?),
+                gate: lanes.gain(&t.routing.gate)?,
                 master: t.routing.output.is_none().then(|| Pad::new(0)),
                 exit: t.routing.exit.map(&mut leave),
                 noted: t.routing.noted.map(|n| (leave(n), Pad::new(0))),
@@ -752,7 +765,9 @@ impl Graph {
                 frames += (tracks[i].inserts.len() * late[i]) as f64;
             }
             let lanes = node.edges.iter().map(|e| e.path.lane());
-            let lanes = lanes.chain([node.path.lane()]).filter(|l| !l.is_empty());
+            let lanes = lanes
+                .chain([node.path.lane(), &node.gate])
+                .filter(|l| !l.is_empty());
             frames += (lanes.count() * 2 * late[i]) as f64;
             let levels = node.edges.iter().filter(|e| !e.level.is_empty());
             frames += levels.map(|e| 2 * arrive[e.target]).sum::<usize>() as f64;
@@ -788,6 +803,7 @@ impl Graph {
                 *pad = Pad::new(latency - arrive[i]);
             }
             node.path.delay(late);
+            node.gate.delay(late);
             for edge in &mut node.edges {
                 edge.due = arrive[edge.target];
                 edge.level.delay(edge.due);
@@ -814,6 +830,7 @@ impl Graph {
                 keys: vec![[[0.; 2]; TILE]; key_count],
                 own: vec![[[0.; 2]; TILE]; key_count],
                 buffers: vec![[[0.; 2]; TILE]; tracks.len()],
+                gates: [1.; TILE],
                 exits,
                 addresses: (tracks.iter().enumerate())
                     .map(|(i, t)| t.routing.exit.map_or(Address::Track(i), Address::Output))
@@ -1086,6 +1103,7 @@ impl Graph {
             node.entry.reset();
             node.level.reset();
             node.path.reset();
+            node.gate.reset();
             if let Some(pad) = &mut node.master {
                 pad.reset();
             }
@@ -1152,6 +1170,7 @@ impl Graph {
             buffers,
             metered,
             late,
+            gates,
             ..
         } = self;
         if let Link::Take(feeds, from, gain) = &link {
@@ -1199,6 +1218,17 @@ impl Graph {
             // without the balance. Keys have a gate of their own.
             let [post, open, left, right, keyed] =
                 monitor.map_or_else(|| mixer.read(i).map(Trim::fixed), |m| m[i]);
+            // One reading for all that listen to it, on either way.
+            let gated = !node.gate.is_empty();
+            if gated {
+                let round = (timeline.end - timeline.start) as usize;
+                for (n, gate) in gates[..out.len()].iter_mut().enumerate() {
+                    if n.is_multiple_of(round) {
+                        node.gate.seek(timeline.start);
+                    }
+                    *gate = node.gate.sample().map_or(1., |spot| spot[0][0]);
+                }
+            }
             // Faders, automation and pan of a resting strip are constant.
             let noted = match &mut link {
                 Link::Give(feed, from, ..) if !node.auxiliary => {
@@ -1209,6 +1239,10 @@ impl Graph {
             };
             if let Some(to) = noted {
                 keys::tap(to, &buffers[i], keyed, offset);
+                if gated {
+                    let all = to.iter_mut().zip(&gates[..]);
+                    all.for_each(|(x, gate)| *x = x.map(|x| x * gate));
+                }
             }
             // Curves that others are taking the place of, with their faders.
             let curves = moving.curves;
@@ -1369,7 +1403,11 @@ impl Graph {
                     let spot = edge.place(at).map(|live| edge.path.sample(live, share));
                     let own = spot.map(|spot| place(src, spot));
                     let [gate, fader] = open.at(at);
-                    let gate = edge.key.map_or(gate, |_| keyed.at(at)[0]);
+                    let gate = match edge.key {
+                        Some(_) if gated => keyed.at(at)[0] * gates[n],
+                        Some(_) => keyed.at(at)[0],
+                        None => gate,
+                    };
                     let signal = if edge.pre {
                         own.unwrap_or(src).map(|x| x * gate)
                     } else {

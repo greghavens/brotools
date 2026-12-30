@@ -7,7 +7,7 @@ mod assets;
 pub mod audiosuite;
 pub use assets::{file_sha256, sha256};
 mod automation;
-pub use automation::{Curves, Delays, GainPoint, PanPoint, Points};
+pub use automation::{Curves, Delays, GainPoint, MutePoint, PanPoint, Points};
 mod clips;
 pub use clips::{ClipProps, Clips, Lock, Locked, MAX_CLIP_GAIN};
 mod commit;
@@ -189,6 +189,9 @@ pub struct Track {
     pub routing: Routing,
     #[serde(default, skip_serializing_if = "<[GainPoint]>::is_empty")]
     pub gain_points: Arc<[GainPoint]>,
+    /// Mutes over time, in place of the mute button.
+    #[serde(default, skip_serializing_if = "<[MutePoint]>::is_empty")]
+    pub mute_points: Arc<[MutePoint]>,
     /// Processed in order ahead of the fader and every send.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inserts: Vec<plugins::Insert>,
@@ -308,6 +311,7 @@ impl Session {
                 take: None,
                 routing: Default::default(),
                 gain_points: Default::default(),
+                mute_points: Default::default(),
                 input: None,
                 origin: None,
                 pan_points: Default::default(),

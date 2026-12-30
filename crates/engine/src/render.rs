@@ -71,6 +71,8 @@ pub(super) struct Job {
     /// The fader and mute include those of VCA masters.
     pub masters: bool,
     pub mute: bool,
+    /// Only the mutes that move, and not one that is on all the time.
+    pub switched: bool,
     pub pan: bool,
     /// Exactly this time, instead of everything with its echoes.
     pub range: Option<Range<u64>>,
@@ -89,6 +91,7 @@ impl Job {
             volume: false,
             masters: false,
             mute: false,
+            switched: false,
             pan: false,
             range: None,
             whole: false,
@@ -307,13 +310,37 @@ impl Session {
         // What a track prints does not depend on where it goes.
         doc.tracks.truncate(self.tracks.len());
         let own = &self.tracks[job.track];
-        let track = &mut doc.tracks[job.track];
-        track.mute = own.mute;
+        // The strip as it is rendered, with its fader and its mute or without.
+        let mut line = own.clone();
+        line.rest();
+        line.routing.sends.clear();
+        line.mute = line.stays_mute() && job.mute;
+        let mut made = automation::Products::default();
         if job.masters {
-            track.mute |= self.is_led_mute(job.track);
-        } else {
-            (track.gain, track.gain_points) = (own.gain, own.gain_points.clone());
+            self.apply(&mut line, &self.masters(job.track), &mut made)?;
+            if self.is_led_mute(job.track) && job.mute {
+                (line.mute, line.mute_points) = (true, Default::default());
+            }
+            // This strip is only for the file, so it takes them in any mode.
+            let led = match (job.mute, job.switched) {
+                (true, _) if !line.stays_mute() => self.led_mutes(job.track),
+                (false, true) => self.led_moves(job.track),
+                _ => Default::default(),
+            };
+            if !led.is_empty() {
+                line.mute_points = automation::any_mute(&[&line.mute_points, &led]);
+            }
         }
+        if !job.volume {
+            (line.gain, line.gain_points) = (1., Default::default());
+        }
+        if !job.mute && !job.switched {
+            line.mute_points = Default::default();
+        }
+        line.fold_mutes(self.sample_rate, false, &mut made)?;
+        let track = &mut doc.tracks[job.track];
+        track.mute = line.mute;
+        (track.gain, track.gain_points) = (line.gain, line.gain_points);
         // Folders, groups and masters have done their part.
         *doc.grouping = Grouping::default();
         for (i, t) in doc.tracks.iter_mut().enumerate() {
@@ -360,10 +387,6 @@ impl Session {
                 t.inserts.truncate(job.inserts);
                 t.routing.output = None;
                 t.routing.sends.clear();
-                t.mute &= job.mute;
-                if !job.volume {
-                    (t.gain, t.gain_points) = (1., Default::default());
-                }
                 if !job.pan {
                     (t.balance, t.pan, t.pan_points) = (0., None, Default::default());
                 }
@@ -418,7 +441,7 @@ impl Session {
         let ahead = |t: &Track| t.routing.sends.iter().any(|s| s.pre_fader);
         let heard = sources.filter(|&i| {
             let track = &self.tracks[i];
-            i == job.track || !track.mute || !shut[i] && ahead(track)
+            i == job.track || !shut[i] && (!track.stays_mute() || ahead(track))
         });
         let spans = heard.flat_map(|i| self.clip_spans(i, &score, job.whole));
         let spans = spans.collect();

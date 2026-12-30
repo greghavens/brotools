@@ -549,6 +549,7 @@ fn import_text(info: &Path, media: &Path, destination: &Path) -> Result<Session>
             take: None,
             routing: Default::default(),
             gain_points: Default::default(),
+            mute_points: Default::default(),
             input: None,
             origin: None,
             pan_points: Default::default(),

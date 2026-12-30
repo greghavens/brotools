@@ -6,7 +6,7 @@ use super::{
     mixer::Lane,
     tree::Node,
 };
-use brotools_engine::{GainPoint, PanPoint, Result, Track};
+use brotools_engine::{GainPoint, MutePoint, PanPoint, Result, Track};
 
 const LOWEST: i32 = -1440;
 const HIGHEST: i32 = 120;
@@ -247,6 +247,37 @@ pub(super) fn volume(lane: &Lane, clock: &Clock, before: &Track, now: &Track) ->
         let old = if same { &*before.gain_points } else { &[] };
         let draw = |points: &[GainPoint]| volumes(points, now.gain);
         splice(lane, clock, (old, &now.gain_points), |p| p.frame, draw)
+    };
+    points.map(Some).ok_or(Refused)
+}
+
+/// When a track is muted: at the start, and every change if there is one. Points that
+/// change nothing are left out, and the button does not count while others do.
+pub(super) fn switches(track: &Track) -> (bool, Vec<MutePoint>) {
+    let mut points = track.mute_points.to_vec();
+    points.dedup_by_key(|p| p.mute);
+    match points[..] {
+        [] => (track.mute, points),
+        [one] => (one.mute, vec![]),
+        [first, ..] => (first.mute, points),
+    }
+}
+/// The lane of the mute, for these `switches`.
+pub(super) fn mute(
+    lane: &Lane,
+    clock: &Clock,
+    before: &[MutePoint],
+    (first, now): (bool, &[MutePoint]),
+) -> Drawn {
+    if !lane.present {
+        return Err(Refused);
+    }
+    let points = if now.is_empty() {
+        start(lane, clock).map(|at| vec![(at, i32::from(first))])
+    } else {
+        let value = |p: &MutePoint| (p.frame, i32::from(p.mute));
+        let draw = |points: &[MutePoint]| Some(points.iter().map(value).collect());
+        splice(lane, clock, (before, now), |p| p.frame, draw)
     };
     points.map(Some).ok_or(Refused)
 }

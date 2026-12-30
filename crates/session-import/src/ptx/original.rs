@@ -154,6 +154,9 @@ pub struct Original {
     /// What the user decided about old second values, in saves that are done. Every
     /// save starts from `raw`, which has them again.
     answers: Answers,
+    /// The session came from an autosave of an earlier version, which showed mutes
+    /// that move as part of the volume.
+    folded: bool,
 }
 /// Where a recovered session belongs.
 #[derive(Serialize, Deserialize)]
@@ -166,6 +169,9 @@ struct Note {
     /// The session that the file was written from.
     #[serde(default)]
     last: Option<Session>,
+    /// Mutes that move are apart from the volume. Earlier versions do not say this.
+    #[serde(default)]
+    mutes_apart: bool,
 }
 
 fn folder(path: &Path) -> &Path {
@@ -275,6 +281,7 @@ impl Original {
             project: project.to_owned(),
             kept: false,
             answers: Answers::new(),
+            folded: false,
         }
     }
     pub fn path(&self) -> &Path {
@@ -337,6 +344,7 @@ impl Original {
         let earlier = Earlier {
             disk: disk.map(|d| d.as_slice()),
             repair,
+            folded: self.folded,
             ..last.into()
         };
         let mut out = super::save(&self.raw, audio, picked, &self.project, session, earlier)?;
@@ -444,6 +452,7 @@ impl Original {
             project,
             kept: self.kept,
             answers,
+            folded: self.folded,
         };
         Ok(Moved {
             original,
@@ -544,6 +553,7 @@ impl Original {
             opened: sha256(&self.raw),
             disk: self.disk.as_ref().map(|d| sha256(d)),
             last: self.last.as_deref().cloned(),
+            mutes_apart: !self.folded,
         };
         publish(
             &note,
@@ -577,6 +587,7 @@ impl Original {
             project: about.project,
             kept: false,
             answers: Answers::new(),
+            folded: !about.mutes_apart,
         }))
     }
 }

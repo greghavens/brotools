@@ -892,6 +892,11 @@ impl Riding {
         }
         Cow::Owned(out)
     }
+    /// Whether key inputs should hear other mutes than those of the stream.
+    fn regated(&self, tracks: &[Track]) -> bool {
+        let gates = tracks.iter().map(Track::key_gate);
+        !gates.eq(&self.sent.gates)
+    }
     /// What the stream should play by instead, if any of it differs.
     fn changed(&self, tracks: &[Track]) -> Option<Sent> {
         let mut next = Sent::of(tracks);
@@ -926,6 +931,8 @@ struct Sent {
     curves: Vec<Points>,
     paths: Vec<(f32, Arc<[PanPoint]>)>,
     sends: Vec<Vec<BusSend>>,
+    /// Mutes that key inputs hear, which cannot change over while it plays.
+    gates: Vec<Points>,
 }
 impl Sent {
     fn of(tracks: &[Track]) -> Self {
@@ -937,6 +944,7 @@ impl Sent {
             curves: tracks.iter().map(|t| t.gain_points.clone()).collect(),
             paths: tracks.iter().map(path).collect(),
             sends: tracks.iter().map(|t| t.routing.sends.clone()).collect(),
+            gates: tracks.iter().map(|t| t.key_gate().clone()).collect(),
         }
     }
     /// The sends that move otherwise than there, each with its track and slot.
@@ -1701,6 +1709,8 @@ impl Studio {
             return false;
         };
         self.riding.late = false;
+        // The rest is heard at once, also in a take, which cannot stop for this.
+        let regated = self.riding.regated(&levels);
         if let Some(next) = self.riding.changed(&levels) {
             let Ok(new) = self.riding.curves(&next) else {
                 return false;
@@ -1710,9 +1720,10 @@ impl Studio {
                 // Without these the faders and marks would mean something else.
                 return true;
             }
-            self.riding.sent = next;
+            let gates = std::mem::take(&mut self.riding.sent.gates);
+            self.riding.sent = Sent { gates, ..next };
         }
-        let mut fits = true;
+        let mut fits = !regated;
         let marks = self.riding.marked(doc);
         for (i, level) in levels.iter().enumerate() {
             fits &= play.mixer.set(i, level);

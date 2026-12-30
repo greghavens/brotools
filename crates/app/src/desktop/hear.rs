@@ -147,9 +147,10 @@ impl Sound {
                 // An output has no fader.
                 continue;
             }
+            // An input does not follow automation, nor what that did to its controls.
+            let live = doc.live(n, t);
+            let t = &live;
             let mut level = t.clone();
-            // An input does not follow automation, nor what that did to the fader.
-            level.gain = doc.fader(n);
             level.mute |= solo.hides(n, t);
             let holds = used && self.holds(i);
             let mut both = t.routing.sends.iter().zip(&made.routing.sends);

@@ -288,6 +288,7 @@ fn audio_track(name: String, mute: bool, balance: f32) -> Track {
         midi: None,
         routing: Default::default(),
         gain_points: Default::default(),
+        mute_points: Default::default(),
         input: None,
         origin: None,
         pan_points: Default::default(),

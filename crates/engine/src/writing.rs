@@ -1,7 +1,7 @@
 //! Automation modes, and faders that are moved while the session plays.
 use super::{
     GainPoint, Pan, PanPoint, Result, Send, Session, Track,
-    automation::{Curve, MAX_GAIN, Points, along, edges, valid_pans},
+    automation::{Curve, MAX_GAIN, MutePoint, Points, along, edges, mute_at, valid_pans},
     grouping::Attribute,
 };
 use serde::{Deserialize, Serialize};
@@ -311,6 +311,21 @@ macro_rules! controls {
             pub fn is_ridden(&self) -> bool {
                 !self.is_automation_off() && !self.gain_points.is_empty()
             }
+            /// It is muted and opened by automation, and not by its button.
+            pub fn is_switched(&self) -> bool {
+                !self.is_automation_off() && !self.mute_points.is_empty()
+            }
+            /// Muted all the time.
+            pub fn stays_mute(&self) -> bool {
+                self.mute && !self.is_switched()
+            }
+            /// Whether it is muted at this frame, by its button or by automation.
+            pub fn mute_at(&self, frame: u64) -> bool {
+                match self.is_switched() {
+                    true => mute_at(&self.mute_points, frame),
+                    false => self.mute,
+                }
+            }
             /// The pan moves by itself. While automation is off it rests, and can be set.
             pub fn is_panned(&self) -> bool {
                 !self.is_automation_off() && !self.pan_points.is_empty()
@@ -353,15 +368,17 @@ impl Track {
         self.props.automation.mode = AutomationMode::Read;
         (self.gain, self.pan) = (still.gain, still.pan);
         (self.gain_points, self.pan_points) = Default::default();
+        self.mute_points = Default::default();
         for send in &mut self.routing.sends {
             (send.gain_points, send.pan_points) = Default::default();
+            send.mute_points = Default::default();
             if let Some(still) = send.still.take() {
                 send.hold(still.gain);
                 send.pan = still.pan;
             }
         }
     }
-    fn set_mode(&mut self, mode: AutomationMode, frame: u64) {
+    pub(super) fn set_mode(&mut self, mode: AutomationMode, frame: u64) {
         let own = &mut self.props.automation;
         let was = std::mem::replace(&mut own.mode, mode);
         if was == mode {
@@ -371,7 +388,14 @@ impl Track {
             // Everything stays where it is right now.
             let pan = pan_at(self.pan, &self.pan_points, frame);
             let gain = self.gain * Curve::new(&self.gain_points, frame).sample();
+            // The buttons count while the points do not.
+            let muted = |button: bool, points: &[MutePoint]| match points.is_empty() {
+                true => button,
+                false => mute_at(points, frame),
+            };
+            self.mute = muted(self.mute, &self.mute_points);
             for send in &mut self.routing.sends {
+                send.mute = muted(send.mute, &send.mute_points);
                 let gain = send.gain * Curve::new(&send.gain_points, frame).sample();
                 send.still = Some(Still {
                     gain,
@@ -738,8 +762,15 @@ impl Session {
     /// session is, for controls that stop there.
     pub fn set_automation(&mut self, track: usize, mode: AutomationMode, frame: u64) -> Result<()> {
         self.tracks.get(track).ok_or("unknown track")?;
+        // A mute that is where a move left it does not choose between takes.
+        let shut = crate::takes::shut(&self.tracks);
+        crate::takes::remember(&mut self.tracks);
         for i in self.followers(track, Attribute::AutomationMode) {
+            let button = self.tracks[i].mute;
             self.tracks[i].set_mode(mode, frame);
+            if shut[i] {
+                self.tracks[i].mute = button;
+            }
         }
         Ok(())
     }

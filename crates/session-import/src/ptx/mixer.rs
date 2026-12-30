@@ -38,8 +38,10 @@ pub(super) struct PathRef {
 /// Breakpoints of one control. A single point means it never moves.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Lane {
-    /// False where the document has no record for it.
+    /// False where the document has no record for it, or none that can take points.
     pub present: bool,
+    /// There is a record, and its values have a width nothing is known about.
+    pub odd: bool,
     /// Points are musical, even if there is none yet.
     pub musical: bool,
     pub points: Vec<(Position, i32)>,
@@ -379,7 +381,9 @@ fn lane(c: &Container, b: &Block, budget: &mut usize) -> Result<Lane> {
         return Err("automation lane has a wrong point count".into());
     }
     Ok(Lane {
-        present: true,
+        // Without points any width gets by, and only these two can be written.
+        present: matches!(width, 2 | 4),
+        odd: !matches!(width, 2 | 4),
         musical: ticks,
         points,
     })

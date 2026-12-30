@@ -338,3 +338,16 @@ fn outputs_can_be_opened_again_for_smaller_blocks() -> Result<()> {
     assert_eq!(heard, [64]);
     Ok(())
 }
+#[test]
+fn an_output_is_not_the_track_with_its_name() -> Result<()> {
+    let (_dir, _, mut doc) = session()?;
+    doc.tracks[0].name = "Cans".into();
+    doc.tracks[1].routing.output = Some("Cans".into());
+    let heard = doc.heard()?;
+    let output = heard.tracks[doc.tracks.len()..].iter();
+    let output = output.clone().find(|t| t.name == "Cans").unwrap();
+    assert!(!output.is(&doc.tracks[0]) && !doc.tracks[0].is(output));
+    // It is the same one wherever it stands.
+    assert!(output.is(&output.clone()) && doc.tracks[0].is(&heard.tracks[0]));
+    Ok(())
+}
