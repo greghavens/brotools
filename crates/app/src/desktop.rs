@@ -1064,6 +1064,8 @@ impl Studio {
             // A count-off comes before every start.
             let counts = self.count.on && !self.count.recording;
             let same = self.prepared == self.setup() && self.cursor < self.end;
+            // The window may not have seen yet that its output is lost.
+            let same = same && !play.failed();
             // Tracks in write mode need a stream made for that.
             if !counts && same && !self.writes_next() {
                 // Auditions end where the transport begins.
@@ -1880,7 +1882,7 @@ impl Studio {
         }
     }
     /// Since a pause or a stop a block may have played that no frame of the
-    /// window has seen yet.
+    /// window has seen yet. Whatever is asked for goes by the cursor after this.
     fn catch_up(&mut self) {
         self.land();
         if self.paused {
@@ -2019,6 +2021,7 @@ impl Studio {
         }
     }
     fn shortcuts(&mut self, ctx: &egui::Context) {
+        self.catch_up();
         self.show_copied(ctx);
         if !ctx.wants_keyboard_input() {
             if self.edit_window_notes(ctx) {
