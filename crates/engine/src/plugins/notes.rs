@@ -59,9 +59,12 @@ fn apply(
 pub struct Touch {
     /// The place of each effect, and its settings.
     steps: Vec<(usize, &'static Spec, Vec<f32>)>,
-    notes: Vec<Note>,
+    /// What the last strike made.
+    pub notes: Vec<Note>,
     next: Vec<Note>,
     count: usize,
+    /// Notes that the last strike took through all effects, itself included.
+    pub work: usize,
 }
 impl Touch {
     pub fn new(inserts: &[Insert]) -> Self {
@@ -75,6 +78,7 @@ impl Touch {
             notes: Vec::with_capacity(TOGETHER),
             next: Vec::with_capacity(TOGETHER),
             count: 0,
+            work: 0,
         }
     }
     #[cfg(test)]
@@ -89,9 +93,13 @@ impl Touch {
         self.count = n.wrapping_add(1);
         self.notes.clear();
         self.notes.push(note);
+        self.work = 1;
         for (place, spec, v) in &self.steps {
             self.next.clear();
             for note in self.notes.drain(..) {
+                if self.next.len() == TOGETHER {
+                    break;
+                }
                 let odds = |voice| chance(*place, n, voice);
                 apply(spec, v, note, odds, scales, |n| {
                     if self.next.len() < TOGETHER {
@@ -100,6 +108,7 @@ impl Touch {
                 });
             }
             std::mem::swap(&mut self.notes, &mut self.next);
+            self.work += self.notes.len();
         }
         &self.notes
     }
