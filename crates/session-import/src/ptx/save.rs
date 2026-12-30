@@ -371,9 +371,13 @@ pub(super) fn rewrite(
         };
         let doc = longer.as_ref().unwrap_or(doc);
         let from = (lanes, before);
-        let files_of = (&added, &shelf.held.all);
+        let files_of = (&added, &shelf.held);
         let mut written = clips::relay(&mut trial, doc, from, clock, &changes, units, files_of)?;
         written.short |= files.iter().any(|f| f.1 == recordings::LARGE);
+        // Whatever is tried next, the save has met a limit.
+        if written.short || written.limited {
+            shelf.limited.set(true);
+        }
         Ok(Round {
             tree: trial,
             files,
@@ -383,7 +387,14 @@ pub(super) fn rewrite(
     // A recording has no place in the list if its track cannot be written. Only
     // the last round counts, as one that goes can make way for another of the
     // same name.
+    let mut left = ATTEMPTS;
     let last = loop {
+        left -= 1;
+        if left == 0 {
+            // Tracks with new recordings stay as they are then.
+            new.clear();
+            shelf.limited.set(true);
+        }
         let round = attempt(&units, &new)?;
         if round.written.short {
             break fit(units, |units| {
@@ -431,15 +442,22 @@ struct Round {
     files: recordings::Refused,
     written: Written,
 }
+/// Every attempt goes through the whole session, so there is a limit for sessions
+/// in which most tracks have to be tried one by one.
+const ATTEMPTS: usize = 64;
 /// Takes in tracks as long as there is room. A group of them comes in if all of
 /// it is written next to those that are in already, and is split otherwise. So
-/// only tracks stay out that cannot be written next to those.
+/// only tracks stay out that cannot be written next to those, or that are not
+/// reached within the limit. The comparison afterwards names them all.
 fn fit(units: Vec<Unit>, attempt: impl Fn(&[Unit]) -> Result<Round>) -> Result<Round> {
     let mut taken = Vec::new();
     let mut best = attempt(&taken)?;
     let mut files = Vec::new();
     let mut groups = vec![units];
-    while let Some(mut group) = groups.pop() {
+    for _ in 1..ATTEMPTS {
+        let Some(mut group) = groups.pop() else {
+            break;
+        };
         let all = [&taken[..], &group].concat();
         let round = attempt(&all)?;
         if all.iter().all(|unit| round.written.units.contains(unit)) {
@@ -530,7 +548,12 @@ fn heard(clips: &[Clip]) -> Vec<(u64, u64, Option<Heard>, &Clip)> {
     out.sort_by_key(|c| (c.0, c.1));
     out
 }
+/// Whether the clips `b` of a file are what `a` asks for.
 fn same_clips(a: &[Clip], b: &[Clip]) -> bool {
+    let like = |a: &Option<Heard>, b: &Option<Heard>| {
+        let both = a.as_ref().zip(b.as_ref());
+        both.is_some_and(|(a, b)| a.is_in(b))
+    };
     // A file can be swapped for another recording under the same name.
     let source = |a: &Clip, b: &Clip| {
         let known = |a: Option<&str>, b| a.is_none() || a == b;
@@ -544,7 +567,7 @@ fn same_clips(a: &[Clip], b: &[Clip]) -> bool {
             && heard(a)
                 .iter()
                 .zip(heard(b))
-                .all(|(a, b)| a.3 == b.3 || source(a.3, b.3) && a.2.is_some() && a.2 == b.2)
+                .all(|(a, b)| a.3 == b.3 || source(a.3, b.3) && like(&a.2, &b.2))
 }
 
 /// An edit that a reopened session does not show.
@@ -745,6 +768,19 @@ pub(super) fn fall_back(now: &Session, last: &Session, lost: &[Lost], homes: &Ho
         }
     }
     keep_names(&mut out, last, homes);
+    out
+}
+/// The tracks whose clips the last save left otherwise than they were opened.
+pub(super) fn recut(now: &Session, last: &Session, before: &Session) -> Vec<String> {
+    let mut out = Vec::new();
+    for track in &last.tracks {
+        let Some(origin) = track.origin else { continue };
+        let old = find(&before.tracks, origin).map_or(&[][..], |t| &t.clips);
+        let name = &find(&now.tracks, origin).unwrap_or(track).name;
+        if track.clips[..] != *old && !out.contains(name) {
+            out.push(name.clone());
+        }
+    }
     out
 }
 /// Tracks that got their saved name back have it alone. One that wanted the same
