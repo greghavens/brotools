@@ -36,6 +36,8 @@ pub struct Commit {
 pub struct Committed {
     pub tracks: BTreeSet<usize>,
     pub files: Vec<NewFile>,
+    /// Those files for the Clip List.
+    pub clips: Vec<Clip>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -140,6 +142,7 @@ impl Session {
                 Ok(Committed {
                     tracks,
                     files: made.files,
+                    clips: vec![],
                 })
             }
             Err(e) => Err(render::discard(&made.files, e)),
