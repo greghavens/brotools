@@ -7,8 +7,9 @@ use super::{
     Placed,
     container::{Block, Container, Cursor},
     document::Document,
+    save,
 };
-use brotools_engine::{Result, Session};
+use brotools_engine::{Clip, Result, Session, Track};
 use std::{collections::BTreeSet, path::PathBuf};
 
 /// What a clip says about its gain.
@@ -75,7 +76,7 @@ impl Document {
 pub(super) fn held(doc: &Document, lanes: &[Placed], session: &Session) -> BTreeSet<PathBuf> {
     let mut out = BTreeSet::new();
     for lane in lanes {
-        let Some(track) = super::save::find(&session.tracks, lane.origin) else {
+        let Some(track) = save::find(&session.tracks, lane.origin) else {
             continue;
         };
         for (clip, &event) in track.clips.iter().zip(&lane.events) {
@@ -85,4 +86,58 @@ pub(super) fn held(doc: &Document, lanes: &[Placed], session: &Session) -> BTree
         }
     }
     out
+}
+/// The mark shows that a clip can have come from elsewhere, though not which gain
+/// it had there. The rest of the track is written, so this is not about its clips.
+const REPLACED: &str = "clip gain of colored or quantized clips";
+/// The tracks on which such a clip is not in every field what it was on opening,
+/// both sides of a stereo clip included. They are named, and keep their clips.
+/// `user` has the tracks as the user sees them, with those that `now` has in
+/// two sides.
+pub(super) fn touched(
+    user: &Session,
+    whole: &[(&Track, [Option<u64>; 2])],
+    now: &Session,
+    before: &Session,
+    held: &BTreeSet<PathBuf>,
+) -> (Vec<save::Lost>, BTreeSet<u64>) {
+    let (mut lost, mut locked) = (Vec::new(), BTreeSet::new());
+    if held.is_empty() {
+        return (lost, locked);
+    }
+    let mut joined = before.clone();
+    joined.join_sides();
+    let raised = |c: &&Clip| c.files().any(|f| held.contains(f.0));
+    // Every field shows in this form.
+    let all = |track: &Track| {
+        let clips = track.clips.iter().filter(raised).map(|c| {
+            let mut c = c.clone();
+            (c.props.color, c.props.moved) = (None, 0);
+            format!("{c:?}")
+        });
+        let mut clips = clips.collect::<Vec<_>>();
+        clips.sort_unstable();
+        clips
+    };
+    for track in &user.tracks {
+        let Some(origin) = track.origin else { continue };
+        let pair = whole.iter().find(|w| std::ptr::eq(w.0, track)).map(|w| w.1);
+        let opened = if pair.is_some() { &joined } else { before };
+        let Some(old) = save::find(&opened.tracks, origin) else {
+            continue;
+        };
+        if all(track) != all(old) {
+            let sides = pair.unwrap_or([Some(origin), None]);
+            for side in sides.into_iter().flatten() {
+                locked.insert(side);
+                let side = save::find(&now.tracks, side).unwrap_or(track);
+                lost.push(save::Lost::of(side, "clips"));
+            }
+        }
+        let marked = |c: &Clip| c.props.color.is_some() || c.props.moved != 0;
+        if track.clips.iter().filter(raised).any(marked) {
+            lost.push(save::Lost::of(track, REPLACED));
+        }
+    }
+    (lost, locked)
 }
