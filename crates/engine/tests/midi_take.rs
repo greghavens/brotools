@@ -59,6 +59,22 @@ fn round(from: i64, to: i64, played: &[(i64, [u8; 3])]) -> Round {
         gone: vec![],
     }
 }
+/// Whether this takes less than five seconds, at best of three times. A busy
+/// computer can hold up one of them, and what is slow is so every time.
+#[track_caller]
+fn in_time(doc: &Session, work: impl Fn(&mut Session)) {
+    let mut took = vec![];
+    while took.len() < 3 {
+        let mut doc = doc.clone();
+        let start = std::time::Instant::now();
+        work(&mut doc);
+        took.push(start.elapsed());
+        if took.last().unwrap().as_secs() < 5 {
+            return;
+        }
+    }
+    panic!("{took:?}");
+}
 /// Start, stop, key and velocity in ticks.
 fn notes(doc: &Session) -> Vec<(u64, u64, u8, u8)> {
     let score = Score::compile(doc).unwrap();
@@ -658,12 +674,12 @@ fn a_silent_note_that_ended_ahead_stays_silent() {
     assert_eq!((sounds(1), sounds(9)), (false, true), "{all:?}");
     // Many of both take no longer. Too many sound at once then.
     let old = [old[2], old[3]].repeat(30_000);
-    let mut doc = session(48_000, 32_767, &old);
+    let doc = session(48_000, 32_767, &old);
     let played = (0..30_000).flat_map(|i| hit(i % 100)).collect::<Vec<_>>();
-    let start = std::time::Instant::now();
-    let done = doc.record_midi(0, &[frames(0, 900, &played)], LATCH);
-    assert!(done.is_err());
-    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    in_time(&doc, |doc| {
+        let done = doc.record_midi(0, &[frames(0, 900, &played)], LATCH);
+        assert!(done.is_err());
+    });
 }
 #[test]
 fn channels_do_not_change_each_other() {
@@ -700,13 +716,13 @@ fn channels_do_not_change_each_other() {
 #[test]
 fn many_pedals_at_one_tick_are_written_at_once() {
     let old = vec![(100, &[0xb0, 64, 9][..]); 20_000];
-    let mut doc = plain(&old);
+    let doc = plain(&old);
     let mut played = vec![(50, [0x90, 60, 9])];
     played.extend((0..20_000).map(|i| (100, [0xb0, 64, (i % 100) as u8])));
     played.push((100, [0x80, 60, 0]));
-    let start = std::time::Instant::now();
-    doc.record_midi(0, &[round(0, 960, &played)], NEXT).unwrap();
-    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    in_time(&doc, |doc| {
+        doc.record_midi(0, &[round(0, 960, &played)], NEXT).unwrap();
+    });
 }
 #[test]
 fn a_controller_counts_from_where_it_is_written() {

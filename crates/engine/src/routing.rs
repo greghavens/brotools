@@ -54,6 +54,9 @@ impl Routing {
 pub struct Send {
     pub bus: String,
     pub gain: f32,
+    /// Silences the send and keeps its level.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mute: bool,
     pub pre_fader: bool,
     /// None follows the strip after the fader and leaves both sides in place
     /// ahead of it.
@@ -105,8 +108,11 @@ impl Send {
             points => points,
         }
     }
-    /// What the level is before anything moves it.
+    /// What the level is before anything moves it. Nothing moves a muted one.
     pub(super) fn start(&self) -> f32 {
+        if self.mute {
+            return 0.;
+        }
         let held = match &*self.gain_points {
             [point] => point.gain,
             _ => 1.,

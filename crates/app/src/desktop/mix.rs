@@ -278,6 +278,7 @@ impl Turning {
 
 impl Studio {
     pub(super) fn mix_window(&mut self, ui: &mut egui::Ui) {
+        let follows = self.follows();
         let Some(doc) = &self.doc else {
             return self.timeline(ui);
         };
@@ -338,6 +339,7 @@ impl Studio {
                         safe: self.solo.safe(i, track),
                         arm: arm::Lamp {
                             picked,
+                            follows: follows == Some(i),
                             ..self.arm.lamp_now(i, self.io.width(true), &self.tape)
                         },
                         picked: chosen.contains(&i),
@@ -477,6 +479,15 @@ impl Studio {
             }
             Ask::Send(n, send) => {
                 if let Err(e) = self.turn_send(i, n, send) {
+                    self.status = format!("Error · {e}");
+                }
+            }
+            Ask::MuteSends { slots, every, on } => {
+                let tracks = match every {
+                    true => (0..doc.tracks.len()).collect(),
+                    false => BTreeSet::from([i]),
+                };
+                if let Err(e) = self.mute_sends(&tracks, slots, on) {
                     self.status = format!("Error · {e}");
                 }
             }
