@@ -1,14 +1,22 @@
 //! Automation Follows Edit: edits of clips and notes take the automation on
 //! their tracks along.
 use super::*;
-use brotools_engine::{Clips, Moves};
+use brotools_engine::{Clips, Missing, Moves};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
 };
 
 pub(super) const NAME: &str = "Automation Follows Edit";
-pub(super) const SHORT: &str = " · Automation left out for sends missing here";
+/// What to say of automation that there was no place for.
+pub(super) fn left_out(missing: Missing) -> &'static str {
+    match (missing.sends, missing.plugins) {
+        (false, false) => "",
+        (true, false) => " · Automation left out for sends missing here",
+        (false, true) => " · Automation left out for plug-ins missing or frozen here",
+        (true, true) => " · Automation left out for sends and plug-ins missing or frozen here",
+    }
+}
 
 /// Move clips, with their automation if it follows.
 pub(super) fn nudge(doc: &mut Session, clips: &Clips, by: i64, follow: bool) -> Result<()> {
