@@ -143,12 +143,19 @@ fn a_length_without_a_symbol_is_written_out() {
         dotted,
         triplet,
     };
-    assert_eq!(symbol(Value::new(4)), Ok("note-quarter"));
+    for (part, name) in [
+        (0, "note-whole"),
+        (2, "note-half"),
+        (4, "note-quarter"),
+        (64, "note-sixtyfourth"),
+    ] {
+        assert_eq!(symbol(Value::new(part)), Ok(name));
+    }
     assert_eq!(symbol(value(8, false, true)), Ok("note-eighth-triplet"));
     for (value, words) in [
-        (Value::new(0), "1"),
-        (Value::new(2), "1/2"),
-        (Value::new(64), "1/64"),
+        (value(0, true, false), "1."),
+        (value(2, false, true), "1/2T"),
+        (value(64, true, false), "1/64."),
         (value(4, true, false), "1/4."),
         (value(16, false, true), "1/16T"),
     ] {
