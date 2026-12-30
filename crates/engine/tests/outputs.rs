@@ -205,3 +205,15 @@ fn live_inputs_reach_the_outputs() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn a_key_from_a_track_named_like_an_output_is_that_track() -> Result<()> {
+    let (_dir, path, mut doc) = session()?;
+    doc.tracks[1].name = "Cans".into();
+    let mut squeeze = Insert::new("comp");
+    squeeze.key = Some("Cans".into());
+    doc.tracks[0].inserts = vec![squeeze];
+    let plain = play(&doc, &path, 6_000, 256)?;
+    doc.tracks[1].routing.sends = vec![send("Cans", 1., true)];
+    near(&play(&doc, &path, 6_000, 256)?[0], &plain[0]);
+    Ok(())
+}
