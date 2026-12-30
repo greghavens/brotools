@@ -825,6 +825,7 @@ fn oversized_models_and_sessions_take_no_recording() {
         most: usize::MAX,
         held: Default::default(),
         known: Default::default(),
+        limited: Default::default(),
     };
     let doc = Document::decode(&song.raw).unwrap();
     let fresh = || tree::Document::read(&song.raw).unwrap();
@@ -895,6 +896,7 @@ fn a_record_that_is_not_about_its_file_is_no_model() {
             most: usize::MAX,
             held: Default::default(),
             known: Default::default(),
+            limited: Default::default(),
         };
         let doc = Document::decode(&raw).unwrap();
         let mut tree = tree::Document::read(&raw).unwrap();
@@ -1426,6 +1428,11 @@ fn a_take_with_a_file_for_each_side_is_kept() {
 #[test]
 fn many_takes_of_one_name_on_a_refused_track_are_given_up() {
     let mut song = Song::new(&blocks(0));
+    let mut other = song.track("Wide").clips[0].clone();
+    other.start += 9_000_000;
+    song.track("Wide").clips.push(other);
+    let (first, lost) = song.save();
+    assert_eq!(lost, Vec::<String>::new());
     for n in 0..100_u8 {
         let letters = "abcdefg".chars().enumerate();
         let name = letters.map(|(bit, c)| match n >> bit & 1 {
@@ -1438,13 +1445,17 @@ fn many_takes_of_one_name_on_a_refused_track_are_given_up() {
         song.track("Mono").clips.push(clip(&name, start, 0, 90));
     }
     song.track("Mono").clips.last_mut().unwrap().gain = 0.;
-    let mut other = song.track("Wide").clips[0].clone();
-    other.start += 9_000_000;
-    song.track("Wide").clips.push(other);
     let (saved, lost) = song.save();
     assert!(lost.iter().any(|l| l == "Mono: clips"), "{lost:?}");
     assert!(!lost.iter().any(|l| l.starts_with("Wide")), "{lost:?}");
     assert_eq!(listed(&saved).len(), 2);
+    // With clip edits in the file, giving up is a reason to leave it alone.
+    let out = song.after(super::super::Before::File(&first));
+    let said = out.err().expect("a refused save").to_string();
+    assert!(
+        said.contains("could be lost on: Wide · L, Wide · R."),
+        "{said}"
+    );
 }
 /// The clip of a new recording has a name as well.
 #[test]
