@@ -285,3 +285,130 @@ fn nothing_is_written_if_a_file_is_there_or_a_choice_is_wrong() -> Result<()> {
     assert_eq!(std::fs::read_dir(&good.folder)?.count(), 1);
     Ok(())
 }
+#[test]
+fn a_wrong_bus_after_a_good_one_is_refused() -> Result<()> {
+    let (dir, path, doc) = mix()?;
+    let end = doc.tracks.len();
+    let sources = vec![MixSource::Bus(end - 1), MixSource::Bus(end)];
+    assert!(bounce(&doc, &path, &options(dir.path(), "Mix", sources)).is_err());
+    assert!(!dir.path().join("out").exists());
+    Ok(())
+}
+#[test]
+fn buses_need_none_of_the_outputs_of_a_session() -> Result<()> {
+    let (dir, path, mut doc) = mix()?;
+    let bus = |name| options(dir.path(), name, vec![MixSource::Bus(2)]);
+    let few = bounce(&doc, &path, &bus("Few"))?;
+    let more = brotools_engine::MOST_OUTPUTS - doc.outputs.len();
+    let more = (0..more as u16).map(|n| output(&format!("Out {n}"), 6 + 2 * n));
+    doc.outputs.extend(more);
+    assert_eq!(bounce(&doc, &path, &bus("All"))?, few);
+    assert!(few[0].iter().any(|x| x.abs() > 0.01));
+    Ok(())
+}
+#[test]
+fn an_output_that_only_inactive_tracks_reach_is_no_source() -> Result<()> {
+    let (dir, path, mut doc) = mix()?;
+    let offered = |doc: &Session| {
+        doc.mix_sources()
+            .iter()
+            .any(|s| s.0 == MixSource::Output(0))
+    };
+    assert!(offered(&doc));
+    doc.tracks[0].props.inactive = true;
+    assert!(!offered(&doc));
+    let desk = options(dir.path(), "Desk", vec![MixSource::Output(0)]);
+    assert!(bounce(&doc, &path, &desk).is_err());
+    assert!(!dir.path().join("out").exists());
+    Ok(())
+}
+#[test]
+fn a_selection_past_the_end_is_written_whole() -> Result<()> {
+    let (dir, path, mut doc) = mix()?;
+    let part = |doc: &Session, name: &str, range| {
+        let mut one = options(dir.path(), name, vec![MixSource::Master, MixSource::Bus(2)]);
+        one.range = range;
+        bounce(doc, &path, &one)
+    };
+    doc.tracks[2].inserts = vec![Insert::new("hall")];
+    let whole = part(&doc, "Whole", None)?;
+    let over = part(&doc, "Over", Some(4_000..8_000))?;
+    let after = part(&doc, "After", Some(5_000..6_000))?;
+    for n in 0..2 {
+        near(&frames(&over[n]), &frames(&whole[n])[4_000..8_000]);
+        near(&frames(&after[n]), &frames(&whole[n])[5_000..6_000]);
+    }
+    assert!(after[0].iter().any(|x| x.abs() > 1e-4));
+    // Without plug-ins nothing sounds there, and the files are as long.
+    doc.tracks.iter_mut().for_each(|t| t.inserts.clear());
+    let whole = part(&doc, "Dry", None)?;
+    let over = part(&doc, "Dry over", Some(4_000..8_000))?;
+    let after = part(&doc, "Dry after", Some(4_800..6_000))?;
+    for n in 0..2 {
+        near(&frames(&over[n])[..800], &frames(&whole[n])[4_000..4_800]);
+        assert_eq!(over[n].len(), 8_000);
+        assert!(over[n][1_600..].iter().all(|x| *x == 0.));
+        assert_eq!(after[n], vec![0.; 2_400]);
+    }
+    assert!(part(&doc, "Empty", Some(4_000..4_000)).is_err());
+    Ok(())
+}
+#[test]
+fn a_bus_beside_it_changes_no_bit_of_the_master() -> Result<()> {
+    let (dir, path, mut doc) = session()?;
+    doc.tracks[0].routing.output = Some("Room".into());
+    let mut third = doc.tracks[1].clone();
+    (third.name, third.gain) = ("Third".into(), 0.31);
+    doc.tracks.insert(1, Track::auxiliary("Room".into()));
+    doc.tracks.push(third);
+    let master = options(dir.path(), "A", vec![MixSource::Master]);
+    let alone = bounce(&doc, &path, &master)?;
+    let sources = vec![MixSource::Master, MixSource::Bus(1)];
+    let both = bounce(&doc, &path, &options(dir.path(), "B", sources))?;
+    assert_eq!(both[0], alone[0]);
+    assert_ne!(both[1], alone[0]);
+    Ok(())
+}
+#[test]
+fn a_frozen_bus_still_shows_what_goes_to_it() -> Result<()> {
+    let (dir, path, mut doc) = mix()?;
+    doc.tracks[2].inserts = vec![with("gate", &[("look_ahead", 1.)]), Insert::new("hall")];
+    let bus = |name| options(dir.path(), name, vec![MixSource::Bus(2), MixSource::Master]);
+    let live = bounce(&doc, &path, &bus("Live"))?;
+    let (pool, reserved) = (&mut MediaPool::default(), Reserved::default());
+    doc.freeze_tracks(&path, pool, &[(2, None)], &reserved, &Watch::default())?;
+    let frozen = bounce(&doc, &path, &bus("Frozen"))?;
+    for n in 0..2 {
+        near(&frames(&frozen[n])[..4_800], &frames(&live[n])[..4_800]);
+        assert!(frozen[n].iter().any(|x| x.abs() > 0.01));
+    }
+    Ok(())
+}
+#[test]
+fn cancel_is_noticed_ahead_of_the_selection() -> Result<()> {
+    let (dir, path, doc) = mix()?;
+    let mut late = options(dir.path(), "Late", vec![MixSource::Master]);
+    late.range = Some(4_000..4_800);
+    let (pool, watch) = (&mut MediaPool::default(), Watch::default());
+    watch.cancel();
+    assert!(
+        doc.bounce_mix(&path, pool, &late, &Reserved::default(), &watch)
+            .is_err()
+    );
+    // The selection itself starts at more than a third.
+    assert!(watch.share() < 0.1);
+    Ok(())
+}
+#[test]
+fn echoes_that_reach_a_frozen_bus_are_written_whole() -> Result<()> {
+    let (dir, path, mut doc) = mix()?;
+    let (pool, reserved) = (&mut MediaPool::default(), Reserved::default());
+    doc.freeze_tracks(&path, pool, &[(2, None)], &reserved, &Watch::default())?;
+    doc.tracks[1].routing.output = Some("Room".into());
+    let bus = |name| options(dir.path(), name, vec![MixSource::Bus(2)]);
+    let dry = bounce(&doc, &path, &bus("Dry"))?;
+    doc.tracks[1].inserts = vec![Insert::new("hall")];
+    let wet = bounce(&doc, &path, &bus("Wet"))?;
+    assert!(wet[0].len() > dry[0].len() + 20_000);
+    Ok(())
+}
