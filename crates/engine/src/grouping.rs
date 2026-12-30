@@ -1,7 +1,7 @@
 //! Edit and mix groups, and the VCA masters that control mix groups. Tracks
 //! carry the numbers of their groups, so copies and moves need no upkeep.
 use super::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What the tracks of a mix group share. Inserts and sends count from zero.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -18,6 +18,7 @@ pub enum Attribute {
     Bypass(u8),
     SendLevel(u8),
     SendPan(u8),
+    SendMute(u8),
 }
 impl Attribute {
     /// VCA masters look after these.
@@ -375,9 +376,10 @@ impl Session {
     /// The tracks whose control moves with that of this one, itself included.
     /// Of several mix groups the largest decides.
     pub fn followers(&self, track: usize, what: Attribute) -> BTreeSet<usize> {
-        if track >= self.tracks.len() {
-            return BTreeSet::new();
-        }
+        self.all_followers(&BTreeSet::from([track]), what)
+    }
+    /// The same for each of these tracks, all together. Looks a group up once.
+    fn all_followers(&self, tracks: &BTreeSet<usize>, what: Attribute) -> BTreeSet<usize> {
         let led = |id: u8| {
             let mut all = self.tracks.iter().filter_map(|t| t.props.vca);
             all.any(|v| v.group == Some(id))
@@ -387,21 +389,46 @@ impl Session {
             let free = self.grouping.led_follow || !what.is_led() || !led(g.id);
             g.mix_on && own.contains(&what) && free
         };
-        let groups = self.groups_of(track).filter(shares);
-        let groups = groups.map(|g| self.group_peers(&g, track));
-        let mut out = match groups.max_by_key(BTreeSet::len) {
-            Some(all) if !self.grouping.suspended => all,
-            _ => BTreeSet::new(),
-        };
+        // The members of a group, or none if it does not share this. All has
+        // others for each kind of track.
+        let mut known = BTreeMap::<(u8, u8), Option<BTreeSet<usize>>>::new();
+        let mut used = BTreeSet::new();
+        let tracks = tracks.iter().filter(|&&i| i < self.tracks.len());
+        let tracks = tracks.copied().collect::<BTreeSet<_>>();
+        for &i in tracks.iter().filter(|_| !self.grouping.suspended) {
+            let mut largest = None::<(usize, (u8, u8))>;
+            for id in self.tracks[i].props.groups.iter().copied().chain([0]) {
+                let kind = if id == 0 {
+                    self.tracks[i].kind() as u8
+                } else {
+                    0
+                };
+                let members = known.entry((id, kind)).or_insert_with(|| {
+                    let group = self.group(id).filter(shares)?;
+                    Some(self.group_peers(&group, i))
+                });
+                let Some(count) = members.as_ref().map(BTreeSet::len) else {
+                    continue;
+                };
+                // Of equal ones the last.
+                if largest.is_none_or(|l| l.0 <= count) {
+                    largest = Some((count, (id, kind)));
+                }
+            }
+            used.extend(largest.map(|l| l.1));
+        }
+        let mut out = BTreeSet::new();
+        for members in used.iter().filter_map(|key| known.remove(key).flatten()) {
+            out.extend(members);
+        }
         if what == Attribute::Record {
             out.retain(|&i| self.is_shown(i));
         }
-        out.insert(track);
+        out.extend(tracks);
         // The two sides of a pair have knobs of their own.
         if !matches!(what, Attribute::Pan | Attribute::SendPan(_)) {
-            for i in out.clone() {
-                out.extend(self.sides(i));
-            }
+            let pairs = self.linked(out.iter().copied());
+            out.extend(pairs);
         }
         out
     }
@@ -511,6 +538,35 @@ impl Session {
             });
             if on || own.contains(&i) || !other {
                 self.tracks[i].mute = on;
+            }
+        }
+        Ok(())
+    }
+    /// Mute these sends of these tracks, and what their groups have in the same
+    /// slots. Slots without a send stay empty.
+    pub fn mute_sends(
+        &mut self,
+        tracks: &BTreeSet<usize>,
+        slots: std::ops::Range<usize>,
+        on: bool,
+    ) -> Result<()> {
+        if tracks.iter().any(|&i| i >= self.tracks.len()) {
+            return Err("unknown track".into());
+        }
+        let count = |i: &usize| self.tracks[*i].routing.sends.len();
+        let most = tracks.iter().map(count).max().unwrap_or(0);
+        for slot in slots.start..slots.end.min(most) {
+            let own = tracks.iter().copied();
+            let own = own.filter(|&i| self.tracks[i].routing.sends.len() > slot);
+            let own = own.collect::<BTreeSet<_>>();
+            let reached = match u8::try_from(slot) {
+                Ok(n) => self.all_followers(&own, Attribute::SendMute(n)),
+                Err(_) => own,
+            };
+            for i in reached {
+                if let Some(send) = self.tracks[i].routing.sends.get_mut(slot) {
+                    send.mute = on;
+                }
             }
         }
         Ok(())
