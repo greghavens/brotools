@@ -5,7 +5,7 @@
 use super::{
     Placed,
     container::{Block, Container, Cursor},
-    document::{AudioClip, Document, Playlist},
+    document::{AudioClip, Document, Playlist, TrackRow},
     levels::{self, Heard},
     save,
 };
@@ -13,6 +13,7 @@ use brotools_engine::{Clip, GainPoint, Result, Session, Track};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
+    hash::{DefaultHasher, Hash, Hasher},
     path::PathBuf,
     sync::Arc,
 };
@@ -74,6 +75,7 @@ pub(super) fn list(
     c: &Container,
     clips: &[AudioClip],
     playlists: &[Playlist],
+    tracks: &[TrackRow],
 ) -> HashMap<u32, Heard> {
     let row = |clip: &AudioClip| match clip.gain {
         Named::Row(row) => Some(row),
@@ -83,11 +85,21 @@ pub(super) fn list(
     clips.iter().filter_map(row).for_each(|n| {
         uses.entry(n).or_default();
     });
-    let events = playlists.iter().flat_map(|p| &p.events).filter(|e| !e.fade);
-    let placed = events.filter_map(|e| clips.get(e.index));
-    placed
-        .filter_map(row)
-        .for_each(|n| *uses.entry(n).or_default() += 1);
+    // Each channel that plays a list has clips of its own.
+    let mut heard = vec![0; playlists.len()];
+    for &n in tracks.iter().flat_map(|t| &t.channels) {
+        if let Some(count) = heard.get_mut(n) {
+            *count += 1;
+        }
+    }
+    for (list, count) in playlists.iter().zip(heard) {
+        let placed = list.events.iter().filter(|e| !e.fade);
+        let placed = placed.filter_map(|e| clips.get(e.index));
+        for n in placed.filter_map(row) {
+            let uses = uses.entry(n).or_default();
+            *uses = uses.saturating_add(count);
+        }
+    }
     let read = || -> Result<HashMap<u32, Heard>> {
         let mut out = HashMap::new();
         let Some(list) = c.top(0x2637)? else {
@@ -126,8 +138,17 @@ pub(super) struct Texts<'a> {
     /// By where they are.
     seen: HashMap<*const GainPoint, usize>,
     lines: Vec<&'a [GainPoint]>,
-    /// By length and the first place.
-    alike: HashMap<(usize, u64), Vec<usize>>,
+    /// By what is in them.
+    alike: HashMap<u64, Vec<usize>>,
+}
+/// A number for all that a line says. Others have another one, but for rare chance.
+fn digest(line: &[GainPoint]) -> u64 {
+    let mut hash = DefaultHasher::new();
+    for p in line {
+        // Both zeros are equal.
+        (p.frame, (p.gain + 0.).to_bits(), p.step).hash(&mut hash);
+    }
+    hash.finish()
 }
 impl<'a> Texts<'a> {
     pub fn of(&mut self, clip: &'a Clip) -> String {
@@ -135,18 +156,19 @@ impl<'a> Texts<'a> {
         let mut bare = clip.clone();
         (bare.props.color, bare.props.moved) = (None, 0);
         bare.props.line = Arc::default();
-        format!("{} {bare:?}", self.number(line))
+        format!("{} {bare:?}", self.number(line, digest))
     }
-    fn number(&mut self, line: &'a [GainPoint]) -> usize {
-        let Some(first) = line.first() else {
+    /// Lines with one digest are still compared.
+    pub fn number(&mut self, line: &'a [GainPoint], digest: fn(&[GainPoint]) -> u64) -> usize {
+        if line.is_empty() {
             return 0;
-        };
+        }
         // Two that start at one place in memory can still differ in length.
         let same = |n: &usize| self.lines[*n - 1].len() == line.len();
         if let Some(&n) = self.seen.get(&line.as_ptr()).filter(|n| same(n)) {
             return n;
         }
-        let alike = self.alike.entry((line.len(), first.frame)).or_default();
+        let alike = self.alike.entry(digest(line)).or_default();
         let equal = |n: &&usize| self.lines[**n - 1] == line;
         let n = alike.iter().find(equal).copied().unwrap_or_else(|| {
             self.lines.push(line);
