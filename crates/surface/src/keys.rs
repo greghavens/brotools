@@ -161,11 +161,17 @@ fn nanos(d: Duration) -> i64 {
     i64::try_from(d.as_nanos()).unwrap_or(i64::MAX)
 }
 
+/// Is told at once what a keyboard plays, on the thread of that keyboard, also
+/// while the application is too busy to listen. Nothing means that all the
+/// keyboard holds has ended.
+pub type Tap = Arc<dyn Fn(&Arc<str>, Option<[u8; 3]>) + Send + Sync>;
+
 /// Passes messages on, and knows which notes the application believes to sound.
 struct Out {
     port: Arc<str>,
     to: SyncSender<Message>,
     wake: Arc<dyn Fn() + Send + Sync>,
+    tap: Tap,
     /// How often each key was struck and not let go. Two can overlap.
     held: [[u8; 128]; 16],
     pedals: [u8; 16],
@@ -188,6 +194,7 @@ impl Out {
         sent.is_ok()
     }
     fn pass(&mut self, at: Instant, bytes: [u8; 3]) {
+        (self.tap)(&self.port, Some(bytes));
         self.settle(at);
         if self.owed {
             return;
@@ -218,6 +225,7 @@ impl Out {
         (self.wake)();
     }
     fn end(&mut self) {
+        (self.tap)(&self.port, None);
         self.owed = true;
         self.settle(Instant::now());
     }
@@ -487,6 +495,7 @@ fn spawn(work: Work) -> std::io::Result<()> {
 pub struct Keyboards {
     source: Arc<dyn Source>,
     wake: Arc<dyn Fn() + Send + Sync>,
+    tap: Tap,
     on: Vec<Keyboard>,
     /// Switched off, but a thread is still there. The same one goes on if its
     /// keyboard is wanted again, so threads that hang never pile up.
@@ -498,10 +507,15 @@ pub struct Keyboards {
 impl Keyboards {
     /// `wake` is called on other threads when there is something to hear.
     pub fn new(source: impl Source, wake: impl Fn() + Send + Sync + 'static) -> Self {
+        Self::tapped(source, wake, Arc::new(|_, _| {}))
+    }
+    /// The same, with someone who hears everything first.
+    pub fn tapped(source: impl Source, wake: impl Fn() + Send + Sync + 'static, tap: Tap) -> Self {
         let (to, from) = sync_channel(HEARD);
         Self {
             source: Arc::new(source),
             wake: Arc::new(wake),
+            tap,
             on: vec![],
             old: vec![],
             to,
@@ -554,6 +568,7 @@ impl Keyboards {
                 port: name.as_str().into(),
                 to: self.to.clone(),
                 wake: self.wake.clone(),
+                tap: self.tap.clone(),
                 held: [[0; 128]; 16],
                 pedals: [0; 16],
                 last: None,
@@ -654,6 +669,7 @@ mod tests {
             port: "A".into(),
             to,
             wake: Arc::new(|| {}),
+            tap: Arc::new(|_, _| {}),
             held: [[0; 128]; 16],
             pedals: [0; 16],
             last: None,
