@@ -130,7 +130,8 @@ impl Studio {
         let size = vec2(ui.available_width(), tall + EDGE);
         let (area, _) = ui.allocate_exact_size(size, egui::Sense::hover());
         let lines = Rect::from_min_max(area.min, area.max - vec2(SIDE, EDGE));
-        let high = |i| self.heights.get(&i).copied().unwrap_or(tracks::MEDIUM);
+        let own = |i| self.heights.get(&i).copied().unwrap_or(tracks::MEDIUM);
+        let high = |i| own(i) + self.auto_lanes.high(i);
         let seen = (0..doc.tracks.len()).filter(|&i| board::seen(doc, i));
         let rows = Rows(seen.map(|i| (i, high(i))).collect());
         let more = (rows.lines() - lines.height()).max(0.);
