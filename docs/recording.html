@@ -147,8 +147,10 @@
 <p>A MIDI port serves either a keyboard or a control surface. One that is set up in <strong>Setup → Peripherals…</strong> cannot be ticked here.</p>
 <h2 id="midi-thru">Hear what you play</h2>
 <p>An instrument track with <strong>Record Enable</strong> on plays what comes in on the keyboard and channel chosen in its <strong>I/O</strong> section, through its own instrument, effects and fader. You hear it at any time: stopped, during playback and while you record. If two armed tracks listen to the same keyboard, you hear both.</p>
+<p>To hear a track without arming it, press <strong>Input Monitor</strong> on it. The notes recorded on the track go on playing. An armed track that is also monitored plays each note once.</p>
+<p>To hear whichever track you select, choose <strong>Setup → Preferences…</strong>, open the <strong>MIDI</strong> page and tick <strong>MIDI Input Monitoring Follows Selected Track</strong>. <strong>Input Monitor</strong> then has a weak light on the selected instrument track. If several are selected, the topmost one plays. While <strong>Step Input</strong> is on and its page is open, only tracks you armed or monitored yourself play. The option is off at first, and Bro Tools remembers it.</p>
 <p>Turn <strong>Options → MIDI Thru</strong> off if your keyboard makes its own sound and you do not want to hear both. Bro Tools remembers it.</p>
-<p>Stopping, pausing or moving the cursor during playback ends all notes and pedals, even if you still hold them. So does disarming the track or changing its plug-ins. Play the key again to hear it. <a href="midi.html#input-quantize">Input Quantize</a> changes what is recorded, not what you hear while you play.</p>
+<p>Stopping, pausing or moving the cursor during playback ends all notes and pedals, even if you still hold them. So does changing the plug-ins of the track. If you disarm a track, a held note goes on as long as you still hear the track because of <strong>Input Monitor</strong> or because it is selected. It ends once none of these is left. Play the key again to hear it. <a href="midi.html#input-quantize">Input Quantize</a> changes what is recorded, not what you hear while you play.</p>
 <h2 id="record-midi">Record MIDI</h2>
 <ol>
   <li><p>Switch your keyboard on in <strong>Setup → MIDI → Input Devices…</strong>.</p></li>

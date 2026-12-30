@@ -724,17 +724,18 @@ impl Studio {
         let transport = self.playback.is_some() || self.retiring.is_some();
         transport || !self.editors.ringing.is_empty() || self.suites.previews()
     }
-    /// The armed tracks that are heard while keyboards play on them, and which
-    /// keyboards. That is so at any time, as nothing else plays those notes.
+    /// The tracks that are heard while keyboards play on them, each once, and
+    /// which keyboards. That is so at any time, as nothing else plays those notes.
     pub(super) fn thru_tracks(&self) -> Vec<(usize, brotools_engine::midi_heard::Listen)> {
         let doc = self
             .doc
             .as_ref()
             .filter(|_| !self.inputs.thru_off && !self.deaf() && self.recording.is_none());
         let Some(doc) = doc else { return vec![] };
-        let armed = self.arm.keys().iter().copied();
-        let armed = armed.filter(|&i| arm::playable(doc, i));
-        armed
+        let mut all = self.arm.played();
+        all.extend(self.follows());
+        all.into_iter()
+            .filter(|&i| arm::playable(doc, i))
             .map(|i| (i, doc.tracks[i].props.listen.clone()))
             .collect()
     }
@@ -751,6 +752,16 @@ impl Studio {
             kept: s.kept.clone(),
         });
         self.inputs.thru.turn(strips, tracks, self.cursor);
+    }
+    /// Keyboards play on nothing until the next poll, and what they held ends.
+    /// A recording to a file of its own does not poll until it is over.
+    pub(super) fn end_thru(&self) {
+        self.inputs.thru.turn(None, vec![], self.cursor);
+    }
+    /// Keyboards go where they belong at once, not only with the next poll.
+    pub(super) fn turn_keys(&mut self) {
+        self.open_inputs();
+        self.turn_thru();
     }
     /// The tracks whose inputs are to be heard.
     fn heard_now(&self, list: &[Listen]) -> BTreeSet<usize> {

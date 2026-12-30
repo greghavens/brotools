@@ -6,6 +6,7 @@ fn draft(follows: bool) -> Draft {
     Draft {
         follows,
         winding: Default::default(),
+        monitor: false,
         zoom: Choices::default(),
     }
 }
@@ -276,6 +277,152 @@ fn what_cannot_be_read_here_is_kept_to_the_letter() -> Result<()> {
         own.save("midi", "thru", true.into())?;
         let all: Value = serde_json::from_slice(&std::fs::read(&file)?)?;
         assert_eq!(all, json!({"midi": {"thru": true}}), "{bad}");
+    }
+    Ok(())
+}
+/// What a start with this file finds: the option, and whether MIDI Thru is off.
+fn started(file: &Path) -> (bool, bool) {
+    let mut read = Preferences {
+        file: Some(file.to_owned()),
+        ..Default::default()
+    };
+    let mut off = false;
+    read.load(&mut Choices::default(), &mut off);
+    (read.monitor, off)
+}
+#[test]
+fn monitoring_the_selected_track_is_off_until_it_is_chosen() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join(FILE);
+    assert!(!Studio::default().preferences.monitor);
+    // No file, those of older versions, and nonsense.
+    assert_eq!(started(&file), (false, false));
+    for (text, off) in [
+        (
+            r#"{"operation": {"insertion_follows_playback": true}}"#,
+            false,
+        ),
+        (r#"{"midi": {"thru": false}}"#, true),
+        (r#"{"midi": 7}"#, false),
+        (
+            r#"{"midi": {"input_monitoring_follows_selected_track": "yes", "thru": false}}"#,
+            true,
+        ),
+        (
+            r#"{"midi": {"input_monitoring_follows_selected_track": null}}"#,
+            false,
+        ),
+    ] {
+        std::fs::write(&file, text)?;
+        assert_eq!(started(&file), (false, off), "{text}");
+        // Reading it writes nothing.
+        assert_eq!(std::fs::read_to_string(&file)?, text);
+    }
+    Ok(())
+}
+#[test]
+fn monitoring_the_selected_track_is_kept_beside_the_others() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join(FILE);
+    let old = r#"{"operation": {"insertion_follows_playback": true}, "midi": {"thru": false, "later": 5}}"#;
+    std::fs::write(&file, old)?;
+    let mut studio = Studio::default();
+    studio.preferences.file = Some(file.clone());
+    for on in [true, false, true] {
+        studio.follow_selected(on);
+        assert_eq!(started(&file), (on, true), "{}", studio.status);
+    }
+    studio.choose_thru(true);
+    assert_eq!(started(&file), (true, false));
+    let all: Value = serde_json::from_slice(&std::fs::read(&file)?)?;
+    let midi = json!({"thru": true, "later": 5, "input_monitoring_follows_selected_track": true});
+    assert_eq!(
+        all,
+        json!({"operation": {"insertion_follows_playback": true}, "midi": midi})
+    );
+    // Another window that was open meanwhile changes only its own part.
+    let mut other = Studio::default();
+    other.preferences.file = Some(file.clone());
+    other.open_preferences();
+    let (was, mut now) = other.preferences.open.ok_or("not open")?;
+    assert!(!was.monitor);
+    now.follows = true;
+    other.take_preferences(was, now);
+    assert_eq!(started(&file), (true, false));
+    // One that cannot be saved counts all the same, and that is told.
+    studio.preferences.file = Some(dir.path().to_owned());
+    studio.follow_selected(false);
+    assert!(!studio.preferences.monitor && studio.status.contains("not saved"));
+    Ok(())
+}
+#[test]
+fn the_midi_page_takes_effect_with_ok_only() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join(FILE);
+    let mut studio = Studio::default();
+    studio.preferences.file = Some(file.clone());
+    let ctx = egui::Context::default();
+    let mut time = 0.;
+    // Returns where this word is shown.
+    let mut frame = |studio: &mut Studio, word: &str, events: Vec<egui::Event>| {
+        time += 0.05;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200., 900.))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            studio.preferences_window(ctx);
+        });
+        out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == word => Some(t.pos + t.galley.size() / 2.),
+            _ => None,
+        })
+    };
+    let mut click = |studio: &mut Studio, word: &str| {
+        for _ in 0..3 {
+            frame(studio, word, vec![]);
+        }
+        let pos = frame(studio, word, vec![]).unwrap_or_else(|| panic!("no {word}"));
+        frame(studio, word, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let button = egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            frame(studio, word, vec![button]);
+        }
+    };
+    let option = "MIDI Input Monitoring Follows Selected Track";
+    for (answer, after) in [
+        ("Cancel", false),
+        ("OK", true),
+        ("Cancel", true),
+        ("OK", false),
+    ] {
+        studio.open_preferences();
+        click(&mut studio, "MIDI");
+        assert_eq!(studio.preferences.page, Page::Midi);
+        let before = studio.preferences.monitor;
+        click(&mut studio, option);
+        let shown = |s: &Studio| s.preferences.open.map(|(_, now)| now.monitor);
+        assert_eq!(shown(&studio), Some(!before));
+        // Nothing has changed yet, and another page keeps it.
+        assert_eq!(
+            (studio.preferences.monitor, started(&file).0),
+            (before, before)
+        );
+        click(&mut studio, "Editing");
+        assert_eq!(shown(&studio), Some(!before));
+        click(&mut studio, answer);
+        assert_eq!(
+            (studio.preferences.monitor, started(&file).0),
+            (after, after)
+        );
+        assert!(studio.preferences.open.is_none());
     }
     Ok(())
 }

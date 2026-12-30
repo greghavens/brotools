@@ -798,6 +798,7 @@ impl Studio {
         }
         let mut any = self.arm.any();
         any[0] |= !self.arm.keys().is_empty();
+        any[1] |= self.follows().is_some();
         for (n, (name, art, help, color)) in [
             (
                 "Track Record Enabled",
@@ -808,7 +809,7 @@ impl Studio {
             (
                 "Input Monitor On",
                 "status-input-monitor",
-                "Lit while a track is in Input Only",
+                "Lit while Input Monitor is on for a track",
                 arm::GREEN,
             ),
         ]

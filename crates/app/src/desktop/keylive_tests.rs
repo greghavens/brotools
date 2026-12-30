@@ -895,3 +895,26 @@ fn the_first_note_is_heard_at_once_and_recorded_once() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn a_track_monitored_during_a_take_is_not_recorded() -> Result<()> {
+    let mut room = Room::new()?;
+    room.0.studio.add_midi(None)?;
+    let second = KEYS + 1;
+    room.0.record()?;
+    room.step(20);
+    room.0
+        .studio
+        .arm(second, arm::Press::Input(arm::Reach::One));
+    let heard = room.0.studio.thru_tracks();
+    let heard = heard.iter().map(|t| t.0).collect::<Vec<_>>();
+    assert_eq!(heard, [KEYS, second], "{}", room.0.studio.status);
+    room.note(64, 8000..12_000);
+    room.step(40);
+    room.stop()?;
+    room.wrote(&[(64, 8000..12_000)]);
+    assert!(Score::compile(room.0.doc())?.notes[second].is_empty());
+    // It is still monitored, and still not armed.
+    assert_eq!(room.0.studio.arm.keys(), &[KEYS].into());
+    assert!(room.0.studio.arm.played().contains(&second));
+    Ok(())
+}

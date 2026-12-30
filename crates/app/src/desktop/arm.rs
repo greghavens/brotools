@@ -7,7 +7,9 @@ use skin::*;
 use std::collections::BTreeSet;
 
 pub(super) const GREEN: C = C::from_rgb(64, 190, 88);
-/// Tracks of notes that can be armed together.
+/// Input Monitor of a track that is heard while it is selected.
+pub(super) const DIM: C = C::from_rgb(38, 84, 48);
+/// Tracks of notes that can be armed together, or monitored.
 const MOST_KEYS: usize = 32;
 
 /// The tracks one click is for.
@@ -45,6 +47,9 @@ pub(super) struct Arm {
     input: BTreeSet<usize>,
     /// Ready to be punched, whether or not they are in `on`.
     punch: BTreeSet<usize>,
+    /// Tracks of notes that play what keyboards do, armed or not. They go on
+    /// playing their recordings, unlike those in `input`.
+    monitor: BTreeSet<usize>,
 }
 /// What the buttons of one track show.
 #[derive(Clone, Copy, Default)]
@@ -52,6 +57,8 @@ pub(super) struct Lamp {
     pub on: bool,
     pub safe: bool,
     pub input: bool,
+    /// Its keyboard is heard only because the track is selected.
+    pub follows: bool,
     /// The buttons are those of TrackPunch.
     pub track: bool,
     pub punch: bool,
@@ -113,6 +120,10 @@ impl Arm {
     pub fn keys(&self) -> &BTreeSet<usize> {
         &self.keys
     }
+    /// The tracks of notes that are heard live, whether or not they record.
+    pub fn played(&self) -> BTreeSet<usize> {
+        &self.keys | &self.monitor
+    }
     /// The tracks that hear their inputs and never their recordings.
     pub fn only(&self) -> &BTreeSet<usize> {
         &self.input
@@ -125,7 +136,7 @@ impl Arm {
         Lamp {
             on: self.ready(i),
             safe: self.safe.contains(&i),
-            input: self.input.contains(&i),
+            input: self.input.contains(&i) || self.monitor.contains(&i),
             width,
             ..Default::default()
         }
@@ -141,7 +152,7 @@ impl Arm {
     ) -> Result<()> {
         let (Press::Record(reach) | Press::Safe(reach) | Press::Input(reach) | Press::Punch(reach)) =
             how;
-        let both = matches!(how, Press::Record(_) | Press::Safe(_));
+        let both = !matches!(how, Press::Punch(_));
         let able = |n| able(doc, n) || both && playable(doc, n);
         // The first picked track, not the clicked one, says which way they turn.
         let mut first = picked.iter().copied().filter(|&n| able(n));
@@ -199,7 +210,17 @@ impl Arm {
                 (&mut self.safe, on)
             }
             Press::Input(_) => {
-                let on = !self.input.contains(&i);
+                let on = !self.lamp(i, None).input;
+                let keys = tracks.iter().copied().filter(|&n| playable(doc, n));
+                let keys = keys.collect::<BTreeSet<_>>();
+                if on && self.monitor.union(&keys).count() > MOST_KEYS {
+                    return Err(format!("up to {MOST_KEYS} MIDI tracks can be monitored").into());
+                }
+                tracks.retain(|n| !keys.contains(n));
+                match on {
+                    true => self.monitor.extend(keys),
+                    false => self.monitor.retain(|n| !keys.contains(n)),
+                }
                 (&mut self.input, on)
             }
             Press::Punch(_) => {
@@ -265,9 +286,15 @@ impl Arm {
             false => self.input.retain(|n| !self.on.contains(n)),
         }
     }
-    /// Whether any track records, and whether any is in Input Only.
+    /// Whether any track records, and whether any has its Input Monitor on.
     pub fn any(&self) -> [bool; 2] {
-        [!self.on.is_empty(), !self.input.is_empty()]
+        let input = !self.input.is_empty() || !self.monitor.is_empty();
+        [!self.on.is_empty(), input]
+    }
+    /// A session that is opened has no track of notes monitored by hand, even if
+    /// it is the one that was open.
+    pub fn end_monitor(&mut self) {
+        self.monitor.clear();
     }
     /// Another session starts afresh.
     pub fn reset(&mut self) {
@@ -281,6 +308,7 @@ impl Arm {
             &mut self.safe,
             &mut self.input,
             &mut self.punch,
+            &mut self.monitor,
         ] {
             let moved = set.iter().filter_map(|&i| places.get(i).copied().flatten());
             let fit = moved.filter(|&n| able(after, n) || playable(after, n));
@@ -290,7 +318,9 @@ impl Arm {
         for set in [&mut self.on, &mut self.input, &mut self.punch] {
             set.retain(|&n| able(after, n));
         }
-        self.keys.retain(|&n| playable(after, n));
+        for set in [&mut self.keys, &mut self.monitor] {
+            set.retain(|&n| playable(after, n));
+        }
     }
 }
 
@@ -373,9 +403,13 @@ pub(super) fn buttons(
         });
     }
     let help = format!("Input Monitor · {all}-click all, {picked}-click selected");
-    let face = Key::new("Input Monitor", if audio { &help } else { "" });
-    let press = key(ui, input, face.lit(lamp.input, GREEN).enabled(audio));
-    let ink = match (audio, lamp.input) {
+    let face = Key::new("Input Monitor", if takes { &help } else { "" });
+    let (lit, color) = match (lamp.input, lamp.follows) {
+        (true, _) => (true, GREEN),
+        (_, dim) => (dim, DIM),
+    };
+    let press = key(ui, input, face.lit(lit, color).enabled(takes));
+    let ink = match (takes, lamp.input) {
         (false, _) => LABEL.gamma_multiply(0.45),
         (_, true) => C::BLACK,
         _ => LABEL,
@@ -503,6 +537,13 @@ const LATE: &str = "only tracks that were TrackPunch-enabled before Play can be 
 impl Studio {
     pub(super) fn stopped(&self) -> bool {
         self.tape.live.is_none() && (self.playback.is_none() || self.paused)
+    }
+    /// The track of notes whose keyboard is heard because it is selected. Step
+    /// Input takes the keyboard for itself.
+    pub(super) fn follows(&self) -> Option<usize> {
+        let doc = self.doc.as_ref().filter(|_| self.preferences.monitor)?;
+        let mut chosen = self.chosen().into_iter();
+        chosen.find(|&i| playable(doc, i) && !self.editing.steps.enters())
     }
     pub(super) fn arm(&mut self, i: usize, how: Press) {
         if self.arm_live(i, how) {

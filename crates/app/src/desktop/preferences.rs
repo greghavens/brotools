@@ -9,6 +9,7 @@ use zoom_toggle::{Choices, SIZE};
 
 const FILE: &str = "preferences.json";
 pub(super) const FOLLOWS: &str = "Insertion Follows Playback";
+const MONITOR: &str = "input_monitoring_follows_selected_track";
 
 /// An object with its values as they are written, which may be more than can be
 /// read here. Empty if it is nonsense.
@@ -46,12 +47,14 @@ pub(super) enum Page {
     Operation,
     #[default]
     Editing,
+    Midi,
 }
 /// The settings as they are being changed.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Draft {
     pub follows: bool,
     pub winding: winding::Choices,
+    pub monitor: bool,
     pub zoom: Choices,
 }
 #[derive(Default)]
@@ -60,6 +63,8 @@ pub(super) struct Preferences {
     /// it began.
     pub follows: bool,
     pub winding: winding::Choices,
+    /// MIDI Input Monitoring Follows Selected Track.
+    pub monitor: bool,
     pub page: Page,
     /// What the window opened with, and what it shows now.
     pub open: Option<(Draft, Draft)>,
@@ -82,6 +87,8 @@ impl Preferences {
         if let Some(speed) = speed.filter(|s| winding::SPEEDS.contains(s)) {
             self.winding.speed = speed;
         }
+        let monitor = &saved["midi"][MONITOR];
+        self.monitor = monitor.as_bool().unwrap_or(self.monitor);
         *thru_off = !saved["midi"]["thru"].as_bool().unwrap_or(!*thru_off);
         zoom.read(&saved["editing"]["zoom_toggle"]);
     }
@@ -117,10 +124,16 @@ impl Studio {
         self.inputs.thru_off = !on;
         self.keep_preference("midi", "thru", on.into());
     }
+    /// Whether the selected track of notes is heard without being armed.
+    pub(super) fn follow_selected(&mut self, on: bool) {
+        self.preferences.monitor = on;
+        self.keep_preference("midi", MONITOR, on.into());
+    }
     pub(super) fn open_preferences(&mut self) {
         let now = Draft {
             follows: self.preferences.follows,
             winding: self.preferences.winding,
+            monitor: self.preferences.monitor,
             zoom: self.zooming.toggle.choices,
         };
         self.preferences.open = Some((now, now));
@@ -142,6 +155,9 @@ impl Studio {
             self.preferences.winding.speed = now.winding.speed;
             let speed = now.winding.speed.into();
             self.keep_preference("operation", "forward_rewind_percent", speed);
+        }
+        if now.monitor != was.monitor {
+            self.follow_selected(now.monitor);
         }
         if now.zoom != was.zoom {
             self.zooming.toggle.choices = now.zoom;
@@ -190,7 +206,7 @@ pub(super) fn face(ui: &mut egui::Ui, page: &mut Page, draft: &mut Draft) -> Opt
         ("Mixing", None),
         ("Metering", None),
         ("Processing", None),
-        ("MIDI", None),
+        ("MIDI", Some(Page::Midi)),
     ]
     .into_iter()
     .enumerate()
@@ -227,6 +243,10 @@ pub(super) fn face(ui: &mut egui::Ui, page: &mut Page, draft: &mut Draft) -> Opt
             ui.put(at(112., 144., 20., 70.), speed);
         }
         Page::Editing => zoom_toggle::page(ui, all, &mut draft.zoom),
+        Page::Midi => {
+            let name = "MIDI Input Monitoring Follows Selected Track";
+            check(ui, at(44., 14., 20., 420.), &mut draft.monitor, name);
+        }
     }
     let mut answer = None;
     for (left, word, yes) in [(376., "Cancel", false), (462., "OK", true)] {

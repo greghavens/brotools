@@ -1310,6 +1310,7 @@ impl Studio {
                     self.take_up(doc, p.clone(), MediaPool::default())?;
                 }
                 self.give_up_wait();
+                self.arm.end_monitor();
                 self.editing = Default::default();
                 self.setup.forget();
                 self.unsaved = unsaved;
@@ -2294,6 +2295,7 @@ impl Studio {
         self.quiet_auditions();
         self.make_way();
         self.ears.close();
+        self.end_thru();
         let take = record::Recording::begin(
             path,
             self.doc.as_ref().map(|s| s.sample_rate),
@@ -2420,6 +2422,7 @@ impl Studio {
         self.follow_zoom();
         let rolled = self.rolled();
         let still = !rolled.is_empty() || self.stopped();
+        let follows = self.follows();
         let Some(doc) = &mut self.doc else {
             ui.add_space(ui.available_height() * 0.3);
             ui.vertical_centered(|ui| {
@@ -2883,6 +2886,7 @@ impl Studio {
                     safe: self.solo.safe(i, &doc.tracks[i]),
                     arm: arm::Lamp {
                         picked,
+                        follows: follows == Some(i),
                         ..self.arm.lamp_now(i, self.io.width(true), &self.tape)
                     },
                     picked: picks.contains(&i),
