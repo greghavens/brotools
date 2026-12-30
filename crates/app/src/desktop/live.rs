@@ -138,8 +138,6 @@ pub(super) struct Live {
     /// Length of the session before the take.
     end: u64,
     stopping: Option<Instant>,
-    /// Since when it is over, but for a block that is still being added.
-    held: Option<Instant>,
     /// Nothing of the take is wanted.
     cancelled: bool,
     /// Whether the Record button is down, in a pass for punches.
@@ -149,7 +147,7 @@ pub(super) struct Live {
     /// What ended a pass that holds no punch.
     trouble: String,
     pass: u32,
-    written: Option<thread::JoinHandle<Written>>,
+    written: Option<thread::JoinHandle<(Written, Option<String>)>>,
 }
 impl Live {
     /// What the player of a take is to know of an insert that was changed.
@@ -445,7 +443,7 @@ fn cut_short<'a>(
     let planned = planned.map_or(String::new(), |p| format!(" of {p}"));
     let kept = clock(one.kept, one.rate);
     let told = format!("{names} cut short, {kept}{planned} kept");
-    Some(match one.cause {
+    Some(match one.cause.as_str() {
         "" => told,
         cause => format!("{told}: {cause}"),
     })
@@ -876,7 +874,6 @@ impl Studio {
             rate: doc.sample_rate,
             end: self.end,
             stopping: None,
-            held: None,
             cancelled: false,
             button: quick.then_some(at_once),
             by_track: self.tape.mode == Mode::Track,
@@ -1023,30 +1020,22 @@ impl Studio {
             .as_ref()
             .is_some_and(|t| t.broken() || t.reached_out() || live.stopping.is_some_and(overdue));
         let ending = over || live.stopping.is_some();
-        // What the last block brings may be the first of the take. A driver
-        // that never returns is not waited for.
-        let adding = live.take.as_ref().is_some_and(Multitrack::adding);
-        let over = over && (!adding || overdue(*live.held.get_or_insert_with(Instant::now)));
-        // A pass that was never punched leaves nothing.
         if over {
             // More may have come in since.
             live.follow();
         }
         let unused = live.unused();
-        // Of any other take the last audio may still be on its way in.
-        let given_up = live.cancelled;
-        live.cancelled |= unused && (over || ending && live.button.is_some());
+        // A pass that was never punched leaves nothing.
+        live.cancelled |= ending && unused && live.button.is_some();
         let over = over || live.cancelled;
         if over && let Some(take) = live.take.take() {
             live.stop();
-            if unused && take.failed() {
+            if live.cancelled && unused && take.failed() {
                 live.trouble = take.trouble();
-                if live.trouble.is_empty() {
-                    live.trouble = "the input stopped".into();
-                }
-            } else if unused && live.button.is_none() && !given_up && take.missed() {
-                live.trouble = "nothing was recorded, as the input never came in".into();
             }
+            // Of any other take the last block may still bring the first
+            // audio, so that is only known when its files are finished.
+            take.lapse();
             self.transport_status = "Finishing the take".into();
             let project = self.path.clone();
             let cancelled = live.cancelled;
@@ -1057,18 +1046,28 @@ impl Studio {
             live.written = Some(thread::spawn(move || {
                 if cancelled {
                     let left = take.cancel().into_iter().map(|e| (0, e));
-                    return (vec![], left.collect());
+                    return ((vec![], left.collect()), None);
                 }
                 let done = take.finish_without(&idle);
                 let place = |take: TrackTake| {
                     let clips = clips(&take, &project).map_err(|e| e.to_string());
                     (take, clips)
                 };
-                (done.takes.into_iter().map(place).collect(), done.errors)
+                let takes = done.takes.into_iter().map(place).collect();
+                ((takes, done.errors), done.lapsed)
             }));
         }
         if live.written.as_ref().is_some_and(|w| w.is_finished()) {
-            let live = self.tape.live.take();
+            let mut live = self.tape.live.take();
+            let written = live.as_mut().and_then(|l| l.written.take());
+            let written = written.map(|w| w.join());
+            if let Some((live, Ok((_, lapsed)))) = live.as_mut().zip(written.as_ref())
+                && live.button.is_none()
+                && !live.cancelled
+            {
+                (live.cancelled, live.early) = (lapsed.is_some(), lapsed.is_some());
+                live.trouble = lapsed.clone().unwrap_or_default();
+            }
             let cancelled = live.as_ref().and_then(|l| l.cancelled.then_some(l.start));
             let unused = live.as_ref().is_some_and(Live::unused);
             let ended = live.as_ref().map(|l| l.trouble.clone());
@@ -1080,11 +1079,9 @@ impl Studio {
                 let lanes = l.lanes.iter();
                 lanes.map(|l| (l.track, l.punches.taken())).collect()
             });
-            if let Some(written) = live.and_then(|l| {
-                self.end = l.end;
-                l.written
-            }) {
-                self.status = match written.join() {
+            if let Some((live, written)) = live.zip(written) {
+                self.end = live.end;
+                self.status = match written.map(|w| w.0) {
                     Ok((_, left)) if cancelled.is_some() => match left.is_empty() {
                         true => "Recording canceled".into(),
                         false => {
