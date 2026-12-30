@@ -5415,7 +5415,7 @@ fn tab_moves_the_selection_and_not_a_running_take() -> Result<()> {
         let step = |back, extend| tabbing::Step { back, extend };
         let end = desk.clips(0)[0].frames;
         let mut to = |step| {
-            desk.studio.tab(step);
+            desk.studio.tab(&[step]);
             let since = Instant::now();
             // The take goes on while the recording is looked through.
             while desk.studio.status.ends_with('…') {
