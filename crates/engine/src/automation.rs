@@ -184,7 +184,7 @@ pub struct PanPoint {
     pub step: bool,
 }
 impl PanPoint {
-    fn at(&self, center: f32) -> Pan {
+    pub(super) fn at(&self, center: f32) -> Pan {
         Pan {
             left: self.left,
             right: self.right,
