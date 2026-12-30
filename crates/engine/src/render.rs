@@ -385,6 +385,8 @@ impl Session {
         let mut nowhere = Track::auxiliary(nowhere);
         nowhere.mute = true;
         doc.tracks.push(nowhere);
+        // Nothing goes there any more, so their names are free.
+        doc.outputs.clear();
         Ok(doc)
     }
     /// Where the clips of one track play, its notes counting as one clip.
