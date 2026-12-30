@@ -24,6 +24,13 @@ pub(super) enum Value {
     Samples(u32),
 }
 impl Value {
+    /// The symbol next to its name.
+    pub fn art(self) -> Option<&'static str> {
+        let Self::Note(part, feel) = self else {
+            return None;
+        };
+        icons::note_beside(part, feel == Feel::Dotted, feel == Feel::Triplet)
+    }
     pub fn name(self) -> String {
         match self {
             Self::Bars(1) => "1 bar".into(),
