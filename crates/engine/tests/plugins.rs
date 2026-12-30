@@ -1578,6 +1578,7 @@ fn follows(processed: bool, sends: bool) -> Result<()> {
                 ..Default::default()
             })
             .into();
+        doc.tracks[1].routing.sends[1].pan = doc.tracks[1].pan;
         for (name, gain) in [("Dry", 0.), ("Key", 1.)] {
             let mut bus = brotools_engine::Track::auxiliary(name.into());
             bus.gain = gain;
@@ -1641,6 +1642,48 @@ fn follows(processed: bool, sends: bool) -> Result<()> {
                 let gains = doc.tracks.iter().map(|t| t.gain_points.clone());
                 let new = brotools_engine::Curves::new(gains.collect());
                 let mut new = new.pans(&player.delays(), [(1, &*points, -3.)])?;
+                assert!(player.turn_over(&mut new), "{n}");
+                assert!(mixer.set(1, &doc.tracks[1]));
+            }
+            // So do the level and the pan of what feeds the key.
+            34 | 43 | 44 | 55 | 94 | 126 | 136 if sends => {
+                let level = |frame, gain| brotools_engine::GainPoint {
+                    frame,
+                    gain,
+                    step: false,
+                };
+                let place = |frame, left| brotools_engine::PanPoint {
+                    frame,
+                    left,
+                    right: None,
+                    step: false,
+                };
+                let send = &mut doc.tracks[1].routing.sends[1];
+                (send.gain_points, send.pan_points) = match n {
+                    34 => (
+                        vec![level(2000, 1.), level(2700, 0.2)].into(),
+                        vec![place(2000, 1.), place(2700, -1.)].into(),
+                    ),
+                    43 => (
+                        vec![level(2000, 0.3), level(2100, 0.3)].into(),
+                        vec![place(2000, -1.)].into(),
+                    ),
+                    94 => (
+                        vec![level(0, 0.2), level(1, 0.2)].into(),
+                        vec![place(0, -1.)].into(),
+                    ),
+                    126 => (
+                        vec![level(30_000, 0.2), level(36_000, 1.)].into(),
+                        vec![place(30_000, -1.), place(36_000, 1.)].into(),
+                    ),
+                    _ => Default::default(),
+                };
+                send.gain -= 0.05;
+                send.pan.as_mut().unwrap().left += 0.1;
+                let gains = doc.tracks.iter().map(|t| t.gain_points.clone());
+                let new = brotools_engine::Curves::new(gains.collect());
+                let send = &doc.tracks[1].routing.sends[1];
+                let mut new = new.sends(&player.delays(), [(1, 1, send)])?;
                 assert!(player.turn_over(&mut new), "{n}");
                 assert!(mixer.set(1, &doc.tracks[1]));
             }
