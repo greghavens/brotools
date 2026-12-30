@@ -976,6 +976,12 @@ impl Studio {
         if matches!(a, Action::Record) || self.tape.ready && matches!(a, Action::Play) && idle {
             return self.record();
         }
+        let jumps = matches!(a, Action::Seek(_)) && self.playback.is_some();
+        if jumps && !self.ears.room_for(4) {
+            // The end of a pass and what is written from there on could not go
+            // along, so all stays as it is.
+            return Err("the device has stopped answering".into());
+        }
         if matches!(a, Action::Play | Action::Stop | Action::Seek(_)) {
             self.end_pass();
             // The stream is where the pass has ended until it hears of this.
