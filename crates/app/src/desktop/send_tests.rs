@@ -459,3 +459,195 @@ fn escape_leaves_a_move_before_the_first_sound_in_one_step() -> Result<()> {
     assert_eq!(doc(&room).tracks, before.tracks);
     Ok(())
 }
+/// Turns the send in this slot, with the hand still on it.
+fn turn_in(room: &mut Room, slot: usize, gain: f32) {
+    let track = room.studio.riding.shown(doc(room), 0, room.studio.cursor);
+    let mut send = groups::resting(&track.routing.sends[slot]);
+    send.gain = gain;
+    room.studio.answer(0, tracks::Ask::Send(slot, send));
+}
+#[test]
+fn sends_to_one_bus_are_told_apart() -> Result<()> {
+    for carry in [true, false] {
+        for held in [0, 1] {
+            let (mut room, _) = room()?;
+            change(&mut room, |doc| {
+                doc.tracks[0].routing.sends.push(to("Verb", 0.5));
+            })?;
+            mode(&mut room, 0, LATCH);
+            room.play()?;
+            room.step(10);
+            turn_in(&mut room, held, 0.1);
+            room.step(4);
+            let from = room.studio.cursor;
+            // Nobody has looked at this part yet.
+            room.stall(8);
+            room.studio.editing.carry = carry;
+            change(&mut room, |doc| {
+                doc.tracks[0].routing.sends.remove(0);
+            })?;
+            room.step(20);
+            let until = room.studio.cursor;
+            release(&mut room);
+            room.studio.run(Action::Stop)?;
+            let sends = &doc(&room).tracks[0].routing.sends;
+            if held == 0 {
+                assert_eq!(*sends, [to("Verb", 0.5)], "{carry}");
+                continue;
+            }
+            // The one that is held goes on in the slot above.
+            assert_eq!(sends.len(), 1);
+            near(sends[0].level_at(from + 1_024), 0.1);
+            if carry {
+                near(sends[0].level_at(until - 1_024), 0.1);
+            }
+        }
+    }
+    Ok(())
+}
+#[test]
+fn another_wiring_keeps_the_level_and_pan_under_their_automation() -> Result<()> {
+    let (mut room, _) = room()?;
+    let pan = |left| PanPoint {
+        frame: 0,
+        left,
+        right: Some(1.),
+        step: false,
+    };
+    change(&mut room, |doc| {
+        doc.tracks[1].routing.sends[0].gain = 0.8;
+        let send = &mut doc.tracks[0].routing.sends[0];
+        send.gain = 1.;
+        send.gain_points = points(&[(0, 0.25, false)]);
+        send.pan = sides(-1., 1.);
+        send.pan_points = vec![pan(0.5)].into();
+        for track in &mut doc.tracks[..2] {
+            track.props.groups.insert(1);
+        }
+        let mut group = Group::new(1, "Band");
+        group.attributes = Some(BTreeSet::from([
+            Attribute::SendLevel(0),
+            Attribute::SendPan(0),
+        ]));
+        doc.grouping.groups.push(group);
+    })?;
+    let mut wanted = doc(&room).tracks.clone();
+    wanted[0].routing.sends[0].pre_fader = true;
+    near(shown(&room, 0).gain, 0.25);
+    turn(&mut room, 0, |s| s.pre_fader = true);
+    assert_eq!(doc(&room).tracks, wanted);
+    Ok(())
+}
+#[test]
+fn a_send_louder_than_its_control_is_held_as_loud() -> Result<()> {
+    let (mut room, verb) = room()?;
+    change(&mut room, |doc| {
+        let send = &mut doc.tracks[0].routing.sends[0];
+        send.gain = 3.;
+        send.gain_points = points(&[(0, 2., false)]);
+    })?;
+    mode(&mut room, 0, TOUCH);
+    room.play()?;
+    room.step(10);
+    sounds(&mut room, verb, 6.);
+    let from = room.studio.cursor;
+    room.studio.answer(0, tracks::Ask::Touch(What::Send(0)));
+    room.step(4);
+    sounds(&mut room, verb, 6.);
+    release(&mut room);
+    room.step(40);
+    sounds(&mut room, verb, 6.);
+    room.studio.run(Action::Stop)?;
+    for at in [0, from + 1_024, from + 40_000] {
+        near(send(&room, 0).level_at(at), 6.);
+    }
+    Ok(())
+}
+#[test]
+fn escape_in_a_group_that_writes_only_partly_leaves_one_step() -> Result<()> {
+    // Another edit may come between, and has the move so far in its step.
+    for between in [false, true] {
+        let (mut room, _) = room()?;
+        change(&mut room, |doc| {
+            doc.tracks[1].routing.sends[0].gain = 0.2;
+            for track in &mut doc.tracks[..2] {
+                track.props.groups.insert(1);
+            }
+            let mut group = Group::new(1, "Band");
+            group.attributes = Some(BTreeSet::from([Attribute::SendLevel(0)]));
+            doc.grouping.groups.push(group);
+        })?;
+        mode(&mut room, 0, TOUCH);
+        room.play()?;
+        room.step(10);
+        let before = doc(&room).clone();
+        let done = room.studio.history.done();
+        let from = room.studio.cursor;
+        turn(&mut room, 0, |s| s.gain = 0.25);
+        room.step(10);
+        near(send(&room, 1).gain, 0.1);
+        if between {
+            change(&mut room, |doc| doc.tracks[2].name = "Other".into())?;
+            room.step(4);
+        }
+        room.studio.give_up_send();
+        room.step(10);
+        release(&mut room);
+        room.step(60);
+        room.studio.run(Action::Stop)?;
+        near(send(&room, 0).level_at(from + 1_024), 0.25);
+        near(send(&room, 1).gain, 0.2);
+        if between {
+            continue;
+        }
+        assert_eq!(room.studio.history.done(), done + 1);
+        room.studio.run(Action::Undo(false))?;
+        assert_eq!(doc(&room).tracks, before.tracks);
+    }
+    Ok(())
+}
+#[test]
+fn escape_leaves_the_send_alone_that_took_the_place() -> Result<()> {
+    let (mut room, _) = room()?;
+    change(&mut room, |doc| {
+        doc.tracks[0].routing.sends.push(to("Verb", 0.3));
+    })?;
+    turn(&mut room, 0, |s| s.gain = 0.1);
+    near(send(&room, 0).gain, 0.1);
+    change(&mut room, |doc| {
+        doc.tracks[0].routing.sends.remove(0);
+    })?;
+    room.studio.give_up_send();
+    assert_eq!(doc(&room).tracks[0].routing.sends, [to("Verb", 0.3)]);
+    Ok(())
+}
+#[test]
+fn a_held_send_keeps_its_moves_on_another_bus() -> Result<()> {
+    let (mut room, _) = room()?;
+    change(&mut room, |doc| {
+        doc.tracks.push(Track::auxiliary("Echo".into()));
+    })?;
+    mode(&mut room, 0, LATCH);
+    room.play()?;
+    room.step(10);
+    let from = room.studio.cursor;
+    turn(&mut room, 0, |s| s.gain = 0.1);
+    room.step(10);
+    room.studio.editing.carry = true;
+    let edit = room.studio.cursor;
+    change(&mut room, |doc| {
+        doc.tracks[0].routing.sends[0].bus = "Echo".into();
+    })?;
+    room.step(60);
+    let until = room.studio.cursor;
+    // Long enough to be back where it was, if it were let go.
+    assert!(until > edit + 14_000, "{edit} {until}");
+    release(&mut room);
+    room.studio.run(Action::Stop)?;
+    let send = send(&room, 0);
+    assert_eq!(send.bus, "Echo");
+    for at in [from + 1_024, until - 1_024] {
+        near(send.level_at(at), 0.1);
+    }
+    Ok(())
+}
