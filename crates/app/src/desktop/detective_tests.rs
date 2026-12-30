@@ -44,7 +44,7 @@ fn analyzed(w: &Window) -> Detective {
 fn shows(d: &Detective, wanted: &[usize]) {
     assert_eq!(d.shown.len(), wanted.len(), "{:?} {}", d.shown, d.message);
     for (beat, wanted) in d.shown.iter().zip(wanted) {
-        near(beat.0, *wanted);
+        near(beat.at, *wanted);
     }
 }
 
@@ -72,7 +72,7 @@ fn a_pad_cuts_ahead_and_keeps_the_beat_as_the_sync_point() -> Result<()> {
     select(&mut w, 0..48_000, (0, 0));
     let mut d = analyzed(&w);
     d.pad = 10;
-    let beats = d.shown.iter().map(|b| b.0).collect::<Vec<_>>();
+    let beats = d.shown.iter().map(|b| b.at).collect::<Vec<_>>();
     let cut = d.cuts(&w.studio).unwrap();
     w.studio.action(cut);
     assert_eq!(starts(&w, 0).len(), 4, "{}", w.studio.status);
@@ -448,17 +448,248 @@ fn beats_show_on_the_selected_tracks_alone() -> Result<()> {
     let mut w = window()?;
     select(&mut w, 0..48_000, (0, 0));
     let d = analyzed(&w);
+    let bars = Bars::new(w.studio.doc.as_ref().unwrap(), &w.studio.score);
     let lines = |track| {
         let ctx = egui::Context::default();
         let out = ctx.run(Default::default(), |ctx| {
             let p = ctx.debug_painter();
             let lane = Rect::from_min_size(egui::Pos2::ZERO, vec2(480., 50.));
-            d.show(&p, track, lane, |at| at as f32 / 100.);
+            d.show(&p, track, lane, |at| at as f32 / 100., &bars);
         });
         let line =
             |s: &&egui::epaint::ClippedShape| matches!(s.shape, egui::Shape::LineSegment { .. });
         out.shapes.iter().filter(line).count()
     };
     assert_eq!((lines(0), lines(1)), (3, 0));
+    Ok(())
+}
+
+/// Lines at 10,000, 20,000 and 40,000 on the first track, with the Grabber.
+fn lined() -> Result<Window> {
+    let mut w = window()?;
+    select(&mut w, 0..48_000, (0, 0));
+    let d = analyzed(&w);
+    shows(&d, &[10_000, 20_000, 40_000]);
+    w.studio.editing.detective = Some(d);
+    w.studio.tool = tools::Tool::Grab;
+    w.frame(vec![]);
+    Ok(w)
+}
+fn own(w: &mut Window) -> &mut Detective {
+    w.studio.editing.detective.as_mut().unwrap()
+}
+fn lines(w: &mut Window) -> Vec<u64> {
+    own(w).shown.iter().map(|l| l.at).collect()
+}
+/// Each within what the mouse can tell.
+fn about(found: Vec<u64>, wanted: &[u64]) {
+    let near = |(a, b): (&u64, &u64)| a.abs_diff(*b) < 150;
+    let all = found.len() == wanted.len() && found.iter().zip(wanted).all(near);
+    assert!(all, "{found:?} {wanted:?}");
+}
+fn at(w: &Window, frame: u64) -> egui::Pos2 {
+    w.at(frame as f32 / 48_000., 0, 0.7)
+}
+fn click(w: &mut Window, frame: u64, modifiers: egui::Modifiers, times: usize) {
+    let pos = at(w, frame);
+    let button = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers,
+    };
+    w.frame(vec![egui::Event::PointerMoved(pos)]);
+    let both = [button(true), button(false)];
+    w.frame(both.iter().cycle().take(2 * times).cloned().collect());
+    w.frame(vec![]);
+}
+const PLAIN: egui::Modifiers = egui::Modifiers::NONE;
+
+#[test]
+fn the_grabber_inserts_moves_and_removes_lines() -> Result<()> {
+    let mut w = lined()?;
+    let before = w.clips(0);
+    click(&mut w, 30_000, PLAIN, 1);
+    about(lines(&mut w), &[10_000, 20_000, 30_000, 40_000]);
+    // Close to one, that one goes there.
+    click(&mut w, 30_700, PLAIN, 1);
+    about(lines(&mut w), &[10_000, 20_000, 30_700, 40_000]);
+    let (from, to) = (at(&w, 20_000), at(&w, 24_000));
+    w.drag(from, to);
+    about(lines(&mut w), &[10_000, 24_000, 30_700, 40_000]);
+    // None passes the one beside it.
+    let (from, to) = (at(&w, 24_000), at(&w, 38_000));
+    w.drag(from, to);
+    let now = lines(&mut w);
+    assert_eq!((now.len(), now[1] + 1), (4, now[2]));
+    click(&mut w, 40_000, egui::Modifiers::ALT, 1);
+    assert_eq!(lines(&mut w).len(), 3);
+    // Beside a line those keys do nothing.
+    for held in [egui::Modifiers::ALT, egui::Modifiers::COMMAND] {
+        click(&mut w, 44_000, held, 1);
+        assert_eq!(lines(&mut w).len(), 3);
+    }
+    // The clips stay, and so does the selection, and nothing is to be undone.
+    let from = at(&w, 5_000);
+    let to = at(&w, 45_000);
+    w.drag(from, to);
+    assert_eq!(w.clips(0), before);
+    assert_eq!(w.studio.span.as_ref().unwrap().range(), 0..48_000);
+    assert_eq!(w.studio.history.done(), 0);
+    // What is separated is what shows.
+    let cut = own(&mut w).shown.iter().map(|l| l.at).collect::<Vec<_>>();
+    let act = w.studio.editing.detective.as_ref().unwrap();
+    let act = act.cuts(&w.studio).unwrap();
+    w.studio.action(act);
+    assert_eq!(starts(&w, 0)[1..], cut);
+    Ok(())
+}
+#[test]
+fn a_drag_given_up_leaves_the_line_where_it_was() -> Result<()> {
+    let mut w = lined()?;
+    let before = lines(&mut w);
+    let (from, to) = (at(&w, 20_000), at(&w, 24_000));
+    let button = |pressed| egui::Event::PointerButton {
+        pos: if pressed { from } else { to },
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: PLAIN,
+    };
+    w.frame(vec![egui::Event::PointerMoved(from)]);
+    w.frame(vec![button(true)]);
+    w.frame(vec![egui::Event::PointerMoved(from.lerp(to, 0.5))]);
+    w.frame(vec![egui::Event::PointerMoved(to)]);
+    assert!(own(&mut w).drag.is_some_and(|d| d.1 > d.0 + 3_000));
+    w.frame(vec![egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: PLAIN,
+    }]);
+    w.frame(vec![button(false)]);
+    assert_eq!(lines(&mut w), before);
+    assert!(own(&mut w).drag.is_none());
+    Ok(())
+}
+#[test]
+fn other_tools_tracks_and_places_keep_their_clips() -> Result<()> {
+    // The tool that selects does so, over lines too.
+    let mut w = lined()?;
+    w.studio.tool = tools::Tool::Select;
+    let (from, to) = (at(&w, 20_000), at(&w, 30_000));
+    w.drag(from, to);
+    let range = w.studio.span.as_ref().unwrap().range();
+    assert!(range.start.abs_diff(20_000) < 150 && range.end.abs_diff(30_000) < 150);
+    // A track without lines can be grabbed.
+    let mut w = lined()?;
+    let (from, to) = (w.at(0.4, 1, 0.7), w.at(0.6, 1, 0.7));
+    w.drag(from, to);
+    assert!(w.clips(1)[0].0.abs_diff(9_600) < 150);
+    // So can this one with the window closed, or with no line in view.
+    for closed in [true, false] {
+        let mut w = lined()?;
+        match closed {
+            true => w.studio.editing.detective = None,
+            false => own(&mut w).shown.clear(),
+        }
+        let (from, to) = (at(&w, 19_200), at(&w, 28_800));
+        w.drag(from, to);
+        assert!(w.clips(0)[0].0.abs_diff(9_600) < 150, "{closed}");
+    }
+    Ok(())
+}
+#[test]
+fn a_line_that_is_kept_outlasts_a_lower_sensitivity() -> Result<()> {
+    let mut w = lined()?;
+    click(&mut w, 20_000, egui::Modifiers::COMMAND, 1);
+    let mut d = w.studio.editing.detective.take().unwrap();
+    d.down_to = Pulse::Bar;
+    w.studio.follow_beats(&mut d);
+    shows(&d, &[20_000]);
+    d.sensitivity = 0;
+    w.studio.follow_beats(&mut d);
+    assert!(d.shown.is_empty());
+    // A new analysis begins anew.
+    d.sensitivity = 100;
+    w.studio.analyze(&mut d)?;
+    wait(&w, &mut d);
+    assert!(d.shown.is_empty());
+    Ok(())
+}
+#[test]
+fn a_double_click_asks_for_the_bar_and_beat() -> Result<()> {
+    let mut w = lined()?;
+    // The click that makes a line does not ask about it.
+    click(&mut w, 30_000, PLAIN, 2);
+    assert!(w.studio.editing.dialog.is_none());
+    assert_eq!(lines(&mut w).len(), 4);
+    click(&mut w, 20_000, PLAIN, 2);
+    let Some(edit_dialogs::Dialog::Trigger { at, .. }) = w.studio.editing.dialog.take() else {
+        panic!("no question");
+    };
+    near(at, 20_000);
+    w.studio.set_trigger(at, "1|2".into());
+    assert!(w.studio.editing.dialog.is_none(), "{}", w.studio.status);
+    let bars = Bars::new(w.studio.doc.as_ref().unwrap(), &w.studio.score);
+    let shown = &w.studio.editing.detective.as_ref().unwrap().shown;
+    let line = shown.iter().find(|l| l.at == at).unwrap();
+    assert_eq!(
+        (written(line, &bars).as_str(), line.pulse),
+        ("1|2|000", Pulse::Beat)
+    );
+    // One that cannot be is asked for again, and changes nothing.
+    let before = shown.clone();
+    for wrong in ["1|3", "7|1", "x"] {
+        w.studio.set_trigger(at, wrong.into());
+        assert!(w.studio.status.starts_with("Error"));
+        assert!(w.studio.editing.dialog.take().is_some());
+        assert!(own(&mut w).shown == before);
+    }
+    Ok(())
+}
+#[test]
+fn scroll_next_goes_from_line_to_line() -> Result<()> {
+    let mut w = lined()?;
+    w.studio.show_from(0., 4_000.);
+    let mut d = w.studio.editing.detective.take().unwrap();
+    let mut next = |w: &mut Window, back| {
+        w.studio.next_beat(&mut d, back);
+        let sight = w.studio.sight();
+        (sight.first() + sight.visible() / 2.) as usize
+    };
+    for (back, wanted) in [
+        (false, 10_000),
+        (false, 20_000),
+        (false, 40_000),
+        (false, 40_000),
+        (true, 20_000),
+        (true, 10_000),
+        (true, 10_000),
+    ] {
+        let middle = next(&mut w, back);
+        assert!(middle.abs_diff(wanted) < 20, "{middle} {wanted}");
+    }
+    assert!((w.studio.sight().visible() - 4_000.).abs() < 20.);
+    Ok(())
+}
+#[test]
+fn tapping_along_finds_the_end() -> Result<()> {
+    let mut w = window()?;
+    select(&mut w, 0..48_000, (0, 0));
+    let mut d = Detective {
+        start: "3|2".into(),
+        ..Default::default()
+    };
+    assert!(w.studio.tap(&mut d, 10.).is_err());
+    // Four beats in the second that is selected, tapped not quite evenly.
+    for at in [10.24, 10.51, 10.75, 11.01] {
+        w.studio.tap(&mut d, at)?;
+    }
+    assert_eq!(d.end, "4|2|000");
+    // After a pause it begins anew, here with two beats.
+    assert!(w.studio.tap(&mut d, 20.).is_err());
+    w.studio.tap(&mut d, 20.5)?;
+    assert_eq!(d.end, "3|4|000");
     Ok(())
 }
