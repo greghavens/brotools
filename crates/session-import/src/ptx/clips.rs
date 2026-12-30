@@ -4,14 +4,13 @@
 use super::{
     Clock, Placed, TOUCH,
     document::{AudioClip, Document, Fade, FadeKind, Position},
-    gain::{self, Level},
+    gain,
     recordings::{Added, New},
     save::{Tracks, find},
     tree::{self, Node, Part},
 };
 use brotools_engine::{Clip, FadeShape, Result, Session};
 use std::{
-    cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
@@ -84,8 +83,9 @@ type Record = (usize, u32, u64, u64);
 /// Records added so far, behind those the session came with.
 pub(super) struct Book<'a> {
     doc: &'a Document,
-    /// The gain that all clips of a recording have.
-    common: HashMap<usize, Option<Level>>,
+    /// Recordings that a clip with a gain shows. Clips do not say yet which one
+    /// they have, so nothing tells a copy of it from the same file imported anew.
+    raised: BTreeSet<usize>,
     clips: Vec<Node>,
     /// Media, channel, offset and length of every clip record.
     spans: Vec<Record>,
@@ -114,7 +114,8 @@ impl<'a> Book<'a> {
         fade_rows: usize,
         room: usize,
     ) -> Self {
-        let common = doc.common(shown);
+        let raised = shown.iter().filter(|&&n| doc.raised(n));
+        let raised = raised.map(|&n| doc.clips[n].media).collect();
         // No part can be cut out of most stretched clips.
         let stretched = |n: usize| {
             let core = clip_rows.get(n).and_then(|r| r.of(0x2628).next());
@@ -122,8 +123,7 @@ impl<'a> Book<'a> {
         };
         let mut first = BTreeMap::new();
         for (n, c) in doc.clips.iter().enumerate() {
-            let level = Some(doc.level(n));
-            if common.get(&c.media).is_none_or(|all| *all == level) {
+            if !doc.raised(n) {
                 let found = first.entry((c.media, c.channel)).or_insert(n);
                 if stretched(*found) && !stretched(n) {
                     *found = n;
@@ -133,7 +133,7 @@ impl<'a> Book<'a> {
         let span = |c: &AudioClip| (c.media, c.channel, c.offset, c.frames);
         Self {
             doc,
-            common,
+            raised,
             clips: vec![],
             spans: doc.clips.iter().map(span).collect(),
             known: HashMap::new(),
@@ -370,13 +370,13 @@ fn conform(node: &mut Node, old: (u64, u64), new: (u64, u64)) -> Option<()> {
 
 /// Start and number of the clips that show the same part of a recording.
 type Alike<'a> = HashMap<(&'a Path, u64, u64), Vec<(u64, usize)>>;
-/// The clips of each recording by where they start in it.
+/// The parts of each recording that clips show, by where they start in it.
 type Spans<'a> = HashMap<&'a Path, Vec<Span>>;
 struct Span {
     from: u64,
-    /// The furthest end up to this one.
-    reach: u64,
-    clip: usize,
+    end: u64,
+    /// Which one up to here ends last.
+    furthest: usize,
 }
 /// Recordings by path, with what is known to be in them.
 type Media<'a> = BTreeMap<&'a Path, (usize, Option<&'a str>)>;
@@ -450,43 +450,37 @@ impl Lane<'_> {
                     || held.kind != FadeKind::In && near(&ends, at))
         })
     }
-    /// The clip a new one was most likely cut from. Clips that show the same
-    /// part are looked up, as moving a whole playlist asks for all of them.
+    /// The clip a new one was most likely cut from: one that shows the same part,
+    /// or else the most of it. Of those, it is the closest.
     fn parent(&self, clip: &Clip, alike: &Alike, spans: &Spans) -> Option<usize> {
-        let part = (clip.media.as_path(), clip.offset, clip.frames);
-        if let Some(places) = alike.get(&part) {
+        let path = clip.media.as_path();
+        let closest = |from, end| {
+            let places = alike.get(&(path, from, end))?;
             let next = places.partition_point(|p| p.0 < clip.start);
             let near = &places[next.saturating_sub(1)..(next + 1).min(places.len())];
-            return near
-                .iter()
-                .min_by_key(|p| p.0.abs_diff(clip.start))
-                .map(|p| p.1);
-        }
-        let spans = spans.get(clip.media.as_path())?;
-        let (from, to) = (clip.offset, clip.offset + clip.frames);
-        // Most of the part in common, and then the closest.
-        let fit = |span: &Span| {
-            let c = &self.before[span.clip];
-            let shared = (c.offset + c.frames).min(to);
-            let shared = shared.saturating_sub(c.offset.max(from));
-            Some((shared, Reverse(c.start.abs_diff(clip.start)), span.clip))
+            let near = near.iter().min_by_key(|p| p.0.abs_diff(clip.start));
+            near.map(|p| p.1)
         };
+        let (from, to) = (clip.offset, clip.offset + clip.frames);
+        if let Some(same) = closest(from, to) {
+            return Some(same);
+        }
+        let spans = spans.get(path)?;
         let (ahead, behind) = spans.split_at(spans.partition_point(|s| s.from <= from));
-        let mut best = None;
-        let short = |best: Option<(u64, _, _)>, most: u64| best.is_some_and(|b| most < b.0);
-        for span in ahead.iter().rev() {
-            if short(best, span.reach.saturating_sub(from)) {
-                break;
-            }
-            best = best.max(fit(span));
-        }
+        let ahead = ahead.last().map(|s| &spans[s.furthest]);
+        let mut best = ahead.map(|s| (s.end.min(to).saturating_sub(from), s));
         for span in behind {
-            if short(best, to.saturating_sub(span.from)) {
+            let most = best.map_or(0, |b| b.0);
+            if to.saturating_sub(span.from) <= most {
                 break;
             }
-            best = best.max(fit(span));
+            let shared = span.end.min(to) - span.from;
+            if shared > most {
+                best = Some((shared, span));
+            }
         }
-        best.map(|b| b.2)
+        let (_, span) = best.filter(|b| b.0 > 0)?;
+        closest(span.from, span.end)
     }
 
     /// The events of the changed playlist, in order.
@@ -510,20 +504,26 @@ impl Lane<'_> {
         let kept = self.kept()?;
         let (mut alike, mut spans) = (Alike::new(), Spans::new());
         for (n, c) in self.before.iter().enumerate() {
-            let part = (c.media.as_path(), c.offset, c.frames);
+            let part = (c.media.as_path(), c.offset, c.offset + c.frames);
             alike.entry(part).or_default().push((c.start, n));
-            spans.entry(part.0).or_default().push(Span {
-                from: c.offset,
-                reach: c.offset + c.frames,
-                clip: n,
-            });
+        }
+        for &(path, from, end) in alike.keys() {
+            let furthest = 0;
+            let span = Span {
+                from,
+                end,
+                furthest,
+            };
+            spans.entry(path).or_default().push(span);
         }
         for spans in spans.values_mut() {
-            spans.sort_unstable_by_key(|s| s.from);
-            let mut reach = 0;
-            for span in spans {
-                reach = reach.max(span.reach);
-                span.reach = reach;
+            spans.sort_unstable_by_key(|s| (s.from, s.end));
+            let mut last = 0;
+            for n in 0..spans.len() {
+                if spans[n].end > spans[last].end {
+                    last = n;
+                }
+                spans[n].furthest = last;
             }
         }
         alike.values_mut().for_each(|p| p.sort_unstable());
@@ -533,11 +533,11 @@ impl Lane<'_> {
         let gone = gone.filter(|c| c.1.is_none()).map(|c| c.0);
         let new = self.now.iter().enumerate();
         let new = new.filter(|c| !stays.contains(&c.0)).map(|c| c.1);
-        let mixed = |c: &Clip| {
+        let raised = |c: &Clip| {
             let media = media.get(c.media.as_path()).map(|m| m.0);
-            media.is_some_and(|m| book.common.get(&m) == Some(&None))
+            media.is_some_and(|m| book.raised.contains(&m))
         };
-        if gone.chain(new).any(mixed) {
+        if gone.chain(new).any(raised) {
             return None;
         }
         let mut dropped = BTreeSet::new();
