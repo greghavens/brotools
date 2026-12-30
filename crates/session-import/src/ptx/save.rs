@@ -186,6 +186,8 @@ struct Main {
     drawn: [Option<Vec<(Position, i32)>>; 3],
     /// The volume that goes with the drawn one.
     start: [i32; 2],
+    /// The mute, where it moves or used to.
+    switched: Option<Vec<(Position, i32)>>,
 }
 impl Main {
     fn between(
@@ -210,25 +212,22 @@ impl Main {
         let mut drawn = [None, None, None];
         let mut start = [0; 2];
         let more = offset(feed, master);
-        // Our curve holds volume and mutes together. While the mutes move, the
-        // level behind them is not known.
-        let still = !feed.mutes.moves();
         let line = feed.volumes.moves() || !now.gain_points.is_empty();
         let moved_volume = (before.gain, &before.gain_points) != (now.gain, &now.gain_points);
-        if moved_volume && (line || !still) {
+        if moved_volume && line {
             match lanes::volume(&feed.volumes, clock, before, now) {
-                Ok(None) if still => {}
-                Ok(Some(points)) if still => match shared(points, more, feed.volumes.moves()) {
+                Ok(None) => {}
+                Ok(Some(points)) => match shared(points, more, feed.volumes.moves()) {
                     Some((points, both)) => (drawn[0], start) = (Some(points), both),
                     None => refused.push("volume automation"),
                 },
-                _ => refused.push("volume automation"),
+                Err(_) => refused.push("volume automation"),
             }
         }
         let volume = tenths(now.gain)
-            .filter(|_| still && !line && before.gain != now.gain)
+            .filter(|_| !line && before.gain != now.gain)
             .and_then(|v| Some([v, raised(v, -i64::from(more?))?]));
-        if moved_volume && !line && still && volume.is_none() {
+        if moved_volume && !line && volume.is_none() {
             refused.push("fader");
         }
         let changed = (before.pan, &before.pan_points) != (now.pan, &now.pan_points);
@@ -245,11 +244,19 @@ impl Main {
                 _ => refused.push("pan"),
             }
         }
+        let (was, is) = (lanes::switches(before), lanes::switches(now));
+        let mut switched = None;
+        if was != is && (feed.mutes.moves() || !is.1.is_empty()) {
+            // What does not fit is missed when the file is opened again.
+            let drawn = lanes::mute(&feed.mutes, clock, &was.1, (is.0, &is.1));
+            switched = drawn.ok().flatten().filter(|_| twice && strip.active);
+        }
+        let resting = !feed.mutes.moves() && is.1.is_empty();
         let main = Self {
             volume,
+            switched,
             // An inactive strip is silent whatever its mute says.
-            mute: (twice && strip.active && !feed.mutes.moves() && before.mute != now.mute)
-                .then_some(now.mute),
+            mute: (twice && strip.active && resting && was.0 != is.0).then_some(is.0),
             left: moved(false),
             right: moved(true),
             drawn,
@@ -295,6 +302,12 @@ impl Main {
         if let Some(points) = volume {
             lanes::write(feed.child(0x260a)?, points)?;
         }
+        if let Some(points) = &self.switched {
+            // It comes right behind the volume.
+            let mut nodes = feed.nodes().filter(|n| n.kind == 0x260a);
+            let lane = nodes.nth(1).ok_or("a strip has no lane for its mute")?;
+            lanes::write(lane, points)?;
+        }
         let nodes = feed.nodes().filter(|n| n.kind == 0x260c);
         for (node, points) in nodes.zip(sides) {
             if let Some(points) = points {
@@ -304,6 +317,9 @@ impl Main {
         let values = feed.child(0x1029)?;
         if volume.is_some() {
             set(values, 1, self.start)?;
+        }
+        if let Some((_, first)) = self.switched.as_ref().and_then(|p| p.first()) {
+            set(values, 5, [*first; 2])?;
         }
         for (at, points) in [13, 41].into_iter().zip(sides) {
             if let Some((_, first)) = points.as_ref().and_then(|p| p.first()) {
@@ -711,7 +727,9 @@ pub(super) fn fall_back(now: &Session, last: &Session, lost: &[Lost], homes: &Ho
                 "fader" | "volume automation" => {
                     (track.gain, track.gain_points) = (old.gain, old.gain_points.clone());
                 }
-                "mute" => track.mute = old.mute,
+                "mute" | "mute automation" => {
+                    (track.mute, track.mute_points) = (old.mute, old.mute_points.clone());
+                }
                 "pan" | "pan automation" => {
                     (track.pan, track.balance) = (old.pan, old.balance);
                     track.pan_points = old.pan_points.clone();
@@ -912,6 +930,10 @@ fn align(a: &Track, b: &mut Track, was: Option<&Track>) {
     // Drawn moves are compared by what is heard.
     if !(a.gain_points.is_empty() && b.gain_points.is_empty()) && lanes::alike(a, b) {
         (b.gain, b.gain_points) = (a.gain, a.gain_points.clone());
+    }
+    // Points that change nothing are left out on opening.
+    if lanes::switches(a) == lanes::switches(b) {
+        (b.mute, b.mute_points) = (a.mute, a.mute_points.clone());
     }
     let center = |t: &Track| t.pan.map(|p| p.center);
     if !(a.pan_points.is_empty() && b.pan_points.is_empty())
