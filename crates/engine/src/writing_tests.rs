@@ -1927,11 +1927,26 @@ fn automation_that_does_not_fit_its_send_is_refused() -> Result<()> {
     assert!(once.sends(&delays, [(0, 0, &send)]).is_err());
     // One without any is left out.
     assert!(new().sends(&delays, [(1, 0, &send)]).is_ok());
+    let send_to_bus = send.clone();
     let loud = Send {
         gain_points: vec![point(0, 1e9)].into(),
         ..send
     };
     assert!(new().sends(&delays, [(0, 0, &loud)]).is_err());
+    // Nor is there any place that far behind the sends of another strip.
+    doc.tracks.push(Track::auxiliary("Deep".into()));
+    let deep = Send {
+        bus: "Deep".into(),
+        ..send_to_bus.clone()
+    };
+    doc.tracks[1].routing.sends = vec![deep.clone()];
+    let player = doc.metered(&path, &mut MediaPool::default())?;
+    let delays = player.delays();
+    let three = || crate::Curves::new(vec![Default::default(); 3]);
+    assert!(three().sends(&delays, [(1, 0, &deep)]).is_ok());
+    assert!(three().sends(&delays, [(1, usize::MAX, &deep)]).is_err());
+    doc.tracks.pop();
+    doc.tracks[1].routing.sends.clear();
     // A pan with one side is not one with two.
     doc.tracks[0].routing.sends = vec![placed.clone()];
     let player = doc.metered(&path, &mut MediaPool::default())?;
