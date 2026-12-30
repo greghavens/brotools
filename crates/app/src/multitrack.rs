@@ -1294,6 +1294,10 @@ impl Multitrack {
         parts.retain(|p| !p.is_empty());
         parts.join(" · ")
     }
+    /// It ended without anyone having asked for that.
+    pub fn broke(&self) -> bool {
+        self.failed() && self.shared.broke()
+    }
     /// Whether it failed, and playback has heard of any stop before that.
     pub fn broken(&self) -> bool {
         let clock = self.shared.clock.as_ref();
