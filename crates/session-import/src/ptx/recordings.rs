@@ -4,13 +4,16 @@
 use super::{
     clips::{IDENTITY, cut, packed, random},
     document::Document,
-    exactly, identity,
+    exactly,
+    gain::Level,
+    identity,
     tree::{self, Node, Part},
 };
 use brotools_engine::{Result, broadcast, file_sha256, holds_aiff, inspect_wav, sha256};
 use hound::SampleFormat;
 use std::{
-    collections::{BTreeMap, HashSet},
+    cell::RefCell,
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -491,9 +494,20 @@ pub(super) fn add(
         .iter()
         .map(|c| c.name.clone())
         .collect::<HashSet<_>>();
+    let known = RefCell::new(HashMap::new());
     for (media, facts) in &taken {
         let number = doc.media.len() + added.len();
-        let alike = |n: &usize| facts.like(doc, &rows, *n, shelf);
+        // Each clip of a recording asks again, and every new one of its kind.
+        let alike = |n: &usize| {
+            let kind = (
+                facts.channels,
+                facts.bits,
+                facts.format == SampleFormat::Float,
+                *n,
+            );
+            let like = || facts.like(doc, &rows, *n, shelf);
+            *known.borrow_mut().entry(kind).or_insert_with(like)
+        };
         let mut why = ALONE;
         let mut made = || {
             // The last ones are the closest in time.
@@ -508,7 +522,7 @@ pub(super) fn add(
             let first = fit.next()?;
             why = RAISED;
             let mut fit = std::iter::once(first).chain(fit);
-            let (_, (_, model)) = fit.find(|(n, _)| doc.is_level(*n))?;
+            let (_, (_, model)) = fit.find(|(n, _)| doc.level(*n) == Level::None)?;
             why = ALONE;
             let clips = facts.clips(model, number, &used)?;
             Some((record, clips))
