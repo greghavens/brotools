@@ -29,6 +29,8 @@ pub(super) enum Press {
     Zoom(f32),
     Preset(usize),
     ZoomToggle,
+    /// Whether the cursor stays where playback stops.
+    Follow,
     /// Show the start of the selection, or its end.
     Show(bool),
     Track(Select),
@@ -96,7 +98,8 @@ fn press(key: Key, shift: bool) -> Option<Press> {
             far: true,
         },
         (Key::E, false) => Press::ZoomToggle,
-        (Key::N | Key::O, false) => Press::None,
+        (Key::N, false) => Press::Follow,
+        (Key::O, false) => Press::None,
         _ => return None,
     })
 }
@@ -186,6 +189,7 @@ impl Studio {
             Press::Zoom(factor) => return self.look(zooming::Look::Closer(factor)),
             Press::Preset(n) => return self.look(zooming::Look::Preset(n)),
             Press::ZoomToggle => return self.look(zooming::Look::Toggle),
+            Press::Follow => return self.follow_playback(!self.preferences.follows),
             Press::Show(start) => {
                 let range = self.span.as_ref().map(tools::Span::range);
                 let range = range.or_else(|| Some(self.area().ok()?.span().range()));
