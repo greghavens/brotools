@@ -229,6 +229,10 @@ pub enum Close {
     /// tempo would part them.
     WithAudio,
 }
+/// Whether an event can change how others sound.
+pub(super) fn sounds(e: &Event) -> bool {
+    e.meta.is_none() && (0xa0..0xf0).contains(&e.status)
+}
 
 /// The tick that an event of a copy is counted from, and how far it moves back
 /// from there. None for what is left out.
@@ -432,7 +436,7 @@ impl Sheet {
         self.end.tick = place(self.end.tick).ok_or(FAR)?;
         Ok(())
     }
-    pub fn at(&self, tick: u64) -> impl Iterator<Item = &Part> {
+    fn at(&self, tick: u64) -> impl Iterator<Item = &Part> {
         let first = self.events.partition_point(|(e, _)| e.tick < tick);
         let all = self.events[first..].iter();
         all.take_while(move |(e, _)| e.tick == tick)
@@ -493,8 +497,8 @@ impl Sheet {
     /// The first end of a key is that of its first note. Where several of a key
     /// begin or end at one tick, put them in the order that says so.
     pub fn pair(&mut self, notes: &BTreeSet<usize>) {
-        self.order(notes, true, &BTreeSet::new());
-        self.order(notes, false, &BTreeSet::new());
+        self.order(notes, true, false);
+        self.order(notes, false, false);
     }
     /// Give the ends of these keys to their notes in the order a file is read,
     /// and move none.
@@ -519,15 +523,20 @@ impl Sheet {
             }
         }
     }
-    /// The same for beginnings or for ends, but for those that stay apart. Only these notes give way: others
-    /// stay where they are among pedals and programs.
-    pub fn order(&mut self, notes: &BTreeSet<usize>, on: bool, apart: &BTreeSet<usize>) {
+    /// The same for beginnings or for ends. Only these notes give way: others
+    /// stay where they are among pedals and programs. So do these where such an
+    /// event `bars` their way.
+    pub fn order(&mut self, notes: &BTreeSet<usize>, on: bool, bars: bool) {
         let keys = notes.iter().map(|&n| self.notes[n].key);
         let keys = keys.collect::<BTreeSet<_>>();
         let mut rank = self.notes.iter().map(|n| n.stop).collect::<Vec<_>>();
         let mut all = BTreeMap::<_, Vec<(usize, usize)>>::new();
+        let mut barred = [0; 16];
         for (i, (e, n)) in self.events.iter().enumerate() {
-            let meant = |n: &usize| keys.contains(&self.notes[*n].key) && !apart.contains(n);
+            if bars && sounds(e) {
+                barred[usize::from(e.status & 15)] += 1;
+            }
+            let meant = |n: &usize| keys.contains(&self.notes[*n].key);
             let Some(n) = n.filter(meant) else {
                 continue;
             };
@@ -535,7 +544,9 @@ impl Sheet {
                 rank[n] = i as u64;
             }
             if on == e.on() {
-                let tied = all.entry((self.notes[n].key, e.tick)).or_default();
+                let key = self.notes[n].key;
+                let part = barred[usize::from(key.0)];
+                let tied = all.entry((key, e.tick, part)).or_default();
                 tied.push((i, n));
             }
         }
