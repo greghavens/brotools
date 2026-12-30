@@ -103,7 +103,7 @@ impl Mixer {
         strip.is_some_and(|s| {
             let sends = &t.routing.sends;
             s.placed == t.pan.is_some()
-                && (t.mute || !s.asleep)
+                && (t.routing.shut || !s.asleep)
                 && (s.sends.1 == 0 || s.sends.1 == sends.len())
                 && self
                     .taps(s)
