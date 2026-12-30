@@ -524,14 +524,7 @@ impl Studio {
         }
     }
     /// Plays from the next block on. Inputs heard meanwhile go on.
-    pub(super) fn start(
-        &mut self,
-        player: Player,
-        last: Option<&mut Playback>,
-    ) -> Result<Playback> {
-        self.start_after(player, last, Default::default())
-    }
-    /// The same, after a count-off.
+    /// A count-off comes first.
     pub(super) fn start_after(
         &mut self,
         player: Player,
