@@ -361,7 +361,7 @@ pub struct Stage {
     first: usize,
     /// How much of the live inputs the players hold in each frame. Their own
     /// buses give the rest, as each bus should process all it gets at once.
-    taken: [f32; CHUNK],
+    taken: [[f32; CHUNK]; 2],
     scratch: Box<[[[f32; 2]; CHUNK]; 6]>,
     /// A chunk of all channels, for outputs beside the master.
     wide: Box<[f32]>,
@@ -557,8 +557,11 @@ impl Stage {
             rest = others;
             let count = chunk.len() / self.channels;
             let frames = &mut mix[..count];
-            let taken = &mut self.taken[..count];
-            taken.fill(0.);
+            // Of the player that is there now, and of the one that leaves.
+            let taken = self.taken.each_mut().map(|t| &mut t[..count]);
+            let [held, fading] = taken;
+            held.fill(0.);
+            fading.fill(0.);
             let (live, buses) = (&mut live[..count], &mut buses[..count]);
             live.fill([0.; 2]);
             buses.fill([0.; 2]);
@@ -585,19 +588,20 @@ impl Stage {
                 _ => &[],
             };
             match &mut self.now {
-                Some(p) => p.fill(frames, feeds, taken),
+                Some(p) => p.fill(frames, feeds, held),
                 None => frames.fill([0.; 2]),
             }
             if let Some(p) = &mut self.leaving {
                 let old = &mut other[..count];
-                p.fill(old, &[], taken);
+                p.fill(old, &[], fading);
                 for (x, old) in frames.iter_mut().flatten().zip(old.iter().flatten()) {
                     *x += old;
                 }
             }
-            let both = live.iter().zip(buses.iter()).zip(taken.iter());
-            for (x, ((live, bus), taken)) in frames.iter_mut().zip(both) {
-                let own = (1. - taken).clamp(0., 1.);
+            let taken = held.iter().zip(fading.iter());
+            let both = live.iter().zip(buses.iter()).zip(taken.clone());
+            for (x, ((live, bus), (held, fading))) in frames.iter_mut().zip(both) {
+                let own = (1. - held - fading).clamp(0., 1.);
                 x[0] += live[0] + bus[0] * own;
                 x[1] += live[1] + bus[1] * own;
             }
@@ -621,10 +625,16 @@ impl Stage {
                 let wide = &mut wide[from * self.channels..];
                 audio_io::add(wide, self.channels, pick(to), own.iter().copied());
             }
-            // The players hold the rest, as with the buses.
-            for (to, own) in voices.flat_map(|v| v.strips.placed()) {
-                let own = own.iter().zip(taken.iter());
-                let own = own.map(|(x, taken)| x.map(|x| x * (1. - taken).clamp(0., 1.)));
+            // The players hold the rest, as with the buses, but only of outputs that
+            // they have. In a take nothing else may lead to one.
+            for (output, to, own) in voices.flat_map(|v| v.strips.placed()) {
+                let has = [&self.now, &self.leaving].map(|p| p.as_ref().map(|p| p.reaches(output)));
+                let [now, before] = has.map(|has| f32::from(has.unwrap_or(false)));
+                let own = own.iter().zip(taken.clone());
+                let own = own.map(|(x, (held, fading))| {
+                    let rest = 1. - held * now - fading * before;
+                    x.map(|x| x * rest.clamp(0., 1.))
+                });
                 audio_io::add(wide, self.channels, pick(to), own);
             }
             audio_io::send(chunk, wide);
@@ -714,7 +724,7 @@ impl Out {
             line: line.clone(),
             channels,
             first,
-            taken: [0.; CHUNK],
+            taken: [[0.; CHUNK]; 2],
             scratch: Box::new([[[0.; 2]; CHUNK]; 6]),
             wide: vec![0.; channels * CHUNK].into(),
             #[cfg(test)]
