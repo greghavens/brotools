@@ -656,7 +656,7 @@ impl Studio {
         }
         let action = match button {
             Button::Play if !playing => Action::Play,
-            Button::Stop if playing => Action::Play,
+            Button::Stop if self.playback.is_some() || self.aside => Action::Stop,
             Button::ToStart => Action::Seek(0),
             Button::ToEnd => Action::Seek(self.end),
             Button::Save => Action::Save(false),
