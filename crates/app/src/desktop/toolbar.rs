@@ -27,14 +27,16 @@ enum Part {
     Tools,
     Counters,
     Grid,
+    Quantize,
     Transport,
 }
-const PARTS: [(Part, f32); 6] = [
+const PARTS: [(Part, f32); 7] = [
     (Part::Modes, 130.),
     (Part::Zoom, 108.),
     (Part::Tools, 245.),
     (Part::Counters, 334.),
     (Part::Grid, 166.),
+    (Part::Quantize, 44.),
     (Part::Transport, 326.),
 ];
 
@@ -74,6 +76,11 @@ impl Studio {
                 Part::Tools => self.tools(ui, o),
                 Part::Counters => self.counters(ui, o),
                 Part::Grid => self.grids(ui, o),
+                Part::Quantize => {
+                    if self.input_quantize(ui, at(o, 55., 5., 20., 31.)) {
+                        self.open_midi_ops(Some(midi_ops::Page::Input));
+                    }
+                }
                 Part::Transport => self.transport(ui, o, Form::Bar),
             }
             divider(ui, o.x + w - 2., o.y + 4.0..=o.y + HIGH - 4.);
