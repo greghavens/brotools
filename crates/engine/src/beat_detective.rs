@@ -51,6 +51,9 @@ impl Passage {
         let beat = TICKS * 4. / f64::from(meter.unit);
         let bar = beat * f64::from(meter.beats);
         let place = |p: Place| {
+            if f64::from(p.tick) >= beat {
+                return Err("a beat here has fewer ticks");
+            }
             if p.bar == 0 || !(1..=u32::from(meter.beats)).contains(&p.beat) {
                 return Err("bars and beats count from 1, up to those of the meter");
             }
@@ -85,9 +88,11 @@ impl Passage {
             let n = (into / step).floor();
             [n * step, ((n + 1.) * step).min(self.bar)]
         };
-        let all = [near(self.step), near(self.beat)].concat();
+        let ([a, b], [c, d]) = (near(self.step), near(self.beat));
         let far = |line: &f64| (line - into).abs();
-        let line = all.into_iter().min_by(|a, b| far(a).total_cmp(&far(b)));
+        let line = [a, b, c, d]
+            .into_iter()
+            .min_by(|a, b| far(a).total_cmp(&far(b)));
         let line = line.unwrap_or(0.);
         let whole = |of: f64| {
             let rest = line % of;
@@ -164,7 +169,8 @@ pub fn beat_cuts(
 ) -> BTreeMap<u64, Option<u64>> {
     let mut out = BTreeMap::from([(range.start, None), (range.end, None)]);
     let mut last = None;
-    for at in beats.into_iter().filter(|at| range.contains(at)) {
+    let beats = beats.into_iter().filter(|at| range.contains(at));
+    for at in beats.collect::<BTreeSet<_>>() {
         let room = last.map_or(at - range.start, |l| (at - l) / 2);
         let cut = at - pad.min(room);
         out.insert(cut, (cut < at).then_some(at));
@@ -207,9 +213,9 @@ impl Track {
     }
 }
 impl Session {
-    /// Cut these tracks at the same places, which `beat_cuts` gives. A clip that
-    /// begins ahead of its beat gets that as its sync point, unless it is in a
-    /// clip group.
+    /// Cut these tracks at the same places, which `beat_cuts` gives. The clip
+    /// that a beat with a cut ahead of it plays in gets it as its sync point,
+    /// unless it is in a clip group.
     pub fn separate_beats(
         &mut self,
         tracks: &BTreeSet<usize>,
@@ -222,12 +228,13 @@ impl Session {
             doc.separate_at(&own.iter().map(|&t| (t, places.clone())).collect())?;
             for &t in &own {
                 for clip in &mut doc.tracks[t].clips {
-                    let Some(&Some(beat)) = cuts.get(&clip.start) else {
+                    // The clip can also have begun between the cut and the beat.
+                    let last = cuts.range(..=clip.start).next_back();
+                    let Some(beat) = last.and_then(|c| *c.1).filter(|b| clip.holds(*b)) else {
                         continue;
                     };
                     let sync = clip.offset + (beat - clip.start);
-                    let new = clip.props.groups.is_empty() && clip.props.sync != Some(sync);
-                    if new && clip.holds(beat) {
+                    if clip.props.groups.is_empty() && clip.props.sync != Some(sync) {
                         clip.editable()?;
                         clip.props.sync = Some(sync);
                     }
@@ -304,6 +311,16 @@ mod tests {
         assert!(new(place(0, 1), place(1, 4), 16).is_err());
         assert!(new(place(1, 5), place(3, 1), 16).is_err());
         assert!(new(place(1, 1), place(3, 1), 12).is_err());
+        // An eighth note has 480 ticks.
+        let late = Place {
+            tick: 480,
+            ..place(1, 1)
+        };
+        for (unit, fits) in [(4, true), (8, false)] {
+            let ends = [late, place(2, 1)];
+            let own = Passage::new(0..100, ends, Meter { beats: 4, unit }, 16, false);
+            assert_eq!(own.is_ok(), fits);
+        }
         let meter = Meter { beats: 4, unit: 4 };
         let ends = [place(1, 1), place(2, 1)];
         assert!(Passage::new(5..5, ends, meter, 16, false).is_err());
@@ -353,6 +370,11 @@ mod tests {
             (9_990, None),
         ];
         assert_eq!(cuts, BTreeMap::from(all));
+        // In any order.
+        assert_eq!(
+            cuts,
+            beat_cuts([9_900, 6_000, 1_000, 5_000, 6_000], &(990..9_990), 960)
+        );
         let cuts = beat_cuts([1_000, 5_000, 20_000], &(1_000..9_990), 0);
         assert_eq!(
             cuts,
