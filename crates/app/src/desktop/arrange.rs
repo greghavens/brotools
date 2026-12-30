@@ -161,7 +161,7 @@ impl<T: Copy + PartialEq> Arrangement<T> {
             let place = places.list.iter().find(|p| p.0 == hold.group)?.1;
             (!hold.moves).then(|| area.min + place.min.to_vec2() + hold.own)
         };
-        let events = ui.input(|i| i.events.clone());
+        let events = tools::drag_events(ui.ctx());
         let mut changed = false;
         for event in events {
             match event {

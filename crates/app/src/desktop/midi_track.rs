@@ -247,8 +247,7 @@ impl Studio {
     /// Keys that mean chosen notes and not clips. Returns whether one did.
     pub(super) fn edit_window_notes(&mut self, ctx: &egui::Context) -> bool {
         // A drag comes first, whatever else is chosen.
-        let up = |i: &egui::InputState| i.key_pressed(egui::Key::Escape);
-        if self.editors.edit.dragging() && ctx.input(up) {
+        if self.editors.edit.dragging() && tools::escaped(ctx) {
             return self.editors.edit.cancel();
         }
         // Before the first frame of a new session nothing is drawn of it yet.
@@ -264,7 +263,7 @@ impl Studio {
         if hand.chosen.is_empty() && hand.span.is_none() {
             return false;
         }
-        if ctx.input(up) {
+        if tools::escaped(ctx) {
             if ctx.input(tools::held) {
                 // Another drag is given up.
                 return false;
