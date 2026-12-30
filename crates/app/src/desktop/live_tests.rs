@@ -5290,3 +5290,65 @@ fn home_ends_a_take_and_a_wait() -> Result<()> {
     assert_eq!(desk.studio.cursor, 0);
     Ok(())
 }
+#[test]
+fn the_keypad_ends_a_take_and_changes_nothing_else_in_it() -> Result<()> {
+    for apart in [false, true] {
+        for name in ['0', '3'] {
+            let mut desk = Desk::new()?;
+            desk.studio.keypad.choices.apart = apart;
+            desk.arm(&[1]);
+            desk.record()?;
+            desk.step(20);
+            let ctx = egui::Context::default();
+            let mut time = 1.;
+            let mut press = |desk: &mut Desk, name| {
+                time += 0.1;
+                let keys = vec![keypad::tests::key(name)];
+                keypad::tests::frame(&ctx, &mut desk.studio, time, keys);
+            };
+            for idle in ['1', '2', '4', '5', '6', '.', '1', '.'] {
+                press(&mut desk, idle);
+                let live = desk.studio.tape.live.as_ref();
+                assert!(live.is_some_and(|l| l.stopping.is_none()), "{idle}");
+                assert!(desk.studio.tape.mode == Mode::Normal, "{idle}");
+            }
+            if apart {
+                press(&mut desk, 'E');
+                let live = desk.studio.tape.live.as_ref();
+                assert!(live.is_some_and(|l| l.stopping.is_none()));
+            }
+            press(&mut desk, name);
+            let live = desk.studio.tape.live.as_ref();
+            assert!(live.is_none_or(|l| l.stopping.is_some()), "{name} {apart}");
+            desk.land();
+            assert_eq!(desk.studio.doc.as_ref().unwrap().tracks[1].clips.len(), 1);
+        }
+    }
+    Ok(())
+}
+#[test]
+fn three_on_the_keypad_punches_in_and_out() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.studio.tape.mode = Mode::Quick;
+    desk.arm(&[1]);
+    let ctx = egui::Context::default();
+    let mut time = 1.;
+    let mut press = |desk: &mut Desk, name| {
+        time += 0.1;
+        let keys = vec![keypad::tests::key(name)];
+        keypad::tests::frame(&ctx, &mut desk.studio, time, keys);
+    };
+    desk.rig = Rig::new(4, RATE, 256);
+    press(&mut desk, '0');
+    desk.step(20);
+    for on in [true, false] {
+        press(&mut desk, '3');
+        let live = desk.studio.tape.live.as_ref();
+        assert_eq!(live.map(Live::button), Some(on));
+        desk.step(20);
+    }
+    press(&mut desk, '0');
+    desk.land();
+    assert_eq!(desk.studio.doc.as_ref().unwrap().tracks[1].clips.len(), 1);
+    Ok(())
+}
