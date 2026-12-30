@@ -630,16 +630,24 @@ impl Studio {
                     if bar {
                         winds.push((place, forward));
                     }
+                    let name = press.id.with("winds to");
+                    if !long {
+                        ui.data_mut(|d| d.remove::<u64>(name));
+                    }
                     if presses > 0 {
                         let to = (0..presses).fold(self.cursor, |at, _| self.nudged(at, forward));
                         act = Some(Action::Seek(to));
                     } else if long {
                         // Ten times the normal speed for as long as it is held.
                         let step = (spent * 10. * f64::from(rate)) as u64;
-                        act = Some(Action::Seek(match forward {
-                            true => self.cursor + step,
-                            false => self.cursor.saturating_sub(step),
-                        }));
+                        // From where it was itself: the cursor may play on.
+                        let at = ui.data(|d| d.get_temp(name)).unwrap_or(self.cursor);
+                        let to = match forward {
+                            true => (at + step).min(self.end),
+                            false => at.saturating_sub(step),
+                        };
+                        ui.data_mut(|d| d.insert_temp(name, to));
+                        act = Some(Action::Seek(to));
                     }
                     if held {
                         ui.ctx().request_repaint();
