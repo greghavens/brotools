@@ -1628,6 +1628,41 @@ fn a_pause_outlives_a_session_without_anything_in_it() -> Result<()> {
     Ok(())
 }
 #[test]
+fn another_buffer_or_output_plays_no_pre_roll_again() -> Result<()> {
+    for fails in [false, true] {
+        for lost in [false, true] {
+            let mut room = Room::new()?;
+            rolled(&mut room, 9000..14_000, [4000, 0]);
+            room.play()?;
+            room.step(26);
+            room.studio.run(Action::Pause)?;
+            let there = room.studio.cursor;
+            assert!(there > 9500 && there < 13_000, "{there}");
+            if lost {
+                room.studio.ears.out.as_ref().unwrap().1.unplug();
+                room.step(1);
+                let told = &room.studio.transport_status;
+                assert_eq!(told, "Output stream error");
+                assert!(room.studio.playback.is_none() && room.studio.aside);
+            } else {
+                room.studio.io.block = Some(512);
+            }
+            if fails {
+                let good = refuse(&mut room);
+                assert!(room.studio.run(Action::Pause).is_err());
+                room.studio.ears.ports = good;
+            }
+            room.studio.run(Action::Pause)?;
+            let from = room.studio.playback.as_ref().unwrap().ctrl.cursor();
+            assert_eq!(from, there, "{fails} {lost}");
+            room.step(60);
+            assert_eq!(room.studio.transport_status, "End of selection");
+            assert_eq!(room.studio.cursor, 9000);
+        }
+    }
+    Ok(())
+}
+#[test]
 fn a_location_keeps_a_pause() -> Result<()> {
     let mut room = begun(false, 5000)?;
     room.studio.run(Action::Pause)?;
