@@ -214,6 +214,8 @@ pub(super) struct Ears {
     told: BTreeSet<usize>,
     /// The last session and what was said about outputs that its device lacks.
     silent: Option<(std::path::PathBuf, String)>,
+    /// That, until the window shows it.
+    untold: String,
     /// Tracks whose recordings are silent for their inputs.
     only: BTreeSet<usize>,
     #[cfg(test)]
@@ -229,6 +231,7 @@ impl Ears {
         self.close();
         (self.out, self.sound, self.unmade) = (None, None, None);
         self.silent = None;
+        self.untold.clear();
         self.past.clear();
     }
     /// Whether the input and then the output has failed.
@@ -634,11 +637,21 @@ impl Studio {
         let lost = lost.collect::<Vec<_>>().join(" · ");
         let told = (self.path.clone(), lost);
         if self.ears.silent.as_ref() != Some(&told) {
-            if !told.1.is_empty() {
-                self.status = format!("Error · {}", told.1);
-            }
+            self.ears.untold.clone_from(&told.1);
             self.ears.silent = Some(told);
         }
+    }
+    /// Shows that beside an error of the same moment. Call right before the window
+    /// is drawn, so that nothing takes its place unseen.
+    pub(super) fn tell_silent_outputs(&mut self) {
+        let new = std::mem::take(&mut self.ears.untold);
+        if new.is_empty() {
+            return;
+        }
+        self.status = match self.status.starts_with("Error") {
+            true => format!("{} · {new}", self.status),
+            false => format!("Error · {new}"),
+        };
     }
     /// Whether the open input can go on for these tracks. It need not open anew
     /// for tracks that came or moved, only for channels it could reach.
