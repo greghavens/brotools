@@ -1097,7 +1097,13 @@ pub(super) fn save(
     type Written = (Vec<u8>, Session, Vec<save::Lost>, Option<save::Stuck>);
     // What the user did to clips that can have a gain shows only before anything
     // is taken apart, rounded or left out.
-    let (doubtful, locked) = gain::touched(&user, &whole, now, &before.session, &shelf.held);
+    let (doubtful, locked) = gain::touched(
+        &user,
+        &whole,
+        now,
+        (&before.session, &before.lanes),
+        &shelf.held,
+    );
     let none = BTreeSet::new();
     let write = |now: &Session, order: &Order, first: bool| -> Result<Written> {
         // Later the tracks in question have their last saved clips.
