@@ -74,7 +74,7 @@ pub enum Pitch {
 
 /// Notes that begin within this many counter ticks make a chord.
 const CHORD: u64 = 32;
-const PEDAL: u8 = 64;
+pub(super) const PEDAL: u8 = 64;
 const NONE: &str = "select notes first";
 const UNMATCHED: &str = "choose MIDI notes that begin and end";
 
