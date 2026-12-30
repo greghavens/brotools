@@ -1066,16 +1066,22 @@ fn mute_moves_that_change_places_between_sends_are_named() {
 #[test]
 fn a_mute_that_never_changes_keeps_the_button_for_inputs() {
     // The later point at one place counts, and the button is open.
-    let feed = Feed {
+    let turned = Feed {
         mutes: &[(0, 0), (0, 1)],
         ..PLAIN_FEED
     };
-    let mut desk = Desk::new(&sources(vec![feed], vec![PLAIN_FEED]));
+    let mut desk = Desk::new(&sources(vec![turned], vec![PLAIN_FEED]));
     let mono = desk.track("Mono");
     assert!(!mono.mute);
     let points = mono.mute_points.iter().map(|p| (p.frame, p.mute));
     assert_eq!(points.collect::<Vec<_>>(), [(0, true)]);
     assert!(desk.save().1.is_empty());
+    // The button is kept by itself, and the lane as it was.
+    desk.track("Mono").mute = true;
+    let (raw, again) = desk.kept();
+    let mono = feed(&raw, "Mono");
+    assert!(mono.mute && mono.mutes.points == at(&[(0, 0), (0, 1)]));
+    assert!(find(&again, "Mono").mute);
     // A lane that rests has no room for a button of its own.
     let mut desk = Desk::new(&sources(vec![SWITCHED], vec![PLAIN_FEED]));
     let point = MutePoint {
