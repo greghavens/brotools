@@ -344,11 +344,10 @@ pub(super) fn rewrite(
     let changes = Changes::between(lanes, before, &tracks);
     let units = changes.units();
     let mut new = changes.recordings(&units, before);
-    let known = recordings::Known::default();
     let attempt = |units: &[Unit], new: &BTreeMap<PathBuf, New>| -> Result<Round> {
         let mut trial = tree.clone();
         let room = trial.room().unwrap_or(0);
-        let (added, files) = recordings::add(&mut trial, doc, new, shelf, room, &known);
+        let (added, files) = recordings::add(&mut trial, doc, new, shelf, room);
         // The new rows count like those that were there.
         let longer = match added.is_empty() {
             true => None,
@@ -356,7 +355,8 @@ pub(super) fn rewrite(
         };
         let doc = longer.as_ref().unwrap_or(doc);
         let from = (lanes, before);
-        let mut written = clips::relay(&mut trial, doc, from, clock, &changes, units, &added)?;
+        let files_of = (&added, &shelf.held);
+        let mut written = clips::relay(&mut trial, doc, from, clock, &changes, units, files_of)?;
         written.short |= files.iter().any(|f| f.1 == recordings::LARGE);
         Ok(Round {
             tree: trial,
@@ -505,6 +505,8 @@ fn stranded(before: &Session, now: &Session, reached: &BTreeSet<u64>) -> Vec<Los
     out
 }
 
+/// Recordings that clips with a gain show. See `gain::held`.
+type Held = BTreeSet<PathBuf>;
 /// Clips by what they sound like, in the order they play.
 fn heard(clips: &[Clip]) -> Vec<(u64, u64, Option<Heard>, &Clip)> {
     let mut out = clips
@@ -514,7 +516,7 @@ fn heard(clips: &[Clip]) -> Vec<(u64, u64, Option<Heard>, &Clip)> {
     out.sort_by_key(|c| (c.0, c.1));
     out
 }
-fn same_clips(a: &[Clip], b: &[Clip]) -> bool {
+fn same_clips(a: &[Clip], b: &[Clip], held: &Held) -> bool {
     // A file can be swapped for another recording under the same name.
     let source = |a: &Clip, b: &Clip| {
         let known = |a: Option<&str>, b| a.is_none() || a == b;
@@ -523,12 +525,18 @@ fn same_clips(a: &[Clip], b: &[Clip]) -> bool {
                 .zip(b.files())
                 .all(|(a, b)| a.0 == b.0 && known(a.1, b.1))
     };
+    // No clip says which gain it has, so one with another history can sound
+    // different.
+    let other = |a: &Clip, b: &Clip| {
+        let mut b = b.clone();
+        b.sha256.clone_from(&a.sha256);
+        held.contains(&a.media) && *a != b
+    };
     a == b
         || a.len() == b.len()
-            && heard(a)
-                .iter()
-                .zip(heard(b))
-                .all(|(a, b)| a.3 == b.3 || source(a.3, b.3) && a.2.is_some() && a.2 == b.2)
+            && heard(a).iter().zip(heard(b)).all(|(a, b)| {
+                a.3 == b.3 || source(a.3, b.3) && !other(a.3, b.3) && a.2.is_some() && a.2 == b.2
+            })
 }
 
 /// An edit that a reopened session does not show.
@@ -754,6 +762,7 @@ pub(super) fn settle(
     written: &Session,
     before: &Session,
     refused: &[Lost],
+    held: &Held,
 ) {
     let tracks = Tracks::of(written);
     for track in &mut reopened.tracks {
@@ -765,6 +774,7 @@ pub(super) fn settle(
             from,
             track,
             track.origin.and_then(|o| find(&before.tracks, o)),
+            held,
         );
         let not = |what| refused.iter().any(|r| r.meets(&Lost::of(&stored, what)));
         if not("volume automation") || not("fader") {
@@ -786,7 +796,12 @@ pub(super) fn with_refused(mut lost: Vec<Lost>, refused: &[Lost]) -> Vec<Lost> {
 }
 
 /// Edits that a reopened session does not show.
-pub(super) fn unwritten(now: &Session, reopened: &Session, before: &Session) -> Vec<Lost> {
+pub(super) fn unwritten(
+    now: &Session,
+    reopened: &Session,
+    before: &Session,
+    held: &Held,
+) -> Vec<Lost> {
     let mut out = Vec::new();
     if now.sample_rate != reopened.sample_rate {
         out.push("Sample rate".into());
@@ -842,7 +857,7 @@ pub(super) fn unwritten(now: &Session, reopened: &Session, before: &Session) -> 
         left.remove(&twin);
         sorted &= last.replace(twin).is_none_or(|l| l < twin);
         let was = a.origin.and_then(|o| find(&before.tracks, o));
-        differences(a, &reopened.tracks[twin], was, &mut out);
+        differences(a, &reopened.tracks[twin], (was, held), &mut out);
     }
     if !sorted {
         out.push("Track order".into());
@@ -886,7 +901,7 @@ fn unmarked(midi: &MidiTrack) -> MidiTrack {
     midi
 }
 /// Gives `b` the values of `a` that the original format cannot tell apart.
-fn align(a: &Track, b: &mut Track, was: Option<&Track>) {
+fn align(a: &Track, b: &mut Track, was: Option<&Track>, held: &Held) {
     // The original format is coarser than ours. Half a step is no loss.
     if tenths(a.gain).is_some_and(|g| tenths(b.gain) == Some(g)) {
         b.gain = a.gain;
@@ -912,7 +927,11 @@ fn align(a: &Track, b: &mut Track, was: Option<&Track>) {
     {
         (b.pan, b.pan_points) = (a.pan, a.pan_points.clone());
     }
-    if same_clips(&clips::uncolored(&a.clips), &clips::uncolored(&b.clips)) {
+    if same_clips(
+        &clips::uncolored(&a.clips),
+        &clips::uncolored(&b.clips),
+        held,
+    ) {
         // The file has no place for the colors, so they are not taken along.
         let kept = b.clips.iter().map(|c| (c.props.color, c.props.moved));
         let kept = kept.collect::<Vec<_>>();
@@ -937,7 +956,7 @@ fn align(a: &Track, b: &mut Track, was: Option<&Track>) {
         }
     }
 }
-fn differences(a: &Track, b: &Track, was: Option<&Track>, out: &mut Vec<Lost>) {
+fn differences(a: &Track, b: &Track, (was, held): (Option<&Track>, &Held), out: &mut Vec<Lost>) {
     // Whatever a track has is compared below. This stops the build when it gets
     // something new, which would be lost without a word.
     let Track {
@@ -972,7 +991,7 @@ fn differences(a: &Track, b: &Track, was: Option<&Track>, out: &mut Vec<Lost>) {
     // Tracks made up on opening have no place in the file, so nothing of them is
     // rounded there.
     if a.origin.is_some() {
-        align(a, &mut b, was);
+        align(a, &mut b, was, held);
     }
     for (what, same) in [
         ("name", a.name == b.name),
