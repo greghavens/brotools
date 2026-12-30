@@ -826,6 +826,7 @@ fn oversized_models_and_sessions_take_no_recording() {
         held: Default::default(),
         known: Default::default(),
         limited: Default::default(),
+        folded: false,
     };
     let doc = Document::decode(&song.raw).unwrap();
     let fresh = || tree::Document::read(&song.raw).unwrap();
@@ -897,6 +898,7 @@ fn a_record_that_is_not_about_its_file_is_no_model() {
             held: Default::default(),
             known: Default::default(),
             limited: Default::default(),
+            folded: false,
         };
         let doc = Document::decode(&raw).unwrap();
         let mut tree = tree::Document::read(&raw).unwrap();
