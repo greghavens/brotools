@@ -81,11 +81,14 @@ impl Click {
 }
 /// Without its click, if `off`.
 fn quiet(insert: &Insert, off: bool) -> Cow<'_, Insert> {
-    if !off || insert.bypass || insert.role() != Some(Role::Beats) {
+    let moves = insert.moves.contains_key(brotools_engine::plugins::BYPASS);
+    if !off || insert.bypass && !moves || insert.role() != Some(Role::Beats) {
         return Cow::Borrowed(insert);
     }
     let mut insert = insert.clone();
     insert.bypass = true;
+    // Its automation would open it again.
+    insert.moves.remove(brotools_engine::plugins::BYPASS);
     Cow::Owned(insert)
 }
 /// Inserts at the top whose sound is frozen.
@@ -122,6 +125,13 @@ fn counting(doc: &Session, bars: &Bars, at: u64, frames: u64) -> Option<Session>
         track.inserts.drain(..held(track));
         track.frozen = None;
     }
+    // It counts by a clock of its own, so what moves waits where it will begin.
+    for i in 0..doc.tracks.len() {
+        if doc.tracks[i].has_moving_plugins() {
+            let all = &mut live.to_mut().tracks[i].inserts;
+            all.iter_mut().for_each(|insert| insert.settle(at));
+        }
+    }
     let mut own = live.stripped(&tracks).0;
     own.song = Some(Box::new(Song {
         start: 0,
@@ -144,6 +154,8 @@ fn counting(doc: &Session, bars: &Bars, at: u64, frames: u64) -> Option<Session>
 pub(super) struct Counted {
     pub beats: u64,
     pub frames: u64,
+    /// Where the session goes on behind it.
+    at: u64,
     /// The strips it plays through, and how many frozen inserts each left out.
     strips: Vec<(Track, usize)>,
     /// Where those went in the session.
@@ -171,9 +183,12 @@ impl Counted {
             for (n, (insert, live)) in strip.inserts.iter().zip(live).enumerate() {
                 let Some(live) = live else { continue };
                 let now = self.trail.insert(i, held + n);
-                let now = now.and_then(|(t, n)| doc.tracks.get(t)?.inserts.get(n));
+                let now = now.and_then(|(t, n)| {
+                    let track = doc.tracks.get(t)?;
+                    Some(track.insert_at(track.inserts.get(n)?, self.at))
+                });
                 match now {
-                    Some(now) => live.update(&click.counted(now)),
+                    Some(now) => live.update(&click.counted(&now)),
                     None => live.update(&Insert {
                         bypass: true,
                         ..insert.clone()
@@ -199,6 +214,7 @@ impl Studio {
         self.counted = Counted {
             beats,
             frames,
+            at,
             trail: plugins::Trail::new(doc),
             strips: vec![],
         };
@@ -242,4 +258,39 @@ pub(super) fn form(click: &mut Click, ui: &mut egui::Ui) {
         ui.add_enabled(false, egui::Button::new("None"))
             .on_disabled_hover_text("Clicks come from the Bro Click plug-in on a click track");
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brotools_engine::{GainPoint, plugins::spec};
+
+    #[test]
+    fn a_count_off_sounds_as_the_click_does_where_playback_begins() -> Result<()> {
+        let mut room = hear::tests::Room::new()?;
+        let mut all = spec("click").unwrap().params.iter();
+        let output = all.find(|p| p.id == "output").unwrap();
+        let point = |(frame, value)| GainPoint {
+            frame,
+            gain: output.spot(value),
+            step: false,
+        };
+        let mut click = Insert::new("click");
+        let points = [(0, -40.), (8_000, 0.)].map(point);
+        click.moves.insert("output".into(), points.to_vec().into());
+        let mut doc = room.studio.doc.clone().unwrap();
+        doc.tracks[0].inserts = vec![click];
+        room.studio.count.on = true;
+        room.studio.doc = Some(doc.clone());
+        let made = room.studio.count_in(&doc, 4_000);
+        let player = made.player.ok_or("no count-off")?;
+        let own = &room.studio.counted.strips[0].0.inserts[0];
+        assert!((own.value(output) + 20.).abs() < 0.01 && !own.is_ridden());
+        // A control that is turned meanwhile leaves it there.
+        room.studio
+            .counted
+            .wire(&doc, &room.studio.click, &player.controls());
+        assert!(player.controls()[0][0].is_some());
+        Ok(())
+    }
 }
