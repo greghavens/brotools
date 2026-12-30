@@ -532,8 +532,10 @@ fn clock(frame: u64, hz: u32) -> String {
     )
 }
 /// A mono strip has one position. A stereo strip places each side.
-/// Automation takes over the dials while it is there.
-fn pan_dials(ui: &mut egui::Ui, pan: &mut brotools_engine::Pan, moving: bool) {
+/// Automation takes over the dials while it is there. Returns whether a hand is
+/// on one.
+fn pan_dials(ui: &mut egui::Ui, pan: &mut brotools_engine::Pan, moving: bool) -> bool {
+    let mut held = false;
     ui.horizontal(|ui| {
         if moving {
             ui.disable();
@@ -554,16 +556,17 @@ fn pan_dials(ui: &mut egui::Ui, pan: &mut brotools_engine::Pan, moving: bool) {
                     _ => text.parse().ok(),
                 }
             };
-            ui.add(
+            let dial = ui.add(
                 egui::DragValue::new(&mut value)
                     .range(-100..=100)
                     .clamp_existing_to_range(false)
                     .custom_formatter(shown)
                     .custom_parser(read),
-            )
-            .on_hover_text(name)
-            .changed()
-            .then(|| *at = value as f32 / 100.);
+            );
+            held |= dial.dragged() || dial.is_pointer_button_down_on();
+            if dial.on_hover_text(name).changed() {
+                *at = value as f32 / 100.;
+            }
         };
         dial(
             &mut pan.left,
@@ -578,6 +581,7 @@ fn pan_dials(ui: &mut egui::Ui, pan: &mut brotools_engine::Pan, moving: bool) {
         }
         ui.label(if moving { "Pan •" } else { "Pan" });
     });
+    held
 }
 
 impl Studio {
