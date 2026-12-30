@@ -186,6 +186,8 @@ thread_local! {
     static TAKEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     /// Runs right after the next seek.
     static SOUGHT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    /// Runs once a frame of the window has the cursor.
+    static LOOKED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 /// The desktop is in the middle of publishing a seek.
 #[derive(Clone, Copy, Debug, PartialEq)]
