@@ -515,7 +515,7 @@ fn the_window_menu_opens_beside_its_button() {
     };
     let place = find(&shown, "Selection Display").expect("the menu is open");
     rig.click(place);
-    assert!(rig.ed.selection);
+    assert!(rig.studio.toolbars.midi.shows(Part::Selection));
     let place = find(&shown, "Track List").unwrap();
     rig.click(place);
     assert!(!rig.ed.list);
@@ -1841,4 +1841,50 @@ fn escape_in_the_window_belongs_to_what_the_mouse_holds() {
     assert_eq!(rig.ed.hand.turn, turn);
     rig.frame(vec![escape()]);
     assert!(rig.ed.hand.chosen.is_empty());
+}
+
+#[test]
+fn a_group_of_the_toolbar_moves_in_every_window() {
+    let mut rig = Rig::new(&[note(60, 0, 960)]);
+    rig.click(rig.at(480, 60));
+    let chosen = rig.ed.hand.chosen.clone();
+    assert_eq!(chosen.len(), 1);
+    let order = |studio: &Studio| {
+        let places = places(&studio.toolbars.midi, 9000., true);
+        places.list.iter().map(|p| p.0).collect::<Vec<_>>()
+    };
+    // The solo button is in the first group, and the grid lies in the second row.
+    let solo = pos2(52., 19.);
+    rig.drag(solo, pos2(130., 19.));
+    assert_eq!(order(&rig.studio), [0, 1, 2, 3, 4, 5]);
+    rig.mods = Modifiers::COMMAND;
+    // Escape gives the move up, and leaves alone what is chosen.
+    rig.frame(vec![Event::PointerMoved(solo)]);
+    rig.button(solo, true);
+    rig.frame(vec![Event::PointerMoved(pos2(300., 19.))]);
+    rig.key(Key::Escape, Modifiers::COMMAND);
+    rig.button(pos2(300., 19.), false);
+    rig.frame(vec![]);
+    assert_eq!(order(&rig.studio), [0, 1, 2, 3, 4, 5]);
+    assert_eq!(rig.ed.hand.chosen, chosen);
+    rig.mods = Modifiers::COMMAND;
+    rig.drag(solo, pos2(150., 19.));
+    rig.mods = Modifiers::NONE;
+    assert_eq!(order(&rig.studio), [1, 0, 2, 3, 4, 5]);
+    assert!(!rig.studio.solo.any());
+    assert_eq!(rig.ed.hand.chosen, chosen);
+    // In its new place the button works.
+    rig.click(solo + vec2(46., 0.));
+    assert!(rig.studio.solo.any());
+    // Another window has the same order, and its menu does not undo the move.
+    rig.ed = Editor::new(7, 0);
+    rig.frame(vec![]);
+    rig.click(pos2(1130. - 12., 18.));
+    let shown = rig.frame(vec![]).shapes;
+    let entry = shown.iter().find_map(|s| match &s.shape {
+        egui::Shape::Text(t) if t.galley.text() == "Selection Display" => Some(t.pos),
+        _ => None,
+    });
+    rig.click(entry.expect("the menu is open") + vec2(4., 6.));
+    assert_eq!(order(&rig.studio), [1, 0, 2, 3, 4, 5, 6]);
 }
