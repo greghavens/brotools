@@ -58,6 +58,8 @@ pub(super) struct Sight<'a> {
     pub tool: tools::Tool,
     /// A take is running.
     pub records: bool,
+    /// Double-Click Selects Automation Breakpoints.
+    pub by_points: bool,
     /// To the grid, by the keys of the mouse and not those held later.
     pub snap: &'a dyn Fn(u64, egui::Modifiers) -> u64,
     pub riding: &'a riding::Riding,
@@ -78,8 +80,15 @@ pub(super) struct Lanes {
     sums: riding::Sums,
     /// What the mouse holds in one of them.
     pub hand: Option<Hand>,
+    /// The track and the lane in which the selection was made.
+    pub chosen: Option<(usize, u64)>,
 }
 impl Lanes {
+    /// What this lane shows, if it is there.
+    pub fn what(&self, i: usize, id: u64) -> Option<What> {
+        let mut all = self.shown(i).iter();
+        all.find(|l| l.id == id).map(|l| l.what)
+    }
     /// The lanes that a track shows.
     fn shown(&self, i: usize) -> &[Lane] {
         let own = self.own.get(&i).filter(|own| own.open);
@@ -100,11 +109,15 @@ impl Lanes {
     }
     pub fn clear(&mut self) {
         self.hand = None;
+        self.chosen = None;
         self.own.clear();
     }
     /// The tracks have moved to other places, or are gone, and so have sends.
     pub fn follow(&mut self, old: &Session, new: &Session, places: &[Option<usize>]) {
         self.hand = None;
+        self.chosen = self
+            .chosen
+            .and_then(|(i, id)| Some((places.get(i).copied().flatten()?, id)));
         let all = std::mem::take(&mut self.own).into_iter();
         let place = |(i, mut own): (usize, Own)| {
             let to = places.get(i).copied().flatten()?;
@@ -535,10 +548,19 @@ impl Studio {
                     self.status = format!("Error · {e}");
                 }
             }
-            Ask::Select(at) => {
+            Ask::Select(lane, at) => {
                 self.choose_lane(i);
+                self.auto_lanes.chosen = Some((i, lane));
                 self.span = Some(tools::Span::new(i, at));
                 self.drag = Some(tools::Drag::Select);
+            }
+            Ask::Between(lane, from, to) => {
+                self.choose_lane(i);
+                let range = from..to.unwrap_or(self.end).max(from);
+                if let Err(e) = self.mark(tools::Span::over(i..=i, &range)) {
+                    self.status = format!("Error · {e}");
+                }
+                self.auto_lanes.chosen = Some((i, lane));
             }
             Ask::Say(why) => self.status = why,
             // The window does these, as on a track.
@@ -552,6 +574,7 @@ impl Studio {
         self.editors.edit.let_go();
         self.selection = None;
         self.span = None;
+        self.auto_lanes.chosen = None;
     }
     pub(super) fn do_lanes(&mut self, i: usize, act: Do) {
         let drawn = self.span.as_ref().map(tools::Span::range);

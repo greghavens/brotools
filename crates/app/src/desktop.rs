@@ -2818,6 +2818,7 @@ impl Studio {
             {
                 self.editors.picks += 1;
                 self.selection = None;
+                self.auto_lanes.chosen = None;
                 self.span = Some(tools::Span::new(0, pointer_frame(from.x)));
                 self.drag = Some(tools::Drag::Select);
             }
@@ -2852,6 +2853,7 @@ impl Studio {
             drawn: preview.as_ref().unwrap_or(doc),
             tool: self.tool,
             records: self.tape.live.is_some(),
+            by_points: !self.preferences.whole_clips,
             snap: &snap_with,
             riding: &self.riding,
             cursor: self.cursor,
@@ -3061,6 +3063,7 @@ impl Studio {
                         self.paste_target = Some(i);
                         self.board.pick(i);
                         self.editors.edit.let_go();
+                        self.auto_lanes.chosen = None;
                         self.selection = hit.map(|h| (i, h.0));
                         self.span = None;
                     }
@@ -3101,6 +3104,7 @@ impl Studio {
                         self.paste_target = Some(i);
                         self.board.pick(i);
                         self.editors.edit.let_go();
+                        self.auto_lanes.chosen = None;
                         self.span = None;
                         self.selection = hit.map(|h| (i, h.0));
                         action = Some(Action::Seek(pointer_frame(at.x)));

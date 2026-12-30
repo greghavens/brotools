@@ -43,8 +43,10 @@ enum Kind {
 pub(super) enum Ask {
     Hold(Hand),
     Done(Hand),
-    /// Begins a selection here.
-    Select(u64),
+    /// Begins a selection in this lane here.
+    Select(u64, u64),
+    /// From one point to the next one, or to the end of the session.
+    Between(u64, u64, Option<u64>),
     Seek(u64),
     Zoom(u64, f32),
     Say(String),
@@ -265,8 +267,14 @@ pub(super) fn show(
             return Some(Ask::Zoom(frame, if held.alt { 0.5 } else { 2. }));
         }
         Zone::Zoom | Zone::Nothing => return None,
+        Zone::Select if touch.double_clicked() => {
+            return Some(match between(sight, i, trace, frame) {
+                Some((from, to)) => Ask::Between(id, from, to),
+                None => Ask::Seek((sight.snap)(frame, held)),
+            });
+        }
         Zone::Select if clicked => return Some(Ask::Seek((sight.snap)(frame, held))),
-        Zone::Select => return Some(Ask::Select((sight.snap)(frame, held))),
+        Zone::Select => return Some(Ask::Select(id, (sight.snap)(frame, held))),
         Zone::Trim if clicked => return None,
         _ => {}
     }
@@ -360,14 +368,37 @@ fn pulled(ui: &egui::Ui, lane: Rect, sight: &Sight, mut hand: Hand) -> Option<As
     }
     Some(Ask::Hold(hand))
 }
+/// What a double-click selects: from the point before the mouse to the next one,
+/// or the clip under it.
+fn between(sight: &Sight, i: usize, trace: &Trace, at: u64) -> Option<(u64, Option<u64>)> {
+    // A point right at the mouse begins what comes behind it.
+    let next = trace.before(at.saturating_add(1));
+    let last = trace.before(u64::MAX);
+    if sight.by_points && last > 0 {
+        let from = next.checked_sub(1).map_or(0, |n| trace.point(n).0);
+        return Some((from, (next < last).then(|| trace.point(next).0)));
+    }
+    let clips = &sight.doc.tracks[i].clips;
+    let span = clips[edits::top(clips, at)?].span();
+    Some((span.start, Some(span.end)))
+}
 fn refusal(sight: &Sight, i: usize, what: What) -> Option<&'static str> {
-    if sight.records {
+    refused(sight.doc, sight.riding, sight.records, i, what)
+}
+fn refused(
+    doc: &Session,
+    riding: &riding::Riding,
+    records: bool,
+    i: usize,
+    what: What,
+) -> Option<&'static str> {
+    if records {
         return Some(live::BUSY);
     }
-    if sight.doc.tracks[i].frozen.is_some() {
+    if doc.tracks[i].frozen.is_some() {
         return Some("Unfreeze the track to edit its automation");
     }
-    is_taken(sight.doc, sight.riding, i, what).then_some(TAKEN)
+    is_taken(doc, riding, i, what).then_some(TAKEN)
 }
 /// A fader or knob writes this control, here or on a track that goes along.
 fn is_taken(doc: &Session, riding: &riding::Riding, i: usize, what: What) -> bool {
@@ -388,6 +419,57 @@ pub(super) fn tell(ui: &egui::Ui, reads: &str) {
     p.galley(place.min + vec2(4., 2.), text, ink);
 }
 impl Studio {
+    /// The lane in which the selection was made, while it is still that one.
+    fn chosen_lane(&self) -> Option<(usize, u64, What)> {
+        let (track, lane) = self.auto_lanes.chosen?;
+        let what = self.auto_lanes.what(track, lane)?;
+        let span = self.span.as_ref()?;
+        let own = self.selection.is_none() && span.tracks() == (track..=track);
+        (own && !span.range().is_empty()).then_some((track, lane, what))
+    }
+    /// Moves the points that are selected in a lane. Returns whether it was
+    /// theirs to move.
+    pub(super) fn nudge_points(&mut self, later: bool, by: nudge::Value) -> Result<bool> {
+        let Some((track, lane, what)) = self.chosen_lane() else {
+            return Ok(false);
+        };
+        let (Some(doc), Some(span)) = (&self.doc, &self.span) else {
+            return Ok(false);
+        };
+        let records = self.tape.live.is_some();
+        if let Some(why) = refused(doc, &self.riding, records, track, what) {
+            return Err(why.into());
+        }
+        let range = span.range();
+        let moved = self.nudge_by(doc, range.start, by, later)?;
+        let to = |f: u64| {
+            f.checked_add_signed(moved)
+                .ok_or("the nudge leaves the session")
+        };
+        let new = to(range.start)?..to(range.end)?;
+        let hand = Hand {
+            track,
+            lane,
+            what,
+            alone: false,
+            from: Pos2::ZERO,
+            kind: Kind::Trim {
+                range: range.clone(),
+                part: 0.,
+            },
+            edits: vec![PointEdit::Nudge {
+                from: range.start,
+                to: range.end,
+                by: moved,
+            }],
+            reads: format!("{} {}", by.name(), if later { "later" } else { "earlier" }),
+        };
+        self.edit_lane(&hand)?;
+        let told = std::mem::take(&mut self.status);
+        self.mark(tools::Span::over(track..=track, &new))?;
+        self.status = told;
+        Ok(true)
+    }
     pub(super) fn edit_lane(&mut self, hand: &Hand) -> Result<()> {
         if hand.edits.is_empty() {
             return Ok(());

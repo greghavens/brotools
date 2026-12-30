@@ -2311,6 +2311,23 @@ fn a_group_edit_leaves_alone_what_it_cannot_move() -> Result<()> {
         (frames(&doc.tracks[0]), &doc.tracks[1]),
         (vec![100], &before.tracks[1])
     );
+    // A nudge takes the selected points of all along, or of none.
+    let nudge = |by| crate::PointEdit::Nudge {
+        from: 100,
+        to: 150,
+        by,
+    };
+    let mut doc = pair(track(1., &[(100, 1.)]), track(1., &[(120, 1.), (200, 1.)]));
+    let before = doc.clone();
+    assert!(doc.edit_points(0, &others, volume, &nudge(90)).is_err());
+    assert_eq!(doc, before);
+    assert_eq!(doc.edit_points(0, &others, volume, &nudge(30))?, 0);
+    assert_eq!(
+        (frames(&doc.tracks[0]), frames(&doc.tracks[1])),
+        (vec![130], vec![150, 200])
+    );
+    let mut doc = pair(track(1., &[(100, 1.)]), track(1., &[(200, 1.)]));
+    assert_eq!(doc.edit_points(0, &others, volume, &nudge(30))?, 1);
     // A fader that is down keeps its curve, which goes along for later.
     let mut doc = pair(track(1., &[(100, 1.)]), track(0., &[(100, 0.5), (200, 2.)]));
     doc.edit_points(0, &others, volume, &moved(100, 100, 0.5))?;

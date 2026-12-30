@@ -601,3 +601,121 @@ fn a_point_is_not_let_go_into_what_a_fader_writes() -> Result<()> {
     assert!(has(&room));
     Ok(())
 }
+#[test]
+fn selected_points_are_nudged_and_clips_are_not() -> Result<()> {
+    let mut w = window(Tool::Select)?;
+    w.studio.nudge.own = Some(rulers::Units::Samples);
+    w.studio.nudge.set(nudge::Value::Samples(1000));
+    let clips = doc(&w).tracks[0].clips.clone();
+    curve(&mut w, 0, &[(9_600, 1.), (24_000, 0.5), (40_000, 1.)]);
+    let key = |w: &mut Window, later: bool| {
+        let by = w.studio.nudge_value();
+        w.studio.nudge_selection(nudge::What::Clips, later, by);
+        w.frame(vec![]);
+    };
+    let (a, b) = (at(&w, 0.45, 0.1), at(&w, 0.55, 0.1));
+    drag(&mut w, a, b, Modifiers::NONE);
+    let was = w.studio.span.clone().unwrap().range();
+    key(&mut w, true);
+    key(&mut w, true);
+    let now = w.studio.span.clone().unwrap().range();
+    // The selection goes along, so they can go on from there.
+    assert_eq!(now, was.start + 2000..was.end + 2000);
+    let all = frames(&w, 0);
+    assert!(all.contains(&26_000) && all.contains(&9_600) && all.contains(&40_000));
+    assert_eq!((w.studio.history.done(), all.len()), (2, 5));
+    assert_eq!(doc(&w).tracks[0].clips, clips);
+    assert!(w.studio.status.ends_with("later"), "{}", w.studio.status);
+    // Never over the next one.
+    w.studio.nudge.set(nudge::Value::Samples(30_000));
+    let before = doc(&w).clone();
+    key(&mut w, true);
+    assert_eq!((doc(&w), w.studio.history.done()), (&before, 2));
+    assert!(w.studio.status.contains("in the way"));
+    // A range without any points moves no clips either.
+    curve(&mut w, 0, &[]);
+    let before = doc(&w).clone();
+    key(&mut w, true);
+    assert_eq!(doc(&w), &before);
+    w.studio.nudge.set(nudge::Value::Samples(1000));
+    // The same range made on the track is about its clips.
+    let row = |w: &Window, second| {
+        let there = at(w, second, 0.5);
+        pos2(there.x, lane().top() - MEDIUM / 4.)
+    };
+    let whole = clips[0].span();
+    let (a, b) = (row(&w, 0.), row(&w, 1.));
+    drag(&mut w, a, b, Modifiers::NONE);
+    let range = w.studio.span.clone().unwrap().range();
+    assert!(
+        range.start <= whole.start && range.end >= whole.end,
+        "{range:?}"
+    );
+    key(&mut w, true);
+    assert_eq!(doc(&w).tracks[0].clips[0].start, whole.start + 1000);
+    Ok(())
+}
+#[test]
+fn a_double_click_selects_between_two_points_or_the_clip() -> Result<()> {
+    for tool in [Tool::Select, Tool::Smart] {
+        let mut w = window(tool)?;
+        curve(&mut w, 0, &[(9_600, 1.), (24_000, 0.5), (40_000, 1.)]);
+        let double = |w: &mut Window, second| {
+            let there = at(w, second, 0.1);
+            w.frame(vec![Event::PointerMoved(there)]);
+            for pressed in [true, false, true, false] {
+                // Quick enough for the second click to belong to the first.
+                w.time -= 0.35;
+                w.frame(vec![button(there, pressed, Modifiers::NONE)]);
+            }
+            let span = w.studio.span.clone().unwrap();
+            assert_eq!(span.tracks(), 0..=0);
+            // The next one is no third click.
+            w.frame(vec![]);
+            w.frame(vec![]);
+            span.range()
+        };
+        let clip = doc(&w).tracks[0].clips[0].span();
+        assert_eq!(double(&mut w, 0.3), 9_600..24_000);
+        assert_eq!(double(&mut w, 0.1), 0..9_600);
+        let end = w.studio.end;
+        assert_eq!(double(&mut w, 0.9), 40_000..end);
+        assert_eq!(double(&mut w, 0.3), 9_600..24_000);
+        // Both ends of what it selected move, and the slope between them.
+        w.studio.nudge.own = Some(rulers::Units::Samples);
+        let by = nudge::Value::Samples(1000);
+        w.studio.nudge_selection(nudge::What::Clips, true, by);
+        assert_eq!(frames(&w, 0), [10_600, 25_000, 40_000]);
+        w.studio.preferences.whole_clips = true;
+        assert_eq!(double(&mut w, 0.3), clip);
+        // Without any points it is the clip as well.
+        w.studio.preferences.whole_clips = false;
+        curve(&mut w, 0, &[]);
+        assert_eq!(double(&mut w, 0.3), clip);
+    }
+    Ok(())
+}
+#[test]
+fn a_nudge_is_refused_where_an_edit_is() -> Result<()> {
+    let mut w = window(Tool::Select)?;
+    curve(&mut w, 0, &[(24_000, 0.5)]);
+    let (a, b) = (at(&w, 0.4, 0.1), at(&w, 0.6, 0.1));
+    drag(&mut w, a, b, Modifiers::NONE);
+    w.studio.doc.as_mut().unwrap().tracks[0].frozen = Some(Box::new(brotools_engine::Frozen {
+        made: 1,
+        inserts: 0,
+        clips: vec![],
+    }));
+    let before = doc(&w).clone();
+    let by = nudge::Value::Samples(100);
+    w.studio.nudge_selection(nudge::What::Clips, true, by);
+    assert_eq!(doc(&w), &before);
+    assert!(w.studio.status.contains("Unfreeze"), "{}", w.studio.status);
+    // Once its lane is closed the range is one of the track.
+    w.studio.doc.as_mut().unwrap().tracks[0].frozen = None;
+    assert!(w.studio.nudge_points(true, by)?);
+    w.studio
+        .do_lanes(0, auto_lanes::Do::Only(What::Pan(PanSide::Left)));
+    assert!(!w.studio.nudge_points(true, by)?);
+    Ok(())
+}

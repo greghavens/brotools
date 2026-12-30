@@ -248,6 +248,17 @@ impl Studio {
         if self.doc.is_none() {
             return;
         }
+        if what == What::Clips {
+            // What was selected in a lane is its points.
+            match self.nudge_points(later, by) {
+                Ok(false) => {}
+                Ok(true) => return,
+                Err(e) => {
+                    self.status = format!("Error · {e}");
+                    return;
+                }
+            }
+        }
         let command = match what {
             What::Clips => {
                 let clips = self.area().is_ok_and(|a| !a.clips.is_empty());

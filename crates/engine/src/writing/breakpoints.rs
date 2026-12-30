@@ -28,10 +28,20 @@ pub enum PointEdit {
         by: f32,
         anchors: bool,
     },
+    /// All points from the first to the last of these frames go this much
+    /// later, with the curve between them. No point outside gives way.
+    Nudge {
+        from: u64,
+        to: u64,
+        by: i64,
+    },
 }
 const GONE: &str = "this automation point is gone";
 const WRONG: &str = "this automation cannot be edited";
 
+const NONE: &str = "there are no automation points in the selection";
+const EARLY: &str = "the automation would begin ahead of the session";
+const MEETS: &str = "another automation point is in the way";
 const THERE: &str = "there is an automation point here already";
 const THERE_TOO: &str = "another track of the group has a point here already";
 const SHUT: &str = "the fader is all the way down, raise it to edit its automation";
@@ -50,6 +60,7 @@ enum Place {
     Move(u64, u64),
     Remove(u64),
     Trim(Range<u64>, bool),
+    Nudge(u64, u64, i64),
 }
 /// What becomes of the values of these points.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -71,6 +82,7 @@ impl PointEdit {
                 by,
                 anchors,
             } => (Place::Trim(range.clone(), anchors), Turn::By(by)),
+            Self::Nudge { from, to, by } => (Place::Nudge(from, to, by), Turn::Same),
         }
     }
 }
@@ -133,6 +145,40 @@ fn edited(line: &[Held], still: f32, place: &Place, new: &dyn Fn(f32) -> f32) ->
             }
             for ((_, at), _) in out.iter_mut().filter(|p| range.contains(&p.0.0)) {
                 *at = [new(at[0]); 2];
+            }
+        }
+        Place::Nudge(from, to, by) => {
+            let within = |line: &[Held]| {
+                let first = line.partition_point(|p| p.0.0 < from);
+                first..line.partition_point(|p| p.0.0 <= to)
+            };
+            let own = within(&out);
+            if from > to || own.is_empty() {
+                return Err(NONE.into());
+            }
+            // A slope that the selection cuts goes along as far as it is in it.
+            let slopes = |a: usize, b: usize| {
+                let (a, b) = (out.get(a), out.get(b));
+                a.zip(b).is_some_and(|(a, b)| !a.1 && a.0.1 != b.0.1)
+            };
+            let before = own.start > 0 && slopes(own.start - 1, own.start);
+            let behind = slopes(own.end - 1, own.end);
+            for frame in [before.then_some(from), behind.then_some(to)] {
+                if let Some(frame) = frame {
+                    put(&mut out, still, frame);
+                }
+            }
+            let own = within(&out);
+            for n in own.clone() {
+                let at = out[n].0.0.checked_add_signed(by).ok_or(EARLY)?;
+                out[n].0.0 = at;
+            }
+            let ahead = own.start.checked_sub(1).map(|n| out[n].0.0);
+            let next = out.get(own.end).map(|p| p.0.0);
+            let is_free = ahead.is_none_or(|f| f < out[own.start].0.0)
+                && next.is_none_or(|f| f > out[own.end - 1].0.0);
+            if !is_free {
+                return Err(MEETS.into());
             }
         }
     }
@@ -250,15 +296,17 @@ fn turn_pan(path: &Path, side: PanSide, place: &Place, turn: Turn) -> Result<Pat
     };
     // Both sides have a point where one of them needs it. The one that went away
     // here goes there as well, if it changes nothing there.
-    if let Place::Move(gone, _) | Place::Remove(gone) = *place
-        && let Some(other) = &mut other
-        && let Ok(n) = find(other, gone)
-    {
-        if is_spare(other, n) {
-            other.remove(n);
-        } else if let (Place::Move(..), [only], [new]) = (place, &mut other[..], &out[..]) {
-            // The only point is one for both sides.
-            only.0.0 = new.0.0;
+    if let Some(other) = &mut other {
+        let gone = |p: &&Held| find(&out, p.0.0).is_err();
+        let gone = line.iter().filter(gone).map(|p| p.0.0);
+        for gone in gone.collect::<Vec<_>>() {
+            let Ok(n) = find(other, gone) else { continue };
+            if is_spare(other, n) {
+                other.remove(n);
+            } else if let ([only], Some(new)) = (&mut other[..], out.first()) {
+                // A side that stands still shares any point there is.
+                only.0.0 = new.0.0;
+            }
         }
     }
     let all = join(side, &out, other.as_deref());
@@ -308,6 +356,7 @@ impl Session {
             let own = self.tracks.get(i).and_then(|t| Own::of(t, control));
             match own.filter(|own| match place {
                 Place::Move(from, _) | Place::Remove(from) => own.has(from),
+                Place::Nudge(from, to, _) => own.has_any(from, to),
                 _ => true,
             }) {
                 Some(own) => group.push((i, own)),
@@ -404,6 +453,11 @@ impl Own {
     }
     fn has(&self, frame: u64) -> bool {
         self.frames().binary_search(&frame).is_ok()
+    }
+    fn has_any(&self, from: u64, to: u64) -> bool {
+        let frames = self.frames();
+        let next = frames.partition_point(|&f| f < from);
+        frames.get(next).is_some_and(|&f| f <= to)
     }
     /// Where the point here can go without meeting another one.
     fn room(&self, frame: u64) -> Option<(u64, u64)> {
@@ -636,6 +690,88 @@ mod tests {
         assert_eq!(at(&new, 400), MAX_GAIN);
         for (range, by) in [(5..5, 1.), (5..9, f32::NAN), (5..9, -1.)] {
             assert!(edit_volume(&old, &trim(range, by, true)).is_err());
+        }
+        Ok(())
+    }
+    fn nudge(from: u64, to: u64, by: i64) -> PointEdit {
+        PointEdit::Nudge { from, to, by }
+    }
+    #[test]
+    fn selected_points_move_with_the_curve_between_them() -> Result<()> {
+        let slope = [(100, 0., false), (200, 1., false), (300, 0., false)];
+        let old = volume(1., &slope);
+        // All of them: nothing has to be added.
+        for (from, to, by) in [(100, 300, 50), (0, 900, -100)] {
+            let new = edit_volume(&old, &nudge(from, to, by))?;
+            assert_eq!(new.1.len(), 3);
+            for f in 100..=300_u64 {
+                close(at(&new, f.strict_add_signed(by)), at(&old, f));
+            }
+        }
+        // A slope that is cut goes along as far as it is selected.
+        for by in [10, -10] {
+            let new = edit_volume(&old, &nudge(150, 250, by))?;
+            let to = |f: u64| f.strict_add_signed(by);
+            assert_eq!(frames(&new), [100, to(150), to(200), to(250), 300]);
+            for f in 150..=250 {
+                close(at(&new, to(f)), at(&old, f));
+            }
+            for f in [0, 100, 300, 900] {
+                close(at(&new, f), at(&old, f));
+            }
+        }
+        // Where it is level or jumps there is nothing to keep.
+        let old = volume(1., &[(100, 1., true), (200, 0.5, true), (300, 0.5, false)]);
+        let new = edit_volume(&old, &nudge(150, 250, 10))?;
+        assert_eq!(
+            new,
+            volume(1., &[(100, 1., true), (210, 0.5, true), (300, 0.5, false)])
+        );
+        Ok(())
+    }
+    #[test]
+    fn a_nudge_never_goes_over_another_point() {
+        let old = volume(1., &[(100, 0., false), (200, 1., false), (300, 0., false)]);
+        // Onto it, past it, ahead of the session, and with nothing selected.
+        for (from, to, by) in [
+            (200, 200, 100),
+            (200, 200, 150),
+            (200, 200, -100),
+            (100, 300, -101),
+            (100, 300, i64::MIN),
+            (210, 290, 5),
+            (250, 210, 5),
+        ] {
+            let new = edit_volume(&old, &nudge(from, to, by));
+            assert!(new.is_err(), "{from} {to} {by}");
+        }
+    }
+    #[test]
+    fn a_nudged_side_of_a_pan_leaves_the_other_alone() -> Result<()> {
+        let own = Pan {
+            left: -1.,
+            right: Some(1.),
+            center: -3.,
+        };
+        let (left, right) = (PanSide::Left, PanSide::Right);
+        let side =
+            |p: &Path, side: PanSide, f| side.of(pan_at(Some(p.0), &p.1, f).unwrap()).unwrap();
+        let mut path = (own, Default::default());
+        for (frame, to) in [(100, -1.), (200, 0.)] {
+            path = edit_pan(&path, left, &add(frame, Some(to)))?;
+        }
+        let new = edit_pan(&path, left, &nudge(100, 200, 40))?;
+        assert_eq!(
+            new.1.iter().map(|p| p.frame).collect::<Vec<_>>(),
+            [140, 240]
+        );
+        // One that the other side needs stays there for it.
+        path = edit_pan(&path, right, &add(150, Some(0.2)))?;
+        path = edit_pan(&path, right, &add(180, Some(0.8)))?;
+        let new = edit_pan(&path, left, &nudge(100, 200, 40))?;
+        for f in 0..400 {
+            close(side(&new, right, f), side(&path, right, f));
+            close(side(&new, left, f + 40), side(&path, left, f));
         }
         Ok(())
     }
