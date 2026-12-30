@@ -482,6 +482,15 @@ impl Studio {
                     self.status = format!("Error · {e}");
                 }
             }
+            Ask::MuteSends { slots, every, on } => {
+                let tracks = match every {
+                    true => (0..doc.tracks.len()).collect(),
+                    false => BTreeSet::from([i]),
+                };
+                if let Err(e) = self.mute_sends(&tracks, slots, on) {
+                    self.status = format!("Error · {e}");
+                }
+            }
             Ask::Solo(how) => {
                 self.solo.press(doc, i, how);
                 self.mix();

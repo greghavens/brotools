@@ -492,6 +492,7 @@ fn matrix(ui: &mut egui::Ui, own: &mut BTreeSet<Attribute>, led: bool) {
                 "Insert Bypass",
                 "Send Level",
                 "Send Pan",
+                "Send Mute",
             ] {
                 ui.label(name);
             }
@@ -502,6 +503,7 @@ fn matrix(ui: &mut egui::Ui, own: &mut BTreeSet<Attribute>, led: bool) {
                 ui.push_id(n, |ui| tick(ui, Bypass(n), ""));
                 ui.push_id(n, |ui| tick(ui, SendLevel(n), ""));
                 ui.push_id(n, |ui| tick(ui, SendPan(n), ""));
+                ui.push_id(n, |ui| tick(ui, SendMute(n), ""));
                 ui.end_row();
             }
         });
@@ -520,6 +522,7 @@ fn attribute(what: Attribute) -> String {
         Attribute::Bypass(n) => slot("Bypass, Insert", n),
         Attribute::SendLevel(n) => slot("Level, Send", n),
         Attribute::SendPan(n) => slot("Pan, Send", n),
+        Attribute::SendMute(n) => slot("Mute, Send", n),
     }
 }
 
