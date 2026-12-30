@@ -195,10 +195,14 @@ impl Session {
         let place = |id: Option<u64>| now.iter().position(|n| id.is_some() && *n == id);
         known.then(|| ids(before).into_iter().map(place).collect())
     }
-    /// The tracks as they play, in the same order: without what is inactive,
+    /// The tracks as they play, in the same order, and behind them the outputs
+    /// that they reach: without what is inactive,
     /// and with the faders and mutes of VCA masters and folders applied. Hand
     /// these tracks to the live mixer.
     pub fn heard(&self) -> Result<Cow<'_, Self>> {
+        self.heard_tracks().map(Self::with_outputs)
+    }
+    fn heard_tracks(&self) -> Result<Cow<'_, Self>> {
         if self.tracks.iter().all(|t| t.props.is_silent()) {
             return Ok(Cow::Borrowed(self));
         }
@@ -289,6 +293,7 @@ impl Session {
     /// Everything a saved document has to keep about folders, groups and VCAs.
     pub(super) fn check_tracks(&self) -> Result<()> {
         self.grouping.validate()?;
+        self.check_outputs()?;
         let mut folders = BTreeSet::new();
         for t in &self.tracks {
             // Checked here, as inactive clips never reach the player.
