@@ -1009,12 +1009,13 @@ impl Studio {
     fn turn_playback(&mut self) -> Result<()> {
         // As it is now, before anything of it is settled.
         let kept = self.standing();
-        if self.settle_pause() {
+        let moved = self.settle_pause();
+        if moved {
             // A loop is played from its start then, without what led to it.
             self.cursor = folded(&self.cycle.active(), self.cursor);
             (self.began, self.halt) = (Some(self.cursor), Some(self.cursor));
         }
-        let done = self.play_or_stop(kept.is_some());
+        let done = self.play_or_stop(kept.is_some(), moved);
         self.stand_again(kept, done)
     }
     fn standing(&self) -> Option<Standing> {
@@ -1037,11 +1038,10 @@ impl Studio {
         }
         done
     }
-    fn play_or_stop(&mut self, halted: bool) -> Result<()> {
+    /// After a pause it is `halted`, and may have been `moved` in it.
+    fn play_or_stop(&mut self, halted: bool, moved: bool) -> Result<()> {
         // A preview ends a pause only on the output.
         self.aside = false;
-        // Another device or buffer needs a stream, but no pre-roll again.
-        let resumed = halted && self.prepared.0 == self.cycle.active();
         if let Some(play) = &self.playback {
             self.cursor = play.ctrl.cursor();
             if !self.paused {
@@ -1051,7 +1051,7 @@ impl Studio {
             }
             // A count-off comes before every start.
             let counts = self.count.on && !self.count.recording;
-            let same = self.prepared == self.setup();
+            let same = self.prepared == self.setup() && self.cursor < self.end;
             // Tracks in write mode need a stream made for that.
             if !counts && same && !self.writes_next() {
                 // Auditions end where the transport begins.
@@ -1074,22 +1074,26 @@ impl Studio {
             return Ok(());
         }
         if self.cursor >= self.end {
+            // Nothing is left of what was paused.
             self.cursor = 0;
+            (self.part, self.began) = (None, self.began.map(|_| 0));
         }
         self.click.records = false;
         let mut p = self.player(&doc)?;
         let looped = self.cycle.active();
         p.set_loop(looped.clone())?;
         let [before, after] = self.rolls.active();
-        // A selection plays alone, unless the cursor was moved away.
-        let part = self.loopable().filter(|_| looped.is_none());
+        // A selection plays alone, unless the cursor was moved away. A pause
+        // that nothing has moved knows whether it was in one.
+        let fresh = !halted || moved;
+        let part = self.loopable().filter(|_| looped.is_none() && fresh);
         let part = part.filter(|r| r.start == self.cursor);
         let part = part.map(|r| r.start..r.end.saturating_add(after));
         // What was paused goes on from there, only counted off again,
         // and ends where it would have.
         let held = self.part.take();
         let held = held.filter(|_| halted && looped.is_none());
-        let resumed = resumed && (held.is_some() || part.is_none());
+        let resumed = halted && part.is_none();
         let part = held.or(part);
         if let Some(part) = &part {
             p.end_at(part.end);
@@ -2151,6 +2155,14 @@ impl Studio {
         if brotools_engine::Container::of(&path).is_none() {
             return Err("use a WAV or AIFF filename".into());
         }
+        self.record_into(path, passes)
+    }
+    fn record_into(&mut self, path: PathBuf, passes: Option<record::Passes>) -> Result<()> {
+        let kept = self.standing();
+        let done = self.try_record_into(path, passes);
+        self.stand_again(kept, done)
+    }
+    fn try_record_into(&mut self, path: PathBuf, passes: Option<record::Passes>) -> Result<()> {
         if let Some(doc) = &self.doc {
             self.history.verify_take_path(&self.path, doc, &path)?;
             doc.compile(&self.path, &mut self.pool)?;
@@ -2182,8 +2194,17 @@ impl Studio {
         let Some(take) = self.recording.take() else {
             return Ok(());
         };
-        let take = take.finish()?;
-        self.place_or_recover(&take)
+        let start = take.start;
+        self.conclude(start, take.finish())
+    }
+    /// Places what was recorded and leaves the cursor as Stop does.
+    fn conclude(&mut self, start: u64, take: Result<record::Take>) -> Result<()> {
+        let at = self.cursor;
+        let done = take.and_then(|take| self.place_or_recover(&take));
+        let to = if self.preferences.follows { at } else { start };
+        self.cursor = to.min(self.end);
+        self.settle_point();
+        done
     }
     fn place_or_recover(&mut self, take: &record::Take) -> Result<()> {
         let result = if take.partial {
