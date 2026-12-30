@@ -355,7 +355,7 @@ pub(super) fn rewrite(
         };
         let doc = longer.as_ref().unwrap_or(doc);
         let from = (lanes, before);
-        let files_of = (&added, &shelf.held.all);
+        let files_of = (&added, &shelf.held);
         let mut written = clips::relay(&mut trial, doc, from, clock, &changes, units, files_of)?;
         written.short |= files.iter().any(|f| f.1 == recordings::LARGE);
         Ok(Round {
@@ -515,6 +515,10 @@ fn heard(clips: &[Clip]) -> Vec<(u64, u64, Option<Heard>, &Clip)> {
     out
 }
 fn same_clips(a: &[Clip], b: &[Clip]) -> bool {
+    let like = |a: &Option<Heard>, b: &Option<Heard>| {
+        let both = a.as_ref().zip(b.as_ref());
+        both.is_some_and(|(a, b)| a.is_like(b))
+    };
     // A file can be swapped for another recording under the same name.
     let source = |a: &Clip, b: &Clip| {
         let known = |a: Option<&str>, b| a.is_none() || a == b;
@@ -528,7 +532,7 @@ fn same_clips(a: &[Clip], b: &[Clip]) -> bool {
             && heard(a)
                 .iter()
                 .zip(heard(b))
-                .all(|(a, b)| a.3 == b.3 || source(a.3, b.3) && a.2.is_some() && a.2 == b.2)
+                .all(|(a, b)| a.3 == b.3 || source(a.3, b.3) && like(&a.2, &b.2))
 }
 
 /// An edit that a reopened session does not show.
