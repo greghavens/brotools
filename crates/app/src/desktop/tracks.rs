@@ -582,7 +582,8 @@ pub(super) fn send(
     });
     ask
 }
-/// The level is heard while it is moved. Escape has it back where it was.
+/// The level and the pan are heard while they are moved. Escape has them back
+/// where they were.
 fn send_level(
     ui: &egui::Ui,
     press: egui::Response,
@@ -611,8 +612,11 @@ fn send_level(
             if ui.button("0 dB").clicked() {
                 draft.gain = 1.;
             }
+            let mut held = level.dragged() || level.is_pointer_button_down_on();
+            if let Some(pan) = &mut draft.pan {
+                held |= pan_dials(ui, pan, !now.pan_points.is_empty());
+            }
             ui.checkbox(&mut draft.pre_fader, "Pre-fader");
-            let held = level.dragged() || level.is_pointer_button_down_on();
             // The toolkit ends a drag on Escape as if the button had been let go.
             let moved = ui.data(|d| d.get_temp::<bool>(moving)).is_some();
             let escaped = tools::escaped(ui.ctx());
