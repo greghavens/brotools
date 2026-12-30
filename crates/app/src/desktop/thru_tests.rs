@@ -1463,3 +1463,79 @@ fn two_monitored_tracks_hear_the_same_keyboard() -> Result<()> {
     assert!((share - 2.).abs() < 0.02, "{share}");
     Ok(())
 }
+#[test]
+fn opening_a_session_again_ends_its_monitoring() -> Result<()> {
+    let mut keys = monitored()?;
+    let path = keys.room._dir.path().join("Again.brotools");
+    keys.room.studio.doc.as_ref().unwrap().save_new(&path)?;
+    keys.room.studio.saved = keys.room.studio.doc.clone();
+    keys.room.studio.run(Action::Open(path.clone()))?;
+    keys.room.step(4);
+    keys.room.press(keys.synth, arm::Press::Input);
+    keys.room.step(4);
+    keys.play([0x90, 60, 100]);
+    assert!(keys.sounds() && !keys.silent());
+    // An edit leaves it on.
+    let doc = keys.room.studio.doc.clone().unwrap();
+    let pool = keys.room.studio.pool.clone();
+    keys.room.studio.refresh(doc, path.clone(), pool)?;
+    assert!(keys.room.studio.arm.any()[1]);
+    // It is the same file with the same tracks, and the key is still down.
+    keys.room.studio.saved = keys.room.studio.doc.clone();
+    keys.room.studio.run(Action::Open(path))?;
+    keys.room.studio.choose(BTreeSet::new());
+    assert!(!keys.room.studio.arm.any()[1]);
+    assert!(keys.silent());
+    keys.play([0x90, 62, 100]);
+    assert!(!keys.sounds());
+    Ok(())
+}
+#[test]
+fn step_input_has_the_keyboard_from_its_first_frame() -> Result<()> {
+    // The page comes, or it is there and Enable is ticked.
+    for ticked in [false, true] {
+        let mut keys = monitored()?;
+        keys.room.studio.inputs.follow = true;
+        keys.room.studio.choose([keys.synth].into());
+        keys.room.step(4);
+        let ctx = keys.room.ctx.clone();
+        if ticked {
+            keys.room.studio.step_input(&ctx, None, false);
+        }
+        keys.play([0x90, 60, 100]);
+        assert!(keys.sounds() && !keys.silent());
+        keys.room.studio.editing.steps.pretend_on(true);
+        keys.room.studio.step_input(&ctx, None, false);
+        // No other frame comes in between.
+        keys.play([0x90, 62, 100]);
+        keys.room.stall(FADED);
+        assert!(keys.room.stall(1).iter().all(|x| *x == 0.), "{ticked}");
+        // Once it is off, the selected track has the keyboard again at once.
+        keys.room.studio.editing.steps.pretend_on(false);
+        keys.room.studio.step_input(&ctx, None, false);
+        keys.play([0x90, 64, 100]);
+        assert!(keys.room.stall(2).iter().any(|x| *x != 0.), "{ticked}");
+    }
+    Ok(())
+}
+#[test]
+fn a_recording_to_a_file_of_its_own_lets_go_of_the_keys() -> Result<()> {
+    for press in [arm::Press::Input, arm::Press::Record] {
+        let mut keys = monitored()?;
+        keys.room.press(keys.synth, press);
+        keys.room.step(4);
+        keys.play([0x90, 60, 100]);
+        assert!(keys.sounds() && !keys.silent());
+        // The window does not poll the keyboards while it records.
+        keys.room.studio.end_thru();
+        keys.play([0x90, 62, 100]);
+        keys.room.stall(FADED);
+        assert!(keys.room.stall(1).iter().all(|x| *x == 0.));
+        // Afterwards, or if it could not begin, the next key is heard.
+        keys.room.step(4);
+        assert!(!keys.sounds());
+        keys.play([0x90, 64, 100]);
+        assert!(keys.sounds());
+    }
+    Ok(())
+}
