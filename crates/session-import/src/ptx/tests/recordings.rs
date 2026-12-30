@@ -10,7 +10,7 @@ use brotools_engine::{Clip, Track, broadcast, inspect_wav};
 use hound::SampleFormat::{self, Float, Int};
 use std::time::{Duration, UNIX_EPOCH};
 
-type Kind = (u16, u16, SampleFormat);
+pub(super) type Kind = (u16, u16, SampleFormat);
 const KINDS: [Kind; 5] = [
     (1, 32, Float),
     (2, 32, Float),
@@ -20,7 +20,7 @@ const KINDS: [Kind; 5] = [
 ];
 const ALONE: &str = "new recording, the session has none of the same kind to go by";
 
-fn take(path: &Path, (channels, bits, format): Kind, rate: u32, frames: u32) {
+pub(super) fn take(path: &Path, (channels, bits, format): Kind, rate: u32, frames: u32) {
     let spec = hound::WavSpec {
         channels,
         sample_rate: rate,
@@ -51,7 +51,7 @@ fn describe(path: &Path, maker: &str, time: u64, umid: &[u8; 32]) {
     raw[4..8].copy_from_slice(&size.to_le_bytes());
     fs::write(path, raw).unwrap();
 }
-fn clip(media: &str, start: u64, offset: u64, frames: u64) -> Clip {
+pub(super) fn clip(media: &str, start: u64, offset: u64, frames: u64) -> Clip {
     Clip {
         muted: false,
         sha256: None,
@@ -399,19 +399,24 @@ fn listing([mono, wide]: [Vec<u8>; 2]) -> Vec<Vec<u8>> {
     );
     all
 }
-struct Song {
+pub(super) struct Song {
     dir: tempfile::TempDir,
-    raw: Vec<u8>,
+    pub(super) raw: Vec<u8>,
     now: Session,
     original: crate::Original,
 }
 impl Song {
-    fn new(blocks: &[Vec<u8>]) -> Self {
+    pub(super) fn new(blocks: &[Vec<u8>]) -> Self {
+        Self::with(blocks, &[("Mono.wav", 1, 96_000), ("Wide.wav", 2, 48_000)])
+    }
+    /// One that plays these files.
+    pub(super) fn with(blocks: &[Vec<u8>], media: &[(&str, u16, u32)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let files = dir.path().join("Song/Audio Files");
         fs::create_dir_all(&files).unwrap();
-        wav(&files.join("Mono.wav"), 1, 96_000);
-        wav(&files.join("Wide.wav"), 2, 48_000);
+        for (name, channels, frames) in media {
+            wav(&files.join(name), *channels, *frames);
+        }
         let raw = document(blocks, 0xc5);
         let path = dir.path().join("Song/Song.ptx");
         fs::write(&path, &raw).unwrap();
@@ -423,19 +428,28 @@ impl Song {
             original: opened.original.unwrap(),
         }
     }
-    fn file(&self, name: &str) -> std::path::PathBuf {
+    pub(super) fn file(&self, name: &str) -> std::path::PathBuf {
         self.dir.path().join("Song/Audio Files").join(name)
     }
-    fn track(&mut self, name: &str) -> &mut Track {
+    pub(super) fn track(&mut self, name: &str) -> &mut Track {
         let mut tracks = self.now.tracks.iter_mut();
         tracks.find(|t| t.name == name).unwrap()
     }
-    fn save(&self) -> (Vec<u8>, Vec<String>) {
+    pub(super) fn save(&self) -> (Vec<u8>, Vec<String>) {
         let out = self.original.rewrite(&self.now).unwrap();
         (out.bytes, out.missing)
     }
+    /// What the app takes for saved from then on.
+    pub(super) fn reopened(&self) -> Session {
+        self.original.rewrite(&self.now).unwrap().reopened
+    }
+    /// Puts what can be written in place of the file, as the app does.
+    pub(super) fn replace(&mut self) {
+        let out = self.original.rewrite(&self.now).unwrap();
+        self.original.replace(out).unwrap();
+    }
     /// Saves everything and has the separate reading confirm it.
-    fn kept(&self) -> Vec<u8> {
+    pub(super) fn kept(&self) -> Vec<u8> {
         let (saved, lost) = self.save();
         assert_eq!(lost, Vec::<String>::new());
         let song = self.dir.path().join("Song/Again.ptx");
@@ -447,7 +461,7 @@ impl Song {
         saved
     }
 }
-const MONO: Kind = (1, 16, Int);
+pub(super) const MONO: Kind = (1, 16, Int);
 const WIDE: Kind = (2, 16, Int);
 
 #[test]
@@ -788,6 +802,8 @@ fn oversized_models_and_sessions_take_no_recording() {
         local: local_audio(&song.file("")).unwrap(),
         times: Default::default(),
         most: usize::MAX,
+        held: Default::default(),
+        known: Default::default(),
     };
     let doc = Document::decode(&song.raw).unwrap();
     let fresh = || tree::Document::read(&song.raw).unwrap();
@@ -810,6 +826,15 @@ fn oversized_models_and_sessions_take_no_recording() {
     );
     assert_eq!(size - song.raw.len(), more / 2);
     assert_eq!(add(more).0, 2);
+    // Another attempt of the same save does not open the files of the session.
+    fs::write(song.file("Mono.wav"), "").unwrap();
+    assert_eq!(add(usize::MAX).0, 2);
+    let shelf = writer::Shelf {
+        known: Default::default(),
+        ..shelf
+    };
+    let (added, _) = writer::add(&mut fresh(), &doc, &new, &shelf, usize::MAX);
+    assert_eq!(added.len(), 0);
 }
 
 #[test]
@@ -847,6 +872,8 @@ fn a_record_that_is_not_about_its_file_is_no_model() {
             local: local_audio(&song.file("")).unwrap(),
             times: Default::default(),
             most: usize::MAX,
+            held: Default::default(),
+            known: Default::default(),
         };
         let doc = Document::decode(&raw).unwrap();
         let mut tree = tree::Document::read(&raw).unwrap();
@@ -1067,7 +1094,8 @@ fn absolute_paths_lead_to_the_same_recordings() {
 fn fades_are_paid_for_before_they_are_made() {
     let raw = document(&blocks(0), 0xc5);
     let doc = Document::decode(&raw).unwrap();
-    let mut book = Book::new(&doc, vec![], 3, 1_000);
+    let held = Default::default();
+    let mut book = Book::new(&doc, &held, vec![], 3, 1_000);
     let made = (0..10).map_while(|_| book.fade(document::FadeKind::In, 0, 10));
     assert_eq!(made.collect::<Vec<_>>(), [3, 4, 5]);
 }
