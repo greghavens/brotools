@@ -286,6 +286,7 @@ enum Among {
 /// An event with the number of the note it begins or ends.
 pub(super) type Part = (Event, Option<usize>);
 /// The events of one track, taken apart.
+#[derive(Clone)]
 pub(super) struct Sheet {
     pub notes: Vec<Held>,
     /// Each event with its number, and the note it begins or ends.
