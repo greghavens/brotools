@@ -1,6 +1,6 @@
 //! Control surfaces: their threads, what their controls do to the session, and
 //! the Peripherals window that sets them up.
-use super::*;
+use super::{riding::Hand, *};
 use brotools_engine::Track;
 use brotools_surface::{
     Button, Counter, Driver, Event, Midi, Names, Pair, Ports, Pot, Profile, Protocol, State,
@@ -16,7 +16,7 @@ use std::sync::{
 
 const MOST: usize = 8;
 /// A knob has no touch sensor. Its moves join into one edit until it rests.
-const REST: Duration = Duration::from_millis(600);
+pub(super) const REST: Duration = Duration::from_millis(600);
 /// How long a winding button is down before it goes on, like on the screen.
 const HOLD: Duration = Duration::from_millis(400);
 /// Without an answer from the session for this long, the last state is shown.
@@ -282,6 +282,10 @@ impl Surfaces {
     pub fn holding(&self) -> bool {
         !self.held.is_empty() || self.turned.is_some_and(|t| t.elapsed() < REST)
     }
+    /// This fader tells when it is touched and let go, and is touched now.
+    pub fn feels(&self, desk: usize, id: u64) -> bool {
+        self.held.contains(&(desk, Target::Track(id)))
+    }
     /// Tracks keep their numbers wherever they went. `places` has the new
     /// place of each old track.
     pub fn follow(&mut self, places: &[Option<usize>], count: usize) {
@@ -392,7 +396,7 @@ impl Studio {
         let stop = self.heed_all(heard, free);
         self.wind(ctx, free && !self.taken());
         if !self.surfaces.holding() && !ctx.input(|i| i.pointer.primary_down()) {
-            self.commit_pending_mix();
+            self.rest_mix();
         }
         if let Some(turned) = self.surfaces.turned {
             match REST.saturating_sub(turned.elapsed()) {
@@ -476,8 +480,20 @@ impl Studio {
         match event {
             Event::Touch { on, held } => {
                 self.surfaces.held.retain(|h| *h != (desk, on));
+                let Target::Track(id) = on else {
+                    if held {
+                        self.surfaces.held.push((desk, on));
+                    }
+                    return;
+                };
+                let own = Hand::Desk(desk, id);
                 if held {
                     self.surfaces.held.push((desk, on));
+                    if let Some(i) = self.surfaces.track(id).filter(|_| free) {
+                        self.by(own, |studio| studio.touch(i));
+                    }
+                } else {
+                    self.let_go(|hand, _| hand == own);
                 }
                 return;
             }
@@ -513,7 +529,9 @@ impl Studio {
             Event::Fader {
                 on: Target::Track(id),
                 position,
-            } => self.turn(id, |t| t.gain = mix::gain_at(position)),
+            } => self.by(Hand::Desk(desk, id), |studio| {
+                studio.turn(id, |t| t.gain = mix::gain_at(position));
+            }),
             Event::Pan { track, ticks } => {
                 self.surfaces.turned = Some(Instant::now());
                 self.surfaces.wide.remove(&track);
@@ -551,6 +569,12 @@ impl Studio {
             _ => {}
         }
     }
+    /// Does this with that hand in place of the one in the window.
+    fn by(&mut self, hand: Hand, work: impl FnOnce(&mut Self)) {
+        let last = std::mem::replace(&mut self.riding.hand, hand);
+        work(self);
+        self.riding.hand = last;
+    }
     /// The same edit as on the screen, for the track with this number.
     fn turn(&mut self, id: u64, change: impl FnOnce(&mut Track)) {
         let Some(i) = self.surfaces.track(id) else {
@@ -559,7 +583,7 @@ impl Studio {
         let Some(doc) = self.doc.as_ref().filter(|d| i < d.tracks.len()) else {
             return;
         };
-        let track = groups::shown(doc, i);
+        let track = self.riding.shown(doc, i, self.cursor);
         let mut next = track.clone().into_owned();
         change(&mut next);
         if next != *track {
@@ -743,7 +767,7 @@ impl Studio {
         let tracks = tracks.filter(|(i, _)| board::seen(doc, *i));
         state.tracks = tracks
             .map(|(i, (t, &id))| {
-                let gain = doc.fader(i);
+                let gain = self.riding.fader(doc, i, self.cursor);
                 let meter = self.meters.strips.get(i).copied().unwrap_or_default();
                 let bars = meter.level[usize::from(!self.meters.ahead)];
                 brotools_surface::Track {
@@ -883,6 +907,7 @@ impl Studio {
         if let Some(n) = remove {
             self.surfaces.desks.remove(n);
             self.surfaces.held.clear();
+            self.let_go(|hand, _| hand != Hand::Window);
             self.surfaces.winding = None;
         }
         if add && let Some(profile) = panel.profiles.get(panel.picked) {

@@ -706,7 +706,7 @@ impl Studio {
     fn trade(&mut self) {
         let _together = self.ears.change();
         // A take cannot stop for what does not fit.
-        self.set_faders();
+        self.set_strips();
         self.open_inputs();
     }
     /// The armed tracks, each with the other side of its pair.

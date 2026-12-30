@@ -162,6 +162,9 @@ impl Editor {
                     {
                         t.balance = 0.;
                         t.pan = own.then(|| wide(depth));
+                        if let Some(still) = &mut t.props.automation.still {
+                            still.pan = t.pan;
+                        }
                         t.pan_points = Default::default();
                     }
                     if let Some(name) = possible().next()
@@ -180,7 +183,8 @@ impl Editor {
                 // A send starts where its track sits.
                 let place = t.pan.unwrap_or(wide(depth));
                 for (index, send) in t.routing.sends.iter_mut().enumerate() {
-                    let mut next = send.clone();
+                    let now = groups::resting(send);
+                    let mut next = now.clone();
                     ui.horizontal(|ui| {
                         ui.add_space(38.);
                         ui.colored_label(DIM, format!("Send {}", index + 1));
@@ -206,6 +210,9 @@ impl Editor {
                             .changed()
                         {
                             send.pan = own.then_some(place);
+                            if let Some(still) = &mut send.still {
+                                still.pan = send.pan;
+                            }
                             send.pan_points = Default::default();
                         }
                         if let Some(pan) = next.pan.as_mut().filter(|_| send.pan.is_some()) {
@@ -225,9 +232,9 @@ impl Editor {
                             drop_send = Some(index);
                         }
                     });
-                    let still = next.pan.is_none() || send.pan.is_none() || next.pan == send.pan;
-                    if next.gain != send.gain || !still {
-                        let (gain, pan) = (next.gain, if still { send.pan } else { next.pan });
+                    let still = next.pan.is_none() || send.pan.is_none() || next.pan == now.pan;
+                    if next.gain != now.gain || !still {
+                        let (gain, pan) = (next.gain, if still { now.pan } else { next.pan });
                         turned = Some((
                             (i, index),
                             BusSend {

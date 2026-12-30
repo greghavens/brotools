@@ -259,6 +259,7 @@ impl Studio {
             let known = saved.is_some();
             doc = saved.unwrap_or(doc);
             doc.mark_tracks();
+            self.editing.replaces = true;
             self.take_up(doc, self.path.clone(), MediaPool::default())?;
             known
         };

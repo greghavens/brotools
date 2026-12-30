@@ -11,12 +11,20 @@ pub(super) const BLUE: C = C::from_rgb(47, 121, 163);
 const GREEN: C = C::from_rgb(63, 150, 82);
 const AMBER: C = C::from_rgb(196, 128, 40);
 
-const GRIDS: [(Grid, &str, &str); 5] = [
-    (Grid::Quarter, "1/4 note", "note-quarter"),
-    (Grid::Eighth, "1/8 note", "note-eighth"),
-    (Grid::EighthTriplet, "1/8 triplet", "note-eighth-triplet"),
-    (Grid::Sixteenth, "1/16 note", "note-sixteenth"),
-    (Grid::ThirtySecond, "1/32 note", "note-thirtysecond"),
+const GRIDS: [(Grid, &str, Option<&str>); 5] = [
+    (Grid::Quarter, "1/4 note", icons::note(4, false, false)),
+    (Grid::Eighth, "1/8 note", icons::note(8, false, false)),
+    (
+        Grid::EighthTriplet,
+        "1/8 triplet",
+        icons::note(8, false, true),
+    ),
+    (Grid::Sixteenth, "1/16 note", icons::note(16, false, false)),
+    (
+        Grid::ThirtySecond,
+        "1/32 note",
+        icons::note(32, false, false),
+    ),
 ];
 
 /// One group of controls. They wrap to a second line in a narrow window.
@@ -408,9 +416,9 @@ impl Studio {
         let known = GRIDS.iter().find(|g| g.0 == self.grid);
         let (name, art) = match (known, self.grid) {
             (Some(g), _) => (g.1.to_owned(), g.2),
-            (None, Grid::Samples(n)) => (format!("{n} samples"), "timebase-samples"),
-            (None, Grid::Frame(_)) => ("1 frame".into(), "timebase-samples"),
-            (None, Grid::Second(_)) => ("1 second".into(), "timebase-samples"),
+            (None, Grid::Samples(n)) => (format!("{n} samples"), Some("timebase-samples")),
+            (None, Grid::Frame(_)) => ("1 frame".into(), Some("timebase-samples")),
+            (None, Grid::Second(_)) => ("1 second".into(), Some("timebase-samples")),
             _ => (GRIDS[0].1.to_owned(), GRIDS[0].2),
         };
         let place = at(o, 26., 54., 14., 98.);
@@ -418,7 +426,9 @@ impl Studio {
         press.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, "Grid value")
         });
-        icons::mark(ui, at(o, 26., 54., 14., 14.), art, NUMBER);
+        if let Some(art) = art {
+            icons::mark(ui, at(o, 26., 54., 14., 14.), art, NUMBER);
+        }
         text(
             ui,
             pos2(place.right() - 13., place.center().y),
@@ -474,20 +484,12 @@ impl Studio {
             "Nudge",
         );
         let value = self.nudge_value();
-        let art = match value {
-            nudge::Value::Note(4, nudge::Feel::Straight) => Some("note-quarter"),
-            nudge::Value::Note(8, nudge::Feel::Straight) => Some("note-eighth"),
-            nudge::Value::Note(8, nudge::Feel::Triplet) => Some("note-eighth-triplet"),
-            nudge::Value::Note(16, nudge::Feel::Straight) => Some("note-sixteenth"),
-            nudge::Value::Note(32, nudge::Feel::Straight) => Some("note-thirtysecond"),
-            _ => None,
-        };
         let place = at(o, row, 54., 14., 98.);
         let press = ui.interact(place, ui.id().with("nudge value"), egui::Sense::click());
         press.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, "Nudge value")
         });
-        if let Some(art) = art {
+        if let Some(art) = value.art() {
             icons::mark(ui, at(o, row, 54., 14., 14.), art, NUMBER);
         }
         text(
@@ -602,12 +604,14 @@ impl Studio {
                     // group, so the grip tells which ones count.
                     let bar = form == Form::Bar;
                     let ctrl = bar && ui.input(|i| i.modifiers.command);
-                    let moves = bar && self.toolbars.grip.moves();
+                    let kept = bar && self.toolbars.grip.keeps();
                     let down = press.is_pointer_button_down_on();
-                    let held = down && !moves && !ctrl;
+                    // It goes on for as long as the button is down, wherever
+                    // the pointer is.
+                    let since = tools::held_on(&press).filter(|_| open && press.enabled());
+                    let held = since.is_some() && !kept && !ctrl;
                     let clicked = press.clicked();
                     let (presses, long, spent) = ui.input(|i| {
-                        let since = i.pointer.press_start_time().unwrap_or(i.time);
                         let spent = f64::from(i.stable_dt.min(0.1));
                         // Every press counts, also several within one frame.
                         let presses = i.events.iter().filter(|e| {
@@ -623,10 +627,14 @@ impl Studio {
                         } else {
                             presses.count()
                         };
-                        (presses, held && i.time - since > 0.4, spent)
+                        (presses, held && since > Some(0.4), spent)
                     });
                     if bar {
                         winds.push((place, forward));
+                    }
+                    let name = press.id.with("winds to");
+                    if !long {
+                        ui.data_mut(|d| d.remove::<u64>(name));
                     }
                     if presses > 0 {
                         let to = (0..presses).fold(self.cursor, |at, _| self.nudged(at, forward));
@@ -634,10 +642,14 @@ impl Studio {
                     } else if long {
                         // Ten times the normal speed for as long as it is held.
                         let step = (spent * 10. * f64::from(rate)) as u64;
-                        act = Some(Action::Seek(match forward {
-                            true => self.cursor + step,
-                            false => self.cursor.saturating_sub(step),
-                        }));
+                        // From where it was itself: the cursor may play on.
+                        let at = ui.data(|d| d.get_temp(name)).unwrap_or(self.cursor);
+                        let to = match forward {
+                            true => (at + step).min(self.end),
+                            false => at.saturating_sub(step),
+                        };
+                        ui.data_mut(|d| d.insert_temp(name, to));
+                        act = Some(Action::Seek(to));
                     }
                     if held {
                         ui.ctx().request_repaint();
