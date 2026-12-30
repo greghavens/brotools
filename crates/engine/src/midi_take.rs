@@ -2,6 +2,7 @@
 //! what was played or for what the track holds at the same keys.
 use super::*;
 use midi::{Event, Score};
+use performance::Notes;
 use phrases::{Held, Part, Sheet, first_tick, kind};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -166,6 +167,8 @@ struct Writer<'a> {
     /// Where wheels and pedals are.
     set: BTreeMap<Kind, Vec<u8>>,
     out: Written,
+    /// The numbers of the notes that it wrote.
+    own: BTreeSet<usize>,
 }
 impl Writer<'_> {
     fn turn(&mut self, bytes: [u8; 3]) {
@@ -384,6 +387,7 @@ impl Writer<'_> {
         let late = |i: &usize| bounds[*i].0 == Some(notes[*i].start);
         let (late, free) = (0..notes.len()).partition::<Vec<_>, _>(late);
         let ids = |all: Vec<usize>| all.into_iter().map(|i| own + i).collect::<BTreeSet<_>>();
+        self.own.extend(own..own + notes.len());
         sheet.add(notes, new);
         sheet.order(&ids(free), true, &ids(late));
         sheet.read_ends(&keys);
@@ -776,6 +780,34 @@ impl Session {
     /// down where a pass starts begins there, and one that is still down where
     /// it ends ends there.
     pub fn record_midi(&mut self, track: usize, take: &[Round], how: Overdub) -> Result<Written> {
+        Ok(self.write_take(track, take, how)?.0)
+    }
+    /// The same, with the notes of the take moved to the lines of a grid. What
+    /// was there stays where it is, and Restore Performance brings back what was
+    /// played. A take that cannot be moved is written as it was played, and the
+    /// second value tells why.
+    pub fn record_quantized(
+        &mut self,
+        track: usize,
+        take: &[Round],
+        how: Overdub,
+        to: &Quantize,
+        seed: u64,
+    ) -> Result<(Written, Option<String>)> {
+        let (out, notes) = self.write_take(track, take, how)?;
+        let moved = match notes.is_empty() {
+            true => None,
+            false => self.quantize_notes(&notes, to, seed).err(),
+        };
+        Ok((out, moved.map(|e| e.to_string())))
+    }
+    /// Returns the notes of the take as well.
+    fn write_take(
+        &mut self,
+        track: usize,
+        take: &[Round],
+        how: Overdub,
+    ) -> Result<(Written, Notes)> {
         let row = self.tracks.get(track).ok_or("unknown track")?;
         if row.midi.is_none() {
             return Err(format!("{} is no MIDI track", row.name).into());
@@ -786,11 +818,24 @@ impl Session {
             how,
             set: BTreeMap::new(),
             out: Written::default(),
+            own: BTreeSet::new(),
         };
+        // Which of the strikes on the track are its own.
+        let mut struck = BTreeSet::new();
         self.each_sheet(&BTreeSet::from([track]), |_, _, sheet| {
             let mut all = take.iter();
-            all.try_for_each(|round| writer.round(sheet, round))
+            all.try_for_each(|round| writer.round(sheet, round))?;
+            let on = sheet.events.iter().filter(|x| x.0.on()).enumerate();
+            let on = on.filter(|(_, x)| x.1.is_some_and(|n| writer.own.contains(&n)));
+            struck = on.map(|(i, _)| i).collect();
+            Ok(())
         })?;
-        Ok(writer.out)
+        // Filler can have come between them since.
+        let midi = self.tracks[track].midi.as_ref();
+        let events = midi.into_iter().flat_map(|m| m.events.iter()).enumerate();
+        let on = events.filter(|(_, e)| e.on()).enumerate();
+        let own = on.filter(|(i, _)| struck.contains(i));
+        let notes = own.map(|(_, (at, _))| (track, at)).collect();
+        Ok((writer.out, notes))
     }
 }
