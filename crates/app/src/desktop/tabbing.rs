@@ -240,7 +240,8 @@ impl Studio {
         !self.dialog_open()
             && !egui::Popup::is_any_open(ctx)
             && !ctx.wants_keyboard_input()
-            && !ctx.input(|i| i.pointer.any_down())
+            // The timeline takes a drag in the frame that lets go of it.
+            && !ctx.input(tools::held)
     }
     /// Carries out what waits for a search, once that has ended and nothing
     /// else is under way.
