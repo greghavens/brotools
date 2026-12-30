@@ -36,7 +36,7 @@ impl Session {
             let at = track
                 .take
                 .and_then(|t| others.binary_search_by_key(&key(&t), key).ok());
-            if let Some(at) = at.filter(|&at| !std::mem::replace(&mut found[at], true)) {
+            if at.is_some_and(|at| !std::mem::replace(&mut found[at], true)) {
                 out.insert(i);
             }
         }
