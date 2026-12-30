@@ -1,4 +1,6 @@
 //! The session file, straight from its bytes.
+use std::rc::Rc;
+
 pub const ORIGIN: i64 = 1_000_000_000_000;
 pub const QUARTER: f64 = 960_000.;
 pub const MUSICAL: u64 = 1 << 62;
@@ -16,7 +18,7 @@ pub struct Clip {
     pub length: i64,
     pub media: usize,
     /// Places in the recording and decibels there, if it has clip gain.
-    pub gain: Vec<(i64, f64)>,
+    pub gain: Rc<[(i64, f64)]>,
 }
 impl Clip {
     /// The level the clip gain gives a place in the recording.
@@ -131,11 +133,11 @@ impl Source {
             offset: self.little(at + 5, a),
             length: self.little(at + 5 + a, b),
             media: self.u32(core.1) as usize,
-            gain: vec![],
+            gain: Rc::default(),
         }
     }
     /// Every entry of the list of clip gain. Later places count from the first.
-    fn gains(&self) -> Vec<Vec<(i64, f64)>> {
+    fn gains(&self) -> Vec<Rc<[(i64, f64)]>> {
         let Some((a, z)) = self.top(0x2637) else {
             return vec![];
         };
@@ -150,7 +152,7 @@ impl Source {
                 row.push((first + i64::from(self.u32(p)), db(p + 4)));
             }
             at += 8 + self.u32(at + 4) as usize;
-            row
+            Rc::from(row)
         });
         let rows = rows.collect();
         assert_eq!(at, z);
@@ -158,10 +160,9 @@ impl Source {
     }
     /// The number of a gain lies ahead of one byte, of two, or of an identity and
     /// two, 29 bytes behind what is ahead of it.
-    fn gain(&self, core: Span) -> Vec<(i64, f64)> {
-        let gains = self.gains();
+    fn gain(&self, core: Span, gains: &[Rc<[(i64, f64)]>]) -> Rc<[(i64, f64)]> {
         if gains.is_empty() {
-            return vec![];
+            return Rc::default();
         }
         let from = match self.kids(core, 0x2636).last() {
             Some(inner) => inner.1,
@@ -176,21 +177,24 @@ impl Source {
         };
         // Some generated records end ahead of it. Real ones are checked by `read_back`.
         if core.1 < from + 33 {
-            return vec![];
+            return Rc::default();
         }
         assert!([34, 35, 51].contains(&(core.1 - from)));
         match self.u32(from + 29) {
-            u32::MAX => vec![],
+            u32::MAX => Rc::default(),
             // One that is not there is named, and plays as it is.
             n => gains.get(n as usize).cloned().unwrap_or_default(),
         }
     }
-    /// A clip of audio. Those of notes have no gain, and another end.
-    pub fn sound(&self, span: Span) -> Clip {
-        Clip {
-            gain: self.gain(self.kids(span, 0x2628)[0]),
+    /// All clips of audio. Those of notes have no gain, and another end.
+    pub fn sounds(&self) -> Vec<Clip> {
+        let gains = self.gains();
+        let sound = |span| Clip {
+            gain: self.gain(self.kids(span, 0x2628)[0], &gains),
             ..self.clip(span)
-        }
+        };
+        let rows = self.rows(0x262a, 0x2629);
+        rows.into_iter().map(sound).collect()
     }
     /// Samples from the start of the session, before any rounding.
     pub fn frame(&self, raw: u64) -> f64 {
