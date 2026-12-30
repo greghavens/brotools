@@ -57,6 +57,66 @@ pub(super) fn show(
         })
     })
 }
+/// Space counts once while it is held down, in every window and dialog, also
+/// for a button that has the focus, which egui presses with every repeat. A
+/// field gets its blanks as text and keeps them all. Enter goes on repeating,
+/// as Step Input walks with it, until a button has the focus or Tab moves it.
+/// From then on it has to go down again.
+pub(super) fn space_once(ctx: &egui::Context) {
+    use egui::{Event, Key};
+    let drop = |ctx: &egui::Context| {
+        let id = egui::Id::new("enter is spent").with(ctx.viewport_id());
+        let mut spent = ctx.data(|d| d.get_temp(id)).unwrap_or(false);
+        let focused = ctx.memory(|m| m.focused());
+        let button = focused.is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_none());
+        ctx.input_mut(|i| {
+            // The next button gets the focus later in this pass or in the next.
+            let tab = |e: &Event| {
+                matches!(
+                    e,
+                    Event::Key {
+                        key: Key::Tab,
+                        pressed: true,
+                        ..
+                    }
+                )
+            };
+            let ends = button || i.events.iter().any(tab);
+            spent |= ends;
+            i.events.retain(|e| match e {
+                Event::Key {
+                    key: Key::Enter,
+                    pressed: true,
+                    repeat,
+                    ..
+                } => {
+                    spent &= *repeat || ends;
+                    !(*repeat && spent)
+                }
+                Event::Key {
+                    key: Key::Space,
+                    pressed: true,
+                    repeat,
+                    ..
+                } => !repeat,
+                _ => true,
+            });
+        });
+        ctx.data_mut(|d| d.insert_temp(id, spent));
+    };
+    ctx.on_begin_pass("space once", std::sync::Arc::new(drop));
+}
+/// Space as it goes down, or as it repeats, which egui itself tells.
+#[cfg(test)]
+pub(super) fn space_event() -> egui::Event {
+    egui::Event::Key {
+        key: egui::Key::Space,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Default::default(),
+    }
+}
 /// How often a key alone went down in this frame. Holding it adds nothing.
 pub(super) fn presses(i: &egui::InputState, key: egui::Key) -> usize {
     let down = |e: &&egui::Event| {

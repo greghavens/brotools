@@ -45,6 +45,7 @@ mod plugins;
 mod preflight;
 mod presets;
 mod protools;
+mod quantize_bar;
 mod recovery;
 mod riding;
 mod roll;
@@ -93,6 +94,15 @@ const PALETTE: [C; 6] = [
     C::from_rgb(155, 217, 248),
 ];
 
+/// The look and the key rules of every window.
+fn prepare(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+    style.visuals = egui::Visuals::dark();
+    skin::dress(&mut style);
+    ctx.set_style(style);
+    tools::menus_first(ctx);
+    window::space_once(ctx);
+}
 pub fn launch(path: Option<PathBuf>) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -105,11 +115,7 @@ pub fn launch(path: Option<PathBuf>) -> Result<()> {
         "Bro Tools",
         options,
         Box::new(move |cc| {
-            let mut style = (*cc.egui_ctx.style()).clone();
-            style.visuals = egui::Visuals::dark();
-            skin::dress(&mut style);
-            cc.egui_ctx.set_style(style);
-            tools::menus_first(&cc.egui_ctx);
+            prepare(&cc.egui_ctx);
             let mut studio = Studio::default();
             studio.surfaces.load(&cc.egui_ctx);
             let surfaces = &studio.surfaces;

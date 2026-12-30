@@ -2,10 +2,11 @@
 use super::super::{Before, mixer::Kind};
 use super::index::{Song, tables_with};
 use super::order::{
-    GROUPS, HELD, LISTS, MASTER, PORTS, bused, folder, group, group_of, held, indexed, instruments,
-    into_strips, layout_with, linked, names, numbered, odd_layouts, over_both, put, several, strip,
-    tables,
+    GROUPS, HELD, LISTS, MASTER, PATHS, PORTS, bused, folder, group, group_of, held, indexed,
+    instruments, into_strips, layout_with, linked, names, numbered, odd_layouts, over_both, put,
+    several, strip, tables,
 };
+use super::seen::{SURFACE, bare};
 use super::*;
 
 /// Deletes tracks the way the app does, once nothing plays into them.
@@ -498,7 +499,7 @@ fn unknown_numbers_in_strips_keep_all_tracks() {
     // Plug-ins can have anything in their settings.
     let mut blocks = tables(&[]);
     into_strips(&mut blocks, |_| {
-        block(0x1038, 1, &block(0x2580, 1, &[0; 4]))
+        super::seen::settings(&block(0x2580, 1, &[0; 4]))
     });
     let raw = document(&blocks, 0xc5);
     let song = Song::new(&raw);
@@ -637,6 +638,16 @@ fn saving_again_keeps_what_went_and_what_stayed() {
 /// every third auxiliary.
 pub(super) fn survives_saving(song: &Path, audio: &Path, raw: &[u8]) {
     let project = song.with_extension("brotools");
+    if check::order::tracks(raw).surface {
+        let kinds = [Kind::Audio, Kind::Auxiliary];
+        let (now, names) = thinned(audio, raw, &project, &kinds);
+        let (bytes, lost) = saved(raw, audio, &project, &now);
+        let stay = lost.iter().filter(|l| l.ends_with(": removed track"));
+        assert_eq!(stay.count(), names.iter().map(|n| n.1.len()).sum::<usize>());
+        assert!(lost.contains(&SURFACE.into()) && bytes == raw);
+        println!("control surface: none of {} deleted", names.len());
+        return survives_saving(song, audio, &bare(raw));
+    }
     for (what, kinds) in [
         ("sources", [Kind::Audio, Kind::Instrument]),
         ("buses", [Kind::Auxiliary; 2]),
@@ -644,6 +655,7 @@ pub(super) fn survives_saving(song: &Path, audio: &Path, raw: &[u8]) {
         let (now, names) = thinned(audio, raw, &project, &kinds);
         let (bytes, lost) = saved(raw, audio, &project, &now);
         let gone = check::order::shortened(raw, &bytes);
+        super::stale::is_told_only_if_it_is_there(&bytes);
         numbers::comes_right(audio, raw, &bytes);
         // Every one that stayed is named, and no other.
         let mut left = gone.clone();
@@ -651,7 +663,10 @@ pub(super) fn survives_saving(song: &Path, audio: &Path, raw: &[u8]) {
         for (name, tracks) in &names {
             match left.iter().position(|g| g == name) {
                 Some(n) => drop(left.remove(n)),
-                None => stay.extend(tracks.iter().map(|t| format!("{t}: removed track"))),
+                None => {
+                    println!("  stays: {name}, {}", why_it_stays(raw, name));
+                    stay.extend(tracks.iter().map(|t| format!("{t}: removed track")));
+                }
             }
         }
         let mut named = lost.clone();
@@ -679,11 +694,16 @@ pub(super) fn survives_saving(song: &Path, audio: &Path, raw: &[u8]) {
             lost.iter().any(|l| l == PORTS),
             !held && ported(raw, &names)
         );
+        let owned = owning(raw, &names);
+        assert_eq!(
+            lost.iter().any(|l| l == PATHS),
+            !held && !ported(raw, &names) && owned
+        );
         for line in &lost {
             let known = [": removed track", ": output and sends"];
             let known = known.iter().any(|k| line.ends_with(k));
             assert!(
-                known || ["Track order", PORTS, HELD].contains(&line.as_str()),
+                known || ["Track order", PORTS, PATHS, HELD].contains(&line.as_str()),
                 "{line}"
             );
         }
@@ -694,6 +714,28 @@ pub(super) fn survives_saving(song: &Path, audio: &Path, raw: &[u8]) {
         convert(&again, audio, &folder).unwrap();
         check::matches(&bytes, &folder, audio);
     }
+}
+/// What a strip that stays is all of, or what else could keep it.
+fn why_it_stays(raw: &[u8], name: &str) -> String {
+    let doc = Document::decode(raw).unwrap();
+    let strips = &doc.mixer.as_ref().unwrap().as_ref().unwrap().strips;
+    let n = strips.iter().position(|s| s.name == name).unwrap();
+    let c = super::super::container::Container::parse(raw).unwrap();
+    let ids = strips.iter().map(|s| s.id).collect::<Vec<_>>();
+    let folders = super::super::order::folders(&c, &ids).unwrap();
+    let groups = super::super::order::linked_groups(&c, &doc).unwrap();
+    let own = check::order::tracks(raw);
+    let of = |f: &&(usize, Vec<usize>)| f.1.contains(&n);
+    let parent = folders.iter().find(of).map(|f| f.1.len());
+    let sizes = groups.iter().filter(|g| g.tracks.contains(&n));
+    let sizes = sizes.map(|g| g.tracks.len()).collect::<Vec<_>>();
+    let inside = folders.iter().find(|f| f.0 == n).map(|f| f.1.len());
+    let port = own.ported.contains(&strips[n].id);
+    let held = own.held.last().is_some_and(|&last| n <= last);
+    let paths = own.owners.contains(&strips[n].id);
+    format!(
+        "row {n}: one of {parent:?} in a folder, groups of {sizes:?}, holds {inside:?}, port {port}, paths {paths}, held {held}"
+    )
 }
 /// Whether any of these strips is in a row that has to stay, or ahead of it.
 fn held_back(raw: &[u8], names: &[(String, Vec<String>)]) -> bool {
@@ -709,6 +751,14 @@ fn ported(raw: &[u8], names: &[(String, Vec<String>)]) -> bool {
     let doc = Document::decode(raw).unwrap();
     let strips = &doc.mixer.as_ref().unwrap().as_ref().unwrap().strips;
     let mut all = strips.iter().filter(|s| named.contains(&s.id));
+    all.any(|s| names.iter().any(|n| n.0 == s.name))
+}
+/// Whether paths of the session belong to any of these strips.
+fn owning(raw: &[u8], names: &[(String, Vec<String>)]) -> bool {
+    let owners = check::order::tracks(raw).owners;
+    let doc = Document::decode(raw).unwrap();
+    let strips = &doc.mixer.as_ref().unwrap().as_ref().unwrap().strips;
+    let mut all = strips.iter().filter(|s| owners.contains(&s.id));
     all.any(|s| names.iter().any(|n| n.0 == s.name))
 }
 /// The session without some strips, and their names with those of their tracks.
@@ -949,8 +999,8 @@ fn a_bad_list_of_ports_keeps_what_the_other_names() {
     // Mono is no instrument. The inputs name it, and the outputs cannot be read.
     let mut blocks = linked(0x2004);
     into_strips(&mut blocks, |n| match n {
-        1 => block(0x1038, 1, &[0xb5; 16]),
-        _ => block(0x1038, 1, &[0; 16]),
+        1 => super::seen::settings(&[0xb5; 16]),
+        _ => super::seen::settings(&[0; 16]),
     });
     let raw = document(&blocks, 0xc5);
     let song = Song::new(&raw);
