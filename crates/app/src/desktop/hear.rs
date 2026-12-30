@@ -140,8 +140,12 @@ impl Sound {
             let mut both = t.routing.sends.iter().zip(&made.routing.sends);
             let sends = both.all(|(a, b)| a.bus == b.bus);
             if !mixer.fits(i, t) || !holds && !sends {
-                if level.mute {
-                    mixer.mute(i);
+                // Those ahead of the fader go on with a mute, if they are the same.
+                let count = t.routing.sends.len() == made.routing.sends.len();
+                match sends && count {
+                    true => mixer.hush(i, &level),
+                    false if level.mute => mixer.mute(i),
+                    false => {}
                 }
                 if holds {
                     self.lose(i);
