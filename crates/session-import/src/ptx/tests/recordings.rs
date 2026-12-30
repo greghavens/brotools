@@ -1108,8 +1108,7 @@ fn fades_are_paid_for_before_they_are_made() {
     let raw = document(&blocks(0), 0xc5);
     let doc = Document::decode(&raw).unwrap();
     let held = Default::default();
-    let taken = super::super::clips::Taken::of(&doc.clips);
-    let mut book = Book::new(&doc, (&held, &taken), vec![], 3, 1_000);
+    let mut book = Book::new(&doc, &held, vec![], 3, 1_000);
     let made = (0..10).map_while(|_| book.fade(document::FadeKind::In, 0, 10));
     assert_eq!(made.collect::<Vec<_>>(), [3, 4, 5]);
 }
@@ -1414,4 +1413,50 @@ fn a_take_with_a_file_for_each_side_is_kept() {
         names.ends_with(&["Vox.L.wav".into(), "Vox.R.wav".into()]),
         "{names:?}"
     );
+}
+/// Each of them makes way for the next one of the same name, but not for ever.
+#[test]
+fn many_takes_of_one_name_on_a_refused_track_are_given_up() {
+    let mut song = Song::new(&blocks(0));
+    for n in 0..100_u8 {
+        let letters = "abcdefg".chars().enumerate();
+        let name = letters.map(|(bit, c)| match n >> bit & 1 {
+            0 => c,
+            _ => c.to_ascii_uppercase(),
+        });
+        let name = name.collect::<String>() + ".wav";
+        take(&song.file(&name), MONO, 48_000, 90);
+        let start = 900_000 + u64::from(n) * 1_000;
+        song.track("Mono").clips.push(clip(&name, start, 0, 90));
+    }
+    song.track("Mono").clips.last_mut().unwrap().gain = 0.;
+    let mut other = song.track("Wide").clips[0].clone();
+    other.start += 9_000_000;
+    song.track("Wide").clips.push(other);
+    let (saved, lost) = song.save();
+    assert!(lost.iter().any(|l| l == "Mono: clips"), "{lost:?}");
+    assert!(!lost.iter().any(|l| l.starts_with("Wide")), "{lost:?}");
+    assert_eq!(listed(&saved).len(), 2);
+}
+/// The clip of a new recording has a name as well.
+#[test]
+fn a_cut_gets_no_name_of_a_new_recording() {
+    let mut song = Song::new(&blocks(0));
+    let index = Document::decode(&song.raw).unwrap().playlists[0].events[0].index;
+    let name = Document::decode(&song.raw).unwrap().clips[index]
+        .name
+        .clone();
+    let file = format!("{name}-01.wav");
+    take(&song.file(&file), MONO, 48_000, 900);
+    let mut cut = song.track("Mono").clips[0].clone();
+    (cut.start, cut.fades) = (5_000_000, None);
+    cut.frames -= 10;
+    song.track("Mono").clips.push(cut);
+    song.track("Mono").clips.push(clip(&file, 900_000, 0, 900));
+    let doc = Document::decode(&song.kept()).unwrap();
+    let new = doc.clips.iter().map(|c| c.name.as_str());
+    let new = new.filter(|n| n.starts_with(&format!("{name}-0")));
+    let new = new.collect::<std::collections::BTreeSet<_>>();
+    assert!(new.contains(format!("{name}-01").as_str()), "{new:?}");
+    assert!(new.contains(format!("{name}-02").as_str()), "{new:?}");
 }
