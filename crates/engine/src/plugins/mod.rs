@@ -83,6 +83,18 @@ impl Insert {
     fn values(&self, spec: &Spec) -> Vec<f32> {
         spec.params.iter().map(|p| self.value(p)).collect()
     }
+    /// Whether one that was prepared as the other can be set to this by its
+    /// controls alone.
+    pub fn reaches(&self, other: &Self) -> bool {
+        // Effects on notes have no controls.
+        let live = spec(&self.plugin).filter(|s| s.role != Role::Notes);
+        let Some(spec) = live else {
+            return self == other;
+        };
+        let mut fixed = spec.params.iter().filter(|p| p.structural);
+        (&self.plugin, &self.key, &self.impulse) == (&other.plugin, &other.key, &other.impulse)
+            && fixed.all(|p| self.value(p) == other.value(p))
+    }
     pub fn new(plugin: &str) -> Self {
         Self {
             plugin: plugin.into(),
