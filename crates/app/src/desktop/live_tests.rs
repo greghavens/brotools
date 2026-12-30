@@ -4226,6 +4226,30 @@ fn a_track_that_is_made_ready_during_the_wait_is_not_in_the_pass() -> Result<()>
     Ok(())
 }
 #[test]
+fn a_wait_does_not_follow_into_another_project() -> Result<()> {
+    for saved in [false, true] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        waits(&mut desk, Mode::default())?;
+        let away = desk.dir.path().join("Away");
+        std::fs::create_dir(&away)?;
+        let path = away.join("Other.brotools");
+        picker::FOLDER.set(Some(saved.then(|| path.clone())));
+        desk.studio.run(Action::Save(true))?;
+        assert_eq!(desk.studio.path == path, saved);
+        // The question itself holds back the first frame.
+        frame(&mut desk, &[], false);
+        assert_eq!(desk.studio.waiting(), !saved);
+        frame(&mut desk, &[], false);
+        assert_eq!(desk.studio.tape.live.is_some(), !saved);
+        assert!(!saved || !desk.studio.tape.ready);
+        assert_eq!(desk.studio.transport_status == "Stopped", saved);
+        desk.studio.run(Action::Cancel)?;
+        desk.land();
+    }
+    Ok(())
+}
+#[test]
 fn every_dialog_of_the_system_is_noted() -> Result<()> {
     let mut folders = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
     let mut seen = 0;
