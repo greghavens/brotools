@@ -35,6 +35,7 @@ pub(super) enum Part {
     Tools,
     Counters,
     Grid,
+    Quantize,
     Transport,
 }
 const fn group(
@@ -50,6 +51,11 @@ pub(super) const GROUPS: &[arrange::Group<Part>] = &[
     group(Part::Tools, "tools", None),
     group(Part::Counters, "counters", None),
     group(Part::Grid, "grid", None),
+    group(
+        Part::Quantize,
+        "quantize",
+        Some(("Quantize Controls", true)),
+    ),
     group(Part::Transport, "transport", Some(("Transport", true))),
 ];
 /// The button of the toolbar's own menu, in its upper right corner.
@@ -62,6 +68,7 @@ pub(super) fn size(part: Part) -> (f32, f32) {
         Part::Tools => (245., CORNER),
         Part::Counters => (334., CORNER),
         Part::Grid => (166., 0.),
+        Part::Quantize => (quantize_bar::WIDE, 0.),
         Part::Transport => (326., 0.),
     }
 }
@@ -101,6 +108,7 @@ impl Studio {
                 Part::Tools => self.tools(ui, o),
                 Part::Counters => self.counters(ui, o),
                 Part::Grid => self.grids(ui, o),
+                Part::Quantize => self.edit_quantize(ui, o),
                 Part::Transport => self.transport(ui, o, Form::Bar),
             }
             divider(ui, o.x + place.width() - 2., o.y + 4.0..=o.y + HIGH - 4.);
@@ -125,12 +133,12 @@ impl Studio {
     fn toolbar_menu(&mut self, ui: &mut egui::Ui) -> bool {
         let bar = &mut self.toolbars.edit;
         let mut changed = bar.choice(ui, Part::Zoom);
+        changed |= bar.choice(ui, Part::Quantize);
         changed |= bar.choice(ui, Part::Transport);
         menus::later(
             ui,
             &[
                 "MIDI Controls",
-                "Quantize Controls",
                 "Synchronization",
                 "Ableton Link",
                 "Learn",

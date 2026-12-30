@@ -331,19 +331,19 @@ type Field<T> = fn(&mut egui::Ui, &mut T) -> bool;
 
 /// The settings of the Quantize page. Those with a switch count while it is on.
 #[derive(Clone, Debug)]
-struct Settings {
+pub(super) struct Settings {
     starts: bool,
     ends: bool,
     keep: bool,
     audio: bool,
     /// The grid of the session, if there is none.
-    note: Option<(u8, Shape)>,
+    pub note: Option<(u8, Shape)>,
     tuplet: (bool, (u8, u8)),
-    offset: (bool, i16),
-    swing: (bool, u16),
+    pub offset: (bool, i16),
+    pub swing: (bool, u16),
     include: (bool, u8),
     exclude: (bool, u8),
-    strength: (bool, u8),
+    pub strength: (bool, u8),
     random: (bool, u8),
 }
 impl Default for Settings {
@@ -391,6 +391,38 @@ pub(super) fn upto(ui: &mut egui::Ui, value: &mut u8, range: RangeInclusive<u8>)
     typed(ui, value, range, 1., |v| format!("{v}%"), read_percent)
 }
 impl Settings {
+    /// Whether an option is on that the toolbars do not show.
+    pub fn has_more(&self) -> bool {
+        let fields = [self.include, self.exclude, self.random];
+        self.tuplet.0 || self.offset.0 || fields.iter().any(|f| f.0)
+    }
+    pub fn grid_name(&self) -> String {
+        match self.note {
+            None => "Follow Grid".into(),
+            Some((_, Shape::Straight)) => note_name(self.note) + " note",
+            _ => note_name(self.note),
+        }
+    }
+    /// The symbol next to its name.
+    pub fn grid_art(&self) -> Option<&'static str> {
+        let Some((part, shape)) = self.note else {
+            return Some("timebase-ticks");
+        };
+        let (dotted, triplet) = (shape == Shape::Dotted, shape == Shape::Triplet);
+        icons::note_beside(part.into(), dotted, triplet)
+    }
+    /// The entries of the Quantize Grid menu. True if another one was chosen.
+    pub fn grids(&mut self, ui: &mut egui::Ui) -> bool {
+        let old = self.note;
+        for note in [1, 2, 4, 8, 16, 32, 64] {
+            for shape in [Shape::Straight, Shape::Dotted, Shape::Triplet] {
+                let note = Some((note, shape));
+                ui.selectable_value(&mut self.note, note, note_name(note));
+            }
+        }
+        ui.selectable_value(&mut self.note, None, FOLLOW);
+        self.note != old
+    }
     fn how(&self, seed: u64, grid: Grid) -> Result<Quantizing> {
         let (note, kind) = match (self.note, grid) {
             (Some(note), _) => note,
@@ -443,15 +475,7 @@ impl Settings {
         egui::ComboBox::from_id_salt("quantize grid")
             .width(170.)
             .selected_text(note_name(self.note))
-            .show_ui(ui, |ui| {
-                for note in [1, 2, 4, 8, 16, 32, 64] {
-                    for shape in [Shape::Straight, Shape::Dotted, Shape::Triplet] {
-                        let note = Some((note, shape));
-                        ui.selectable_value(&mut self.note, note, note_name(note));
-                    }
-                }
-                ui.selectable_value(&mut self.note, None, FOLLOW);
-            });
+            .show_ui(ui, |ui| self.grids(ui));
         ui.end_row();
         switched(ui, &mut self.tuplet, "Tuplet:", |ui, (notes, of)| {
             let one = typed(ui, notes, 1..=99, 0.1, |v| v.to_string(), whole);
@@ -462,7 +486,8 @@ impl Settings {
             number(ui, by, -9_999..=9_999, " ticks")
         });
         switched(ui, &mut self.swing, "Swing:", |ui, by| {
-            typed(ui, by, 0..=300, 1., |v| format!("{v}%"), read_percent)
+            let (id, range) = (shared(ui, "Swing"), (0..=300, 1.));
+            typed_as(ui, id, by, range, |v| format!("{v}%"), read_percent)
         });
         switched(ui, &mut self.include, "Include Within:", |ui, by| {
             upto(ui, by, 0..=100)
@@ -471,7 +496,8 @@ impl Settings {
             upto(ui, by, 0..=100)
         });
         switched(ui, &mut self.strength, "Strength:", |ui, by| {
-            upto(ui, by, 0..=100)
+            let (id, range) = (shared(ui, "Strength"), (0..=100, 1.));
+            typed_as(ui, id, by, range, |v| format!("{v}%"), read_percent)
         });
         switched(ui, &mut self.random, "Randomize:", |ui, by| {
             upto(ui, by, 1..=100)
@@ -536,9 +562,20 @@ struct Typed {
     /// Texts that could not be read when their field was left, until they are
     /// put right. Those of other pages wait there, with the page.
     wrong: HashMap<egui::Id, (String, bool, u8)>,
+    /// What is being written in a toolbar, as long as it cannot be read.
+    bar: Option<InBar>,
     shown: Vec<egui::Id>,
     page: u8,
     entered: bool,
+}
+#[derive(Clone)]
+struct InBar {
+    field: egui::Id,
+    /// The field of the page with the same value.
+    of: egui::Id,
+    text: String,
+    /// Whether it was drawn since the window looked last.
+    seen: bool,
 }
 impl Typed {
     fn id() -> egui::Id {
@@ -550,9 +587,12 @@ impl Typed {
     fn keep(self, ctx: &egui::Context) {
         ctx.data_mut(|d| d.insert_temp(Self::id(), self));
     }
-    /// The first field of this page that cannot be read.
+    /// The first field of this page that cannot be read, here or in a toolbar.
     fn unreadable(&self) -> Option<egui::Id> {
         let wrong = |id: &&egui::Id| {
+            if self.bar.as_ref().is_some_and(|b| b.of == **id) {
+                return true;
+            }
             let editing = self.editing.as_ref().filter(|e| e.0 == **id);
             let own = editing.map(|e| e.2);
             own.or(self.wrong.get(*id).map(|w| w.1)) == Some(false)
@@ -562,7 +602,9 @@ impl Typed {
     /// Whether anything on this page cannot be read, also while it is written.
     fn unread(&self, page: Page) -> bool {
         let editing = self.editing.iter().map(|e| (e.2, e.3));
-        let mut all = editing.chain(self.wrong.values().map(|w| (w.1, w.2)));
+        let bar = self.bar.iter().map(|_| (false, Page::Quantize as u8));
+        let wrong = self.wrong.values().map(|w| (w.1, w.2));
+        let mut all = editing.chain(bar).chain(wrong);
         all.any(|(fine, on)| !fine && on == page as u8)
     }
     /// The field being written in went away with its page or the window, or lost
@@ -578,6 +620,159 @@ impl Typed {
             self.wrong.insert(id, (text, false, page));
         }
     }
+    /// The same for the field of a toolbar.
+    fn left_bar(&mut self) {
+        if let Some(bar) = self.bar.take() {
+            let page = Page::Quantize as u8;
+            self.wrong.insert(bar.of, (bar.text, false, page));
+        }
+    }
+    /// The text of field `of` that could not be read, to be put right. Returns
+    /// its field on the screen, and whether that gave a value.
+    fn mend<T: egui::emath::Numeric>(
+        &mut self,
+        ui: &mut egui::Ui,
+        of: egui::Id,
+        value: &mut T,
+        range: &RangeInclusive<T>,
+        edit: impl FnOnce(&mut String) -> egui::TextEdit<'_>,
+        read: impl Fn(&str) -> Option<f64>,
+    ) -> Option<(egui::Response, bool)> {
+        let (text, fine, _) = self.wrong.get_mut(&of)?;
+        let edit = match fine {
+            true => edit(text),
+            false => edit(text).text_color(ui.visuals().error_fg_color),
+        };
+        let field = ui.add(edit);
+        let mut changed = false;
+        if field.changed() {
+            let new = read(text);
+            *fine = new.is_some();
+            if let Some(new) = new {
+                let (low, high) = (range.start().to_f64(), range.end().to_f64());
+                *value = T::from_f64(new.clamp(low, high));
+                changed = true;
+            }
+        }
+        // Escape gives the text up.
+        let given_up = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        if field.lost_focus() && (*fine || given_up) {
+            self.wrong.remove(&of);
+        }
+        Some((field, changed))
+    }
+}
+/// A field keeps what was written in it as long as its own window has the
+/// keyboard there, and writes it once more when it is left. A value that came
+/// from another window since replaces that. Returns the field if one did.
+fn renew(ui: &egui::Ui, key: egui::Id, now: f64) -> Option<egui::Id> {
+    let last = ui.data(|d| d.get_temp::<(egui::Id, f64)>(key.with("drawn")));
+    let (field, _) = last.filter(|(_, value)| *value != now)?;
+    forget(ui, field);
+    Some(field)
+}
+/// What `renew` compares with.
+fn drawn(ui: &egui::Ui, key: egui::Id, field: egui::Id, value: f64) {
+    ui.data_mut(|d| d.insert_temp(key.with("drawn"), (field, value)));
+}
+/// Drops the text that the toolkit keeps for a field.
+fn forget(ui: &egui::Ui, field: egui::Id) {
+    ui.data_mut(|d| d.remove::<String>(field));
+}
+/// The field on the page of a value that the toolbars show as well.
+fn shared(ui: &egui::Ui, name: &str) -> egui::Id {
+    egui::Id::new(("quantize value", name, Typed::of(ui.ctx()).page))
+}
+/// Such a value in a toolbar, in percent. A text that cannot be read is marked
+/// on the page and in every toolbar until it is put right in one of them.
+/// Returns whether there is a new value.
+pub(super) fn typed_in_bar<T: egui::emath::Numeric>(
+    ui: &mut egui::Ui,
+    place: Rect,
+    name: &str,
+    value: &mut T,
+    range: RangeInclusive<T>,
+) -> (egui::Response, bool) {
+    let mut all = Typed::of(ui.ctx());
+    let of = egui::Id::new(("quantize value", name, Page::Quantize as u8));
+    if all.wrong.contains_key(&of) {
+        let (id, mut changed) = (ui.id().with(of), false);
+        let field = ui.put(place, |ui: &mut egui::Ui| {
+            let field = all.mend(
+                ui,
+                of,
+                value,
+                &range,
+                |text| {
+                    egui::TextEdit::singleline(text)
+                        .id(id)
+                        .margin(vec2(2., 0.))
+                        .min_size(place.size())
+                        .vertical_align(egui::Align::Center)
+                        .desired_width(place.width() - 4.)
+                },
+                read_percent,
+            );
+            let (field, new) = field.expect("it is there");
+            changed = new;
+            field
+        });
+        if field.changed() || field.lost_focus() {
+            ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+        }
+        all.keep(ui.ctx());
+        return (field, changed);
+    }
+    let last = std::cell::RefCell::new(None);
+    let key = ui.id().with(of);
+    if let Some(old) = renew(ui, key, value.to_f64()) {
+        all.bar.take_if(|b| b.field == old);
+    }
+    let drag = egui::DragValue::new(&mut *value).range(range).suffix("%");
+    let field = drag.custom_parser(|text| {
+        let new = read_percent(text);
+        *last.borrow_mut() = Some((text.to_owned(), new.is_some()));
+        new
+    });
+    let field = ui.put(place, field);
+    drawn(ui, key, field.id, value.to_f64());
+    let mut changed = field.changed();
+    if let Some((text, fine)) = last.into_inner() {
+        // A new text alone is no new value.
+        changed &= fine;
+        all.bar.take_if(|b| b.field == field.id);
+        // It replaces what another toolbar still has for this value. One that is
+        // only read again as its field is left does not.
+        if field.changed()
+            && let Some(bar) = all.bar.take_if(|b| b.of == of)
+        {
+            forget(ui, bar.field);
+        }
+        // Another one that was left without a word.
+        all.left_bar();
+        // It replaces what the page still has for this value.
+        if field.changed() && all.editing.take_if(|e| e.0 == of).is_some() {
+            all.own.take().inspect(|own| forget(ui, *own));
+        }
+        all.bar = (!fine).then_some(InBar {
+            field: field.id,
+            of,
+            text,
+            seen: true,
+        });
+    }
+    if let Some(bar) = all.bar.as_mut().filter(|b| b.field == field.id) {
+        bar.seen = true;
+        if !field.has_focus() {
+            match ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                true => all.bar = None,
+                false => all.left_bar(),
+            }
+            ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+        }
+    }
+    all.keep(ui.ctx());
+    (field, changed)
 }
 /// A field to drag or to write in. A text that cannot be read stays there.
 pub(super) fn typed<T: egui::emath::Numeric>(
@@ -588,41 +783,55 @@ pub(super) fn typed<T: egui::emath::Numeric>(
     show: impl Fn(f64) -> String,
     read: impl Fn(&str) -> Option<f64>,
 ) -> bool {
+    let id = ui.next_auto_id().with(("typed", Typed::of(ui.ctx()).page));
+    typed_as(ui, id, value, (range, speed), show, read)
+}
+fn typed_as<T: egui::emath::Numeric>(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    value: &mut T,
+    (range, speed): (RangeInclusive<T>, f64),
+    show: impl Fn(f64) -> String,
+    read: impl Fn(&str) -> Option<f64>,
+) -> bool {
     let mut all = Typed::of(ui.ctx());
-    let id = ui.next_auto_id().with(("typed", all.page));
     all.shown.push(id);
     let mut changed = false;
-    let left = if let Some((text, fine, _)) = all.wrong.get_mut(&id) {
-        let edit = egui::TextEdit::singleline(text).id(id).desired_width(60.);
-        let edit = match fine {
-            true => edit,
-            false => edit.text_color(ui.visuals().error_fg_color),
-        };
-        let field = ui.add(edit);
-        if field.changed() {
-            let new = read(text);
-            *fine = new.is_some();
-            if let Some(new) = new {
-                let (low, high) = (range.start().to_f64(), range.end().to_f64());
-                *value = T::from_f64(new.clamp(low, high));
-                changed = true;
-            }
-        }
-        if field.lost_focus() && *fine {
-            all.wrong.remove(&id);
-        }
+    let mended = all.mend(
+        ui,
+        id,
+        value,
+        &range,
+        |text| egui::TextEdit::singleline(text).id(id).desired_width(60.),
+        &read,
+    );
+    let left = if let Some((field, new)) = mended {
+        changed = new;
         field.lost_focus()
     } else {
         let last = std::cell::RefCell::new(None);
-        let field = egui::DragValue::new(value).range(range).speed(speed);
+        if renew(ui, id, value.to_f64()).is_some() {
+            all.editing.take_if(|e| e.0 == id);
+        }
+        let field = egui::DragValue::new(&mut *value).range(range).speed(speed);
         let field = field.custom_formatter(|v, _| show(v));
         let field = ui.add(field.custom_parser(|text| {
             let new = read(text);
             *last.borrow_mut() = Some((id, text.to_owned(), new.is_some(), all.page));
             new
         }));
+        drawn(ui, id, field.id, value.to_f64());
+        changed |= field.changed();
         if let Some(last) = last.into_inner() {
+            // A new text alone is no new value.
+            changed &= last.2;
             (all.editing, all.own) = (Some(last), Some(field.id));
+            // It replaces what another window still has for this value.
+            if field.changed()
+                && let Some(bar) = all.bar.take_if(|b| b.of == id)
+            {
+                forget(ui, bar.field);
+            }
         }
         if field.lost_focus()
             && let Some((_, text, fine, _)) = all.editing.take_if(|e| e.0 == id)
@@ -631,7 +840,6 @@ pub(super) fn typed<T: egui::emath::Numeric>(
         {
             all.wrong.insert(id, (text, false, all.page));
         }
-        changed |= field.changed();
         field.lost_focus()
     };
     all.entered |= left && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -697,7 +905,7 @@ pub(super) struct Window {
     from_to: (u8, u8),
     to: u8,
     steps: i16,
-    settings: Settings,
+    pub settings: Settings,
     performed: Performed,
     picking: Picking,
     /// Quantize once with the settings as they are.
@@ -1069,6 +1277,10 @@ impl Studio {
             }
         }
         let mut fields = Typed::of(ctx);
+        // A toolbar that went away while it was written in.
+        if (fields.bar.as_mut()).is_some_and(|b| !std::mem::take(&mut b.seen)) {
+            fields.left_bar();
+        }
         (fields.shown, fields.entered) = (vec![], false);
         if !self.editing.midi_ops.open || self.doc.is_none() {
             fields.keep(ctx);
@@ -1112,6 +1324,10 @@ impl Studio {
             open &= wrong.is_some();
         }
         if let Some(id) = wrong.filter(|_| apply) {
+            // What is still being written in a toolbar is marked here now.
+            let mut fields = Typed::of(ctx);
+            fields.left_bar();
+            fields.keep(ctx);
             // Or the next keys would go to the timeline.
             ctx.memory_mut(|m| m.request_focus(id));
             self.status = "Error · correct the value that is marked first".into();
