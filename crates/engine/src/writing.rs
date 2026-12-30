@@ -261,6 +261,10 @@ impl Track {
     pub fn is_ridden(&self) -> bool {
         !self.is_automation_off() && !self.gain_points.is_empty()
     }
+    /// The pan moves by itself. While automation is off it rests, and can be set.
+    pub fn is_panned(&self) -> bool {
+        !self.is_automation_off() && !self.pan_points.is_empty()
+    }
     /// Take automation that is off away, with the controls where they rest.
     pub fn rest(&mut self) {
         let Some(still) = self.props.automation.still.take() else {

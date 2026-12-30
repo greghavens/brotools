@@ -514,6 +514,65 @@ fn grouped_faders_keep_their_distance() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_group_leaves_a_pan_to_its_automation() -> Result<()> {
+    use brotools_engine::{AutomationMode, Pan, PanPoint, Send};
+    let pan = |left| {
+        Some(Pan {
+            left,
+            right: Some(0.5),
+            center: -3.,
+        })
+    };
+    let points = vec![PanPoint {
+        frame: 0,
+        left: -1.,
+        right: Some(1.),
+        step: false,
+    }];
+    for balance in [false, true] {
+        let mut b = bench(48_000)?;
+        b.doc.tracks.push(Track::auxiliary("Verb".into()));
+        for i in [0, 1, 2] {
+            let track = &mut b.doc.tracks[i];
+            track.pan = pan(0.).filter(|_| i > 0 || !balance);
+            track.pan_points = points.clone().into();
+            track.routing.sends = vec![Send {
+                bus: "Verb".into(),
+                gain: 1.,
+                pan: pan(0.),
+                pan_points: points.clone().into(),
+                ..Default::default()
+            }];
+            track.props.over.clear();
+        }
+        if balance {
+            b.doc.tracks[0].pan_points = Default::default();
+        }
+        // The first two can be moved. The third one is still in Read.
+        for i in [0, 1] {
+            b.doc.set_automation(i, AutomationMode::Off, 0)?;
+        }
+        let mut group = Group::new(3, "Pans");
+        group.attributes = Some(BTreeSet::from([Attribute::Pan, Attribute::SendPan(0)]));
+        b.doc.put_group(group, &set([0, 1, 2]), None, false)?;
+        let kept = b.doc.tracks[2].clone();
+        for (absolute, to) in [(false, 0.25), (true, -0.25), (false, 1.)] {
+            b.doc.turn(0, Control::Left, to, absolute)?;
+            if !balance {
+                b.doc.turn(0, Control::Right, to, absolute)?;
+            }
+            b.doc.turn(0, Control::SendLeft(0), to, absolute)?;
+            b.doc.turn(0, Control::SendRight(0), to, absolute)?;
+            let (is, was) = (&b.doc.tracks[2], &kept);
+            assert_eq!((is.pan, &is.routing), (was.pan, &was.routing));
+            assert_eq!(is.props.over, was.props.over);
+        }
+        let moved = b.doc.tracks[1].props.automation.still.unwrap();
+        assert!(moved.pan.unwrap().left > -1.);
+    }
+    Ok(())
+}
+#[test]
 fn groups_share_only_their_attributes() -> Result<()> {
     let mut b = bench(48_000)?;
     let mut group = Group::new(3, "Pans");
