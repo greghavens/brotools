@@ -1,0 +1,94 @@
+//! Plug-ins that move by themselves, as the window has them heard.
+use super::{hear::tests::Room, *};
+use brotools_engine::{
+    AutomationMode, GainPoint,
+    plugins::{BYPASS, Insert, spec},
+};
+
+/// A trim whose gain has these values in dB, in straight lines.
+fn trim(points: &[(u64, f32)]) -> Insert {
+    let gain = &spec("trim").unwrap().params[0];
+    let point = |&(frame, value): &(u64, f32)| GainPoint {
+        frame,
+        gain: gain.spot(value),
+        step: false,
+    };
+    let mut insert = Insert::new("trim");
+    let points = points.iter().map(point).collect();
+    insert.moves.insert(gain.id.into(), points);
+    insert
+}
+/// What leaves the plug-ins of this track, once it has settled.
+fn level(room: &mut Room, i: usize) -> f32 {
+    room.step(6);
+    room.studio.meters.clear();
+    room.step(4);
+    room.level(i)[0][0]
+}
+#[track_caller]
+fn near(is: f32, wanted: f32) {
+    assert!((is / wanted - 1.).abs() < 0.02, "{is} instead of {wanted}");
+}
+
+#[test]
+fn a_plug_in_goes_off_and_on_with_the_automation_of_its_track() -> Result<()> {
+    let mut room = Room::new()?;
+    let ramp = trim(&[(0, -20.), (4_000, -20.), (12_000, 0.)]);
+    room.studio.doc.as_mut().unwrap().tracks[0].inserts = vec![ramp];
+    room.play()?;
+    let low = level(&mut room, 0);
+    let ask = |room: &mut Room, mode| room.studio.answer(0, tracks::Ask::Automation(mode));
+    ask(&mut room, AutomationMode::Off);
+    assert!(room.studio.playback.is_some());
+    room.step(50);
+    near(level(&mut room, 0), low);
+    ask(&mut room, AutomationMode::Read);
+    near(level(&mut room, 0), low * 10.);
+    Ok(())
+}
+#[test]
+fn an_input_goes_through_plug_ins_as_they_are_at_the_cursor() -> Result<()> {
+    let mut room = Room::new()?;
+    let half = -20. * 2f32.log10();
+    let ramp = trim(&[(0, half), (4_000, half), (8_000, 0.)]);
+    room.studio.doc.as_mut().unwrap().tracks[2].inserts = vec![ramp];
+    room.press(2, arm::Press::Record);
+    let heard = |room: &mut Room| {
+        let out = room.step(20);
+        out[0]
+    };
+    near(heard(&mut room), 0.15);
+    let made = Arc::as_ptr(room.studio.ears.gates().as_ref().unwrap()).cast::<u8>();
+    room.studio.cursor = 9_000;
+    near(heard(&mut room), 0.3);
+    room.studio.cursor = 0;
+    near(heard(&mut room), 0.15);
+    // The same strips do it all.
+    let now = Arc::as_ptr(room.studio.ears.gates().as_ref().unwrap()).cast::<u8>();
+    assert_eq!(made, now);
+    // With the automation off it stands where it was then.
+    let ask = tracks::Ask::Automation(AutomationMode::Off);
+    room.studio.answer(2, ask);
+    room.studio.cursor = 9_000;
+    near(heard(&mut room), 0.15);
+    Ok(())
+}
+#[test]
+fn a_click_that_is_off_stays_silent_whatever_moves() {
+    let mut click = Insert::new("click");
+    let open = [GainPoint {
+        frame: 0,
+        gain: 0.,
+        step: true,
+    }];
+    click.moves.insert(BYPASS.into(), open.to_vec().into());
+    let own = click::Click::default();
+    assert!(!own.heard(&click).bypass);
+    let off = click::Click { on: false, ..own };
+    // Even one that was bypassed, as its automation would let it sound.
+    for bypass in [false, true] {
+        click.bypass = bypass;
+        let heard = off.heard(&click);
+        assert!(heard.bypass && !heard.is_ridden());
+    }
+}
