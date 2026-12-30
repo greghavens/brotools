@@ -147,7 +147,7 @@ impl Session {
             instrument,
             scales,
             now: 0,
-            feed: Feed::new(self.tracks.len(), &fed.collect(), most),
+            feed: Feed::new(&self.tracks, &fed.collect(), most),
             player,
             tracks: heard.iter().copied().filter(there).collect(),
             at: 0,
@@ -293,7 +293,7 @@ impl Strips {
         buses.fill([0.; 2]);
         self.feed.clear();
         let player = &mut self.player;
-        player.clear_outputs();
+        player.clear_outputs(out.len());
         let glide = (player.rate / 200).max(1);
         player.draw_sends(Some(glide));
         let (Some(graph), Some(trims)) = (&mut player.graph, &mut player.monitor) else {
