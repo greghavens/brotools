@@ -331,6 +331,20 @@ fn grouped_controls_move_together_and_vcas_show_on_faders() -> Result<()> {
     assert_eq!(gains(&w), [0.25, 0.5]);
     Ok(())
 }
+fn up(key: Key) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers::SHIFT,
+    }
+}
+/// Presses a key with Shift and lets go of it.
+fn tap(w: &mut Window, pressed: Key) {
+    w.frame(key(pressed, Modifiers::SHIFT));
+    w.frame(vec![up(pressed)]);
+}
 #[test]
 fn sends_of_chosen_tracks_are_muted_and_come_back() -> Result<()> {
     let mut w = Window::new()?;
@@ -355,11 +369,18 @@ fn sends_of_chosen_tracks_are_muted_and_come_back() -> Result<()> {
     // Some of them are open, so all are muted first.
     act(&mut w, Do::MuteSends(Bank::Second));
     assert_eq!(mutes(&w), [vec![0, 0, 0, 0, 0, 1, 1], vec![0]]);
-    w.frame(key(Key::Q, Modifiers::SHIFT));
+    tap(&mut w, Key::Q);
     assert_eq!(mutes(&w), all);
-    w.frame(key(Key::Num4, Modifiers::SHIFT));
+    // Held down it is still one press, and no other key gets it.
+    let steps = w.studio.history.done();
+    for _ in 0..3 {
+        w.frame(key(Key::Num4, Modifiers::SHIFT));
+        assert_eq!(mutes(&w), [vec![0, 0, 0, 0, 0, 1, 1], vec![0]]);
+        assert_eq!(w.studio.history.done(), steps + 1);
+    }
+    w.frame(vec![up(Key::Num4)]);
     assert_eq!(mutes(&w), [vec![0, 0, 0, 0, 0, 1, 1], vec![0]]);
-    w.frame(key(Key::Num5, Modifiers::SHIFT));
+    tap(&mut w, Key::Num5);
     assert_eq!(mutes(&w), none);
     // Each of them is one step.
     undo(&mut w);
@@ -367,7 +388,7 @@ fn sends_of_chosen_tracks_are_muted_and_come_back() -> Result<()> {
     assert_eq!(mutes(&w), all);
     // Tracks that are not chosen keep theirs.
     w.studio.choose(set([1]));
-    w.frame(key(Key::Q, Modifiers::SHIFT));
+    tap(&mut w, Key::Q);
     assert_eq!(mutes(&w), [vec![1; 7], vec![0]]);
     w.studio.track_do(Do::MuteSends(Bank::Second));
     assert!(w.studio.status.starts_with("Error"), "{}", w.studio.status);
