@@ -2306,7 +2306,7 @@ fn a_group_edit_leaves_alone_what_it_cannot_move() -> Result<()> {
             .is_err()
     );
     assert_eq!(doc, before);
-    assert_eq!(doc.edit_points(0, &others, volume, &add(100, None))?, 0);
+    assert_eq!(doc.edit_points(0, &others, volume, &add(100, None))?, 1);
     assert_eq!(
         (frames(&doc.tracks[0]), &doc.tracks[1]),
         (vec![100], &before.tracks[1])
