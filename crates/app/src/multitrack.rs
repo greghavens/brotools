@@ -707,6 +707,7 @@ fn fill(
     if faults.iter().any(Option::is_some) {
         shared.fail(Cause::File);
     }
+    let broken = || shared.fail(Cause::File);
     let mut frames = 0;
     let mut asked = None;
     loop {
@@ -716,7 +717,7 @@ fn fill(
         let stopped = stopping && !shared.busy.load(SeqCst);
         let late = stopping && asked.get_or_insert_with(Instant::now).elapsed() > STALL;
         if late && !stopped && !shared.stalled.load(Relaxed) {
-            flush(&mut writers, &mut faults);
+            flush(&mut writers, &mut faults, broken);
             shared.stalled.store(true, Release);
         }
         loop {
@@ -739,18 +740,14 @@ fn fill(
             }
             let (first, second) = chunk.as_slices();
             for (x, i) in first.iter().chain(second).zip(owner.iter().cycle()) {
-                if !attempt(&mut writers[*i], &mut faults[*i], |w| w.write_sample(*x)) {
-                    // The other tracks keep what is already queued.
-                    shared.fail(Cause::File);
-                }
+                // The other tracks keep what is already queued.
+                let write = |w: &mut WavTake<_>| w.write_sample(*x);
+                attempt(&mut writers[*i], &mut faults[*i], broken, write);
             }
             chunk.commit_all();
             frames += count as u64;
             if frames.is_multiple_of(u64::from(rate)) {
-                flush(&mut writers, &mut faults);
-                if faults.iter().any(Option::is_some) {
-                    shared.fail(Cause::File);
-                }
+                flush(&mut writers, &mut faults, broken);
             }
         }
         if stopped {
@@ -762,7 +759,7 @@ fn fill(
         shared.fail(Cause::File);
     }
     for (writer, fault) in writers.iter_mut().zip(&mut faults) {
-        attempt(writer, fault, WavTake::finalize);
+        attempt(writer, fault, || (), WavTake::finalize);
     }
     for (file, fault) in files.iter().zip(&mut faults) {
         if let Err(e) = file.temp.as_file().sync_all() {
@@ -771,27 +768,33 @@ fn fill(
     }
     (frames, faults)
 }
-fn flush<W: Write + Seek>(writers: &mut [Option<WavTake<W>>], faults: &mut [Option<String>]) {
+fn flush<W: Write + Seek>(
+    writers: &mut [Option<WavTake<W>>],
+    faults: &mut [Option<String>],
+    broken: impl Fn() + Copy,
+) {
     for (writer, fault) in writers.iter_mut().zip(faults) {
-        attempt(writer, fault, WavTake::flush);
+        attempt(writer, fault, broken, WavTake::flush);
     }
 }
 /// A writer that fails is done. Anything more could land in the wrong place,
-/// so its file only gets a header for the audio it holds. False if it failed.
+/// so its file only gets a header for the audio it holds. `broken` hears of it
+/// before that, which may take long.
 fn attempt<W: Write + Seek>(
     writer: &mut Option<WavTake<W>>,
     fault: &mut Option<String>,
+    broken: impl FnOnce(),
     act: impl FnOnce(&mut WavTake<W>) -> Result<()>,
-) -> bool {
+) {
     let Some(Err(e)) = writer.as_mut().map(act) else {
-        return true;
+        return;
     };
+    broken();
     fault.get_or_insert(e.to_string());
     if let Some(Err(e)) = writer.take().map(WavTake::mend) {
         let told = fault.get_or_insert_default();
         told.push_str(&format!(", and its header was not updated: {e}"));
     }
-    false
 }
 
 fn because(told: String, why: &str) -> String {
