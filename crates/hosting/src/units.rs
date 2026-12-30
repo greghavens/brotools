@@ -18,6 +18,8 @@ enum At {
     Hang,
     /// It takes this long.
     Slow(Duration),
+    /// Each takes this long from then on.
+    Drag(Duration),
     /// It returns what is no number, this once.
     Nonsense,
     /// It wants to be this late from now on.
@@ -36,9 +38,14 @@ impl Unit for Test {
         self.latency
     }
     fn run(&mut self, audio: &mut [Frame; BLOCK]) {
+        if let At::Drag(time) = self.at
+            && self.count >= self.when
+        {
+            thread::sleep(time);
+        }
         if self.count == self.when {
             match self.at {
-                At::Nothing => {}
+                At::Nothing | At::Drag(_) => {}
                 At::Crash => std::process::abort(),
                 At::Hang => loop {
                     thread::sleep(Duration::from_secs(1));
@@ -48,7 +55,10 @@ impl Unit for Test {
                     self.count += 1;
                     return audio.fill([f32::NAN; 2]);
                 }
-                At::Shift(late) => self.latency = late,
+                At::Shift(late) => {
+                    self.latency = late;
+                    self.late.resize(late as usize, [0.; 2]);
+                }
             }
         }
         self.count += 1;
@@ -75,9 +85,10 @@ pub fn open(id: &str) -> Result<Box<dyn Unit>> {
     match what {
         "half" => {}
         "late" => latency = u32::try_from(number(0))?,
-        "crash" => at = At::Crash,
+        "crash" => (at, latency) = (At::Crash, u32::try_from(number(1))?),
         "hang" => at = At::Hang,
         "slow" => at = At::Slow(Duration::from_millis(number(1))),
+        "drag" => at = At::Drag(Duration::from_millis(number(1))),
         "nonsense" => at = At::Nonsense,
         "shift" => at = At::Shift(u32::try_from(number(1))?),
         // Before it says that it is ready.
