@@ -476,6 +476,8 @@ pub(super) struct Turn {
 pub struct Delays {
     pub(super) own: Vec<usize>,
     pub(super) keys: Option<Vec<usize>>,
+    /// Which strips have a pan of their own, and whether with two sides.
+    pub(super) sides: Vec<Option<bool>>,
 }
 impl Curves {
     pub fn new(all: Vec<Points>) -> Self {
@@ -490,7 +492,8 @@ impl Curves {
     }
     /// Has these strips move by other points of their pans too, which goes with
     /// the level at the center of each. Without points a strip sits where the
-    /// mixer has it. `delays` are those of the player that this is for.
+    /// mixer has it. `delays` are those of the player that this is for. It has
+    /// room for one change of each strip that has a pan of its own.
     pub fn pans<'a>(
         mut self,
         delays: &Delays,
@@ -498,6 +501,20 @@ impl Curves {
     ) -> Result<Self> {
         let mut lanes = Lanes::default();
         for (i, points, center) in all {
+            let Some(wide) = delays.sides.get(i).copied().flatten() else {
+                continue;
+            };
+            if self.own.paths.iter().any(|p| p.0 == i) {
+                return Err("a pan changes twice at once".into());
+            }
+            let like = Pan {
+                left: 0.,
+                right: wide.then_some(0.),
+                center,
+            };
+            if !valid_pans(points, Some(like)) {
+                return Err("this pan automation does not fit its track".into());
+            }
             let made = lanes.pan(points, center)?;
             let delayed = |late: &[usize]| {
                 let mut lane = Lane::new(made.knots.clone());
