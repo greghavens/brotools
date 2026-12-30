@@ -10,7 +10,7 @@ const STRONG: Pos2 = pos2(LEFT + 72., 39.);
 const SWING: Pos2 = pos2(LEFT + 105., 39.);
 const SWUNG: Pos2 = pos2(LEFT + 140., 39.);
 const NOW: Pos2 = pos2(LEFT + 40., 68.);
-const PAGE: Pos2 = pos2(LEFT + 120., 68.);
+const PAGE: Pos2 = pos2(LEFT + 83., 68.);
 
 struct Desk {
     ctx: egui::Context,

@@ -20,8 +20,8 @@ struct Hardware {
     opened: Cell<[usize; 2]>,
     fail: Cell<bool>,
 }
-struct Room {
-    studio: Studio,
+pub(in crate::desktop) struct Room {
+    pub studio: Studio,
     ctx: egui::Context,
     hardware: Rc<Hardware>,
     now: Duration,
@@ -29,7 +29,7 @@ struct Room {
 }
 impl Room {
     /// Music on the first two tracks. Kick takes input 1, Keys inputs 3 and 4.
-    fn new() -> Result<Self> {
+    pub fn new() -> Result<Self> {
         let dir = tempfile::tempdir()?;
         backing(dir.path(), RATE, RATE as usize)?;
         let path = dir.path().join("Room.brotools");
@@ -76,7 +76,7 @@ impl Room {
             _dir: dir,
         })
     }
-    fn play(&mut self) -> Result<()> {
+    pub fn play(&mut self) -> Result<()> {
         self.studio.run(Action::Play)
     }
     fn opened(&self) -> [usize; 2] {
@@ -87,10 +87,18 @@ impl Room {
         [ears.out.is_some(), ears.ear.is_some()]
     }
     /// A frame of the window, then both callbacks. Input n is n + 1 tenths.
-    fn step(&mut self, blocks: usize) -> Vec<f32> {
+    pub fn step(&mut self, blocks: usize) -> Vec<f32> {
         let mut out = vec![0f32; 2 * BLOCK];
         for _ in 0..blocks {
             self.studio.poll_playback(&self.ctx);
+            out = self.stall(1);
+        }
+        out
+    }
+    /// The callbacks go on while the window hangs. Returns the last block.
+    pub fn stall(&mut self, blocks: usize) -> Vec<f32> {
+        let mut out = vec![0f32; 2 * BLOCK];
+        for _ in 0..blocks {
             if let Some(input) = &mut *self.hardware.input.borrow_mut() {
                 let data = [0.1f32, 0.2, 0.3, 0.4].repeat(BLOCK);
                 input.push(&data, Instant::now(), Duration::ZERO);
@@ -106,10 +114,21 @@ impl Room {
         }
         out
     }
-    fn press(&mut self, i: usize, how: fn(arm::Reach) -> arm::Press) {
+    /// The next seek is followed by a block at once, whatever else belongs to it.
+    pub fn play_into_seek(&self) {
+        let (hardware, callback) = (self.hardware.clone(), StreamInstant::ZERO + self.now);
+        SOUGHT.set(Some(Box::new(move || {
+            let playback = callback + Duration::from_millis(5);
+            let time = OutputStreamTimestamp { callback, playback };
+            let mut output = hardware.output.borrow_mut();
+            let output = output.as_mut().unwrap();
+            output.render(&mut [0f32; 2 * BLOCK], time, Instant::now());
+        })));
+    }
+    pub fn press(&mut self, i: usize, how: fn(arm::Reach) -> arm::Press) {
         self.studio.arm(i, how(arm::Reach::One));
     }
-    fn level(&self, i: usize) -> [[f32; 2]; 2] {
+    pub fn level(&self, i: usize) -> [[f32; 2]; 2] {
         self.studio.meters.strips[i].level
     }
 }

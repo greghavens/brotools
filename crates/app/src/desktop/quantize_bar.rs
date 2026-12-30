@@ -46,6 +46,11 @@ impl Spots {
         }
     }
 }
+/// Where Input Quantize is in the group that begins at `o`.
+#[cfg(test)]
+pub(super) fn input_spots(o: egui::Pos2) -> [egui::Pos2; 2] {
+    [Spots::edit(o), Spots::midi(o)].map(|s| s.input.center())
+}
 /// A name that switches a value on and off. A new value also turns it on.
 /// Returns whether anything was changed.
 fn switch<T: egui::emath::Numeric>(

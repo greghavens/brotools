@@ -109,8 +109,18 @@
   <li><strong>Reverse</strong> gives reverbs and delays a tail that swells into the sound. After a change to the controls, click <strong>Preview</strong> again to hear it.</li>
 </ul>
 <p>The window stays open for the next selection. Click its red <strong>T</strong> off to open the next plug-in in a window of its own.</p>
+<h2 id="write-volume-moves">Write volume moves</h2>
+<p>Every track has an automation mode, in the Edit window and under <strong>AUTO</strong> in the Mix window. Choose one, press Play and ride the fader:</p>
+<ul>
+  <li><strong>touch</strong> writes for as long as you hold the fader. When you let go, it glides back to what was there before.</li>
+  <li><strong>latch</strong> writes from the first touch until you stop.</li>
+  <li><strong>write</strong> replaces everything from Play to Stop, then changes to touch so that the next pass does not erase it.</li>
+  <li><strong>read</strong> plays what was written, and the faders move with it.</li>
+  <li><strong>off</strong> keeps the automation but leaves the fader to you.</li>
+</ul>
+<p>A mix group is written together, a VCA master takes its tracks along, and faders on a control surface write too. Each pass is one step to undo, and a loop plays back what you just wrote.</p>
 <h2 id="automation-and-loop-playback">Automation and loop playback</h2>
-<p>Click <strong>Automate</strong> below a track fader. Click the graph to add or select points, set the sample position and linear multiplier, and use <strong>Hold to next</strong> for a step. <strong>Apply curve</strong> records one undoable change.</p>
+<p>To draw a curve, choose <strong>Volume automation</strong> from the view selector of a track in the Edit window. Click the graph to add or select points, set the sample position and linear multiplier, and use <strong>Hold to next</strong> for a step. <strong>Apply curve</strong> records one undoable change.</p>
 <figure class="shot"><img src="img/automation-1800.webp" srcset="img/automation-900.webp 900w, img/automation-1800.webp 1800w" sizes="(max-width: 860px) 92vw, 720px" width="1942" height="692" alt="The automation window with a volume curve drawn over a lead vocal." loading="lazy"></figure>
 <p>The first and last values extend to the edges. Clearing all points restores unity. Audio clips and MIDI voices follow the same automation during playback and bounce.</p>
 <p>With playback paused, open <strong>Loop</strong>. Set the in and exclusive out positions in samples or from the cursor, enable repeat and press <kbd>Space</kbd>.</p>
@@ -135,6 +145,7 @@ brotools print-stems Song.brotools Selection 48000 144000</code></pre>
       <a href="#route-a-mix">Route a mix</a>
       <a href="#freeze-commit-and-bounce">Freeze, commit and bounce</a>
       <a href="#audiosuite">AudioSuite</a>
+      <a href="#write-volume-moves">Write volume moves</a>
       <a href="#automation-and-loop-playback">Automation and loop playback</a>
       <a href="#deliver-mixes-and-stems">Deliver mixes and stems</a>
     </nav>

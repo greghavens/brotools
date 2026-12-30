@@ -80,11 +80,18 @@ impl Session {
     pub fn set_pan_depth(&mut self, to: PanDepth) {
         let from = std::mem::replace(&mut self.pan_depth, to).decibels();
         for track in &mut self.tracks {
-            let sends = track.routing.sends.iter_mut().map(|s| &mut s.pan);
-            for pan in sends.chain([&mut track.pan]).flatten() {
-                if pan.center == from {
-                    pan.center = to.decibels();
+            let change = |pan: &mut Option<Pan>, still: &mut Option<crate::Still>| {
+                // Also where it rests while the automation is off.
+                let still = still.as_mut().and_then(|s| s.pan.as_mut());
+                for pan in pan.iter_mut().chain(still) {
+                    if pan.center == from {
+                        pan.center = to.decibels();
+                    }
                 }
+            };
+            change(&mut track.pan, &mut track.props.automation.still);
+            for send in &mut track.routing.sends {
+                change(&mut send.pan, &mut send.still);
             }
         }
     }

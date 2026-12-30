@@ -1844,13 +1844,17 @@ fn escape_in_the_window_belongs_to_what_the_mouse_holds() {
 }
 #[test]
 fn input_quantize_is_in_the_toolbar_at_every_size() {
-    // Beside the grid, which is on the second line of the smallest window.
-    for (size, at) in [
-        (vec2(1130., 640.), pos2(737., 19.)),
-        (vec2(520., 300.), pos2(299., 56.)),
-    ] {
+    for size in [vec2(1130., 640.), vec2(520., 300.)] {
         let mut rig = Rig::new(&[note(60, 0, 480)]);
         rig.ed.expanded = false;
+        // The Quantize Controls are shown when they are asked for.
+        let bar = &mut rig.studio.toolbars.midi;
+        bar.show(Part::Quantize);
+        let all = places(bar, size.x, false).list;
+        let group = all.iter().find(|p| bar.part(p.0) == Part::Quantize);
+        let o = group.expect("the group is shown").1.min;
+        let at = quantize_bar::input_spots(o)[1];
+        assert!(at.x < size.x);
         let click = |rig: &mut Rig, button| {
             let press = |pressed| Event::PointerButton {
                 pos: at,

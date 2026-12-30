@@ -400,6 +400,8 @@ impl Studio {
             return Err("save the session first".into());
         }
         self.commit_pending_mix();
+        // It can be over before anyone looks.
+        self.rest_rides();
         let before = self.doc.clone().ok_or("open a session")?;
         let mut doc = before.clone();
         let (path, mut pool) = (self.path.clone(), self.pool.clone());
@@ -475,7 +477,8 @@ impl Studio {
             };
             return Ok(());
         };
-        self.commit_pending_mix();
+        // What was written meanwhile comes on top of the result.
+        self.settle_mix();
         let result = match self.doc.as_ref() == Some(&job.before) {
             true => self.rendered(job.before.clone(), doc, made.pool, made.tracks),
             false => Err("the session changed during the render".into()),

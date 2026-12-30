@@ -18,6 +18,11 @@ struct Strip {
     places: [AtomicU64; 2],
     /// Loudest samples since the last look, ahead of the fader and behind it.
     peaks: [[AtomicU32; 2]; 2],
+    /// Tells what was set last from what was before, if anybody asks.
+    mark: AtomicU64,
+    /// The mark that is heard, and the frame and turn of the loop since when.
+    /// There are two, so that one of them is whole at any time.
+    taken: [[[AtomicU64; 3]; HEARD]; 2],
 }
 /// Outside the finite coefficient domain. A zero fader still feeds pre sends.
 const MUTED: u64 = u64::MAX;
@@ -39,6 +44,8 @@ impl Mixer {
             level: Default::default(),
             places: Default::default(),
             peaks: Default::default(),
+            mark: Default::default(),
+            taken: Default::default(),
         };
         let m = Self(tracks.iter().zip(asleep).map(strip).collect());
         for (i, t) in tracks.iter().enumerate() {
@@ -72,6 +79,29 @@ impl Mixer {
         strip.level.store(level, Relaxed);
         true
     }
+    /// Set this with a strip to learn from `taken` when that is heard.
+    pub fn mark(&self, i: usize, mark: u64) {
+        if let Some(strip) = self.0.get(i) {
+            strip.mark.store(mark, Relaxed);
+        }
+    }
+    pub(super) fn marked(&self, i: usize) -> u64 {
+        self.0[i].mark.load(Relaxed)
+    }
+    /// The last marks that were heard, the newest first, and the frame and the
+    /// turn that each began with. See `Player::tell_taken`, which writes them
+    /// one by one.
+    pub fn taken(&self, i: usize, side: usize) -> [[u64; 3]; HEARD] {
+        let read = |t: &[AtomicU64; 3]| t.each_ref().map(|n| n.load(Relaxed));
+        let strip = self.0.get(i);
+        strip.map_or_else(Default::default, |s| s.taken[side].each_ref().map(read))
+    }
+    pub(super) fn take(&self, i: usize, side: usize, taken: [[u64; 3]; HEARD]) {
+        let all = self.0[i].taken[side].iter().flatten();
+        for (to, from) in all.zip(taken.into_iter().flatten()) {
+            to.store(from, Relaxed);
+        }
+    }
     /// Called while the device plays. Peaks are magnitudes, and the bits of
     /// those sort like the numbers.
     pub(super) fn meter(&self, i: usize, peaks: [Frame; 2]) {
@@ -88,9 +118,7 @@ impl Mixer {
         let take = |p: &AtomicU32| f32::from_bits(p.swap(0, Relaxed));
         strip.peaks.each_ref().map(|p| p.each_ref().map(take))
     }
-    /// Fader pair with balance, then the mute gate next to the plain fader, and
-    /// the placement of the left and right inputs.
-    pub(super) fn read(&self, i: usize) -> [Frame; 4] {
+    pub(super) fn read(&self, i: usize) -> automation::Levels {
         let strip = &self.0[i];
         let [left, right] = strip.places.each_ref().map(|p| unpack(p.load(Relaxed)));
         let level = strip.level.load(Relaxed);
@@ -707,6 +735,12 @@ pub struct History {
     undo: VecDeque<Past>,
     redo: Vec<Past>,
     revision: u64,
+    /// The session ahead of an operation that still goes on, such as writing
+    /// automation. It becomes a step before any other does.
+    open: Option<Session>,
+    /// The session as an edit found it, and with what the open one still did
+    /// before that edit was made.
+    found: Option<(Session, Session)>,
 }
 impl History {
     /// Every file the session or a step of its history plays.
@@ -740,7 +774,37 @@ impl History {
         Ok(())
     }
 
+    /// An operation begins that changes the session for a while. The first
+    /// one counts until `close`.
+    pub fn open(&mut self, before: impl FnOnce() -> Session) {
+        self.open.get_or_insert_with(before);
+    }
+    /// It has come this far, or is over. Returns whether that made a step.
+    pub fn close(&mut self, current: &Session) -> bool {
+        match self.open.take() {
+            Some(before) if before != *current => {
+                self.push(before);
+                true
+            }
+            _ => false,
+        }
+    }
+    pub fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+    /// The open operation did more, up to `to`, while an edit was prepared from
+    /// `from`. That is no part of the edit.
+    pub fn amend(&mut self, from: Session, to: Session) {
+        self.found = Some((from, to));
+    }
     pub fn record(&mut self, before: Session) {
+        let found = self.found.take().filter(|f| f.0 == before);
+        let before = found.map_or(before, |f| f.1);
+        // `before` holds all that the open one has done.
+        self.close(&before);
+        self.push(before);
+    }
+    fn push(&mut self, before: Session) {
         if self.full() {
             self.undo.pop_front();
         }
@@ -766,6 +830,7 @@ impl History {
     pub fn clear(&mut self) {
         self.undo.clear();
         self.redo.clear();
+        (self.open, self.found) = (None, None);
         self.revision += 1;
     }
     /// Every operation from the oldest to the last one that can be redone.

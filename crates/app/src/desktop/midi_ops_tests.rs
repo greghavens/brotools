@@ -1004,9 +1004,14 @@ fn notes_that_could_not_be_pasted_are_not_cut() -> Result<()> {
 #[test]
 fn the_toolbar_turns_input_quantize_and_opens_its_page() -> Result<()> {
     use egui::{Event, PointerButton, pos2};
-    // Beside the grid, which is on the second line of the smallest window.
-    for (wide, at) in [(1_200., pos2(1_003., 65.)), (960., pos2(186., 149.))] {
+    for wide in [1_920., 1_200., 960.] {
         let mut w = window()?;
+        let bar = &w.studio.toolbars.edit;
+        let all = bar.places(wide, toolbar::HIGH, toolbar::size).list;
+        let group = all
+            .iter()
+            .find(|p| bar.part(p.0) == toolbar::Part::Quantize);
+        let at = quantize_bar::input_spots(group.expect("the group is shown").1.min)[0];
         let before = w.studio.doc.clone();
         let ctx = egui::Context::default();
         let mut time = 0.;

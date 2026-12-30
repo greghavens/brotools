@@ -2,7 +2,9 @@
 //! listened to are played a second time, just ahead of each block, as the
 //! strips come before the player that takes in what they send.
 use super::{
-    Feed, Frame, MediaPool, Player, Result, Session, assets, automation::Trim, plugins::Pad,
+    Feed, Frame, MediaPool, Player, Result, Session, assets,
+    automation::{Points, Trim, Trims},
+    plugins::Pad,
     routing, schedule, takes,
 };
 use std::{
@@ -129,7 +131,7 @@ impl Keys {
         self.player.repeat = range;
     }
     /// Takes the faders and controls that its owner has read.
-    pub fn follow(&mut self, graph: Option<&routing::Graph>, trims: Option<&[[Trim; 4]]>) {
+    pub fn follow(&mut self, graph: Option<&routing::Graph>, trims: Option<&[Trims]>) {
         if let (Some(own), Some(graph)) = (&mut self.player.graph, graph) {
             own.follow(graph);
         }
@@ -138,6 +140,13 @@ impl Keys {
                 *own = *trim;
             }
         }
+    }
+    pub fn expect_curves(&mut self) -> Result<()> {
+        self.player.expect_curves()
+    }
+    /// Takes this curve along with its owner.
+    pub fn change_curve(&mut self, i: usize, new: &mut Points) {
+        self.player.change_curve(i, new);
     }
     pub fn seek(&mut self, frame: u64) {
         self.player.seek(frame);
