@@ -1691,7 +1691,7 @@
     "purpose": "Vector toolbar icon for insertion-follows-playback",
     "width": 31,
     "height": 20,
-    "sha256": "f7a8164ffec4403966df70916dd73c073e7651b83a5cca6c4ab697fe37c02c02"
+    "sha256": "f1706fe164cc694b4699667d80a81085fd0ec38fef529508578fa3c1814469ca"
   },
   {
     "file": "toolbar/keyboard-focus.svg",
@@ -2405,7 +2405,7 @@
     "purpose": "Raster toolbar icon for insertion-follows-playback",
     "width": 124,
     "height": 80,
-    "sha256": "3f7966b030d42fbe071b0776f81f984f93fbb88b4f253ba666296491e21aabd1"
+    "sha256": "7db333d2b6a2fd1a5b711f55405a44dc19a99c3f976b644ee2a2aa8240f0580b"
   },
   {
     "file": "toolbar/keyboard-focus.png",
