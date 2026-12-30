@@ -44,13 +44,16 @@ fn song(levels: &[Vec<u8>], tracks: [&[Placed]; 2], last: &[u8]) -> Song {
     Song::new(&all(levels, tracks, last))
 }
 /// The blocks of such a session. The second one is the list of gains.
-fn all(levels: &[Vec<u8>], tracks: [&[Placed]; 2], last: &[u8]) -> Vec<Vec<u8>> {
+fn all(levels: &[Vec<u8>], [one, two]: [&[Placed]; 2], last: &[u8]) -> Vec<Vec<u8>> {
+    all_of(levels, &[("One", one), ("Two", two)], last)
+}
+fn all_of(levels: &[Vec<u8>], tracks: &[(&str, &[Placed])], last: &[u8]) -> Vec<Vec<u8>> {
     let mut all = blocks(0);
     let mut rows = Vec::new();
     let mut lists = Vec::new();
-    for clips in tracks {
+    for (_, clips) in tracks {
         let mut events = Vec::new();
-        for (start, part, gain) in clips {
+        for (start, part, gain) in *clips {
             events.push(At(rows.len() as u32, *start, PLAIN));
             rows.push(row(&format!("c{}", rows.len()), *part, *gain, last));
         }
@@ -59,7 +62,8 @@ fn all(levels: &[Vec<u8>], tracks: [&[Placed]; 2], last: &[u8]) -> Vec<Vec<u8>> 
     all[1] = list(0x262a, &rows);
     all[2] = list(0x2630, &[]);
     all[3] = list(0x1054, &lists);
-    all[4] = list(0x1015, &[track("One", &[0]), track("Two", &[1])]);
+    let tracks = tracks.iter().zip(0..).map(|(t, n)| track(t.0, &[n]));
+    all[4] = list(0x1015, &tracks.collect::<Vec<_>>());
     all.insert(1, list(0x2637, levels));
     all
 }
@@ -2105,8 +2109,36 @@ fn many_different_parts_are_cut_quickly() {
         assert_eq!(named(&saved, 0), vec![gain; MANY as usize]);
     }
 }
-/// All tracks share the limit for comparisons. A new edit that takes too many of them
-/// is refused, and what an earlier save wrote stays in the file.
+/// Two tracks with this many different cuts take more comparisons than a save has.
+const HEAVY: usize = 800;
+fn heavy() -> Vec<Placed> {
+    let lane = (0..HEAVY as u32).map(|n| (u64::from(n) * 100_000, (20_000 + n, 1), NONE));
+    lane.collect()
+}
+/// Gives this many clips of a track another part and a gain.
+fn recut(song: &mut Song, name: &str, count: usize, gain: f32) {
+    let clips = song.track(name).clips.iter_mut().zip(0..);
+    for (clip, n) in clips.take(count) {
+        (clip.offset, clip.frames, clip.gain) = (n / 2, 60_000 + n % 2, gain);
+    }
+}
+/// The gain and the length of every clip in the file.
+fn held(raw: &[u8], list: usize) -> (Vec<u32>, Vec<u64>) {
+    let doc = Document::decode(raw).unwrap();
+    let events = doc.playlists[list].events.iter();
+    let frames = events.map(|e| doc.clips[e.index].frames);
+    (named(raw, list), frames.collect())
+}
+/// The names of the tracks that a refused save tells of.
+fn endangered(out: brotools_engine::Result<crate::Rewritten>) -> String {
+    let said = out.err().expect("a refused save").to_string();
+    assert!(said.starts_with("nothing was saved."), "{said}");
+    let (_, rest) = said.split_once("lost on: ").unwrap();
+    rest.split_once(". Undo").unwrap().0.into()
+}
+/// All tracks share the limit for comparisons. If a new edit leaves too few of them
+/// for one that is in the file, nothing is saved. If the new one gets too few, it is
+/// refused like any other.
 #[test]
 fn a_new_edit_takes_no_place_of_a_saved_one() {
     std::thread::scope(|s| {
@@ -2119,48 +2151,99 @@ fn a_new_edit_takes_no_place_of_a_saved_one() {
     });
 }
 fn keeps_saved_edit(saved: &str, new: &str, before: usize) {
-    const MANY: usize = 800;
-    let lane = (0..MANY as u32).map(|n| (u64::from(n) * 100_000, (20_000 + n, 1), NONE));
-    let lane = lane.collect::<Vec<_>>();
-    let edit = |song: &mut Song, name: &str, count: usize, gain: f32| {
-        let clips = song.track(name).clips.iter_mut().zip(0..);
-        for (clip, n) in clips.take(count) {
-            (clip.offset, clip.frames, clip.gain) = (n / 2, 60_000 + n % 2, gain);
-        }
-    };
-    // The gain and the length of every clip in the file.
-    let held = |raw: &[u8]| {
-        let doc = Document::decode(raw).unwrap();
-        [0, 1].map(|list: usize| {
-            let events = doc.playlists[list].events.iter();
-            let frames = events.map(|e| doc.clips[e.index].frames);
-            (named(raw, list), frames.collect::<Vec<_>>())
-        })
-    };
+    use super::super::Before;
+    let lane = heavy();
     let mut song = song(&[level(0, 3.)], [&lane, &lane], &[0; 2]);
-    edit(&mut song, saved, MANY, 0.5);
-    edit(&mut song, new, before, 0.5);
+    recut(&mut song, saved, HEAVY, 0.5);
+    recut(&mut song, new, before, 0.5);
     let (first, lost) = song.save();
     assert_eq!(lost, Vec::<String>::new());
-    let known = held(&first);
+    let both = |raw: &[u8]| [0, 1].map(|list| held(raw, list));
+    let known = both(&first);
     let count = |name| known[usize::from(name == "Two")].0.iter();
     let count = |name| count(name).filter(|&&g| g != NONE).count();
-    assert_eq!((count(saved), count(new)), (MANY, before));
+    assert_eq!((count(saved), count(new)), (HEAVY, before));
     song.replace();
-    edit(&mut song, new, MANY, 0.25);
+    let small = song.now.clone();
+    recut(&mut song, new, HEAVY, 0.25);
     // From the file alone, then from the session the app knows.
-    let refused = [format!("{new}: clips")];
+    if saved == "Two" {
+        assert_eq!(endangered(song.after(Before::File(&first))), "Two");
+        assert_eq!(endangered(song.original.rewrite(&song.now)), "Two");
+        // Without the new edit all is as it was.
+        song.now = small;
+        let (again, lost) = song.save();
+        assert!(again == first && lost.is_empty());
+        return;
+    }
+    let refused = ["Two: clips".to_owned()];
     if before > 0 {
         let (second, lost) = song.save_over(&first);
-        assert_eq!((held(&second), &lost[..]), (known.clone(), &refused[..]));
+        assert_eq!((both(&second), &lost[..]), (known.clone(), &refused[..]));
     }
     // The next save starts from what this one leaves.
     for _ in 0..2 {
         let out = song.original.rewrite(&song.now).unwrap();
-        let after = (held(&out.bytes), &out.missing[..]);
+        let after = (both(&out.bytes), &out.missing[..]);
         assert_eq!(after, (known.clone(), &refused[..]));
         song.original.replace(out).unwrap();
     }
+}
+/// A recovered session can have a track back that the last save had without it. Its
+/// clips have no saved state to go back to, and still must not cost another track its.
+#[test]
+fn a_track_that_the_last_save_lacks_costs_no_saved_edit() {
+    let lane = heavy();
+    let mut song = song(&[level(0, 3.)], [&lane, &lane], &[0; 2]);
+    recut(&mut song, "Two", HEAVY, 0.5);
+    let mut last = song.original.rewrite(&song.now).unwrap().parted;
+    last.tracks.retain(|t| t.name != "One");
+    let names = last.tracks.iter().map(|t| t.name.as_str());
+    assert_eq!(names.collect::<Vec<_>>(), ["Two", "Keys"]);
+    recut(&mut song, "One", HEAVY, 0.25);
+    let out = song.after(super::super::Before::Known(&last));
+    assert_eq!(endangered(out), "Two");
+}
+/// A recording of an earlier save that is gone sets its track back, which is named.
+/// That is no reason to refuse the rest, and no reason to lose what can be written.
+#[test]
+fn a_missing_recording_is_told_from_a_limit() {
+    let lane = heavy();
+    let short = [(0, PART, NONE)];
+    let tracks: [(&str, &[Placed]); 3] = [("One", &short), ("Two", &lane), ("Three", &lane)];
+    let mut song = Song::new(&all_of(&[level(0, 3.)], &tracks, &[0; 2]));
+    take(&song.file("Vox.wav"), MONO, 48_000, 9_000);
+    song.track("One").clips[0].frames -= 100;
+    let vox = piece("Vox.wav", 0x20_0000, 0, 9_000);
+    song.track("One").clips.push(vox.clone());
+    recut(&mut song, "Three", HEAVY, 0.5);
+    let (first, lost) = song.save();
+    assert_eq!(lost, Vec::<String>::new());
+    song.replace();
+    fs::rename(song.file("Vox.wav"), song.dir().join("Vox.wav")).unwrap();
+    // Only the recording goes. The trim next to it stays.
+    song.track("One").clips.pop();
+    let trimmed = song.now.clone();
+    let (second, lost) = song.save();
+    assert_eq!(lost, Vec::<String>::new());
+    assert_eq!(held(&second, 0).1, [u64::from(PART.1) - 100]);
+    assert_eq!(held(&second, 2), held(&first, 2));
+    // The new edit endangers only what cannot be written next to it.
+    recut(&mut song, "Two", HEAVY, 0.25);
+    assert_eq!(endangered(song.original.rewrite(&song.now)), "Three");
+    // Without it, a track that still needs the recording goes back and is named.
+    song.now = trimmed;
+    song.track("One").clips.push(vox);
+    song.track("One").clips[0].frames -= 100;
+    let (third, lost) = song.save();
+    assert_eq!(
+        lost,
+        [
+            "One: clips, and what was saved of it before goes back to how it was opened",
+            "Vox.wav: new recording, not in the folder with the recordings of the session",
+        ]
+    );
+    assert_eq!(held(&third, 2), held(&first, 2));
 }
 /// Without room for all, tracks are taken in up to a number of attempts. All that are
 /// not written are named, also the ones that were not reached.
