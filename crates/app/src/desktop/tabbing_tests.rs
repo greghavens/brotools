@@ -55,6 +55,16 @@ fn tab(w: &mut Window, modifiers: Modifiers) {
     w.frame(vec![event(Key::Tab, modifiers)]);
     settle(w);
 }
+/// Down and up again, or the next one counts as held.
+fn toggle(w: &mut Window) {
+    let held = Modifiers::COMMAND | Modifiers::ALT;
+    w.frame(vec![event(TOGGLE, held)]);
+    let mut up = event(TOGGLE, held);
+    if let Event::Key { pressed, .. } = &mut up {
+        *pressed = false;
+    }
+    w.frame(vec![up]);
+}
 /// Until nothing is looked through any more.
 fn settle(w: &mut Window) {
     let since = Instant::now();
@@ -110,7 +120,7 @@ fn tab_goes_from_clip_edge_to_clip_edge() -> Result<()> {
 #[test]
 fn with_the_button_on_it_goes_from_sound_to_sound() -> Result<()> {
     let mut w = window()?;
-    w.frame(vec![event(TOGGLE, Modifiers::COMMAND | Modifiers::ALT)]);
+    toggle(&mut w);
     assert!(w.studio.tabbing.on);
     for at in HITS[0] {
         tab(&mut w, Modifiers::NONE);
@@ -129,7 +139,7 @@ fn with_the_button_on_it_goes_from_sound_to_sound() -> Result<()> {
     tab(&mut w, BACK | Modifiers::SHIFT);
     near(range(&w).end, 20_000);
     // Off again, it knows only the clip.
-    w.frame(vec![event(TOGGLE, Modifiers::COMMAND | Modifiers::ALT)]);
+    toggle(&mut w);
     tab(&mut w, Modifiers::NONE);
     assert_eq!(w.studio.cursor, 48_000);
     Ok(())
@@ -189,26 +199,169 @@ fn a_cursor_put_elsewhere_meanwhile_stays_there() -> Result<()> {
     assert_eq!(w.studio.cursor, 0);
     Ok(())
 }
-#[test]
-fn notes_are_sounds_too() -> Result<()> {
-    let mut w = window()?;
-    w.studio.tab_to_transients(true);
-    let note = |start, stop| brotools_engine::midi::Note {
-        on: 0,
-        off: None,
-        channel: 0,
-        key: 60,
-        velocity: 90,
-        start,
-        stop,
+/// The same with four notes on a track of their own, a quarter second apart.
+fn with_notes() -> Result<Window> {
+    use brotools_engine::{
+        Track,
+        midi::{Event, MidiTrack},
     };
-    w.studio.score.notes = vec![vec![note(2_000, 3_000), note(3_000, 4_500)]];
-    for at in [2_000, 3_000, 4_500] {
+    let mut w = window()?;
+    let mut doc = w.studio.doc.clone().unwrap();
+    let event = |tick, status: u8, data: &[u8]| Event {
+        tick,
+        status,
+        meta: (status == 0xff).then_some(0x2f),
+        data: data.to_vec(),
+        was: None,
+    };
+    let mut events = vec![];
+    for at in [0, 240, 480, 720] {
+        events.push(event(at, 0x90, &[60, 64]));
+        events.push(event(at + 120, 0x80, &[60, 0]));
+    }
+    events.push(event(960, 0xff, &[]));
+    let mut keys = Track::auxiliary("Keys".into());
+    keys.routing.auxiliary = false;
+    keys.midi = Some(MidiTrack {
+        patch: Default::default(),
+        format: 1,
+        ppq: 480,
+        events: events.into(),
+    });
+    doc.tracks.push(keys);
+    let (path, pool) = (w.studio.path.clone(), w.studio.pool.clone());
+    w.studio.refresh(doc, path, pool)?;
+    w.studio.tab_to_transients(true);
+    Ok(w)
+}
+#[test]
+fn notes_begin_and_end_on_tracks_of_their_own() -> Result<()> {
+    let mut w = with_notes()?;
+    place(&mut w, 0, (2, 2));
+    for at in [6_000, 12_000, 18_000, 24_000] {
         tab(&mut w, Modifiers::NONE);
         assert_eq!(w.studio.cursor, at);
     }
-    tab(&mut w, Modifiers::NONE);
-    near(w.studio.cursor, 10_000);
+    tab(&mut w, BACK);
+    assert_eq!(w.studio.cursor, 18_000);
+    // Together with the drums on the track above.
+    place(&mut w, 0, (1, 2));
+    for (at, drum) in [(6_000, false), (10_300, true), (12_000, false)] {
+        tab(&mut w, Modifiers::NONE);
+        near(w.studio.cursor, at);
+        assert!(drum || w.studio.cursor == at as u64);
+    }
+    Ok(())
+}
+#[test]
+fn a_chosen_clip_is_a_selection_too() -> Result<()> {
+    let mut w = window()?;
+    w.studio.mark(tools::Span::over(0..=0, &(15_000..25_000)))?;
+    let cut = w.studio.separation();
+    w.studio.action(cut);
+    let choose = |w: &mut Window| {
+        let clips = &w.studio.doc.as_ref().unwrap().tracks[0].clips;
+        let middle = clips.iter().position(|c| c.start == 15_000).unwrap();
+        w.studio.span = None;
+        w.studio.selection = Some((0, middle));
+        w.studio.cursor = 17_000;
+    };
+    for (on, held, wanted) in [
+        (false, Modifiers::NONE, 48_000),
+        (false, BACK, 0),
+        (true, Modifiers::NONE, 40_000),
+        (true, BACK, 10_000),
+    ] {
+        w.studio.tab_to_transients(on);
+        choose(&mut w);
+        tab(&mut w, held);
+        near(w.studio.cursor, wanted);
+    }
+    choose(&mut w);
+    tab(&mut w, Modifiers::SHIFT);
+    assert_eq!(range(&w).start, 15_000);
+    near(range(&w).end, 40_000);
+    Ok(())
+}
+#[test]
+fn a_press_at_a_new_place_counts_although_older_ones_wait() -> Result<()> {
+    let mut w = window()?;
+    w.studio.tab_to_transients(true);
+    let one = || vec![event(Key::Tab, Modifiers::NONE)];
+    w.frame([one(), one()].concat());
+    assert!(w.studio.tabbing.work.is_some());
+    // Another track, while the first is still looked through.
+    let span = tools::Span::over(1..=1, &(20_000..20_000));
+    w.studio.mark(span)?;
+    w.studio.tab(&[Step {
+        back: false,
+        extend: false,
+    }]);
+    settle(&mut w);
+    near(w.studio.cursor, 30_000);
+    assert_eq!(w.studio.span.as_ref().unwrap().tracks(), 1..=1);
+    Ok(())
+}
+#[test]
+fn a_key_held_through_a_search_is_carried_out_at_once() -> Result<()> {
+    let mut w = window()?;
+    w.studio.tab_to_transients(true);
+    for back in [false, true] {
+        w.studio.tab(&vec![
+            Step {
+                back,
+                extend: false
+            };
+            200_000
+        ]);
+    }
+    let since = Instant::now();
+    settle(&mut w);
+    assert_eq!(w.studio.cursor, 0);
+    assert!(since.elapsed() < Duration::from_secs(20));
+    Ok(())
+}
+#[test]
+fn the_keys_for_the_button_work_in_order_and_once() -> Result<()> {
+    let mut w = window()?;
+    let both = Modifiers::COMMAND | Modifiers::ALT;
+    let held = |repeat| Event::Key {
+        key: TOGGLE,
+        physical_key: None,
+        pressed: true,
+        repeat,
+        modifiers: both,
+    };
+    let one = || event(Key::Tab, Modifiers::NONE);
+    // To the end of the clip, and with the button on back to the last drum.
+    let back = event(Key::Tab, BACK);
+    w.quick(vec![one(), held(false), held(true), held(true), back]);
+    settle(&mut w);
+    assert!(w.studio.tabbing.on);
+    near(w.studio.cursor, 40_000);
+    // Not over the mixer.
+    w.studio.view = mix::View::Mix;
+    w.frame(vec![held(false)]);
+    assert!(w.studio.tabbing.on);
+    Ok(())
+}
+#[test]
+fn an_open_menu_keeps_tab() -> Result<()> {
+    let mut w = window()?;
+    let menu = egui::Id::new("a menu");
+    egui::Popup::open_id(&w.ctx, menu);
+    assert!(egui::Popup::is_any_open(&w.ctx));
+    assert!(!w.studio.tab_keys(&w.ctx.clone()));
+    let input = egui::RawInput {
+        events: vec![event(Key::Tab, Modifiers::NONE)],
+        ..Default::default()
+    };
+    let studio = &mut w.studio;
+    let _ = w.ctx.run(input, |ctx| {
+        egui::Popup::open_id(ctx, menu);
+        assert!(!studio.tab_keys(ctx));
+    });
+    assert_eq!(w.studio.cursor, 0);
     Ok(())
 }
 #[test]
