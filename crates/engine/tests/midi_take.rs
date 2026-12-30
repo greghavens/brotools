@@ -2289,19 +2289,22 @@ fn chords_keep_one_sound_and_are_heard_among_any_events() {
     for seed in 0..3000 {
         let ppq = [480, 32_767][roll(2) as usize];
         let ticks = 40_000 * u64::from(ppq) / 24_000;
-        // Notes of one key, silent ones too, and programs around one tick.
+        // Notes of one key, silent ones too, programs and pedals around one tick.
         let (mut at, mut own) = (ticks - 6, 0);
         let mut old = vec![(0, vec![0xc0, 1])];
         for program in 2..roll(16) as u8 {
             at += roll(3);
-            match roll(3) {
+            let velocity = 20 + program;
+            match roll(5) {
                 0 => old.push((at, vec![0xc0, program])),
                 1 => {
-                    old.push((at, vec![0x90, 60, 1]));
+                    old.push((at, vec![0x90, 60, velocity]));
                     old.push((at, vec![0x80, 60, 0]));
                 }
+                2 => old.push((at, vec![0xb0, 64, 127 * roll(2) as u8])),
+                3 => old.push((at, vec![0xb0, 66, 127 * roll(2) as u8])),
                 _ if own == 0 => {
-                    old.push((at, vec![0x90, 60, 2]));
+                    old.push((at, vec![0x90, 60, velocity]));
                     own = 1;
                 }
                 _ => {
@@ -2336,34 +2339,101 @@ fn chords_keep_one_sound_and_are_heard_among_any_events() {
         let edge = 39_900 + roll(200);
         let (ahead, behind) = (20_000..edge, edge..50_000);
         let parts = [vec![], vec![ahead], vec![behind]];
+        let before = programs(&session(48_000, ppq, &old)).1;
         for how in [LATCH, NEXT] {
             for gone in parts.iter().cloned() {
                 let mut doc = session(48_000, ppq, &old);
                 let mut take = round(200, 1200, &[]);
                 (take.played, take.gone) = (played.clone(), gone);
                 doc.record_midi(0, &[take.clone()], how).unwrap();
-                let all = sounds_of_own(&doc);
+                let (all, track) = programs(&doc);
                 let told = || format!("{seed} {how:?} {ppq} {old:?} {take:?} {all:?}");
                 assert_eq!(all.len(), 2 * frames.len(), "{}", told());
                 for (i, _) in frames.iter().enumerate() {
                     let n = 10 + 2 * i as u8;
                     assert_eq!(all[&n], all[&(n + 1)], "{}", told());
                 }
-                let long = heard(&doc).into_iter().filter(|x| x.2 >= 10 && x.0 < x.1);
-                assert_eq!(long.count(), 2 * frames.len(), "{}", told());
+                let long = heard(&doc).into_iter().filter(|x| x.0 < x.1);
+                let (track_long, long): (Vec<_>, Vec<_>) = long.partition(|x| x.2 >= 20);
+                assert_eq!(long.len(), 2 * frames.len(), "{}", told());
+                // What is heard of the track keeps its program.
+                for (.., n) in track_long {
+                    assert_eq!(track[&n], before[&n], "{n} {}", told());
+                }
             }
         }
     }
 }
-/// The programs that the new strikes sound with, by their velocity.
-fn sounds_of_own(doc: &Session) -> BTreeMap<u8, u8> {
-    let (mut now, mut all) = (0, BTreeMap::new());
+/// The programs that new strikes and those of the track sound with, by their
+/// velocity. Those of the track begin at 20.
+fn programs(doc: &Session) -> (BTreeMap<u8, u8>, BTreeMap<u8, u8>) {
+    let (mut now, mut new, mut old) = (0, BTreeMap::new(), BTreeMap::new());
     for e in doc.tracks[0].midi.as_ref().unwrap().events.iter() {
+        let n = e.data.get(1).copied().unwrap_or(0);
         match e.status {
             0xc0 => now = e.data[0],
-            0x90 if e.data[1] >= 10 => assert!(all.insert(e.data[1], now).is_none()),
+            0x90 if n >= 20 => assert!(old.insert(n, now).is_none()),
+            0x90 if n >= 10 => assert!(new.insert(n, now).is_none()),
             _ => {}
         }
     }
-    all
+    (new, old)
+}
+#[test]
+fn a_pedal_behind_a_silent_note_does_not_make_it_sound() {
+    let doc = plain(&[
+        (100, &[0xc0, 5]),
+        (800, &[0xc0, 9]),
+        (800, &[0x90, 60, 1]),
+        (800, &[0x80, 60, 0]),
+        (800, &[0xb0, 64, 127]),
+        (1100, &[0xb0, 64, 0]),
+    ]);
+    for stop in [39_990, 41_000] {
+        let mut take = round(200, 1200, &[]);
+        let played = [(39_980, [0x90, 60, 90]), (stop, [0x80, 60, 0])];
+        take.played = played
+            .map(|(frame, bytes)| Struck { frame, bytes })
+            .to_vec();
+        let part = 20_000..40_000;
+        take.gone = vec![part];
+        for how in [LATCH, NEXT] {
+            let mut doc = doc.clone();
+            doc.record_midi(0, &[take.clone()], how).unwrap();
+            assert_eq!(sounds(&doc)[&90].0, 5, "{how:?}");
+            // The pedal goes down while the new note, a tick or more, sounds.
+            let mut all = heard(&doc);
+            all.sort_by_key(|x| x.2);
+            assert_eq!(all, [(40_000, 40_000, 1), (40_000, 55_000, 90)], "{how:?}");
+        }
+    }
+}
+#[test]
+fn a_silent_note_that_a_pedal_holds_keeps_its_program() {
+    for (foot, held) in [(64, true), (66, false)] {
+        let doc = plain(&[
+            (100, &[0xc0, 5]),
+            (700, &[0xb0, foot, 127]),
+            (800, &[0xc0, 9]),
+            (800, &[0x90, 60, 1]),
+            (800, &[0x80, 60, 0]),
+            (1100, &[0xb0, foot, 0]),
+        ]);
+        let mut take = round(200, 1200, &[]);
+        let played = [(39_980, [0x90, 60, 90]), (41_000, [0x80, 60, 0])];
+        take.played = played
+            .map(|(frame, bytes)| Struck { frame, bytes })
+            .to_vec();
+        let part = 20_000..40_000;
+        take.gone = vec![part];
+        for how in [LATCH, NEXT] {
+            let mut doc = doc.clone();
+            doc.record_midi(0, &[take.clone()], how).unwrap();
+            let old = heard(&doc).into_iter().find(|x| x.2 == 1).unwrap();
+            assert_eq!(sounds(&doc)[&90].0, 5, "{foot} {how:?}");
+            // The middle pedal was down before that key, so it holds nothing.
+            assert_eq!(old.0 < old.1, held, "{foot} {how:?} {old:?}");
+            assert!(!held || sounds(&doc)[&1].0 == 9, "{foot} {how:?}");
+        }
+    }
 }
