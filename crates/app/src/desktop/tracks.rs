@@ -614,7 +614,7 @@ fn send_level(
             }
             let mut held = level.dragged() || level.is_pointer_button_down_on();
             if let Some(pan) = &mut draft.pan {
-                held |= pan_dials(ui, pan, !now.pan_points.is_empty());
+                held |= pan_dials(ui, pan, groups::is_panned(now));
             }
             ui.checkbox(&mut draft.pre_fader, "Pre-fader");
             // The toolkit ends a drag on Escape as if the button had been let go.
