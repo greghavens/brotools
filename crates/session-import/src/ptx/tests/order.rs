@@ -45,8 +45,8 @@ pub(super) fn group_of(name: &str, tracks: &[u16], master: u16) -> Vec<u8> {
     block(0x202a, 1, &body)
 }
 /// One block for each track, each with another size and value.
-fn each(kind: u16, count: usize, seed: u8) -> Vec<u8> {
-    let row = |n: usize| block(kind, 1, &vec![seed + n as u8; 4 + n]);
+pub(super) fn each(kind: u16, count: usize, seed: u8) -> Vec<u8> {
+    let row = |n: usize| block(kind, 1, &vec![seed.wrapping_add(n as u8); 4 + n]);
     (0..count).map(row).collect::<Vec<_>>().concat()
 }
 /// Rows of a window layout, which start with a number for each track.
@@ -79,21 +79,11 @@ pub(super) fn bused() -> Vec<Vec<u8>> {
 }
 fn tables_of(mixer: Vec<Vec<u8>>, folders: &[Vec<u8>]) -> Vec<Vec<u8>> {
     let mut blocks = tables_with(mixer);
-    let count = ORDER.len();
     let groups = [group("All", &[0, 1, 2, 3, 4, 5]), group("Two", &[1, 4])];
     blocks.push(table(&groups));
     blocks.push(layout_with(&[3, 0, 5, 1, 4, 2]));
     let list = [&(folders.len() as u32).to_le_bytes()[..], &folders.concat()].concat();
     blocks.push(block(0x210c, 1, &list));
-    let markers = blocks.iter_mut().find(|b| b[7..9] == [0x30, 0x20]).unwrap();
-    let mut rows = Vec::new();
-    for (n, span) in (1..).zip(check::blocks(markers, (9, markers.len()))) {
-        let own = &markers[span.1.0..span.1.1];
-        let number = (count as u32).to_le_bytes();
-        let row = [own, &number, &each(0x2506, count, 9 * n)].concat();
-        rows.push(block(0x2077, 14, &row));
-    }
-    *markers = super::list(0x2030, &rows);
     blocks
 }
 /// The same, but every track is all of a group, so none of them can go.
