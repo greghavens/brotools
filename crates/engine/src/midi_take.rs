@@ -182,39 +182,116 @@ impl Writer<'_> {
     fn pass(&mut self, sheet: &mut Sheet, round: &Round, how: Overdub) -> Result<()> {
         let all = std::slice::from_ref(&round.range);
         if how != Overdub::Replace && round.gone != all {
-            // Only what is there goes, so nothing that is held counts here.
-            let set = std::mem::take(&mut self.set);
+            let end = self.room(&round.range)?.1.end;
+            let was = (force(sheet, end), voices(sheet, end));
             self.how = Overdub::Replace;
-            for range in &round.gone {
-                let range = range.clone();
-                let empty = Round {
-                    range,
-                    ..Default::default()
-                };
-                self.round(sheet, &empty)?;
+            for part in &round.gone {
+                self.clear(sheet, round, part, how)?;
             }
-            (self.set, self.how) = (set, how);
+            self.how = how;
+            self.round(sheet, round, Some(was))
         } else {
             self.how = Overdub::Replace;
+            self.round(sheet, round, None)
         }
-        self.round(sheet, round)
     }
-    fn round(&mut self, sheet: &mut Sheet, round: &Round) -> Result<()> {
-        let Range { start, end } = round.range;
-        self.out.left_out += round.left_out;
-        let from = start.max(self.score.start());
-        let room = match from < end {
-            true => first_tick(self.score, from)?..first_tick(self.score, end)?,
-            false => 0..0,
+    /// Take out what is there in a part of a pass that merges elsewhere. What
+    /// the take has set by then counts on.
+    fn clear(
+        &self,
+        sheet: &mut Sheet,
+        round: &Round,
+        part: &Range<u64>,
+        how: Overdub,
+    ) -> Result<()> {
+        let (room, _) = self.room(part)?;
+        if room.is_empty() {
+            return Ok(());
+        }
+        // The last value of each kind up to a tick, and when it was set.
+        let first = round.range.start.max(self.score.start());
+        let own = |last: u64| -> Result<BTreeMap<Kind, (u64, Vec<u8>)>> {
+            let held = self.set.iter().filter(|x| rest(*x.0).as_ref() != Some(x.1));
+            let held = held.map(|(kind, data)| (*kind, (0, data.clone())));
+            let mut all = held.collect::<BTreeMap<_, _>>();
+            for m in &round.played {
+                let part = (event(0, m.bytes), None);
+                if !steers(&part) {
+                    continue;
+                }
+                let frame = u64::try_from(m.frame).unwrap_or(0).max(first);
+                let tick = self.score.tick_at_frame(frame)?;
+                if tick > last {
+                    break;
+                }
+                all.insert(kind(&part.0), (tick, part.0.data));
+            }
+            Ok(all)
         };
+        let before = force(sheet, room.start);
+        let now = own(room.start)?;
+        let mut new = vec![];
+        for (kind, (_, old)) in &before {
+            if old.status >> 4 == 0xc || is_bank(old) {
+                continue;
+            }
+            let data = now.get(kind).map(|x| x.1.clone()).or_else(|| rest(*kind));
+            if let Some(data) = data.filter(|data| *data != old.data) {
+                let event = Event {
+                    tick: room.start,
+                    data,
+                    was: None,
+                    ..old.clone()
+                };
+                new.push(((event, None), None));
+            }
+        }
+        let was = (force(sheet, room.end), voices(sheet, room.end));
+        let mut there = set_first(sheet, room.end);
+        for (kind, (tick, _)) in own(room.end)? {
+            if kind.0 >> 4 == 0xc {
+                // One of the track can have come after it.
+                let last = before.get(&kind).map_or(0, |x| x.1.tick);
+                if how != Overdub::Merge(Merge::Latch) && tick < room.start && tick < last {
+                    continue;
+                }
+                there.extend([0, 32].map(|n| (0xb0 | kind.0 & 15, Some(n))));
+            }
+            there.insert(kind);
+        }
+        self.make_room(sheet, &room, room.end, &BTreeMap::new());
+        sheet.add(vec![], new);
+        self.end(sheet, was, &there, room.end);
+        Ok(())
+    }
+    /// The ticks of a range, and those that a pass over it can write to.
+    fn room(&self, range: &Range<u64>) -> Result<(Range<u64>, Range<u64>)> {
+        let from = range.start.max(self.score.start());
+        if from >= range.end {
+            return Ok((0..0, 0..0));
+        }
+        let room = first_tick(self.score, from)?..first_tick(self.score, range.end)?;
         // One between two ticks goes to the closest.
-        let ticks = match from < end && room.is_empty() {
+        let ticks = match room.is_empty() {
             true => {
                 let near = self.score.tick_at_frame(from)?;
                 near..near + 1
             }
             false => room.clone(),
         };
+        Ok((room, ticks))
+    }
+    /// `was` is what counted at the end before anything was taken out.
+    fn round(
+        &mut self,
+        sheet: &mut Sheet,
+        round: &Round,
+        was: Option<(Force, [Voice; 16])>,
+    ) -> Result<()> {
+        let Range { start, end } = round.range;
+        self.out.left_out += round.left_out;
+        let from = start.max(self.score.start());
+        let (room, ticks) = self.room(&round.range)?;
         // Clocks of several keyboards can differ a little.
         let mut last = i64::MIN;
         let played = round.played.iter().map(|m| {
@@ -252,7 +329,7 @@ impl Writer<'_> {
             played.iter().for_each(|m| self.turn(m.1));
             return Ok(());
         }
-        let was = (force(sheet, ticks.end), voices(sheet, ticks.end));
+        let was = was.unwrap_or_else(|| (force(sheet, ticks.end), voices(sheet, ticks.end)));
         let there = set_first(sheet, ticks.end);
         // Pedals and wheels that are held count from the start.
         let held = self.set.iter().filter(|x| rest(*x.0).as_ref() != Some(x.1));
