@@ -213,7 +213,7 @@ impl Strip<'_> {
         };
         let mark = |size: usize| block(0x2434, 1, &vec![7; size]);
         let place = u32::from(n).to_le_bytes();
-        let last = [block(0x2038, 1, &[6; 5]), block(0x2580, 1, &[0; 4])].concat();
+        let last = [block(0x2038, 1, &[6; 5]), held(u16::MAX, u16::MAX)].concat();
         let own = [&[5; 6][..], &mark(4), &place, &last, &[0; 8]].concat();
         block(holder, 1, &block(0x200a, 1, &block(0x2015, 1, &own)))
     }

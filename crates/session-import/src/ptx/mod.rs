@@ -1085,7 +1085,7 @@ pub(super) fn save(
         times: disk.map_or(Ok(Default::default()), recordings::times)?,
         most,
     };
-    type Written = (Vec<u8>, Session, Vec<save::Lost>, bool);
+    type Written = (Vec<u8>, Session, Vec<save::Lost>, Option<save::Stuck>);
     let write = |now: &Session, order: &Order| -> Result<Written> {
         let (bytes, mut refused, stuck) = save::rewrite(
             base,
@@ -1101,7 +1101,7 @@ pub(super) fn save(
         save::settle(&mut reopened, now, &before.session, &refused);
         Ok((bytes, reopened, refused, stuck))
     };
-    let (mut bytes, mut parted, mut refused, _) = write(now, &Order::of(now))?;
+    let (mut bytes, mut parted, mut refused, mut why) = write(now, &Order::of(now))?;
     let mut lost = save::with_refused(save::unwritten(now, &parted, &before.session), &refused);
     let mut undone = vec![];
     let held;
@@ -1123,7 +1123,8 @@ pub(super) fn save(
             true => None,
             false => Some(write(&held, &Order::after(now, last))?),
         };
-        let round = round.filter(|(_, _, _, stuck)| !stuck);
+        why = why.or(round.as_ref().and_then(|r| r.3));
+        let round = round.filter(|r| r.3.is_none());
         let (again, stuck);
         (bytes, parted, again, stuck) = match round {
             Some(round) => round,
@@ -1139,11 +1140,11 @@ pub(super) fn save(
         undone = save::with_refused(save::unwritten(last, &parted, &before.session), &again);
         // Not even the last order can be written any more. The tracks that are
         // left need not show that.
-        if stuck && undone.contains(&order) && !lost.contains(&order) {
+        if stuck.is_some() && undone.contains(&order) && !lost.contains(&order) {
             lost.push(order);
         }
     }
-    let why = save::why_tracks_stay(raw, &doc, &before.homes, now, &lost);
+    let why = save::why_tracks_stay(raw, &doc, &before.homes, now, &lost, why);
     let mut missing = save::lines(&save::unite(lost, &whole), &undone);
     let edits = missing.len();
     missing.extend(why);
