@@ -158,6 +158,29 @@ fn load(ctx: &egui::Context, name: &'static str, bytes: &[u8]) -> Option<Texture
     Some(handle)
 }
 
+/// The symbol of exactly this note value. Part 4 is a quarter, and a bar (zero)
+/// is shown as a whole note.
+pub(super) const fn note(part: u32, dotted: bool, triplet: bool) -> Option<&'static str> {
+    Some(match (part, dotted, triplet) {
+        (0 | 1, false, false) => "note-whole",
+        (2, false, false) => "note-half",
+        (4, false, false) => "note-quarter",
+        (8, false, false) => "note-eighth",
+        (8, false, true) => "note-eighth-triplet",
+        (16, false, false) => "note-sixteenth",
+        (32, false, false) => "note-thirtysecond",
+        (64, false, false) => "note-sixtyfourth",
+        _ => return None,
+    })
+}
+/// The same next to its name: without a symbol of its own, that of the plain note.
+pub(super) const fn note_beside(part: u32, dotted: bool, triplet: bool) -> Option<&'static str> {
+    match note(part, dotted, triplet) {
+        None => note(part, false, false),
+        own => own,
+    }
+}
+
 /// Paints a toolbar symbol in the middle of a place, shrunk if it must be.
 pub(super) fn mark(ui: &egui::Ui, at: egui::Rect, name: &'static str, tint: egui::Color32) {
     let Some((_, bytes)) = MARKS.iter().find(|(key, _)| *key == name) else {
@@ -182,7 +205,7 @@ pub(super) fn mark(ui: &egui::Ui, at: egui::Rect, name: &'static str, tint: egui
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::roll::Value, *};
     #[test]
     fn every_embedded_icon_decodes_as_white_artwork() {
         for (name, bytes) in MARKS {
@@ -193,5 +216,41 @@ mod tests {
             assert!(art.rgba.chunks(4).all(white), "{name} carries colour");
         }
         assert!(window().is_some());
+    }
+    #[test]
+    fn every_place_takes_the_symbol_of_a_note_value_from_one_function() {
+        let plain = [
+            (0, "note-whole"),
+            (1, "note-whole"),
+            (2, "note-half"),
+            (4, "note-quarter"),
+            (8, "note-eighth"),
+            (16, "note-sixteenth"),
+            (32, "note-thirtysecond"),
+            (64, "note-sixtyfourth"),
+        ];
+        for (part, name) in plain {
+            assert!(MARKS.iter().any(|(key, _)| *key == name), "{name}");
+            assert_eq!(note(part, false, false), Some(name));
+            // Nothing says dotted without words, and only one says triplet.
+            let triplet = (part == 8).then_some("note-eighth-triplet");
+            assert_eq!(note(part, true, false), None);
+            assert_eq!(note(part, false, true), triplet);
+            assert_eq!(note_beside(part, true, false), Some(name));
+            assert_eq!(note_beside(part, false, true), triplet.or(Some(name)));
+        }
+        assert_eq!(note_beside(3, false, false), None);
+        // The grid of the MIDI Editor, with each value of its menu.
+        for (part, _) in Value::PARTS {
+            for (dotted, triplet) in [(false, false), (true, false), (false, true)] {
+                let grid = Value {
+                    part,
+                    dotted,
+                    triplet,
+                };
+                assert_eq!(grid.art(), note_beside(part.into(), dotted, triplet));
+                assert!(grid.art().is_some());
+            }
+        }
     }
 }
