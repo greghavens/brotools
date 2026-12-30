@@ -6,7 +6,11 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     ops::Range,
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
 };
+
+/// For a search that nobody ends early.
+static GO_ON: AtomicBool = AtomicBool::new(false);
 
 /// Steps in a second. Each is measured as one.
 const STEPS: u32 = 750;
@@ -99,21 +103,43 @@ impl Recorded {
     /// All transients of the recording, in order. This goes through every
     /// sample, so it is nothing for the audio thread or a window.
     pub fn transients(&self, rate: u32) -> Vec<Transient> {
-        find(&self.audio, self.side, rate, Emphasis::Full)
+        find(&self.audio, self.side, rate, Emphasis::Full, &GO_ON)
     }
     /// The same within a part of it. A sound that began right before the part
-    /// counts as beginning with it.
-    pub fn transients_in(&self, range: &Range<u64>, rate: u32, how: Emphasis) -> Vec<Transient> {
+    /// counts as beginning with it, if it can still be heard there. Once `stop`
+    /// is set the search ends, and what it returns means nothing.
+    pub fn transients_in(
+        &self,
+        range: &Range<u64>,
+        rate: u32,
+        how: Emphasis,
+        stop: &AtomicBool,
+    ) -> Vec<Transient> {
         let long = self.audio.len();
         let place = |at: u64| usize::try_from(at).unwrap_or(long).min(long);
         let (from, to) = (place(range.start), place(range.end));
         // What went before tells whether a sound begins here or goes on.
         let lead = from.saturating_sub(rate as usize / 10);
-        let mut all = find(&self.audio[lead..to.max(lead)], self.side, rate, how);
+        let part = &self.audio[lead..to.max(lead)];
+        let mut all = find(part, self.side, rate, how, stop);
         all.iter_mut().for_each(|t| t.at += lead as u64);
         all.retain(|t| t.at + u64::from(rate) / 100 >= range.start);
-        for t in &mut all {
-            t.at = t.at.max(range.start);
+        if all.first().is_some_and(|t| t.at < range.start) {
+            let mut filter = Filter::new(how, rate);
+            let mut left = 0_f32;
+            let end = (from - lead + rate as usize / 100).min(part.len());
+            for (n, frame) in part[..end].iter().enumerate() {
+                let frame = filter.as_mut().map_or(*frame, |f| f.pass(*frame));
+                if n >= from - lead {
+                    let own = self.side.map_or(0..2, |n| n..n + 1);
+                    left = frame[own].iter().fold(left, |most, x| most.max(x.abs()));
+                }
+            }
+            // What is left of a sound that has died away is no beat.
+            all.retain(|t| t.at >= range.start || left >= t.strength / 4.);
+            for t in all.iter_mut().filter(|t| t.at < range.start) {
+                (t.at, t.strength) = (range.start, t.strength.min(left));
+            }
         }
         all.dedup_by_key(|t| t.at);
         all
@@ -127,6 +153,7 @@ fn measure(
     side: Option<usize>,
     hop: usize,
     mut filter: Option<Filter>,
+    stop: &AtomicBool,
 ) -> Vec<[f32; 2]> {
     let mut last = match filter {
         Some(_) => [0.; 2],
@@ -144,12 +171,19 @@ fn measure(
         }
         sums.map(|sum| sum / part.len() as f32)
     };
-    audio.chunks(hop).map(step).collect()
+    let parts = audio.chunks(hop).take_while(|_| !stop.load(Relaxed));
+    parts.map(step).collect()
 }
-fn find(audio: &[Frame], side: Option<usize>, rate: u32, how: Emphasis) -> Vec<Transient> {
+fn find(
+    audio: &[Frame],
+    side: Option<usize>,
+    rate: u32,
+    how: Emphasis,
+    stop: &AtomicBool,
+) -> Vec<Transient> {
     let hop = (rate / STEPS).max(1) as usize;
     let filter = Filter::new(how, rate);
-    let steps = measure(audio, side, hop, filter);
+    let steps = measure(audio, side, hop, filter, stop);
     let floor = [0, 1].map(|b| {
         let most = steps.iter().fold(0_f32, |most, s| most.max(s[b]));
         (most * FLOOR).max(LEAST)
@@ -159,6 +193,9 @@ fn find(audio: &[Frame], side: Option<usize>, rate: u32, how: Emphasis) -> Vec<T
     let slow = if how == Emphasis::Low { 5 } else { 1 };
     let mut out = Vec::<Transient>::new();
     for (n, now) in steps.iter().enumerate() {
+        if stop.load(Relaxed) {
+            return vec![];
+        }
         // The steps right before may hold the beginning already.
         let quiet = n.saturating_sub(slow);
         let before = &steps[n.saturating_sub(BEFORE).min(quiet)..quiet];
@@ -345,7 +382,7 @@ mod tests {
         }
     }
     fn places(audio: &[Frame]) -> Vec<u64> {
-        find(audio, None, RATE, Emphasis::Full)
+        find(audio, None, RATE, Emphasis::Full, &GO_ON)
             .iter()
             .map(|t| t.at)
             .collect()
@@ -459,7 +496,10 @@ mod tests {
         same(&all, &[6_463, 8_192]);
     }
     fn heard(audio: &[Frame], how: Emphasis) -> Vec<u64> {
-        find(audio, None, RATE, how).iter().map(|t| t.at).collect()
+        find(audio, None, RATE, how, &GO_ON)
+            .iter()
+            .map(|t| t.at)
+            .collect()
     }
     /// Each within two milliseconds of where it is.
     fn close(found: &[u64], wanted: &[usize]) {
@@ -492,7 +532,7 @@ mod tests {
         }
         // The others are 20 dB below at least, if they are heard at all.
         let strong = |how| {
-            let all = find(&audio, None, RATE, how);
+            let all = find(&audio, None, RATE, how, &GO_ON);
             let most = all.iter().fold(0_f32, |most, t| most.max(t.strength));
             let all = all.iter().filter(|t| t.strength > most / 10.);
             all.map(|t| t.at).collect::<Vec<_>>()
@@ -560,7 +600,7 @@ mod tests {
             side: None,
         };
         let of = |range: Range<u64>, how| {
-            let all = whole.transients_in(&range, RATE, how);
+            let all = whole.transients_in(&range, RATE, how, &GO_ON);
             all.iter().map(|t| t.at).collect::<Vec<_>>()
         };
         for how in [Emphasis::Full, Emphasis::Low] {
@@ -575,16 +615,38 @@ mod tests {
         assert!(of(5..5, Emphasis::Full).is_empty());
     }
     #[test]
+    fn a_sound_that_is_over_before_a_part_is_no_beat_of_it() {
+        for how in [Emphasis::Full, Emphasis::High] {
+            // Over within 2 ms, and only shows up 5 ms later.
+            let mut audio = vec![[0.; 2]; RATE as usize];
+            hit(&mut audio, 20_000, 0.9, None, 0.0002);
+            hit(&mut audio, 40_000, 0.5, None, 0.05);
+            let own = Recorded {
+                audio: Arc::new(audio),
+                side: None,
+            };
+            let found = own.transients_in(&(20_240..48_000), RATE, how, &GO_ON);
+            close(&found.iter().map(|t| t.at).collect::<Vec<_>>(), &[40_000]);
+            let whole = own.transients_in(&(0..48_000), RATE, how, &GO_ON);
+            assert_eq!(whole.len(), 2);
+            // One that nobody waits for any more finds nothing.
+            let stop = AtomicBool::new(true);
+            let none = own.transients_in(&(0..48_000), RATE, how, &stop);
+            assert!(none.is_empty());
+            assert!(measure(&own.audio, None, 48, None, &stop).is_empty());
+        }
+    }
+    #[test]
     fn a_side_is_searched_by_itself() {
         let mut audio = vec![[0.; 2]; RATE as usize];
         hit(&mut audio, 30_000, 0.5, None, 0.1);
         audio.iter_mut().for_each(|f| f[0] = 0.);
-        assert!(find(&audio, Some(0), RATE, Emphasis::Full).is_empty());
-        assert_eq!(find(&audio, Some(1), RATE, Emphasis::Full).len(), 1);
-        assert_eq!(find(&audio, None, RATE, Emphasis::Full).len(), 1);
+        assert!(find(&audio, Some(0), RATE, Emphasis::Full, &GO_ON).is_empty());
+        assert_eq!(find(&audio, Some(1), RATE, Emphasis::Full, &GO_ON).len(), 1);
+        assert_eq!(find(&audio, None, RATE, Emphasis::Full, &GO_ON).len(), 1);
         // Any rate works, and says how strong it is.
         for rate in [1, 8_000, 44_100, 192_000] {
-            let found = find(&audio, Some(1), rate, Emphasis::Full);
+            let found = find(&audio, Some(1), rate, Emphasis::Full, &GO_ON);
             assert!(found.iter().all(|t| t.strength > 0.), "{rate} {found:?}");
         }
     }
