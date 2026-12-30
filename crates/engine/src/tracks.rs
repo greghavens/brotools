@@ -38,8 +38,8 @@ pub struct TrackProps {
     #[serde(skip)]
     pub mark: Mark,
 }
-/// Tells which track this is while the program runs, whatever its name and
-/// place. Copies of a session keep it, so undo does too. It is never saved, and
+/// Tells which track or send this is while the program runs, whatever its name
+/// and place. Copies of a session keep it, so undo does too. It is never saved, and
 /// all marks are equal, as they are no part of what a session holds.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Mark(Option<std::num::NonZeroU64>);
@@ -54,7 +54,7 @@ impl Mark {
         let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self(std::num::NonZeroU64::new(next))
     }
-    /// None for a track that nobody has marked yet.
+    /// None for one that nobody has marked yet.
     pub fn id(self) -> Option<u64> {
         self.0.map(Into::into)
     }
@@ -176,13 +176,20 @@ fn defaults(e: &midi::Event) -> bool {
 }
 
 impl Session {
-    /// Mark the tracks that are new. Of several with one mark the first is the
-    /// one that had it.
+    /// Mark the tracks that are new, and the new sends of each. Of several with
+    /// one mark the first is the one that had it.
     pub fn mark_tracks(&mut self) {
         let mut seen = BTreeSet::new();
         for t in &mut self.tracks {
             if t.props.mark.id().is_none_or(|id| !seen.insert(id)) {
                 t.props.mark = Mark::fresh();
+            }
+            // A copy of a track may share the marks of its sends.
+            let mut own = BTreeSet::new();
+            for send in &mut t.routing.sends {
+                if send.mark.id().is_none_or(|id| !own.insert(id)) {
+                    send.mark = Mark::fresh();
+                }
             }
         }
     }
@@ -709,7 +716,7 @@ impl Session {
             }
             t.restamp(&mut stamp)?;
             if !what.sends {
-                t.routing.sends.clear();
+                t.keep_sends(|_| false);
             }
             // One group has one master.
             if let Some(vca) = &mut t.props.vca {

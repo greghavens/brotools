@@ -101,7 +101,7 @@ pub(super) enum Ask {
     /// A send with other controls.
     Send(usize, brotools_engine::Send),
     /// A hand is on the fader, which may not move yet.
-    Touch,
+    Touch(riding::What),
     Automation(AutomationMode),
     Solo(solo::Press),
     Arm(arm::Press),
@@ -604,13 +604,18 @@ fn send_level(press: egui::Response, n: usize, now: &brotools_engine::Send) -> O
             if ui.button("0 dB").clicked() {
                 draft.gain = 1.;
             }
-            if let Some(pan) = &mut draft.pan {
-                pan_dials(ui, pan, groups::is_panned(now));
-            }
+            let side = draft.pan.as_mut();
+            let side = side.and_then(|pan| pan_dials(ui, pan, false));
             ui.checkbox(&mut draft.pre_fader, "Pre-fader");
             // The toolkit ends a drag on Escape as if the button had been let go.
             if draft != *now && !tools::escaped(ui.ctx()) {
                 ask = Some(Ask::Send(n, draft));
+            } else if let Ok(slot) = u8::try_from(n) {
+                // Automation gives way to a hand that rests on it.
+                let level = level.is_pointer_button_down_on();
+                let level = level.then_some(riding::What::Send(slot));
+                let side = side.map(|side| riding::What::SendPan(slot, side));
+                ask = level.or(side).map(Ask::Touch);
             }
             if ui.button("More…").clicked() {
                 ask = Some(Ask::Routes);
@@ -684,19 +689,16 @@ fn levels(ui: &mut egui::Ui, place: Rect, track: &Track) -> Option<Ask> {
             center: 0.,
         };
         let sides = pan.as_mut().unwrap_or(&mut split);
-        let moving = track.is_panned();
         let whole = row(1.);
         let both = sides.right.is_some();
         let half = vec2(whole.width() / if both { 2. } else { 1. }, 17.);
-        ui.add_enabled_ui(!moving, |ui| {
-            let left = Rect::from_min_size(whole.min, half);
-            ui.put(left, pan_field(&mut sides.left))
-                .on_hover_text("Pan");
-            if let Some(right) = &mut sides.right {
-                let place = left.translate(vec2(half.x, 0.));
-                ui.put(place, pan_field(right)).on_hover_text("Right pan");
-            }
-        });
+        let left = Rect::from_min_size(whole.min, half);
+        ui.put(left, pan_field(&mut sides.left))
+            .on_hover_text("Pan");
+        if let Some(right) = &mut sides.right {
+            let place = left.translate(vec2(half.x, 0.));
+            ui.put(place, pan_field(right)).on_hover_text("Right pan");
+        }
         if pan.is_none() {
             balance = split.left;
         }

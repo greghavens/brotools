@@ -1,7 +1,9 @@
 //! The mixer. Strips show the same tracks as the timeline, from the inserts at
 //! the top to the fader and its meter at the bottom.
 use super::*;
-use brotools_engine::{Control as Knob, Kind, Send as BusSend, Track, plugins::MAX_INSERTS};
+use brotools_engine::{
+    Control as Knob, Kind, PanSide, Send as BusSend, Track, plugins::MAX_INSERTS,
+};
 use skin::*;
 use std::collections::BTreeSet;
 use tracks::Ask;
@@ -216,18 +218,17 @@ impl Turning {
         let moved = vec![];
         Self { track, slot, moved }
     }
-    /// These controls move next, from where this session has them.
-    fn note(&mut self, before: &Session, turned: &BTreeSet<Knob>) {
-        let mut fresh = BTreeSet::new();
-        for &control in turned {
-            let all = before.followers(self.track, control.attribute());
-            fresh.extend(all.into_iter().map(|i| (i, control)));
-        }
+    /// These controls of tracks were set, from where this session has them.
+    fn note(&mut self, before: &Session, mut fresh: BTreeSet<(usize, Knob)>) {
         for (old, known) in &self.moved {
             let places = solo::Solo::places(old, before);
             for &(i, control) in known {
-                if let Some(place) = places.get(i).copied().flatten() {
-                    fresh.remove(&(place, control));
+                let place = places.get(i).copied().flatten();
+                let what = place.and_then(|n| {
+                    riding::What::of(control).after(&old.tracks[i], &before.tracks[n])
+                });
+                if let Some((place, what)) = place.zip(what) {
+                    fresh.remove(&(place, what.knob()));
                 }
             }
         }
@@ -241,25 +242,32 @@ impl Turning {
             for &(i, control) in moved {
                 let place = places.get(i).copied().flatten();
                 if let Some(track) = place.and_then(|n| doc.tracks.get_mut(n)) {
-                    self.undo_one(control, &before.tracks[i], track);
+                    Self::undo_one(control, &before.tracks[i], track);
                 }
             }
         }
     }
-    fn undo_one(&self, control: Knob, old: &Track, track: &mut Track) {
-        let send = track.routing.sends.get_mut(self.slot);
-        let Some((send, was)) = send.zip(old.routing.sends.get(self.slot)) else {
+    /// The send may be in another slot by now.
+    fn undo_one(control: Knob, old: &Track, track: &mut Track) {
+        let from = riding::What::of(control);
+        let Some(to) = from.after(old, track) else {
             return;
         };
-        if send.bus != was.bus || !groups::put_back(control, was, send) {
+        let send = to.slot().and_then(|n| track.routing.sends.get_mut(n));
+        let was = from.slot().and_then(|n| old.routing.sends.get(n));
+        if !send
+            .zip(was)
+            .is_some_and(|(send, was)| groups::put_back(control, was, send))
+        {
             return;
         }
+        let to = to.knob();
         // All other offsets stay, and in their order, as this is no change then.
         let mut now = std::mem::take(&mut track.props.over);
-        now.retain(|o| o.0 != control);
+        now.retain(|o| o.0 != to);
         for own in &old.props.over {
             if own.0 == control {
-                track.props.over.push(*own);
+                track.props.over.push((to, own.1));
             } else if let Some(at) = now.iter().position(|o| o.0 == own.0) {
                 track.props.over.push(now.remove(at));
             }
@@ -412,7 +420,7 @@ impl Studio {
     pub(super) fn answer(&mut self, i: usize, ask: Ask) {
         let Some(doc) = &mut self.doc else { return };
         match ask {
-            Ask::Touch => self.touch(i),
+            Ask::Touch(what) => self.touch(i, what),
             Ask::Automation(mode) => {
                 if let Err(e) = self.set_automation(i, mode) {
                     self.status = format!("Error · {e}");
@@ -420,19 +428,44 @@ impl Studio {
             }
             Ask::Mix(mut next) => {
                 let rack = next.inserts != doc.tracks[i].inserts;
-                let before = doc.clone();
                 if next.gain != self.riding.fader(doc, i, self.cursor)
                     && let Err(e) = self.turn_volume(i, next.gain)
                 {
                     self.status = format!("Error · {e}");
                 }
+                let Some(doc) = &self.doc else { return };
+                let same = |a: &brotools_engine::Pan, b: &brotools_engine::Pan| {
+                    a.right.is_some() == b.right.is_some() && a.center == b.center
+                };
+                let place = self.riding.place(doc, i, self.cursor);
+                let moved = place.zip(next.pan).filter(|(a, b)| same(a, b));
+                if let Some((was, to)) = moved.filter(|(a, b)| a != b)
+                    && let Err(e) = self.turn_pan(i, was, to)
+                {
+                    self.status = format!("Error · {e}");
+                }
+                let Some(doc) = &self.doc else { return };
+                let bare = doc.tracks[i].pan.is_none() && next.pan.is_none();
+                if bare
+                    && doc.tracks[i].balance != next.balance
+                    && let Err(e) = self.turn_balance(i, next.balance)
+                {
+                    self.status = format!("Error · {e}");
+                }
                 let Some(doc) = &mut self.doc else { return };
-                // The fader is where it belongs already.
-                next.gain = groups::shown(doc, i).gain;
+                // These are where they belong already, and have their step.
+                let before = doc.clone();
+                let now = groups::shown(doc, i);
+                next.gain = now.gain;
+                if bare {
+                    next.balance = now.balance;
+                }
+                if moved.is_some() {
+                    next.pan = now.pan;
+                }
                 if let Err(e) = groups::set(doc, i, &next) {
                     self.status = format!("Error · {e}");
                 }
-                // What is only written has its own step.
                 if *doc != before {
                     self.mix_before.get_or_insert(before);
                     self.recovery.changed();
@@ -490,27 +523,61 @@ impl Studio {
         let before = self.doc.as_ref().ok_or("open a session")?;
         let own = before.tracks[i].routing.sends.get(n);
         let own = own.ok_or("this send is gone")?;
-        let wired = |s: &BusSend| (s.bus.clone(), s.pre_fader, s.pan.is_some());
+        let wired = |s: &BusSend| (s.bus.clone(), s.pre_fader);
         if wired(own) != wired(&send) {
-            return self.rewire(Wire::Change(i, n, send));
+            // The level and the pan are as they show, with their automation.
+            let mut next = groups::resting(own);
+            (next.bus, next.pre_fader) = (send.bus, send.pre_fader);
+            return self.rewire(Wire::Change(i, n, next));
         }
-        let turned = groups::turned(own, &send, u8::try_from(n)?);
         let mut next = before.clone();
-        groups::set_send(&mut next, i, n, send)?;
+        groups::set_send(&mut next, i, n, send.clone())?;
         before.check_frozen(&next)?;
-        if next != *before {
-            let before = self.doc.replace(next);
-            if let Some(before) = &before {
-                let same = self.turning.take().filter(|t| (t.track, t.slot) == (i, n));
-                let mut turning = same.unwrap_or_else(|| Turning::new(i, n));
-                turning.note(before, &turned);
-                self.turning = Some(turning);
+        // It was turned from where its automation had it.
+        let shown = self.riding.shown(before, i, self.cursor);
+        let turned = groups::turned(&shown.routing.sends[n], &send, u8::try_from(n)?);
+        for control in turned {
+            let goal = match (control, send.pan) {
+                (Knob::SendLevel(_), _) => Some(send.gain),
+                (Knob::SendLeft(_), Some(pan)) => Some(pan.left),
+                (_, pan) => pan.and_then(|p| p.right),
+            };
+            if let Some(goal) = goal {
+                self.turn_one(i, n, control, goal)?;
             }
-            self.mix_before = self.mix_before.take().or(before);
-            self.recovery.changed();
-            self.mix();
         }
+        self.mix();
         Ok(())
+    }
+    /// One control of a send. Escape takes back what was simply set, and nothing
+    /// that is written.
+    fn turn_one(&mut self, i: usize, n: usize, control: Knob, goal: f32) -> Result<()> {
+        let before = self.doc.clone().ok_or("open a session")?;
+        let done = self.turn_control(i, riding::What::of(control), goal);
+        let Some(doc) = self.doc.as_ref().filter(|d| **d != before) else {
+            return done;
+        };
+        let all = before.followers(i, control.attribute()).into_iter();
+        let set = |&k: &usize| {
+            let own = |d: &Session| {
+                (
+                    d.tracks[k].routing.sends.get(n).cloned(),
+                    d.tracks[k].props.over.clone(),
+                )
+            };
+            own(doc) != own(&before) && !self.riding.is_held(k, riding::What::of(control))
+        };
+        let set = all
+            .filter(set)
+            .map(|k| (k, control))
+            .collect::<BTreeSet<_>>();
+        if !set.is_empty() {
+            let same = self.turning.take().filter(|t| (t.track, t.slot) == (i, n));
+            let mut turning = same.unwrap_or_else(|| Turning::new(i, n));
+            turning.note(&before, set);
+            self.turning = Some(turning);
+        }
+        done
     }
     /// The controls that the mouse has moved on this send and its group go back
     /// to before that. Whatever else was done meanwhile stays.
@@ -518,8 +585,11 @@ impl Studio {
         let (Some(doc), Some(turning)) = (&mut self.doc, self.turning.take()) else {
             return;
         };
-        // An edit may have come between and made a step of the move so far.
-        self.mix_before.get_or_insert_with(|| doc.clone());
+        // A step that still goes on takes it in. Otherwise an edit may have come
+        // between and made a step of the move so far.
+        if !self.history.is_open() {
+            self.mix_before.get_or_insert_with(|| doc.clone());
+        }
         turning.undo(doc);
         self.recovery.changed();
         self.mix();
@@ -556,7 +626,7 @@ impl Studio {
             }
             Wire::Change(i, n, send) => groups::set_send(&mut next, i, n, send)?,
             Wire::Unsend(i, n) => {
-                next.tracks[i].routing.sends.remove(n);
+                next.tracks[i].remove_send(n);
             }
         }
         self.refresh(next, self.path.clone(), self.pool.clone())?;
@@ -752,7 +822,7 @@ fn strip(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Strip) -> (Option<
         let (cap, meter) = if narrow { (20., 19.) } else { (30., 40.) };
         if !folder {
             let held = fader(ui, at(y + 215., 3., 246., cap), &mut gain);
-            ask = held.then_some(Ask::Touch).or(ask);
+            ask = held.then_some(Ask::Touch(riding::What::Volume)).or(ask);
         }
         let bars = look.meter.level[usize::from(!look.ahead)];
         let place = at(y + 218., 3. + cap, 234., meter);
@@ -800,7 +870,6 @@ fn pans(ui: &mut egui::Ui, area: Rect, track: &Track) -> Option<Ask> {
         right: None,
         center: 0.,
     };
-    let moving = track.is_panned();
     let sides = pan.as_mut().unwrap_or(&mut split);
     let both = sides.right.is_some();
     let narrow = area.width() < 60.;
@@ -811,6 +880,7 @@ fn pans(ui: &mut egui::Ui, area: Rect, track: &Track) -> Option<Ask> {
     };
     let knob = |x: f32| Rect::from_min_size(area.min + vec2(x, top), vec2(size, size));
     let field = Rect::from_min_size(area.min + vec2(2., 47.), vec2(area.width() - 4., 16.));
+    let mut held = None;
     // Their numbers have no room and stand in the hints instead.
     let written = !(narrow && both);
     if written {
@@ -818,10 +888,7 @@ fn pans(ui: &mut egui::Ui, area: Rect, track: &Track) -> Option<Ask> {
     }
     ui.scope(|ui| {
         tracks::numbers(ui);
-        if moving {
-            ui.disable();
-        }
-        dial(
+        let on = dial(
             ui,
             knob(match (both, narrow) {
                 (true, true) => 1.,
@@ -831,13 +898,15 @@ fn pans(ui: &mut egui::Ui, area: Rect, track: &Track) -> Option<Ask> {
             "Pan",
             &mut sides.left,
         );
+        held = on.then_some(PanSide::Left);
         let half = vec2(if both { 34. } else { field.width() }, 16.);
         let place = Rect::from_min_size(field.min, half);
         if written {
             ui.put(place, tracks::pan_field(&mut sides.left));
         }
         if let Some(right) = &mut sides.right {
-            dial(ui, knob(if narrow { 22. } else { 37. }), "Right pan", right);
+            let on = dial(ui, knob(if narrow { 22. } else { 37. }), "Right pan", right);
+            held = held.or(on.then_some(PanSide::Right));
             let place = place.translate(vec2(35., 0.));
             if written {
                 ui.put(place, tracks::pan_field(right));
@@ -847,15 +916,18 @@ fn pans(ui: &mut egui::Ui, area: Rect, track: &Track) -> Option<Ask> {
     if pan.is_none() {
         balance = split.left;
     }
-    ((balance, pan) != (track.balance, track.pan)).then(|| {
-        Ask::Mix(Box::new(Track {
+    if (balance, pan) != (track.balance, track.pan) {
+        return Some(Ask::Mix(Box::new(Track {
             balance,
             pan,
             ..track.clone()
-        }))
-    })
+        })));
+    }
+    // Automation gives way to a hand that rests on a knob.
+    held.map(|side| Ask::Touch(riding::What::Pan(side)))
 }
-fn dial(ui: &mut egui::Ui, at: Rect, name: &str, value: &mut f32) {
+/// Returns whether a button is down on it.
+fn dial(ui: &mut egui::Ui, at: Rect, name: &str, value: &mut f32) -> bool {
     let touch = ui.interact(at, ui.id().with(name), egui::Sense::click_and_drag());
     let on = ui.is_enabled();
     touch.widget_info(|| egui::WidgetInfo::slider(on, f64::from(*value), name));
@@ -870,6 +942,7 @@ fn dial(ui: &mut egui::Ui, at: Rect, name: &str, value: &mut f32) {
         *value = (*value + (moved.x - moved.y) * speed).clamp(-1., 1.);
     }
     let lit = touch.hovered() || touch.dragged();
+    let held = touch.is_pointer_button_down_on();
     let touch = touch.on_hover_text(format!(
         "{name} {} · drag to pan, double-click for the center",
         tracks::pan_text(*value)
@@ -894,6 +967,7 @@ fn dial(ui: &mut egui::Ui, at: Rect, name: &str, value: &mut f32) {
         [on(*value, size * 0.3), on(*value, size - 1.)],
         Stroke::new(2_f32, C::WHITE),
     );
+    held
 }
 /// The slot, its scale and the cap. Marks sit where the cap's line meets them.
 /// Returns whether the pointer holds it.
@@ -1035,6 +1109,51 @@ pub(super) mod tests {
         assert_eq!(understood("40"), Some(LOUDEST));
         assert_eq!(understood("loud"), None);
         assert!((understood("-6,0").unwrap() - 0.501).abs() < 0.001);
+    }
+    #[test]
+    fn a_hand_that_rests_on_a_pan_knob_is_told() {
+        let track = Track {
+            pan: Some(brotools_engine::Pan {
+                left: 0.2,
+                right: Some(0.4),
+                center: 0.,
+            }),
+            ..Track::auxiliary("Strip".into())
+        };
+        for (x, side) in [(18., PanSide::Left), (55., PanSide::Right)] {
+            let ctx = egui::Context::default();
+            let at = pos2(x, 23.);
+            let mut asked = vec![];
+            for events in [
+                vec![],
+                vec![egui::Event::PointerMoved(at)],
+                vec![],
+                vec![egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                }],
+                vec![],
+            ] {
+                let input = egui::RawInput {
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    egui::Area::new("strip".into())
+                        .fixed_pos(Pos2::ZERO)
+                        .show(ctx, |ui| {
+                            let area = Rect::from_min_size(Pos2::ZERO, vec2(76., 66.));
+                            let ask = pans(ui, area, &track);
+                            let own = riding::What::Pan(side);
+                            asked.push(matches!(ask, Some(Ask::Touch(what)) if what == own));
+                        });
+                });
+            }
+            assert_eq!(asked.first(), Some(&false));
+            assert_eq!(asked.last(), Some(&true), "at {x}");
+        }
     }
     #[test]
     fn meters_fall_and_the_clip_light_stays() {

@@ -96,8 +96,8 @@ pub use wav::{
     inspect as inspect_wav, open as open_audio, stamp, time_reference,
 };
 pub use writing::{
-    Automated, AutomationMode, PanRide, Path as PanPath, Ride, Still, Volume, level_at, write,
-    write_pan,
+    Automated, AutomationMode, PanRide, PanSide, Path as PanPath, Ride, Still, Volume, level_at,
+    pan_at, write, write_pan,
 };
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -936,18 +936,22 @@ impl Player {
         if self.is_busy(&new.own) || keys.is_some_and(|k| k.is_busy(&new.keys)) {
             return false;
         }
+        // One answer for both, as only this one knows what still sounds on.
+        let heard = self.is_heard();
         for i in 0..self.curves.len() {
             if !Arc::ptr_eq(&self.curves[i], &new.own.curves[i]) {
-                self.change_curve(i, &mut new.own.curves[i]);
+                self.change_curve(i, &mut new.own.curves[i], heard);
                 if let Some(keys) = &mut self.keys {
                     // These come through no later than its own.
-                    keys.change_curve(i, &mut new.keys.curves[i]);
+                    keys.change_curve(i, &mut new.keys.curves[i], heard);
                 }
             }
         }
-        self.change_pans(&mut new.own.paths);
+        self.change_pans(&mut new.own.paths, heard);
+        self.change_sends(&mut new.own.sends, heard);
         if let Some(keys) = &mut self.keys {
-            keys.change_pans(&mut new.keys.paths);
+            keys.change_pans(&mut new.keys.paths, heard);
+            keys.change_sends(&mut new.keys.sends, heard);
         }
         true
     }
@@ -956,11 +960,11 @@ impl Player {
     fn is_busy(&self, new: &automation::Turn) -> bool {
         let mut curves = self.curves.iter().zip(&new.curves).zip(&self.fades);
         let mut paths = new.paths.iter();
+        let mut sends = new.sends.iter();
         curves.any(|((old, new), fade)| fade.was.is_some() && !Arc::ptr_eq(old, new))
-            || self
-                .graph
-                .as_ref()
-                .is_some_and(|g| paths.any(|&(i, _)| g.pans_over(i)))
+            || self.graph.as_ref().is_some_and(|g| {
+                paths.any(|&(i, _)| g.pans_over(i)) || sends.any(|s| g.send_turns(s.0))
+            })
     }
     fn stop_fades(&mut self) {
         self.fades.iter_mut().for_each(|f| f.was = None);
@@ -970,8 +974,7 @@ impl Player {
         }
     }
     /// The same as `change_curve` for pans.
-    fn change_pans(&mut self, new: &mut [(usize, automation::Lane)]) {
-        let heard = self.is_heard();
+    fn change_pans(&mut self, new: &mut [(usize, automation::Lane)], heard: bool) {
         let Some(graph) = &mut self.graph else { return };
         let trims = self.monitor.as_ref().filter(|_| heard);
         for (i, lane) in new {
@@ -983,22 +986,35 @@ impl Player {
             }
         }
     }
-    /// What `Curves::pans` has to know of this player.
+    /// The same for the levels and pans of sends.
+    fn change_sends(&mut self, new: &mut [([usize; 2], [automation::Lane; 2])], heard: bool) {
+        let heard = heard && self.monitor.is_some();
+        if let Some(graph) = &mut self.graph {
+            for (at, lanes) in new {
+                graph.turn_send(*at, lanes, heard, self.clock);
+            }
+        }
+    }
+    /// What `Curves::pans` and `Curves::sends` have to know of this player.
     pub fn delays(&self) -> automation::Delays {
         let late = |p: &Self| p.graph.as_ref().map_or(vec![], |g| g.late.clone());
         automation::Delays {
             own: late(self),
             keys: self.keys.as_ref().map(|k| late(k.player())),
             sides: self.graph.as_ref().map_or(vec![], |g| g.sides()),
+            counts: self.graph.as_ref().map_or(vec![], |g| g.counts()),
+            sends: [Some(self), self.keys.as_ref().map(|k| k.player())].map(|p| {
+                p.and_then(|p| p.graph.as_ref())
+                    .map_or(vec![], |g| g.tails())
+            }),
         }
     }
     /// Whether a change could be heard as a jump.
     fn is_heard(&self) -> bool {
         self.playing || self.fed || self.live
     }
-    /// Leaves in `new` what is needed no more.
-    fn change_curve(&mut self, i: usize, new: &mut Points) {
-        let heard = self.is_heard();
+    /// Leaves in `new` what is needed no more. `heard` is whether anything sounds.
+    fn change_curve(&mut self, i: usize, new: &mut Points, heard: bool) {
         let fade = &mut self.fades[i];
         std::mem::swap(&mut self.curves[i], new);
         fade.fresh = true;

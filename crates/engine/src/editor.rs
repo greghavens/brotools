@@ -42,7 +42,7 @@ impl Tap {
         for (place, pair) in self.places.iter().zip(spread) {
             place.store(pack(pair), Relaxed);
         }
-        self.level.store(pack([send.level(); 2]), Relaxed);
+        self.level.store(pack([send.start(); 2]), Relaxed);
     }
 }
 /// Outside the finite coefficient domain. A zero fader still feeds pre sends.

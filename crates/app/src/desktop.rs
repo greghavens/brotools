@@ -548,13 +548,20 @@ fn clock(frame: u64, hz: u32) -> String {
     )
 }
 /// A mono strip has one position. A stereo strip places each side.
-/// Automation takes over the dials while it is there.
-fn pan_dials(ui: &mut egui::Ui, pan: &mut brotools_engine::Pan, moving: bool) {
+/// Automation takes over the dials while it is there. Returns the side that a
+/// button is down on.
+fn pan_dials(
+    ui: &mut egui::Ui,
+    pan: &mut brotools_engine::Pan,
+    moving: bool,
+) -> Option<brotools_engine::PanSide> {
+    use brotools_engine::PanSide;
+    let mut held = None;
     ui.horizontal(|ui| {
         if moving {
             ui.disable();
         }
-        let mut dial = |at: &mut f32, name: &str| {
+        let mut dial = |at: &mut f32, side: PanSide, name: &str| {
             let mut value = (*at * 100.).round() as i32;
             let shown = |n: f64, _: std::ops::RangeInclusive<usize>| match n as i32 {
                 0 => "C".into(),
@@ -577,12 +584,16 @@ fn pan_dials(ui: &mut egui::Ui, pan: &mut brotools_engine::Pan, moving: bool) {
                     .custom_formatter(shown)
                     .custom_parser(read),
             );
+            if dial.is_pointer_button_down_on() {
+                held = Some(side);
+            }
             if dial.on_hover_text(name).changed() {
                 *at = value as f32 / 100.;
             }
         };
         dial(
             &mut pan.left,
+            PanSide::Left,
             if pan.right.is_some() {
                 "Pan left side"
             } else {
@@ -590,10 +601,11 @@ fn pan_dials(ui: &mut egui::Ui, pan: &mut brotools_engine::Pan, moving: bool) {
             },
         );
         if let Some(right) = &mut pan.right {
-            dial(right, "Pan right side");
+            dial(right, PanSide::Right, "Pan right side");
         }
         ui.label(if moving { "Pan •" } else { "Pan" });
     });
+    held
 }
 
 impl Studio {
@@ -608,16 +620,26 @@ impl Studio {
     /// still become part of the edit.
     fn rest_mix(&mut self) {
         self.turning = None;
-        if !self.riding.is_early() {
+        if self.mix_before.is_some() || !self.riding.is_early() {
             self.settle_mix();
+        }
+        if let Some(doc) = &self.doc
+            && self.riding.is_done()
+        {
+            self.history.close(doc);
         }
     }
     fn settle_mix(&mut self) {
+        let early = self.riding.is_early();
         self.riding.settle();
         if let Some(before) = self.mix_before.take()
             && Some(&before) != self.doc.as_ref()
         {
             self.history.record(before);
+        }
+        if early {
+            // What was simply set stays, whatever is written after it.
+            self.close_step();
         }
     }
     fn clip_draft_changed(&self) -> bool {
@@ -869,6 +891,7 @@ impl Studio {
                 let places = solo::Solo::places(old, &doc);
                 self.arm.follow(&places, &doc);
                 self.surfaces.follow(&places, doc.tracks.len());
+                self.riding.check_sends(old, &doc, &places);
                 self.riding.follow(&places);
                 self.counted.follow(&self.rack.follow(&places, old, &doc));
                 // A session that was read again still has the same tracks.
@@ -1678,8 +1701,8 @@ impl Studio {
     fn player(&mut self, doc: &Session) -> Result<Player> {
         let doc = &*self.click.apply(doc);
         let mut player = doc.metered(&self.path, &mut self.pool)?;
-        self.riding.fresh(&*doc.heard()?);
         self.add_keys(doc, &mut player);
+        self.riding.fresh(&*doc.heard()?, player.delays());
         self.meters.clear();
         let m = player.mixer();
         for (i, t) in doc.tracks.iter().enumerate() {

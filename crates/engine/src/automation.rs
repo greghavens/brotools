@@ -1,5 +1,5 @@
 //! Track-relative gain applied at absolute session frames.
-use super::{Frame, Pan, Result, plugins::Pad};
+use super::{Frame, Pan, Result, Send, plugins::Pad};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -184,7 +184,7 @@ pub struct PanPoint {
     pub step: bool,
 }
 impl PanPoint {
-    fn at(&self, center: f32) -> Pan {
+    pub(super) fn at(&self, center: f32) -> Pan {
         Pan {
             left: self.left,
             right: self.right,
@@ -270,8 +270,7 @@ impl<'a> Lanes<'a> {
             let ahead = next.map_or(vec![0], |to| pieces(p, to, span));
             self.spend(ahead.len())?;
             for ahead in ahead {
-                let part = (ahead as f64 / span as f64) as f32;
-                let mix = |a: f32, b: f32| (a + (b - a) * part).clamp(-1., 1.);
+                let mix = |a, b| along(a, b, (ahead, span));
                 let to = next.unwrap_or(p);
                 let pan = Pan {
                     left: mix(p.left, to.left),
@@ -290,6 +289,31 @@ impl<'a> Lanes<'a> {
         Ok(Lane::new(knots))
     }
 }
+/// Where a side is so many frames into a move. In double precision to the end,
+/// so that rounding takes nothing hard over that does not go there.
+pub(super) fn along(from: f32, to: f32, part: (u64, u64)) -> f32 {
+    let (a, b) = (f64::from(from), f64::from(to));
+    (a + (b - a) * (part.0 as f64 / part.1 as f64)) as f32
+}
+/// The first frames of such a move at which it has left hard left or right, and
+/// is there. Next to these the law may jump.
+pub(super) fn edges(from: f32, to: f32, span: u64) -> [Option<u64>; 2] {
+    let first = move |so: &dyn Fn(f32) -> bool| {
+        let (mut no, mut yes) = (0, span);
+        while no + 1 < yes {
+            let middle = no + (yes - no) / 2;
+            match so(along(from, to, (middle, span))) {
+                true => yes = middle,
+                false => no = middle,
+            }
+        }
+        yes
+    };
+    let moves = from != to;
+    let left = (moves && from.abs() == 1.).then(|| first(&|x| x != from));
+    let there = (moves && to.abs() == 1.).then(|| first(&|x| x == to));
+    [left, there]
+}
 /// Frames after `from` at which a move to `to` is worked out, starting at zero.
 fn pieces(from: &PanPoint, to: &PanPoint, span: u64) -> Vec<u64> {
     let sides = [(from.left, to.left)]
@@ -302,20 +326,26 @@ fn pieces(from: &PanPoint, to: &PanPoint, span: u64) -> Vec<u64> {
     let count = ((far / 2. * PIECES).ceil() as u64).clamp(1, span);
     let place = |i| (u128::from(span) * i / u128::from(count)) as u64;
     let mut out = (0..u128::from(count)).map(place).collect::<Vec<_>>();
-    // Hard left and right are silent on the far side, and the law is steep
-    // next to them. Close in on them sample by sample.
-    let edge = |at: f32| at.abs() == 1.;
     let first = out.get(1).copied().unwrap_or(span);
     let last = out.last().copied().unwrap_or(0);
     let steps = |room: u64| {
         std::iter::successors(Some(1u64), |n| n.checked_mul(2)).take_while(move |n| *n < room)
     };
-    if moves.iter().any(|m| edge(m.0)) {
-        out.extend(steps(first));
+    // Hard left and right are silent on the far side, and the law is steep next
+    // to them. Close in on them sample by sample. A slow move stays there for
+    // longer, and nothing changes meanwhile.
+    for (a, b) in moves {
+        let [left, there] = edges(a, b, span);
+        if let Some(left) = left {
+            out.extend(steps(first).filter(|n| *n > left));
+            out.extend([left - 1, left]);
+        }
+        if let Some(there) = there {
+            out.extend(steps(span - last).map(|n| span - n).filter(|n| *n < there));
+            out.extend([there - 1, there]);
+        }
     }
-    if moves.iter().any(|m| edge(m.1)) {
-        out.extend(steps(span - last).map(|n| span - n));
-    }
+    out.retain(|n| *n < span);
     out.sort_unstable();
     out.dedup();
     out
@@ -445,6 +475,21 @@ impl Path {
         let mix = |a: Frame, b: Frame| [0, 1].map(|ch| a[ch] * share + b[ch] * (1. - share));
         [mix(now[0], old[0]), mix(now[1], old[1])]
     }
+    /// The same for a level, which its points multiply. `live` is the level now,
+    /// and `was` holds the one that belongs to what it had before. Returns two
+    /// factors.
+    #[inline]
+    pub fn level(&mut self, live: f32, share: f32) -> [f32; 2] {
+        let now = self.now.sample().map_or(1., |l| l[0][0]);
+        let Some([[was, _], _]) = self.was else {
+            return [now, live];
+        };
+        let old = self.old.sample().map_or(1., |l| l[0][0]);
+        match share >= 1. {
+            true => [now, live],
+            false => [now * live * share + old * was * (1. - share), 1.],
+        }
+    }
 }
 
 /// How a strip sounds right now. In this order: the fader pair with balance,
@@ -469,6 +514,8 @@ pub(super) struct Turn {
     pub curves: Vec<Points>,
     /// The same for the pans of these strips.
     pub paths: Vec<(usize, Lane)>,
+    /// The levels and the pans of the sends at these places of these strips.
+    pub sends: Vec<([usize; 2], [Lane; 2])>,
 }
 /// By how many frames each strip of a player trails the timeline, and each strip
 /// of what plays into its key inputs.
@@ -478,12 +525,32 @@ pub struct Delays {
     pub(super) keys: Option<Vec<usize>>,
     /// Which strips have a pan of their own, and whether with two sides.
     pub(super) sides: Vec<Option<bool>>,
+    /// The same for its sends, and those of what plays into its key inputs. The
+    /// former come strip by strip, and both by their numbers.
+    pub(super) sends: [Vec<Tail>; 2],
+    /// How many sends each strip has, with those that are not heard.
+    pub(super) counts: Vec<usize>,
+}
+/// A send of a player.
+#[derive(Clone, Copy)]
+pub(super) struct Tail {
+    /// Its number in the mixer.
+    pub number: usize,
+    /// Its strip, and its place among all that leaves it.
+    pub at: [usize; 2],
+    /// Its place among the sends that its strip came with.
+    pub place: usize,
+    /// By how many frames its level and its pan trail the timeline.
+    pub late: [usize; 2],
+    /// Whether it has a pan of its own, and whether with two sides.
+    pub wide: Option<bool>,
 }
 impl Curves {
     pub fn new(all: Vec<Points>) -> Self {
         let turn = |curves| Turn {
             curves,
             paths: vec![],
+            sends: vec![],
         };
         Self {
             own: turn(all.clone()),
@@ -524,6 +591,55 @@ impl Curves {
             self.own.paths.push(delayed(&delays.own));
             if let Some(late) = &delays.keys {
                 self.keys.paths.push(delayed(late));
+            }
+        }
+        Ok(self)
+    }
+    /// Has these sends move by the points they have here too, together with the
+    /// levels and places that the mixer has for them by then. Each comes with
+    /// its strip and its place among the sends there. A strip that has none in
+    /// the player, as it is inactive or a live input, is left out, and so is a
+    /// send to a frozen bus, whose audio has it already.
+    pub fn sends<'a>(
+        mut self,
+        delays: &Delays,
+        all: impl IntoIterator<Item = (usize, usize, &'a Send)>,
+    ) -> Result<Self> {
+        let mut lanes = Lanes::default();
+        let taken = self.own.sends.iter().map(|s| s.0);
+        let mut seen: std::collections::BTreeSet<_> = taken.collect();
+        let [own, keys] = &delays.sends;
+        for (strip, place, send) in all {
+            let count = delays.counts.get(strip).copied().unwrap_or(0);
+            if count > 0 && place >= count {
+                return Err("there is no such send".into());
+            }
+            let found = own.binary_search_by_key(&(strip, place), |t| (t.at[0], t.place));
+            let Ok(found) = found else { continue };
+            let tail = &own[found];
+            let number = tail.number;
+            if !seen.insert(tail.at) {
+                return Err("a send changes twice at once".into());
+            }
+            let key = keys.binary_search_by_key(&number, |t| t.number);
+            let tails = [Some(tail), key.ok().map(|n| &keys[n])];
+            if tails.iter().flatten().any(|t| {
+                t.wide != send.pan.map(|p| p.right.is_some())
+                    || !valid(&send.gain_points, MAX_GAIN)
+                    || !valid_pans(&send.pan_points, send.pan)
+            }) {
+                return Err("this automation does not fit its send".into());
+            }
+            let center = send.pan.map_or(0., |p| p.center);
+            for (turn, tail) in [&mut self.own, &mut self.keys].into_iter().zip(tails) {
+                let Some(tail) = tail else { continue };
+                let mut made = [
+                    lanes.gain(send.curve())?,
+                    lanes.pan(&send.pan_points, center)?,
+                ];
+                let late = made.iter_mut().zip(tail.late);
+                late.for_each(|(lane, late)| lane.delay(late));
+                turn.sends.push((tail.at, made));
             }
         }
         Ok(self)

@@ -559,7 +559,7 @@ fn a_held_level_above_the_control_gives_way_to_a_new_one() -> Result<()> {
     assert!((play(&mut player) - unity).abs() < 1e-6);
     // An input sounds the same.
     let live = heard.stripped(&[0].into()).0;
-    assert!((live.tracks[0].routing.sends[0].level() - 6.).abs() < 1e-6);
+    assert!((live.tracks[0].routing.sends[0].start() - 6.).abs() < 1e-6);
     Ok(())
 }
 #[test]
@@ -1056,6 +1056,24 @@ fn room_for_curves_counts_as_delay() -> Result<()> {
     player.expect_curves()?;
     player.expect_curves()?;
     assert_eq!(player.graph.as_ref().unwrap().storage, before + 5. * more);
+    // So does a send, for its level and for a pan of its own. The bus it goes to
+    // can get a curve as well.
+    doc.tracks.push(Track::auxiliary("Bus".into()));
+    for (own, times) in [(None, 10.), (Some(pan(0., None)), 14.)] {
+        doc.tracks[0].routing.sends = vec![Send {
+            bus: "Bus".into(),
+            gain: 1.,
+            pan: own,
+            ..Default::default()
+        }];
+        let mut player = doc.metered(&path, &mut MediaPool::default())?;
+        let before = player.graph.as_ref().unwrap().storage;
+        player.expect_curves()?;
+        assert_eq!(
+            player.graph.as_ref().unwrap().storage,
+            before + times * more
+        );
+    }
     Ok(())
 }
 #[test]
@@ -1288,6 +1306,32 @@ fn stands((own, points): &Path, frame: u64) -> [f32; 2] {
     let pan = pan_at(Some(*own), points, frame).unwrap_or(*own);
     [pan.left, pan.right.unwrap_or(pan.left)]
 }
+/// What both sides of a pan did, each written by itself.
+#[derive(Clone)]
+struct Both(PanRide, Option<PanRide>);
+impl Both {
+    fn new(frame: u64, pan: Pan) -> Self {
+        let side = |at| PanRide::new(frame, at);
+        Self(side(pan.left), pan.right.map(side))
+    }
+    fn note(&mut self, frame: u64, pan: Pan) {
+        self.0.note(frame, pan.left);
+        if let (Some(ride), Some(at)) = (&mut self.1, pan.right) {
+            ride.note(frame, at);
+        }
+    }
+    fn restart(&mut self) {
+        self.0.restart();
+        self.1.iter_mut().for_each(PanRide::restart);
+    }
+    fn write(&self, old: &Path, back: u64) -> Result<Path> {
+        let left = write_pan(old, old, PanSide::Left, &self.0, back)?;
+        match &self.1 {
+            Some(ride) => write_pan(old, &left, PanSide::Right, ride, back),
+            None => Ok(left),
+        }
+    }
+}
 fn near(a: [f32; 2], b: [f32; 2], by: f32) -> bool {
     a.iter().zip(b).all(|(a, b)| (a - b).abs() <= by)
 }
@@ -1311,11 +1355,11 @@ fn a_pan_move_changes_nothing_outside_and_returns_to_its_path() -> Result<()> {
             let right = if t < 0.7 { 0.9 } else { 0.9 - (t - 0.7) };
             pan(left, own.right.map(|_| right))
         };
-        let mut ride = PanRide::new(2_000, hand(2_000));
+        let mut ride = Both::new(2_000, hand(2_000));
         (2_010..=3_000)
             .step_by(10)
             .for_each(|n| ride.note(n, hand(n)));
-        let new = write_pan(&old, &ride, 500)?;
+        let new = ride.write(&old, 500)?;
         assert_eq!(new.0, own);
         for frame in (0..2_000).chain(3_500..10_000) {
             assert!(
@@ -1344,31 +1388,161 @@ fn a_pan_move_changes_nothing_outside_and_returns_to_its_path() -> Result<()> {
 fn a_pan_move_that_does_not_fit_is_refused() {
     let mono = (pan(0., None), places(&[(0, 0.2, None, false)]));
     let wide = (pan(0., Some(0.)), places(&[(0, 0.2, Some(0.3), false)]));
-    let ride = |pan| PanRide::new(100, pan);
-    assert!(write_pan(&mono, &ride(pan(0.1, Some(0.1))), 10).is_err());
-    assert!(write_pan(&wide, &ride(pan(0.1, None)), 10).is_err());
+    let ride = |pan| Both::new(100, pan);
+    let right = write_pan(&mono, &mono, PanSide::Right, &PanRide::new(100, 0.1), 10);
+    assert!(right.is_err());
     for off in [1.01, -1.01, f32::NAN, f32::INFINITY] {
-        assert!(write_pan(&mono, &ride(pan(off, None)), 10).is_err());
-        assert!(write_pan(&wide, &ride(pan(0., Some(off))), 10).is_err());
+        assert!(ride(pan(off, None)).write(&mono, 10).is_err());
+        assert!(ride(pan(0., Some(off))).write(&wide, 10).is_err());
     }
-    assert!(write_pan(&mono, &PanRide::new(u64::MAX, pan(0., None)), 10).is_err());
+    assert!(Both::new(u64::MAX, pan(0., None)).write(&mono, 10).is_err());
 }
 #[test]
 fn a_pan_move_goes_on_from_its_last_place() -> Result<()> {
     let old = (pan(-0.4, Some(0.4)), Default::default());
-    let mut ride = PanRide::new(100, pan(-1., Some(1.)));
+    let mut ride = Both::new(100, pan(-1., Some(1.)));
     ride.note(200, pan(0., Some(0.5)));
     // The last of several places for one frame counts.
     ride.note(200, pan(0., Some(0.)));
     ride.restart();
-    assert_eq!(ride.last(), Some(200));
-    let new = write_pan(&old, &ride, 100)?;
+    assert_eq!(ride.0.last(), Some(200));
+    let new = ride.write(&old, 100)?;
     assert_eq!(stands(&new, 199), [-0.4, 0.4]);
     assert_eq!(stands(&new, 200), [0.; 2]);
     ride.note(400, pan(0., Some(0.003)));
     ride.note(600, pan(0., Some(0.)));
     // Still within the slack after a restart, so it is one line.
-    assert_eq!(ride.lines().len(), 2);
+    assert_eq!(ride.1.unwrap().ride.lines().len(), 2);
+    Ok(())
+}
+#[test]
+fn a_pan_move_leaves_the_other_side_alone() -> Result<()> {
+    let ramp = [(0, -1., Some(1.), false), (9_000, 0.5, Some(-1.), false)];
+    let held = [
+        (100, -1., Some(1.), true),
+        (2_400, 0.2, Some(0.4), true),
+        (3_300, 0.6, Some(-0.4), false),
+        (3_301, 0.1, Some(0.9), true),
+        (5_000, -0.3, Some(0.2), true),
+    ];
+    let bare = pan(-0.25, Some(0.75));
+    for points in [Arc::default(), places(&ramp), places(&held)] {
+        let old = (bare, points);
+        for (n, side) in [PanSide::Left, PanSide::Right].into_iter().enumerate() {
+            let mut ride = PanRide::new(2_000, -0.9);
+            ride.note(2_500, 0.3);
+            ride.note(3_000, -0.6);
+            let new = write_pan(&old, &old, side, &ride, 500)?;
+            for frame in 0..10_000 {
+                let (is, was) = (stands(&new, frame), stands(&old, frame));
+                assert!((is[1 - n] - was[1 - n]).abs() < 1e-5, "{side:?} {frame}");
+                let outside = !(2_000..3_500).contains(&frame);
+                assert!(
+                    !outside || (is[n] - was[n]).abs() < 1e-5,
+                    "{side:?} {frame}"
+                );
+            }
+            assert!((stands(&new, 2_500)[n] - 0.3).abs() < 0.0051);
+            // The other side then goes over what it has by now.
+            let both = write_pan(&old, &new, [PanSide::Right, PanSide::Left][n], &ride, 500)?;
+            for frame in 0..10_000 {
+                let (is, was) = (stands(&both, frame)[n], stands(&new, frame)[n]);
+                assert!((is - was).abs() < 1e-5, "{side:?} {frame}");
+            }
+            // A side that stands still leaves the moves of the other one.
+            let mut track = Track::blank("Vox");
+            (track.pan, track.pan_points) = (Some(old.0), old.1.clone());
+            track.stand_side(side, 0.4);
+            for frame in 0..10_000 {
+                let is = track.place_at(frame).unwrap();
+                let is = [is.left, is.right.unwrap()];
+                assert!((is[n] - 0.4).abs() < 1e-6);
+                assert!(
+                    (is[1 - n] - stands(&old, frame)[1 - n]).abs() < 1e-5,
+                    "{frame}"
+                );
+            }
+            track.stand_side([PanSide::Right, PanSide::Left][n], 0.1);
+            assert!(track.pan_points.is_empty());
+        }
+    }
+    Ok(())
+}
+#[test]
+fn points_that_change_nothing_go_unless_they_were_there() -> Result<()> {
+    let line = [
+        (0, -1., Some(0.), true),
+        (100, -1., Some(0.), true),
+        (200, -1., Some(0.4), false),
+        (300, 0., Some(0.6), false),
+        (400, 1., Some(0.8), false),
+        (500, 1., Some(0.8), true),
+        (600, 0.99, Some(0.8), true),
+        (700, 1., Some(-0.2), true),
+    ];
+    let path = (pan(0., Some(0.)), places(&line));
+    for side in [PanSide::Left, PanSide::Right] {
+        let all = one_side(&path, side).unwrap();
+        let thin = thinned(all.clone(), &[]);
+        for frame in 0..1_000 {
+            let off = on_side(&thin, frame) - on_side(&all, frame);
+            assert!(off.abs() < 1e-6, "{side:?} {frame}");
+        }
+        assert!(thin.len() < 7, "{side:?} {}", thin.len());
+        assert_eq!(thinned(all.clone(), &path.1), all);
+    }
+    Ok(())
+}
+#[test]
+fn a_long_pan_is_thinned_in_one_go() {
+    // One side stays and the other one has a corner everywhere.
+    let line = |at: fn(u64) -> f32| {
+        let point = |n: u64| ((n * 256, [at(n); 2]), false);
+        (0..200_000).map(point).collect::<Vec<_>>()
+    };
+    let still = thinned(line(|_| -0.8), &[]);
+    assert_eq!(still.len(), 1);
+    let ramp = line(|n| n as f32 / 200_000.);
+    let thin = thinned(ramp.clone(), &[]);
+    assert!(thin.len() < 100, "{}", thin.len());
+    for n in (0..200_000).step_by(997) {
+        let (frame, was) = (n * 256 + 100, on_side(&ramp, n * 256 + 100));
+        assert!((on_side(&thin, frame) - was).abs() < 2e-6);
+    }
+    let bent = line(|n| (n % 2) as f32 / 2.);
+    assert_eq!(thinned(bent.clone(), &[]), bent);
+    // Right next to a side is not all the way there, and the other way round.
+    let near = 1. - f32::EPSILON;
+    for (all, one) in [(1., near), (near, 1.), (-1., -near), (-near, -1.)] {
+        let brief = [all, one, all].into_iter().zip([0, 256, 512]);
+        let brief = brief.map(|(at, frame)| ((frame, [at; 2]), false));
+        let brief = brief.collect::<Vec<_>>();
+        assert_eq!(thinned(brief.clone(), &[]), brief);
+    }
+}
+#[test]
+fn a_pan_that_leaves_the_far_end_for_a_moment_is_heard_again() -> Result<()> {
+    for (end, near) in [(-1., -0.997), (1., 0.997)] {
+        let own = Pan {
+            center: 0.,
+            ..pan(end, None)
+        };
+        let old = (own, Arc::default());
+        let mut ride = PanRide::new(0, end);
+        let hand = |n: u64| if n == 50 { near } else { end };
+        (1..=100).for_each(|n| ride.note(n * 100, hand(n)));
+        let new = write_pan(&old, &old, PanSide::Left, &ride, 10)?;
+        for n in 0..=100 {
+            let is = pan_at(Some(new.0), &new.1, n * 100).unwrap();
+            let far = |p: Pan| p.spread()[0].map(|v| v > 0.);
+            let want = Pan {
+                left: hand(n),
+                ..own
+            };
+            assert_eq!(far(is), far(want), "{n}");
+        }
+        assert!(new.1.len() < 10, "{}", new.1.len());
+    }
     Ok(())
 }
 
@@ -1378,35 +1552,34 @@ fn a_pan_that_was_nowhere_is_refused_even_between_corners() -> Result<()> {
     let wide = (pan(0., Some(0.)), Arc::default());
     let ways = [
         (&mono, pan(1., None), pan(1.004, None)),
-        (&mono, pan(1., None), pan(1., Some(0.))),
-        (&mono, pan(1., None), pan(1., Some(f32::NAN))),
+        (&mono, pan(1., None), pan(f32::NAN, None)),
         (&wide, pan(0., Some(-1.)), pan(0., Some(-1.004))),
-        (&wide, pan(-1., Some(1.)), pan(0.25, None)),
+        (&wide, pan(-1., Some(1.)), pan(-1.1, Some(1.))),
     ];
     for (old, fine, wrong) in ways {
-        let mut ride = PanRide::new(0, fine);
+        let mut ride = Both::new(0, fine);
         ride.note(1, wrong);
-        assert!(write_pan(old, &ride, 10).is_err());
+        assert!(ride.write(old, 10).is_err());
         // The last one for a frame counts.
         let mut mended = ride.clone();
         mended.note(1, fine);
         mended.note(2, fine);
-        assert!(write_pan(old, &mended, 10).is_ok());
+        assert!(mended.write(old, 10).is_ok());
         ride.note(2, fine);
-        assert!(write_pan(old, &ride, 10).is_err());
+        assert!(ride.write(old, 10).is_err());
         ride.restart();
         ride.note(3, fine);
-        assert!(write_pan(old, &ride, 10).is_ok());
+        assert!(ride.write(old, 10).is_ok());
         // One it goes on from still counts.
         ride.note(4, wrong);
         ride.restart();
-        assert!(write_pan(old, &ride, 10).is_err());
+        assert!(ride.write(old, 10).is_err());
     }
     Ok(())
 }
 #[test]
 fn a_path_that_makes_no_sense_stays_as_it_is() {
-    let ride = PanRide::new(10, pan(0., None));
+    let ride = Both::new(10, pan(0., None));
     let late = places(&[(0, 0., None, false), (90, 1.2, None, false)]);
     let turned = places(&[(9, 0., None, false), (4, 0., None, false)]);
     let off = Pan {
@@ -1419,7 +1592,7 @@ fn a_path_that_makes_no_sense_stays_as_it_is() {
         (pan(0., None), turned),
         (off, Arc::default()),
     ] {
-        assert!(write_pan(&old, &ride, 10).is_err());
+        assert!(ride.write(&old, 10).is_err());
     }
 }
 #[test]
@@ -1427,7 +1600,7 @@ fn the_way_back_is_cut_off_only_beyond_the_limits() -> Result<()> {
     let own = pan(0., Some(0.));
     let rise = places(&[(0, -1., Some(1.), false), (100, 1., Some(-0.5), false)]);
     let old = (own, rise);
-    let new = write_pan(&old, &PanRide::new(0, pan(0., Some(0.9))), 200)?;
+    let new = Both::new(0, pan(0., Some(0.9))).write(&old, 200)?;
     let mut cut = 0;
     for frame in 1..=200 {
         let was = stands(&old, frame);
@@ -1459,6 +1632,44 @@ fn moves_at_the_last_frames_there_are_fail_or_fit() -> Result<()> {
     let mut far = track(1., &[(0, 1.), (1, 0.), (last - 1, 1e-18)]);
     far.write_volume(&[(0, 0.)], last - 1)?;
     assert_eq!(far.level_at(0), 0.);
+    Ok(())
+}
+/// A flat law sends a side to both speakers until it is all the way over.
+#[test]
+fn the_other_side_is_all_the_way_over_from_the_same_frame_on() -> Result<()> {
+    let tiny = 1. - f32::EPSILON / 2.;
+    let ramps = [
+        (-1., -tiny),
+        (-tiny, -1.),
+        (1., tiny),
+        (tiny, 1.),
+        (-1., 1.),
+        (-1., -0.999_99),
+    ];
+    for (from, to) in ramps {
+        let line = [(0, 0.1, Some(from), false), (48_000, 0.1, Some(to), false)];
+        let old = (pan(0., Some(0.)), places(&line));
+        for last in [1, 700, 25_600, 47_000] {
+            let mut ride = PanRide::new(0, -0.5);
+            ride.note(last / 2, 0.3);
+            ride.note(last, -0.2);
+            let new = write_pan(&old, &old, PanSide::Left, &ride, 100)?;
+            assert!(new.1.len() < 16, "{}", new.1.len());
+            let mut lanes = crate::automation::Lanes::default();
+            let mut heard = [&new, &old].map(|p| lanes.pan(&p.1, 0.).unwrap());
+            for frame in 0..48_100 {
+                let [is, was] = heard.each_mut().map(|l| l.sample().unwrap()[1]);
+                assert!(
+                    near(is, was, 1e-5),
+                    "{from} {to} {last} {frame} {is:?} {was:?}"
+                );
+                let (is, was) = (stands(&new, frame)[1], stands(&old, frame)[1]);
+                let over = |at: f32| at.abs() == 1.;
+                assert_eq!(over(is), over(was), "{from} {to} {last} {frame}");
+                assert!((is - was).abs() < 1e-6);
+            }
+        }
+    }
     Ok(())
 }
 #[test]
@@ -1517,4 +1728,472 @@ fn a_bus_that_live_inputs_play_changes_without_a_jump_after_the_end() -> Result<
         assert!(near(block[0], [full, 0.], 1e-5), "{:?}", block[0]);
     }
     Ok(())
+}
+/// Rounding must not take a side all the way over that stops right beside it.
+#[test]
+fn a_side_that_stops_beside_the_end_is_heard_as_before() -> Result<()> {
+    let end = 67_108_864;
+    let tiny = 1. - f32::EPSILON / 2.;
+    for (from, to) in [(-1., tiny), (1., -tiny), (-tiny, tiny)] {
+        let line = [(0, 0.1, Some(from), false), (end, 0.1, Some(to), false)];
+        let old = (pan(0., Some(0.)), places(&line));
+        let mut ride = PanRide::new(0, -0.5);
+        ride.note(end - 101, -0.2);
+        let new = write_pan(&old, &old, PanSide::Left, &ride, 100)?;
+        let mut lanes = crate::automation::Lanes::default();
+        let mut heard = [&new, &old].map(|p| lanes.pan(&p.1, 0.).unwrap());
+        heard.iter_mut().for_each(|l| l.seek(end - 200));
+        for frame in end - 200..end + 2 {
+            let [is, was] = heard.each_mut().map(|l| l.sample().unwrap()[1]);
+            assert!(near(is, was, 1e-5), "{from} {to} {frame} {is:?} {was:?}");
+            assert!(stands(&new, frame)[1].abs() < 1.);
+        }
+    }
+    Ok(())
+}
+/// As many short moves next to an end as could always be played.
+#[test]
+fn moves_beside_the_end_do_not_fill_up_the_mix() -> Result<()> {
+    let tiny = 1. - f32::EPSILON / 2.;
+    let inside = Some([0., 0.007_812_5]);
+    for (rest, side, other) in [
+        (-1., -tiny, None),
+        (1., tiny, None),
+        (-1., -tiny, inside),
+        (1., tiny, inside),
+    ] {
+        let point = |n: u64| PanPoint {
+            frame: n * 10,
+            left: if n.is_multiple_of(2) { rest } else { side },
+            right: other.map(|o| o[(n % 2) as usize]),
+            step: false,
+        };
+        let points = (0..=900_000).map(point).collect::<Vec<_>>();
+        crate::automation::Lanes::default().pan(&points, 0.)?;
+    }
+    Ok(())
+}
+/// One side stays at its end for long, and the other one is heard moving.
+#[test]
+fn a_side_at_rest_beside_the_end_does_not_hold_up_the_other() -> Result<()> {
+    let tiny = 1. - f32::EPSILON / 2.;
+    let end = 48_000;
+    let side = |from, to| [(0, from, Some(-1.), false), (end, to, Some(-tiny), false)];
+    for (from, to) in [(-1., 1.), (1., -1.), (-0.4, 0.7)] {
+        let both = places(&side(from, to));
+        let alone = [0, end].map(|frame| PanPoint {
+            frame,
+            left: if frame == 0 { from } else { to },
+            right: None,
+            step: false,
+        });
+        let mut lanes = crate::automation::Lanes::default();
+        let mut heard = [lanes.pan(&both, 0.)?, lanes.pan(&alone, 0.)?];
+        for frame in 0..end + 2 {
+            let [is, was] = heard.each_mut().map(|l| l.sample().unwrap()[0]);
+            assert!(near(is, was, 1e-5), "{from} {to} {frame} {is:?} {was:?}");
+        }
+    }
+    Ok(())
+}
+#[test]
+fn a_send_changes_over_to_a_hand_and_back_without_a_jump() -> Result<()> {
+    for (own, other, led, looped) in [
+        (false, false, false, false),
+        (false, false, true, true),
+        (true, false, true, false),
+        (false, true, true, false),
+        (false, true, false, true),
+        (true, true, true, true),
+    ] {
+        let name = format!("{own} {other} {led} {looped}");
+        let (_dir, path, mut doc) = steady(2);
+        // The other strip holds up the bus, so the send waits for it.
+        let mut limiter = crate::plugins::Insert::new("limiter");
+        limiter.bypass = true;
+        if own {
+            doc.tracks[0].inserts = vec![limiter.clone()];
+        }
+        if other {
+            doc.tracks[1].inserts = vec![limiter.clone(), limiter];
+        }
+        doc.tracks[1].gain = 0.;
+        doc.tracks[1].routing.output = Some("Bus".into());
+        doc.tracks[0].gain = 0.;
+        doc.tracks[0].routing.sends = vec![Send {
+            mark: Default::default(),
+            bus: "Bus".into(),
+            gain: 0.8,
+            pre_fader: true,
+            pan: Some(pan(1., None)),
+            gain_points: vec![point(0, 0.5), point(1_000, 0.5)].into(),
+            pan_points: pinned(-1.).into(),
+            still: None,
+        }];
+        doc.tracks.push(Track::auxiliary("Bus".into()));
+        let mut player = doc.metered(&path, &mut MediaPool::default())?;
+        match led {
+            true => player.lead(),
+            false => player.enable_monitoring(),
+        }
+        player.expect_curves()?;
+        if looped {
+            player.set_loop(Some(0..100))?;
+        }
+        player.play();
+        let mut out = vec![[0.; 2]; 4_096];
+        player.render(&mut out);
+        let full = out[4_095][0] / 0.4;
+        assert!(full > 0.4 && out[4_095][1].abs() < 1e-6, "{name}");
+        let delays = player.delays();
+        let late = delays.sends[0][0].late[0];
+        assert_eq!(late > 0, own || other);
+        assert_eq!(late > delays.sends[0][0].late[1], other, "{name}");
+        let gains = doc.tracks.iter().map(|t| t.gain_points.clone());
+        let gains = gains.collect::<Vec<_>>();
+        let curves = |send: &Send| crate::Curves::new(gains.clone()).sends(&delays, [(0, 0, send)]);
+        let mut change = |player: &mut crate::Player, doc: &Session, was: f32, now: f32| {
+            let send = &doc.tracks[0].routing.sends[0];
+            assert!(player.mixer().set(0, &doc.tracks[0]));
+            player.look();
+            let mut new = curves(send).unwrap();
+            assert!(player.turn_over(&mut new));
+            player.accept();
+            let mut next = curves(send).unwrap();
+            for (n, block) in out[..late + 480].chunks_mut(60).enumerate() {
+                if n * 60 < late + 240 {
+                    assert!(!player.turn_over(&mut next), "{name} {n}");
+                }
+                player.render(block);
+            }
+            for (n, x) in out[..late + 480].iter().enumerate() {
+                let gone = (n + 1).saturating_sub(late).min(240) as f32 / 240.;
+                let level = full * (was * (1. - gone) + now * gone);
+                let mut goal = [level * (1. - gone), level * gone];
+                if was > now {
+                    goal.reverse();
+                }
+                assert!(near(*x, goal, 1e-5), "{name} {n} {x:?} {goal:?}");
+            }
+        };
+        // The hand takes over, all the way on the other side and louder.
+        let old = doc.tracks[0].routing.sends[0].clone();
+        let send = &mut doc.tracks[0].routing.sends[0];
+        (send.gain, send.gain_points) = (0.9, Default::default());
+        send.pan_points = Default::default();
+        change(&mut player, &doc, 0.4, 0.9);
+        // It lets go.
+        doc.tracks[0].routing.sends[0] = old;
+        change(&mut player, &doc, 0.9, 0.4);
+        // Nothing waits for a fade when it goes on from elsewhere.
+        let old = doc.tracks[0].routing.sends[0].clone();
+        let mut hand = old.clone();
+        (hand.gain_points, hand.pan_points) = Default::default();
+        assert!(player.turn_over(&mut curves(&hand).unwrap()));
+        player.cut_over(&mut curves(&old).unwrap());
+        player.seek(0);
+        player.render(&mut out);
+        assert!(near(out[4_095], [full * 0.4, 0.], 1e-5), "{name}");
+    }
+    Ok(())
+}
+#[test]
+fn automation_that_does_not_fit_its_send_is_refused() -> Result<()> {
+    let (_dir, path, mut doc) = steady(1);
+    let send = Send {
+        bus: "Bus".into(),
+        gain: 1.,
+        ..Default::default()
+    };
+    doc.tracks[0].routing.sends = vec![send.clone()];
+    doc.tracks.push(Track::auxiliary("Bus".into()));
+    let player = doc.metered(&path, &mut MediaPool::default())?;
+    let delays = player.delays();
+    let new = || crate::Curves::new(vec![Default::default(); 2]);
+    assert!(new().sends(&delays, [(0, 0, &send)]).is_ok());
+    assert!(
+        new()
+            .sends(&delays, [(0, 0, &send), (0, 0, &send)])
+            .is_err()
+    );
+    let placed = Send {
+        pan: Some(pan(0., None)),
+        ..send.clone()
+    };
+    assert!(new().sends(&delays, [(0, 0, &placed)]).is_err());
+    assert!(new().sends(&delays, [(0, 1, &send)]).is_err());
+    assert!(new().sends(&delays, [(0, usize::MAX, &send)]).is_err());
+    // Nor does it change twice if that is told one by one.
+    let once = new().sends(&delays, [(0, 0, &send)])?;
+    assert!(once.sends(&delays, [(0, 0, &send)]).is_err());
+    // One without any is left out.
+    assert!(new().sends(&delays, [(1, 0, &send)]).is_ok());
+    let send_to_bus = send.clone();
+    let loud = Send {
+        gain_points: vec![point(0, 1e9)].into(),
+        ..send
+    };
+    assert!(new().sends(&delays, [(0, 0, &loud)]).is_err());
+    // Nor is there any place that far behind the sends of another strip.
+    doc.tracks.push(Track::auxiliary("Deep".into()));
+    let deep = Send {
+        bus: "Deep".into(),
+        ..send_to_bus.clone()
+    };
+    doc.tracks[1].routing.sends = vec![deep.clone()];
+    let player = doc.metered(&path, &mut MediaPool::default())?;
+    let delays = player.delays();
+    let three = || crate::Curves::new(vec![Default::default(); 3]);
+    assert!(three().sends(&delays, [(1, 0, &deep)]).is_ok());
+    assert!(three().sends(&delays, [(1, usize::MAX, &deep)]).is_err());
+    doc.tracks.pop();
+    doc.tracks[1].routing.sends.clear();
+    // A pan with one side is not one with two.
+    doc.tracks[0].routing.sends = vec![placed.clone()];
+    let player = doc.metered(&path, &mut MediaPool::default())?;
+    let delays = player.delays();
+    assert!(new().sends(&delays, [(0, 0, &placed)]).is_ok());
+    let both = Send {
+        pan: Some(pan(0., Some(0.))),
+        ..placed.clone()
+    };
+    assert!(new().sends(&delays, [(0, 0, &both)]).is_err());
+    let nowhere = Send {
+        pan_points: pinned(2.).into(),
+        ..placed
+    };
+    assert!(new().sends(&delays, [(0, 0, &nowhere)]).is_err());
+    Ok(())
+}
+#[test]
+fn a_send_is_found_behind_a_track_that_is_off_and_a_frozen_bus() -> Result<()> {
+    let (_dir, path, mut doc) = steady(2);
+    let send = |bus: &str| Send {
+        bus: bus.into(),
+        gain: 1.,
+        pre_fader: true,
+        ..Default::default()
+    };
+    doc.tracks[0].props.inactive = true;
+    doc.tracks[0].routing.sends = vec![send("Heard")];
+    doc.tracks[1].gain = 0.;
+    doc.tracks[1].routing.sends = vec![send("Ice"), send("Quiet"), send("Heard")];
+    doc.tracks.push(Track::auxiliary("Heard".into()));
+    doc.tracks.push(Track::auxiliary("Quiet".into()));
+    doc.tracks[3].gain = 0.;
+    let mut ice = Track::auxiliary("Ice".into());
+    ice.frozen = Some(Box::new(crate::freeze::Frozen {
+        made: 1,
+        inserts: 0,
+        clips: vec![],
+    }));
+    doc.tracks.push(ice);
+    let mut player = doc.metered(&path, &mut MediaPool::default())?;
+    player.expect_curves()?;
+    player.play();
+    let mut out = vec![[0.; 2]; 4_096];
+    player.render(&mut out);
+    let full = out[4_095][0];
+    assert!(full > 0.);
+    let low = Send {
+        gain_points: vec![point(0, 0.25), point(1, 0.25)].into(),
+        ..send("Heard")
+    };
+    let delays = player.delays();
+    let turn = |player: &mut crate::Player, strip, place| -> Result<bool> {
+        let new = crate::Curves::new(vec![Default::default(); 5]);
+        Ok(player.turn_over(&mut new.sends(&delays, [(strip, place, &low)])?))
+    };
+    // Those of the one that is off, to the frozen bus and to the quiet one are
+    // not heard.
+    let turns = [(0, 0, 1.), (1, 0, 1.), (1, 1, 1.), (1, 2, 0.25)];
+    for (strip, place, level) in turns {
+        assert!(turn(&mut player, strip, place)?);
+        player.render(&mut out);
+        let now = out[4_095][0];
+        assert!((now - full * level).abs() < 1e-5, "{strip} {place} {now}");
+    }
+    assert!(turn(&mut player, 1, 3).is_err());
+    Ok(())
+}
+#[test]
+fn a_hand_glides_after_a_change_ahead_of_the_first_block() -> Result<()> {
+    let (_dir, path, mut doc) = steady(1);
+    doc.tracks[0].gain = 0.;
+    doc.tracks[0].routing.sends = vec![Send {
+        bus: "Bus".into(),
+        gain: 1.,
+        pre_fader: true,
+        gain_points: vec![point(0, 0.5), point(1, 0.5)].into(),
+        ..Default::default()
+    }];
+    doc.tracks.push(Track::auxiliary("Bus".into()));
+    let mut player = doc.metered(&path, &mut MediaPool::default())?;
+    player.lead();
+    player.expect_curves()?;
+    player.play();
+    let mut hand = doc.tracks[0].routing.sends[0].clone();
+    hand.gain_points = Default::default();
+    let new = crate::Curves::new(vec![Default::default(); 2]);
+    let mut new = new.sends(&player.delays(), [(0, 0, &hand)])?;
+    assert!(player.turn_over(&mut new));
+    let mut out = vec![[0.; 2]; 4_096];
+    player.render(&mut out);
+    let full = out[4_095][0];
+    hand.gain = 0.5;
+    doc.tracks[0].routing.sends = vec![hand];
+    assert!(player.mixer().set(0, &doc.tracks[0]));
+    player.look();
+    player.accept();
+    player.render(&mut out[..480]);
+    assert!(out[0][0] > full * 0.99, "{} {full}", out[0][0]);
+    assert!((out[479][0] - full / 2.).abs() < 1e-5);
+    Ok(())
+}
+
+/// What the controls of a track or a send are asked and told, with all answers.
+macro_rules! answers {
+    ($of:expr, $kind:ty) => {{
+        let of: &mut $kind = &mut $of;
+        let mut all = vec![];
+        let mut look = |of: &mut $kind| {
+            all.push((
+                (of.is_automation_off(), of.is_ridden(), of.is_panned()),
+                (of.level(), of.level_at(500), of.place(), of.place_at(500)),
+                (of.volume(), of.path()),
+            ));
+        };
+        look(of);
+        of.put_side(PanSide::Left, &(pan(0.5, Some(0.5)), Default::default()));
+        look(of);
+        of.stand_side(PanSide::Right, 0.25);
+        look(of);
+        of.set_level(0.5);
+        of.set_place(pan(-0.5, Some(0.75)));
+        look(of);
+        of.stand(0.125);
+        of.stand_at(pan(0., Some(0.)));
+        look(of);
+        all
+    }};
+}
+#[test]
+fn a_send_answers_and_moves_as_a_track_does() {
+    let point = |frame, gain| GainPoint {
+        frame,
+        gain,
+        step: false,
+    };
+    let own = pan(-1., Some(1.));
+    let gain_points: Points = vec![point(0, 1.), point(1_000, 0.5)].into();
+    let pan_points = places(&[(0, -1., Some(1.), false), (1_000, 0., Some(-1.), false)]);
+    for off in [false, true] {
+        let still = off.then_some(crate::Still {
+            gain: 0.75,
+            pan: Some(pan(0.1, Some(0.2))),
+        });
+        let mut track = Track::auxiliary("Verb".into());
+        (track.gain, track.gain_points) = (0.8, gain_points.clone());
+        (track.pan, track.pan_points) = (Some(own), pan_points.clone());
+        track.props.automation.still = still;
+        let mut send = crate::Send {
+            gain: 0.8,
+            gain_points: gain_points.clone(),
+            pan: Some(own),
+            pan_points: pan_points.clone(),
+            still,
+            ..Default::default()
+        };
+        let (a, b) = (answers!(track, Track), answers!(send, crate::Send));
+        assert_eq!(a, b);
+        // They do say something else after each of these.
+        assert!(a.windows(2).skip(1).all(|w| w[0] != w[1]), "{off}");
+        assert_eq!(a[0].0, (off, !off, !off));
+    }
+}
+/// A track with three sends, the second ahead of the fader, and an offset for
+/// each of them and for the fader.
+fn offsets(doc: &mut Session) {
+    use crate::Control;
+    let send = |pre_fader| crate::Send {
+        bus: "Verb".into(),
+        pre_fader,
+        ..Default::default()
+    };
+    doc.tracks[0].routing.sends = [false, true, false].map(send).into();
+    doc.tracks[0].props.over = vec![
+        (Control::SendRight(2), 1.2),
+        (Control::Volume, 2.),
+        (Control::SendLevel(1), 3.),
+        (Control::SendLeft(0), 1.4),
+    ];
+    doc.tracks.push(Track::auxiliary("Verb".into()));
+}
+#[test]
+fn group_offsets_move_up_with_their_sends() {
+    use crate::Control::*;
+    let (_dir, _path, mut doc) = steady(1);
+    offsets(&mut doc);
+    let after = |slot| {
+        let mut track = doc.tracks[0].clone();
+        track.remove_send(slot);
+        assert_eq!(track.routing.sends.len(), 2);
+        track.props.over
+    };
+    let (volume, left) = ((Volume, 2.), (SendLeft(0), 1.4));
+    let (level, right) = ((SendLevel(1), 3.), (SendRight(2), 1.2));
+    assert_eq!(after(0), [(SendRight(1), 1.2), volume, (SendLevel(0), 3.)]);
+    assert_eq!(after(1), [(SendRight(1), 1.2), volume, left]);
+    assert_eq!(after(2), [volume, level, left]);
+    let mut track = doc.tracks[0].clone();
+    track.keep_sends(|_| true);
+    assert_eq!(track.props.over, [right, volume, level, left]);
+}
+#[test]
+fn copies_without_their_sends_have_no_offsets_of_them() -> Result<()> {
+    use crate::Control::*;
+    let (_dir, path, mut doc) = steady(1);
+    offsets(&mut doc);
+    let what = crate::Duplicate {
+        sends: false,
+        ..Default::default()
+    };
+    let mut copied = doc.clone();
+    let made = copied.duplicate_tracks(&BTreeSet::from([0]), &what)?;
+    let &copy = made.first().ok_or("no copy")?;
+    assert_eq!(copied.tracks[copy].props.over, [(Volume, 2.)]);
+    let options = crate::Commit {
+        tracks: BTreeSet::from([0]),
+        up_to: None,
+        range: None,
+        consolidate: false,
+        volume: false,
+        pan: false,
+        sends: false,
+        groups: true,
+        after_last: false,
+        source: Default::default(),
+    };
+    let made = doc.commit_tracks(
+        &path,
+        &mut MediaPool::default(),
+        &options,
+        &Default::default(),
+        &Default::default(),
+    )?;
+    let new = &doc.tracks[*made.tracks.first().ok_or("nothing made")?];
+    assert!(new.routing.sends.is_empty());
+    assert_eq!(new.props.over, [(Volume, 2.)]);
+    Ok(())
+}
+#[test]
+fn a_send_goes_from_a_track_with_more_than_controls_reach() {
+    use crate::Control::*;
+    let (_dir, _path, mut doc) = steady(1);
+    let track = &mut doc.tracks[0];
+    track.routing.sends = vec![crate::Send::default(); 258];
+    track.props.over = vec![(SendLevel(255), 3.), (SendLeft(0), 1.4), (SendLeft(1), 1.2)];
+    track.remove_send(0);
+    assert_eq!(track.routing.sends.len(), 257);
+    assert_eq!(track.props.over, [(SendLevel(254), 3.), (SendLeft(0), 1.2)]);
 }

@@ -1,7 +1,7 @@
 //! Feed-forward stereo graph. All storage and scheduling are prepared before playback.
 use super::{
     Frame, GainPoint, Mixer, Pan, PanPoint, Result, Still, Track,
-    automation::{Curve, Drawn, Lane, Lanes, MAX_GAIN, Moving, Path, Trim, Trims},
+    automation::{Curve, Drawn, Lane, Lanes, MAX_GAIN, Moving, Path, Tail, Trim, Trims},
     keys,
     pan::place,
     plugins::{self, Controls, Cues, MAX_TAIL, Pad, Plan, Rack},
@@ -53,6 +53,9 @@ pub struct Send {
     /// Where it is while the automation of its track is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub still: Option<Still>,
+    /// Tells it from others of its track that play into the same bus.
+    #[serde(skip)]
+    pub mark: crate::Mark,
 }
 impl Track {
     pub fn auxiliary(name: String) -> Self {
@@ -81,14 +84,14 @@ impl Track {
 }
 impl Send {
     /// A single point holds everywhere, so it is part of the level.
-    fn curve(&self) -> &[GainPoint] {
+    pub(super) fn curve(&self) -> &[GainPoint] {
         match &*self.gain_points {
             [_] => &[],
             points => points,
         }
     }
     /// What the level is before anything moves it.
-    pub(super) fn level(&self) -> f32 {
+    pub(super) fn start(&self) -> f32 {
         let held = match &*self.gain_points {
             [point] => point.gain,
             _ => 1.,
@@ -128,9 +131,15 @@ struct Edge {
     played: Pad,
     /// A send that does not follow its strip.
     placed: bool,
-    /// Automation of the level and the placement.
-    level: Lane,
-    path: Lane,
+    /// That pan has two sides.
+    wide: bool,
+    /// It goes to its next level and place at once, as its curves have changed.
+    turned: bool,
+    /// Automation of the level, which acts where it arrives, and of the place.
+    level: Path,
+    path: Path,
+    /// Frames its audio trails the timeline behind the pad.
+    due: usize,
 }
 impl Edge {
     fn new(target: usize) -> Self {
@@ -144,15 +153,18 @@ impl Edge {
             pad: Pad::new(0),
             played: Pad::new(0),
             placed: false,
-            level: Lane::default(),
-            path: Lane::default(),
+            wide: false,
+            turned: false,
+            level: Path::default(),
+            path: Path::default(),
+            due: 0,
         }
     }
     fn moves(&self) -> bool {
         self.glides() || !self.level.is_empty() || !self.path.is_empty()
     }
     fn glides(&self) -> bool {
-        self.drawn.iter().any(Trim::active)
+        self.drawn.iter().any(Trim::active) || self.level.fades() || self.path.fades()
     }
     fn place(&self, offset: usize) -> Option<[Frame; 2]> {
         let [_, left, right] = &self.drawn;
@@ -160,6 +172,8 @@ impl Edge {
     }
 }
 struct Node {
+    /// The numbers of its sends, with those to frozen buses.
+    sends: std::ops::Range<usize>,
     auxiliary: bool,
     /// The strip places each side itself.
     placed: bool,
@@ -544,8 +558,11 @@ impl Graph {
                     send: Some(sends),
                     pre: send.pre_fader,
                     placed: send.pan.is_some(),
-                    level: lanes.gain(send.curve())?,
-                    path: lanes.pan(&send.pan_points, send.pan.map_or(0., |p| p.center))?,
+                    wide: send.pan.is_some_and(|p| p.right.is_some()),
+                    level: Path::from(lanes.gain(send.curve())?),
+                    path: Path::from(
+                        lanes.pan(&send.pan_points, send.pan.map_or(0., |p| p.center))?,
+                    ),
                     ..Edge::new(find(&send.bus)?)
                 });
                 sends += 1;
@@ -554,6 +571,7 @@ impl Graph {
                 incoming[edge.target] += 1;
             }
             nodes.push(Node {
+                sends: sends - t.routing.sends.len()..sends,
                 auxiliary: t.routing.auxiliary && !t.routing.frozen,
                 placed: t.pan.is_some(),
                 wide: t.pan.is_some_and(|p| p.right.is_some()),
@@ -639,9 +657,11 @@ impl Graph {
                 // Notes wait as long as the audio beside them.
                 frames += (tracks[i].inserts.len() * late[i]) as f64;
             }
-            let lanes = node.edges.iter().flat_map(|e| [&e.level, &e.path]);
+            let lanes = node.edges.iter().map(|e| e.path.lane());
             let lanes = lanes.chain([node.path.lane()]).filter(|l| !l.is_empty());
             frames += (lanes.count() * 2 * late[i]) as f64;
+            let levels = node.edges.iter().filter(|e| !e.level.is_empty());
+            frames += levels.map(|e| 2 * arrive[e.target]).sum::<usize>() as f64;
             for edge in &node.edges {
                 let extra = edge.key.map_or(0, |k| ahead[k]);
                 // A key has a second line, for what is played into it.
@@ -672,7 +692,8 @@ impl Graph {
             }
             node.path.delay(late);
             for edge in &mut node.edges {
-                edge.level.delay(late);
+                edge.due = arrive[edge.target];
+                edge.level.delay(edge.due);
                 edge.path.delay(late);
                 let extra = edge.key.map_or(0, |k| ahead[k]);
                 edge.pad = Pad::new(arrive[edge.target] + extra - late);
@@ -733,7 +754,8 @@ impl Graph {
             let Some(to) = edge.send.map(&read) else {
                 continue;
             };
-            match length {
+            let turned = std::mem::take(&mut edge.turned);
+            match length.filter(|_| !turned) {
                 None => edge.drawn = to.map(Trim::fixed),
                 Some(length) => {
                     let all = edge.drawn.iter_mut().zip(to);
@@ -763,17 +785,73 @@ impl Graph {
             node.path.turn(new, was, start);
         }
     }
-    /// Forgets the pans that have faded by this time.
+    /// How many sends each strip has, with those to frozen buses.
+    pub fn counts(&self) -> Vec<usize> {
+        self.nodes.iter().map(|n| n.sends.len()).collect()
+    }
+    /// All sends, with what `Curves::sends` has to know of them.
+    pub fn tails(&self) -> Vec<Tail> {
+        let nodes = self.nodes.iter().zip(&self.late).enumerate();
+        let edges = nodes.flat_map(|(i, (n, &late))| {
+            let edges = n.edges.iter().enumerate();
+            edges.map(move |(k, e)| ([i, k], e, n.sends.start, late))
+        });
+        let tail = |(at, e, first, late): ([usize; 2], &Edge, usize, usize)| {
+            Some(Tail {
+                number: e.send?,
+                at,
+                place: e.send? - first,
+                late: [e.due, late],
+                wide: e.placed.then_some(e.wide),
+            })
+        };
+        edges.filter_map(tail).collect()
+    }
+    /// Whether this send still changes from one curve or pan to another.
+    pub fn send_turns(&self, [strip, place]: [usize; 2]) -> bool {
+        let edge = self.nodes.get(strip).and_then(|n| n.edges.get(place));
+        edge.is_some_and(|e| e.level.fades() || e.path.fades())
+    }
+    /// The same as `turn_pan` for the level and the pan of a send. What it was
+    /// heard with until now fades out if anything is heard.
+    pub fn turn_send(
+        &mut self,
+        [strip, place]: [usize; 2],
+        new: &mut [Lane; 2],
+        heard: bool,
+        start: u64,
+    ) {
+        let node = self.nodes.get_mut(strip);
+        let Some(edge) = node.and_then(|n| n.edges.get_mut(place)) else {
+            return;
+        };
+        let [gain, left, right] = edge.drawn.each_ref().map(|t| t.at(0));
+        let [level, path] = new;
+        edge.level.turn(level, heard.then_some([gain; 2]), start);
+        if edge.placed {
+            edge.path.turn(path, heard.then_some([left, right]), start);
+        }
+        edge.turned = true;
+    }
+    /// Forgets the pans and the curves of sends that have faded by this time.
     pub fn settle(&mut self, clock: u64, length: usize) {
-        for (node, late) in self.nodes.iter_mut().zip(&self.late) {
-            if clock - node.path.start >= (late + length) as u64 {
-                node.path.settle();
+        for (node, &late) in self.nodes.iter_mut().zip(&self.late) {
+            let edges = node.edges.iter_mut();
+            let sends = edges.flat_map(|e| [(&mut e.level, e.due), (&mut e.path, late)]);
+            for (path, late) in sends.chain([(&mut node.path, late)]) {
+                if clock - path.start >= (late + length) as u64 {
+                    path.settle();
+                }
             }
         }
     }
     /// Nothing is left that could fade.
     pub fn rest_pans(&mut self) {
-        self.nodes.iter_mut().for_each(|n| n.path.settle());
+        for node in &mut self.nodes {
+            let edges = node.edges.iter_mut();
+            let sends = edges.flat_map(|e| [&mut e.level, &mut e.path]);
+            sends.chain([&mut node.path]).for_each(Path::settle);
+        }
     }
     pub fn advance(&mut self, frames: usize) {
         let edges = self.nodes.iter_mut().flat_map(|n| &mut n.edges);
@@ -844,6 +922,10 @@ impl Graph {
             more += placed
                 .map(|(n, late)| usize::from(n.placed) * 4 * late)
                 .sum::<usize>();
+            // The same for the level and the pan of each send.
+            let tails = self.tails();
+            let each = |t: &Tail| 4 * (t.late[0] + t.wide.map_or(0, |_| t.late[1]));
+            more += tails.iter().map(each).sum::<usize>();
         }
         self.storage += (more * size_of::<Frame>()) as f64;
         plugins::check_storage(self.storage)?;
@@ -1137,16 +1219,24 @@ impl Graph {
                     dst[1] += mixed[1];
                 }
                 for edge in &mut node.edges {
-                    let spot = edge.path.sample().or(edge.place(at));
+                    // How much of a change of its own has come through.
+                    let come = |path: &Path, late: usize| match path.fades() {
+                        true => Entry {
+                            since: moving.now - path.start,
+                            length: moving.length,
+                        }
+                        .at(n + 1, late),
+                        false => 1.,
+                    };
+                    let share = come(&edge.path, late[i]);
+                    let spot = edge.place(at).map(|live| edge.path.sample(live, share));
                     let own = spot.map(|spot| place(src, spot));
-                    let drawn = edge.level.sample().map_or([1.; 2], |l| l[0]);
                     let [gate, fader] = open.at(at);
                     let signal = if edge.pre {
                         own.unwrap_or(src).map(|x| x * gate)
                     } else {
                         own.map_or(mixed, |x| x.map(|x| x * over(fader, whole[1][1])))
                     };
-                    let signal = [signal[0] * drawn[0], signal[1] * drawn[1]];
                     let mut signal = signal;
                     if let Link::Take(feeds, from, gain) = &link
                         && edge.key.is_some()
@@ -1176,7 +1266,9 @@ impl Graph {
                     }
                     let to = &mut buffers[edge.target][n];
                     let gain = edge.drawn[0].at(at)[0];
-                    let sent = signal.map(|x| x * gain);
+                    let share = come(&edge.level, edge.due);
+                    let level = edge.level.level(gain, share);
+                    let sent = signal.map(|x| x * level[0] * level[1]);
                     to[0] += sent[0];
                     to[1] += sent[1];
                     if let Link::Give(feed, from, ..) = &mut link

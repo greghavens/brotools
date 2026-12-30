@@ -11,7 +11,7 @@ use brotools_engine::{Result, broadcast, file_sha256, holds_aiff, inspect_wav, s
 use hound::SampleFormat;
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -63,7 +63,7 @@ pub(super) struct Shelf<'a> {
     /// Bytes the document may take.
     pub most: usize,
     /// Recordings whose clips stay as they are.
-    pub held: BTreeSet<PathBuf>,
+    pub held: super::gain::Held,
     /// What was found out about files. All attempts of a save share it.
     pub known: Known,
 }

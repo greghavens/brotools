@@ -103,6 +103,36 @@ impl Control {
             _ => pan.as_mut()?.right.as_mut(),
         }
     }
+    /// The same control after its send went to the slot that `place` tells.
+    fn moved(self, place: impl Fn(u8) -> Option<u8>) -> Option<Self> {
+        Some(match self {
+            Self::SendLevel(n) => Self::SendLevel(place(n)?),
+            Self::SendLeft(n) => Self::SendLeft(place(n)?),
+            Self::SendRight(n) => Self::SendRight(place(n)?),
+            own => own,
+        })
+    }
+}
+impl Track {
+    /// Takes sends away. Those that stay move up, with their group offsets.
+    pub fn keep_sends(&mut self, mut keep: impl FnMut(&Send) -> bool) {
+        let mut slots = vec![];
+        // No control reaches a send beyond these.
+        let mut next = 0..=u8::MAX;
+        self.routing.sends.retain(|send| {
+            let kept = keep(send);
+            slots.push(if kept { next.next() } else { None });
+            kept
+        });
+        let place = |n: u8| slots.get(usize::from(n)).copied().flatten();
+        let old = std::mem::take(&mut self.props.over);
+        let moved = |(control, to): (Control, f32)| Some((control.moved(place)?, to));
+        self.props.over = old.into_iter().filter_map(moved).collect();
+    }
+    pub fn remove_send(&mut self, slot: usize) {
+        let mut at = 0..;
+        self.keep_sends(|_| at.next() != Some(slot));
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]

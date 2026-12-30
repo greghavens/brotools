@@ -76,8 +76,7 @@ impl Track {
             }
         }
         let mono = self.pan.is_some_and(|p| p.right.is_none());
-        let sends = &mut track.routing.sends;
-        sends.retain(|send| {
+        track.keep_sends(|send| {
             // Their place ahead of the fader, or beside the pan, is gone.
             let moved =
                 options.volume && send.pre_fader || options.pan && mono && send.pan.is_some();
