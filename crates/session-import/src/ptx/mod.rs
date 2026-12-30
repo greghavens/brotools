@@ -222,11 +222,6 @@ fn describe_mixer(v: &Value) -> Option<String> {
         format!("{track}: {n} inactive inserts opened bypassed")
     } else if let Some(n) = count("plugin_automation") {
         format!("{track}: automation of {n} plug-in controls not applied")
-    } else if let Some(n) = v["muted_send"].as_i64() {
-        format!(
-            "{track}: a muted send at {:.1} dB opened at zero",
-            n as f64 / 10.
-        )
     } else if let Some(bus) = v["feedback_send"].as_str() {
         format!("{track}: the send to {bus} made a feedback loop and was left out")
     } else if let Some(key) = v["feedback_key"].as_str() {
