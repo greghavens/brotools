@@ -326,3 +326,39 @@ fn a_track_armed_during_a_take_records_from_there() -> Result<()> {
     room.wrote(&[(60, 1000..2000), (64, from + 2000..from + 3000)]);
     Ok(())
 }
+#[test]
+fn a_punch_in_the_count_off_begins_with_the_take() -> Result<()> {
+    for audio in [false, true] {
+        let mut room = Room::new()?;
+        if audio {
+            room.0.arm(&[1]);
+        }
+        count(&mut room.0);
+        room.0.studio.tape.mode = Mode::Quick;
+        room.0.rig = Rig::new(4, RATE, 256);
+        room.0.studio.run(Action::Play)?;
+        room.step(4);
+        room.0.studio.press_record()?;
+        room.note(60, 20_000..30_000);
+        room.note(62, BAR + 4000..BAR + 7000);
+        room.step((BAR as usize + 12_000) / 256);
+        room.stop()?;
+        room.wrote(&[(62, 4000..7000)]);
+    }
+    Ok(())
+}
+#[test]
+fn what_a_take_replaces_is_not_heard_under_it() -> Result<()> {
+    let mut room = Room::new()?;
+    room.0.record()?;
+    room.step(4);
+    room.note(60, 2000..4000);
+    room.note(62, 10_000..12_000);
+    room.note(64, 18_000..20_000);
+    room.step(100);
+    room.stop()?;
+    let doc = room.0.studio.doc.as_mut().unwrap();
+    keylive::silence(doc, &BTreeSet::from([KEYS]), 8000..15_000)?;
+    room.wrote(&[(60, 2000..4000), (64, 18_000..20_000)]);
+    Ok(())
+}
