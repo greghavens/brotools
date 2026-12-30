@@ -450,6 +450,10 @@ impl Song {
     }
     /// Saves everything and has the separate reading confirm it.
     pub(super) fn kept(&self) -> Vec<u8> {
+        self.compared().0
+    }
+    /// The same, with how much was compared.
+    pub(super) fn compared(&self) -> (Vec<u8>, check::Counts) {
         let (saved, lost) = self.save();
         assert_eq!(lost, Vec::<String>::new());
         let song = self.dir.path().join("Song/Again.ptx");
@@ -457,8 +461,8 @@ impl Song {
         let folder = tempfile::tempdir().unwrap();
         let folder = folder.path().join("New");
         convert(&song, song.parent().unwrap(), &folder).unwrap();
-        check::matches(&saved, &folder, &self.file(""));
-        saved
+        let counts = check::matches(&saved, &folder, &self.file(""));
+        (saved, counts)
     }
 }
 pub(super) const MONO: Kind = (1, 16, Int);
