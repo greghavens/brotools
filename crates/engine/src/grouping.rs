@@ -18,6 +18,7 @@ pub enum Attribute {
     Bypass(u8),
     SendLevel(u8),
     SendPan(u8),
+    SendMute(u8),
 }
 impl Attribute {
     /// VCA masters look after these.
@@ -481,6 +482,30 @@ impl Session {
             });
             if on || own.contains(&i) || !other {
                 self.tracks[i].mute = on;
+            }
+        }
+        Ok(())
+    }
+    /// Mute these sends of these tracks, and what their groups have in the same
+    /// slots. Slots without a send stay empty.
+    pub fn mute_sends(
+        &mut self,
+        tracks: &BTreeSet<usize>,
+        slots: std::ops::Range<usize>,
+        on: bool,
+    ) -> Result<()> {
+        for &track in tracks {
+            let own = &self.tracks.get(track).ok_or("unknown track")?.routing.sends;
+            for slot in slots.start..slots.end.min(own.len()) {
+                let peers = match u8::try_from(slot) {
+                    Ok(n) => self.followers(track, Attribute::SendMute(n)),
+                    Err(_) => BTreeSet::from([track]),
+                };
+                for i in peers {
+                    if let Some(send) = self.tracks[i].routing.sends.get_mut(slot) {
+                        send.mute = on;
+                    }
+                }
             }
         }
         Ok(())
