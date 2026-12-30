@@ -159,11 +159,12 @@ impl Document {
             Ok(list) => (list, Mixer::decode(&c).map_err(|e| e.to_string())),
             Err(e) => (vec![], Err(e.to_string())),
         };
+        let clips = rows(&c, 0x262a, 0x2629, audio_clip)?;
         let doc = Self {
             rate,
             media: media(&c)?,
-            clips: rows(&c, 0x262a, 0x2629, audio_clip)?,
-            gains: gain::gains(&c),
+            gains: gain::gains(&c, &clips),
+            clips,
             midi_clips: rows(&c, 0x2634, 0x2633, midi_clip)?,
             fades: rows(&c, 0x2630, 0x262f, fade)?,
             playlists: rows(&c, 0x1054, 0x1052, |c, b| playlist(c, b, 0x1050))?,
