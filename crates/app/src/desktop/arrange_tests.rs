@@ -777,28 +777,36 @@ fn a_move_beside_an_open_menu_is_given_up_too() {
         repeat: false,
         modifiers: Modifiers::COMMAND,
     };
-    for together in [false, true] {
+    let (from, to) = (pos2(20., 78.), pos2(900., 40.));
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::COMMAND,
+    };
+    // The move begins earlier or in the same frame, and so for its end.
+    for (at_once, together) in [(false, false), (false, true), (true, false), (true, true)] {
         let mut bar = Bar::new(1920.);
         bar.click(pos2(1920. - 7., 8.));
         ctrl(&mut bar);
-        bar.pull(pos2(20., 78.), pos2(900., 40.));
-        assert!(bar.studio.toolbars.grip.moves());
-        assert!(egui::Popup::is_any_open(&bar.ctx));
-        let up = Event::PointerButton {
-            pos: pos2(900., 40.),
-            button: PointerButton::Primary,
-            pressed: false,
-            modifiers: Modifiers::COMMAND,
-        };
-        if together {
-            bar.frame(vec![escape.clone(), up]);
+        let mut events = vec![];
+        if at_once {
+            bar.frame(vec![Event::PointerMoved(from)]);
+            events.extend([button(from, true), Event::PointerMoved(to)]);
         } else {
-            bar.frame(vec![escape.clone()]);
-            bar.frame(vec![up]);
+            bar.pull(from, to);
+            assert!(bar.studio.toolbars.grip.moves());
         }
+        assert!(egui::Popup::is_any_open(&bar.ctx));
+        events.push(escape.clone());
+        if !together {
+            bar.frame(std::mem::take(&mut events));
+        }
+        events.push(button(to, false));
+        bar.frame(events);
         bar.frame(vec![]);
         assert!(!egui::Popup::is_any_open(&bar.ctx));
-        assert_eq!(bar.order(), PLAIN, "{together}");
+        assert_eq!(bar.order(), PLAIN, "{at_once} {together}");
     }
 }
 #[test]
