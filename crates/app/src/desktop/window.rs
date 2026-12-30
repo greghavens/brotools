@@ -57,6 +57,32 @@ pub(super) fn show(
         })
     })
 }
+/// Whether Space went down, with anything held. One that is held down to stop
+/// something does not start it again.
+pub(super) fn space(i: &egui::InputState) -> bool {
+    i.events.iter().any(|event| {
+        matches!(
+            event,
+            egui::Event::Key {
+                key: egui::Key::Space,
+                pressed: true,
+                repeat: false,
+                ..
+            }
+        )
+    })
+}
+/// Space as it goes down, or as it repeats, which egui itself tells.
+#[cfg(test)]
+pub(super) fn space_event() -> egui::Event {
+    egui::Event::Key {
+        key: egui::Key::Space,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Default::default(),
+    }
+}
 /// How often a key alone went down in this frame. Holding it adds nothing.
 pub(super) fn presses(i: &egui::InputState, key: egui::Key) -> usize {
     let down = |e: &&egui::Event| {
