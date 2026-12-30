@@ -3775,7 +3775,7 @@ fn a_take_begins_with_the_first_note() -> Result<()> {
         [0xb3, 66, 63],
         [0xb0, 67, 0],
     ] {
-        assert!(!desk.studio.follow_wait(&[played(&bytes)]));
+        assert!(!desk.studio.follow_wait(&desk.ctx, &[played(&bytes)]));
         assert!(desk.studio.waiting(), "{bytes:?}");
     }
     // The first of two begins it, whichever is read first.
@@ -3784,7 +3784,7 @@ fn a_take_begins_with_the_first_note() -> Result<()> {
     assert_eq!(wait::first(&both, early.at), Some(early.at));
     // One that came too soon does not hide the next.
     assert_eq!(wait::first(&both, both[0].at), Some(both[0].at));
-    assert!(desk.studio.follow_wait(&both));
+    assert!(desk.studio.follow_wait(&desk.ctx, &both));
     assert!(!desk.studio.waiting() && !desk.studio.tape.ready);
     assert_eq!(desk.studio.tape.live.as_ref().unwrap().at, 9000);
     // It is of this take alone.
@@ -3808,7 +3808,7 @@ fn anything_that_is_played_ends_the_wait() -> Result<()> {
         let mut desk = Desk::new()?;
         desk.arm(&[1]);
         waits(&mut desk, Mode::default())?;
-        assert!(desk.studio.follow_wait(&[played(bytes)]));
+        assert!(desk.studio.follow_wait(&desk.ctx, &[played(bytes)]));
         assert!(desk.studio.tape.live.is_some(), "{bytes:?}");
         desk.studio.run(Action::Cancel)?;
         desk.land();
@@ -3839,7 +3839,7 @@ fn a_wait_can_be_given_up() -> Result<()> {
         // The note is for Step Input again.
         let [first, rest] = desk.studio.part_played(note.to_vec());
         assert!(first.is_empty() && rest.len() == 1);
-        assert!(!desk.studio.follow_wait(&note));
+        assert!(!desk.studio.follow_wait(&desk.ctx, &note));
         assert_eq!(desk.studio.transport_status, "Stopped");
         assert!(desk.studio.tape.live.is_none());
     }
@@ -3850,7 +3850,11 @@ fn a_wait_can_be_given_up() -> Result<()> {
     desk.studio.press_record()?;
     assert!(!desk.studio.waiting());
     assert_eq!(desk.studio.transport_status, "Stopped");
-    assert!(!desk.studio.follow_wait(&[played(&[0x90, 60, 80])]));
+    assert!(
+        !desk
+            .studio
+            .follow_wait(&desk.ctx, &[played(&[0x90, 60, 80])])
+    );
     assert!(desk.studio.tape.ready && desk.studio.tape.live.is_none());
     Ok(())
 }
@@ -3870,7 +3874,8 @@ fn a_wait_says_at_once_what_is_missing() -> Result<()> {
     // A track disarmed since is told when the note comes.
     waits(&mut desk, Mode::default())?;
     desk.arm(&[1]);
-    desk.studio.follow_wait(&[played(&[0x90, 60, 80])]);
+    desk.studio
+        .follow_wait(&desk.ctx, &[played(&[0x90, 60, 80])]);
     assert!(desk.studio.status.starts_with("Error"));
     assert!(!desk.studio.waiting() && !desk.studio.tape.ready);
     assert!(desk.studio.tape.live.is_none());
@@ -3883,22 +3888,23 @@ fn a_dialog_holds_the_wait() -> Result<()> {
     waits(&mut desk, Mode::default())?;
     let note = [played(&[0x90, 60, 80])];
     desk.studio.setup_open = true;
-    assert!(!desk.studio.follow_wait(&note));
+    assert!(!desk.studio.follow_wait(&desk.ctx, &note));
     desk.studio.setup_open = false;
     // One that holds only its own window.
     desk.studio.setup.pretend(true);
-    assert!(!desk.studio.follow_wait(&note));
+    assert!(!desk.studio.follow_wait(&desk.ctx, &note));
     desk.studio.setup.pretend(false);
     desk.studio.editors.spot = Some(midi_edit::Spot::pretend());
-    assert!(!desk.studio.follow_wait(&note));
+    assert!(!desk.studio.follow_wait(&desk.ctx, &note));
     desk.studio.editors.spot = None;
     desk.studio.rack.pretend();
-    assert!(!desk.studio.follow_wait(&note));
+    assert!(!desk.studio.follow_wait(&desk.ctx, &note));
     desk.studio.rack = Default::default();
     // What was played before the last of them closed is not for the wait.
-    assert!(!desk.studio.follow_wait(&note));
+    assert!(!desk.studio.follow_wait(&desk.ctx, &note));
     assert!(desk.studio.waiting() && desk.studio.tape.live.is_none());
-    desk.studio.follow_wait(&[played(&[0x90, 60, 80])]);
+    desk.studio
+        .follow_wait(&desk.ctx, &[played(&[0x90, 60, 80])]);
     assert!(desk.studio.tape.live.is_some());
     desk.studio.run(Action::Cancel)?;
     desk.land();
@@ -3916,7 +3922,8 @@ fn a_pass_waits_too_and_only_records_if_record_was_pressed() -> Result<()> {
         }
         quick(&mut desk)?;
         assert!(desk.studio.waiting());
-        desk.studio.follow_wait(&[played(&[0x90, 60, 80])]);
+        desk.studio
+            .follow_wait(&desk.ctx, &[played(&[0x90, 60, 80])]);
         desk.step(80);
         let live = desk.studio.tape.live.as_ref().unwrap();
         assert_eq!(live.records_now(), pressed);
@@ -3965,7 +3972,7 @@ fn a_wait_ends_when_what_it_was_for_changes() -> Result<()> {
         quick(&mut desk)?;
         assert!(desk.studio.waiting());
         quit(&mut desk.studio)?;
-        assert!(!desk.studio.follow_wait(&note), "{n}");
+        assert!(!desk.studio.follow_wait(&desk.ctx, &note), "{n}");
         assert!(!desk.studio.waiting() && !desk.studio.tape.ready, "{n}");
         assert!(desk.studio.tape.live.is_none(), "{n}");
         assert_ne!(desk.studio.transport_status, wait::TOLD);
@@ -3982,11 +3989,15 @@ fn what_was_played_before_the_wait_is_not_for_it() -> Result<()> {
     // This one is still down.
     let down = played(&[0x90, 62, 80]);
     waits(&mut desk, Mode::default())?;
-    assert!(!desk.studio.follow_wait(std::slice::from_ref(&old)));
+    assert!(
+        !desk
+            .studio
+            .follow_wait(&desk.ctx, std::slice::from_ref(&old))
+    );
     assert!(desk.studio.waiting());
     let new = played(&[0x90, 64, 80]);
     let before = vec![old.clone(), up.clone(), down];
-    let all = [&before[..], &[new.clone()]].concat();
+    let all = [&before[..], std::slice::from_ref(&new)].concat();
     let parts = desk.studio.part_played(all);
     assert_eq!(parts, [vec![new], before]);
     // Another wait right after it, and one key that goes up in between.
@@ -4008,7 +4019,7 @@ fn what_was_played_before_the_wait_is_not_for_it() -> Result<()> {
     desk.studio.run(Action::Stop)?;
     std::thread::sleep(Duration::from_millis(1100));
     let next = played(&[0x90, 69, 80]);
-    let all = [&late[..], &[next.clone()]].concat();
+    let all = [&late[..], std::slice::from_ref(&next)].concat();
     assert_eq!(desk.studio.part_played(all), [vec![], vec![next]]);
     // Whatever is struck after it is whole again, even if it is still down.
     let after = played(&[0x90, 67, 80]);
@@ -4051,8 +4062,8 @@ fn a_note_behind_a_dialog_is_not_for_the_wait() -> Result<()> {
             // in the frame after it.
             picker::pretend();
             let note = played(&[0x90, 60, 80]);
-            assert!(!desk.studio.follow_wait(&[]));
-            assert!(!desk.studio.follow_wait(&[note]));
+            assert!(!desk.studio.follow_wait(&desk.ctx, &[]));
+            assert!(!desk.studio.follow_wait(&desk.ctx, &[note]));
         } else {
             desk.studio.open_count();
             frame(&mut desk, &[(Default::default(), egui::Key::Escape)], false);
@@ -4064,6 +4075,120 @@ fn a_note_behind_a_dialog_is_not_for_the_wait() -> Result<()> {
         desk.studio.run(Action::Cancel)?;
         desk.land();
     }
+    Ok(())
+}
+/// One pass of a window that shows a dialog the session knows nothing of.
+fn strange(desk: &Desk, id: egui::ViewportId, open: bool) {
+    let mut input = egui::RawInput {
+        viewport_id: id,
+        ..Default::default()
+    };
+    input.viewports.insert(id, Default::default());
+    let _ = desk.ctx.run(input, |ctx| {
+        if open {
+            egui::Modal::new("a new dialog".into()).show(ctx, |ui| ui.label("?"));
+        }
+    });
+}
+#[test]
+fn any_dialog_holds_the_wait_in_any_window() -> Result<()> {
+    let other = egui::ViewportId::from_hash_of("another window");
+    for id in [egui::ViewportId::ROOT, other] {
+        let mut desk = Desk::new()?;
+        prepare(&desk.ctx);
+        desk.arm(&[1]);
+        waits(&mut desk, Mode::default())?;
+        for _ in 0..3 {
+            strange(&desk, id, true);
+            // The window that shows it is drawn along with the main one.
+            strange(&desk, other, id == other);
+            frame(&mut desk, &[], false);
+            assert!(!desk.studio.asked());
+            assert!(desk.studio.waiting() && desk.studio.tape.live.is_none());
+        }
+        if id == other {
+            // It has closed, which its window tells in its next pass.
+            strange(&desk, id, false);
+            frame(&mut desk, &[], false);
+            assert!(desk.studio.waiting() && desk.studio.tape.live.is_none());
+        }
+        frame(&mut desk, &[], false);
+        assert!(desk.studio.tape.live.is_some());
+        desk.studio.run(Action::Cancel)?;
+        desk.land();
+    }
+    Ok(())
+}
+#[test]
+fn a_question_of_the_system_holds_the_wait() -> Result<()> {
+    use rfd::MessageDialogResult::{Cancel, No, Yes};
+    let folder = PathBuf::from("Elsewhere");
+    for (answer, picked, again) in [
+        (Yes, None, true),
+        (No, Some(folder.clone()), true),
+        (No, None, false),
+        (Cancel, None, false),
+    ] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        waits(&mut desk, Mode::default())?;
+        picker::ANSWER.set(Some(answer.clone()));
+        picker::FOLDER.set(Some(picked.clone()));
+        let mut choices = brotools_session_import::Choices::default();
+        assert_eq!(ask_takes("Some are missing", &mut choices), again);
+        assert_eq!(choices.main_only, answer == Yes);
+        assert_eq!(choices.audio, picked);
+        picker::FOLDER.take();
+        let note = [played(&[0x90, 60, 80])];
+        // Nothing else asks for a frame here.
+        let quiet = egui::Context::default();
+        for _ in 0..4 {
+            let _ = quiet.run(Default::default(), |_| ());
+        }
+        assert!(!quiet.has_requested_repaint());
+        assert!(!desk.studio.follow_wait(&quiet, &note));
+        assert!(desk.studio.waiting());
+        // Or the next note would only tell that the dialog has closed.
+        assert!(quiet.has_requested_repaint());
+        assert!(
+            desk.studio
+                .follow_wait(&desk.ctx, &[played(&[0x90, 60, 80])])
+        );
+        desk.studio.run(Action::Cancel)?;
+        desk.land();
+    }
+    Ok(())
+}
+#[test]
+fn every_dialog_of_the_system_is_noted() -> Result<()> {
+    let mut folders = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+    let mut seen = 0;
+    while let Some(folder) = folders.pop() {
+        for file in std::fs::read_dir(folder)? {
+            let path = file?.path();
+            if path.is_dir() {
+                // The programs show theirs before there is a window.
+                if !path.ends_with("bin") {
+                    folders.push(path);
+                }
+                continue;
+            }
+            if path.ends_with("picker.rs") || path.ends_with("live_tests.rs") {
+                continue;
+            }
+            seen += 1;
+            let text = std::fs::read_to_string(&path)?;
+            for own in [
+                "rfd::FileDialog",
+                "rfd::MessageDialog::",
+                "rfd::Async",
+                "use rfd",
+            ] {
+                assert!(!text.contains(own), "{own} in {}", path.display());
+            }
+        }
+    }
+    assert!(seen > 40);
     Ok(())
 }
 #[test]
