@@ -14,7 +14,7 @@ fn what_is_chosen_comes_back_and_leaves_the_rest_alone() -> Result<()> {
     let load = || {
         let mut read = (Preferences::default(), Choices::default());
         read.0.file = Some(file.clone());
-        read.0.load(&mut read.1);
+        read.0.load(&mut read.1, &mut false);
         read
     };
     assert_eq!((load().0.follows, load().1), (false, Choices::default()));
@@ -58,6 +58,60 @@ fn what_is_chosen_comes_back_and_leaves_the_rest_alone() -> Result<()> {
         studio.follow_playback(true);
         assert!(load().0.follows, "{text} {}", studio.status);
     }
+    Ok(())
+}
+#[test]
+fn midi_thru_stays_as_it_was_left() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = Some(dir.path().join(FILE));
+    let load = |mut off: bool| {
+        let mut read = Preferences {
+            file: file.clone(),
+            ..Default::default()
+        };
+        read.load(&mut Choices::default(), &mut off);
+        off
+    };
+    assert!(!load(false) && load(true));
+    let mut studio = Studio::default();
+    studio.preferences.file = file.clone();
+    for on in [false, true] {
+        studio.choose_thru(on);
+        assert!(studio.inputs.thru_off != on);
+        assert!(load(false) != on && load(true) != on);
+    }
+    Ok(())
+}
+#[test]
+fn two_windows_keep_what_the_other_has_changed() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join(FILE);
+    std::fs::write(&file, r#"{"editing": {"zoom_toggle": {"later": 5}}}"#)?;
+    let ctx = egui::Context::default();
+    ctx.set_embed_viewports(true);
+    let mut both = [Studio::default(), Studio::default()];
+    for studio in &mut both {
+        studio.preferences.file = Some(file.clone());
+        studio.open_preferences();
+    }
+    let changes: [fn(&mut Choices); 2] =
+        [|c| c.collapse = !c.collapse, |c| c.own_grid = !c.own_grid];
+    for (studio, change) in both.iter_mut().zip(changes) {
+        let (was, mut now) = studio.preferences.open.ok_or("not open")?;
+        change(&mut now.zoom);
+        studio.take_preferences(was, now);
+    }
+    let mut zoom = Choices::default();
+    let mut read = Preferences {
+        file: Some(file.clone()),
+        ..Default::default()
+    };
+    read.load(&mut zoom, &mut false);
+    let mut wanted = Choices::default();
+    changes.iter().for_each(|change| change(&mut wanted));
+    assert_eq!(zoom, wanted);
+    let all: Value = serde_json::from_slice(&std::fs::read(&file)?)?;
+    assert_eq!(all["editing"]["zoom_toggle"]["later"], 5);
     Ok(())
 }
 #[test]
