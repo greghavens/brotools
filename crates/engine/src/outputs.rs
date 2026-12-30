@@ -75,6 +75,11 @@ impl Session {
     /// before. What went to one that is gone stops there: sends are taken away, and
     /// tracks play into the master again.
     pub fn set_outputs(&mut self, new: Vec<(Option<usize>, HardwareOutput)>) -> Result<()> {
+        let mut known = BTreeSet::new();
+        let mut before = new.iter().filter_map(|(was, _)| *was);
+        if before.any(|i| i >= self.outputs.len() || !known.insert(i)) {
+            return Err("an output is unknown or named twice".into());
+        }
         self.staged(|doc| {
             let old = std::mem::take(&mut doc.outputs);
             let names = old.iter().enumerate();
@@ -104,6 +109,8 @@ fn names_of(new: &[(Option<usize>, HardwareOutput)], i: usize) -> Option<String>
 pub(super) struct Exit {
     pub output: usize,
     pub audio: Vec<Frame>,
+    /// How many frames the last block had.
+    pub filled: usize,
 }
 impl Player {
     /// Keep what plays into outputs beside the master, for blocks of up to `most`
@@ -115,14 +122,17 @@ impl Player {
             }
         }
     }
-    pub(super) fn clear_outputs(&mut self) {
-        let exits = self.graph.iter_mut().flat_map(|g| &mut g.exits);
-        exits.for_each(|e| e.audio.fill([0.; 2]));
+    /// Make them ready for a block of this many frames.
+    pub(super) fn clear_outputs(&mut self, count: usize) {
+        for exit in self.graph.iter_mut().flat_map(|g| &mut g.exits) {
+            exit.filled = count.min(exit.audio.len());
+            exit.audio[..exit.filled].fill([0.; 2]);
+        }
     }
     /// The outputs that something plays into, by their places in the session, with
     /// the first `count` frames of the last block.
     pub fn outputs(&self, count: usize) -> impl Iterator<Item = (usize, &[Frame])> {
         let exits = self.graph.iter().flat_map(|g| &g.exits);
-        exits.filter_map(move |e| Some((e.output, e.audio.get(..count)?)))
+        exits.filter_map(move |e| Some((e.output, e.audio[..e.filled].get(..count)?)))
     }
 }
