@@ -528,6 +528,8 @@ pub struct Delays {
     /// The same for its sends, and those of what plays into its key inputs. The
     /// former come strip by strip, and both by their numbers.
     pub(super) sends: [Vec<Tail>; 2],
+    /// How many sends each strip has, with those that are not heard.
+    pub(super) counts: Vec<usize>,
 }
 /// A send of a player.
 #[derive(Clone, Copy)]
@@ -536,6 +538,8 @@ pub(super) struct Tail {
     pub number: usize,
     /// Its strip, and its place among all that leaves it.
     pub at: [usize; 2],
+    /// Its place among the sends that its strip came with.
+    pub place: usize,
     /// By how many frames its level and its pan trail the timeline.
     pub late: [usize; 2],
     /// Whether it has a pan of its own, and whether with two sides.
@@ -594,25 +598,27 @@ impl Curves {
     /// Has these sends move by the points they have here too, together with the
     /// levels and places that the mixer has for them by then. Each comes with
     /// its strip and its place among the sends there. A strip that has none in
-    /// the player, as it is inactive or a live input, is left out.
+    /// the player, as it is inactive or a live input, is left out, and so is a
+    /// send to a frozen bus, whose audio has it already.
     pub fn sends<'a>(
         mut self,
         delays: &Delays,
         all: impl IntoIterator<Item = (usize, usize, &'a Send)>,
     ) -> Result<Self> {
         let mut lanes = Lanes::default();
-        let mut seen = std::collections::BTreeSet::new();
+        let taken = self.own.sends.iter().map(|s| s.0);
+        let mut seen: std::collections::BTreeSet<_> = taken.collect();
         let [own, keys] = &delays.sends;
         for (strip, place, send) in all {
-            let first = own.partition_point(|t| t.at[0] < strip);
-            if own.get(first).is_none_or(|t| t.at[0] != strip) {
-                continue;
-            }
-            let Some(tail) = own.get(first + place).filter(|t| t.at[0] == strip) else {
+            let count = delays.counts.get(strip).copied().unwrap_or(0);
+            if count > 0 && place >= count {
                 return Err("there is no such send".into());
-            };
+            }
+            let found = own.binary_search_by_key(&(strip, place), |t| (t.at[0], t.place));
+            let Ok(found) = found else { continue };
+            let tail = &own[found];
             let number = tail.number;
-            if !seen.insert(number) {
+            if !seen.insert(tail.at) {
                 return Err("a send changes twice at once".into());
             }
             let key = keys.binary_search_by_key(&number, |t| t.number);
