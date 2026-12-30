@@ -923,6 +923,7 @@ mod tests {
             bar_offset: 0,
             container: Default::default(),
             outputs: vec![],
+            loose: vec![],
         };
         // One by itself, the other through its folder.
         doc.set_active(&BTreeSet::from([1]), false)?;
