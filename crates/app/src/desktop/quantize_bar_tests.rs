@@ -17,6 +17,11 @@ struct Desk {
     studio: Studio,
     time: f64,
     mods: Modifiers,
+    high: f32,
+    /// Whether the toolbar is drawn.
+    bar: bool,
+    /// Whether it is another window with that toolbar that gets the events.
+    other: bool,
     /// The keys that were lit in the last frame.
     lit: Vec<Rect>,
 }
@@ -46,6 +51,9 @@ impl Desk {
             studio,
             time: 0.,
             mods: Modifiers::NONE,
+            high: 1_000.,
+            bar: true,
+            other: false,
             lit: vec![],
         };
         desk.frame(vec![]);
@@ -54,19 +62,30 @@ impl Desk {
     }
     fn frame(&mut self, events: Vec<Event>) -> Vec<(String, Pos2)> {
         self.time += 0.05;
-        let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1_920., 1_000.))),
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1_920., self.high))),
             time: Some(self.time),
             modifiers: self.mods,
             events,
             ..Default::default()
         };
-        let studio = &mut self.studio;
+        let (studio, bar, other) = (&mut self.studio, self.bar, self.other);
+        if other {
+            input.viewport_id = egui::ViewportId::from_hash_of("other");
+            let window = input.viewports.entry(input.viewport_id).or_default();
+            window.parent = Some(egui::ViewportId::ROOT);
+        }
         let out = self.ctx.run(input, |ctx| {
-            studio.midi_ops_window(ctx);
+            if !other {
+                studio.midi_ops_window(ctx);
+            }
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
-                .show(ctx, |ui| studio.toolbar(ui));
+                .show(ctx, |ui| {
+                    if bar {
+                        ui.push_id(other, |ui| studio.toolbar(ui));
+                    }
+                });
         });
         let lit = out.shapes.iter().filter_map(|s| match &s.shape {
             egui::Shape::Rect(r) if r.fill == toolbar::BLUE => Some(r.rect),
@@ -108,6 +127,48 @@ impl Desk {
         }
         self.button(to, false);
         self.frame(vec![]);
+    }
+    fn key(&mut self, key: egui::Key, modifiers: Modifiers) -> Vec<(String, Pos2)> {
+        for pressed in [true, false] {
+            self.frame(vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            }]);
+        }
+        self.frame(vec![])
+    }
+    fn scroll(&mut self, at: Pos2, by: f32) -> Vec<(String, Pos2)> {
+        self.frame(vec![Event::PointerMoved(at)]);
+        for _ in 0..20 {
+            self.frame(vec![Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0., by),
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        for _ in 0..20 {
+            self.frame(vec![]);
+        }
+        self.frame(vec![])
+    }
+    /// Writes over what is in a field.
+    fn write(&mut self, at: Pos2, text: &str) {
+        self.click(at);
+        self.key(egui::Key::A, Modifiers::COMMAND);
+        self.frame(vec![Event::Text(text.into())]);
+    }
+    /// Whether the command does nothing but open the page.
+    fn blocked(&mut self) -> bool {
+        self.studio.editing.midi_ops.open = false;
+        self.studio.quantize_now();
+        self.frame(vec![]);
+        self.frame(vec![]);
+        let ops = &self.studio.editing.midi_ops;
+        let shown = ops.open && ops.page == Page::Quantize;
+        shown && self.starts() == PLAYED && self.studio.history.done() == 0
     }
     fn settings(&mut self) -> &mut Settings {
         &mut self.studio.editing.midi_ops.settings
@@ -176,6 +237,125 @@ fn a_value_can_be_typed() {
         desk.frame(vec![]);
         assert_eq!(desk.settings().strength, (true, value), "{text}");
     }
+}
+#[test]
+fn an_unreadable_value_blocks_until_it_is_put_right() {
+    let enter = |desk: &mut Desk| desk.key(egui::Key::Enter, Modifiers::NONE);
+    for (field, on_page) in [
+        (STRONG, false),
+        (STRONG, true),
+        (SWUNG, false),
+        (SWUNG, true),
+    ] {
+        let mut desk = Desk::new();
+        desk.write(field, "soft");
+        // Also while it is still being written.
+        assert!(desk.blocked());
+        let shown = enter(&mut desk);
+        assert!(desk.blocked());
+        desk.studio.editing.midi_ops.open = false;
+        desk.click(NOW);
+        assert!(desk.studio.editing.midi_ops.open);
+        assert_eq!(desk.starts(), PLAYED);
+        // It stays as it was written, in the toolbar and on the page.
+        assert!(shown.iter().any(|w| w.0 == "soft"));
+        let shown = desk.frame(vec![]);
+        let places: Vec<_> = shown.iter().filter(|w| w.0 == "soft").collect();
+        assert_eq!(places.len(), 2, "{places:?}");
+        let page = places.iter().find(|w| w.1.y > 100.).unwrap().1;
+        desk.write(if on_page { page } else { field }, "40");
+        enter(&mut desk);
+        let shown = desk.frame(vec![]);
+        assert!(!shown.iter().any(|w| w.0 == "soft"));
+        let to = desk.settings();
+        let value = if field == STRONG {
+            (to.strength.0, to.strength.1.into())
+        } else {
+            to.swing
+        };
+        assert_eq!(value, (true, 40u16));
+        // Enter on the page has applied it already.
+        assert_eq!(desk.studio.history.done(), usize::from(on_page));
+        if !on_page {
+            desk.studio.quantize_now();
+        }
+        desk.frame(vec![]);
+        assert_eq!(desk.studio.history.done(), 1, "{}", desk.studio.status);
+    }
+}
+#[test]
+fn a_value_given_up_or_left_behind_is_not_forgotten() {
+    // Escape gives it up.
+    let mut desk = Desk::new();
+    desk.write(STRONG, "soft");
+    desk.key(egui::Key::Escape, Modifiers::NONE);
+    assert_eq!(desk.settings().strength, (false, 75));
+    assert!(!desk.blocked());
+    // The toolbar goes away while it is written, or it goes on in the other field.
+    for away in [true, false] {
+        let mut desk = Desk::new();
+        desk.write(STRONG, "soft");
+        if away {
+            desk.bar = false;
+        } else {
+            desk.write(SWUNG, "20");
+        }
+        desk.frame(vec![]);
+        assert!(desk.blocked(), "{away}");
+        let shown = desk.frame(vec![]);
+        assert!(shown.iter().any(|w| w.0 == "soft" && w.1.y > 100.));
+    }
+    // What is unreadable on the page is marked in the toolbar as well.
+    let mut desk = Desk::new();
+    desk.settings().strength.1 = 33;
+    desk.click(PAGE);
+    let shown = desk.frame(vec![]);
+    let page = shown
+        .iter()
+        .find(|w| w.0 == "33%" && w.1.y > 100.)
+        .unwrap()
+        .1;
+    desk.write(page, "soft");
+    desk.click(SWING);
+    desk.studio.editing.midi_ops.open = false;
+    let shown = desk.frame(vec![]);
+    assert!(shown.iter().any(|w| w.0 == "soft" && w.1.y < 100.));
+    assert!(desk.blocked());
+}
+#[test]
+fn a_value_left_for_another_window_is_not_forgotten() {
+    // Each window has its own focus, so the first field does not lose it.
+    let mut desk = Desk::new();
+    desk.write(STRONG, "soft");
+    desk.other = true;
+    desk.write(SWUNG, "20");
+    assert_eq!(desk.settings().swing, (true, 20));
+    desk.other = false;
+    assert!(desk.blocked());
+    let shown = desk.frame(vec![]);
+    assert!(shown.iter().any(|w| w.0 == "soft" && w.1.y < 100.));
+}
+#[test]
+fn every_grid_can_be_reached_in_a_low_window() {
+    let mut desk = Desk::new();
+    desk.high = 300.;
+    let shown = desk.click(GRID);
+    let first = shown.iter().find(|w| w.0 == "1/1");
+    let first = first.unwrap_or_else(|| panic!("{shown:?}")).1;
+    assert!(first.y > 0. && first.y < 300., "{first}");
+    let shown = desk.scroll(first, -100.);
+    let last = shown.iter().find(|w| w.0 == "Follow Bars|Beats Grid");
+    let last = last.unwrap_or_else(|| panic!("{shown:?}")).1;
+    assert!(last.y < 300., "{last}");
+    desk.click(last);
+    assert_eq!(desk.settings().grid_name(), "Follow Grid");
+    desk.click(GRID);
+    let shown = desk.scroll(first, 100.);
+    let first = shown.iter().find(|w| w.0 == "1/1").unwrap().1;
+    desk.click(first);
+    assert_eq!(desk.settings().grid_name(), "1/1 note");
+    // There is no symbol for this one, rather than a wrong one.
+    assert_eq!(desk.settings().grid_art(), None);
 }
 #[test]
 fn the_button_quantizes_with_these_settings_in_one_step() {
