@@ -12,6 +12,7 @@ use brotools_engine::{
     midi_heard::{Listen, Played},
 };
 use rtrb::{Consumer, Producer, RingBuffer};
+use std::collections::BTreeSet;
 use std::sync::{
     Mutex, PoisonError,
     atomic::Ordering::{Acquire, Release},
@@ -42,6 +43,13 @@ struct Shared {
     lost: AtomicU64,
     /// Where the timeline stands while nothing plays.
     at: AtomicU64,
+}
+/// The strips that tracks are played through: which they are, their counters,
+/// and which tracks went on from what other strips.
+pub struct Through {
+    pub set: u64,
+    pub cuts: Cuts,
+    pub kept: (u64, BTreeSet<usize>),
 }
 /// The way to one open output.
 pub struct Wire {
@@ -131,14 +139,17 @@ impl Thru {
     }
     /// These tracks hear these keyboards from now on, through these strips. One
     /// that no longer does, or hears another, lets go of what it holds.
-    pub fn turn(&self, strips: Option<(u64, Cuts)>, tracks: Vec<(usize, Listen)>, at: u64) {
+    pub fn turn(&self, strips: Option<Through>, tracks: Vec<(usize, Listen)>, at: u64) {
         let mut desk = self.desk();
         if let Some(wire) = &desk.wire {
             wire.shared.at.store(at, Relaxed);
         }
-        let (set, cuts) = strips.unwrap_or_default();
-        // Those before may go on for a while, and new ones begin with nothing.
-        desk.cut(|t| desk.set == set && tracks.contains(t));
+        let (set, cuts, (last, kept)) =
+            strips.map_or_else(Default::default, |s| (s.set, s.cuts, s.kept));
+        // Those before may go on for a while, and new ones begin with nothing,
+        // unless they went on with what was held.
+        let same = |t: usize| desk.set == set || desk.set == last && kept.contains(&t);
+        desk.cut(|t| same(t.0) && tracks.contains(t));
         (desk.set, desk.cuts, desk.tracks) = (set, cuts, tracks);
     }
     /// Lets go of everything.
@@ -187,8 +198,9 @@ impl Hands {
                 break;
             }
             let Ok(item) = self.queue.pop() else { break };
-            // What is over costs nothing.
-            if item.set < set || !strips.reaches(item.track, item.cut) {
+            // What is over costs nothing. A track that went on takes what was
+            // for the strips before, as long as it was not cut since.
+            if item.set < strips.since.unwrap_or(set) || !strips.reaches(item.track, item.cut) {
                 continue;
             }
             most -= 1;
@@ -239,8 +251,12 @@ mod tests {
         let thru = Thru::default();
         thru.connect(Some(wire));
         let all = (0..strips.count()).map(|t| (t, Listen::default()));
-        thru.turn(Some((0, strips.cuts())), all.collect(), 0);
+        thru.turn(through(strips.cuts()), all.collect(), 0);
         (thru, hands, "Keys".into())
+    }
+    fn through(cuts: Cuts) -> Option<Through> {
+        let kept = Default::default();
+        Some(Through { set: 0, cuts, kept })
     }
     const DOWN: Option<[u8; 3]> = Some([0x90, 60, 100]);
     #[test]
@@ -290,7 +306,7 @@ mod tests {
                 channel: None,
             });
             let tracks = listens.into_iter().enumerate().collect();
-            thru.turn(Some((0, cuts.clone())), tracks, 0);
+            thru.turn(through(cuts.clone()), tracks, 0);
         };
         turn(0);
         thru.play(&ports[0], DOWN);
