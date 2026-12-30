@@ -20,8 +20,8 @@ const GRIDS: [(Grid, &str, &str); 5] = [
 ];
 
 /// One group of controls. They wrap to a second line in a narrow window.
-#[derive(Clone, Copy)]
-enum Part {
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Part {
     Modes,
     Zoom,
     Tools,
@@ -29,14 +29,34 @@ enum Part {
     Grid,
     Transport,
 }
-const PARTS: [(Part, f32); 6] = [
-    (Part::Modes, 130.),
-    (Part::Zoom, 108.),
-    (Part::Tools, 245.),
-    (Part::Counters, 334.),
-    (Part::Grid, 166.),
-    (Part::Transport, 326.),
+const fn group(
+    part: Part,
+    id: &'static str,
+    choice: Option<(&'static str, bool)>,
+) -> arrange::Group<Part> {
+    arrange::Group { part, id, choice }
+}
+pub(super) const GROUPS: &[arrange::Group<Part>] = &[
+    group(Part::Modes, "modes", None),
+    group(Part::Zoom, "zoom", Some(("Zoom Controls", true))),
+    group(Part::Tools, "tools", None),
+    group(Part::Counters, "counters", None),
+    group(Part::Grid, "grid", None),
+    group(Part::Transport, "transport", Some(("Transport", true))),
 ];
+/// The button of the toolbar's own menu, in its upper right corner.
+const CORNER: f32 = 13.;
+/// How wide a group is, and what it leaves free below that button.
+pub(super) fn size(part: Part) -> (f32, f32) {
+    match part {
+        Part::Modes => (130., 0.),
+        Part::Zoom => (108., CORNER),
+        Part::Tools => (245., CORNER),
+        Part::Counters => (334., CORNER),
+        Part::Grid => (166., 0.),
+        Part::Transport => (326., 0.),
+    }
+}
 
 /// How the transport is laid out: in the toolbar, or in its own window with or
 /// without the readouts.
@@ -55,20 +75,18 @@ pub(super) fn at(o: egui::Pos2, top: f32, left: f32, high: f32, wide: f32) -> Re
 impl Studio {
     pub(super) fn toolbar(&mut self, ui: &mut egui::Ui) {
         let wide = ui.available_width();
-        let mut places = Vec::new();
-        let (mut x, mut y) = (0., 0.);
-        for (part, w) in PARTS {
-            if x > 0. && x + w > wide {
-                (x, y) = (0., y + HIGH);
-            }
-            places.push((part, vec2(x, y), w));
-            x += w;
-        }
-        let (area, _) = ui.allocate_exact_size(vec2(wide, y + HIGH), egui::Sense::hover());
+        let places = self.toolbars.edit.places(wide, HIGH, size);
+        let (area, _) = ui.allocate_exact_size(vec2(wide, places.high), egui::Sense::hover());
         ui.painter().rect_filled(area, 0., BAR);
-        for (part, offset, w) in places {
-            let o = area.min + offset;
-            match part {
+        let mut changed = self.toolbars.edit.follow(ui, area, &places);
+        // The groups lie on top of it and have menus of their own.
+        let back = ui.interact(area, ui.id().with("toolbar"), egui::Sense::click());
+        egui::Popup::context_menu(&back)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| changed |= self.toolbar_menu(ui));
+        for (n, place) in &places.list {
+            let o = area.min + place.min.to_vec2();
+            match self.toolbars.edit.part(*n) {
                 Part::Modes => self.modes(ui, o),
                 Part::Zoom => self.zooms(ui, o),
                 Part::Tools => self.tools(ui, o),
@@ -76,8 +94,48 @@ impl Studio {
                 Part::Grid => self.grids(ui, o),
                 Part::Transport => self.transport(ui, o, Form::Bar),
             }
-            divider(ui, o.x + w - 2., o.y + 4.0..=o.y + HIGH - 4.);
+            divider(ui, o.x + place.width() - 2., o.y + 4.0..=o.y + HIGH - 4.);
         }
+        let place = at(area.right_top(), 2., -CORNER, 12., 12.);
+        let name = "Edit window toolbar menu";
+        let press = ui.interact(place, ui.id().with(name), egui::Sense::click());
+        press.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
+        icons::mark(ui, place, "menu-round", LABEL);
+        let press = press.on_hover_text("Choose what the toolbar shows · Ctrl-drag moves a group");
+        egui::Popup::menu(&press)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| changed |= self.toolbar_menu(ui));
+        self.toolbars.edit.mark(ui, area, &places);
+        if changed {
+            self.keep_toolbars();
+        }
+    }
+    /// What is shown beside the groups that always are. True if the
+    /// arrangement was changed.
+    fn toolbar_menu(&mut self, ui: &mut egui::Ui) -> bool {
+        let bar = &mut self.toolbars.edit;
+        let mut changed = bar.choice(ui, Part::Zoom);
+        changed |= bar.choice(ui, Part::Transport);
+        menus::later(
+            ui,
+            &[
+                "MIDI Controls",
+                "Quantize Controls",
+                "Synchronization",
+                "Ableton Link",
+                "Learn",
+                "Output Meters",
+                "EUCON",
+                "Renderer",
+                "Expanded Transport",
+                "MIDI Input Display",
+            ],
+        );
+        ui.checkbox(&mut self.universe.open, "Universe");
+        ui.checkbox(&mut self.show.tracks, "Track List");
+        ui.checkbox(&mut self.show.clips, "Clip List");
+        menus::later(ui, &["Lower Dock"]);
+        changed
     }
     fn modes(&mut self, ui: &mut egui::Ui, o: egui::Pos2) {
         use tools::Mode;
@@ -537,7 +595,10 @@ impl Studio {
                 Some(action) if press.clicked() => act = Some(action),
                 None => {
                     let forward = name == "Fast Forward";
-                    let held = press.is_pointer_button_down_on();
+                    // With Ctrl it may become a move of the group, so that
+                    // counts once it is let go.
+                    let ctrl = ui.input(|i| i.modifiers.command);
+                    let held = press.is_pointer_button_down_on() && !ctrl;
                     let clicked = press.clicked();
                     let (presses, long, spent) = ui.input(|i| {
                         let since = i.pointer.press_start_time().unwrap_or(i.time);
@@ -552,6 +613,7 @@ impl Studio {
                             (false, _) => 0,
                             // A key pressed the button.
                             (true, false) if !held => 1,
+                            (true, true) if ctrl => 1,
                             _ => presses.count(),
                         };
                         (presses, held && i.time - since > 0.4, spent)
