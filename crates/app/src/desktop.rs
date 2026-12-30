@@ -319,6 +319,10 @@ struct Studio {
     mix_before: Option<Session>,
     /// The send that the mouse moves, until it lets go.
     turning: Option<mix::Turning>,
+    /// Whether the mouse held anything when the mix was last drawn, and whether
+    /// other values took the place of what it moved since.
+    held: bool,
+    overtaken: bool,
     rack: plugins::Racks,
     editing: edits::Editing,
     choices: choices::Choices,
@@ -736,9 +740,7 @@ impl Studio {
             self.history.go(&mut doc, from);
             return Err(err);
         }
-        // What a drag moved so far is gone, and Escape does not bring back
-        // what was before it.
-        self.turning = None;
+        self.overtake();
         self.editing.lose();
         if self.history.done().abs_diff(from) > 1 {
             self.editing.steps.lose();
@@ -809,7 +811,7 @@ impl Studio {
         match replaces {
             true => {
                 self.riding.forget();
-                self.turning = None;
+                self.overtake();
             }
             false => self.carry_rides(&mut doc, carry),
         }
