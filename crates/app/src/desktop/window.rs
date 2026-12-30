@@ -45,6 +45,8 @@ pub(super) fn show(
                 Some(Action::Cancel)
             } else if live::record_key(i) {
                 Some(Action::Record)
+            } else if presses(i, egui::Key::F11) > 0 {
+                Some(Action::Wait)
             } else if typing {
                 None
             } else if live::play_key(i) {
