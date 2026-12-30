@@ -177,6 +177,42 @@ struct Node {
     edges: Vec<Edge>,
 }
 impl Node {
+    /// Whether what is under way in the delays of the other fits in here.
+    fn fits(&self, other: &Self) -> bool {
+        let plain = |n: &Self| n.edges.iter().filter(|e| e.key.is_none()).count();
+        let edges = self.edges.iter().zip(&other.edges);
+        // The output and the sends come first in both, in the same order.
+        let mut edges = edges.take(plain(self));
+        let size = |p: &Option<Pad>| p.as_ref().map(Pad::len);
+        plain(self) == plain(other)
+            && self.entry.len() == other.entry.len()
+            && size(&self.master) == size(&other.master)
+            && edges.all(|(a, b)| a.target == b.target && a.pad.len() == b.pad.len())
+    }
+    /// Goes on with what is under way in one that `fits`.
+    fn trade(&mut self, other: &mut Self) {
+        std::mem::swap(&mut self.entry, &mut other.entry);
+        std::mem::swap(&mut self.master, &mut other.master);
+        for n in 0..self.edges.len() {
+            let (before, now) = self.edges.split_at_mut(n);
+            let edge = &mut now[0];
+            let same = |e: &Edge| e.target == edge.target && e.key.is_some();
+            let old = match edge.key {
+                None => other.edges.get_mut(n),
+                // One plug-in may listen to this strip and another no longer.
+                Some(_) => {
+                    let nth = before.iter().filter(|e| same(e)).count();
+                    other.edges.iter_mut().filter(|e| same(e)).nth(nth)
+                }
+            };
+            let Some(old) = old.filter(|o| o.pad.len() == edge.pad.len()) else {
+                continue;
+            };
+            std::mem::swap(&mut edge.pad, &mut old.pad);
+            std::mem::swap(&mut edge.played, &mut old.played);
+            edge.drawn = old.drawn;
+        }
+    }
     /// Point all automation at this frame of the session.
     fn seek(&mut self, frame: u64) {
         self.path.seek(frame);
@@ -692,6 +728,22 @@ impl Graph {
     pub fn attach(&mut self, notes: &[Cues], beats: &Cues) {
         for (rack, notes) in self.racks.iter_mut().zip(notes) {
             rack.attach(notes, beats);
+        }
+    }
+    /// Whether this strip has the same plug-ins in both.
+    pub fn alike(&self, other: &Self, strip: usize) -> bool {
+        self.racks[strip].alike(&other.racks[strip])
+    }
+    /// Whether its delays are the same as well.
+    pub fn fits(&self, other: &Self, strip: usize) -> bool {
+        self.nodes[strip].fits(&other.nodes[strip])
+    }
+    /// Goes on with what sounds on this strip of the other, and with what is
+    /// `under_way` in its delays.
+    pub fn trade(&mut self, other: &mut Self, strip: usize, under_way: bool) {
+        self.racks[strip].trade(&mut other.racks[strip]);
+        if under_way {
+            self.nodes[strip].trade(&mut other.nodes[strip]);
         }
     }
     /// Something is played by hand on this strip.
