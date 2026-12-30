@@ -898,6 +898,21 @@ fn the_buttons_say_what_they_do_after_a_wait() -> Result<()> {
             }]);
         }
         assert!(notes(&w, 2).is_empty(), "{longer}");
+        // The next one is held as another wait begins.
+        hears(&mut w, vec![at(&[0x90, 64, 90])]);
+        w.studio.begin_wait(true)?;
+        w.studio.run(Action::Stop)?;
+        let redo = shown(&mut w, "Redo Step").unwrap();
+        w.frame(vec![egui::Event::PointerMoved(redo)]);
+        for pressed in [true, false] {
+            w.frame(vec![egui::Event::PointerButton {
+                pos: redo,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        assert_eq!(notes(&w, 2).len(), 1, "{longer}");
     }
     Ok(())
 }
