@@ -741,6 +741,12 @@ pub(super) fn typed_in_bar<T: egui::emath::Numeric>(
         // A new text alone is no new value.
         changed &= fine;
         all.bar.take_if(|b| b.field == field.id);
+        // It replaces what another toolbar still has for this value.
+        if field.has_focus()
+            && let Some(bar) = all.bar.take_if(|b| b.of == of)
+        {
+            forget(ui, bar.field);
+        }
         // Another one that was left without a word.
         all.left_bar();
         // It replaces what the page still has for this value.
