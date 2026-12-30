@@ -73,6 +73,7 @@ pub use song::{Beat, Meter, Place, Song};
 pub use stretch::{Automation, Beats, Moves, Thin};
 pub use strips::Strips;
 mod takes;
+mod thru;
 pub use takes::Take;
 pub mod timecode;
 mod tracks;
