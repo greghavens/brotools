@@ -361,6 +361,32 @@ fn a_press_that_leaves_a_preset_opens_nothing() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_preset_that_was_away_forgets_its_press() -> Result<()> {
+    let mut w = Window::new()?;
+    hold(&mut w, 0.3);
+    // Another view, in which the button is let go and pressed again.
+    let away = FOURTH + vec2(150., 60.);
+    for pressed in [false, true] {
+        let input = egui::RawInput {
+            time: Some(w.ctx.input(|i| i.time) + 0.02),
+            events: vec![
+                Event::PointerMoved(away),
+                button(away, pressed, Modifiers::NONE),
+            ],
+            ..Default::default()
+        };
+        let _ = w.ctx.clone().run(input, |_| {});
+    }
+    part(&mut w, vec![Event::PointerMoved(FOURTH)]);
+    wait(&mut w, 1.5);
+    assert!(!menu(&w));
+    // The next press counts.
+    part(&mut w, vec![button(FOURTH, false, Modifiers::NONE)]);
+    hold(&mut w, 1.);
+    assert!(menu(&w));
+    Ok(())
+}
+#[test]
 fn escape_closes_the_menu_of_a_preset_still_held() -> Result<()> {
     let mut w = Window::new()?;
     hold(&mut w, 1.);
