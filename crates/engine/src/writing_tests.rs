@@ -2199,3 +2199,51 @@ fn a_send_goes_from_a_track_with_more_than_controls_reach() {
     assert_eq!(track.routing.sends.len(), 257);
     assert_eq!(track.props.over, [(SendLevel(254), 3.), (SendLeft(0), 1.2)]);
 }
+#[test]
+fn a_group_moves_its_points_in_relation() -> Result<()> {
+    use breakpoints::PointEdit;
+    let add = |frame, at| PointEdit::Add { frame, at };
+    let near = |a: f32, b: f32| assert!(close(a, b), "{a} {b}");
+    let all = [(100, 1.), (200, 1.)];
+    let mut doc = session(vec![
+        track(1., &all),
+        track(0.5, &all),
+        track(0.5, &[]),
+        track(1., &all),
+    ]);
+    let others = BTreeSet::from([0, 1, 2]);
+    let level = |doc: &Session, i: usize, f| doc.tracks[i].level_at(f);
+    let edit = |doc: &mut Session, e| doc.edit_points(0, &others, crate::Control::Volume, &e);
+    let quiet = doc.tracks[2].clone();
+    edit(
+        &mut doc,
+        PointEdit::Move {
+            from: 200,
+            to: 180,
+            at: 0.5,
+        },
+    )?;
+    near(level(&doc, 0, 180), 0.5);
+    near(level(&doc, 1, 180), 0.25);
+    // No point there, and not in the group.
+    assert_eq!(doc.tracks[2], quiet);
+    assert_eq!(doc.tracks[3].gain_points[1].frame, 200);
+    // A new one is put on every curve.
+    edit(&mut doc, add(100, Some(0.5)))?;
+    edit(&mut doc, add(50, None))?;
+    assert!((0..3).all(|i| doc.tracks[i].gain_points.iter().any(|p| p.frame == 50)));
+    near(level(&doc, 2, 100), 0.25);
+    // One that fails changes nothing.
+    let before = doc.clone();
+    assert!(edit(&mut doc, PointEdit::Remove { frame: 7 }).is_err());
+    assert_eq!(doc, before);
+    assert!(
+        doc.edit_points(0, &others, crate::Control::SendLevel(0), &add(5, None))
+            .is_err()
+    );
+    assert!(
+        doc.edit_points(9, &others, crate::Control::Volume, &add(5, None))
+            .is_err()
+    );
+    Ok(())
+}
