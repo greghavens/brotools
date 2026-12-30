@@ -1,6 +1,6 @@
 //! Keyboards that record with a take, on the simulated interface.
 use super::*;
-use brotools_engine::midi::Score;
+use brotools_engine::{midi::Score, midi_take::Merge};
 use brotools_surface::keys::Message;
 
 /// The track of notes behind those of the desk.
@@ -449,5 +449,46 @@ fn a_very_short_loop_is_refused_before_it_starts() -> Result<()> {
     }
     room.step(100);
     room.stop()?;
+    Ok(())
+}
+#[test]
+fn the_release_chosen_last_counts_even_with_merge_off() -> Result<()> {
+    for last in [Merge::Latch, Merge::UntilNext] {
+        let mut room = Room::new()?;
+        // The track lifts its pedal at tick 400.
+        let track = &mut room.0.studio.doc.as_mut().unwrap().tracks[KEYS];
+        let events = std::sync::Arc::make_mut(&mut track.midi.as_mut().unwrap().events);
+        for (tick, value) in [(20, 127), (400, 0)] {
+            let data = vec![64, value];
+            let event = brotools_engine::midi::Event {
+                tick,
+                status: 0xb0,
+                meta: None,
+                data,
+                was: None,
+            };
+            events.insert(events.len() - 1, event);
+        }
+        events.last_mut().unwrap().tick = 400;
+        room.0.studio.inputs.take.merge = true;
+        room.0.studio.inputs.take.release = match last {
+            Merge::Latch => Merge::UntilNext,
+            Merge::UntilNext => Merge::Latch,
+        };
+        room.0.record()?;
+        room.step(4);
+        room.play(9000, [0xb0, 64, 100]);
+        room.step(110);
+        room.0.studio.inputs.take.merge = false;
+        room.0.studio.follow_merge();
+        room.0.studio.inputs.take.release = last;
+        room.0.studio.follow_merge();
+        room.step(10);
+        room.stop()?;
+        let track = &room.0.doc().tracks[KEYS];
+        let events = &track.midi.as_ref().unwrap().events;
+        let there = events.iter().any(|e| e.tick == 400 && e.data == [64, 0]);
+        assert_eq!(there, last == Merge::UntilNext);
+    }
     Ok(())
 }
