@@ -131,7 +131,7 @@ impl Studio {
             return Err("turn on a MIDI input before waiting for a note".into());
         }
         self.quiet_auditions();
-        self.end_playback("Stopped");
+        self.make_way();
         self.tape.wait.end(since);
         self.inputs.take.begin();
         // Step Input will not hear the keys go up that are down now.
