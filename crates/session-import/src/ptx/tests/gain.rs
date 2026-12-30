@@ -628,6 +628,40 @@ fn only_entries_that_clips_name_are_read() {
     assert!(told(&song)[0].ends_with("not applied: c1"));
 }
 
+/// The separate reader goes through a shared entry once, and through each one.
+#[test]
+fn shared_entries_are_compared_once() {
+    let flat = (0..2_000).map(|n| (n * 10, 3.)).collect::<Vec<_>>();
+    let lists = [super::levels::raw(0, &flat), super::levels::raw(0, &flat)];
+    let one = [0, 1, 2, 3].map(|n| (n * 100_000, PART, 0));
+    let counts = song(&lists, [&one, &[(0, PART, 1)]], &[0; 2]).compared().1;
+    assert_eq!((counts["clip gains"], counts["gain points"]), (5, 4_000));
+}
+/// Damaged counts are refused ahead of any work.
+#[test]
+fn the_separate_reader_trusts_no_count_of_gains() {
+    let read = |levels: &[Vec<u8>], count: Option<u32>| {
+        let mut all = all(levels, [&[(0, PART, NONE)], &[]], &[0; 2]);
+        if let Some(count) = count {
+            all[1][9..13].copy_from_slice(&count.to_le_bytes());
+        }
+        super::check::gains(&document(&all, 0xc5))
+    };
+    let two = [level(0, 3.), super::levels::raw(0, &[(0, 0.), (9, 6.)])];
+    assert_eq!(read(&two, None), Ok(2));
+    assert_eq!(read(&two, Some(u32::MAX)), Err("more gains than fit"));
+    assert_eq!(read(&two, Some(1)), Err("more behind the gains"));
+    for points in [0, 2, u32::MAX] {
+        let mut bad = two.clone();
+        bad[0][10..14].copy_from_slice(&points.to_le_bytes());
+        assert_eq!(read(&bad, None), Err("a gain of another length"));
+    }
+    // One that would go on behind the list.
+    let mut long = two.clone();
+    long[1][4..8].copy_from_slice(&38_u32.to_le_bytes());
+    long[1][10..14].copy_from_slice(&3_u32.to_le_bytes());
+    assert_eq!(read(&long, None), Err("a gain of another length"));
+}
 /// Lines are compared by what they say, wherever they are in memory.
 #[test]
 fn clips_with_equal_lines_are_the_same() {
