@@ -8,12 +8,14 @@ use super::{
 use brotools_engine::Session;
 use std::{fs, path::Path};
 
+mod add;
 pub(super) mod check;
 mod gain;
 mod index;
 mod levels;
 mod links;
 mod mixer;
+mod newcomers;
 mod numbers;
 mod order;
 mod original;
@@ -419,6 +421,7 @@ fn listed_sessions_match_a_separate_reading() {
         mixer::seconds::survive_saving(Path::new(song), Path::new(audio), &raw);
         original::survives_in_place(Path::new(song), Path::new(audio), &raw);
         recordings::survive_saving(Path::new(song), Path::new(audio), &raw);
+        newcomers::tracks_come(Path::new(song), Path::new(audio), &raw);
     }
 }
 
