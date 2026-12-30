@@ -1037,7 +1037,7 @@ impl Studio {
                 if live.trouble.is_empty() {
                     live.trouble = "the input stopped".into();
                 }
-            } else if unused && !given_up && take.missed() {
+            } else if unused && live.button.is_none() && !given_up && take.missed() {
                 live.trouble = "nothing was recorded, as the input never came in".into();
             }
             self.transport_status = "Finishing the take".into();
