@@ -51,6 +51,8 @@ pub(super) struct Hand {
     own: Option<Own>,
     /// Notes begun, ended and gone through by effects, ever.
     pub work: usize,
+    /// See `Cuts`.
+    pub cut: u64,
 }
 impl Hand {
     pub fn new(track: usize, t: &Track, rate: u32, instrument: &mut Instrument) -> Self {
@@ -83,6 +85,7 @@ impl Hand {
             next: 0,
             own,
             work: 0,
+            cut: 0,
         }
     }
     /// Takes one message of a channel. `to` is the instrument of the track.
