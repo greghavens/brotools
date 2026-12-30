@@ -222,9 +222,9 @@ fn folded(looped: &Option<std::ops::Range<u64>>, frame: u64) -> u64 {
         _ => frame,
     }
 }
-/// What a pause knows: the cursor, where playback first began, and the
-/// selection that plays by itself.
-type Standing = (u64, Option<u64>, Option<std::ops::Range<u64>>);
+/// What a pause knows: the cursor, where it was as the stream went, where
+/// playback first began, and the selection that plays by itself.
+type Standing = (u64, Option<u64>, Option<u64>, Option<std::ops::Range<u64>>);
 /// Loop, device, buffer and channels.
 type Prepared = (
     Option<std::ops::Range<u64>>,
@@ -1007,27 +1007,31 @@ impl Studio {
     }
     /// Play, go on after a pause, or stop.
     fn turn_playback(&mut self) -> Result<()> {
+        // As it is now, before anything of it is settled.
+        let kept = self.standing();
         if self.settle_pause() {
             // A loop is played from its start then, without what led to it.
             self.cursor = folded(&self.cycle.active(), self.cursor);
             (self.began, self.halt) = (Some(self.cursor), Some(self.cursor));
         }
-        let kept = self.standing();
         let done = self.play_or_stop(kept.is_some());
         self.stand_again(kept, done)
     }
     fn standing(&self) -> Option<Standing> {
         let at = self.playback.as_ref().filter(|_| self.paused);
         let at = at.map(|p| p.ctrl.cursor());
-        let at = at.or(self.aside.then_some(self.cursor))?;
-        Some((at, self.began, self.part.clone()))
+        let (at, halt) = match at {
+            Some(at) => (at, Some(at)),
+            None if self.aside => (self.cursor, self.halt),
+            None => return None,
+        };
+        Some((at, halt, self.began, self.part.clone()))
     }
-    /// Takes up a pause again if what was to follow it could not begin.
+    /// Takes up a pause again if nothing has followed it.
     fn stand_again(&mut self, kept: Option<Standing>, done: Result<()>) -> Result<()> {
-        let gone = self.playback.is_none() && !self.aside;
-        if let Some(kept) = kept.filter(|_| done.is_err() && gone) {
-            (self.cursor, self.began, self.part) = kept;
-            self.set_aside();
+        if let Some(kept) = kept.filter(|_| self.playback.is_none() && !self.aside) {
+            (self.cursor, self.halt, self.began, self.part) = kept;
+            self.aside = true;
             self.settle_point();
             self.transport_status = "Paused".into();
         }
