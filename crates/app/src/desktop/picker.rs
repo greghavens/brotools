@@ -16,10 +16,20 @@ pub(super) fn shown() -> bool {
 pub(super) fn pretend() {
     SHOWN.set(true);
 }
+#[cfg(test)]
+thread_local! {
+    /// What the next question and the next choice of a folder get.
+    pub(super) static ANSWER: Cell<Option<rfd::MessageDialogResult>> = const { Cell::new(None) };
+    pub(super) static FOLDER: Cell<Option<Option<PathBuf>>> = const { Cell::new(None) };
+}
 
 /// A question with Yes, No and Cancel.
 pub(super) fn ask(title: &str, text: String) -> rfd::MessageDialogResult {
     SHOWN.set(true);
+    #[cfg(test)]
+    if let Some(answer) = ANSWER.take() {
+        return answer;
+    }
     rfd::MessageDialog::new()
         .set_title(title)
         .set_description(text)
@@ -53,6 +63,10 @@ impl FileDialog {
     }
     pub fn pick_folder(self) -> Option<PathBuf> {
         SHOWN.set(true);
+        #[cfg(test)]
+        if let Some(folder) = FOLDER.take() {
+            return folder;
+        }
         self.0.pick_folder()
     }
     pub fn save_file(self) -> Option<PathBuf> {
