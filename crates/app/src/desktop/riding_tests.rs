@@ -1051,6 +1051,26 @@ fn a_send_can_be_given_up_after_the_transport_was_used() -> Result<()> {
     room.studio.give_up_send();
     assert_eq!(doc(&room).tracks[0].routing.sends[0].gain, 0.5);
     assert_eq!(room.studio.history.done(), steps + 3);
+    // Undo during a drag takes it back, and Escape leaves what Undo did.
+    turn(&mut room, 0.25);
+    room.studio.run(Action::Undo(false))?;
+    room.studio.run(Action::Undo(false))?;
+    let undone = doc(&room).clone();
+    assert_ne!(undone.tracks[0].routing.sends[0].gain, 0.5);
+    room.studio.give_up_send();
+    assert_eq!(*doc(&room), undone);
+    release(&mut room);
+    room.studio.run(Action::Undo(true))?;
+    assert_eq!(doc(&room).tracks[0].routing.sends[0].gain, 0.5);
+    // Another session has nothing of the drag.
+    turn(&mut room, 0.25);
+    let (path, pool) = (room.studio.path.clone(), room.studio.pool.clone());
+    let mut other = doc(&room).clone();
+    other.tracks[0].routing.sends[0].gain = 0.75;
+    room.studio.editing.replaces = true;
+    room.studio.take_up(other.clone(), path, pool)?;
+    room.studio.give_up_send();
+    assert_eq!(doc(&room).tracks[0].routing.sends[0].gain, 0.75);
     Ok(())
 }
 #[test]
