@@ -252,5 +252,17 @@ mod tests {
                 assert!(grid.art().is_some());
             }
         }
+        // The Nudge value, which has its name next to it as well.
+        use super::super::nudge::{Feel, Value as Nudge};
+        for (part, feel, name) in [
+            (4, Feel::Straight, "note-quarter"),
+            (4, Feel::Dotted, "note-quarter"),
+            (8, Feel::Triplet, "note-eighth-triplet"),
+            (16, Feel::Triplet, "note-sixteenth"),
+            (64, Feel::Dotted, "note-sixtyfourth"),
+        ] {
+            assert_eq!(Nudge::Note(part, feel).art(), Some(name));
+        }
+        assert_eq!(Nudge::Bars(1).art(), None);
     }
 }
