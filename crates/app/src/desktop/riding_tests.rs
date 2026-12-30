@@ -557,13 +557,13 @@ fn a_stop_counts_what_the_window_has_not_seen() -> Result<()> {
 #[test]
 fn moves_that_the_stream_had_no_room_for_follow() -> Result<()> {
     let (mut room, before) = ramps()?;
-    crowd(&mut room)?;
+    crowd(&mut room, 1)?;
     pull(&mut room, 0, 0.9);
     release(&mut room);
-    assert!(room.studio.riding.late.contains(&0));
+    assert!(room.studio.riding.late);
     let from = room.studio.playback.as_ref().unwrap().ctrl.cursor();
     room.step(100);
-    assert!(room.studio.riding.late.is_empty());
+    assert!(!room.studio.riding.late);
     // However short it was, it is heard, and written on its way back.
     let track = &doc(&room).tracks[0];
     assert!(track.level_at(from + 2_000) > 0.6);
@@ -1777,12 +1777,15 @@ fn listen(room: &mut Room) {
     let mixer = studio.playback.as_ref().map(|p| &p.mixer);
     studio.meters.listen(mixer, 3, &BTreeSet::new());
 }
-/// Two curves for the second track, which is all that there is room for.
-fn crowd(room: &mut Room) -> Result<()> {
-    for how in [WRITE, AutomationMode::Read] {
-        room.studio.set_automation(1, how)?;
+/// Changes the curve of a track until there is room for no more.
+fn crowd(room: &mut Room, i: usize) -> Result<()> {
+    for how in [WRITE, AutomationMode::Read].into_iter().cycle() {
+        if !room.studio.ears.room_for(1) {
+            break;
+        }
+        room.studio.set_automation(i, how)?;
     }
-    assert!(room.studio.riding.late.is_empty());
+    assert!(!room.studio.riding.late);
     Ok(())
 }
 /// Plays a ramp on the first two tracks.
@@ -1806,20 +1809,17 @@ fn ramped() -> Result<(Room, Track)> {
 fn what_the_stream_had_no_room_for_is_not_written_as_heard() -> Result<()> {
     for how in [WRITE, TOUCH] {
         let (mut room, before) = ramps()?;
-        if how == WRITE {
-            for how in [WRITE, AutomationMode::Read, WRITE] {
-                room.studio.set_automation(0, how)?;
-            }
-        } else {
-            crowd(&mut room)?;
-            pull(&mut room, 0, 0.9);
+        crowd(&mut room, 1)?;
+        match how {
+            WRITE => room.studio.set_automation(0, how)?,
+            _ => pull(&mut room, 0, 0.9),
         }
-        assert!(room.studio.riding.late.contains(&0), "{how:?}");
+        assert!(room.studio.riding.late, "{how:?}");
         // This plays by one of the earlier curves.
         room.stall(30);
         let seen = room.studio.playback.as_ref().unwrap().ctrl.cursor();
         room.step(1);
-        assert!(room.studio.riding.late.is_empty());
+        assert!(!room.studio.riding.late);
         room.step(30);
         room.studio.run(Action::Stop)?;
         let track = &doc(&room).tracks[0];
@@ -1831,35 +1831,37 @@ fn what_the_stream_had_no_room_for_is_not_written_as_heard() -> Result<()> {
     Ok(())
 }
 #[test]
-fn a_fader_does_not_wait_for_the_curves_of_others() -> Result<()> {
-    let (mut room, before) = ramps()?;
+fn a_full_queue_holds_up_all_that_was_set() -> Result<()> {
+    let (mut room, _) = ramps()?;
     // This one is held from before.
     pull(&mut room, 1, 0.2);
     room.step(4);
-    for how in [WRITE, AutomationMode::Read, WRITE] {
-        room.studio.set_automation(0, how)?;
-    }
-    assert!(room.studio.riding.late.contains(&0));
+    crowd(&mut room, 0)?;
     let from = room.studio.playback.as_ref().unwrap().ctrl.cursor();
+    room.studio.set_automation(0, WRITE)?;
     pull(&mut room, 1, 0.5);
-    assert!(!room.studio.riding.late.contains(&1));
-    // One is heard at once. The other plays by its curve alone until then.
+    assert!(room.studio.riding.late);
+    let ratio = |room: &mut Room, i| {
+        listen(room);
+        let [before, after] = room.level(i);
+        after[0] / before[0]
+    };
+    // Nothing of it is heard by itself, and a jump would tear it apart too.
+    let cursor = room.studio.cursor;
+    assert!(room.studio.run(Action::Seek(24_000)).is_err());
+    assert_eq!(room.studio.cursor, cursor);
     room.stall(8);
     listen(&mut room);
     room.studio.meters.clear();
     room.stall(1);
-    let at = room.studio.playback.as_ref().unwrap().ctrl.cursor();
-    listen(&mut room);
-    let ratio = |i| {
-        let [before, after] = room.level(i);
-        after[0] / before[0]
-    };
-    near(ratio(1), 0.5);
-    near(ratio(0), before.level_at(at));
-    room.stall(20);
-    room.step(1);
-    room.studio.run(Action::Stop)?;
-    near(doc(&room).tracks[1].level_at(from + 5_000), 0.5);
+    near(ratio(&mut room, 1), 0.2);
+    room.step(24);
+    assert!(!room.studio.riding.late);
+    near(heard(&mut room, 1), 0.5);
+    room.studio.run(Action::Seek(24_000))?;
+    let track = &doc(&room).tracks[1];
+    near(track.level_at(from - 300), 0.2);
+    near(track.level_at(from + 8_000), 0.5);
     Ok(())
 }
 #[test]
@@ -1918,9 +1920,9 @@ fn a_hand_that_waits_stays_on_through_the_loop() -> Result<()> {
     room.studio.cursor = 20_000;
     room.play()?;
     room.step(4);
-    crowd(&mut room)?;
+    crowd(&mut room, 1)?;
     pull(&mut room, 0, 0.9);
-    assert!(room.studio.riding.late.contains(&0));
+    assert!(room.studio.riding.late);
     room.stall(20);
     let seen = room.studio.playback.as_ref().unwrap().ctrl.cursor();
     assert!((8_000..12_000).contains(&seen));
@@ -1939,34 +1941,38 @@ fn a_hand_that_waits_stays_on_through_the_loop() -> Result<()> {
     Ok(())
 }
 #[test]
-fn a_vca_master_does_not_wait_for_the_curves_of_others() -> Result<()> {
-    let (mut room, _) = ramped()?;
-    let session = room.studio.doc.as_mut().unwrap();
-    session.grouping.groups.push(Group::new(1, "Band"));
-    session.tracks[2].props.groups.insert(1);
-    let mut master = Track::auxiliary("VCA".into());
-    master.routing.auxiliary = false;
-    master.props.vca = Some(brotools_engine::Vca { group: Some(1) });
-    session.tracks.push(master);
-    change(&mut room, |_| ())?;
-    mode(&mut room, 3, TOUCH);
-    room.play()?;
-    room.step(8);
-    crowd(&mut room)?;
-    pull(&mut room, 0, 0.9);
-    assert!(room.studio.riding.late.contains(&0));
-    let from = room.studio.playback.as_ref().unwrap().ctrl.cursor();
-    pull(&mut room, 3, 0.5);
-    room.stall(20);
-    let to = room.studio.playback.as_ref().unwrap().ctrl.cursor();
-    release(&mut room);
-    room.step(60);
-    room.studio.run(Action::Stop)?;
-    let track = &doc(&room).tracks[3];
-    near(track.level_at(from), 0.5);
-    near(track.level_at(to - 1), 0.5);
-    near(track.level_at(from - 1), 1.);
-    near(track.level_at(to + 13_000), 1.);
+fn a_vca_master_is_heard_on_all_its_tracks_or_on_none() -> Result<()> {
+    for seen in [false, true] {
+        let (mut room, _) = ramped()?;
+        let session = room.studio.doc.as_mut().unwrap();
+        session.grouping.groups.push(Group::new(1, "Band"));
+        for track in &mut session.tracks[1..3] {
+            track.props.groups.insert(1);
+        }
+        let mut master = Track::auxiliary("VCA".into());
+        master.routing.auxiliary = false;
+        master.props.vca = Some(brotools_engine::Vca { group: Some(1) });
+        session.tracks.push(master);
+        change(&mut room, |_| ())?;
+        mode(&mut room, 3, TOUCH);
+        room.play()?;
+        room.step(8);
+        crowd(&mut room, 0)?;
+        // One of its tracks waits for a curve, and the other needs none.
+        pull(&mut room, 1, 0.9);
+        assert!(room.studio.riding.late);
+        let from = room.studio.playback.as_ref().unwrap().ctrl.cursor();
+        pull(&mut room, 3, 0.5);
+        room.stall(20);
+        let at = room.studio.playback.as_ref().unwrap().ctrl.cursor();
+        room.step(if seen { 20 } else { 0 });
+        room.studio.run(Action::Stop)?;
+        let track = &doc(&room).tracks[3];
+        near(track.level_at(from), 1.);
+        near(track.level_at(at - 1), 1.);
+        near(track.level_at(at + 1_000), if seen { 0.5 } else { 1. });
+        near(track.level(), 1.);
+    }
     Ok(())
 }
 #[test]
@@ -2033,5 +2039,114 @@ fn an_undo_takes_back_a_move_that_nobody_has_heard() -> Result<()> {
     assert_eq!(doc(&room), &edited);
     room.studio.run(Action::Undo(false))?;
     assert_eq!(doc(&room).tracks[1].clips[0].start, 0);
+    Ok(())
+}
+#[test]
+fn a_latch_let_go_unheard_ends_with_the_turn_that_has_it() -> Result<()> {
+    let (mut room, before) = ramped()?;
+    mode(&mut room, 0, LATCH);
+    room.studio.cycle.recall(Some(8_000..24_000));
+    room.studio.cursor = 22_000;
+    room.play()?;
+    room.step(4);
+    let ctrl = room.studio.playback.as_ref().unwrap().ctrl.clone();
+    let until = |room: &mut Room, turn, from| loop {
+        room.stall(1);
+        let now = ctrl.moment().unwrap();
+        assert!(now.turns <= turn);
+        if now.turns == turn && now.at >= from {
+            return now.at;
+        }
+    };
+    let together = room.studio.ears.change();
+    pull(&mut room, 0, 0.9);
+    release(&mut room);
+    let seen = until(&mut room, 1, 12_000);
+    drop(together);
+    until(&mut room, 3, 9_000);
+    room.step(4);
+    room.studio.run(Action::Stop)?;
+    let track = &doc(&room).tracks[0];
+    for at in [8_100, seen - 300] {
+        near(track.level_at(at), before.level_at(at));
+    }
+    for at in [seen + 1, 23_900] {
+        near(track.level_at(at), 0.9);
+    }
+    Ok(())
+}
+#[test]
+fn a_stop_waits_for_a_callback_that_is_held_up() -> Result<()> {
+    let mut room = Room::new()?;
+    mode(&mut room, 0, TOUCH);
+    room.play()?;
+    room.step(8);
+    let ctrl = room.studio.playback.as_ref().unwrap().ctrl.clone();
+    let from = ctrl.cursor();
+    pull(&mut room, 0, 0.5);
+    room.stall(8);
+    let to = ctrl.cursor();
+    // The system lets something else run while it tells where it is.
+    ctrl.moment.fetch_add(1, Relaxed);
+    let callback = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        ctrl.moment.fetch_add(1, Release);
+    });
+    room.studio.run(Action::Stop)?;
+    callback.join().unwrap();
+    let track = &doc(&room).tracks[0];
+    for at in [from + 1, to - 1] {
+        near(track.level_at(at), 0.5);
+    }
+    Ok(())
+}
+#[test]
+fn nothing_of_a_stream_is_read_before_it_begins() -> Result<()> {
+    let mut room = Room::new()?;
+    room.play()?;
+    room.step(8);
+    let old = room.studio.playback.as_ref().unwrap().ctrl.clone();
+    room.studio.editing.carry = true;
+    change(&mut room, |doc| doc.tracks[1].clips[0].start += 100)?;
+    let next = room.studio.playback.as_ref().unwrap().ctrl.clone();
+    assert!(!Arc::ptr_eq(&old, &next));
+    let mut reads = 0;
+    let now = next.moment_with(&mut || reads += 1);
+    assert_eq!((now, reads), (old.moment(), 0));
+    room.stall(2);
+    assert!(next.moment_with(&mut || reads += 1).is_some());
+    assert_eq!(reads, 1);
+    Ok(())
+}
+#[test]
+fn a_jump_right_after_the_start_takes_all_curves_along() -> Result<()> {
+    let (mut room, _) = ramped()?;
+    mode(&mut room, 0, WRITE);
+    room.play()?;
+    // Nothing was played yet, and each of these sends curves.
+    room.studio.set_automation(1, WRITE)?;
+    room.studio.run(Action::Seek(24_000))?;
+    let mut levels = vec![];
+    for blocks in [2, 24] {
+        room.stall(blocks);
+        listen(&mut room);
+        room.studio.meters.clear();
+        room.stall(1);
+        listen(&mut room);
+        levels.push([0, 1].map(|i| {
+            let [before, after] = room.level(i);
+            after[0] / before[0]
+        }));
+    }
+    room.step(1);
+    room.studio.run(Action::Stop)?;
+    let later = levels.pop().unwrap();
+    let pairs = levels[0].into_iter().zip(later);
+    for ((first, later), track) in pairs.zip(&doc(&room).tracks) {
+        // The ramp would have gone up by now.
+        near(later, first);
+        near(track.level_at(24_100), first);
+        near(track.level_at(29_000), first);
+    }
     Ok(())
 }
