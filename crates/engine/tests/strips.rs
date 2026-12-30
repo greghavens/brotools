@@ -79,6 +79,8 @@ struct Live {
     made: (Session, BTreeSet<usize>),
     set: u64,
     out: Vec<Frame>,
+    /// Others whose sound goes into the key inputs, as that of a player does.
+    player: Option<Box<Live>>,
 }
 impl Live {
     fn new(doc: &Session, heard: &[usize]) -> Result<Self> {
@@ -90,6 +92,7 @@ impl Live {
             made,
             set: 1,
             out,
+            player: None,
         })
     }
     fn make(doc: &Session, heard: &[usize]) -> Result<(Strips, (Session, BTreeSet<usize>))> {
@@ -105,8 +108,12 @@ impl Live {
     fn blocks(&mut self, count: usize) {
         for _ in 0..count {
             let (mut out, mut buses) = ([[0.; 2]; BLOCK], [[0.; 2]; BLOCK]);
+            let keys = self.player.as_mut().map(|p| {
+                p.blocks(1);
+                &p.strips.feed
+            });
             self.strips
-                .render(&mut out, &mut buses, None, |_| true, |_, _, _| {});
+                .render(&mut out, &mut buses, keys, |_| true, |_, _, _| {});
             let both = out.iter().zip(&buses);
             self.out
                 .extend(both.map(|(a, b)| [a[0] + b[0], a[1] + b[1]]));
@@ -124,6 +131,7 @@ impl Live {
             made,
             set,
             out,
+            player: None,
         };
         Ok((next, kept))
     }
@@ -136,6 +144,7 @@ impl Live {
         next.strips.start(|_| true);
         next.strips.take_over(&mut self.strips);
         next.out = std::mem::take(&mut self.out);
+        next.player = self.player.take();
         *self = next;
         Ok(kept)
     }
@@ -290,6 +299,65 @@ fn only_what_waits_longer_is_interrupted() -> Result<()> {
     let pairs = beside[end..].iter().zip(&fresh.out[end..]);
     let furthest = pairs.fold(0f32, |m, (a, b)| m.max((a[0] - b[0]).abs()));
     assert!(furthest < peak(&fresh.out[end..]) * 0.01, "{furthest}");
+    Ok(())
+}
+#[test]
+fn a_key_that_a_player_plays_goes_on() -> Result<()> {
+    let mut doc = band();
+    doc.tracks.push(keys("Third", Wave::Square));
+    // What comes ahead makes the key wait.
+    let mut comp = with("comp", &[("key_listen", 1.)]);
+    comp.key = Some("Other".into());
+    doc.tracks[HELD].inserts = vec![Insert::new("limiter"), comp];
+    let run = |arms: bool| -> Result<Vec<Frame>> {
+        let mut live = Live::new(&doc, &[HELD])?;
+        let mut player = Live::new(&doc, &[OTHER])?;
+        player.hold(OTHER, 60);
+        live.player = Some(Box::new(player));
+        live.blocks(20);
+        for heard in [&[HELD, 3][..], &[HELD]].repeat(2) {
+            if arms {
+                assert!(live.change(&doc, heard)?.contains(&HELD));
+            }
+            live.blocks(20);
+        }
+        live.blocks(10);
+        Ok(live.out)
+    };
+    let (alone, beside) = (run(false)?, run(true)?);
+    assert!(peak(&alone[10 * BLOCK..]) > 0.05);
+    let count = alone.len().min(beside.len());
+    assert!(alone[..count] == beside[..count]);
+    Ok(())
+}
+#[test]
+fn a_bus_that_moved_gets_nothing_meant_for_another() -> Result<()> {
+    // One bus gets all of it and is mute, the other is heard and gets nothing.
+    let mut doc = band();
+    let mut slow = keys("Slow", Wave::Saw);
+    slow.inserts = vec![Insert::new("limiter")];
+    doc.tracks[OTHER] = slow;
+    doc.tracks[BUS].mute = true;
+    doc.tracks.push(Track::auxiliary("Open".into()));
+    for track in [HELD, OTHER] {
+        let mut silent = sent("Open");
+        silent.gain = 0.;
+        let routing = &mut doc.tracks[track].routing;
+        (routing.output, routing.sends) = (Some("Bus".into()), vec![sent("Bus"), silent]);
+    }
+    let mut moved = doc.clone();
+    moved.tracks.swap(BUS, 3);
+    let mut live = Live::new(&doc, &[HELD, OTHER])?;
+    live.hold(HELD, 60);
+    live.blocks(20);
+    for next in [&moved, &doc, &moved] {
+        assert!(live.change(next, &[HELD, OTHER])?.contains(&HELD));
+        live.blocks(20);
+    }
+    assert_eq!(peak(&live.out), 0.);
+    // It was there all along.
+    let bus = live.strips.handle().mixer.take_peaks(3);
+    assert!(bus[0][0] > 0.05);
     Ok(())
 }
 #[test]
