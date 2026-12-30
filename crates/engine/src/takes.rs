@@ -72,6 +72,11 @@ impl Session {
     pub fn chosen(&self) -> Vec<bool> {
         shut(&self.tracks).into_iter().map(|s| !s).collect()
     }
+    /// Have just these be chosen, whatever their buttons say. An open lane is
+    /// always chosen.
+    pub fn choose(&mut self, chosen: &[bool]) {
+        note(&mut self.tracks, chosen);
+    }
     /// Note them, so that a mute that is only held or written does not choose.
     pub fn note_chosen(&mut self) {
         remember(&mut self.tracks);
