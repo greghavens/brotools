@@ -403,6 +403,47 @@ pub fn place<T: SizedSample + FromSample<f32>>(
     peak
 }
 
+/// The same with a wish to reach these channels too, as far as the device can.
+pub fn choose_wide(
+    configs: &[SupportedStreamConfigRange],
+    rate: u32,
+    block: Option<u32>,
+    pick: Option<Pick>,
+    reach: &BTreeSet<u16>,
+) -> Option<SupportedStreamConfig> {
+    let open = |pick| choose_output(configs.iter().copied(), rate, block, pick);
+    let last = pick.unwrap_or(Pick::MAIN).last();
+    let single = |&first: &u16| Pick {
+        first,
+        stereo: false,
+    };
+    let mut wishes = reach.iter().rev().filter(|c| **c > last).map(single);
+    wishes.find_map(|w| open(Some(w))).or_else(|| open(pick))
+}
+/// Adds a pair to these channels of a mix as wide as the device. It is left out
+/// if the device lacks any of them.
+pub fn add(wide: &mut [f32], channels: usize, to: Pick, frames: impl Iterator<Item = [f32; 2]>) {
+    if usize::from(to.last()) >= channels {
+        return;
+    }
+    let first = usize::from(to.first);
+    for (spots, x) in wide.chunks_exact_mut(channels).zip(frames) {
+        let x = x.map(|x| if x.is_finite() { x } else { 0. });
+        if to.stereo {
+            spots[first] += x[0];
+            spots[first + 1] += x[1];
+        } else {
+            spots[first] += (x[0] + x[1]) / 2.;
+        }
+    }
+}
+/// Sends that mix out.
+pub fn send<T: SizedSample + FromSample<f32>>(out: &mut [T], wide: &[f32]) {
+    for (spot, x) in out.iter_mut().zip(wide) {
+        *spot = T::from_sample(x.clamp(-1., 1.));
+    }
+}
+
 pub fn accepts(config: &SupportedStreamConfig, block: Option<u32>) -> bool {
     let Some(n) = block else { return true };
     (16..=4096).contains(&n)
@@ -460,6 +501,43 @@ mod tests {
         assert_eq!(open(&[(1, F32)], Some(Pick::MAIN)), None);
         assert_eq!(open(&[(2, U8)], None), None);
         assert!(choose_output(offers(&many), 192_000, None, None).is_none());
+    }
+    #[test]
+    fn an_output_opens_as_wide_as_the_outputs_it_can_meet() {
+        use SampleFormat::{F32, I16};
+        let open = |list: &[_], pick, reach: &[u16]| {
+            let configs = offers(list).collect::<Vec<_>>();
+            let reach = reach.iter().copied().collect();
+            choose_wide(&configs, 48000, None, pick, &reach).map(|c| c.channels())
+        };
+        let many = [(2, F32), (4, F32), (8, F32)];
+        assert_eq!(open(&many, None, &[]), Some(2));
+        assert_eq!(open(&many, None, &[0, 1]), Some(2));
+        assert_eq!(open(&many, None, &[3]), Some(4));
+        assert_eq!(open(&many, None, &[3, 5]), Some(8));
+        // One that is nowhere costs neither the others nor the master.
+        assert_eq!(open(&many, None, &[3, 40]), Some(4));
+        assert_eq!(open(&many, None, &[40]), Some(2));
+        assert_eq!(open(&many, Some(OUTS_3_4), &[1]), Some(4));
+        assert_eq!(open(&[(1, F32)], None, &[3]), Some(1));
+        assert_eq!(open(&[(2, I16)], Some(OUTS_3_4), &[5]), None);
+    }
+    #[test]
+    fn pairs_add_up_on_the_channels_of_a_device() {
+        let mut wide = [0.; 8];
+        let pick = |first, stereo| Pick { first, stereo };
+        let mut lay = |to, x: [f32; 2]| add(&mut wide, 4, to, [x, x].into_iter());
+        lay(Pick::MAIN, [0.75, 0.5]);
+        lay(pick(1, true), [0.75, -0.25]);
+        lay(pick(3, false), [0.5, 0.25]);
+        lay(pick(0, true), [f32::NAN, 0.]);
+        // Half of a pair is not played.
+        lay(pick(3, true), [9., 9.]);
+        lay(pick(4, false), [9., 9.]);
+        assert_eq!(wide, [0.75, 1.25, -0.25, 0.375].repeat(2)[..]);
+        let mut out = [0f32; 8];
+        send(&mut out, &wide);
+        assert_eq!(out[..4], [0.75, 1., -0.25, 0.375]);
     }
     #[test]
     fn inputs_keep_only_the_picked_channels() {
