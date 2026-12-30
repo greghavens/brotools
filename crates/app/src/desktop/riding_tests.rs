@@ -114,7 +114,7 @@ fn latch_writes_until_the_transport_stops() -> Result<()> {
     near(heard(&mut room, 0), 0.25);
     assert_eq!(room.studio.history.done(), steps);
     // A pause ends the pass too.
-    room.studio.run(Action::Play)?;
+    room.studio.run(Action::Pause)?;
     let to = room.studio.cursor;
     assert!(room.studio.paused);
     assert_eq!(room.studio.history.done(), steps + 1);
@@ -162,7 +162,7 @@ fn write_covers_the_whole_pass_and_then_becomes_touch() -> Result<()> {
     mode(&mut room, 0, AutomationMode::Write);
     room.play()?;
     room.step(5);
-    room.studio.run(Action::Play)?;
+    room.studio.run(Action::Pause)?;
     assert!(room.studio.paused);
     let track = &doc(&room).tracks[0];
     assert_eq!(track.props.automation.mode, AutomationMode::Touch);
@@ -1222,7 +1222,7 @@ fn a_save_in_the_middle_makes_no_step() -> Result<()> {
         room.studio.run(Action::Save(false))?;
         assert!(Session::load(&room.studio.path)?.tracks[0].is_ridden());
     }
-    room.studio.run(Action::Play)?;
+    room.studio.run(Action::Pause)?;
     assert!(room.studio.paused);
     assert_eq!(room.studio.history.done(), steps + 1);
     room.studio.run(Action::Undo(false))?;
@@ -1496,7 +1496,7 @@ fn write_mode_chosen_in_a_pause_sounds_as_it_is_written() -> Result<()> {
         points(&[(0, 0., false), (48_000, 1., false)]);
     room.play()?;
     room.step(60);
-    room.studio.run(Action::Play)?;
+    room.studio.run(Action::Pause)?;
     assert!(room.studio.paused);
     room.step(4);
     let from = room.studio.cursor;
@@ -1528,7 +1528,7 @@ fn a_pause_that_the_stream_never_saw_ends_no_later_ride() -> Result<()> {
     room.play()?;
     // Once round, and a little further.
     room.step(134);
-    room.studio.run(Action::Play)?;
+    room.studio.run(Action::Pause)?;
     assert!(room.studio.paused);
     room.play()?;
     pull(&mut room, 0, 0.5);
@@ -1604,7 +1604,7 @@ fn begin(room: &mut Room, start: Start) -> Result<u64> {
     room.play()?;
     if start != Start::Fresh {
         room.step(20);
-        room.studio.run(Action::Play)?;
+        room.studio.run(Action::Pause)?;
         if start == Start::Paused {
             room.step(4);
         }
