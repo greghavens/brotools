@@ -602,9 +602,6 @@ fn write(
         file.temp.disable_cleanup(true);
     }
     let (frames, faults) = fill(queue, shared, &mut files, rate);
-    if faults.iter().any(Option::is_some) {
-        shared.fail(Cause::File);
-    }
     let publish = |(n, (file, fault)): (usize, (File, Option<String>))| {
         let retained = file.temp.path().to_owned();
         if shared.cancelled.load(Acquire) || shared.unwanted(n) {
@@ -693,6 +690,7 @@ fn fill(
         .enumerate()
         .flat_map(|(i, n)| std::iter::repeat_n(i, usize::from(*n)))
         .collect::<Vec<_>>();
+    let broken = || shared.fail(Cause::File);
     let mut faults = vec![None; files.len()];
     let mut writers = files
         .iter_mut()
@@ -701,13 +699,15 @@ fn fill(
             let container = Container::of(&file.path).unwrap_or_default();
             let out = file.temp.as_file_mut();
             let writer = WavTake::within(container, out, file.channels, rate, file.depth);
-            writer.map_err(|e| *fault = Some(e.to_string())).ok()
+            // The next file may take long.
+            let failed = writer.as_ref().err().map(|e| e.to_string());
+            if failed.is_some() {
+                broken();
+                *fault = failed;
+            }
+            writer.ok()
         })
         .collect::<Vec<_>>();
-    if faults.iter().any(Option::is_some) {
-        shared.fail(Cause::File);
-    }
-    let broken = || shared.fail(Cause::File);
     let mut frames = 0;
     let mut asked = None;
     loop {
@@ -758,6 +758,7 @@ fn fill(
     if frames != shared.frames.load(Acquire) {
         shared.fail(Cause::File);
     }
+    // All is captured. What fails now is the trouble of that file alone.
     for (writer, fault) in writers.iter_mut().zip(&mut faults) {
         attempt(writer, fault, || (), WavTake::finalize);
     }
