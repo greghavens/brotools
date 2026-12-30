@@ -521,7 +521,7 @@ impl Strips {
         let (Some(graph), Some(trims)) = (&mut player.graph, &mut player.monitor) else {
             return;
         };
-        graph.aim();
+        graph.aim(u64::MAX);
         for (i, trim) in trims.iter_mut().enumerate() {
             let closed = || self.tracks.contains(&i) && !open(i);
             let mut levels = levels(&player.mixer, player.seen.as_deref(), i, closed);
