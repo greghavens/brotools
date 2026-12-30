@@ -527,7 +527,7 @@ fn strips_that_cannot_be_made_silence_only_what_changed() -> Result<()> {
     let mut doc = room.studio.doc.clone().unwrap();
     doc.tracks[2].inserts.clear();
     let player = room.studio.player(&doc)?;
-    room.studio.playback = Some(room.studio.start(player, None)?);
+    room.studio.playback = Some(room.studio.start_after(player, None, Default::default())?);
     room.studio.paused = false;
     assert!(every(&room.step(12), [0.; 2]));
     room.studio.end_playback("Stopped");

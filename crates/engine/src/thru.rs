@@ -123,9 +123,9 @@ impl Hand {
                     }
                 }
                 64 => self.lift(port, channel, &mut to),
-                // All sound off, and all notes off.
-                120 | 123 => {
-                    let held = key == 123 && self.pedal(channel);
+                // All sound off, and all notes off. A change of mode is one too.
+                120 | 123..=127 => {
+                    let held = key != 120 && self.pedal(channel);
                     for k in &mut self.keys {
                         k.up |= held && (k.port, k.channel) == (port, channel);
                     }

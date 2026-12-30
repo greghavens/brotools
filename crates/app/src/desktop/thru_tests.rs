@@ -425,3 +425,131 @@ fn a_held_note_goes_on_while_a_send_is_turned() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn a_track_that_plays_drives_the_plug_ins_of_a_keyboard() -> Result<()> {
+    use brotools_engine::plugins::{Insert, spec};
+    for armed in [true, false] {
+        let mut keys = Keys::new()?;
+        let doc = keys.room.studio.doc.as_mut().unwrap();
+        // There is nothing to hear but what is played.
+        for track in &mut doc.tracks {
+            track.input = None;
+        }
+        (doc.tracks[0].mute, doc.tracks[0].gain) = (false, 0.);
+        let mut comp = Insert::new("comp");
+        for (id, value) in [("threshold", -60.), ("ratio", 10.)] {
+            let params = spec("comp").unwrap().params;
+            comp.set(params.iter().find(|p| p.id == id).unwrap(), value);
+        }
+        comp.key = Some("Backing".into());
+        doc.tracks[keys.synth].inserts = vec![comp];
+        keys.room.studio.ears.stale();
+        let level = |k: &mut Keys| {
+            k.room.step(20);
+            let out = (0..10).flat_map(|_| k.room.step(1));
+            out.fold(0f32, |a, x| a.max(x.abs()))
+        };
+        keys.room.step(FADED);
+        keys.play([0x90, 60, 100]);
+        let plain = level(&mut keys);
+        assert!(plain > 0.);
+        keys.play([0x80, 60, 0]);
+        assert!(keys.silent());
+        if !armed {
+            keys.room.press(keys.synth, arm::Press::Record);
+            keys.room.step(4);
+        }
+        keys.room.studio.selection = None;
+        keys.room.play()?;
+        keys.room.step(4);
+        if !armed {
+            keys.room.press(keys.synth, arm::Press::Record);
+            keys.room.step(4);
+        }
+        keys.play([0x90, 60, 100]);
+        let ducked = level(&mut keys);
+        assert!(keys.room.studio.playback.is_some());
+        assert!(ducked > 0. && ducked < plain * 0.8, "{ducked} {plain}");
+    }
+    Ok(())
+}
+#[test]
+fn a_note_behind_a_jump_is_in_the_key_it_jumped_to() -> Result<()> {
+    use brotools_engine::plugins::{Insert, spec};
+    let mut keys = Keys::new()?;
+    let doc = keys.room.studio.doc.as_mut().unwrap();
+    doc.minimum_frames = Some(20 * u64::from(RATE));
+    // C major, and F sharp major from the fourth quarter on. It has no C.
+    let event = doc.song.as_ref().unwrap().events[0].clone();
+    let midi = doc.tracks[keys.synth].midi.as_mut().unwrap();
+    let events = Arc::make_mut(&mut midi.events);
+    let mut end = events.pop().unwrap();
+    for (tick, sharps) in [(0, 0), (4 * 480, 6)] {
+        let mut event = event.clone();
+        (event.tick, event.meta, event.data) = (tick, Some(0x59), vec![sharps, 0]);
+        events.push(event);
+    }
+    end.tick = 4 * 480;
+    events.push(end);
+    let mut scale = Insert::new("pitchcontrol");
+    let params = spec("pitchcontrol").unwrap().params;
+    scale.set(params.iter().find(|p| p.id == "mode").unwrap(), 3.);
+    doc.tracks[keys.synth].inserts = vec![scale];
+    keys.room.studio.end = 20 * u64::from(RATE);
+    keys.room.studio.ears.stale();
+    keys.room.studio.selection = None;
+    keys.room.step(FADED);
+    keys.room.play()?;
+    keys.room.step(10);
+    // How often the note swings in the same time.
+    let pitch = |k: &mut Keys| {
+        k.play([0x90, 60, 100]);
+        let out = (0..200).flat_map(|_| k.room.step(1)).step_by(2);
+        let out = out.collect::<Vec<_>>();
+        k.play([0x80, 60, 0]);
+        assert!(k.silent());
+        out.windows(2).filter(|w| w[0] < 0. && w[1] >= 0.).count()
+    };
+    let near = |a: usize, b: usize| a.abs_diff(b) <= 1;
+    let low = pitch(&mut keys);
+    let far = 8 * u64::from(RATE);
+    // Struck ahead of the block that makes the jump, there and back.
+    keys.room.studio.run(Action::Seek(far))?;
+    let at_once = pitch(&mut keys);
+    let later = pitch(&mut keys);
+    assert!(near(at_once, later), "{at_once} {later}");
+    assert!(later + 4 < low, "{later} {low}");
+    keys.room.studio.run(Action::Seek(0))?;
+    let back = pitch(&mut keys);
+    assert!(near(back, low), "{back} {low}");
+    assert!(keys.room.studio.playback.is_some());
+    // Playback ends while the cursor is there. Its last blocks have not come
+    // yet, or are under way.
+    for blocks in [0, 1] {
+        keys.room.studio.run(Action::Seek(far))?;
+        keys.room.play()?;
+        keys.room.step(10);
+        keys.room.studio.end_playback("Stopped");
+        keys.room.studio.cursor = far;
+        keys.room.studio.turn_thru();
+        keys.room.stall(blocks);
+        let ending = pitch(&mut keys);
+        assert!(keys.room.studio.playback.is_none());
+        assert!(near(ending, later), "{blocks}: {ending} {later}");
+    }
+    // Something else is tried from its own start, too quiet to count here.
+    let studio = &mut keys.room.studio;
+    let doc = studio.doc.as_ref().unwrap();
+    let mut small = Session {
+        tracks: vec![doc.tracks[0].clone()],
+        ..doc.clone()
+    };
+    small.tracks[0].mute = true;
+    let player = small.audition(&studio.path, &mut studio.pool)?;
+    let tried = studio.start_audition(player)?;
+    keys.room.step(10);
+    let beside = pitch(&mut keys);
+    assert!(!tried.ctrl.done.load(Relaxed) && keys.room.studio.cursor == far);
+    assert!(near(beside, later), "{beside} {later}");
+    Ok(())
+}
