@@ -1,7 +1,7 @@
 //! Control surfaces: their threads, what their controls do to the session, and
 //! the Peripherals window that sets them up.
 use super::{riding::Hand, *};
-use brotools_engine::Track;
+use brotools_engine::{PanSide, Track};
 use brotools_surface::{
     Button, Counter, Driver, Event, Midi, Names, Pair, Ports, Pot, Profile, Protocol, State,
     StripKey, Target, Udp, Wheel, built_in,
@@ -544,7 +544,7 @@ impl Studio {
                 self.surfaces.turned = Some(Instant::now());
                 self.surfaces.wide.remove(&track);
                 self.by(Hand::Knob(desk, track), |studio| {
-                    studio.turn(track, |t| shift(t, ticks as f32 * 0.02));
+                    studio.turn_knob(track, true, |t| shift(t, ticks as f32 * 0.02));
                 });
             }
             Event::PanTo { track, at } => {
@@ -602,6 +602,21 @@ impl Studio {
             self.answer(i, tracks::Ask::Mix(Box::new(next)));
         }
     }
+    /// The same for a knob that turns a pan. A hand is still on it where the pan
+    /// is already. That alone holds nothing new unless it `begins`, as a desk may
+    /// only repeat what it was told.
+    fn turn_knob(&mut self, id: u64, begins: bool, change: impl FnOnce(&mut Track)) {
+        self.turn(id, change);
+        let Some(i) = self.surfaces.track(id) else {
+            return;
+        };
+        for side in [PanSide::Left, PanSide::Right] {
+            let what = riding::What::Pan(side);
+            if begins || self.riding.is_held(i, what) {
+                self.touch(i, what);
+            }
+        }
+    }
     /// Puts the middle of a strip at a place. The sides stay as far apart as
     /// they were before the move, or as far as there is room.
     fn pan_to(&mut self, id: u64, at: f32) {
@@ -619,7 +634,7 @@ impl Studio {
             let sides = now.and_then(|p| Some((p.right? - p.left) / 2.));
             sides.unwrap_or(0.)
         });
-        self.turn(id, |t| place(t, at, apart));
+        self.turn_knob(id, false, |t| place(t, at, apart));
         let wide = Wide {
             apart,
             left_at: pan(self),
@@ -641,7 +656,7 @@ impl Studio {
             }
             StripKey::Pot => {
                 self.surfaces.wide.remove(&id);
-                self.turn(id, |t| place(t, 0., 1.));
+                self.turn_knob(id, true, |t| place(t, 0., 1.));
             }
             StripKey::Insert => {
                 let used = self.doc.as_ref().and_then(|d| d.tracks.get(i));
