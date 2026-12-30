@@ -712,6 +712,105 @@ fn a_pan_changes_over_to_a_hand_and_back_without_a_jump() -> Result<()> {
     }
     Ok(())
 }
+/// A strip that looks ahead, with a pan of its own.
+fn placed(right: Option<f32>) -> (tempfile::TempDir, std::path::PathBuf, Session) {
+    let (dir, path, mut doc) = steady(1);
+    let mut limiter = crate::plugins::Insert::new("limiter");
+    limiter.bypass = true;
+    doc.tracks[0].inserts = vec![limiter];
+    doc.tracks[0].pan = Some(Pan {
+        left: 0.,
+        right,
+        center: 0.,
+    });
+    doc.tracks[0].pan_points = match right {
+        None => pinned(-1.).into(),
+        Some(_) => Default::default(),
+    };
+    (dir, path, doc)
+}
+#[test]
+fn a_pan_fades_without_monitoring_and_through_a_pause() -> Result<()> {
+    let (_dir, path, doc) = placed(None);
+    let change = |player: &crate::Player, left: f32| {
+        let same = crate::Curves::new(vec![doc.tracks[0].gain_points.clone()]);
+        same.pans(&player.delays(), [(0, &pinned(left)[..], 0.)])
+    };
+    for stops in [None, Some(0), Some(60), Some(300)] {
+        let mut player = doc.metered(&path, &mut MediaPool::default())?;
+        player.expect_curves()?;
+        player.play();
+        let mut out = vec![[0.; 2]; 4_096];
+        player.render(&mut out);
+        let (full, late) = (out[4_095][0], player.latency());
+        assert!(full > 0.5 && late > 0);
+        assert!(player.turn_over(&mut change(&player, 1.)?));
+        let mut heard = vec![];
+        let mut next = change(&player, 0.)?;
+        while heard.len() < late + 480 {
+            if stops == Some(heard.len()) {
+                player.pause();
+                // The rest of the fade is still to come.
+                assert!(!player.turn_over(&mut next));
+                player.play();
+            }
+            let mut block = [[0.; 2]; 60];
+            player.render(&mut block);
+            heard.extend(block);
+        }
+        for (n, x) in heard.iter().enumerate() {
+            let gone = (n + 1).saturating_sub(late).min(240) as f32 / 240.;
+            let off = [x[0] - full * (1. - gone), x[1] - full * gone];
+            assert!(off.iter().all(|o| o.abs() < 1e-5), "{stops:?} {n} {x:?}");
+        }
+        assert!(player.turn_over(&mut next));
+    }
+    Ok(())
+}
+#[test]
+fn a_pan_that_does_not_fit_its_strip_is_refused() -> Result<()> {
+    let wide = |points: Vec<PanPoint>| -> Vec<PanPoint> {
+        let both = |p: PanPoint| PanPoint {
+            right: Some(-p.left),
+            ..p
+        };
+        points.into_iter().map(both).collect()
+    };
+    let turned = vec![pinned(0.)[0], pinned(1.)[0]];
+    for (right, good) in [(None, pinned(0.5)), (Some(0.), wide(pinned(0.5)))] {
+        let (_dir, path, mut doc) = placed(right);
+        // The second strip has no pan of its own.
+        doc.tracks.push(Track::blank("Bare"));
+        let mut player = doc.metered(&path, &mut MediaPool::default())?;
+        player.expect_curves()?;
+        let delays = player.delays();
+        let gains = doc.tracks.iter().map(|t| t.gain_points.clone());
+        let gains = gains.collect::<Vec<_>>();
+        let make = |all: &[(usize, &[PanPoint], f32)]| {
+            crate::Curves::new(gains.clone()).pans(&delays, all.iter().copied())
+        };
+        let new = make(&[(0, &good, -3.), (1, &good, -3.), (7, &good, -3.)])?;
+        let strips = new.own.paths.iter().map(|p| p.0);
+        assert_eq!(strips.collect::<Vec<_>>(), [0]);
+        assert!(make(&[(0, &[], -3.)]).is_ok());
+        assert!(make(&[(0, &good, -3.), (0, &good, -3.)]).is_err());
+        let again = new.pans(&delays, [(0, &good[..], -3.)]);
+        assert!(again.is_err());
+        let other = match right {
+            None => wide(pinned(0.5)),
+            Some(_) => pinned(0.5),
+        };
+        assert!(make(&[(0, &other, -3.)]).is_err());
+        assert!(make(&[(0, &good, 1.)]).is_err());
+        let fit = |points: Vec<PanPoint>| match right {
+            None => points,
+            Some(_) => wide(points),
+        };
+        assert!(make(&[(0, &fit(pinned(1.2)), -3.)]).is_err());
+        assert!(make(&[(0, &fit(turned.clone()), -3.)]).is_err());
+    }
+    Ok(())
+}
 #[test]
 fn a_pan_goes_to_the_hand_that_moves_in_the_same_moment() -> Result<()> {
     for delayed in [false, true] {
