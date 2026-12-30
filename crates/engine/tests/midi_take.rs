@@ -1569,3 +1569,41 @@ fn any_take_can_be_quantized() {
         "{moved} {some} of {seeds}"
     );
 }
+
+#[test]
+fn a_note_that_cannot_begin_earlier_is_counted() {
+    let played = [(0, [0x90, 60, 90]), (40, [0x80, 60, 0])];
+    let take = [round(0, 960, &played)];
+    let ends = Quantize {
+        starts: false,
+        ends: true,
+        keep: true,
+        ..sixteenths()
+    };
+    let mut doc = plain(&[]);
+    let (_, why) = doc.record_quantized(0, &take, LATCH, &ends, 1).unwrap();
+    assert_eq!(notes(&doc), [(0, 40, 60, 90)]);
+    assert!(why.unwrap().starts_with("1 of 1 note"));
+    // One that can go a part of the way does, and settings that leave the
+    // note alone are nothing to tell.
+    let played = [(10, [0x90, 60, 90]), (50, [0x80, 60, 0])];
+    let mut doc = plain(&[]);
+    let part = [round(0, 960, &played)];
+    let (_, why) = doc.record_quantized(0, &part, LATCH, &ends, 1).unwrap();
+    assert_eq!(notes(&doc), [(0, 40, 60, 90)]);
+    assert!(why.is_none(), "{why:?}");
+    for quiet in [
+        Quantize {
+            strength: 0,
+            ..ends
+        },
+        Quantize {
+            exclude: Some(100),
+            ..ends
+        },
+    ] {
+        let mut doc = plain(&[]);
+        let (_, why) = doc.record_quantized(0, &take, LATCH, &quiet, 1).unwrap();
+        assert!(why.is_none(), "{why:?}");
+    }
+}
