@@ -2096,9 +2096,10 @@ fn a_clip_behind_many_stretched_ones_is_found() {
     assert_eq!(doc.clips.last().unwrap().name, "plain-01");
 }
 /// Many clips that show all of a new one, and many that show a bit of it. Those would
-/// all have to be compared with each other, so the track stays as it is.
+/// all have to be compared with each other, so the track stays as it is. The comparison
+/// itself is timed next to its code, as a whole save depends on what else is running.
 #[test]
-fn many_different_parts_are_cut_quickly() {
+fn many_different_parts_are_cut_or_given_up() {
     const MANY: u32 = 20_000;
     type Part = fn(u32) -> (u32, u32);
     let cases: [(Part, Part); 2] = [
@@ -2114,11 +2115,7 @@ fn many_different_parts_are_cut_quickly() {
             (clip.offset, clip.frames) = (offset.into(), frames.into());
             clip.gain = 0.5;
         }
-        let clock = std::time::Instant::now();
         let (saved, lost) = song.save();
-        println!("{:?}", clock.elapsed());
-        // Comparing all of them takes 400 million steps.
-        assert!(clock.elapsed().as_secs() < 20, "{:?}", clock.elapsed());
         let (want, gain) = [(&[][..], 1), (&["One: clips"], NONE)][n];
         assert_eq!(lost, want);
         assert_eq!(named(&saved, 0), vec![gain; MANY as usize]);

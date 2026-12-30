@@ -1099,3 +1099,68 @@ pub(super) fn uncolored(clips: &[Clip]) -> Vec<Clip> {
     }
     clips
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The clips that each new one was cut from, and how many comparisons that took.
+    /// Both lanes have a clip of one recording at the same places.
+    fn parents(
+        old: fn(u64) -> (u64, u64),
+        new: fn(u64) -> (u64, u64),
+    ) -> (Option<HashMap<usize, usize>>, usize) {
+        const MANY: u64 = 20_000;
+        let lane = |part: fn(u64) -> (u64, u64)| {
+            let clip = |n| Clip {
+                muted: false,
+                sha256: None,
+                media: "Mono.wav".into(),
+                right: None,
+                start: n * 100_000,
+                offset: part(n).0,
+                frames: part(n).1,
+                gain: 1.,
+                fades: None,
+                props: Default::default(),
+            };
+            (0..MANY).map(clip).collect::<Vec<_>>()
+        };
+        let (before, now) = (lane(old), lane(new));
+        let placed = Placed {
+            list: 0,
+            channel: 0,
+            width: 1,
+            origin: 0,
+            events: vec![],
+            starts: vec![],
+            ramps: vec![],
+        };
+        let lane = Lane {
+            placed: &placed,
+            before: &before,
+            now: &now,
+        };
+        let all = (0..now.len()).collect::<Vec<_>>();
+        let mut left = LOOKS;
+        let clock = std::time::Instant::now();
+        let out = lane.parents(&all, &mut left);
+        println!("{:?}", clock.elapsed());
+        // Comparing all of them takes 400 million steps. Without the rest of a save this
+        // is far from the limit on a busy machine as well.
+        assert!(clock.elapsed().as_secs() < 5, "{:?}", clock.elapsed());
+        (out, LOOKS - left)
+    }
+    #[test]
+    fn many_parts_find_what_they_were_cut_from_quickly() {
+        // Every old clip shows all of every new one, so the closest is right.
+        let (found, looks) = parents(|n| (0, 30_000 + n), |n| (0, 5_000 + n));
+        let found = found.unwrap();
+        assert_eq!(found.len(), 20_000);
+        assert!(found.iter().all(|(new, old)| new == old));
+        assert_eq!(looks, 0);
+        // Every old clip shows another bit of every new one. That is given up.
+        let (found, looks) = parents(|n| (20_000 + n, 1), |n| (n / 2, 60_000 + n % 2));
+        assert_eq!((found, looks), (None, LOOKS));
+    }
+}
