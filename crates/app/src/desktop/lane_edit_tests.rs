@@ -182,10 +182,14 @@ fn a_trim_moves_what_is_selected_or_the_clip() -> Result<()> {
         near(level(&w, 0, frame), gain);
     }
     assert_eq!(w.studio.history.done(), 1);
-    // What was chosen stays, and is trimmed again without points at its ends.
-    let count = frames(&w, 0).len();
+    // What was chosen stays. Another range is trimmed without points at its ends.
+    let chosen = w.studio.span.as_ref().map(tools::Span::range);
+    assert_eq!(chosen, Some(12_000..36_000));
+    w.studio.span = Some(tools::Span::over(0..=0, &(20_000..30_000)));
+    let was = frames(&w, 0);
     drag(&mut w, to, from, Modifiers::ALT);
-    assert_eq!((frames(&w, 0).len(), w.studio.history.done()), (count, 2));
+    assert_eq!((frames(&w, 0), w.studio.history.done()), (was, 2));
+    near(part(level(&w, 0, 24_000)), part(1.));
     // Without a selection it is the clip under the mouse, or nothing.
     w.studio.span = None;
     let (start, _, long) = w.clips(0)[0];
