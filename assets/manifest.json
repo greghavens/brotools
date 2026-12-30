@@ -1841,6 +1841,20 @@
     "sha256": "f7cf89e4f5ed83185216539f0be75e130175e61b5fe4f296d26fa1ebe181c486"
   },
   {
+    "file": "toolbar/quantize.svg",
+    "purpose": "Vector toolbar icon for quantize",
+    "width": 31,
+    "height": 20,
+    "sha256": "cb99875b1f7ce5203716455deb7692eb0f251dd78541f660c65560f5100432a9"
+  },
+  {
+    "file": "toolbar/quantize-settings.svg",
+    "purpose": "Vector toolbar icon for quantize-settings",
+    "width": 31,
+    "height": 20,
+    "sha256": "fd9283fef3e64348a8fbdbc28fb1ab4d09efbd84c6069d4a45d5e55ed5d80551"
+  },
+  {
     "file": "toolbar/record-destructive.svg",
     "purpose": "Vector toolbar icon for record-destructive",
     "width": 33,
@@ -2511,6 +2525,20 @@
     "width": 48,
     "height": 48,
     "sha256": "117ca5dda8e0d9a3667ec3d285e9991c9931f21b94dffaac33b9613c105d9f30"
+  },
+  {
+    "file": "toolbar/quantize.png",
+    "purpose": "Raster toolbar icon for quantize",
+    "width": 124,
+    "height": 80,
+    "sha256": "7c6145bbe43fadebef7ee6cd9a59a2599ccc922d688fdb552b0a5f2cf91d7900"
+  },
+  {
+    "file": "toolbar/quantize-settings.png",
+    "purpose": "Raster toolbar icon for quantize-settings",
+    "width": 124,
+    "height": 80,
+    "sha256": "da5caa32b95dac547626435a1aacd0bbc419cc0a7baee70d321dc8260c80170d"
   },
   {
     "file": "toolbar/record-destructive.png",
