@@ -92,8 +92,9 @@ pub(super) struct Riding {
     tails: Option<Vec<(usize, bool, Ride)>>,
     /// The curves that the stream plays by.
     sent: Vec<Points>,
-    /// Tracks whose next one it could not take yet. They are tried again.
-    late: BTreeSet<usize>,
+    /// It had no room for the next ones, so all that was set waits here and is
+    /// tried again.
+    late: bool,
     /// The last mark that was given out.
     marks: u64,
     /// Whose controls are being moved.
@@ -103,7 +104,7 @@ impl Riding {
     /// A new stream plays by the curves of this session.
     pub fn fresh(&mut self, heard: &Session) {
         self.sent = curves(&heard.tracks);
-        self.late.clear();
+        self.late = false;
     }
     /// This stream plays, in place of another one if that `goes_on` in it.
     pub fn begin(&mut self, ctrl: &Arc<Control>, goes_on: bool) {
@@ -400,7 +401,7 @@ impl Studio {
         let now = Instant::now();
         self.let_go(|_, until| until.is_some_and(|until| now >= until));
         self.write_rides();
-        if !self.riding.late.is_empty() {
+        if self.riding.late {
             self.mix();
         }
     }
@@ -433,27 +434,37 @@ impl Studio {
             let all = taken.iter_mut().enumerate();
             all.for_each(|(i, t)| *t = play.mixer.taken(i));
         };
-        let now = play.ctrl.moment_with(&mut read)?;
-        Some((now, taken))
+        let mut now = play.ctrl.moment_with(&mut read);
+        // The system may hold up the callback right there. What was heard must
+        // not get lost over that, and a device that is gone takes no longer.
+        for _ in 0..100 {
+            if now.is_some() || !play.ctrl.tells() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            now = play.ctrl.moment_with(&mut read);
+        }
+        now.map(|now| (now, taken))
+    }
+    /// The turn and the frame that a hold is heard from on, if it is.
+    fn began(doc: &Session, hold: &Hold, taken: &[[u64; 3]]) -> Option<(u64, u64)> {
+        let strips = doc.led_by(&BTreeSet::from([hold.track]));
+        let heard = strips.iter().map(|&i| taken[i]);
+        let all = heard.clone().all(|[mark, ..]| mark >= hold.mark);
+        // Strips that follow each other over take the same block.
+        heard.map(|[_, at, turn]| (turn, at)).max().filter(|_| all)
     }
     /// What is heard by this turn of the loop begins at the very frame where
-    /// that did, or with the turn. Faders without automation go back to where
-    /// they were before, as the moves are written now.
+    /// that did. Faders without automation go back to where they were before, as
+    /// the moves are written now.
     fn begin_holds(&mut self, taken: &[[u64; 3]], turn: u64) {
         let Some(doc) = &mut self.doc else { return };
-        let start = self.prepared.0.as_ref().map_or(0, |r| r.start);
         for hold in self.riding.holds.iter_mut().filter(|h| h.fresh) {
-            let strips = doc.led_by(&BTreeSet::from([hold.track]));
-            let heard = strips.iter().map(|&i| taken[i]);
-            // It is over with the last of them.
-            let last = heard.map(|[mark, at, turns]| (mark >= hold.mark, turns, at));
-            let all = last.clone().all(|l| l.0);
-            let Some((_, turns, at)) = last.max().filter(|l| all && l.1 <= turn) else {
-                continue;
-            };
+            let began = Self::began(doc, hold, taken).filter(|b| b.0 <= turn);
+            let Some((_, at)) = began else { continue };
             (hold.fresh, hold.moved) = (false, false);
             (hold.ride, hold.rest) = Default::default();
-            hold.note(if turns == turn { at } else { start });
+            hold.note(at);
             let track = &mut doc.tracks[hold.track];
             if let Some(level) = hold.stood.take()
                 && !track.is_ridden()
@@ -505,9 +516,15 @@ impl Studio {
         if now.turns > before
             && let Some(range) = self.prepared.0.clone()
         {
-            // The hands stay on for the turns nobody looked at. All but the
-            // first and the last of those are alike.
-            let turns = BTreeSet::from([before, now.turns - 1]);
+            // The hands stay on for the turns nobody looked at. Those are alike
+            // but for the first and the last, and where something begins.
+            let mut turns = BTreeSet::from([before, now.turns - 1]);
+            if let Some(doc) = &self.doc {
+                let fresh = self.riding.holds.iter().filter(|h| h.fresh);
+                let began = fresh.filter_map(|h| Self::began(doc, h, &taken));
+                let missed = |turn: &u64| (before..now.turns).contains(turn);
+                turns.extend(began.map(|b| b.0).filter(missed));
+            }
             for turn in turns {
                 self.begin_holds(&taken, turn);
                 let end = range.end.saturating_sub(1).max(range.start);
@@ -591,12 +608,13 @@ impl Studio {
     /// Returns whether anything was held.
     pub(super) fn finish_pass(&mut self) -> bool {
         self.advance();
+        let at = self.riding.place.map_or(self.cursor, |p| p.0);
         (self.riding.place, self.riding.first) = (None, None);
         let held = !self.riding.holds.is_empty();
         if held {
+            // Nobody has heard these up to there.
             self.drop_fresh(|_| true);
-            let at = self.ridden().and_then(|p| p.ctrl.moment());
-            self.close_all(at.map_or(self.cursor, |m| m.at));
+            self.close_all(at);
         }
         self.end_step();
         held
@@ -796,28 +814,19 @@ impl Studio {
         let Ok(levels) = self.strips(doc) else {
             return false;
         };
-        let next = self.riding.changed(&levels);
-        let mut refused = false;
-        if let Some(curves) = next {
+        self.riding.late = false;
+        if let Some(curves) = self.riding.changed(&levels) {
             let new = brotools_engine::Curves::new(curves.clone());
-            refused = !self.ears.turn(play, new);
-            if !refused {
-                self.riding.sent = curves;
+            self.riding.late = !self.ears.turn(play, new);
+            if self.riding.late {
+                // Without these the faders and marks would mean something else.
+                return true;
             }
-        }
-        self.riding.late.clear();
-        if refused {
-            let pairs = levels.iter().zip(&self.riding.sent).enumerate();
-            let late = pairs.filter(|(_, (t, sent))| t.gain_points != **sent);
-            self.riding.late.extend(late.map(|(i, _)| i));
+            self.riding.sent = curves;
         }
         let mut fits = true;
         let marks = self.riding.marked(doc);
         for (i, level) in levels.iter().enumerate() {
-            // Without its curve a fader waits too.
-            if self.riding.late.contains(&i) {
-                continue;
-            }
             fits &= play.mixer.set(i, level);
             if let Some(&mark) = marks.get(&i) {
                 play.mixer.mark(i, mark);
