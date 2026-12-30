@@ -325,6 +325,8 @@ impl Session {
             {
                 return Err(format!("invalid frozen audio on {}", t.name).into());
             }
+            // They count again once the track is active or its automation is on.
+            t.inserts.iter().try_for_each(|i| i.check_moves(&t.name))?;
             if let Some(f) = t.props.folder
                 && (f.id == 0 || !folders.insert(f.id))
             {
@@ -714,10 +716,15 @@ impl Session {
                 t.props.groups.clear();
             }
             if !what.automation {
+                // Frozen audio has the moves of its plug-ins, and they come back
+                // with them. Those of a track whose automation is off do not.
+                let held = t.frozen.as_ref().filter(|_| !t.is_automation_off());
+                let held = held.map_or(0, |f| f.inserts);
                 t.rest();
                 t.gain_points = Default::default();
                 t.pan_points = Default::default();
-                t.inserts.iter_mut().for_each(|i| i.moves.clear());
+                let open = t.inserts.iter_mut().skip(held);
+                open.for_each(|i| i.moves.clear());
                 for send in &mut t.routing.sends {
                     send.gain_points = Default::default();
                     send.pan_points = Default::default();
