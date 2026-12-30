@@ -38,9 +38,9 @@ pub(super) struct Wait {
     past: Vec<(Instant, Instant)>,
 }
 impl Wait {
-    fn end(&mut self) -> Option<Asked> {
+    fn end(&mut self, at: Instant) -> Option<Asked> {
         let asked = self.asked.take()?;
-        self.past.push((asked.since, Instant::now()));
+        self.past.push((asked.since, at));
         Some(asked)
     }
 }
@@ -103,13 +103,15 @@ impl Studio {
     }
     /// Record, pressed again, does not take up a wait that was given up.
     pub(super) fn drop_wait(&mut self) {
-        if self.tape.wait.end().is_some() && self.transport_status == TOLD {
+        if self.tape.wait.end(Instant::now()).is_some() && self.transport_status == TOLD {
             self.transport_status = "Stopped".into();
         }
     }
     /// A recording is wanted. Anything that hears a take begin has to start
     /// listening here, or it misses what is let go of before that.
     pub(super) fn begin_wait(&mut self, at_once: bool) -> Result<()> {
+        // Looking for free names can take a while on a slow disk.
+        let since = Instant::now();
         if self.dialog_open() {
             return Err(live::DIALOG.into());
         }
@@ -121,8 +123,7 @@ impl Studio {
         }
         self.quiet_auditions();
         self.end_playback("Stopped");
-        self.tape.wait.end();
-        let since = Instant::now();
+        self.tape.wait.end(since);
         // Step Input will not hear the keys go up that are down now.
         self.editing.steps.part(since);
         self.tape.wait.asked = Some(Asked {
@@ -191,7 +192,7 @@ impl Studio {
         let asked = self.check_wait();
         self.editing.steps.reach(played.iter().map(|m| m.at).max());
         let past = &self.tape.wait.past;
-        played.retain(|m| !past.iter().any(|(a, b)| (*a..=*b).contains(&m.at)));
+        played.retain(|m| !past.iter().any(|(a, b)| (*a..*b).contains(&m.at)));
         let any = asked.is_some() || !past.is_empty();
         let (first, mut rest): (Vec<_>, Vec<_>) = match asked {
             Some(asked) => played.into_iter().partition(|m| m.at >= asked.since),
@@ -227,7 +228,7 @@ impl Studio {
         if first.is_none() {
             return false;
         }
-        self.tape.wait.end();
+        self.tape.wait.end(Instant::now());
         if let Err(e) = self.begin_recording(asked.at_once, first) {
             self.tape.ready = false;
             self.transport_status = "Stopped".into();
