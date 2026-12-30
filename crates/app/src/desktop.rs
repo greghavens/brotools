@@ -712,6 +712,18 @@ impl Studio {
             return;
         }
         let old = self.mix_before.as_ref();
+        // Which takes are chosen goes back with their mutes.
+        let groups = held.iter().filter_map(|&i| Some(doc.tracks[i].take?.group));
+        let groups = groups.collect::<std::collections::BTreeSet<_>>();
+        for (track, old) in doc
+            .tracks
+            .iter_mut()
+            .zip(old.iter().flat_map(|d| &d.tracks))
+        {
+            if track.take.is_some_and(|t| groups.contains(&t.group)) {
+                (track.mute, track.props.chosen) = (old.mute, old.props.chosen);
+            }
+        }
         for &i in &held {
             let track = &mut doc.tracks[i];
             match old.and_then(|d| d.tracks.get(i)) {
