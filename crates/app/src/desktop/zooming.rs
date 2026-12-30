@@ -98,8 +98,8 @@ pub(super) enum Look {
 
 /// Where the mouse button came up in this frame, and what was held then.
 /// Both can have changed again before the window is drawn.
-fn released(i: &egui::InputState) -> Option<(egui::Pos2, Modifiers)> {
-    i.events.iter().rev().find_map(|e| match e {
+fn releases(i: &egui::InputState) -> impl DoubleEndedIterator<Item = (egui::Pos2, Modifiers)> + '_ {
+    i.events.iter().filter_map(|e| match e {
         egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
@@ -108,6 +108,9 @@ fn released(i: &egui::InputState) -> Option<(egui::Pos2, Modifiers)> {
         } => Some((*pos, *modifiers)),
         _ => None,
     })
+}
+fn released(i: &egui::InputState) -> Option<(egui::Pos2, Modifiers)> {
+    releases(i).next_back()
 }
 pub(super) fn clicked_with(ctx: &egui::Context) -> Modifiers {
     ctx.input(|i| released(i).map_or(i.modifiers, |r| r.1))
@@ -338,7 +341,7 @@ impl Studio {
             self.zooming.dragged = origin.map(|at| (self.sight(), at));
         }
         // The toolkit ends a drag on Escape as if the button had been let go.
-        if ends && press.ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if ends && tools::escaped(&press.ctx) {
             if let Some((was, _)) = self.zooming.dragged.take() {
                 self.zooming.tall = was.tall;
                 let time = !matches!(how, Look::Taller(_));
@@ -388,21 +391,45 @@ impl Studio {
                 self.look(Look::Preset(n));
             }
         }
-        let mut held = press.secondary_clicked();
-        if press.is_pointer_button_down_on() {
-            let since = ui.input(|i| i.pointer.press_start_time().map(|t| i.time - t));
-            held |= since.is_some_and(|t| t >= HOLD);
-            let rest = (HOLD - since.unwrap_or(0.)).max(0.02);
+        // Held long enough, a press opens the menu once. Escape may close it
+        // while the button is still down.
+        let opened = press.id.with("held open");
+        let mut open = press.secondary_clicked();
+        let held = tools::held_on(&press);
+        let was = ui.data(|d| d.get_temp(opened).unwrap_or(false));
+        // The first release ends the hold. A later one is of another press.
+        let let_go = ui.input(|i| releases(i).next()).filter(|_| was);
+        let mut from_hold = was && let_go.is_none();
+        if let Some(since) = held.filter(|_| !from_hold) {
+            // With Ctrl the press may be for moving the group.
+            let free = !self.toolbars.grip.keeps() && !ui.input(|i| i.modifiers.command);
+            if since >= HOLD && free && press.contains_pointer() {
+                (open, from_hold) = (true, true);
+            }
+            let rest = (HOLD - since).max(0.02);
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_secs_f64(rest));
         }
+        ui.data_mut(|d| match held {
+            Some(_) => d.insert_temp(opened, from_hold),
+            None => d.remove::<bool>(opened),
+        });
+        // Letting go over an entry chooses it, as a click there does.
         egui::Popup::menu(&press)
-            .open_memory(held.then_some(egui::SetOpenCommand::Bool(true)))
+            .open_memory(open.then_some(egui::SetOpenCommand::Bool(true)))
             .show(|ui| {
-                if ui.button("Recall Zoom Preset").clicked() {
+                let mut entry = |text| {
+                    let entry = ui.button(text);
+                    let over = let_go.is_some_and(|r| entry.interact_rect.contains(r.0));
+                    if over {
+                        ui.close();
+                    }
+                    entry.clicked() || over
+                };
+                if entry("Recall Zoom Preset") {
                     self.look(Look::Preset(n));
                 }
-                save |= ui.button("Save Zoom Preset").clicked();
+                save |= entry("Save Zoom Preset");
             });
         // An empty session has no scale to keep.
         if save && self.doc.is_some() && self.end > 0 {

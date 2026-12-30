@@ -52,6 +52,8 @@ marks![
     "plugin-target",
     "record",
     "record-destructive",
+    "quantize",
+    "quantize-settings",
     "record-enable",
     "record-loop",
     "record-quickpunch",

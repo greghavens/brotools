@@ -261,6 +261,110 @@ pub(super) fn held(i: &egui::InputState) -> bool {
     i.pointer.any_down() || i.pointer.any_released()
 }
 
+/// The pass in which Escape closed a menu beside a drag, and all that came in
+/// then, with the key.
+type Taken = (u64, std::sync::Arc<Vec<egui::Event>>);
+/// Where a window keeps that. Each window counts its own passes.
+fn mark(ctx: &egui::Context) -> egui::Id {
+    egui::Id::new(("escape beside a menu", ctx.viewport_id()))
+}
+/// Escape closes an open menu and does nothing else, in every window and
+/// dialog. The key is gone before anything there asks for it: by the time some
+/// do, the menu would have closed itself. Only what the mouse holds still
+/// hears of it, through `escaped`.
+pub(super) fn menus_first(ctx: &egui::Context) {
+    let close = |ctx: &egui::Context| {
+        if !egui::Popup::is_any_open(ctx) || !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            return;
+        }
+        if ctx.input(held) {
+            // The menu may hold it, and is drawn once more to hear of it.
+            let all = ctx.input(|i| i.events.clone());
+            let taken: Taken = (ctx.cumulative_pass_nr(), all.into());
+            // The key is found first: the closure holds the lock.
+            let mark = mark(ctx);
+            ctx.data_mut(|d| d.insert_temp(mark, taken));
+        } else {
+            egui::Popup::close_all(ctx);
+        }
+        let escape = |e: &egui::Event| {
+            matches!(
+                e,
+                egui::Event::Key {
+                    key: egui::Key::Escape,
+                    pressed: true,
+                    ..
+                }
+            )
+        };
+        ctx.input_mut(|i| i.events.retain(|e| !escape(e)));
+    };
+    ctx.on_begin_pass("menus first", std::sync::Arc::new(close));
+    let after = |ctx: &egui::Context| {
+        if beside(ctx) {
+            egui::Popup::close_all(ctx);
+            let mark = mark(ctx);
+            ctx.data_mut(|d| d.remove::<Taken>(mark));
+        }
+    };
+    ctx.on_end_pass("menus after", std::sync::Arc::new(after));
+}
+fn taken(ctx: &egui::Context) -> Option<Taken> {
+    let mark = mark(ctx);
+    let taken = ctx.data(|d| d.get_temp::<Taken>(mark));
+    taken.filter(|t| t.0 == ctx.cumulative_pass_nr())
+}
+/// Whether an open menu took Escape in this pass from what the mouse holds.
+fn beside(ctx: &egui::Context) -> bool {
+    taken(ctx).is_some()
+}
+/// What came in, for a drag that goes by the order: also an Escape that an open
+/// menu took.
+pub(super) fn drag_events(ctx: &egui::Context) -> Vec<egui::Event> {
+    match taken(ctx) {
+        Some((_, all)) => all.to_vec(),
+        None => ctx.input(|i| i.events.clone()),
+    }
+}
+/// Whether Escape gives up what the mouse holds. Drags ask this and not for
+/// the key, which an open menu takes.
+pub(super) fn escaped(ctx: &egui::Context) -> bool {
+    beside(ctx) || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+}
+
+/// How long the left button has been down since it was pressed on a control. egui itself forgets after 0.8 s
+/// what a press began on, unless the control can be dragged.
+pub(super) fn held_on(press: &egui::Response) -> Option<f64> {
+    let id = press.id.with("held since");
+    let (down, fresh, now) = press.ctx.input(|i| {
+        // The other buttons neither begin nor end it.
+        let fresh = i.events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    ..
+                }
+            )
+        });
+        (i.pointer.primary_down(), fresh, i.time)
+    });
+    let ours = down && fresh && press.is_pointer_button_down_on();
+    let pass = press.ctx.cumulative_pass_nr();
+    press.ctx.data_mut(|d| {
+        // A control that was away has missed what the button did meanwhile.
+        let kept = d.get_temp::<(f64, u64)>(id);
+        let kept = kept.filter(|k| down && !fresh && pass <= k.1 + 1);
+        let began = if ours { Some(now) } else { kept.map(|k| k.0) };
+        match began {
+            Some(began) => d.insert_temp(id, (began, pass)),
+            None => d.remove::<(f64, u64)>(id),
+        }
+        began.map(|began| now - began)
+    })
+}
+
 /// A drag in progress.
 #[derive(Clone, Debug)]
 pub(super) enum Drag {
@@ -416,6 +520,7 @@ pub(super) mod tests {
                 time: 0.,
                 _dir: dir,
             };
+            menus_first(&window.ctx);
             window.frame(vec![]);
             window.frame(vec![]);
             Ok(window)
@@ -665,6 +770,240 @@ pub(super) mod tests {
         window.studio.run(Action::ClearRange)?;
         assert_eq!(window.studio.end, 40_000);
         assert_eq!(window.studio.loopable(), None);
+        Ok(())
+    }
+    fn escape() -> Vec<egui::Event> {
+        vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }]
+    }
+    impl Window {
+        fn hit(&mut self, pos: Pos2, button: egui::PointerButton) {
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                self.frame(vec![egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: Default::default(),
+                }]);
+            }
+            self.frame(vec![]);
+        }
+        fn menu(&self) -> bool {
+            egui::Popup::is_any_open(&self.ctx)
+        }
+        /// Where the last such word is drawn.
+        fn word(&mut self, word: &str) -> Option<Pos2> {
+            fn find(shape: &egui::Shape, word: &str) -> Option<Pos2> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text() == word => Some(t.pos),
+                    egui::Shape::Vec(all) => all.iter().rev().find_map(|s| find(s, word)),
+                    _ => None,
+                }
+            }
+            let shapes = self.shapes(vec![]);
+            shapes.iter().rev().find_map(|s| find(s, word))
+        }
+        fn button(&mut self, pos: Pos2, pressed: bool) {
+            self.frame(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            }]);
+        }
+    }
+    #[test]
+    fn escape_closes_a_menu_and_keeps_the_range() -> Result<()> {
+        let mut window = Window::new()?;
+        window.drag(window.at(0.3, 0, 0.2), window.at(0.6, 0, 0.2));
+        let chosen = window.studio.span.clone();
+        assert!(chosen.is_some());
+        let name = pos2(40., tracks::Show::default().rulers() + 12.);
+        window.hit(name, egui::PointerButton::Secondary);
+        assert!(window.menu());
+        assert_eq!(window.studio.span, chosen);
+        window.frame(escape());
+        assert!(!window.menu());
+        assert_eq!(window.studio.span, chosen);
+        // The next one is for the range.
+        window.frame(escape());
+        assert!(window.studio.span.is_none());
+        Ok(())
+    }
+    #[test]
+    fn escape_belongs_to_a_drag_beside_an_open_menu() -> Result<()> {
+        for (from, to) in [(0.3, 0.6), (0.998, 0.75)] {
+            let mut window = Window::new()?;
+            let (before, steps) = (window.clips(0), window.studio.history.done());
+            let name = pos2(40., tracks::Show::default().rulers() + 12.);
+            window.hit(name, egui::PointerButton::Secondary);
+            assert!(window.menu());
+            let (from, to) = (window.at(from, 0, 0.7), window.at(to, 0, 0.7));
+            window.frame(vec![egui::Event::PointerMoved(from)]);
+            window.button(from, true);
+            window.frame(vec![egui::Event::PointerMoved(from.lerp(to, 0.5))]);
+            window.frame(vec![egui::Event::PointerMoved(to)]);
+            assert!(window.studio.drag.is_some() && window.menu());
+            window.frame(escape());
+            assert!(window.studio.drag.is_none());
+            window.button(to, false);
+            window.frame(vec![]);
+            assert_eq!(window.clips(0), before);
+            assert_eq!(window.studio.history.done(), steps);
+        }
+        Ok(())
+    }
+    #[test]
+    fn escape_gives_up_the_level_of_a_send() -> Result<()> {
+        let mut window = Window::new()?;
+        window.studio.rewire(mix::Wire::Bus(0))?;
+        window.frame(vec![]);
+        let before = window.studio.doc.clone();
+        let steps = window.studio.history.done();
+        let send = |w: &Window| w.studio.doc.as_ref().unwrap().tracks[0].routing.sends[0].gain;
+        let quiet = send(&window);
+        let level = format!("{} dB", mix::written(quiet));
+        for escapes in [true, false] {
+            // The names are 142 points wide, and each rack 75.
+            let cell = pos2(142. + 75. + 30., tracks::Show::default().rulers() + 10.);
+            window.hit(cell, egui::PointerButton::Primary);
+            assert!(window.menu());
+            let from = window.word(&level).unwrap() + vec2(-60., 6.);
+            window.frame(vec![egui::Event::PointerMoved(from)]);
+            window.button(from, true);
+            let to = from - vec2(25., 0.);
+            window.frame(vec![egui::Event::PointerMoved(to)]);
+            window.frame(vec![]);
+            if escapes {
+                window.frame(escape());
+            }
+            window.button(to, false);
+            window.frame(vec![]);
+            if !escapes {
+                assert!(send(&window) > quiet);
+                assert_eq!(window.studio.history.done(), steps + 1);
+                break;
+            }
+            assert!(!window.menu());
+            // Nor does it come back with the menu.
+            window.hit(cell, egui::PointerButton::Primary);
+            assert!(window.menu());
+            window.frame(vec![]);
+            assert_eq!(window.studio.doc, before);
+            assert_eq!(window.studio.history.done(), steps);
+            window.frame(escape());
+        }
+        Ok(())
+    }
+    #[test]
+    fn escape_in_one_window_is_none_in_another() {
+        let ctx = egui::Context::default();
+        menus_first(&ctx);
+        let id = egui::Id::new("menu");
+        let input = |viewport_id, events| egui::RawInput {
+            viewport_id,
+            viewports: [(viewport_id, Default::default())].into_iter().collect(),
+            events,
+            ..Default::default()
+        };
+        let other = || {
+            let mut seen = (0, false);
+            let from = input(egui::ViewportId::from_hash_of("other"), vec![]);
+            let _ = ctx.run(from, |ctx| {
+                seen = (ctx.cumulative_pass_nr(), escaped(ctx));
+            });
+            seen
+        };
+        // The other window is drawn within this one, as the app does it.
+        let show = |events: Vec<egui::Event>, both: bool| {
+            let mut seen = ((0, false), (0, false));
+            let _ = ctx.run(input(egui::ViewportId::ROOT, events), |ctx| {
+                let own = (ctx.cumulative_pass_nr(), escaped(ctx));
+                if both {
+                    seen.1 = other();
+                }
+                assert_eq!(escaped(ctx), own.1);
+                seen.0 = own;
+                let layer = egui::LayerId::background();
+                let popup = egui::Popup::new(id, ctx.clone(), Pos2::ZERO, layer);
+                popup.open_memory(None).show(|ui| ui.label("Entry"));
+            });
+            seen
+        };
+        show(vec![], false);
+        egui::Popup::open_id(&ctx, id);
+        show(vec![], false);
+        let pos = pos2(300., 300.);
+        let down = egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        };
+        let (own, _) = show(vec![egui::Event::PointerMoved(pos), down], false);
+        // Both come to a pass of the same number.
+        while other().0 < own.0 {}
+        egui::Popup::open_id(&ctx, id);
+        let (own, next) = show(escape(), true);
+        assert_eq!(own.0, next.0);
+        assert!(own.1);
+        assert!(!next.1);
+        let mark = mark(&ctx);
+        assert!(ctx.data(|d| d.get_temp::<Taken>(mark)).is_none());
+        let (own, next) = show(vec![], true);
+        assert!(!own.1 && !next.1);
+    }
+    #[test]
+    fn escape_closes_a_list_and_keeps_its_dialog() -> Result<()> {
+        let mut window = Window::new()?;
+        window.studio.choose([0, 1].into());
+        window.studio.group_act(groups::Act::New)?;
+        window.frame(vec![]);
+        let label = window.word("ID:").unwrap();
+        window.hit(label + vec2(60., 8.), egui::PointerButton::Primary);
+        assert!(window.menu());
+        window.frame(escape());
+        assert!(!window.menu());
+        assert!(window.studio.board.dialog.is_some());
+        window.frame(escape());
+        assert!(window.studio.board.dialog.is_none());
+        // Nor does the dialog go while a mouse button is held on the list, or
+        // comes up in the same pass.
+        for together in [false, true] {
+            window.studio.group_act(groups::Act::New)?;
+            window.frame(vec![]);
+            let list = window.word("ID:").unwrap() + vec2(60., 8.);
+            window.hit(list, egui::PointerButton::Primary);
+            assert!(window.menu());
+            let entry = list + vec2(0., 30.);
+            window.frame(vec![egui::Event::PointerMoved(entry)]);
+            window.button(entry, true);
+            let mut events = escape();
+            if together {
+                events.push(egui::Event::PointerButton {
+                    pos: entry,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                });
+            }
+            window.frame(events);
+            assert!(!window.menu());
+            assert!(window.studio.board.dialog.is_some());
+            if !together {
+                window.button(entry, false);
+            }
+            window.frame(vec![]);
+            assert!(window.studio.board.dialog.is_some());
+            window.frame(escape());
+            assert!(window.studio.board.dialog.is_none());
+        }
         Ok(())
     }
     #[test]

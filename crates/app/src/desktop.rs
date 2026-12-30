@@ -1,5 +1,6 @@
 //! Native editing surface. All document and filesystem work stays off the audio callback.
 mod arm;
+mod arrange;
 mod audiosuite;
 mod automation;
 mod beats;
@@ -45,6 +46,7 @@ mod plugins;
 mod preflight;
 mod presets;
 mod protools;
+mod quantize_bar;
 mod recovery;
 mod roll;
 mod rolls;
@@ -108,12 +110,14 @@ pub fn launch(path: Option<PathBuf>) -> Result<()> {
             style.visuals = egui::Visuals::dark();
             skin::dress(&mut style);
             cc.egui_ctx.set_style(style);
+            tools::menus_first(&cc.egui_ctx);
             let mut studio = Studio::default();
             studio.surfaces.load(&cc.egui_ctx);
             let surfaces = &studio.surfaces;
             let used = |name: &str| surfaces.user(name).is_some();
             studio.inputs.load(&cc.egui_ctx, used);
             studio.rack.shelf.load();
+            studio.toolbars.load();
             if let Some(p) = path {
                 studio.action(Action::Open(p));
             } else if recovery::available() {
@@ -272,6 +276,7 @@ struct Studio {
     solo: solo::Solo,
     arm: arm::Arm,
     floats: floats::Floats,
+    toolbars: arrange::Toolbars,
     palette: palette::Palette,
     setup: session_setup::Setup,
     scrolling: scrolling::Scrolling,
@@ -1800,7 +1805,7 @@ impl Studio {
             }
             // Only a range that is being drawn goes with its drag.
             let other = !matches!(self.drag, Some(tools::Drag::Select)) && ctx.input(tools::held);
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !other {
+            if tools::escaped(ctx) && !other {
                 self.picked();
                 self.span = None;
             }
@@ -1927,7 +1932,11 @@ impl Studio {
     }
     fn place_or_recover(&mut self, take: &record::Take) -> Result<()> {
         let result = if take.partial {
-            Err("interrupted capture".into())
+            let kept = clock(take.kept, take.rate);
+            let told = [take.cause.as_str(), &take.notices];
+            let told = told.into_iter().filter(|t| !t.is_empty());
+            let told = told.collect::<Vec<_>>().join(" · ");
+            Err(format!("cut short, {kept} kept: {told}").into())
         } else {
             self.place_take(take)
         };
@@ -2088,7 +2097,7 @@ impl Studio {
         let pointer_frame = |at| snap(frame(at));
         let mut action = None;
         // The toolkit ends a drag on Escape as if the button had been let go.
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if tools::escaped(ui.ctx()) {
             match self.drag {
                 Some(tools::Drag::Move { .. } | tools::Drag::Edge { .. }) => self.drag = None,
                 Some(tools::Drag::Roll(_, was)) => {
@@ -3652,10 +3661,14 @@ mod tests {
                 rate: 48000,
                 passes: None,
                 partial,
+                cause: String::from(if partial { "the disk was too slow" } else { "" }),
+                kept: 72000,
                 notices: "possible gap".into(),
             };
             let error = studio.place_or_recover(&take).unwrap_err().to_string();
             assert!(error.contains("take.wav") && error.contains("48000"));
+            let told = "cut short, 00:00:01.500 kept: the disk was too slow · possible gap";
+            assert_eq!(error.contains(told), partial, "{error}");
             assert_eq!(studio.doc.as_ref(), Some(&original));
             let recovery = wav.with_added_extension("recovery.brotools");
             let recovered = Session::load(&recovery)?;

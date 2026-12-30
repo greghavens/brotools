@@ -45,6 +45,7 @@ impl Rig {
             time: 0.,
             mods: Modifiers::NONE,
         };
+        tools::menus_first(&rig.ctx);
         rig.frame(vec![]);
         rig.frame(vec![]);
         rig
@@ -291,6 +292,22 @@ fn stalks_and_pencil_change_velocities() {
     assert_eq!(rig.steps(), 2);
 }
 #[test]
+fn escape_closes_a_menu_and_keeps_the_notes() {
+    let mut rig = Rig::new(&[note(60, 0, 240)]);
+    let place = rig.at(100, 60);
+    rig.click(place);
+    let chosen = rig.ed.hand.chosen.clone();
+    assert!(!chosen.is_empty());
+    rig.click(pos2(1118., 19.));
+    assert!(egui::Popup::is_any_open(&rig.ctx));
+    rig.key(Key::Escape, Modifiers::NONE);
+    assert!(!egui::Popup::is_any_open(&rig.ctx));
+    assert_eq!(rig.ed.hand.chosen, chosen);
+    // The next one is for the notes.
+    rig.key(Key::Escape, Modifiers::NONE);
+    assert!(rig.ed.hand.chosen.is_empty());
+}
+#[test]
 fn escape_gives_up_a_drawn_velocity() {
     let mut rig = Rig::new(&[note(60, 0, 480), note(64, 480, 480)]);
     rig.ed.kit = Kit::Pencil;
@@ -498,7 +515,7 @@ fn the_window_menu_opens_beside_its_button() {
     };
     let place = find(&shown, "Selection Display").expect("the menu is open");
     rig.click(place);
-    assert!(rig.ed.selection);
+    assert!(rig.studio.toolbars.midi.shows(Part::Selection));
     let place = find(&shown, "Track List").unwrap();
     rig.click(place);
     assert!(!rig.ed.list);
@@ -1888,4 +1905,86 @@ fn input_quantize_is_in_the_toolbar_at_every_size() {
         let ops = &rig.studio.editing.midi_ops;
         assert!(ops.open && ops.page == midi_ops::Page::Input, "{size}");
     }
+}
+
+#[test]
+fn a_group_of_the_toolbar_moves_in_every_window() {
+    let mut rig = Rig::new(&[note(60, 0, 960)]);
+    rig.click(rig.at(480, 60));
+    let chosen = rig.ed.hand.chosen.clone();
+    assert_eq!(chosen.len(), 1);
+    let order = |studio: &Studio| {
+        let places = places(&studio.toolbars.midi, 9000., true);
+        places.list.iter().map(|p| p.0).collect::<Vec<_>>()
+    };
+    // The solo button is in the first group, and the grid lies in the second row.
+    let solo = pos2(52., 19.);
+    rig.drag(solo, pos2(130., 19.));
+    assert_eq!(order(&rig.studio), [0, 1, 2, 3, 4, 6]);
+    rig.mods = Modifiers::COMMAND;
+    // Escape gives the move up, and leaves alone what is chosen.
+    rig.frame(vec![Event::PointerMoved(solo)]);
+    rig.button(solo, true);
+    rig.frame(vec![Event::PointerMoved(pos2(300., 19.))]);
+    rig.key(Key::Escape, Modifiers::COMMAND);
+    rig.button(pos2(300., 19.), false);
+    rig.frame(vec![]);
+    assert_eq!(order(&rig.studio), [0, 1, 2, 3, 4, 6]);
+    assert_eq!(rig.ed.hand.chosen, chosen);
+    rig.mods = Modifiers::COMMAND;
+    rig.drag(solo, pos2(150., 19.));
+    rig.mods = Modifiers::NONE;
+    assert_eq!(order(&rig.studio), [1, 0, 2, 3, 4, 6]);
+    assert!(!rig.studio.solo.any());
+    assert_eq!(rig.ed.hand.chosen, chosen);
+    // In its new place the button works.
+    rig.click(solo + vec2(46., 0.));
+    assert!(rig.studio.solo.any());
+    // Another window has the same order, and its menu does not undo the move.
+    rig.ed = Editor::new(7, 0);
+    rig.frame(vec![]);
+    rig.click(pos2(1130. - 12., 18.));
+    let shown = rig.frame(vec![]).shapes;
+    let entry = shown.iter().find_map(|s| match &s.shape {
+        egui::Shape::Text(t) if t.galley.text() == "Selection Display" => Some(t.pos),
+        _ => None,
+    });
+    rig.click(entry.expect("the menu is open") + vec2(4., 6.));
+    assert_eq!(order(&rig.studio), [1, 0, 2, 3, 4, 6, 7]);
+}
+#[test]
+fn quantize_controls_are_turned_on_in_the_menu() {
+    let mut rig = Rig::new(&[note(60, 30, 200), note(64, 1000, 200)]);
+    // The arrow, in the second row of a window this wide, and the gear.
+    let (now, page) = (pos2(20., 37. + 20.), pos2(303., 37. + 20.));
+    let shows = |rig: &Rig| rig.studio.toolbars.midi.shows(Part::Quantize);
+    assert!(!shows(&rig));
+    rig.click(rig.at(100, 60));
+    assert_eq!(rig.ed.hand.chosen.len(), 1);
+    rig.click(pos2(1130. - 12., 18.));
+    let shown = rig.frame(vec![]).shapes;
+    let entry = shown.iter().find_map(|s| match &s.shape {
+        egui::Shape::Text(t) if t.galley.text() == "Quantize Controls" => Some(t.pos),
+        _ => None,
+    });
+    rig.click(entry.expect("the menu is open") + vec2(4., 6.));
+    assert!(shows(&rig));
+    // The same button closes the menu.
+    rig.click(pos2(1130. - 12., 18.));
+    assert_eq!(rig.ed.hand.chosen.len(), 1);
+    rig.click(now);
+    assert!(rig.studio.editing.midi_ops.now);
+    // What the main window does with it.
+    rig.studio.note_turn(&mut rig.ed);
+    let ed = std::mem::replace(&mut rig.ed, Editor::new(99, 0));
+    rig.studio.editors.open.push(ed);
+    rig.studio.midi_ops_window(&rig.ctx.clone());
+    rig.ed = rig.studio.editors.open.pop().unwrap();
+    // Only the note that is chosen, in one step.
+    let begins: Vec<_> = rig.notes(0).iter().map(|n| n.1).collect();
+    assert_eq!(begins, [0, 1000]);
+    assert_eq!(rig.studio.history.done(), 1);
+    rig.click(page);
+    let ops = &rig.studio.editing.midi_ops;
+    assert!(ops.open && ops.page == midi_ops::Page::Quantize);
 }
