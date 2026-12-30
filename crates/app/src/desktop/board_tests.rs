@@ -332,6 +332,48 @@ fn grouped_controls_move_together_and_vcas_show_on_faders() -> Result<()> {
     Ok(())
 }
 #[test]
+fn sends_of_chosen_tracks_are_muted_and_come_back() -> Result<()> {
+    let mut w = Window::new()?;
+    let send = || brotools_engine::Send {
+        bus: "Verb".into(),
+        ..Default::default()
+    };
+    w.studio.arrange("", |d| {
+        d.tracks.push(Track::auxiliary("Verb".into()));
+        d.tracks[0].routing.sends = (0..7).map(|_| send()).collect();
+        d.tracks[1].routing.sends = vec![send()];
+        Ok(())
+    })?;
+    let mutes = |w: &Window| {
+        [0, 1].map(|i| {
+            let sends = doc(w).tracks[i].routing.sends.iter();
+            sends.map(|s| u8::from(s.mute)).collect::<Vec<_>>()
+        })
+    };
+    let (none, all) = ([vec![0; 7], vec![0]], [vec![1; 7], vec![1]]);
+    w.studio.choose(set([0, 1]));
+    // Some of them are open, so all are muted first.
+    act(&mut w, Do::MuteSends(Bank::Second));
+    assert_eq!(mutes(&w), [vec![0, 0, 0, 0, 0, 1, 1], vec![0]]);
+    w.frame(key(Key::Q, Modifiers::SHIFT));
+    assert_eq!(mutes(&w), all);
+    w.frame(key(Key::Num4, Modifiers::SHIFT));
+    assert_eq!(mutes(&w), [vec![0, 0, 0, 0, 0, 1, 1], vec![0]]);
+    w.frame(key(Key::Num5, Modifiers::SHIFT));
+    assert_eq!(mutes(&w), none);
+    // Each of them is one step.
+    undo(&mut w);
+    undo(&mut w);
+    assert_eq!(mutes(&w), all);
+    // Tracks that are not chosen keep theirs.
+    w.studio.choose(set([1]));
+    w.frame(key(Key::Q, Modifiers::SHIFT));
+    assert_eq!(mutes(&w), [vec![1; 7], vec![0]]);
+    w.studio.track_do(Do::MuteSends(Bank::Second));
+    assert!(w.studio.status.starts_with("Error"), "{}", w.studio.status);
+    Ok(())
+}
+#[test]
 fn soloed_folders_and_masters_are_heard_with_their_tracks() -> Result<()> {
     let mut w = Window::new()?;
     let folder = |d: &mut Session, _: &std::path::Path, _: &mut MediaPool| {
