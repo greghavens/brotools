@@ -838,8 +838,12 @@ impl Player {
         self.fresh = true;
     }
     /// Makes room to change over to other curves, which `turn_over` needs. Call
-    /// on the control thread.
+    /// on the control thread, and before it plays if monitoring is not enabled:
+    /// nobody has noted what was heard until then.
     pub fn expect_curves(&mut self) -> Result<()> {
+        if self.monitor.is_none() && self.clock > 0 {
+            return Err("other curves have to be expected before playback".into());
+        }
         if let Some(keys) = &mut self.keys {
             keys.expect_curves()?;
         }
@@ -940,12 +944,9 @@ impl Player {
         }
         true
     }
-    /// A strip that this changes still fades from an older change. While a pause
-    /// holds on to what is under way, so does the fade.
+    /// A strip that this changes still fades from an older change. A pause holds
+    /// on to that, and what clears all sound ends it.
     fn is_busy(&self, new: &automation::Turn) -> bool {
-        if !self.playing && !self.fed {
-            return false;
-        }
         let mut curves = self.curves.iter().zip(&new.curves).zip(&self.fades);
         let mut paths = new.paths.iter();
         curves.any(|((old, new), fade)| fade.was.is_some() && !Arc::ptr_eq(old, new))
@@ -1416,6 +1417,10 @@ impl Player {
         }
         if self.drained >= total {
             self.pause();
+            if live.is_empty() {
+                // The clock stands still from here on.
+                self.stop_fades();
+            }
         }
     }
     /// `from` is the place of these frames in what the inputs send.
