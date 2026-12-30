@@ -129,6 +129,7 @@ impl Session {
                 midi: midi.map(|m| m.bare(&track.name, keys)),
                 ..Track::auxiliary(track.name.clone())
             };
+            strip.props.mark = track.props.mark;
             strip.routing.frozen = track.frozen.is_some();
             if !reached.contains(&i) || strip.routing.frozen {
                 strip.inserts.clear();
@@ -157,7 +158,8 @@ impl Session {
         (bare, reached)
     }
     /// The tracks and buses that sound through the same plug-ins and go the same
-    /// way in both of what `stripped` returned. Levels and pans may differ.
+    /// way in both of what `stripped` returned. What controls reach may differ,
+    /// such as levels, pans and most of what plug-ins are set to.
     pub fn same_strips(&self, other: &Self) -> BTreeSet<usize> {
         if (self.sample_rate, self.tracks.len()) != (other.sample_rate, other.tracks.len()) {
             return BTreeSet::new();
@@ -169,8 +171,10 @@ impl Session {
             bare.collect::<Vec<_>>()
         };
         let same = |(a, b): (&Track, &Track)| {
-            a.name == b.name
-                && a.inserts == b.inserts
+            a.is(b)
+                && a.name == b.name
+                && a.inserts.len() == b.inserts.len()
+                && a.inserts.iter().zip(&b.inserts).all(|(a, b)| a.reaches(b))
                 && a.midi.as_ref().map(|m| m.patch) == b.midi.as_ref().map(|m| m.patch)
                 && pan(a.pan) == pan(b.pan)
                 && (a.routing.auxiliary, a.routing.frozen)
@@ -269,7 +273,8 @@ impl Strips {
     }
     /// Lets these tracks and buses go on from the strips of that `set`, which
     /// come right before, and returns those that can. They keep their faders and
-    /// plug-in controls, so whoever sets those sets what is heard at any time.
+    /// plug-in controls as they are, so whoever sets those from now on sets what
+    /// is heard at any time.
     /// Call it before anything else knows of these strips.
     pub fn keep(&mut self, strips: &BTreeSet<usize>, old: &Handle, set: u64) -> BTreeSet<usize> {
         let count = self.shut.len();
