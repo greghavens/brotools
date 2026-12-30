@@ -529,6 +529,9 @@ impl Project<'_> {
             None => placed,
         };
         for send in list(route, "sends") {
+            if send["mute"] == true {
+                continue;
+            }
             let pre = send["pre_fader"] == true;
             let into = match pan(send) {
                 Some((pan, center)) => {
