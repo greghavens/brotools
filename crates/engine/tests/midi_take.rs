@@ -1642,3 +1642,123 @@ fn a_pass_that_merges_can_replace_a_part() {
         assert_eq!(of(&doc), left);
     }
 }
+/// What a kind of controller has at a tick.
+fn value(doc: &Session, status: u8, number: Option<u8>, tick: u64) -> Option<u8> {
+    let events = &doc.tracks[0].midi.as_ref().unwrap().events;
+    let all = events.iter().take_while(|e| e.tick <= tick);
+    let own = |e: &&Event| e.status == status && number.is_none_or(|n| e.data[0] == n);
+    all.filter(own).last().and_then(|e| e.data.last().copied())
+}
+#[test]
+fn a_pedal_that_was_played_outlasts_a_part_that_is_replaced() {
+    let old: &[(u64, &[u8])] = &[
+        (100, &[0xb0, 7, 90]),
+        (100, &[0xc0, 5]),
+        (500, &[0xb0, 64, 127]),
+        (1500, &[0xb0, 7, 80]),
+        (1500, &[0xc0, 6]),
+        (3500, &[0xb0, 64, 0]),
+    ];
+    for how in [LATCH, NEXT] {
+        // It is replaced up to 2000, and all is played by then.
+        let mut doc = plain(old);
+        let mut take = round(0, 4000, &[(250, [0xb0, 64, 127]), (1000, [0xb0, 64, 0])]);
+        let part = 0..(2000 * T) as u64;
+        take.gone = vec![part];
+        doc.record_midi(0, &[take], how).unwrap();
+        let pedal = |tick| value(&doc, 0xb0, Some(64), tick);
+        assert_eq!(pedal(600), Some(127));
+        assert!(
+            [1000, 2000, 3000, 3499, 4000]
+                .iter()
+                .all(|&t| pedal(t) == Some(0))
+        );
+        // What nobody touched is back behind that part.
+        assert_eq!(value(&doc, 0xb0, Some(7), 2000), Some(80));
+        assert_eq!(value(&doc, 0xc0, None, 2000), Some(6));
+
+        // A program and a volume of the take count on.
+        let mut doc = plain(old);
+        let new = [(1200, [0xc0, 9, 0]), (1200, [0xb0, 7, 11])];
+        let mut take = round(0, 4000, &new);
+        let part = (1000 * T) as u64..(2000 * T) as u64;
+        take.gone = vec![part];
+        doc.record_midi(0, &[take], how).unwrap();
+        for tick in [1200, 2000, 3999] {
+            assert_eq!(value(&doc, 0xb0, Some(7), tick), Some(11));
+            assert_eq!(value(&doc, 0xc0, None, tick), Some(9));
+        }
+        // The pedal of the track was up in that part only.
+        assert_eq!(value(&doc, 0xb0, Some(64), 999), Some(127));
+        assert_eq!(value(&doc, 0xb0, Some(64), 1500), Some(0));
+        assert_eq!(value(&doc, 0xb0, Some(64), 2000), Some(127));
+        if how == LATCH {
+            assert_eq!(value(&doc, 0xc0, None, 4000), Some(6));
+            assert_eq!(value(&doc, 0xb0, Some(7), 4000), Some(80));
+        }
+    }
+}
+#[test]
+fn a_wheel_follows_the_rules_in_every_part_of_a_pass() {
+    let mut dice = 7u64;
+    let mut roll = |n: u64| {
+        dice ^= dice << 13;
+        dice ^= dice >> 7;
+        dice ^= dice << 17;
+        dice % n
+    };
+    for seed in 0..3000 {
+        let mut some = |most: u64, off: u64| {
+            let mut all = (0..roll(most))
+                .map(|_| roll(20) * 10 + off)
+                .collect::<Vec<_>>();
+            all.sort();
+            all.dedup();
+            all.into_iter()
+                .map(|t| (t, roll(4) as u8 * 30))
+                .collect::<Vec<_>>()
+        };
+        // Nothing comes at the tick of something else.
+        let (old, new) = (some(6, 3), some(5, 6));
+        let mut edges = some(5, 0).iter().map(|x| x.0).collect::<Vec<_>>();
+        edges.truncate(edges.len() / 2 * 2);
+        let gone = edges.chunks(2).map(|e| e[0]..e[1]).collect::<Vec<_>>();
+        let bytes = old
+            .iter()
+            .map(|x| (x.0, [0xb0, 1, x.1]))
+            .collect::<Vec<_>>();
+        let bytes = bytes.iter().map(|x| (x.0, &x.1[..])).collect::<Vec<_>>();
+        let start = plain(&bytes);
+        let played = new.iter().map(|x| (x.0 as i64, [0xb0, 1, x.1]));
+        let mut take = round(0, 200, &played.collect::<Vec<_>>());
+        take.gone = gone
+            .iter()
+            .map(|g| g.start * T as u64..g.end * T as u64)
+            .collect();
+        for how in [LATCH, NEXT] {
+            let mut doc = start.clone();
+            doc.record_midi(0, &[take.clone()], how).unwrap();
+            let last = |all: &[(u64, u8)], t: u64| all.iter().rfind(|x| x.0 <= t).map(|x| x.1);
+            let (mut now, was) = (0, |t| last(&old, t).unwrap_or(0));
+            for tick in 0..=203 {
+                let mine = last(&new, tick);
+                let inside = gone.iter().any(|g| g.contains(&tick));
+                if tick >= 200 {
+                    now = was(tick);
+                } else if let Some(mine) = mine.filter(|_| how == LATCH) {
+                    now = mine;
+                } else if let Some(x) = new.iter().find(|x| x.0 == tick) {
+                    now = x.1;
+                } else if gone.iter().any(|g| g.start == tick) {
+                    now = mine.unwrap_or(0);
+                } else if gone.iter().any(|g| g.end == tick) {
+                    now = mine.unwrap_or(was(tick));
+                } else if let Some(x) = old.iter().find(|x| x.0 == tick && !inside) {
+                    now = x.1;
+                }
+                let told = value(&doc, 0xb0, Some(1), tick).unwrap_or(0);
+                assert_eq!(told, now, "{seed} {how:?} {tick} {old:?} {new:?} {gone:?}");
+            }
+        }
+    }
+}
