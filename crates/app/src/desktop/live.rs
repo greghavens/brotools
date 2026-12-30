@@ -17,6 +17,7 @@ const COLUMNS: u32 = 20;
 pub(super) const FULL: &str = "a pass holds 200 punches. Stop to go on";
 /// Milliseconds of the crossfade beside each end of a punch.
 const FADE: u64 = 10;
+pub(super) type Place = (u64, Option<Range<u64>>, bool);
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(super) enum Mode {
@@ -783,7 +784,7 @@ impl Studio {
             false => self.begin_recording(at_once, None),
         }
     }
-    /// `first` was played at that time and began it.
+    /// What was played from `first` on began it.
     pub(super) fn begin_recording(&mut self, at_once: bool, first: Option<Instant>) -> Result<()> {
         self.tape.wait.first = first;
         self.take(at_once)?;
@@ -799,12 +800,19 @@ impl Studio {
         let round = alone && self.tape.mode == Mode::Normal;
         self.cycle.active().filter(|_| round)
     }
-    /// Where a take begins now, and the range it covers if one is selected.
-    pub(super) fn place(&self) -> (u64, Option<std::ops::Range<u64>>) {
+    /// Where a take begins now, the range it covers if one is selected, and
+    /// whether it goes over that again and again.
+    pub(super) fn place(&self) -> Place {
         let range = self.span.as_ref().map(tools::Span::range);
         let range = range.filter(|r| !r.is_empty() && !self.tape.mode.punches());
-        let range = range.or_else(|| self.goes_round());
-        (range.as_ref().map_or(self.cursor, |r| r.start), range)
+        let round = self.goes_round();
+        let looped = self.tape.mode == Mode::Loop || round.is_some();
+        let range = range.or(round);
+        (
+            range.as_ref().map_or(self.cursor, |r| r.start),
+            range,
+            looped,
+        )
     }
     /// Starts a take. One for punches is recorded into the session `at_once`,
     /// or once the Record button is pressed.
@@ -821,18 +829,17 @@ impl Studio {
         self.commit_pending_mix();
         let doc = self.doc.clone().ok_or("open a session")?;
         let quick = self.tape.mode.punches();
-        let (mut start, range) = self.place();
+        let (mut start, range, looped) = self.place();
         let second = u64::from(doc.sample_rate);
         if self.tape.mode == Mode::Loop && range.as_ref().is_none_or(|r| r.end - r.start < second) {
             return Err("select at least one second to loop record".into());
         }
         let armed = self.armed(&doc)?;
-        let cycle = self.goes_round().is_some();
+        let cycle = looped && self.tape.mode != Mode::Loop;
         let short = |r: &Range<u64>| r.end - r.start < second / 10;
         if cycle && range.as_ref().is_some_and(short) {
             return Err("a loop to record in lasts at least a tenth of a second".into());
         }
-        let looped = self.tape.mode == Mode::Loop || cycle;
         let [before, after] = self.rolls.active();
         // Whoever has begun to play is not kept waiting.
         let waited = played.is_some();
