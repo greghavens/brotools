@@ -1681,8 +1681,9 @@ fn a_bus_that_live_inputs_play_changes_without_a_jump_after_the_end() -> Result<
     bus.pan_points = pinned(-1.).into();
     doc.tracks.push(bus);
     doc.tracks[0].mute = true;
-    let mut feed = crate::routing::Feed::new(2, &BTreeSet::from([1]), 60);
-    feed.part(1, 0, 60).unwrap().fill([0.5; 2]);
+    let mut feed = crate::routing::Feed::new(&doc.tracks, &BTreeSet::from([1]), 60);
+    let bus = crate::routing::Address::Track(1);
+    feed.part(bus, 0, 60).unwrap().fill([0.5; 2]);
     let full = 0.5;
     for (left, gain) in [(1., 1.), (-1., 0.25)] {
         let mut player = doc.metered(&path, &mut MediaPool::default())?;

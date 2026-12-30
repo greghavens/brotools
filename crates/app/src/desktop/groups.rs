@@ -23,8 +23,9 @@ pub(super) fn shown(doc: &Session, i: usize) -> Cow<'_, Track> {
 /// The strips as they play: under their VCA masters, folders and solos.
 pub(super) fn levels(doc: &Session, solo: &solo::Solo) -> Result<Vec<Track>> {
     let mut heard = doc.heard()?.into_owned().tracks;
-    for (i, track) in heard.iter_mut().enumerate() {
-        track.mute |= solo.hides(i, &doc.tracks[i]);
+    // Behind them come outputs, which no solo hides.
+    for (i, (track, own)) in heard.iter_mut().zip(&doc.tracks).enumerate() {
+        track.mute |= solo.hides(i, own);
     }
     Ok(heard)
 }

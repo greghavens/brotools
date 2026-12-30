@@ -531,6 +531,7 @@ fn import_text(info: &Path, media: &Path, destination: &Path) -> Result<Session>
         split_stereo: false,
         bar_offset: 0,
         container: Default::default(),
+        outputs: vec![],
         version: 1,
         locations: report.markers.clone(),
         minimum_frames: None,

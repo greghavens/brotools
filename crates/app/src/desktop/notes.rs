@@ -12,6 +12,7 @@ impl Studio {
             split_stereo: false,
             bar_offset: 0,
             container: Default::default(),
+            outputs: vec![],
             version: 1,
             locations: vec![],
             minimum_frames: None,

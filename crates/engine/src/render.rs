@@ -307,6 +307,8 @@ impl Session {
     /// master and nothing playing that does not reach it.
     fn alone(&self, job: &Job) -> Result<Self> {
         let mut doc = self.heard()?.into_owned();
+        // What a track prints does not depend on where it goes.
+        doc.tracks.truncate(self.tracks.len());
         let own = &self.tracks[job.track];
         // The strip as it is rendered, with its fader and its mute or without.
         let mut line = own.clone();
@@ -406,6 +408,8 @@ impl Session {
         let mut nowhere = Track::auxiliary(nowhere);
         nowhere.mute = true;
         doc.tracks.push(nowhere);
+        // Nothing goes there any more, so their names are free.
+        doc.outputs.clear();
         Ok(doc)
     }
     /// Where the clips of one track play, its notes counting as one clip.
@@ -897,6 +901,7 @@ mod tests {
             split_stereo: false,
             bar_offset: 0,
             container: Default::default(),
+            outputs: vec![],
         };
         // One by itself, the other through its folder.
         doc.set_active(&BTreeSet::from([1]), false)?;

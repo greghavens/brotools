@@ -400,7 +400,7 @@ fn a_dialog_ends_the_ride_and_finds_all_of_it() -> Result<()> {
         pull(&mut room, 0, 0.5);
         release(&mut room);
         room.step(10);
-        room.studio.open_routes();
+        room.studio.open_routes(routes::Page::Bus);
         let draft = doc(&room).clone();
         let to = room.studio.cursor;
         room.step(20);
@@ -1349,7 +1349,7 @@ fn a_turn_behind_a_dialog_ends_no_later_ride() -> Result<()> {
     room.studio.cursor = range.start;
     room.play()?;
     room.step(4);
-    room.studio.open_routes();
+    room.studio.open_routes(routes::Page::Bus);
     // Once round, and a little further.
     room.step(130);
     room.studio.routes = None;
@@ -2009,7 +2009,7 @@ fn a_dialog_before_anything_plays_keeps_the_early_move() -> Result<()> {
     nudge(&mut room, 0, 0.5);
     let found = doc(&room).clone();
     assert_eq!([0, 1].map(|i| found.tracks[i].gain), [0.5; 2]);
-    room.studio.open_routes();
+    room.studio.open_routes(routes::Page::Bus);
     room.step(10);
     // It has the session as it was when it came up.
     assert_eq!(doc(&room), &found);
@@ -2923,5 +2923,42 @@ fn a_solo_leaves_early_sends_of_others_from_the_first_block_on() -> Result<()> {
     room.press(1, arm::Press::Input);
     assert!(room.studio.replaced(1));
     assert_ne!(levels(&room)?[1].routing, doc(&room).tracks[1].routing);
+    Ok(())
+}
+#[test]
+fn outputs_beside_the_master_take_part_in_playback() -> Result<()> {
+    let mut room = Room::new()?;
+    change(&mut room, |doc| {
+        let output = |name: &str, first| brotools_engine::HardwareOutput {
+            name: name.into(),
+            first,
+            stereo: true,
+        };
+        doc.outputs = vec![output("Cans", 2), output("Desk", 4)];
+        doc.tracks[0].routing.output = Some("Desk".into());
+        doc.tracks[1].routing.sends = vec![brotools_engine::Send {
+            bus: "Cans".into(),
+            gain: 1.,
+            pre_fader: true,
+            ..Default::default()
+        }];
+    })?;
+    let count = doc(&room).tracks.len();
+    for press in [solo::Press::Toggle, solo::Press::Safe] {
+        room.studio.answer(1, tracks::Ask::Solo(press));
+        room.play()?;
+        room.step(3);
+        let levels = room.studio.levels(doc(&room))?;
+        assert_eq!(levels.len(), count + 2);
+        assert!(levels[count..].iter().all(|t| !t.mute && t.gain == 1.));
+        // Faders and mutes are followed without a stop.
+        let mut next = doc(&room).tracks[1].clone();
+        (next.gain, next.mute) = (0.5, !next.mute);
+        room.studio.answer(1, tracks::Ask::Mix(Box::new(next)));
+        room.step(3);
+        assert!(room.studio.playback.is_some(), "{}", room.studio.status);
+        room.studio.run(Action::Stop)?;
+        room.step(2);
+    }
     Ok(())
 }
