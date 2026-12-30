@@ -223,9 +223,16 @@ fn a_location_is_recalled_by_its_number() -> Result<()> {
         let told = "There is no memory location 7";
         assert_eq!(desk.room.studio.status, told);
         assert_eq!(desk.room.studio.cursor, 4_000);
-        // More digits than any number has.
-        desk.press(&whole("999999999999999"));
-        assert!(desk.room.studio.status.starts_with("There is no memory"));
+        // More digits than any number has, and some that begin like one.
+        for long in ["999999999999999", "00000000012", "42949672970"] {
+            desk.room.studio.cursor = 4_000;
+            desk.press(&whole(long));
+            let found = long == "00000000012";
+            let at = if found { 20_000 } else { 4_000 };
+            assert_eq!(desk.room.studio.cursor, at, "{long}");
+            let told = desk.room.studio.status.starts_with("There is no memory");
+            assert!(found || told, "{long}");
+        }
         // None of the digits did anything else.
         let studio = &desk.room.studio;
         assert!(!studio.click.on && studio.playback.is_none());
@@ -378,13 +385,13 @@ fn a_field_keeps_what_is_typed_and_its_enter() {
     assert_eq!(pass(false, vec![key('5')]), 1);
     assert_eq!(typed, "4.2");
 }
-/// Every window but the main one gets this key.
-fn press_in_windows(event: Option<egui::Event>) {
+/// Every window but the main one gets these.
+pub(in crate::desktop) fn press_in_windows(events: Vec<egui::Event>) {
     egui::Context::set_immediate_viewport_renderer(move |ctx, window| {
         let id = window.ids.this;
         let mut input = egui::RawInput {
             viewport_id: id,
-            events: event.clone().into_iter().collect(),
+            events: events.clone(),
             ..Default::default()
         };
         input.viewports.insert(id, Default::default());
@@ -415,11 +422,11 @@ fn the_keypad_works_in_every_window() -> Result<()> {
                 studio.open_audiosuite(trim.ok_or("no trim")?);
             }
         }
-        press_in_windows(None);
+        press_in_windows(vec![]);
         desk.frame(vec![]);
         let ctx = desk.ctx.clone();
         let one = |desk: &mut Desk, name| {
-            press_in_windows(Some(key(name)));
+            press_in_windows(vec![key(name)]);
             desk.time += 0.1;
             let input = egui::RawInput {
                 time: Some(desk.time),
@@ -433,7 +440,7 @@ fn the_keypad_works_in_every_window() -> Result<()> {
             if let egui::Event::Key { pressed, .. } = &mut up {
                 *pressed = false;
             }
-            press_in_windows(Some(up));
+            press_in_windows(vec![up]);
             desk.frame(vec![]);
         };
         one(&mut desk, '7');
@@ -445,7 +452,126 @@ fn the_keypad_works_in_every_window() -> Result<()> {
         one(&mut desk, 'E');
         assert_eq!(desk.locations(), 1, "{own}");
         assert_eq!(desk.room.studio.cursor, 12_000, "{own}");
-        press_in_windows(None);
+        press_in_windows(vec![]);
+    }
+    Ok(())
+}
+
+#[test]
+fn no_number_records_behind_a_dialog() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.locate();
+    desk.room.press(2, arm::Press::Record);
+    desk.room.studio.open_locations();
+    let before = desk.room.studio.cursor;
+    let refused = format!("Error · {}", live::DIALOG);
+    for whole in [".3.", ".0.", ".12."] {
+        desk.room.studio.status.clear();
+        desk.press(&whole[..2]);
+        assert_ne!(desk.room.studio.status, refused, "{whole}");
+        desk.press(&whole[2..]);
+        assert_eq!(desk.room.studio.status, refused, "{whole}");
+        assert_eq!(desk.room.studio.cursor, before);
+    }
+    Ok(())
+}
+#[test]
+fn a_key_that_comes_with_the_answer_to_a_dialog_records_nothing() -> Result<()> {
+    for name in ['3', '0', 'E'] {
+        let mut desk = Desk::new()?;
+        desk.ctx.set_embed_viewports(false);
+        let studio = &mut desk.room.studio;
+        let doc = studio.doc.as_mut().unwrap();
+        doc.tracks[0]
+            .inserts
+            .push(brotools_engine::plugins::Insert::new("eq7"));
+        studio.arm(2, arm::Press::Record(arm::Reach::One));
+        studio.keypad.choices.apart = name == 'E';
+        studio.rack.pretend_deletion();
+        press_in_windows(vec![]);
+        desk.frame(vec![]);
+        desk.frame(vec![]);
+        assert!(desk.room.studio.rack.asks(), "{name}");
+        desk.room.studio.tape.ready = name != '3';
+        press_in_windows(vec![event(Key::Escape, Key::Escape, false), key(name)]);
+        desk.frame(vec![]);
+        press_in_windows(vec![]);
+        let studio = &desk.room.studio;
+        assert!(!studio.rack.asks(), "{name}");
+        assert!(studio.tape.live.is_none() && studio.playback.is_none());
+        if name != 'E' {
+            assert_eq!(studio.status, format!("Error · {}", live::DIALOG));
+        }
+    }
+    Ok(())
+}
+/// Of the main window, or one of its own.
+pub(in crate::desktop) fn has_focus(ctx: &egui::Context, window: egui::ViewportId) -> bool {
+    let id = egui::Id::new("focus as the pass began").with(window);
+    ctx.data(|d| d.get_temp::<Focus>(id))
+        .is_some_and(|f| f.on.is_some())
+}
+#[test]
+fn a_button_with_the_focus_keeps_only_enter() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.frame(vec![event(Key::Tab, Key::Tab, false)]);
+    desk.frame(vec![]);
+    desk.frame(vec![]);
+    assert!(has_focus(&desk.ctx, egui::ViewportId::ROOT));
+    desk.press("7");
+    assert!(desk.room.studio.click.on);
+    desk.press("0");
+    assert!(desk.plays());
+    desk.press("0");
+    assert!(!desk.plays() && desk.locations() == 0);
+    let asked = |ctx: &egui::Context| {
+        let on = ctx.memory(|m| m.focused());
+        let before = Focus { on, field: false };
+        // One that got it just now may be a field, which has not been drawn.
+        assert!(!focus(ctx, before).field);
+        assert!(focus(ctx, Focus::default()).field);
+        claim(ctx);
+        ctx.data(|d| d.get_temp::<Vec<Pad>>(pressed_id())).is_none()
+    };
+    let input = egui::RawInput {
+        events: vec![key('E')],
+        ..Default::default()
+    };
+    let _ = desk.ctx.run(input, |ctx| assert!(asked(ctx)));
+    Ok(())
+}
+#[test]
+fn a_key_of_the_keypad_is_no_part_of_a_name() -> Result<()> {
+    for (name, text) in [('7', "7"), ('.', "."), ('.', ",")] {
+        let mut desk = Desk::new()?;
+        let studio = &mut desk.room.studio;
+        studio.board.focus = super::focus::Focus::Clips;
+        let clip = &mut studio.doc.as_mut().unwrap().tracks[0].clips[0];
+        clip.props.name = Some(format!("{text} vocals"));
+        (studio.selection, studio.span) = (None, None);
+        let typed = vec![key(name), egui::Event::Text(text.into())];
+        // The key comes up later, so that the text follows it at once.
+        desk.time += 0.1;
+        let input = egui::RawInput {
+            time: Some(desk.time),
+            events: typed,
+            ..Default::default()
+        };
+        let mut own = eframe::Frame::_new_kittest();
+        let studio = &mut desk.room.studio;
+        let _ = desk
+            .ctx
+            .run(input, |ctx| eframe::App::update(studio, ctx, &mut own));
+        assert_eq!(studio.click.on, name == '7');
+        assert!(studio.selection.is_none() && studio.cursor == 12_000);
+        assert!(studio.board.typed.0.is_empty(), "{name}");
+        // What is really typed still finds it.
+        let row = vec![
+            event(Key::Num7, Key::Num7, false),
+            egui::Event::Text(text.into()),
+        ];
+        desk.frame(row);
+        assert!(!desk.room.studio.board.typed.0.is_empty());
     }
     Ok(())
 }
