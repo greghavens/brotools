@@ -43,6 +43,10 @@ impl Inputs {
     pub fn on(&self) -> &[String] {
         &self.on
     }
+    #[cfg(test)]
+    pub fn pretend(&mut self, on: &str) {
+        self.on = vec![on.into()];
+    }
     pub fn is_open(&self) -> bool {
         self.panel.is_some()
     }
