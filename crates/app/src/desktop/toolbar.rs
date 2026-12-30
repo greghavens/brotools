@@ -484,20 +484,12 @@ impl Studio {
             "Nudge",
         );
         let value = self.nudge_value();
-        let art = match value {
-            nudge::Value::Note(part, feel) => icons::note(
-                part,
-                feel == nudge::Feel::Dotted,
-                feel == nudge::Feel::Triplet,
-            ),
-            _ => None,
-        };
         let place = at(o, row, 54., 14., 98.);
         let press = ui.interact(place, ui.id().with("nudge value"), egui::Sense::click());
         press.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, "Nudge value")
         });
-        if let Some(art) = art {
+        if let Some(art) = value.art() {
             icons::mark(ui, at(o, row, 54., 14., 14.), art, NUMBER);
         }
         text(
