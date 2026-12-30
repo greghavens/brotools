@@ -5161,6 +5161,32 @@ fn a_take_after_a_pause_begins_where_that_was() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_selection_comes_before_a_pause_in_it() -> Result<()> {
+    for waited in [false, true] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        desk.studio.span = Some(tools::Span::over(1..=1, &(4000..12_000)));
+        desk.studio.cursor = 4000;
+        desk.rig = Rig::new(4, RATE, 256);
+        desk.studio.run(Action::Play)?;
+        desk.step(10);
+        desk.studio.run(Action::Pause)?;
+        assert!(desk.studio.paused && desk.studio.cursor > 5000);
+        if waited {
+            waits(&mut desk, Mode::Normal)?;
+            let note = [played(&[0x90, 60, 80])];
+            assert!(desk.studio.follow_wait(&desk.ctx, &note));
+        } else {
+            desk.record()?;
+        }
+        desk.land();
+        let clip = &desk.clips(1)[0];
+        assert_eq!((clip.start, clip.frames), (4000, 8000), "{waited}");
+        assert_eq!(desk.studio.cursor, 4000);
+    }
+    Ok(())
+}
+#[test]
 fn a_take_that_cannot_begin_leaves_the_cursor_where_the_pause_was() -> Result<()> {
     let mut desk = Desk::new()?;
     let there = halted(&mut desk)?;
@@ -5192,5 +5218,13 @@ fn home_ends_a_take_and_a_wait() -> Result<()> {
     desk.studio.run(Action::Home)?;
     desk.land();
     assert_eq!(desk.clips(1).len(), 1);
+    assert_eq!(desk.studio.cursor, 0);
+    desk.studio.preferences.follows = true;
+    desk.studio.cursor = 24_000;
+    desk.record()?;
+    desk.step(30);
+    desk.studio.run(Action::Home)?;
+    desk.land();
+    assert_eq!(desk.studio.cursor, 0);
     Ok(())
 }
