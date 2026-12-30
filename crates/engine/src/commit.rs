@@ -75,13 +75,7 @@ impl Track {
                 still.gain = 1.;
             }
         }
-        let mono = self.pan.is_some_and(|p| p.right.is_none());
-        track.keep_sends(|send| {
-            // Their place ahead of the fader, or beside the pan, is gone.
-            let moved =
-                options.volume && send.pre_fader || options.pan && mono && send.pan.is_some();
-            options.sends && !moved
-        });
+        track.keep_sends(|send| options.takes_along(self, send));
         if options.pan {
             (track.balance, track.pan_points) = (0., Default::default());
             track.pan = self.pan.map(|p| Pan {
@@ -94,6 +88,16 @@ impl Track {
             }
         }
         track
+    }
+}
+
+impl Commit {
+    /// The new track gets this send of its source.
+    fn takes_along(&self, source: &Track, send: &Send) -> bool {
+        let mono = source.pan.is_some_and(|p| p.right.is_none());
+        // Their place ahead of the fader, or beside the pan, is gone.
+        let moved = self.volume && send.pre_fader || self.pan && mono && send.pan.is_some();
+        self.sends && !moved
     }
 }
 
@@ -199,7 +203,15 @@ impl Session {
                 doc.set_hidden(old, true)?;
             }
             Source::Inactive => doc.set_active(old, false)?,
-            Source::Mute => old.iter().for_each(|&i| doc.tracks[i].mute = true),
+            Source::Mute => {
+                for &i in old {
+                    doc.tracks[i].mute = true;
+                    // A mute leaves sends ahead of the fader open. Those that the
+                    // new track has would sound twice.
+                    let goes = |s: &Send| options.takes_along(&self.tracks[i], s);
+                    doc.tracks[i].keep_sends(|s| !(s.pre_fader && goes(s)));
+                }
+            }
             Source::Delete => {
                 // Finds them again wherever they end up.
                 doc.mark_tracks();
