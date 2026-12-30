@@ -2936,7 +2936,10 @@ fn a_lane_shows_moves_as_they_are_written() -> Result<()> {
     room.step(20);
     let trace = |room: &Room| {
         let doc = room.studio.doc.as_ref().unwrap();
-        room.studio.riding.trace(doc, 0, What::Volume).unwrap()
+        room.studio
+            .riding
+            .trace(doc, 0, What::Volume, &Sums::default())
+            .unwrap()
     };
     let part = trace(&room).at(from + 2_000);
     assert!((part - mix::throw(0.25)).abs() < 0.01, "{part}");
@@ -2983,5 +2986,71 @@ fn outputs_beside_the_master_take_part_in_playback() -> Result<()> {
         room.studio.run(Action::Stop)?;
         room.step(2);
     }
+    Ok(())
+}
+#[test]
+fn the_ends_of_a_curve_are_found_without_a_look_at_all_of_it() -> Result<()> {
+    let mut seed = 7_u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 16) as f32 / 65_536.
+    };
+    let point = |frame| PanPoint {
+        frame,
+        left: next() * 2. - 1.,
+        right: Some(1.),
+        step: false,
+    };
+    let points = (0..9_000).map(point).collect::<Arc<[_]>>();
+    let pan = Pan {
+        left: 0.,
+        right: Some(1.),
+        center: -3.,
+    };
+    let line = |side| Line::Pan(side, (pan, points.clone()));
+    let left = line(PanSide::Left);
+    let sums = Sums::default();
+    let sum = sums.of(&left);
+    for (a, b) in [
+        (0, 9_000),
+        (0, 1),
+        (15, 17),
+        (16, 32),
+        (255, 4_097),
+        (1_000, 8_999),
+        (8_990, 9_000),
+    ] {
+        let all = points[a..b].iter().map(|p| p.left);
+        let ends = [all.clone().fold(2., f32::min), all.fold(-2., f32::max)];
+        let found = sum.over(&left, PanSide::Left, a..b);
+        assert!(found.iter().all(|n| (a..b).contains(n)));
+        assert_eq!(found.map(|n| points[n].left), ends, "{a}..{b}");
+    }
+    // Both sides have the same one, for as long as the points are the same.
+    let right = line(PanSide::Right);
+    assert!(Rc::ptr_eq(&sum, &sums.of(&right)));
+    assert!(left.moves(&sum, None) && !right.moves(&sum, None));
+    let other = Line::Volume((
+        1.,
+        vec![brotools_engine::GainPoint {
+            frame: 0,
+            gain: 1.,
+            step: false,
+        }]
+        .into(),
+    ));
+    assert!(!Rc::ptr_eq(&sum, &sums.of(&other)));
+    // It keeps no points that everything else has let go of.
+    drop((left, right, points));
+    sums.of(&Line::Volume((
+        1.,
+        vec![brotools_engine::GainPoint {
+            frame: 0,
+            gain: 1.,
+            step: false,
+        }]
+        .into(),
+    )));
+    assert_eq!(sums.0.borrow().len(), 2);
     Ok(())
 }
