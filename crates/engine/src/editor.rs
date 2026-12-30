@@ -6,7 +6,7 @@ use std::{
 
 /// One publication per stereo pair, no lock or pointer exchange.
 #[derive(Clone)]
-pub struct Mixer(Arc<[Strip]>);
+pub struct Mixer(Arc<[Strip]>, Arc<[Tap]>);
 struct Strip {
     /// Prepared with a pan of its own. The graph is built for one or the other.
     placed: bool,
@@ -23,6 +23,31 @@ struct Strip {
     /// The mark that is heard, and the frame and turn of the loop since when.
     /// There are two, so that one of them is whole at any time.
     taken: [[[AtomicU64; 3]; HEARD]; 2],
+    /// Its first send among those of all strips, and how many it has.
+    sends: (usize, usize),
+}
+/// The level of a send and where it goes.
+struct Tap {
+    /// Prepared with a place of its own, and ahead of the fader.
+    placed: bool,
+    pre: bool,
+    level: AtomicU64,
+    places: [AtomicU64; 2],
+}
+impl Tap {
+    fn fits(&self, send: &Send) -> bool {
+        (self.placed, self.pre) == (send.pan.is_some(), send.pre_fader)
+    }
+    fn set(&self, send: &Send) {
+        let spread = send.pan.map_or(pan::THROUGH, Pan::spread);
+        for (place, pair) in self.places.iter().zip(spread) {
+            place.store(pack(pair), Relaxed);
+        }
+        // Anything else is refused when a session is prepared.
+        let fine = (0.0..=automation::MAX_GAIN).contains(&send.gain);
+        let level = if fine { send.gain } else { 0. };
+        self.level.store(pack([level; 2]), Relaxed);
+    }
 }
 /// Outside the finite coefficient domain. A zero fader still feeds pre sends.
 const MUTED: u64 = u64::MAX;
@@ -38,7 +63,14 @@ fn unpack(pair: u64) -> Frame {
 impl Mixer {
     pub(super) fn new(tracks: &[Track]) -> Self {
         let asleep = crate::takes::asleep(tracks);
+        let mut count = 0;
+        let mut sends = |t: &Track| {
+            let first = count;
+            count += t.routing.sends.len();
+            (first, t.routing.sends.len())
+        };
         let strip = |(t, asleep): (&Track, bool)| Strip {
+            sends: sends(t),
             placed: t.pan.is_some(),
             asleep,
             level: Default::default(),
@@ -47,7 +79,17 @@ impl Mixer {
             mark: Default::default(),
             taken: Default::default(),
         };
-        let m = Self(tracks.iter().zip(asleep).map(strip).collect());
+        let taps = tracks.iter().flat_map(|t| &t.routing.sends);
+        let taps = taps.map(|send| Tap {
+            placed: send.pan.is_some(),
+            pre: send.pre_fader,
+            level: Default::default(),
+            places: Default::default(),
+        });
+        let m = Self(
+            tracks.iter().zip(asleep).map(strip).collect(),
+            taps.collect(),
+        );
         for (i, t) in tracks.iter().enumerate() {
             m.set(i, t);
         }
@@ -58,7 +100,31 @@ impl Mixer {
     /// session then has to be prepared again.
     pub fn fits(&self, i: usize, t: &Track) -> bool {
         let strip = self.0.get(i);
-        strip.is_some_and(|s| s.placed == t.pan.is_some() && (t.mute || !s.asleep))
+        strip.is_some_and(|s| {
+            let sends = &t.routing.sends;
+            s.placed == t.pan.is_some()
+                && (t.mute || !s.asleep)
+                && s.sends.1 == sends.len()
+                && self
+                    .taps(s)
+                    .iter()
+                    .zip(sends)
+                    .all(|(tap, send)| tap.fits(send))
+        })
+    }
+    fn taps(&self, strip: &Strip) -> &[Tap] {
+        let (first, count) = strip.sends;
+        &self.1[first..first + count]
+    }
+    /// The sends of all strips, one after the other.
+    pub(super) fn sends(&self) -> usize {
+        self.1.len()
+    }
+    /// The level of a send, and the places of the left and the right input.
+    pub(super) fn send(&self, n: usize) -> automation::Drawn {
+        let tap = &self.1[n];
+        let [left, right] = tap.places.each_ref().map(|p| unpack(p.load(Relaxed)));
+        [unpack(tap.level.load(Relaxed)), left, right]
     }
     /// Returns false and changes nothing when the strip does not fit.
     pub fn set(&self, i: usize, t: &Track) -> bool {
@@ -77,6 +143,9 @@ impl Mixer {
             pack([t.gain, t.balance])
         };
         strip.level.store(level, Relaxed);
+        for (tap, send) in self.taps(strip).iter().zip(&t.routing.sends) {
+            tap.set(send);
+        }
         true
     }
     /// Set this with a strip to learn from `taken` when that is heard.
