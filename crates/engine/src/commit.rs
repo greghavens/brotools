@@ -167,6 +167,7 @@ impl Session {
         let count = self.tracks.len();
         let mut names = self.names();
         let mut lanes = automation::Products::default();
+        let shut = takes::shut(&self.tracks);
         let mut anchors = Vec::new();
         for (job, clips) in jobs.iter().zip(clips) {
             let i = job.track;
@@ -178,6 +179,15 @@ impl Session {
             let name = tries.find(|n| !names.contains(n)).ok_or("no name left")?;
             names.insert(name.clone());
             let mut new = source.committed(name, options, job.inserts, clips);
+            if shut[i] {
+                // A lane that is not chosen is silent, and stays so without the
+                // others. A mute alone would let its sends sound.
+                new.props.inactive |= new.mute;
+            } else if options.source == Source::Mute {
+                // The source goes on with these, all along the timeline.
+                new.keep_sends(|s| !s.pre_fader);
+            }
+            new.props.chosen = false;
             if !options.groups {
                 if !options.volume {
                     self.apply(&mut new, &self.masters(i), &mut lanes)?;
@@ -199,7 +209,10 @@ impl Session {
                 doc.set_hidden(old, true)?;
             }
             Source::Inactive => doc.set_active(old, false)?,
-            Source::Mute => old.iter().for_each(|&i| doc.tracks[i].mute = true),
+            Source::Mute => {
+                takes::remember(&mut doc.tracks);
+                old.iter().for_each(|&i| doc.tracks[i].mute = true);
+            }
             Source::Delete => {
                 // Finds them again wherever they end up.
                 doc.mark_tracks();

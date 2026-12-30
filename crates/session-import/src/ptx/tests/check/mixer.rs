@@ -462,14 +462,12 @@ impl Desk {
             pair,
         };
         let mut out = self.deliver(&main.to, &signal, at, depth);
-        // A mute that never moves also silences the sends ahead of the fader.
-        let open = main.mute.len() > 1 || main.mute[0].1 == 0;
+        // Sends ahead of the fader go on when their strip is muted.
         for send in &strip.sends {
             signal.pan = spot(if send.follows { main } else { send }, at);
             signal.level = match send.post {
                 true => level,
-                false if open => 1.,
-                false => 0.,
+                false => 1.,
             } * gain(send, at);
             add(&mut out, self.deliver(&send.to, &signal, at, depth));
         }
@@ -490,7 +488,7 @@ impl Project<'_> {
             return pair;
         }
         let t = &self.tracks[index];
-        if t["mute"] == true {
+        if t["props"]["inactive"] == true {
             return [0.; 2];
         }
         let number = |v: &Value| v.as_f64().unwrap();
@@ -509,7 +507,9 @@ impl Project<'_> {
             })
         };
         let drawn = |holder: &Value| curve(list(holder, "gain_points"), "gain", at).unwrap_or(1.);
-        let level = number(&t["gain"]) * drawn(t);
+        // A mute lets sends ahead of the fader through.
+        let open = f64::from(t["mute"] != true);
+        let level = number(&t["gain"]) * drawn(t) * open;
         let balance = number(&t["balance"]);
         let placed = match pan(t) {
             Some((pan, center)) => {

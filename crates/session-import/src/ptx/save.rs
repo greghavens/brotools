@@ -619,6 +619,8 @@ fn states(a: &TrackProps, b: &TrackProps) -> [(&'static str, bool); 11] {
         comments,
         listen,
         automation,
+        // Takes and their mutes are told apart from this.
+        chosen: _,
         mark: _,
     } = a;
     [

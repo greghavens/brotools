@@ -272,16 +272,9 @@ impl Studio {
         let Some(doc) = &self.doc else {
             return BTreeSet::new();
         };
-        // The main one also stands for a group that is muted as a whole.
-        let open = doc.tracks.iter().filter(|t| !t.mute);
-        let open = open.filter_map(|t| Some(t.take?.group));
-        let open = open.collect::<BTreeSet<_>>();
-        let plays = |t: &Track| {
-            t.take
-                .is_none_or(|take| !t.mute || take.lane == 0 && !open.contains(&take.group))
-        };
+        let chosen = doc.chosen();
         let all = doc.tracks.iter().enumerate();
-        let all = all.filter(|(i, t)| kinds.has(t) && (!freeze || plays(t)) && able(doc, *i));
+        let all = all.filter(|(i, t)| kinds.has(t) && (!freeze || chosen[*i]) && able(doc, *i));
         all.map(|(i, _)| i).collect()
     }
     fn any_loose(&self, tracks: &BTreeSet<usize>) -> bool {

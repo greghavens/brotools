@@ -606,7 +606,8 @@ fn masters_keys_and_several_listeners_keep_the_signal_flow() {
         [("Third", 1.)],
         "inactive strips hear nothing"
     );
-    assert!(find(&doc, "Second").mute);
+    let second = find(&doc, "Second");
+    assert!(second.props.inactive && !second.mute);
     assert!(warnings.iter().any(|w| w["inactive_tracks"][0] == "Second"));
     // The trigger is only heard by the compressor.
     assert_eq!(
