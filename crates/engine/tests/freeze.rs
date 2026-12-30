@@ -1719,3 +1719,36 @@ fn mute_buttons_choose_between_takes() -> Result<()> {
     is(&doc, [true, false]);
     Ok(())
 }
+#[test]
+fn takes_that_follow_a_mix_group_keep_their_choice() -> Result<()> {
+    let (mut b, [main, lane]) = both_takes()?;
+    let mut other = b.doc.tracks[main].clone();
+    (other.name, other.take, other.mute) = ("Other".into(), None, false);
+    other.clips.clear();
+    other.routing.sends.clear();
+    b.doc.tracks.push(other);
+    let other = b.doc.tracks.len() - 1;
+    for member in [main, lane] {
+        let mut doc = b.doc.clone();
+        let members = BTreeSet::from([member, other]);
+        doc.put_group(Group::new(1, "G"), &members, None, false)?;
+        let open = play(&doc, &b.project, 48_000)?;
+        doc.set_mute(other, true)?;
+        assert!(doc.tracks[member].mute && doc.chosen()[member]);
+        // The sends go on, so only faders are missing.
+        let mut faded = b.doc.clone();
+        for i in [main, lane] {
+            faded.tracks[i].gain *= f32::from(u8::from(!doc.tracks[i].mute));
+        }
+        let faded = play(&faded, &b.project, 48_000)?;
+        alike(&faded, &play(&doc, &b.project, 48_000)?);
+        doc.set_mute(other, false)?;
+        assert!(!doc.tracks[member].mute);
+        alike(&open, &play(&doc, &b.project, 48_000)?);
+        // The button of the lane itself does choose.
+        doc.set_mute(member, true)?;
+        let all = doc.tracks[main].mute && doc.tracks[lane].mute;
+        assert_eq!(doc.chosen()[member], all);
+    }
+    Ok(())
+}

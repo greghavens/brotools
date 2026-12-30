@@ -503,7 +503,8 @@ impl Session {
         let all = self.followers(track, Attribute::Mute).into_iter();
         let all = all.filter(|i| on || own.contains(i) || !shut[*i]);
         let mutes = all.map(|i| (i, on)).collect::<Vec<_>>();
-        takes::press(&mut self.tracks, &mutes);
+        let own = own.into_iter().collect::<Vec<_>>();
+        takes::press(&mut self.tracks, &mutes, &own);
         Ok(())
     }
     /// Mute every track, or open them with the take that each had.
