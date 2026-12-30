@@ -1102,7 +1102,7 @@ impl Player {
         }
         if let Some(graph) = &mut self.graph {
             if self.tap.is_none() {
-                graph.aim();
+                graph.aim(self.end);
             }
             graph.reset();
         }
@@ -1145,7 +1145,7 @@ impl Player {
             }
         }
         if let Some(graph) = &mut self.graph {
-            graph.aim();
+            graph.aim(self.end);
             let glide = self.monitor.as_ref().filter(|_| !fresh);
             let length = glide.map(|_| (self.rate / 200).max(1));
             self.draw_sends(length);
