@@ -3021,7 +3021,7 @@ impl Studio {
             });
         }
         if let Some((i, ask)) = asked {
-            self.answer(i, ask);
+            self.answer_mouse(i, ask);
         }
         if tools::let_go(ui.ctx()) && !self.holding() {
             self.rest_mix();
