@@ -1408,6 +1408,19 @@ fn a_live_input_keeps_its_level_in_an_output_through_any_player() -> Result<()> 
         all.push(desk.out.play(played.metered(&path, &mut pool)?, None)?);
         level(&mut desk, blocks, "replaced");
     }
+    // Nothing leads to the output in this one, as in the backing of a take. It has
+    // buses all the same, so live inputs go through it.
+    let mut other = played.clone();
+    other.tracks[0].routing.output = None;
+    other.tracks.push(Track::auxiliary("Hall".into()));
+    for (blocks, own) in [(1, false), (20, false), (1, true), (1, false), (20, true)] {
+        let doc = if own { &played } else { &other };
+        let player = doc.metered(&path, &mut pool)?;
+        assert!(player.takes_live());
+        assert_eq!(player.placed().count(), usize::from(own));
+        all.push(desk.out.play(player, None)?);
+        level(&mut desk, blocks, "with or without the output");
+    }
     let last = all.pop().unwrap();
     for (command, blocks) in [(PAUSE, 1), (PLAY, 2), (PAUSE, 20), (PLAY, 20), (100, 20)] {
         last.ctrl.command.store(command, SeqCst);
