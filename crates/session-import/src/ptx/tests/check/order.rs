@@ -231,7 +231,23 @@ pub fn tracks(raw: &[u8]) -> Tracks {
             let at = a + 10 + number(d, a + 6, 4) + 66;
             assert_eq!(number(d, at, 4), count);
             let first = s.kids((a, z), 0x2506)[0].0 - 9;
-            assert!([125, 133].contains(&(first - at + 66 - count)));
+            // Behind them, by what the first byte there says, is a position or none.
+            let behind = &d[at + 4 + count..first - 6];
+            let fixed = match behind[0] {
+                1 => &behind[17..],
+                9 => &behind[25..],
+                other => panic!("{other} behind the tracks of a marker"),
+            };
+            assert_eq!(behind[1..17], [0; 16]);
+            assert_eq!(fixed.len(), 32);
+            assert!(
+                fixed
+                    .iter()
+                    .enumerate()
+                    .all(|(n, b)| *b == if n % 16 < 4 { 255 } else { 0 })
+            );
+            let two = 2f64.to_le_bytes();
+            assert_eq!([&d[at - 20..at - 12], &d[at - 12..at - 4]], [&two; 2]);
             assert_eq!(number(d, first - 4, 4), count);
             for (n, id) in order.iter().enumerate() {
                 add("in a marker", *id, (at + 4 + n, at + 5 + n));
