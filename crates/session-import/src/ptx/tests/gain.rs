@@ -1900,3 +1900,62 @@ fn a_refused_track_gives_its_names_back() {
         }
     }
 }
+/// The book of a session with one clip of each of these names.
+fn with_book(names: &[String], test: impl FnOnce(&mut super::super::clips::Book)) {
+    let mut all = all(&[], [&[], &[]], &[0; 2]);
+    let rows = names.iter().map(|n| row(n, PART, NONE, &[0; 2]));
+    all[2] = list(0x262a, &rows.collect::<Vec<_>>());
+    let doc = Document::decode(&document(&all, 0xc5)).unwrap();
+    let held = BTreeSet::new();
+    test(&mut super::super::clips::Book::new(
+        &doc,
+        &held,
+        vec![],
+        0,
+        1_000_000,
+    ));
+}
+/// Only what the last track took is free again, and the lowest number goes first.
+#[test]
+fn only_a_refused_track_frees_numbers() {
+    let names = ["x", "x-02", "x.L"].map(String::from);
+    with_book(&names, |book| {
+        let get = |book: &mut super::super::clips::Book, count, base| {
+            let names = (0..count).map(|_| book.name(base).unwrap());
+            names.collect::<Vec<_>>()
+        };
+        book.mark();
+        assert_eq!(get(book, 2, 0), ["x-01", "x-03"]);
+        let mark = book.mark();
+        assert_eq!(get(book, 3, 0), ["x-04", "x-05", "x-06"]);
+        assert_eq!(get(book, 1, 2), ["x-01.L"]);
+        book.rewind(mark);
+        // One track takes less than was freed, and one of them is refused too.
+        book.mark();
+        assert_eq!(get(book, 1, 0), ["x-04"]);
+        let mark = book.mark();
+        assert_eq!(get(book, 3, 0), ["x-05", "x-06", "x-07"]);
+        book.rewind(mark);
+        book.mark();
+        assert_eq!(get(book, 4, 0), ["x-05", "x-06", "x-07", "x-08"]);
+        assert_eq!(get(book, 2, 2), ["x-01.L", "x-02.L"]);
+        // Names from an added one keep clear of its own.
+        assert_eq!(get(book, 1, 1), ["x-02-01"]);
+    });
+}
+/// Names that are taken are gone through once, however many tracks are refused.
+#[test]
+fn many_refused_tracks_go_beside_many_names() {
+    let names = std::iter::once("x".into()).chain((2..=50_000).map(|n| format!("x-{n:02}")));
+    with_book(&names.collect::<Vec<_>>(), |book| {
+        let clock = std::time::Instant::now();
+        for _ in 0..2_000 {
+            let mark = book.mark();
+            assert_eq!(book.name(0).unwrap(), "x-01");
+            assert_eq!(book.name(0).unwrap(), "x-50001");
+            book.rewind(mark);
+        }
+        // Going through them each time takes 100 million steps.
+        assert!(clock.elapsed().as_secs() < 5, "{:?}", clock.elapsed());
+    });
+}
