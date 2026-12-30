@@ -8,6 +8,7 @@ impl Session {
     /// Tracks without audio clips are left out.
     pub fn linked(&self, tracks: impl IntoIterator<Item = usize>) -> BTreeSet<usize> {
         let mut out = BTreeSet::new();
+        let mut others = Vec::new();
         for i in tracks {
             let Some(track) = self.tracks.get(i) else {
                 continue;
@@ -18,8 +19,25 @@ impl Session {
             out.insert(i);
             if let Some(take) = track.take.filter(|t| t.side != 0) {
                 let side = 3 - take.side;
-                let other = Some(Take { side, ..take });
-                out.extend(self.tracks.iter().position(|t| t.take == other));
+                others.push(Take { side, ..take });
+            }
+        }
+        // One look at all tracks, however many sides are missing.
+        let key = |t: &Take| (t.group, t.lane, t.side);
+        others.sort_unstable_by_key(key);
+        others.dedup();
+        let mut found = vec![false; others.len()];
+        for (i, track) in self
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|_| !others.is_empty())
+        {
+            let at = track
+                .take
+                .and_then(|t| others.binary_search_by_key(&key(&t), key).ok());
+            if let Some(at) = at.filter(|&at| !std::mem::replace(&mut found[at], true)) {
+                out.insert(i);
             }
         }
         out
