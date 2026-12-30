@@ -821,3 +821,67 @@ fn a_step_from_before_the_wait_takes_it_along_unless_a_range_is_lost() -> Result
     }
     Ok(())
 }
+/// Ready to record the first audio track, with a pad that undoes a step.
+fn ready() -> Result<Shown> {
+    let mut w = window()?;
+    w.studio.doc.as_mut().unwrap().tracks[0].input = Some(brotools_engine::Input {
+        first: 0,
+        stereo: false,
+    });
+    w.studio.arm(0, arm::Press::Record(arm::Reach::One));
+    w.studio.inputs.pretend("Keys");
+    w.studio.editing.steps.triggers[0] = Some(vec![0x99, 36]);
+    Ok(w)
+}
+#[test]
+fn a_trigger_from_before_the_wait_leaves_later_steps_alone() -> Result<()> {
+    let at = |bytes: &[u8]| Message::new("Keys", Instant::now(), bytes).unwrap();
+    for later in [false, true] {
+        let mut w = ready()?;
+        strike(&mut w, 60);
+        let pad = at(&[0x99, 36, 90]);
+        w.studio.begin_wait(true)?;
+        w.studio.run(Action::Stop)?;
+        if later {
+            hears(&mut w, vec![at(&[0x90, 62, 90]), at(&[0x80, 62, 0])]);
+        }
+        // Another keyboard was slower. In time it still undoes the step.
+        let count = if later { 2 } else { 0 };
+        hears(&mut w, vec![pad.clone()]);
+        assert_eq!(notes(&w, 2).len(), count, "{later}");
+        // Nor is it learned any more.
+        if later {
+            w.studio.editing.steps.learning = Some((2, None));
+            hears(&mut w, vec![pad]);
+            assert_eq!(w.studio.editing.steps.learning, Some((2, None)));
+            hears(&mut w, vec![at(&[0x99, 37, 90])]);
+            let learned = Some((2, Some(vec![0x99, 37])));
+            assert_eq!(w.studio.editing.steps.learning, learned);
+        }
+    }
+    Ok(())
+}
+#[test]
+fn the_buttons_say_what_they_do_after_a_wait() -> Result<()> {
+    let at = |bytes: &[u8]| Message::new("Keys", Instant::now(), bytes).unwrap();
+    let shows = |w: &mut Shown, name: &str| {
+        let all = w.shapes(vec![]);
+        let mut texts = all.iter().filter_map(|s| match s {
+            egui::Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        });
+        texts.any(|t| t == name)
+    };
+    let mut w = ready()?;
+    strike(&mut w, 60);
+    hears(&mut w, vec![at(&[0x90, 64, 90])]);
+    w.studio.step_press(Press::Next)?;
+    assert!(shows(&mut w, "Decrement") && !shows(&mut w, "Undo Step"));
+    w.studio.begin_wait(true)?;
+    w.studio.run(Action::Stop)?;
+    assert!(shows(&mut w, "Undo Step") && !shows(&mut w, "Decrement"));
+    assert!(shows(&mut w, "Next Step") && !shows(&mut w, "Increment"));
+    w.studio.step_input(&w.ctx.clone(), Some(0), false);
+    assert!(notes(&w, 2).is_empty());
+    Ok(())
+}
