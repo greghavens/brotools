@@ -1778,6 +1778,13 @@
     "sha256": "1672fbd81f2ff987ae947d02dfe11c437d84b75b133ce4d236d80803c189278e"
   },
   {
+    "file": "toolbar/note-half.svg",
+    "purpose": "Vector toolbar icon for note-half",
+    "width": 13,
+    "height": 13,
+    "sha256": "966ffe6c65a93b33fc726da78baff0228f207376c05e75e9fe97800e7aad4057"
+  },
+  {
     "file": "toolbar/note-pitch.svg",
     "purpose": "Vector toolbar icon for note-pitch",
     "width": 13,
@@ -1799,11 +1806,25 @@
     "sha256": "d4ea09fac420ed06a1b0091104bfdcd0bc0b31ae1fccd980565b006ffbd40638"
   },
   {
+    "file": "toolbar/note-sixtyfourth.svg",
+    "purpose": "Vector toolbar icon for note-sixtyfourth",
+    "width": 13,
+    "height": 13,
+    "sha256": "02fc4400511b3b6b212ed3414dc2aae5b91d792fef57df64433fa286031111a7"
+  },
+  {
     "file": "toolbar/note-thirtysecond.svg",
     "purpose": "Vector toolbar icon for note-thirtysecond",
     "width": 13,
     "height": 13,
     "sha256": "75198f474718b76354760669f1065c17fb50bd264587fb1e8da0856ad1f9ec5d"
+  },
+  {
+    "file": "toolbar/note-whole.svg",
+    "purpose": "Vector toolbar icon for note-whole",
+    "width": 13,
+    "height": 13,
+    "sha256": "1b57769493788ea307c4c64916f2d827965579ee4baf1d34d636ebe6b6d02c1a"
   },
   {
     "file": "toolbar/online.svg",
@@ -2471,6 +2492,13 @@
     "sha256": "bcdafb09e38c753553060506b2e95e1b1221ce82ef9825c4a51c958dbacef1d4"
   },
   {
+    "file": "toolbar/note-half.png",
+    "purpose": "Raster toolbar icon for note-half",
+    "width": 52,
+    "height": 52,
+    "sha256": "e43c9f096c9a4e672f0189db624199efa06320f8dedc02cdc31ff7c891e52375"
+  },
+  {
     "file": "toolbar/note-pitch.png",
     "purpose": "Raster toolbar icon for note-pitch",
     "width": 52,
@@ -2492,11 +2520,25 @@
     "sha256": "218ddbd58080a6d03e50cbb68a1954ca2da75c28329998f5ab4a0ff7db18de9c"
   },
   {
+    "file": "toolbar/note-sixtyfourth.png",
+    "purpose": "Raster toolbar icon for note-sixtyfourth",
+    "width": 52,
+    "height": 52,
+    "sha256": "d563167e4ec67f683476fab880ad7d8b9734a32bd3575f354269eca010287711"
+  },
+  {
     "file": "toolbar/note-thirtysecond.png",
     "purpose": "Raster toolbar icon for note-thirtysecond",
     "width": 52,
     "height": 52,
     "sha256": "de168e25483f641a350b3bfc5e468b4eec2ce47f67cc4d3f4fa5dd926994392c"
+  },
+  {
+    "file": "toolbar/note-whole.png",
+    "purpose": "Raster toolbar icon for note-whole",
+    "width": 52,
+    "height": 52,
+    "sha256": "debbe23c20ed8de25ff79b1b8accb23c93ea6abd7a8741eea88e301c31904486"
   },
   {
     "file": "toolbar/online.png",

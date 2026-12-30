@@ -2071,12 +2071,9 @@ fn midi_grid(ui: &mut egui::Ui, o: egui::Pos2, ed: &mut Editor) {
         ed.lines = !ed.lines;
     }
     let place = at(o, 13., 54., 14., 100.);
-    icons::mark(
-        ui,
-        place.with_max_x(place.left() + 14.),
-        ed.grid.art(),
-        NUMBER,
-    );
+    if let Some(art) = ed.grid.art() {
+        icons::mark(ui, place.with_max_x(place.left() + 14.), art, NUMBER);
+    }
     let words = place.with_min_x(place.left() + 20.);
     let press = popup(ui, words, "Grid value", "Grid value", &ed.grid.name());
     egui::Popup::menu(&press)

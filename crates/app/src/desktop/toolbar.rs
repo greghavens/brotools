@@ -11,12 +11,20 @@ pub(super) const BLUE: C = C::from_rgb(47, 121, 163);
 const GREEN: C = C::from_rgb(63, 150, 82);
 const AMBER: C = C::from_rgb(196, 128, 40);
 
-const GRIDS: [(Grid, &str, &str); 5] = [
-    (Grid::Quarter, "1/4 note", "note-quarter"),
-    (Grid::Eighth, "1/8 note", "note-eighth"),
-    (Grid::EighthTriplet, "1/8 triplet", "note-eighth-triplet"),
-    (Grid::Sixteenth, "1/16 note", "note-sixteenth"),
-    (Grid::ThirtySecond, "1/32 note", "note-thirtysecond"),
+const GRIDS: [(Grid, &str, Option<&str>); 5] = [
+    (Grid::Quarter, "1/4 note", icons::note(4, false, false)),
+    (Grid::Eighth, "1/8 note", icons::note(8, false, false)),
+    (
+        Grid::EighthTriplet,
+        "1/8 triplet",
+        icons::note(8, false, true),
+    ),
+    (Grid::Sixteenth, "1/16 note", icons::note(16, false, false)),
+    (
+        Grid::ThirtySecond,
+        "1/32 note",
+        icons::note(32, false, false),
+    ),
 ];
 
 /// One group of controls. They wrap to a second line in a narrow window.
@@ -416,9 +424,9 @@ impl Studio {
         let known = GRIDS.iter().find(|g| g.0 == self.grid);
         let (name, art) = match (known, self.grid) {
             (Some(g), _) => (g.1.to_owned(), g.2),
-            (None, Grid::Samples(n)) => (format!("{n} samples"), "timebase-samples"),
-            (None, Grid::Frame(_)) => ("1 frame".into(), "timebase-samples"),
-            (None, Grid::Second(_)) => ("1 second".into(), "timebase-samples"),
+            (None, Grid::Samples(n)) => (format!("{n} samples"), Some("timebase-samples")),
+            (None, Grid::Frame(_)) => ("1 frame".into(), Some("timebase-samples")),
+            (None, Grid::Second(_)) => ("1 second".into(), Some("timebase-samples")),
             _ => (GRIDS[0].1.to_owned(), GRIDS[0].2),
         };
         let place = at(o, 26., 54., 14., 98.);
@@ -426,7 +434,9 @@ impl Studio {
         press.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, "Grid value")
         });
-        icons::mark(ui, at(o, 26., 54., 14., 14.), art, NUMBER);
+        if let Some(art) = art {
+            icons::mark(ui, at(o, 26., 54., 14., 14.), art, NUMBER);
+        }
         text(
             ui,
             pos2(place.right() - 13., place.center().y),
@@ -482,20 +492,12 @@ impl Studio {
             "Nudge",
         );
         let value = self.nudge_value();
-        let art = match value {
-            nudge::Value::Note(4, nudge::Feel::Straight) => Some("note-quarter"),
-            nudge::Value::Note(8, nudge::Feel::Straight) => Some("note-eighth"),
-            nudge::Value::Note(8, nudge::Feel::Triplet) => Some("note-eighth-triplet"),
-            nudge::Value::Note(16, nudge::Feel::Straight) => Some("note-sixteenth"),
-            nudge::Value::Note(32, nudge::Feel::Straight) => Some("note-thirtysecond"),
-            _ => None,
-        };
         let place = at(o, row, 54., 14., 98.);
         let press = ui.interact(place, ui.id().with("nudge value"), egui::Sense::click());
         press.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, "Nudge value")
         });
-        if let Some(art) = art {
+        if let Some(art) = value.art() {
             icons::mark(ui, at(o, row, 54., 14., 14.), art, NUMBER);
         }
         text(

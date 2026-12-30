@@ -77,25 +77,18 @@ impl Entry {
 }
 /// The symbol of a note value, or how to write it if there is none.
 fn symbol(value: Value) -> std::result::Result<&'static str, String> {
-    Ok(match (value.part, value.dotted, value.triplet) {
-        (4, false, false) => "note-quarter",
-        (8, false, false) => "note-eighth",
-        (8, false, true) => "note-eighth-triplet",
-        (16, false, false) => "note-sixteenth",
-        (32, false, false) => "note-thirtysecond",
-        (part, dotted, triplet) => {
-            let part = if part == 0 {
-                "1".into()
-            } else {
-                format!("1/{part}")
-            };
-            let tail = match (dotted, triplet) {
-                (true, _) => ".",
-                (_, true) => "T",
-                _ => "",
-            };
-            return Err(format!("{part}{tail}"));
-        }
+    let own = icons::note(value.part.into(), value.dotted, value.triplet);
+    own.ok_or_else(|| {
+        let part = match value.part {
+            0 => "1".into(),
+            part => format!("1/{part}"),
+        };
+        let tail = match (value.dotted, value.triplet) {
+            (true, _) => ".",
+            (_, true) => "T",
+            _ => "",
+        };
+        format!("{part}{tail}")
     })
 }
 

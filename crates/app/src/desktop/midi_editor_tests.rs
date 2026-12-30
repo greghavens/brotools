@@ -1992,3 +1992,18 @@ fn quantize_controls_are_turned_on_in_the_menu() {
     let ops = &rig.studio.editing.midi_ops;
     assert!(ops.open && ops.page == midi_ops::Page::Quantize);
 }
+#[test]
+fn a_space_that_is_held_down_counts_once() {
+    let mut rig = Rig::new(&[note(60, 0, 960)]);
+    window::space_once(&rig.ctx);
+    for n in 0..3 {
+        let input = egui::RawInput {
+            events: vec![window::space_event()],
+            ..Default::default()
+        };
+        let (studio, ed) = (&mut rig.studio, &mut rig.ed);
+        let _ = rig.ctx.run(input, |ctx| studio.midi_editor_keys(ctx, ed));
+        let pressed = matches!(studio.editors.pending.take(), Some(Action::Play));
+        assert_eq!(pressed, n == 0);
+    }
+}
