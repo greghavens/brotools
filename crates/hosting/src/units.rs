@@ -1,0 +1,100 @@
+//! What a helper can run by itself: plug-ins for tests, in safe Rust. Their
+//! names begin with `test/`, and numbers follow.
+use super::{Frame, Result, wire::BLOCK};
+use std::{collections::VecDeque, thread, time::Duration};
+
+/// A plug-in inside the helper.
+pub trait Unit: Send {
+    fn latency(&self) -> u32 {
+        0
+    }
+    fn run(&mut self, audio: &mut [Frame; BLOCK]);
+    fn reset(&mut self) {}
+}
+/// What happens at a block, counted from zero.
+enum At {
+    Nothing,
+    Crash,
+    Hang,
+    /// It takes this long.
+    Slow(Duration),
+    /// It returns what is no number, this once.
+    Nonsense,
+    /// It wants to be this late from now on.
+    Shift(u32),
+}
+/// Halves the level, and fails as it is told to.
+struct Test {
+    late: VecDeque<Frame>,
+    latency: u32,
+    when: u64,
+    at: At,
+    count: u64,
+}
+impl Unit for Test {
+    fn latency(&self) -> u32 {
+        self.latency
+    }
+    fn run(&mut self, audio: &mut [Frame; BLOCK]) {
+        if self.count == self.when {
+            match self.at {
+                At::Nothing => {}
+                At::Crash => std::process::abort(),
+                At::Hang => loop {
+                    thread::sleep(Duration::from_secs(1));
+                },
+                At::Slow(time) => thread::sleep(time),
+                At::Nonsense => {
+                    self.count += 1;
+                    return audio.fill([f32::NAN; 2]);
+                }
+                At::Shift(late) => self.latency = late,
+            }
+        }
+        self.count += 1;
+        for frame in audio {
+            self.late.push_back(frame.map(|x| x / 2.));
+            *frame = self.late.pop_front().unwrap_or_default();
+        }
+    }
+    fn reset(&mut self) {
+        self.late.iter_mut().for_each(|f| *f = [0.; 2]);
+    }
+}
+pub fn open(id: &str) -> Result<Box<dyn Unit>> {
+    let mut words = id.split('/');
+    if words.next() != Some("test") {
+        return Err(format!("there is no plug-in {id}").into());
+    }
+    let what = words.next().unwrap_or_default();
+    let numbers = words
+        .map(str::parse)
+        .collect::<std::result::Result<Vec<u64>, _>>()?;
+    let number = |n: usize| numbers.get(n).copied().unwrap_or(0);
+    let (mut latency, mut at) = (0, At::Nothing);
+    match what {
+        "half" => {}
+        "late" => latency = u32::try_from(number(0))?,
+        "crash" => at = At::Crash,
+        "hang" => at = At::Hang,
+        "slow" => at = At::Slow(Duration::from_millis(number(1))),
+        "nonsense" => at = At::Nonsense,
+        "shift" => at = At::Shift(u32::try_from(number(1))?),
+        // Before it says that it is ready.
+        "stillborn" => std::process::abort(),
+        "asleep" => loop {
+            thread::sleep(Duration::from_secs(1));
+        },
+        _ => return Err(format!("there is no plug-in {id}").into()),
+    }
+    if latency > super::wire::LATEST {
+        return Err("it is too late".into());
+    }
+    Ok(Box::new(Test {
+        late: vec![[0.; 2]; latency as usize].into(),
+        latency,
+        when: number(0),
+        at,
+        count: 0,
+    }))
+}
