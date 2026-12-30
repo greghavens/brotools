@@ -81,19 +81,26 @@ pub(super) struct Levels {
     rows: Option<u32>,
     /// Where an entry that a clip names starts, and what it sounds like.
     pub heard: HashMap<u32, (u64, Heard)>,
-    /// The points of each line that a clip names, in the order of the list.
-    lines: Vec<(u32, u64)>,
+    /// The points of each line that a clip names.
+    lines: HashMap<u32, u64>,
     /// How many clips play each entry.
     uses: HashMap<u32, u64>,
+    /// How many more points there may be. None if a line had no room.
+    left: Option<u64>,
 }
-/// Whether a line still fits when all these clips have it. Even one that no track
-/// plays is read once.
-fn fits(left: &mut u64, points: u64, uses: u64) -> bool {
-    let all = points.checked_mul(uses.max(1));
-    let rest = all.and_then(|all| left.checked_sub(all));
-    *left = rest.unwrap_or(*left);
-    rest.is_some()
+impl Levels {
+    /// Whether a line was left out for want of room. Any change to how often lines
+    /// are played could then bring it back, or cost another one its place.
+    pub fn is_short(&self) -> bool {
+        self.left.is_none() && !self.lines.is_empty()
+    }
 }
+/// What a line takes when this many clips play it. Even one that no track plays is
+/// read once.
+fn cost(points: u64, uses: u64) -> u64 {
+    points.saturating_mul(uses.max(1))
+}
+
 /// The entries that clips name, if the whole list can be read. One that cannot be
 /// read, or that takes too much, is not there.
 pub(super) fn list(
@@ -128,7 +135,7 @@ pub(super) fn list(
             return Ok(out);
         };
         let mut r = c.read(list);
-        let mut left = MOST;
+        let (mut left, mut short) = (MOST, false);
         let count = r.u32()?;
         // With one more entry in the list, such a clip may have a gain.
         let mut whole = clips.iter().all(|c| match c.gain {
@@ -149,12 +156,17 @@ pub(super) fn list(
             };
             let points = level.points();
             if points > 0 {
-                out.lines.push((n, points));
+                out.lines.insert(n, points);
             }
-            if fits(&mut left, points, uses) {
-                out.heard.insert(n, (level.start(), level.heard()));
+            match left.checked_sub(cost(points, uses)) {
+                Some(rest) => {
+                    left = rest;
+                    out.heard.insert(n, (level.start(), level.heard()));
+                }
+                None => short = true,
             }
         }
+        out.left = (!short).then_some(left);
         out.rows = whole.then_some(count);
         match r.rest().is_empty() {
             true => Ok(out),
@@ -270,6 +282,8 @@ pub(super) struct Entries<'a> {
     new: Vec<(Key, Vec<u8>)>,
     /// How many clips play each entry, with the tracks written so far.
     uses: HashMap<u32, u64>,
+    /// The room for more points, with the tracks written so far.
+    left: Option<u64>,
 }
 /// The gain and the number of the line.
 type Sound = (u32, usize);
@@ -302,6 +316,7 @@ impl<'a> Entries<'a> {
             same,
             new: vec![],
             uses: doc.levels.uses.clone(),
+            left: doc.levels.left,
         }
     }
     /// The entry for a clip that begins at this place of a recording. `own` is that
@@ -338,38 +353,45 @@ impl<'a> Entries<'a> {
         Some(row)
     }
     /// Takes note of what the clips of some playlists name from now on. Refused if
-    /// opening the session would then leave out a line that it reads today: all of
-    /// them together have a limit, and this can be a line of another track.
+    /// opening the session would then read other lines than today: all of them
+    /// together have a limit, and this can be a line of another track.
     pub fn play(&mut self, lists: &[(usize, Vec<u32>)]) -> bool {
         let doc = self.doc;
-        if doc.levels.lines.is_empty() {
-            return true;
-        }
+        let lines = &doc.levels.lines;
         // Only one channel plays each of them, and each is written once.
         let old = lists.iter().flat_map(|(n, _)| &doc.playlists[*n].events);
         let old = old.filter(|e| !e.fade).map(|e| &doc.clips[e.index]);
         let old = old.filter(|c| c.frames > 0).filter_map(AudioClip::row);
-        let (old, now) = (old.collect::<Vec<_>>(), lists.iter().flat_map(|l| &l.1));
-        let now = now.copied().collect::<Vec<_>>();
-        self.swap(&old, &now);
-        let mut left = MOST;
-        let good = doc.levels.lines.iter().all(|(row, points)| {
+        let now = lists.iter().flat_map(|l| l.1.iter().copied());
+        let mut change = HashMap::<u32, i64>::new();
+        for (row, by) in old.map(|n| (n, -1)).chain(now.map(|n| (n, 1))) {
+            if lines.contains_key(&row) {
+                *change.entry(row).or_default() += by;
+            }
+        }
+        change.retain(|_, by| *by != 0);
+        if change.is_empty() {
+            return true;
+        }
+        let Some(mut room) = self.left else {
+            return false;
+        };
+        let mut need = 0_u64;
+        for (row, by) in &change {
             let uses = self.uses.get(row).copied().unwrap_or(0);
-            fits(&mut left, *points, uses) || !self.rows.contains_key(row)
-        });
-        if !good {
-            self.swap(&now, &old);
+            // What it took until now is part of the limit.
+            room += cost(lines[row], uses);
+            need = need.saturating_add(cost(lines[row], uses.saturating_add_signed(*by)));
         }
-        good
-    }
-    fn swap(&mut self, old: &[u32], now: &[u32]) {
-        for row in now {
-            *self.uses.entry(*row).or_default() += 1;
+        let Some(left) = room.checked_sub(need) else {
+            return false;
+        };
+        self.left = Some(left);
+        for (row, by) in change {
+            let uses = self.uses.entry(row).or_default();
+            *uses = uses.saturating_add_signed(by);
         }
-        for row in old {
-            let uses = self.uses.entry(*row).or_default();
-            *uses = uses.saturating_sub(1);
-        }
+        true
     }
     pub fn added(&self) -> usize {
         self.new.len()
