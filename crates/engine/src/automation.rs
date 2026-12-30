@@ -152,7 +152,8 @@ impl<'a> Curve<'a> {
             return self.points.last().map_or(1., |p| p.gain);
         };
         let frame = self.frame;
-        self.frame += 1;
+        // Nothing follows the last frame there can be.
+        self.frame = frame.saturating_add(1);
         if frame == right.frame {
             self.next += 1;
             return right.gain;
