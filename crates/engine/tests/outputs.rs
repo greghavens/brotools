@@ -217,3 +217,106 @@ fn a_key_from_a_track_named_like_an_output_is_that_track() -> Result<()> {
     near(&play(&doc, &path, 6_000, 256)?[0], &plain[0]);
     Ok(())
 }
+#[test]
+fn what_live_inputs_send_to_an_output_never_lands_in_a_bus() -> Result<()> {
+    let (_dir, path, mut doc) = session()?;
+    for t in &mut doc.tracks {
+        t.clips.clear();
+    }
+    doc.minimum_frames = Some(48_000);
+    doc.tracks[0].routing.output = Some("Cans".into());
+    let heard = BTreeSet::from([0]);
+    let (bare, _) = doc.stripped(&heard);
+    let mut strips = bare.live_strips(&path, &mut MediaPool::default(), &heard, 256)?;
+    strips.open_outputs(256);
+    strips.start(|_| true);
+    let [mut out, mut bus] = [[[0.; 2]; 256]; 2];
+    let fill = |_: usize, _: usize, x: &mut [Frame]| x.fill([0.25; 2]);
+    strips.render(&mut out, &mut bus, None, |_| true, fill);
+    // The next mix has a bus where the strip of the output was.
+    doc.tracks.push(Track::auxiliary("Room".into()));
+    let mut player = doc.metered(&path, &mut MediaPool::default())?;
+    player.open_outputs(256);
+    player.play();
+    // It comes in with the first block.
+    for _ in 0..3 {
+        player.render_with(&mut out, &[&strips.feed]);
+        assert_eq!(out, [[0.; 2]; 256]);
+    }
+    let (at, cans) = player.outputs(256).next().unwrap();
+    assert_eq!(at, 1);
+    assert!(cans.iter().all(|x| x[0] > 0.2), "{:?}", cans[255]);
+    Ok(())
+}
+#[test]
+fn files_have_no_tail_of_what_only_outputs_play() -> Result<()> {
+    let (_dir, path, mut doc) = session()?;
+    let mut room = Track::auxiliary("Room".into());
+    room.inserts = vec![Insert::new("hall")];
+    room.routing.output = Some("Cans".into());
+    doc.tracks.push(room);
+    let length = |doc: &Session, name: &str| -> Result<u32> {
+        let file = path.with_file_name(name);
+        doc.prepare(&path)?.bounce(&file)?;
+        Ok(hound::WavReader::open(&file)?.duration())
+    };
+    let dry = length(&doc, "a.wav")?;
+    doc.tracks[0].routing.sends = vec![send("Room", 1., false)];
+    assert_eq!(length(&doc, "b.wav")?, dry);
+    assert!(doc.prepare(&path)?.tail() > 48_000 / 4);
+    doc.tracks[2].routing.output = None;
+    assert!(length(&doc, "c.wav")? > dry);
+    Ok(())
+}
+#[test]
+fn names_of_outputs_are_taken_for_buses_only() -> Result<()> {
+    let (_dir, path, mut doc) = session()?;
+    doc.outputs.push(output("elsewhere 0", 6));
+    doc.tracks.push(Track::auxiliary("Room".into()));
+    let rename = |doc: &mut Session, i, name: &str| {
+        doc.rename_tracks(&std::collections::BTreeMap::from([(i, name.to_owned())]))
+    };
+    let before = doc.clone();
+    assert!(rename(&mut doc, 2, "Cans").is_err());
+    assert_eq!(doc, before);
+    rename(&mut doc, 1, "Cans")?;
+    rename(&mut doc, 2, "Hall")?;
+    doc.prepare(&path)?;
+    // Printing a track needs a bus of its own for all others.
+    let watch = brotools_engine::Watch::default();
+    let reserved = brotools_engine::Reserved::default();
+    doc.freeze_tracks(
+        &path,
+        &mut MediaPool::default(),
+        &[(0, None)],
+        &reserved,
+        &watch,
+    )?;
+    assert!(doc.tracks[0].frozen.is_some());
+    Ok(())
+}
+#[test]
+fn outputs_say_which_ones_they_were() -> Result<()> {
+    let (_dir, _, mut doc) = session()?;
+    doc.tracks[0].routing.output = Some("Desk".into());
+    let before = doc.clone();
+    for was in [[Some(2), None], [Some(0), Some(0)]] {
+        let new = vec![(was[0], output("A", 2)), (was[1], output("B", 4))];
+        assert!(doc.set_outputs(new).is_err());
+        assert_eq!(doc, before);
+    }
+    Ok(())
+}
+#[test]
+fn outputs_hold_only_the_last_block() -> Result<()> {
+    let (_dir, path, mut doc) = session()?;
+    doc.tracks[0].routing.output = Some("Cans".into());
+    let mut p = doc.prepare(&path)?;
+    p.open_outputs(256);
+    p.play();
+    p.render(&mut [[0.; 2]; 256]);
+    assert_eq!(p.outputs(256).count(), 1);
+    p.render(&mut [[0.; 2]; 64]);
+    assert_eq!((p.outputs(64).count(), p.outputs(65).count()), (1, 0));
+    Ok(())
+}
