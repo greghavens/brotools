@@ -58,6 +58,7 @@ mod rolls;
 mod routes;
 mod rulers;
 mod scrolling;
+mod sends;
 mod session_setup;
 mod skin;
 mod solo;
@@ -354,6 +355,7 @@ struct Studio {
     held: bool,
     overtaken: bool,
     rack: plugins::Racks,
+    sends: sends::Sends,
     editing: edits::Editing,
     choices: choices::Choices,
     board: board::Board,
@@ -858,7 +860,9 @@ impl Studio {
             // Nothing that is playing or selected has changed.
             // Going through several steps can still have moved the windows.
             if let Some(old) = &self.doc {
-                self.riding.follow(&solo::Solo::places(old, &doc));
+                let places = solo::Solo::places(old, &doc);
+                self.riding.follow(&places);
+                self.sends.follow(&places, old, &doc);
             }
             if let Some(old) = self.doc.as_ref().filter(|_| self.rack.plan.is_some()) {
                 self.rack.follow(&solo::Solo::places(old, &doc), old, &doc);
@@ -927,6 +931,7 @@ impl Studio {
                 self.riding.check_sends(old, &doc, &places);
                 self.riding.follow(&places);
                 self.counted.follow(&self.rack.follow(&places, old, &doc));
+                self.sends.follow(&places, old, &doc);
                 // A session that was read again still has the same tracks.
                 for (old, place) in old.tracks.iter().zip(places.iter().copied()) {
                     if let Some(new) = place.and_then(|n| doc.tracks.get_mut(n)) {
@@ -941,6 +946,7 @@ impl Studio {
                 self.arm.reset();
                 self.tape.ready = false;
                 self.rack.clear();
+                self.sends.clear();
                 self.board.hidden = None;
                 self.editors.reset();
                 self.surfaces.follow(&[], doc.tracks.len());
@@ -1319,6 +1325,7 @@ impl Studio {
                 self.original = original;
                 self.unwritten = None;
                 self.rack.clear();
+                self.sends.clear();
                 self.board.hidden = None;
                 // Tempo rounding alone does not warrant an interruption.
                 self.left_out_open = left_out.iter().any(|l| !l.starts_with("MIDI can sit"));
