@@ -67,6 +67,10 @@ impl Studio {
             ui.add_enabled_ui(free, |ui| act = self.setup_face(ui).or(act.take()));
         });
         self.setup.open = open;
+        if !open {
+            // Its question is gone with it.
+            self.setup.forget();
+        }
         (key, act)
     }
     fn setup_face(&mut self, ui: &mut egui::Ui) -> Option<Action> {
