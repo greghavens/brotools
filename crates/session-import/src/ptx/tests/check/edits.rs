@@ -50,8 +50,7 @@ pub fn audio(
     recordings: &Path,
     counts: &mut Counts,
 ) {
-    let clips = s.rows(0x262a, 0x2629);
-    let clips = clips.into_iter().map(|r| s.sound(r)).collect::<Vec<_>>();
+    let clips = s.sounds();
     let fades = s.rows(0x2630, 0x262f).into_iter().map(|(a, _)| {
         let widths = s.d[a + 5];
         let (lo, hi) = (usize::from(widths & 15), usize::from(widths >> 4));
