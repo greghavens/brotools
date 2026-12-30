@@ -1,4 +1,5 @@
 //! Automation modes, and faders that are moved while the session plays.
+pub(super) mod breakpoints;
 use super::{
     GainPoint, Pan, PanPoint, Result, Send, Session, Track,
     automation::{Curve, MAX_GAIN, Points, along, edges, valid_pans},
