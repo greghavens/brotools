@@ -390,6 +390,10 @@ fn possible(c: &Container, doc: &Document, missing: &[usize]) -> Result<BTreeSet
     if seen::unseen(c).is_some() {
         return Err(unknown());
     }
+    // Without its clips another track could get a gain that had no room.
+    if doc.levels.is_short() {
+        return Err(unknown());
+    }
     let held = order::held_rows(c)?.last().copied();
     let mut whole = vec![false; count];
     missing.iter().for_each(|&n| whole[n] = true);
