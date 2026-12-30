@@ -26,8 +26,9 @@ pub(super) struct Wait {
     /// another one.
     project: (PathBuf, Option<PathBuf>),
     /// Where it was to record.
-    place: (u64, Option<std::ops::Range<u64>>),
-    /// When what ended the wait was played. Any other take has none.
+    place: live::Place,
+    /// From when on something that was played could end the wait. A slower
+    /// keyboard can still bring what came first. Any other take has none.
     pub first: Option<Instant>,
     /// Count Off has just turned it off.
     displaced: bool,
@@ -45,13 +46,13 @@ impl Wait {
     }
 }
 /// Letting go belongs to something that was struck before.
-fn begins(message: &Message) -> bool {
-    match *message.bytes() {
+pub(super) fn begins(bytes: &[u8]) -> bool {
+    match *bytes {
         [status, _, value] => match status >> 4 {
             8 => false,
             9 => value > 0,
             // The pedals that are either down or up.
-            0xb => !(matches!(message.bytes()[1], 64..=69) && value < 64),
+            0xb => !(matches!(bytes[1], 64..=69) && value < 64),
             _ => true,
         },
         _ => true,
@@ -59,7 +60,7 @@ fn begins(message: &Message) -> bool {
 }
 /// When the first of these was played, from then on, that begins a recording.
 pub(super) fn first(played: &[Message], from: Instant) -> Option<Instant> {
-    let begin = played.iter().filter(|m| begins(m)).map(|m| m.at);
+    let begin = played.iter().filter(|m| begins(m.bytes())).map(|m| m.at);
     begin.filter(|at| *at >= from).min()
 }
 
@@ -172,8 +173,11 @@ impl Studio {
             self.give_up_wait();
         } else if self.tape.wait.place != self.place() {
             // Many edits clear the selection, and with it the end of the take.
+            // Loop Playback can turn one pass into many.
             self.give_up_wait();
-            self.status = "Error · the cursor or the selection has changed, so nothing waits for a note any more".into();
+            self.status =
+                "Error · what would be recorded has changed, so nothing waits for a note any more"
+                    .into();
         } else if self.inputs.on().is_empty() {
             self.give_up_wait();
             self.status = "Error · no MIDI input is on any more to wait for".into();
@@ -233,12 +237,11 @@ impl Studio {
             return false;
         }
         // The wait may be another one than at the beginning of the frame.
-        let first = first(played, asked.from);
-        if first.is_none() {
+        if first(played, asked.from).is_none() {
             return false;
         }
         self.tape.wait.end(Instant::now());
-        if let Err(e) = self.begin_recording(asked.at_once, first) {
+        if let Err(e) = self.begin_recording(asked.at_once, Some(asked.from)) {
             self.inputs.take.give_up();
             self.tape.ready = false;
             self.transport_status = "Stopped".into();
