@@ -465,7 +465,7 @@ impl Studio {
         let to = self.cursor as f64 + seconds * f64::from(doc.sample_rate);
         self.action(Action::Seek(to.max(0.) as u64));
     }
-    fn heed(&mut self, desk: usize, event: Event, free: bool) {
+    pub(super) fn heed(&mut self, desk: usize, event: Event, free: bool) {
         if matches!(
             event,
             Event::Button {
@@ -490,7 +490,7 @@ impl Studio {
                 if held {
                     self.surfaces.held.push((desk, on));
                     if let Some(i) = self.surfaces.track(id).filter(|_| free) {
-                        self.by(own, |studio| studio.touch(i));
+                        self.by(own, |studio| studio.touch(i, riding::What::Volume));
                     }
                 } else {
                     self.let_go(|hand, _| hand == own);
@@ -535,13 +535,17 @@ impl Studio {
             Event::Pan { track, ticks } => {
                 self.surfaces.turned = Some(Instant::now());
                 self.surfaces.wide.remove(&track);
-                self.turn(track, |t| shift(t, ticks as f32 * 0.02));
+                self.by(Hand::Knob(desk, track), |studio| {
+                    studio.turn(track, |t| shift(t, ticks as f32 * 0.02));
+                });
             }
             Event::PanTo { track, at } => {
                 self.surfaces.turned = Some(Instant::now());
-                self.pan_to(track, at);
+                self.by(Hand::Knob(desk, track), |studio| studio.pan_to(track, at));
             }
-            Event::Strip { track, key } => self.strip(track, key),
+            Event::Strip { track, key } => {
+                self.by(Hand::Knob(desk, track), |studio| studio.strip(track, key));
+            }
             Event::Set { track, key, on } => {
                 let Some(i) = self.surfaces.track(track) else {
                     return;
@@ -598,7 +602,7 @@ impl Studio {
         };
         let pan = |s: &Self| {
             let doc = s.doc.as_ref().filter(|d| i < d.tracks.len())?;
-            groups::shown(doc, i).pan
+            s.riding.place(doc, i, s.cursor)
         };
         let now = pan(self);
         let last = self.surfaces.wide.get(&id);
@@ -773,7 +777,7 @@ impl Studio {
                 let gain = self.riding.fader(doc, i, self.cursor);
                 let meter = self.meters.strips.get(i).copied().unwrap_or_default();
                 let bars = meter.level[usize::from(!self.meters.ahead)];
-                let pan = t.props.automation.still.map_or(t.pan, |s| s.pan);
+                let pan = self.riding.place(doc, i, self.cursor);
                 brotools_surface::Track {
                     id,
                     name: t.name.clone(),
@@ -930,11 +934,8 @@ impl Studio {
         }
     }
 }
-/// Moves both sides of a strip together. Automation keeps its own way.
+/// Moves both sides of a strip together.
 fn shift(track: &mut Track, step: f32) {
-    if track.is_panned() {
-        return;
-    }
     let Some(pan) = &mut track.pan else {
         track.balance = (track.balance + step).clamp(-1., 1.);
         return;
@@ -947,9 +948,6 @@ fn shift(track: &mut Track, step: f32) {
 /// Puts the middle of a strip at a place, with each side `apart` from it as
 /// far as there is room.
 fn place(track: &mut Track, at: f32, apart: f32) {
-    if track.is_panned() {
-        return;
-    }
     let at = at.clamp(-1., 1.);
     let Some(pan) = &mut track.pan else {
         track.balance = at;
