@@ -223,6 +223,12 @@ impl<'a> Book<'a> {
             }
         }
     }
+    /// The gain entry that a clip record names, if a clip with it is there after
+    /// opening.
+    fn names(&self, record: usize) -> Option<u32> {
+        let &(.., frames, entry) = self.spans.get(record)?;
+        entry.filter(|n| *n != gain::NONE && frames > 0)
+    }
     fn mark(&self) -> Mark {
         let gains = self.gains.added();
         (self.clips.len(), self.fades.len(), gains, self.room)
@@ -841,6 +847,8 @@ pub(super) struct Written {
     /// New recordings that no playlist took.
     pub unused: BTreeSet<PathBuf>,
 }
+/// The rows of a playlist, with its number and the gain entries its clips name.
+type Listed = (Vec<Node>, (usize, Vec<u32>));
 /// Writes these units. `added` holds recordings the document got for them.
 pub(super) fn relay(
     tree: &mut tree::Document,
@@ -897,7 +905,7 @@ pub(super) fn relay(
     for id in units {
         let unit = changes.0.get(id).ok_or("unknown track")?;
         let mark = book.mark();
-        let mut write = |lane: &Lane| -> Option<Vec<Node>> {
+        let mut write = |lane: &Lane| -> Option<Listed> {
             let events = lane.events(&mut book, &media)?;
             // Sessions without any fades may lack the list for them.
             if !fadeable && book.fades.len() > mark.1 {
@@ -929,13 +937,26 @@ pub(super) fn relay(
                     row(look.map(|l| l.1), n, place(e.at)?, flags)
                 }
             };
-            events.iter().map(make).collect()
+            let rows = events.iter().map(make).collect::<Option<_>>()?;
+            let old = &doc.playlists[lane.placed.list].events;
+            let clips = events.iter().filter_map(|e| match e.row {
+                Row::Kept(n) => (!old[n].fade).then(|| old[n].index),
+                Row::Clip(n, ..) => Some(n),
+                Row::Fade(_) => None,
+            });
+            let entries = clips.filter_map(|n| book.names(n)).collect();
+            Some((rows, (lane.placed.list, entries)))
         };
         let Some(written) = unit.iter().map(&mut write).collect::<Option<Vec<_>>>() else {
             // Nothing refers to what this track added, so take it back.
             book.rewind(mark);
             continue;
         };
+        let (written, played): (Vec<_>, Vec<_>) = written.into_iter().unzip();
+        if !book.gains.play(&played) {
+            book.rewind(mark);
+            continue;
+        }
         out.units.insert(*id);
         for (lane, rows) in unit.iter().zip(written) {
             let table = tree.table(0x1054)?;
