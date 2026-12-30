@@ -326,32 +326,26 @@ fn pieces(from: &PanPoint, to: &PanPoint, span: u64) -> Vec<u64> {
     let count = ((far / 2. * PIECES).ceil() as u64).clamp(1, span);
     let place = |i| (u128::from(span) * i / u128::from(count)) as u64;
     let mut out = (0..u128::from(count)).map(place).collect::<Vec<_>>();
-    // Hard left and right are silent on the far side, and the law is steep
-    // next to them. Close in on them sample by sample.
-    let edge = |at: f32| at.abs() == 1.;
     let first = out.get(1).copied().unwrap_or(span);
     let last = out.last().copied().unwrap_or(0);
     let steps = |room: u64| {
         std::iter::successors(Some(1u64), |n| n.checked_mul(2)).take_while(move |n| *n < room)
     };
-    if moves.iter().any(|m| edge(m.0)) {
-        out.extend(steps(first));
+    // Hard left and right are silent on the far side, and the law is steep next
+    // to them. Close in on them sample by sample. A slow move stays there for
+    // longer, and nothing changes meanwhile.
+    for (a, b) in moves {
+        let [left, there] = edges(a, b, span);
+        if let Some(left) = left {
+            out.extend(steps(first).filter(|n| *n > left));
+            out.extend([left - 1, left]);
+        }
+        if let Some(there) = there {
+            out.extend(steps(span - last).map(|n| span - n).filter(|n| *n < there));
+            out.extend([there - 1, there]);
+        }
     }
-    if moves.iter().any(|m| edge(m.1)) {
-        out.extend(steps(span - last).map(|n| span - n));
-    }
-    // A very slow one stays there for longer.
-    let turns = moves.iter().map(|m| edges(m.0, m.1, span));
-    let turns = turns.collect::<Vec<_>>();
-    let ends = turns.iter().flatten().flatten();
-    out.extend(ends.flat_map(|n| [n - 1, *n]).filter(|n| *n < span));
-    // Nothing changes while all that move are still there, or there already.
-    out.retain(|&n| {
-        let rests = |[left, there]: &[Option<u64>; 2]| {
-            left.is_some_and(|l| n + 1 < l) || there.is_some_and(|t| n > t)
-        };
-        n == 0 || turns.is_empty() || !turns.iter().all(rests)
-    });
+    out.retain(|n| *n < span);
     out.sort_unstable();
     out.dedup();
     out
