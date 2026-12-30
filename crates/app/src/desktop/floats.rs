@@ -147,6 +147,9 @@ impl Studio {
                 self.action(Action::Record);
                 return false;
             }
+            if let Some(key) = &key {
+                self.refuse_take(key);
+            }
             return matches!(key, Some(Action::Play | Action::Record));
         }
         if let Some(action) = act.or(paint).or(clock).or(key) {
