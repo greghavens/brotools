@@ -534,5 +534,19 @@ fn a_note_behind_a_jump_is_in_the_key_it_jumped_to() -> Result<()> {
         assert!(keys.room.studio.playback.is_none());
         assert!(near(ending, later), "{blocks}: {ending} {later}");
     }
+    // Something else is tried from its own start, too quiet to count here.
+    let studio = &mut keys.room.studio;
+    let doc = studio.doc.as_ref().unwrap();
+    let mut small = Session {
+        tracks: vec![doc.tracks[0].clone()],
+        ..doc.clone()
+    };
+    small.tracks[0].mute = true;
+    let player = small.audition(&studio.path, &mut studio.pool)?;
+    let tried = studio.start_audition(player)?;
+    keys.room.step(10);
+    let beside = pitch(&mut keys);
+    assert!(!tried.ctrl.done.load(Relaxed) && keys.room.studio.cursor == far);
+    assert!(near(beside, later), "{beside} {later}");
     Ok(())
 }
