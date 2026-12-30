@@ -203,30 +203,45 @@ impl Wire {
     }
 }
 
-/// A send whose controls the mouse moves, and the session before that.
+/// A send whose controls the mouse moves.
 pub(super) struct Turning {
-    before: Session,
     track: usize,
     slot: usize,
-    moved: BTreeSet<Knob>,
+    /// The controls that moved, on every track of the group by then, each with
+    /// the session just before its first move.
+    moved: Vec<(Session, BTreeSet<(usize, Knob)>)>,
 }
 impl Turning {
-    fn new(before: Session, track: usize, slot: usize) -> Self {
-        let moved = BTreeSet::new();
-        Self {
-            before,
-            track,
-            slot,
-            moved,
+    fn new(track: usize, slot: usize) -> Self {
+        let moved = vec![];
+        Self { track, slot, moved }
+    }
+    /// These controls move next, from where this session has them.
+    fn note(&mut self, before: &Session, turned: &BTreeSet<Knob>) {
+        let mut fresh = BTreeSet::new();
+        for &control in turned {
+            let all = before.followers(self.track, control.attribute());
+            fresh.extend(all.into_iter().map(|i| (i, control)));
+        }
+        for (old, known) in &self.moved {
+            let places = solo::Solo::places(old, before);
+            for &(i, control) in known {
+                if let Some(place) = places.get(i).copied().flatten() {
+                    fresh.remove(&(place, control));
+                }
+            }
+        }
+        if !fresh.is_empty() {
+            self.moved.push((before.clone(), fresh));
         }
     }
     fn undo(&self, doc: &mut Session) {
-        let places = solo::Solo::places(&self.before, doc);
-        for &control in &self.moved {
-            for i in self.before.followers(self.track, control.attribute()) {
+        for (before, moved) in &self.moved {
+            let places = solo::Solo::places(before, doc);
+            for &(i, control) in moved {
                 let place = places.get(i).copied().flatten();
                 if let Some(track) = place.and_then(|n| doc.tracks.get_mut(n)) {
-                    self.undo_one(control, &self.before.tracks[i], track);
+                    self.undo_one(control, &before.tracks[i], track);
                 }
             }
         }
@@ -346,7 +361,7 @@ impl Studio {
         if let Some((i, ask)) = asked {
             self.answer(i, ask);
         }
-        if !ui.input(|i| i.pointer.primary_down()) && !self.holding() {
+        if !ui.input(|i| i.pointer.any_down()) && !self.holding() {
             self.rest_mix();
         }
         self.release_faders(ui.ctx());
@@ -354,10 +369,11 @@ impl Studio {
     /// The window holds on to faders while a button is down.
     pub(super) fn release_faders(&mut self, ctx: &egui::Context) {
         // A hand on a control surface does not keep what the mouse has let go.
-        if ctx.input(|i| !i.pointer.primary_down() || i.pointer.primary_released()) {
+        // Any button drags, and the toolkit ends that when any is let go.
+        if ctx.input(|i| !i.pointer.any_down() || i.pointer.any_released()) {
             self.turning = None;
         }
-        if !ctx.input(|i| i.pointer.primary_down()) {
+        if !ctx.input(|i| i.pointer.any_down()) {
             self.let_go(|hand, _| hand == riding::Hand::Window);
         }
     }
@@ -456,8 +472,8 @@ impl Studio {
             let before = self.doc.replace(next);
             if let Some(before) = &before {
                 let same = self.turning.take().filter(|t| (t.track, t.slot) == (i, n));
-                let mut turning = same.unwrap_or_else(|| Turning::new(before.clone(), i, n));
-                turning.moved.extend(turned);
+                let mut turning = same.unwrap_or_else(|| Turning::new(i, n));
+                turning.note(before, &turned);
                 self.turning = Some(turning);
             }
             self.mix_before = self.mix_before.take().or(before);
