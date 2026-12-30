@@ -203,6 +203,7 @@ pub(super) fn apply(slot: &Slot, to: &mut Insert) -> Vec<String> {
         "hall" => hall(&mut r, slot),
         "modular" => modular(&mut r, slot),
         "ladder" if bare => ladder(&mut r, slot),
+        "layers" => layers(&mut r, slot),
         _ if bare => r.unread.push("all settings".into()),
         "strip" => channel_strip(&mut r),
         "eq7" => seven_band(&mut r),
@@ -242,7 +243,6 @@ pub(super) fn apply(slot: &Slot, to: &mut Insert) -> Vec<String> {
             r.expect_at(6, "Eco Mode", 0.);
             r.expect_at(7, "Max Polyphony", 1.);
         }
-        "layers" => layers(&mut r, slot),
         "organ" if r.row.len() >= 32 => organ(&mut r),
         "notestack" => note_stack(&mut r),
         "pitchcontrol" => pitch_control(&mut r),
@@ -924,7 +924,7 @@ fn auto_pan(r: &mut Reader) {
 fn layers(r: &mut Reader, slot: &Slot) {
     let chunks = chunks(&slot.state);
     let of = |code: &[u8]| chunks.get(code).copied().unwrap_or_default();
-    let about = if r.row.len() >= 107 {
+    if r.row.len() >= 107 {
         // The knobs around zero, then twenty-five controls for each part.
         r.line(&[
             (0, "attack", -100., 100.),
@@ -949,10 +949,14 @@ fn layers(r: &mut Reader, slot: &Slot) {
             "Part B, C and D",
             "Effects",
         ]);
+    } else {
+        r.tell(&["all settings"]);
+    }
+    // The description is found by its own chunk, whatever became of the controls.
+    let about = if chunks.contains_key(&b"Wzoo"[..]) {
         let text = of(b"Wzoo").get(626..).unwrap_or_default();
         text.split(|&b| b == 0).next().unwrap_or_default()
     } else {
-        r.tell(&["all settings"]);
         let key = b"\"blob\":\"";
         let body = of(b"juce");
         let at = body.windows(key.len()).position(|w| w == key);
@@ -1153,6 +1157,12 @@ mod tests {
     /// and the description is not in the first one.
     #[test]
     fn a_sound_in_a_later_chunk_is_found() {
+        // Too few controls to be read, or none, leave the description as it is.
+        for controls in [Some(120), Some(106), None] {
+            a_described_sound_is_found(controls);
+        }
+    }
+    fn a_described_sound_is_found(controls: Option<usize>) {
         let chunk = |code: &[u8; 4], name: &[u8], data: &[u8]| {
             let mut head = (56 + data.len() as u32).to_be_bytes().to_vec();
             head.extend([[0; 4], *b"Wzoo", *b"WSL1", *b"WSL1", *code].concat());
@@ -1163,8 +1173,9 @@ mod tests {
         let mut words = vec![0; 758];
         let about = b"Natural Grand Piano.\0ar With Light Reverb";
         words[626..626 + about.len()].copy_from_slice(about);
+        let row = |n| chunk(b"elck", b"Complete Controls State", &unnamed(&vec![0.; n]));
         let chunks = [
-            chunk(b"elck", b"Complete Controls State", &unnamed(&[0.; 120])),
+            controls.map(row).unwrap_or_default(),
             chunk(b"Wzoo", b"", &words),
             chunk(b"midi", b"", &[0; 9]),
             chunk(b"ArUI", b"", &[0; 76]),
@@ -1179,6 +1190,7 @@ mod tests {
         let unread = apply(&saved, &mut insert);
         near(&insert, "a_sound", 6.);
         assert!(!told(&unread, "unrecognized data"));
+        assert_eq!(told(&unread, "all settings"), controls != Some(120));
     }
     #[test]
     fn stored_positions_become_settings() {
