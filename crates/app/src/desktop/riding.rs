@@ -629,6 +629,16 @@ impl Studio {
             self.mix();
         }
     }
+    /// The hand is still where it was, on whatever it holds.
+    pub(super) fn renew(&mut self, what: What) {
+        let hand = self.riding.hand;
+        let open = self.riding.holds.iter_mut();
+        for hold in open.filter(|h| h.open && h.what == what) {
+            if let Some(Some(until)) = hold.hands.get_mut(&hand) {
+                *until = Instant::now() + surfaces::REST;
+            }
+        }
+    }
     /// Whoever this is true for has let go of all controls.
     pub(super) fn let_go(&mut self, who: impl Fn(Hand, Option<Instant>) -> bool) {
         // The stream may be further than the window has seen. It was held for
@@ -706,13 +716,13 @@ impl Studio {
         }
         moved.turn(i, what.knob(), goal, false)?;
         let mut kept = None;
-        // Whether some of the group is written, and some simply set.
-        let (mut written, mut set) = (false, false);
+        // What is simply set goes into one step with what is written, also if
+        // that begins later.
+        let mut joined = false;
         for n in doc.followers(i, what.attribute()) {
             let track = &mut doc.tracks[n];
             let Some(level) = what.rest(&moved.tracks[n]) else {
                 // It has a balance instead, which nothing writes.
-                set |= track.balance != moved.tracks[n].balance;
                 track.balance = moved.tracks[n].balance;
                 track.props.over.clone_from(&moved.tracks[n].props.over);
                 continue;
@@ -725,7 +735,7 @@ impl Studio {
                 }
                 hold.level = level;
                 let early = !begun || hold.stood.is_some();
-                written |= !early;
+                joined = true;
                 hold.moved = hold.fresh && !early;
                 if hold.fresh && early && !what.moves(track) {
                     hold.stood = hold.stood.or(what.rest(track));
@@ -735,12 +745,11 @@ impl Studio {
                 kept = kept.or((what.at(track, at) != Some(level)).then_some(n));
                 continue;
             } else {
-                set |= what.rest(track) != Some(level);
                 level.set(track);
             }
             track.props.over.clone_from(&moved.tracks[n].props.over);
         }
-        self.riding.joined |= written && set;
+        self.riding.joined |= joined;
         if let Some(n) = kept {
             self.tell_kept(n, what);
         }
