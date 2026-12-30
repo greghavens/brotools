@@ -1102,8 +1102,9 @@ impl Studio {
         }
         let mut began = self.began.filter(|_| halted).unwrap_or(self.cursor);
         if let Some(range) = looped.as_ref().filter(|r| !r.contains(&began)) {
-            // From elsewhere a loop plays from its start.
-            if began == self.cursor {
+            // From elsewhere a loop plays from its start, but a pause that
+            // nothing has moved began where it did.
+            if !halted || moved {
                 began = range.start;
             }
         }
@@ -1882,9 +1883,9 @@ impl Studio {
         other.extend((0..strips).filter(|&i| live.is_some_and(|l| l.punched(i))));
         self.meters.listen(mixer, strips, &other);
         self.hear_load();
-        // Once it is over the cursor is where it ended.
-        let done = |p: &Playback| p.ctrl.done.load(Acquire);
-        let over = self.playback.as_ref().is_some_and(done);
+        // Once it is over or lost, the cursor read after that is where.
+        let how = |p: &Playback| (p.failed(), p.ctrl.done.load(Acquire));
+        let (lost, over) = self.playback.as_ref().map(how).unwrap_or_default();
         if let Some(p) = &self.playback {
             self.cursor = p.ctrl.cursor();
             #[cfg(test)]
@@ -1898,7 +1899,7 @@ impl Studio {
             self.end_step();
         }
         if let Some(p) = &self.playback {
-            if p.failed() {
+            if lost {
                 let told = "Output stream error";
                 if self.paused {
                     // It goes on once there is an output again.
