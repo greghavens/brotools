@@ -3533,7 +3533,7 @@ fn a_space_that_is_held_down_plays_or_stops_once() -> Result<()> {
     Ok(())
 }
 #[test]
-fn a_held_space_presses_a_button_with_the_focus_once() -> Result<()> {
+fn a_held_key_presses_a_button_with_the_focus_once() -> Result<()> {
     let mut desk = Desk::new()?;
     window::space_once(&desk.ctx);
     desk.arm(&[1]);
@@ -3577,13 +3577,17 @@ fn a_held_space_presses_a_button_with_the_focus_once() -> Result<()> {
     }
     assert!(found);
     // The key goes up and down again: it punches in, and then out.
-    for punched in [true, false] {
+    use egui::Key;
+    for (held, punched) in [Key::Space, Key::Enter]
+        .map(|k| [(k, true), (k, false)])
+        .concat()
+    {
         for _ in 0..4 {
-            frame(&mut desk, window::space_event());
+            frame(&mut desk, key(held, true));
             let live = desk.studio.tape.live.as_ref().unwrap();
             assert_eq!(live.records_now(), punched);
         }
-        frame(&mut desk, key(egui::Key::Space, false));
+        frame(&mut desk, key(held, false));
     }
     Ok(())
 }
@@ -3628,5 +3632,112 @@ fn only_space_stops_repeating_and_each_window_hears_it_once() {
         Key::Enter,
     ] {
         assert_eq!([(); 3].map(|_| pressed(main, key)), [true; 3]);
+    }
+}
+#[test]
+fn a_held_enter_goes_on_in_a_field_with_lines() {
+    let ctx = egui::Context::default();
+    prepare(&ctx);
+    let mut text = String::new();
+    let mut frame = |events| {
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.text_edit_multiline(&mut text).request_focus();
+            });
+        });
+        text.len()
+    };
+    frame(vec![]);
+    frame(vec![]);
+    let key = |key, pressed| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Default::default(),
+    };
+    use egui::Key::{Enter, Tab};
+    let held = || vec![key(Enter, true)];
+    assert_eq!([(); 4].map(|_| frame(held())), [1, 2, 3, 4]);
+    // Tab ends this hold, not the next one.
+    frame(vec![key(Tab, true)]);
+    assert_eq!([(); 2].map(|_| frame(held())), [4, 4]);
+    frame(vec![key(Enter, false)]);
+    assert_eq!([(); 3].map(|_| frame(held())), [5, 6, 7]);
+    // The end of one hold and the start of the next in the same frame.
+    frame(vec![key(Tab, true)]);
+    let both = vec![key(Enter, true), key(Enter, false), key(Enter, true)];
+    assert_eq!(frame(both), 8);
+    assert_eq!(frame(held()), 9);
+}
+#[test]
+fn a_held_enter_presses_no_button_that_the_focus_moves_to() {
+    use egui::{Key, Modifiers};
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum From {
+        Nothing,
+        Field,
+        Last,
+    }
+    for from in [From::Nothing, From::Field, From::Last] {
+        for modifiers in [Modifiers::NONE, Modifiers::SHIFT] {
+            for tab_first in [true, false] {
+                let ctx = egui::Context::default();
+                prepare(&ctx);
+                let (mut text, mut clicks) = (String::new(), 0);
+                let mut frame = |events, focus: Option<From>| {
+                    let input = egui::RawInput {
+                        events,
+                        ..Default::default()
+                    };
+                    let _ = ctx.run(input, |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            clicks += ui.button("First").clicked() as u32;
+                            let field = ui.text_edit_multiline(&mut text);
+                            let last = ui.button("Last");
+                            clicks += last.clicked() as u32;
+                            match focus {
+                                Some(From::Field) => field.request_focus(),
+                                Some(From::Last) => last.request_focus(),
+                                _ => {}
+                            }
+                        });
+                    });
+                    clicks
+                };
+                let key = |key, pressed, modifiers| egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                };
+                let enter = || key(Key::Enter, true, Modifiers::NONE);
+                frame(vec![], Some(from));
+                frame(vec![], None);
+                // Only a button that has the focus hears it go down.
+                let own = (from == From::Last) as u32;
+                assert_eq!(frame(vec![enter()], None), own);
+                let mut both = vec![key(Key::Tab, true, modifiers), enter()];
+                if !tab_first {
+                    both.reverse();
+                }
+                let case = (from, modifiers, tab_first);
+                assert_eq!(frame(both, None), own, "{case:?}");
+                for _ in 0..3 {
+                    assert_eq!(frame(vec![enter()], None), own, "{case:?}");
+                }
+                // The button that got the focus is pressed when it goes down anew.
+                let to_field = from == From::Last && modifiers.shift;
+                frame(vec![key(Key::Enter, false, Modifiers::NONE)], None);
+                let pressed = own + !to_field as u32;
+                assert_eq!(frame(vec![enter()], None), pressed, "{case:?}");
+                assert_eq!(frame(vec![enter()], None), pressed, "{case:?}");
+            }
+        }
     }
 }
