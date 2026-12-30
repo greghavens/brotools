@@ -113,6 +113,56 @@ impl Sound {
         });
         same
     }
+    /// Follows the levels of `doc`, which is `heard` with the masters and folders
+    /// above each track. If these are the strips in use, `used`, and any that was right
+    /// does not fit any more, it returns false.
+    fn level(&mut self, doc: &Session, heard: &Session, solo: &solo::Solo, used: bool) -> bool {
+        let mixer = self.live.mixer.clone();
+        let mut fit = true;
+        for i in self.reached.clone() {
+            let Some(made) = self.made.tracks.get(i) else {
+                continue;
+            };
+            // Strips that are to be replaced may be heard until then, and what
+            // is still right may lead to them. Tracks can have moved meanwhile.
+            let all = heard.tracks.iter().enumerate();
+            let mut own = all.filter(|(_, t)| t.is(made));
+            let own = match heard.tracks.get(i).filter(|t| t.is(made)) {
+                Some(t) => Some((i, t)),
+                None => own.next(),
+            };
+            let Some((n, t)) = own else { continue };
+            let mut level = t.clone();
+            // An input does not follow automation, nor what that did to the fader.
+            level.gain = doc.fader(n);
+            level.mute |= solo.hides(n, t);
+            let holds = used && self.holds(i);
+            let mut both = t.routing.sends.iter().zip(&made.routing.sends);
+            let sends = both.all(|(a, b)| a.bus == b.bus);
+            if !mixer.fits(i, t) || !holds && !sends {
+                if level.mute {
+                    mixer.mute(i);
+                }
+                if holds {
+                    self.lose(i);
+                    fit = false;
+                }
+                continue;
+            }
+            mixer.set(i, &level);
+            if !holds {
+                continue;
+            }
+            let made = &mut self.made.tracks[i];
+            (made.gain, made.balance, made.pan) = (level.gain, t.balance, t.pan);
+            made.mute = t.mute;
+            // None are made for what is frozen.
+            for (made, send) in made.routing.sends.iter_mut().zip(&t.routing.sends) {
+                *made = send.unmoved();
+            }
+        }
+        fit
+    }
     /// Lets out the tracks in `on` that still come by these routes.
     fn open(&self, routes: &[Channels], on: &BTreeSet<usize>) {
         for (gate, route) in self.gates.iter().zip(&self.routes) {
@@ -136,7 +186,7 @@ pub(super) struct Ears {
     out: Option<(Route, Out)>,
     sound: Option<Sound>,
     /// Strips before those, which the output may still wait for or fade.
-    past: Vec<(Vec<Channels>, Gates)>,
+    past: Vec<Sound>,
     /// What no strips could be made for.
     unmade: Option<Unmade>,
     /// Tracks heard now.
@@ -179,11 +229,9 @@ impl Ears {
     /// Lets out nothing but these tracks, whichever strips are in use.
     fn hush(&mut self, on: &BTreeSet<usize>) {
         // The output gives back what it is done with.
-        self.past.retain(|p| Arc::strong_count(&p.1) > 1);
-        let past = self.past.iter().map(|(routes, gates)| (routes, gates));
-        let now = self.sound.iter().map(|s| (&s.routes, &s.gates));
-        for (routes, gates) in past.chain(now) {
-            for (route, gate) in routes.iter().zip(gates.iter()) {
+        self.past.retain(|p| Arc::strong_count(&p.gates) > 1);
+        for sound in self.past.iter().chain(&self.sound) {
+            for (route, gate) in sound.routes.iter().zip(sound.gates.iter()) {
                 if !on.contains(&route.0) {
                     gate.store(false, Relaxed);
                 }
@@ -224,53 +272,17 @@ impl Ears {
             unmade.changed = true;
         }
     }
-    /// Follows faders, pans, mutes and solos.
+    /// Follows faders, pans, mutes and solos, in all strips that may be heard.
     pub fn level(&mut self, doc: &Session, solo: &solo::Solo) {
-        let Some(sound) = &mut self.sound else { return };
-        let mixer = sound.live.mixer.clone();
         // With the masters and folders above each track.
         let Ok(heard) = doc.heard() else { return };
-        for i in sound.reached.clone() {
-            let Some(made) = sound.made.tracks.get(i) else {
-                continue;
-            };
-            // Strips that are to be replaced may be heard until then, and what
-            // is still right may lead to them. Tracks can have moved meanwhile.
-            let all = heard.tracks.iter().enumerate();
-            let mut own = all.filter(|(_, t)| t.is(made));
-            let own = match heard.tracks.get(i).filter(|t| t.is(made)) {
-                Some(t) => Some((i, t)),
-                None => own.next(),
-            };
-            let Some((n, t)) = own else { continue };
-            let mut level = t.clone();
-            // An input does not follow automation, nor what that did to the fader.
-            level.gain = doc.fader(n);
-            level.mute |= solo.hides(n, t);
-            let mut both = t.routing.sends.iter().zip(&made.routing.sends);
-            let sends = both.all(|(a, b)| a.bus == b.bus);
-            let fits = mixer.fits(i, t) && (sound.holds(i) || sends);
-            if !fits {
-                if level.mute {
-                    mixer.mute(i);
-                }
-                if sound.holds(i) {
-                    sound.lose(i);
-                    self.unmade = None;
-                }
-                continue;
-            }
-            mixer.set(i, &level);
-            if !sound.holds(i) {
-                continue;
-            }
-            let made = &mut sound.made.tracks[i];
-            (made.gain, made.balance, made.pan) = (level.gain, t.balance, t.pan);
-            made.mute = t.mute;
-            // None are made for what is frozen.
-            for (made, send) in made.routing.sends.iter_mut().zip(&t.routing.sends) {
-                *made = send.unmoved();
-            }
+        for past in &mut self.past {
+            past.level(doc, &heard, solo, false);
+        }
+        if let Some(sound) = &mut self.sound
+            && !sound.level(doc, &heard, solo, true)
+        {
+            self.unmade = None;
         }
     }
     /// Sets the controls of plug-ins as they are in the session. Effects on notes
@@ -545,7 +557,7 @@ impl Studio {
             sound.set = set;
         }
         if let Some(last) = last {
-            self.ears.past.push((last.routes, last.gates));
+            self.ears.past.push(last);
         }
         sent
     }
