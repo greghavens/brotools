@@ -17,6 +17,8 @@ struct Desk {
     studio: Studio,
     time: f64,
     mods: Modifiers,
+    /// The keys that were lit in the last frame.
+    lit: Vec<Rect>,
 }
 impl Desk {
     /// Notes close to every eighth.
@@ -44,6 +46,7 @@ impl Desk {
             studio,
             time: 0.,
             mods: Modifiers::NONE,
+            lit: vec![],
         };
         desk.frame(vec![]);
         desk.frame(vec![]);
@@ -65,6 +68,11 @@ impl Desk {
                 .frame(egui::Frame::NONE)
                 .show(ctx, |ui| studio.toolbar(ui));
         });
+        let lit = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.fill == toolbar::BLUE => Some(r.rect),
+            _ => None,
+        });
+        self.lit = lit.collect();
         let texts = out.shapes.iter().filter_map(|s| match &s.shape {
             egui::Shape::Text(t) => {
                 let middle = t.visual_bounding_rect().center();
@@ -201,6 +209,12 @@ fn the_gear_opens_the_page_and_tells_of_more() {
     desk.settings().strength.0 = true;
     desk.settings().swing.0 = true;
     assert!(!desk.settings().has_more());
+    // The gear is lit for as long as something else is on.
+    for on in [false, true, false] {
+        desk.settings().offset.0 = on;
+        desk.frame(vec![]);
+        assert_eq!(desk.lit.iter().any(|r| r.contains(PAGE)), on);
+    }
 }
 #[test]
 fn a_move_presses_nothing_in_the_group() {
