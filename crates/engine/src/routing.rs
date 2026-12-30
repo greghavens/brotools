@@ -31,6 +31,10 @@ pub struct Routing {
     /// It is no track but this output of the session. Only set for playback.
     #[serde(skip)]
     pub(super) exit: Option<usize>,
+    /// What arrives at this strip is noted under this number, beside the outputs.
+    /// Only set to write it to a file.
+    #[serde(skip)]
+    pub(super) noted: Option<usize>,
     /// A take lane that is not chosen, or a strip with something else heard in its
     /// place. Nothing leaves it, while a track that is only muted still feeds its
     /// sends ahead of the fader. Only set for playback.
@@ -205,6 +209,8 @@ struct Node {
     master: Option<Pad>,
     /// It plays into this one of the exits in place of the master.
     exit: Option<usize>,
+    /// What arrives goes into this one of the exits too, in time with the master.
+    noted: Option<(usize, Pad)>,
     edges: Vec<Edge>,
 }
 /// Where an edge goes, whether to a key input, and how long it waits.
@@ -592,6 +598,15 @@ impl Graph {
         let mut lanes = Lanes::default();
         let mut sends = 0;
         let mut exits = vec![];
+        let mut leave = |output| {
+            exits.push(crate::outputs::Exit {
+                output,
+                place: (0, true),
+                audio: vec![],
+                filled: 0,
+            });
+            exits.len() - 1
+        };
         for t in tracks {
             let mut edges = Vec::new();
             let find = |name: &String| {
@@ -631,15 +646,8 @@ impl Graph {
                 level: Pad::new(0),
                 path: Path::from(lanes.pan(&t.pan_points, t.pan.map_or(0., |p| p.center))?),
                 master: t.routing.output.is_none().then(|| Pad::new(0)),
-                exit: t.routing.exit.map(|output| {
-                    exits.push(crate::outputs::Exit {
-                        output,
-                        place: (0, true),
-                        audio: vec![],
-                        filled: 0,
-                    });
-                    exits.len() - 1
-                }),
+                exit: t.routing.exit.map(&mut leave),
+                noted: t.routing.noted.map(|n| (leave(n), Pad::new(0))),
                 edges,
             });
         }
@@ -701,6 +709,11 @@ impl Graph {
         let latency = (0..nodes.len())
             .filter(|&i| nodes[i].master.is_some())
             .map(|i| late[i])
+            .chain(
+                (0..nodes.len())
+                    .filter(|&i| nodes[i].noted.is_some())
+                    .map(|i| arrive[i]),
+            )
             .max()
             .unwrap_or(0);
         // Add up every delay line before allocating the first one.
@@ -714,6 +727,9 @@ impl Graph {
             }
             if node.master.is_some() {
                 frames += (latency - late[i]) as f64;
+            }
+            if node.noted.is_some() {
+                frames += (latency - arrive[i]) as f64;
             }
             if plans[i].fed {
                 // Notes wait as long as the audio beside them.
@@ -751,6 +767,9 @@ impl Graph {
             }
             if let Some(pad) = &mut node.master {
                 *pad = Pad::new(latency - late);
+            }
+            if let Some((_, pad)) = &mut node.noted {
+                *pad = Pad::new(latency - arrive[i]);
             }
             node.path.delay(late);
             for edge in &mut node.edges {
@@ -1050,6 +1069,9 @@ impl Graph {
             if let Some(pad) = &mut node.master {
                 pad.reset();
             }
+            if let Some((_, pad)) = &mut node.noted {
+                pad.reset();
+            }
             for edge in &mut node.edges {
                 edge.pad.reset();
                 edge.played.reset();
@@ -1136,6 +1158,16 @@ impl Graph {
                 Link::Give(..) => &heard[..],
                 _ => &[],
             };
+            if let Some((n, pad)) = &mut nodes[i].noted {
+                let to = exits.get_mut(*n).and_then(|e| e.audio.get_mut(first..));
+                for (to, x) in to
+                    .unwrap_or_default()
+                    .iter_mut()
+                    .zip(&buffers[i][..out.len()])
+                {
+                    *to = pad.step(*x);
+                }
+            }
             racks[i].run(&mut buffers[i][..out.len()], detectors, own, timeline.start);
             let node = &mut nodes[i];
             let [mut before, mut after] = [[0.; 2]; 2];
