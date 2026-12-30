@@ -1,11 +1,7 @@
 //! A take on the armed tracks while the rest of the session plays. Nothing may
 //! rebuild the session until the take has its place in it.
 use super::*;
-use brotools_engine::{
-    Clip,
-    midi_take::{Overdub, Round},
-    plugins::Insert,
-};
+use brotools_engine::{Clip, midi_take::Overdub, plugins::Insert};
 use keylive::{KeyLanes, Plan, Reel};
 use multitrack::{Armed, Inputs, TrackTake};
 use record::Passes;
@@ -815,16 +811,8 @@ impl Studio {
             false => backing(&doc, &tracks)?,
         };
         if !quick && self.inputs.take.how(self.tape.mode == Mode::Loop) == Overdub::Replace {
-            // What the take replaces is not heard either.
             let end = if length.is_some() { end } else { rest.end()? };
-            for &i in self.arm.keys() {
-                let range = start..end.max(start);
-                let gone = Round {
-                    range,
-                    ..Default::default()
-                };
-                rest.record_midi(i, &[gone], Overdub::Replace)?;
-            }
+            keylive::silence(&mut rest, self.arm.keys(), start..end.max(start))?;
         }
         // The loop may reach past the last clip, and so may the click.
         let clicks = !click::clicking(&doc).is_empty();
