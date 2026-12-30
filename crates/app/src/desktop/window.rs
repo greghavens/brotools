@@ -57,20 +57,25 @@ pub(super) fn show(
         })
     })
 }
-/// Whether Space went down, with anything held. One that is held down to stop
-/// something does not start it again.
-pub(super) fn space(i: &egui::InputState) -> bool {
-    i.events.iter().any(|event| {
-        matches!(
-            event,
-            egui::Event::Key {
-                key: egui::Key::Space,
-                pressed: true,
-                repeat: false,
-                ..
-            }
-        )
-    })
+/// Space counts once while it is held down, in every window and dialog, also
+/// for a button that has the focus, which egui presses with every repeat. A
+/// field gets its blanks as text and keeps them all.
+pub(super) fn space_once(ctx: &egui::Context) {
+    let drop = |ctx: &egui::Context| {
+        let again = |e: &egui::Event| {
+            matches!(
+                e,
+                egui::Event::Key {
+                    key: egui::Key::Space,
+                    pressed: true,
+                    repeat: true,
+                    ..
+                }
+            )
+        };
+        ctx.input_mut(|i| i.events.retain(|e| !again(e)));
+    };
+    ctx.on_begin_pass("space once", std::sync::Arc::new(drop));
 }
 /// Space as it goes down, or as it repeats, which egui itself tells.
 #[cfg(test)]
