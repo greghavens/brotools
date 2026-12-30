@@ -136,23 +136,11 @@ impl Studio {
             self.floats.steps.clear();
         }
         let mut key = keys.into_iter().flatten().next();
-        if matches!(key, Some(Action::Cancel))
-            && let Some(action) = key.take()
-        {
-            // Even while a dialog holds the session.
-            self.action(action);
+        if let Some(cancel) = key.take_if(|k| matches!(k, Action::Cancel)) {
+            self.window_key(cancel, free);
         }
-        if !free {
-            if matches!(key, Some(Action::Record)) && self.tape.live.is_some() {
-                self.action(Action::Record);
-                return false;
-            }
-            return matches!(key, Some(Action::Play | Action::Record));
-        }
-        if let Some(action) = act.or(paint).or(clock).or(key) {
-            self.action(action);
-        }
-        false
+        let act = act.or(paint).or(clock).filter(|_| free);
+        act.or(key).is_some_and(|act| self.window_key(act, free))
     }
     fn transport_face(&mut self, ui: &mut egui::Ui, open: bool) {
         let size = self.floats.parts.window();
