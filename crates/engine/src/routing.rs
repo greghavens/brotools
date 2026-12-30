@@ -741,9 +741,8 @@ impl Graph {
         )))
     }
     /// Read the controls of all plug-ins, for all of the next block.
-    /// Nothing moves by itself from the end on.
-    pub fn aim(&mut self, end: u64) {
-        self.racks.iter_mut().for_each(|r| r.aim(end));
+    pub fn aim(&mut self) {
+        self.racks.iter_mut().for_each(Rack::aim);
     }
     /// Take what another graph of the same tracks has read.
     pub fn follow(&mut self, other: &Self) {
@@ -969,15 +968,28 @@ impl Graph {
     pub fn load(&mut self, strip: usize, files: impl Iterator<Item = Option<Arc<Vec<Frame>>>>) {
         self.racks[strip].load(files);
     }
-    pub fn stand(&mut self, frame: u64) {
-        self.racks.iter_mut().for_each(|r| r.stand(frame));
+    /// Whether anything moves by itself in a plug-in.
+    pub fn moves(&self) -> bool {
+        self.racks.iter().any(Rack::moves)
+    }
+    /// Work out how long what moves by itself rings on behind this end, for a
+    /// graph that has not played yet.
+    pub fn foresee(&mut self, end: u64, rate: u32) {
+        let racks = self.racks.iter_mut();
+        racks.for_each(|r| r.foresee_keys(end, rate));
+        self.ring(|rack, more| rack.foresee(end, more, rate));
     }
     /// Seconds of sound after the last source, limited for endless settings.
     pub fn tail(&mut self) -> f64 {
+        self.ring(|rack, more| more + rack.tail())
+    }
+    /// The longest way out, given what a rack makes of the seconds for which it
+    /// still gets input.
+    fn ring(&mut self, mut through: impl FnMut(&mut Rack, f64) -> f64) -> f64 {
         self.reach.fill(0.);
         let mut longest = 0f64;
         for &i in &self.order {
-            let here = (self.reach[i] + self.racks[i].tail()).min(MAX_TAIL);
+            let here = through(&mut self.racks[i], self.reach[i]).min(MAX_TAIL);
             if self.nodes[i].master.is_some() {
                 longest = longest.max(here);
             }
@@ -992,11 +1004,12 @@ impl Graph {
         longest
     }
     /// Silence every delay and envelope. The cost does not depend on delay length.
-    pub fn reset(&mut self) {
+    /// What moves by itself starts out from this frame.
+    pub fn reset(&mut self, frame: u64) {
         if !self.processed {
             return;
         }
-        self.racks.iter_mut().for_each(Rack::reset);
+        self.racks.iter_mut().for_each(|r| r.reset(frame));
         for node in &mut self.nodes {
             node.entry.reset();
             node.level.reset();
