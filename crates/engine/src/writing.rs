@@ -1,11 +1,11 @@
 //! Automation modes, and faders that are moved while the session plays.
 use super::{
-    GainPoint, Pan, Result, Session, Track,
+    GainPoint, Pan, PanPoint, Result, Session, Track,
     automation::{Curve, MAX_GAIN, Points},
     grouping::Attribute,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 /// What the automation of a track does while the session plays.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -82,6 +82,8 @@ pub struct Ride {
     now: End,
     /// How it was before the last level, with so many corners.
     before: (usize, End),
+    /// How far off the lines may be. None is by level.
+    slack: Option<f32>,
 }
 /// The line that is still being drawn from the last corner.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -116,9 +118,10 @@ impl Ride {
             from = last;
             (low, high) = any;
         }
-        let slack = match level {
-            0. => 0.,
-            level => f64::from(level * 0.006).max(1e-5),
+        let slack = match (self.slack, level) {
+            (Some(slack), _) => f64::from(slack),
+            (None, 0.) => 0.,
+            (None, level) => f64::from(level * 0.006).max(1e-5),
         };
         self.now = End {
             last: Some(next),
@@ -128,7 +131,10 @@ impl Ride {
     /// Goes on from the last level as if it began there.
     pub fn restart(&mut self) {
         if let Some((frame, level)) = self.now.last {
-            *self = Self::default();
+            *self = Self {
+                slack: self.slack,
+                ..Self::default()
+            };
             self.note(frame, level);
         }
     }
@@ -141,6 +147,70 @@ impl Ride {
         out
     }
 }
+/// The same for a pan, whose sides stay within 0.005 of where they were.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PanRide {
+    left: Ride,
+    right: Option<Ride>,
+}
+impl PanRide {
+    /// The pan stands there at this frame, and has as many sides from then on.
+    pub fn new(frame: u64, pan: Pan) -> Self {
+        let side = || Ride {
+            slack: Some(0.005),
+            ..Ride::default()
+        };
+        let mut ride = Self {
+            left: side(),
+            right: pan.right.map(|_| side()),
+        };
+        ride.note(frame, pan);
+        ride
+    }
+    pub fn note(&mut self, frame: u64, pan: Pan) {
+        self.left.note(frame, pan.left);
+        if let Some(ride) = &mut self.right {
+            ride.note(frame, pan.right.unwrap_or(pan.left));
+        }
+    }
+    pub fn restart(&mut self) {
+        self.left.restart();
+        self.right.iter_mut().for_each(Ride::restart);
+    }
+    pub fn last(&self) -> Option<u64> {
+        self.left.last().map(|l| l.0)
+    }
+    /// Both sides wherever a line of either ends.
+    fn lines(&self) -> Vec<Knot> {
+        let left = self.left.lines();
+        let right = self.right.as_ref().map(Ride::lines);
+        let sides = [Some(&left), right.as_ref()];
+        let frames = sides.into_iter().flatten().flatten().map(|l| l.0);
+        let on = |line: &[(u64, f32)], frame: u64| {
+            let next = line.partition_point(|l| l.0 < frame);
+            let to = line[next.min(line.len() - 1)];
+            let from = line[next.saturating_sub(1)];
+            if to.0 <= from.0 || frame >= to.0 {
+                return to.1;
+            }
+            let part = (frame - from.0) as f64 / (to.0 - from.0) as f64;
+            (f64::from(from.1) + f64::from(to.1 - from.1) * part) as f32
+        };
+        let knot = |frame| {
+            let side = on(&left, frame);
+            (frame, [side, right.as_ref().map_or(side, |r| on(r, frame))])
+        };
+        frames
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(knot)
+            .collect()
+    }
+}
+/// Both values of a control at a frame. Those with one value have it twice.
+type Knot = (u64, [f32; 2]);
+/// A point of an old curve, and whether it is held until the next one.
+type Held = (Knot, bool);
 /// The volume of a track: its fader and the points that move it.
 pub type Volume = (f32, Points);
 /// The level at this frame.
@@ -255,9 +325,9 @@ impl Track {
 /// stay.
 pub fn write((own, old): &Volume, ride: &Ride, back: u64) -> Result<Volume> {
     let (own, ride) = (*own, ride.lines());
-    let (Some(first), Some(last)) = (ride.first(), ride.last()) else {
+    if ride.is_empty() {
         return Ok((own, old.clone()));
-    };
+    }
     if !ride.iter().all(|r| r.1.is_finite() && r.1 >= 0.) {
         return Err("this fader move cannot be written".into());
     }
@@ -276,53 +346,105 @@ pub fn write((own, old): &Volume, ride: &Ride, back: u64) -> Result<Volume> {
         true => level,
         false => (level * own / gain).min(MAX_GAIN),
     };
-    let at = |frame| scaled(Curve::new(old, frame).sample());
-    let point = |frame, gain, step| GainPoint { frame, gain, step };
-    let lead = old.iter().take_while(|p| p.frame < first.0);
-    let mut out = lead
-        .map(|p| point(p.frame, scaled(p.gain), p.step))
-        .collect::<Vec<_>>();
-    let start = (first.1 / gain).min(MAX_GAIN);
-    if let Some(before) = first.0.checked_sub(1)
-        && at(first.0) != start
-        && out.last().is_none_or(|p| p.frame < before)
-    {
-        out.push(point(before, at(before), false));
+    let at = |frame| [scaled(Curve::new(old, frame).sample()); 2];
+    let knots = old.iter().map(|p| ((p.frame, [scaled(p.gain); 2]), p.step));
+    let moves = ride
+        .iter()
+        .map(|&(at, to)| (at, [(to / gain).min(MAX_GAIN); 2]));
+    let all = lay(
+        &knots.collect::<Vec<_>>(),
+        &moves.collect::<Vec<_>>(),
+        back,
+        at,
+        (0., MAX_GAIN),
+    )?;
+    let point = |((frame, [gain, _]), step): Held| GainPoint { frame, gain, step };
+    let out = all.into_iter().map(point).collect::<Vec<_>>();
+    Ok((gain, out.into()))
+}
+/// The positions of a pan: where it stands and the points that move it instead.
+pub type Path = (Pan, Arc<[PanPoint]>);
+/// Put what a pan did into its path, by the rules of `write`.
+pub fn write_pan((own, old): &Path, ride: &PanRide, back: u64) -> Result<Path> {
+    let sides = own.right.is_some();
+    let same = ride.right.is_some() == sides && old.iter().all(|p| p.right.is_some() == sides);
+    let ride = ride.lines();
+    let fine = |v: &f32| (-1.0..=1.0).contains(v);
+    if !same || !ride.iter().all(|r| r.1.iter().all(fine)) {
+        return Err("this pan move cannot be written".into());
     }
-    let moves = ride.iter();
-    out.extend(moves.map(|&(frame, to)| point(frame, (to / gain).min(MAX_GAIN), false)));
-    let rest = last.0.checked_add(back.max(1)).ok_or("position overflow")?;
-    let end = (last.1 / gain).min(MAX_GAIN);
-    let off = end - at(last.0);
-    let fading = |frame: u64, level: f32| {
-        let left = (rest - frame) as f64 / (rest - last.0) as f64;
-        let level = f64::from(level) + f64::from(off) * left;
-        point(frame, (level as f32).clamp(0., MAX_GAIN), false)
+    let pair = |left, right: Option<f32>| [left, right.unwrap_or(left)];
+    let at = |frame| {
+        let pan = pan_at(Some(*own), old, frame).unwrap_or(*own);
+        pair(pan.left, pan.right)
     };
-    let mut held = old.iter().take_while(|p| p.frame <= last.0).last();
-    let within = old.iter().filter(|p| last.0 < p.frame && p.frame < rest);
-    let steps = |held: Option<&GainPoint>| held.filter(|p| p.step).map(|p| scaled(p.gain));
+    let knots = old
+        .iter()
+        .map(|p| ((p.frame, pair(p.left, p.right)), p.step));
+    let all = lay(&knots.collect::<Vec<_>>(), &ride, back, at, (-1., 1.))?;
+    let point = |((frame, [left, right]), step): Held| PanPoint {
+        frame,
+        left,
+        right: sides.then_some(right),
+        step,
+    };
+    Ok((*own, all.into_iter().map(point).collect()))
+}
+/// Moves in place of a part of a curve. `at` tells what the curve is anywhere.
+/// Behind the moves, what they are off by fades within `back` frames.
+fn lay(
+    old: &[Held],
+    ride: &[Knot],
+    back: u64,
+    at: impl Fn(u64) -> [f32; 2],
+    (least, most): (f32, f32),
+) -> Result<Vec<Held>> {
+    let (Some(&first), Some(&last)) = (ride.first(), ride.last()) else {
+        return Ok(old.to_vec());
+    };
+    let lead = old.iter().take_while(|p| p.0.0 < first.0);
+    let mut out = lead.copied().collect::<Vec<_>>();
+    if let Some(before) = first.0.checked_sub(1)
+        && at(first.0) != first.1
+        && out.last().is_none_or(|p| p.0.0 < before)
+    {
+        out.push(((before, at(before)), false));
+    }
+    out.extend(ride.iter().map(|&knot| (knot, false)));
+    let rest = last.0.checked_add(back.max(1)).ok_or("position overflow")?;
+    let under = at(last.0);
+    let fading = |frame: u64, value: [f32; 2]| {
+        let left = (rest - frame) as f64 / (rest - last.0) as f64;
+        let side = |n: usize| {
+            let off = last.1[n] - under[n];
+            let value = f64::from(value[n]) + f64::from(off) * left;
+            (value as f32).clamp(least, most)
+        };
+        ((frame, [side(0), side(1)]), false)
+    };
+    let mut held = old.iter().take_while(|p| p.0.0 <= last.0).last();
+    let within = old.iter().filter(|p| last.0 < p.0.0 && p.0.0 < rest);
+    let steps = |held: Option<&Held>| held.filter(|p| p.1).map(|p| p.0.1);
     for p in within {
         // What was held up to here fades as well.
-        if let Some(level) = steps(held)
-            && p.frame - 1 > out.last().map_or(0, |p| p.frame)
+        if let Some(value) = steps(held)
+            && p.0.0 - 1 > out.last().map_or(0, |p| p.0.0)
         {
-            out.push(fading(p.frame - 1, level));
+            out.push(fading(p.0.0 - 1, value));
         }
-        out.push(fading(p.frame, scaled(p.gain)));
+        out.push(fading(p.0.0, p.0.1));
         held = Some(p);
     }
-    if let Some(level) = steps(held)
-        && old.iter().any(|p| p.frame == rest)
-        && rest - 1 > out.last().map_or(0, |p| p.frame)
+    if let Some(value) = steps(held)
+        && old.iter().any(|p| p.0.0 == rest)
+        && rest - 1 > out.last().map_or(0, |p| p.0.0)
     {
-        out.push(fading(rest - 1, level));
+        out.push(fading(rest - 1, value));
     }
-    let step = old.iter().take_while(|p| p.frame <= rest).last();
-    out.push(point(rest, at(rest), step.is_some_and(|p| p.step)));
-    let tail = old.iter().filter(|p| p.frame > rest);
-    out.extend(tail.map(|p| point(p.frame, scaled(p.gain), p.step)));
-    Ok((gain, out.into()))
+    let step = old.iter().take_while(|p| p.0.0 <= rest).last();
+    out.push(((rest, at(rest)), step.is_some_and(|p| p.1)));
+    out.extend(old.iter().filter(|p| p.0.0 > rest));
+    Ok(out)
 }
 impl Session {
     /// The automation mode of a track, and of its group. `frame` is where the
@@ -345,7 +467,7 @@ impl Session {
         (0..self.tracks.len()).filter(led).collect()
     }
 }
-fn pan_at(pan: Option<Pan>, points: &[super::PanPoint], frame: u64) -> Option<Pan> {
+fn pan_at(pan: Option<Pan>, points: &[PanPoint], frame: u64) -> Option<Pan> {
     let still = pan?;
     let next = points.partition_point(|p| p.frame <= frame);
     let Some(from) = next.checked_sub(1).or((!points.is_empty()).then_some(0)) else {
