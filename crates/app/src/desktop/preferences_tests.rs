@@ -5,7 +5,6 @@ use serde_json::json;
 fn draft(follows: bool) -> Draft {
     Draft {
         follows,
-        winding: Default::default(),
         zoom: Choices::default(),
     }
 }
@@ -81,46 +80,6 @@ fn midi_thru_stays_as_it_was_left() -> Result<()> {
         studio.choose_thru(on);
         assert!(studio.inputs.thru_off != on);
         assert!(load(false) != on && load(true) != on);
-    }
-    Ok(())
-}
-#[test]
-fn the_winding_settings_are_kept_and_nonsense_is_not() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let file = dir.path().join(FILE);
-    let load = || {
-        let mut read = Preferences {
-            file: Some(file.clone()),
-            ..Default::default()
-        };
-        read.load(&mut Choices::default(), &mut false);
-        (read.winding.latch, read.winding.speed)
-    };
-    assert_eq!(load(), (false, 1000));
-    let mut studio = Studio::default();
-    studio.preferences.file = Some(file.clone());
-    studio.open_preferences();
-    let (was, mut now) = studio.preferences.open.ok_or("not open")?;
-    now.winding.latch = true;
-    studio.take_preferences(was, now);
-    // Only what was changed is written.
-    let all: Value = serde_json::from_slice(&std::fs::read(&file)?)?;
-    assert_eq!(all, json!({"operation": {"latch_forward_rewind": true}}));
-    let was = now;
-    now.winding.speed = 3200;
-    studio.take_preferences(was, now);
-    assert_eq!(load(), (true, 3200));
-    assert_eq!(studio.preferences.winding, now.winding);
-    for speed in [
-        json!(99),
-        json!(3201),
-        json!(-5),
-        json!("fast"),
-        json!(1e30),
-    ] {
-        let all = json!({"operation": {"forward_rewind_percent": speed}});
-        std::fs::write(&file, all.to_string())?;
-        assert_eq!(load(), (false, 1000), "{speed}");
     }
     Ok(())
 }

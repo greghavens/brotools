@@ -261,7 +261,7 @@ pub(super) struct Surfaces {
     pub(super) wide: std::collections::BTreeMap<u64, Wide>,
     /// The winding button that is down, and when it last moved the cursor. That
     /// lies ahead for as long as the press may be a tap.
-    pub(super) winding: Option<(usize, Button, Instant)>,
+    winding: Option<(usize, Button, Instant)>,
     panel: Option<Panel>,
     /// One at a time, also if the window closes and opens again.
     asked: Asked,
@@ -387,7 +387,6 @@ impl Studio {
     /// `free` is false while a dialog holds the session. Returns whether a
     /// recording should stop.
     pub(super) fn surfaces(&mut self, ctx: &egui::Context, free: bool) -> bool {
-        self.wind_on(ctx, free);
         if self.surfaces.desks.is_empty() {
             return false;
         }
@@ -460,9 +459,8 @@ impl Studio {
         let back = *button == Button::Rewind;
         ctx.request_repaint_after(Duration::from_millis(16));
         if free {
-            // As fast as the buttons on the screen.
-            let speed = f64::from(self.preferences.winding.speed) / 100.;
-            self.nudge(passed.as_secs_f64() * if back { -speed } else { speed });
+            // Ten times the normal speed, like the buttons on the screen.
+            self.nudge(passed.as_secs_f64() * if back { -10. } else { 10. });
         }
     }
     fn nudge(&mut self, seconds: f64) {
@@ -482,7 +480,6 @@ impl Studio {
         ) {
             // Even behind a dialog, or a later Play would record.
             self.tape.ready = false;
-            self.latched = None;
         }
         // Holds are followed in every state, or one could last for ever.
         match event {
@@ -508,11 +505,7 @@ impl Studio {
             Event::Button { button, down }
                 if matches!(button, Button::Rewind | Button::Forward) =>
             {
-                if self.preferences.winding.latch {
-                    if down && free {
-                        self.latch_winding(button == Button::Forward);
-                    }
-                } else if down {
+                if down {
                     self.surfaces.winding = Some((desk, button, Instant::now() + HOLD));
                     // A tap can be over before the next look at the clock.
                     if free {
@@ -694,9 +687,6 @@ impl Studio {
     }
     pub(super) fn button(&mut self, button: Button) {
         let playing = self.playback.is_some() && !self.paused;
-        if matches!(button, Button::Stop | Button::Play) {
-            self.latched = None;
-        }
         if button == Button::Stop {
             self.quiet_auditions();
         }
@@ -1419,38 +1409,6 @@ mod tests {
         assert!(studio.cursor > 245_000);
         studio.heed(0, turn(false), true);
         assert!(studio.surfaces.winding.is_none());
-    }
-    #[test]
-    fn a_winding_button_latches_too() {
-        let mut studio = studio();
-        studio.end = 480_000_000;
-        studio.cursor = 240_000_000;
-        studio.preferences.winding.latch = true;
-        let turn = |studio: &mut Studio, button, down, free| {
-            studio.heed(0, Event::Button { button, down }, free);
-        };
-        turn(&mut studio, Button::Forward, true, false);
-        assert!(studio.latched.is_none());
-        for (button, forward) in [(Button::Forward, true), (Button::Rewind, false)] {
-            for down in [true, false] {
-                turn(&mut studio, button, down, true);
-                assert!(studio.latched(forward) && studio.surfaces.winding.is_none());
-            }
-            let last = studio.cursor;
-            studio.wind_on(&egui::Context::default(), true);
-            assert_eq!(studio.cursor > last, forward);
-        }
-        // Stop works behind a dialog as well.
-        for (button, free) in [
-            (Button::Stop, false),
-            (Button::Stop, true),
-            (Button::Play, true),
-        ] {
-            turn(&mut studio, Button::Forward, true, true);
-            assert!(studio.latched(true));
-            turn(&mut studio, button, true, free);
-            assert!(studio.latched.is_none(), "{button:?} {free}");
-        }
     }
     #[test]
     fn a_move_goes_on_while_any_mouse_button_is_down() {
