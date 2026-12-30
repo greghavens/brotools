@@ -12,7 +12,8 @@ use std::ops::Range;
 const USUAL: f32 = tracks::HEIGHTS[1].1;
 /// Room above and below a curve.
 const RIM_ROOM: f32 = 4.;
-/// A curve is worked out in steps this wide, with so many points in each.
+/// A curve is worked out in steps this wide. Of more points than this in one
+/// step only the ends and the lowest and highest are drawn.
 const STEP: f32 = 2.;
 const DENSE: usize = 16;
 
@@ -66,6 +67,7 @@ pub(super) struct Sight<'a> {
 pub(super) struct Lanes {
     own: BTreeMap<usize, Own>,
     next: u64,
+    sums: riding::Sums,
 }
 impl Lanes {
     /// The lanes that a track shows.
@@ -180,7 +182,7 @@ impl Lanes {
                     Do::Within => Some(within.ok_or("Select a range first")?),
                     _ => None,
                 };
-                let moves = |w: &What| w.is_automated(track, range.as_ref());
+                let moves = |w: &What| w.is_automated(track, range.as_ref(), &self.sums);
                 let all = can.into_iter().filter(moves).collect::<Vec<_>>();
                 if all.is_empty() {
                     return Err("There is no automation to show");
@@ -216,7 +218,7 @@ impl Lanes {
         egui::Popup::context_menu(&press).show(|ui| {
             window::scrolled(ui, |ui| {
                 for what in can {
-                    if ui.button(named(what, track)).clicked() {
+                    if ui.button(named(what, track, &self.sums)).clicked() {
                         act = Some(Do::Only(what));
                     }
                 }
@@ -241,17 +243,17 @@ impl Lanes {
         let (area, _) = ui.allocate_exact_size(size, egui::Sense::hover());
         let mut act = None;
         let mut top = area.top();
-        for lane in lanes {
+        for (n, lane) in lanes.iter().enumerate() {
             let row = Rect::from_min_size(pos2(area.left(), top), vec2(area.width(), lane.high));
             top += lane.high;
             if !ui.is_rect_visible(row) {
                 continue;
             }
             let [head, body] = row.split_left_right_at_x(sight.left).into();
-            let trace = sight.riding.trace(sight.doc, i, lane.what);
+            let trace = sight.riding.trace(sight.doc, i, lane.what, &self.sums);
             paint(ui, body, sight, i, trace.as_ref(), marked.as_ref());
             let own = ui.push_id(("lane", i, lane.id), |ui| {
-                controls(ui, head, sight, i, lane)
+                controls(ui, head, sight, i, (lane, n, area.top()), &self.sums)
             });
             act = own.inner.or(act);
         }
@@ -260,14 +262,23 @@ impl Lanes {
     }
 }
 /// The name in a menu, orange if the control has automation.
-fn named(what: What, track: &brotools_engine::Track) -> egui::RichText {
+fn named(what: What, track: &brotools_engine::Track, sums: &riding::Sums) -> egui::RichText {
     let name = egui::RichText::new(what.name(track));
-    match what.is_automated(track, None) {
+    match what.is_automated(track, None, sums) {
         true => name.color(ORANGE),
         false => name,
     }
 }
-fn controls(ui: &mut egui::Ui, area: Rect, sight: &Sight, i: usize, lane: &Lane) -> Option<Do> {
+/// `nth` is the lane, how many of the track are above it, and where these begin.
+fn controls(
+    ui: &mut egui::Ui,
+    area: Rect,
+    sight: &Sight,
+    i: usize,
+    nth: (&Lane, usize, f32),
+    sums: &riding::Sums,
+) -> Option<Do> {
+    let (lane, above, top) = nth;
     let track = &sight.doc.tracks[i];
     let at = |top: f32, left: f32, h: f32, w: f32| {
         Rect::from_min_size(area.min + vec2(left, top), vec2(w, h))
@@ -293,7 +304,7 @@ fn controls(ui: &mut egui::Ui, area: Rect, sight: &Sight, i: usize, lane: &Lane)
     let place = at(3., 17., 15., 95.);
     let name = lane.what.name(track);
     let press = tracks::field(ui, place, "Automation Type", "", true);
-    let ink = match lane.what.is_automated(track, None) {
+    let ink = match lane.what.is_automated(track, None, sums) {
         true => ORANGE,
         false => C::WHITE,
     };
@@ -305,7 +316,7 @@ fn controls(ui: &mut egui::Ui, area: Rect, sight: &Sight, i: usize, lane: &Lane)
     window::choices(&press, |ui| {
         for what in What::lanes(track) {
             let own = what == lane.what;
-            if ui.selectable_label(own, named(what, track)).clicked() {
+            if ui.selectable_label(own, named(what, track, sums)).clicked() {
                 act = Some(Do::Turn(lane.id, what));
             }
         }
@@ -350,13 +361,17 @@ fn controls(ui: &mut egui::Ui, area: Rect, sight: &Sight, i: usize, lane: &Lane)
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
     }
     if grip.dragged()
+        && ui.input(|i| i.pointer.is_decidedly_dragging())
         && let Some(at) = grip.interact_pointer_pos()
     {
-        let want = at.y - area.top();
+        // The lanes above change as well, so what they have together counts.
+        let want = match alone(ui) {
+            true => at.y - area.top(),
+            false => (at.y - top) / (above + 1) as f32,
+        };
         let off = |h: &(&str, f32)| (h.1 - want).abs();
         let near = tracks::HEIGHTS.into_iter();
         let near = near.min_by(|a, b| off(a).total_cmp(&off(b)));
-        let near = near.filter(|n| n.1 != lane.high);
         act = near
             .map(|n| Do::High(alone(ui).then_some(lane.id), n.1))
             .or(act);
@@ -437,21 +452,34 @@ fn drawn(
 ) -> (Vec<Pos2>, Vec<Pos2>) {
     let spot = |at: f32, part: f32| pos2(at, height(lane, part));
     let mut line = Vec::new();
-    let mut n = trace.before(frame(lane.left()));
-    let all = trace.before(frame(lane.right())) - n;
+    // Between two pixels can be less than a frame. Each frame is drawn where it
+    // is, and one more at both sides.
+    let mut first = frame(lane.left()).saturating_sub(1);
+    let last = frame(lane.right()).saturating_add(1);
+    let mut n = trace.before(first);
+    let all = trace.before(last) - n;
     let few = all as f32 <= lane.width() / 8.;
     let mut dots = Vec::new();
     let mut from = lane.left();
     while from < lane.right() {
         let to = (from + STEP).min(lane.right());
-        let first = frame(from);
-        let end = trace.before(frame(to)).max(n);
+        let next = match to < lane.right() {
+            true => frame(to).max(first),
+            false => last,
+        };
+        let end = trace.before(next).max(n);
         // A point that is right here is drawn below, with the jump to it.
-        if end == n || trace.point(n).0 != first {
-            line.push(spot(from, trace.at(first)));
+        if next > first && (end == n || trace.point(n).0 != first) {
+            line.push(spot(x(first), trace.at(first)));
         }
-        let every = (end - n).div_ceil(DENSE).max(1);
-        for k in (n..end).step_by(every) {
+        let shown = match end - n > DENSE {
+            false => (n..end).collect(),
+            true => {
+                let [low, high] = trace.ends(n..end);
+                vec![n, low.min(high), low.max(high), end - 1]
+            }
+        };
+        for k in shown {
             let (at, part) = trace.point(k);
             if let Some(held) = trace.held(k) {
                 line.push(spot(x(at), held));
@@ -461,9 +489,9 @@ fn drawn(
                 dots.push(spot(x(at), part));
             }
         }
-        (n, from) = (end, to);
+        (n, from, first) = (end, to, next);
     }
-    line.push(spot(from, trace.at(frame(from))));
+    line.push(spot(x(last), trace.at(last)));
     (line, dots)
 }
 impl Studio {
