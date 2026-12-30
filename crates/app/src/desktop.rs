@@ -3011,7 +3011,7 @@ impl Studio {
         if let Some((i, ask)) = asked {
             self.answer(i, ask);
         }
-        if !ui.input(|i| i.pointer.primary_down()) && !self.holding() {
+        if !ui.input(|i| i.pointer.any_down()) && !self.holding() {
             self.rest_mix();
         }
         self.release_faders(ui.ctx());
