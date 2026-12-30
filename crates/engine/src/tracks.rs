@@ -704,6 +704,7 @@ impl Session {
                 t.rest();
                 t.gain_points = Default::default();
                 t.pan_points = Default::default();
+                t.inserts.iter_mut().for_each(|i| i.moves.clear());
                 for send in &mut t.routing.sends {
                     send.gain_points = Default::default();
                     send.pan_points = Default::default();
