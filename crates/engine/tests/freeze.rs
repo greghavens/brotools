@@ -214,7 +214,11 @@ fn audio_tracks_freeze_at_every_rate_with_the_mixer_still_live() -> Result<()> {
         let loud = at(&b)?;
         b.doc.tracks[0].mute = true;
         b.doc.tracks[1].mute = true;
-        assert!(loud > 0. && at(&b)? == 0.);
+        // One send is ahead of its fader, so it goes on.
+        let sent = at(&b)?;
+        assert!(sent > 0. && sent != loud);
+        b.doc.tracks[1].routing.sends[0].pre_fader = false;
+        assert_eq!(at(&b)?, 0.);
     }
     Ok(())
 }
@@ -1417,5 +1421,110 @@ fn a_repeated_meter_still_begins_a_bar_for_a_frozen_click() -> Result<()> {
     let mut next = b.doc.clone();
     let error = next.identify_beat(24_000..24_000, beat, beat).unwrap_err();
     assert!(error.to_string().contains("click"), "{error}");
+    Ok(())
+}
+
+/// One tone that only reaches the bus "Phones", ahead of its fader.
+fn phones() -> Result<(Bench, Vec<Frame>)> {
+    let mut b = Bench::new(48_000, &[("A", 1)])?;
+    b.doc.tracks[0].routing.sends = vec![send("Phones", 0.5, true)];
+    b.doc.tracks.push(Track::auxiliary("Phones".into()));
+    let mut alone = b.doc.clone();
+    alone.tracks[0].gain = 0.;
+    let sent = play(&alone, &b.project, 48_000)?;
+    assert!(sent.iter().flatten().any(|x| x.abs() > 0.1));
+    Ok((b, sent))
+}
+fn silent(sound: &[Frame]) -> bool {
+    sound.iter().flatten().all(|x| *x == 0.)
+}
+#[test]
+fn sends_ahead_of_the_fader_outlast_every_mute_of_their_track() -> Result<()> {
+    let (b, sent) = phones()?;
+    let mut own = b.doc.clone();
+    own.tracks[0].mute = true;
+    let mut folder = b.doc.clone();
+    let id = folder.add_folder("F", 0, false)?;
+    folder.move_tracks(&BTreeSet::from([1]), 0, Some(id))?;
+    let at = folder.tracks.iter().position(|t| t.props.folder.is_some());
+    folder.tracks[at.unwrap()].mute = true;
+    let mut led = b.doc.clone();
+    led.put_group(Group::new(1, "G"), &BTreeSet::from([0]), None, false)?;
+    let vca = led.add_vca("V", 2)?;
+    led.assign_vca(vca, Some(1), false)?;
+    led.tracks[vca].mute = true;
+    for mut doc in [own, folder, led] {
+        alike(&sent, &play(&doc, &b.project, 48_000)?);
+        // The mute of the bus itself, and a track that is off, are silent.
+        let find = |doc: &Session, name| doc.tracks.iter().position(|t| t.name == name);
+        let (a, bus) = (find(&doc, "A").unwrap(), find(&doc, "Phones").unwrap());
+        doc.tracks[bus].mute = true;
+        assert!(silent(&play(&doc, &b.project, 48_000)?));
+        doc.tracks[bus].mute = false;
+        doc.tracks[a].props.inactive = true;
+        assert!(silent(&play(&doc, &b.project, 48_000)?));
+    }
+    Ok(())
+}
+#[test]
+fn a_frozen_bus_has_the_sends_of_muted_tracks() -> Result<()> {
+    let (mut b, _) = phones()?;
+    b.doc.tracks[0].mute = true;
+    b.stays_the_same(&[(1, None)], 1.)
+}
+#[test]
+fn only_the_chosen_take_feeds_a_send_of_a_muted_track() -> Result<()> {
+    let (mut b, main) = phones()?;
+    b.doc.duplicate_take(0)?;
+    let lane = b.doc.tracks.iter().position(|t| t.mute).unwrap();
+    // The other take is told by its level.
+    b.doc.tracks[lane].clips[0].gain = 0.5;
+    let half = main.iter().map(|x| x.map(|x| x / 2.)).collect::<Vec<_>>();
+    let first = b.doc.tracks.iter().position(|t| t.name == "A").unwrap();
+    for (chosen, heard) in [(lane, &half), (first, &main), (lane, &half)] {
+        b.doc.select_take(chosen)?;
+        b.doc.set_mute(chosen, true)?;
+        assert!(b.doc.tracks[lane].mute && b.doc.tracks[first].mute);
+        alike(heard, &b.play(1.)?);
+        let text = serde_json::to_vec(&b.doc)?;
+        alike(
+            heard,
+            &play(&serde_json::from_slice(&text)?, &b.project, 48_000)?,
+        );
+        // A copy of it is one more take that is not heard.
+        let mut more = b.doc.clone();
+        more.duplicate_take(chosen)?;
+        alike(heard, &play(&more, &b.project, 48_000)?);
+        b.doc.set_mute(chosen, false)?;
+        // Muting and opening all tracks keeps the choice too.
+        let open = b.doc.clone();
+        b.doc.set_mutes(true);
+        assert!(b.doc.tracks[lane].mute && b.doc.tracks[first].mute);
+        b.doc.set_mutes(false);
+        assert_eq!(b.doc, open);
+    }
+    Ok(())
+}
+#[test]
+fn a_muted_source_does_not_double_the_sends_of_its_commit() -> Result<()> {
+    for (volume, sends) in [(false, true), (false, false), (true, true)] {
+        let (b, _) = phones()?;
+        let mut doc = b.doc.clone();
+        let options = Commit {
+            volume,
+            sends,
+            ..plain([0])
+        };
+        let watch = Watch::default();
+        let mut pool = MediaPool::default();
+        doc.commit_tracks(
+            &b.project,
+            &mut pool,
+            &options,
+            &Reserved::default(),
+            &watch,
+        )?;
+        alike(&b.play(1.)?, &play(&doc, &b.project, 48_000)?);
+    }
     Ok(())
 }
