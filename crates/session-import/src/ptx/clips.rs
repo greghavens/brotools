@@ -106,9 +106,10 @@ pub(super) struct Book<'a> {
     gains: gain::Entries<'a>,
     /// A clip record of every recording and channel.
     first: BTreeMap<(usize, u32), usize>,
-    /// The numbers that names of the session have already, and those of the new
-    /// recordings.
-    taken: (&'a Taken<'a>, Taken<'a>),
+    /// The numbers that names of the session have already, with its new recordings.
+    taken: Taken<'a>,
+    /// How many more clips can be compared to find those that new ones came from.
+    looks: usize,
     /// The last number of each name.
     numbers: HashMap<Stem<'a>, u32>,
     /// Names that got a number since the last mark.
@@ -131,13 +132,9 @@ fn stem(name: &str) -> Stem<'_> {
     }
 }
 /// Runs of numbers that are in use, by name.
-pub(super) struct Taken<'a> {
-    runs: HashMap<Stem<'a>, Vec<(u32, u32)>>,
-    /// How many clips the names are from.
-    clips: usize,
-}
+struct Taken<'a>(HashMap<Stem<'a>, Vec<(u32, u32)>>);
 impl<'a> Taken<'a> {
-    pub fn of(clips: &'a [AudioClip]) -> Self {
+    fn of(clips: &'a [AudioClip]) -> Self {
         let mut all = HashMap::<_, Vec<_>>::new();
         for name in clips.iter().map(|c| c.name.as_str()) {
             let (rest, side) = stem(name);
@@ -161,15 +158,12 @@ impl<'a> Taken<'a> {
                 joined
             });
         }
-        Self {
-            runs: all,
-            clips: clips.len(),
-        }
+        Self(all)
     }
     /// The first number behind this one that is not in use.
     fn next(&self, stem: Stem, last: u32) -> Option<u32> {
         let next = last.checked_add(1)?;
-        let runs = self.runs.get(&stem).map_or(&[][..], Vec::as_slice);
+        let runs = self.0.get(&stem).map_or(&[][..], Vec::as_slice);
         match runs.get(runs.partition_point(|r| r.1 < next)) {
             Some(run) if run.0 <= next => run.1.checked_add(1),
             _ => Some(next),
@@ -183,7 +177,7 @@ const FIELDS: usize = 256;
 impl<'a> Book<'a> {
     pub fn new(
         doc: &'a Document,
-        (held, taken): (&'a BTreeSet<PathBuf>, &'a Taken<'a>),
+        held: &'a BTreeSet<PathBuf>,
         clip_rows: Vec<Node>,
         fade_rows: usize,
         room: usize,
@@ -214,11 +208,8 @@ impl<'a> Book<'a> {
             first,
             numbers: HashMap::new(),
             given: vec![],
-            // New recordings have their clips behind the others.
-            taken: (
-                taken,
-                Taken::of(doc.clips.get(taken.clips..).unwrap_or(&[])),
-            ),
+            taken: Taken::of(&doc.clips),
+            looks: LOOKS,
             fades: vec![],
             fade_rows,
             clip_rows,
@@ -280,15 +271,7 @@ impl<'a> Book<'a> {
     pub fn name(&mut self, base: usize) -> Option<String> {
         let stem = stem(&self.doc.clips.get(base)?.name);
         let last = self.numbers.entry(stem).or_default();
-        let mut next = last.checked_add(1)?;
-        loop {
-            let free = |taken: &Taken| taken.next(stem, next - 1);
-            let both = (free(self.taken.0)?, free(&self.taken.1)?);
-            next = both.0.max(both.1);
-            if both.0 == both.1 {
-                break;
-            }
-        }
+        let next = self.taken.next(stem, *last)?;
         let name = format!("{}-{next:02}{}", stem.0, stem.1);
         if name.len() > MAX_NAME {
             return None;
@@ -546,9 +529,9 @@ impl Ends {
         Some(node - size)
     }
 }
-/// How many parts that begin inside of a new clip are compared. This only decides
-/// which name and look it gets.
-const INSIDE: usize = 100;
+/// A session that takes more is refused, as the wrong clip can be one that no part
+/// can be cut out of.
+const LOOKS: usize = 1_000_000;
 /// Recordings by path, with what is known to be in them.
 type Media<'a> = BTreeMap<&'a Path, (usize, Option<&'a str>)>;
 
@@ -616,8 +599,9 @@ impl Lane<'_> {
         })
     }
     /// The clips that new ones were most likely cut from: one that shows the same
-    /// part, or else the most of it. Of those, it is the closest.
-    fn parents(&self, new: &[usize]) -> HashMap<usize, usize> {
+    /// part, or else the most of it. Of those, it is the closest. None if there are
+    /// too many to compare.
+    fn parents(&self, new: &[usize], looks: &mut usize) -> Option<HashMap<usize, usize>> {
         let mut alike = Alike::new();
         let mut shown = HashMap::<_, Vec<_>>::new();
         for (n, c) in self.before.iter().enumerate() {
@@ -681,7 +665,8 @@ impl Lane<'_> {
                     best = found.map(|p| away(&places[p])).min();
                 }
                 let behind = spans.partition_point(|s| s.0 <= from);
-                for &span in spans[behind..].iter().take(INSIDE) {
+                for &span in &spans[behind..] {
+                    *looks = looks.checked_sub(1)?;
                     let shared = span.1.min(to).saturating_sub(span.0);
                     if shared > 0 && shared >= most {
                         let found = closest(span);
@@ -696,7 +681,7 @@ impl Lane<'_> {
                 out.extend(best.map(|b| (n, b.1)));
             }
         }
-        out
+        Some(out)
     }
 
     /// The events of the changed playlist, in order.
@@ -793,7 +778,7 @@ impl Lane<'_> {
             }
         }
         order.retain(|&n| fresh(n));
-        let parents = self.parents(&order);
+        let parents = self.parents(&order, &mut book.looks)?;
         for &n in &order {
             let clip = Heard::of(&self.now[n])?;
             let look = parents.get(&n).map(|&p| self.placed.events[p]);
@@ -971,7 +956,7 @@ pub(super) fn relay(
     clock: &Clock,
     changes: &Changes,
     units: &[Unit],
-    (added, names): (&Added, (&BTreeSet<PathBuf>, &Taken)),
+    (added, held): (&Added, &BTreeSet<PathBuf>),
 ) -> Result<Written> {
     let mut out = Written {
         unused: added.keys().cloned().collect(),
@@ -1010,7 +995,7 @@ pub(super) fn relay(
     }
     let fadeable = tree.tables.iter().any(|t| t.kind == 0x2630);
     let room = tree.room().unwrap_or(0);
-    let mut book = Book::new(doc, names, clip_rows, fade_rows, room);
+    let mut book = Book::new(doc, held, clip_rows, fade_rows, room);
     let ticks = |list: usize| {
         let events = &doc.playlists[list].events;
         events.first().map(|e| matches!(e.at, Position::Ticks(_)))
