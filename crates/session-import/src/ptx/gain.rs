@@ -81,6 +81,18 @@ pub(super) struct Levels {
     rows: Option<u32>,
     /// Where an entry that a clip names starts, and what it sounds like.
     pub heard: HashMap<u32, (u64, Heard)>,
+    /// The points of each line that a clip names, in the order of the list.
+    lines: Vec<(u32, u64)>,
+    /// How many clips play each entry.
+    uses: HashMap<u32, u64>,
+}
+/// Whether a line still fits when all these clips have it. Even one that no track
+/// plays is read once.
+fn fits(left: &mut u64, points: u64, uses: u64) -> bool {
+    let all = points.checked_mul(uses.max(1));
+    let rest = all.and_then(|all| left.checked_sub(all));
+    *left = rest.unwrap_or(*left);
+    rest.is_some()
 }
 /// The entries that clips name, if the whole list can be read. One that cannot be
 /// read, or that takes too much, is not there.
@@ -90,26 +102,22 @@ pub(super) fn list(
     playlists: &[Playlist],
     tracks: &[TrackRow],
 ) -> Levels {
-    let row = |clip: &AudioClip| match clip.gain {
-        Named::Row(row) => Some(row),
-        _ => None,
-    };
     let mut uses = HashMap::<u32, u64>::new();
-    clips.iter().filter_map(row).for_each(|n| {
+    clips.iter().filter_map(AudioClip::row).for_each(|n| {
         uses.entry(n).or_default();
     });
     // Each channel that plays a list has clips of its own.
-    let mut heard = vec![0; playlists.len()];
+    let mut plays = vec![0; playlists.len()];
     for &n in tracks.iter().flat_map(|t| &t.channels) {
-        if let Some(count) = heard.get_mut(n) {
+        if let Some(count) = plays.get_mut(n) {
             *count += 1;
         }
     }
-    for (list, count) in playlists.iter().zip(heard) {
+    for (list, &count) in playlists.iter().zip(&plays) {
         let placed = list.events.iter().filter(|e| !e.fade);
         let placed = placed.filter_map(|e| clips.get(e.index));
         // Opening leaves out those without a length.
-        for n in placed.filter(|c| c.frames > 0).filter_map(row) {
+        for n in placed.filter(|c| c.frames > 0).filter_map(AudioClip::row) {
             let uses = uses.entry(n).or_default();
             *uses = uses.saturating_add(count);
         }
@@ -122,40 +130,49 @@ pub(super) fn list(
         let mut r = c.read(list);
         let mut left = MOST;
         let count = r.u32()?;
-        // With a first entry in the list, such a clip may have a gain.
-        let odd = clips.iter().any(|c| c.gain == Named::Unread);
-        out.rows = Some(count).filter(|_| !odd);
+        // With one more entry in the list, such a clip may have a gain.
+        let mut whole = clips.iter().all(|c| match c.gain {
+            Named::None => true,
+            Named::Row(row) => row < count,
+            Named::Unread => false,
+        });
         for n in 0..count {
             let start = r.rest();
             r.skip(4)?;
             let size = r.u32()? as usize;
             r.skip(size)?;
+            let row = || Cursor::new(&start[..8 + size]);
+            whole &= levels::shape(&mut row()).is_ok();
             let Some(&uses) = uses.get(&n) else { continue };
-            let mut row = Cursor::new(&start[..8 + size]);
-            let Ok(level) = levels::entry(&mut row) else {
+            let Ok(level) = levels::entry(&mut row()) else {
                 continue;
             };
-            let all = level.points().checked_mul(uses.max(1));
-            if let Some(rest) = all.and_then(|all| left.checked_sub(all)) {
-                left = rest;
+            let points = level.points();
+            if points > 0 {
+                out.lines.push((n, points));
+            }
+            if fits(&mut left, points, uses) {
                 out.heard.insert(n, (level.start(), level.heard()));
             }
         }
+        out.rows = whole.then_some(count);
         match r.rest().is_empty() {
             true => Ok(out),
             false => Err("the list of clip gain goes on".into()),
         }
     };
-    read().unwrap_or_default()
+    let mut out = read().unwrap_or_default();
+    out.uses = uses;
+    out
 }
 /// Clips as text that shows every field, for comparing them. The color and what
 /// Quantize did are reported on their own. A line is a number in there: many clips
 /// can share a long one.
 #[derive(Default)]
-pub(super) struct Texts<'a> {
-    /// By where they are.
-    seen: HashMap<*const GainPoint, usize>,
-    lines: Vec<&'a [GainPoint]>,
+pub(super) struct Texts {
+    /// By where they are. Each one is kept, so that no other can get its place.
+    seen: HashMap<*const GainPoint, (Arc<[GainPoint]>, usize)>,
+    lines: Vec<Arc<[GainPoint]>>,
     /// By what is in them.
     alike: HashMap<u64, Vec<usize>>,
 }
@@ -168,45 +185,47 @@ fn digest(line: &[GainPoint]) -> u64 {
     }
     hash.finish()
 }
-impl<'a> Texts<'a> {
-    pub fn of(&mut self, clip: &'a Clip) -> String {
-        let line = &*clip.props.line;
+impl Texts {
+    pub fn of(&mut self, clip: &Clip) -> String {
         let mut bare = clip.clone();
         (bare.props.color, bare.props.moved) = (None, 0);
         bare.props.line = Arc::default();
-        format!("{} {bare:?}", self.number(line, digest))
+        format!("{} {bare:?}", self.number(&clip.props.line, digest))
     }
     /// Lines with one digest are still compared.
-    pub fn number(&mut self, line: &'a [GainPoint], digest: fn(&[GainPoint]) -> u64) -> usize {
+    pub fn number(&mut self, line: &Arc<[GainPoint]>, digest: fn(&[GainPoint]) -> u64) -> usize {
         if line.is_empty() {
             return 0;
         }
-        // Two that start at one place in memory can still differ in length.
-        let same = |n: &usize| self.lines[*n - 1].len() == line.len();
-        if let Some(&n) = self.seen.get(&line.as_ptr()).filter(|n| same(n)) {
-            return n;
+        if let Some((_, n)) = self.seen.get(&line.as_ptr()) {
+            return *n;
         }
         let alike = self.alike.entry(digest(line)).or_default();
-        let equal = |n: &&usize| self.lines[**n - 1] == line;
+        let equal = |n: &&usize| self.lines[**n - 1] == *line;
         let n = alike.iter().find(equal).copied().unwrap_or_else(|| {
-            self.lines.push(line);
+            self.lines.push(line.clone());
             alike.push(self.lines.len());
             self.lines.len()
         });
-        self.seen.insert(line.as_ptr(), n);
+        self.seen.insert(line.as_ptr(), (line.clone(), n));
         n
     }
 }
 /// Some clips of a track, whatever their order.
-fn shown<'a>(
-    texts: &mut Texts<'a>,
-    track: &'a Track,
-    some: impl Fn(&&'a Clip) -> bool,
-) -> Vec<String> {
+fn shown<'a>(texts: &mut Texts, track: &'a Track, some: impl Fn(&&'a Clip) -> bool) -> Vec<String> {
     let clips = track.clips.iter().filter(some);
     let mut clips = clips.map(|c| texts.of(c)).collect::<Vec<_>>();
     clips.sort_unstable();
     clips
+}
+impl AudioClip {
+    /// The entry it names, wherever that is.
+    fn row(&self) -> Option<u32> {
+        match self.gain {
+            Named::Row(row) => Some(row),
+            _ => None,
+        }
+    }
 }
 impl Document {
     /// The entry a clip names. None if that cannot be read.
@@ -241,45 +260,48 @@ impl Document {
 /// ahead of its entry, so none is given one that starts later.
 pub(super) struct Entries<'a> {
     doc: &'a Document,
-    /// By recording and gain, with the start. The one that starts first is last.
-    flat: HashMap<Flat, Vec<(u64, u32)>>,
-    /// By recording, number of points and first place.
-    lines: HashMap<(usize, usize, u64), Vec<u32>>,
+    /// The lines, so that each sound is a number.
+    texts: Texts,
+    /// Where an entry starts, and its sound.
+    rows: HashMap<u32, (u64, Sound)>,
+    /// By recording and sound, with the start. The one that starts first is last.
+    same: HashMap<Key, Vec<(u64, u32)>>,
     /// Added ones, behind those of the list.
-    new: Vec<(Flat, Vec<u8>)>,
+    new: Vec<(Key, Vec<u8>)>,
+    /// How many clips play each entry, with the tracks written so far.
+    uses: HashMap<u32, u64>,
 }
-type Flat = (usize, u32);
+/// The gain and the number of the line.
+type Sound = (u32, usize);
+type Key = (usize, Sound);
+/// Of a clip without any.
+const PLAINLY: Sound = (1f32.to_bits(), 0);
 impl<'a> Entries<'a> {
     pub fn of(doc: &'a Document) -> Self {
-        let (mut flat, mut lines) = (HashMap::<_, Vec<_>>::new(), HashMap::<_, Vec<_>>::new());
+        let mut texts = Texts::default();
+        let mut sound = |heard: &Heard| (heard.0.to_bits(), texts.number(&heard.1, digest));
+        let rows = doc.levels.heard.iter();
+        let rows = rows.map(|(row, (start, heard))| (*row, (*start, sound(heard))));
+        let rows = rows.collect::<HashMap<_, _>>();
+        let mut same = HashMap::<_, Vec<_>>::new();
         for clip in &doc.clips {
             let Named::Row(row) = clip.gain else { continue };
-            let Some((start, (gain, line))) = doc.levels.heard.get(&row) else {
-                continue;
-            };
-            match line.first() {
-                None => {
-                    let all = flat.entry((clip.media, gain.to_bits())).or_default();
-                    all.push((*start, row));
-                }
-                Some(first) => {
-                    let key = (clip.media, line.len(), first.frame);
-                    lines.entry(key).or_default().push(row);
-                }
+            if let Some(&(start, sound)) = rows.get(&row) {
+                let all = same.entry((clip.media, sound)).or_default();
+                all.push((start, row));
             }
         }
-        flat.values_mut().for_each(|all| {
+        same.values_mut().for_each(|all| {
             all.sort_unstable_by(|a, b| b.cmp(a));
-        });
-        lines.values_mut().for_each(|all| {
-            all.sort_unstable();
             all.dedup();
         });
         Self {
             doc,
-            flat,
-            lines,
+            texts,
+            rows,
+            same,
             new: vec![],
+            uses: doc.levels.uses.clone(),
         }
     }
     /// The entry for a clip that begins at this place of a recording. `own` is that
@@ -291,26 +313,22 @@ impl<'a> Entries<'a> {
         own: Option<u32>,
         gain: &Heard,
     ) -> Option<u32> {
-        let fits = |row: u32| {
-            let found = self.doc.levels.heard.get(&row);
-            found.is_some_and(|(start, heard)| *start <= offset && heard == gain)
-        };
+        let sound = (gain.0.to_bits(), self.texts.number(&gain.1, digest));
+        let found = own.and_then(|n| self.rows.get(&n));
         // Of entries that sound the same a clip keeps its own.
-        if let Some(own) = own.filter(|&n| fits(n)) {
-            return Some(own);
+        if found.is_some_and(|&(start, its)| start <= offset && its == sound) {
+            return own;
         }
-        if let Some(first) = gain.1.first() {
-            let all = self.lines.get(&(media, gain.1.len(), first.frame))?;
-            let one = all.iter().find(|&&n| fits(n));
-            return one.copied();
-        }
-        if gain.0 == 1. {
+        if sound == PLAINLY {
             return Some(NONE);
         }
-        let key = (media, gain.0.to_bits());
-        let all = self.flat.entry(key).or_default();
+        let key = (media, sound);
+        let all = self.same.entry(key).or_default();
         if let Some(&(_, row)) = all.last().filter(|e| e.0 <= offset) {
             return Some(row);
+        }
+        if sound.1 != 0 {
+            return None;
         }
         let added = u32::try_from(self.new.len()).ok()?;
         let row = self.doc.levels.rows?.checked_add(added)?;
@@ -319,13 +337,47 @@ impl<'a> Entries<'a> {
         self.new.push((key, entry));
         Some(row)
     }
+    /// Takes note of what the clips of some playlists name from now on. Refused if
+    /// opening the session would then leave out a line that it reads today: all of
+    /// them together have a limit, and this can be a line of another track.
+    pub fn play(&mut self, lists: &[(usize, Vec<u32>)]) -> bool {
+        let doc = self.doc;
+        if doc.levels.lines.is_empty() {
+            return true;
+        }
+        // Only one channel plays each of them, and each is written once.
+        let old = lists.iter().flat_map(|(n, _)| &doc.playlists[*n].events);
+        let old = old.filter(|e| !e.fade).map(|e| &doc.clips[e.index]);
+        let old = old.filter(|c| c.frames > 0).filter_map(AudioClip::row);
+        let (old, now) = (old.collect::<Vec<_>>(), lists.iter().flat_map(|l| &l.1));
+        let now = now.copied().collect::<Vec<_>>();
+        self.swap(&old, &now);
+        let mut left = MOST;
+        let good = doc.levels.lines.iter().all(|(row, points)| {
+            let uses = self.uses.get(row).copied().unwrap_or(0);
+            fits(&mut left, *points, uses) || !self.rows.contains_key(row)
+        });
+        if !good {
+            self.swap(&now, &old);
+        }
+        good
+    }
+    fn swap(&mut self, old: &[u32], now: &[u32]) {
+        for row in now {
+            *self.uses.entry(*row).or_default() += 1;
+        }
+        for row in old {
+            let uses = self.uses.entry(*row).or_default();
+            *uses = uses.saturating_sub(1);
+        }
+    }
     pub fn added(&self) -> usize {
         self.new.len()
     }
     /// Forgets the ones added after this count.
     pub fn rewind(&mut self, count: usize) {
-        for (key, _) in self.new.drain(count..) {
-            self.flat.get_mut(&key).and_then(Vec::pop);
+        for (key, _) in self.new.drain(count..).rev() {
+            self.same.get_mut(&key).and_then(Vec::pop);
         }
     }
     /// Puts the added ones behind the others.
