@@ -856,6 +856,15 @@ fn send_ramps_cross_tiles_and_loop_boundaries_and_ignore_a_mute() -> Result<()> 
     p.render(&mut out);
     // Ahead of the fader the mute changes nothing.
     assert!(out.iter().all(|x| *x == [0.5; 2]));
+    // Not so if something else is heard in place of the track.
+    let mut other = doc.prepare(&path)?;
+    let mut off = doc.tracks[0].clone();
+    off.shut_off();
+    assert!(other.mixer().set(0, &off));
+    other.play();
+    let mut none = [[1.; 2]; 600];
+    other.render(&mut none);
+    assert!(none.iter().all(|x| *x == [0.; 2]));
     doc.tracks[0].routing.sends[0].gain = 0.;
     assert!(p.mixer().set(0, &doc.tracks[0]));
     p.render(&mut out);
@@ -2243,10 +2252,10 @@ fn many_take_lanes_cost_no_plugins_until_one_is_chosen() -> Result<()> {
     let live = player.controls();
     assert!(live[0][0].is_some() && live[1].len() == 1 && live[1][0].is_none());
     // Hearing one takes a new preparation. A lane without inserts needs none.
-    let mut heard = doc.tracks[1].clone();
-    assert!(player.mixer().set(1, &heard));
-    heard.mute = false;
-    assert!(!player.mixer().set(1, &heard));
+    assert!(player.mixer().set(1, &doc.heard()?.tracks[1]));
+    let mut open = doc.clone();
+    open.tracks[1].mute = false;
+    assert!(!player.mixer().set(1, &open.heard()?.tracks[1]));
     let mut plain = dry;
     plain.add_takes(&passes[..1])?;
     let player = plain.prepare(&path)?;
