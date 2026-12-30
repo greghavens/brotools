@@ -2316,6 +2316,8 @@ fn chords_keep_one_sound_and_are_heard_among_any_events() {
         if own == 1 {
             old.push((at + roll(2000), vec![0x80, 60, 0]));
         }
+        // Otherwise the end of the track would silence what a pedal holds.
+        old.push((at + 2000, vec![0xb0, 64, 0]));
         let old = old.iter().map(|x| (x.0, &x.1[..])).collect::<Vec<_>>();
         let mut frames = (0..roll(4) + 1)
             .map(|_| 39_700 + 50 * roll(12) as i64 + roll(50) as i64)
@@ -2340,6 +2342,7 @@ fn chords_keep_one_sound_and_are_heard_among_any_events() {
         let (ahead, behind) = (20_000..edge, edge..50_000);
         let parts = [vec![], vec![ahead], vec![behind]];
         let before = programs(&session(48_000, ppq, &old)).1;
+        let was = heard(&session(48_000, ppq, &old));
         for how in [LATCH, NEXT] {
             for gone in parts.iter().cloned() {
                 let mut doc = session(48_000, ppq, &old);
@@ -2356,9 +2359,10 @@ fn chords_keep_one_sound_and_are_heard_among_any_events() {
                 let long = heard(&doc).into_iter().filter(|x| x.0 < x.1);
                 let (track_long, long): (Vec<_>, Vec<_>) = long.partition(|x| x.2 >= 20);
                 assert_eq!(long.len(), 2 * frames.len(), "{}", told());
-                // What is heard of the track keeps its program.
+                // What is heard of the track was heard, and keeps its program.
                 for (.., n) in track_long {
                     assert_eq!(track[&n], before[&n], "{n} {}", told());
+                    assert!(was.iter().any(|x| x.2 == n && x.0 < x.1), "{n} {}", told());
                 }
             }
         }
@@ -2435,5 +2439,66 @@ fn a_silent_note_that_a_pedal_holds_keeps_its_program() {
             assert_eq!(old.0 < old.1, held, "{foot} {how:?} {old:?}");
             assert!(!held || sounds(&doc)[&1].0 == 9, "{foot} {how:?}");
         }
+    }
+}
+#[test]
+fn a_silent_note_stays_silent_when_the_pedal_goes_up_and_down_at_once() {
+    let doc = plain(&[
+        (100, &[0xc0, 5]),
+        (800, &[0xc0, 9]),
+        (800, &[0xb0, 64, 127]),
+        (800, &[0x90, 60, 1]),
+        (800, &[0x80, 60, 0]),
+        (800, &[0xb0, 64, 0]),
+        (800, &[0xb0, 64, 127]),
+        (1100, &[0xb0, 64, 0]),
+    ]);
+    for how in [LATCH, NEXT] {
+        let mut take = round(200, 1200, &[]);
+        let played = [(39_980, [0x90, 60, 90]), (41_000, [0x80, 60, 0])];
+        take.played = played
+            .map(|(frame, bytes)| Struck { frame, bytes })
+            .to_vec();
+        let part = 20_000..40_000;
+        take.gone = vec![part];
+        let mut doc = doc.clone();
+        doc.record_midi(0, &[take], how).unwrap();
+        let mut all = heard(&doc);
+        all.sort_by_key(|x| x.2);
+        assert_eq!(all, [(40_000, 40_000, 1), (40_000, 55_000, 90)], "{how:?}");
+    }
+}
+#[test]
+fn releases_of_the_track_stay_with_their_notes_beside_a_new_strike() {
+    let doc = plain(&[
+        (300, &[0x90, 60, 2]),
+        (800, &[0xc0, 9]),
+        (800, &[0x80, 60, 32]),
+        (800, &[0x90, 60, 1]),
+        (800, &[0x80, 60, 99]),
+    ]);
+    for how in [LATCH, NEXT] {
+        let mut take = round(200, 1200, &[]);
+        let played = [(39_980, [0x90, 60, 90]), (45_000, [0x80, 60, 7])];
+        take.played = played
+            .map(|(frame, bytes)| Struck { frame, bytes })
+            .to_vec();
+        let part = 20_000..40_000;
+        take.gone = vec![part];
+        let mut doc = doc.clone();
+        doc.record_midi(0, &[take], how).unwrap();
+        // The first end of a key is that of its first note.
+        let (mut open, mut ends) = (std::collections::VecDeque::new(), BTreeMap::new());
+        for e in doc.tracks[0].midi.as_ref().unwrap().events.iter() {
+            match e.status {
+                0x90 => open.push_back(e.data[1]),
+                0x80 => drop(ends.insert(open.pop_front().unwrap(), (e.tick, e.data[1]))),
+                _ => {}
+            }
+        }
+        let own = ends.remove(&90).unwrap();
+        assert_eq!(own, (900, 7), "{how:?} {ends:?}");
+        assert_eq!(ends[&1], (800, 99), "{how:?} {ends:?}");
+        assert!(ends.get(&2).is_none_or(|x| x.1 == 32), "{how:?} {ends:?}");
     }
 }
