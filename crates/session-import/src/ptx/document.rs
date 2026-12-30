@@ -2,6 +2,7 @@
 use super::{
     container::{Block, Container, Cursor},
     gain,
+    levels::Heard,
     mixer::Mixer,
 };
 use brotools_engine::Result;
@@ -135,8 +136,8 @@ pub(super) struct Document {
     pub tempos: Vec<Tempo>,
     pub markers: Vec<Marker>,
     pub gains: bool,
-    /// How many gains can be read. Clips can name others.
-    pub levels: u32,
+    /// What each entry of the list of clip gain sounds like, if it can be read.
+    pub levels: Vec<Option<Heard>>,
     pub plugins: Vec<PluginRef>,
     /// The reason when the mixer could not be read. Edits still open.
     pub mixer: std::result::Result<Option<Mixer>, String>,
@@ -166,7 +167,7 @@ impl Document {
             rate,
             media: media(&c)?,
             gains: gain::any(&c),
-            levels: gain::count(&c),
+            levels: gain::list(&c),
             clips,
             midi_clips: rows(&c, 0x2634, 0x2633, midi_clip)?,
             fades: rows(&c, 0x2630, 0x262f, fade)?,
