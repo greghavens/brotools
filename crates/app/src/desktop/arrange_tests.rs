@@ -1262,3 +1262,26 @@ fn winding_stops_at_both_ends() {
         }
     }
 }
+#[test]
+fn alt_and_a_click_on_play_pauses_and_stop_ends_a_pause() -> Result<()> {
+    let mut room = hear::tests::Room::new()?;
+    let mut bar = Bar::new(1920.);
+    bar.studio = std::mem::take(&mut room.studio);
+    bar.frame(vec![]);
+    let [stop, play] = [111., 146.].map(|x| pos2(REWIND.x + x, REWIND.y));
+    bar.click(play);
+    assert!(bar.studio.playback.is_some() && !bar.studio.paused);
+    // Without Alt it stays as it is.
+    bar.click(play);
+    assert!(!bar.studio.paused);
+    for paused in [true, false, true] {
+        bar.mods = Modifiers::ALT;
+        bar.click(play);
+        bar.mods = Modifiers::NONE;
+        assert_eq!(bar.studio.paused, paused);
+        assert!(bar.studio.playback.is_some());
+    }
+    bar.click(stop);
+    assert!(bar.studio.playback.is_none() && !bar.studio.paused);
+    Ok(())
+}
