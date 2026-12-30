@@ -4,7 +4,7 @@
 use super::{
     Clock, Placed, TOUCH,
     document::{AudioClip, Document, Fade, FadeKind, Position},
-    gain,
+    gain, levels,
     recordings::{Added, New},
     save::{Tracks, find},
     tree::{self, Node, Part},
@@ -30,6 +30,7 @@ pub(super) struct Heard {
     pub fade_in: u64,
     pub fade_out: u64,
     muted: bool,
+    gain: levels::Heard,
 }
 impl Heard {
     /// None if the original format has no words for it.
@@ -51,15 +52,23 @@ impl Heard {
         let fits = fade_in.checked_add(fade_out)? <= clip.frames;
         let mut props = clip.props.clone();
         (props.color, props.moved) = (None, 0);
-        let plain = clip.gain == 1. && props.is_plain();
-        (plain && clip.frames > 0 && fits).then_some(Self {
+        let line = std::mem::take(&mut props.line);
+        (props.is_plain() && clip.frames > 0 && fits).then_some(Self {
             start: clip.start,
             offset: clip.offset,
             frames: clip.frames,
             fade_in,
             fade_out,
             muted: clip.muted,
+            gain: (clip.gain, line),
         })
+    }
+    /// Whether both are the same once the gain went through decibels.
+    pub fn is_like(&self, other: &Self) -> bool {
+        let (mut a, mut b) = (self.clone(), other.clone());
+        let near = (a.gain.0 - b.gain.0).abs() <= a.gain.0 * 1e-6;
+        (a.gain.0, b.gain.0) = (1., 1.);
+        near && a == b
     }
     fn end(&self) -> u64 {
         self.start + self.frames
@@ -78,18 +87,20 @@ struct Event {
     row: Row,
 }
 
-type Record = (usize, u32, u64, u64);
+/// Media, channel, offset, length and the clip gain, if it can be read.
+type Record = (usize, u32, u64, u64, Option<u32>);
 
 /// Records added so far, behind those the session came with.
 pub(super) struct Book<'a> {
     doc: &'a Document,
-    /// Recordings whose clips stay as they are.
+    /// Recordings with a clip gain that cannot be read. Their clips stay as they are.
     held: &'a BTreeSet<PathBuf>,
     clips: Vec<Node>,
-    /// Media, channel, offset and length of every clip record.
+    /// What every clip record shows.
     spans: Vec<Record>,
     /// The added record for a span. Copies that were cut alike share one.
     known: HashMap<Record, usize>,
+    gains: gain::Entries<'a>,
     /// A clip record of every recording and channel.
     first: BTreeMap<(usize, u32), usize>,
     names: BTreeSet<String>,
@@ -103,6 +114,8 @@ pub(super) struct Book<'a> {
     /// Whether that was not enough at any time.
     short: bool,
 }
+/// How many clips, fades and gains were added, and the room there was.
+type Mark = (usize, usize, usize, usize);
 /// The numbers, identities and frames of a new row take less than this.
 const FIELDS: usize = 256;
 impl<'a> Book<'a> {
@@ -120,20 +133,22 @@ impl<'a> Book<'a> {
         };
         let mut first = BTreeMap::new();
         for (n, c) in doc.clips.iter().enumerate() {
-            if !doc.raised(n) {
+            if doc.heard(n).is_some() {
                 let found = first.entry((c.media, c.channel)).or_insert(n);
                 if stretched(*found) && !stretched(n) {
                     *found = n;
                 }
             }
         }
-        let span = |c: &AudioClip| (c.media, c.channel, c.offset, c.frames);
+        let span =
+            |(n, c): (usize, &AudioClip)| (c.media, c.channel, c.offset, c.frames, doc.entry(n));
         Self {
             doc,
             held,
             clips: vec![],
-            spans: doc.clips.iter().map(span).collect(),
+            spans: doc.clips.iter().enumerate().map(span).collect(),
             known: HashMap::new(),
+            gains: gain::Entries::of(doc),
             first,
             numbers: HashMap::new(),
             names: doc.clips.iter().map(|c| c.name.clone()).collect(),
@@ -158,9 +173,19 @@ impl<'a> Book<'a> {
         }
     }
     /// A record for this part of a recording, based on the clip it was cut from.
-    fn clip(&mut self, base: usize, offset: u64, frames: u64) -> Option<usize> {
-        let (media, channel, ..) = *self.spans.get(base)?;
-        let wanted = (media, channel, offset, frames);
+    fn clip(
+        &mut self,
+        base: usize,
+        (offset, frames): (u64, u64),
+        gain: &levels::Heard,
+    ) -> Option<usize> {
+        let (media, channel, .., own) = *self.spans.get(base)?;
+        let had = self.gains.added();
+        let entry = self.gains.find((media, offset), own, gain)?;
+        if self.gains.added() > had {
+            self.reserve(0)?;
+        }
+        let wanted = (media, channel, offset, frames, Some(entry));
         if self.spans[base] == wanted {
             return Some(base);
         }
@@ -169,7 +194,13 @@ impl<'a> Book<'a> {
         }
         let name = self.name(base)?;
         self.reserve(self.record(base).size() + name.len())?;
-        let row = cut(self.record(base), &name, offset, frames, None)?;
+        let row = cut(
+            self.record(base),
+            &name,
+            offset,
+            frames,
+            (None, self.doc.field(base, entry)?),
+        )?;
         self.names.insert(name);
         self.clips.push(row);
         self.known.insert(wanted, self.spans.len());
@@ -192,9 +223,14 @@ impl<'a> Book<'a> {
             }
         }
     }
+    fn mark(&self) -> Mark {
+        let gains = self.gains.added();
+        (self.clips.len(), self.fades.len(), gains, self.room)
+    }
     /// Forgets the records added after these counts.
-    fn rewind(&mut self, (clips, fades, room): (usize, usize, usize)) {
+    fn rewind(&mut self, (clips, fades, gains, room): Mark) {
         self.room = room;
+        self.gains.rewind(gains);
         self.clips.truncate(clips);
         self.fades.truncate(fades);
         let end = self.clip_rows.len() + clips;
@@ -237,13 +273,14 @@ fn number(bytes: &[u8]) -> u64 {
 }
 
 /// A copy of a clip record for another part of the same recording, or of one
-/// that starts at the given time of day.
+/// that starts at the given time of day. `gain` is the entry it names from then on,
+/// or None if it has no place for one that is known.
 pub(super) fn cut(
     old: &Node,
     name: &str,
     offset: u64,
     frames: u64,
-    recorded: Option<u64>,
+    (recorded, gain): (Option<u64>, Option<u32>),
 ) -> Option<Node> {
     let mut row = old.clone();
     let place = row.parts.iter().position(|p| p.is(0x2628))?;
@@ -289,13 +326,19 @@ pub(super) fn cut(
         _ => (None, 0),
     };
     // Older ones have none, and their last bytes say which gain the clip has.
-    let old = |e: &Vec<u8>| gain::PLAIN.iter().any(|n| n + ahead == e.len());
-    if let Some(id) = end
-        .filter(|e| !old(e))
-        .and_then(|e| e.last_chunk_mut::<16>())
-        .filter(|id| random(id))
-    {
-        renew(id, (1, name, offset, frames));
+    if let Some(end) = end {
+        let size = end.len().saturating_sub(ahead);
+        if !gain::PLAIN.contains(&size)
+            && let Some(id) = end.last_chunk_mut::<16>().filter(|id| random(id))
+        {
+            renew(id, (1, name, offset, frames));
+        }
+        if let Some(gain) = gain {
+            gain::ENDS.contains(&size).then_some(())?;
+            let at = ahead + gain::FIELD;
+            end.get_mut(at..at + 4)?
+                .copy_from_slice(&gain.to_le_bytes());
+        }
     }
     let (o, l) = (packed(offset), packed(frames));
     let mut body = (name.len() as u32).to_le_bytes().to_vec();
@@ -670,7 +713,7 @@ impl Lane<'_> {
                 out.push(Event { at: end, row });
             }
             edges.push((start, end));
-            let record = book.clip(base, offset, end - start)?;
+            let record = book.clip(base, (offset, end - start), &clip.gain)?;
             let row = Row::Clip(record, look, clip.muted);
             out.push(Event { at: start, row });
         }
@@ -853,7 +896,7 @@ pub(super) fn relay(
     let usual = (0..doc.playlists.len()).find_map(ticks).unwrap_or(false);
     for id in units {
         let unit = changes.0.get(id).ok_or("unknown track")?;
-        let mark = (book.clips.len(), book.fades.len(), book.room);
+        let mark = book.mark();
         let mut write = |lane: &Lane| -> Option<Vec<Node>> {
             let events = lane.events(&mut book, &media)?;
             // Sessions without any fades may lack the list for them.
@@ -907,6 +950,7 @@ pub(super) fn relay(
         }
     }
     out.short = book.short;
+    book.gains.write(tree)?;
     if !book.clips.is_empty() {
         tree.table(0x262a)?.refill(0, 0x2629, book.clips, false)?;
     }
