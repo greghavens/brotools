@@ -7,7 +7,7 @@ mod assets;
 pub mod audiosuite;
 pub use assets::{file_sha256, sha256};
 mod automation;
-pub use automation::{Curves, GainPoint, PanPoint, Points};
+pub use automation::{Curves, Delays, GainPoint, PanPoint, Points};
 mod clips;
 pub use clips::{ClipProps, Clips, Lock, Locked, MAX_CLIP_GAIN};
 mod commit;
@@ -541,7 +541,9 @@ impl Session {
             playing: false,
             rate: self.sample_rate,
             fed: false,
+            live: false,
             drained: 0,
+            over: false,
             since: u64::MAX / 2,
             keys: None,
             tap: None,
@@ -774,8 +776,12 @@ pub struct Player {
     rate: u32,
     /// Audio has entered the plug-ins since they were last silenced.
     fed: bool,
+    /// Live inputs were played in the last block, be it after the end.
+    live: bool,
     /// Frames rendered past the end to let plug-ins finish.
     drained: u64,
+    /// All of that has sounded. A pause before that holds on to the rest.
+    over: bool,
     /// Frames rendered since all plug-ins and delays were silent.
     since: u64,
     /// Plays the key inputs of live strips ahead of the rest.
@@ -839,10 +845,18 @@ impl Player {
         self.fresh = true;
     }
     /// Makes room to change over to other curves, which `turn_over` needs. Call
-    /// on the control thread.
+    /// on the control thread, and before it plays if monitoring is not enabled:
+    /// nobody has noted what was heard until then.
     pub fn expect_curves(&mut self) -> Result<()> {
+        if self.monitor.is_none() && self.clock > 0 {
+            return Err("other curves have to be expected before playback".into());
+        }
         if let Some(keys) = &mut self.keys {
             keys.expect_curves()?;
+        }
+        // What was heard last is what a change fades from.
+        if self.monitor.is_none() {
+            self.enable_monitoring();
         }
         match self.graph.as_mut().filter(|g| g.processed) {
             Some(graph) => graph.expect_curves(),
@@ -903,7 +917,7 @@ impl Player {
     /// The same as `turn_over` and `accept` right ahead of a seek, which leaves
     /// nothing that could fade. So nothing waits.
     pub fn cut_over(&mut self, new: &mut Curves) {
-        self.fades.iter_mut().for_each(|f| f.was = None);
+        self.stop_fades();
         self.turn_over(new);
         self.accept();
     }
@@ -918,9 +932,8 @@ impl Player {
             return true;
         }
         self.settle();
-        let changes = |i: usize| !Arc::ptr_eq(&self.curves[i], &new.own.curves[i]);
-        let mut strips = 0..self.curves.len();
-        if self.playing && strips.any(|i| self.fades[i].was.is_some() && changes(i)) {
+        let keys = self.keys.as_ref().map(|k| k.player());
+        if self.is_busy(&new.own) || keys.is_some_and(|k| k.is_busy(&new.keys)) {
             return false;
         }
         for i in 0..self.curves.len() {
@@ -932,11 +945,60 @@ impl Player {
                 }
             }
         }
+        self.change_pans(&mut new.own.paths);
+        if let Some(keys) = &mut self.keys {
+            keys.change_pans(&mut new.keys.paths);
+        }
         true
+    }
+    /// A strip that this changes still fades from an older change. A pause holds
+    /// on to that, and what clears all sound ends it.
+    fn is_busy(&self, new: &automation::Turn) -> bool {
+        let mut curves = self.curves.iter().zip(&new.curves).zip(&self.fades);
+        let mut paths = new.paths.iter();
+        curves.any(|((old, new), fade)| fade.was.is_some() && !Arc::ptr_eq(old, new))
+            || self
+                .graph
+                .as_ref()
+                .is_some_and(|g| paths.any(|&(i, _)| g.pans_over(i)))
+    }
+    fn stop_fades(&mut self) {
+        self.fades.iter_mut().for_each(|f| f.was = None);
+        self.graph.iter_mut().for_each(routing::Graph::rest_pans);
+        if let Some(keys) = &mut self.keys {
+            keys.player_mut().stop_fades();
+        }
+    }
+    /// The same as `change_curve` for pans.
+    fn change_pans(&mut self, new: &mut [(usize, automation::Lane)]) {
+        let heard = self.is_heard();
+        let Some(graph) = &mut self.graph else { return };
+        let trims = self.monitor.as_ref().filter(|_| heard);
+        for (i, lane) in new {
+            let was = trims.and_then(|t| t.get(*i));
+            let was = was.map(|t| [t[2].at(0), t[3].at(0)]);
+            graph.turn_pan(*i, lane, was, self.clock);
+            if let Some(fade) = self.fades.get_mut(*i) {
+                fade.moved = true;
+            }
+        }
+    }
+    /// What `Curves::pans` has to know of this player.
+    pub fn delays(&self) -> automation::Delays {
+        let late = |p: &Self| p.graph.as_ref().map_or(vec![], |g| g.late.clone());
+        automation::Delays {
+            own: late(self),
+            keys: self.keys.as_ref().map(|k| late(k.player())),
+            sides: self.graph.as_ref().map_or(vec![], |g| g.sides()),
+        }
+    }
+    /// Whether a change could be heard as a jump.
+    fn is_heard(&self) -> bool {
+        self.playing || self.fed || self.live
     }
     /// Leaves in `new` what is needed no more.
     fn change_curve(&mut self, i: usize, new: &mut Points) {
-        let heard = self.playing || self.fed;
+        let heard = self.is_heard();
         let fade = &mut self.fades[i];
         std::mem::swap(&mut self.curves[i], new);
         fade.fresh = true;
@@ -966,6 +1028,12 @@ impl Player {
             if self.clock - fade.start >= (late + length) as u64 {
                 fade.was = None;
             }
+        }
+        if let Some(graph) = &mut self.graph {
+            graph.settle(self.clock, length);
+        }
+        if let Some(keys) = &mut self.keys {
+            keys.player_mut().settle();
         }
     }
     /// How often the loop has come round since the player was made.
@@ -1000,10 +1068,11 @@ impl Player {
         self.pos == self.end && !self.playing
     }
     fn silence(&mut self) {
-        self.fed = false;
+        (self.fed, self.live) = (false, false);
         self.drained = 0;
+        self.over = false;
         // Nothing is left that could fade.
-        self.fades.iter_mut().for_each(|f| f.was = None);
+        self.stop_fades();
         if self.monitor.is_some() {
             self.since = 0;
         }
@@ -1032,6 +1101,7 @@ impl Player {
                     None => self.mixer.read(i),
                 };
                 let turned = std::mem::take(&mut self.fades[i].fresh);
+                let moved = std::mem::take(&mut self.fades[i].moved);
                 if fresh {
                     *trim = levels.map(automation::Trim::fixed);
                     continue;
@@ -1040,6 +1110,10 @@ impl Player {
                     // They fade together with their curve.
                     trim[0] = automation::Trim::fixed(levels[0]);
                     trim[1] = automation::Trim::fixed(levels[1]);
+                }
+                if moved {
+                    trim[2] = automation::Trim::fixed(levels[2]);
+                    trim[3] = automation::Trim::fixed(levels[3]);
                 }
                 for (t, level) in trim.iter_mut().zip(levels) {
                     t.retarget(level, (self.rate / 200).max(1));
@@ -1218,7 +1292,12 @@ impl Player {
     fn mix(&mut self, out: &mut [Frame], live: &[&Feed]) -> bool {
         out.fill([0.; 2]);
         let aimed = std::mem::take(&mut self.aimed);
-        if !self.playing && (live.is_empty() || !self.finished()) {
+        self.live = !live.is_empty() && (self.playing || self.finished());
+        if !self.playing && !self.live {
+            if self.over {
+                // The clock stands still, also after live inputs have gone.
+                self.stop_fades();
+            }
             return false;
         }
         if !aimed {
@@ -1353,8 +1432,14 @@ impl Player {
             }
             self.clock += count;
         }
-        if self.drained >= total {
+        // A plug-in that was changed since may have more to say.
+        self.over = self.drained >= total;
+        if self.over {
             self.pause();
+            if live.is_empty() {
+                // It may be played again from here, which moves no clock.
+                self.stop_fades();
+            }
         }
     }
     /// `from` is the place of these frames in what the inputs send.

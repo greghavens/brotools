@@ -1563,6 +1563,12 @@ fn follows(processed: bool, sends: bool) -> Result<()> {
     comp.key = Some("Band".into());
     doc.tracks[0].inserts = vec![comp];
     if sends {
+        // The key of a track itself comes before its pan.
+        doc.tracks[1].pan = Some(brotools_engine::Pan {
+            left: -0.5,
+            right: None,
+            center: -3.,
+        });
         doc.tracks[0].inserts[0].key = Some("Key".into());
         doc.tracks[1].routing.output = Some("Dry".into());
         doc.tracks[1].routing.sends = [("Dry", 0.9), ("Key", 0.7)]
@@ -1596,6 +1602,7 @@ fn follows(processed: bool, sends: bool) -> Result<()> {
     doc.add_keys(&mut player, &project, &mut pool, &sources, 1024)?;
     player.set_loop(Some(2000..2777))?;
     player.enable_monitoring();
+    player.expect_curves()?;
     assert!(player.latency() > 0);
     player.play();
     let mixer = player.mixer();
@@ -1613,6 +1620,29 @@ fn follows(processed: bool, sends: bool) -> Result<()> {
             90 => player.pause(),
             95 => player.play(),
             120 => player.seek(30_000),
+            // The pan moves by itself, and goes back to the hand.
+            // The second of two in a row begins as soon as the first is over.
+            30 | 38 | 39 | 50 | 124 | 134 if sends => {
+                let at = |frame, left| brotools_engine::PanPoint {
+                    frame,
+                    left,
+                    right: None,
+                    step: false,
+                };
+                let points = match n {
+                    30 => vec![at(2000, -1.), at(2700, 1.)],
+                    38 => vec![at(2000, 1.)],
+                    124 => vec![at(30_000, 1.), at(36_000, -1.)],
+                    _ => vec![],
+                };
+                let own = &mut doc.tracks[1];
+                own.pan.as_mut().unwrap().left += 0.2;
+                let gains = doc.tracks.iter().map(|t| t.gain_points.clone());
+                let new = brotools_engine::Curves::new(gains.collect());
+                let mut new = new.pans(&player.delays(), [(1, &*points, -3.)])?;
+                assert!(player.turn_over(&mut new), "{n}");
+                assert!(mixer.set(1, &doc.tracks[1]));
+            }
             // Mutes, and comes back.
             130 | 140 => {
                 doc.tracks[1].mute ^= true;
