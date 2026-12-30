@@ -793,7 +793,14 @@ fn oversized_models_and_sessions_take_no_recording() {
     let fresh = || tree::Document::read(&song.raw).unwrap();
     let add = |room| {
         let mut tree = fresh();
-        let (added, refused) = writer::add(&mut tree, &doc, &new, &shelf, room);
+        let (added, refused) = writer::add(
+            &mut tree,
+            &doc,
+            &new,
+            &shelf,
+            room,
+            &writer::Known::default(),
+        );
         (added.len(), refused, tree.write().unwrap().len())
     };
     let (all, refused, size) = add(usize::MAX);
@@ -810,6 +817,20 @@ fn oversized_models_and_sessions_take_no_recording() {
     );
     assert_eq!(size - song.raw.len(), more / 2);
     assert_eq!(add(more).0, 2);
+    // Another attempt of the same save does not open the files of the session.
+    let known = writer::Known::default();
+    for (gone, seen, count) in [
+        (false, &known, 2),
+        (true, &known, 2),
+        (true, &writer::Known::default(), 0),
+    ] {
+        if gone {
+            fs::write(song.file("Mono.wav"), "").unwrap();
+        }
+        let mut tree = fresh();
+        let (added, _) = writer::add(&mut tree, &doc, &new, &shelf, usize::MAX, seen);
+        assert_eq!(added.len(), count);
+    }
 }
 
 #[test]
@@ -850,7 +871,14 @@ fn a_record_that_is_not_about_its_file_is_no_model() {
         };
         let doc = Document::decode(&raw).unwrap();
         let mut tree = tree::Document::read(&raw).unwrap();
-        let (added, refused) = writer::add(&mut tree, &doc, &new.into(), &shelf, usize::MAX);
+        let (added, refused) = writer::add(
+            &mut tree,
+            &doc,
+            &new.into(),
+            &shelf,
+            usize::MAX,
+            &writer::Known::default(),
+        );
         assert_eq!(
             (added.len(), refused.is_empty()),
             (fits.into(), fits),
