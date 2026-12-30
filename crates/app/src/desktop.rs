@@ -736,6 +736,9 @@ impl Studio {
             self.history.go(&mut doc, from);
             return Err(err);
         }
+        // What a drag moved so far is gone, and Escape does not bring back
+        // what was before it.
+        self.turning = None;
         self.editing.lose();
         if self.history.done().abs_diff(from) > 1 {
             self.editing.steps.lose();
@@ -804,7 +807,10 @@ impl Studio {
         let carry = carry && !self.paused && self.playback.is_some();
         // Nothing can fail from here on.
         match replaces {
-            true => self.riding.forget(),
+            true => {
+                self.riding.forget();
+                self.turning = None;
+            }
             false => self.carry_rides(&mut doc, carry),
         }
         let names = |d: &Session| d.tracks.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
