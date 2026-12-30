@@ -211,10 +211,7 @@ impl Studio {
     }
     fn clicker(&mut self, doc: &Session, own: Session) -> Result<Player> {
         let player = own.metered(&self.path, &mut self.pool)?;
-        let mut levels = groups::levels(doc, &self.solo)?;
-        for (i, level) in levels.iter_mut().enumerate() {
-            level.mute |= self.silent(i, &doc.tracks[i]);
-        }
+        let levels = self.levels(doc)?;
         let clicks = clicking(doc);
         let strips = own.tracks.into_iter().zip(&doc.tracks).enumerate();
         let strips =
