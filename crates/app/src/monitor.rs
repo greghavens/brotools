@@ -7,8 +7,6 @@ pub(crate) struct Transition {
     remaining: usize,
 }
 
-/// Far beyond anything that is mixed, but a fade from it still ends smoothly.
-const MOST: f32 = 16.;
 impl Transition {
     pub fn restart(&mut self, rate: u32) {
         self.origin = self.last;
@@ -34,15 +32,9 @@ impl Transition {
             }
         }
         if let Some(last) = frames.last() {
-            // Not at full scale: only what the device gets in the end is held there,
-            // and that can be less once sides or outputs come together.
-            self.last = last.map(|x| {
-                if x.is_finite() {
-                    x.clamp(-MOST, MOST)
-                } else {
-                    0.
-                }
-            });
+            // Without a limit: only what the device gets in the end is held at full
+            // scale, and that can be less once sides or outputs come together.
+            self.last = last.map(|x| if x.is_finite() { x } else { 0. });
         }
     }
 }
@@ -71,9 +63,14 @@ mod tests {
     use super::*;
     #[test]
     fn sides_beyond_full_scale_fade_from_where_they_were() {
+        for sides in [[1.5, -0.5], [17., -16.], [1000., -999.]] {
+            fades_from_half(sides);
+        }
+    }
+    /// A device with one channel for both sides hears a level of 0.5 of these.
+    fn fades_from_half(sides: [f32; 2]) {
         let mut f = Transition::default();
-        // A device with one channel for both hears a level of 0.5.
-        f.apply(&mut [[1.5, -0.5]]);
+        f.apply(&mut [sides]);
         f.restart(48000);
         let mut silence = [[0.; 2]; 240];
         f.apply(&mut silence);
