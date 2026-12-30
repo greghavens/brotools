@@ -68,6 +68,15 @@ pub(super) struct StepInput {
     walk: Option<Walk>,
     /// What came since the last frame.
     played: Vec<Message>,
+    /// When waits for a note began that nothing later has been heard of yet.
+    /// The keys that were down then can still turn out to have gone up before.
+    parted: Vec<Instant>,
+    /// The last of them that something later was heard of. A key from before
+    /// it that comes even later is not entered.
+    cut: Option<Instant>,
+    /// When the last of what came since the last frame was played, also if the
+    /// wait has kept it.
+    reached: Option<Instant>,
     /// The page took part in this frame. Behind a dialog it does not.
     seen: bool,
 }
@@ -87,6 +96,9 @@ impl Default for StepInput {
             learning: None,
             walk: None,
             played: vec![],
+            parted: vec![],
+            cut: None,
+            reached: None,
             seen: false,
         }
     }
@@ -113,6 +125,23 @@ fn told(trigger: &[u8]) -> String {
     format!("{what}, ch {channel}")
 }
 impl StepInput {
+    /// A wait for a note has begun, which keeps what is played from then on.
+    pub fn part(&mut self, begun: Instant) {
+        self.parted.push(begun);
+    }
+    pub fn reach(&mut self, latest: Option<Instant>) {
+        self.reached = self.reached.max(latest);
+    }
+    /// Lets go of the keys that were down as a wait began, now that something
+    /// from this time was heard.
+    fn cross(&mut self, at: Instant) {
+        let over = self.parted.iter().filter(|b| **b <= at).max().copied();
+        if over.is_some() {
+            self.parted.retain(|b| *b > at);
+            self.cut = self.cut.max(over);
+            self.let_go();
+        }
+    }
     /// Takes what was played since the last frame.
     pub fn hear(&mut self, played: Vec<Message>) {
         self.played = played;
@@ -176,7 +205,7 @@ impl StepInput {
         self.walk.as_ref().is_some_and(|w| w.steps.holds())
     }
     /// Forgets keys that are down, for example when the page closes.
-    fn let_go(&mut self) {
+    pub fn let_go(&mut self) {
         if let Some(walk) = &mut self.walk {
             walk.steps.let_go();
         }
@@ -222,11 +251,14 @@ impl StepInput {
         ui.checkbox(&mut self.keypad, "Enable Numeric Keypad Shortcuts");
         ui.separator();
         let steps = self.walk.as_ref().map(|w| &w.steps);
-        let holds = self.holds();
+        // A button lets go of what was held as a wait began, so it is for the
+        // steps before that.
+        let holds = self.holds() && self.parted.is_empty();
+        let dropped = self.holds() && !holds;
         let can = [
-            steps.is_some_and(Stepper::can_undo),
+            steps.is_some_and(Stepper::can_undo) || dropped,
             self.on && self.to.is_some(),
-            steps.is_some_and(Stepper::can_redo),
+            steps.is_some_and(Stepper::can_redo) || dropped,
         ];
         ui.columns(3, |all| {
             for (n, ui) in all.iter_mut().enumerate() {
@@ -342,46 +374,71 @@ impl Studio {
         let mut presses = self.editing.steps.keys(ctx);
         presses.extend(press.map(|n| PRESSES[n]));
         let played = std::mem::take(&mut self.editing.steps.played);
+        let begun = self.editing.steps.parted.iter().max().copied();
+        // A button comes after a wait that has begun, so what was played before
+        // that goes first.
+        let begun = begun.filter(|_| !presses.is_empty());
+        let (before, rest): (Vec<_>, Vec<_>) = played
+            .into_iter()
+            .partition(|m| begun.is_some_and(|b| m.at < b));
+        for message in before {
+            self.before_wait(|s| s.step_heard(&message, wrong));
+        }
+        if !presses.is_empty() {
+            self.editing.steps.cross(Instant::now());
+        }
         for press in presses {
             self.step_said(wrong, |s| s.step_press(press));
         }
-        for message in played {
-            let steps = &mut self.editing.steps;
-            let bytes = message.bytes();
-            let new = trigger(bytes);
-            let (channel, status) = (bytes[0] & 15, bytes[0] >> 4);
-            // A key can come up at any time, also while a trigger is chosen.
-            if let (8 | 9, &[_, key, hard]) = (status, bytes)
-                && (status == 8 || hard == 0)
-            {
-                if self.editing.steps.holds() {
-                    self.step_said(false, |s| s.step_walk(|w, _| w.release(channel, key)));
-                }
-                continue;
+        for message in rest {
+            self.before_wait(|s| s.step_heard(&message, wrong));
+        }
+        if let Some(at) = self.editing.steps.reached.take() {
+            self.editing.steps.cross(at);
+        }
+    }
+    fn step_heard(&mut self, message: &Message, wrong: bool) {
+        let steps = &mut self.editing.steps;
+        steps.cross(message.at);
+        // Neither a key nor a trigger may change what came after it.
+        if steps.cut.is_some_and(|cut| message.at < cut) {
+            return;
+        }
+        let bytes = message.bytes();
+        let new = trigger(bytes);
+        let (channel, status) = (bytes[0] & 15, bytes[0] >> 4);
+        // A key can come up at any time, also while a trigger is chosen.
+        if let (8 | 9, &[_, key, hard]) = (status, bytes)
+            && (status == 8 || hard == 0)
+        {
+            if self.editing.steps.holds() {
+                self.step_said(false, |s| s.step_walk(|w, _| w.release(channel, key)));
             }
-            if let Some((_, waiting)) = &mut steps.learning {
-                if new.is_some() {
-                    *waiting = new;
-                }
-                continue;
+            return;
+        }
+        if let Some((_, waiting)) = &mut steps.learning {
+            if new.is_some() {
+                *waiting = new;
             }
-            if !steps.on {
-                continue;
-            }
-            let pulled = steps.triggers.iter().position(|t| t.is_some() && *t == new);
-            if let Some(n) = pulled {
-                self.step_said(wrong, |s| s.step_press(PRESSES[n]));
-                continue;
-            }
-            if let (9, &[_, key, hard]) = (status, bytes) {
-                self.step_said(wrong, |s| s.step_key(channel, key, hard));
-            }
+            return;
+        }
+        if !steps.on {
+            return;
+        }
+        let pulled = steps.triggers.iter().position(|t| t.is_some() && *t == new);
+        if let Some(n) = pulled {
+            self.step_said(wrong, |s| s.step_press(PRESSES[n]));
+            return;
+        }
+        if let (9, &[_, key, hard]) = (status, bytes) {
+            self.step_said(wrong, |s| s.step_key(channel, key, hard));
         }
     }
     /// The page is not shown, so nothing is entered.
     pub(super) fn step_rest(&mut self) {
         let steps = &mut self.editing.steps;
         steps.played.clear();
+        steps.cross(Instant::now());
         steps.learning = None;
         steps.let_go();
     }

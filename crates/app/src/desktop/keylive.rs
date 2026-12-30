@@ -80,6 +80,11 @@ pub(super) struct KeyLanes {
     /// How it is written, from which frame on.
     over: Vec<(i64, Overdub)>,
     release: Merge,
+    /// From when on what is played could end the wait for a note, if there was
+    /// one.
+    pub first: Option<Instant>,
+    /// The tracks that have recorded ever since it ended.
+    early: BTreeSet<usize>,
 }
 impl KeyLanes {
     /// As many parts as one track may have.
@@ -94,6 +99,8 @@ impl KeyLanes {
             lanes,
             over,
             release,
+            first: None,
+            early: open.clone(),
         }
     }
     fn is_open(parts: &[Range<i64>]) -> bool {
@@ -132,6 +139,9 @@ impl KeyLanes {
                 last.end = at;
             }
             parts.retain(|p| !p.is_empty());
+            if parts.is_empty() {
+                self.early.remove(i);
+            }
         }
         for &i in wanted {
             let parts = self.lanes.entry(i).or_default();
@@ -446,7 +456,7 @@ impl Studio {
             over: keys.over.clone(),
             release: keys.release,
             heard_only: looped,
-            first: None,
+            first: keys.first.map(|from| (from, keys.early.clone())),
             quantize: self.editing.midi_ops.input(seed, self.grid_value()),
         };
         let mut next = before.clone();

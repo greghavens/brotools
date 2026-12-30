@@ -1587,6 +1587,47 @@ mod tests {
     }
 
     #[test]
+    fn a_wait_for_a_note_ends_when_save_as_goes_elsewhere() -> Result<()> {
+        let Song {
+            dir,
+            path,
+            mut studio,
+            ..
+        } = song()?;
+        studio.doc.as_mut().unwrap().tracks[0].input = Some(brotools_engine::Input {
+            first: 0,
+            stereo: false,
+        });
+        studio.saved = studio.doc.clone();
+        studio.arm(0, arm::Press::Record(arm::Reach::One));
+        studio.inputs.pretend("Keys");
+        let away = dir.path().join("Away");
+        std::fs::create_dir(&away)?;
+        for (next, stays) in [
+            (None, true),
+            (Some(path.clone()), true),
+            (Some(path.with_file_name("Mix 2.ptx")), false),
+            (Some(away.join("Song.ptx")), false),
+            (Some(away.join("Song.brotools")), false),
+        ] {
+            studio.begin_wait(true)?;
+            let told = format!("{next:?}");
+            super::super::picker::FOLDER.set(Some(next));
+            studio.run(Action::Save(true))?;
+            studio.part_played(vec![]);
+            // The file cannot hold the input, so the save asks first.
+            if studio.unwritten.is_some() {
+                assert!(studio.waiting(), "{told}");
+                studio.save_without()?;
+                studio.part_played(vec![]);
+            }
+            assert_eq!(studio.waiting(), stays, "{told}");
+            studio.give_up_wait();
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_recovered_session_still_belongs_to_its_file() -> Result<()> {
         let Song {
             dir,

@@ -608,3 +608,311 @@ fn a_new_destination_counts_at_once() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn a_wait_for_a_note_forgets_the_keys_that_are_down() -> Result<()> {
+    let mut w = window()?;
+    play(&mut w, &[&[0x90, 60, 90]]);
+    w.studio.doc.as_mut().unwrap().tracks[0].input = Some(brotools_engine::Input {
+        first: 0,
+        stereo: false,
+    });
+    w.studio.arm(0, arm::Press::Record(arm::Reach::One));
+    w.studio.inputs.pretend("Keys");
+    w.studio.begin_wait(true)?;
+    w.studio.run(Action::Stop)?;
+    assert!(!w.studio.waiting());
+    // Its end was heard by the wait alone.
+    strike(&mut w, 62);
+    assert_eq!(notes(&w, 2), [(0, 62, 100, 240)]);
+    // One that was struck before the wait, but is only heard now.
+    let at = |bytes: &[u8]| Message::new("Keys", Instant::now(), bytes).unwrap();
+    let down = at(&[0x90, 64, 90]);
+    w.studio.begin_wait(true)?;
+    let up = at(&[0x80, 64, 0]);
+    w.studio.run(Action::Stop)?;
+    let [_, rest] = w.studio.part_played(vec![down, up]);
+    w.studio.editing.steps.hear(rest);
+    w.frame(vec![]);
+    assert!(!w.studio.editing.steps.holds());
+    strike(&mut w, 65);
+    assert_eq!(notes(&w, 2).len(), 2);
+    // A pad that undoes a step does so, although a key is down with it and
+    // neither of them goes up before the wait.
+    w.studio.editing.steps.triggers[0] = Some(vec![0x99, 36]);
+    let both = vec![at(&[0x99, 36, 90]), at(&[0x90, 67, 90])];
+    w.studio.begin_wait(true)?;
+    w.studio.run(Action::Stop)?;
+    let [_, rest] = w.studio.part_played(both);
+    w.studio.editing.steps.hear(rest);
+    w.frame(vec![]);
+    assert_eq!(notes(&w, 2).len(), 1);
+    // It may have gone up before the wait and only be late.
+    assert!(w.studio.editing.steps.holds());
+    // Struck after it, a key is whole in the same batch.
+    let old = at(&[0x90, 70, 90]);
+    w.studio.begin_wait(true)?;
+    w.studio.run(Action::Stop)?;
+    let new = [at(&[0x90, 71, 90]), at(&[0x80, 71, 0])];
+    let [_, rest] = w.studio.part_played([&[old][..], &new].concat());
+    w.studio.editing.steps.hear(rest);
+    w.frame(vec![]);
+    let keys = notes(&w, 2).iter().map(|n| n.1).collect::<Vec<_>>();
+    assert_eq!(keys, [62, 71]);
+    // One that is held for longer after it is not cut by it.
+    for bytes in [[0x90, 72, 90], [0x80, 72, 0]] {
+        let [_, rest] = w.studio.part_played(vec![at(&bytes)]);
+        w.studio.editing.steps.hear(rest);
+        w.frame(vec![]);
+    }
+    assert_eq!(notes(&w, 2).len(), 3);
+    Ok(())
+}
+/// What the window hears in one frame.
+fn hears(w: &mut Shown, played: Vec<Message>) {
+    let [_, rest] = w.studio.part_played(played);
+    w.studio.editing.steps.hear(rest);
+    w.frame(vec![]);
+}
+#[test]
+fn a_note_from_before_a_wait_is_whole_and_one_from_within_it_is_lost() -> Result<()> {
+    let at = |bytes: &[u8]| Message::new("Keys", Instant::now(), bytes).unwrap();
+    // The key goes up before the wait and is heard after it began, in the same
+    // frame as the key that went down, in one of its own, or after a Stop.
+    for (alone, stop) in [(false, false), (true, false), (true, true)] {
+        let mut w = window()?;
+        w.studio.doc.as_mut().unwrap().tracks[0].input = Some(brotools_engine::Input {
+            first: 0,
+            stereo: false,
+        });
+        w.studio.arm(0, arm::Press::Record(arm::Reach::One));
+        w.studio.inputs.pretend("Keys");
+        let (down, up) = (at(&[0x90, 60, 90]), at(&[0x80, 60, 0]));
+        if alone {
+            hears(&mut w, vec![down.clone()]);
+        }
+        w.studio.begin_wait(true)?;
+        if stop {
+            w.studio.run(Action::Stop)?;
+        }
+        hears(&mut w, if alone { vec![up] } else { vec![down, up] });
+        assert_eq!(notes(&w, 2).len(), 1, "{alone} {stop}");
+        assert!(!w.studio.editing.steps.holds());
+        // A key that is still down as a wait begins is dropped once anything
+        // later is heard, even if the wait keeps that.
+        hears(&mut w, vec![at(&[0x90, 62, 90])]);
+        if !stop {
+            assert!(!w.studio.editing.steps.holds());
+        } else {
+            w.studio.begin_wait(true)?;
+            hears(&mut w, vec![]);
+            assert!(w.studio.editing.steps.holds());
+            hears(&mut w, vec![at(&[0x80, 62, 0])]);
+            assert!(!w.studio.editing.steps.holds());
+        }
+        let late = [at(&[0x90, 64, 90]), at(&[0x80, 64, 0])];
+        w.studio.run(Action::Stop)?;
+        // However late, and whatever came in between, that was not for it.
+        std::thread::sleep(Duration::from_millis(1100));
+        hears(&mut w, vec![]);
+        hears(&mut w, vec![late[0].clone()]);
+        hears(&mut w, vec![late[1].clone()]);
+        assert_eq!(notes(&w, 2).len(), 1);
+        strike(&mut w, 65);
+        assert_eq!(notes(&w, 2).len(), 2);
+    }
+    Ok(())
+}
+#[test]
+fn a_key_from_before_a_wait_never_joins_a_later_chord() -> Result<()> {
+    let at = |bytes: &[u8]| Message::new("Keys", Instant::now(), bytes).unwrap();
+    let mut w = window()?;
+    w.studio.doc.as_mut().unwrap().tracks[0].input = Some(brotools_engine::Input {
+        first: 0,
+        stereo: false,
+    });
+    w.studio.arm(0, arm::Press::Record(arm::Reach::One));
+    w.studio.inputs.pretend("Keys");
+    let old = at(&[0x90, 60, 90]);
+    let gone = at(&[0x80, 64, 0]);
+    w.studio.begin_wait(true)?;
+    w.studio.run(Action::Stop)?;
+    hears(&mut w, vec![at(&[0x90, 64, 90])]);
+    // Another keyboard was slower.
+    hears(&mut w, vec![old, gone]);
+    assert!(w.studio.editing.steps.holds());
+    hears(&mut w, vec![at(&[0x80, 64, 0])]);
+    let keys = notes(&w, 2).iter().map(|n| n.1).collect::<Vec<_>>();
+    assert_eq!(keys, [64]);
+    // A button counts as later too.
+    hears(&mut w, vec![at(&[0x90, 67, 90])]);
+    w.studio.begin_wait(true)?;
+    w.studio.run(Action::Stop)?;
+    w.studio.step_input(&w.ctx.clone(), Some(0), false);
+    assert!(!w.studio.editing.steps.holds());
+    assert!(notes(&w, 2).is_empty());
+    Ok(())
+}
+#[test]
+fn a_button_comes_after_the_note_from_before_the_wait() -> Result<()> {
+    let at = |bytes: &[u8]| Message::new("Keys", Instant::now(), bytes).unwrap();
+    // Whether the key went up before the wait, and both halves come with it.
+    for (up, together) in [(true, false), (true, true), (false, false)] {
+        let mut w = window()?;
+        w.studio.doc.as_mut().unwrap().tracks[0].input = Some(brotools_engine::Input {
+            first: 0,
+            stereo: false,
+        });
+        w.studio.arm(0, arm::Press::Record(arm::Reach::One));
+        w.studio.inputs.pretend("Keys");
+        // One step is as long as a note.
+        strike(&mut w, 59);
+        let one = w.studio.cursor;
+        let down = at(&[0x90, 60, 90]);
+        let mut queue = vec![down];
+        if !together {
+            hears(&mut w, std::mem::take(&mut queue));
+        }
+        let gone = at(&[0x80, 60, 0]);
+        w.studio.begin_wait(true)?;
+        queue.push(if up { gone } else { at(&[0x80, 60, 0]) });
+        let [_, rest] = w.studio.part_played(queue);
+        w.studio.editing.steps.hear(rest);
+        w.studio.step_input(&w.ctx.clone(), Some(1), false);
+        let keys = notes(&w, 2).iter().map(|n| n.1).collect::<Vec<_>>();
+        // The step of the button follows that of the note.
+        let (all, steps) = if up { (vec![59, 60], 3) } else { (vec![59], 2) };
+        assert_eq!(
+            (keys, w.studio.cursor),
+            (all, steps * one),
+            "{up} {together}"
+        );
+        assert!(!w.studio.editing.steps.holds());
+    }
+    Ok(())
+}
+#[test]
+fn a_step_from_before_the_wait_takes_it_along_unless_a_range_is_lost() -> Result<()> {
+    let at = |bytes: &[u8]| Message::new("Keys", Instant::now(), bytes).unwrap();
+    for ranged in [false, true] {
+        let mut w = window()?;
+        w.studio.doc.as_mut().unwrap().tracks[0].input = Some(brotools_engine::Input {
+            first: 0,
+            stereo: false,
+        });
+        w.studio.arm(0, arm::Press::Record(arm::Reach::One));
+        w.studio.inputs.pretend("Keys");
+        hears(&mut w, vec![at(&[0x90, 60, 90])]);
+        let up = at(&[0x80, 60, 0]);
+        let from = w.studio.cursor;
+        let range = from..from + 100_000;
+        w.studio.span = ranged.then(|| tools::Span::over(0..=0, &range));
+        w.studio.begin_wait(true)?;
+        hears(&mut w, vec![up]);
+        assert_eq!(notes(&w, 2).len(), 1);
+        assert!(w.studio.cursor > from);
+        w.studio.part_played(vec![]);
+        assert_eq!(w.studio.waiting(), !ranged);
+        // A step of a button is a change like any other.
+        w.studio.span = None;
+        w.studio.begin_wait(true)?;
+        w.studio.step_input(&w.ctx.clone(), Some(1), false);
+        w.studio.part_played(vec![]);
+        assert!(!w.studio.waiting());
+    }
+    Ok(())
+}
+/// Ready to record the first audio track, with a pad that undoes a step.
+fn ready() -> Result<Shown> {
+    let mut w = window()?;
+    w.studio.doc.as_mut().unwrap().tracks[0].input = Some(brotools_engine::Input {
+        first: 0,
+        stereo: false,
+    });
+    w.studio.arm(0, arm::Press::Record(arm::Reach::One));
+    w.studio.inputs.pretend("Keys");
+    w.studio.editing.steps.triggers[0] = Some(vec![0x99, 36]);
+    Ok(w)
+}
+#[test]
+fn a_trigger_from_before_the_wait_leaves_later_steps_alone() -> Result<()> {
+    let at = |bytes: &[u8]| Message::new("Keys", Instant::now(), bytes).unwrap();
+    for later in [false, true] {
+        let mut w = ready()?;
+        strike(&mut w, 60);
+        let pad = at(&[0x99, 36, 90]);
+        w.studio.begin_wait(true)?;
+        w.studio.run(Action::Stop)?;
+        if later {
+            hears(&mut w, vec![at(&[0x90, 62, 90]), at(&[0x80, 62, 0])]);
+        }
+        // Another keyboard was slower. In time it still undoes the step.
+        let count = if later { 2 } else { 0 };
+        hears(&mut w, vec![pad.clone()]);
+        assert_eq!(notes(&w, 2).len(), count, "{later}");
+        // Nor is it learned any more.
+        if later {
+            w.studio.editing.steps.learning = Some((2, None));
+            hears(&mut w, vec![pad]);
+            assert_eq!(w.studio.editing.steps.learning, Some((2, None)));
+            hears(&mut w, vec![at(&[0x99, 37, 90])]);
+            let learned = Some((2, Some(vec![0x99, 37])));
+            assert_eq!(w.studio.editing.steps.learning, learned);
+        }
+    }
+    Ok(())
+}
+#[test]
+fn the_buttons_say_what_they_do_after_a_wait() -> Result<()> {
+    let at = |bytes: &[u8]| Message::new("Keys", Instant::now(), bytes).unwrap();
+    let shown = |w: &mut Shown, name: &str| {
+        let all = w.shapes(vec![]);
+        all.iter().find_map(|s| match s {
+            egui::Shape::Text(t) if t.galley.text() == name => {
+                Some(t.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+    };
+    for longer in [false, true] {
+        let mut w = ready()?;
+        strike(&mut w, 60);
+        hears(&mut w, vec![at(&[0x90, 64, 90])]);
+        if longer {
+            w.studio.step_press(Press::Next)?;
+        }
+        assert!(shown(&mut w, "Decrement").is_some());
+        assert!(shown(&mut w, "Undo Step").is_none());
+        w.studio.begin_wait(true)?;
+        w.studio.run(Action::Stop)?;
+        assert!(shown(&mut w, "Decrement").is_none());
+        assert!(shown(&mut w, "Increment").is_none());
+        assert!(shown(&mut w, "Next Step").is_some());
+        let undo = shown(&mut w, "Undo Step").unwrap();
+        w.frame(vec![egui::Event::PointerMoved(undo)]);
+        for pressed in [true, false] {
+            w.frame(vec![egui::Event::PointerButton {
+                pos: undo,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        assert!(notes(&w, 2).is_empty(), "{longer}");
+        // The next one is held as another wait begins.
+        hears(&mut w, vec![at(&[0x90, 64, 90])]);
+        w.studio.begin_wait(true)?;
+        w.studio.run(Action::Stop)?;
+        let redo = shown(&mut w, "Redo Step").unwrap();
+        w.frame(vec![egui::Event::PointerMoved(redo)]);
+        for pressed in [true, false] {
+            w.frame(vec![egui::Event::PointerButton {
+                pos: redo,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        assert_eq!(notes(&w, 2).len(), 1, "{longer}");
+    }
+    Ok(())
+}

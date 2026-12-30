@@ -179,6 +179,7 @@ impl Bar {
         let _ = self.ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 studio.transport(ui, pos2(20., 20.), toolbar::Form::Full);
+                studio.midi_controls(ui, pos2(20., 180.), true);
             });
             studio.shortcuts(ctx);
         });
@@ -570,4 +571,37 @@ fn a_length_reads_back_as_it_is_shown() {
             assert_eq!(read(units, n, 0, text, &bars), wanted, "{text}");
         }
     }
+}
+#[test]
+fn wait_for_note_has_a_button_and_a_key() -> Result<()> {
+    let mut w = Window::new()?;
+    let mut bar = Bar {
+        ctx: egui::Context::default(),
+        studio: std::mem::take(&mut w.studio),
+    };
+    bar.studio.count.on = true;
+    bar.press("Wait for Note");
+    assert!(bar.studio.tape.wait.on && !bar.studio.count.on);
+    bar.key(Key::F11);
+    assert!(!bar.studio.tape.wait.on);
+    // Held, it counts once.
+    bar.key(Key::F11);
+    assert!(!bar.studio.tape.wait.on);
+    bar.frame(vec![Event::Key {
+        key: Key::F11,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    bar.key(Key::F11);
+    assert!(bar.studio.tape.wait.on);
+    // Long enough for the clicks before not to count as well.
+    (0..60).for_each(|_| bar.frame(vec![]));
+    bar.press("Count Off");
+    assert!(!bar.studio.tape.wait.on && bar.studio.count.on);
+    // The second click opens the options and takes the first one back.
+    bar.press("Count Off");
+    assert!(bar.studio.tape.wait.on && !bar.studio.count.on);
+    Ok(())
 }
