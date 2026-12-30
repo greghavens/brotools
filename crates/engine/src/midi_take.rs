@@ -543,73 +543,64 @@ impl Writer<'_> {
     }
     /// A note of the track can stay behind a new one of its key and frame. Its
     /// end, which is the first, would leave the new one silent if it comes at
-    /// once. Then the old one is silent too and can go ahead, unless a pedal
-    /// holds it: then its end moves.
+    /// once. Then the old one is silent too, so it can begin ahead of the new
+    /// one and keep its end. If the pedal holds it, it holds the new one as well.
     fn let_sound(&self, sheet: &mut Sheet, own: usize) -> Result<()> {
         // For each key the first new strike of a frame, and the first tick
         // where an end lets it be heard.
-        let mut first = BTreeMap::new();
+        let mut first = BTreeMap::<_, (usize, u64)>::new();
         let mut open = BTreeMap::new();
-        let (mut early, mut short) = (BTreeMap::new(), BTreeMap::new());
-        let mut down = [[None; PEDALS.len()]; 16];
+        let mut early = BTreeMap::new();
+        let mut down = [false; 16];
+        let mut held: [Vec<(usize, usize, u64)>; 16] = Default::default();
         for (i, (e, n)) in sheet.events.iter().enumerate() {
-            let down = &mut down[usize::from(e.status & 15)];
+            let channel = usize::from(e.status & 15);
             let Some(n) = *n else {
-                let foot = PEDALS.iter().position(|p| e.data.first() == Some(p));
-                if let Some(foot) = foot.filter(|_| e.meta.is_none() && e.status >> 4 == 0xb) {
-                    let on = e.data[1] >= 64;
-                    down[foot] = on.then(|| down[foot].unwrap_or(i));
+                if e.meta.is_none() && e.status >> 4 == 0xb && e.data[0] == 64 {
+                    down[channel] = e.data[1] >= 64;
+                    if !down[channel] {
+                        let silent = held[channel].drain(..).filter(|x| e.tick < x.2);
+                        early.extend(silent.map(|x| (x.0, x.1)));
+                    }
                 }
                 continue;
             };
             let note = &sheet.notes[n];
             if !e.on() {
-                if let Some((on, (at, least))) = open.remove(&n) {
-                    // The middle pedal only holds what is down as it is pressed.
-                    let [sustain, middle, hold] = *down;
-                    if sustain.is_some() || hold.is_some() || middle.is_some_and(|i| i > on) {
-                        short.insert(n, least);
-                    } else {
-                        early.insert(n, at);
+                if let Some(x) = open.remove(&n) {
+                    held[channel].push(x);
+                    if !down[channel] {
+                        early.extend(held[channel].drain(..).map(|x| (x.0, x.1)));
                     }
                 }
             } else if n >= own {
-                if first
-                    .get(&note.key)
-                    .is_none_or(|x: &(usize, u64)| x.1 <= e.tick)
-                {
+                if first.get(&note.key).is_none_or(|x| x.1 <= e.tick) {
                     first.insert(note.key, (i, self.least(e.tick)?));
                 }
-            } else if let Some(at) = first.get(&note.key).filter(|x| note.stop < x.1) {
-                open.insert(n, (i, *at));
+            } else if let Some(x) = first.get(&note.key).filter(|x| note.stop < x.1) {
+                open.insert(n, (i, x.0, x.1));
             }
         }
+        if early.is_empty() {
+            return Ok(());
+        }
+        // Their order among each other is that of their ends.
         let mut ahead = BTreeMap::<usize, Vec<Part>>::new();
-        for (n, at) in &early {
-            let start = sheet.events[*at].0.tick;
-            let note = &mut sheet.notes[*n];
-            if note.stop != start {
-                (note.start, note.stop) = (start, start);
+        for (i, at) in &early {
+            let (mut e, n) = sheet.events[*i].clone();
+            e.tick = sheet.events[*at].0.tick;
+            if let Some(n) = n {
+                sheet.notes[n].start = e.tick;
             }
-            let pair = [(note.on(), Some(*n)), (note.end(), Some(*n))];
-            ahead.entry(*at).or_default().extend(pair);
+            ahead.entry(*at).or_default().push((e, n));
         }
-        if !early.is_empty() {
-            let old = std::mem::take(&mut sheet.events);
-            for (i, x) in old.into_iter().enumerate() {
-                sheet.events.extend(ahead.remove(&i).unwrap_or_default());
-                if x.1.is_none_or(|n| !early.contains_key(&n)) {
-                    sheet.events.push(x);
-                }
+        let old = std::mem::take(&mut sheet.events);
+        for (i, x) in old.into_iter().enumerate() {
+            sheet.events.extend(ahead.remove(&i).unwrap_or_default());
+            if !early.contains_key(&i) {
+                sheet.events.push(x);
             }
         }
-        for (n, stop) in &short {
-            sheet.notes[*n].shorten(*stop);
-        }
-        let short = short.into_keys().collect();
-        // Their beginnings stay behind the programs they sound with.
-        sheet.place(&short);
-        sheet.order(&short, false, false);
         Ok(())
     }
     /// Wheels and pedals as they are at the beginning.
