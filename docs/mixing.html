@@ -87,8 +87,18 @@
 <figure class="shot"><img src="img/routing-1800.webp" srcset="img/routing-900.webp 900w, img/routing-1800.webp 1800w" sizes="(max-width: 860px) 92vw, 720px" width="1942" height="1574" alt="The routing window with vocal sends to reverb and echo, and the drums feeding a drum bus." loading="lazy"></figure>
 <p>Name a bus and choose <strong>+ Auxiliary</strong>. Use each strip's Output to feed the bus or Master. Use <strong>+ Send</strong> for a parallel path.</p>
 <p>Set its linear gain above zero to hear it. Pre sends bypass the source fader, balance and automation. Mute silences the output and the post sends. Pre sends go on when their track is muted or another one is soloed, so a headphone mix keeps playing.</p>
+<h3 id="send-window">The Send window</h3>
+<p>Click a send to open its window, with a fader, pan, mute and automation mode of its own. It stays open beside your mix while you work and play.</p>
+<ul>
+  <li>The next send you click opens in the same window. <kbd>Shift</kbd>-click a send for another window, or switch off the target at the top right to keep this one.</li>
+  <li>Choose another track, send or path from the fields at the top.</li>
+  <li><strong>Pre</strong> sends ahead of the track's fader and mute. <strong>FMP</strong> (Follow Main Pan) uses the pan of the track, and removes the pan automation of the send.</li>
+  <li>On a stereo send, the chain links both pan knobs. The button beside it makes them move as mirror images.</li>
+  <li>Double-click the fader for 0 dB. Hold <kbd>Ctrl</kbd> or <kbd>Cmd</kbd> while dragging for fine moves, and press <kbd>Esc</kbd> to give up a move.</li>
+  <li>Right-click a send to choose another path or remove it.</li>
+</ul>
 <h3 id="mute-sends">Mute sends</h3>
-<p>Click a send and press <strong>M</strong> to mute it. It keeps its level, and its button turns blue.</p>
+<p>Click a send and press <strong>M</strong> in its window to mute it. It keeps its level, and its button turns blue.</p>
 <ul>
   <li><strong>Track → Mute Sends</strong> mutes the sends of the selected tracks, and brings them back when all are muted. Press <kbd>Shift</kbd>+<kbd>Q</kbd> for all sends, <kbd>Shift</kbd>+<kbd>4</kbd> for A–E or <kbd>Shift</kbd>+<kbd>5</kbd> for F–J.</li>
   <li>On a Mac, <kbd>Control</kbd>-click a send to mute it and all sends below it. Add <kbd>Option</kbd> for every track.</li>
@@ -101,7 +111,7 @@
 <ol>
   <li>Choose <strong>Setup → I/O</strong>. On the <strong>Output</strong> page, click <strong>New Path</strong> and type a name, such as the singer's.</li>
   <li>Click the grid at the channel its left side goes to. Choose <strong>Mono</strong> for a path with one channel.</li>
-  <li>Click <strong>Apply</strong>. Then choose the path under <strong>output</strong> in a send of each track, and click the send again. Tick <strong>Pre-fader</strong> so that your own mix leaves the headphones alone, and raise its level, for example with <strong>0 dB</strong>. A new send is silent until you do.</li>
+  <li>Click <strong>Apply</strong>. Then choose the path under <strong>output</strong> in a send of each track, and click the send again. Press <strong>Pre</strong> so that your own mix leaves the headphones alone, and raise its fader. A double-click sets it to 0 dB. A new send is silent until you do.</li>
 </ol>
 <p>A track can play into such an output directly too: click its Output and choose the path. <strong>Default</strong> makes a stereo path for every other pair of the interface. <strong>Delete Path</strong> removes the path you touched last. Sends to it go with it, and tracks that played into it go to Master.</p>
 <p>The channels of Master are chosen in <strong>Setup → Playback Engine</strong>.</p>
