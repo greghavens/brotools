@@ -400,7 +400,7 @@ fn a_dialog_ends_the_ride_and_finds_all_of_it() -> Result<()> {
         pull(&mut room, 0, 0.5);
         release(&mut room);
         room.step(10);
-        room.studio.open_routes();
+        room.studio.open_routes(routes::Page::Bus);
         let draft = doc(&room).clone();
         let to = room.studio.cursor;
         room.step(20);
@@ -1349,7 +1349,7 @@ fn a_turn_behind_a_dialog_ends_no_later_ride() -> Result<()> {
     room.studio.cursor = range.start;
     room.play()?;
     room.step(4);
-    room.studio.open_routes();
+    room.studio.open_routes(routes::Page::Bus);
     // Once round, and a little further.
     room.step(130);
     room.studio.routes = None;
@@ -2009,7 +2009,7 @@ fn a_dialog_before_anything_plays_keeps_the_early_move() -> Result<()> {
     nudge(&mut room, 0, 0.5);
     let found = doc(&room).clone();
     assert_eq!([0, 1].map(|i| found.tracks[i].gain), [0.5; 2]);
-    room.studio.open_routes();
+    room.studio.open_routes(routes::Page::Bus);
     room.step(10);
     // It has the session as it was when it came up.
     assert_eq!(doc(&room), &found);
@@ -2926,6 +2926,32 @@ fn a_solo_leaves_early_sends_of_others_from_the_first_block_on() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_lane_shows_moves_as_they_are_written() -> Result<()> {
+    let mut room = Room::new()?;
+    mode(&mut room, 0, AutomationMode::Latch);
+    room.play()?;
+    room.step(10);
+    let from = room.studio.cursor;
+    pull(&mut room, 0, 0.25);
+    room.step(20);
+    let trace = |room: &Room| {
+        let doc = room.studio.doc.as_ref().unwrap();
+        room.studio
+            .riding
+            .trace(doc, 0, What::Volume, &Sums::default())
+            .unwrap()
+    };
+    let part = trace(&room).at(from + 2_000);
+    assert!((part - mix::throw(0.25)).abs() < 0.01, "{part}");
+    let doc = room.studio.doc.as_ref().unwrap();
+    let words = room
+        .studio
+        .riding
+        .reads(doc, 0, What::Volume, room.studio.cursor);
+    assert_eq!(words.as_deref(), Some("-12.0 dB"));
+    Ok(())
+}
+#[test]
 fn outputs_beside_the_master_take_part_in_playback() -> Result<()> {
     let mut room = Room::new()?;
     change(&mut room, |doc| {
@@ -2960,5 +2986,71 @@ fn outputs_beside_the_master_take_part_in_playback() -> Result<()> {
         room.studio.run(Action::Stop)?;
         room.step(2);
     }
+    Ok(())
+}
+#[test]
+fn the_ends_of_a_curve_are_found_without_a_look_at_all_of_it() -> Result<()> {
+    let mut seed = 7_u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 16) as f32 / 65_536.
+    };
+    let point = |frame| PanPoint {
+        frame,
+        left: next() * 2. - 1.,
+        right: Some(1.),
+        step: false,
+    };
+    let points = (0..9_000).map(point).collect::<Arc<[_]>>();
+    let pan = Pan {
+        left: 0.,
+        right: Some(1.),
+        center: -3.,
+    };
+    let line = |side| Line::Pan(side, (pan, points.clone()));
+    let left = line(PanSide::Left);
+    let sums = Sums::default();
+    let sum = sums.of(&left);
+    for (a, b) in [
+        (0, 9_000),
+        (0, 1),
+        (15, 17),
+        (16, 32),
+        (255, 4_097),
+        (1_000, 8_999),
+        (8_990, 9_000),
+    ] {
+        let all = points[a..b].iter().map(|p| p.left);
+        let ends = [all.clone().fold(2., f32::min), all.fold(-2., f32::max)];
+        let found = sum.over(&left, PanSide::Left, a..b);
+        assert!(found.iter().all(|n| (a..b).contains(n)));
+        assert_eq!(found.map(|n| points[n].left), ends, "{a}..{b}");
+    }
+    // Both sides have the same one, for as long as the points are the same.
+    let right = line(PanSide::Right);
+    assert!(Rc::ptr_eq(&sum, &sums.of(&right)));
+    assert!(left.moves(&sum, None) && !right.moves(&sum, None));
+    let other = Line::Volume((
+        1.,
+        vec![brotools_engine::GainPoint {
+            frame: 0,
+            gain: 1.,
+            step: false,
+        }]
+        .into(),
+    ));
+    assert!(!Rc::ptr_eq(&sum, &sums.of(&other)));
+    // It keeps no points that everything else has let go of.
+    drop((left, right, points));
+    sums.of(&Line::Volume((
+        1.,
+        vec![brotools_engine::GainPoint {
+            frame: 0,
+            gain: 1.,
+            step: false,
+        }]
+        .into(),
+    )));
+    assert_eq!(sums.0.borrow().len(), 2);
     Ok(())
 }

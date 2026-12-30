@@ -198,9 +198,11 @@ impl Studio {
                 // What lies between them stays as it is.
                 let all = rows.first().copied()?..=rows.last().copied()?;
                 let doc = self.doc.as_ref()?;
-                let others = all.filter(|t| !rows.contains(t) && board::seen(doc, *t));
+                let all = all.filter(|t| board::seen(doc, *t)).collect::<Vec<_>>();
+                let lanes = all.iter().map(|t| self.auto_lanes.high(*t)).sum::<f32>();
+                let others = all.into_iter().filter(|t| !rows.contains(t));
                 let height = |t| self.heights.get(&t).copied().unwrap_or(tracks::MEDIUM);
-                let room = self.zooming.deep - others.map(height).sum::<f32>();
+                let room = self.zooming.deep - lanes - others.map(height).sum::<f32>();
                 Some((room / rows.len() as f32).max(LEAST))
             }
         }
