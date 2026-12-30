@@ -1,8 +1,9 @@
 //! The mixer. Strips show the same tracks as the timeline, from the inserts at
 //! the top to the fader and its meter at the bottom.
 use super::*;
-use brotools_engine::{Kind, Send as BusSend, Track, plugins::MAX_INSERTS};
+use brotools_engine::{Control as Knob, Kind, Send as BusSend, Track, plugins::MAX_INSERTS};
 use skin::*;
+use std::collections::BTreeSet;
 use tracks::Ask;
 
 const STRIP: f32 = 79.;
@@ -202,6 +203,56 @@ impl Wire {
     }
 }
 
+/// A send whose controls the mouse moves, and the session before that.
+pub(super) struct Turning {
+    before: Session,
+    track: usize,
+    slot: usize,
+    moved: BTreeSet<Knob>,
+}
+impl Turning {
+    fn new(before: Session, track: usize, slot: usize) -> Self {
+        let moved = BTreeSet::new();
+        Self {
+            before,
+            track,
+            slot,
+            moved,
+        }
+    }
+    fn undo(&self, doc: &mut Session) {
+        let places = solo::Solo::places(&self.before, doc);
+        for &control in &self.moved {
+            for i in self.before.followers(self.track, control.attribute()) {
+                let place = places.get(i).copied().flatten();
+                if let Some(track) = place.and_then(|n| doc.tracks.get_mut(n)) {
+                    self.undo_one(control, &self.before.tracks[i], track);
+                }
+            }
+        }
+    }
+    fn undo_one(&self, control: Knob, old: &Track, track: &mut Track) {
+        let send = track.routing.sends.get_mut(self.slot);
+        let Some((send, was)) = send.zip(old.routing.sends.get(self.slot)) else {
+            return;
+        };
+        if send.bus != was.bus || !groups::put_back(control, was, send) {
+            return;
+        }
+        // All other offsets stay, and in their order, as this is no change then.
+        let mut now = std::mem::take(&mut track.props.over);
+        now.retain(|o| o.0 != control);
+        for own in &old.props.over {
+            if own.0 == control {
+                track.props.over.push(*own);
+            } else if let Some(at) = now.iter().position(|o| o.0 == own.0) {
+                track.props.over.push(now.remove(at));
+            }
+        }
+        track.props.over.append(&mut now);
+    }
+}
+
 impl Studio {
     pub(super) fn mix_window(&mut self, ui: &mut egui::Ui) {
         let Some(doc) = &self.doc else {
@@ -302,6 +353,10 @@ impl Studio {
     }
     /// The window holds on to faders while a button is down.
     pub(super) fn release_faders(&mut self, ctx: &egui::Context) {
+        // A hand on a control surface does not keep what the mouse has let go.
+        if ctx.input(|i| !i.pointer.primary_down() || i.pointer.primary_released()) {
+            self.turning = None;
+        }
         if !ctx.input(|i| i.pointer.primary_down()) {
             self.let_go(|hand, _| hand == riding::Hand::Window);
         }
@@ -345,7 +400,7 @@ impl Studio {
                     self.status = format!("Error · {e}");
                 }
             }
-            Ask::Unturn(n) => self.unturn_sends(n),
+            Ask::Unturn(n) => self.unturn_send(i, n),
             Ask::Solo(how) => {
                 self.solo.press(doc, i, how);
                 self.mix();
@@ -393,13 +448,17 @@ impl Studio {
         if wired(own) != wired(&send) {
             return self.rewire(Wire::Change(i, n, send));
         }
+        let turned = groups::turned(own, &send, u8::try_from(n)?);
         let mut next = before.clone();
         groups::set_send(&mut next, i, n, send)?;
         before.check_frozen(&next)?;
         if next != *before {
             let before = self.doc.replace(next);
-            if self.sends_before.is_none() {
-                self.sends_before.clone_from(&before);
+            if let Some(before) = &before {
+                let same = self.turning.take().filter(|t| (t.track, t.slot) == (i, n));
+                let mut turning = same.unwrap_or_else(|| Turning::new(before.clone(), i, n));
+                turning.moved.extend(turned);
+                self.turning = Some(turning);
             }
             self.mix_before = self.mix_before.take().or(before);
             self.recovery.changed();
@@ -407,38 +466,17 @@ impl Studio {
         }
         Ok(())
     }
-    /// Every send in this slot goes back to before the move that is going on.
-    fn unturn_sends(&mut self, n: usize) {
-        let (Some(doc), Some(before)) = (&mut self.doc, self.sends_before.take()) else {
+    /// The controls that the mouse has moved on this send and its group go back
+    /// to before that. Whatever else was done meanwhile stays.
+    fn unturn_send(&mut self, i: usize, n: usize) {
+        let turning = self.turning.take();
+        let turning = turning.filter(|t| (t.track, t.slot) == (i, n));
+        let (Some(doc), Some(turning)) = (&mut self.doc, turning) else {
             return;
         };
         // An edit may have come between and made a step of the move so far.
         self.mix_before.get_or_insert_with(|| doc.clone());
-        for (old, place) in before.tracks.iter().zip(solo::Solo::places(&before, doc)) {
-            let Some(track) = place.and_then(|i| doc.tracks.get_mut(i)) else {
-                continue;
-            };
-            let send = track.routing.sends.get_mut(n);
-            let Some((send, was)) = send.zip(old.routing.sends.get(n)) else {
-                continue;
-            };
-            if send.bus != was.bus {
-                continue;
-            }
-            send.clone_from(was);
-            // A fader may have moved meanwhile, and keeps its own. All others
-            // stay in their order, as this is no change then.
-            let mut now = std::mem::take(&mut track.props.over);
-            now.retain(|(control, _)| !groups::is_send(*control, n));
-            for &(control, offset) in &old.props.over {
-                if groups::is_send(control, n) {
-                    track.props.over.push((control, offset));
-                } else if let Some(at) = now.iter().position(|o| o.0 == control) {
-                    track.props.over.push(now.remove(at));
-                }
-            }
-            track.props.over.append(&mut now);
-        }
+        turning.undo(doc);
         self.recovery.changed();
         self.mix();
     }
