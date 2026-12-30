@@ -299,6 +299,25 @@ mod tests {
             };
             let before = size(&hand);
             let mut sounding = std::collections::BTreeSet::new();
+            // Far more keys at once than can sound, on many keyboards.
+            for n in 0..4000u16 {
+                hand.play(n / 128 + 9, [0x90, (n % 128) as u8, 100], 0, &[], |act| {
+                    if let Act::On { id, .. } = act {
+                        assert!(sounding.insert(id));
+                    }
+                });
+                assert!(sounding.len() <= TOGETHER);
+            }
+            assert!(hand.count as usize > TOGETHER - 32);
+            assert_eq!(size(&hand), before);
+            for port in 9..41 {
+                hand.leave(port, |act| {
+                    if let Act::Off { id } = act {
+                        assert!(sounding.remove(&id));
+                    }
+                });
+            }
+            assert!(sounding.is_empty() && hand.count == 0);
             let mut x = 1u32;
             for _ in 0..200_000 {
                 x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
