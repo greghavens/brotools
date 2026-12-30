@@ -1190,6 +1190,37 @@ fn a_sleeping_take_lane_cannot_wake_during_a_take() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_refused_take_lane_leaves_the_chosen_one_during_a_take() -> Result<()> {
+    let mut desk = Desk::new()?;
+    let doc = desk.studio.doc.as_mut().unwrap();
+    let take = |lane| {
+        let (group, side) = (1, 0);
+        Some(brotools_engine::Take { group, lane, side })
+    };
+    doc.tracks[0].take = take(0);
+    let mut lane = doc.tracks[0].clone();
+    (lane.name, lane.take) = ("Old take".into(), take(1));
+    doc.tracks.push(lane);
+    doc.tracks[0].inserts = vec![brotools_engine::plugins::Insert::new("eq7")];
+    doc.select_take(4)?;
+    doc.set_mute(4, true)?;
+    let before = doc.clone();
+    assert!(!before.chosen()[0] && before.chosen()[4]);
+    desk.arm(&[2]);
+    desk.record()?;
+    desk.step(10);
+    let mut next = before.tracks[0].clone();
+    next.mute = false;
+    desk.studio.answer(0, tracks::Ask::Mix(Box::new(next)));
+    assert!(desk.studio.status.contains("after the recording"));
+    let now = desk.studio.doc.as_ref().unwrap();
+    assert_eq!(now.chosen(), before.chosen());
+    assert!(now.tracks[0].mute && now.tracks[4].mute);
+    desk.studio.run(Action::Stop)?;
+    desk.land();
+    Ok(())
+}
+#[test]
 fn a_folder_opens_its_chosen_take_lane_during_a_take() -> Result<()> {
     let mut desk = Desk::new()?;
     let doc = desk.studio.doc.as_mut().unwrap();
