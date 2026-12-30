@@ -26,6 +26,7 @@ marks![
     "hide-dot",
     "hide-lists",
     "input-monitor",
+    "input-quantize",
     "insertion-follows-playback",
     "keyboard-focus",
     "layered-editing",
