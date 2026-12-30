@@ -5,6 +5,8 @@ pub const ORIGIN: i64 = 1_000_000_000_000;
 pub const QUARTER: f64 = 960_000.;
 pub const MUSICAL: u64 = 1 << 62;
 pub type Span = (usize, usize);
+/// Places in a recording and decibels there. Clips share them.
+pub type Points = Rc<[(i64, f64)]>;
 
 pub struct Source {
     pub d: Vec<u8>,
@@ -18,7 +20,7 @@ pub struct Clip {
     pub length: i64,
     pub media: usize,
     /// Places in the recording and decibels there, if it has clip gain.
-    pub gain: Rc<[(i64, f64)]>,
+    pub gain: Points,
 }
 impl Clip {
     /// The level the clip gain gives a place in the recording.
@@ -137,30 +139,43 @@ impl Source {
         }
     }
     /// Every entry of the list of clip gain. Later places count from the first.
-    fn gains(&self) -> Vec<Rc<[(i64, f64)]>> {
+    /// Nothing is read or made room for before the counts fit in the list.
+    pub fn gains(&self) -> Result<Vec<Points>, &'static str> {
         let Some((a, z)) = self.top(0x2637) else {
-            return vec![];
+            return Ok(vec![]);
         };
+        // One point takes 30 bytes with all that is ahead of it, others eight.
+        if z < a + 4 || self.u32(a) as usize > (z - a - 4) / 30 {
+            return Err("more gains than fit");
+        }
         let db = |at: usize| f64::from(f32::from_bits(self.u32(at)));
         let mut at = a + 4;
-        let rows = 0..self.u32(a);
-        let rows = rows.map(|_| {
+        let mut rows = Vec::new();
+        for _ in 0..self.u32(a) {
+            if at + 30 > z {
+                return Err("a gain is cut off");
+            }
+            let (size, points) = (self.u32(at + 4) as usize, self.u32(at + 10) as usize);
+            if points == 0 || size != 14 + 8 * points || at + 8 + size > z {
+                return Err("a gain of another length");
+            }
             let first = self.u64(at + 18) as i64;
             let mut row = vec![(first, db(at + 26))];
-            for n in 1..self.u32(at + 10) as usize {
+            for n in 1..points {
                 let p = at + 22 + 8 * n;
                 row.push((first + i64::from(self.u32(p)), db(p + 4)));
             }
-            at += 8 + self.u32(at + 4) as usize;
-            Rc::from(row)
-        });
-        let rows = rows.collect();
-        assert_eq!(at, z);
-        rows
+            at += 8 + size;
+            rows.push(Rc::from(row));
+        }
+        if at != z {
+            return Err("more behind the gains");
+        }
+        Ok(rows)
     }
     /// The number of a gain lies ahead of one byte, of two, or of an identity and
     /// two, 29 bytes behind what is ahead of it.
-    fn gain(&self, core: Span, gains: &[Rc<[(i64, f64)]>]) -> Rc<[(i64, f64)]> {
+    fn gain(&self, core: Span, gains: &[Points]) -> Points {
         if gains.is_empty() {
             return Rc::default();
         }
@@ -188,7 +203,7 @@ impl Source {
     }
     /// All clips of audio. Those of notes have no gain, and another end.
     pub fn sounds(&self) -> Vec<Clip> {
-        let gains = self.gains();
+        let gains = self.gains().unwrap();
         let sound = |span| Clip {
             gain: self.gain(self.kids(span, 0x2628)[0], &gains),
             ..self.clip(span)
