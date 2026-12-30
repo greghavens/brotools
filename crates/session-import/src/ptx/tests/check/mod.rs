@@ -35,8 +35,8 @@ pub fn written(mut old: Vec<u8>, new: &[u8], pointer: Option<u32>) {
 pub fn indexed(raw: &[u8]) -> Result<usize, String> {
     index::follow(&Source::new(raw).d)
 }
-/// Place, name and recording of the clips of every channel, track by track.
-pub type Shown = Vec<Vec<Vec<(u64, usize, String, String)>>>;
+/// Start, number, name and recording of the clips of every channel, track by track.
+pub type Shown = Vec<Vec<Vec<(i64, usize, String, String)>>>;
 pub fn shown(raw: &[u8]) -> Shown {
     let s = Source::new(raw);
     let files = s.recordings();
@@ -50,7 +50,9 @@ pub fn shown(raw: &[u8]) -> Shown {
             let clip = (s.d[core.1] != 1).then(|| s.clip(clips[item]))?;
             let name = s.text(s.kids(clips[item], 0x2628)[0].0).0;
             let file = files[clip.media].clone();
-            (clip.length > 0).then(|| (s.u64(core.0 + 7), item, name, file))
+            // A musical place and one in samples can be the same.
+            let start = s.frame(s.u64(core.0 + 7)).max(0.).round() as i64;
+            (clip.length > 0).then_some((start, item, name, file))
         };
         rows.filter_map(clip).collect::<Vec<_>>()
     };
