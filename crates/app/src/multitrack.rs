@@ -95,34 +95,25 @@ pub fn widest(armed: &[Armed]) -> u16 {
 /// A block came up to the limit, so from then on it can only become less.
 const SHUT: u64 = 1 << 63;
 
-/// What ended a take early. The first cause counts.
+/// What ends a take early, in the order it is told. Things that fail together
+/// have no order that would mean anything, so all of them are named.
 #[derive(Clone, Copy)]
 enum Cause {
-    Output = 1,
-    Full,
-    Disk,
+    Output,
     Input,
     Block,
     Sample,
+    Disk,
+    Full,
     File,
 }
-/// Beside the cause: the output had failed by then.
-const GONE: u32 = 1 << 8;
-/// The input had, with more of the take to come.
-const DRY: u32 = 1 << 9;
-/// Nobody had stopped the take, so any pause came after the cause.
-const EARLY: u32 = 1 << 10;
-/// All that is beside it.
-const BESIDE: u32 = GONE | DRY | EARLY;
-const OUTPUT: &str = "the playback device failed";
-const WHY: [&str; 8] = [
-    "",
-    OUTPUT,
-    "the file reached its largest size",
-    "the disk was too slow to keep up",
+const WHY: [&str; 7] = [
+    "the playback device failed",
     "the input device stopped",
     "the input sent an incomplete block",
     "the input sent something that is no sound",
+    "the disk was too slow to keep up",
+    "the file reached its largest size",
     "a file could not be written",
 ];
 
@@ -143,9 +134,8 @@ pub struct Shared {
     /// Two per track.
     peaks: Vec<AtomicU32>,
     notices: Notices,
-    failed: AtomicBool,
-    /// A `Cause`, perhaps with some of `BESIDE`, or zero.
-    cause: AtomicU32,
+    /// One bit for each `Cause` so far. Any of them ends the take.
+    causes: AtomicU32,
     /// A stop was asked for, which playback may not have heard of yet.
     leaving: AtomicBool,
     stop: AtomicBool,
@@ -155,6 +145,8 @@ pub struct Shared {
     stalled: AtomicBool,
     /// The writer deletes its files, however late it gets to it.
     cancelled: AtomicBool,
+    /// It does so if the take ended before its start.
+    lapses: AtomicBool,
     /// The files of the take, by their place in it, that nobody wants.
     unwanted: OnceLock<Vec<bool>>,
     /// The writer waits, as for a slow disk.
@@ -163,9 +155,9 @@ pub struct Shared {
     /// It does so now.
     #[cfg(test)]
     waits: AtomicBool,
-    /// The callback waits before its block can be seen.
+    /// The callback is to wait before its block is counted (1), or does (2).
     #[cfg(test)]
-    midway: AtomicBool,
+    midway: AtomicU32,
     /// The lead and drift that set the end. Estimates go on moving, but the
     /// take is placed by these, as it holds no more. The callback never looks.
     ended: Mutex<Option<Fit>>,
@@ -179,56 +171,38 @@ pub struct Shared {
     code: OnceLock<Timecode>,
 }
 impl Shared {
-    /// Ends the take. Callbacks may call it.
+    /// Ends the take. Callbacks may call it, once all they add is counted.
     fn fail(&self, cause: Cause) {
-        self.note(cause);
-        self.failed.store(true, SeqCst);
+        self.causes.fetch_or(1 << cause as u32, SeqCst);
     }
-    /// Keeps the first reason to end the take, which goes on until `failed`.
-    /// Returns what is kept if it is this one.
-    fn note(&self, cause: Cause) -> Option<u32> {
-        let lost = |line: &Arc<Line>| line.failed.load(Acquire);
-        let gone =
-            self.output.get().is_some_and(lost) || self.clock.as_ref().is_some_and(|c| c.lost());
-        let dry = self.input.get().is_some_and(lost) && self.frames.load(Acquire) < self.limit();
-        let left = self.leaving.load(Acquire) || self.clock.as_ref().is_some_and(|c| c.left());
-        let beside = [(gone, GONE), (dry, DRY), (!left, EARLY)];
-        let beside = beside.iter().filter(|b| b.0).fold(0, |all, b| all | b.1);
-        let cause = cause as u32 | beside;
-        let kept = self.cause.compare_exchange(0, cause, Relaxed, Relaxed);
-        kept.is_ok().then_some(cause)
-    }
-    /// The same, or something else ended the take before `noted` would have.
-    fn renote(&self, noted: Option<u32>, cause: Cause) {
-        let Some(old) = noted else {
-            self.note(cause);
-            return;
-        };
-        let new = cause as u32 | old & BESIDE;
-        let _ = self.cause.compare_exchange(old, new, Relaxed, Relaxed);
+    pub(crate) fn failed(&self) -> bool {
+        self.causes.load(SeqCst) != 0
     }
     /// Why the take ended early. Never for a callback.
-    fn why(&self) -> &'static str {
-        if !self.failed.load(Acquire) {
-            return "";
+    fn why(&self) -> String {
+        let causes = self.causes.load(SeqCst);
+        let all = WHY.iter().enumerate();
+        let all = all
+            .filter(|(n, _)| causes & 1 << n != 0)
+            .map(|(_, why)| *why);
+        let all = all.collect::<Vec<_>>();
+        match all.split_last() {
+            Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+            _ => all.concat(),
         }
-        let cause = self.cause.load(Relaxed);
-        self.lose();
-        let lost = |line: &OnceLock<Arc<Line>>| line.get()?.lost();
-        let both = lost(&self.input).zip(lost(&self.output));
-        // Who looks first may be late, but both devices tell when they failed.
-        let first = cause & DRY != 0 && both.is_some_and(|(input, output)| input <= output);
-        if cause & GONE != 0 && !first && self.cut() {
-            return OUTPUT;
-        }
-        if cause & DRY != 0 {
-            return WHY[Cause::Input as usize];
-        }
-        WHY[(cause & !BESIDE) as usize]
     }
-    /// The take ended by its cause, and not by a stop.
+    /// It ended without anyone having asked for that.
     fn broke(&self) -> bool {
-        self.failed.load(Acquire) && self.cause.load(Relaxed) & EARLY != 0
+        self.failed() && !self.leaving.load(Acquire)
+    }
+    /// So far only what plays before the take was heard.
+    fn early(&self) -> bool {
+        let heard = self
+            .frames
+            .load(Acquire)
+            .saturating_add_signed(-self.lead());
+        let before = self.rolls()[0];
+        before > 0 && heard.min(self.span()) <= before
     }
     /// The output was lost inside the take itself. Never for a callback.
     fn cut(&self) -> bool {
@@ -263,8 +237,7 @@ impl Shared {
             high_water: AtomicU64::new(0),
             peaks: (0..2 * armed.len()).map(|_| AtomicU32::new(0)).collect(),
             notices: Notices::default(),
-            failed: AtomicBool::new(false),
-            cause: AtomicU32::new(0),
+            causes: AtomicU32::new(0),
             leaving: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             ended: Mutex::default(),
@@ -275,13 +248,14 @@ impl Shared {
             busy: AtomicBool::new(false),
             stalled: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            lapses: AtomicBool::new(false),
             unwanted: OnceLock::new(),
             #[cfg(test)]
             held: AtomicBool::new(false),
             #[cfg(test)]
             waits: AtomicBool::new(false),
             #[cfg(test)]
-            midway: AtomicBool::new(false),
+            midway: AtomicU32::new(0),
         }
     }
     /// Captured frames that end the take.
@@ -499,8 +473,7 @@ impl Capture {
         f32: FromSample<T>,
     {
         let shared = &*self.shared;
-        // Whoever sees this and then no `busy` has seen the last block.
-        if shared.failed.load(SeqCst) {
+        if shared.failed() {
             return;
         }
         let frames = data.chunks_exact(self.channels);
@@ -512,13 +485,10 @@ impl Capture {
             .min(usize::try_from(room).unwrap_or(usize::MAX));
         // Filling the file is no planned end.
         let full = frames.len() as u64 >= room && shared.open.load(Acquire);
-        let mut ends = full;
-        // Reasons are noted at once, so that nothing later takes their place.
-        // The take only ends when all that is still added can be seen.
-        let noted = full.then(|| shared.note(Cause::Full)).flatten();
+        let mut fault = full.then_some(Cause::Full);
         if count == 0 {
-            if ends {
-                shared.failed.store(true, SeqCst);
+            if let Some(cause) = fault {
+                shared.fail(cause);
             }
             return;
         }
@@ -530,8 +500,7 @@ impl Capture {
             .fetch_max((used + count * width) as u64, Relaxed);
         // All tracks lose the same block, so they stay aligned.
         if count * width > free {
-            shared.renote(noted, Cause::Disk);
-            shared.failed.store(true, SeqCst);
+            shared.fail(Cause::Disk);
             return;
         }
         self.peaks.fill(0.);
@@ -543,8 +512,7 @@ impl Capture {
                 *peak = peak.max(x);
             }
             if bad {
-                shared.renote(noted, Cause::Sample);
-                ends = true;
+                fault = Some(Cause::Sample);
                 count = n;
                 break;
             }
@@ -561,12 +529,13 @@ impl Capture {
             shared.peaks[*meter].fetch_max(peak.to_bits(), Relaxed);
         }
         #[cfg(test)]
-        while shared.midway.load(Acquire) {
+        while shared.midway.load(SeqCst) != 0 {
+            let _ = shared.midway.compare_exchange(1, 2, SeqCst, SeqCst);
             thread::sleep(Duration::from_millis(1));
         }
         shared.frames.fetch_add(count as u64, Release);
-        if ends {
-            shared.failed.store(true, SeqCst);
+        if let Some(cause) = fault {
+            shared.fail(cause);
         }
     }
 }
@@ -632,6 +601,11 @@ fn write(
         file.temp.disable_cleanup(true);
     }
     let (frames, faults) = fill(queue, shared, &mut files, rate);
+    // Only now is all of it known that a last block may have brought.
+    shared.bound();
+    if shared.lapses.load(Acquire) && shared.early() {
+        shared.cancelled.store(true, Release);
+    }
     let publish = |(n, (file, fault)): (usize, (File, Option<String>))| {
         let retained = file.temp.path().to_owned();
         if shared.cancelled.load(Acquire) || shared.unwanted(n) {
@@ -659,7 +633,7 @@ fn write(
         if frames == 0 {
             let _ = file.temp.close();
             let told = "capture stopped before receiving any audio".into();
-            return Err(because(told, shared.why()));
+            return Err(because(told, &shared.why()));
         }
         Ok(settle(file.temp, &file.path, shared.reserved()))
     };
@@ -720,7 +694,12 @@ fn fill(
         .enumerate()
         .flat_map(|(i, n)| std::iter::repeat_n(i, usize::from(*n)))
         .collect::<Vec<_>>();
-    let broken = || shared.fail(Cause::File);
+    // Once capture is over, an error is the trouble of that file alone.
+    let broken = || {
+        if !shared.stop.load(SeqCst) {
+            shared.fail(Cause::File);
+        }
+    };
     let mut faults = vec![None; files.len()];
     let mut writers = files
         .iter_mut()
@@ -732,7 +711,6 @@ fn fill(
             match writer {
                 Ok(writer) => Some(writer),
                 Err(e) => {
-                    // Before anything else, as the next file may take long.
                     broken();
                     *fault = Some(e.to_string());
                     None
@@ -790,7 +768,6 @@ fn fill(
     if frames != shared.frames.load(Acquire) {
         shared.fail(Cause::File);
     }
-    // All is captured. What fails now is the trouble of that file alone.
     for (writer, fault) in writers.iter_mut().zip(&mut faults) {
         attempt(writer, fault, || (), WavTake::finalize);
     }
@@ -811,8 +788,7 @@ fn flush<W: Write + Seek>(
     }
 }
 /// A writer that fails is done. Anything more could land in the wrong place,
-/// so its file only gets a header for the audio it holds. `broken` hears of it
-/// before that, which may take long.
+/// so its file only gets a header for the audio it holds.
 fn attempt<W: Write + Seek>(
     writer: &mut Option<WavTake<W>>,
     fault: &mut Option<String>,
@@ -868,7 +844,7 @@ pub struct TrackTake {
     /// It holds less than it was to hold.
     pub partial: bool,
     /// Why.
-    pub cause: &'static str,
+    pub cause: String,
     /// Frames of the take itself that it holds.
     pub kept: u64,
     pub notices: String,
@@ -983,6 +959,8 @@ pub struct Finished {
     pub takes: Vec<TrackTake>,
     /// Tracks without a usable take, and where any audio was kept.
     pub errors: Vec<(usize, String)>,
+    /// It ended before its start and is deleted, for this reason if any.
+    pub lapsed: Option<String>,
 }
 
 /// A running recording. Dropping it stops and still publishes the files.
@@ -1278,26 +1256,26 @@ impl Multitrack {
     }
     /// So far only what plays before the take was heard.
     pub fn early(&self) -> bool {
-        let heard = self.frames().saturating_add_signed(-self.shared.lead());
-        let before = self.shared.rolls()[0];
-        before > 0 && heard.min(self.shared.span()) <= before
+        self.shared.early()
     }
     /// Playback came into the take, but nothing of that was captured.
-    pub fn missed(&self) -> bool {
+    fn missed(&self) -> bool {
         let into = |c: &Arc<Clock>| self.shared.span().min(c.asked()) > self.shared.rolls()[0];
         self.early() && self.shared.clock.as_ref().is_some_and(into)
     }
     /// Overload, disconnection or a write error stopped the take.
     pub fn failed(&self) -> bool {
-        let gone = self.shared.input.get().is_some_and(|s| s.lost().is_some());
-        if gone && !self.shared.failed.load(Acquire) {
-            self.shared.fault(cpal::ErrorKind::DeviceNotAvailable);
+        let shared = &*self.shared;
+        // After the end or a stop, a lost input takes nothing any more.
+        let gone = shared.input.get().is_some_and(|s| s.lost().is_some());
+        if gone && !shared.stop.load(SeqCst) && self.frames() < shared.limit() {
+            shared.fail(Cause::Input);
         }
         // The writer may be too slow to tell.
-        if !self.shared.failed.load(Acquire) && self.shared.cut() {
-            self.shared.fail(Cause::Output);
+        if shared.cut() {
+            shared.fail(Cause::Output);
         }
-        self.shared.failed.load(SeqCst)
+        shared.failed()
     }
     pub fn notices(&self) -> String {
         let mut parts = vec![self.shared.notices.summary()];
@@ -1315,19 +1293,20 @@ impl Multitrack {
         let clock = self.shared.clock.as_ref();
         self.failed() && (self.shared.broke() || clock.is_none_or(|c| c.left() || c.lost()))
     }
-    /// A block is being added. After a failure none follows it.
-    pub fn adding(&self) -> bool {
-        self.shared.busy.load(SeqCst)
+    /// If it ended before its start, `finish` deletes it.
+    pub fn lapse(&self) {
+        self.shared.lapses.store(true, Release);
     }
     /// The take is stopped on purpose. Tell it before the transport.
     pub fn leave(&self) {
-        // A device may have failed before, and nobody has looked since.
-        self.failed();
-        self.shared.leaving.store(true, Release);
+        // It may have ended by itself, and nobody has looked since.
+        if !self.failed() {
+            self.shared.leaving.store(true, Release);
+        }
     }
     /// Everything known of why the take ended early.
     pub fn trouble(&self) -> String {
-        let parts = [self.shared.why().to_owned(), self.notices()];
+        let parts = [self.shared.why(), self.notices()];
         let parts = parts.into_iter().filter(|p| !p.is_empty());
         parts.collect::<Vec<_>>().join(" · ")
     }
@@ -1379,6 +1358,7 @@ impl Multitrack {
         let mut done = Finished {
             takes: vec![],
             errors: vec![],
+            lapsed: None,
         };
         let Some((frames, written)) = self.close() else {
             let lost = |((_, track), spool): ((usize, usize), &PathBuf)| {
@@ -1396,6 +1376,16 @@ impl Multitrack {
                 .collect();
             return done;
         };
+        if self.shared.cancelled.load(Acquire) {
+            done.lapsed = Some(match self.failed() {
+                true => self.trouble(),
+                false if self.missed() => "nothing was recorded, as the input never came in".into(),
+                false => String::new(),
+            });
+            let left = owners.into_iter().zip(written);
+            done.errors = left.filter_map(|((_, t), w)| Some((t, w.err()?))).collect();
+            return done;
+        }
         // What could not be deleted is told.
         let all = owners.into_iter().zip(written);
         let all = all.filter(|((_, track), w)| w.is_err() || !unwanted.contains(track));
@@ -1453,7 +1443,7 @@ impl Multitrack {
                     rate: self.rate,
                     passes: self.shared.passes,
                     partial: false,
-                    cause: "",
+                    cause: String::new(),
                     kept: 0,
                     notices: notices.clone(),
                 };
@@ -1503,16 +1493,16 @@ impl Multitrack {
                     Some(self.shared.why())
                 } else if short && self.reached_out() {
                     // It ended itself, but must hold all that was heard.
-                    Some("the timing of the devices changed near its end")
+                    Some("the timing of the devices changed near its end".into())
                 } else if short {
                     // Nobody waits forever for the last of the input. Without
                     // a clock it is simply over.
-                    clock.map(|_| "the last of the input never came in")
+                    clock.map(|_| "the last of the input never came in".into())
                 } else if open {
                     None
                 } else {
                     let given = clock.is_none_or(|c| c.given(take.span));
-                    (!given).then_some("playback stopped before its end")
+                    (!given).then(|| "playback stopped before its end".into())
                 };
                 take.partial = cause.is_some();
                 take.cause = cause.unwrap_or_default();
@@ -1528,7 +1518,7 @@ impl Multitrack {
                 take.kept = take.held(total);
                 if take.kept == 0 {
                     let told = "recording ended before playback was heard".into();
-                    let told = because(told, take.cause);
+                    let told = because(told, &take.cause);
                     return Err(format!("{told}. Audio kept at {kept}"));
                 }
                 let code = self.shared.code.get().copied().unwrap_or_default();
