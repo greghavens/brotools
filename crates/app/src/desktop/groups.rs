@@ -125,6 +125,11 @@ pub(super) fn resting(send: &Send) -> Send {
     }
     send
 }
+/// This is a control of the send in this slot.
+pub(super) fn is_send(control: Control, slot: usize) -> bool {
+    use Control::{SendLeft, SendLevel, SendRight};
+    matches!(control, SendLevel(n) | SendLeft(n) | SendRight(n) if usize::from(n) == slot)
+}
 /// The pan of a send moves by itself. While automation is off it rests.
 pub(super) fn is_panned(send: &Send) -> bool {
     send.still.is_none() && !send.pan_points.is_empty()
