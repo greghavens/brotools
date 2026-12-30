@@ -946,8 +946,10 @@ impl Player {
             }
         }
         self.change_pans(&mut new.own.paths);
+        self.change_sends(&mut new.own.sends);
         if let Some(keys) = &mut self.keys {
             keys.change_pans(&mut new.keys.paths);
+            keys.change_sends(&mut new.keys.sends);
         }
         true
     }
@@ -956,11 +958,11 @@ impl Player {
     fn is_busy(&self, new: &automation::Turn) -> bool {
         let mut curves = self.curves.iter().zip(&new.curves).zip(&self.fades);
         let mut paths = new.paths.iter();
+        let mut sends = new.sends.iter();
         curves.any(|((old, new), fade)| fade.was.is_some() && !Arc::ptr_eq(old, new))
-            || self
-                .graph
-                .as_ref()
-                .is_some_and(|g| paths.any(|&(i, _)| g.pans_over(i)))
+            || self.graph.as_ref().is_some_and(|g| {
+                paths.any(|&(i, _)| g.pans_over(i)) || sends.any(|s| g.send_turns(s.0))
+            })
     }
     fn stop_fades(&mut self) {
         self.fades.iter_mut().for_each(|f| f.was = None);
@@ -983,13 +985,26 @@ impl Player {
             }
         }
     }
-    /// What `Curves::pans` has to know of this player.
+    /// The same for the levels and pans of sends.
+    fn change_sends(&mut self, new: &mut [(usize, [automation::Lane; 2])]) {
+        let heard = self.monitor.is_some() && self.is_heard();
+        if let Some(graph) = &mut self.graph {
+            for (number, lanes) in new {
+                graph.turn_send(*number, lanes, heard, self.clock);
+            }
+        }
+    }
+    /// What `Curves::pans` and `Curves::sends` have to know of this player.
     pub fn delays(&self) -> automation::Delays {
         let late = |p: &Self| p.graph.as_ref().map_or(vec![], |g| g.late.clone());
         automation::Delays {
             own: late(self),
             keys: self.keys.as_ref().map(|k| late(k.player())),
             sides: self.graph.as_ref().map_or(vec![], |g| g.sides()),
+            sends: [Some(self), self.keys.as_ref().map(|k| k.player())].map(|p| {
+                p.and_then(|p| p.graph.as_ref())
+                    .map_or(vec![], |g| g.tails())
+            }),
         }
     }
     /// Whether a change could be heard as a jump.
