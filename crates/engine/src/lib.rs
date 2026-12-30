@@ -71,7 +71,7 @@ mod song;
 pub use bars::{Reach, Realign, Shifts};
 pub use song::{Beat, Meter, Place, Song};
 pub use stretch::{Automation, Beats, Moves, Thin};
-pub use strips::{Cuts, Strips};
+pub use strips::{Cuts, Handle, Strips};
 mod takes;
 mod thru;
 pub use takes::Take;
