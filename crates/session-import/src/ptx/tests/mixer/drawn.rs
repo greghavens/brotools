@@ -284,7 +284,7 @@ fn mute_moves_are_drawn_changed_and_cleared() {
     ];
     assert!(new.starts_with(&at(&first)), "{new:?}");
     assert_eq!(*find(&again, "Wide").mute_points, *fresh);
-    assert!(feed(&raw, "Wide").mute, "it starts muted");
+    assert!(!feed(&raw, "Wide").mute, "the button stays as it is");
     // Clearing them leaves the button.
     let mono = desk.track("Mono");
     (mono.mute, mono.mute_points) = (true, vec![].into());
@@ -831,4 +831,197 @@ fn a_fader_written_during_playback_is_saved() {
         desk.now.set_automation(at.unwrap(), mode, 0).unwrap();
         assert_eq!(desk.save().1, ["Mono: automation mode"]);
     }
+}
+
+#[test]
+fn the_button_of_a_mute_that_moves_is_kept() {
+    let held = || Feed {
+        mute: true,
+        ..SWITCHED
+    };
+    let mut desk = Desk::new(&sources(vec![held()], vec![PLAIN_FEED]));
+    assert!(desk.track("Mono").mute);
+    // Other moves leave it.
+    let mut points = desk.track("Mono").mute_points.to_vec();
+    points[1].frame = 4_000;
+    desk.track("Mono").mute_points = points.clone().into();
+    let (raw, again) = desk.kept();
+    assert!(feed(&raw, "Mono").mute && find(&again, "Mono").mute);
+    // It can be pressed on its own, and the moves stay.
+    let mut desk = Desk::new(&sources(vec![held()], vec![PLAIN_FEED]));
+    desk.track("Mono").mute = false;
+    let (raw, again) = desk.kept();
+    assert!(!feed(&raw, "Mono").mute && !find(&again, "Mono").mute);
+    assert_eq!(feed(&raw, "Mono").mutes.points, at(SWITCHED.mutes));
+    // It is not lost without a word where it cannot be written.
+    let mut strips = sources(vec![SWITCHED], vec![PLAIN_FEED]);
+    strips[0].active = false;
+    let mut desk = Desk::new(&strips);
+    desk.track("Mono").mute = true;
+    assert_eq!(desk.save().1, ["Mono: mute"]);
+}
+
+#[test]
+fn a_mute_lane_of_an_unknown_width_stops_no_other_edit() {
+    let bare = Feed {
+        mutes: &[],
+        ..PLAIN_FEED
+    };
+    let (mut raw, dir) = converted(
+        tables(&sources(vec![bare], vec![PLAIN_FEED])),
+        check::matches,
+    );
+    let mut tree = Tree::read(&raw).unwrap();
+    let row = tree.table(0x2624).unwrap().nodes().next().unwrap();
+    let body = match row.kind {
+        0x2621 => row,
+        _ => row.child(0x261b).unwrap(),
+    };
+    let feed_of = body.child(0x260d).unwrap();
+    let lane = feed_of.nodes().filter(|n| n.kind == 0x260a).nth(1).unwrap();
+    lane.flat().unwrap()[14..16].copy_from_slice(&[0, 0]);
+    raw = tree.write().unwrap();
+    let open = |raw: &[u8]| {
+        let project = dir.path().join("Song.brotools");
+        let opened = super::super::super::open(raw, dir.path(), true, &project);
+        (opened.unwrap().0, project)
+    };
+    type Edit = fn(&mut Track);
+    let edits: [(&str, Edit); 2] = [
+        ("mute", |t| t.mute = true),
+        ("mute automation", |t| {
+            t.mute_points = vec![off(0, false), off(9, true)].into();
+        }),
+    ];
+    for (what, edit) in edits {
+        let (mut now, project) = open(&raw);
+        let mut tracks = now.tracks.iter_mut();
+        edit(tracks.find(|t| t.name == "Mono").unwrap());
+        tracks.find(|t| t.name == "Wide").unwrap().gain = 0.5;
+        let (new, lost) = saved(&raw, dir.path(), &project, &now);
+        assert_eq!(lost, [format!("Mono: {what}")]);
+        assert_eq!(feed(&new, "Wide").volume, -60);
+    }
+}
+
+/// As an earlier version showed a volume of 1 or `gain` with the moves of `SWITCHED`.
+fn mixed(gain: f32) -> Vec<GainPoint> {
+    vec![
+        up(0, gain, false),
+        up(4_999, gain, false),
+        up(5_000, 0., true),
+        up(6_000, gain, false),
+    ]
+}
+#[test]
+fn an_autosave_of_an_earlier_version_keeps_the_mute_moves_of_its_file() {
+    let send = Feed {
+        to: ("Hall", 103),
+        volume: -60,
+        volumes: &[(0, -60)],
+        ..SWITCHED
+    };
+    let mut hall = strip(0x261e, "Hall", vec![PLAIN_FEED]);
+    hall.input = Some(("Hall", 103));
+    let quiet = Feed {
+        volume: -60,
+        volumes: &[(0, -60)],
+        ..SWITCHED
+    };
+    let [mono, wide, keys] = sources(vec![quiet, send], vec![PLAIN_FEED]);
+    let strips = [mono, wide, keys, hall];
+    let older = || {
+        let mut desk = Desk::new(&strips);
+        let mono = desk.track("Mono");
+        let gain = mono.gain;
+        (mono.gain, mono.gain_points) = (1., mixed(gain).into());
+        mono.mute_points = Default::default();
+        let send = &mut mono.routing.sends[0];
+        let gain = send.gain;
+        (send.gain, send.gain_points) = (1., mixed(gain).into());
+        send.mute_points = Default::default();
+        desk
+    };
+    let lanes = |raw: &[u8]| {
+        let feed = feed(raw, "Mono");
+        (feed.volumes.points, feed.mutes.points)
+    };
+    // Another edit leaves both lanes alone.
+    let mut desk = older();
+    desk.track("Wide").gain = 0.5;
+    let (raw, again) = desk.kept();
+    assert_eq!(lanes(&raw), (at(&[(0, -60)]), at(SWITCHED.mutes)));
+    assert_eq!(find(&again, "Mono").routing.sends[0].mute_points.len(), 3);
+    // Its fader and its mute button were on top.
+    let mut desk = older();
+    desk.track("Mono").gain = 0.5;
+    assert_eq!(
+        lanes(&desk.kept().0),
+        (at(&[(0, -120)]), at(SWITCHED.mutes))
+    );
+    let mut desk = older();
+    desk.track("Mono").mute = true;
+    assert_eq!(lanes(&desk.kept().0), (at(&[(0, -60)]), at(&[(0, 1)])));
+    // The one saved before can be of that version too. What it has stays.
+    let mut last = older();
+    last.track("Mono").gain = 0.5;
+    let mut now = last.now.clone();
+    let mono = now.tracks.iter_mut().find(|t| t.name == "Mono").unwrap();
+    let mut points = mono.gain_points.to_vec();
+    points[0].gain = 1.;
+    mono.gain_points = points.into();
+    let project = last.dir.path().join("Song.brotools");
+    let before = super::super::super::Before::Known(&last.now).into();
+    let folder = last.dir.path();
+    let out = super::super::super::save(&last.raw, folder, false, &project, &now, before).unwrap();
+    assert_eq!(
+        lanes(&out.bytes),
+        (at(&[(0, -120)]), at(SWITCHED.mutes)),
+        "{:?}",
+        out.missing
+    );
+    // Which part of a changed curve is the mute cannot be told.
+    let mut desk = older();
+    let mut points = desk.track("Mono").gain_points.to_vec();
+    points[0].gain = 1.;
+    desk.track("Mono").gain_points = points.into();
+    let (saved, lost) = desk.save();
+    assert_eq!(saved, desk.raw);
+    assert!(
+        lost.contains(&"Mono: volume automation".to_string()),
+        "{lost:?}"
+    );
+    assert!(
+        lost.contains(&"Mono: mute automation".to_string()),
+        "{lost:?}"
+    );
+}
+
+#[test]
+fn a_send_that_goes_takes_no_moves_of_others_along() {
+    let hall = Feed {
+        to: ("Hall", 103),
+        ..PLAIN_FEED
+    };
+    let room = Feed {
+        to: ("Room", 104),
+        ..SWITCHED
+    };
+    let [mono, wide, keys] = sources(vec![PLAIN_FEED, hall, room], vec![PLAIN_FEED]);
+    let returns = [("Hall", 103), ("Room", 104)].map(|input| {
+        let mut strip = strip(0x261e, input.0, vec![PLAIN_FEED]);
+        strip.input = Some(input);
+        strip
+    });
+    let [hall, room] = returns;
+    let mut desk = Desk::new(&[mono, wide, keys, hall, room]);
+    desk.track("Mono").routing.sends.remove(0);
+    let (_, lost) = desk.save();
+    assert_eq!(lost, ["Mono: output and sends"]);
+    desk.track("Mono").routing.sends[0].mute_points = Default::default();
+    let (_, lost) = desk.save();
+    assert!(
+        lost.contains(&"Mono: mute automation of sends".to_string()),
+        "{lost:?}"
+    );
 }
