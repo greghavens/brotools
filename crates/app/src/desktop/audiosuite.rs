@@ -484,10 +484,8 @@ impl Studio {
                 self.suites.open.insert(n, own);
                 n += 1;
             }
-            match act {
-                Some(Action::Play) if !free => space = true,
-                Some(act) if free => self.action(act),
-                _ => {}
+            if let Some(act) = act {
+                space |= self.window_key(act, free);
             }
         }
         space
@@ -529,7 +527,8 @@ impl Studio {
                 .show(ctx, |ui| {
                     ui.add_enabled_ui(free, |ui| self.audiosuite(ui, own));
                 });
-            if !ctx.wants_keyboard_input() {
+            *act = ctx.input_mut(window::tape_key);
+            if act.is_none() && !ctx.wants_keyboard_input() {
                 *act = ctx.input(|i| {
                     if i.key_pressed(egui::Key::Space) {
                         Some(Action::Play)
