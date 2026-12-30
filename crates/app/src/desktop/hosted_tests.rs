@@ -35,7 +35,7 @@ fn a_take_goes_on_whatever_a_plug_in_does() -> Result<()> {
         ("test/half", 600, false),
         ("test/crash/30", 1500, true),
         ("test/hang/30", 3500, true),
-        ("test/slow/30/300", 900, false),
+        ("test/slow/30/600", 1200, false),
     ] {
         let mut desk = Desk::new()?;
         // One plays, and the other is on a track that records.
@@ -66,17 +66,18 @@ fn a_take_goes_on_whatever_a_plug_in_does() -> Result<()> {
         while since.elapsed() < Duration::from_millis(time)
             || (!ready(&desk, heard) && since.elapsed() < LIMIT)
         {
-            // A slow computer can leave a late answer enough time. Then blocks
-            // come faster than any answer, for longer than one may take.
-            let all = all[0].statuses();
-            let none = id != "test/half" && all.last().is_some_and(|p| p.missed() == 0);
-            let rush = none && since.elapsed() > Duration::from_millis(time);
             // The callbacks alone, as if the window hung as well.
-            for _ in 0..if rush { 16 } else { 4 } {
+            for _ in 0..4 {
                 heard += usize::from(desk.turn() > 0.);
             }
             desk.poll();
-            thread::sleep(Duration::from_millis(4));
+            // This one is late only once. Without a pause until then, its answer
+            // cannot come in time on a slow computer either.
+            let all = all[0].statuses();
+            let none = all.last().is_none_or(|p| p.missed() == 0);
+            if !(id.starts_with("test/slow") && none) {
+                thread::sleep(Duration::from_millis(4));
+            }
         }
         let live = desk.studio.tape.live.as_ref();
         let at = live
