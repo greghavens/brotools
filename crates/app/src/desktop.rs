@@ -955,9 +955,7 @@ impl Studio {
         }
         if matches!(a, Action::Cancel) {
             // The take is over already.
-            if self.waiting() {
-                self.give_up_wait();
-            }
+            self.give_up_wait();
             return Ok(());
         }
         if matches!(a, Action::Wait) {
@@ -1043,6 +1041,7 @@ impl Studio {
                     original = None;
                     self.take_up(doc, p.clone(), MediaPool::default())?;
                 }
+                self.give_up_wait();
                 self.editing = Default::default();
                 self.setup.forget();
                 self.unsaved = unsaved;
@@ -3092,8 +3091,8 @@ impl eframe::App for Studio {
         self.poll_scan(ctx);
         self.poll_audiosuite(ctx);
         let played = self.inputs.hear();
-        let kept = self.follow_wait(&played);
-        self.editing.steps.hear(if kept { vec![] } else { played });
+        let [first, played] = self.part_played(played);
+        self.editing.steps.hear(played);
         self.editors.sweep();
         if !self.editors.ringing.is_empty() {
             // Nothing else wakes an idle window to close the output.
@@ -3388,6 +3387,10 @@ impl eframe::App for Studio {
             } else if let Err(e) = self.finish_take() {
                 self.status = format!("Error · {e}");
             }
+        }
+        if self.follow_wait(&first) {
+            // Nothing else may wake the window for it.
+            ctx.request_repaint();
         }
         self.closing(ctx);
     }
