@@ -3487,3 +3487,47 @@ fn a_count_off_follows_its_tracks_through_edits() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn a_space_that_is_held_down_plays_or_stops_once() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.rig = Rig::new(4, RATE, 256);
+    // Beside an open clip inspector another line hears it.
+    let clips = desk.studio.doc.iter().flat_map(|d| &d.tracks);
+    let clip = clips.flat_map(|t| &t.clips).next().unwrap().clone();
+    let inspector = || ClipEdit {
+        original_bounds: (clip.offset, clip.frames),
+        clip: clip.clone(),
+        fade_in: 0,
+        fade_out: 0,
+    };
+    for (plays, beside) in [(true, false), (false, false), (true, true), (false, true)] {
+        desk.studio.inspector = beside.then(inspector);
+        for _ in 0..4 {
+            let input = egui::RawInput {
+                events: vec![window::space_event()],
+                ..Default::default()
+            };
+            let mut frame = eframe::Frame::_new_kittest();
+            let ctx = desk.ctx.clone();
+            let _ = ctx.run(input, |ctx| {
+                eframe::App::update(&mut desk.studio, ctx, &mut frame)
+            });
+            let playing = desk.studio.playback.is_some() && !desk.studio.paused;
+            assert_eq!(playing, plays);
+        }
+        // It goes up.
+        let up = egui::Event::Key {
+            key: egui::Key::Space,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        let input = egui::RawInput {
+            events: vec![up],
+            ..Default::default()
+        };
+        let _ = desk.ctx.clone().run(input, |_| {});
+    }
+    Ok(())
+}
