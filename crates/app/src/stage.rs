@@ -25,12 +25,14 @@ const HELD: usize = 3;
 /// Sets of curves that may be on their way. Only the last one counts, and more
 /// than this are never made while a device answers.
 const CURVES: usize = 32;
+/// Players that may be on an output or on their way to it.
+const PLAYERS: usize = 5;
 pub fn slot<T>() -> (Feed<T>, Slot<T>) {
-    slot_for(2)
+    slot_for(2, HELD)
 }
-fn slot_for<T>(room: usize) -> (Feed<T>, Slot<T>) {
+fn slot_for<T>(room: usize, held: usize) -> (Feed<T>, Slot<T>) {
     let (sender, fresh) = RingBuffer::new(room);
-    let (spent, old) = RingBuffer::new(room + 2 * HELD);
+    let (spent, old) = RingBuffer::new(room + 2 * held);
     let feed = Feed {
         fresh: sender,
         spent: old,
@@ -315,6 +317,9 @@ type Heard<'a> = Option<(&'a [f32], usize, u64)>;
 
 /// Volume curves for the player with this control.
 type Turning = (Arc<Control>, brotools_engine::Curves);
+fn owns(curves: &Turning, ctrl: &Arc<Control>) -> bool {
+    Arc::ptr_eq(&curves.0, ctrl)
+}
 
 /// Everything the output callback owns.
 pub struct Stage {
@@ -325,9 +330,9 @@ pub struct Stage {
     /// Starts once its faders were read together with all others.
     coming: Option<Box<Renderer>>,
     curves: Slot<Turning>,
-    /// Taken in, but its player is not there yet, or some strips still have
-    /// older ones to finish.
-    turning: Option<Turning>,
+    /// Taken in, but their players are not there yet, or some strips still have
+    /// older ones to finish. Each player has at most one.
+    turning: [Option<Turning>; PLAYERS],
     inputs: Slot<MonitorOut>,
     heard: Option<MonitorOut>,
     voices: Slot<Box<Voice>>,
@@ -416,33 +421,37 @@ impl Stage {
             // They belong to the faders that were set in the same change.
             for _ in 0..CURVES {
                 let Some(new) = self.curves.next() else { break };
-                if let Some(old) = self.turning.replace(new) {
+                let gone = |t: &Turning| t.0.done.load(Relaxed);
+                let mut places = self.turning.iter();
+                let own = places.position(|t| t.as_ref().is_some_and(|t| owns(t, &new.0)));
+                let mut places = self.turning.iter();
+                let free = || places.position(|t| t.as_ref().is_none_or(gone));
+                let place = own.or_else(free).unwrap_or(0);
+                if let Some(old) = self.turning[place].replace(new) {
                     self.curves.give_back(old);
                 }
             }
         });
-        let owns = |p: &&mut Box<Renderer>| {
-            let turning = self.turning.as_ref();
-            turning.is_some_and(|t| Arc::ptr_eq(&t.0, &p.ctrl))
-        };
         if whole.is_some() {
-            let owner = players.iter_mut().filter_map(|p| p.as_mut()).find(owns);
-            let mut done = false;
-            if let (Some(p), Some((_, curves))) = (owner, &mut self.turning) {
-                done = p.player.turn_over(curves);
-            }
             for p in players.into_iter().flatten() {
                 // The faders wait with the curves that they came with.
-                let own = |t: &Turning| Arc::ptr_eq(&t.0, &p.ctrl);
-                if done || !self.turning.as_ref().is_some_and(own) {
+                let mut all = self.turning.iter_mut();
+                let own = all.find(|t| t.as_ref().is_some_and(|t| owns(t, &p.ctrl)));
+                let mut done = true;
+                if let Some(place) = own
+                    && let Some((_, curves)) = place
+                {
+                    done = p.player.turn_over(curves);
+                    if let Some(old) = place.take_if(|_| done) {
+                        self.curves.give_back(old);
+                    }
+                }
+                if done {
                     p.player.accept();
                 }
                 if let Some(clicks) = &mut p.clicks {
                     clicks.player.accept();
                 }
-            }
-            if done && let Some(old) = self.turning.take() {
-                self.curves.give_back(old);
             }
             for voice in voices.into_iter().flatten() {
                 voice.strips.accept();
@@ -479,9 +488,20 @@ impl Stage {
         for p in [&mut self.now, &mut self.leaving].into_iter().flatten() {
             let line = &self.line;
             let settled = || seen.is_some_and(|s| line.settled(s));
-            let own = self.turning.as_mut();
-            let own = own.filter(|t| Arc::ptr_eq(&t.0, &p.ctrl)).map(|t| &mut t.1);
-            p.begin_if(count, time, now, settled, own);
+            let mut all = self.turning.iter_mut();
+            let own = all.find(|t| t.as_ref().is_some_and(|t| owns(t, &p.ctrl)));
+            match own {
+                Some(place) => {
+                    let curves = place.as_mut().map(|t| &mut t.1);
+                    let used = p.begin_if(count, time, now, settled, curves);
+                    if let Some(old) = place.take_if(|_| used) {
+                        self.curves.give_back(old);
+                    }
+                }
+                None => {
+                    p.begin_if(count, time, now, settled, None);
+                }
+            }
         }
         if let Some(heard) = &mut self.heard {
             heard.begin(count);
@@ -600,7 +620,7 @@ impl Out {
         let line = Arc::<Line>::default();
         let (programs, next) = slot();
         let (inputs, heard) = slot();
-        let (curves, turning) = slot_for(CURVES);
+        let (curves, turning) = slot_for(CURVES, PLAYERS);
         let (voices, voice) = slot();
         let stage = Stage {
             programs: next,
@@ -608,7 +628,7 @@ impl Out {
             leaving: None,
             coming: None,
             curves: turning,
-            turning: None,
+            turning: Default::default(),
             inputs: heard,
             heard: None,
             voices: voice,
