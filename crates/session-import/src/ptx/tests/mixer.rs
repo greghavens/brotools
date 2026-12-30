@@ -527,8 +527,8 @@ fn strips_take_their_faders_pans_buses_and_sends() {
     };
     near(at(0), 1.);
     near(at(48_000), 0.5012);
-    near(at(95_999), 0.5012);
-    near(at(96_000), 0.);
+    let mutes = wide.mute_points.iter().map(|p| (p.frame, p.mute));
+    assert_eq!(mutes.collect::<Vec<_>>(), [(0, false), (96_000, true)]);
     for (side, balance) in [("Wide · L", -1.), ("Wide · R", 1.)] {
         let lane = find(&doc, side);
         assert_eq!(lane.routing.output.as_deref(), Some("Wide"));
@@ -700,7 +700,7 @@ fn moving_pans_and_sends_follow_the_source() {
     let altered = [
         ("/tracks/0/pan_points/1/left", json!(0.3)),
         ("/tracks/0/routing/sends/0/gain_points/0/gain", json!(1.)),
-        ("/tracks/0/routing/sends/1/gain_points", json!([])),
+        ("/tracks/0/routing/sends/1/mute_points", json!([])),
         ("/tracks/0/routing/sends/1/pan_points", json!([])),
         ("/tracks/1/pan_points/1/right", json!(-1.)),
     ];
@@ -1056,14 +1056,34 @@ fn moving_mutes_keep_a_fader_that_never_moved() {
     let feed = Feed {
         volume: -60,
         volumes: &[],
-        mutes: &[(0, 0), (48_000, 1)],
+        // The last one of several at one place counts.
+        mutes: &[(0, 0), (5_000, 1), (5_000, 0), (48_000, 1)],
         ..PLAIN_FEED
     };
     let [mono, wide, keys] = sources(vec![feed], vec![PLAIN_FEED]);
     let (doc, _) = opened(&[mono, wide, keys]);
     let mono = find(&doc, "Mono");
-    near(mono.gain * mono.gain_points[0].gain, 0.5012);
-    near(mono.gain_points.last().unwrap().gain, 0.);
+    near(mono.gain, 0.5012);
+    assert!(mono.gain_points.is_empty() && !mono.mute);
+    let points = mono.mute_points.iter().map(|p| (p.frame, p.mute));
+    assert_eq!(points.collect::<Vec<_>>(), [(0, false), (48_000, true)]);
+}
+#[test]
+fn inserts_of_a_master_stay_behind_a_mute_that_moves() {
+    let feed = Feed {
+        volume: 0,
+        volumes: &[],
+        mutes: &[(0, 0), (48_000, 1)],
+        pans: &[],
+        ..PLAIN_FEED
+    };
+    let mut top = strip(0x261d, "Top", vec![feed]);
+    top.inserts = vec![insert(1, None, &[])];
+    let [mono, wide, keys] = sources(vec![PLAIN_FEED], vec![PLAIN_FEED]);
+    let (doc, _) = opened(&[mono, wide, keys, top]);
+    let top = find(&doc, "Top");
+    assert!(top.gain == 1. && !top.mute_points.is_empty() && top.inserts.is_empty());
+    assert_eq!(find(&doc, "Top inserts").inserts.len(), 1);
 }
 #[test]
 fn muted_sends_open_muted_with_their_level_and_moves() {
@@ -1102,17 +1122,15 @@ fn muted_sends_open_muted_with_their_level_and_moves() {
         moving.gain * moving.gain_points.last().unwrap().gain,
         0.5012,
     );
-    near(switched.gain_points[0].gain, 0.);
-    near(
-        switched.gain * switched.gain_points.last().unwrap().gain,
-        0.5012,
-    );
+    near(switched.gain, 0.5012);
+    let points = switched.mute_points.iter().map(|p| (p.frame, p.mute));
+    assert_eq!(points.collect::<Vec<_>>(), [(0, true), (48_000, false)]);
     assert!(warnings.iter().all(|w| w.get("muted_send").is_none()));
     let (raw, dir) = converted(tables(&strips), check::matches);
     let altered = [
         ("/tracks/0/routing/sends/0/mute", json!(false)),
         ("/tracks/0/routing/sends/1/mute", json!(false)),
-        ("/tracks/0/routing/sends/2/mute", json!(true)),
+        ("/tracks/0/routing/sends/2/mute_points/1/mute", json!(true)),
     ];
     all_noticed(&raw, dir.path(), &altered);
 }
