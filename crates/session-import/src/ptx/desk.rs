@@ -619,6 +619,7 @@ impl Desk<'_> {
                     let along = feed.follows && feed.post && carried && target.fit == Fit::Same;
                     let own_path = !along && target.fit == Fit::Same;
                     track.routing.sends.push(Send {
+                        mark: Default::default(),
                         bus,
                         gain,
                         gain_points: drawn.clone(),

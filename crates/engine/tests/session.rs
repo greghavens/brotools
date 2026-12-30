@@ -1688,6 +1688,7 @@ fn pans_and_sends_move_over_time() -> Result<()> {
     doc.tracks[0].gain = 0.;
     doc.tracks.push(Track::auxiliary("Bus".into()));
     doc.tracks[0].routing.sends = vec![Send {
+        mark: Default::default(),
         bus: "Bus".into(),
         gain: 0.5,
         pre_fader: true,

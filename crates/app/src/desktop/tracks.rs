@@ -604,13 +604,18 @@ fn send_level(press: egui::Response, n: usize, now: &brotools_engine::Send) -> O
             if ui.button("0 dB").clicked() {
                 draft.gain = 1.;
             }
-            if let Some(pan) = &mut draft.pan {
-                pan_dials(ui, pan, groups::is_panned(now));
-            }
+            let side = draft.pan.as_mut();
+            let side = side.and_then(|pan| pan_dials(ui, pan, false));
             ui.checkbox(&mut draft.pre_fader, "Pre-fader");
             // The toolkit ends a drag on Escape as if the button had been let go.
             if draft != *now && !tools::escaped(ui.ctx()) {
                 ask = Some(Ask::Send(n, draft));
+            } else if let Ok(slot) = u8::try_from(n) {
+                // Automation gives way to a hand that rests on it.
+                let level = level.is_pointer_button_down_on();
+                let level = level.then_some(riding::What::Send(slot));
+                let side = side.map(|side| riding::What::SendPan(slot, side));
+                ask = level.or(side).map(Ask::Touch);
             }
             if ui.button("More…").clicked() {
                 ask = Some(Ask::Routes);
