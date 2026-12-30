@@ -2,7 +2,7 @@
 use super::super::tree::{Document as Tree, Part};
 use super::recordings::{MONO, Song, blocks, clip as piece, take};
 use super::*;
-use brotools_engine::{Clip, FadeShape, Fades};
+use brotools_engine::{Clip, FadeShape, Fades, GainPoint};
 use std::collections::BTreeSet;
 
 const NONE: u32 = u32::MAX;
@@ -518,7 +518,9 @@ fn a_clip_plays_its_part_of_a_line() {
         2_000,
         &[(0, 0.), (6_000, -12.), (8_000, -12.), (40_000, 6.)],
     );
-    let lists = [level(0, 3.), line];
+    // A jump at the very start of the recording.
+    let jump = super::levels::raw(0, &[(0, -12.), (0, 6.), (3_000, 0.)]);
+    let lists = [level(0, 3.), line, jump];
     // Two parts of one line, one that starts ahead of it, and a clip without one.
     let one = [
         (0, PART, 1),
@@ -526,7 +528,8 @@ fn a_clip_plays_its_part_of_a_line() {
         (200_000, (0, 5_000), 1),
         (300_000, PART, NONE),
     ];
-    let mut song = song(&lists, [&one, &[(0, PART, 0)]], &[0; 2]);
+    let two = [(0, PART, 0), (100_000, (0, 5_000), 2)];
+    let mut song = song(&lists, [&one, &two], &[0; 2]);
     let clips = &song.track("One").clips;
     let points = &clips[0].props.line;
     assert!(
@@ -566,8 +569,34 @@ fn all_lines_together_have_a_limit() {
     let steps = (0..5_000).map(|n| (n * 1_000, if n % 2 == 0 { 36. } else { -100. }));
     let line = super::levels::raw(0, &steps.collect::<Vec<_>>());
     let two = [(0, PART, 0), (100_000, PART, 0)];
-    let lines = told(&song(&[line], [&two, &[]], &[0; 2]));
+    let lines = told(&song(std::slice::from_ref(&line), [&two, &[]], &[0; 2]));
     assert!(lines[0].ends_with("not applied: c0, c1"), "{lines:?}");
+    // So do two tracks that play one list.
+    let mut both = all(&[line], [&two[..1], &[]], &[0; 2]);
+    both[5] = list(0x1015, &[track("One", &[0]), track("Two", &[0])]);
+    let lines = told(&Song::new(&both));
+    assert!(lines[0].ends_with("not applied: c0"), "{lines:?}");
+}
+/// Many lines that start alike are told apart in no more time than others.
+#[test]
+fn many_lines_are_numbered_quickly() {
+    use super::super::gain::Texts;
+    let clips = (0..60_000_u32).map(|n| {
+        let mut clip = piece("Mono.wav", 0, 0, 9);
+        let point = |frame, gain| GainPoint {
+            frame,
+            gain,
+            step: false,
+        };
+        clip.props.line = vec![point(0, 1.), point(9, n as f32)].into();
+        clip
+    });
+    let clips = clips.collect::<Vec<_>>();
+    let start = std::time::Instant::now();
+    let mut texts = Texts::default();
+    let all = clips.iter().map(|c| texts.of(c)).collect::<BTreeSet<_>>();
+    assert_eq!(all.len(), clips.len());
+    assert!(start.elapsed().as_secs() < 8, "{:?}", start.elapsed());
 }
 
 /// Entries that no clip names cost nothing, whatever they hold.
@@ -603,6 +632,10 @@ fn clips_with_equal_lines_are_the_same() {
     let mut texts = Texts::default();
     let of = [&clips[0], &again, &changed, &plain].map(|c| texts.of(c));
     assert!(of[0] == of[1] && of[0] != of[2] && of[3].starts_with("0 "));
+    // Even if their digests were the same.
+    let mut texts = Texts::default();
+    let of = [&clips[0], &again, &changed].map(|c| texts.number(&c.props.line, |_| 7));
+    assert!(of[0] == of[1] && of[0] != of[2]);
 }
 
 /// The first thing that clips with a gain of their own have to do.
