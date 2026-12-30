@@ -1415,12 +1415,73 @@ fn a_quantized_note_is_found_behind_a_gap_that_needs_filler() {
     let all = notes(&doc);
     assert_eq!((all[0], all[1].0, all.len()), ((0, 10, 60, 1), line, 2));
 }
+#[test]
+fn a_note_without_room_on_the_grid_stays_and_is_counted() {
+    // Moved, its start would be heard where its end is.
+    let played = [(5_000, [0x90, 60, 90]), (6_001, [0x80, 60, 0])];
+    let take = [frames(0, 96_000, &played)];
+    let whole = Quantize {
+        keep: false,
+        ..sixteenths()
+    };
+    let mut fine = session(48_000, 32_761, &[]);
+    let mut plainly = fine.clone();
+    let (done, why) = fine.record_quantized(0, &take, LATCH, &whole, 1).unwrap();
+    plainly.record_midi(0, &take, LATCH).unwrap();
+    assert_eq!(done.notes, 1);
+    assert!(why.unwrap().starts_with("1 of 1 notes stays as played"));
+    assert_eq!(notes(&fine), notes(&plainly));
+    assert!(heard(&fine)[0].0 < heard(&fine)[0].1);
+    // Its start would pass the end, which is not to move.
+    let take = [round(
+        0,
+        960,
+        &[(100, [0x90, 60, 90]), (110, [0x80, 60, 0])],
+    )];
+    let mut doc = plain(&[]);
+    let (_, why) = doc.record_quantized(0, &take, LATCH, &whole, 1).unwrap();
+    assert!(why.unwrap().starts_with("1 of 1"));
+    assert_eq!(notes(&doc), [(100, 110, 60, 90)]);
+    // An older note is where the first one would go. The other one moves.
+    let mut doc = plain(&[(10, &[0x90, 60, 1]), (270, &[0x80, 60, 0])]);
+    let played = [
+        (280, [0x90, 60, 90]),
+        (300, [0x80, 60, 0]),
+        (390, [0x90, 62, 90]),
+        (450, [0x80, 62, 0]),
+    ];
+    let take = [round(0, 960, &played)];
+    let keep = Quantize {
+        keep: true,
+        ..sixteenths()
+    };
+    let (_, why) = doc.record_quantized(0, &take, LATCH, &keep, 1).unwrap();
+    assert!(why.unwrap().starts_with("1 of 2 notes stays as played"));
+    let want = [(10, 270, 60, 1), (280, 300, 60, 90), (360, 420, 62, 90)];
+    assert_eq!(notes(&doc), want);
+    // What the settings leave out is nothing to tell.
+    for quiet in [
+        Quantize {
+            strength: 0,
+            ..keep
+        },
+        Quantize {
+            exclude: Some(100),
+            ..keep
+        },
+    ] {
+        let mut doc = plain(&[(10, &[0x90, 60, 1]), (270, &[0x80, 60, 0])]);
+        let (_, why) = doc.record_quantized(0, &take, LATCH, &quiet, 1).unwrap();
+        assert_eq!(why, None);
+        assert_eq!(notes(&doc)[1..], [(280, 300, 60, 90), (390, 450, 62, 90)]);
+    }
+}
 /// Input Quantize is Quantize for the notes that were played, whatever else is
 /// on the track, and a take is written in any case.
 #[test]
 fn any_take_can_be_quantized() {
     let seeds: u64 = std::env::var("TAKE_SEEDS").map_or(3_000, |n| n.parse().unwrap());
-    let mut moved = 0;
+    let (mut moved, mut some) = (0, 0);
     for seed in 0..seeds {
         let mut dice = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5bd1;
         let mut roll = |n: u64| {
@@ -1449,17 +1510,22 @@ fn any_take_can_be_quantized() {
             take.push(round(0, 960, &played));
         }
         let how = [Overdub::Replace, LATCH, NEXT][roll(3) as usize];
-        let (mut plainly, mut doc) = (plain(&old), plain(&old));
+        let ppq = [480, 32_760][roll(2) as usize];
+        let old = old.iter().map(|(at, e)| (*at, &**e)).collect::<Vec<_>>();
+        let mut plainly = session(48_000, ppq, &old);
+        let mut doc = plainly.clone();
         let one = plainly.record_midi(0, &take, how).unwrap();
         let mut to = sixteenths();
         (to.strength, to.random) = (roll(101) as u8, roll(101) as u8);
         (to.ends, to.keep) = (roll(2) == 0, roll(2) == 0);
         let (two, why) = doc.record_quantized(0, &take, how, &to, seed).unwrap();
         assert_eq!(one, two, "{seed}");
-        if why.is_some() {
-            assert_eq!(doc, plainly, "{seed}");
-            continue;
-        }
+        some += u64::from(why.is_some());
+        let sound = |doc: &Session| {
+            let all = heard(doc).into_iter().filter(|n| n.0 < n.1 && n.2 == 70);
+            all.count()
+        };
+        assert_eq!(sound(&doc), sound(&plainly), "{seed}");
         moved += u64::from(doc != plainly);
         // Every note is there, and those of old did not move.
         let struck = |doc: &Session, own: bool| {
@@ -1474,5 +1540,8 @@ fn any_take_can_be_quantized() {
         }
         assert_eq!(rest(&doc), rest(&plainly), "{seed}");
     }
-    assert!(moved > seeds / 2, "{moved} of {seeds}");
+    assert!(
+        moved > seeds / 2 && some > seeds / 100,
+        "{moved} {some} of {seeds}"
+    );
 }
