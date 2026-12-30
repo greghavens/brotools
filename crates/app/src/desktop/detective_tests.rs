@@ -499,8 +499,13 @@ fn click(w: &mut Window, frame: u64, modifiers: egui::Modifiers, times: usize) {
         modifiers,
     };
     w.frame(vec![egui::Event::PointerMoved(pos)]);
-    let both = [button(true), button(false)];
-    w.frame(both.iter().cycle().take(2 * times).cloned().collect());
+    // Each in a frame of its own, as a hand does it.
+    for n in 0..2 * times {
+        if n > 0 {
+            w.time -= 0.35;
+        }
+        w.frame(vec![button(n % 2 == 0)]);
+    }
     w.frame(vec![]);
 }
 const PLAIN: egui::Modifiers = egui::Modifiers::NONE;
@@ -517,11 +522,15 @@ fn the_grabber_inserts_moves_and_removes_lines() -> Result<()> {
     let (from, to) = (at(&w, 20_000), at(&w, 24_000));
     w.drag(from, to);
     about(lines(&mut w), &[10_000, 24_000, 30_700, 40_000]);
-    // None passes the one beside it.
-    let (from, to) = (at(&w, 24_000), at(&w, 38_000));
+    // None passes the one beside it, on either side.
+    let (from, to) = (at(&w, 24_000), at(&w, 4_000));
     w.drag(from, to);
     let now = lines(&mut w);
-    assert_eq!((now.len(), now[1] + 1), (4, now[2]));
+    assert_eq!((now.len(), now[1]), (4, now[0] + 1));
+    let (from, to) = (at(&w, 30_700), at(&w, 46_000));
+    w.drag(from, to);
+    let now = lines(&mut w);
+    assert_eq!((now.len(), now[2] + 1), (4, now[3]));
     click(&mut w, 40_000, egui::Modifiers::ALT, 1);
     assert_eq!(lines(&mut w).len(), 3);
     // Beside a line those keys do nothing.
@@ -600,6 +609,61 @@ fn other_tools_tracks_and_places_keep_their_clips() -> Result<()> {
     Ok(())
 }
 #[test]
+fn outside_of_the_selection_clips_are_grabbed() -> Result<()> {
+    let mut w = window()?;
+    select(&mut w, 0..30_000, (0, 0));
+    let d = analyzed(&w);
+    shows(&d, &[10_000, 20_000]);
+    w.studio.editing.detective = Some(d);
+    w.studio.tool = tools::Tool::Grab;
+    w.frame(vec![]);
+    let (from, to) = (at(&w, 34_000), at(&w, 43_600));
+    w.drag(from, to);
+    assert!(w.clips(0)[0].0.abs_diff(9_600) < 150);
+    Ok(())
+}
+#[test]
+fn a_drag_that_ends_out_of_sight_changes_nothing() -> Result<()> {
+    let mut w = lined()?;
+    let before = lines(&mut w);
+    let (from, to) = (at(&w, 20_000), at(&w, 24_000));
+    let button = |pressed| egui::Event::PointerButton {
+        pos: if pressed { from } else { to },
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: PLAIN,
+    };
+    for wide in [false, true] {
+        w.frame(vec![egui::Event::PointerMoved(from)]);
+        w.frame(vec![button(true)]);
+        w.frame(vec![egui::Event::PointerMoved(from.lerp(to, 0.5))]);
+        w.frame(vec![egui::Event::PointerMoved(to)]);
+        assert!(own(&mut w).drag.is_some());
+        if wide {
+            // Another analysis takes the place of this one.
+            let mut d = w.studio.editing.detective.take().unwrap();
+            w.studio.analyze(&mut d)?;
+            assert!(d.drag.is_none() && d.chosen.is_none());
+            wait(&w, &mut d);
+            w.studio.editing.detective = Some(d);
+            w.frame(vec![button(false)]);
+        } else {
+            // The button is let go while the window does not show the tracks.
+            w.time += 0.4;
+            let input = egui::RawInput {
+                time: Some(w.time),
+                events: vec![button(false)],
+                ..Default::default()
+            };
+            let _ = w.ctx.clone().run(input, |_| {});
+        }
+        w.frame(vec![]);
+        assert!(own(&mut w).drag.is_none());
+        assert_eq!(lines(&mut w), before);
+    }
+    Ok(())
+}
+#[test]
 fn a_line_that_is_kept_outlasts_a_lower_sensitivity() -> Result<()> {
     let mut w = lined()?;
     click(&mut w, 20_000, egui::Modifiers::COMMAND, 1);
@@ -646,6 +710,21 @@ fn a_double_click_asks_for_the_bar_and_beat() -> Result<()> {
         assert!(w.studio.editing.dialog.take().is_some());
         assert!(own(&mut w).shown == before);
     }
+    // A click close by takes it along with its bar and beat.
+    click(&mut w, 20_900, PLAIN, 1);
+    assert_eq!(own(&mut w).shown[1].place.beat, 2);
+    about(lines(&mut w), &[10_000, 20_900, 30_000, 40_000]);
+    // One right at the start of the selection cannot go behind that, and says so.
+    click(&mut w, 40, PLAIN, 1);
+    let first = lines(&mut w)[0];
+    own(&mut w).change(|all, passage| all.shift(first, 0, passage));
+    w.studio.set_trigger(0, "1|1".into());
+    assert!(w.studio.editing.dialog.is_none(), "{}", w.studio.status);
+    let before = lines(&mut w);
+    let (from, to) = (w.at(0., 0, 0.7), w.at(4_000. / 48_000., 0, 0.7));
+    w.drag(from + vec2(1., 0.), to);
+    assert_eq!(lines(&mut w), before);
+    assert!(own(&mut w).message.contains("do not fit"));
     Ok(())
 }
 #[test]
@@ -671,6 +750,21 @@ fn scroll_next_goes_from_line_to_line() -> Result<()> {
         assert!(middle.abs_diff(wanted) < 20, "{middle} {wanted}");
     }
     assert!((w.studio.sight().visible() - 4_000.).abs() < 20.);
+    // One right at the start is the first, and a new analysis begins anew.
+    d.change(|all, _| {
+        all.insert(0, 1);
+        Ok(())
+    });
+    w.studio.show_from(0., 4_000.);
+    w.studio.analyze(&mut d)?;
+    assert!(d.chosen.is_none());
+    wait(&w, &mut d);
+    d.change(|all, _| {
+        all.insert(0, 1);
+        Ok(())
+    });
+    w.studio.next_beat(&mut d, false);
+    assert_eq!(d.chosen, Some(0));
     Ok(())
 }
 #[test]
