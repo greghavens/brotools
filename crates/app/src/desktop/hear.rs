@@ -3,7 +3,7 @@
 //! time. Playback and takes start and stop without closing anything, so that
 //! nobody who plays loses the sound.
 use super::*;
-use brotools_engine::plugins::{Controls, Insert, Role, spec};
+use brotools_engine::plugins::{Insert, Live, Role, spec};
 use listen::Ear;
 use multitrack::{Armed, Inputs, Multitrack};
 use record::Passes;
@@ -206,10 +206,10 @@ impl Ears {
     pub fn hears(&self, track: usize) -> bool {
         self.on.contains(&track)
     }
-    pub fn controls(&self) -> Option<&Controls> {
-        let sound = self.sound.as_ref();
-        let sound = sound.filter(|s| !s.stale || !s.right.is_empty())?;
-        Some(&sound.live.controls)
+    /// Those of the plug-ins that this track or bus is heard through.
+    pub fn controls(&self, track: usize) -> Option<&Vec<Option<Arc<Live>>>> {
+        let sound = self.sound.as_ref().filter(|s| s.holds(track))?;
+        sound.live.controls.get(track)
     }
     /// The session changed, so its strips may have.
     pub fn stale(&mut self) {
@@ -230,36 +230,55 @@ impl Ears {
         let mixer = sound.live.mixer.clone();
         // With the masters and folders above each track.
         let Ok(heard) = doc.heard() else { return };
-        // Those of another session, or of other tracks, are replaced first.
-        let mut all = sound.reached.clone();
-        all.retain(|i| sound.holds(*i));
-        for i in all {
-            let (Some(t), Some(made)) = (heard.tracks.get(i), sound.made.tracks.get_mut(i)) else {
+        for i in sound.reached.clone() {
+            let Some(made) = sound.made.tracks.get(i) else {
                 continue;
             };
-            if !mixer.fits(i, t) {
-                sound.lose(i);
-                self.unmade = None;
-                continue;
-            }
+            // Strips that are to be replaced may be heard until then, and what
+            // is still right may lead to them. Tracks can have moved meanwhile.
+            let all = heard.tracks.iter().enumerate();
+            let mut own = all.filter(|(_, t)| t.is(made));
+            let own = match heard.tracks.get(i).filter(|t| t.is(made)) {
+                Some(t) => Some((i, t)),
+                None => own.next(),
+            };
+            let Some((n, t)) = own else { continue };
             let mut level = t.clone();
             // An input does not follow automation, nor what that did to the fader.
-            level.gain = doc.fader(i);
+            level.gain = doc.fader(n);
+            level.mute |= solo.hides(n, t);
+            let mut both = t.routing.sends.iter().zip(&made.routing.sends);
+            let sends = both.all(|(a, b)| a.bus == b.bus);
+            let fits = mixer.fits(i, t) && (sound.holds(i) || sends);
+            if !fits {
+                if level.mute {
+                    mixer.mute(i);
+                }
+                if sound.holds(i) {
+                    sound.lose(i);
+                    self.unmade = None;
+                }
+                continue;
+            }
+            mixer.set(i, &level);
+            if !sound.holds(i) {
+                continue;
+            }
+            let made = &mut sound.made.tracks[i];
             (made.gain, made.balance, made.pan) = (level.gain, t.balance, t.pan);
             made.mute = t.mute;
             // None are made for what is frozen.
             for (made, send) in made.routing.sends.iter_mut().zip(&t.routing.sends) {
                 *made = send.unmoved();
             }
-            level.mute |= solo.hides(i, t);
-            mixer.set(i, &level);
         }
     }
-    /// The controls of these plug-ins were set as they are in the session.
-    /// Effects on notes have none, so strips are made anew for them.
-    pub fn rewired(&mut self, doc: &Session) {
+    /// Sets the controls of plug-ins as they are in the session. Effects on notes
+    /// have none, so strips are made anew for them.
+    pub fn rewire(&mut self, doc: &Session) {
         let Some(sound) = &mut self.sound else { return };
         let mut all = sound.reached.clone();
+        // Others may not even have the same plug-ins.
         all.retain(|i| sound.holds(*i));
         for i in all {
             if let (Some(t), Some(made)) = (doc.tracks.get(i), sound.made.tracks.get_mut(i)) {
@@ -269,6 +288,12 @@ impl Ears {
                     continue;
                 }
                 made.inserts.clone_from(&t.inserts);
+                let live = sound.live.controls.get(i).into_iter().flatten();
+                for (insert, live) in t.inserts.iter().zip(live) {
+                    if let Some(live) = live {
+                        live.update(insert);
+                    }
+                }
             }
         }
     }
@@ -438,7 +463,9 @@ impl Studio {
         {
             if old.stale {
                 let new = doc.stripped(&ready);
-                old.stale = new.0 != old.made;
+                // Tracks that changed places can look the same.
+                let mut both = new.0.tracks.iter().zip(&old.made.tracks);
+                old.stale = new.0 != old.made || !both.all(|(a, b)| a.is(b));
                 made = Some(new);
             }
             if !old.stale {
@@ -459,6 +486,7 @@ impl Studio {
                 old.right = old.same((&made, &reached), (way, &routes));
                 old.open(&routes, on);
                 self.ears.level(&self.riding.staged(doc), &self.solo);
+                self.ears.rewire(doc);
             }
             return Ok(());
         }
@@ -472,6 +500,7 @@ impl Studio {
                     old.open(&routes, on);
                 }
                 self.ears.level(&self.riding.staged(doc), &self.solo);
+                self.ears.rewire(doc);
                 self.ears.unmade = Some(Unmade {
                     request: (way, ready, routes),
                     when: Instant::now(),
@@ -504,6 +533,7 @@ impl Studio {
         // Solos are in place before the first block.
         let last = self.ears.sound.replace(sound);
         self.ears.level(&self.riding.staged(doc), &self.solo);
+        self.ears.rewire(doc);
         let (_, out) = self.ears.out.as_mut().ok_or("no output")?;
         let sent = out.tune(strips, routes, gates, way);
         let set = out.set;
