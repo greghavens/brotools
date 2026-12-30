@@ -25,6 +25,8 @@ pub(super) struct Wait {
     /// The project it was asked for, and its Pro Tools file. Save As goes on in
     /// another one.
     project: (PathBuf, Option<PathBuf>),
+    /// Where it was to record.
+    place: (u64, Option<std::ops::Range<u64>>),
     /// When what ended the wait was played. Any other take has none.
     pub first: Option<Instant>,
     /// Count Off has just turned it off.
@@ -131,9 +133,21 @@ impl Studio {
         });
         let file = self.original.as_ref().map(|o| o.path().to_owned());
         self.tape.wait.project = (self.path.clone(), file);
+        self.tape.wait.place = self.place();
         self.tape.ready = true;
         self.transport_status = TOLD.into();
         Ok(())
+    }
+    /// Does what was played before the wait and is only heard now. It moves the
+    /// cursor as if it had come in time, but never undoes a range.
+    pub(super) fn before_wait(&mut self, act: impl FnOnce(&mut Self)) {
+        let was = self.place();
+        act(self);
+        let now = self.place();
+        let place = &mut self.tape.wait.place;
+        if *place == was && was.1.is_none() && now.1.is_none() {
+            *place = now;
+        }
     }
     fn moved_on(&self) -> bool {
         let (path, file) = &self.tape.wait.project;
@@ -146,6 +160,10 @@ impl Studio {
             self.drop_wait();
         } else if asked.mode != self.tape.mode || self.recording.is_some() || self.moved_on() {
             self.give_up_wait();
+        } else if self.tape.wait.place != self.place() {
+            // Many edits clear the selection, and with it the end of the take.
+            self.give_up_wait();
+            self.status = "Error · the cursor or the selection has changed, so nothing waits for a note any more".into();
         } else if self.inputs.on().is_empty() {
             self.give_up_wait();
             self.status = "Error · no MIDI input is on any more to wait for".into();
