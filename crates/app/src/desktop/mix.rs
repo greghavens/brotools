@@ -359,7 +359,7 @@ impl Studio {
             (meter.clipped, meter.peak) = (false, 0.);
         }
         if let Some((i, ask)) = asked {
-            self.answer(i, ask);
+            self.answer_mouse(i, ask);
         }
         if tools::let_go(ui.ctx()) && !self.holding() {
             self.rest_mix();
@@ -400,11 +400,15 @@ impl Studio {
             }
         }
     }
+    /// Carries out what a control under the mouse asked for, unless its drag was
+    /// overtaken.
+    pub(super) fn answer_mouse(&mut self, i: usize, ask: Ask) {
+        if !self.overtaken || !matches!(ask, Ask::Mix(_) | Ask::Send(..)) {
+            self.answer(i, ask);
+        }
+    }
     /// Carries out what a track's controls asked for, in either window.
     pub(super) fn answer(&mut self, i: usize, ask: Ask) {
-        if self.overtaken && matches!(ask, Ask::Mix(_) | Ask::Send(..)) {
-            return;
-        }
         let Some(doc) = &mut self.doc else { return };
         match ask {
             Ask::Touch => self.touch(i),
