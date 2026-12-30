@@ -1912,11 +1912,12 @@ fn a_part_that_begins_among_short_notes_changes_none_of_them() {
         dice % n
     };
     for seed in 0..3000 {
-        // Before the take all pedals are up. In the part they can be down.
+        // Before the take all pedals are up. In the part they can be down. One
+        // ahead of the part would be the next event that ends a latched value.
         let mut old = BTreeMap::from([(0, [0xb0, 64, 0]), (1, [0xb0, 66, 0])]);
         for _ in 0..roll(4) {
             let pedal = [64, 66][roll(2) as usize];
-            old.insert(100 + roll(60), [0xb0, pedal, roll(2) as u8 * 127]);
+            old.insert(101 + roll(60), [0xb0, pedal, roll(2) as u8 * 127]);
         }
         let old = old.iter().map(|x| (*x.0, &x.1[..])).collect::<Vec<_>>();
         // Within a few ticks around where the part begins, and in it.
@@ -1954,8 +1955,13 @@ fn a_part_that_begins_among_short_notes_changes_none_of_them() {
             let mut take = take.clone();
             let part = edge..8000;
             take.gone = vec![part];
-            doc.record_midi(0, &[take], how).unwrap();
-            assert_eq!(heard(&doc), heard(&alone), "{seed} {how:?} {old:?}");
+            doc.record_midi(0, &[take.clone()], how).unwrap();
+            assert_eq!(
+                heard(&doc),
+                heard(&alone),
+                "{seed} {how:?} {edge} {old:?} {:?}",
+                take.played
+            );
         }
     }
 }
