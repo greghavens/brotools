@@ -368,12 +368,47 @@ fn conform(node: &mut Node, old: (u64, u64), new: (u64, u64)) -> Option<()> {
 /// Start and number of the clips that show the same part of a recording.
 type Alike<'a> = HashMap<(&'a Path, u64, u64), Vec<(u64, usize)>>;
 /// The parts of each recording that clips show, by where they start in it.
-type Spans<'a> = HashMap<&'a Path, Vec<Span>>;
+type Spans<'a> = HashMap<&'a Path, Parts>;
 struct Span {
     from: u64,
     end: u64,
-    /// Which one up to here ends last.
-    furthest: usize,
+    /// The last end up to here.
+    reach: u64,
+}
+#[derive(Default)]
+struct Parts {
+    all: Vec<Span>,
+    /// A tree over them, with the last end below each node. The first is unused.
+    tops: Vec<u64>,
+}
+impl Parts {
+    fn sort(&mut self) {
+        self.all.sort_unstable_by_key(|s| (s.from, s.end));
+        let size = self.all.len().next_power_of_two();
+        self.tops = vec![0; 2 * size];
+        let mut reach = 0;
+        for (n, span) in self.all.iter_mut().enumerate() {
+            reach = span.end.max(reach);
+            (span.reach, self.tops[size + n]) = (reach, span.end);
+        }
+        for n in (1..size).rev() {
+            self.tops[n] = self.tops[2 * n].max(self.tops[2 * n + 1]);
+        }
+    }
+    /// Shows those of the first `count` that end at `end` or later, and passes
+    /// over the others together.
+    fn reaching(&self, node: usize, count: usize, end: u64, look: &mut dyn FnMut(&Span)) {
+        let size = self.tops.len() / 2;
+        let first = node * (size >> node.ilog2()) - size;
+        if first >= count || self.tops[node] < end {
+            return;
+        }
+        if node >= size {
+            return look(&self.all[first]);
+        }
+        self.reaching(2 * node, count, end, look);
+        self.reaching(2 * node + 1, count, end, look);
+    }
 }
 /// Recordings by path, with what is known to be in them.
 type Media<'a> = BTreeMap<&'a Path, (usize, Option<&'a str>)>;
@@ -462,8 +497,9 @@ impl Lane<'_> {
         if let Some((_, same)) = closest(from, to) {
             return Some(same);
         }
-        let spans = spans.get(path)?;
-        let (ahead, behind) = spans.split_at(spans.partition_point(|s| s.from <= from));
+        let parts = spans.get(path)?;
+        let count = parts.all.partition_point(|s| s.from <= from);
+        let (ahead, behind) = parts.all.split_at(count);
         let mut most = 0;
         let mut best = None;
         let mut look = |span: &Span| {
@@ -477,13 +513,13 @@ impl Lane<'_> {
             }
             most
         };
-        // The furthest has the most of those ahead. Others can have as much.
-        for span in ahead.iter().rev() {
-            let furthest = &spans[span.furthest];
-            if furthest.end.min(to).saturating_sub(from) < look(furthest) {
-                break;
-            }
-            look(span);
+        // Of those ahead, the ones that end last have the most, or all that end
+        // behind the clip.
+        let last = ahead.last().map_or(0, |s| s.reach.min(to));
+        if last > from {
+            parts.reaching(1, count, last, &mut |s| {
+                look(s);
+            });
         }
         for span in behind {
             if to.saturating_sub(span.from) < look(span) {
@@ -518,24 +554,13 @@ impl Lane<'_> {
             alike.entry(part).or_default().push((c.start, n));
         }
         for &(path, from, end) in alike.keys() {
-            let furthest = 0;
-            let span = Span {
+            spans.entry(path).or_default().all.push(Span {
                 from,
                 end,
-                furthest,
-            };
-            spans.entry(path).or_default().push(span);
+                reach: 0,
+            });
         }
-        for spans in spans.values_mut() {
-            spans.sort_unstable_by_key(|s| (s.from, s.end));
-            let mut last = 0;
-            for n in 0..spans.len() {
-                if spans[n].end > spans[last].end {
-                    last = n;
-                }
-                spans[n].furthest = last;
-            }
-        }
+        spans.values_mut().for_each(Parts::sort);
         alike.values_mut().for_each(|p| p.sort_unstable());
         let list = &book.doc.playlists[self.placed.list];
         let stays = kept.iter().flatten().copied().collect::<BTreeSet<_>>();
