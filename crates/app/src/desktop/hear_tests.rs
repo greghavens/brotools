@@ -395,6 +395,60 @@ fn an_input_behind_a_long_delay_comes_in_from_silence() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_mute_that_comes_with_other_changes_is_as_fast_as_ever() -> Result<()> {
+    use brotools_engine::plugins::Insert;
+    // Blocks until it is silent, with nothing else, with strips that are made
+    // for it, with some that cannot be made, with some that have to wait, and
+    // with others that were sent just before and are not heard yet.
+    let run = |how: usize| -> Result<usize> {
+        let mut room = Room::new()?;
+        room.press(1, arm::Press::Record);
+        room.step(12);
+        let doc = room.studio.doc.as_mut().unwrap();
+        if how == 3 {
+            for n in 1..3 {
+                let doc = room.studio.doc.as_mut().unwrap();
+                doc.tracks[1].inserts = vec![Insert::new("trim"); n];
+                room.studio.ears.stale();
+                room.studio.poll_playback(&room.ctx.clone());
+            }
+        } else if how == 1 || how == 2 {
+            let name = ["limiter", "gone"][how - 1];
+            doc.tracks[1].inserts = vec![Insert::new(name); 8];
+        }
+        if how == 4 {
+            let doc = room.studio.doc.as_mut().unwrap();
+            doc.tracks[1].inserts = vec![Insert::new("limiter"); 7];
+            room.studio.ears.stale();
+            room.studio.poll_playback(&room.ctx.clone());
+        }
+        let doc = room.studio.doc.as_mut().unwrap();
+        if how > 2 {
+            doc.tracks[1].inserts = vec![Insert::new("limiter"); 8];
+        }
+        doc.tracks[1].mute = true;
+        match how {
+            0 => room.studio.mix(),
+            _ => room.studio.ears.stale(),
+        }
+        room.studio.poll_playback(&room.ctx.clone());
+        assert_eq!(room.studio.ears.unmade.is_some(), how == 2);
+        assert_eq!(
+            room.studio.ears.sound.as_ref().unwrap().stale,
+            how == 2 || how == 3
+        );
+        let sounds = |r: &mut Room| r.stall(1).iter().any(|x| *x != 0.);
+        let blocks = (0..60).take_while(|_| sounds(&mut room)).count();
+        assert!((0..60).all(|_| !sounds(&mut room)), "{how}");
+        Ok(blocks)
+    };
+    let alone = run(0)?;
+    for how in 1..5 {
+        assert!(run(how)? <= alone, "{how}");
+    }
+    Ok(())
+}
+#[test]
 fn an_input_the_device_lacks_costs_no_other() -> Result<()> {
     let mut room = Room::new()?;
     room.studio.doc.as_mut().unwrap().tracks[2].input = Some(Input {

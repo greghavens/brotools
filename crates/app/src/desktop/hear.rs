@@ -542,6 +542,9 @@ impl Studio {
             stale: false,
             right: BTreeSet::new(),
         };
+        // What is heard until then follows the same change, as a mute can come
+        // with the plug-ins that these are made for.
+        self.ears.level(&self.riding.staged(doc), &self.solo);
         // Solos are in place before the first block.
         let last = self.ears.sound.replace(sound);
         self.ears.level(&self.riding.staged(doc), &self.solo);
