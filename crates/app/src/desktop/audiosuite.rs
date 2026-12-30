@@ -485,7 +485,10 @@ impl Studio {
                 n += 1;
             }
             match act {
-                Some(Action::Play) if !free => space = true,
+                Some(Action::Play) if !free => {
+                    self.refuse_take(&Action::Play);
+                    space = true;
+                }
                 Some(act) if free => self.action(act),
                 _ => {}
             }
