@@ -833,7 +833,7 @@ impl Studio {
                         },
                         None => Pot::Pan(t.balance),
                     },
-                    mute: t.mute,
+                    mute: self.riding.mute(doc, i, self.cursor),
                     solo: self.solo.has(i),
                     arm: self.arm.ready(i),
                     select: picked == Some(i),
