@@ -78,7 +78,10 @@ pub(super) fn any_mute(all: &[&[MutePoint]]) -> Arc<[MutePoint]> {
 }
 /// The same as a level. It opens and closes over `glide` frames, which does not
 /// click, or in fewer where the next change is closer.
-pub(super) fn gate(points: &[MutePoint], glide: u64) -> Points {
+pub(super) fn gate(points: &[MutePoint], glide: u64) -> Result<Points> {
+    if !valid_mutes(points) {
+        return Err("mute automation is out of order".into());
+    }
     let point = |frame, mute| GainPoint {
         frame,
         gain: if mute { 0. } else { 1. },
@@ -88,7 +91,7 @@ pub(super) fn gate(points: &[MutePoint], glide: u64) -> Points {
     changes.dedup_by_key(|p| p.mute);
     let mut out = vec![];
     let Some(first) = changes.first() else {
-        return out.into();
+        return Ok(out.into());
     };
     out.push(point(0, first.mute));
     for (n, p) in changes.iter().enumerate().skip(1) {
@@ -99,7 +102,7 @@ pub(super) fn gate(points: &[MutePoint], glide: u64) -> Points {
         }
         out.push(point(p.frame.saturating_add(glide.min(room)), p.mute));
     }
-    out.into()
+    Ok(out.into())
 }
 
 pub type Points = Arc<[GainPoint]>;
