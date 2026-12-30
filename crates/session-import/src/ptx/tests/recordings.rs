@@ -411,13 +411,15 @@ impl Song {
     }
     /// One that plays these files.
     pub(super) fn with(blocks: &[Vec<u8>], media: &[(&str, u16, u32)]) -> Self {
+        Self::of(document(blocks, 0xc5), media)
+    }
+    pub(super) fn of(raw: Vec<u8>, media: &[(&str, u16, u32)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let files = dir.path().join("Song/Audio Files");
         fs::create_dir_all(&files).unwrap();
         for (name, channels, frames) in media {
             wav(&files.join(name), *channels, *frames);
         }
-        let raw = document(blocks, 0xc5);
         let path = dir.path().join("Song/Song.ptx");
         fs::write(&path, &raw).unwrap();
         let opened = open(&path, &Choices::default()).unwrap();
