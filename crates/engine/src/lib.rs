@@ -12,6 +12,8 @@ mod clips;
 pub use clips::{ClipProps, Clips, Lock, Locked, MAX_CLIP_GAIN};
 mod commit;
 pub use commit::{Bounce, Commit, Committed, Format, Source as CommitSource};
+mod mixdown;
+pub use mixdown::{MOST_SOURCES, MixSource, Mixdown};
 mod consolidate;
 mod crossfade;
 pub use crossfade::FadeShape;
@@ -1183,6 +1185,7 @@ impl Player {
     /// Offline rendering of at most one tile, past the session end if needed.
     fn step(&mut self, out: &mut [Frame]) {
         out.fill([0.; 2]);
+        self.clear_outputs(out.len());
         self.aim();
         self.render_span(out, 0, &[], 0);
     }
@@ -1611,9 +1614,17 @@ impl Player {
         self.blocks_in(0..end, consume)
     }
     fn blocks_in(
-        mut self,
+        self,
         range: std::ops::Range<u64>,
         mut consume: impl FnMut(u64, &[Frame]) -> Result<()>,
+    ) -> Result<()> {
+        self.blocks_beside(range, |at, frames, _| consume(at, frames))
+    }
+    /// The same, with the player for what it has in its outputs.
+    fn blocks_beside(
+        mut self,
+        range: std::ops::Range<u64>,
+        mut consume: impl FnMut(u64, &[Frame], &Self) -> Result<()>,
     ) -> Result<()> {
         (self.monitor, self.keys) = (None, None);
         self.repeat = None;
@@ -1633,7 +1644,7 @@ impl Player {
                 let len = (from - at).min(buf.len() as u64) as usize;
                 self.step(&mut buf[..len]);
                 if at >= range.start + late {
-                    consume(at - late, &buf[..len])?;
+                    consume(at - late, &buf[..len], &self)?;
                 }
                 at += len as u64;
             }
@@ -1646,7 +1657,7 @@ impl Player {
             let start = self.pos;
             let len = (range.end - start).min(buf.len() as u64) as usize;
             self.render(&mut buf[..len]);
-            consume(start, &buf[..(self.pos - start) as usize])?;
+            consume(start, &buf[..(self.pos - start) as usize], &self)?;
         }
         Ok(())
     }
