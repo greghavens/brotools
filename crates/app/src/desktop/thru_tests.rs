@@ -866,17 +866,24 @@ fn a_held_note_waits_for_nobody_while_the_output_is_behind() -> Result<()> {
         Ok(out)
     };
     assert!(run(false)? == run(true)?);
-    // A change of the track itself ends what it holds, late or not.
+    // A change of the track itself ends what it holds, even if there is no room
+    // for its new strips and the window hangs from then on.
     let mut keys = Keys::new()?;
+    let other = second(&mut keys, vec![]);
+    keys.room.studio.ears.stale();
+    keys.room.step(FADED);
     keys.play([0x90, 60, 100]);
     keys.room.step(20);
-    for n in 0..6 {
+    keys.room.press(other, arm::Press::Record);
+    for (track, count) in [(other, 1), (other, 2), (keys.synth, 1)] {
         let doc = keys.room.studio.doc.as_mut().unwrap();
-        doc.tracks[keys.synth].inserts = vec![Insert::new("trim"); 1 + n % 2];
+        doc.tracks[track].inserts = vec![Insert::new("trim"); count];
         keys.room.studio.ears.stale();
         keys.room.studio.poll_playback(&keys.room.ctx.clone());
     }
-    assert!(keys.silent());
+    assert!(keys.room.studio.ears.sound.as_ref().unwrap().stale);
+    keys.room.stall(FADED);
+    assert!(keys.room.stall(1).iter().all(|x| *x == 0.));
     Ok(())
 }
 #[test]
