@@ -888,6 +888,59 @@ fn a_track_that_plays_drives_the_plug_ins_of_an_input() -> Result<()> {
     assert!(left > 0. && left < 0.25, "{left}");
     Ok(())
 }
+#[test]
+fn an_input_is_keyed_where_the_mute_of_the_music_is_open() -> Result<()> {
+    use brotools_engine::MutePoint;
+    let mut room = Room::new()?;
+    let doc = room.studio.doc.as_mut().unwrap();
+    let mut comp = brotools_engine::plugins::Insert::new("comp");
+    let spec = brotools_engine::plugins::spec("comp").unwrap();
+    for (id, value) in [("threshold", -60.), ("ratio", 10.)] {
+        let param = spec.params.iter().find(|p| p.id == id).unwrap();
+        comp.set(param, value);
+    }
+    comp.key = Some("Backing".into());
+    doc.tracks[2].inserts = vec![comp];
+    doc.tracks[0].gain = 0.;
+    doc.tracks[1].mute = true;
+    let point = |frame, mute| MutePoint { frame, mute };
+    doc.tracks[0].mute_points = vec![point(0, true)].into();
+    room.press(2, arm::Press::Input);
+    room.step(12);
+    room.play()?;
+    assert!(every(&room.step(40), [0.3, 0.4]));
+    // What keys hear cannot change over while it plays, so this stops it.
+    room.studio.doc.as_mut().unwrap().tracks[0].mute_points = Default::default();
+    room.studio.mix();
+    assert!(room.studio.playback.is_none());
+    room.play()?;
+    let ducked = room.step(40);
+    let left = ducked.iter().step_by(2).fold(0., |a: f32, x| a.max(*x));
+    assert!(left > 0. && left < 0.25, "{left}");
+    // Any other change of the mix lets it go on.
+    room.studio.doc.as_mut().unwrap().tracks[2].gain = 0.5;
+    room.studio.mix();
+    assert!(room.studio.playback.is_some());
+    Ok(())
+}
+#[test]
+fn an_input_follows_the_mute_button_and_not_its_moves() -> Result<()> {
+    use brotools_engine::MutePoint;
+    for button in [false, true] {
+        let mut room = Room::new()?;
+        let doc = room.studio.doc.as_mut().unwrap();
+        doc.tracks[2].mute = button;
+        let point = |frame, mute| MutePoint { frame, mute };
+        doc.tracks[2].mute_points = vec![point(0, !button), point(1_000, button)].into();
+        let wanted = if button { [0.; 2] } else { [0.3, 0.4] };
+        room.press(2, arm::Press::Input);
+        assert!(every(&room.step(12), wanted), "{button}");
+        // The levels that are set later are the same ones.
+        room.studio.mix();
+        assert!(every(&room.step(12), wanted), "{button}");
+    }
+    Ok(())
+}
 fn nudge(room: &mut Room, by: u32, later: bool) {
     let by = nudge::Value::Samples(by);
     room.studio.nudge_selection(nudge::What::Clips, later, by);
