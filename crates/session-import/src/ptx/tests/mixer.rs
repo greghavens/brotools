@@ -1065,6 +1065,57 @@ fn moving_mutes_keep_a_fader_that_never_moved() {
     near(mono.gain_points.last().unwrap().gain, 0.);
 }
 #[test]
+fn muted_sends_open_muted_with_their_level_and_moves() {
+    let send = |to| Feed {
+        to,
+        mute: true,
+        volume: -60,
+        ..PLAIN_FEED
+    };
+    let still = send(("Hall", 103));
+    let moving = Feed {
+        volumes: &[(0, 0), (48_000, -60)],
+        ..send(("Echo", 104))
+    };
+    // What its mute does over time counts, not where it stood on saving.
+    let switched = Feed {
+        mutes: &[(0, 1), (48_000, 0)],
+        ..send(("Room", 105))
+    };
+    let [mono, wide, keys] = sources(vec![PLAIN_FEED, still, moving, switched], vec![PLAIN_FEED]);
+    let returns = [("Hall", 103), ("Echo", 104), ("Room", 105)].map(|input| {
+        let mut strip = strip(0x261e, input.0, vec![PLAIN_FEED]);
+        strip.input = Some(input);
+        strip
+    });
+    let [hall, echo, room] = returns;
+    let strips = [mono, wide, keys, hall, echo, room];
+    let (doc, warnings) = opened(&strips);
+    let [still, moving, switched] = &find(&doc, "Mono").routing.sends[..] else {
+        panic!("three sends")
+    };
+    assert!(still.mute && moving.mute && !switched.mute);
+    near(still.gain, 0.5012);
+    near(moving.gain * moving.gain_points[0].gain, 1.);
+    near(
+        moving.gain * moving.gain_points.last().unwrap().gain,
+        0.5012,
+    );
+    near(switched.gain_points[0].gain, 0.);
+    near(
+        switched.gain * switched.gain_points.last().unwrap().gain,
+        0.5012,
+    );
+    assert!(warnings.iter().all(|w| w.get("muted_send").is_none()));
+    let (raw, dir) = converted(tables(&strips), check::matches);
+    let altered = [
+        ("/tracks/0/routing/sends/0/mute", json!(false)),
+        ("/tracks/0/routing/sends/1/mute", json!(false)),
+        ("/tracks/0/routing/sends/2/mute", json!(true)),
+    ];
+    all_noticed(&raw, dir.path(), &altered);
+}
+#[test]
 fn a_damaged_plugin_table_still_opens_the_edits() {
     let mut tables = tables(&sources(vec![PLAIN_FEED], vec![PLAIN_FEED]));
     tables[1] = list(
