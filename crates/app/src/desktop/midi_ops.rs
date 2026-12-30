@@ -339,7 +339,7 @@ pub(super) struct Settings {
     /// The grid of the session, if there is none.
     note: Option<(u8, Shape)>,
     tuplet: (bool, (u8, u8)),
-    offset: (bool, i16),
+    pub offset: (bool, i16),
     pub swing: (bool, u16),
     include: (bool, u8),
     exclude: (bool, u8),
