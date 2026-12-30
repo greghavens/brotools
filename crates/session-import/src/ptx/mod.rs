@@ -200,7 +200,7 @@ fn describe_mixer(v: &Value) -> Option<String> {
     } else if let Some(names) = list("outputs_in_stereo") {
         format!("These outputs play through the stereo master: {names}")
     } else if let Some(names) = list("inactive_tracks") {
-        format!("Inactive tracks opened muted: {names}")
+        format!("Inactive tracks stay inactive: {names}")
     } else if let Some(names) = list("inputs_from_plugins") {
         format!("Fed by extra outputs of an instrument plug-in, so silent for now: {names}")
     } else if let Some(names) = list("vca_automation") {
