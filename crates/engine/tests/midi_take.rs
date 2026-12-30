@@ -55,6 +55,7 @@ fn round(from: i64, to: i64, played: &[(i64, [u8; 3])]) -> Round {
         range: (from * T) as u64..(to * T) as u64,
         played: played.collect(),
         left_out: 0,
+        gone: vec![],
     }
 }
 /// Start, stop, key and velocity in ticks.
@@ -413,6 +414,7 @@ fn frames(from: u64, to: u64, played: &[(i64, [u8; 3])]) -> Round {
         range: from..to,
         played: played.collect(),
         left_out: 0,
+        gone: vec![],
     }
 }
 /// First and last frame of every note, as the pedals let it sound.
@@ -1228,6 +1230,7 @@ fn any_take_fits_any_track() {
                 range: start..end,
                 played,
                 left_out: 0,
+                gone: vec![],
             });
         }
         let before = doc.clone();
@@ -1605,5 +1608,37 @@ fn a_note_that_cannot_begin_earlier_is_counted() {
         let mut doc = plain(&[]);
         let (_, why) = doc.record_quantized(0, &take, LATCH, &quiet, 1).unwrap();
         assert!(why.is_none(), "{why:?}");
+    }
+}
+#[test]
+fn a_pass_that_merges_can_replace_a_part() {
+    let of = |doc: &Session| {
+        let all = notes(doc).into_iter().map(|n| (n.0, n.2));
+        all.collect::<Vec<_>>()
+    };
+    let on = |at, key| [(at, [0x90, key, 9]), (at + 50, [0x80, key, 0])];
+    let mut doc = plain(&[]);
+    let old = [on(100, 60), on(500, 60), on(900, 60)].concat();
+    let old = round(0, 1200, &old);
+    doc.record_midi(0, &[old], Overdub::Replace).unwrap();
+    let mut new = round(0, 1200, &[on(200, 72), on(520, 72)].concat());
+    let part = (400 * T) as u64..(800 * T) as u64;
+    for (gone, how, left) in [
+        (
+            vec![],
+            LATCH,
+            vec![(100, 60), (200, 72), (500, 60), (520, 72), (900, 60)],
+        ),
+        (
+            vec![part.clone()],
+            LATCH,
+            vec![(100, 60), (200, 72), (520, 72), (900, 60)],
+        ),
+        (vec![part], Overdub::Replace, vec![(200, 72), (520, 72)]),
+    ] {
+        let mut doc = doc.clone();
+        new.gone = gone;
+        doc.record_midi(0, std::slice::from_ref(&new), how).unwrap();
+        assert_eq!(of(&doc), left);
     }
 }
