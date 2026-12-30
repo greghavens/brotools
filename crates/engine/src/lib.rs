@@ -1618,12 +1618,14 @@ impl Player {
         range: std::ops::Range<u64>,
         mut consume: impl FnMut(u64, &[Frame]) -> Result<()>,
     ) -> Result<()> {
-        self.blocks_beside(range, |at, frames, _| consume(at, frames))
+        self.blocks_beside(range, |_| Ok(()), |at, frames, _| consume(at, frames))
     }
-    /// The same, with the player for what it has in its outputs.
+    /// The same, with the player for what it has in its outputs. What has to be
+    /// played ahead of the range is passed by.
     fn blocks_beside(
         mut self,
         range: std::ops::Range<u64>,
+        mut pass: impl FnMut(u64) -> Result<()>,
         mut consume: impl FnMut(u64, &[Frame], &Self) -> Result<()>,
     ) -> Result<()> {
         (self.monitor, self.keys) = (None, None);
@@ -1645,6 +1647,8 @@ impl Player {
                 self.step(&mut buf[..len]);
                 if at >= range.start + late {
                     consume(at - late, &buf[..len], &self)?;
+                } else {
+                    pass(at.saturating_sub(late))?;
                 }
                 at += len as u64;
             }
