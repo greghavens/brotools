@@ -340,3 +340,72 @@ fn cancel_comes_before_a_result_of_the_same_frame() -> Result<()> {
     assert!(files.iter().all(|f| !f.exists()));
     Ok(())
 }
+
+#[test]
+fn a_bounce_goes_to_the_clip_list_and_from_there_to_a_track() -> Result<()> {
+    let mut w = Window::new()?;
+    let before = doc(&w).clone();
+    let open = key(Button::B, Modifiers::COMMAND | Modifiers::ALT);
+    w.frame(open);
+    w.frame(vec![]);
+    w.frame(vec![]);
+    let inside = vec2(3., 5.);
+    let option = w.word("Import After Bounce").ok_or("no option")? + inside;
+    w.hit(option, egui::PointerButton::Primary);
+    assert!(w.studio.freezer.import);
+    w.studio.freezer.mix.name = "Whole".into();
+    w.frame(key(Button::Enter, Modifiers::NONE));
+    let status = wait(&mut w);
+    assert!(status.ends_with("in the Clip List"), "{status}");
+    assert_eq!(doc(&w).loose.len(), 1);
+    assert_eq!(doc(&w).tracks, before.tracks);
+    // The row leads nowhere yet, but can be dragged onto a track.
+    w.list = true;
+    w.frame(vec![]);
+    w.frame(vec![]);
+    let row = w.word("Whole").ok_or("not in the list")? + inside;
+    w.hit(row, egui::PointerButton::Primary);
+    assert_eq!(w.studio.selection, None);
+    let count = doc(&w).tracks[1].clips.len();
+    let to = w.at(0.5, 1, 0.7);
+    let button = |pos, pressed| {
+        vec![Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }]
+    };
+    w.frame(vec![Event::PointerMoved(row)]);
+    w.frame(button(row, true));
+    for n in 1..=4 {
+        let at = row + (to - row) * (n as f32 / 4.);
+        w.frame(vec![Event::PointerMoved(at)]);
+    }
+    assert!(w.studio.held_clip.is_some());
+    assert_eq!(doc(&w).tracks, before.tracks);
+    w.frame(button(to, false));
+    w.frame(vec![]);
+    assert!(w.studio.held_clip.is_none());
+    let own = |t: &Track| {
+        let mut own = t.clips.iter();
+        own.any(|c| c.media.ends_with("Whole.wav"))
+    };
+    assert!(own(&doc(&w).tracks[1]), "{}", w.studio.status);
+    assert!(doc(&w).tracks[1].clips.len() >= count);
+    // It stays in the list, and each step can be taken back.
+    assert_eq!(doc(&w).loose.len(), 1);
+    w.studio.action(Action::Undo(false));
+    assert!(!own(&doc(&w).tracks[1]) && doc(&w).loose.len() == 1);
+    w.studio.action(Action::Undo(false));
+    assert_eq!(doc(&w), &before);
+    // Let go elsewhere, it goes nowhere.
+    w.studio.held_clip = Some(before.tracks[0].clips[0].clone());
+    let away = pos2(2., 2.);
+    w.frame(vec![Event::PointerMoved(away)]);
+    w.frame(button(away, false));
+    w.frame(vec![]);
+    assert!(w.studio.held_clip.is_none());
+    assert_eq!(doc(&w), &before);
+    Ok(())
+}
