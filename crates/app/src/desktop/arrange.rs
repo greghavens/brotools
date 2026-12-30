@@ -43,6 +43,8 @@ pub(super) struct Arrangement<T: 'static> {
 #[derive(Default)]
 pub(super) struct Grip {
     hold: Option<Hold>,
+    /// The press began with Ctrl and was not handed to the control.
+    kept: bool,
     /// The last time the toolbar was drawn. A hold does not outlast a pause.
     drawn: u64,
     /// Presses of this pass that belong to the controls, in their order. One
@@ -50,9 +52,10 @@ pub(super) struct Grip {
     pub clicks: Vec<Pos2>,
 }
 impl Grip {
-    /// Whether a group is being moved.
-    pub fn moves(&self) -> bool {
-        self.hold.is_some_and(|h| h.moves)
+    /// Whether the last press is for moving a group, also once that was given
+    /// up. It does not count as holding a control then.
+    pub fn keeps(&self) -> bool {
+        self.kept
     }
 }
 impl<T: Copy + PartialEq> Arrangement<T> {
@@ -154,7 +157,7 @@ impl<T: Copy + PartialEq> Arrangement<T> {
             let place = places.list.iter().find(|p| p.0 == hold.group)?.1;
             (!hold.moves).then(|| area.min + place.min.to_vec2() + hold.own)
         };
-        let events = ui.input(|i| i.events.clone());
+        let events = tools::drag_events(ui.ctx());
         let mut changed = false;
         for event in events {
             match event {
@@ -176,6 +179,7 @@ impl<T: Copy + PartialEq> Arrangement<T> {
                         at: pos,
                         moves: false,
                     });
+                    grip.kept = grip.hold.is_some();
                     if found.is_some() && !modifiers.command {
                         grip.clicks.push(pos);
                     }
@@ -214,6 +218,7 @@ impl<T: Copy + PartialEq> Arrangement<T> {
         // Without Ctrl a press belongs to the control, unless a move has begun.
         if !ui.input(|i| i.modifiers.command) {
             let still = grip.hold.take_if(|h| !h.moves);
+            grip.kept &= still.is_none();
             grip.clicks.extend(still.and_then(click));
         }
         if grip.hold.is_some() {

@@ -594,9 +594,12 @@ impl Typed {
     fn keep(self, ctx: &egui::Context) {
         ctx.data_mut(|d| d.insert_temp(Self::id(), self));
     }
-    /// The first field of this page that cannot be read.
+    /// The first field of this page that cannot be read, here or in a toolbar.
     fn unreadable(&self) -> Option<egui::Id> {
         let wrong = |id: &&egui::Id| {
+            if self.bar.as_ref().is_some_and(|b| b.of == **id) {
+                return true;
+            }
             let editing = self.editing.as_ref().filter(|e| e.0 == **id);
             let own = editing.map(|e| e.2);
             own.or(self.wrong.get(*id).map(|w| w.1)) == Some(false)
@@ -658,7 +661,9 @@ impl Typed {
                 changed = true;
             }
         }
-        if field.lost_focus() && *fine {
+        // Escape gives the text up.
+        let given_up = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        if field.lost_focus() && (*fine || given_up) {
             self.wrong.remove(&of);
         }
         Some((field, changed))
@@ -1283,6 +1288,10 @@ impl Studio {
             open &= wrong.is_some();
         }
         if let Some(id) = wrong.filter(|_| apply) {
+            // What is still being written in a toolbar is marked here now.
+            let mut fields = Typed::of(ctx);
+            fields.left_bar();
+            fields.keep(ctx);
             // Or the next keys would go to the timeline.
             ctx.memory_mut(|m| m.request_focus(id));
             self.status = "Error · correct the value that is marked first".into();

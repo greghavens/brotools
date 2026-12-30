@@ -70,13 +70,17 @@ impl Desk {
             ..Default::default()
         };
         let (studio, bar, other) = (&mut self.studio, self.bar, self.other);
+        let second = egui::ViewportId::from_hash_of("other");
         if other {
-            input.viewport_id = egui::ViewportId::from_hash_of("other");
+            input.viewport_id = second;
             let window = input.viewports.entry(input.viewport_id).or_default();
             window.parent = Some(egui::ViewportId::ROOT);
         }
         let out = self.ctx.run(input, |ctx| {
             if !other {
+                // It stays open, or it would lose its focus.
+                ctx.set_embed_viewports(false);
+                ctx.show_viewport_deferred(second, Default::default(), |_, _| ());
                 studio.midi_ops_window(ctx);
             }
             egui::CentralPanel::default()
@@ -334,6 +338,73 @@ fn a_value_left_for_another_window_is_not_forgotten() {
     assert!(desk.blocked());
     let shown = desk.frame(vec![]);
     assert!(shown.iter().any(|w| w.0 == "soft" && w.1.y < 100.));
+}
+#[test]
+fn apply_waits_for_what_is_being_written_in_a_toolbar() {
+    for other in [false, true] {
+        let mut desk = Desk::new();
+        desk.settings().strength = (true, 50);
+        desk.click(PAGE);
+        let shown = desk.frame(vec![]);
+        let apply = shown.iter().find(|w| w.0 == "Apply").unwrap().1;
+        desk.other = other;
+        desk.write(STRONG, "soft");
+        desk.other = false;
+        // Pressed and let go before the field in the toolbar has noticed.
+        desk.time += 1.;
+        let press = |pressed| Event::PointerButton {
+            pos: apply,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        for events in [
+            vec![Event::PointerMoved(apply)],
+            vec![press(true), press(false)],
+        ] {
+            desk.frame(events);
+            // The other window is drawn as often, with the keyboard in its field.
+            desk.other = other;
+            desk.frame(vec![]);
+            desk.other = false;
+        }
+        let shown = desk.frame(vec![]);
+        assert_eq!(desk.starts(), PLAYED, "{other}");
+        assert_eq!(desk.studio.history.done(), 0);
+        assert!(desk.studio.status.starts_with("Error"));
+        assert_eq!(shown.iter().filter(|w| w.0 == "soft").count(), 2);
+        // The next keys go to the field on the page.
+        desk.key(egui::Key::A, Modifiers::COMMAND);
+        desk.frame(vec![Event::Text("100".into())]);
+        desk.click(apply);
+        assert_eq!(desk.starts(), [0, 240, 480, 720]);
+    }
+}
+#[test]
+fn escape_gives_up_a_marked_value_too() {
+    for (field, on_page) in [
+        (STRONG, false),
+        (STRONG, true),
+        (SWUNG, false),
+        (SWUNG, true),
+    ] {
+        let mut desk = Desk::new();
+        desk.click(PAGE);
+        desk.write(field, "soft");
+        desk.key(egui::Key::Enter, Modifiers::NONE);
+        // A key for something else leaves it marked.
+        desk.key(egui::Key::Escape, Modifiers::NONE);
+        let shown = desk.frame(vec![]);
+        let page = shown.iter().find(|w| w.0 == "soft" && w.1.y > 100.);
+        let page = page.unwrap().1;
+        desk.click(if on_page { page } else { field });
+        desk.key(egui::Key::Escape, Modifiers::NONE);
+        let shown = desk.frame(vec![]);
+        assert!(!shown.iter().any(|w| w.0 == "soft"));
+        assert_eq!(desk.settings().strength, (false, 75));
+        assert_eq!(desk.settings().swing, (false, 50));
+        assert!(!desk.blocked());
+    }
 }
 #[test]
 fn every_grid_can_be_reached_in_a_low_window() {
