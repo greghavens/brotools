@@ -621,6 +621,7 @@ impl Desk<'_> {
                     track.routing.sends.push(Send {
                         bus,
                         gain,
+                        mute: false,
                         gain_points: drawn.clone(),
                         pan_points: if own_path {
                             drift.clone()
