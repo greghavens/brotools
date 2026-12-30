@@ -94,7 +94,7 @@ impl Studio {
     pub(super) fn floats(&mut self, ctx: &egui::Context, free: bool) -> bool {
         self.fit_grid();
         let mut act = None;
-        let mut keys = [None, None, None, None, None, None, None, None];
+        let mut keys = [const { None }; 9];
         // It also stops a take on armed tracks.
         let open = free && !self.asked();
         if self.floats.transport {
@@ -104,6 +104,8 @@ impl Studio {
             });
         }
         // The Transport may just have started a take, or opened a dialog.
+        // Sends go on being mixed during a take, as in the main window.
+        let mixes = free && !self.asked();
         let free = free && !self.taken();
         if self.floats.counter {
             (self.floats.counter, keys[1]) =
@@ -131,6 +133,7 @@ impl Studio {
         let clock;
         (keys[6], clock) = self.setup_window(ctx, free);
         keys[7] = self.preferences_window(ctx);
+        keys[8] = self.send_windows(ctx, mixes);
         if !self.floats.undo {
             self.floats.seen = None;
             self.floats.steps.clear();
