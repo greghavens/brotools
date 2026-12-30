@@ -125,7 +125,7 @@ pub(super) struct Live {
     /// The tracks that record keyboards.
     pub keys: KeyLanes,
     /// Each pass is a take of its own.
-    loop_record: bool,
+    pub loop_record: bool,
     pub start: u64,
     /// Where the take ends and playback goes on.
     until: u64,
@@ -783,6 +783,10 @@ impl Studio {
         if cycle.is_some() && range.is_none() {
             range = cycle.clone();
         }
+        let short = |r: &Range<u64>| r.end - r.start < second / 10;
+        if cycle.is_some() && range.as_ref().is_some_and(short) {
+            return Err("a loop to record in lasts at least a tenth of a second".into());
+        }
         let mut start = range.as_ref().map_or(self.cursor, |r| r.start);
         let looped = self.tape.mode == Mode::Loop || cycle.is_some();
         let [before, after] = self.rolls.active();
@@ -810,7 +814,8 @@ impl Studio {
             false if rolled => around(&doc, &tracks, start..until)?,
             false => backing(&doc, &tracks)?,
         };
-        if !quick && self.inputs.take.how(self.tape.mode == Mode::Loop) == Overdub::Replace {
+        let how = self.inputs.take.how(self.tape.mode == Mode::Loop);
+        if !quick && how == Overdub::Replace {
             let end = if length.is_some() { end } else { rest.end()? };
             keylive::silence(&mut rest, self.arm.keys(), start..end.max(start))?;
         }
@@ -876,7 +881,6 @@ impl Studio {
             rolls: if rolled { [before, after] } else { [0; 2] },
             cue: cue.clone(),
         };
-        self.inputs.take.begin();
         let (take, playback) = if armed.is_empty() {
             self.start_keys(player, (start, length, looped), around)?
         } else {
@@ -891,9 +895,11 @@ impl Studio {
             length,
             looped,
         };
+        // Nothing can fail from here on, so the end of the take lets go of it.
+        self.inputs.take.begin();
         let keys = match at_once || !quick {
-            true => KeyLanes::new(plan, self.arm.keys()),
-            false => KeyLanes::new(plan, &BTreeSet::new()),
+            true => KeyLanes::new(plan, self.arm.keys(), how),
+            false => KeyLanes::new(plan, &BTreeSet::new(), how),
         };
         let lanes = armed.iter().map(|a| Lane {
             track: a.track,
@@ -1094,7 +1100,7 @@ impl Studio {
             let idle = live.lanes.iter().filter(|l| !l.punches.any());
             let idle = idle.filter(|_| live.button.is_some()).map(|l| l.track);
             let idle = idle.collect::<BTreeSet<_>>();
-            let early = (take.early() || cancelled).then(|| take.trouble());
+            let early = (take.empty() || cancelled).then(|| take.trouble());
             live.written = Some(thread::spawn(move || {
                 let Reel::Audio(take) = take else {
                     return ((vec![], vec![]), early.filter(|_| !cancelled));
