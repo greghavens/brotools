@@ -1740,6 +1740,11 @@ impl Studio {
     }
     /// Choose what the automation of a track and its group does.
     pub(super) fn set_automation(&mut self, i: usize, mode: AutomationMode) -> Result<()> {
+        // Some modes need the session prepared again, which a take rules out. So
+        // none changes then, whatever is automated.
+        if self.tape.live.is_some() {
+            return Err(live::BUSY.into());
+        }
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let own = doc.followers(i, Attribute::AutomationMode);
         let own = own.into_iter().collect::<BTreeSet<_>>();
