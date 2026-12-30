@@ -261,8 +261,10 @@ pub(super) fn held(i: &egui::InputState) -> bool {
     i.pointer.any_down() || i.pointer.any_released()
 }
 
-/// Where a window keeps the pass in which Escape closed a menu beside a drag.
-/// Each window counts its own passes.
+/// The pass in which Escape closed a menu beside a drag, and all that came in
+/// then, with the key.
+type Taken = (u64, std::sync::Arc<Vec<egui::Event>>);
+/// Where a window keeps that. Each window counts its own passes.
 fn mark(ctx: &egui::Context) -> egui::Id {
     egui::Id::new(("escape beside a menu", ctx.viewport_id()))
 }
@@ -277,10 +279,11 @@ pub(super) fn menus_first(ctx: &egui::Context) {
         }
         if ctx.input(held) {
             // The menu may hold it, and is drawn once more to hear of it.
-            let pass = ctx.cumulative_pass_nr();
+            let all = ctx.input(|i| i.events.clone());
+            let taken: Taken = (ctx.cumulative_pass_nr(), all.into());
             // The key is found first: the closure holds the lock.
             let mark = mark(ctx);
-            ctx.data_mut(|d| d.insert_temp(mark, pass));
+            ctx.data_mut(|d| d.insert_temp(mark, taken));
         } else {
             egui::Popup::close_all(ctx);
         }
@@ -301,16 +304,27 @@ pub(super) fn menus_first(ctx: &egui::Context) {
         if beside(ctx) {
             egui::Popup::close_all(ctx);
             let mark = mark(ctx);
-            ctx.data_mut(|d| d.remove::<u64>(mark));
+            ctx.data_mut(|d| d.remove::<Taken>(mark));
         }
     };
     ctx.on_end_pass("menus after", std::sync::Arc::new(after));
 }
-/// Whether an open menu took Escape in this pass from what the mouse holds.
-pub(super) fn beside(ctx: &egui::Context) -> bool {
+fn taken(ctx: &egui::Context) -> Option<Taken> {
     let mark = mark(ctx);
-    let pass = ctx.data(|d| d.get_temp::<u64>(mark));
-    pass == Some(ctx.cumulative_pass_nr())
+    let taken = ctx.data(|d| d.get_temp::<Taken>(mark));
+    taken.filter(|t| t.0 == ctx.cumulative_pass_nr())
+}
+/// Whether an open menu took Escape in this pass from what the mouse holds.
+fn beside(ctx: &egui::Context) -> bool {
+    taken(ctx).is_some()
+}
+/// What came in, for a drag that goes by the order: also an Escape that an open
+/// menu took.
+pub(super) fn drag_events(ctx: &egui::Context) -> Vec<egui::Event> {
+    match taken(ctx) {
+        Some((_, all)) => all.to_vec(),
+        None => ctx.input(|i| i.events.clone()),
+    }
 }
 /// Whether Escape gives up what the mouse holds. Drags ask this and not for
 /// the key, which an open menu takes.
@@ -906,7 +920,7 @@ pub(super) mod tests {
         assert!(own.1);
         assert!(!next.1);
         let mark = mark(&ctx);
-        assert!(ctx.data(|d| d.get_temp::<u64>(mark)).is_none());
+        assert!(ctx.data(|d| d.get_temp::<Taken>(mark)).is_none());
         let (own, next) = show(vec![], true);
         assert!(!own.1 && !next.1);
     }
