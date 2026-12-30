@@ -43,13 +43,46 @@ pub(super) fn validate(tracks: &[Track]) -> Result<()> {
     Ok(())
 }
 
-/// Muted lanes, whose inserts are not built until the lane is chosen. A key
-/// input may still listen to one.
+/// Lanes that are not chosen: muted, with another one of their takes heard. When
+/// all are muted, the last one heard is the one that its track has.
+pub(super) fn shut(tracks: &[Track]) -> Vec<bool> {
+    let groups = |of: fn(&Track) -> bool| {
+        let all = tracks.iter().filter(|t| of(t)).filter_map(|t| t.take);
+        all.map(|t| t.group).collect::<HashSet<_>>()
+    };
+    let (open, other) = (groups(|t| !t.mute), groups(|t| t.props.chosen));
+    let shut = |t: &Track| {
+        let lane = t.take.filter(|_| t.mute);
+        lane.is_some_and(|l| {
+            let main = l.lane == 0 && !other.contains(&l.group);
+            open.contains(&l.group) || !(main || t.props.chosen)
+        })
+    };
+    tracks.iter().map(shut).collect()
+}
+impl Session {
+    /// Which tracks are heard but for mutes: all except take lanes that are not
+    /// chosen.
+    pub fn chosen(&self) -> Vec<bool> {
+        shut(&self.tracks).into_iter().map(|s| !s).collect()
+    }
+}
+/// Note which lanes are heard, for when they are all muted.
+pub(super) fn remember(tracks: &mut [Track]) {
+    let open = tracks.iter().filter(|t| !t.mute).filter_map(|t| t.take);
+    let open = open.map(|t| t.group).collect::<HashSet<_>>();
+    for t in tracks {
+        if let Some(l) = t.take.filter(|l| open.contains(&l.group)) {
+            t.props.chosen = !t.mute && l.lane != 0;
+        }
+    }
+}
+/// Those lanes, if they have inserts, which are not built until the lane is
+/// chosen. A key input may still listen to one.
 pub(super) fn asleep(tracks: &[Track]) -> Vec<bool> {
     let keys = tracks.iter().flat_map(|t| &t.inserts);
     let keys = keys.filter_map(|i| i.key.as_ref()).collect::<HashSet<_>>();
-    let asleep =
-        |t: &Track| t.take.is_some() && t.mute && !t.inserts.is_empty() && !keys.contains(&t.name);
+    let asleep = |t: &Track| t.routing.shut && !t.inserts.is_empty() && !keys.contains(&t.name);
     tracks.iter().map(asleep).collect()
 }
 
@@ -119,7 +152,7 @@ impl Branches {
                 let name = name.ok_or("track name limit")?;
                 self.names.insert(name.clone());
                 let mut props = track.props.clone();
-                props.mark = Default::default();
+                (props.mark, props.chosen) = Default::default();
                 let mut copy = Track {
                     name,
                     props,
@@ -159,6 +192,7 @@ impl Session {
                 track.mute = take.lane != chosen.lane;
             }
         }
+        remember(&mut self.tracks);
         Ok(())
     }
 

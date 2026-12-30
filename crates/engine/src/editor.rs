@@ -48,6 +48,8 @@ impl Tap {
 }
 /// Outside the finite coefficient domain. A zero fader still feeds pre sends.
 const MUTED: u64 = u64::MAX;
+/// The fader of a track that is muted. Its sends ahead of the fader go on.
+const QUIET: f32 = -1.;
 fn pack(pair: Frame) -> u64 {
     (u64::from(pair[0].to_bits()) << 32) | u64::from(pair[1].to_bits())
 }
@@ -101,7 +103,7 @@ impl Mixer {
         strip.is_some_and(|s| {
             let sends = &t.routing.sends;
             s.placed == t.pan.is_some()
-                && (t.mute || !s.asleep)
+                && (t.routing.shut || !s.asleep)
                 && (s.sends.1 == 0 || s.sends.1 == sends.len())
                 && self
                     .taps(s)
@@ -134,9 +136,11 @@ impl Mixer {
         for (place, pair) in strip.places.iter().zip(spread) {
             place.store(pack(pair), Relaxed);
         }
-        let silent = t.mute || !t.gain.is_finite() || !(-1.0..=1.0).contains(&t.balance);
-        let level = if silent {
+        let fine = t.gain.is_finite() && t.gain >= 0. && (-1.0..=1.0).contains(&t.balance);
+        let level = if t.routing.shut || strip.asleep || !fine {
             MUTED
+        } else if t.mute {
+            pack([QUIET, 0.])
         } else {
             pack([t.gain, t.balance])
         };
@@ -146,7 +150,7 @@ impl Mixer {
         }
         true
     }
-    /// Silences a strip until it is set again. Its pan and sends stay as they
+    /// Lets nothing out of a strip until it is set again. Its pan and sends stay as they
     /// were prepared.
     pub fn mute(&self, i: usize) {
         if let Some(strip) = self.0.get(i) {
@@ -197,11 +201,14 @@ impl Mixer {
         let [left, right] = strip.places.each_ref().map(|p| unpack(p.load(Relaxed)));
         let level = strip.level.load(Relaxed);
         if level == MUTED {
-            return [[0.; 2], [0.; 2], left, right];
+            return [[0.; 2], [0.; 2], left, right, [0.; 2]];
         }
         let [gain, balance] = unpack(level);
+        if gain == QUIET {
+            return [[0.; 2], [1., 0.], left, right, [0.; 2]];
+        }
         let pair = [gain * (1. - balance.max(0.)), gain * (1. + balance.min(0.))];
-        [pair, [1., gain], left, right]
+        [pair, [1., gain], left, right, [1.; 2]]
     }
 }
 

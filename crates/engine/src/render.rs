@@ -331,6 +331,7 @@ impl Session {
         }
         // The rendered lane is awake, the others sleep as they do in playback.
         doc.tracks[job.track].take = None;
+        doc.tracks[job.track].routing.shut = false;
         let asleep = takes::asleep(&doc.tracks);
         for (t, _) in doc.tracks.iter_mut().zip(asleep).filter(|(_, a)| *a) {
             t.inserts.clear();
@@ -350,6 +351,11 @@ impl Session {
         let buses = buses.map(|t| t.name.clone()).collect::<BTreeSet<_>>();
         for (i, t) in doc.tracks.iter_mut().enumerate() {
             t.take = None;
+            if t.routing.shut && i != job.track {
+                // Without its take it would be a track that is only muted.
+                t.clips.clear();
+                t.routing.sends.clear();
+            }
             if i == job.track {
                 t.inserts.truncate(job.inserts);
                 t.routing.output = None;
@@ -406,7 +412,12 @@ impl Session {
         let score = midi::Score::compile(self)?;
         let sources = self.feeding(job, false);
         let sources = sources.into_iter();
-        let heard = sources.filter(|&i| i == job.track || !self.tracks[i].mute);
+        let shut = takes::shut(&self.tracks);
+        let ahead = |t: &Track| t.routing.sends.iter().any(|s| s.pre_fader);
+        let heard = sources.filter(|&i| {
+            let track = &self.tracks[i];
+            i == job.track || !track.mute || !shut[i] && ahead(track)
+        });
         let spans = heard.flat_map(|i| self.clip_spans(i, &score, job.whole));
         let spans = spans.collect();
         let mut spans = neighbours(spans);

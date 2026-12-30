@@ -488,7 +488,7 @@ impl Studio {
             Ask::Source(choice) => self.choose_source(i, choice),
             Ask::MuteAll(mute) => {
                 self.mix_before.get_or_insert_with(|| doc.clone());
-                doc.tracks.iter_mut().for_each(|t| t.mute = mute);
+                doc.set_mutes(mute);
                 self.recovery.changed();
                 self.mix();
             }

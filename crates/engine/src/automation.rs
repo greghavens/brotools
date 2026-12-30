@@ -493,11 +493,11 @@ impl Path {
 }
 
 /// How a strip sounds right now. In this order: the fader pair with balance,
-/// the mute gate next to the plain fader, then the places of the left and the
-/// right input.
-pub(super) type Levels = [Frame; 4];
+/// what lets sends ahead of the fader through next to the plain fader, the places
+/// of the left and the right input, and the mute, which key inputs follow.
+pub(super) type Levels = [Frame; 5];
 /// The same on its way.
-pub(super) type Trims = [Trim; 4];
+pub(super) type Trims = [Trim; 5];
 /// The level of a send, and the places of the left and the right input.
 pub(super) type Drawn = [Frame; 3];
 

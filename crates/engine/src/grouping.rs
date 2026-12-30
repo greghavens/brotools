@@ -499,6 +499,7 @@ impl Session {
     pub fn set_mute(&mut self, track: usize, on: bool) -> Result<()> {
         self.tracks.get(track).ok_or("unknown track")?;
         let own = self.sides(track);
+        takes::remember(&mut self.tracks);
         for i in self.followers(track, Attribute::Mute) {
             let take = self.tracks[i].take;
             let other = take.is_some_and(|mine| {
@@ -513,7 +514,16 @@ impl Session {
                 self.tracks[i].mute = on;
             }
         }
+        takes::remember(&mut self.tracks);
         Ok(())
+    }
+    /// Mute every track, or open them with the take that each had.
+    pub fn set_mutes(&mut self, on: bool) {
+        takes::remember(&mut self.tracks);
+        let shut = takes::shut(&self.tracks);
+        for (track, shut) in self.tracks.iter_mut().zip(shut) {
+            track.mute = on || shut;
+        }
     }
     /// Bypass an insert, and what its group has in the same slot.
     pub fn set_bypass(&mut self, track: usize, slot: usize, on: bool) -> Result<()> {
@@ -683,6 +693,8 @@ impl Session {
                 .into());
             }
         }
+        // Mutes that come from there are written into the tracks below.
+        takes::remember(&mut self.tracks);
         let mut made = automation::Products::default();
         for (track, own) in self.tracks.iter_mut().zip(&own) {
             before.apply(track, own, &mut made)?;

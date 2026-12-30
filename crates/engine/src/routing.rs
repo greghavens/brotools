@@ -31,6 +31,18 @@ pub struct Routing {
     /// It is no track but this output of the session. Only set for playback.
     #[serde(skip)]
     pub(super) exit: Option<usize>,
+    /// A take lane that is not chosen, or a strip with something else heard in its
+    /// place. Nothing leaves it, while a track that is only muted still feeds its
+    /// sends ahead of the fader. Only set for playback.
+    #[serde(skip)]
+    pub(super) shut: bool,
+}
+impl Track {
+    /// For the live mixer: nothing leaves this strip, also not ahead of the fader,
+    /// as something else is heard in its place.
+    pub fn shut_off(&mut self) {
+        self.routing.shut = true;
+    }
 }
 impl Routing {
     pub fn direct(&self) -> bool {
@@ -959,8 +971,9 @@ impl Graph {
                 let strip = &buffers[i][..out.len()];
                 strip.iter().for_each(|x| louder(&mut before, *x));
             }
-            // `open` holds the mute gate and the fader without the balance.
-            let [post, open, left, right] =
+            // `open` holds the gate of sends ahead of the fader, and the fader
+            // without the balance. Keys have a gate of their own.
+            let [post, open, left, right, keyed] =
                 monitor.map_or_else(|| mixer.read(i).map(Trim::fixed), |m| m[i]);
             // Faders, automation and pan of a resting strip are constant.
             let noted = match &mut link {
@@ -969,7 +982,7 @@ impl Graph {
                 _ => None,
             };
             if let Some(to) = noted {
-                keys::tap(to, &buffers[i], open, offset);
+                keys::tap(to, &buffers[i], keyed, offset);
             }
             // Curves that others are taking the place of, with their faders.
             let curves = moving.curves;
@@ -984,7 +997,7 @@ impl Graph {
                     (&fade.curve, was, entry)
                 })
                 .filter(|p| p.2.at(0, late[i]) < 1.);
-            let still = [post, open, left, right];
+            let still = [post, open, left, right, keyed];
             let still = !still.iter().any(Trim::active) && past.is_none();
             let aligned = node.master.as_ref().is_none_or(Pad::is_empty)
                 && node
@@ -1130,6 +1143,7 @@ impl Graph {
                     let spot = edge.place(at).map(|live| edge.path.sample(live, share));
                     let own = spot.map(|spot| place(src, spot));
                     let [gate, fader] = open.at(at);
+                    let gate = edge.key.map_or(gate, |_| keyed.at(at)[0]);
                     let signal = if edge.pre {
                         own.unwrap_or(src).map(|x| x * gate)
                     } else {

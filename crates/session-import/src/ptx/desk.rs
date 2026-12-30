@@ -553,7 +553,8 @@ impl Desk<'_> {
         let main = strip.main.as_ref().ok_or("strip has no main output")?;
         track.balance = 0.;
         track.pan = pan(main);
-        track.mute = !strip.active || (main.mute && !main.mutes.moves());
+        track.props.inactive = !strip.active;
+        track.mute = main.mute && !main.mutes.moves();
         let (gain, drawn) = gains(main, clock, budget)?;
         track.gain = gain;
         track.gain_points = drawn.into();

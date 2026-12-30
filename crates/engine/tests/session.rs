@@ -792,8 +792,9 @@ fn nested_bus_sums_pre_and_post_sends_in_topological_order() -> Result<()> {
     p.seek(1);
     p.play();
     p.render(&mut out);
-    assert_eq!(out[0], [0.1875, 0.]);
-    assert_eq!(out[1], [-0.125, 0.]);
+    // Its send is ahead of the fader and goes on.
+    assert_eq!(out[0], [0.25, 0.0625]);
+    assert_eq!(out[1], [-0.1875, -0.0625]);
     Ok(())
 }
 
@@ -832,7 +833,7 @@ fn graph_rejects_feedback_collisions_and_invalid_sends_before_publish() -> Resul
 }
 
 #[test]
-fn pre_send_monitor_mute_ramp_crosses_tiles_and_loop_boundaries() -> Result<()> {
+fn send_ramps_cross_tiles_and_loop_boundaries_and_ignore_a_mute() -> Result<()> {
     use brotools_engine::{Send, Track};
     let (_dir, path, mut doc) = fixture()?;
     doc.tracks.truncate(1);
@@ -852,6 +853,20 @@ fn pre_send_monitor_mute_ramp_crosses_tiles_and_loop_boundaries() -> Result<()> 
     doc.tracks[0].mute = true;
     p.mixer().set(0, &doc.tracks[0]);
     let mut out = [[0.; 2]; 600];
+    p.render(&mut out);
+    // Ahead of the fader the mute changes nothing.
+    assert!(out.iter().all(|x| *x == [0.5; 2]));
+    // Not so if something else is heard in place of the track.
+    let mut other = doc.prepare(&path)?;
+    let mut off = doc.tracks[0].clone();
+    off.shut_off();
+    assert!(other.mixer().set(0, &off));
+    other.play();
+    let mut none = [[1.; 2]; 600];
+    other.render(&mut none);
+    assert!(none.iter().all(|x| *x == [0.; 2]));
+    doc.tracks[0].routing.sends[0].gain = 0.;
+    assert!(p.mixer().set(0, &doc.tracks[0]));
     p.render(&mut out);
     for (i, frame) in out.iter().enumerate() {
         let x = 0.5 * (1. - (i + 1).min(240) as f32 / 240.);
@@ -2239,10 +2254,10 @@ fn many_take_lanes_cost_no_plugins_until_one_is_chosen() -> Result<()> {
     let live = player.controls();
     assert!(live[0][0].is_some() && live[1].len() == 1 && live[1][0].is_none());
     // Hearing one takes a new preparation. A lane without inserts needs none.
-    let mut heard = doc.tracks[1].clone();
-    assert!(player.mixer().set(1, &heard));
-    heard.mute = false;
-    assert!(!player.mixer().set(1, &heard));
+    assert!(player.mixer().set(1, &doc.heard()?.tracks[1]));
+    let mut open = doc.clone();
+    open.tracks[1].mute = false;
+    assert!(!player.mixer().set(1, &open.heard()?.tracks[1]));
     let mut plain = dry;
     plain.add_takes(&passes[..1])?;
     let player = plain.prepare(&path)?;
