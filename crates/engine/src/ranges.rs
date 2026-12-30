@@ -306,14 +306,7 @@ mod tests {
             let wanted = wanted.map(|(at, frames)| (at, 1_000 + at, frames));
             assert_eq!(spans(track), wanted);
         }
-        // Group numbers may differ, but not which clips are in one.
-        let together = |doc: &Session| {
-            let clips = doc.tracks[..2].iter().flat_map(|t| &t.clips);
-            let ids = clips.map(|c| c.props.groups[0].id).collect::<Vec<_>>();
-            let first = |id| ids.iter().position(|i| *i == id);
-            ids.iter().map(|id| first(*id)).collect::<Vec<_>>()
-        };
-        assert_eq!(together(&doc), together(&single));
+        assert_eq!(grouping(&doc), grouping(&single));
         // Nothing changes at the ends of clips, or with one of them locked.
         let mut again = doc.clone();
         assert!(!again.separate_at(&cuts).unwrap());
@@ -323,6 +316,56 @@ mod tests {
         let was = locked.clone();
         assert!(locked.separate_at(&cuts).is_err());
         assert_eq!(locked, was);
+    }
+    /// For each clip, where its groups play and which others are in them. The
+    /// numbers themselves may differ.
+    type Grouping = Vec<(u64, Vec<(Range<u64>, usize)>)>;
+    fn grouping(doc: &Session) -> Grouping {
+        let clips = doc.tracks.iter().flat_map(|t| &t.clips).collect::<Vec<_>>();
+        let first = |key| clips.iter().position(|c| c.group_keys().any(|k| k == key));
+        let of = |c: &&Clip| {
+            let keys = c.group_keys().collect::<Vec<_>>();
+            let own = keys.into_iter().enumerate();
+            let own = own.map(|(n, k)| (c.level(n), first(k).unwrap()));
+            (c.start, own.collect())
+        };
+        clips.iter().map(of).collect()
+    }
+    #[test]
+    fn groups_part_by_all_the_cuts_of_each_track() {
+        // Two tracks of their own in one group, each also in one of its own.
+        let mut doc = session();
+        doc.tracks.iter_mut().for_each(|t| t.take = None);
+        let both = BTreeSet::from([0, 1]);
+        doc.group_clips(&both, 0..200, None).unwrap();
+        for (a, b, tails) in [
+            (vec![30, 60], vec![60], false),
+            (vec![60], vec![30, 60], false),
+            (vec![30, 60], vec![30, 60], true),
+        ] {
+            let cuts = [(0, a), (1, b)].map(|(t, all)| (t, BTreeSet::from_iter(all)));
+            let cuts = BTreeMap::from(cuts);
+            let mut fast = doc.clone();
+            assert!(fast.separate_at(&cuts).unwrap());
+            // One by one, with the same numbers for the same cuts.
+            let mut slow = doc.clone();
+            let mut numbers = Numbers::new(&slow);
+            for (&t, all) in &cuts {
+                for &at in all {
+                    cut(&mut slow.tracks[t].clips, at, true, &mut numbers).unwrap();
+                }
+            }
+            assert_eq!(grouping(&fast), grouping(&slow));
+            let last = |t: usize| fast.tracks[t].clips.last().unwrap().group_keys().next();
+            assert_eq!(last(0) == last(1), tails);
+        }
+        // A lock without a group holds as well.
+        let mut doc = session();
+        doc.tracks[0].clips[1].props.lock.edit = true;
+        let was = doc.clone();
+        let cuts = BTreeMap::from([(0, BTreeSet::from([50, 170]))]);
+        assert!(doc.separate_at(&cuts).is_err());
+        assert_eq!(doc, was);
     }
     #[test]
     fn cuts_at_transients_keep_to_the_clip_the_range_and_the_limit() {
