@@ -1,6 +1,7 @@
 //! Clips, fades, notes and markers.
 use super::{
     Counts, auxiliary, list,
+    mixer::curve,
     source::{Clip, MUSICAL, ORIGIN, QUARTER, Source},
     total, whole,
 };
@@ -50,7 +51,7 @@ pub fn audio(
     counts: &mut Counts,
 ) {
     let clips = s.rows(0x262a, 0x2629);
-    let clips = clips.into_iter().map(|r| s.clip(r)).collect::<Vec<_>>();
+    let clips = clips.into_iter().map(|r| s.sound(r)).collect::<Vec<_>>();
     let fades = s.rows(0x2630, 0x262f).into_iter().map(|(a, _)| {
         let widths = s.d[a + 5];
         let (lo, hi) = (usize::from(widths & 15), usize::from(widths >> 4));
@@ -121,7 +122,21 @@ pub fn audio(
                 edits.push([head, tail]);
                 assert!(rounds_to(*place, whole(&c["start"]) + head), "placement");
                 assert_eq!(c["muted"] == true, *muted);
-                assert_eq!(c["gain"], 1.);
+                // At both ends, on every point and on the way.
+                let line = list(&c["props"], "line");
+                let (first, end) = (whole(&c["offset"]), whole(&c["frames"]));
+                let points = clip.gain.iter().flat_map(|p| [p.0 - 1, p.0, p.0 + 1]);
+                let way = (0..=64).map(|n| first + (end - 1) * n / 64);
+                for at in points.chain(way) {
+                    let drawn = curve(line, "gain", at as f64).unwrap_or(1.);
+                    let level = c["gain"].as_f64().unwrap() * drawn;
+                    assert!(
+                        (level / clip.level(at)).log10().abs() * 20. < 0.05,
+                        "clip gain"
+                    );
+                }
+                *counts.entry("clip gains").or_default() += usize::from(!clip.gain.is_empty());
+                *counts.entry("gain lines").or_default() += usize::from(!line.is_empty());
                 let file = c["media"].as_str().unwrap();
                 let known = media.entry(clip.media).or_insert_with(|| file.into());
                 assert_eq!(known, file, "media identity");
