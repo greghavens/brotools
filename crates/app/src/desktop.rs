@@ -1073,7 +1073,8 @@ impl Studio {
         if self.end == 0 {
             return Ok(());
         }
-        if self.cursor >= self.end {
+        let over = self.cursor >= self.end;
+        if over {
             // Nothing is left of what was paused.
             self.cursor = 0;
             (self.part, self.began) = (None, self.began.map(|_| 0));
@@ -1084,8 +1085,9 @@ impl Studio {
         p.set_loop(looped.clone())?;
         let [before, after] = self.rolls.active();
         // A selection plays alone, unless the cursor was moved away. A pause
-        // that nothing has moved knows whether it was in one.
-        let fresh = !halted || moved;
+        // that nothing has moved knows whether it was in one, and one at the
+        // end of the session was moved away from any.
+        let fresh = !halted || moved && !over;
         let part = self.loopable().filter(|_| looped.is_none() && fresh);
         let part = part.filter(|r| r.start == self.cursor);
         let part = part.map(|r| r.start..r.end.saturating_add(after));
@@ -1472,12 +1474,8 @@ impl Studio {
                     self.cursor = to;
                     return self.play_on();
                 }
-                // From its start a selection plays alone, with its pre-roll.
-                let alone = self.loopable().filter(|_| self.cycle.active().is_none());
-                let alone = alone.is_some_and(|r| r.start == self.cursor);
-                if self.paused && (part || alone || self.prepared != self.setup()) {
-                    // This stream still folds positions into its old loop, or
-                    // was not made for that.
+                if self.paused {
+                    // What plays from there is settled once it goes on.
                     self.release("Paused");
                 }
                 if self.playback.is_some() {
@@ -1884,8 +1882,15 @@ impl Studio {
         other.extend((0..strips).filter(|&i| live.is_some_and(|l| l.punched(i))));
         self.meters.listen(mixer, strips, &other);
         self.hear_load();
+        // Once it is over the cursor is where it ended.
+        let done = |p: &Playback| p.ctrl.done.load(Acquire);
+        let over = self.playback.as_ref().is_some_and(done);
         if let Some(p) = &self.playback {
             self.cursor = p.ctrl.cursor();
+            #[cfg(test)]
+            if let Some(meddle) = crate::LOOKED.take() {
+                meddle();
+            }
             // It can be over already, and all of it counts.
             self.ride();
         } else {
@@ -1902,7 +1907,7 @@ impl Studio {
                 } else {
                     self.end_playback(told);
                 }
-            } else if p.ctrl.done.load(Relaxed) {
+            } else if over {
                 let reason = if p.ctrl.requested_seek().is_some() {
                     "Stopped at seek target"
                 } else if self.part.is_some() {
