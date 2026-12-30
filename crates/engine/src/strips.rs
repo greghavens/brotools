@@ -40,6 +40,7 @@ pub struct Strips {
     /// the one of these strips.
     since: Since,
     shapes: Arc<Vec<Shape>>,
+    names: Arc<[String]>,
     plan: Option<Plan>,
     /// Nothing gets out of these for as long as `wait` lasts.
     shut: Vec<bool>,
@@ -57,13 +58,24 @@ pub struct Handle {
     pub cuts: Cuts,
     since: Since,
     shapes: Arc<Vec<Shape>>,
+    names: Arc<[String]>,
     hands: Arc<[usize]>,
+}
+impl Handle {
+    /// The first set that messages for this track may be from, if that is not
+    /// the one of these strips. It went on ever since.
+    pub fn since(&self, track: usize) -> Option<u64> {
+        self.since.get(track).copied().flatten()
+    }
 }
 /// How strips go on from others, worked out ahead of the callback.
 struct Plan {
     /// The set of those others.
     set: u64,
     steps: Vec<Step>,
+    /// Lines from strips that do not stay to the key inputs of some that do, as
+    /// strip and line, here and there.
+    keys: Vec<[(usize, usize); 2]>,
     /// What goes on without a gap.
     stays: Vec<bool>,
     /// Whether anything that was heard does not, so it has to fade first.
@@ -210,6 +222,7 @@ impl Session {
             now: 0,
             since: vec![None; self.tracks.len()].into(),
             shapes: shapes.unwrap_or_default().into(),
+            names: self.tracks.iter().map(|t| t.name.clone()).collect(),
             plan: None,
             shut: vec![false; self.tracks.len()],
             wait: 0,
@@ -250,6 +263,7 @@ impl Strips {
             cuts: self.cuts(),
             since: self.since.clone(),
             shapes: self.shapes.clone(),
+            names: self.names.clone(),
             hands: self.hands.iter().map(|h| h.track).collect(),
         }
     }
@@ -277,7 +291,11 @@ impl Strips {
         }
         let step = |&i: &usize| Step {
             strip: i,
-            lines: shapes[i].lines(&was[i], |i| kept.contains(&i)),
+            lines: shapes[i].lines(
+                &was[i],
+                |i| kept.contains(&i),
+                |i| self.names[i] != old.names[i],
+            ),
             hands: match hand(i) {
                 (Some(own), Some(its)) => Some((own, its)),
                 _ => None,
@@ -288,10 +306,18 @@ impl Strips {
         for step in steps.iter().filter(|s| s.lines.is_some()) {
             stays[step.strip] = true;
         }
+        let from = |i: usize| {
+            let its = old.names.iter().position(|n| *n == self.names[i])?;
+            let keys = shapes[i].keys(&was[its], |t| stays[t]);
+            Some(keys.into_iter().map(move |(a, b)| [(i, a), (its, b)]))
+        };
+        let left = (0..count).filter(|&i| !stays[i]);
+        let keys = left.filter_map(from).flatten().collect();
         let parts = was.iter().zip(&stays).any(|(s, stays)| s.reached && !stays);
         self.plan = Some(Plan {
             set,
             steps,
+            keys,
             stays,
             parts,
         });
@@ -314,11 +340,6 @@ impl Strips {
     /// Whether these go on from the strips of that set.
     pub fn follows(&self, set: u64) -> bool {
         self.plan.as_ref().is_some_and(|p| p.set == set)
-    }
-    /// Whether this track goes on here from the strips before. Messages for it
-    /// need not wait until those have made way.
-    pub fn goes_on(&self, track: usize) -> bool {
-        self.since.get(track).is_some_and(Option::is_some)
     }
     /// Whether messages for this track that were sent to strips of the `item`
     /// set are for these, which are of the `own` set.
@@ -363,6 +384,9 @@ impl Strips {
             if let Some((own, its)) = step.hands {
                 std::mem::swap(&mut self.hands[own], &mut old.hands[its]);
             }
+        }
+        for lines in &plan.keys {
+            graph.trade_key(before, *lines);
         }
         for (i, stays) in plan.stays.iter().enumerate() {
             trims[i] = match stays {
