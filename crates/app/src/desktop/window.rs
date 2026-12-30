@@ -38,6 +38,7 @@ pub(super) fn show(
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(LIST))
             .show(ctx, |ui| add(ui));
+        keypad::claim(ctx);
         // Letters typed into a field are not commands.
         let typing = ctx.wants_keyboard_input();
         ctx.input_mut(|i| {
