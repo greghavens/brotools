@@ -950,6 +950,9 @@ impl Graph {
     pub fn load(&mut self, strip: usize, files: impl Iterator<Item = Option<Arc<Vec<Frame>>>>) {
         self.racks[strip].load(files);
     }
+    pub fn stand(&mut self, frame: u64) {
+        self.racks.iter_mut().for_each(|r| r.stand(frame));
+    }
     /// Seconds of sound after the last source, limited for endless settings.
     pub fn tail(&mut self) -> f64 {
         self.reach.fill(0.);
