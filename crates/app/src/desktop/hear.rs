@@ -515,7 +515,8 @@ impl Studio {
     pub(super) fn add_keys(&mut self, played: &Session, player: &mut Player) {
         let Some(doc) = &self.doc else { return };
         // Any of them can be armed while it plays.
-        let live = all(doc).iter().map(|l| l.track).collect();
+        let plays = (0..doc.tracks.len()).filter(|&i| arm::playable(doc, i));
+        let live = all(doc).iter().map(|l| l.track).chain(plays).collect();
         let sources = doc.key_sources(&live);
         let (path, pool) = (&self.path, &mut self.pool);
         if let Err(e) = played.add_keys(player, path, pool, &sources, overdub::CHUNK) {
