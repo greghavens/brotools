@@ -404,11 +404,16 @@ fn the_latest_text_counts_when_two_windows_write_one_value() {
         modifiers,
     };
     let has = |shown: &[(String, Pos2)], text| shown.iter().any(|w| w.0 == text);
-    for (text, starts) in [("half", PLAYED), ("100", [0, 240, 480, 720])] {
+    for (old, text, starts) in [
+        ("soft", "half", PLAYED),
+        ("soft", "100", [0, 240, 480, 720]),
+        ("soft", "60", [12, 252, 492, 732]),
+        ("30", "100", [0, 240, 480, 720]),
+    ] {
         let mut desk = Desk::new();
         let field = page(&mut desk);
         desk.other = true;
-        desk.write(STRONG, "soft");
+        desk.write(STRONG, old);
         desk.other = false;
         for events in [vec![Event::PointerMoved(field)], vec![]] {
             desk.frame(events);
@@ -428,10 +433,68 @@ fn the_latest_text_counts_when_two_windows_write_one_value() {
         there(&mut desk);
         let shown = [desk.frame(vec![]), there(&mut desk)];
         assert_eq!(desk.starts(), starts, "{text}");
+        assert!(!has(&shown[0], old) && !has(&shown[1], old), "{shown:?}");
         if text == "half" {
             assert!(has(&shown[0], text) && has(&shown[1], text), "{shown:?}");
-            assert!(!has(&shown[0], "soft") && !has(&shown[1], "soft"));
+            continue;
         }
+        assert!(has(&shown[1], text), "{shown:?}");
+        // Leaving the older field does not bring its text back.
+        desk.other = true;
+        desk.click(SWUNG);
+        desk.other = false;
+        assert_eq!(desk.settings().strength, (true, text.parse().unwrap()));
+        assert!(!desk.blocked());
+    }
+    // And the other way round, from the page to a toolbar.
+    for (old, text) in [("soft", "100"), ("soft", "60"), ("30", "100")] {
+        let mut desk = Desk::new();
+        let field = page(&mut desk);
+        desk.write(field, old);
+        desk.other = true;
+        desk.write(STRONG, text);
+        desk.other = false;
+        let shown = desk.frame(vec![]);
+        assert!(!has(&shown, old), "{old} {text} {shown:?}");
+        desk.click(SWUNG);
+        assert_eq!(desk.settings().strength, (true, text.parse().unwrap()));
+        assert!(!desk.blocked(), "{old} {text}");
+    }
+    // A value that is dragged replaces a text as well.
+    for on_page in [true, false] {
+        let mut desk = Desk::new();
+        let field = page(&mut desk);
+        let (first, then) = if on_page {
+            (field, STRONG)
+        } else {
+            (STRONG, field)
+        };
+        desk.other = !on_page;
+        desk.write(first, "soft");
+        // Both are drawn in turn.
+        let mut turn = |events| {
+            desk.other = on_page;
+            desk.frame(events);
+            desk.other = !on_page;
+            desk.frame(vec![]);
+            desk.other = false;
+        };
+        let press = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        turn(vec![Event::PointerMoved(then)]);
+        turn(vec![press(then, true)]);
+        for by in [10., 20.] {
+            turn(vec![Event::PointerMoved(then + vec2(by, 0.))]);
+        }
+        turn(vec![press(then + vec2(20., 0.), false)]);
+        let shown = [desk.frame(vec![]), there(&mut desk)];
+        assert!(!shown.iter().any(|s| has(s, "soft")), "{on_page} {shown:?}");
+        assert_ne!(desk.settings().strength.1, 60);
+        assert!(!desk.blocked(), "{on_page}");
     }
     // A field that is only left has written nothing.
     let mut desk = Desk::new();
