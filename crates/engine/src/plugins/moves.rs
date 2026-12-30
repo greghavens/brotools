@@ -9,7 +9,7 @@ use crate::{
     Track,
     automation::{Curve, Points, valid},
 };
-use std::borrow::Cow;
+use std::{borrow::Cow, ops::RangeInclusive};
 
 /// Moves the bypass like a control. All above the middle is bypassed.
 pub const BYPASS: &str = "bypass";
@@ -90,7 +90,21 @@ impl Insert {
         own.moves.clear();
         Cow::Owned(own)
     }
-    pub(super) fn validate_moves(&self, spec: &Spec, track: &str) -> Result<()> {
+    /// Takes the points of its switches and of the bypass from here.
+    pub(crate) fn keep_switches(&mut self, from: &Self) {
+        let glides = |id: &str| {
+            let mut all = spec(&self.plugin).into_iter().flat_map(|s| s.params);
+            all.any(|p| p.id == id && p.choices.is_empty())
+        };
+        let switches = from.moves.iter().filter(|m| !glides(m.0));
+        let switches = switches.map(|(id, p)| (id.clone(), p.clone()));
+        self.moves.extend(switches.collect::<Vec<_>>());
+    }
+    /// Checks the points alone. What this version does not know stays as it is.
+    pub(crate) fn check_moves(&self, track: &str) -> Result<()> {
+        spec(&self.plugin).map_or(Ok(()), |spec| self.validate_moves(spec, track))
+    }
+    fn validate_moves(&self, spec: &Spec, track: &str) -> Result<()> {
         for (id, points) in &self.moves {
             let known = spec.params.iter().any(|p| p.id == id && p.moves());
             // Notes are changed before playback, where nothing can move.
@@ -132,8 +146,6 @@ struct Line {
     /// The place of a control among the others, or none for the bypass.
     place: Option<usize>,
     points: Points,
-    /// Whether it is ever above the middle.
-    opens: bool,
     /// It goes by its setting instead, for now.
     held: bool,
 }
@@ -145,7 +157,6 @@ impl Lines {
             (place.is_some() || id == BYPASS).then(|| Line {
                 place,
                 points: points.clone(),
-                opens: points.iter().any(|p| p.gain > 0.5),
                 held: false,
             })
         };
@@ -170,10 +181,15 @@ impl Lines {
     pub fn has(&self, place: Option<usize>) -> bool {
         self.0.iter().any(|l| !l.held && l.place == place)
     }
-    /// Whether it is ever above the middle.
-    pub fn opens(&self, place: usize) -> bool {
-        let mut own = self.0.iter();
-        own.any(|l| !l.held && l.place == Some(place) && l.opens)
+    /// The least and the most a control has in this span, or the bypass without
+    /// one, if it moves. Goes through all its points.
+    pub fn reach(&self, place: Option<usize>, span: &RangeInclusive<u64>) -> Option<[f32; 2]> {
+        let line = self.0.iter().find(|l| l.place == place)?;
+        let ends = [*span.start(), *span.end()];
+        let ends = ends.map(|f| Curve::new(&line.points, f).sample());
+        let inside = line.points.iter().filter(|p| span.contains(&p.frame));
+        let all = inside.map(|p| p.gain).chain(ends);
+        Some(all.fold([1., 0.], |[a, b], x| [f32::min(a, x), f32::max(b, x)]))
     }
     /// Where all of them are at this frame.
     pub fn read(&self, frame: u64, params: &[Param], want: &mut [f32], on: &mut bool) {
