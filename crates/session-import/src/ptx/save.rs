@@ -815,7 +815,7 @@ pub(super) fn settle(
         }
         // They can sound the same without the gain that the file has for them.
         if not("clips") {
-            track.clips = stored.clips;
+            (track.clips, track.take) = (stored.clips, stored.take);
         }
     }
 }
@@ -963,6 +963,12 @@ fn align(a: &Track, b: &mut Track, was: Option<&Track>) {
         b.clips.clone_from(&a.clips);
         for (clip, own) in b.clips.iter_mut().zip(kept) {
             (clip.props.color, clip.props.moved) = own;
+        }
+        // Opening links the sides of a track by where their clips are, so an edit of
+        // clips can end or make a link. That is a loss only if the user changed it.
+        let alone = was.is_some_and(|w| w.take == a.take);
+        if alone && (a.take.is_none() || b.take.is_none()) {
+            b.take = a.take;
         }
     }
     if let (Some(x), Some(y)) = (&a.midi, &mut b.midi) {
