@@ -610,16 +610,31 @@ fn a_refused_clip_takes_back_nothing_that_was_saved() {
 }
 
 #[test]
-fn a_stereo_clip_that_shares_one_side_is_not_the_same() {
-    // Two clips on Wide have one recording in common, on either side.
+fn a_track_that_shares_one_channel_is_not_the_same() {
+    // Two clips on Wide have one recording in common. The channels can open as
+    // one track, or apart: with another offset, other ends, or a third channel.
     let files = [("A.wav", 90_000), ("B.wav", 80_000), ("C.wav", 70_000)];
-    for (side, gain) in [(0, 0), (1, 0), (0, NONE)] {
+    let ways: [((u32, u32), usize); 4] = [
+        (PART, 2),
+        ((PART.0 + 1, PART.1), 2),
+        ((PART.0, PART.1 - 9), 2),
+        (PART, 3),
+    ];
+    for ((part, width), (side, gain)) in ways
+        .into_iter()
+        .flat_map(|w| [(0, 0), (1, 0), (0, NONE)].map(|c| (w, c)))
+    {
+        let whole = part == PART && width == 2;
         let mut all = sample();
         all[0] = media(&files.map(|(name, frames)| (name, 1, frames.into())));
         // In order: A, B, A again with the gain, C, and one on a track of its own.
         let uses = [(0, NONE), (1, NONE), (0, gain), (2, NONE), (1, NONE)];
         let rows = uses.map(|(file, gain): (u32, u32)| {
-            let mut row = row("c", PART, gain, &[0; 2]);
+            // With other ends the sides must not line up after the paste either:
+            // they would be linked then, and count as changed.
+            let odd = file == 2 || file == 1 && part.1 != PART.1;
+            let part = if odd { part } else { PART };
+            let mut row = row("c", part, gain, &[0; 2]);
             // The recording is the first of 48 last bytes.
             let at = row.len() - 48;
             row[at..at + 4].copy_from_slice(&file.to_le_bytes());
@@ -629,25 +644,33 @@ fn a_stereo_clip_that_shares_one_side_is_not_the_same() {
         all[2] = list(0x2630, &[]);
         let common = [At(0, 0, PLAIN), At(2, 100_000, PLAIN)];
         let other = [At(1, 0, PLAIN), At(3, 100_000, PLAIN)];
-        let sides = if side == 0 {
-            [&common, &other]
-        } else {
-            [&other, &common]
-        };
-        let [left, right] = sides.map(|s| playlist(0x1052, 0x1050, "", s));
-        let own = playlist(0x1052, 0x1050, "", &[At(4, 0, PLAIN)]);
-        all[3] = list(0x1054, &[left, right, own]);
-        all[4] = list(0x1015, &[track("Wide", &[0, 1]), track("Own", &[2])]);
+        let mut lists = vec![&other[..]; width];
+        lists[side] = &common;
+        let mut lists = lists
+            .iter()
+            .map(|s| playlist(0x1052, 0x1050, "", s))
+            .collect::<Vec<_>>();
+        lists.push(playlist(0x1052, 0x1050, "", &[At(4, 0, PLAIN)]));
+        all[3] = list(0x1054, &lists);
+        let channels = [0, 1, 2];
+        let own = track("Own", &[width as u16]);
+        all[4] = list(0x1015, &[track("Wide", &channels[..width]), own]);
         all.insert(1, list(0x2637, &[level(0, 3.)]));
         let mut song = Song::with(&all, &files.map(|(name, frames)| (name, 1, frames)));
-        let clips = &mut song.track("Wide").clips;
-        assert!(clips.len() == 2 && clips.iter().all(|c| c.right.is_some()));
-        clips[1] = Clip {
-            start: clips[1].start,
-            ..clips[0].clone()
+        let sides = match width {
+            2 => vec!["Wide · L", "Wide · R"],
+            _ => vec!["Wide · 1", "Wide · 2", "Wide · 3"],
         };
-        let sides = ["Wide · L: clips", "Wide · R: clips"];
-        let want = if gain == NONE { &[][..] } else { &sides };
+        for name in if whole { &["Wide"][..] } else { &sides } {
+            let clips = &mut song.track(name).clips;
+            assert!(clips.len() == 2 && clips.iter().all(|c| c.right.is_some() == whole));
+            clips[1] = Clip {
+                start: clips[1].start,
+                ..clips[0].clone()
+            };
+        }
+        let want = sides.iter().map(|s| format!("{s}: clips"));
+        let want = want.filter(|_| gain != NONE).collect::<Vec<_>>();
         let save = |song: &Song| {
             let (saved, mut lost) = song.save();
             lost.sort();
@@ -655,21 +678,81 @@ fn a_stereo_clip_that_shares_one_side_is_not_the_same() {
             saved
         };
         save(&song);
-        // Neither side is written with another edit, nor after a save.
+        // A mark on one channel alone also shows that the clip was replaced.
+        if !whole {
+            let mut song = Song::with(&all, &files.map(|(name, frames)| (name, 1, frames)));
+            let other = sides[usize::from(side == 0)];
+            song.track(other).clips[1].props.color = Some([4, 5, 6]);
+            let line = format!("{other}: clip gain of colored or quantized clips");
+            assert_eq!(song.save().1.contains(&line), gain != NONE);
+        }
+        // No channel is written with another edit, nor after a save.
         let mut last_saved = song.raw.clone();
         for start in [50_000, 60_000] {
             song.track("Own").clips[0].start = start;
             let saved = save(&song);
             assert_eq!(named(&saved, side), [NONE, gain]);
             let doc = Document::decode(&saved).unwrap();
-            let last = |list: usize| doc.playlists[list].events.last().unwrap();
-            let file = doc.clips[last(1 - side).index].media;
-            assert_eq!(file, if gain == NONE { 1 } else { 2 });
+            for list in (0..width).filter(|l| *l != side) {
+                let last = doc.playlists[list].events.last().unwrap();
+                let file = doc.clips[last.index].media;
+                assert_eq!(file, if gain == NONE { 1 } else { 2 });
+            }
             assert_ne!(saved, last_saved);
             last_saved = saved;
             song.replace();
         }
     }
+}
+
+#[test]
+fn channels_can_be_edited_where_no_gain_plays() {
+    // The sides stay apart, since one starts later in its recording.
+    let mut all = sample();
+    let files = [("A.wav", 90_000), ("B.wav", 80_000)];
+    all[0] = media(&files.map(|(name, frames)| (name, 1, frames.into())));
+    let late = (PART.0 + 1, PART.1);
+    let mut rows = [
+        row("a", PART, 0, &[0; 2]),
+        row("b", PART, NONE, &[0; 2]),
+        row("c", late, NONE, &[0; 2]),
+    ];
+    for row in &mut rows[1..] {
+        let at = row.len() - 48;
+        row[at] = 1;
+    }
+    all[1] = list(0x262a, &rows);
+    all[2] = list(0x2630, &[]);
+    let lists = [[0, 1], [2, 2]].map(|[one, two]| {
+        let events = [At(one, 0, PLAIN), At(two, 100_000, PLAIN)];
+        playlist(0x1052, 0x1050, "", &events)
+    });
+    all[3] = list(0x1054, &lists);
+    all[4] = list(0x1015, &[track("Wide", &[0, 1])]);
+    all.insert(1, list(0x2637, &[level(0, 3.)]));
+    let mut song = Song::with(&all, &files.map(|(name, frames)| (name, 1, frames)));
+    for name in ["Wide · L", "Wide · R"] {
+        song.track(name).clips[1].start = 120_000;
+    }
+    let (saved, lost) = song.save();
+    assert_eq!(lost, Vec::<String>::new());
+    assert!(saved != song.raw);
+    assert_eq!(named(&saved, 0), [0, NONE]);
+    song.track("Wide · R").clips[1].props.color = Some([4, 5, 6]);
+    assert_eq!(song.save().1, ["Wide · R: clip colors"]);
+}
+
+#[test]
+fn time_with_a_gain_is_joined() {
+    let at = |start, frames| Clip {
+        start,
+        frames,
+        ..piece("A.wav", 0, 0, 1)
+    };
+    // The second one ends within the first, and the third only touches it.
+    let clips = [at(900, 50), at(100, 100), at(120, 10), at(0, 100)];
+    let spans = super::super::gain::spans(clips.iter());
+    assert_eq!(spans, [(0, 100), (100, 200), (900, 950)]);
 }
 
 #[test]
