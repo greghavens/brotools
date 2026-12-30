@@ -1878,6 +1878,69 @@ fn a_stop_ends_where_the_output_has_heard_of_it() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_stop_that_the_output_never_answers_ends_where_it_got() -> Result<()> {
+    for how in [Action::Play, Action::Stop] {
+        for late in [false, true] {
+            for lost in [false, true] {
+                let mut room = Room::new()?;
+                rolled(&mut room, 9000..14_000, [0; 2]);
+                room.studio.preferences.follows = true;
+                room.play()?;
+                room.step(4);
+                let ctrl = room.studio.playback.as_ref().unwrap().ctrl.clone();
+                let unplug = room.studio.ears.out.as_ref().unwrap().1.plug();
+                room.play_into_look(if lost { 3 } else { 60 });
+                let blocks = LOOKED.take().unwrap();
+                let end = move || {
+                    blocks();
+                    if lost {
+                        unplug();
+                    }
+                };
+                let seen = ctrl.cursor();
+                if late {
+                    // After it was asked to stop, but before it hears of that.
+                    room.studio.run(how.clone())?;
+                    ask(&ctrl, false);
+                    end();
+                } else {
+                    LOOKED.set(Some(Box::new(end)));
+                    room.studio.run(how.clone())?;
+                }
+                room.studio.poll_playback(&room.ctx);
+                let at = room.studio.cursor;
+                assert!(at > seen && at == ctrl.cursor(), "{late} {lost} {at}");
+                assert!(lost || at == 14_000);
+                assert!(room.studio.landing.is_none());
+            }
+        }
+    }
+    Ok(())
+}
+#[test]
+fn a_block_that_plays_into_a_pause_takes_the_insertion_point_along() -> Result<()> {
+    let mut room = Room::new()?;
+    room.studio.cycle.recall(Some(20_000..30_000));
+    room.studio.span = Some(tools::Span::over(1..=1, &(20_000..20_000)));
+    room.studio.run(Action::Seek(20_000))?;
+    room.play()?;
+    while room.studio.cursor + (BLOCK as u64) < 30_000 {
+        room.step(1);
+        room.studio.poll_playback(&room.ctx);
+    }
+    let ctrl = room.studio.playback.as_ref().unwrap().ctrl.clone();
+    room.studio.run(Action::Pause)?;
+    // It hears of the pause one block later.
+    ctrl.command.store(0, SeqCst);
+    room.stall(1);
+    ctrl.command.store(PAUSE, SeqCst);
+    room.step(2);
+    let at = room.studio.cursor;
+    assert!(room.studio.paused && at < 21_000, "{at}");
+    assert_eq!(room.studio.span.as_ref().unwrap().range(), at..at);
+    Ok(())
+}
+#[test]
 fn a_late_answer_to_a_stop_moves_nothing_done_since() -> Result<()> {
     type Act = fn(&mut Studio) -> Result<()>;
     let range = |s: &mut Studio| s.mark(tools::Span::over(1..=1, &(7000..9000)));
