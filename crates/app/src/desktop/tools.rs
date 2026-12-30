@@ -567,6 +567,7 @@ pub(super) mod tests {
             };
             let studio = &mut self.studio;
             self.ctx.run(input, |ctx| {
+                studio.heed_escape(ctx);
                 // As the window does, with one dialog at a time.
                 if studio.dialog.is_some() {
                     studio.dialog_window(ctx);
@@ -585,7 +586,10 @@ pub(super) mod tests {
                 }
                 let frame = egui::Frame::NONE;
                 let panel = egui::CentralPanel::default().frame(frame);
-                panel.show(ctx, |ui| studio.timeline(ui));
+                panel.show(ctx, |ui| match studio.view {
+                    mix::View::Edit => studio.timeline(ui),
+                    mix::View::Mix => studio.mix_window(ui),
+                });
             })
         }
         /// Where a moment of a track is, `down` being a part of its height.
@@ -1076,6 +1080,104 @@ pub(super) mod tests {
         );
         window.studio.run(Action::Undo(false))?;
         assert_eq!(pan(&window), places[0]);
+        Ok(())
+    }
+    /// A window with a send on the first track, its menu open, and the place on
+    /// its level where this part of the way is.
+    fn send_menu() -> Result<(Window, impl Fn(f32) -> Pos2)> {
+        let mut window = Window::new()?;
+        window.studio.rewire(mix::Wire::Bus(0))?;
+        window.frame(vec![]);
+        let cell = pos2(142. + 75. + 30., tracks::Show::default().rulers() + 10.);
+        window.hit(cell, egui::PointerButton::Primary);
+        let gain = level(&window);
+        let written = format!("{} dB", mix::written(gain));
+        let right = window.word(&written).ok_or("no level")?;
+        let style = window.ctx.style();
+        let wide = style.spacing.slider_width;
+        let left = right.x - style.spacing.item_spacing.x - wide;
+        let y = right.y + 6.;
+        Ok((window, move |part| pos2(left + part * wide, y)))
+    }
+    fn level(window: &Window) -> f32 {
+        let doc = window.studio.doc.as_ref().unwrap();
+        doc.tracks[0].routing.sends[0].gain
+    }
+    fn primary(pos: Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        }
+    }
+    #[test]
+    fn a_drag_may_begin_in_the_frame_in_which_the_last_one_ends() -> Result<()> {
+        for escapes in [true, false] {
+            let (mut window, at) = send_menu()?;
+            let steps = window.studio.history.done();
+            let to = |part| egui::Event::PointerMoved(at(part));
+            window.frame(vec![to(0.3)]);
+            window.frame(vec![primary(at(0.3), true)]);
+            window.frame(vec![to(0.4)]);
+            let first = level(&window);
+            assert_eq!(window.studio.history.done(), steps);
+            window.frame(vec![
+                primary(at(0.4), false),
+                to(0.6),
+                primary(at(0.6), true),
+            ]);
+            // The toolkit moves nothing with the new press yet.
+            assert_eq!(level(&window), first);
+            assert_eq!(window.studio.history.done(), steps + 1);
+            window.frame(vec![to(0.8)]);
+            assert!(level(&window) > first);
+            assert_eq!(window.studio.history.done(), steps + 1);
+            if escapes {
+                window.frame(escape());
+                assert_eq!(level(&window), first);
+            }
+            window.frame(vec![primary(at(0.8), false)]);
+            window.frame(vec![]);
+            let more = usize::from(!escapes);
+            assert_eq!(window.studio.history.done(), steps + 1 + more);
+        }
+        Ok(())
+    }
+    #[test]
+    fn escape_after_a_drag_leaves_the_send() -> Result<()> {
+        let (mut window, at) = send_menu()?;
+        let steps = window.studio.history.done();
+        window.frame(vec![egui::Event::PointerMoved(at(0.3))]);
+        window.frame(vec![primary(at(0.3), true)]);
+        window.frame(vec![egui::Event::PointerMoved(at(0.4))]);
+        let moved = level(&window);
+        let mut both = vec![primary(at(0.4), false)];
+        both.extend(escape());
+        window.frame(both);
+        window.frame(vec![]);
+        assert_eq!(level(&window), moved);
+        assert_eq!(window.studio.history.done(), steps + 1);
+        Ok(())
+    }
+    #[test]
+    fn escape_gives_up_a_send_whose_menu_is_gone() -> Result<()> {
+        let (mut window, at) = send_menu()?;
+        let (steps, was) = (window.studio.history.done(), level(&window));
+        window.frame(vec![egui::Event::PointerMoved(at(0.3))]);
+        window.frame(vec![primary(at(0.3), true)]);
+        window.frame(vec![egui::Event::PointerMoved(at(0.4))]);
+        assert_ne!(level(&window), was);
+        window.studio.view = mix::View::Mix;
+        window.frame(vec![]);
+        window.frame(vec![]);
+        assert_ne!(level(&window), was);
+        assert_eq!(window.studio.history.done(), steps);
+        window.frame(escape());
+        assert_eq!(level(&window), was);
+        window.frame(vec![primary(at(0.4), false)]);
+        window.frame(vec![]);
+        assert_eq!((window.studio.history.done(), level(&window)), (steps, was));
         Ok(())
     }
     #[test]
