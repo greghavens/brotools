@@ -1,5 +1,6 @@
 use super::tools::tests::Window;
 use super::*;
+use serde_json::json;
 
 fn draft(follows: bool) -> Draft {
     Draft {
@@ -190,5 +191,50 @@ fn the_letter_n_belongs_to_it_only_with_keyboard_focus() -> Result<()> {
     w.studio.board.focus = focus::Focus::Commands;
     assert!(press(&mut w));
     assert!(!press(&mut w));
+    Ok(())
+}
+
+#[test]
+fn what_cannot_be_read_here_is_kept_to_the_letter() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("preferences.json");
+    let odd = r#"[18446744073709551617, 1e999, {"a, \"}": 0.10000000000000000001}]"#;
+    let text = format!(
+        r#" {{"operation": {{"later": {odd}, "insertion_follows_playback": false}},
+        "later": {odd}, "empty": {{}}, "midi": 7}} "#
+    );
+    std::fs::write(&file, text)?;
+    let start = || {
+        let mut own = Preferences {
+            file: Some(file.clone()),
+            ..Default::default()
+        };
+        let (mut zoom, mut thru_off) = Default::default();
+        own.load(&mut zoom, &mut thru_off);
+        (own, thru_off)
+    };
+    let (own, _) = start();
+    own.save("operation", "insertion_follows_playback", true.into())?;
+    own.save("midi", "thru", false.into())?;
+    let kept = std::fs::read_to_string(&file)?;
+    assert_eq!(kept.matches(odd).count(), 2, "{kept}");
+    assert!(kept.contains(r#""empty": {}"#), "{kept}");
+    let (own, thru_off) = start();
+    assert!(own.follows && thru_off);
+    // Nonsense counts as empty.
+    for bad in [
+        "",
+        "{",
+        "{}}",
+        r#"{"a": 1,}"#,
+        r#"{"a" 1}"#,
+        r#"{,"a": 1}"#,
+        "[1]",
+    ] {
+        std::fs::write(&file, bad)?;
+        own.save("midi", "thru", true.into())?;
+        let all: Value = serde_json::from_slice(&std::fs::read(&file)?)?;
+        assert_eq!(all, json!({"midi": {"thru": true}}), "{bad}");
+    }
     Ok(())
 }
