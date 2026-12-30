@@ -655,7 +655,8 @@ impl Graph {
             let Some(to) = edge.send.map(&read) else {
                 continue;
             };
-            match length.filter(|_| !std::mem::take(&mut edge.turned)) {
+            let turned = std::mem::take(&mut edge.turned);
+            match length.filter(|_| !turned) {
                 None => edge.drawn = to.map(Trim::fixed),
                 Some(length) => {
                     let all = edge.drawn.iter_mut().zip(to);
@@ -687,30 +688,37 @@ impl Graph {
     }
     /// All sends, with what `Curves::sends` has to know of them.
     pub fn tails(&self) -> Vec<Tail> {
-        let nodes = self.nodes.iter().zip(&self.late);
-        let edges = nodes.flat_map(|(n, &late)| n.edges.iter().map(move |e| (e, late)));
-        let tail = |(e, late): (&Edge, usize)| {
+        let nodes = self.nodes.iter().zip(&self.late).enumerate();
+        let edges = nodes.flat_map(|(i, (n, &late))| {
+            let edges = n.edges.iter().enumerate();
+            edges.map(move |(k, e)| ([i, k], e, late))
+        });
+        let tail = |(at, e, late): ([usize; 2], &Edge, usize)| {
             Some(Tail {
                 number: e.send?,
+                at,
                 late: [e.due, late],
                 wide: e.placed.then_some(e.wide),
             })
         };
         edges.filter_map(tail).collect()
     }
-    fn send(&mut self, number: usize) -> Option<&mut Edge> {
-        let mut edges = self.nodes.iter_mut().flat_map(|n| &mut n.edges);
-        edges.find(|e| e.send == Some(number))
-    }
     /// Whether this send still changes from one curve or pan to another.
-    pub fn send_turns(&self, number: usize) -> bool {
-        let mut edges = self.nodes.iter().flat_map(|n| &n.edges);
-        edges.any(|e| e.send == Some(number) && (e.level.fades() || e.path.fades()))
+    pub fn send_turns(&self, [strip, place]: [usize; 2]) -> bool {
+        let edge = self.nodes.get(strip).and_then(|n| n.edges.get(place));
+        edge.is_some_and(|e| e.level.fades() || e.path.fades())
     }
     /// The same as `turn_pan` for the level and the pan of a send. What it was
     /// heard with until now fades out if anything is heard.
-    pub fn turn_send(&mut self, number: usize, new: &mut [Lane; 2], heard: bool, start: u64) {
-        let Some(edge) = self.send(number) else {
+    pub fn turn_send(
+        &mut self,
+        [strip, place]: [usize; 2],
+        new: &mut [Lane; 2],
+        heard: bool,
+        start: u64,
+    ) {
+        let node = self.nodes.get_mut(strip);
+        let Some(edge) = node.and_then(|n| n.edges.get_mut(place)) else {
             return;
         };
         let [gain, left, right] = edge.drawn.each_ref().map(|t| t.at(0));
