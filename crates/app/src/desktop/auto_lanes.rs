@@ -91,7 +91,7 @@ impl Lanes {
     /// How it looks while the mouse does something to a curve.
     pub fn preview(&self, doc: &Session) -> Option<Session> {
         let hand = self.hand.as_ref().filter(|h| !h.edits.is_empty())?;
-        hand.applied(doc).ok()
+        hand.applied(doc).ok().map(|(next, _)| next)
     }
     /// Once a frame.
     pub fn tidy(&mut self) {
@@ -539,7 +539,7 @@ impl Studio {
                 self.span = Some(tools::Span::new(i, at));
                 self.drag = Some(tools::Drag::Select);
             }
-            Ask::Say(why) => self.status = why.into(),
+            Ask::Say(why) => self.status = why,
             // The window does these, as on a track.
             Ask::Seek(_) | Ask::Zoom(..) => {}
         }
