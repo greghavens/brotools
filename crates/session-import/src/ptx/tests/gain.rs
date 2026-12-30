@@ -3,6 +3,7 @@ use super::super::tree::{Document as Tree, Part};
 use super::recordings::{MONO, Song, blocks, clip as piece, take};
 use super::*;
 use brotools_engine::{Clip, FadeShape, Fades};
+use std::collections::BTreeSet;
 
 const NONE: u32 = u32::MAX;
 
@@ -772,5 +773,112 @@ fn of_clips_that_show_as_much_the_closest_is_cut() {
         (clip.start, clip.offset, clip.frames) = (500, 1_500, 9_000);
         let doc = Document::decode(&song.kept()).unwrap();
         assert_eq!(doc.clips.last().unwrap().name, "near-01");
+    }
+}
+
+/// What opening says, as far as it is about gain.
+fn told(song: &Song) -> Vec<String> {
+    let file = song.file("Song.brotools");
+    let opened = super::super::open(&song.raw, file.parent().unwrap(), true, &file).unwrap();
+    let mut lines = opened.1;
+    lines.retain(|l| l.contains("gain"));
+    lines
+}
+
+#[test]
+fn opening_names_the_clips_whose_gain_is_not_heard() {
+    const SOME: &str = "Clip gain is not applied yet. These clips seem to have some: ";
+    const UNREAD: &str =
+        "Clip gain is not applied yet. Some clips may have some, but it could not be read";
+    const HELD: &str = "Because of clip gain, changes to clips of these recordings cannot be saved in the Pro Tools session yet: Mono.wav";
+    let other = (40_000, 10_000);
+    let one = [(0, PART, 0), (100_000, other, NONE), (200_000, other, 0)];
+    let levels = [level(1_000, 3.)];
+    let some = |names: &str| vec![format!("{SOME}{names}"), HELD.into()];
+    assert_eq!(told(&song(&levels, [&one, &[]], &[0; 2])), some("c0, c2"));
+    // Nobody on a track has a gain, or there is no list.
+    let none = [(0, PART, NONE), (100_000, PART, NONE)];
+    for levels in [&levels[..], &[]] {
+        assert_eq!(told(&song(levels, [&none, &[]], &[0; 2])), [""; 0]);
+    }
+    let mut spare = all(&levels, [&[(0, PART, NONE)], &[]], &[0; 2]);
+    let rows = [("c0", NONE), ("spare", 0)].map(|(name, gain)| row(name, PART, gain, &[0; 2]));
+    spare[2] = list(0x262a, &rows);
+    assert_eq!(told(&Song::new(&spare)), [""; 0]);
+    // A gain that is not in the list is still one.
+    assert_eq!(told(&song(&[], [&one, &[]], &[0; 2])), some("c0, c2"));
+    // The end of the clips is not known. Without a list there is no gain.
+    assert_eq!(told(&song(&levels, [&none, &[]], &[0; 5])), [UNREAD, HELD]);
+    assert_eq!(told(&song(&[], [&none, &[]], &[0; 5])), [""; 0]);
+    // The line stays short.
+    for (count, end) in [(12, "c9"), (14, ", c7 and 2 more")] {
+        let many = (0..count).map(|n| (n * 50_000, (n as u32 * 100, 100), 0));
+        let many = many.collect::<Vec<_>>();
+        let lines = told(&song(&levels, [&many, &[]], &[0; 2]));
+        assert!(lines[0].ends_with(end), "{lines:?}");
+    }
+}
+
+#[test]
+fn both_sides_of_a_stereo_clip_are_named_once() {
+    let names = ["Vox.L", "Vox.R", "Air.R", "Tom.L"];
+    let rows = names.map(|n| row(n, PART, 0, &[0; 2]));
+    let mut all = all(&[level(1_000, 3.)], [&[], &[]], &[0; 2]);
+    let events = (0..4).map(|n| At(n, u64::from(n) * 50_000, PLAIN));
+    let events = events.collect::<Vec<_>>();
+    all[2] = list(0x262a, &rows);
+    all[4] = list(
+        0x1054,
+        &[
+            playlist(0x1052, 0x1050, "", &events),
+            playlist(0x1052, 0x1050, "", &[]),
+        ],
+    );
+    let lines = told(&Song::new(&all));
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].ends_with("some: Air, Tom, Vox"), "{lines:?}");
+}
+
+/// Opening a real session names the clips that have a gain by the separate
+/// reading, and their recordings.
+pub(super) fn is_told(song: &Path, audio: &Path, raw: &[u8]) {
+    let project = song.with_extension("brotools");
+    let doc = Document::decode(raw).unwrap();
+    let place = super::super::Place::Keep(&project);
+    let opened = super::super::assemble(&doc, audio, true, place).unwrap();
+    let (gains, _) = read_back(raw);
+    let (mut clips, mut files) = (BTreeSet::new(), BTreeSet::new());
+    for lane in &opened.lanes {
+        let events = &doc.playlists[lane.list].events;
+        for n in lane.events.iter().map(|&e| events[e].index) {
+            if gains[n].is_some() {
+                let name = &doc.clips[n].name;
+                let cut = [".L", ".R"].iter().find_map(|s| name.strip_suffix(s));
+                clips.insert(cut.unwrap_or(name).to_string());
+                files.insert(doc.media[doc.clips[n].media].name.clone());
+            }
+        }
+    }
+    let mut lines = super::super::open(raw, audio, true, &project).unwrap().1;
+    lines.retain(|l| l.contains("lip gain"));
+    println!(
+        "{} clips of {} recordings with gain",
+        clips.len(),
+        files.len()
+    );
+    assert_eq!(
+        lines.len(),
+        if clips.is_empty() { 0 } else { 2 },
+        "{lines:?}"
+    );
+    let heads = [(clips, "seem to have some: "), (files, "session yet: ")];
+    for (line, (names, head)) in lines.iter().zip(heads) {
+        let shown = names.iter().take(12).cloned().collect::<Vec<_>>();
+        assert!(
+            line.contains(&format!("{head}{}", shown.join(", "))),
+            "{line}"
+        );
+        let more = names.len().saturating_sub(12);
+        assert_eq!(line.contains(&format!(" and {more} more")), more > 0);
     }
 }
