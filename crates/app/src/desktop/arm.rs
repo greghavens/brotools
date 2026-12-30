@@ -37,7 +37,7 @@ pub(super) enum Press {
 }
 #[derive(Clone, Default)]
 pub(super) struct Arm {
-    on: BTreeSet<usize>,
+    pub on: BTreeSet<usize>,
     /// The same for tracks that record keyboards.
     keys: BTreeSet<usize>,
     safe: BTreeSet<usize>,
@@ -222,7 +222,7 @@ impl Arm {
             track,
             punch: track
                 && (self.punch.contains(&i) || tape.live.as_ref().is_some_and(|l| l.holds(i))),
-            now: tape.live.as_ref().is_some_and(|l| l.takes_over(i)),
+            now: (tape.live.as_ref()).is_some_and(|l| l.takes_over(i) || l.keys.open(i)),
             ..self.lamp(i, width)
         }
     }
@@ -499,6 +499,9 @@ impl Studio {
         self.tape.live.is_none() && (self.playback.is_none() || self.paused)
     }
     pub(super) fn arm(&mut self, i: usize, how: Press) {
+        if self.arm_live(i, how) {
+            return;
+        }
         let (stopped, picked) = (self.stopped(), self.chosen());
         if matches!(how, Press::Record(_))
             && let Some(lanes) = self.tape.live.as_ref().and_then(live::Live::by_track)
@@ -595,12 +598,7 @@ impl Studio {
         }
         let back = pressed(Modifiers::COMMAND, Key::ArrowUp);
         if back || pressed(Modifiers::COMMAND, Key::ArrowDown) {
-            let from = self.chosen().first().copied();
-            if self.tape.live.is_some() {
-                self.status = format!("Error · {}", live::BUSY);
-            } else if let Some(doc) = &self.doc {
-                self.arm.pass_on(doc, from, back);
-            }
+            self.pass_arming(back);
             return true;
         }
         let how = if pressed(Modifiers::SHIFT, Key::R) {
