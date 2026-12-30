@@ -655,34 +655,30 @@ impl Studio {
                     if bar {
                         winds.push((place, forward));
                     }
-                    let name = press.id.with("winds to");
-                    if !long {
-                        ui.data_mut(|d| d.remove::<u64>(name));
-                    }
-                    if latch && (presses > 0 || long) {
-                        // Once for each time it is held, or Stop would not end
-                        // it while the button is still down.
-                        let begun = ui.data(|d| d.get_temp::<u64>(name)).is_some();
-                        if presses > 0 || !begun {
-                            self.latch_winding(forward);
-                        }
-                        if long {
-                            ui.data_mut(|d| d.insert_temp(name, self.cursor));
-                        }
+                    if latch && presses > 0 {
+                        self.latch_winding(forward);
                     } else if presses > 0 {
                         let to = (0..presses).fold(self.cursor, |at, _| self.nudged(at, forward));
                         act = Some(Action::Seek(to));
-                    } else if long {
+                    }
+                    let name = press.id.with("winds since");
+                    let known = ui.data(|d| d.get_temp::<u64>(name));
+                    let turns = match (since, known) {
+                        (None, _) => ui.data_mut(|d| d.remove_temp::<u64>(name)),
+                        (_, None) => {
+                            let turns = self.hold_to_wind();
+                            ui.data_mut(|d| d.insert_temp(name, turns));
+                            Some(turns)
+                        }
+                        _ => known,
+                    };
+                    if long && !latch {
                         // For as long as it is held.
-                        let step = self.wound(spent);
-                        // From where it was itself: the cursor may play on.
-                        let at = ui.data(|d| d.get_temp(name)).unwrap_or(self.cursor);
-                        let to = match forward {
-                            true => (at + step).min(self.end),
-                            false => at.saturating_sub(step),
-                        };
-                        ui.data_mut(|d| d.insert_temp(name, to));
-                        act = Some(Action::Seek(to));
+                        self.wind_by(forward, spent);
+                    } else if long && turns.is_some_and(|t| self.still_to_wind(t)) {
+                        // Only once, or Stop would not end it before the
+                        // button is let go.
+                        self.latch_winding(forward);
                     }
                     if held {
                         ui.ctx().request_repaint();
@@ -716,7 +712,7 @@ impl Studio {
         let press = key(ui, place, Key::new("Stop", "Stop · Space").enabled(open));
         icons::mark(ui, place, "stop", LABEL);
         if press.clicked() {
-            self.latched = None;
+            self.end_winding();
             self.tape.ready = false;
             self.quiet_auditions();
             if self.playback.is_some() || self.aside || rolling {
@@ -739,7 +735,7 @@ impl Studio {
         icons::mark(ui, place, art, if lit { C::WHITE } else { NUMBER });
         // Play also ends a running take.
         if press.clicked() {
-            self.latched = None;
+            self.end_winding();
             let alt = zooming::clicked_with(ui.ctx()).alt && !rolling;
             act = match (alt, playing && !rolling) {
                 (true, _) => Some(Action::Pause),
