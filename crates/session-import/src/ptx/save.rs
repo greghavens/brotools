@@ -837,6 +837,9 @@ pub(super) fn unwritten(now: &Session, reopened: &Session, before: &Session) -> 
     if now.outputs != reopened.outputs {
         out.push("Outputs".into());
     }
+    if now.loose != reopened.loose {
+        out.push("Clips without a track".into());
+    }
     let mut left = (0..reopened.tracks.len()).collect::<BTreeSet<_>>();
     let mut last = None;
     let mut sorted = true;
