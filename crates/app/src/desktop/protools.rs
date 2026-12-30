@@ -1,6 +1,6 @@
 //! A session opened from a Pro Tools file is saved back into that file.
 use super::*;
-use brotools_session_import::{Choices, Copies, Original, Rewritten, Second, Strips};
+use brotools_session_import::{Choices, Copies, Original, Rewritten, Second, Stale, Strips};
 
 const WRONG: &str = "Mixer strips: track numbers are wrong and were not repaired. \
     A copy from before the first moved or deleted track can have the right ones: \
@@ -10,6 +10,14 @@ const SHARE: &str = "two different values, not repaired. An earlier edit can hav
     left the second one behind, but a VCA master can be part of it too. A copy from before the \
     fader was moved can have the right one: a brotools-backup-….ptx next to the file, or the \
     original after Save As";
+
+const MARKERS: &str = "Markers: they have entries for more tracks than the file has, and were not \
+    repaired. If tracks were deleted, a copy from before that can have the right ones: \
+    a brotools-backup-….ptx next to the file, or the original after Save As";
+
+const PATHS: &str = "Paths: some name a track that is not in the file, and were not repaired. \
+    If that track was deleted, a copy from before that can still have it: \
+    a brotools-backup-….ptx next to the file, or the original after Save As";
 
 /// What to do with track numbers that look wrong.
 #[derive(Clone, Copy, PartialEq)]
@@ -150,7 +158,7 @@ fn keep_marks(read: &mut Session, known: &Session) {
     }
 }
 /// What looks wrong in the strips, and what the answers do.
-fn numbers_text(file: &str, tracks: bool) -> [String; 2] {
+fn numbers_text(file: &str, tracks: bool, stale: Stale) -> Vec<String> {
     let (what, repair) = match tracks {
         true => (
             "The track numbers in the mixer strips of {file} do not follow the order of the strips.",
@@ -169,10 +177,25 @@ fn numbers_text(file: &str, tracks: bool) -> [String; 2] {
     let without = "Other places in the file that name tracks by number are not checked. Without \
         it all numbers stay as they are. Moved or deleted tracks cannot be saved in either case. \
         Nothing is saved yet.";
-    [
+    // After a repair nothing in the file shows this any more.
+    let markers = match stale {
+        Stale { markers: true, .. } => Some(
+            "The markers of the file are wrong as well: they have entries for more tracks than \
+             there are. Repair does not change them, and they stay wrong.",
+        ),
+        Stale { marked: true, .. } => Some(
+            "The markers of the file have an entry for each track, and these can be wrong as well \
+             if tracks were moved. That cannot be checked. Repair does not change them, and \
+             afterwards nothing in the file shows it any more.",
+        ),
+        _ => None,
+    };
+    let mut all = vec![
         format!("{} {why}", what.replace("{file}", file)),
         format!("{repair} {without}"),
-    ]
+    ];
+    all.extend(markers.map(str::to_owned));
+    all
 }
 fn wrong(out: &Rewritten) -> Vec<String> {
     let numbers = (out.strips == Strips::Wrong).then(|| WRONG.to_owned());
@@ -182,7 +205,10 @@ fn wrong(out: &Rewritten) -> Vec<String> {
         1 => Some(format!("1 volume has {SHARE}")),
         n => Some(format!("{n} volumes have {SHARE}")),
     };
-    numbers.into_iter().chain(shares).collect()
+    let markers = out.stale.markers.then(|| MARKERS.to_owned());
+    let paths = out.stale.paths.then(|| PATHS.to_owned());
+    let all = numbers.into_iter().chain(markers).chain(paths);
+    all.chain(shares).collect()
 }
 /// The answer, once one is clicked. None in it is to cancel. Enter clicks the button
 /// that has the focus, and that is no answer about the file.
@@ -320,6 +346,9 @@ impl Studio {
             0 if asked.out.strips == Strips::Wrong => {
                 format!("Not saved yet · Track numbers in {file} are wrong")
             }
+            0 if asked.out.stale.markers || asked.out.stale.paths => {
+                format!("Not saved yet · {file} has entries for tracks it does not have")
+            }
             0 => format!("Not saved yet · Volumes in {file} have two different values"),
             1 => format!("Not saved yet · 1 thing cannot go into {file}"),
             n => format!("Not saved yet · {n} things cannot go into {file}"),
@@ -393,7 +422,7 @@ impl Studio {
             self.status = format!("Error · {e}");
         }
     }
-    fn numbers_window(&mut self, ctx: &egui::Context, file: &str, tracks: bool) {
+    fn numbers_window(&mut self, ctx: &egui::Context, file: &str, tracks: bool, stale: Stale) {
         let mut answer = None;
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             answer = Some(None);
@@ -401,7 +430,7 @@ impl Studio {
         egui::Modal::new("strip numbers".into()).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 100.).clamp(420., 720.));
             ui.heading("Track numbers look wrong");
-            for text in numbers_text(file, tracks) {
+            for text in numbers_text(file, tracks, stale) {
                 ui.label(text);
             }
             ui.separator();
@@ -527,7 +556,7 @@ impl Studio {
             .unwrap_or_default();
         if self.asks_numbers(asked) {
             let tracks = asked.out.strips == Strips::Repairable { tracks: true };
-            return self.numbers_window(ctx, &file, tracks);
+            return self.numbers_window(ctx, &file, tracks, asked.out.stale);
         }
         if self.asks_seconds(asked) {
             let open = asked.out.seconds.open.iter();
@@ -535,6 +564,7 @@ impl Studio {
             return self.seconds_window(ctx, &file, &names);
         }
         let numbers = asked.out.strips == Strips::Wrong;
+        let stale = asked.out.stale.markers || asked.out.stale.paths;
         let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let (mut save, mut native) = (false, false);
         egui::Modal::new("unwritten".into()).show(ctx, |ui| {
@@ -543,6 +573,7 @@ impl Studio {
             ui.heading(match missing {
                 true => "Not everything can be saved",
                 false if numbers => "The file has wrong track numbers",
+                false if stale => "The file has entries for tracks it does not have",
                 false => "Some volumes have two different values",
             });
             for wrong in &wrong {
@@ -1278,11 +1309,13 @@ mod tests {
             let strips = studio.unwritten.as_ref().unwrap().out.strips;
             assert_eq!(strips, Strips::Repairable { tracks });
             let shown = shown(studio);
-            let [what, repair] = numbers_text("Song.ptx", tracks);
+            let stale = studio.unwritten.as_ref().unwrap().out.stale;
+            let all = numbers_text("Song.ptx", tracks, stale);
+            let (what, repair) = (&all[0], &all[1]);
             assert_eq!(what.contains("right track numbers"), !tracks);
             assert_eq!(repair.contains("only these playlist numbers"), !tracks);
             assert!(what.contains("Song.ptx"));
-            assert!(shown.contains(&what) && shown.contains(&repair));
+            assert!(all.iter().all(|text| shown.contains(text)));
             for label in ["Cancel", "Repair and save", "Save without repairing"] {
                 assert!(shown.iter().any(|s| s == label), "{label}");
             }
@@ -1309,6 +1342,64 @@ mod tests {
             assert!(!studio.dirty() && studio.status.contains(WRONG));
             assert_eq!(found(&song.path)?, (name.into(), Strips::Wrong));
         }
+        Ok(())
+    }
+
+    /// Markers and paths with entries of deleted tracks. In the second session the
+    /// numbers in the strips are old too, and only the markers have such entries.
+    const LEFT: &[u8] = include_bytes!("../../../session-import/src/ptx/tests/old-markers.dat");
+    const ROWS: &[u8] = include_bytes!("../../../session-import/src/ptx/tests/old-rows.dat");
+
+    #[test]
+    fn entries_of_deleted_tracks_are_named_on_every_save() -> Result<()> {
+        let mut song = numbered(LEFT)?;
+        let studio = &mut song.studio;
+        for name in ["One", "Two"] {
+            rename(studio, name);
+            let before = std::fs::read(&song.path)?;
+            studio.run(Action::Save(false))?;
+            assert!(studio.unwritten.is_some() && !asked(studio));
+            assert!(std::fs::read(&song.path)? == before);
+            assert!(
+                studio
+                    .status
+                    .contains("has entries for tracks it does not have")
+            );
+            let shown = shown(studio);
+            // Whether a track was deleted is not known.
+            let heading = "The file has entries for tracks it does not have";
+            assert!(shown.iter().any(|s| s == heading), "{shown:?}");
+            for text in [MARKERS, PATHS] {
+                assert!(shown.contains(&format!("{text}.")), "{shown:?}");
+            }
+            studio.save_without()?;
+            assert!(!studio.dirty());
+            assert!(studio.status.contains(MARKERS) && studio.status.contains(PATHS));
+            assert_eq!(found(&song.path)?.0, name);
+        }
+        Ok(())
+    }
+    #[test]
+    fn the_question_about_numbers_says_what_stays_wrong_in_markers() -> Result<()> {
+        for (raw, markers) in [(OLD, false), (ROWS, true)] {
+            let mut song = numbered(raw)?;
+            let studio = &mut song.studio;
+            studio.run(Action::Save(false))?;
+            assert!(asked(studio));
+            let shown = shown(studio).join("\n");
+            assert_eq!(shown.contains("they stay wrong"), markers);
+            assert_eq!(shown.contains("That cannot be checked"), !markers);
+            studio.answer_numbers(Some(true))?;
+            // The repair leaves them, and the save says so once more.
+            assert_eq!(studio.unwritten.is_some(), markers);
+            if markers {
+                studio.save_without()?;
+                assert!(studio.status.contains(MARKERS));
+            }
+            assert_eq!(found(&song.path)?.1, Strips::Fine);
+        }
+        let none = Stale::default();
+        assert_eq!(numbers_text("Song.ptx", true, none).len(), 2);
         Ok(())
     }
 

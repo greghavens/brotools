@@ -6,6 +6,7 @@ use super::{
     links::Links,
     local_audio, read, recordings,
     seconds::{Answers, Seconds},
+    stale::Stale,
 };
 use brotools_engine::{Result, Session, file_sha256, replace_file, sha256};
 use serde::{Deserialize, Serialize};
@@ -41,6 +42,8 @@ pub struct Rewritten {
     pub strips: Strips,
     /// Controls whose second value looks like an earlier version left it behind.
     pub seconds: Seconds,
+    /// What earlier versions left behind and cannot be repaired.
+    pub stale: Stale,
     /// What opening the document shows.
     pub reopened: Session,
     /// The same with the sides of stereo tracks apart, as the document has them.
@@ -338,6 +341,7 @@ impl Original {
         };
         let mut out = super::save(&self.raw, audio, picked, &self.project, session, earlier)?;
         out.seconds = Seconds::settle(&mut out.bytes, &self.answers)?;
+        out.stale = Stale::of(&out.bytes);
         Ok(out)
     }
     /// Replaces the file, if it still is what it was. Returns the backup of it,
