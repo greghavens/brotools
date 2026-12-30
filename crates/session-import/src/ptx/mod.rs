@@ -1025,6 +1025,8 @@ pub(super) struct Earlier<'a> {
     pub most: usize,
     /// Puts wrong track numbers in strips right. Only the user can decide that.
     pub repair: bool,
+    /// The volumes of these sessions can have mutes that move in them.
+    pub folded: bool,
 }
 impl<'a> From<Before<'a>> for Earlier<'a> {
     fn from(last: Before<'a>) -> Self {
@@ -1033,6 +1035,7 @@ impl<'a> From<Before<'a>> for Earlier<'a> {
             disk: None,
             most: container::MAX_BYTES as usize,
             repair: false,
+            folded: false,
         }
     }
 }
@@ -1050,6 +1053,7 @@ pub(super) fn save(
         disk,
         most,
         repair,
+        folded,
     } = earlier;
     let doc = Document::decode(raw)?;
     let shown = |doc: &Document| assemble(doc, folder, chosen, Place::Keep(project));
@@ -1083,7 +1087,6 @@ pub(super) fn save(
     let whole = user.whole_tracks(&before.session);
     let mut now = user.part_sides(&before.session);
     save::follow(&mut now, &before.session);
-    lanes::part_mutes(&mut now, &before.session);
     // The document cannot take another depth. Its pans go by their positions.
     let depth = now.pan_depth;
     now.set_pan_depth(before.session.pan_depth);
@@ -1092,6 +1095,7 @@ pub(super) fn save(
     let clock = Clock::new(doc.rate, &doc.tempos);
     let from = (&before.homes, before.lanes.as_slice());
     let shelf = recordings::Shelf {
+        folded,
         home: project.parent().unwrap_or(Path::new("")),
         local: local_audio(folder)?,
         times: disk.map_or(Ok(Default::default()), recordings::times)?,
@@ -1146,9 +1150,6 @@ pub(super) fn save(
         }
     };
     if let Some(last) = last {
-        let mut apart = last.clone();
-        lanes::part_mutes(&mut apart, &before.session);
-        let last = &apart;
         let held = save::fall_back(now, last, &lost, &before.homes);
         let order = save::Lost::from("Track order");
         // An order that cannot be written must not undo the one before it. With
