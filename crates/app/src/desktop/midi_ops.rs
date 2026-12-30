@@ -683,6 +683,8 @@ pub(super) struct Window {
     settings: Settings,
     /// Whether notes are quantized as they are recorded, and how.
     input: (bool, Settings),
+    /// Whether a value of these cannot be read.
+    unread: bool,
     performed: Performed,
     picking: Picking,
     /// Quantize once with the settings as they are.
@@ -707,6 +709,7 @@ impl Default for Window {
             steps: 0,
             settings: Settings::default(),
             input: Default::default(),
+            unread: false,
             performed: Performed {
                 timing: true,
                 duration: true,
@@ -734,7 +737,10 @@ impl Window {
     /// How the notes of a take are quantized, if they are.
     pub fn input(&self, seed: u64, grid: Grid) -> Option<Result<(brotools_engine::Quantize, u64)>> {
         let (on, settings) = &self.input;
-        on.then(|| Ok((settings.how(seed, grid)?.to, seed)))
+        on.then(|| match self.unread {
+            true => Err("a value on the Input Quantize page cannot be read".into()),
+            false => Ok((settings.how(seed, grid)?.to, seed)),
+        })
     }
     fn change(&self, page: Page, seed: u64, grid: Grid) -> Result<Change> {
         Ok(match page {
@@ -1105,6 +1111,10 @@ impl Studio {
         let shown = &fields.shown;
         fields.editing.take_if(|e| !shown.contains(&e.0));
         let (entered, wrong) = (fields.entered, fields.unreadable());
+        let mut left = fields.wrong.values();
+        let ops = &mut self.editing.midi_ops;
+        ops.unread = left.any(|w| !w.1 && w.2 == Page::Input as u8)
+            || ops.page == Page::Input && wrong.is_some();
         fields.keep(ctx);
         if self.editing.midi_ops.page == Page::Step {
             if entered {
