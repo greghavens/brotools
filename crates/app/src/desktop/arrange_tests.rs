@@ -41,7 +41,11 @@ impl Bar {
         let out = self.ctx.run(input, |ctx| {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
-                .show(ctx, |ui| studio.toolbar(ui));
+                .show(ctx, |ui| {
+                    if studio.view == mix::View::Edit {
+                        studio.toolbar(ui);
+                    }
+                });
         });
         let texts = out.shapes.iter().filter_map(|s| match &s.shape {
             egui::Shape::Text(t) => Some((
@@ -147,7 +151,6 @@ fn nothing_has_moved_by_default() {
     };
     let bars = Toolbars::default();
     let edit = [130., 108., 245., 334., 166., 326.];
-    let midi = [106., 46., 457., 117., 165., 156.];
     for room in 0..2600 {
         let room = room as f32;
         // The Edit window is never narrower.
@@ -155,8 +158,18 @@ fn nothing_has_moved_by_default() {
             let places = bars.edit.places(room, HIGH, toolbar::size);
             same(places, old(&edit, room, HIGH));
         }
-        let size = |p: midi_editor::Part| (midi[p as usize], 0.);
-        same(bars.midi.places(room, 40., size), old(&midi, room, 40.));
+    }
+    for wide in 520..2600 {
+        for (tools, expanded) in [(457., true), (286., false)] {
+            for selection in [false, true] {
+                let mut layout = Arrangement::new(midi_editor::GROUPS);
+                layout.shown[6] = selection;
+                let midi = [106., 46., tools, 117., 165., 156., 258.];
+                let midi = &midi[..6 + usize::from(selection)];
+                let new = midi_editor::places(&layout, wide as f32, expanded);
+                same(new, old(midi, wide as f32 - 44., 37.));
+            }
+        }
     }
 }
 #[test]
@@ -426,7 +439,7 @@ fn a_saved_arrangement_comes_back() {
         mode(0);
         // Root reads it all the same.
         if std::fs::read(&file).is_err() {
-            assert!(open().save().is_err());
+            assert!(open().save(Window::Edit).is_err());
             mode(0o600);
             assert_eq!(std::fs::read(&file).unwrap(), b"mine");
         }
@@ -531,4 +544,113 @@ fn a_field_is_not_dragged_with_ctrl() {
     }
     bar.button(VELOCITY, PointerButton::Primary, false);
     assert_eq!(bar.order(), PLAIN);
+}
+
+#[test]
+fn two_running_programs_keep_what_the_other_saved() {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("toolbars.json");
+    let open = || {
+        let mut bars = Toolbars {
+            file: Some(file.clone()),
+            ..Default::default()
+        };
+        bars.load();
+        bars
+    };
+    let (mut a, mut b) = (open(), open());
+    a.edit.shown[1] = false;
+    a.save(Window::Edit).unwrap();
+    b.midi.order.swap(0, 1);
+    b.save(Window::Midi).unwrap();
+    let both = open();
+    assert_eq!(both.edit.shown, [true, false, true, true, true, true]);
+    assert_eq!(both.midi.order, [1, 0, 2, 3, 4, 5, 6]);
+    // What a newer version saved beside them stays there too.
+    std::fs::write(&file, r#"{"score": 5}"#).unwrap();
+    b.save(Window::Midi).unwrap();
+    let saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(saved["score"], 5);
+    assert_eq!(open().midi.order, b.midi.order);
+    // One waits for another that is about to write, and keeps that too.
+    let lock = std::fs::File::create(file.with_extension("lock")).unwrap();
+    lock.lock().unwrap();
+    std::thread::scope(|s| {
+        let waits = s.spawn(|| b.save(Window::Midi).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!waits.is_finished());
+        std::fs::write(&file, r#"{"score": 6}"#).unwrap();
+        lock.unlock().unwrap();
+    });
+    let saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(saved["score"], 6);
+    assert_eq!(open().midi.order, b.midi.order);
+}
+#[test]
+fn a_move_ends_when_the_toolbar_goes_away() {
+    let away = pos2(900., 40.);
+    for down in [false, true] {
+        let mut bar = Bar::new(1920.);
+        ctrl(&mut bar);
+        bar.pull(pos2(20., 78.), away);
+        bar.studio.view = mix::View::Mix;
+        bar.frame(vec![]);
+        bar.button(away, PointerButton::Primary, false);
+        if down {
+            // Something of the other window is held on the way back.
+            bar.button(away, PointerButton::Primary, true);
+        }
+        bar.mods = Modifiers::NONE;
+        bar.studio.view = mix::View::Edit;
+        bar.frame(vec![Event::PointerMoved(pos2(700., 40.))]);
+        assert!(!bar.studio.toolbars.grip.moves());
+        bar.button(pos2(700., 40.), PointerButton::Primary, false);
+        bar.click(pos2(1500., 40.));
+        assert_eq!(bar.order(), PLAIN, "{down}");
+    }
+}
+#[test]
+fn a_click_counts_once_whenever_ctrl_is_let_go() {
+    let step = {
+        let mut bar = Bar::new(1920.);
+        bar.click(REWIND);
+        480_000 - bar.studio.cursor
+    };
+    assert!(step > 0);
+    for (first, last) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mods = |on| {
+            if on {
+                Modifiers::COMMAND
+            } else {
+                Modifiers::NONE
+            }
+        };
+        let mut bar = Bar::new(1920.);
+        for n in 1..=2 {
+            bar.time += 1.;
+            bar.mods = mods(first);
+            bar.frame(vec![Event::PointerMoved(REWIND)]);
+            bar.button(REWIND, PointerButton::Primary, true);
+            bar.mods = mods(last);
+            bar.button(REWIND, PointerButton::Primary, false);
+            bar.frame(vec![]);
+            assert_eq!(480_000 - bar.studio.cursor, n * step, "{first} {last}");
+        }
+        assert_eq!(bar.order(), PLAIN);
+    }
+}
+#[test]
+fn hidden_groups_stay_where_they_are() {
+    let mut bar = Bar::new(1920.);
+    bar.studio.toolbars.edit.shown[1] = false;
+    ctrl(&mut bar);
+    // On its own right half, and on the left half of the next one.
+    for to in [100., 150.] {
+        bar.drag(pos2(20., 78.), pos2(to, 78.));
+        assert_eq!(bar.order(), PLAIN, "{to}");
+    }
+    // A real move still works.
+    bar.drag(pos2(20., 78.), pos2(1800., 40.));
+    let moved = ["zoom", "tools", "counters", "grid", "transport", "modes"];
+    assert_eq!(bar.order(), moved);
 }
