@@ -2112,3 +2112,89 @@ fn a_send_answers_and_moves_as_a_track_does() {
         assert_eq!(a[0].0, (off, !off, !off));
     }
 }
+/// A track with three sends, the second ahead of the fader, and an offset for
+/// each of them and for the fader.
+fn offsets(doc: &mut Session) {
+    use crate::Control;
+    let send = |pre_fader| crate::Send {
+        bus: "Verb".into(),
+        pre_fader,
+        ..Default::default()
+    };
+    doc.tracks[0].routing.sends = [false, true, false].map(send).into();
+    doc.tracks[0].props.over = vec![
+        (Control::SendRight(2), 1.2),
+        (Control::Volume, 2.),
+        (Control::SendLevel(1), 3.),
+        (Control::SendLeft(0), 1.4),
+    ];
+    doc.tracks.push(Track::auxiliary("Verb".into()));
+}
+#[test]
+fn group_offsets_move_up_with_their_sends() {
+    use crate::Control::*;
+    let (_dir, _path, mut doc) = steady(1);
+    offsets(&mut doc);
+    let after = |slot| {
+        let mut track = doc.tracks[0].clone();
+        track.remove_send(slot);
+        assert_eq!(track.routing.sends.len(), 2);
+        track.props.over
+    };
+    let (volume, left) = ((Volume, 2.), (SendLeft(0), 1.4));
+    let (level, right) = ((SendLevel(1), 3.), (SendRight(2), 1.2));
+    assert_eq!(after(0), [(SendRight(1), 1.2), volume, (SendLevel(0), 3.)]);
+    assert_eq!(after(1), [(SendRight(1), 1.2), volume, left]);
+    assert_eq!(after(2), [volume, level, left]);
+    let mut track = doc.tracks[0].clone();
+    track.keep_sends(|_| true);
+    assert_eq!(track.props.over, [right, volume, level, left]);
+}
+#[test]
+fn copies_without_their_sends_have_no_offsets_of_them() -> Result<()> {
+    use crate::Control::*;
+    let (_dir, path, mut doc) = steady(1);
+    offsets(&mut doc);
+    let what = crate::Duplicate {
+        sends: false,
+        ..Default::default()
+    };
+    let mut copied = doc.clone();
+    let made = copied.duplicate_tracks(&BTreeSet::from([0]), &what)?;
+    let &copy = made.first().ok_or("no copy")?;
+    assert_eq!(copied.tracks[copy].props.over, [(Volume, 2.)]);
+    let options = crate::Commit {
+        tracks: BTreeSet::from([0]),
+        up_to: None,
+        range: None,
+        consolidate: false,
+        volume: false,
+        pan: false,
+        sends: false,
+        groups: true,
+        after_last: false,
+        source: Default::default(),
+    };
+    let made = doc.commit_tracks(
+        &path,
+        &mut MediaPool::default(),
+        &options,
+        &Default::default(),
+        &Default::default(),
+    )?;
+    let new = &doc.tracks[*made.tracks.first().ok_or("nothing made")?];
+    assert!(new.routing.sends.is_empty());
+    assert_eq!(new.props.over, [(Volume, 2.)]);
+    Ok(())
+}
+#[test]
+fn a_send_goes_from_a_track_with_more_than_controls_reach() {
+    use crate::Control::*;
+    let (_dir, _path, mut doc) = steady(1);
+    let track = &mut doc.tracks[0];
+    track.routing.sends = vec![crate::Send::default(); 258];
+    track.props.over = vec![(SendLevel(255), 3.), (SendLeft(0), 1.4), (SendLeft(1), 1.2)];
+    track.remove_send(0);
+    assert_eq!(track.routing.sends.len(), 257);
+    assert_eq!(track.props.over, [(SendLevel(254), 3.), (SendLeft(0), 1.2)]);
+}
