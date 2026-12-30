@@ -263,10 +263,11 @@ pub(super) fn held(i: &egui::InputState) -> bool {
 
 /// Escape closes an open menu and does nothing else, in every window and
 /// dialog. The key is gone before anything there asks for it: by the time some
-/// do, the menu would have closed itself.
+/// do, the menu would have closed itself. What the mouse holds comes first.
 pub(super) fn menus_first(ctx: &egui::Context) {
     let close = |ctx: &egui::Context| {
-        if egui::Popup::is_any_open(ctx) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        let own = |i: &egui::InputState| i.key_pressed(egui::Key::Escape) && !held(i);
+        if egui::Popup::is_any_open(ctx) && ctx.input(own) {
             egui::Popup::close_all(ctx);
             let escape = |e: &egui::Event| {
                 matches!(
@@ -716,6 +717,26 @@ pub(super) mod tests {
         fn menu(&self) -> bool {
             egui::Popup::is_any_open(&self.ctx)
         }
+        /// Where the last such word is drawn.
+        fn word(&mut self, word: &str) -> Option<Pos2> {
+            fn find(shape: &egui::Shape, word: &str) -> Option<Pos2> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text() == word => Some(t.pos),
+                    egui::Shape::Vec(all) => all.iter().rev().find_map(|s| find(s, word)),
+                    _ => None,
+                }
+            }
+            let shapes = self.shapes(vec![]);
+            shapes.iter().rev().find_map(|s| find(s, word))
+        }
+        fn button(&mut self, pos: Pos2, pressed: bool) {
+            self.frame(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            }]);
+        }
     }
     #[test]
     fn escape_closes_a_menu_and_keeps_the_range() -> Result<()> {
@@ -736,20 +757,75 @@ pub(super) mod tests {
         Ok(())
     }
     #[test]
-    fn escape_closes_a_list_and_keeps_its_dialog() -> Result<()> {
-        fn find(shape: &egui::Shape, word: &str) -> Option<Pos2> {
-            match shape {
-                egui::Shape::Text(t) if t.galley.text() == word => Some(t.pos),
-                egui::Shape::Vec(all) => all.iter().find_map(|s| find(s, word)),
-                _ => None,
-            }
+    fn escape_belongs_to_a_drag_beside_an_open_menu() -> Result<()> {
+        for (from, to) in [(0.3, 0.6), (0.998, 0.75)] {
+            let mut window = Window::new()?;
+            let (before, steps) = (window.clips(0), window.studio.history.done());
+            let name = pos2(40., tracks::Show::default().rulers() + 12.);
+            window.hit(name, egui::PointerButton::Secondary);
+            assert!(window.menu());
+            let (from, to) = (window.at(from, 0, 0.7), window.at(to, 0, 0.7));
+            window.frame(vec![egui::Event::PointerMoved(from)]);
+            window.button(from, true);
+            window.frame(vec![egui::Event::PointerMoved(from.lerp(to, 0.5))]);
+            window.frame(vec![egui::Event::PointerMoved(to)]);
+            assert!(window.studio.drag.is_some() && window.menu());
+            window.frame(escape());
+            assert!(window.studio.drag.is_none());
+            window.button(to, false);
+            window.frame(vec![]);
+            assert_eq!(window.clips(0), before);
+            assert_eq!(window.studio.history.done(), steps);
         }
+        Ok(())
+    }
+    #[test]
+    fn escape_gives_up_the_level_of_a_send() -> Result<()> {
+        let mut window = Window::new()?;
+        window.studio.rewire(mix::Wire::Bus(0))?;
+        window.frame(vec![]);
+        let before = window.studio.doc.clone();
+        let steps = window.studio.history.done();
+        let send = |w: &Window| w.studio.doc.as_ref().unwrap().tracks[0].routing.sends[0].gain;
+        let level = format!("{} dB", mix::written(send(&window)));
+        for escapes in [true, false] {
+            // The names are 142 points wide, and each rack 75.
+            let cell = pos2(142. + 75. + 30., tracks::Show::default().rulers() + 10.);
+            window.hit(cell, egui::PointerButton::Primary);
+            assert!(window.menu());
+            let from = window.word(&level).unwrap() + vec2(-60., 6.);
+            window.frame(vec![egui::Event::PointerMoved(from)]);
+            window.button(from, true);
+            let to = from - vec2(25., 0.);
+            window.frame(vec![egui::Event::PointerMoved(to)]);
+            window.frame(vec![]);
+            if escapes {
+                window.frame(escape());
+            }
+            window.button(to, false);
+            window.frame(vec![]);
+            if !escapes {
+                assert_ne!(send(&window), 1.);
+                break;
+            }
+            assert!(!window.menu());
+            // Nor does it come back with the menu.
+            window.hit(cell, egui::PointerButton::Primary);
+            assert!(window.menu());
+            window.frame(vec![]);
+            assert_eq!(window.studio.doc, before);
+            assert_eq!(window.studio.history.done(), steps);
+            window.frame(escape());
+        }
+        Ok(())
+    }
+    #[test]
+    fn escape_closes_a_list_and_keeps_its_dialog() -> Result<()> {
         let mut window = Window::new()?;
         window.studio.choose([0, 1].into());
         window.studio.group_act(groups::Act::New)?;
         window.frame(vec![]);
-        let shapes = window.shapes(vec![]);
-        let label = shapes.iter().find_map(|s| find(s, "ID:")).unwrap();
+        let label = window.word("ID:").unwrap();
         window.hit(label + vec2(60., 8.), egui::PointerButton::Primary);
         assert!(window.menu());
         window.frame(escape());
