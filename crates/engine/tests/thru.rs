@@ -251,3 +251,41 @@ fn all_notes_off_waits_for_the_pedal() -> Result<()> {
     assert!(live.level() < 1e-4);
     Ok(())
 }
+#[test]
+fn wheels_of_a_keyboard_that_goes_no_longer_count() -> Result<()> {
+    type Played = (u16, [u8; 3]);
+    let bend = |port, to| (port, [0xe0, 0, to]);
+    let wheel = |port, to| (port, [0xb0, 1, to]);
+    // What is played, and what is left of it once keyboard 1 has gone or has
+    // sent back all its controllers.
+    let cases: [(&[Played], &[Played]); 4] = [
+        (&[bend(1, 127), wheel(1, 127)], &[]),
+        (&[bend(2, 90), bend(1, 127)], &[bend(2, 90)]),
+        (&[wheel(2, 60), wheel(1, 127)], &[wheel(2, 60)]),
+        (&[bend(1, 127), bend(2, 90)], &[bend(2, 90)]),
+    ];
+    for (played, left) in cases {
+        let mut heard = vec![];
+        for (all, goes) in [(left, None), (played, Some(false)), (played, Some(true))] {
+            let mut live = Live::new(&session(vec![Insert::new("layers")], &[]))?;
+            for (port, bytes) in all {
+                live.strips.play(0, *port, *bytes);
+            }
+            match goes {
+                Some(true) => live.strips.leave(1),
+                Some(false) => _ = live.strips.play(0, 1, [0xb0, 121, 0]),
+                None => {}
+            }
+            live.strips.play(0, 2, [0x90, 60, 100]);
+            heard.push(live.blocks(40));
+        }
+        assert!(peak(&heard[0]) > 0.01);
+        assert_eq!(furthest(&heard[0], &heard[1]), 0., "{played:?} reset");
+        assert_eq!(furthest(&heard[0], &heard[2]), 0., "{played:?} gone");
+        let mut live = Live::new(&session(vec![Insert::new("layers")], &[]))?;
+        live.strips.play(0, 1, [0xe0, 0, 127]);
+        live.strips.play(0, 2, [0x90, 60, 100]);
+        assert!(furthest(&heard[0], &live.blocks(40)) > 0.01);
+    }
+    Ok(())
+}
