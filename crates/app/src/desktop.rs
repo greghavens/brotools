@@ -534,10 +534,8 @@ fn clock(frame: u64, hz: u32) -> String {
     )
 }
 /// A mono strip has one position. A stereo strip places each side.
-/// Automation takes over the dials while it is there. Returns whether a hand is
-/// on one.
-fn pan_dials(ui: &mut egui::Ui, pan: &mut brotools_engine::Pan, moving: bool) -> bool {
-    let mut held = false;
+/// Automation takes over the dials while it is there.
+fn pan_dials(ui: &mut egui::Ui, pan: &mut brotools_engine::Pan, moving: bool) {
     ui.horizontal(|ui| {
         if moving {
             ui.disable();
@@ -565,7 +563,6 @@ fn pan_dials(ui: &mut egui::Ui, pan: &mut brotools_engine::Pan, moving: bool) ->
                     .custom_formatter(shown)
                     .custom_parser(read),
             );
-            held |= dial.dragged() || dial.is_pointer_button_down_on();
             if dial.on_hover_text(name).changed() {
                 *at = value as f32 / 100.;
             }
@@ -583,7 +580,6 @@ fn pan_dials(ui: &mut egui::Ui, pan: &mut brotools_engine::Pan, moving: bool) ->
         }
         ui.label(if moving { "Pan •" } else { "Pan" });
     });
-    held
 }
 
 impl Studio {
@@ -3234,6 +3230,7 @@ impl eframe::App for Studio {
             ctx.request_repaint_after(Duration::from_millis(25));
             return;
         }
+        self.heed_escape(ctx);
         // Taken in every state, or the key would enlarge the whole interface.
         let switch = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Equals);
         if ctx.input_mut(|i| i.consume_shortcut(&switch)) {
