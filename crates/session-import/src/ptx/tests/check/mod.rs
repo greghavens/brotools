@@ -35,6 +35,36 @@ pub fn written(mut old: Vec<u8>, new: &[u8], pointer: Option<u32>) {
 pub fn indexed(raw: &[u8]) -> Result<usize, String> {
     index::follow(&Source::new(raw).d)
 }
+/// Start, number, name and recording of the clips of every channel, track by track.
+pub type Shown = Vec<Vec<Vec<(i64, usize, String, String)>>>;
+pub fn shown(raw: &[u8]) -> Shown {
+    let s = Source::new(raw);
+    let files = s.recordings();
+    let clips = s.rows(0x262a, 0x2629);
+    let lists = s.rows(0x1054, 0x1052);
+    let lane = |list: usize| {
+        let rows = s.kids(lists[list], 0x1050).into_iter();
+        let clip = |row| {
+            let core = s.kids(row, 0x104f)[0];
+            let item = s.u32(core.0 + 2) as usize;
+            let clip = (s.d[core.1] != 1).then(|| s.clip(clips[item]))?;
+            let name = s.text(s.kids(clips[item], 0x2628)[0].0).0;
+            let file = files[clip.media].clone();
+            // A musical place and one in samples can be the same.
+            let start = s.frame(s.u64(core.0 + 7)).max(0.).round() as i64;
+            (clip.length > 0).then_some((start, item, name, file))
+        };
+        rows.filter_map(clip).collect::<Vec<_>>()
+    };
+    let track = |(a, _): Span| {
+        let (_, at) = s.text(a);
+        let sides = 0..s.u32(at + 1) as usize;
+        sides
+            .map(|n| lane(usize::from(s.u16(at + 5 + 2 * n))))
+            .collect()
+    };
+    s.rows(0x1015, 0x1014).into_iter().map(track).collect()
+}
 #[track_caller]
 fn compare(raw: &[u8], project: &Path, audio: &Path, refused: bool) -> Counts {
     let read = |name: &str| -> Value {
