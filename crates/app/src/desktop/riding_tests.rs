@@ -10,7 +10,7 @@ pub(super) fn mode(room: &mut Room, i: usize, mode: AutomationMode) {
     assert_eq!(doc(room).tracks[i].props.automation.mode, mode);
 }
 /// Moves the fader as the mixer does, with the hand still on it.
-fn pull(room: &mut Room, i: usize, gain: f32) {
+pub(super) fn pull(room: &mut Room, i: usize, gain: f32) {
     let at = room.studio.cursor;
     let mut next = room.studio.riding.shown(doc(room), i, at).into_owned();
     next.gain = gain;
