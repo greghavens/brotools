@@ -4389,6 +4389,33 @@ fn a_wait_and_its_take_end_with_the_keys_of_any_window() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_note_counts_while_the_wait_still_looks_for_free_names() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.arm(&[1]);
+    waits(&mut desk, Mode::default())?;
+    desk.studio.run(Action::Stop)?;
+    let doc = desk.studio.doc.clone().unwrap();
+    let name = desk.studio.armed(&doc)?[0].path.clone();
+    let folder = name.parent().unwrap();
+    let file = name.file_name().unwrap().to_str().unwrap();
+    assert!(file.contains("_01"), "{file}");
+    for n in 1..5000 {
+        let taken = file.replace("_01", &format!("_{n:02}"));
+        std::fs::write(folder.join(taken), "")?;
+    }
+    desk.studio.press_record()?;
+    let from = Instant::now();
+    desk.studio.run(Action::Play)?;
+    let note =
+        brotools_surface::keys::Message::new("Keys", from + from.elapsed() / 2, &[0x90, 60, 80]);
+    let [first, rest] = desk.studio.part_played(vec![note.unwrap()]);
+    assert_eq!((first.len(), rest.len()), (1, 0));
+    assert!(desk.studio.follow_wait(&desk.ctx, &first));
+    desk.studio.run(Action::Cancel)?;
+    desk.land();
+    Ok(())
+}
+#[test]
 fn a_wait_ends_when_the_place_to_record_changes() -> Result<()> {
     type Change = fn(&mut Studio) -> Result<()>;
     let changes: [(&str, bool, Change); 5] = [
