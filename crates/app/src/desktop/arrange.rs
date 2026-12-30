@@ -152,7 +152,7 @@ impl<T: Copy + PartialEq> Arrangement<T> {
         // The groups may lie elsewhere by now, but it was this control.
         let click = |hold: Hold| {
             let place = places.list.iter().find(|p| p.0 == hold.group)?.1;
-            Some(area.min + place.min.to_vec2() + hold.own).filter(|_| !hold.moves)
+            (!hold.moves).then(|| area.min + place.min.to_vec2() + hold.own)
         };
         let events = ui.input(|i| i.events.clone());
         let mut changed = false;
