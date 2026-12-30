@@ -790,3 +790,34 @@ fn a_button_comes_after_the_note_from_before_the_wait() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn a_step_from_before_the_wait_takes_it_along_unless_a_range_is_lost() -> Result<()> {
+    let at = |bytes: &[u8]| Message::new("Keys", Instant::now(), bytes).unwrap();
+    for ranged in [false, true] {
+        let mut w = window()?;
+        w.studio.doc.as_mut().unwrap().tracks[0].input = Some(brotools_engine::Input {
+            first: 0,
+            stereo: false,
+        });
+        w.studio.arm(0, arm::Press::Record(arm::Reach::One));
+        w.studio.inputs.pretend("Keys");
+        hears(&mut w, vec![at(&[0x90, 60, 90])]);
+        let up = at(&[0x80, 60, 0]);
+        let from = w.studio.cursor;
+        let range = from..from + 100_000;
+        w.studio.span = ranged.then(|| tools::Span::over(0..=0, &range));
+        w.studio.begin_wait(true)?;
+        hears(&mut w, vec![up]);
+        assert_eq!(notes(&w, 2).len(), 1);
+        assert!(w.studio.cursor > from);
+        w.studio.part_played(vec![]);
+        assert_eq!(w.studio.waiting(), !ranged);
+        // A step of a button is a change like any other.
+        w.studio.span = None;
+        w.studio.begin_wait(true)?;
+        w.studio.step_input(&w.ctx.clone(), Some(1), false);
+        w.studio.part_played(vec![]);
+        assert!(!w.studio.waiting());
+    }
+    Ok(())
+}
