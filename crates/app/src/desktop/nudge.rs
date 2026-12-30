@@ -319,7 +319,8 @@ impl Studio {
         if to.start > to.end {
             return Err("the selection ends there".into());
         }
-        self.mark(tools::Span::over(tracks, &to))?;
+        let lane = self.span.as_ref().and_then(tools::Span::lane);
+        self.mark(tools::Span::over(tracks, &to).in_lane(lane))?;
         self.picked();
         Ok(())
     }

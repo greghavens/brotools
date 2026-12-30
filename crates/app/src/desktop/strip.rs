@@ -59,7 +59,7 @@ fn no_name() -> Naming {
 impl Studio {
     pub(super) fn open_strip(&mut self) {
         match self.area() {
-            _ if self.chosen_lane().is_some() => {
+            _ if self.in_lane() => {
                 self.status = format!("Error · {}", lane_edit::CLIPS);
             }
             Ok(_) if self.editing.strip.is_none() => {

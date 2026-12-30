@@ -424,11 +424,14 @@ pub(super) fn tell(ui: &egui::Ui, reads: &str) {
 impl Studio {
     /// The lane in which the selection was made, while it is still that one.
     pub(super) fn chosen_lane(&self) -> Option<(usize, u64, What)> {
-        let (track, lane) = self.auto_lanes.chosen?;
-        let what = self.auto_lanes.what(track, lane)?;
-        let span = self.span.as_ref()?;
-        let own = self.selection.is_none() && span.tracks() == (track..=track);
-        (own && !span.range().is_empty()).then_some((track, lane, what))
+        let span = self.span.as_ref().filter(|_| self.selection.is_none())?;
+        let (track, lane) = (*span.tracks().start(), span.lane()?);
+        Some((track, lane, self.auto_lanes.what(track, lane)?))
+    }
+    /// Whether the selection is one of points, so that no clip is meant.
+    pub(super) fn in_lane(&self) -> bool {
+        let span = self.span.as_ref().filter(|_| self.selection.is_none());
+        span.is_some_and(|s| s.lane().is_some())
     }
     /// Whether this would change or copy the clips or notes that are selected.
     /// Every action and command is named, so that a new one has to decide.
@@ -467,7 +470,10 @@ impl Studio {
                 Command::Loop(..) | Command::Unloop(_) | Command::Rename(_) => true,
                 Command::ClearGain | Command::Sync | Command::Unsync => true,
                 Command::Quantize | Command::ToMain => true,
-                Command::Notes(_) => !in_editor(),
+                // Of what a MIDI Editor has, only its notes are meant.
+                Command::Notes(change) => {
+                    !in_editor() || change.both().is_some_and(|(own, sound, _)| sound && !own)
+                }
                 Command::Special(Special::Merge) => true,
                 Command::Special(Special::Paste { .. }) => !self.holds_curves(),
                 Command::Special(Special::Clear(_) | Special::Thin) => false,
@@ -500,6 +506,9 @@ impl Studio {
                 .ok_or("the nudge leaves the session")
         };
         let new = to(range.start)?..to(range.end)?;
+        if later && new.end > self.end {
+            return Err("the nudge leaves the session".into());
+        }
         let hand = Hand {
             track,
             lane,
@@ -519,7 +528,7 @@ impl Studio {
         };
         self.edit_lane(&hand)?;
         let told = std::mem::take(&mut self.status);
-        self.mark(tools::Span::over(track..=track, &new))?;
+        self.mark(tools::Span::over(track..=track, &new).in_lane(Some(lane)))?;
         self.status = told;
         Ok(true)
     }

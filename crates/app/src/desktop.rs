@@ -1179,17 +1179,10 @@ impl Studio {
         moved
     }
     fn run(&mut self, a: Action) -> Result<()> {
-        if self.chosen_lane().is_some() && self.is_for_clips(&a) {
+        if self.in_lane() && self.is_for_clips(&a) {
             return Err(lane_edit::CLIPS.into());
         }
-        let puts = matches!(a, Action::Paste | Action::Duplicate);
-        let before = matches!(a, Action::Command(_)).then(|| self.span.clone());
-        self.carry_out(a)?;
-        // What such a command selects are clips, not the points of a lane.
-        if puts || before.is_some_and(|b| b != self.span) {
-            self.auto_lanes.chosen = None;
-        }
-        Ok(())
+        self.carry_out(a)
     }
     fn carry_out(&mut self, a: Action) -> Result<()> {
         self.catch_up();
@@ -2831,7 +2824,6 @@ impl Studio {
             {
                 self.editors.picks += 1;
                 self.selection = None;
-                self.auto_lanes.chosen = None;
                 self.span = Some(tools::Span::new(0, pointer_frame(from.x)));
                 self.drag = Some(tools::Drag::Select);
             }
@@ -3076,7 +3068,6 @@ impl Studio {
                         self.paste_target = Some(i);
                         self.board.pick(i);
                         self.editors.edit.let_go();
-                        self.auto_lanes.chosen = None;
                         self.selection = hit.map(|h| (i, h.0));
                         self.span = None;
                     }
@@ -3117,7 +3108,6 @@ impl Studio {
                         self.paste_target = Some(i);
                         self.board.pick(i);
                         self.editors.edit.let_go();
-                        self.auto_lanes.chosen = None;
                         self.span = None;
                         self.selection = hit.map(|h| (i, h.0));
                         action = Some(Action::Seek(pointer_frame(at.x)));

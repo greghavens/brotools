@@ -425,6 +425,16 @@ impl Settings {
         ui.selectable_value(&mut self.note, None, FOLLOW);
         self.note != old
     }
+    /// To this grid, for notes or audio clips.
+    #[cfg(test)]
+    pub fn only(starts: bool, audio: bool, grid: Grid) -> Change {
+        let own = Self {
+            starts,
+            audio,
+            ..Self::default()
+        };
+        Change::Quantize(own.how(1, grid).unwrap())
+    }
     fn how(&self, seed: u64, grid: Grid) -> Result<Quantizing> {
         let (note, kind) = match (self.note, grid) {
             (Some(note), _) => note,

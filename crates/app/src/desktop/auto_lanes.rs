@@ -80,14 +80,17 @@ pub(super) struct Lanes {
     sums: riding::Sums,
     /// What the mouse holds in one of them.
     pub hand: Option<Hand>,
-    /// The track and the lane in which the selection was made.
-    pub chosen: Option<(usize, u64)>,
 }
 impl Lanes {
     /// What this lane shows, if it is there.
     pub fn what(&self, i: usize, id: u64) -> Option<What> {
         let mut all = self.shown(i).iter();
         all.find(|l| l.id == id).map(|l| l.what)
+    }
+    #[cfg(test)]
+    pub fn id(&self, i: usize, what: What) -> Option<u64> {
+        let mut all = self.shown(i).iter();
+        all.find(|l| l.what == what).map(|l| l.id)
     }
     /// The lanes that a track shows.
     fn shown(&self, i: usize) -> &[Lane] {
@@ -109,15 +112,11 @@ impl Lanes {
     }
     pub fn clear(&mut self) {
         self.hand = None;
-        self.chosen = None;
         self.own.clear();
     }
     /// The tracks have moved to other places, or are gone, and so have sends.
     pub fn follow(&mut self, old: &Session, new: &Session, places: &[Option<usize>]) {
         self.hand = None;
-        self.chosen = self
-            .chosen
-            .and_then(|(i, id)| Some((places.get(i).copied().flatten()?, id)));
         let all = std::mem::take(&mut self.own).into_iter();
         let place = |(i, mut own): (usize, Own)| {
             let to = places.get(i).copied().flatten()?;
@@ -550,17 +549,16 @@ impl Studio {
             }
             Ask::Select(lane, at) => {
                 self.choose_lane(i);
-                self.auto_lanes.chosen = Some((i, lane));
-                self.span = Some(tools::Span::new(i, at));
+                self.span = Some(tools::Span::new(i, at).in_lane(Some(lane)));
                 self.drag = Some(tools::Drag::Select);
             }
             Ask::Between(lane, from, to) => {
                 self.choose_lane(i);
                 let range = from..to.unwrap_or(self.end).max(from);
-                if let Err(e) = self.mark(tools::Span::over(i..=i, &range)) {
+                let span = tools::Span::over(i..=i, &range).in_lane(Some(lane));
+                if let Err(e) = self.mark(span) {
                     self.status = format!("Error · {e}");
                 }
-                self.auto_lanes.chosen = Some((i, lane));
             }
             Ask::Say(why) => self.status = why,
             // The window does these, as on a track.
@@ -574,7 +572,6 @@ impl Studio {
         self.editors.edit.let_go();
         self.selection = None;
         self.span = None;
-        self.auto_lanes.chosen = None;
     }
     pub(super) fn do_lanes(&mut self, i: usize, act: Do) {
         let drawn = self.span.as_ref().map(tools::Span::range);
@@ -587,6 +584,17 @@ impl Studio {
         if let Err(e) = self.auto_lanes.act(doc, i, act, within) {
             self.status = e.into();
         }
+        // Once its lane is closed the range is one of the track, for good.
+        if !self.lane_shown(self.span.as_ref()) {
+            self.span = self.span.take().map(|s| s.in_lane(None));
+        }
+    }
+    /// Whether the lane that this was made in is there, if it was made in one.
+    pub(super) fn lane_shown(&self, span: Option<&tools::Span>) -> bool {
+        span.is_none_or(|span| {
+            let what = |lane| self.auto_lanes.what(*span.tracks().start(), lane);
+            span.lane().is_none_or(|lane| what(lane).is_some())
+        })
     }
 }
 

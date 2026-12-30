@@ -220,19 +220,33 @@ pub(super) struct Span {
     /// Where the drag began. The other end moves with the mouse.
     anchor: (usize, u64),
     head: (usize, u64),
+    /// The lane of automation it was made in. It belongs to the selection, so
+    /// that nothing can bring back one without the other.
+    lane: Option<u64>,
 }
 impl Span {
     pub fn new(track: usize, at: u64) -> Self {
         Self {
             anchor: (track, at),
             head: (track, at),
+            lane: None,
         }
     }
     pub fn over(tracks: std::ops::RangeInclusive<usize>, range: &std::ops::Range<u64>) -> Self {
         Self {
             anchor: (*tracks.start(), range.start),
             head: (*tracks.end(), range.end),
+            lane: None,
         }
+    }
+    pub fn in_lane(self, lane: Option<u64>) -> Self {
+        Self { lane, ..self }
+    }
+    /// The lane whose points it selects. Over more than one track, or without
+    /// a length, it selects none.
+    pub fn lane(&self) -> Option<u64> {
+        let own = self.anchor.0 == self.head.0 && self.anchor.1 != self.head.1;
+        self.lane.filter(|_| own)
     }
     pub fn extend(&mut self, track: usize, at: u64) {
         self.head = (track, at);
