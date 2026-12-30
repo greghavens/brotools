@@ -1043,9 +1043,14 @@ fn differences(a: &Track, b: &Track, was: Option<&Track>, out: &mut Vec<Lost>) {
     if a.origin.is_some() {
         align(a, &mut b, was);
     }
+    // A send that is not there has none to lose.
     let mutes = |t: &Track| {
         let all = t.routing.sends.iter().map(|s| s.mute_points.clone());
-        all.collect::<Vec<_>>()
+        let mut all = all.collect::<Vec<_>>();
+        while all.last().is_some_and(|points| points.is_empty()) {
+            all.pop();
+        }
+        all
     };
     let open = |t: &Track| {
         let mut routing = t.routing.clone();
