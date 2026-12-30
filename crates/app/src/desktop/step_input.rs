@@ -379,7 +379,7 @@ impl Studio {
             .into_iter()
             .partition(|m| begun.is_some_and(|b| m.at < b));
         for message in before {
-            self.step_heard(&message, wrong);
+            self.before_wait(|s| s.step_heard(&message, wrong));
         }
         if !presses.is_empty() {
             self.editing.steps.cross(Instant::now());
@@ -388,7 +388,7 @@ impl Studio {
             self.step_said(wrong, |s| s.step_press(press));
         }
         for message in rest {
-            self.step_heard(&message, wrong);
+            self.before_wait(|s| s.step_heard(&message, wrong));
         }
         if let Some(at) = self.editing.steps.reached.take() {
             self.editing.steps.cross(at);
