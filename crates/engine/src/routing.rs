@@ -1,7 +1,7 @@
 //! Feed-forward stereo graph. All storage and scheduling are prepared before playback.
 use super::{
     Frame, GainPoint, Mixer, Pan, PanPoint, Result, Still, Track,
-    automation::{Curve, Lane, Lanes, Moving, Trim, Trims},
+    automation::{Curve, Drawn, Lane, Lanes, MAX_GAIN, Moving, Trim, Trims},
     keys,
     pan::place,
     plugins::{self, Controls, Cues, MAX_TAIL, Pad, Plan, Rack},
@@ -79,9 +79,45 @@ impl Track {
         }
     }
 }
+impl Send {
+    /// A single point holds everywhere, so it is part of the level.
+    fn curve(&self) -> &[GainPoint] {
+        match &*self.gain_points {
+            [_] => &[],
+            points => points,
+        }
+    }
+    /// What the level is before anything moves it.
+    pub(super) fn level(&self) -> f32 {
+        let held = match &*self.gain_points {
+            [point] => point.gain,
+            _ => 1.,
+        };
+        // Anything else is refused when a session is prepared.
+        let fine = |gain| (0.0..=MAX_GAIN).contains(&gain);
+        if fine(self.gain) && fine(held) {
+            self.gain * held
+        } else {
+            0.
+        }
+    }
+    /// The same for an input, which has no place on the timeline, so nothing
+    /// can move there.
+    pub fn unmoved(&self) -> Self {
+        let mut send = self.clone();
+        if !send.curve().is_empty() {
+            send.gain_points = Default::default();
+        }
+        send.pan_points = Default::default();
+        send
+    }
+}
 struct Edge {
     target: usize,
-    gain: f32,
+    /// Which of all sends it is, if any.
+    send: Option<usize>,
+    /// The level of a send and its place, on their way.
+    drawn: [Trim; 3],
     pre: bool,
     /// Feeds a detector buffer instead of the target strip.
     key: Option<usize>,
@@ -90,8 +126,8 @@ struct Edge {
     pad: Pad,
     /// The same for what a player plays into a key.
     played: Pad,
-    /// Placement of a send that does not follow its strip.
-    place: Option<[Frame; 2]>,
+    /// A send that does not follow its strip.
+    placed: bool,
     /// Automation of the level and the placement.
     level: Lane,
     path: Lane,
@@ -100,19 +136,27 @@ impl Edge {
     fn new(target: usize) -> Self {
         Self {
             target,
-            gain: 1.,
+            send: None,
+            drawn: [[1.; 2]; 3].map(Trim::fixed),
             pre: false,
             key: None,
             bus: false,
             pad: Pad::new(0),
             played: Pad::new(0),
-            place: None,
+            placed: false,
             level: Lane::default(),
             path: Lane::default(),
         }
     }
     fn moves(&self) -> bool {
-        !self.level.is_empty() || !self.path.is_empty()
+        self.glides() || !self.level.is_empty() || !self.path.is_empty()
+    }
+    fn glides(&self) -> bool {
+        self.drawn.iter().any(Trim::active)
+    }
+    fn place(&self, offset: usize) -> Option<[Frame; 2]> {
+        let [_, left, right] = &self.drawn;
+        self.placed.then(|| [left.at(offset), right.at(offset)])
     }
 }
 struct Node {
@@ -385,6 +429,7 @@ impl Graph {
         let mut incoming = vec![0usize; tracks.len()];
         let mut nodes = Vec::with_capacity(tracks.len());
         let mut lanes = Lanes::default();
+        let mut sends = 0;
         for t in tracks {
             let mut edges = Vec::new();
             let find = |name: &String| {
@@ -399,13 +444,14 @@ impl Graph {
                     return Err(format!("send level out of range on {}", t.name).into());
                 }
                 edges.push(Edge {
-                    gain: send.gain,
+                    send: Some(sends),
                     pre: send.pre_fader,
-                    place: send.pan.map(Pan::spread),
-                    level: lanes.gain(&send.gain_points)?,
+                    placed: send.pan.is_some(),
+                    level: lanes.gain(send.curve())?,
                     path: lanes.pan(&send.pan_points, send.pan.map_or(0., |p| p.center))?,
                     ..Edge::new(find(&send.bus)?)
                 });
+                sends += 1;
             }
             for edge in &edges {
                 incoming[edge.target] += 1;
@@ -564,6 +610,47 @@ impl Graph {
     pub fn follow(&mut self, other: &Self) {
         for (rack, other) in self.racks.iter_mut().zip(&other.racks) {
             rack.follow(other);
+        }
+        for (node, other) in self.nodes.iter_mut().zip(&other.nodes) {
+            // It may have more of them. Both are in the same order.
+            let mut others = other.edges.iter().filter(|e| e.send.is_some()).peekable();
+            for edge in node.edges.iter_mut().filter(|e| e.send.is_some()) {
+                while others.next_if(|e| e.send < edge.send).is_some() {}
+                if let Some(other) = others.peek().filter(|e| e.send == edge.send) {
+                    edge.drawn = other.drawn;
+                }
+            }
+        }
+    }
+    /// These are what is left of the sends of a mixer, by their numbers there.
+    pub fn name_sends(&mut self, numbers: &[usize]) {
+        for edge in self.nodes.iter_mut().flat_map(|n| &mut n.edges) {
+            edge.send = edge.send.map(|n| numbers[n]);
+        }
+    }
+    /// Has all sends go to these levels and places, at once without a `length`.
+    pub fn draw(&mut self, length: Option<u32>, read: impl Fn(usize) -> Drawn) {
+        for edge in self.nodes.iter_mut().flat_map(|n| &mut n.edges) {
+            let Some(to) = edge.send.map(&read) else {
+                continue;
+            };
+            match length {
+                None => edge.drawn = to.map(Trim::fixed),
+                Some(length) => {
+                    let all = edge.drawn.iter_mut().zip(to);
+                    all.for_each(|(trim, to)| trim.retarget(to, length));
+                }
+            }
+        }
+    }
+    /// A send is on its way to another level or place.
+    pub fn glides(&self) -> bool {
+        self.nodes.iter().flat_map(|n| &n.edges).any(Edge::glides)
+    }
+    pub fn advance(&mut self, frames: usize) {
+        let edges = self.nodes.iter_mut().flat_map(|n| &mut n.edges);
+        for trim in edges.flat_map(|e| &mut e.drawn) {
+            trim.advance(frames);
         }
     }
     /// Notes of each strip and the beats of the session.
@@ -781,18 +868,19 @@ impl Graph {
                         (&after[0], &mut before[edge.target])
                     };
                     let [gate, fader] = open.at(0);
-                    let gain = match (edge.pre, edge.place) {
+                    let gain = match (edge.pre, edge.placed) {
                         (true, _) => [gate; 2],
-                        (_, Some(_)) => [fader; 2],
+                        (_, true) => [fader; 2],
                         _ => post.at(0),
                     };
-                    let spot = edge.place.or(spot.filter(|_| !edge.pre));
-                    lay(input, &mut output[..out.len()], spot, gain, edge.gain);
+                    let spot = edge.place(0).or(spot.filter(|_| !edge.pre));
+                    let drawn = edge.drawn[0].at(0)[0];
+                    lay(input, &mut output[..out.len()], spot, gain, drawn);
                     if let Link::Give(feed, from, ..) = &mut link
                         && !node.auxiliary
                         && let Some(sent) = feed.part(edge.target, *from, out.len())
                     {
-                        lay(input, sent, spot, gain, edge.gain);
+                        lay(input, sent, spot, gain, drawn);
                     }
                 }
                 continue;
@@ -861,7 +949,7 @@ impl Graph {
                     dst[1] += mixed[1];
                 }
                 for edge in &mut node.edges {
-                    let spot = edge.path.sample().or(edge.place);
+                    let spot = edge.path.sample().or(edge.place(at));
                     let own = spot.map(|spot| place(src, spot));
                     let drawn = edge.level.sample().map_or([1.; 2], |l| l[0]);
                     let [gate, fader] = open.at(at);
@@ -899,7 +987,8 @@ impl Graph {
                         continue;
                     }
                     let to = &mut buffers[edge.target][n];
-                    let sent = signal.map(|x| x * edge.gain);
+                    let gain = edge.drawn[0].at(at)[0];
+                    let sent = signal.map(|x| x * gain);
                     to[0] += sent[0];
                     to[1] += sent[1];
                     if let Link::Give(feed, from, ..) = &mut link

@@ -29,7 +29,7 @@ impl Attribute {
     }
 }
 /// A fader or knob that keeps its distance to the others of its group.
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum Control {
     Volume,
@@ -41,7 +41,7 @@ pub enum Control {
     SendRight(u8),
 }
 impl Control {
-    fn attribute(self) -> Attribute {
+    pub fn attribute(self) -> Attribute {
         match self {
             Self::Volume => Attribute::Volume,
             Self::Left | Self::Right => Attribute::Pan,
