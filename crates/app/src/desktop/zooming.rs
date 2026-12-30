@@ -109,7 +109,7 @@ fn releases(i: &egui::InputState) -> impl DoubleEndedIterator<Item = (egui::Pos2
         _ => None,
     })
 }
-fn released(i: &egui::InputState) -> Option<(egui::Pos2, Modifiers)> {
+pub(super) fn released(i: &egui::InputState) -> Option<(egui::Pos2, Modifiers)> {
     releases(i).next_back()
 }
 pub(super) fn clicked_with(ctx: &egui::Context) -> Modifiers {
