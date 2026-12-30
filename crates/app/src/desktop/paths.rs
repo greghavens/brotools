@@ -337,7 +337,7 @@ fn cells(ui: &egui::Ui, row: Rect, at: Pick, columns: u16, of: Option<usize>) ->
         };
         ui.painter().rect_filled(place.shrink(1.), 1., fill);
         if !on && of.is_some() {
-            let edge = egui::Stroke::new(1., C::from_gray(95));
+            let edge = egui::Stroke::new(1_f32, C::from_gray(95));
             let inside = egui::StrokeKind::Inside;
             ui.painter().rect_stroke(place.shrink(1.), 1., edge, inside);
         }
