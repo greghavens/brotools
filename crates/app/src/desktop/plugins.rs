@@ -357,7 +357,7 @@ impl Studio {
     }
     /// Something outside the main window holds a control.
     pub(super) fn holding(&self) -> bool {
-        self.surfaces.holding() || self.rack.holding()
+        self.surfaces.holding() || self.rack.holding() || self.sends.holding()
     }
     pub(super) fn update_inserts(&mut self) {
         let Some(doc) = &self.doc else { return };
