@@ -18,6 +18,7 @@ mod original;
 mod recordings;
 mod remove;
 mod save;
+mod seen;
 
 thread_local! {
     /// Rows can move in most tests, unlike in a build.
