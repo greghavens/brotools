@@ -5,14 +5,14 @@
 use super::{
     Placed,
     container::{Block, Container, Cursor},
-    document::Document,
+    document::{AudioClip, Document, Playlist},
     levels::{self, Heard},
     save,
 };
-use brotools_engine::{Clip, Result, Session, Track};
+use brotools_engine::{Clip, GainPoint, Result, Session, Track};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
 };
@@ -65,26 +65,51 @@ pub(super) fn any(c: &Container) -> bool {
     };
     !empty().unwrap_or(false)
 }
-/// More points than any session needs, in all lines together.
-const MOST: usize = 1 << 20;
-/// Every entry, if the whole list can be read. One that cannot is none.
-pub(super) fn list(c: &Container) -> Vec<Option<Heard>> {
-    let read = || -> Result<Vec<Option<Heard>>> {
+/// More points than any session needs, in the lines of all placed clips together.
+/// Much of what is done with a session goes through those of every clip.
+const MOST: u64 = 1 << 20;
+/// The entries that clips name, if the whole list can be read. One that cannot be
+/// read, or that takes too much, is not there.
+pub(super) fn list(
+    c: &Container,
+    clips: &[AudioClip],
+    playlists: &[Playlist],
+) -> HashMap<u32, Heard> {
+    let row = |clip: &AudioClip| match clip.gain {
+        Named::Row(row) => Some(row),
+        _ => None,
+    };
+    let mut uses = HashMap::<u32, u64>::new();
+    clips.iter().filter_map(row).for_each(|n| {
+        uses.entry(n).or_default();
+    });
+    let events = playlists.iter().flat_map(|p| &p.events).filter(|e| !e.fade);
+    let placed = events.filter_map(|e| clips.get(e.index));
+    placed
+        .filter_map(row)
+        .for_each(|n| *uses.entry(n).or_default() += 1);
+    let read = || -> Result<HashMap<u32, Heard>> {
+        let mut out = HashMap::new();
         let Some(list) = c.top(0x2637)? else {
-            return Ok(vec![]);
+            return Ok(out);
         };
         let mut r = c.read(list);
-        let (mut out, mut left) = (Vec::new(), MOST);
-        for _ in 0..r.u32()? {
+        let mut left = MOST;
+        for n in 0..r.u32()? {
             let start = r.rest();
             r.skip(4)?;
             let size = r.u32()? as usize;
             r.skip(size)?;
+            let Some(&uses) = uses.get(&n) else { continue };
             let mut row = Cursor::new(&start[..8 + size]);
-            let level = levels::entry(&mut row).ok();
-            let heard = level.and_then(|l| l.heard(left));
-            left -= heard.as_ref().map_or(0, |h| h.1.len());
-            out.push(heard);
+            let Ok(level) = levels::entry(&mut row) else {
+                continue;
+            };
+            let all = level.points().checked_mul(uses.max(1));
+            if let Some(rest) = all.and_then(|all| left.checked_sub(all)) {
+                left = rest;
+                out.insert(n, level.heard());
+            }
         }
         match r.rest().is_empty() {
             true => Ok(out),
@@ -92,6 +117,56 @@ pub(super) fn list(c: &Container) -> Vec<Option<Heard>> {
         }
     };
     read().unwrap_or_default()
+}
+/// Clips as text that shows every field, for comparing them. The color and what
+/// Quantize did are reported on their own. A line is a number in there: many clips
+/// can share a long one.
+#[derive(Default)]
+pub(super) struct Texts<'a> {
+    /// By where they are.
+    seen: HashMap<*const GainPoint, usize>,
+    lines: Vec<&'a [GainPoint]>,
+    /// By length and the first place.
+    alike: HashMap<(usize, u64), Vec<usize>>,
+}
+impl<'a> Texts<'a> {
+    pub fn of(&mut self, clip: &'a Clip) -> String {
+        let line = &*clip.props.line;
+        let mut bare = clip.clone();
+        (bare.props.color, bare.props.moved) = (None, 0);
+        bare.props.line = Arc::default();
+        format!("{} {bare:?}", self.number(line))
+    }
+    fn number(&mut self, line: &'a [GainPoint]) -> usize {
+        let Some(first) = line.first() else {
+            return 0;
+        };
+        // Two that start at one place in memory can still differ in length.
+        let same = |n: &usize| self.lines[*n - 1].len() == line.len();
+        if let Some(&n) = self.seen.get(&line.as_ptr()).filter(|n| same(n)) {
+            return n;
+        }
+        let alike = self.alike.entry((line.len(), first.frame)).or_default();
+        let equal = |n: &&usize| self.lines[**n - 1] == line;
+        let n = alike.iter().find(equal).copied().unwrap_or_else(|| {
+            self.lines.push(line);
+            alike.push(self.lines.len());
+            self.lines.len()
+        });
+        self.seen.insert(line.as_ptr(), n);
+        n
+    }
+}
+/// Some clips of a track, whatever their order.
+fn shown<'a>(
+    texts: &mut Texts<'a>,
+    track: &'a Track,
+    some: impl Fn(&&'a Clip) -> bool,
+) -> Vec<String> {
+    let clips = track.clips.iter().filter(some);
+    let mut clips = clips.map(|c| texts.of(c)).collect::<Vec<_>>();
+    clips.sort_unstable();
+    clips
 }
 impl Document {
     /// Whether this clip may have a gain.
@@ -105,7 +180,7 @@ impl Document {
     /// The gain this clip plays with. None if it has one that cannot be read.
     pub(super) fn heard(&self, clip: usize) -> Option<Heard> {
         match self.clips[clip].gain {
-            Named::Row(row) => self.levels.get(row as usize)?.clone(),
+            Named::Row(row) => Some(self.levels.get(&row)?.clone()),
             Named::Unread if self.gains => None,
             _ => Some((1., Arc::default())),
         }
@@ -123,13 +198,14 @@ pub(super) fn unheard(doc: &Document, lanes: &[Placed]) -> Vec<Value> {
         all.map(|(at, e)| (at, events[e].index)).collect::<Vec<_>>()
     };
     for (n, lane) in lanes.iter().enumerate() {
-        // Both sides of a stereo clip are one to the user.
+        // Both sides of a stereo clip are one to the user, if both are not heard.
         let (other, own, its) = match (lane.width, lane.channel) {
             (2, 0) => (lanes.get(n + 1), ".L", ".R"),
             (2, _) => (lanes.get(n - 1), ".R", ".L"),
             _ => (None, "", ""),
         };
         let other = other.map_or(vec![], placed).into_iter();
+        let other = other.filter(|(_, clip)| doc.heard(*clip).is_none());
         let other = other.map(|(at, clip)| (at, doc.clips[clip].name.as_str()));
         let other = other.collect::<HashSet<_>>();
         for (at, clip) in placed(lane) {
@@ -255,18 +331,7 @@ pub(super) fn touched(
         let n = beside.partition_point(|s| s.0 < c.start.saturating_add(c.frames));
         n > 0 && c.start < beside[n - 1].1
     };
-    // Every field shows in this form.
-    let all = |track: &Track, beside: &[(u64, u64)]| {
-        let clips = track.clips.iter();
-        let clips = clips.filter(|c| raised(c) || near(c, beside)).map(|c| {
-            let mut c = c.clone();
-            (c.props.color, c.props.moved) = (None, 0);
-            format!("{c:?}")
-        });
-        let mut clips = clips.collect::<Vec<_>>();
-        clips.sort_unstable();
-        clips
-    };
+    let mut texts = Texts::default();
     for track in &user.tracks {
         let Some(origin) = track.origin else { continue };
         let pair = whole.iter().find(|w| std::ptr::eq(w.0, track)).map(|w| w.1);
@@ -289,7 +354,9 @@ pub(super) fn touched(
             Some(_) => vec![],
             None => beside(user, &sides, origin, &unread),
         };
-        if all(track, &new) != all(old, &was) {
+        let clips = shown(&mut texts, track, |c| raised(c) || near(c, &new));
+        let before = shown(&mut texts, old, |c| raised(c) || near(c, &was));
+        if clips != before {
             for side in sides {
                 let there = save::find(&now.tracks, side);
                 if locked.insert(side)
