@@ -48,22 +48,78 @@ pub fn run(
         Ok(unit) => unit,
         Err(e) => return refuse(&mut to, e.to_string()),
     };
-    let mut latency = unit.latency();
+    let latency = unit.latency();
     Answer::Ready { version, latency }.write(&mut to)?;
-    let mut turn = None;
+    let mut last = None;
     while let Ok(next) = asked.recv() {
         let Ask::Audio(mut block) = next? else {
             return Err("a second plug-in was asked for".into());
         };
-        if turn.replace(block.turn).is_some_and(|t| t != block.turn) {
+        // Behind a jump or a gap nothing from before may come out.
+        let follows = |(turn, number)| turn == block.turn && block.number == number;
+        let next = (block.turn, block.number.wrapping_add(1));
+        if last.replace(next).is_some_and(|l| !follows(l)) {
             unit.reset();
         }
         unit.run(&mut block.audio);
-        Answer::Audio(block).write(&mut to)?;
         if unit.latency() != latency {
-            latency = unit.latency();
-            Answer::Latency(latency).write(&mut to)?;
+            // From here on the audio is in another place than was prepared for,
+            // so none of it goes back.
+            Answer::Latency(unit.latency()).write(&mut to)?;
+            while asked.recv().is_ok_and(|a| a.is_ok()) {}
+            break;
         }
+        Answer::Audio(block).write(&mut to)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::{BLOCK, Block, greeted};
+
+    /// What the helper answers to blocks of these numbers and turns, each filled
+    /// with its number plus one.
+    fn answers(id: &str, blocks: &[(u64, u32)]) -> Vec<Answer> {
+        let mut asks = vec![];
+        let open = Ask::Open {
+            version: VERSION,
+            rate: 48_000,
+            id: id.into(),
+        };
+        open.write(&mut asks).unwrap();
+        for (number, turn) in blocks {
+            let block = Block {
+                number: *number,
+                turn: *turn,
+                audio: [[(*number + 1) as f32; 2]; BLOCK],
+            };
+            Ask::Audio(block).write(&mut asks).unwrap();
+        }
+        let mut out = vec![];
+        // The end of what is asked ends it too.
+        let _ = run(std::io::Cursor::new(asks), &mut out, || {});
+        let mut from = &out[..];
+        greeted(&mut from).unwrap();
+        std::iter::from_fn(|| Answer::read(&mut from).ok()).collect()
+    }
+    #[test]
+    fn nothing_comes_out_behind_a_gap_or_a_jump() {
+        let id = format!("test/late/{BLOCK}");
+        let all = answers(&id, &[(0, 0), (1, 0), (3, 0), (4, 0), (5, 1), (6, 1)]);
+        let heard = all[1..].iter().map(|a| match a {
+            Answer::Audio(b) => (b.number, b.audio[0][0]),
+            _ => panic!("{a:?}"),
+        });
+        let wanted = [(0, 0.), (1, 0.5), (3, 0.), (4, 2.), (5, 0.), (6, 3.)];
+        assert_eq!(heard.collect::<Vec<_>>(), wanted);
+    }
+    #[test]
+    fn no_audio_follows_another_delay() {
+        let all = answers("test/shift/2/77", &[(0, 0), (1, 0), (2, 0), (3, 0)]);
+        assert_eq!(all.len(), 4, "{all:?}");
+        assert!(matches!(all[2], Answer::Audio(b) if b.number == 1));
+        assert_eq!(all[3], Answer::Latency(77));
+    }
 }
