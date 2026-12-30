@@ -743,6 +743,22 @@ pub(super) fn fall_back(now: &Session, last: &Session, lost: &[Lost], homes: &Ho
     keep_names(&mut out, last, homes);
     out
 }
+/// How many tracks have neither the clips they should have nor those of the last save.
+pub(super) fn reverted(lost: &[Lost], undone: &[Lost]) -> usize {
+    let clips = lost.iter().filter(|l| l.what == "clips");
+    clips.filter(|l| undone.iter().any(|u| u.meets(l))).count()
+}
+/// The session with the clips of the last save on every track that had some then.
+pub(super) fn with_clips(session: &Session, last: &Session) -> Session {
+    let mut out = session.clone();
+    let saved = Tracks::of(last);
+    for track in &mut out.tracks {
+        if let Some(old) = track.origin.and_then(|o| saved.get(o)) {
+            (track.clips, track.take) = (old.clips.clone(), old.take);
+        }
+    }
+    out
+}
 /// Tracks that got their saved name back have it alone. One that wanted the same
 /// gets its own back as well, and so on. Only names of strips are in the file.
 fn keep_names(session: &mut Session, last: &Session, homes: &Homes) {
