@@ -1,12 +1,12 @@
 //! The Beat Detective window. It finds the beats in the selection, shows them
 //! as lines in the tracks and cuts clips there.
 use super::*;
-use brotools_engine::{Clip, Emphasis, Meter, Passage, Pulse, Recorded, Transient};
+use brotools_engine::{Clip, Emphasis, Meter, Passage, Pulse, Transient};
 use edits::Command;
 use rulers::Bars;
 use skin::*;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ops::Range,
     sync::atomic::AtomicBool,
     thread,
@@ -14,7 +14,8 @@ use std::{
 
 pub(super) const NAME: &str = "Beat Detective";
 const SIZE: egui::Vec2 = vec2(616., 250.);
-const CHANGED: &str = "The selection or its audio changed. Click Analyze again.";
+const CHANGED: &str =
+    "The selection, its audio or the kind of analysis changed. Click Analyze again.";
 const MODES: [&str; 5] = [
     "Bar|Beat Marker Generation",
     "Groove Template Extraction",
@@ -33,25 +34,44 @@ const PULSES: [(Pulse, &str, f32); 3] = [
     (Pulse::SubBeat, "Sub-Beats", 1.),
 ];
 
-/// A stretch of a recording on the timeline: its files and channel, how far
-/// it lies behind its own start, and from where to where it plays.
-type Stretch = (PathBuf, Option<PathBuf>, Option<u8>, i128, u64, u64);
-/// What is heard on each track. Cuts change nothing about it.
-type Content = BTreeSet<Vec<Stretch>>;
+/// A recording as it lies on the timeline: its files and channel, and how far
+/// it is behind its own start.
+type Tape = (PathBuf, Option<PathBuf>, Option<u8>, i128);
+/// From where to where one plays, as long as it goes on, however many clips it
+/// is cut into. Ones that play at the same time stand each for itself.
+type Stretch = (Range<u64>, Tape);
 
 /// What an analysis goes by.
 #[derive(Clone, PartialEq)]
 struct Source {
     path: PathBuf,
     range: Range<u64>,
-    content: Content,
+    how: Emphasis,
+    /// What is heard on each track, whatever its name and place.
+    tracks: BTreeMap<u64, Vec<Stretch>>,
+}
+impl Source {
+    /// Whether all its tracks still play the same there.
+    fn holds(&self, doc: &Session) -> bool {
+        self.tracks.iter().all(|(id, own)| {
+            let track = |t: &&brotools_engine::Track| t.props.mark.id() == Some(*id);
+            let now = doc.tracks.iter().find(track);
+            now.is_some_and(|t| {
+                heard(t, &self.range)
+                    .into_iter()
+                    .map(|h| h.0)
+                    .eq(own.iter().cloned())
+            })
+        })
+    }
 }
 struct Job {
     source: Source,
-    tracks: BTreeSet<usize>,
+    /// The state of the session that it was last seen to fit.
+    seen: u64,
     /// Nobody waits for it any more.
     gone: Arc<AtomicBool>,
-    work: thread::JoinHandle<Vec<Transient>>,
+    work: Option<thread::JoinHandle<Vec<Transient>>>,
 }
 impl Drop for Job {
     fn drop(&mut self) {
@@ -61,7 +81,6 @@ impl Drop for Job {
 struct Found {
     source: Source,
     all: Vec<Transient>,
-    /// The state of the session that it was last seen to fit.
     seen: u64,
 }
 pub(super) struct Detective {
@@ -80,6 +99,8 @@ pub(super) struct Detective {
     found: Option<Found>,
     /// The beats that show, on these tracks.
     shown: Vec<(u64, Pulse)>,
+    /// What they were made with.
+    made: Option<(Passage, u8, Pulse)>,
     tracks: BTreeSet<usize>,
     message: String,
     /// Why no beats can show with what is typed.
@@ -101,6 +122,7 @@ impl Default for Detective {
             job: None,
             found: None,
             shown: vec![],
+            made: None,
             tracks: BTreeSet::new(),
             message: String::new(),
             fault: None,
@@ -114,29 +136,33 @@ enum Press {
     Separate,
 }
 
-/// What is heard on these tracks in a range, each stretch as long as its
-/// recording goes on, however many clips it is cut into.
-fn content(doc: &Session, tracks: impl IntoIterator<Item = usize>, range: &Range<u64>) -> Content {
-    let of = |t: usize| {
-        let track = doc.tracks.get(t)?;
-        let clips = track.sounding();
-        let mut out = Vec::<Stretch>::new();
-        for part in track.heard_in(range) {
-            let clip: &Clip = &clips[part.clip];
-            let behind = i128::from(part.at.start) - i128::from(part.from);
-            let right = clip.right.as_ref().map(|r| r.media.clone());
-            let own = (clip.media.clone(), right, clip.props.channel, behind);
-            let last = out.last_mut().filter(|l| {
-                l.5 == part.at.start && (&l.0, &l.1, &l.2, &l.3) == (&own.0, &own.1, &own.2, &own.3)
-            });
-            match last {
-                Some(last) => last.5 = part.at.end,
-                None => out.push((own.0, own.1, own.2, own.3, part.at.start, part.at.end)),
-            }
+/// What is heard on a track in a range, each with a clip that plays it.
+fn heard(track: &brotools_engine::Track, range: &Range<u64>) -> Vec<(Stretch, usize)> {
+    let clips = track.sounding();
+    let mut out = Vec::<(Stretch, usize)>::new();
+    // Those that end at a frame, and can go on there.
+    let mut ends = HashMap::<(Tape, u64), Vec<usize>>::new();
+    for part in track.heard_in(range) {
+        let clip: &Clip = &clips[part.clip];
+        let behind = i128::from(part.at.start) - i128::from(part.from);
+        let right = clip.right.as_ref().map(|r| r.media.clone());
+        let tape = (clip.media.clone(), right, clip.props.channel, behind);
+        let last = ends
+            .get_mut(&(tape.clone(), part.at.start))
+            .and_then(Vec::pop);
+        let n = last.unwrap_or(out.len());
+        match out.get_mut(n) {
+            Some(own) => own.0.0.end = part.at.end,
+            None => out.push(((part.at.clone(), tape.clone()), part.clip)),
         }
-        (!out.is_empty()).then_some(out)
-    };
-    tracks.into_iter().filter_map(of).collect()
+        ends.entry((tape, part.at.end)).or_default().push(n);
+    }
+    // Clips that begin together can come in any order.
+    out.sort_by(|a, b| {
+        let key = |s: &Stretch| (s.0.start, s.0.end);
+        (key(&a.0), &a.0.1).cmp(&(key(&b.0), &b.0.1))
+    });
+    out
 }
 
 impl Studio {
@@ -147,18 +173,9 @@ impl Studio {
             self.editing.detective = Some(Detective::default());
         }
     }
-    /// The audio tracks of the selection, its range and what is heard there.
-    fn evidence(&self) -> Result<(BTreeSet<usize>, Source)> {
-        let area = self.work()?;
-        let doc = self.doc.as_ref().ok_or("open a session")?;
-        let tracks = doc.linked(area.tracks);
-        let content = content(doc, tracks.iter().copied(), &area.range);
-        let source = Source {
-            path: self.path.clone(),
-            range: area.range,
-            content,
-        };
-        Ok((tracks, source))
+    /// Whether this range of this session is selected.
+    fn aims(&self, source: &Source, area: &edits::Area) -> bool {
+        (&source.path, &source.range) == (&self.path, &area.range)
     }
     fn passage(&self, d: &Detective, range: Range<u64>) -> Result<Passage> {
         let doc = self.doc.as_ref().ok_or("open a session")?;
@@ -179,47 +196,37 @@ impl Studio {
         let (beats, unit) = bars.signature(range.start);
         (d.beats, d.unit) = (beats, u8::try_from(unit.min(64))?);
         // Beats are laid out evenly between both ends.
-        let tick = |at: u64| bars.tick(at) as f64;
-        let long = range.end - range.start;
-        let (from, to) = (tick(range.start), tick(range.end));
-        let slack = bars.ppq() as f64 / 100.;
-        let even = (1..8).all(|n| {
-            let at = range.start + long / 8 * n;
-            let part = (at - range.start) as f64 / long as f64;
-            (tick(at) - from - part * (to - from)).abs() <= slack.max(1.)
-        });
-        let last = range.end.saturating_sub(1).max(range.start);
-        match even && bars.signature(last) == (beats, unit) {
+        match bars.even(&range) {
             true => Ok(()),
             false => Err("The tempo or the meter changes within the selection".into()),
         }
     }
     /// Begins to look for sounds, on a thread of its own.
     fn analyze(&self, d: &mut Detective) -> Result<()> {
-        let (tracks, source) = self.evidence()?;
-        self.passage(d, source.range.clone())?;
+        let area = self.work()?;
+        self.passage(d, area.range.clone())?;
         let doc = self.doc.as_ref().ok_or("open a session")?;
+        let mut source = Source {
+            path: self.path.clone(),
+            range: area.range,
+            how: d.how,
+            tracks: BTreeMap::new(),
+        };
         let mut all = Vec::new();
-        for &t in &tracks {
-            let mut own = Vec::<(Recorded, i128, Range<u64>)>::new();
-            for part in doc.tracks[t].heard_in(&source.range) {
-                let clip = self.peaks.get(t).and_then(|p| p.get(part.clip));
-                let behind = i128::from(part.at.start) - i128::from(part.from);
-                for sound in clip.into_iter().flatten() {
-                    let new = sound.source();
-                    let same = |(old, far, at): &&mut (Recorded, i128, Range<u64>)| {
-                        let one = Arc::ptr_eq(old.audio(), new.audio()) && old.side() == new.side();
-                        one && *far == behind && at.end == part.at.start
-                    };
-                    match own.iter_mut().rev().find(same) {
-                        Some(last) => last.2.end = part.at.end,
-                        None => own.push((new, behind, part.at.clone())),
-                    }
-                }
+        for t in doc.linked(area.tracks) {
+            let track = &doc.tracks[t];
+            let own = heard(track, &source.range);
+            for ((at, tape), clip) in &own {
+                let sounds = self.peaks.get(t).and_then(|p| p.get(*clip));
+                let sounds = sounds.into_iter().flatten();
+                all.extend(sounds.map(|s| (s.source(), tape.3, at.clone())));
             }
-            all.push(own);
+            let id = track.props.mark.id().ok_or("this track is not ready yet")?;
+            source
+                .tracks
+                .insert(id, own.into_iter().map(|h| h.0).collect());
         }
-        if all.iter().all(Vec::is_empty) {
+        if all.is_empty() {
             return Err("There is no audio in the selection".into());
         }
         let (rate, how) = (doc.sample_rate, d.how);
@@ -227,13 +234,13 @@ impl Studio {
         let stop = gone.clone();
         let look = move || {
             let mut heard = Vec::new();
-            for (recorded, behind, at) in all.into_iter().flatten() {
+            for (recorded, behind, at) in all {
+                let place = |at: u64, by: i128| u64::try_from(i128::from(at) + by).unwrap_or(0);
+                let range = place(at.start, -behind)..place(at.end, -behind);
+                let mut own = recorded.transients_in(&range, rate, how, &stop);
                 if stop.load(Relaxed) {
                     return vec![];
                 }
-                let place = |at: u64, by: i128| u64::try_from(i128::from(at) + by).unwrap_or(0);
-                let range = place(at.start, -behind)..place(at.end, -behind);
-                let mut own = recorded.transients_in(&range, rate, how);
                 own.iter_mut().for_each(|t| t.at = place(t.at, behind));
                 heard.push(own);
             }
@@ -243,73 +250,92 @@ impl Studio {
         d.found = None;
         d.job = Some(Job {
             source,
-            tracks,
+            seen: self.history.revision(),
             gone,
-            work,
+            work: Some(work),
         });
         Ok(())
     }
     /// Keeps what shows in step with the search, the selection and the session.
-    fn follow_beats(&self, d: &mut Detective) {
-        if d.job.as_ref().is_some_and(|j| j.work.is_finished()) {
-            let mut job = d.job.take();
-            // Joining takes the thread out of the job.
-            let done = job.as_mut().map(|j| {
-                let empty = thread::spawn(Vec::new);
-                let work = std::mem::replace(&mut j.work, empty);
-                (j.source.clone(), j.tracks.clone(), work.join())
-            });
-            if let Some((source, tracks, all)) = done {
-                let now = self.evidence();
-                let fits = now.is_ok_and(|n| (&n.0, &n.1) == (&tracks, &source));
-                match all {
-                    Ok(all) if fits => {
-                        d.message = match all.is_empty() {
-                            true => "No beats were found".into(),
-                            false => String::new(),
-                        };
-                        d.found = Some(Found {
-                            source,
-                            all,
-                            seen: self.history.revision(),
-                        });
-                    }
-                    Ok(_) => d.message = CHANGED.into(),
-                    Err(_) => d.message = "The analysis failed".into(),
-                }
-            }
-        }
+    /// Returns whether something else shows now.
+    fn follow_beats(&self, d: &mut Detective) -> bool {
+        let area = self.work().ok();
         let revision = self.history.revision();
-        if let (Some(found), Some(doc)) = (&mut d.found, &self.doc)
-            && found.seen != revision
-        {
-            // Wherever its tracks are by now.
-            let all = content(doc, 0..doc.tracks.len(), &found.source.range);
-            match found.source.content.is_subset(&all) {
-                true => found.seen = revision,
-                false => {
-                    d.found = None;
-                    d.message = CHANGED.into();
+        let (how, doc) = (d.how, self.doc.as_ref());
+        let holds = |source: &Source, seen: &mut u64| {
+            let same = *seen == revision || doc.is_some_and(|d| source.holds(d));
+            *seen = revision;
+            same && source.how == how
+        };
+        // A search is for this very selection.
+        let same = d.job.as_mut().is_none_or(|j| {
+            let ids = |a: &edits::Area| {
+                let all = doc.into_iter().flat_map(|d| {
+                    let own = d.linked(a.tracks.iter().copied()).into_iter();
+                    own.filter_map(|t| d.tracks[t].props.mark.id())
+                });
+                all.collect::<BTreeSet<_>>()
+            };
+            let own = |a: &edits::Area| {
+                self.aims(&j.source, a) && ids(a).iter().eq(j.source.tracks.keys())
+            };
+            area.as_ref().is_some_and(own) && holds(&j.source, &mut j.seen)
+        });
+        // What it found goes with its own tracks, whichever are selected.
+        let same = same
+            && d.found
+                .as_mut()
+                .is_none_or(|f| holds(&f.source, &mut f.seen));
+        if !same {
+            (d.job, d.found) = (None, None);
+            d.message = CHANGED.into();
+        }
+        let ready = |j: &mut Job| j.work.as_ref().is_some_and(|w| w.is_finished());
+        if let Some(mut job) = d.job.take_if(ready) {
+            match job.work.take().map(thread::JoinHandle::join) {
+                Some(Ok(all)) => {
+                    d.message = match all.is_empty() {
+                        true => "No beats were found".into(),
+                        false => String::new(),
+                    };
+                    d.made = None;
+                    d.found = Some(Found {
+                        source: job.source.clone(),
+                        all,
+                        seen: job.seen,
+                    });
                 }
+                _ => d.message = "The analysis failed".into(),
             }
         }
-        d.shown.clear();
-        d.tracks.clear();
         d.fault = None;
+        let mut made = None;
+        let mut tracks = BTreeSet::new();
         // More or other tracks can be selected by now, as long as the range is
         // the same.
-        if let (Some(found), Some(doc), Ok(area)) = (&d.found, &self.doc, self.work())
-            && (&found.source.path, &found.source.range) == (&self.path, &area.range)
+        if let (Some(found), Some(doc), Some(area)) = (&d.found, doc, area)
+            && self.aims(&found.source, &area)
         {
             match self.passage(d, area.range) {
                 Ok(passage) => {
-                    let all = &found.all;
-                    d.shown = brotools_engine::triggers(all, &passage, d.sensitivity, d.down_to);
-                    d.tracks = doc.linked(area.tracks);
+                    made = Some((passage, d.sensitivity, d.down_to));
+                    tracks = doc.linked(area.tracks);
                 }
                 Err(e) => d.fault = Some(e.to_string()),
             }
         }
+        let new = d.made != made || d.tracks != tracks;
+        if d.made != made {
+            d.shown = match (&made, &d.found) {
+                (Some((passage, sensitivity, down_to)), Some(found)) => {
+                    brotools_engine::triggers(&found.all, passage, *sensitivity, *down_to)
+                }
+                _ => vec![],
+            };
+            d.made = made;
+        }
+        d.tracks = tracks;
+        new
     }
     /// The window with a key pressed in it for the session, and an edit. `free`
     /// is false while a dialog or a recording holds the session.
@@ -321,7 +347,6 @@ impl Studio {
         let Some(mut d) = self.editing.detective.take() else {
             return (None, None);
         };
-        let before = (d.shown.clone(), d.tracks.clone());
         let mut press = None;
         let shell = window::Shell {
             id: egui::Id::new(NAME),
@@ -342,7 +367,7 @@ impl Studio {
             Ok(()) if press.is_some() => d.message.clear(),
             Ok(()) => {}
         }
-        self.follow_beats(&mut d);
+        let new = self.follow_beats(&mut d);
         let act = (press == Some(Press::Separate))
             .then(|| d.cuts(self))
             .flatten();
@@ -350,7 +375,7 @@ impl Studio {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
         // The tracks were drawn before this window.
-        if before != (d.shown.clone(), d.tracks.clone()) {
+        if new {
             ctx.request_repaint();
         }
         if open {
@@ -365,12 +390,14 @@ impl Detective {
         if !self.tracks.contains(&track) {
             return;
         }
-        for (at, pulse) in &self.shown {
+        let first = self.shown.partition_point(|b| x(b.0) < lane.left());
+        for (at, pulse) in &self.shown[first..] {
             let x = x(*at);
-            if lane.x_range().contains(x) {
-                let wide = PULSES.iter().find(|(p, ..)| p == pulse).map_or(1., |p| p.2);
-                p.vline(x, lane.y_range(), Stroke::new(wide, C::WHITE));
+            if x > lane.right() {
+                break;
             }
+            let wide = PULSES.iter().find(|(p, ..)| p == pulse).map_or(1., |p| p.2);
+            p.vline(x, lane.y_range(), Stroke::new(wide, C::WHITE));
         }
     }
     /// Cuts at the beats that show. A setting can have changed in this very
