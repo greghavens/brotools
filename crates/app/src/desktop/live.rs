@@ -10,7 +10,7 @@ use std::{
 };
 
 pub(super) const BUSY: &str = "stop recording first";
-const DIALOG: &str = "close the dialog that is open first";
+pub(super) const DIALOG: &str = "close the dialog that is open first";
 /// The picture of a running take holds this many columns a second.
 const COLUMNS: u32 = 20;
 const FULL: &str = "a pass holds 200 punches. Stop to go on";
