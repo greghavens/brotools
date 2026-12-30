@@ -81,6 +81,17 @@
 <p>Detected changes can block playback and saves. Use <strong>Recovery copy</strong> before reopening if audio goes offline or changes. This writes your edits to a new .brotools file without copying or validating audio. It leaves the open session and its unsaved status intact. Restore and verify the original media before playback.</p>
 <p>Full files are decoded to memory. Import, waveform preparation, saves and bounce currently run on the control thread and can stall interaction.</p></li>
 </ul>
+<h2 id="numeric-keypad">Numeric keypad</h2>
+<p>Choose what the numeric keypad does in <strong>Setup → Preferences…</strong> on the <strong>Operation</strong> page. Bro Tools remembers it. <strong>Transport</strong> is on at first:</p>
+<ul>
+  <li><kbd>0</kbd> plays and stops. <kbd>1</kbd> goes back one step and <kbd>2</kbd> goes forward one step. Holding them does nothing more.</li>
+  <li><kbd>3</kbd> starts recording at once, like <kbd>F12</kbd>.</li>
+  <li><kbd>4</kbd> turns <strong>Loop Playback</strong> on or off, <kbd>5</kbd> <strong>Loop Record</strong>, <kbd>6</kbd> <strong>QuickPunch</strong>, <kbd>7</kbd> the click, <kbd>8</kbd> <strong>Count Off</strong> and <kbd>9</kbd> <strong>MIDI Merge</strong>.</li>
+  <li>To go to a memory location, press <kbd>.</kbd>, its number and <kbd>.</kbd> again. Press the next key within two seconds.</li>
+</ul>
+<p>With <strong>Classic</strong>, the digits only go to memory locations: type the number and press <kbd>.</kbd>. <strong>Shuttle</strong> is not available yet.</p>
+<p><kbd>Enter</kbd> on the keypad adds a memory location at the cursor. With <strong>Use Separate Play and Stop Keys</strong>, which is for <strong>Transport</strong> only, <kbd>Enter</kbd> plays and <kbd>0</kbd> stops. Press <kbd>.</kbd> and then <kbd>Enter</kbd> to add a memory location.</p>
+<p>In a text or number field the keypad types as usual. The <a href="midi.html">keypad shortcuts of Step Input</a> come first while they are on. On Windows and Linux, turn <kbd>Num Lock</kbd> on. Without it the digits are arrow keys, <kbd>Home</kbd>, <kbd>End</kbd> and the like.</p>
 <nav class="next" aria-label="More documentation"><a rel="next" href="recording.html"><span>Next</span>Recording</a></nav>
     </main>
   </div>
