@@ -140,7 +140,9 @@ impl Feed<'_> {
             // Behind the block's own nine bytes and the size of the lane.
             volumes[17] = u8::from(self.base == Base::Musical);
             body.extend(volumes);
-            body.extend(lane(0x260a, self.mutes, false));
+            let mut mutes = lane(0x260a, self.mutes, false);
+            mutes[17] = u8::from(self.base == Base::Musical);
+            body.extend(mutes);
         }
         for n in 0..2 {
             let at = self.pans.get(n).map(|p| match self.drift {
@@ -696,6 +698,17 @@ fn mutes_that_run_backwards_are_named() {
         .iter()
         .filter(|w| w.get("mute_automation_runs_backwards").is_some());
     assert_eq!(named.count(), 2);
+    // Two musical places can be the same frame. They count from far below zero.
+    const FIRST: u64 = 1_000_000_000_000;
+    let near = Feed {
+        mutes: &[(FIRST, 0), (FIRST + 960_001, 0), (FIRST + 960_000, 1)],
+        base: Base::Musical,
+        ..PLAIN_FEED
+    };
+    let strips = sources(vec![near], vec![PLAIN_FEED]);
+    let (_, warnings) = read_back(converted(tables(&strips), |_, _, _| Default::default()).1);
+    let mut all = warnings.iter();
+    assert!(all.any(|w| w.get("mute_automation_runs_backwards").is_some()));
 }
 #[test]
 fn a_mute_that_jumps_at_its_first_point_keeps_the_time_ahead_of_it() {
