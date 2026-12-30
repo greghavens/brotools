@@ -29,6 +29,11 @@ impl fmt::Debug for Hosted {
         write!(f, "Hosted({:p})", Arc::as_ptr(&self.0))
     }
 }
+/// Every way to write a session ends here.
+pub(super) fn refuse<S: serde::Serializer>(_: &Option<Hosted>, _: S) -> Result<S::Ok, S::Error> {
+    let why = "a session with a hosted plug-in cannot be saved yet";
+    Err(serde::ser::Error::custom(why))
+}
 
 pub(super) static OUTSIDE: Spec = Spec {
     id: "outside",

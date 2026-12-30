@@ -77,8 +77,13 @@ pub struct Insert {
     /// Original settings, kept byte for byte in hexadecimal until understood.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_state: Option<String>,
-    /// Plays it in place of a plug-in of the catalog.
-    #[serde(skip)]
+    /// Plays it in place of a plug-in of the catalog. A session with one cannot
+    /// be written yet, as it would come back without it.
+    #[serde(
+        skip_deserializing,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "outside::refuse"
+    )]
     pub outside: Option<Hosted>,
 }
 impl Insert {
