@@ -885,6 +885,8 @@ pub struct Organ {
     level: f64,
     speaker: Rotor,
     turning: bool,
+    /// Keys changed since the wheels were set.
+    loose: bool,
 }
 impl Organ {
     pub fn new(rate: f64) -> Self {
@@ -905,6 +907,7 @@ impl Organ {
             level: 1.,
             speaker: Rotor::new(rate),
             turning: true,
+            loose: false,
         }
     }
     /// Wheels repeat an octave at both ends of the row.
@@ -973,9 +976,13 @@ impl Process for Organ {
             }
             _ => return,
         }
-        self.wire();
+        // Many keys at one moment set the wheels once.
+        self.loose = true;
     }
     fn run(&mut self, audio: &mut [Frame], _: Option<&[Frame]>) -> f32 {
+        if std::mem::take(&mut self.loose) {
+            self.wire();
+        }
         let release = if self.held.iter().any(Option::is_some) {
             1.
         } else {
