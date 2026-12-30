@@ -149,9 +149,9 @@ impl Player {
     }
     /// The same with the first channel of each, and whether it has the next one,
     /// and all of the last block.
-    pub fn placed(&self) -> impl Iterator<Item = ((u16, bool), &[Frame])> {
+    pub fn placed(&self) -> impl Iterator<Item = (usize, (u16, bool), &[Frame])> {
         let exits = self.graph.iter().flat_map(|g| &g.exits);
-        exits.map(|e| (e.place, &e.audio[..e.filled]))
+        exits.map(|e| (e.output, e.place, &e.audio[..e.filled]))
     }
     /// The audio of those, in the same order.
     pub fn placed_mut(&mut self) -> impl Iterator<Item = &mut [Frame]> {
