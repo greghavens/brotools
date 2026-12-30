@@ -171,6 +171,9 @@ struct Writer<'a> {
     out: Written,
     /// The numbers of the notes that it wrote.
     own: BTreeSet<usize>,
+    /// Ticks and channels where a part of the pass that was cleared begins with
+    /// a value of its own.
+    cleared: BTreeSet<(u64, u8)>,
 }
 impl Writer<'_> {
     fn turn(&mut self, bytes: [u8; 3]) {
@@ -180,6 +183,7 @@ impl Writer<'_> {
         }
     }
     fn pass(&mut self, sheet: &mut Sheet, round: &Round, how: Overdub) -> Result<()> {
+        self.cleared.clear();
         let all = std::slice::from_ref(&round.range);
         if how != Overdub::Replace && round.gone != all {
             let end = self.room(&round.range)?.1.end;
@@ -198,7 +202,7 @@ impl Writer<'_> {
     /// Take out what is there in a part of a pass that merges elsewhere. What
     /// the take has set by then counts on.
     fn clear(
-        &self,
+        &mut self,
         sheet: &mut Sheet,
         round: &Round,
         part: &Range<u64>,
@@ -261,6 +265,8 @@ impl Writer<'_> {
             there.insert(kind);
         }
         self.make_room(sheet, &room, room.end, &BTreeMap::new());
+        let set = new.iter().map(|((e, _), _)| (e.tick, e.status & 15));
+        self.cleared.extend(set);
         sheet.add(vec![], new);
         self.end(sheet, was, &there, room.end);
         Ok(())
@@ -463,6 +469,10 @@ impl Writer<'_> {
         for (e, _) in new.iter().filter(|x| steers(x)) {
             first.entry(kind(e)).or_insert(e.tick);
         }
+        // What a cleared part begins with comes ahead of the take's own there.
+        for (kind, tick) in &mut first {
+            *tick += u64::from(self.cleared.contains(&(*tick, kind.0 & 15)));
+        }
         self.make_room(sheet, &room, ticks.end, &first);
         // A channel that waits can be behind what others played after it.
         new.sort_by_key(|x| x.0.tick);
@@ -477,7 +487,7 @@ impl Writer<'_> {
                 };
             }
         }
-        let mut new = ends_first(new);
+        let mut new = ends_first(new, &self.cleared);
         if self.how == Overdub::Merge(Merge::UntilNext) {
             new = again(sheet, new);
         }
@@ -690,8 +700,8 @@ const LAST: usize = u32::MAX as usize;
 /// Put the ends of notes ahead of all at their tick that makes no difference
 /// to them, so that `add` can put them ahead of what is there. Pedals do make
 /// one. Where they also hold what is struck at that tick, all that the channel
-/// has goes behind what is there.
-fn ends_first(mut new: Vec<Part>) -> Vec<(Part, Option<usize>)> {
+/// has goes behind what is there. So it does where a channel was `cleared`.
+fn ends_first(mut new: Vec<Part>, cleared: &BTreeSet<(u64, u8)>) -> Vec<(Part, Option<usize>)> {
     new.sort_by_key(|x| x.0.tick);
     let mut all = Vec::with_capacity(new.len());
     for tick in new.chunk_by(|a, b| a.0.tick == b.0.tick) {
@@ -700,6 +710,9 @@ fn ends_first(mut new: Vec<Part>) -> Vec<(Part, Option<usize>)> {
         let mut ends = [[false; 2]; 16];
         let mut first = vec![false; tick.len()];
         let mut behind = [false; 16];
+        for (_, channel) in cleared.range((tick[0].0.tick, 0)..=(tick[0].0.tick, 15)) {
+            behind[usize::from(*channel)] = true;
+        }
         for (i, (e, n)) in tick.iter().enumerate().rev() {
             let [end, held] = &mut ends[usize::from(e.status & 15)];
             if n.is_some() {
@@ -929,6 +942,7 @@ impl Session {
             set: BTreeMap::new(),
             out: Written::default(),
             own: BTreeSet::new(),
+            cleared: BTreeSet::new(),
         };
         // Which of the strikes on the track are its own.
         let mut struck = BTreeSet::new();
