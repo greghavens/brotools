@@ -3,7 +3,7 @@
 //! time. Playback and takes start and stop without closing anything, so that
 //! nobody who plays loses the sound.
 use super::*;
-use brotools_engine::plugins::Controls;
+use brotools_engine::plugins::{Controls, Insert, Role, spec};
 use listen::Ear;
 use multitrack::{Armed, Inputs, Multitrack};
 use record::Passes;
@@ -213,12 +213,17 @@ impl Ears {
         }
     }
     /// The controls of these plug-ins were set as they are in the session.
+    /// Effects on notes have none, so strips are made anew for them.
     pub fn rewired(&mut self, doc: &Session) {
         let Some(sound) = self.sound.as_mut().filter(|s| !s.stale) else {
             return;
         };
         for &i in &sound.reached {
             if let (Some(t), Some(made)) = (doc.tracks.get(i), sound.made.tracks.get_mut(i)) {
+                if made.midi.is_some() && !on_notes(t).eq(on_notes(made)) {
+                    (sound.stale, self.unmade) = (true, None);
+                    return;
+                }
                 made.inserts.clone_from(&t.inserts);
             }
         }
@@ -283,6 +288,10 @@ impl Ears {
     }
 }
 
+fn on_notes(track: &brotools_engine::Track) -> impl Iterator<Item = &Insert> {
+    let role = |i: &&Insert| spec(&i.plugin).is_some_and(|s| s.role == Role::Notes);
+    track.inserts.iter().filter(role)
+}
 /// Every track with an input, so that arming one opens nothing anew.
 fn all(doc: &Session) -> Vec<Listen> {
     let tracks = doc.tracks.iter().enumerate();
@@ -579,8 +588,13 @@ impl Studio {
         }
         self.listen(ctx);
         let quiet = self.ears.quiet.is_none_or(|q| q.elapsed() > REST);
-        if self.ears.ear.is_none() && !self.sounds() && self.thru_tracks().is_empty() && quiet {
+        let idle = self.ears.ear.is_none() && !self.sounds() && self.thru_tracks().is_empty();
+        if idle && quiet {
             self.ears.out = None;
+        } else if idle && let Some(since) = self.ears.quiet.filter(|_| self.ears.out.is_some()) {
+            // Nothing else may bring the window back to close it.
+            let left = REST.saturating_sub(since.elapsed());
+            ctx.request_repaint_after(left + Duration::from_millis(1));
         }
         self.turn_thru();
     }
@@ -766,7 +780,9 @@ impl Studio {
             self.ears.close();
         }
         let closed = self.ears.out.is_none();
-        if !needed && !keyed {
+        if !needed && (!keyed || !closed) {
+            // An input that is wanted again is worth another try. An output
+            // that keyboards still ask for is not.
             self.ears.refused = None;
         } else if needed && self.ears.ear.is_none() || closed {
             // Playback ends by itself if it has lost its output.
