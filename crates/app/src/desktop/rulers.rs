@@ -261,6 +261,25 @@ impl<'a> Bars<'a> {
         self.frame(narrow(place.min(self.edge(to + 1)).div_ceil(FINE)))
     }
     /// The signature in force at a frame.
+    /// Whether tempo and meter stay the same between two frames. Tempos that
+    /// were rounded to fit bars count as the same.
+    pub fn even(&self, range: &std::ops::Range<u64>) -> bool {
+        let within = |tick: u64| {
+            let at = self.frame(tick);
+            range.start < at && at < range.end
+        };
+        let first = self.score.tempo_at_tick(self.tick(range.start));
+        let own = self.score.tempo_events().into_iter();
+        let own = own.filter(|t| within(t.0)).map(|t| t.2);
+        let (least, most) = own.fold((first, first), |(a, b), t| (a.min(t), b.max(t)));
+        let mut meters = self.meters.windows(2).filter(|m| within(m[1].tick));
+        most - least <= 2
+            && meters.all(|m| {
+                let long = fine(m[1].tick) - fine(m[0].tick);
+                let whole = long.is_multiple_of(m[0].length(self.ppq));
+                whole && (m[0].beats, m[0].unit) == (m[1].beats, m[1].unit)
+            })
+    }
     pub fn signature(&self, frame: u64) -> (u8, u32) {
         let m = self.meter(self.bar(self.tick(frame)));
         (m.beats, m.unit)
@@ -561,6 +580,45 @@ mod tests {
             );
         }
         doc
+    }
+    #[test]
+    fn a_stretch_is_even_without_changes_inside_it() {
+        let ppq = u64::from(session(&[]).tracks[0].midi.as_ref().unwrap().ppq);
+        // Quarter notes from where to where, and whether they are even.
+        let of = |signs: &[(u64, u8, u8)], tempos: &[(u64, u32)], from: u64, to: u64| {
+            let signs = signs.iter().map(|(at, b, u)| (at * ppq, *b, *u));
+            let mut doc = session(&signs.collect::<Vec<_>>());
+            let m = doc.tracks[0].midi.as_mut().unwrap();
+            let events = std::sync::Arc::make_mut(&mut m.events);
+            for (at, micros) in tempos {
+                let n = events.partition_point(|e| e.tick <= at * ppq);
+                let new = Event {
+                    tick: at * ppq,
+                    status: 0xff,
+                    meta: Some(0x51),
+                    data: micros.to_be_bytes()[1..].to_vec(),
+                    was: None,
+                };
+                events.insert(n.min(events.len() - 1), new);
+            }
+            let score = Score::compile(&doc).unwrap();
+            let bars = Bars::new(&doc, &score);
+            bars.even(&(bars.frame(from * ppq)..bars.frame(to * ppq)))
+        };
+        assert!(of(&[], &[], 0, 32));
+        // Half a bar faster and half a bar slower, as long as an even one.
+        let there_and_back = [(0, 500_000), (8, 375_000), (10, 625_000), (12, 500_000)];
+        assert!(!of(&[], &there_and_back, 0, 32));
+        // Changes at both ends are not inside.
+        assert!(of(&[], &there_and_back, 0, 8) && of(&[], &there_and_back, 8, 10));
+        assert!(of(&[], &there_and_back, 12, 32));
+        // Beats set by hand leave tempos that are a hair apart.
+        assert!(of(&[], &[(0, 500_000), (3, 500_001)], 0, 32));
+        // A meter that is another for one bar, and a bar that is cut short.
+        assert!(!of(&[(0, 4, 2), (4, 3, 2), (7, 4, 2)], &[], 0, 15));
+        assert!(of(&[(0, 4, 2), (4, 3, 2), (7, 4, 2)], &[], 4, 7));
+        assert!(!of(&[(0, 4, 2), (6, 4, 2)], &[], 0, 14));
+        assert!(of(&[(0, 4, 2), (8, 4, 2)], &[], 0, 16));
     }
     #[test]
     fn a_length_ends_where_it_was_read() {
