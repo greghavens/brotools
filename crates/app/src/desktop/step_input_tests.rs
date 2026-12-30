@@ -438,7 +438,7 @@ fn a_rest_past_the_end_makes_the_session_longer() -> Result<()> {
     silent(&mut w);
     let music = w.studio.end;
     w.studio.run(Action::Play)?;
-    w.studio.run(Action::Play)?;
+    w.studio.run(Action::Pause)?;
     assert!(w.studio.paused && w.studio.playback.is_some());
     w.studio.action(Action::Seek(music - 100));
     let ctx = w.ctx.clone();
@@ -555,7 +555,7 @@ fn a_step_that_fails_leaves_a_pause_alone() -> Result<()> {
     w.studio.editing.steps.note = 2;
     strike(&mut w, 60);
     w.studio.run(Action::Play)?;
-    w.studio.run(Action::Play)?;
+    w.studio.run(Action::Pause)?;
     w.studio.action(Action::Seek(12_000));
     let ctx = w.ctx.clone();
     w.studio.poll_playback(&ctx);
