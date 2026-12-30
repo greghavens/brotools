@@ -572,6 +572,13 @@ impl Graph {
             rack.attach(notes, beats);
         }
     }
+    /// Something is played by hand on this strip.
+    pub fn cue(&mut self, strip: usize, act: plugins::Act) {
+        self.racks[strip].cue(act);
+    }
+    pub fn hush(&mut self, strip: usize) {
+        self.racks[strip].hush();
+    }
     /// Any strip can get a curve while it plays.
     pub fn expect_curves(&mut self) -> Result<()> {
         let bare = |n: &Node| n.level.is_empty();
