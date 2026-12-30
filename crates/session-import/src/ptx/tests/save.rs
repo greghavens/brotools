@@ -325,6 +325,18 @@ pub(super) fn clips_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
     now.bind_media(&project).unwrap();
     let (mut moved, mut cut) = (0, 0);
     let mut beyond = Vec::new();
+    // A copy gets no gain if it is not clear which. Both sides go or stay.
+    let unclear = |origin: Option<u64>, clip: &Clip| {
+        let lane = opened.lanes.iter().find(|l| Some(l.origin) == origin);
+        let lane = lane.unwrap();
+        let like = doc.playlists[lane.list].events[lane.events[0]].index;
+        let whole = (clip.offset, clip.frames);
+        let parts = [whole, (clip.offset + 250, 500)];
+        let parts = &parts[..1 + usize::from(clip.frames > 1_000)];
+        let clear = |p: &(u64, u64)| gain::is_clear(raw, &doc, &opened.lanes, like, *p);
+        !parts.iter().all(clear)
+    };
+    let mut held = 0;
     for track in now.tracks.iter_mut().filter(|t| !t.clips.is_empty()) {
         let end = track
             .clips
@@ -337,7 +349,9 @@ pub(super) fn clips_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
         // No part can be cut out of a stretched clip, and there is no place yet
         // for the gain and the effects of one.
         let bent = again.frames > 1_000 && stretched(track.origin);
-        if bent || Heard::of(&again).is_none() {
+        let unclear = unclear(track.origin, &again);
+        held += usize::from(unclear);
+        if bent || unclear || Heard::of(&again).is_none() {
             beyond.push(format!("{}: clips", track.name));
         }
         again.start = end + 48_000;
@@ -354,11 +368,12 @@ pub(super) fn clips_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
     }
     let (bytes, lost) = saved(raw, audio, &project, &now);
     println!(
-        "{moved} clips copied, {cut} cut, {} differences",
+        "{moved} clips copied, {cut} cut, {held} with an unclear gain, {} differences",
         lost.len()
     );
     lost.iter().take(12).for_each(|l| println!("  {l}"));
     assert_eq!(lost, beyond);
+    gain::is_read(&bytes);
     let [had, had_second] = identities(raw);
     let [has, second] = identities(&bytes);
     assert!(has.starts_with(&had) && has.len() >= had.len() + cut - 2 * lost.len());
