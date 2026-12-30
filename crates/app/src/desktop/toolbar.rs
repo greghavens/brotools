@@ -610,12 +610,14 @@ impl Studio {
                     // group, so the grip tells which ones count.
                     let bar = form == Form::Bar;
                     let ctrl = bar && ui.input(|i| i.modifiers.command);
-                    let moves = bar && self.toolbars.grip.moves();
+                    let kept = bar && self.toolbars.grip.keeps();
                     let down = press.is_pointer_button_down_on();
-                    let held = down && !moves && !ctrl;
+                    // It goes on for as long as the button is down, wherever
+                    // the pointer is.
+                    let since = tools::held_on(&press).filter(|_| open && press.enabled());
+                    let held = since.is_some() && !kept && !ctrl;
                     let clicked = press.clicked();
                     let (presses, long, spent) = ui.input(|i| {
-                        let since = i.pointer.press_start_time().unwrap_or(i.time);
                         let spent = f64::from(i.stable_dt.min(0.1));
                         // Every press counts, also several within one frame.
                         let presses = i.events.iter().filter(|e| {
@@ -631,10 +633,14 @@ impl Studio {
                         } else {
                             presses.count()
                         };
-                        (presses, held && i.time - since > 0.4, spent)
+                        (presses, held && since > Some(0.4), spent)
                     });
                     if bar {
                         winds.push((place, forward));
+                    }
+                    let name = press.id.with("winds to");
+                    if !long {
+                        ui.data_mut(|d| d.remove::<u64>(name));
                     }
                     if presses > 0 {
                         let to = (0..presses).fold(self.cursor, |at, _| self.nudged(at, forward));
@@ -642,10 +648,14 @@ impl Studio {
                     } else if long {
                         // Ten times the normal speed for as long as it is held.
                         let step = (spent * 10. * f64::from(rate)) as u64;
-                        act = Some(Action::Seek(match forward {
-                            true => self.cursor + step,
-                            false => self.cursor.saturating_sub(step),
-                        }));
+                        // From where it was itself: the cursor may play on.
+                        let at = ui.data(|d| d.get_temp(name)).unwrap_or(self.cursor);
+                        let to = match forward {
+                            true => (at + step).min(self.end),
+                            false => at.saturating_sub(step),
+                        };
+                        ui.data_mut(|d| d.insert_temp(name, to));
+                        act = Some(Action::Seek(to));
                     }
                     if held {
                         ui.ctx().request_repaint();

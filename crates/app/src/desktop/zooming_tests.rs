@@ -197,8 +197,13 @@ fn follow(s: &mut Studio) {
     s.scroll = s.scrolling.follow(&sight);
 }
 fn part(w: &mut Window, events: Vec<Event>) {
+    let now = w.ctx.input(|i| i.time);
+    part_at(w, now + 0.02, events);
+}
+fn part_at(w: &mut Window, time: f64, events: Vec<Event>) {
     let input = egui::RawInput {
         screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400., 200.))),
+        time: Some(time),
         events,
         ..Default::default()
     };
@@ -230,6 +235,181 @@ fn every_zoom_button_takes_a_click() -> Result<()> {
     // Alt goes back on any of them.
     click(&mut w, pos2(41., 38.), Modifiers::ALT);
     assert_eq!(w.studio.zooming.tall, STEP);
+    Ok(())
+}
+/// The middle of preset 4.
+const FOURTH: egui::Pos2 = pos2(6. + 3. * 19. + 9., 60.);
+/// Lets time pass, as the window is drawn while a button is held.
+fn wait(w: &mut Window, seconds: f64) {
+    for _ in 0..(seconds / 0.05).round() as usize {
+        let now = w.ctx.input(|i| i.time);
+        part_at(w, now + 0.05, vec![]);
+    }
+}
+fn hold(w: &mut Window, seconds: f64) {
+    part(w, vec![Event::PointerMoved(FOURTH)]);
+    part(w, vec![button(FOURTH, true, Modifiers::NONE)]);
+    wait(w, seconds);
+}
+fn menu(w: &Window) -> bool {
+    egui::Popup::is_any_open(&w.ctx)
+}
+/// The middle of an entry in the open menu. Its text is drawn there.
+fn entry(w: &mut Window, text: &str) -> egui::Pos2 {
+    let input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400., 200.))),
+        time: Some(w.ctx.input(|i| i.time) + 0.02),
+        ..Default::default()
+    };
+    let (ctx, studio) = (w.ctx.clone(), &mut w.studio);
+    let out = ctx.run(input, |ctx| {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| studio.zooms(ui, egui::Pos2::ZERO));
+    });
+    let found = out.shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect().center()),
+        _ => None,
+    });
+    found.unwrap_or_else(|| panic!("no {text}"))
+}
+#[test]
+fn a_held_preset_opens_its_menu() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.end *= 100;
+    w.studio.look(Look::Closer(8.));
+    let (own, zoom) = (w.studio.density(), w.studio.zoom);
+    hold(&mut w, 0.7);
+    assert!(!menu(&w));
+    wait(&mut w, 0.3);
+    assert!(menu(&w));
+    // It stays when the button comes up, and nothing is chosen yet.
+    wait(&mut w, 1.);
+    part(&mut w, vec![button(FOURTH, false, Modifiers::NONE)]);
+    wait(&mut w, 0.2);
+    assert!(menu(&w));
+    assert_eq!(w.studio.zoom, zoom);
+    let at = entry(&mut w, "Save Zoom Preset");
+    click(&mut w, at, Modifiers::NONE);
+    near(w.studio.zooming.presets[3], own);
+    assert!(!menu(&w));
+    // A short press is still a click.
+    w.studio.look(Look::Closer(2.));
+    hold(&mut w, 0.3);
+    part(&mut w, vec![button(FOURTH, false, Modifiers::NONE)]);
+    near(w.studio.density(), own);
+    wait(&mut w, 1.);
+    assert!(!menu(&w));
+    Ok(())
+}
+#[test]
+fn a_held_preset_takes_the_entry_the_button_comes_up_on() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.end *= 100;
+    w.studio.look(Look::Closer(8.));
+    let own = w.studio.density();
+    hold(&mut w, 1.);
+    let at = entry(&mut w, "Save Zoom Preset");
+    part(&mut w, vec![Event::PointerMoved(at)]);
+    wait(&mut w, 0.2);
+    part(&mut w, vec![button(at, false, Modifiers::NONE)]);
+    near(w.studio.zooming.presets[3], own);
+    part(&mut w, vec![]);
+    assert!(!menu(&w));
+    // Where it came up counts, not where the pointer went in the same frame.
+    w.studio.look(Look::Closer(2.));
+    hold(&mut w, 1.);
+    let recall = entry(&mut w, "Recall Zoom Preset");
+    part(&mut w, vec![Event::PointerMoved(recall)]);
+    let up = button(recall, false, Modifiers::NONE);
+    part(&mut w, vec![up, Event::PointerMoved(at)]);
+    near(w.studio.density(), own);
+    near(w.studio.zooming.presets[3], own);
+    // Another press that comes up on an entry in the same frame is not the hold.
+    w.studio.look(Look::Closer(2.));
+    let away = FOURTH + vec2(300., 200.);
+    hold(&mut w, 1.);
+    let recall = entry(&mut w, "Recall Zoom Preset");
+    part(&mut w, vec![Event::PointerMoved(recall)]);
+    let events = vec![
+        button(recall, false, Modifiers::NONE),
+        Event::PointerMoved(away),
+        button(away, true, Modifiers::NONE),
+        Event::PointerMoved(at),
+        button(at, false, Modifiers::NONE),
+        Event::PointerMoved(away),
+    ];
+    part(&mut w, events);
+    near(w.studio.density(), own);
+    near(w.studio.zooming.presets[3], own);
+    Ok(())
+}
+#[test]
+fn a_press_that_leaves_a_preset_opens_nothing() -> Result<()> {
+    let mut w = Window::new()?;
+    hold(&mut w, 0.3);
+    let away = FOURTH + vec2(150., 60.);
+    part(&mut w, vec![Event::PointerMoved(away)]);
+    wait(&mut w, 1.);
+    assert!(!menu(&w));
+    // Nor does a press that began elsewhere and comes to it.
+    part(&mut w, vec![button(away, false, Modifiers::NONE)]);
+    part(&mut w, vec![button(away, true, Modifiers::NONE)]);
+    part(&mut w, vec![Event::PointerMoved(FOURTH)]);
+    wait(&mut w, 1.5);
+    assert!(!menu(&w));
+    Ok(())
+}
+#[test]
+fn a_preset_that_was_away_forgets_its_press() -> Result<()> {
+    let mut w = Window::new()?;
+    hold(&mut w, 0.3);
+    // Another view, in which the button is let go and pressed again.
+    let away = FOURTH + vec2(150., 60.);
+    for pressed in [false, true] {
+        let input = egui::RawInput {
+            time: Some(w.ctx.input(|i| i.time) + 0.02),
+            events: vec![
+                Event::PointerMoved(away),
+                button(away, pressed, Modifiers::NONE),
+            ],
+            ..Default::default()
+        };
+        let _ = w.ctx.clone().run(input, |_| {});
+    }
+    part(&mut w, vec![Event::PointerMoved(FOURTH)]);
+    wait(&mut w, 1.5);
+    assert!(!menu(&w));
+    // The next press counts.
+    part(&mut w, vec![button(FOURTH, false, Modifiers::NONE)]);
+    hold(&mut w, 1.);
+    assert!(menu(&w));
+    Ok(())
+}
+#[test]
+fn escape_closes_the_menu_of_a_preset_still_held() -> Result<()> {
+    let mut w = Window::new()?;
+    hold(&mut w, 1.);
+    assert!(menu(&w));
+    let escape = |pressed| Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    part(&mut w, vec![escape(true)]);
+    part(&mut w, vec![escape(false)]);
+    wait(&mut w, 2.);
+    assert!(!menu(&w));
+    let was = w.studio.zooming.presets;
+    part(&mut w, vec![button(FOURTH, false, Modifiers::NONE)]);
+    wait(&mut w, 0.2);
+    assert!(!menu(&w));
+    assert_eq!(w.studio.zooming.presets, was);
+    // The next hold opens it again.
+    hold(&mut w, 1.);
+    assert!(menu(&w));
     Ok(())
 }
 #[test]
