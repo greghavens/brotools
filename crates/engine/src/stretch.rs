@@ -14,18 +14,23 @@ use std::{
 /// Which automation an edit is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Moves {
-    /// Volume and pan, of the sends too.
+    /// Volume and pan, of the sends too, and what moves in plug-ins.
     All,
     Volume,
     /// Of the sends too.
     Pan,
+    /// The controls of plug-ins.
+    Plugins,
 }
 impl Moves {
     fn volume(self) -> bool {
-        self != Self::Pan
+        matches!(self, Self::All | Self::Volume)
     }
     fn pan(self) -> bool {
-        self != Self::Volume
+        matches!(self, Self::All | Self::Pan)
+    }
+    fn plugins(self) -> bool {
+        matches!(self, Self::All | Self::Plugins)
     }
     fn sends(self) -> [bool; 2] {
         [self == Self::All, self.pan()]
@@ -39,11 +44,17 @@ pub struct Automation {
     pan: Vec<PanPoint>,
     /// By the bus they go to, and which of the sends there it is.
     sends: Vec<Lanes>,
+    /// By the plug-in, which of those in the chain it is, and the control.
+    plugins: Vec<Knob>,
 }
+type Knob = (String, usize, String, Vec<GainPoint>);
 type Lanes = (String, usize, Vec<GainPoint>, Vec<PanPoint>);
 impl Automation {
     pub fn is_empty(&self) -> bool {
-        self.volume.is_empty() && self.pan.is_empty() && self.sends.is_empty()
+        self.volume.is_empty()
+            && self.pan.is_empty()
+            && self.sends.is_empty()
+            && self.plugins.is_empty()
     }
 }
 
@@ -193,7 +204,11 @@ impl<'a> Fit<'a> {
         let send = |(bus, nth, gains, pans): &Lanes| {
             Ok((bus.clone(), *nth, self.points(gains)?, self.points(pans)?))
         };
+        let knob = |(plugin, nth, id, points): &Knob| {
+            Ok((plugin.clone(), *nth, id.clone(), self.points(points)?))
+        };
         Ok(Automation {
+            plugins: old.plugins.iter().map(knob).collect::<Result<_>>()?,
             frames,
             volume: self.points(&old.volume)?,
             pan: self.points(&old.pan)?,
@@ -237,7 +252,9 @@ impl Automation {
     /// How many points one copy can take.
     fn size(&self) -> u64 {
         let sends = self.sends.iter().map(|s| s.2.len() + s.3.len() + 2);
-        (self.volume.len() + self.pan.len() + 2 + sends.sum::<usize>()) as u64
+        let plugins = self.plugins.iter().map(|k| k.3.len() + 1);
+        let own = self.volume.len() + self.pan.len() + 2;
+        (own + sends.sum::<usize>() + plugins.sum::<usize>()) as u64
     }
     fn append(&mut self, new: &Self) {
         let at = self.frames;
@@ -247,12 +264,18 @@ impl Automation {
             follow_on(&mut all.2, at, &new_lane.2, new.frames);
             follow_on(&mut all.3, at, &new_lane.3, new.frames);
         }
+        for (all, new_lane) in self.plugins.iter_mut().zip(&new.plugins) {
+            follow_on(&mut all.3, at, &new_lane.3, new.frames);
+        }
         self.frames += new.frames;
     }
-    /// Whether it is for sends too that this track does not have.
+    /// Whether it is for sends or plug-ins too that this track does not have.
     pub fn misses(&self, track: &Track) -> bool {
         self.sends.iter().any(|(bus, nth, ..)| {
             let own = track.routing.sends.iter().filter(|s| s.bus == *bus);
+            own.count() <= *nth
+        }) || self.plugins.iter().any(|(plugin, nth, ..)| {
+            let own = track.inserts.iter().filter(|i| i.plugin == *plugin);
             own.count() <= *nth
         })
     }
@@ -282,8 +305,11 @@ pub(super) fn repeated(
         .map(|(i, old)| {
             let bare = |s: &Lanes| (s.0.clone(), s.1, vec![], vec![]);
             let sends = old.sends.iter().map(bare).collect();
+            let bare = |k: &Knob| (k.0.clone(), k.1, k.2.clone(), vec![]);
+            let plugins = old.plugins.iter().map(bare).collect();
             let new = Automation {
                 sends,
+                plugins,
                 ..Default::default()
             };
             (*i, new)
@@ -597,6 +623,7 @@ impl Track {
         let mut sends = self.routing.sends.iter();
         let own = !(self.gain_points.is_empty() && self.pan_points.is_empty());
         own || sends.any(|s| !(s.gain_points.is_empty() && s.pan_points.is_empty()))
+            || self.inserts.iter().any(plugins::Insert::is_ridden)
     }
     fn lanes(
         &mut self,
@@ -620,6 +647,14 @@ impl Track {
             }
             if moves && !pans.is_empty() {
                 *pans = pan(pans)?.into();
+            }
+        }
+        // Frozen audio already has the moves of its plug-ins.
+        let held = self.frozen.as_ref().map_or(0, |f| f.inserts);
+        let open = self.inserts.iter_mut().skip(held);
+        for insert in open.filter(|_| what.plugins()) {
+            for points in insert.moves.values_mut().filter(|p| !p.is_empty()) {
+                *points = gain(points)?.into();
             }
         }
         Ok(())
@@ -680,6 +715,17 @@ impl Session {
                 let bus = send.bus.clone();
                 let nth = track.routing.sends[..n].iter().filter(|s| s.bus == bus);
                 out.sends.push((bus.clone(), nth.count(), parts.0, parts.1));
+            }
+        }
+        for (n, insert) in track.inserts.iter().enumerate().filter(|_| what.plugins()) {
+            let same = track.inserts[..n]
+                .iter()
+                .filter(|i| i.plugin == insert.plugin);
+            let nth = same.count();
+            for (id, points) in insert.moves.iter().filter(|m| !m.1.is_empty()) {
+                let own = (insert.plugin.clone(), nth, id.clone());
+                out.plugins
+                    .push((own.0, own.1, own.2, part(points, &range)));
             }
         }
         Ok(out)
@@ -769,6 +815,40 @@ impl Session {
                 );
                 if let Some(pan) = send.pan {
                     fill(&mut send.pan_points, all, pans, still(pan));
+                }
+            }
+            let held = t.frozen.as_ref().map_or(0, |f| f.inserts);
+            let mut nth = BTreeMap::new();
+            for (n, insert) in t.inserts.iter_mut().enumerate() {
+                let count = nth.entry(insert.plugin.clone()).or_insert(0);
+                let place = *count;
+                *count += 1;
+                if n < held {
+                    continue;
+                }
+                let own = |k: &&Knob| k.0 == insert.plugin && k.1 == place;
+                let ids = all
+                    .iter()
+                    .flat_map(|(_, new)| new.plugins.iter().filter(own));
+                let ids = ids.map(|k| k.2.clone()).collect::<BTreeSet<_>>();
+                for id in ids {
+                    let Some(rests) = insert.resting(&id) else {
+                        continue;
+                    };
+                    let lane = |new: &'_ Automation| {
+                        let mut own = new.plugins.iter();
+                        let own = own.find(|k| k.0 == insert.plugin && k.1 == place && k.2 == id);
+                        own.map(|k| k.3.clone()).unwrap_or_default()
+                    };
+                    let mut points = insert.moves.get(&id).cloned().unwrap_or_default();
+                    let rests = GainPoint {
+                        gain: rests,
+                        ..unity
+                    };
+                    fill(&mut points, all, lane, rests);
+                    if !points.is_empty() {
+                        insert.moves.insert(id, points);
+                    }
                 }
             }
             Ok(())
