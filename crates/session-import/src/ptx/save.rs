@@ -514,10 +514,11 @@ fn heard(clips: &[Clip]) -> Vec<(u64, u64, Option<Heard>, &Clip)> {
     out.sort_by_key(|c| (c.0, c.1));
     out
 }
+/// Whether the clips `b` of a file are what `a` asks for.
 fn same_clips(a: &[Clip], b: &[Clip]) -> bool {
     let like = |a: &Option<Heard>, b: &Option<Heard>| {
         let both = a.as_ref().zip(b.as_ref());
-        both.is_some_and(|(a, b)| a.is_like(b))
+        both.is_some_and(|(a, b)| a.is_in(b))
     };
     // A file can be swapped for another recording under the same name.
     let source = |a: &Clip, b: &Clip| {
