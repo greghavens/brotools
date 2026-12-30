@@ -14,6 +14,8 @@ const NEAR: f32 = 6.;
 /// Holding the keys for it, a control moves by this much of the way.
 const FINE: f32 = 0.1;
 pub(super) const TAKEN: &str = "This automation is being written";
+const THERE: &str = "There is an automation point here already";
+const THERE_TOO: &str = "Another track of the group has a point here already";
 
 /// What the mouse holds in a lane.
 #[derive(Clone, Debug)]
@@ -45,7 +47,7 @@ pub(super) enum Ask {
     Select(u64),
     Seek(u64),
     Zoom(u64, f32),
-    Say(&'static str),
+    Say(String),
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Zone {
@@ -186,20 +188,38 @@ impl Hand {
             }
         }
     }
-    /// The session with what it does so far.
-    pub fn applied(&self, doc: &Session) -> Result<Session> {
-        let mut next = doc.clone();
-        let others = match self.alone {
-            true => BTreeSet::new(),
-            false => next.point_followers(self.track, self.what.attribute()),
+    /// The tracks that go along, and how many of the group are frozen.
+    fn others(&self, doc: &Session) -> (BTreeSet<usize>, usize) {
+        let all = doc.point_followers(self.track, self.what.attribute(), self.alone);
+        let count = all.len();
+        let free = all.into_iter().filter(|&i| doc.tracks[i].frozen.is_none());
+        let free = free.collect::<BTreeSet<_>>();
+        let frozen = count - free.len();
+        (free, frozen)
+    }
+    /// A new point that is given a value would move one that another track of
+    /// the group has at the same place.
+    fn meets(&self, doc: &Session) -> bool {
+        let Some(&PointEdit::Add { frame, .. }) = self.edits.first() else {
+            return false;
         };
-        let others = others.into_iter();
-        let others = others.filter(|&i| next.tracks[i].frozen.is_none());
-        let others = others.collect::<BTreeSet<_>>();
-        for edit in &self.edits {
-            next.edit_points(self.track, &others, self.what.knob(), edit)?;
+        let knob = self.what.knob();
+        let mut others = self.others(doc).0.into_iter();
+        others.any(|i| doc.has_point(i, knob, frame))
+    }
+    /// The session with what it does so far, and how many tracks of the group
+    /// had no part in it.
+    pub fn applied(&self, doc: &Session) -> Result<(Session, usize)> {
+        if self.edits.len() > 1 && self.meets(doc) {
+            return Err(THERE_TOO.into());
         }
-        Ok(next)
+        let mut next = doc.clone();
+        let (others, frozen) = self.others(doc);
+        let mut apart = 0;
+        for edit in &self.edits {
+            apart = next.edit_points(self.track, &others, self.what.knob(), edit)?;
+        }
+        Ok((next, apart + frozen))
     }
 }
 /// What the mouse does in the part of a lane that shows the curve.
@@ -219,23 +239,17 @@ pub(super) fn show(
     let smart = sight.tool == Tool::Smart;
     let held = ui.input(|i| i.modifiers);
     if let Some(hand) = hand.filter(|h| (h.track, h.lane) == (i, id)) {
-        let at = touch.interact_pointer_pos()?;
-        let mut hand = hand.clone();
-        // As a letting go tells, its own keys count and not later ones.
-        hand.follow(sight, lane, at, held, smart);
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-        return Some(match touch.drag_stopped() {
-            true => Ask::Done(hand),
-            false => Ask::Hold(hand),
-        });
+        return pulled(ui, lane, sight, hand.clone());
     }
     let find = |at, held| zone(sight.tool, trace, lane, sight, at, held);
     if let Some(at) = touch.hover_pos() {
         ui.ctx().set_cursor_icon(find(at, held).cursor());
     }
     let clicked = touch.clicked();
+    let up = ui.input(zooming::released);
     let at = match clicked {
-        true => touch.interact_pointer_pos()?,
+        true => up.map(|u| u.0).or_else(|| touch.interact_pointer_pos())?,
         // Any button drags, and only the first one edits.
         false if touch.drag_started_by(egui::PointerButton::Primary) => {
             ui.input(|i| i.pointer.press_origin())?
@@ -243,7 +257,7 @@ pub(super) fn show(
         false => return None,
     };
     let held = match clicked {
-        true => zooming::clicked_with(ui.ctx()),
+        true => up.map_or(held, |u| u.1),
         false => held,
     };
     let frame = (sight.frame)(at.x);
@@ -259,9 +273,10 @@ pub(super) fn show(
         _ => {}
     }
     if let Some(why) = refusal(sight, i, what) {
-        return Some(Ask::Say(why));
+        return Some(Ask::Say(why.into()));
     }
     let start = |kind| Hand::new(sight, own, at, kind);
+    let hold = |hand| pulled(ui, lane, sight, hand);
     match zone {
         Zone::Point(n) => {
             let (frame, part) = trace.point(n);
@@ -273,7 +288,7 @@ pub(super) fn show(
                     Some(Ask::Done(hand))
                 }
                 true => None,
-                false => Some(Ask::Hold(hand)),
+                false => hold(hand),
             }
         }
         Zone::Line => {
@@ -289,15 +304,22 @@ pub(super) fn show(
             let beside = beside.filter(|&n| n < last).map(|n| trace.point(n).0);
             let value = |f| sight.riding.value(sight.doc, i, what, f);
             let level = beside.and_then(value);
+            // The grid can be where a point is that the mouse is not near to.
             let frame = (sight.snap)(frame);
+            if sight.doc.has_point(i, what.knob(), frame) {
+                return Some(Ask::Say(THERE.into()));
+            }
             let part = beside.map_or_else(|| trace.at(frame), |f| trace.at(f));
             let mut hand = start(Kind::Point { frame, part });
             hand.alone = held.ctrl && !held.command;
             hand.edits = vec![PointEdit::Add { frame, at: level }];
-            Some(match clicked {
-                true => Ask::Done(hand),
-                false => Ask::Hold(hand),
-            })
+            if (!clicked || level.is_some()) && hand.meets(sight.doc) {
+                return Some(Ask::Say(THERE_TOO.into()));
+            }
+            match clicked {
+                true => Some(Ask::Done(hand)),
+                false => hold(hand),
+            }
         }
         Zone::Trim => {
             // What is selected, or the clip under the mouse.
@@ -305,16 +327,38 @@ pub(super) fn show(
             let clips = sight.doc.tracks[i].clips.iter().map(|c| c.span());
             let clip = || clips.rev().find(|s| s.contains(&frame));
             let Some(range) = chosen.or_else(clip) else {
-                return Some(Ask::Say("Select a range to trim its automation"));
+                return Some(Ask::Say("Select a range to trim its automation".into()));
             };
             let part = trace.at(frame);
             if what.is_level() && what.value_at(part) <= 0. {
-                return Some(Ask::Say("The automation is all the way down here"));
+                return Some(Ask::Say("The automation is all the way down here".into()));
             }
-            Some(Ask::Hold(start(Kind::Trim { range, part })))
+            hold(start(Kind::Trim { range, part }))
         }
         _ => None,
     }
+}
+/// The mouse with what it holds. Where the left button comes up, and with which
+/// keys, is what counts, and not what follows in the same frame. The toolkit
+/// ends a drag when any button comes up, so it is not asked.
+fn pulled(ui: &egui::Ui, lane: Rect, sight: &Sight, mut hand: Hand) -> Option<Ask> {
+    let smart = sight.tool == Tool::Smart;
+    let (up, down, at, held) = ui.input(|i| {
+        let p = &i.pointer;
+        let up = zooming::released(i);
+        (up, p.primary_down(), p.latest_pos(), i.modifiers)
+    });
+    if let Some((at, held)) = up {
+        hand.follow(sight, lane, at, held, smart);
+        return Some(Ask::Done(hand));
+    }
+    if !down {
+        return None;
+    }
+    if let Some(at) = at {
+        hand.follow(sight, lane, at, held, smart);
+    }
+    Some(Ask::Hold(hand))
 }
 fn refusal(sight: &Sight, i: usize, what: What) -> Option<&'static str> {
     if sight.records {
@@ -327,7 +371,7 @@ fn refusal(sight: &Sight, i: usize, what: What) -> Option<&'static str> {
 }
 /// A fader or knob writes this control, here or on a track that goes along.
 fn is_taken(doc: &Session, riding: &riding::Riding, i: usize, what: What) -> bool {
-    let group = doc.point_followers(i, what.attribute());
+    let group = doc.point_followers(i, what.attribute(), false);
     let mut all = group.into_iter().chain([i]);
     all.any(|i| riding.is_written_by_hand(i, what))
 }
@@ -355,7 +399,7 @@ impl Studio {
         if is_taken(&before, &self.riding, hand.track, hand.what) {
             return Err(TAKEN.into());
         }
-        let next = hand.applied(&before)?;
+        let (next, apart) = hand.applied(&before)?;
         if next == before {
             return Ok(());
         }
@@ -376,6 +420,11 @@ impl Studio {
             [PointEdit::Remove { .. }] => format!("Automation point removed · {name}"),
             _ => format!("Automation · {name} · {}", hand.reads),
         };
+        match apart {
+            0 => {}
+            1 => self.status += " · 1 track of the group stays as it was",
+            n => self.status += &format!(" · {n} tracks of the group stay as they were"),
+        }
         Ok(())
     }
 }
