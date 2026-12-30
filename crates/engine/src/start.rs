@@ -205,6 +205,10 @@ impl Track {
         gains(&self.gain_points)
             || pans(&self.pan_points)
             || sends.any(|s| gains(&s.gain_points) || pans(&s.pan_points))
+            || self
+                .inserts
+                .iter()
+                .any(|i| i.moves.values().any(|p| gains(p)))
     }
 }
 pub(super) fn is_zero(n: &i64) -> bool {
