@@ -402,8 +402,8 @@ fn listing([mono, wide]: [Vec<u8>; 2]) -> Vec<Vec<u8>> {
 pub(super) struct Song {
     dir: tempfile::TempDir,
     pub(super) raw: Vec<u8>,
-    now: Session,
-    original: crate::Original,
+    pub(super) now: Session,
+    pub(super) original: crate::Original,
 }
 impl Song {
     pub(super) fn new(blocks: &[Vec<u8>]) -> Self {
@@ -1108,7 +1108,8 @@ fn fades_are_paid_for_before_they_are_made() {
     let raw = document(&blocks(0), 0xc5);
     let doc = Document::decode(&raw).unwrap();
     let held = Default::default();
-    let mut book = Book::new(&doc, &held, vec![], 3, 1_000);
+    let taken = super::super::clips::Taken::of(&doc.clips);
+    let mut book = Book::new(&doc, (&held, &taken), vec![], 3, 1_000);
     let made = (0..10).map_while(|_| book.fade(document::FadeKind::In, 0, 10));
     assert_eq!(made.collect::<Vec<_>>(), [3, 4, 5]);
 }
