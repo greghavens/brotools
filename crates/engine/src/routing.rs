@@ -176,41 +176,74 @@ struct Node {
     master: Option<Pad>,
     edges: Vec<Edge>,
 }
-impl Node {
-    /// Whether what is under way in the delays of the other fits in here.
-    fn fits(&self, other: &Self) -> bool {
-        let plain = |n: &Self| n.edges.iter().filter(|e| e.key.is_none()).count();
-        let edges = self.edges.iter().zip(&other.edges);
-        // The output and the sends come first in both, in the same order.
-        let mut edges = edges.take(plain(self));
-        let size = |p: &Option<Pad>| p.as_ref().map(Pad::len);
-        plain(self) == plain(other)
-            && self.entry.len() == other.entry.len()
-            && size(&self.master) == size(&other.master)
-            && edges.all(|(a, b)| a.target == b.target && a.pad.len() == b.pad.len())
+/// Where an edge goes, whether to a key input, and how long it waits.
+#[derive(Clone, Copy, PartialEq)]
+struct Line {
+    target: usize,
+    key: bool,
+    wait: usize,
+}
+impl Line {
+    fn of(edge: &Edge) -> Self {
+        Self {
+            target: edge.target,
+            key: edge.key.is_some(),
+            wait: edge.pad.len(),
+        }
     }
-    /// Goes on with what is under way in one that `fits`.
-    fn trade(&mut self, other: &mut Self) {
-        std::mem::swap(&mut self.entry, &mut other.entry);
-        std::mem::swap(&mut self.master, &mut other.master);
-        for n in 0..self.edges.len() {
-            let (before, now) = self.edges.split_at_mut(n);
-            let edge = &mut now[0];
-            let same = |e: &Edge| e.target == edge.target && e.key.is_some();
-            let old = match edge.key {
-                None => other.edges.get_mut(n),
-                // One plug-in may listen to this strip and another no longer.
-                Some(_) => {
-                    let nth = before.iter().filter(|e| same(e)).count();
-                    other.edges.iter_mut().filter(|e| same(e)).nth(nth)
+    fn way(&self) -> (usize, bool) {
+        (self.target, self.key)
+    }
+}
+/// All that another strip must have in common to go on with what sounds here.
+pub(super) struct Shape {
+    kinds: Vec<plugins::Kind>,
+    entry: usize,
+    master: Option<usize>,
+    lines: Vec<Line>,
+    /// Something that is heard live gets there.
+    pub reached: bool,
+}
+impl Shape {
+    /// Whether the plug-ins can go on.
+    pub fn alike(&self, old: &Self) -> bool {
+        self.kinds == old.kinds
+    }
+    /// The lines here and there that belong together, if all delays are the
+    /// same. A line that only one of them has may lead to what is not `kept`.
+    pub fn lines(&self, old: &Self, kept: impl Fn(usize) -> bool) -> Option<Vec<(usize, usize)>> {
+        let mut left = old.lines.iter().map(Some).collect::<Vec<_>>();
+        let mut pairs = vec![];
+        for (n, line) in self.lines.iter().enumerate() {
+            // Those that go the same way are in the same order in both.
+            let same = |l: &Option<&Line>| l.is_some_and(|l| l.way() == line.way());
+            let Some(found) = left.iter().position(same) else {
+                if kept(line.target) {
+                    return None;
                 }
-            };
-            let Some(old) = old.filter(|o| o.pad.len() == edge.pad.len()) else {
                 continue;
             };
-            std::mem::swap(&mut edge.pad, &mut old.pad);
-            std::mem::swap(&mut edge.played, &mut old.played);
-            edge.drawn = old.drawn;
+            if left[found].take() != Some(line) {
+                return None;
+            }
+            pairs.push((n, found));
+        }
+        let lost = left.iter().flatten().any(|l| kept(l.target));
+        let same = (self.entry, self.master) == (old.entry, old.master);
+        (same && !lost).then_some(pairs)
+    }
+}
+impl Node {
+    /// Goes on with what is under way in the delays of another, given the pairs
+    /// of lines that belong together.
+    fn trade(&mut self, other: &mut Self, lines: &[(usize, usize)]) {
+        std::mem::swap(&mut self.entry, &mut other.entry);
+        std::mem::swap(&mut self.master, &mut other.master);
+        for &(own, its) in lines {
+            let (own, its) = (&mut self.edges[own], &mut other.edges[its]);
+            std::mem::swap(&mut own.pad, &mut its.pad);
+            std::mem::swap(&mut own.played, &mut its.played);
+            own.drawn = its.drawn;
         }
     }
     /// Point all automation at this frame of the session.
@@ -730,20 +763,36 @@ impl Graph {
             rack.attach(notes, beats);
         }
     }
-    /// Whether this strip has the same plug-ins in both.
-    pub fn alike(&self, other: &Self, strip: usize) -> bool {
-        self.racks[strip].alike(&other.racks[strip])
+    /// How each strip was prepared, and whether anything of these tracks gets
+    /// there.
+    pub fn shapes(&self, tracks: &[usize]) -> Vec<Shape> {
+        let shape = |(node, rack): (&Node, &plugins::Rack)| Shape {
+            kinds: rack.kinds(),
+            entry: node.entry.len(),
+            master: node.master.as_ref().map(Pad::len),
+            lines: node.edges.iter().map(Line::of).collect(),
+            reached: false,
+        };
+        let shapes = self.nodes.iter().zip(&self.racks).map(shape);
+        let mut shapes = shapes.collect::<Vec<_>>();
+        let mut next = tracks.to_vec();
+        while let Some(i) = next.pop() {
+            if !std::mem::replace(&mut shapes[i].reached, true) {
+                next.extend(shapes[i].lines.iter().map(|l| l.target));
+            }
+        }
+        shapes
     }
-    /// Whether its delays are the same as well.
-    pub fn fits(&self, other: &Self, strip: usize) -> bool {
-        self.nodes[strip].fits(&other.nodes[strip])
+    /// See `Rack::share`.
+    pub fn share(&mut self, strip: usize, controls: &[Option<Arc<plugins::Live>>]) {
+        self.racks[strip].share(controls);
     }
     /// Goes on with what sounds on this strip of the other, and with what is
-    /// `under_way` in its delays.
-    pub fn trade(&mut self, other: &mut Self, strip: usize, under_way: bool) {
+    /// under way in its delays, if they were found to be the same.
+    pub fn trade(&mut self, other: &mut Self, strip: usize, lines: Option<&[(usize, usize)]>) {
         self.racks[strip].trade(&mut other.racks[strip]);
-        if under_way {
-            self.nodes[strip].trade(&mut other.nodes[strip]);
+        if let Some(lines) = lines {
+            self.nodes[strip].trade(&mut other.nodes[strip], lines);
         }
     }
     /// Something is played by hand on this strip.
