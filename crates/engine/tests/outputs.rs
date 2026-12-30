@@ -320,3 +320,21 @@ fn outputs_hold_only_the_last_block() -> Result<()> {
     assert_eq!((p.outputs(64).count(), p.outputs(65).count()), (1, 0));
     Ok(())
 }
+#[test]
+fn outputs_can_be_opened_again_for_smaller_blocks() -> Result<()> {
+    let (_dir, path, mut doc) = session()?;
+    doc.outputs = vec![output("Cans", 2)];
+    doc.tracks[0].routing.output = Some("Cans".into());
+    let mut p = doc.prepare(&path)?;
+    p.open_outputs(256);
+    p.play();
+    p.render(&mut [[0.; 2]; 256]);
+    assert_eq!(p.outputs(256).count(), 1);
+    p.open_outputs(64);
+    // Nothing was played into the new ones yet.
+    assert_eq!(p.outputs(64).count(), 0);
+    p.render(&mut [[0.; 2]; 64]);
+    let heard = p.outputs(64).map(|o| o.1.len()).collect::<Vec<_>>();
+    assert_eq!(heard, [64]);
+    Ok(())
+}
