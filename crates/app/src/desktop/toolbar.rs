@@ -631,8 +631,9 @@ impl Studio {
                     let down = press.is_pointer_button_down_on();
                     // It goes on for as long as the button is down, wherever
                     // the pointer is.
-                    let since = tools::held_on(&press).filter(|_| open && press.enabled());
-                    let held = since.is_some() && !kept && !ctrl;
+                    let since = tools::held_on(&press);
+                    let free = open && press.enabled();
+                    let held = since.is_some() && free && !kept && !ctrl;
                     let clicked = press.clicked();
                     let (presses, long, spent) = ui.input(|i| {
                         let spent = f64::from(i.stable_dt.min(0.1));
@@ -659,26 +660,26 @@ impl Studio {
                         self.latch_winding(forward);
                     } else if presses > 0 {
                         let to = (0..presses).fold(self.cursor, |at, _| self.nudged(at, forward));
-                        act = Some(Action::Seek(to));
-                    }
-                    let name = press.id.with("winds since");
-                    let known = ui.data(|d| d.get_temp::<u64>(name));
-                    let turns = match (since, known) {
-                        (None, _) => ui.data_mut(|d| d.remove_temp::<u64>(name)),
-                        (_, None) => {
-                            let turns = self.hold_to_wind();
-                            ui.data_mut(|d| d.insert_temp(name, turns));
-                            Some(turns)
+                        if since.is_none() {
+                            // A key, or it is up again already.
+                            self.press_to_wind();
                         }
-                        _ => known,
+                        self.click_to_wind(to);
+                    }
+                    let name = press.id.with("winds by");
+                    let wind = match since {
+                        // It has only just gone down.
+                        Some(0.) if free => Some(self.press_to_wind()),
+                        Some(_) if free => ui.data(|d| d.get_temp::<winding::Press>(name)),
+                        // Let go, or a dialog came in between.
+                        _ => None,
                     };
-                    if long && !latch {
-                        // For as long as it is held.
-                        self.wind_by(forward, spent);
-                    } else if long && turns.is_some_and(|t| self.still_to_wind(t)) {
-                        // Only once, or Stop would not end it before the
-                        // button is let go.
-                        self.latch_winding(forward);
+                    ui.data_mut(|d| match wind {
+                        Some(wind) => d.insert_temp(name, wind),
+                        None => d.remove::<winding::Press>(name),
+                    });
+                    if let Some(wind) = wind.filter(|_| long) {
+                        self.hold_to_wind(wind, forward, spent);
                     }
                     if held {
                         ui.ctx().request_repaint();
@@ -699,7 +700,7 @@ impl Studio {
             let to = clicks
                 .iter()
                 .fold(self.cursor, |at, to| self.nudged(at, *to).min(self.end));
-            act = Some(Action::Seek(to));
+            self.click_to_wind(to);
         }
         let place = spot(0.);
         key(
