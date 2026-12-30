@@ -280,13 +280,17 @@ pub(super) fn held_on(press: &egui::Response) -> Option<f64> {
         (i.pointer.primary_down(), fresh, i.time)
     });
     let ours = down && fresh && press.is_pointer_button_down_on();
+    let pass = press.ctx.cumulative_pass_nr();
     press.ctx.data_mut(|d| {
-        if ours {
-            d.insert_temp(id, now);
-        } else if fresh || !down {
-            d.remove::<f64>(id);
+        // A control that was away has missed what the button did meanwhile.
+        let kept = d.get_temp::<(f64, u64)>(id);
+        let kept = kept.filter(|k| down && !fresh && pass <= k.1 + 1);
+        let began = if ours { Some(now) } else { kept.map(|k| k.0) };
+        match began {
+            Some(began) => d.insert_temp(id, (began, pass)),
+            None => d.remove::<(f64, u64)>(id),
         }
-        d.get_temp::<f64>(id).map(|began| now - began)
+        began.map(|began| now - began)
     })
 }
 
