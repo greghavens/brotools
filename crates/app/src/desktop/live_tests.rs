@@ -3533,7 +3533,7 @@ fn a_space_that_is_held_down_plays_or_stops_once() -> Result<()> {
     Ok(())
 }
 #[test]
-fn a_held_space_presses_a_button_with_the_focus_once() -> Result<()> {
+fn a_held_key_presses_a_button_with_the_focus_once() -> Result<()> {
     let mut desk = Desk::new()?;
     window::space_once(&desk.ctx);
     desk.arm(&[1]);
@@ -3577,13 +3577,17 @@ fn a_held_space_presses_a_button_with_the_focus_once() -> Result<()> {
     }
     assert!(found);
     // The key goes up and down again: it punches in, and then out.
-    for punched in [true, false] {
+    use egui::Key;
+    for (held, punched) in [Key::Space, Key::Enter]
+        .map(|k| [(k, true), (k, false)])
+        .concat()
+    {
         for _ in 0..4 {
-            frame(&mut desk, window::space_event());
+            frame(&mut desk, key(held, true));
             let live = desk.studio.tape.live.as_ref().unwrap();
             assert_eq!(live.records_now(), punched);
         }
-        frame(&mut desk, key(egui::Key::Space, false));
+        frame(&mut desk, key(held, false));
     }
     Ok(())
 }
@@ -3629,4 +3633,32 @@ fn only_space_stops_repeating_and_each_window_hears_it_once() {
     ] {
         assert_eq!([(); 3].map(|_| pressed(main, key)), [true; 3]);
     }
+}
+#[test]
+fn a_held_enter_goes_on_in_a_field_with_lines() {
+    let ctx = egui::Context::default();
+    prepare(&ctx);
+    let mut text = String::new();
+    let mut frame = |events| {
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.text_edit_multiline(&mut text).request_focus();
+            });
+        });
+        text.len()
+    };
+    frame(vec![]);
+    frame(vec![]);
+    let enter = || egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Default::default(),
+    };
+    assert_eq!([(); 4].map(|_| frame(vec![enter()])), [1, 2, 3, 4]);
 }
