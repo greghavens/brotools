@@ -21,6 +21,8 @@ use std::{
 pub(super) enum Hand {
     #[default]
     Window,
+    /// In the Send window with this number.
+    Send(u64),
     /// On the strip of this track on a control surface.
     Desk(usize, u64),
     /// The same on its knob, which never tells.
