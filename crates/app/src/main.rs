@@ -784,8 +784,13 @@ impl Renderer {
     /// What it plays into outputs beside the master, and from which frame on.
     fn placed(&self) -> impl Iterator<Item = ((u16, bool), usize, &[[f32; 2]])> {
         let clicks = self.clicks.iter();
-        let clicks = clicks.flat_map(|c| c.player.placed().map(|(to, x)| (to, c.from, x)));
-        self.player.placed().map(|(to, x)| (to, 0, x)).chain(clicks)
+        let clicks = clicks.flat_map(|c| c.player.placed().map(|(_, to, x)| (to, c.from, x)));
+        let own = self.player.placed().map(|(_, to, x)| (to, 0, x));
+        own.chain(clicks)
+    }
+    /// Whether live inputs that go to this output of the session can go through it.
+    fn reaches(&self, output: usize) -> bool {
+        self.player.placed().any(|(own, ..)| own == output)
     }
     /// They fade by themselves, as another player may go on with them.
     fn click(&mut self, frames: &mut [[f32; 2]]) {
@@ -826,7 +831,7 @@ impl Renderer {
 fn play(player: Player, id: Option<&String>) -> Result<()> {
     let reach = player
         .placed()
-        .map(|((first, stereo), _)| first.saturating_add(stereo.into()));
+        .map(|(_, (first, stereo), _)| first.saturating_add(stereo.into()));
     let reach = reach.collect();
     let id = id.map(String::as_str);
     let mut out = Out::open(id, player.sample_rate(), None, None, &reach)?;
