@@ -1027,6 +1027,7 @@ impl Studio {
         }
         let unused = live.unused();
         // Of any other take the last audio may still be on its way in.
+        let given_up = live.cancelled;
         live.cancelled |= unused && (over || ending && live.button.is_some());
         let over = over || live.cancelled;
         if over && let Some(take) = live.take.take() {
@@ -1036,6 +1037,8 @@ impl Studio {
                 if live.trouble.is_empty() {
                     live.trouble = "the input stopped".into();
                 }
+            } else if unused && !given_up && take.missed() {
+                live.trouble = "nothing was recorded, as the input never came in".into();
             }
             self.transport_status = "Finishing the take".into();
             let project = self.path.clone();
