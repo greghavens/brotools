@@ -50,19 +50,22 @@ impl Room {
             from: 0,
             range: 0..96_000,
         };
-        let lanes = tracks.iter().map(|&i| (i, vec![pass.clone()])).collect();
+        let lanes = tracks
+            .iter()
+            .map(|&i| (i, vec![pass.clone()].into_iter()))
+            .collect();
         let zero = self.zero;
         let clock = move |at: Instant| match at.checked_duration_since(zero) {
             Some(past) => past.as_millis() as i64 * 48,
             None => -((zero - at).as_millis() as i64) * 48,
         };
         let way = Way {
-            over: self.keys.how(false),
+            over: vec![(0, self.keys.how(false))],
             heard_only: false,
             first: first.map(|ms| self.at(ms)),
             quantize: self.quantize.map(|to| Ok((to, 1))),
         };
-        self.keys.write(doc, &lanes, &way, clock).unwrap()
+        self.keys.write(doc, lanes, &way, clock).unwrap()
     }
 }
 /// Start and length in frames, and the key.
@@ -275,4 +278,81 @@ fn the_merge_button_turns_and_offers_both_releases() {
     assert_eq!((keys.merge, keys.release), (true, Merge::UntilNext));
     click(&mut keys, false, place.center(), left);
     assert!(!keys.merge);
+}
+#[test]
+fn a_loop_can_go_round_very_often() {
+    for over in [Overdub::Replace, Overdub::Merge(Merge::Latch)] {
+        let (mut room, mut doc) = (Room::new(), doc());
+        room.keys.begin();
+        // Two seconds of laps, most of them silent, and a pedal that stays.
+        room.play("Left", 1, &[0x90, 60, 9]);
+        room.play("Left", 20, &[0x80, 60, 0]);
+        room.play("Left", 30, &[0xb0, 64, 127]);
+        let laps = 1_000_000;
+        let lap = 4800;
+        room.play("Left", laps * 100 - 50, &[0x90, 62, 9]);
+        room.play("Left", laps * 100 - 25, &[0x80, 62, 0]);
+        let all = (0..laps).map(|n| Pass {
+            from: n * lap,
+            range: 0..lap as u64,
+        });
+        let way = Way {
+            over: vec![(0, over)],
+            heard_only: false,
+            first: None,
+            quantize: None,
+        };
+        let zero = room.zero;
+        let clock = move |at: Instant| at.saturating_duration_since(zero).as_millis() as i64 * 48;
+        let lanes = BTreeMap::from([(0, all)]);
+        let since = Instant::now();
+        room.keys.write(&mut doc, lanes, &way, clock).unwrap();
+        assert!(since.elapsed() < Duration::from_secs(20));
+        // The pedal is still down, so it rings to the end of the lap.
+        let last = (2400, 2400, 62);
+        match over {
+            Overdub::Replace => assert_eq!(notes(&doc, 0), [last]),
+            _ => assert_eq!(notes(&doc, 0), [(50, 4750, 60), last]),
+        }
+        let events = &doc.tracks[0].midi.as_ref().unwrap().events;
+        let off = |e: &&brotools_engine::midi::Event| {
+            e.data[0] == 62 && (e.status == 0x80 || e.status == 0x90 && e.data[1] == 0)
+        };
+        assert_eq!(events.iter().find(off).unwrap().tick, 72);
+        let pedal = events.iter().find(|e| e.status == 0xb0).unwrap();
+        // It was held from the start of every later lap.
+        assert_eq!(pedal.tick, 0);
+        assert_eq!(pedal.data, [64, 127]);
+    }
+}
+#[test]
+fn a_silent_lap_replaces_only_where_merge_was_off() {
+    let (mut room, mut doc) = (Room::new(), doc());
+    room.keys.begin();
+    for at in [100, 700, 1300, 1900] {
+        room.play("Left", at, &[0x90, 60, 9]);
+        room.play("Left", at + 50, &[0x80, 60, 0]);
+    }
+    room.write(&mut doc, &[0], None);
+    // Three silent laps, and Merge is off in the middle of the second.
+    room.keys.begin();
+    let long = 96_000;
+    let all = (0..3).map(|n| Pass {
+        from: n * long,
+        range: 0..long as u64,
+    });
+    let merge = Overdub::Merge(Merge::Latch);
+    let off = [long + 24_000, long + 72_000];
+    let way = Way {
+        over: vec![(0, merge), (off[0], Overdub::Replace), (off[1], merge)],
+        heard_only: false,
+        first: None,
+        quantize: None,
+    };
+    room.keys
+        .write(&mut doc, BTreeMap::from([(0, all)]), &way, |_| 0)
+        .unwrap();
+    let left = notes(&doc, 0);
+    let left = left.iter().map(|n| n.0).collect::<Vec<_>>();
+    assert_eq!(left, [4800, 91_200]);
 }
