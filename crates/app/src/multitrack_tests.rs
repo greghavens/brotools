@@ -2388,8 +2388,14 @@ fn a_pause_after_a_failure_does_not_hide_it() -> Result<()> {
 
 #[test]
 fn a_failure_before_playback_answers_goes_by_what_was_asked_first() -> Result<()> {
-    // Playback stands still while the input goes on, or both keep up.
-    for (stalled, asked) in [(true, false), (false, false), (false, true)] {
+    // Playback stands still while the input goes on, or both keep up. If it
+    // stands still, it may still hear of the pause.
+    for (stalled, asked, heard) in [
+        (true, false, true),
+        (true, false, false),
+        (false, false, false),
+        (false, true, false),
+    ] {
         let dir = tempfile::tempdir()?;
         let (_, player) = backing(dir.path(), 48000, 96_000)?;
         let mut rig = Rig::new(2, 48000, 480);
@@ -2415,7 +2421,7 @@ fn a_failure_before_playback_answers_goes_by_what_was_asked_first() -> Result<()
         capture.push(&[0.; 3], Instant::now(), Duration::ZERO);
         // Only a stop that was asked for is waited for.
         assert!(take.failed() && take.broken() != asked);
-        if stalled {
+        if heard {
             renderer.ctrl.command.store(PAUSE, SeqCst);
             rig.step(&mut capture, Some(&mut renderer));
         }
@@ -2425,8 +2431,10 @@ fn a_failure_before_playback_answers_goes_by_what_was_asked_first() -> Result<()
         } else {
             "the input sent an incomplete block"
         };
+        // Without an answer, more than what was played may have been kept.
+        let kept = if stalled && !heard { 19_440 } else { 40 * 480 };
         let told = (take.partial, take.cause, take.kept);
-        assert_eq!(told, (!asked, cause, 40 * 480), "{stalled}");
+        assert_eq!(told, (!asked, cause, kept), "{stalled} {heard}");
     }
     Ok(())
 }
