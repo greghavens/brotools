@@ -263,7 +263,11 @@ fn in_markers(raw: &[u8], copies: usize) -> Vec<(u8, Vec<u8>, u8)> {
             let at = at + name.len() + 66;
             let count = usize::from(raw[at]);
             let own = raw[at + 4..at + 4 + count].to_vec();
-            (raw[at], own, raw[at + 4 + count + 51])
+            (
+                raw[at],
+                own,
+                raw[at + 4 + count + super::index::to_second(raw[at + 4 + count])],
+            )
         });
         let all = all.collect::<Vec<_>>();
         assert_eq!(all, vec![all[0].clone(); copies], "{name}");
@@ -322,10 +326,73 @@ fn fewer_in_a_marker(b: &mut Vec<u8>) {
     let row = [&row[..keep], &each(0x2506, 3, 1)].concat();
     *b = super::list(0x2030, &[block(0x2077, 14, &row)]);
 }
+/// Another number of tracks and four zeros ahead of the real one. The bytes behind the
+/// zeros and that number then are where those for the tracks would be.
+fn shifted(row: &mut Vec<u8>, at: usize) {
+    row.splice(at..at, [6, 0, 0, 0, 0, 0, 0, 0]);
+}
 /// Something the lists of tracks never had, and the table that has it.
 type Edit = (&'static str, u16, fn(&mut Vec<u8>));
-pub(super) fn odd_layouts() -> [Edit; 25] {
+pub(super) fn odd_layouts() -> [Edit; 33] {
     [
+        (
+            "eight bytes ahead of the first number of a marker",
+            0x2030,
+            |b| {
+                in_a_marker(b, shifted);
+            },
+        ),
+        (
+            "the short form of a marker called the long one",
+            0x2030,
+            |b| {
+                in_a_marker(b, |row, at| row[at + 4 + 6] ^= 8);
+            },
+        ),
+        (
+            "another first byte behind the tracks of a marker",
+            0x2030,
+            |b| {
+                in_a_marker(b, |row, at| row[at + 4 + 6] = 3);
+            },
+        ),
+        (
+            "a small number ahead of the tracks of a marker",
+            0x2030,
+            |b| {
+                in_a_marker(b, |row, at| row[at - 4..at].copy_from_slice(&[5, 0, 0, 0]));
+            },
+        ),
+        (
+            "another fixed number ahead of the tracks of a marker",
+            0x2030,
+            |b| {
+                in_a_marker(b, |row, at| row[at - 5] = 0);
+            },
+        ),
+        (
+            "something in the zeros behind the tracks of a marker",
+            0x2030,
+            |b| {
+                in_a_marker(b, |row, at| row[at + 4 + 6 + 16] = 1);
+            },
+        ),
+        ("something in the fixed bytes of a marker", 0x2030, |b| {
+            in_a_marker(b, |row, at| {
+                let second = at + 4 + 6 + super::index::to_second(row[at + 4 + 6]);
+                row[second - 34] = 0;
+            });
+        }),
+        (
+            "a number above zero near the end of a marker",
+            0x2030,
+            |b| {
+                in_a_marker(b, |row, at| {
+                    let second = at + 4 + 6 + super::index::to_second(row[at + 4 + 6]);
+                    row[second - 1] = 0;
+                });
+            },
+        ),
         ("other blocks for the tracks of a marker", 0x2030, |b| {
             in_a_marker(b, |row, _| {
                 for at in rows_in(row) {
@@ -348,7 +415,11 @@ pub(super) fn odd_layouts() -> [Edit; 25] {
             in_a_marker(b, |row, at| row[at] = 5);
         }),
         ("second number of a marker", 0x2030, |b| {
-            in_a_marker(b, |row, at| row[at + 4 + 6 + 51] = 5);
+            in_a_marker(b, |row, at| {
+                let behind = at + 4 + 6;
+                let second = behind + super::index::to_second(row[behind]);
+                row[second] = 5;
+            });
         }),
         ("a layout of windows that is not there", 0x2030, |b| {
             in_a_marker(b, |row, _| {
@@ -416,10 +487,21 @@ pub(super) fn odd_layouts() -> [Edit; 25] {
 }
 #[test]
 fn an_unknown_layout_keeps_its_order() {
-    for (what, kind, edit) in odd_layouts() {
+    // The second list of markers that some sessions have is as strict.
+    let second = odd_layouts().into_iter().filter(|e| e.1 == 0x2030);
+    let second = second.map(|e| (e, true));
+    let all = odd_layouts().into_iter().map(|e| (e, false)).chain(second);
+    for ((what, kind, edit), again) in all {
         let mut blocks = tables(&[]);
         let own = kind.to_le_bytes();
-        edit(blocks.iter_mut().find(|b| b[7..9] == own).unwrap());
+        let own = blocks.iter_mut().find(|b| b[7..9] == own).unwrap();
+        if again {
+            let mut own = own.clone();
+            edit(&mut own);
+            blocks.push(block(0x271a, 1, &own));
+        } else {
+            edit(own);
+        }
         let (song, raw) = song(&blocks);
         let (mut now, original) = song.open();
         put(&mut now, &["Wide", "Hall", "Mono"]);
