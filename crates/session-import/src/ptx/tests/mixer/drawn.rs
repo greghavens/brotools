@@ -726,3 +726,38 @@ fn a_level_hidden_by_a_jump_holds_only_the_fader_back() {
         assert_eq!(volumes(&raw, "Mono"), old);
     }
 }
+
+#[test]
+fn a_fader_written_during_playback_is_saved() {
+    use brotools_engine::{Ride, write};
+    let mut desk = Desk::new(&sources(vec![PLAIN_FEED], vec![PLAIN_FEED]));
+    // Onto a resting fader, over what that left, and louder than before, for
+    // which the fader makes room.
+    let rides: [&[(u64, f32)]; 3] = [
+        &[(1_000, 1.), (9_000, 0.4), (20_000, 0.8)],
+        &[(5_000, 0.2), (7_000, 0.), (12_000, 0.6)],
+        &[(30_000, 0.5), (40_000, 3.9), (60_000, 1.)],
+    ];
+    for levels in rides {
+        let mut ride = Ride::default();
+        levels.iter().for_each(|&(at, to)| ride.note(at, to));
+        let mono = desk.track("Mono");
+        (mono.gain, mono.gain_points) = write(&mono.volume(), &ride, 480).unwrap();
+        let (_, again) = desk.kept();
+        let (a, b) = (find(&desk.now, "Mono"), find(&again, "Mono"));
+        for at in (0..90_000).step_by(37) {
+            let (x, y) = (heard(a, at), heard(b, at));
+            assert!((x - y).abs() <= 0.012 * x.max(y) + 1.5e-4, "{at}: {x} {y}");
+        }
+    }
+    // Automation that is off has no place in the file, on a track or a send.
+    let modes = [
+        brotools_engine::AutomationMode::Off,
+        brotools_engine::AutomationMode::Touch,
+    ];
+    for mode in modes {
+        let at = desk.now.tracks.iter().position(|t| t.name == "Mono");
+        desk.now.set_automation(at.unwrap(), mode, 0).unwrap();
+        assert_eq!(desk.save().1, ["Mono: automation mode"]);
+    }
+}
