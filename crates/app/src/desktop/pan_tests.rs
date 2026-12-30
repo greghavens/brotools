@@ -551,3 +551,127 @@ fn a_knob_that_turns_on_at_its_end_is_still_held() -> Result<()> {
     assert!(!held(&room));
     Ok(())
 }
+/// Turns a balance as the window does.
+fn lean(room: &mut Room, i: usize, to: f32) {
+    let mut next = doc(room).tracks[i].clone();
+    next.balance = to;
+    room.studio.answer(i, tracks::Ask::Mix(Box::new(next)));
+}
+#[test]
+fn an_offset_at_the_end_is_in_the_step_of_its_group() -> Result<()> {
+    let mut room = room()?;
+    band(&mut room, |doc| {
+        doc.tracks[0].props.automation.mode = LATCH;
+        doc.tracks[1].pan = Some(at(1.));
+        doc.tracks[2].balance = 1.;
+    })?;
+    let before = doc(&room).clone();
+    room.play()?;
+    room.step(10);
+    turn(&mut room, 0, 0.4);
+    room.step(10);
+    release(&mut room);
+    room.studio.rest_mix();
+    room.step(20);
+    room.studio.run(Action::Stop)?;
+    near(doc(&room).tracks[1].pan, 1.);
+    assert!(!doc(&room).tracks[1].props.over.is_empty());
+    let after = doc(&room).clone();
+    room.studio.run(Action::Undo(false))?;
+    assert_eq!(doc(&room), &before);
+    room.studio.run(Action::Undo(true))?;
+    assert_eq!(doc(&room), &after);
+    Ok(())
+}
+#[test]
+fn a_group_that_moves_before_the_first_block_is_one_step() -> Result<()> {
+    for plays in [true, false] {
+        let mut room = room()?;
+        band(&mut room, |doc| {
+            doc.tracks[0].props.automation.mode = LATCH;
+            doc.tracks[0].pan_points = path(&[(0, 0.), (40_000, 0.1)]);
+        })?;
+        let before = doc(&room).clone();
+        room.play()?;
+        lean(&mut room, 2, 0.5);
+        if plays {
+            room.step(10);
+        }
+        release(&mut room);
+        room.studio.rest_mix();
+        if plays {
+            room.step(20);
+        }
+        room.studio.run(Action::Stop)?;
+        room.studio.commit_pending_mix();
+        assert!((doc(&room).tracks[2].balance - 0.5).abs() < 1e-6);
+        let same = doc(&room).tracks[0].pan_points == before.tracks[0].pan_points;
+        assert_eq!(same, !plays);
+        room.studio.run(Action::Undo(false))?;
+        assert_eq!(doc(&room), &before, "{plays}");
+    }
+    Ok(())
+}
+#[test]
+fn a_desk_that_repeats_a_balance_still_holds_its_group() -> Result<()> {
+    use brotools_surface::Event;
+    let mut room = room()?;
+    band(&mut room, |doc| {
+        doc.tracks[0].props.automation.mode = TOUCH;
+        doc.tracks[0].pan_points = path(&[(0, 0.), (40_000, 0.1)]);
+    })?;
+    room.play()?;
+    room.step(10);
+    let track = room.studio.surfaces.ids[2];
+    let held = |room: &Room| room.studio.riding.is_held(0, What::Pan(PanSide::Left));
+    let event = Event::PanTo { track, at: 0.5 };
+    // Before it moves anything, a report holds nothing.
+    room.studio.heed(0, Event::PanTo { track, at: 0. }, true);
+    assert!(!held(&room));
+    room.studio.heed(0, event, true);
+    for _ in 0..4 {
+        thread::sleep(surfaces::REST / 2);
+        room.studio.heed(0, event, true);
+        room.step(1);
+        assert!(held(&room));
+    }
+    // Another knob does not keep it.
+    let other = room.studio.surfaces.ids[1];
+    for _ in 0..3 {
+        thread::sleep(surfaces::REST / 2);
+        let now = doc(&room).tracks[1].pan.unwrap().left;
+        room.studio.heed(
+            0,
+            Event::PanTo {
+                track: other,
+                at: now,
+            },
+            true,
+        );
+        room.step(1);
+    }
+    assert!(!held(&room));
+    Ok(())
+}
+#[test]
+fn a_desk_that_repeats_a_wide_pan_holds_nothing() -> Result<()> {
+    use brotools_surface::Event;
+    let mut room = room()?;
+    change(&mut room, |doc| {
+        doc.tracks[0].pan = Some(Pan {
+            right: Some(0.2),
+            ..at(-0.8)
+        });
+    })?;
+    mode(&mut room, 0, TOUCH);
+    room.play()?;
+    room.step(10);
+    let track = room.studio.surfaces.ids[0];
+    let sides = [PanSide::Left, PanSide::Right].map(What::Pan);
+    let at = (-0.8f32 + 0.2) / 2.;
+    room.studio.heed(0, Event::PanTo { track, at }, true);
+    assert!(sides.iter().all(|&s| !room.studio.riding.is_held(0, s)));
+    room.studio.heed(0, Event::PanTo { track, at: 0. }, true);
+    assert!(sides.iter().all(|&s| room.studio.riding.is_held(0, s)));
+    Ok(())
+}
