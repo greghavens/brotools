@@ -387,8 +387,8 @@ impl Studio {
     /// `free` is false while a dialog holds the session. Returns whether a
     /// recording should stop.
     pub(super) fn surfaces(&mut self, ctx: &egui::Context, free: bool) -> bool {
-        self.wind_on(ctx, free);
         if self.surfaces.desks.is_empty() {
+            self.wind_on(ctx, free);
             return false;
         }
         let mut heard = Vec::new();
@@ -397,8 +397,7 @@ impl Studio {
                 heard.extend(worker.hear().into_iter().map(|e| (n, e)));
             }
         }
-        let stop = self.heed_all(heard, free);
-        self.wind(ctx, free && !self.taken());
+        let stop = self.heed_and_wind(ctx, heard, free);
         if !self.surfaces.holding() && tools::let_go(ctx) {
             self.rest_mix();
         }
@@ -415,6 +414,18 @@ impl Studio {
                 (board.applied, board.state) = (worker.heard, state.clone());
             }
         }
+        stop
+    }
+    /// What the surfaces ask for comes first, as it can end a wind.
+    fn heed_and_wind(
+        &mut self,
+        ctx: &egui::Context,
+        heard: Vec<(usize, Event)>,
+        free: bool,
+    ) -> bool {
+        let stop = self.heed_all(heard, free);
+        self.wind_on(ctx, free);
+        self.wind(ctx, free && !self.taken());
         stop
     }
     /// Carries out events in order. Returns whether a recording should stop.
@@ -460,9 +471,7 @@ impl Studio {
         let back = *button == Button::Rewind;
         ctx.request_repaint_after(Duration::from_millis(16));
         if free {
-            // As fast as the buttons on the screen.
-            let speed = f64::from(self.preferences.winding.speed) / 100.;
-            self.nudge(passed.as_secs_f64() * if back { -speed } else { speed });
+            self.wind_by(!back, passed.as_secs_f64());
         }
     }
     fn nudge(&mut self, seconds: f64) {
@@ -482,7 +491,7 @@ impl Studio {
         ) {
             // Even behind a dialog, or a later Play would record.
             self.tape.ready = false;
-            self.latched = None;
+            self.end_winding();
         }
         // Holds are followed in every state, or one could last for ever.
         match event {
@@ -513,6 +522,7 @@ impl Studio {
                         self.latch_winding(button == Button::Forward);
                     }
                 } else if down {
+                    self.end_winding();
                     self.surfaces.winding = Some((desk, button, Instant::now() + HOLD));
                     // A tap can be over before the next look at the clock.
                     if free {
@@ -695,7 +705,7 @@ impl Studio {
     pub(super) fn button(&mut self, button: Button) {
         let playing = self.playback.is_some() && !self.paused;
         if matches!(button, Button::Stop | Button::Play) {
-            self.latched = None;
+            self.end_winding();
         }
         if button == Button::Stop {
             self.quiet_auditions();
@@ -1430,7 +1440,7 @@ mod tests {
             studio.heed(0, Event::Button { button, down }, free);
         };
         turn(&mut studio, Button::Forward, true, false);
-        assert!(studio.latched.is_none());
+        assert!(studio.winding_is_over());
         for (button, forward) in [(Button::Forward, true), (Button::Rewind, false)] {
             for down in [true, false] {
                 turn(&mut studio, button, down, true);
@@ -1449,7 +1459,72 @@ mod tests {
             turn(&mut studio, Button::Forward, true, true);
             assert!(studio.latched(true));
             turn(&mut studio, button, true, free);
-            assert!(studio.latched.is_none(), "{button:?} {free}");
+            assert!(studio.winding_is_over(), "{button:?} {free}");
+        }
+    }
+    #[test]
+    fn what_a_surface_asks_for_comes_before_the_wind_goes_on() {
+        let ctx = egui::Context::default();
+        let press = |button| vec![(0, Event::Button { button, down: true })];
+        let mut studio = studio();
+        studio.end = 480_000_000;
+        studio.preferences.winding = winding::Choices {
+            latch: true,
+            speed: 3200,
+        };
+        studio.cursor = 240_000_000;
+        studio.latch_winding(true);
+        studio.heed_and_wind(&ctx, vec![], true);
+        let last = studio.cursor;
+        assert!(last > 240_000_000);
+        // The other way round, from where it is.
+        studio.heed_and_wind(&ctx, press(Button::Rewind), true);
+        assert!(studio.cursor < last && studio.latched(false));
+        for button in [Button::Stop, Button::Record] {
+            studio.latch_winding(true);
+            let last = studio.cursor;
+            studio.heed_and_wind(&ctx, press(button), true);
+            assert!(
+                studio.winding_is_over() && studio.cursor == last,
+                "{button:?}"
+            );
+        }
+    }
+    #[test]
+    fn a_held_surface_button_keeps_its_speed_during_playback() {
+        let ctx = egui::Context::default();
+        for (button, way) in [(Button::Forward, 1.), (Button::Rewind, -1.)] {
+            let mut studio = studio();
+            studio.end = 480_000_000;
+            studio.preferences.winding.speed = 100;
+            for at in [240_000_000, 100_000_000] {
+                studio.cursor = at;
+                // The second hold starts from the cursor and not from the first.
+                studio.heed(0, Event::Button { button, down: true }, true);
+                let from = studio.cursor;
+                studio.surfaces.winding.as_mut().unwrap().2 = Instant::now();
+                let since = Instant::now();
+                for _ in 0..10 {
+                    std::thread::sleep(Duration::from_millis(10));
+                    studio.wind(&ctx, true);
+                    // What playback adds before the next look.
+                    studio.cursor += 4800;
+                }
+                let gone = (studio.cursor - 4800) as f64 - from as f64;
+                let most = since.elapsed().as_secs_f64() * 48_000.;
+                assert!(
+                    (0.8 * most..=most + 1.).contains(&(gone * way)),
+                    "{gone} {most}"
+                );
+                studio.heed(
+                    0,
+                    Event::Button {
+                        button,
+                        down: false,
+                    },
+                    true,
+                );
+            }
         }
     }
     #[test]
