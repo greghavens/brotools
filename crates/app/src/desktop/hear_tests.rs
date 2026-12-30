@@ -492,6 +492,29 @@ fn an_input_the_device_lacks_costs_no_other() -> Result<()> {
     Ok(())
 }
 #[test]
+fn an_input_and_an_output_that_are_missing_are_both_named() -> Result<()> {
+    let mut room = Room::new()?;
+    let doc = room.studio.doc.as_mut().unwrap();
+    doc.tracks[2].input = Some(Input {
+        first: 8,
+        stereo: false,
+    });
+    doc.outputs = vec![output_at("Phones", 2)];
+    room.press(2, arm::Press::Input);
+    room.step(10);
+    room.studio.tell_silent_outputs();
+    let status = std::mem::take(&mut room.studio.status);
+    for part in ["Keys is not heard", "Phones is not heard"] {
+        assert!(status.contains(part), "{status}");
+    }
+    // Said once.
+    room.step(5);
+    room.studio.open_out(RATE)?;
+    room.studio.tell_silent_outputs();
+    assert!(room.studio.status.is_empty());
+    Ok(())
+}
+#[test]
 fn a_lost_input_leaves_playback_alone() -> Result<()> {
     let mut room = Room::new()?;
     room.press(2, arm::Press::Record);
@@ -2581,6 +2604,7 @@ fn a_device_opens_again_only_for_channels_it_was_not_asked_for() -> Result<()> {
         room.studio.doc.as_mut().unwrap().outputs = all.collect();
         room.studio.status.clear();
         room.studio.open_out(RATE)?;
+        room.studio.tell_silent_outputs();
         Ok((room.opened()[0], room.studio.status.clone()))
     };
     assert_eq!(opened(&[])?, (1, String::new()));
