@@ -20,6 +20,9 @@ use std::sync::{
 const ROOM: usize = 8192;
 /// Most of them that one block takes. The others follow with the next.
 const BLOCK: usize = 512;
+/// Notes that messages may be work for in each frame of a block. The timeline
+/// has as many at most.
+const WORK: usize = 16;
 
 #[derive(Clone, Copy)]
 enum Act {
@@ -41,6 +44,8 @@ struct Item {
 struct Shared {
     /// Counts what did not fit.
     lost: AtomicU64,
+    /// Counts how often everything was let go, each time once that is queued.
+    hushes: AtomicU64,
     /// Where the timeline stands while nothing plays.
     at: AtomicU64,
 }
@@ -61,9 +66,12 @@ impl Desk {
     fn send(&mut self, port: u16, act: Act) {
         let Some(wire) = &mut self.wire else { return };
         let set = self.set;
-        if wire.queue.push(Item { set, port, act }).is_err() {
-            wire.shared.lost.fetch_add(1, Release);
-        }
+        let told = match wire.queue.push(Item { set, port, act }) {
+            Err(_) => &wire.shared.lost,
+            Ok(()) if matches!(act, Act::Hush(None)) => &wire.shared.hushes,
+            Ok(()) => return,
+        };
+        told.fetch_add(1, Release);
     }
 }
 /// The end that keyboards and the window share. No callback of a device ever
@@ -142,6 +150,7 @@ pub struct Hands {
     queue: Consumer<Item>,
     shared: Arc<Shared>,
     lost: u64,
+    hushes: u64,
 }
 pub fn wire() -> (Wire, Hands) {
     let (to, from) = RingBuffer::new(ROOM);
@@ -150,42 +159,151 @@ pub fn wire() -> (Wire, Hands) {
         queue: from,
         shared: shared.clone(),
         lost: 0,
+        hushes: 0,
     };
     (Wire { queue: to, shared }, hands)
 }
 impl Hands {
-    /// Plays what has come for these strips. `at` is where playback stands.
-    pub fn play(&mut self, set: u64, strips: &mut Strips, at: Option<u64>) {
+    fn pop(&mut self) -> Option<Item> {
+        let item = self.queue.pop().ok()?;
+        self.hushes += u64::from(matches!(item.act, Act::Hush(None)));
+        Some(item)
+    }
+    /// Plays what has come for these strips, ahead of a block of so many
+    /// frames. `at` is where playback stands.
+    pub fn play(&mut self, set: u64, strips: &mut Strips, at: Option<u64>, frames: usize) {
         strips.now = at.unwrap_or_else(|| self.shared.at.load(Relaxed));
         let lost = self.shared.lost.load(Acquire);
         if lost != self.lost {
             self.lost = lost;
             // All that came before the loss is among these.
             for _ in 0..ROOM {
-                if self.queue.pop().is_err() {
+                if self.pop().is_none() {
                     break;
                 }
             }
             return strips.hush(|_| false);
         }
-        for _ in 0..BLOCK {
-            // What is for later strips waits until they are here.
-            let Ok(&Item { set: to, port, act }) = self.queue.peek() else {
-                break;
-            };
-            if to > set {
+        let hushes = self.shared.hushes.load(Acquire);
+        let (mut most, mut work) = (BLOCK, frames * WORK);
+        loop {
+            // Whatever is queued ahead of a hush need not be played any more,
+            // so that a stop never waits for it.
+            let over = self.hushes < hushes;
+            if !over && (most == 0 || work == 0) {
                 break;
             }
-            let _ = self.queue.pop();
-            if to < set {
+            // What is for later strips waits until they are here.
+            if self.queue.peek().map_or(true, |i| i.set > set) {
+                break;
+            }
+            let Some(item) = self.pop() else { break };
+            if !over {
+                most -= 1;
+            }
+            if item.set < set {
                 continue;
             }
-            match act {
-                Act::Play(track, bytes) => strips.play(track, port, bytes),
-                Act::Leave => strips.leave(port),
+            match item.act {
                 Act::Hush(None) => strips.hush(|_| false),
+                _ if over => {}
+                Act::Play(track, bytes) => {
+                    work = work.saturating_sub(strips.play(track, item.port, bytes));
+                }
+                Act::Leave => strips.leave(item.port),
                 Act::Hush(Some(track)) => strips.hush(|t| t != track),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brotools_engine::{
+        MediaPool, Track, midi,
+        plugins::{Insert, spec},
+    };
+
+    /// An organ behind three effects that each make eight notes of one.
+    fn strips() -> Result<Strips> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("mix.json");
+        let mut stack = Insert::new("notestack");
+        for p in spec("notestack").unwrap().params {
+            let n =
+                p.id.strip_prefix("note_")
+                    .and_then(|n| n.parse::<u8>().ok());
+            if n.is_some_and(|n| n <= 8) {
+                stack.set(p, 1.);
+            }
+        }
+        let mut keys = Track::auxiliary("Keys".into());
+        keys.routing.auxiliary = false;
+        keys.midi = Some(midi::MidiTrack::empty(480, "Keys"));
+        keys.inserts = vec![stack.clone(), stack.clone(), stack, Insert::new("organ")];
+        let mut doc = desktop::blank();
+        doc.tracks.push(keys);
+        let heard = [0].into();
+        let bare = doc.stripped(&heard).0;
+        bare.live_strips(&path, &mut MediaPool::default(), &heard, 64)
+    }
+    fn desk() -> (Thru, Hands, Arc<str>) {
+        let (wire, hands) = wire();
+        let thru = Thru::default();
+        thru.connect(Some(wire));
+        thru.turn(0, vec![(0, Listen::default())], 0);
+        (thru, hands, "Keys".into())
+    }
+    #[test]
+    fn a_block_takes_no_more_work_than_it_has_time_for() -> Result<()> {
+        let (mut strips, (thru, mut hands, port)) = (strips()?, desk());
+        assert!(strips.play(0, 0, [0x90, 60, 100]) >= 512);
+        assert!(strips.play(0, 0, [0x80, 60, 0]) >= 512);
+        for _ in 0..256 {
+            thru.play(&port, Some([0x90, 60, 100]));
+            thru.play(&port, Some([0x80, 60, 0]));
+        }
+        let mut left = hands.queue.slots();
+        assert_eq!(left, 512);
+        let mut blocks = 0;
+        while left > 0 {
+            hands.play(0, &mut strips, None, 64);
+            let now = hands.queue.slots();
+            // At least one, and at most two of 512 notes and more.
+            assert!((1..=2).contains(&(left - now)), "{left} {now}");
+            (left, blocks) = (now, blocks + 1);
+        }
+        assert!(blocks >= 256);
+        // Plain messages are taken as fast as ever.
+        for n in 0..512u32 {
+            thru.play(&port, Some([0xb0, 1, (n % 128) as u8]));
+        }
+        hands.play(0, &mut strips, None, 64);
+        assert_eq!(hands.queue.slots(), 0);
+        Ok(())
+    }
+    #[test]
+    fn a_stop_does_not_wait_for_what_is_queued() -> Result<()> {
+        for lost in [false, true] {
+            let (mut strips, (thru, mut hands, port)) = (strips()?, desk());
+            for round in 0..3 {
+                for _ in 0..if lost { ROOM } else { 1000 } {
+                    thru.play(&port, Some([0x90, 60, 100]));
+                }
+                thru.hush();
+                if !lost {
+                    // What comes behind it is played.
+                    thru.play(&port, Some([0x90, 62, 100]));
+                }
+                hands.play(0, &mut strips, None, 64);
+                assert_eq!(hands.queue.slots(), 0, "{lost} {round}");
+                // The note behind it has the only end there is.
+                assert_eq!(strips.play(0, 0, [0x80, 60, 0]), 0);
+                let end = strips.play(0, 0, [0x80, 62, 0]);
+                assert_eq!(end > 0, !lost, "{lost} {round}");
+            }
+        }
+        Ok(())
     }
 }
