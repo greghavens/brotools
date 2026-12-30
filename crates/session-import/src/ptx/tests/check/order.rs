@@ -12,6 +12,10 @@ pub struct Tracks {
     pub ports: Vec<Vec<u8>>,
     /// Strips that they name.
     pub ported: Vec<Id>,
+    /// Tracks that own paths of the session.
+    pub owners: BTreeSet<Id>,
+    /// Whether a layout for a control surface has places of tracks.
+    pub surface: bool,
     /// Rows that a block in a strip may name. Their tracks have to stay in them.
     pub held: BTreeSet<usize>,
     /// The numbers next to the tracks.
@@ -221,6 +225,19 @@ pub fn tracks(raw: &[u8]) -> Tracks {
         ("other marker", &[0x271a, 0x2030, 0x2077], 0x2506),
         ("layout", &[0x2587, 0x2551, 0x258b, 0x258a], 0x2589),
     ];
+    // Markers have a byte for each track, between two numbers of how many there are.
+    for path in [&[0x2030, 0x2077][..], &[0x271a, 0x2030, 0x2077]] {
+        for (a, z) in along(d, (20, d.len()), path) {
+            let at = a + 10 + number(d, a + 6, 4) + 66;
+            assert_eq!(number(d, at, 4), count);
+            let first = s.kids((a, z), 0x2506)[0].0 - 9;
+            assert!([125, 133].contains(&(first - at + 66 - count)));
+            assert_eq!(number(d, first - 4, 4), count);
+            for (n, id) in order.iter().enumerate() {
+                add("in a marker", *id, (at + 4 + n, at + 5 + n));
+            }
+        }
+    }
     let mut layouts = Vec::new();
     for (what, path, row) in lists {
         for list in along(d, (20, d.len()), path) {
@@ -293,6 +310,11 @@ pub fn tracks(raw: &[u8]) -> Tracks {
         named.iter().any(|n| bytes.windows(16).any(|w| w == *n))
     });
     let ported = ported.map(|s| *s.0).collect();
+    let paths = s.top(0x1022).map(|l| along(d, l, &[0x1021, 0x1059]));
+    let owners = paths.into_iter().flatten().map(|span| first_id(d, span).0);
+    let owners = owners.collect();
+    let surface = s.top(0x2302).map(|l| along(d, l, &[0x2301]));
+    let surface = surface.into_iter().flatten().any(|(a, z)| z - a > 23);
     // The first number behind the first block in it.
     let mut held = BTreeSet::new();
     for (_, span) in blocks(d, s.top(0x2624).unwrap()) {
@@ -310,6 +332,8 @@ pub fn tracks(raw: &[u8]) -> Tracks {
         instruments: kinds.remove(&0x2621).unwrap_or_default(),
         ports,
         ported,
+        owners,
+        surface,
         held,
         numbers,
         layouts,
