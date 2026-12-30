@@ -58,7 +58,8 @@ pub(super) struct Sight<'a> {
     pub tool: tools::Tool,
     /// A take is running.
     pub records: bool,
-    pub snap: &'a dyn Fn(u64) -> u64,
+    /// To the grid, by the keys of the mouse and not those held later.
+    pub snap: &'a dyn Fn(u64, egui::Modifiers) -> u64,
     pub riding: &'a riding::Riding,
     pub cursor: u64,
     /// Where the timeline begins.
