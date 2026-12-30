@@ -35,6 +35,10 @@ pub fn written(mut old: Vec<u8>, new: &[u8], pointer: Option<u32>) {
 pub fn indexed(raw: &[u8]) -> Result<usize, String> {
     index::follow(&Source::new(raw).d)
 }
+/// How many clip gains the separate reading finds.
+pub fn gains(raw: &[u8]) -> Result<usize, &'static str> {
+    Source::new(raw).gains().map(|rows| rows.len())
+}
 /// Start, number, name and recording of the clips of every channel, track by track.
 pub type Shown = Vec<Vec<Vec<(i64, usize, String, String)>>>;
 pub fn shown(raw: &[u8]) -> Shown {

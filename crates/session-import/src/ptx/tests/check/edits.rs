@@ -6,11 +6,26 @@ use super::{
 };
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
 
+/// The gain a line has at a place in the recording. Places are compared as whole
+/// numbers, as large ones are not exact as `f64`.
+fn drawn(line: &[Value], at: u64) -> f64 {
+    let frame = |p: &Value| p["frame"].as_u64().unwrap();
+    let gain = |p: &Value| p["gain"].as_f64().unwrap();
+    let next = line.partition_point(|p| frame(p) <= at);
+    match (next.checked_sub(1).map(|n| &line[n]), line.get(next)) {
+        (Some(a), Some(b)) if a["step"] != true => {
+            let part = (at - frame(a)) as f64 / (frame(b) - frame(a)) as f64;
+            gain(a) + (gain(b) - gain(a)) * part
+        }
+        (Some(p), _) | (None, Some(p)) => gain(p),
+        (None, None) => 1.,
+    }
+}
 /// The converted position may be either neighbour for an exact half only.
 fn rounds_to(at: f64, got: i64) -> bool {
     (at - got as f64).abs() <= 0.5 + 1e-6
@@ -49,8 +64,7 @@ pub fn audio(
     recordings: &Path,
     counts: &mut Counts,
 ) {
-    let clips = s.rows(0x262a, 0x2629);
-    let clips = clips.into_iter().map(|r| s.clip(r)).collect::<Vec<_>>();
+    let clips = s.sounds();
     let fades = s.rows(0x2630, 0x262f).into_iter().map(|(a, _)| {
         let widths = s.d[a + 5];
         let (lo, hi) = (usize::from(widths & 15), usize::from(widths >> 4));
@@ -77,6 +91,8 @@ pub fn audio(
     let mut tracks = list(doc, "tracks")
         .iter()
         .filter(|t| t.get("midi").is_none() && !auxiliary(t));
+    // What a list of points was compared with. Clips share the list.
+    let mut heard = HashSet::new();
     let mut media = BTreeMap::<usize, String>::new();
     for (a, _) in s.rows(0x1015, 0x1014) {
         let (_, at) = s.text(a);
@@ -121,7 +137,26 @@ pub fn audio(
                 edits.push([head, tail]);
                 assert!(rounds_to(*place, whole(&c["start"]) + head), "placement");
                 assert_eq!(c["muted"] == true, *muted);
-                assert_eq!(c["gain"], 1.);
+                // At both ends, on every point and on the way.
+                let line = list(&c["props"], "line");
+                let (first, end) = (whole(&c["offset"]), whole(&c["frames"]));
+                let native = format!("{} {}", c["gain"], c["props"]["line"]);
+                let fresh = heard.insert((clip.gain.as_ptr(), native));
+                let points = if fresh { &clip.gain[..] } else { &[] };
+                *counts.entry("gain points").or_default() += points.len();
+                // Nothing is ahead of a recording.
+                let near = |p: &(u64, f64)| p.0.saturating_sub(1)..=p.0.saturating_add(1);
+                let points = points.iter().flat_map(near);
+                let way = (0..=64).map(|n| u64::try_from(first + (end - 1) * n / 64).unwrap());
+                for at in points.chain(way) {
+                    let level = c["gain"].as_f64().unwrap() * drawn(line, at);
+                    assert!(
+                        (level / clip.level(at)).log10().abs() * 20. < 0.05,
+                        "clip gain"
+                    );
+                }
+                *counts.entry("clip gains").or_default() += usize::from(!clip.gain.is_empty());
+                *counts.entry("gain lines").or_default() += usize::from(!line.is_empty());
                 let file = c["media"].as_str().unwrap();
                 let known = media.entry(clip.media).or_insert_with(|| file.into());
                 assert_eq!(known, file, "media identity");

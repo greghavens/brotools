@@ -6,6 +6,7 @@ mod document;
 mod gain;
 mod index;
 mod lanes;
+mod levels;
 mod links;
 mod markers;
 mod marks;
@@ -27,7 +28,7 @@ use stale::Stale;
 mod tests;
 mod tree;
 use brotools_engine::{
-    Clip, FadeShape, Fades, Location, Result, Session, Take, Track, inspect_wav,
+    Clip, ClipProps, FadeShape, Fades, Location, Result, Session, Take, Track, inspect_wav,
     midi::{Event, MidiTrack},
 };
 pub use document::PluginRef;
@@ -243,7 +244,7 @@ fn spend(budget: &mut usize, amount: usize) -> Result<()> {
     Ok(())
 }
 
-const LIMITS: &str = "Audio and MIDI edits, stereo pairs, clip mutes, fade lengths, tempo and markers are read directly from the PTX. Fade curves are applied as linear. Clip mute flags are inferred from the document corpus and need confirmation against the reference application. Mixer strips, faders, pan, mutes, volume, mute, pan and send automation, buses, sends, master faders, inserts and the settings of plug-ins with a counterpart are applied. The pan law is assumed to sit at -3 dB in the center, and the knob scales of older delays, reverbs and hardware models are estimates. Plug-in automation, solo, VCA and folder grouping, surround positions, clip gain, controllers, MIDI channels, meter and video are not applied. Alternate playlists open as muted tracks. The complete original is retained in Source.ptx.";
+const LIMITS: &str = "Audio and MIDI edits, stereo pairs, clip mutes, fade lengths, tempo and markers are read directly from the PTX. Fade curves are applied as linear. What holds clip gain is inferred from the document corpus, and its lines are taken as straight in decibels. Clip mute flags are inferred from the document corpus and need confirmation against the reference application. Mixer strips, faders, pan, mutes, volume, mute, pan and send automation, buses, sends, master faders, inserts and the settings of plug-ins with a counterpart are applied. The pan law is assumed to sit at -3 dB in the center, and the knob scales of older delays, reverbs and hardware models are estimates. Plug-in automation, solo, VCA and folder grouping, surround positions, controllers, MIDI channels, meter and video are not applied. Alternate playlists open as muted tracks. The complete original is retained in Source.ptx.";
 
 pub(super) fn is_document(path: &Path) -> bool {
     path.extension().is_some_and(|ext| {
@@ -623,6 +624,8 @@ fn lane(
         }
         limits.push(doc.media[source.media].frames);
         placed.events.push(event);
+        // What cannot be read is named when all tracks are there.
+        let (gain, line) = doc.heard(*index).unwrap_or((1., Default::default()));
         clips.push(Clip {
             muted: *muted,
             sha256: None,
@@ -631,9 +634,12 @@ fn lane(
             start,
             offset: source.offset,
             frames: source.frames,
-            gain: 1.,
+            gain,
             fades: None,
-            props: Default::default(),
+            props: Box::new(ClipProps {
+                line,
+                ..Default::default()
+            }),
         });
     }
     if empty > 0 {

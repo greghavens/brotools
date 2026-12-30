@@ -552,7 +552,7 @@ impl Studio {
     /// paused. The output has room for one of them.
     pub(super) fn start_audition(&mut self, player: Player) -> Result<Playback> {
         self.lend_output();
-        self.start(player, None)
+        self.open_out(player.sample_rate())?.audition(player)
     }
     /// End the transport's stream for a preview. A pause goes on afterwards,
     /// also one that an earlier preview ended.
