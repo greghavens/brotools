@@ -992,6 +992,9 @@ impl Studio {
     /// The keys that end a take work ahead of any dialog.
     pub(super) fn stop_keys(&mut self, ctx: &egui::Context) {
         let Some(live) = &mut self.tape.live else {
+            if self.waiting() && ctx.input_mut(cancel_key) {
+                self.give_up_wait();
+            }
             return;
         };
         let typing = ctx.wants_keyboard_input();
