@@ -1637,7 +1637,14 @@ fn the_other_side_is_all_the_way_over_from_the_same_frame_on() -> Result<()> {
             ride.note(last, -0.2);
             let new = write_pan(&old, &old, PanSide::Left, &ride, 100)?;
             assert!(new.1.len() < 16, "{}", new.1.len());
+            let mut lanes = crate::automation::Lanes::default();
+            let mut heard = [&new, &old].map(|p| lanes.pan(&p.1, 0.).unwrap());
             for frame in 0..48_100 {
+                let [is, was] = heard.each_mut().map(|l| l.sample().unwrap()[1]);
+                assert!(
+                    near(is, was, 1e-5),
+                    "{from} {to} {last} {frame} {is:?} {was:?}"
+                );
                 let (is, was) = (stands(&new, frame)[1], stands(&old, frame)[1]);
                 let over = |at: f32| at.abs() == 1.;
                 assert_eq!(over(is), over(was), "{from} {to} {last} {frame}");
