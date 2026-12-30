@@ -423,7 +423,7 @@ impl Clock {
     pub fn place(&self) -> Option<impl Fn(Instant) -> i64 + use<>> {
         let period = 1e9 / f64::from(self.rate);
         // For each run its first frame, when that was heard, when frame zero
-        // would have been, and how long a frame takes.
+        // would have been, how long a frame takes, and the gap that ends it.
         let runs = self.view(|v| {
             let main = v.heard(self.planned.load(Relaxed).min(v.span()))?;
             // Keyboards go by the computer, so drift counts even if input and
@@ -434,7 +434,7 @@ impl Clock {
                 let line = run.line(self.rate);
                 let (zero, slope) = line.unwrap_or((run.zero() as f64 - slope * middle, slope));
                 let (first, step) = (run.began as f64, period + slope);
-                (first, zero + first * step, zero, step)
+                (first, zero + first * step, zero, step, run.gap as f64)
             });
             Some(all.collect::<Vec<_>>())
         })?;
@@ -446,12 +446,18 @@ impl Clock {
                 None => -(base.duration_since(at).as_nanos() as f64),
             };
             let n = runs.iter().rposition(|r| r.1 <= since).unwrap_or(0);
-            let (_, _, zero, step) = runs[n];
-            let frame = (since - zero) / step;
-            // The take stands still while playback does.
-            let most = runs.get(n + 1).map_or(f64::INFINITY, |r| r.0);
-            let frame = frame.min(most).round() as i64;
-            frame.saturating_sub_unsigned(before)
+            let (_, _, zero, step, gap) = runs[n];
+            let mut frame = (since - zero) / step;
+            if let Some(&(first, start, ..)) = runs.get(n + 1)
+                && frame > gap.min(first)
+            {
+                // The take stands still while playback does. Of what lies
+                // between several gaps in one, nobody knows when it was heard.
+                let gap = gap.min(first);
+                let from = zero + gap * step;
+                frame = gap + (since - from) / (start - from) * (first - gap);
+            }
+            (frame.round() as i64).saturating_sub_unsigned(before)
         })
     }
     /// Playback stood still within the take itself.
@@ -1603,6 +1609,39 @@ mod tests {
             let still = place(at(1. + 96_000. / real + 0.05));
             assert!(still.abs_diff(96_000) < 10, "{still}");
         }
+    }
+    #[test]
+    fn notes_between_two_gaps_in_one_keep_their_order() {
+        let clock = Clock::new(48_000, 0, false);
+        clock.plan(393_600);
+        let at = |frames: u64| clock.base + Duration::from_secs_f64(frames as f64 / 48_000.);
+        let play = |blocks: std::ops::Range<u64>, late: u64| {
+            for n in blocks {
+                clock.playing(16, at(n * 16 + late), Duration::ZERO);
+            }
+        };
+        // Nobody reads for eight seconds, so nothing is known of what is
+        // played between the two times that playback stands still.
+        play(0..24_000, 0);
+        clock.missed_output();
+        play(24_000..24_600, 4800);
+        clock.missed_output();
+        clock.follow();
+        play(24_600..30_000, 9600);
+        let place = clock.place().unwrap();
+        for (heard, late) in [(383_000, 0), (393_700, 9600), (450_000, 9600)] {
+            assert!(
+                place(at(heard + late)).abs_diff(heard as i64) < 3,
+                "{heard}"
+            );
+        }
+        for heard in [384_100, 388_800, 391_200, 393_500] {
+            let told = place(at(heard + 4800));
+            assert!((384_000..393_600).contains(&told), "{heard} {told}");
+            assert!(told.abs_diff(heard as i64) <= 4800, "{heard} {told}");
+        }
+        let all = (380_000..410_000).step_by(10).map(|n| place(at(n)));
+        assert!(all.collect::<Vec<_>>().is_sorted());
     }
     #[test]
     fn a_short_take_places_notes_by_its_first_estimates() {
