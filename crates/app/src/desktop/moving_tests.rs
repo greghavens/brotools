@@ -92,3 +92,32 @@ fn a_click_that_is_off_stays_silent_whatever_moves() {
         assert!(heard.bypass && !heard.is_ridden());
     }
 }
+#[test]
+fn a_click_turned_on_while_it_plays_goes_by_its_automation() -> Result<()> {
+    for (stored, moved) in [(false, 0.), (false, 1.), (true, 0.), (true, 1.)] {
+        let mut room = Room::new()?;
+        let doc = room.studio.doc.as_mut().unwrap();
+        doc.tracks[0].mute = true;
+        doc.tracks[1].mute = true;
+        let mut click = Insert::new("click");
+        click.bypass = stored;
+        let point = GainPoint {
+            frame: 0,
+            gain: moved,
+            step: true,
+        };
+        click.moves.insert(BYPASS.into(), vec![point].into());
+        doc.tracks[2].inserts = vec![click];
+        room.studio.click.on = false;
+        room.play()?;
+        // Nothing of the first beat is heard.
+        let loud = |room: &mut Room, blocks| {
+            let mut all = (0..blocks).flat_map(|_| room.step(1));
+            all.any(|x| x.abs() > 1e-6)
+        };
+        assert!(!loud(&mut room, 20), "{stored} {moved}");
+        room.studio.turn_click();
+        assert_eq!(loud(&mut room, 100), moved < 0.5, "{stored} {moved}");
+    }
+    Ok(())
+}
