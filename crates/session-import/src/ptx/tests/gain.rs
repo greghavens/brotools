@@ -2105,6 +2105,63 @@ fn many_different_parts_are_cut_quickly() {
         assert_eq!(named(&saved, 0), vec![gain; MANY as usize]);
     }
 }
+/// All tracks share the limit for comparisons. A new edit that takes too many of them
+/// is refused, and what an earlier save wrote stays in the file.
+#[test]
+fn a_new_edit_takes_no_place_of_a_saved_one() {
+    std::thread::scope(|s| {
+        for (saved, new) in [("Two", "One"), ("One", "Two")] {
+            // The other track is new, or has a small edit in the file as well.
+            for before in [0, 100] {
+                s.spawn(move || keeps_saved_edit(saved, new, before));
+            }
+        }
+    });
+}
+fn keeps_saved_edit(saved: &str, new: &str, before: usize) {
+    const MANY: usize = 800;
+    let lane = (0..MANY as u32).map(|n| (u64::from(n) * 100_000, (20_000 + n, 1), NONE));
+    let lane = lane.collect::<Vec<_>>();
+    let edit = |song: &mut Song, name: &str, count: usize, gain: f32| {
+        let clips = song.track(name).clips.iter_mut().zip(0..);
+        for (clip, n) in clips.take(count) {
+            (clip.offset, clip.frames, clip.gain) = (n / 2, 60_000 + n % 2, gain);
+        }
+    };
+    // The gain and the length of every clip in the file.
+    let held = |raw: &[u8]| {
+        let doc = Document::decode(raw).unwrap();
+        [0, 1].map(|list: usize| {
+            let events = doc.playlists[list].events.iter();
+            let frames = events.map(|e| doc.clips[e.index].frames);
+            (named(raw, list), frames.collect::<Vec<_>>())
+        })
+    };
+    let mut song = song(&[level(0, 3.)], [&lane, &lane], &[0; 2]);
+    edit(&mut song, saved, MANY, 0.5);
+    edit(&mut song, new, before, 0.5);
+    let (first, lost) = song.save();
+    assert_eq!(lost, Vec::<String>::new());
+    let known = held(&first);
+    let count = |name| known[usize::from(name == "Two")].0.iter();
+    let count = |name| count(name).filter(|&&g| g != NONE).count();
+    assert_eq!((count(saved), count(new)), (MANY, before));
+    song.replace();
+    edit(&mut song, new, MANY, 0.25);
+    // From the file alone, then from the session the app knows.
+    let refused = [format!("{new}: clips")];
+    if before > 0 {
+        let (second, lost) = song.save_over(&first);
+        assert_eq!((held(&second), &lost[..]), (known.clone(), &refused[..]));
+    }
+    // The next save starts from what this one leaves.
+    for _ in 0..2 {
+        let out = song.original.rewrite(&song.now).unwrap();
+        let after = (held(&out.bytes), &out.missing[..]);
+        assert_eq!(after, (known.clone(), &refused[..]));
+        song.original.replace(out).unwrap();
+    }
+}
 /// Without room for all, tracks are taken in up to a number of attempts. All that are
 /// not written are named, also the ones that were not reached.
 #[test]
