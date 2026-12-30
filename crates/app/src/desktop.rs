@@ -725,14 +725,6 @@ impl Studio {
                 None => track.mute = true,
             }
         }
-        if !misfits(doc).is_empty()
-            && let Some(old) = old
-        {
-            // The mute of a folder or VCA master is what woke them.
-            for (track, old) in doc.tracks.iter_mut().zip(&old.tracks) {
-                track.mute = old.mute;
-            }
-        }
         let names = held.iter().map(|&i| doc.tracks[i].name.as_str());
         let names = names.collect::<Vec<_>>().join(", ");
         self.status = format!("Error · {names} can only be heard after the recording");
