@@ -354,10 +354,13 @@ pub(super) fn settings(name: &str) -> Result<PathBuf> {
     Ok(recovery::root()?.with_file_name(name))
 }
 pub(super) fn keep(file: &Path, value: &Value) -> Result<()> {
+    write(file, &serde_json::to_vec_pretty(value)?)
+}
+pub(super) fn write(file: &Path, bytes: &[u8]) -> Result<()> {
     let folder = file.parent().ok_or("no settings folder")?;
     std::fs::create_dir_all(folder)?;
     let mut temp = tempfile::NamedTempFile::new_in(folder)?;
-    serde_json::to_writer_pretty(temp.as_file_mut(), value)?;
+    std::io::Write::write_all(&mut temp, bytes)?;
     temp.as_file().sync_all()?;
     temp.persist(file)?;
     Ok(())
@@ -461,11 +464,13 @@ impl Studio {
         }
     }
     fn nudge(&mut self, seconds: f64) {
+        self.catch_up();
         let Some(doc) = &self.doc else { return };
         let to = self.cursor as f64 + seconds * f64::from(doc.sample_rate);
         self.action(Action::Seek(to.max(0.) as u64));
     }
     pub(super) fn heed(&mut self, desk: usize, event: Event, free: bool) {
+        self.catch_up();
         if matches!(
             event,
             Event::Button {
@@ -687,7 +692,7 @@ impl Studio {
         }
         let action = match button {
             Button::Play if !playing => Action::Play,
-            Button::Stop if playing => Action::Play,
+            Button::Stop if self.playback.is_some() || self.aside => Action::Stop,
             Button::ToStart => Action::Seek(0),
             Button::ToEnd => Action::Seek(self.end),
             Button::Save => Action::Save(false),

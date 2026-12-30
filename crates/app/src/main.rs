@@ -186,6 +186,8 @@ thread_local! {
     static TAKEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     /// Runs right after the next seek.
     static SOUGHT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    /// Runs once a frame of the window has the cursor.
+    static LOOKED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 /// The desktop is in the middle of publishing a seek.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -368,6 +370,10 @@ impl Control {
             left => left - 1,
         };
         self.requested_seek().map_or_else(played, |s| s.1)
+    }
+    /// Where it was asked to end, once the callback has heard of that.
+    fn stopped(&self) -> Option<u64> {
+        (self.left.load(Relaxed) > 0).then(|| self.reached())
     }
     fn publish_position(&self, frame: u64, applied: Option<u64>) {
         self.position.store(frame, Relaxed);

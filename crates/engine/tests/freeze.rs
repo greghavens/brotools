@@ -1619,3 +1619,103 @@ fn copies_of_a_take_group_keep_the_chosen_one() -> Result<()> {
     alike(&twice, &b.play(1.)?);
     Ok(())
 }
+/// Both takes open at once, each by its own mute button.
+fn both_takes() -> Result<(Bench, [usize; 2])> {
+    let (mut b, takes) = two_takes()?;
+    b.doc.set_mute(takes[1], false)?;
+    assert!(takes.iter().all(|&i| !b.doc.tracks[i].mute));
+    Ok((b, takes))
+}
+#[test]
+fn a_commit_of_one_of_two_open_takes_leaves_the_sends_of_both() -> Result<()> {
+    for track in 0..2 {
+        for range in [None, Some(12_000..24_000)] {
+            let (b, takes) = both_takes()?;
+            let before = b.play(1.)?;
+            let mut doc = b.doc.clone();
+            let options = Commit {
+                range,
+                ..plain([takes[track]])
+            };
+            let watch = Watch::default();
+            let mut pool = MediaPool::default();
+            let reserved = Reserved::default();
+            doc.commit_tracks(&b.project, &mut pool, &options, &reserved, &watch)?;
+            let find = |doc: &Session, name: &str| doc.tracks.iter().position(|t| t.name == name);
+            // Only what the sends play: the bus by itself.
+            let phones = |doc: &Session| -> Result<Vec<Frame>> {
+                let mut doc = doc.clone();
+                for t in &mut doc.tracks {
+                    if !t.routing.auxiliary {
+                        t.gain = 0.;
+                    }
+                }
+                play(&doc, &b.project, 48_000)
+            };
+            assert!(find(&doc, "Phones").is_some() && !silent(&before));
+            let sent = phones(&b.doc)?;
+            alike(&sent, &phones(&doc)?);
+            // Also when another track, or the other take, is muted and opened.
+            let bus = find(&doc, "Phones").unwrap();
+            doc.set_mute(bus, true)?;
+            doc.set_mute(bus, false)?;
+            alike(&sent, &phones(&doc)?);
+            doc.set_mutes(true);
+            doc.set_mutes(false);
+            alike(&sent, &phones(&doc)?);
+        }
+    }
+    Ok(())
+}
+#[test]
+fn copies_under_a_muted_master_keep_every_open_take() -> Result<()> {
+    let (mut b, takes) = both_takes()?;
+    let own = BTreeSet::from(takes);
+    b.doc.put_group(Group::new(1, "G"), &own, None, false)?;
+    let count = b.doc.tracks.len();
+    let vca = b.doc.add_vca("V", count)?;
+    b.doc.assign_vca(vca, Some(1), false)?;
+    b.doc.tracks[vca].mute = true;
+    let one = b.play(1.)?;
+    let what = Duplicate {
+        alternates: true,
+        sends: true,
+        groups: false,
+        ..Default::default()
+    };
+    b.doc.duplicate_tracks(&own, &what)?;
+    let twice = one.iter().map(|x| x.map(|x| x * 2.)).collect::<Vec<_>>();
+    alike(&twice, &b.play(1.)?);
+    Ok(())
+}
+#[test]
+fn mute_buttons_choose_between_takes() -> Result<()> {
+    let (b, [main, lane]) = two_takes()?;
+    let mut doc = b.doc;
+    let is = |doc: &Session, want: [bool; 2]| {
+        let chosen = doc.chosen();
+        assert_eq!([chosen[main], chosen[lane]], want);
+    };
+    let plain = doc.clone();
+    is(&doc, [true, false]);
+    // The main one alone leaves no note in the session.
+    doc.set_mute(main, true)?;
+    is(&doc, [true, false]);
+    assert!(doc.tracks.iter().all(|t| !t.props.chosen));
+    // Another one takes its place, and joins it while it is open.
+    doc.set_mute(lane, false)?;
+    is(&doc, [false, true]);
+    doc.set_mute(main, false)?;
+    is(&doc, [true, true]);
+    // The last one to be muted stays chosen.
+    doc.set_mute(lane, true)?;
+    is(&doc, [true, false]);
+    doc.set_mute(main, true)?;
+    doc.set_mute(main, false)?;
+    assert_eq!(doc, plain);
+    // What was opened in some other way counts more than an old note.
+    doc.select_take(lane)?;
+    (doc.tracks[lane].mute, doc.tracks[main].mute) = (true, false);
+    is(&doc, [true, false]);
+    Ok(())
+}

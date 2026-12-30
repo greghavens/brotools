@@ -45,6 +45,7 @@ mod nudge;
 mod palette;
 mod picker;
 mod plugins;
+mod preferences;
 mod preflight;
 mod presets;
 mod protools;
@@ -128,6 +129,8 @@ pub fn launch(path: Option<PathBuf>) -> Result<()> {
             studio.inputs.load(&cc.egui_ctx, used);
             studio.rack.shelf.load();
             studio.toolbars.load();
+            let zoom = &mut studio.zooming.toggle.choices;
+            studio.preferences.load(zoom, &mut studio.inputs.thru_off);
             if let Some(p) = path {
                 studio.action(Action::Open(p));
             } else if recovery::available() {
@@ -212,6 +215,16 @@ fn ask_takes(why: &str, choices: &mut brotools_session_import::Choices) -> bool 
     true
 }
 
+/// Where a player with this loop goes for a frame.
+fn folded(looped: &Option<std::ops::Range<u64>>, frame: u64) -> u64 {
+    match looped {
+        Some(range) if !range.contains(&frame) => range.start,
+        _ => frame,
+    }
+}
+/// What a pause knows: the cursor, where it was as the stream went, where
+/// playback first began, and the selection that plays by itself.
+type Standing = (u64, Option<u64>, Option<u64>, Option<std::ops::Range<u64>>);
 /// Loop, device, buffer and channels.
 type Prepared = (
     Option<std::ops::Range<u64>>,
@@ -276,11 +289,16 @@ struct Studio {
     part: Option<std::ops::Range<u64>>,
     /// A preview took the output from a paused stream, which goes on later.
     aside: bool,
+    /// Where the cursor was then. None once it was sent elsewhere.
+    halt: Option<u64>,
     /// Loop and device the open stream was prepared for.
     prepared: Prepared,
     ears: hear::Ears,
     riding: riding::Riding,
     retiring: Option<(Playback, Instant)>,
+    /// A stop that the output has yet to answer, also of a pause that goes on
+    /// without it, and the cursor it left.
+    landing: Option<(Arc<Control>, u64)>,
     transport_status: String,
     playback_warning: String,
     cycle: cycle::Cycle,
@@ -291,6 +309,9 @@ struct Studio {
     arm: arm::Arm,
     floats: floats::Floats,
     toolbars: arrange::Toolbars,
+    preferences: preferences::Preferences,
+    /// Where playback first began, through every pause since.
+    began: Option<u64>,
     palette: palette::Palette,
     setup: session_setup::Setup,
     scrolling: scrolling::Scrolling,
@@ -498,8 +519,13 @@ enum Action {
     Save(bool),
     RecoveryCopy,
     Bounce,
+    /// Start from the cursor, or stop.
     Play,
+    /// Hold playback where it is, or go on from there.
+    Pause,
     Stop,
+    /// Stop, and go to the start of the session.
+    Home,
     /// Record at once, or stop the running take.
     Record,
     /// Turn Wait for Note on or off.
@@ -691,7 +717,7 @@ impl Studio {
         if !current && self.tape.live.is_none() {
             // The strip was built for another kind of pan, or as a silent take.
             // Prepare again on the next play.
-            self.end_playback("Stopped to change the mix");
+            self.interrupt("Stopped to change the mix");
         }
     }
     /// A running take cannot stop to prepare a track again, so such a change is
@@ -714,6 +740,18 @@ impl Studio {
             return;
         }
         let old = self.mix_before.as_ref();
+        // Which takes are chosen goes back with their mutes.
+        let groups = held.iter().filter_map(|&i| Some(doc.tracks[i].take?.group));
+        let groups = groups.collect::<std::collections::BTreeSet<_>>();
+        for (track, old) in doc
+            .tracks
+            .iter_mut()
+            .zip(old.iter().flat_map(|d| &d.tracks))
+        {
+            if track.take.is_some_and(|t| groups.contains(&t.group)) {
+                (track.mute, track.props.chosen) = (old.mute, old.props.chosen);
+            }
+        }
         for &i in &held {
             let track = &mut doc.tracks[i];
             match old.and_then(|d| d.tracks.get(i)) {
@@ -949,18 +987,18 @@ impl Studio {
                     }
                 }
                 Err(e) => {
-                    self.cursor = old.ctrl.reached().min(end);
                     self.playback = Some(old);
                     self.give_up();
-                    self.end_playback("Stopped");
+                    self.leave_off("Stopped");
                     // The edit itself is done.
                     self.playback_warning = format!("Playback stopped: {e}");
                 }
             }
+        } else if replaces {
+            self.make_way();
         } else {
-            self.end_playback("Stopped");
+            self.interrupt("Stopped");
         }
-        // A selection that ended returns to its start.
         self.cursor = self.cursor.min(end);
         Ok(())
     }
@@ -998,10 +1036,154 @@ impl Studio {
         self.playback_warning.clear();
         Ok(())
     }
+    /// Play, go on after a pause, or stop.
+    fn turn_playback(&mut self) -> Result<()> {
+        // As it is now, before anything of it is settled.
+        let kept = self.standing();
+        let moved = self.settle_pause();
+        if moved {
+            // A loop is played from its start then, without what led to it.
+            self.cursor = folded(&self.cycle.active(), self.cursor);
+            (self.began, self.halt) = (Some(self.cursor), Some(self.cursor));
+        }
+        let done = self.play_or_stop(kept.is_some(), moved);
+        self.stand_again(kept, done)
+    }
+    fn standing(&self) -> Option<Standing> {
+        let at = self.playback.as_ref().filter(|_| self.paused);
+        let at = at.map(|p| p.ctrl.cursor());
+        let (at, halt) = match at {
+            Some(at) => (at, Some(at)),
+            None if self.aside => (self.cursor, self.halt),
+            None => return None,
+        };
+        Some((at, halt, self.began, self.part.clone()))
+    }
+    /// Takes up a pause again if nothing has followed it.
+    fn stand_again(&mut self, kept: Option<Standing>, done: Result<()>) -> Result<()> {
+        if let Some(kept) = kept.filter(|_| self.playback.is_none() && !self.aside) {
+            (self.cursor, self.halt, self.began, self.part) = kept;
+            self.aside = true;
+            self.settle_point();
+            self.transport_status = "Paused".into();
+        }
+        done
+    }
+    /// After a pause it is `halted`, and may have been `moved` in it.
+    fn play_or_stop(&mut self, halted: bool, moved: bool) -> Result<()> {
+        // A preview ends a pause only on the output.
+        self.aside = false;
+        if let Some(play) = &self.playback {
+            self.cursor = play.ctrl.cursor();
+            if !self.paused {
+                self.quiet_auditions();
+                self.stop_playback();
+                return Ok(());
+            }
+            // A count-off comes before every start.
+            let counts = self.count.on && !self.count.recording;
+            let same = self.prepared == self.setup() && self.cursor < self.end;
+            // The window may not have seen yet that its output is lost.
+            let same = same && !play.failed();
+            // Tracks in write mode need a stream made for that.
+            if !counts && same && !self.writes_next() {
+                // Auditions end where the transport begins.
+                let ctrl = play.ctrl.clone();
+                self.quiet_auditions();
+                self.resume_rides();
+                ctrl.command.store(PLAY, SeqCst);
+                self.paused = false;
+                self.scrolling.watch(true);
+                self.transport_status = "Playing".into();
+                return Ok(());
+            }
+            // The loop or device changed, so prepare a new stream.
+            self.release("Paused");
+        }
+        let Some(doc) = self.doc.clone() else {
+            return Ok(());
+        };
+        if self.end == 0 {
+            return Ok(());
+        }
+        let over = self.cursor >= self.end;
+        if over {
+            // Nothing is left of what was paused.
+            self.cursor = 0;
+            (self.part, self.began) = (None, self.began.map(|_| 0));
+        }
+        self.click.records = false;
+        let mut p = self.player(&doc)?;
+        let looped = self.cycle.active();
+        p.set_loop(looped.clone())?;
+        let [before, after] = self.rolls.active();
+        // A selection plays alone, unless the cursor was moved away. A pause
+        // that nothing has moved knows whether it was in one, and one at the
+        // end of the session was moved away from any.
+        let fresh = !halted || moved && !over;
+        let part = self.loopable().filter(|_| looped.is_none() && fresh);
+        let part = part.filter(|r| r.start == self.cursor);
+        let part = part.map(|r| r.start..r.end.saturating_add(after));
+        // What was paused goes on from there, only counted off again,
+        // and ends where it would have.
+        let held = self.part.take();
+        let held = held.filter(|_| halted && looped.is_none());
+        let resumed = halted && part.is_none();
+        let part = held.or(part);
+        if let Some(part) = &part {
+            p.end_at(part.end);
+        }
+        let mut began = self.began.filter(|_| halted).unwrap_or(self.cursor);
+        if let Some(range) = looped.as_ref().filter(|r| !r.contains(&began)) {
+            // From elsewhere a loop plays from its start, but a pause that
+            // nothing has moved began where it did.
+            if !halted || moved {
+                began = range.start;
+            }
+        }
+        let before = if resumed { 0 } else { before };
+        match looped {
+            Some(range) if range.start < self.cursor && self.cursor < range.end => {
+                p.seek(self.cursor);
+            }
+            Some(range) if resumed => p.approach(range.start.min(self.cursor)),
+            Some(range) => p.approach(range.start.saturating_sub(before)),
+            None => p.seek(self.cursor.saturating_sub(before)),
+        }
+        self.quiet_auditions();
+        let count = self.count_in(&doc, p.position());
+        self.roll(p, None, count)?;
+        (self.part, self.began) = (part, Some(began));
+        // It can be over before the next frame.
+        self.scrolling.watch(true);
+        Ok(())
+    }
+    /// A pause without a stream, which goes on from here.
+    fn set_aside(&mut self) {
+        (self.aside, self.halt) = (true, Some(self.cursor));
+    }
+    /// What moved the cursor in such a pause counts as a seek. Returns whether
+    /// something has.
+    fn settle_pause(&mut self) -> bool {
+        let moved = self.aside && self.halt != Some(self.cursor);
+        if moved {
+            (self.part, self.began) = (None, Some(self.cursor));
+            self.halt = Some(self.cursor);
+        }
+        moved
+    }
     fn run(&mut self, a: Action) -> Result<()> {
+        self.catch_up();
+        // Nothing moves the cursor under what is done now. A stop while nothing
+        // plays still waits for where the last pause or stop was.
+        let waits = matches!(a, Action::Stop) && self.playback.is_none();
+        if !waits || !self.preferences.follows {
+            self.landing = None;
+        }
         if let Some(live) = &mut self.tape.live {
             return match a {
-                Action::Play | Action::Stop => {
+                Action::Play | Action::Stop | Action::Home => {
+                    live.home |= matches!(a, Action::Home);
                     live.stop();
                     Ok(())
                 }
@@ -1026,6 +1208,9 @@ impl Studio {
             self.give_up_wait();
             return Ok(());
         }
+        if matches!(a, Action::Home) {
+            self.give_up_wait();
+        }
         let idle = self.playback.is_none() || self.paused;
         if matches!(a, Action::Play) && idle && self.punches() {
             return self.begin_punches();
@@ -1039,7 +1224,10 @@ impl Studio {
             // along, so all stays as it is.
             return Err("the device has stopped answering".into());
         }
-        if matches!(a, Action::Play | Action::Stop | Action::Seek(_)) {
+        if matches!(
+            a,
+            Action::Play | Action::Pause | Action::Stop | Action::Home | Action::Seek(_)
+        ) {
             self.end_pass();
             // The stream is where the pass has ended until it hears of this.
             self.write_rides();
@@ -1289,107 +1477,61 @@ impl Studio {
                     self.status = format!("Exported full mix · {}", path.display());
                 }
             }
-            Action::Play => {
-                // A preview ends a pause only on the output.
-                let aside = std::mem::take(&mut self.aside);
-                let mut resumed = aside && self.prepared == self.setup();
-                if let Some(play) = &self.playback {
+            Action::Play => self.turn_playback()?,
+            Action::Pause => match &self.playback {
+                Some(play) if !self.paused => {
                     self.cursor = play.ctrl.cursor();
-                    if self.part.is_some() {
-                        self.end_playback("Stopped");
-                        return Ok(());
-                    }
-                    if !self.paused {
-                        play.ctrl.command.store(PAUSE, SeqCst);
-                        self.inputs.thru.hush();
-                        self.end_pass();
-                        self.paused = true;
-                        self.settle_point();
-                        self.transport_status = "Paused".into();
-                        return Ok(());
-                    }
-                    // A count-off comes before every start.
-                    let counts = self.count.on && !self.count.recording;
-                    resumed = self.prepared == self.setup();
-                    // Tracks in write mode need a stream made for that.
-                    if !counts && resumed && !self.writes_next() {
-                        // Auditions end where the transport begins.
-                        let ctrl = play.ctrl.clone();
-                        self.quiet_auditions();
-                        self.resume_rides();
-                        ctrl.command.store(PLAY, SeqCst);
-                        self.paused = false;
-                        self.scrolling.watch(true);
-                        self.transport_status = "Playing".into();
-                        return Ok(());
-                    }
-                    // The loop or device changed, so prepare a new stream.
-                    self.end_playback("Paused");
+                    play.ctrl.command.store(PAUSE, SeqCst);
+                    self.inputs.thru.hush();
+                    self.end_pass();
+                    self.paused = true;
+                    self.settle_point();
+                    self.transport_status = "Paused".into();
                 }
-                let Some(doc) = self.doc.clone() else {
-                    return Ok(());
-                };
-                if self.end == 0 {
-                    return Ok(());
-                }
-                if self.cursor >= self.end {
+                // No take begins with this, whatever Play would do.
+                _ if self.paused || self.aside => self.turn_playback()?,
+                _ => {}
+            },
+            Action::Stop | Action::Home => {
+                self.quiet_auditions();
+                self.stop_playback();
+                if matches!(a, Action::Home) {
+                    self.landing = None;
                     self.cursor = 0;
+                    self.settle_point();
                 }
-                self.click.records = false;
-                let mut p = self.player(&doc)?;
-                let looped = self.cycle.active();
-                p.set_loop(looped.clone())?;
-                let [before, after] = self.rolls.active();
-                // A selection plays alone, unless the cursor was moved away.
-                let part = self.loopable().filter(|_| looped.is_none());
-                let part = part.filter(|r| r.start == self.cursor);
-                if let Some(part) = &part {
-                    p.end_at(part.end.saturating_add(after));
-                }
-                // What was paused goes on from there, only counted off again.
-                let resumed = resumed && part.is_none();
-                let before = if resumed { 0 } else { before };
-                match looped {
-                    Some(range) if range.start < self.cursor && self.cursor < range.end => {
-                        p.seek(self.cursor);
-                    }
-                    Some(range) if resumed => p.approach(range.start.min(self.cursor)),
-                    Some(range) => p.approach(range.start.saturating_sub(before)),
-                    None => p.seek(self.cursor.saturating_sub(before)),
-                }
-                self.quiet_auditions();
-                let count = self.count_in(&doc, p.position());
-                self.roll(p, None, count)?;
-                self.part = part.map(|r| r.start..r.end.saturating_add(after));
-                // It can be over before the next frame.
-                self.scrolling.watch(true);
-            }
-            Action::Stop => {
-                self.tape.ready = false;
-                self.quiet_auditions();
-                self.end_playback("Stopped");
-                self.cursor = 0;
-                self.settle_point();
                 self.transport_status = "Stopped".into();
             }
             Action::Seek(frame) => {
                 self.cursor = frame.min(self.end);
-                if self.part.is_some() {
+                let halted = self.paused || self.aside;
+                let part = self.part.take().is_some() && self.playback.is_some();
+                if part && !self.paused {
                     // Its playback ends with the selection, but this goes on.
                     let to = self.cursor;
                     self.end_playback("Stopped");
                     self.cursor = to;
+                    self.settle_point();
                     return self.play_on();
                 }
-                if self.paused && self.prepared != self.setup() {
-                    // This stream still folds positions into its old loop.
-                    self.end_playback("Paused");
+                if self.paused {
+                    // What plays from there is settled once it goes on.
+                    self.release("Paused");
+                }
+                if self.playback.is_some() {
+                    // A loop does not let it out.
+                    self.cursor = folded(&self.prepared.0, self.cursor);
+                } else if halted {
+                    (self.aside, self.halt) = (true, None);
+                }
+                self.began = self.began.map(|_| self.cursor);
+                if halted || self.playback.is_some() {
+                    self.inputs.thru.hush();
                 }
                 if let Some(p) = &self.playback {
                     // What is written there is heard from its first frame on.
                     let _together = self.ears.change();
                     p.ctrl.seek(self.cursor);
-                    self.inputs.thru.hush();
                     self.ready_writes();
                 }
                 self.settle_point();
@@ -1726,6 +1868,7 @@ impl Studio {
         let mut player = self.player(&doc)?;
         player.seek(self.cursor);
         self.roll(player, None, Default::default())?;
+        self.began = Some(self.cursor);
         self.scrolling.watch(true);
         Ok(())
     }
@@ -1734,31 +1877,115 @@ impl Studio {
             // The stream has to stay until the take is finished.
             return live.stop();
         }
+        self.settle_pause();
+        let held = self.finish_pass();
+        self.part = None;
+        if let Some(began) = self.began.take().filter(|_| !self.preferences.follows) {
+            self.cursor = began.min(self.end);
+            self.settle_point();
+        }
+        self.release(reason);
+        if held {
+            // Inputs go back to their own levels.
+            self.mix();
+        }
+    }
+    /// Stop, as someone asked for it. A later Play does not record.
+    fn stop_playback(&mut self) {
+        self.tape.ready = false;
+        self.leave_off("Stopped");
+    }
+    /// End playback before its own end, where the output has got to.
+    fn leave_off(&mut self, reason: &str) {
+        // A take knows by itself where it ended, also while it is placed.
+        let own = |p: &&Playback| self.tape.live.is_none() && !p.let_go;
+        let ctrl = self.playback.as_ref().filter(own).map(|p| p.ctrl.clone());
+        if let Some(ctrl) = &ctrl {
+            self.cursor = ctrl.cursor();
+            #[cfg(test)]
+            if let Some(meddle) = crate::LOOKED.take() {
+                meddle();
+            }
+        }
+        self.end_playback(reason);
+        if let Some(ctrl) = ctrl.filter(|_| self.preferences.follows) {
+            self.landing = Some((ctrl, self.cursor));
+        }
+    }
+    /// The cursor, and in a pause the insertion point, go where the output is.
+    fn follow_output(&mut self) {
+        if let Some(p) = &self.playback {
+            let at = p.ctrl.cursor();
+            if std::mem::replace(&mut self.cursor, at) != at {
+                self.settle_point();
+            }
+        }
+    }
+    /// Since a pause or a stop a block may have played that no frame of the
+    /// window has seen yet. Whatever is asked for goes by the cursor after this.
+    /// While it plays, what is written goes by the frames of the window.
+    fn catch_up(&mut self) {
+        self.land();
+        if self.paused {
+            self.follow_output();
+        }
+    }
+    /// A block may have played since the cursor was read for a stop.
+    fn land(&mut self) {
+        let at = self.landing.as_ref().and_then(|(ctrl, _)| {
+            // One that is over or lost by then answers no more.
+            let same = |r: &(Playback, Instant)| Arc::ptr_eq(&r.0.ctrl, ctrl) && !r.0.failed();
+            let gone = ctrl.done.load(Acquire) || !self.retiring.as_ref().is_some_and(same);
+            ctrl.stopped().or_else(|| gone.then(|| ctrl.cursor()))
+        });
+        if let Some(at) = at
+            && let Some((_, was)) = self.landing.take()
+            && self.playback.is_none()
+            && self.cursor == was
+        {
+            self.cursor = at.min(self.end);
+            if self.halt == Some(was) {
+                // A pause that nothing has moved goes on from there.
+                self.halt = Some(self.cursor);
+            }
+            self.settle_point();
+        }
+    }
+    /// End playback for a take, which begins where the cursor is now.
+    fn make_way(&mut self) {
+        self.began = None;
+        self.end_playback("Stopped");
+    }
+    /// End playback for something else that changed. A pause goes on.
+    fn interrupt(&mut self, reason: &str) {
+        if self.paused {
+            self.lend_output();
+        } else if !self.aside {
+            self.leave_off(reason);
+        }
+    }
+    /// Let go of the stream only. The transport keeps its place, and what it
+    /// knows of where playback began and ends.
+    fn release(&mut self, reason: &str) {
         // Keys struck since a take stopped go on.
-        if self.playback.as_ref().is_some_and(|p| !p.let_go) {
+        let ends = self.playback.as_ref().map(|p| !p.let_go);
+        if ends.unwrap_or(self.aside) {
             self.inputs.thru.hush();
         }
-        let held = self.finish_pass();
         self.paused = false;
         self.aside = false;
-        if let Some(part) = self.part.take() {
-            self.cursor = part.start;
-        }
         if let Some(p) = self.playback.take() {
             self.playback_warning = p.ctrl.notices.summary();
-            if !p.failed() && !p.ctrl.done.load(Relaxed) {
+            if !p.failed() && !p.ctrl.done.load(Acquire) {
                 p.ctrl.end();
                 self.retiring = Some((p, Instant::now()));
             }
             self.transport_status = reason.into();
             self.settle_point();
         }
-        if held {
-            // Inputs go back to their own levels.
-            self.mix();
-        }
     }
     fn poll_playback(&mut self, ctx: &egui::Context) {
+        self.land();
         let strips = self.doc.as_ref().map_or(0, |d| d.tracks.len());
         let mixer = self.playback.as_ref().map(|p| &p.mixer);
         let mut other = self.arm.only().clone();
@@ -1766,8 +1993,15 @@ impl Studio {
         other.extend((0..strips).filter(|&i| live.is_some_and(|l| l.punched(i))));
         self.meters.listen(mixer, strips, &other);
         self.hear_load();
-        if let Some(p) = &self.playback {
-            self.cursor = p.ctrl.cursor();
+        // Once it is over or lost, the cursor read after that is where.
+        let how = |p: &Playback| (p.failed(), p.ctrl.done.load(Acquire));
+        let (lost, over) = self.playback.as_ref().map(how).unwrap_or_default();
+        if self.playback.is_some() {
+            self.follow_output();
+            #[cfg(test)]
+            if let Some(meddle) = crate::LOOKED.take() {
+                meddle();
+            }
             // It can be over already, and all of it counts.
             self.ride();
         } else {
@@ -1775,9 +2009,16 @@ impl Studio {
             self.end_step();
         }
         if let Some(p) = &self.playback {
-            if p.failed() {
-                self.end_playback("Output stream error");
-            } else if p.ctrl.done.load(Relaxed) {
+            if lost {
+                let told = "Output stream error";
+                if self.paused {
+                    // It goes on once there is an output again.
+                    self.lend_output();
+                    self.transport_status = told.into();
+                } else {
+                    self.end_playback(told);
+                }
+            } else if over {
                 let reason = if p.ctrl.requested_seek().is_some() {
                     "Stopped at seek target"
                 } else if self.part.is_some() {
@@ -1825,6 +2066,7 @@ impl Studio {
         }
     }
     fn shortcuts(&mut self, ctx: &egui::Context) {
+        self.catch_up();
         self.show_copied(ctx);
         if !ctx.wants_keyboard_input() {
             if self.edit_window_notes(ctx) {
@@ -1916,6 +2158,8 @@ impl Studio {
                 (all, Key::E, self.separation()),
                 (all, Key::Enter, Action::Seek(self.end)),
                 (Modifiers::NONE, Key::Enter, Action::Seek(0)),
+                #[cfg(target_os = "macos")]
+                (Modifiers::CTRL, Key::Space, Action::Pause),
             ] {
                 if pressed(held, key) {
                     return self.action(action);
@@ -1965,7 +2209,7 @@ impl Studio {
                 if i.key_pressed(Key::Space) {
                     Some(Action::Play)
                 } else if i.key_pressed(Key::Home) {
-                    Some(Action::Stop)
+                    Some(Action::Home)
                 } else if with(Key::C).is_some() {
                     Some(Action::Copy(false))
                 } else if with(Key::X).is_some() {
@@ -2034,13 +2278,32 @@ impl Studio {
         if brotools_engine::Container::of(&path).is_none() {
             return Err("use a WAV or AIFF filename".into());
         }
+        self.record_into(path, passes)
+    }
+    fn record_into(&mut self, path: PathBuf, passes: Option<record::Passes>) -> Result<()> {
+        self.or_pause(|s| s.try_record_into(path, passes))
+    }
+    /// Only if this fails, a pause that it has ended is taken up again.
+    fn or_pause(&mut self, begin: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        self.land();
+        if self.tape.live.is_none() {
+            // It ends what plays, so it begins where that has got to.
+            self.follow_output();
+        }
+        let kept = self.standing();
+        match begin(self) {
+            Ok(()) => Ok(()),
+            failed => self.stand_again(kept, failed),
+        }
+    }
+    fn try_record_into(&mut self, path: PathBuf, passes: Option<record::Passes>) -> Result<()> {
         if let Some(doc) = &self.doc {
             self.history.verify_take_path(&self.path, doc, &path)?;
             doc.compile(&self.path, &mut self.pool)?;
             self.pool.retain_referenced(&self.path, doc, &self.history);
         }
         self.quiet_auditions();
-        self.end_playback("Stopped");
+        self.make_way();
         self.ears.close();
         let take = record::Recording::begin(
             path,
@@ -2065,8 +2328,19 @@ impl Studio {
         let Some(take) = self.recording.take() else {
             return Ok(());
         };
-        let take = take.finish()?;
-        self.place_or_recover(&take)
+        let start = take.start;
+        self.conclude(start, take.finish())
+    }
+    /// Places what was recorded and leaves the cursor as Stop does.
+    fn conclude(&mut self, start: u64, take: Result<record::Take>) -> Result<()> {
+        // The window may not have seen the last block.
+        let end = take.as_ref().ok().filter(|t| t.kept > 0);
+        let at = end.map_or(self.cursor, record::Take::end);
+        let done = take.and_then(|take| self.place_or_recover(&take));
+        let to = if self.preferences.follows { at } else { start };
+        self.cursor = to.min(self.end);
+        self.settle_point();
+        done
     }
     fn place_or_recover(&mut self, take: &record::Take) -> Result<()> {
         let result = if take.partial {
@@ -3317,7 +3591,7 @@ impl eframe::App for Studio {
         if !self.confirm_close
             && (self.inspector.is_some() || self.gain_editor.is_some())
             && !ctx.wants_keyboard_input()
-            && ctx.input(|i| i.key_pressed(egui::Key::Space))
+            && ctx.input_mut(live::play_key)
         {
             self.action(Action::Play);
         }
