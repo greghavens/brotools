@@ -119,6 +119,7 @@ impl Player {
         if let Some(graph) = &mut self.graph {
             for exit in &mut graph.exits {
                 exit.audio = vec![[0.; 2]; most];
+                exit.filled = 0;
             }
         }
     }
