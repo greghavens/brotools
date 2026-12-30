@@ -21,7 +21,8 @@ struct Strip {
     /// Tells what was set last from what was before, if anybody asks.
     mark: AtomicU64,
     /// The mark that is heard, and the frame and turn of the loop since when.
-    taken: [AtomicU64; 3],
+    /// There are two, so that one of them is whole at any time.
+    taken: [[AtomicU64; 3]; 2],
 }
 /// Outside the finite coefficient domain. A zero fader still feeds pre sends.
 const MUTED: u64 = u64::MAX;
@@ -89,12 +90,14 @@ impl Mixer {
     }
     /// The last mark that is heard, and the frame and the turn it began with.
     /// See `Player::tell_taken`, which writes the three one by one.
-    pub fn taken(&self, i: usize) -> [u64; 3] {
+    pub fn taken(&self, i: usize, side: usize) -> [u64; 3] {
         let strip = self.0.get(i);
-        strip.map_or([0; 3], |s| s.taken.each_ref().map(|t| t.load(Relaxed)))
+        strip.map_or([0; 3], |s| {
+            s.taken[side].each_ref().map(|t| t.load(Relaxed))
+        })
     }
-    pub(super) fn take(&self, i: usize, taken: [u64; 3]) {
-        for (to, from) in self.0[i].taken.iter().zip(taken) {
+    pub(super) fn take(&self, i: usize, side: usize, taken: [u64; 3]) {
+        for (to, from) in self.0[i].taken[side].iter().zip(taken) {
             to.store(from, Relaxed);
         }
     }
