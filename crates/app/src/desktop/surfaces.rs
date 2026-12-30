@@ -395,7 +395,7 @@ impl Studio {
         }
         let stop = self.heed_all(heard, free);
         self.wind(ctx, free && !self.taken());
-        if !self.surfaces.holding() && !ctx.input(|i| i.pointer.any_down()) {
+        if !self.surfaces.holding() && tools::let_go(ctx) {
             self.rest_mix();
         }
         if let Some(turned) = self.surfaces.turned {
