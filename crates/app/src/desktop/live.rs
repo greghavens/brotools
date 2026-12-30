@@ -1147,6 +1147,10 @@ impl Studio {
             self.transport_status = live.told().into();
         }
         self.cursor = live.at;
+        #[cfg(test)]
+        if let Some(meddle) = crate::LOOKED.take() {
+            meddle();
+        }
         if self.cursor >= self.end {
             // Room ahead of the take, so that the picture rarely changes scale.
             self.end = self.cursor + 30 * u64::from(live.rate);
@@ -1160,6 +1164,7 @@ impl Studio {
         if over {
             // More may have come in since.
             live.follow();
+            self.cursor = live.at;
         }
         let unused = live.unused();
         // A pass that was never punched leaves nothing.
