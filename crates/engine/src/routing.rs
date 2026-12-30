@@ -35,6 +35,9 @@ pub struct Routing {
     /// Only set to write it to a file.
     #[serde(skip)]
     pub(super) noted: Option<usize>,
+    /// It gets what goes to the frozen bus it plays into, which takes nothing itself.
+    #[serde(skip)]
+    pub(super) stand_in: bool,
     /// A take lane that is not chosen, or a strip with something else heard in its
     /// place. Nothing leaves it, while a track that is only muted still feeds its
     /// sends ahead of the fader. Only set for playback.
@@ -674,14 +677,21 @@ impl Graph {
                 ..Edge::new(target)
             });
         }
-        let mut ready: BTreeSet<_> = (0..tracks.len()).filter(|&i| incoming[i] == 0).collect();
+        // A stand-in goes right ahead of its bus, so that all others are still added
+        // up in the same order.
+        let place = |i: usize| match nodes[i].edges.first() {
+            Some(bus) if tracks[i].routing.stand_in => (bus.target, 0, i),
+            _ => (i, 1, i),
+        };
+        let first = (0..tracks.len()).filter(|&i| incoming[i] == 0);
+        let mut ready: BTreeSet<_> = first.map(place).collect();
         let mut order = Vec::with_capacity(tracks.len());
-        while let Some(i) = ready.pop_first() {
+        while let Some((.., i)) = ready.pop_first() {
             order.push(i);
             for edge in &nodes[i].edges {
                 incoming[edge.target] -= 1;
                 if incoming[edge.target] == 0 {
-                    ready.insert(edge.target);
+                    ready.insert(place(edge.target));
                 }
             }
         }
@@ -1045,6 +1055,10 @@ impl Graph {
             let node = &self.nodes[i];
             if node.master.is_some() && (beside || node.exit.is_none()) {
                 longest = longest.max(here);
+            }
+            // Its own way can end here, where all it plays into is frozen.
+            if beside && node.noted.is_some() {
+                longest = longest.max(self.reach[i]);
             }
             for edge in &self.nodes[i].edges {
                 // A detector only carries sound while someone listens to it.
