@@ -358,6 +358,14 @@ impl Writer<'_> {
         let mut ended = Vec::<Waits>::new();
         // The last note of each key that was let go, and its end in `new`.
         let mut gone = BTreeMap::new();
+        // Where the edges of cleared parts were meant, and the ticks they take.
+        let mut edges = BTreeMap::new();
+        if self.how != Overdub::Replace {
+            for edge in round.gone.iter().flat_map(|part| [part.start, part.end]) {
+                let edge = edge.max(self.score.start());
+                edges.insert(i64::try_from(edge)?, first_tick(self.score, edge)?);
+            }
+        }
         // What is held counts from the start.
         let mut now = i64::try_from(from)?;
         for &(at, bytes) in played {
@@ -365,7 +373,10 @@ impl Writer<'_> {
             now = at;
             let key = (bytes[0] & 15, bytes[1]);
             let channel = usize::from(key.0);
+            // The closest tick, but none ahead of an edge that was there first.
             let near = self.score.tick_at_frame(u64::try_from(at)?)?;
+            let edge = edges.range(..=at).next_back().map_or(0, |x| *x.1);
+            let near = near.max(edge);
             let tick = near.clamp(ticks.start, ticks.end - 1);
             if !is_note(bytes[0]) {
                 let mut tick = tick;
@@ -483,7 +494,7 @@ impl Writer<'_> {
             *tick += u64::from(self.cleared.contains(&(*tick, kind.0 & 15)));
         }
         self.make_room(sheet, &room, ticks.end, &first);
-        let bounds = bounds(&new, notes.len());
+        let bounds = bounds(&new, notes.len(), &self.edges);
         settle(self.score, sheet, &mut notes, &bounds)?;
         for ((e, n), _) in &mut new {
             if let Some(n) = *n {
@@ -495,18 +506,31 @@ impl Writer<'_> {
             }
         }
         let (mut new, ahead) = ends_first(new, &self.cleared, &self.edges);
+        let early = ahead.iter().map(|&i| &new[i].0).filter(|x| x.0.on());
+        let early = early.filter_map(|x| x.1).collect::<BTreeSet<_>>();
         if self.how == Overdub::Merge(Merge::UntilNext) {
             new = again(sheet, new, &ahead);
         }
         let own = sheet.notes.len();
         let keys = notes.iter().map(|n| n.key).collect();
-        // One that comes behind a controller of its tick has to stay there.
-        let late = |i: &usize| bounds[*i].0 == Some(notes[*i].start);
-        let (late, free) = (0..notes.len()).partition::<Vec<_>, _>(late);
+        let begins = notes.iter().map(|n| (n.start, n.key.0)).collect::<Vec<_>>();
         let ids = |all: Vec<usize>| all.into_iter().map(|i| own + i).collect::<BTreeSet<_>>();
         self.own.extend(own..own + notes.len());
         sheet.add(notes, new);
-        sheet.order(&ids(free), true, &ids(late));
+        // One that comes behind a controller of its tick has to stay there, and
+        // so has one from ahead of an edge where the channel has any.
+        let edges = early.iter().map(|&i| begins[i].0).collect::<BTreeSet<_>>();
+        let steered = edges.into_iter().flat_map(|tick| {
+            let all = sheet.at(tick).filter(|x| steers(x));
+            all.map(move |x| (tick, x.0.status & 15))
+        });
+        let steered = steered.collect::<BTreeSet<_>>();
+        let stays = |i: &usize| {
+            let at = begins[*i];
+            bounds[*i].0 == Some(at.0) || early.contains(i) && steered.contains(&at)
+        };
+        let (stay, free) = (0..begins.len()).partition::<Vec<_>, _>(stays);
+        sheet.order(&ids(free), true, &ids(stay));
         sheet.read_ends(&keys);
         self.end(sheet, was, &there, ticks.end);
         Ok(())
@@ -680,8 +704,8 @@ fn revoice(
 /// The tick of the last controller ahead of a note, and of the next one.
 type Bounds = (Option<u64>, u64);
 /// The ticks between which each note can begin without passing a controller of
-/// the take.
-fn bounds(new: &[Timed], count: usize) -> Vec<Bounds> {
+/// the take, or the edge of a part that it was played ahead of.
+fn bounds(new: &[Timed], count: usize, edges: &BTreeMap<u64, i64>) -> Vec<Bounds> {
     let mut all = vec![(None, u64::MAX); count];
     let mut last = None;
     for ((e, n), _) in new {
@@ -692,9 +716,12 @@ fn bounds(new: &[Timed], count: usize) -> Vec<Bounds> {
         }
     }
     let mut next = u64::MAX;
-    for ((e, n), _) in new.iter().rev() {
+    for ((e, n), when) in new.iter().rev() {
         match n {
-            Some(n) if e.on() => all[*n].1 = next,
+            Some(n) if e.on() => {
+                let edge = edges.range(e.tick..).find(|x| when < x.1);
+                all[*n].1 = edge.map_or(next, |x| next.min(*x.0));
+            }
             Some(_) => {}
             None => next = e.tick,
         }
