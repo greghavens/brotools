@@ -254,10 +254,11 @@ impl StepInput {
         // A button lets go of what was held as a wait began, so it is for the
         // steps before that.
         let holds = self.holds() && self.parted.is_empty();
+        let dropped = self.holds() && !holds;
         let can = [
-            steps.is_some_and(Stepper::can_undo) || self.holds() && !holds,
+            steps.is_some_and(Stepper::can_undo) || dropped,
             self.on && self.to.is_some(),
-            steps.is_some_and(Stepper::can_redo),
+            steps.is_some_and(Stepper::can_redo) || dropped,
         ];
         ui.columns(3, |all| {
             for (n, ui) in all.iter_mut().enumerate() {
