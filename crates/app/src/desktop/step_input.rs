@@ -521,9 +521,7 @@ impl Studio {
         }
         if after != before {
             // A paused player would put the cursor back.
-            if self.playback.is_some() {
-                self.end_playback("Stopped");
-            }
+            self.lend_output();
             // Redo comes back here too.
             self.cursor = frame.min(self.end);
             self.action(Action::Seek(frame));
