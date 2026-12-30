@@ -373,6 +373,102 @@ fn another_input_or_device_opens_only_what_changed() -> Result<()> {
     Ok(())
 }
 #[test]
+fn an_input_of_another_device_comes_in_from_silence() -> Result<()> {
+    let mut room = Room::new()?;
+    room.press(1, arm::Press::Record);
+    room.step(12);
+    room.studio.io.input = Some("other".into());
+    let out = (0..20).flat_map(|_| room.step(1)).collect::<Vec<_>>();
+    assert_eq!(room.opened(), [1, 2]);
+    let left = out.iter().step_by(2).copied().collect::<Vec<_>>();
+    assert_eq!(left.last(), Some(&0.1));
+    assert!(left.iter().any(|x| *x < 0.002));
+    assert!(left.windows(2).all(|w| w[1] - w[0] < 0.002));
+    Ok(())
+}
+#[test]
+fn an_input_behind_a_long_delay_comes_in_from_silence() -> Result<()> {
+    use brotools_engine::plugins::Insert;
+    for beside in [false, true] {
+        let mut room = Room::new()?;
+        room.press(2, arm::Press::Record);
+        room.step(12);
+        let doc = room.studio.doc.as_mut().unwrap();
+        // Together they take longer than any fade.
+        doc.tracks[1].inserts = vec![Insert::new("limiter"); 8];
+        room.studio.ears.stale();
+        room.press(1, arm::Press::Record);
+        if !beside {
+            room.press(2, arm::Press::Record);
+        }
+        let out = (0..60).flat_map(|_| room.step(1)).collect::<Vec<_>>();
+        let sound = room.studio.ears.sound.as_ref().unwrap();
+        assert_eq!(sound.kept.1.contains(&2), beside);
+        let left = out.iter().step_by(2).copied().collect::<Vec<_>>();
+        let wanted = if beside { 0.4 } else { 0.1 };
+        assert!((left.last().unwrap() - wanted).abs() < 1e-3);
+        assert!(left.iter().any(|x| *x < 0.002));
+        let steps = left.windows(2).map(|w| (w[1] - w[0]).abs());
+        // Its gate and the change may fade it at the same time.
+        assert!(steps.fold(0., f32::max) < 0.004, "{beside}");
+    }
+    Ok(())
+}
+#[test]
+fn a_mute_that_comes_with_other_changes_is_as_fast_as_ever() -> Result<()> {
+    use brotools_engine::plugins::Insert;
+    // Blocks until it is silent, with nothing else, with strips that are made
+    // for it, with some that cannot be made, with some that have to wait, and
+    // with others that were sent just before and are not heard yet.
+    let run = |how: usize| -> Result<usize> {
+        let mut room = Room::new()?;
+        room.press(1, arm::Press::Record);
+        room.step(12);
+        let doc = room.studio.doc.as_mut().unwrap();
+        if how == 3 {
+            for n in 1..3 {
+                let doc = room.studio.doc.as_mut().unwrap();
+                doc.tracks[1].inserts = vec![Insert::new("trim"); n];
+                room.studio.ears.stale();
+                room.studio.poll_playback(&room.ctx.clone());
+            }
+        } else if how == 1 || how == 2 {
+            let name = ["limiter", "gone"][how - 1];
+            doc.tracks[1].inserts = vec![Insert::new(name); 8];
+        }
+        if how == 4 {
+            let doc = room.studio.doc.as_mut().unwrap();
+            doc.tracks[1].inserts = vec![Insert::new("limiter"); 7];
+            room.studio.ears.stale();
+            room.studio.poll_playback(&room.ctx.clone());
+        }
+        let doc = room.studio.doc.as_mut().unwrap();
+        if how > 2 {
+            doc.tracks[1].inserts = vec![Insert::new("limiter"); 8];
+        }
+        doc.tracks[1].mute = true;
+        match how {
+            0 => room.studio.mix(),
+            _ => room.studio.ears.stale(),
+        }
+        room.studio.poll_playback(&room.ctx.clone());
+        assert_eq!(room.studio.ears.unmade.is_some(), how == 2);
+        assert_eq!(
+            room.studio.ears.sound.as_ref().unwrap().stale,
+            how == 2 || how == 3
+        );
+        let sounds = |r: &mut Room| r.stall(1).iter().any(|x| *x != 0.);
+        let blocks = (0..60).take_while(|_| sounds(&mut room)).count();
+        assert!((0..60).all(|_| !sounds(&mut room)), "{how}");
+        Ok(blocks)
+    };
+    let alone = run(0)?;
+    for how in 1..5 {
+        assert!(run(how)? <= alone, "{how}");
+    }
+    Ok(())
+}
+#[test]
 fn an_input_the_device_lacks_costs_no_other() -> Result<()> {
     let mut room = Room::new()?;
     room.studio.doc.as_mut().unwrap().tracks[2].input = Some(Input {
@@ -512,7 +608,7 @@ fn an_input_is_heard_through_the_inserts_and_sends_of_its_track() -> Result<()> 
     room.step(40);
     assert_ne!(made(&room), first);
     assert!(!every(&room.step(1), [0.3, 0.4]));
-    assert!(room.studio.ears.controls().is_some_and(|c| c[2].len() == 1));
+    assert!(room.studio.ears.controls(2).is_some_and(|c| c.len() == 1));
     assert_eq!(room.opened(), [1; 2]);
     Ok(())
 }
