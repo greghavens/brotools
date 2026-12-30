@@ -6,6 +6,9 @@ use multitrack::tests::{Rig, backing, signal, time};
 use stage::Stage;
 use std::{cell::RefCell, ops::Range, rc::Rc};
 
+#[path = "keylive_tests.rs"]
+mod keys;
+
 const RATE: u32 = 48000;
 /// Both callbacks.
 type Ends = (Option<Stage>, Option<Intake>);
@@ -438,7 +441,7 @@ fn a_disk_that_cannot_keep_up_is_told_with_tracks_and_length() -> Result<()> {
         desk.record()?;
         desk.step(20);
         let live = desk.studio.tape.live.as_ref().unwrap();
-        let shared = live.take.as_ref().unwrap().shared();
+        let shared = live.take.as_ref().unwrap().audio().shared();
         shared.hold(true);
         let since = Instant::now();
         while desk.studio.tape.live.is_some() {
@@ -604,7 +607,9 @@ fn takes_that_go_to_recovery_are_told_as_fully() -> Result<()> {
     (take.partial, take.cause, take.kept) = (true, "the playback device failed".into(), 24_000);
     take.notices = "1 device change(s)".into();
     let takes = takes.into_iter().map(|t| (t, Err("unreadable".into())));
-    let told = desk.studio.place_live((takes.collect(), vec![]), None);
+    let told = desk
+        .studio
+        .place_live((takes.collect(), vec![]), None, None);
     let wanted = format!(
         "Error · Recorded 0 tracks · {name} cut short, 00:00:00.500 kept: the playback device failed · 1 device change(s) · "
     );
@@ -638,7 +643,10 @@ fn finished(desk: &mut Desk) -> Vec<TrackTake> {
     desk.step(20);
     let mut live = desk.studio.tape.live.take().unwrap();
     live.stop();
-    let done = live.take.take().unwrap().finish();
+    let keylive::Reel::Audio(take) = live.take.take().unwrap() else {
+        panic!("a take without audio");
+    };
+    let done = take.finish();
     assert!(done.errors.is_empty());
     done.takes
 }
@@ -675,7 +683,7 @@ fn half_of_a_pair_clears_nothing_and_can_be_recovered() -> Result<()> {
         (take, made)
     });
     let written = (takes.collect(), vec![]);
-    let told = desk.studio.place_live(written, None);
+    let told = desk.studio.place_live(written, None, None);
     assert!(
         told.starts_with("Error · Recorded 1 track · ") && told.contains("unreadable"),
         "{told}"
@@ -1432,7 +1440,7 @@ fn an_output_lost_before_any_punch_is_told_without_the_writer() -> Result<()> {
         quick(&mut desk)?;
         desk.step(20);
         let live = desk.studio.tape.live.as_ref().unwrap();
-        live.take.as_ref().unwrap().shared().hold(slow);
+        live.take.as_ref().unwrap().audio().shared().hold(slow);
         desk.studio.ears.unplug_output();
         desk.wait();
         let status = &desk.studio.status;
@@ -2512,7 +2520,7 @@ fn a_take_that_ends_in_its_first_block_is_kept() -> Result<()> {
         let last = data.len() - 4;
         data[last..].fill(f32::NAN);
         let live = desk.studio.tape.live.as_ref().unwrap();
-        let shared = live.take.as_ref().unwrap().shared();
+        let shared = live.take.as_ref().unwrap().audio().shared();
         hold(&shared, true);
         let adds = thread::spawn(move || {
             intake.push(&data, now, late);
@@ -3740,4 +3748,386 @@ fn a_held_enter_presses_no_button_that_the_focus_moves_to() {
             }
         }
     }
+}
+
+/// A window that is about to be drawn, and what is shown in which window.
+type Seen = Vec<(egui::ViewportId, String, egui::Pos2)>;
+thread_local! {
+    static SENT: RefCell<Option<(egui::ViewportId, Vec<egui::Event>)>> = const { RefCell::new(None) };
+    static SEEN: RefCell<Seen> = const { RefCell::new(vec![]) };
+    /// The window that is closed next.
+    static CLOSED: std::cell::Cell<Option<egui::ViewportId>> = const { std::cell::Cell::new(None) };
+}
+fn note_labels(ctx: &egui::Context, id: egui::ViewportId) {
+    let labels = ctx.viewport(|v| {
+        let all = &v.prev_pass.widgets;
+        let rects = all.layers().flat_map(|(_, rects)| rects);
+        let label =
+            |r: &egui::WidgetRect| Some((id, all.info(r.id)?.label.clone()?, r.rect.center()));
+        rects.filter_map(label).collect::<Vec<_>>()
+    });
+    SEEN.with_borrow_mut(|seen| {
+        seen.retain(|s| s.0 != id);
+        seen.extend(labels);
+    });
+}
+/// The whole app with windows of their own, each of which can be used.
+struct Windows(Desk);
+impl Windows {
+    fn new() -> Result<Self> {
+        let mut desk = Desk::new()?;
+        desk.ctx.set_embed_viewports(false);
+        desk.ctx
+            .all_styles_mut(|s| s.debug.show_interactive_widgets = true);
+        desk.studio.floats.transport = true;
+        // One that can ask for the name of its settings.
+        let doc = desk.studio.doc.as_mut().unwrap();
+        doc.tracks[0].inserts.push(Insert::new("eq7"));
+        desk.studio
+            .open_audiosuite(brotools_engine::plugins::spec("trim").unwrap());
+        desk.studio
+            .editors
+            .open
+            .push(midi_editor::Editor::new(7, 1));
+        egui::Context::set_immediate_viewport_renderer(|ctx, window| {
+            let id = window.ids.this;
+            let size = vec2(1200., 700.);
+            let mut input = egui::RawInput {
+                viewport_id: id,
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            if let Some((_, events)) = SENT.with_borrow_mut(|s| s.take_if(|s| s.0 == id)) {
+                input.events = events;
+            }
+            let mut info = egui::ViewportInfo::default();
+            if CLOSED.get() == Some(id) {
+                CLOSED.set(None);
+                info.events.push(egui::ViewportEvent::Close);
+            }
+            input.viewports.insert(id, info);
+            let mut show = Some(window.viewport_ui_cb);
+            let _ = ctx.run(input, |ctx| {
+                note_labels(ctx, id);
+                if let Some(mut show) = show.take() {
+                    show(ctx);
+                }
+            });
+        });
+        Ok(Self(desk))
+    }
+    fn frame(&mut self, id: egui::ViewportId, events: Vec<egui::Event>) {
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1600., 900.))),
+            ..Default::default()
+        };
+        match id == egui::ViewportId::ROOT {
+            true => input.events = events,
+            false => SENT.set(Some((id, events))),
+        }
+        let (ctx, studio) = (self.0.ctx.clone(), &mut self.0.studio);
+        let mut frame = eframe::Frame::_new_kittest();
+        let _ = ctx.run(input, |ctx| {
+            note_labels(ctx, egui::ViewportId::ROOT);
+            eframe::App::update(studio, ctx, &mut frame);
+        });
+        assert!(SENT.take().is_none(), "the window is not there");
+    }
+    fn key(&mut self, id: egui::ViewportId, modifiers: egui::Modifiers, key: egui::Key) {
+        let event = |pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        self.frame(id, vec![event(true), event(false)]);
+    }
+    fn click(&mut self, id: egui::ViewportId, name: &str) {
+        for _ in 0..3 {
+            self.frame(id, vec![]);
+        }
+        let at = SEEN.with_borrow(|s| s.iter().find(|s| s.0 == id && s.1 == name).map(|s| s.2));
+        let pos = at.unwrap_or_else(|| panic!("no {name}"));
+        self.frame(id, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let button = egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            self.frame(id, vec![button]);
+        }
+        self.frame(id, vec![egui::Event::PointerGone]);
+    }
+    fn surface(&mut self, button: brotools_surface::Button) {
+        let event = brotools_surface::Event::Button { button, down: true };
+        let free = !self.0.studio.asked();
+        if self.0.studio.heed_all(vec![(0, event)], free)
+            && let Some(live) = &mut self.0.studio.tape.live
+        {
+            live.stop();
+        }
+    }
+    /// Opens one of these dialogs, or none.
+    fn dialog(&mut self, which: Option<&str>) {
+        let studio = &mut self.0.studio;
+        studio.editors.spot = None;
+        studio.dialog = None;
+        studio.setup.pretend(false);
+        studio.setup.open = false;
+        studio.rack = Default::default();
+        match which {
+            Some("spot") => {
+                // One that no window draws stays as it is.
+                let mut spot = midi_edit::Spot::pretend();
+                spot.owner = Some(99);
+                studio.editors.spot = Some(spot);
+            }
+            Some("start") => {
+                studio.setup.open = true;
+                studio.setup.pretend(true);
+            }
+            Some("name") => studio.rack.pretend(),
+            Some("count") => {
+                let (count, click) = (studio.count.clone(), studio.click.clone());
+                studio.dialog = Some(dialogs::Dialog::Count(count, click));
+            }
+            _ => {}
+        }
+    }
+}
+#[test]
+fn nothing_begins_a_take_behind_a_dialog() -> Result<()> {
+    use brotools_surface::Button;
+    use egui::{Key, Modifiers, ViewportId};
+    let main = ViewportId::ROOT;
+    let transport = ViewportId(egui::Id::new("Transport"));
+    let suite = ViewportId::from_hash_of(("audiosuite", 0u64));
+    let editor = ViewportId::from_hash_of(("midi editor", 7u64));
+    let none = Modifiers::NONE;
+    let mut w = Windows::new()?;
+    w.0.arm(&[1]);
+    // What Play would do: play, record, or begin a pass to punch into.
+    for (ready, mode) in [
+        (false, Mode::Normal),
+        (true, Mode::Normal),
+        (false, Mode::Quick),
+    ] {
+        let begins = ready || mode == Mode::Quick;
+        for dialog in ["spot", "start", "name", "count"] {
+            // This one holds the session, and covers the main window.
+            let holds = dialog == "count";
+            type Way<'a> = (&'a str, bool, bool, Box<dyn Fn(&mut Windows)>);
+            let ways: Vec<Way> = vec![
+                (
+                    "F12",
+                    true,
+                    true,
+                    Box::new(move |w| w.key(main, none, Key::F12)),
+                ),
+                (
+                    "Ctrl+Space",
+                    true,
+                    true,
+                    Box::new(move |w| w.key(main, Modifiers::COMMAND, Key::Space)),
+                ),
+                (
+                    "Space",
+                    begins,
+                    !holds,
+                    Box::new(move |w| w.key(main, none, Key::Space)),
+                ),
+                (
+                    "Record",
+                    !ready && !holds,
+                    true,
+                    Box::new(move |w| w.click(main, "Record")),
+                ),
+                (
+                    "Play",
+                    begins && !holds,
+                    true,
+                    Box::new(move |w| w.click(main, "Play")),
+                ),
+                (
+                    "F12 there",
+                    true,
+                    true,
+                    Box::new(move |w| w.key(transport, none, Key::F12)),
+                ),
+                (
+                    "Space there",
+                    begins,
+                    true,
+                    Box::new(move |w| w.key(transport, none, Key::Space)),
+                ),
+                (
+                    "Record there",
+                    !ready,
+                    !holds,
+                    Box::new(move |w| w.click(transport, "Record")),
+                ),
+                // The window is dim behind a dialog that holds the session.
+                (
+                    "Play there",
+                    begins,
+                    !holds,
+                    Box::new(move |w| w.click(transport, "Play")),
+                ),
+                (
+                    "AudioSuite",
+                    begins,
+                    true,
+                    Box::new(move |w| w.key(suite, none, Key::Space)),
+                ),
+                // Its own dialog has the keys.
+                (
+                    "MIDI Editor",
+                    begins,
+                    dialog != "spot",
+                    Box::new(move |w| w.key(editor, none, Key::Space)),
+                ),
+                (
+                    "surface Record",
+                    !ready,
+                    true,
+                    Box::new(|w| w.surface(Button::Record)),
+                ),
+                (
+                    "surface Play",
+                    begins,
+                    true,
+                    Box::new(|w| w.surface(Button::Play)),
+                ),
+            ];
+            for (name, meant, told, way) in ways {
+                if !meant {
+                    continue;
+                }
+                w.0.studio.tape.mode = mode;
+                w.0.studio.tape.ready = ready;
+                w.0.studio.status.clear();
+                w.dialog(Some(dialog));
+                way(&mut w);
+                let studio = &w.0.studio;
+                let case = format!("{name} {dialog} {ready} {begins}: {}", studio.status);
+                assert!(studio.dialog_open(), "{case}");
+                assert!(
+                    studio.tape.live.is_none() && studio.playback.is_none(),
+                    "{case}"
+                );
+                assert_eq!(studio.tape.ready, ready, "{case}");
+                assert_eq!(studio.status.contains("close the dialog"), told, "{case}");
+            }
+        }
+    }
+    // The recorder of loop passes would ask for its file first.
+    for dialog in ["spot", "start", "name", "count"] {
+        w.dialog(Some(dialog));
+        let passes = record::Passes {
+            frames: 48_000,
+            count: 2,
+        };
+        let refused = w.0.studio.begin_take(Some(passes)).unwrap_err();
+        assert_eq!(refused.to_string(), DIALOG, "{dialog}");
+    }
+    // A question goes with its window, within the same frame.
+    w.dialog(Some("start"));
+    w.frame(main, vec![]);
+    assert!(w.0.studio.dialog_open());
+    CLOSED.set(Some(ViewportId(egui::Id::new("Session Setup"))));
+    w.frame(main, vec![]);
+    assert!(!w.0.studio.setup.open && !w.0.studio.dialog_open());
+    // Without one all is as it was, and Record can always be taken back.
+    w.dialog(Some("spot"));
+    w.0.studio.tape.ready = true;
+    w.click(main, "Record");
+    assert!(!w.0.studio.tape.ready);
+    w.dialog(None);
+    w.0.studio.tape.mode = Mode::Normal;
+    w.key(main, none, Key::F12);
+    assert!(w.0.studio.tape.live.is_some());
+    w.0.studio.run(Action::Cancel)?;
+    w.0.land();
+    Ok(())
+}
+#[test]
+fn a_take_ends_behind_a_dialog() -> Result<()> {
+    use brotools_surface::Button;
+    use egui::{Key, Modifiers, ViewportId};
+    let main = ViewportId::ROOT;
+    let transport = ViewportId(egui::Id::new("Transport"));
+    let suite = ViewportId::from_hash_of(("audiosuite", 0u64));
+    let editor = ViewportId::from_hash_of(("midi editor", 7u64));
+    let none = Modifiers::NONE;
+    type Way<'a> = (&'a str, Box<dyn Fn(&mut Windows)>);
+    let ways: Vec<Way> = vec![
+        ("F12", Box::new(move |w| w.key(main, none, Key::F12))),
+        ("Space", Box::new(move |w| w.key(main, none, Key::Space))),
+        (
+            "Cancel",
+            Box::new(move |w| w.key(main, Modifiers::COMMAND, Key::Period)),
+        ),
+        ("Record", Box::new(move |w| w.click(main, "Record"))),
+        ("Play", Box::new(move |w| w.click(main, "Play"))),
+        ("Stop", Box::new(move |w| w.click(main, "Stop"))),
+        (
+            "F12 there",
+            Box::new(move |w| w.key(transport, none, Key::F12)),
+        ),
+        (
+            "Space there",
+            Box::new(move |w| w.key(transport, none, Key::Space)),
+        ),
+        (
+            "Cancel there",
+            Box::new(move |w| w.key(transport, Modifiers::COMMAND, Key::Period)),
+        ),
+        (
+            "Record there",
+            Box::new(move |w| w.click(transport, "Record")),
+        ),
+        ("Play there", Box::new(move |w| w.click(transport, "Play"))),
+        ("Stop there", Box::new(move |w| w.click(transport, "Stop"))),
+        (
+            "AudioSuite",
+            Box::new(move |w| w.key(suite, none, Key::Space)),
+        ),
+        (
+            "MIDI Editor",
+            Box::new(move |w| w.key(editor, none, Key::Space)),
+        ),
+        ("surface Record", Box::new(|w| w.surface(Button::Record))),
+        ("surface Play", Box::new(|w| w.surface(Button::Play))),
+        ("surface Stop", Box::new(|w| w.surface(Button::Stop))),
+    ];
+    for dialog in ["spot", "count"] {
+        for (name, way) in &ways {
+            // The count-off dialog covers the main window and dims the other,
+            // and cannot open during a take. The Spot dialog has the keys of
+            // its editor.
+            let clicks = ["Record", "Play", "Stop"].map(|c| [c.into(), format!("{c} there")]);
+            let covered = match dialog {
+                "count" => clicks.iter().flatten().any(|c| c == name),
+                _ => *name == "MIDI Editor",
+            };
+            if covered {
+                continue;
+            }
+            let mut w = Windows::new()?;
+            w.0.arm(&[1]);
+            w.0.record()?;
+            w.0.step(40);
+            w.dialog(Some(dialog));
+            way(&mut w);
+            let live = w.0.studio.tape.live.as_ref();
+            assert!(live.is_none_or(|l| l.stopping.is_some()), "{name} {dialog}");
+            w.0.land();
+            let kept = !name.starts_with("Cancel");
+            assert_eq!(w.0.clips(1).len(), usize::from(kept), "{name} {dialog}");
+        }
+    }
+    Ok(())
 }

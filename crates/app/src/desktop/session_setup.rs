@@ -36,6 +36,13 @@ impl Setup {
     pub fn forget(&mut self) {
         (self.typed, self.ask) = (None, None);
     }
+    #[cfg(test)]
+    pub fn pretend(&mut self, asks: bool) {
+        self.ask = asks.then(Default::default);
+    }
+    pub fn asks(&self) -> bool {
+        self.ask.is_some()
+    }
 }
 
 impl Studio {
@@ -60,6 +67,10 @@ impl Studio {
             ui.add_enabled_ui(free, |ui| act = self.setup_face(ui).or(act.take()));
         });
         self.setup.open = open;
+        if !open {
+            // Its question is gone with it.
+            self.setup.forget();
+        }
         (key, act)
     }
     fn setup_face(&mut self, ui: &mut egui::Ui) -> Option<Action> {

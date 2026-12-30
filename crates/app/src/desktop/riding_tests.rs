@@ -808,7 +808,7 @@ fn sends_are_heard_as_they_are_turned() -> Result<()> {
         turn(&mut room, 0.25);
         assert_eq!(levels(&room)[0], 0.25);
         assert_eq!(room.studio.history.done(), steps);
-        room.studio.answer(0, tracks::Ask::Unturn(0));
+        room.studio.give_up_send();
         assert_eq!(*doc(&room), before);
         room.studio.rest_mix();
         assert_eq!(room.studio.history.done(), steps);
@@ -868,6 +868,251 @@ fn sends_are_heard_as_they_are_turned() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+#[test]
+fn a_track_that_starts_silent_keeps_the_sends_it_is_held_at() -> Result<()> {
+    for punched in [false, true] {
+        let mut room = Room::new()?;
+        change(&mut room, |doc| {
+            doc.tracks.push(Track::auxiliary("Verb".into()));
+            doc.tracks[1].routing.sends = vec![brotools_engine::Send {
+                bus: "Verb".into(),
+                gain: 1.,
+                pre_fader: true,
+                ..Default::default()
+            }];
+        })?;
+        mode(&mut room, 1, AutomationMode::Off);
+        let mut send = groups::resting(&doc(&room).tracks[1].routing.sends[0]);
+        send.gain = 0.;
+        room.studio.answer(1, tracks::Ask::Send(0, send));
+        room.studio.rest_mix();
+        let send = &doc(&room).tracks[1].routing.sends[0];
+        assert_eq!((send.gain, send.still.unwrap().gain), (1., 0.));
+        let solo = |room: &mut Room| {
+            room.studio
+                .answer(0, tracks::Ask::Solo(solo::Press::Toggle))
+        };
+        if punched {
+            room.press(1, arm::Press::Record);
+            room.studio.tape.mode = live::Mode::Quick;
+            room.studio.press_record()?;
+            // One block is played before the levels are set, and none between
+            // that and the punch out.
+            room.play_into_take();
+            room.play()?;
+            assert!(room.studio.silent(1, &doc(&room).tracks[1]));
+            room.studio.press_record()?;
+        } else {
+            solo(&mut room);
+            room.play()?;
+            room.step(6);
+            assert!(room.studio.silent(1, &doc(&room).tracks[1]));
+            solo(&mut room);
+        }
+        assert_eq!(room.studio.tape.live.is_some(), punched);
+        assert!(!room.studio.silent(1, &doc(&room).tracks[1]));
+        // Nothing gets to the reverb, not even as the track is heard again.
+        for _ in 0..4 {
+            room.step(1);
+            assert_eq!(room.level(3), [[0.; 2]; 2], "{punched}");
+        }
+        assert!(room.level(1)[1][0] > 0.);
+        if punched {
+            room.studio.run(Action::Cancel)?;
+            for _ in 0..2_000 {
+                room.step(1);
+                if room.studio.tape.live.is_none() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+    Ok(())
+}
+#[test]
+fn a_fader_that_moves_while_a_send_is_given_up_keeps_its_group() -> Result<()> {
+    let mut room = Room::new()?;
+    change(&mut room, |doc| {
+        doc.tracks.push(Track::auxiliary("Verb".into()));
+        for (track, gain) in doc.tracks[..2].iter_mut().zip([1., 0.25]) {
+            track.gain = gain;
+            track.props.groups.insert(1);
+            let send = |gain| brotools_engine::Send {
+                bus: "Verb".into(),
+                gain,
+                ..Default::default()
+            };
+            track.routing.sends = vec![send(gain), send(gain)];
+        }
+        let mut group = brotools_engine::Group::new(1, "Band");
+        let all = [Attribute::Volume, Attribute::SendLevel(0)];
+        group.attributes = Some(BTreeSet::from(all));
+        doc.grouping.groups.push(group);
+    })?;
+    let turn = |room: &mut Room, track: usize, gain: f32| {
+        let mut send = doc(room).tracks[track].routing.sends[0].clone();
+        send.gain = gain;
+        room.studio.answer(track, tracks::Ask::Send(0, send));
+    };
+    // Both ways round: the follower is told apart from silence by its offset.
+    turn(&mut room, 0, 0.);
+    pull(&mut room, 0, 0.);
+    let gains = |room: &Room| [0, 1].map(|i| doc(room).tracks[i].gain);
+    assert_eq!(gains(&room), [0.; 2]);
+    room.studio.give_up_send();
+    let sends = [0, 1].map(|i| doc(&room).tracks[i].routing.sends[0].gain);
+    assert_eq!((sends, gains(&room)), ([1., 0.25], [0.; 2]));
+    pull(&mut room, 0, 1.);
+    assert!((gains(&room)[1] - 0.25).abs() < 1e-6, "{:?}", gains(&room));
+    // The send has no offset left from the move that was given up.
+    turn(&mut room, 0, 0.5);
+    let sent = |room: &Room, i: usize| doc(room).tracks[i].routing.sends[0].gain;
+    assert!((sent(&room, 1) - 0.125).abs() < 1e-6);
+    // One that ran into its end returns to where it would have been before
+    // the move that was given up, not after it.
+    turn(&mut room, 1, 2.);
+    room.studio.rest_mix();
+    let top = sent(&room, 0);
+    assert!(top < 6., "{top}");
+    turn(&mut room, 1, 1.5);
+    assert_eq!(sent(&room, 0), top);
+    room.studio.give_up_send();
+    assert_eq!([0, 1].map(|i| sent(&room, i)), [top, 2.]);
+    turn(&mut room, 1, 0.5);
+    assert!((sent(&room, 0) - 2.).abs() < 1e-5, "{}", sent(&room, 0));
+    Ok(())
+}
+#[test]
+fn a_send_can_be_given_up_after_the_transport_was_used() -> Result<()> {
+    let mut room = Room::new()?;
+    change(&mut room, |doc| {
+        doc.tracks.push(Track::auxiliary("Verb".into()));
+        for (track, gain) in doc.tracks[..2].iter_mut().zip([1., 0.25]) {
+            track.gain = gain;
+            track.props.groups.insert(1);
+            track.routing.sends = vec![brotools_engine::Send {
+                bus: "Verb".into(),
+                gain,
+                ..Default::default()
+            }];
+        }
+        let mut group = brotools_engine::Group::new(1, "Band");
+        let all = [Attribute::Volume, Attribute::SendLevel(0)];
+        group.attributes = Some(BTreeSet::from(all));
+        doc.grouping.groups.push(group);
+    })?;
+    let turn = |room: &mut Room, gain: f32| {
+        let mut send = doc(room).tracks[0].routing.sends[0].clone();
+        send.gain = gain;
+        room.studio.answer(0, tracks::Ask::Send(0, send));
+    };
+    // The follower has an offset for either control, and the send comes first.
+    turn(&mut room, 0.);
+    room.studio.rest_mix();
+    pull(&mut room, 0, 0.);
+    release(&mut room);
+    let offsets = doc(&room).tracks[1].props.over.clone();
+    assert!(matches!(
+        offsets[..],
+        [(Knob::SendLevel(0), _), (Knob::Volume, _)]
+    ));
+    let (before, steps) = (doc(&room).clone(), room.studio.history.done());
+    for uses in [
+        &[][..],
+        &[Action::Play, Action::Stop],
+        &[Action::Play, Action::Seek(12_000), Action::Play],
+    ] {
+        turn(&mut room, 0.5);
+        for action in uses {
+            room.studio.run(action.clone())?;
+            room.step(2);
+            turn(&mut room, 0.6);
+        }
+        room.studio.give_up_send();
+        assert_eq!(*doc(&room), before);
+        release(&mut room);
+        assert_eq!(room.studio.history.done(), steps);
+        room.studio.run(Action::Stop)?;
+    }
+    // An edit makes a step of the move so far, and Escape still takes it back.
+    turn(&mut room, 0.5);
+    room.studio.commit_pending_mix();
+    assert_eq!(room.studio.history.done(), steps + 1);
+    room.studio.give_up_send();
+    assert_eq!(*doc(&room), before);
+    release(&mut room);
+    assert_eq!(room.studio.history.done(), steps + 2);
+    // One that was let go is an edit like any other.
+    turn(&mut room, 0.5);
+    release(&mut room);
+    room.studio.give_up_send();
+    assert_eq!(doc(&room).tracks[0].routing.sends[0].gain, 0.5);
+    assert_eq!(room.studio.history.done(), steps + 3);
+    // Undo during a drag takes it back, and Escape leaves what Undo did.
+    turn(&mut room, 0.25);
+    room.studio.run(Action::Undo(false))?;
+    room.studio.run(Action::Undo(false))?;
+    let undone = doc(&room).clone();
+    assert_ne!(undone.tracks[0].routing.sends[0].gain, 0.5);
+    room.studio.give_up_send();
+    assert_eq!(*doc(&room), undone);
+    release(&mut room);
+    room.studio.run(Action::Undo(true))?;
+    assert_eq!(doc(&room).tracks[0].routing.sends[0].gain, 0.5);
+    // Another session has nothing of the drag.
+    turn(&mut room, 0.25);
+    let (path, pool) = (room.studio.path.clone(), room.studio.pool.clone());
+    let mut other = doc(&room).clone();
+    other.tracks[0].routing.sends[0].gain = 0.75;
+    room.studio.editing.replaces = true;
+    room.studio.take_up(other.clone(), path, pool)?;
+    room.studio.give_up_send();
+    assert_eq!(doc(&room).tracks[0].routing.sends[0].gain, 0.75);
+    Ok(())
+}
+#[test]
+fn a_send_that_is_given_up_leaves_all_offsets_as_they_were() -> Result<()> {
+    let mut room = Room::new()?;
+    change(&mut room, |doc| {
+        doc.tracks.push(Track::auxiliary("Verb".into()));
+        for (track, gain) in doc.tracks[..2].iter_mut().zip([1., 0.25]) {
+            track.gain = gain;
+            track.props.groups.insert(1);
+            track.routing.sends = vec![brotools_engine::Send {
+                bus: "Verb".into(),
+                gain,
+                ..Default::default()
+            }];
+        }
+        let mut group = brotools_engine::Group::new(1, "Band");
+        let all = [Attribute::Volume, Attribute::SendLevel(0)];
+        group.attributes = Some(BTreeSet::from(all));
+        doc.grouping.groups.push(group);
+    })?;
+    let turn = |room: &mut Room, gain: f32| {
+        let mut send = doc(room).tracks[0].routing.sends[0].clone();
+        send.gain = gain;
+        room.studio.answer(0, tracks::Ask::Send(0, send));
+    };
+    pull(&mut room, 0, 0.);
+    release(&mut room);
+    // The follower gets an offset of its send only from what is given up.
+    let before = doc(&room).clone();
+    assert_eq!(before.tracks[1].props.over.len(), 1);
+    turn(&mut room, 0.);
+    assert_eq!(doc(&room).tracks[1].props.over.len(), 2);
+    room.studio.give_up_send();
+    assert_eq!(*doc(&room), before);
+    // Now it has both, that of the send last.
+    turn(&mut room, 0.);
+    release(&mut room);
+    let before = doc(&room).clone();
+    turn(&mut room, 0.5);
+    room.studio.give_up_send();
+    assert_eq!(*doc(&room), before);
     Ok(())
 }
 #[test]
@@ -2528,5 +2773,118 @@ fn an_undo_takes_back_a_move_that_waits_through_a_turn() -> Result<()> {
     drop(together);
     // The pass before it stays.
     assert_eq!(doc(&room), &passed);
+    Ok(())
+}
+#[test]
+fn a_send_that_is_given_up_keeps_what_an_edit_did_meanwhile() -> Result<()> {
+    let mut room = Room::new()?;
+    let ramp = points(&[(0, 1., false), (9_000, 0.5, false), (20_000, 1., false)]);
+    change(&mut room, |doc| {
+        doc.tracks.push(Track::auxiliary("Verb".into()));
+        for track in &mut doc.tracks[..2] {
+            track.routing.sends = vec![brotools_engine::Send {
+                bus: "Verb".into(),
+                gain: 0.5,
+                gain_points: ramp.clone(),
+                pan: Some(brotools_engine::Pan {
+                    left: 0.,
+                    right: None,
+                    center: 0.,
+                }),
+                ..Default::default()
+            }];
+        }
+    })?;
+    let turn = |room: &mut Room, gain: f32| {
+        let mut send = doc(room).tracks[0].routing.sends[0].clone();
+        send.gain = gain;
+        room.studio.answer(0, tracks::Ask::Send(0, send));
+    };
+    turn(&mut room, 0.75);
+    room.studio.commit_pending_mix();
+    // Another send in the same slot, whose level moves too.
+    change(&mut room, |doc| {
+        for track in &mut doc.tracks[..2] {
+            track.routing.sends[0].gain_points = Default::default();
+        }
+        doc.tracks[0].routing.sends[0].pan.as_mut().unwrap().left = 0.3;
+        doc.tracks[1].routing.sends[0].gain = 0.1;
+    })?;
+    room.studio.give_up_send();
+    let sends = [0, 1].map(|i| doc(&room).tracks[i].routing.sends[0].clone());
+    assert_eq!(sends.each_ref().map(|s| s.gain), [0.5, 0.1]);
+    assert_eq!(sends[0].pan.unwrap().left, 0.3);
+    assert!(sends.iter().all(|s| s.gain_points.is_empty()));
+    Ok(())
+}
+#[test]
+fn a_track_that_joins_a_drag_of_sends_is_given_up_too() -> Result<()> {
+    let mut room = Room::new()?;
+    change(&mut room, |doc| {
+        doc.tracks.push(Track::auxiliary("Verb".into()));
+        for track in &mut doc.tracks[..2] {
+            track.props.groups.insert(1);
+            track.routing.sends = vec![brotools_engine::Send {
+                bus: "Verb".into(),
+                gain: 0.25,
+                ..Default::default()
+            }];
+        }
+        let mut group = brotools_engine::Group::new(1, "Band");
+        group.attributes = Some(BTreeSet::from([Attribute::SendLevel(0)]));
+        group.mix_on = false;
+        doc.grouping.groups.push(group);
+    })?;
+    let turn = |room: &mut Room, gain: f32| {
+        let mut send = doc(room).tracks[0].routing.sends[0].clone();
+        send.gain = gain;
+        room.studio.answer(0, tracks::Ask::Send(0, send));
+    };
+    let gains = |room: &Room| [0, 1].map(|i| doc(room).tracks[i].routing.sends[0].gain);
+    turn(&mut room, 0.5);
+    assert_eq!(gains(&room), [0.5, 0.25]);
+    room.studio
+        .doc
+        .as_mut()
+        .unwrap()
+        .switch_group(1, None, Some(true))?;
+    turn(&mut room, 1.);
+    turn(&mut room, 2.);
+    assert_eq!(gains(&room), [2., 1.]);
+    room.studio.give_up_send();
+    assert_eq!(gains(&room), [0.25; 2]);
+    // The group stays on.
+    assert!(doc(&room).group(1).unwrap().mix_on);
+    Ok(())
+}
+#[test]
+fn a_fader_is_let_go_though_another_button_stays_down() -> Result<()> {
+    use egui::PointerButton::{Middle, Primary};
+    let mut room = Room::new()?;
+    mode(&mut room, 0, TOUCH);
+    room.play()?;
+    room.step(10);
+    let ctx = egui::Context::default();
+    let press = |room: &mut Room, button, pressed| {
+        let events = vec![egui::Event::PointerButton {
+            pos: egui::Pos2::ZERO,
+            button,
+            pressed,
+            modifiers: Default::default(),
+        }];
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| room.studio.release_faders(ctx));
+    };
+    press(&mut room, Primary, true);
+    pull(&mut room, 0, 0.25);
+    near(heard(&mut room, 0), 0.25);
+    press(&mut room, Middle, true);
+    near(heard(&mut room, 0), 0.25);
+    press(&mut room, Primary, false);
+    room.step(60);
+    near(heard(&mut room, 0), 1.);
     Ok(())
 }

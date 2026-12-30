@@ -146,6 +146,13 @@ impl Mixer {
         }
         true
     }
+    /// Silences a strip until it is set again. Its pan and sends stay as they
+    /// were prepared.
+    pub fn mute(&self, i: usize) {
+        if let Some(strip) = self.0.get(i) {
+            strip.level.store(MUTED, Relaxed);
+        }
+    }
     /// Set this with a strip to learn from `taken` when that is heard.
     pub fn mark(&self, i: usize, mark: u64) {
         if let Some(strip) = self.0.get(i) {

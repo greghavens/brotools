@@ -395,7 +395,7 @@ impl Studio {
         }
         let stop = self.heed_all(heard, free);
         self.wind(ctx, free && !self.taken());
-        if !self.surfaces.holding() && !ctx.input(|i| i.pointer.primary_down()) {
+        if !self.surfaces.holding() && tools::let_go(ctx) {
             self.rest_mix();
         }
         if let Some(turned) = self.surfaces.turned {
@@ -465,7 +465,7 @@ impl Studio {
         let to = self.cursor as f64 + seconds * f64::from(doc.sample_rate);
         self.action(Action::Seek(to.max(0.) as u64));
     }
-    fn heed(&mut self, desk: usize, event: Event, free: bool) {
+    pub(super) fn heed(&mut self, desk: usize, event: Event, free: bool) {
         if matches!(
             event,
             Event::Button {
@@ -522,6 +522,14 @@ impl Studio {
                 self.status = format!("{} {how}", name.unwrap_or_default());
                 return;
             }
+            Event::Button { button, down: true } if !free => {
+                match button {
+                    Button::Record => self.refuse_take(&Action::Record),
+                    Button::Play => self.refuse_take(&Action::Play),
+                    _ => {}
+                }
+                return;
+            }
             _ if !free => return,
             _ => {}
         }
@@ -551,7 +559,7 @@ impl Studio {
                     StripKey::Solo if self.solo.has(i) != on => {
                         self.answer(i, tracks::Ask::Solo(solo::Press::Toggle));
                     }
-                    StripKey::Arm if self.arm.has(i) != on => {
+                    StripKey::Arm if self.arm.ready(i) != on => {
                         self.arm(i, arm::Press::Record(arm::Reach::One));
                     }
                     _ => {}
@@ -596,7 +604,10 @@ impl Studio {
         let Some(i) = self.surfaces.track(id) else {
             return;
         };
-        let pan = |s: &Self| s.doc.as_ref().and_then(|d| d.tracks.get(i)?.pan);
+        let pan = |s: &Self| {
+            let doc = s.doc.as_ref().filter(|d| i < d.tracks.len())?;
+            groups::shown(doc, i).pan
+        };
         let now = pan(self);
         let last = self.surfaces.wide.get(&id);
         let last = last.filter(|w| w.when.elapsed() < REST && w.left_at == now);
@@ -770,12 +781,13 @@ impl Studio {
                 let gain = self.riding.fader(doc, i, self.cursor);
                 let meter = self.meters.strips.get(i).copied().unwrap_or_default();
                 let bars = meter.level[usize::from(!self.meters.ahead)];
+                let pan = t.props.automation.still.map_or(t.pan, |s| s.pan);
                 brotools_surface::Track {
                     id,
                     name: t.name.clone(),
                     value: mix::written(gain),
                     fader: mix::throw(gain),
-                    pot: match t.pan {
+                    pot: match pan {
                         Some(p) => match p.right {
                             Some(right) => Pot::Pan((p.left + right) / 2.),
                             None => Pot::Pan(p.left),
@@ -784,7 +796,7 @@ impl Studio {
                     },
                     mute: t.mute,
                     solo: self.solo.has(i),
-                    arm: self.arm.has(i),
+                    arm: self.arm.ready(i),
                     select: picked == Some(i),
                     peak: bars.map(|level| 20. * level.log10()),
                     clip: meter.clipped,
@@ -928,7 +940,7 @@ impl Studio {
 }
 /// Moves both sides of a strip together. Automation keeps its own way.
 fn shift(track: &mut Track, step: f32) {
-    if !track.pan_points.is_empty() {
+    if track.is_panned() {
         return;
     }
     let Some(pan) = &mut track.pan else {
@@ -943,7 +955,7 @@ fn shift(track: &mut Track, step: f32) {
 /// Puts the middle of a strip at a place, with each side `apart` from it as
 /// far as there is room.
 fn place(track: &mut Track, at: f32, apart: f32) {
-    if !track.pan_points.is_empty() {
+    if track.is_panned() {
         return;
     }
     let at = at.clamp(-1., 1.);
@@ -1097,6 +1109,19 @@ mod tests {
         }
     }
     #[test]
+    fn a_track_of_notes_is_armed_and_disarmed() {
+        let mut studio = studio();
+        studio.add_midi(None).unwrap();
+        let (i, key) = (3, StripKey::Arm);
+        let track = studio.surfaces.ids[i];
+        for on in [true, true, false, false] {
+            studio.heed(0, Event::Set { track, key, on }, true);
+            assert_eq!(studio.arm.keys().contains(&i), on);
+            assert_eq!(studio.arm.ready(i), on);
+            assert_eq!(studio.shown().tracks[i].arm, on);
+        }
+    }
+    #[test]
     fn a_wide_strip_moves_both_sides_and_centers_apart() {
         let mut studio = studio();
         let id = studio.surfaces.ids[1];
@@ -1120,6 +1145,59 @@ mod tests {
         studio.heed(0, Event::Strip { track: id, key }, true);
         let pan = vox(&studio).pan.unwrap();
         assert_eq!((pan.left, pan.right), (-1., Some(1.)));
+    }
+    #[test]
+    fn a_pan_moves_from_where_it_rests_without_automation() -> Result<()> {
+        let mut studio = studio();
+        let id = studio.surfaces.ids[1];
+        let mut doc = studio.doc.clone().unwrap();
+        let point = |frame, left, right| brotools_engine::PanPoint {
+            frame,
+            left,
+            right: Some(right),
+            step: false,
+        };
+        doc.tracks[1].pan = Some(brotools_engine::Pan {
+            left: -1.,
+            right: Some(1.),
+            center: -3.,
+        });
+        doc.tracks[1].pan_points = vec![point(0, -0.5, 0.5), point(9_000, 0., 1.)].into();
+        studio.refresh(doc, studio.path.clone(), MediaPool::default())?;
+        let sides = |studio: &Studio| {
+            let pan = groups::shown(studio.doc.as_ref().unwrap(), 1).pan.unwrap();
+            (pan.left, pan.right.unwrap())
+        };
+        let turn = |studio: &mut Studio| {
+            studio.heed(
+                0,
+                Event::Pan {
+                    track: id,
+                    ticks: 5,
+                },
+                true,
+            )
+        };
+        let to = |studio: &mut Studio, at| studio.heed(0, Event::PanTo { track: id, at }, true);
+        let before = studio.doc.clone();
+        turn(&mut studio);
+        to(&mut studio, 0.1);
+        assert_eq!(studio.doc, before);
+        studio.set_automation(1, brotools_engine::AutomationMode::Off)?;
+        assert_eq!(sides(&studio), (-0.5, 0.5));
+        // It keeps the width that it is heard with.
+        to(&mut studio, 0.25);
+        assert_eq!(sides(&studio), (-0.25, 0.75));
+        // The knob shows that place too, and not the one of the automation.
+        let pot = |studio: &Studio| {
+            let state = studio.shown();
+            state.tracks.into_iter().find(|t| t.id == id).unwrap().pot
+        };
+        assert_eq!(pot(&studio), Pot::Pan(0.25));
+        turn(&mut studio);
+        let (left, right) = sides(&studio);
+        assert!((left + 0.15).abs() < 1e-6 && (right - 0.85).abs() < 1e-6);
+        Ok(())
     }
     #[test]
     fn a_place_sent_twice_changes_nothing_more() {
@@ -1298,6 +1376,35 @@ mod tests {
         assert!(studio.cursor > 245_000);
         studio.heed(0, turn(false), true);
         assert!(studio.surfaces.winding.is_none());
+    }
+    #[test]
+    fn a_move_goes_on_while_any_mouse_button_is_down() {
+        use egui::PointerButton::{Middle, Primary, Secondary};
+        for button in [Primary, Secondary, Middle] {
+            let mut studio = studio();
+            studio.surfaces.desks.push(Desk {
+                profile: "HUI".into(),
+                main: 0,
+                pairs: vec![],
+                worker: Err("not started".into()),
+            });
+            studio.mix_before = studio.doc.clone();
+            let ctx = egui::Context::default();
+            for pressed in [true, false] {
+                let events = vec![egui::Event::PointerButton {
+                    pos: egui::Pos2::ZERO,
+                    button,
+                    pressed,
+                    modifiers: Default::default(),
+                }];
+                let input = egui::RawInput {
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| _ = studio.surfaces(ctx, true));
+                assert_eq!(studio.mix_before.is_some(), pressed, "{button:?}");
+            }
+        }
     }
     #[test]
     fn a_knob_at_rest_lets_the_window_sleep() {

@@ -29,7 +29,7 @@ impl Attribute {
     }
 }
 /// A fader or knob that keeps its distance to the others of its group.
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum Control {
     Volume,
@@ -41,7 +41,7 @@ pub enum Control {
     SendRight(u8),
 }
 impl Control {
-    fn attribute(self) -> Attribute {
+    pub fn attribute(self) -> Attribute {
         match self {
             Self::Volume => Attribute::Volume,
             Self::Left | Self::Right => Attribute::Pan,
@@ -57,6 +57,18 @@ impl Control {
             (0., automation::MAX_GAIN)
         } else {
             (-1., 1.)
+        }
+    }
+    /// It is a pan that automation moves, so that no hand should. Levels can be
+    /// set below their automation.
+    fn is_led(self, track: &Track) -> bool {
+        match self {
+            Self::Volume | Self::SendLevel(_) => false,
+            Self::Left | Self::Right => track.is_panned(),
+            Self::SendLeft(n) | Self::SendRight(n) => {
+                let send = track.routing.sends.get(usize::from(n));
+                send.is_some_and(|s| s.still.is_none() && !s.pan_points.is_empty())
+            }
         }
     }
     /// The control as it is now, which rests elsewhere without automation.
@@ -417,6 +429,9 @@ impl Session {
         }
         for i in self.followers(track, control.attribute()) {
             let t = &mut self.tracks[i];
+            if i != track && control.is_led(t) {
+                continue;
+            }
             let Some(at) = control.of(t).map(|v| *v) else {
                 continue;
             };

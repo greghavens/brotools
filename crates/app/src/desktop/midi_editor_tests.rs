@@ -1842,6 +1842,74 @@ fn escape_in_the_window_belongs_to_what_the_mouse_holds() {
     rig.frame(vec![escape()]);
     assert!(rig.ed.hand.chosen.is_empty());
 }
+#[test]
+fn input_quantize_is_in_the_toolbar_at_every_size() {
+    for size in [vec2(1130., 640.), vec2(520., 300.)] {
+        let mut rig = Rig::new(&[note(60, 0, 480)]);
+        rig.ed.expanded = false;
+        // The Quantize Controls are shown when they are asked for.
+        let bar = &mut rig.studio.toolbars.midi;
+        bar.show(Part::Quantize);
+        let all = places(bar, size.x, false).list;
+        let group = all.iter().find(|p| bar.part(p.0) == Part::Quantize);
+        let o = group.expect("the group is shown").1.min;
+        let at = quantize_bar::input_spots(o)[1];
+        assert!(at.x < size.x);
+        let click = |rig: &mut Rig, button| {
+            let press = |pressed| Event::PointerButton {
+                pos: at,
+                button,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let mut words = vec![];
+            for event in [
+                Event::PointerMoved(at),
+                press(true),
+                press(false),
+                Event::PointerMoved(at),
+            ] {
+                rig.time += 0.1;
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    time: Some(rig.time),
+                    events: vec![event],
+                    ..Default::default()
+                };
+                let (studio, ed) = (&mut rig.studio, &mut rig.ed);
+                let out = rig.ctx.run(input, |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| studio.midi_editor(ui, ed));
+                });
+                words = out
+                    .shapes
+                    .into_iter()
+                    .filter_map(|s| match s.shape {
+                        egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                        _ => None,
+                    })
+                    .collect();
+            }
+            words
+        };
+        for on in [true, false, true] {
+            click(&mut rig, PointerButton::Primary);
+            let ops = &rig.studio.editing.midi_ops;
+            assert_eq!(
+                ops.input(1, brotools_engine::midi::Grid::Quarter).is_some(),
+                on,
+                "{size}"
+            );
+        }
+        assert!(!rig.studio.editing.midi_ops.open);
+        // The menu of the toolbar behind it stays shut.
+        let words = click(&mut rig, PointerButton::Secondary);
+        assert!(!words.iter().any(|w| w.contains("Expanded")), "{words:?}");
+        let ops = &rig.studio.editing.midi_ops;
+        assert!(ops.open && ops.page == midi_ops::Page::Input, "{size}");
+    }
+}
 
 #[test]
 fn a_group_of_the_toolbar_moves_in_every_window() {

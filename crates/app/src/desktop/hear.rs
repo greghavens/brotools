@@ -443,7 +443,7 @@ impl Studio {
         sent
     }
     /// The output as now set up. One that is open already stays as it is.
-    fn open_out(&mut self, rate: u32) -> Result<&mut Out> {
+    pub(super) fn open_out(&mut self, rate: u32) -> Result<&mut Out> {
         let route = self.route(rate);
         let fits = |o: &(Route, Out)| o.0 == route && !o.1.failed();
         if !self.ears.out.as_ref().is_some_and(fits) {
@@ -548,7 +548,12 @@ impl Studio {
         let (Some((_, ear)), Some((_, out))) = (&mut self.ears.ear, &mut self.ears.out) else {
             return Err("no input".into());
         };
-        Multitrack::overdub(armed, ear, out, player, start, passes, around)
+        let begun = Multitrack::overdub(armed, ear, out, player, start, passes, around);
+        #[cfg(test)]
+        if let Some(meddle) = TAKEN.take() {
+            meddle();
+        }
+        begun
     }
     /// Keeps recordings silent on tracks in Input Only, and their inputs open.
     pub(super) fn poll_ears(&mut self, ctx: &egui::Context) {
