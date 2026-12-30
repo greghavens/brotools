@@ -2,7 +2,7 @@
 //! menus ask for, the dialogs, and the render that runs beside the window.
 use super::*;
 use brotools_engine::{
-    Bounce, Cancelled, Commit, CommitSource, Committed, Depth, Format, Kind, MOST_SOURCES,
+    Bounce, Cancelled, Clip, Commit, CommitSource, Committed, Depth, Format, Kind, MOST_SOURCES,
     MixSource, Mixdown, NewFile, Reserved, Track, Watch, discard,
 };
 use egui::{Key as Button, Modifiers};
@@ -72,6 +72,8 @@ pub(super) struct Freezer {
     /// Commit the selected time instead of whole tracks.
     edit: bool,
     place: Place,
+    /// Put bounced files in the Clip List.
+    import: bool,
     /// Folder beside the session, and the one chosen last.
     inside: String,
     folder: PathBuf,
@@ -117,6 +119,7 @@ impl Default for Freezer {
             mixed: PathBuf::new(),
             edit: false,
             place: Place::Session,
+            import: false,
             inside: "Bounced Files".into(),
             folder: std::env::home_dir().unwrap_or_default(),
         }
@@ -145,6 +148,8 @@ struct Rendered {
     files: Vec<NewFile>,
     /// New tracks.
     tracks: BTreeSet<usize>,
+    /// For the Clip List.
+    clips: Vec<Clip>,
 }
 type Work = std::result::Result<Rendered, String>;
 struct Job {
@@ -442,6 +447,7 @@ impl Studio {
                     pool,
                     files: made.files,
                     tracks: made.tracks,
+                    clips: made.clips,
                 })
             })?;
         self.freezer.job = Some(Job {
@@ -488,6 +494,19 @@ impl Studio {
                 1 => format!("Bounced · {first}"),
                 n => format!("Bounced {n} files · {first}"),
             };
+            if !made.clips.is_empty() {
+                let done = format!("{} · in the Clip List", self.status);
+                // The files are good, whatever becomes of the list.
+                if self.doc.as_ref() != Some(&job.before) {
+                    return Err(
+                        format!("{}, but the session changed meanwhile", self.status).into(),
+                    );
+                }
+                return self.arrange(&done, |doc| {
+                    doc.loose.extend(made.clips);
+                    Ok(())
+                });
+            }
             return Ok(());
         };
         // What was written meanwhile comes on top of the result.
@@ -713,10 +732,13 @@ impl Studio {
             Dialog::Bounce => {
                 let mut options = self.freezer.bounce.clone();
                 (options.range, options.folder) = (range, folder);
+                let import = self.freezer.import;
                 self.render("Bounce", move |doc, path, pool, reserved, watch| {
                     let files = doc.bounce_tracks(path, pool, &options, reserved, watch)?;
+                    let clips = listed(doc, path, &files, &options.range, options.format, import)?;
                     Ok(Committed {
                         files,
+                        clips,
                         ..Default::default()
                     })
                 })
@@ -726,10 +748,13 @@ impl Studio {
                 (options.range, options.folder) = (range, folder);
                 let sources = self.freezer.sources.iter();
                 options.sources = sources.map(|s| s.0.clone()).collect();
+                let import = self.freezer.import;
                 self.render("Bounce Mix", move |doc, path, pool, reserved, watch| {
                     let files = doc.bounce_mix(path, pool, &options, reserved, watch)?;
+                    let clips = listed(doc, path, &files, &options.range, options.format, import)?;
                     Ok(Committed {
                         files,
+                        clips,
                         ..Default::default()
                     })
                 })
@@ -900,6 +925,7 @@ impl Freezer {
         });
         self.location(ui);
         ui.add_space(4.);
+        ui.checkbox(&mut self.import, "Import After Bounce");
         offline(ui);
         finish(ui, "Bounce", ok, cancel);
     }
@@ -920,6 +946,7 @@ impl Freezer {
         });
         self.location(ui);
         ui.add_space(4.);
+        ui.checkbox(&mut self.import, "Import After Bounce");
         offline(ui);
         finish(ui, "Bounce", ok, cancel);
     }
@@ -947,6 +974,22 @@ impl Freezer {
             });
         });
     }
+}
+/// Clips of the finished files, if they are wanted.
+fn listed(
+    doc: &Session,
+    path: &std::path::Path,
+    files: &[NewFile],
+    range: &Option<std::ops::Range<u64>>,
+    format: Format,
+    import: bool,
+) -> Result<Vec<Clip>> {
+    if !import {
+        return Ok(vec![]);
+    }
+    let at = range.as_ref().map_or(0, |r| r.start);
+    doc.clips_of(path, files, at, format == Format::MultipleMono)
+        .map_err(|e| discard(files, e))
 }
 /// What bounced files are like.
 fn file_rows(ui: &mut egui::Ui, format: &mut Format, depth: &mut Depth, rate: u32) {
