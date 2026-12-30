@@ -174,15 +174,20 @@ impl Strips {
         }
     }
     /// A message of one channel from this keyboard, for one track. Safe to call
-    /// while the device plays, like all that follows.
-    pub fn play(&mut self, track: usize, port: u16, bytes: [u8; 3]) {
+    /// while the device plays, like all that follows. Returns how many notes
+    /// that was work for.
+    pub fn play(&mut self, track: usize, port: u16, bytes: [u8; 3]) -> usize {
         let (now, scales) = (self.now, &self.scales);
+        let mut work = 0;
         let Some(graph) = &mut self.player.graph else {
-            return;
+            return work;
         };
         for hand in self.hands.iter_mut().filter(|h| h.track == track) {
+            let before = hand.work;
             hand.play(port, bytes, now, scales, |act| graph.cue(track, act));
+            work += hand.work - before;
         }
+        work
     }
     /// The keyboard has gone, and holds nothing any more.
     pub fn leave(&mut self, port: u16) {
