@@ -301,6 +301,9 @@ impl Clock {
     pub fn spare(&self, total: u64) -> u64 {
         spare(self.rate, self.delay, self.independent, total, self.rolls)
     }
+    pub fn rate(&self) -> u32 {
+        self.rate
+    }
     fn since(&self, now: Instant) -> i64 {
         now.saturating_duration_since(self.base).as_nanos() as i64
     }
