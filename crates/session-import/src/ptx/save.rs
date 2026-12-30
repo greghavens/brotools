@@ -7,7 +7,7 @@ use super::{
     document, lanes, markers,
     mixer::{Feed, Mixer, Strip},
     names,
-    order::{self, Order},
+    order::{self, Arranged, Order},
     recordings::{self, New, Shelf},
     remove,
     tree::{Document, Node},
@@ -316,8 +316,8 @@ impl Main {
 /// The session with these edits in it. Whatever has no record yet stays as it
 /// was, so compare the result with `unwritten`. Moves that were not written
 /// although they changed come back by name. They can be too small to notice in
-/// a comparison that allows for rounding. The last value says that the tracks
-/// could not get their order, and have the one of the original.
+/// a comparison that allows for rounding. The last value says why the tracks
+/// could not get their order, if so. They have the one of the original then.
 pub(super) fn rewrite(
     raw: &[u8],
     doc: &document::Document,
@@ -326,7 +326,7 @@ pub(super) fn rewrite(
     before: &Session,
     (now, order): (&Session, &Order),
     shelf: &Shelf,
-) -> Result<(Vec<u8>, Vec<Lost>, bool)> {
+) -> Result<(Vec<u8>, Vec<Lost>, Option<Stuck>)> {
     let mut refused = Vec::new();
     let mut tree = Document::read(raw)?;
     tree.most = shelf.most;
@@ -385,19 +385,27 @@ pub(super) fn rewrite(
             .map(|(media, what)| Lost::file(media, what)),
     );
     markers::write(&mut tree, clock, before, now);
-    let mut bytes = tree.write()?;
-    let shorter = remove::tracks(&bytes, doc, homes, now)?;
-    let (doc, homes) = match &shorter {
-        Some((_, doc, homes)) => (doc, homes),
-        None => (doc, homes),
-    };
-    if let Some((shorter, _, _)) = &shorter {
-        bytes.clone_from(shorter);
-    }
+    let full = tree.write()?;
+    let shorter = remove::tracks(&full, doc, homes, now)?;
     // Tracks that cannot move stay, and the comparison afterwards says so.
-    let moved = order::arrange(&bytes, doc, homes, order);
-    let stuck = moved.is_err();
-    Ok((moved.ok().flatten().unwrap_or(bytes), refused, stuck))
+    let moved = match &shorter {
+        Some((bytes, doc, homes)) => order::arrange(bytes, Some(&full), doc, homes, order),
+        None => order::arrange(&full, None, doc, homes, order),
+    };
+    let bytes = shorter.map_or(full, |s| s.0);
+    Ok(match moved {
+        Ok(Arranged::New(bytes)) => (bytes, refused, None),
+        Ok(Arranged::Already) => (bytes, refused, None),
+        Ok(Arranged::Held) => (bytes, refused, Some(Stuck::Held)),
+        Err(_) => (bytes, refused, Some(Stuck::Other)),
+    })
+}
+/// Why tracks could not get their order.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Stuck {
+    /// A row that may be a name for its track.
+    Held,
+    Other,
 }
 /// The document after one attempt.
 struct Round {
@@ -994,6 +1002,7 @@ pub(super) fn why_tracks_stay(
     homes: &Homes,
     now: &Session,
     lost: &[Lost],
+    stuck: Option<Stuck>,
 ) -> Option<String> {
     let stay = |l: &Lost| l.what == "removed track" || *l == Lost::from("Track order");
     if !lost.iter().any(stay) {
@@ -1019,13 +1028,12 @@ pub(super) fn why_tracks_stay(
         return Some(format!("{all} {what}"));
     }
     let gone = super::remove::missing(doc, homes, now).ok()?;
-    let strips = doc.mixer.as_ref().ok()?.as_ref()?.strips.len();
-    let Ok(held) = order::held_rows(&c, strips) else {
+    let Ok(held) = order::held_rows(&c) else {
         return Some(format!("{all} its tracks have an unknown layout"));
     };
     let last = held.last().copied();
-    let order = lost.contains(&Lost::from("Track order"));
-    if last.is_some_and(|last| order || gone.iter().any(|n| *n <= last)) {
+    let order = lost.contains(&Lost::from("Track order")) && stuck == Some(Stuck::Held);
+    if order || last.is_some_and(|last| gone.iter().any(|n| *n <= last)) {
         let why = "Some tracks have to keep their place in this Pro Tools file, because it may \
                    name them by their number";
         return Some(why.into());
