@@ -136,6 +136,7 @@ pub(super) enum Part {
     Tools,
     Modes,
     Grid,
+    Quantize,
     Cursor,
     Selection,
 }
@@ -152,6 +153,11 @@ pub(super) const GROUPS: &[arrange::Group<Part>] = &[
     group(Part::Tools, "tools", None),
     group(Part::Modes, "modes", None),
     group(Part::Grid, "grid", None),
+    group(
+        Part::Quantize,
+        "quantize",
+        Some(("Quantize Controls", false)),
+    ),
     group(Part::Cursor, "cursor", None),
     group(
         Part::Selection,
@@ -171,6 +177,7 @@ pub(super) fn places(layout: &Layout, wide: f32, expanded: bool) -> arrange::Pla
         Part::Tools => 286.,
         Part::Modes => 117.,
         Part::Grid => 165.,
+        Part::Quantize => quantize_bar::LONG,
         Part::Cursor => 156.,
         Part::Selection => 258.,
     };
@@ -409,7 +416,7 @@ impl Studio {
         }
     }
     /// The MIDI Operations window belongs to the Edit window.
-    fn operations(&mut self, ctx: &egui::Context, page: Option<midi_ops::Page>) {
+    pub(super) fn operations(&mut self, ctx: &egui::Context, page: Option<midi_ops::Page>) {
         self.open_midi_ops(page);
         let root = egui::ViewportId::ROOT;
         ctx.send_viewport_cmd_to(root, egui::ViewportCommand::Focus);
@@ -507,7 +514,7 @@ impl Studio {
             if free {
                 self.midi_editor_keys(ctx, ed);
             } else {
-                *space |= ctx.input(live::space);
+                *space |= ctx.input(|i| i.key_pressed(egui::Key::Space));
             }
             !ctx.input(|i| i.viewport().close_requested())
         })
@@ -564,7 +571,7 @@ impl Studio {
         }
         let action = ctx.input(|i| {
             let (command, shift) = (i.modifiers.command, i.modifiers.shift);
-            if live::space(i) {
+            if i.key_pressed(Key::Space) {
                 Some(Action::Play)
             } else if command && i.key_pressed(Key::Z) {
                 Some(Action::Undo(shift))
@@ -1602,6 +1609,7 @@ impl Studio {
                 Part::Tools => self.midi_tools(ui, o, ed),
                 Part::Modes => midi_modes(ui, o, ed),
                 Part::Grid => midi_grid(ui, o, ed),
+                Part::Quantize => self.midi_quantize(ui, o),
                 Part::Cursor => self.midi_cursor(ui, o, ed),
                 Part::Selection => self.midi_selection(ui, o, ed),
             }
@@ -2063,12 +2071,9 @@ fn midi_grid(ui: &mut egui::Ui, o: egui::Pos2, ed: &mut Editor) {
         ed.lines = !ed.lines;
     }
     let place = at(o, 13., 54., 14., 100.);
-    icons::mark(
-        ui,
-        place.with_max_x(place.left() + 14.),
-        ed.grid.art(),
-        NUMBER,
-    );
+    if let Some(art) = ed.grid.art() {
+        icons::mark(ui, place.with_max_x(place.left() + 14.), art, NUMBER);
+    }
     let words = place.with_min_x(place.left() + 20.);
     let press = popup(ui, words, "Grid value", "Grid value", &ed.grid.name());
     egui::Popup::menu(&press)
@@ -2078,8 +2083,8 @@ fn midi_grid(ui: &mut egui::Ui, o: egui::Pos2, ed: &mut Editor) {
 /// Both return whether the arrangement was changed.
 fn display_menu(ui: &mut egui::Ui, ed: &mut Editor, layout: &mut Layout) -> bool {
     let mut soon = false;
-    ui.add_enabled(false, egui::Checkbox::new(&mut soon, "Quantize Controls"));
-    let changed = layout.choice(ui, Part::Selection);
+    let mut changed = layout.choice(ui, Part::Quantize);
+    changed |= layout.choice(ui, Part::Selection);
     ui.checkbox(&mut ed.expanded, "Expanded Edit Tools");
     for name in ["Expanded Grid/Nudge Display", "MIDI Input Display"] {
         ui.add_enabled(false, egui::Checkbox::new(&mut soon, name));

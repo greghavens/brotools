@@ -46,7 +46,9 @@ mod plugins;
 mod preflight;
 mod presets;
 mod protools;
+mod quantize_bar;
 mod recovery;
+mod riding;
 mod roll;
 mod rolls;
 mod routes;
@@ -94,6 +96,15 @@ const PALETTE: [C; 6] = [
     C::from_rgb(155, 217, 248),
 ];
 
+/// The look and the key rules of every window.
+fn prepare(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+    style.visuals = egui::Visuals::dark();
+    skin::dress(&mut style);
+    ctx.set_style(style);
+    tools::menus_first(ctx);
+    window::space_once(ctx);
+}
 pub fn launch(path: Option<PathBuf>) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -106,11 +117,7 @@ pub fn launch(path: Option<PathBuf>) -> Result<()> {
         "Bro Tools",
         options,
         Box::new(move |cc| {
-            let mut style = (*cc.egui_ctx.style()).clone();
-            style.visuals = egui::Visuals::dark();
-            skin::dress(&mut style);
-            cc.egui_ctx.set_style(style);
-            tools::menus_first(&cc.egui_ctx);
+            prepare(&cc.egui_ctx);
             let mut studio = Studio::default();
             studio.surfaces.load(&cc.egui_ctx);
             let surfaces = &studio.surfaces;
@@ -265,6 +272,7 @@ struct Studio {
     /// Loop and device the open stream was prepared for.
     prepared: Prepared,
     ears: hear::Ears,
+    riding: riding::Riding,
     retiring: Option<(Playback, Instant)>,
     transport_status: String,
     playback_warning: String,
@@ -576,7 +584,22 @@ fn pan_dials(ui: &mut egui::Ui, pan: &mut brotools_engine::Pan, moving: bool) {
 }
 
 impl Studio {
+    /// What was set in the mixer is one edit. What is being written goes into
+    /// the session, and becomes one ahead of the next edit.
     fn commit_pending_mix(&mut self) {
+        // The stream can be further than the window has seen.
+        self.follow_ride();
+        self.settle_mix();
+    }
+    /// No control is held any more. A move that waits for the first block may
+    /// still become part of the edit.
+    fn rest_mix(&mut self) {
+        if !self.riding.is_early() {
+            self.settle_mix();
+        }
+    }
+    fn settle_mix(&mut self) {
+        self.riding.settle();
         if let Some(before) = self.mix_before.take()
             && Some(&before) != self.doc.as_ref()
         {
@@ -594,7 +617,7 @@ impl Studio {
         })
     }
     fn dirty(&self) -> bool {
-        self.doc != self.saved
+        self.doc != self.saved || self.riding.waits()
     }
     /// Choose the track that commands and pasted audio go to.
     fn pick(&mut self, track: usize) {
@@ -622,39 +645,18 @@ impl Studio {
     fn mix(&mut self) {
         // A group or a solo changes on all tracks with one block.
         let together = self.ears.change();
-        let current = self.set_faders();
+        self.hold_strips();
+        self.ears.retry();
+        if let Some(doc) = &self.doc {
+            self.ears.level(&self.riding.staged(doc), &self.solo);
+        }
+        let current = self.set_strips();
         drop(together);
         if !current && self.tape.live.is_none() {
             // The strip was built for another kind of pan, or as a silent take.
             // Prepare again on the next play.
             self.end_playback("Stopped to change the mix");
         }
-    }
-    /// The part of `mix` that belongs to one block. Returns whether playback
-    /// can still follow.
-    fn set_faders(&mut self) -> bool {
-        self.hold_strips();
-        self.ears.retry();
-        if let Some(doc) = &self.doc {
-            self.ears.level(doc, &self.solo);
-        }
-        let mut current = true;
-        if let (Some(play), Some(doc)) = (&self.playback, &self.doc) {
-            match groups::levels(doc, &self.solo) {
-                Ok(levels) => {
-                    let mut levels = levels;
-                    for (i, level) in levels.iter_mut().enumerate() {
-                        level.mute |= self.silent(i, &doc.tracks[i]);
-                        current &= play.mixer.set(i, level);
-                    }
-                    if let Some((mixer, _)) = &play.count {
-                        self.counted.level(&levels, mixer);
-                    }
-                }
-                Err(_) => current = false,
-            }
-        }
-        current
     }
     /// A running take cannot stop to prepare a track again, so such a change is
     /// taken back. The buttons then show what is heard.
@@ -765,6 +767,7 @@ impl Studio {
         }
         let steady = std::mem::take(&mut self.editing.steady);
         let carry = std::mem::take(&mut self.editing.carry);
+        let replaces = std::mem::take(&mut self.editing.replaces) || self.path != path;
         // An edit that leaves the clips alone leaves those of the last trim too.
         let alike = |old: &Session| {
             let clips = |d: &Session| d.tracks.iter().map(|t| t.clips.len()).collect::<Vec<_>>();
@@ -774,16 +777,19 @@ impl Studio {
         if self.path != path || !self.doc.as_ref().is_some_and(alike) {
             self.editing.trims = None;
         }
-        self.commit_pending_mix();
+        self.settle_mix();
         // Two tracks that differ only in color can have changed places.
         let still = |old: &Session| {
             let places = doc.places_since(old).into_iter().flatten().enumerate();
             old.recolored(&doc)
                 && places.filter(|(i, p)| *p == Some(*i)).count() == doc.tracks.len()
         };
-        if self.path == path && self.doc.as_ref().is_some_and(still) {
+        if !replaces && self.doc.as_ref().is_some_and(still) {
             // Nothing that is playing or selected has changed.
             // Going through several steps can still have moved the windows.
+            if let Some(old) = &self.doc {
+                self.riding.follow(&solo::Solo::places(old, &doc));
+            }
             if let Some(old) = self.doc.as_ref().filter(|_| self.rack.plan.is_some()) {
                 self.rack.follow(&solo::Solo::places(old, &doc), old, &doc);
             }
@@ -795,6 +801,12 @@ impl Studio {
         let end = plan.end();
         let score = plan.into_score();
         let peaks = waves::load(&doc, &path, &pool)?;
+        let carry = carry && !self.paused && self.playback.is_some();
+        // Nothing can fail from here on.
+        match replaces {
+            true => self.riding.forget(),
+            false => self.carry_rides(&mut doc, carry),
+        }
         let names = |d: &Session| d.tracks.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
         let same = self.path == path && self.doc.as_ref().map(names) == Some(names(&doc));
         if !same {
@@ -839,6 +851,7 @@ impl Studio {
                 let places = solo::Solo::places(old, &doc);
                 self.arm.follow(&places, &doc);
                 self.surfaces.follow(&places, doc.tracks.len());
+                self.riding.follow(&places);
                 self.counted.follow(&self.rack.follow(&places, old, &doc));
                 // A session that was read again still has the same tracks.
                 for (old, place) in old.tracks.iter().zip(places.iter().copied()) {
@@ -850,6 +863,7 @@ impl Studio {
             }
             _ => {
                 self.solo.reset();
+                self.riding.forget();
                 self.arm.reset();
                 self.tape.ready = false;
                 self.rack.clear();
@@ -865,7 +879,6 @@ impl Studio {
         self.path = path;
         self.end = end;
         self.cycle.resize(end);
-        let carry = carry && !self.paused && self.playback.is_some();
         self.doc = Some(doc.clone());
         // The old one plays on meanwhile.
         let next = carry.then(|| self.successor(&doc));
@@ -903,6 +916,7 @@ impl Studio {
                 Err(e) => {
                     self.cursor = old.ctrl.reached().min(end);
                     self.playback = Some(old);
+                    self.give_up();
                     self.end_playback("Stopped");
                     // The edit itself is done.
                     self.playback_warning = format!("Playback stopped: {e}");
@@ -927,9 +941,19 @@ impl Studio {
     }
     /// Play this after a count-off, or have it go on from the last one. It
     /// neither records nor punches.
-    fn roll(&mut self, p: Player, last: Option<&mut Playback>, count: stage::Count) -> Result<()> {
-        let playback = self.start_after(p, last, count)?;
+    fn roll(
+        &mut self,
+        mut p: Player,
+        last: Option<&mut Playback>,
+        count: stage::Count,
+    ) -> Result<()> {
+        let goes_on = last.is_some();
+        let playback = self
+            .arm_rides(&mut p, goes_on)
+            .and_then(|()| self.start_after(p, last, count));
+        let playback = playback.inspect_err(|_| self.disarm_rides())?;
         let counting = playback.ctrl.waits.load(Relaxed) > 0;
+        self.riding.begin(&playback, goes_on);
         self.playback = Some(playback);
         self.paused = false;
         self.aside = false;
@@ -974,7 +998,20 @@ impl Studio {
         if matches!(a, Action::Record) || self.tape.ready && matches!(a, Action::Play) && idle {
             return self.record();
         }
-        self.commit_pending_mix();
+        let jumps = matches!(a, Action::Seek(_)) && self.playback.is_some();
+        if jumps && !self.ears.room_for(4) {
+            // The end of a pass and what is written from there on could not go
+            // along, so all stays as it is.
+            return Err("the device has stopped answering".into());
+        }
+        if matches!(a, Action::Play | Action::Stop | Action::Seek(_)) {
+            self.end_pass();
+            // The stream is where the pass has ended until it hears of this.
+            self.write_rides();
+            self.settle_mix();
+        } else {
+            self.commit_pending_mix();
+        }
         match a {
             Action::DuplicateTake(i) | Action::ChooseTake(i) | Action::CompTake(i) => {
                 let before = self.doc.clone().ok_or("open a session")?;
@@ -1013,6 +1050,8 @@ impl Studio {
                 if wav || (self.doc.is_some() && brotools_session_import::is_aiff(&p)) {
                     return self.run(Action::Import(vec![p], false));
                 }
+                // What the window has not seen yet counts too.
+                self.follow_ride();
                 if self.dirty() {
                     return Err("save changes before opening another project".into());
                 }
@@ -1032,14 +1071,17 @@ impl Studio {
                     unsaved = !opened.saved && original.is_none();
                     note = opened.note;
                     left_out = opened.left_out;
+                    self.editing.replaces = true;
                     self.take_up(opened.session, opened.project, MediaPool::default())?;
                 } else if snapshot {
                     let found = protools::recovered(&p, Session::load(&p)?);
                     (original, note) = (found.original, found.note);
+                    self.editing.replaces = true;
                     self.take_up(found.session, found.project, MediaPool::default())?;
                 } else {
                     let doc = Session::load(&p)?;
                     original = None;
+                    self.editing.replaces = true;
                     self.take_up(doc, p.clone(), MediaPool::default())?;
                 }
                 self.give_up_wait();
@@ -1220,6 +1262,7 @@ impl Studio {
                     }
                     if !self.paused {
                         play.ctrl.command.store(PAUSE, SeqCst);
+                        self.end_pass();
                         self.paused = true;
                         self.settle_point();
                         self.transport_status = "Paused".into();
@@ -1228,10 +1271,12 @@ impl Studio {
                     // A count-off comes before every start.
                     let counts = self.count.on && !self.count.recording;
                     resumed = self.prepared == self.setup();
-                    if !counts && resumed {
+                    // Tracks in write mode need a stream made for that.
+                    if !counts && resumed && !self.writes_next() {
                         // Auditions end where the transport begins.
                         let ctrl = play.ctrl.clone();
                         self.quiet_auditions();
+                        self.resume_rides();
                         ctrl.command.store(PLAY, SeqCst);
                         self.paused = false;
                         self.scrolling.watch(true);
@@ -1301,11 +1346,15 @@ impl Studio {
                     self.end_playback("Paused");
                 }
                 if let Some(p) = &self.playback {
+                    // What is written there is heard from its first frame on.
+                    let _together = self.ears.change();
                     p.ctrl.seek(self.cursor);
+                    self.ready_writes();
                 }
                 self.settle_point();
             }
             Action::Undo(redo) => {
+                self.break_rides();
                 let done = self.history.done();
                 let to = if redo {
                     Some(done + 1)
@@ -1316,7 +1365,10 @@ impl Studio {
                     self.travel(to)?;
                 }
             }
-            Action::Recall(done) => self.travel(done)?,
+            Action::Recall(done) => {
+                self.break_rides();
+                self.travel(done)?;
+            }
             Action::Command(command) => {
                 let bar = match command {
                     edits::Command::Meter(bar, ..) => Some(bar),
@@ -1603,6 +1655,7 @@ impl Studio {
     fn player(&mut self, doc: &Session) -> Result<Player> {
         let doc = &*self.click.apply(doc);
         let mut player = doc.metered(&self.path, &mut self.pool)?;
+        self.riding.fresh(&*doc.heard()?);
         self.add_keys(doc, &mut player);
         self.meters.clear();
         let m = player.mixer();
@@ -1624,10 +1677,8 @@ impl Studio {
         self.click.records = false;
         let mut player = self.player(&doc)?;
         player.seek(self.cursor);
-        self.playback = Some(self.start(player, None)?);
+        self.roll(player, None, Default::default())?;
         self.scrolling.watch(true);
-        self.transport_status = "Playing".into();
-        self.playback_warning.clear();
         Ok(())
     }
     fn end_playback(&mut self, reason: &str) {
@@ -1635,6 +1686,7 @@ impl Studio {
             // The stream has to stay until the take is finished.
             return live.stop();
         }
+        let held = self.finish_pass();
         self.paused = false;
         self.aside = false;
         if let Some(part) = self.part.take() {
@@ -1649,6 +1701,10 @@ impl Studio {
             self.transport_status = reason.into();
             self.settle_point();
         }
+        if held {
+            // Inputs go back to their own levels.
+            self.mix();
+        }
     }
     fn poll_playback(&mut self, ctx: &egui::Context) {
         let strips = self.doc.as_ref().map_or(0, |d| d.tracks.len());
@@ -1660,6 +1716,13 @@ impl Studio {
         self.hear_load();
         if let Some(p) = &self.playback {
             self.cursor = p.ctrl.cursor();
+            // It can be over already, and all of it counts.
+            self.ride();
+        } else {
+            // They may have waited for a dialog.
+            self.end_step();
+        }
+        if let Some(p) = &self.playback {
             if p.failed() {
                 self.end_playback("Output stream error");
             } else if p.ctrl.done.load(Relaxed) {
@@ -1845,7 +1908,7 @@ impl Studio {
                 use egui::Key;
                 let with = |key| window::struck(i, key).filter(|m| m.command);
                 let without = |key| window::struck(i, key).filter(|m| !m.command);
-                if live::space(i) {
+                if i.key_pressed(Key::Space) {
                     Some(Action::Play)
                 } else if i.key_pressed(Key::Home) {
                     Some(Action::Stop)
@@ -2514,7 +2577,7 @@ impl Studio {
                 };
                 let ask = ui
                     .push_id(("track", i), |ui| {
-                        tracks::header(ui, header, &groups::shown(doc, i), &look)
+                        tracks::header(ui, header, &self.riding.shown(doc, i, self.cursor), &look)
                     })
                     .inner;
                 // The lower edge of the header changes the height.
@@ -2958,8 +3021,9 @@ impl Studio {
             self.answer(i, ask);
         }
         if !ui.input(|i| i.pointer.primary_down()) && !self.holding() {
-            self.commit_pending_mix();
+            self.rest_mix();
         }
+        self.release_faders(ui.ctx());
         if let Some(a) = action {
             self.action(a);
         }
@@ -3122,7 +3186,10 @@ impl eframe::App for Studio {
             let (position, pass_number) = take.pass_position();
             self.cursor = position;
             self.peak = (self.peak * 0.91).max(take.peak());
-            let mut stop = closing || take.failed() || take.reached_out() || ctx.input(live::space);
+            let mut stop = closing
+                || take.failed()
+                || take.reached_out()
+                || ctx.input(|i| i.key_pressed(egui::Key::Space));
             egui::CentralPanel::default().show(ctx, |ui| {
                 ui.add_space(ui.available_height() * 0.28);
                 ui.vertical_centered(|ui| {
@@ -3188,7 +3255,7 @@ impl eframe::App for Studio {
         if !self.confirm_close
             && (self.inspector.is_some() || self.gain_editor.is_some())
             && !ctx.wants_keyboard_input()
-            && ctx.input(live::space)
+            && ctx.input(|i| i.key_pressed(egui::Key::Space))
         {
             self.action(Action::Play);
         }

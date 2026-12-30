@@ -275,6 +275,42 @@ fn a_change_that_runs_into_a_look_waits_for_the_next_block() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_jump_waits_for_the_faders_that_belong_to_it() -> Result<()> {
+    let mut desks = Vec::new();
+    for _ in 0..2 {
+        let mut desk = Desk::new(4, 0, 64, &[listen(Inputs::Mono(3), 1.)])?;
+        desk.constant = Some(0.);
+        let (_, player) = backing(desk.dir.path(), 48000, 40000)?;
+        let playing = desk.out.play(player, None)?;
+        desk.steps(20);
+        desks.push((desk, playing));
+    }
+    let [(desk, playing), (twin, other)] = &mut desks[..] else {
+        unreachable!()
+    };
+    let files = ["Backing.brotools", "Backing.wav"].map(|f| desk.dir.path().join(f));
+    let mut quiet = Session::stems(&files[0], &files[1..])?.tracks.remove(0);
+    quiet.gain = 0.25;
+    let at = playing.ctrl.cursor();
+    // The block has read its faders, and has not looked for commands yet.
+    let (line, mixer) = (desk.out.line.clone(), playing.mixer.clone());
+    let (ctrl, track) = (playing.ctrl.clone(), quiet.clone());
+    desk.stage.after = Some(Box::new(move || {
+        let _together = Change::new(line);
+        ctrl.seek(30_000);
+        assert!(mixer.set(0, &track));
+    }));
+    assert_eq!(desk.step(), twin.step());
+    assert!(desk.stage.after.is_none());
+    assert_eq!(playing.ctrl.position.load(Relaxed), at + 64);
+    // From here on both are as if it had come between two blocks.
+    assert!(other.mixer.set(0, &quiet));
+    other.ctrl.seek(30_000);
+    assert_eq!(desk.steps(20), twin.steps(20));
+    assert_eq!(playing.ctrl.cursor(), 30_000 + 20 * 64);
+    Ok(())
+}
+#[test]
 fn a_player_runs_into_its_loop_and_ends_where_told() -> Result<()> {
     let dir = tempfile::tempdir()?;
     // With a graph and without.
@@ -1060,6 +1096,148 @@ fn a_count_off_leaves_keys_and_live_buses_in_step() -> Result<()> {
     assert!(plain.iter().any(|x| *x < 0.4), "the key does nothing");
     let off = plain.iter().zip(&late).map(|(a, b)| (a - b).abs());
     assert!(off.fold(0., f32::max) < 1e-4);
+    Ok(())
+}
+#[test]
+fn a_change_within_another_ends_with_that() -> Result<()> {
+    let desk = Desk::new(4, 0, 64, &[listen(Inputs::Mono(3), 1.)])?;
+    let before = desk.out.changes();
+    let whole = desk.out.change();
+    for _ in 0..2 {
+        drop(desk.out.change());
+        // Blocks still keep to what they had.
+        assert_eq!(desk.out.changes(), before + 1);
+    }
+    drop(whole);
+    assert_eq!(desk.out.changes(), before + 2);
+    Ok(())
+}
+/// A player of a session that is all ones.
+fn steady(dir: &Path) -> Result<Player> {
+    let [path, wav] = ["Steady.brotools", "Steady.wav"].map(|f| dir.join(f));
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 48_000,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut file = hound::WavWriter::create(&wav, spec)?;
+    (0..48_000).try_for_each(|_| file.write_sample(1f32))?;
+    file.finalize()?;
+    let doc = Session::stems(&path, &[wav])?;
+    doc.metered(&path, &mut MediaPool::default())
+}
+fn flat(gain: f32) -> brotools_engine::Curves {
+    let point = brotools_engine::GainPoint {
+        frame: 0,
+        gain,
+        step: false,
+    };
+    brotools_engine::Curves::new(vec![vec![point].into()])
+}
+/// The curves of the last one must not cost one before it its own.
+#[test]
+fn players_that_follow_each_other_keep_their_own_curves() -> Result<()> {
+    let mut desk = Desk::new(4, 0, 64, &[listen(Inputs::Mono(3), 1.)])?;
+    desk.constant = Some(0.);
+    let mut a = desk.out.play(steady(desk.dir.path())?, None)?;
+    let full = desk.steps(40)[1];
+    let change = desk.out.change();
+    let mut b = desk.out.follow(steady(desk.dir.path())?, &mut a)?;
+    desk.out.turn(&b, flat(0.2))?;
+    let c = desk.out.follow(steady(desk.dir.path())?, &mut b)?;
+    desk.out.turn(&c, flat(0.6))?;
+    drop(change);
+    let heard = desk.steps(100);
+    let lowest = heard.chunks(4).map(|f| f[1]).fold(full, f32::min) / full;
+    assert!((lowest - 0.2).abs() < 0.01, "{lowest}");
+    let last = heard[heard.len() - 3] / full;
+    assert!((last - 0.6).abs() < 0.01, "{last}");
+    Ok(())
+}
+#[test]
+fn curves_wait_until_the_last_ones_have_faded() -> Result<()> {
+    let mut desk = Desk::new(4, 0, 64, &[listen(Inputs::Mono(3), 1.)])?;
+    desk.constant = Some(0.);
+    let player = steady(desk.dir.path())?;
+    let playing = desk.out.play(player, None)?;
+    let mut last = desk.steps(40)[1];
+    // The second and the third come within the fade of the one before.
+    for (gain, blocks) in [(0.2, 1), (0.8, 1), (0.4, 20)] {
+        desk.out.turn(&playing, flat(gain))?;
+        for f in desk.steps(blocks).as_chunks::<4>().0 {
+            assert!((f[1] - last).abs() < 0.02, "from {last} to {}", f[1]);
+            last = f[1];
+        }
+    }
+    assert!((last - 0.4).abs() < 1e-4, "{last}");
+    Ok(())
+}
+/// The curves that a jump has replaced must not be taken for new ones.
+#[test]
+fn a_jump_in_a_fade_keeps_the_curves_it_took_along() -> Result<()> {
+    let mut desk = Desk::new(4, 0, 64, &[listen(Inputs::Mono(3), 1.)])?;
+    desk.constant = Some(0.);
+    let playing = desk.out.play(steady(desk.dir.path())?, None)?;
+    let full = desk.steps(40)[1];
+    desk.out.turn(&playing, flat(0.2))?;
+    desk.step();
+    {
+        let _together = desk.out.change();
+        desk.out.turn(&playing, flat(0.8))?;
+        playing.ctrl.seek(1_000);
+    }
+    let heard = desk.steps(40);
+    let last = heard[heard.len() - 3] / full;
+    assert!((last - 0.8).abs() < 0.01, "{last}");
+    Ok(())
+}
+/// What is heard of the first strip.
+fn taken(play: &Playback) -> [u64; 3] {
+    let mut out = [0; 3];
+    let now = play
+        .ctrl
+        .moment_with(&mut |side| out = play.mixer.taken(0, side)[0]);
+    assert!(now.is_some());
+    out
+}
+#[test]
+fn a_jump_takes_along_what_waits_for_a_fade() -> Result<()> {
+    let mut desk = Desk::new(4, 0, 64, &[listen(Inputs::Mono(3), 1.)])?;
+    desk.constant = Some(0.);
+    let (_, player) = backing(desk.dir.path(), 48000, 40000)?;
+    let playing = desk.out.play(player, None)?;
+    desk.steps(20);
+    // The second one comes while the first still fades in, but the jump leaves
+    // nothing of that. The last one waits for the third.
+    let jump = Some(30_000);
+    for (gain, mark, jump) in [
+        (0.2, 1, None),
+        (0.8, 2, jump),
+        (0.4, 3, None),
+        (0.6, 4, None),
+    ] {
+        let at = playing.ctrl.cursor();
+        {
+            let _together = desk.out.change();
+            desk.out.turn(&playing, flat(gain))?;
+            playing.mixer.mark(0, mark);
+            if let Some(to) = jump {
+                playing.ctrl.seek(to);
+            }
+        }
+        desk.step();
+        let first = [mark, jump.unwrap_or(at), 0];
+        assert_eq!(taken(&playing) == first, mark < 4, "{mark}");
+    }
+    desk.steps(8);
+    let [mark, at, _] = taken(&playing);
+    assert_eq!(mark, 4);
+    assert!(at > 30_128, "{at}");
+    // What is heard already is told of again wherever playback goes.
+    playing.ctrl.seek(10_000);
+    desk.step();
+    assert_eq!(taken(&playing), [4, 10_000, 0]);
     Ok(())
 }
 #[test]

@@ -648,21 +648,6 @@ pub(super) fn record_key(i: &mut egui::InputState) -> bool {
 pub(super) fn play_key(i: &mut egui::InputState) -> bool {
     went_down(i, egui::Modifiers::NONE, egui::Key::Space)
 }
-/// The same without taking it from others. A Space that is held down to stop
-/// something does not start it again.
-pub(super) fn space(i: &egui::InputState) -> bool {
-    i.events.iter().any(|event| {
-        matches!(
-            event,
-            egui::Event::Key {
-                key: egui::Key::Space,
-                pressed: true,
-                repeat: false,
-                ..
-            }
-        )
-    })
-}
 /// Consumes the key. One that is held down repeats itself, and counts once.
 fn went_down(i: &mut egui::InputState, held: egui::Modifiers, own: egui::Key) -> bool {
     let mut down = false;
@@ -723,7 +708,7 @@ impl Studio {
     fn trade(&mut self) {
         let _together = self.ears.change();
         // A take cannot stop for what does not fit.
-        self.set_faders();
+        self.set_strips();
         self.open_inputs();
     }
     /// The armed tracks, each with the other side of its pair.

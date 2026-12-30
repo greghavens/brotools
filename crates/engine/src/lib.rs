@@ -7,7 +7,7 @@ mod assets;
 pub mod audiosuite;
 pub use assets::{file_sha256, sha256};
 mod automation;
-pub use automation::{GainPoint, PanPoint};
+pub use automation::{Curves, GainPoint, PanPoint, Points};
 mod clips;
 pub use clips::{ClipProps, Clips, Lock, Locked, MAX_CLIP_GAIN};
 mod commit;
@@ -89,10 +89,12 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+mod writing;
 pub use wav::{
     Broadcast, Container, HEAD, WavBatch, WavInspection, WavTake, broadcast, day, holds_aiff,
     inspect as inspect_wav, open as open_audio, stamp, time_reference,
 };
+pub use writing::{Automated, AutomationMode, Ride, Still, Volume, level_at, write};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Frame = [f32; 2];
@@ -543,6 +545,9 @@ impl Session {
             rest: 0,
             fresh: false,
             seen: None,
+            fades: vec![Default::default(); self.tracks.len()],
+            clock: 0,
+            turns: 0,
             ahead: false,
             until: None,
         })
@@ -587,6 +592,15 @@ impl Session {
             }
             if !automation::valid(&t.gain_points, automation::MAX_GAIN) {
                 return Err(format!("invalid gain automation in {}", t.name).into());
+            }
+            let still = |s: &Send| s.still.is_none_or(|own| own.valid(s.pan));
+            let own = t.props.automation.still;
+            let off = t.props.automation.mode == AutomationMode::Off;
+            if off != own.is_some()
+                || !own.is_none_or(|own| own.valid(t.pan))
+                || !sends.iter().all(still)
+            {
+                return Err(format!("invalid controls without automation in {}", t.name).into());
             }
             for clip in &t.clips {
                 validate_region(t, clip, u64::MAX)?;
@@ -742,7 +756,7 @@ struct Region {
 pub struct Player {
     graph: Option<routing::Graph>,
     controls: plugins::Controls,
-    monitor: Option<Vec<[automation::Trim; 4]>>,
+    monitor: Option<Vec<automation::Trims>>,
     repeat: Option<std::ops::Range<u64>>,
     curves: Vec<Arc<[GainPoint]>>,
     score: midi::Score,
@@ -772,15 +786,28 @@ pub struct Player {
     fresh: bool,
     /// The faders, if its owner tells when to read them.
     seen: Option<Box<Seen>>,
+    /// The curves it had before, for each strip.
+    fades: Vec<automation::Fade>,
+    /// Frames rendered while it played, for those.
+    clock: u64,
+    /// How often the loop has come round.
+    turns: u64,
     /// It runs into the loop from before it.
     ahead: bool,
     /// The end was moved here, away from that of the session.
     until: Option<u64>,
 }
+/// So many marks of a strip are remembered. Whoever sets a new one looks first,
+/// so no more than two are ever new.
+pub const HEARD: usize = 4;
 /// All faders as they were at one moment, and as they are being read.
 struct Seen {
-    now: Vec<[Frame; 4]>,
-    next: Vec<[Frame; 4]>,
+    now: Vec<automation::Levels>,
+    next: Vec<automation::Levels>,
+    /// The marks that came with each.
+    marks: Vec<[u64; 2]>,
+    /// The last ones that were heard, and the frame and turn since when.
+    told: Vec<[[u64; 3]; HEARD]>,
 }
 impl Player {
     /// From here on it reads its faders only by `look`, and follows them only
@@ -792,24 +819,139 @@ impl Player {
         let now = (0..self.curves.len()).map(|i| self.mixer.read(i));
         let now = now.collect::<Vec<_>>();
         let next = now.clone();
-        self.seen = Some(Box::new(Seen { now, next }));
+        let marks = (0..now.len()).map(|i| [self.mixer.marked(i); 2]);
+        self.seen = Some(Box::new(Seen {
+            marks: marks.collect(),
+            told: vec![Default::default(); now.len()],
+            now,
+            next,
+        }));
         // The first block starts right there.
         self.fresh = true;
     }
+    /// Makes room to change over to other curves, which `turn_over` needs. Call
+    /// on the control thread.
+    pub fn expect_curves(&mut self) -> Result<()> {
+        if let Some(keys) = &mut self.keys {
+            keys.expect_curves()?;
+        }
+        match self.graph.as_mut().filter(|g| g.processed) {
+            Some(graph) => graph.expect_curves(),
+            None => Ok(()),
+        }
+    }
     /// Reads all faders. Safe to call while the device plays.
     pub fn look(&mut self) {
-        let next = self.seen.iter_mut().flat_map(|s| &mut s.next);
-        for (i, next) in next.enumerate() {
+        let seen = self.seen.iter_mut();
+        let next = seen.flat_map(|s| s.next.iter_mut().zip(&mut s.marks));
+        for (i, (next, marks)) in next.enumerate() {
             *next = self.mixer.read(i);
+            marks[1] = self.mixer.marked(i);
         }
     }
     /// What was read last counts from the next block on. Without this, all
     /// stays as it was.
     pub fn accept(&mut self) {
         if let Some(seen) = &mut self.seen {
-            let Seen { now, next } = &mut **seen;
-            std::mem::swap(now, next);
+            let Seen {
+                now, next, marks, ..
+            } = &mut **seen;
+            now.copy_from_slice(next);
+            marks.iter_mut().for_each(|m| m[0] = m[1]);
         }
+    }
+    /// What `accept` took on since the last call is heard from this frame on, in
+    /// this turn of the loop. If nothing is played by now, it waits for the next
+    /// call. The mixer tells whoever set it, on this side of the two that it has.
+    pub fn tell_taken(&mut self, from: Option<(u64, u64)>, side: usize) {
+        let seen = self.seen.iter_mut();
+        let strips = seen.flat_map(|s| s.marks.iter().zip(&mut s.told));
+        for (i, ([now, _], told)) in strips.enumerate() {
+            if let Some((at, turns)) = from
+                && *now != told[0][0]
+            {
+                told.rotate_right(1);
+                told[0] = [*now, at, turns];
+            }
+            self.mixer.take(i, side, *told);
+        }
+    }
+    /// It goes on elsewhere, so what is heard is told of once more.
+    pub fn tell_again(&mut self) {
+        let told = self.seen.iter_mut().flat_map(|s| &mut s.told);
+        told.for_each(|t| *t = Default::default());
+    }
+    /// The same as `turn_over` and `accept` right ahead of a seek, which leaves
+    /// nothing that could fade. So nothing waits.
+    pub fn cut_over(&mut self, new: &mut Curves) {
+        self.fades.iter_mut().for_each(|f| f.was = None);
+        self.turn_over(new);
+        self.accept();
+    }
+    /// Has all strips play by these curves from the next block on, with the
+    /// faders that are accepted for it. Both change over within one fade. While
+    /// a strip that gets another curve still fades from an older one, none of
+    /// them is taken, so that all that was set together is heard together. Call
+    /// this before every block until it returns true, and accept no faders until
+    /// then. Safe while the device plays.
+    pub fn turn_over(&mut self, new: &mut Curves) -> bool {
+        if new.own.curves.len() != self.curves.len() {
+            return true;
+        }
+        self.settle();
+        let changes = |i: usize| !Arc::ptr_eq(&self.curves[i], &new.own.curves[i]);
+        let mut strips = 0..self.curves.len();
+        if self.playing && strips.any(|i| self.fades[i].was.is_some() && changes(i)) {
+            return false;
+        }
+        for i in 0..self.curves.len() {
+            if !Arc::ptr_eq(&self.curves[i], &new.own.curves[i]) {
+                self.change_curve(i, &mut new.own.curves[i]);
+                if let Some(keys) = &mut self.keys {
+                    // These come through no later than its own.
+                    keys.change_curve(i, &mut new.keys.curves[i]);
+                }
+            }
+        }
+        true
+    }
+    /// Leaves in `new` what is needed no more.
+    fn change_curve(&mut self, i: usize, new: &mut Points) {
+        let heard = self.playing || self.fed;
+        let fade = &mut self.fades[i];
+        std::mem::swap(&mut self.curves[i], new);
+        fade.fresh = true;
+        if fade.was.is_some() {
+            // What fades is older still, and nothing is heard meanwhile.
+            return;
+        }
+        std::mem::swap(&mut fade.curve, new);
+        let trims = self.monitor.as_ref().filter(|_| heard);
+        fade.was = trims.map(|t| [t[i][0].at(0), t[i][1].at(0)]);
+        fade.start = self.clock;
+        if fade.was.is_some()
+            && fade.curve.is_empty()
+            && let Some(graph) = self.graph.as_mut().filter(|g| g.processed)
+        {
+            graph.fill(i);
+        }
+    }
+    fn fade_length(&self) -> usize {
+        (self.rate / 200).max(1) as usize
+    }
+    /// Forgets the curves that have faded.
+    fn settle(&mut self) {
+        let length = self.fade_length();
+        for (i, fade) in self.fades.iter_mut().enumerate() {
+            let late = self.graph.as_ref().map_or(0, |g| g.late[i]);
+            if self.clock - fade.start >= (late + length) as u64 {
+                fade.was = None;
+            }
+        }
+    }
+    /// How often the loop has come round since the player was made.
+    pub fn turns(&self) -> u64 {
+        self.turns
     }
     pub fn into_score(self) -> midi::Score {
         self.score
@@ -841,6 +983,8 @@ impl Player {
     fn silence(&mut self) {
         self.fed = false;
         self.drained = 0;
+        // Nothing is left that could fade.
+        self.fades.iter_mut().for_each(|f| f.was = None);
         if self.monitor.is_some() {
             self.since = 0;
         }
@@ -868,9 +1012,15 @@ impl Player {
                     Some(seen) => seen.now[i],
                     None => self.mixer.read(i),
                 };
+                let turned = std::mem::take(&mut self.fades[i].fresh);
                 if fresh {
                     *trim = levels.map(automation::Trim::fixed);
                     continue;
+                }
+                if turned {
+                    // They fade together with their curve.
+                    trim[0] = automation::Trim::fixed(levels[0]);
+                    trim[1] = automation::Trim::fixed(levels[1]);
                 }
                 for (t, level) in trim.iter_mut().zip(levels) {
                     t.retarget(level, (self.rate / 200).max(1));
@@ -1040,10 +1190,14 @@ impl Player {
         if !aimed {
             self.aim();
         }
+        self.settle();
+        let length = self.fade_length();
+        let fading = |fades: &[automation::Fade]| fades.iter().any(|f| f.was.is_some());
         let mut ramping = self
             .monitor
             .as_ref()
             .is_some_and(|trims| trims.iter().flatten().any(automation::Trim::active));
+        ramping |= fading(&self.fades);
         let processed = self.processed();
         // Nothing may be copied that has to be noted.
         let plain = live.is_empty() && self.tap.is_none();
@@ -1070,6 +1224,7 @@ impl Player {
                 && let Some(range) = &self.repeat
             {
                 self.pos = range.start;
+                self.turns += 1;
                 // A full stateless cycle with stable faders is periodic. Copy
                 // within this block instead of rescheduling very short loops.
                 if plain && !processed && !ramping && from == range.start && offset < out.len() {
@@ -1081,6 +1236,7 @@ impl Player {
                         offset += n;
                     }
                     self.pos += (remaining % count) as u64;
+                    self.turns += (remaining / count) as u64;
                 } else if plain
                     && !processed
                     && ramping
@@ -1100,17 +1256,24 @@ impl Player {
                             range.clone(),
                             advanced,
                             (&self.mixer, self.monitor.as_deref()),
-                            &self.curves,
+                            automation::Moving {
+                                curves: &self.curves,
+                                fades: &self.fades,
+                                now: self.clock + advanced as u64,
+                                length,
+                            },
                             routing::Link::None,
                         );
                         advanced += tile.len();
                     }
                     self.pos += (remaining % count) as u64;
+                    self.turns += (remaining / count) as u64;
                     offset = out.len();
                 }
             }
+            self.clock += advanced as u64;
             if ramping && let Some(trims) = &mut self.monitor {
-                ramping = false;
+                ramping = fading(&self.fades);
                 for trim in trims.iter_mut().flatten() {
                     trim.advance(advanced);
                     ramping |= trim.active();
@@ -1147,6 +1310,7 @@ impl Player {
             for trim in self.monitor.iter_mut().flatten().flatten() {
                 trim.advance(count as usize);
             }
+            self.clock += count;
         }
         if self.drained >= total {
             self.pause();
@@ -1255,6 +1419,7 @@ impl Player {
             }
         }
         let entry = self.entry();
+        let length = self.fade_length();
         if let Some(graph) = &mut self.graph
             && !graph.direct_capture
         {
@@ -1263,7 +1428,12 @@ impl Player {
                 self.pos..next,
                 tile_offset,
                 (&self.mixer, self.monitor.as_deref()),
-                &self.curves,
+                automation::Moving {
+                    curves: &self.curves,
+                    fades: &self.fades,
+                    now: self.clock + tile_offset as u64,
+                    length,
+                },
                 match (&mut self.tap, live.is_empty()) {
                     (Some(tap), _) => routing::Link::Tap(tap, from),
                     (None, true) => routing::Link::None,

@@ -11,6 +11,12 @@ struct Bar {
     wide: f32,
 }
 type Words = Vec<(String, Pos2)>;
+impl Grip {
+    /// Whether a group is being moved.
+    fn moves(&self) -> bool {
+        self.hold.is_some_and(|h| h.moves)
+    }
+}
 impl Bar {
     fn new(wide: f32) -> Self {
         let mut studio = Studio::default();
@@ -47,7 +53,9 @@ impl Bar {
                         studio.toolbar(ui);
                     } else {
                         // The Transport in its own window.
-                        studio.transport(ui, Pos2::ZERO, toolbar::Form::Full);
+                        ui.push_id("window", |ui| {
+                            studio.transport(ui, Pos2::ZERO, toolbar::Form::Full);
+                        });
                     }
                 });
         });
@@ -104,7 +112,7 @@ impl Bar {
         let s = &self.studio;
         let show = [s.show.grid, s.show.tracks, s.show.clips, s.show.inserts];
         format!(
-            "{:?} {:?} {} {:?} {:?} {} {:?} {} {} {show:?} {} {} {} {} {}",
+            "{:?} {:?} {} {:?} {:?} {} {:?} {} {} {show:?} {} {} {} {:?} {} {}",
             s.mode,
             s.tool,
             s.cursor,
@@ -117,6 +125,7 @@ impl Bar {
             s.editing.apart,
             s.view == mix::View::Edit,
             s.units == rulers::Units::default(),
+            (&s.editing.midi_ops.settings, s.editing.midi_ops.open),
             s.playback.is_some(),
             egui::Popup::is_any_open(&self.ctx),
         )
@@ -125,12 +134,20 @@ impl Bar {
 fn ctrl(bar: &mut Bar) {
     bar.mods = Modifiers::COMMAND;
 }
-const PLAIN: [&str; 6] = ["modes", "zoom", "tools", "counters", "grid", "transport"];
+const PLAIN: [&str; 7] = [
+    "modes",
+    "zoom",
+    "tools",
+    "counters",
+    "grid",
+    "quantize",
+    "transport",
+];
 /// Where groups begin by default, and the middle of the zoom buttons' group.
-const LEFT: [f32; 7] = [0., 130., 238., 483., 817., 983., 1309.];
+const LEFT: [f32; 8] = [0., 130., 238., 483., 817., 983., 1149., 1475.];
 const PRESET: Pos2 = pos2(145., 60.);
 const ZOOMER: Pos2 = pos2(263., 29.);
-const REWIND: Pos2 = pos2(1084., 68.);
+const REWIND: Pos2 = pos2(1250., 68.);
 const VELOCITY: Pos2 = pos2(691., 66.);
 
 #[test]
@@ -153,25 +170,34 @@ fn nothing_has_moved_by_default() {
         let new: Vec<_> = places.list.iter().map(|p| p.1).collect();
         assert_eq!(new, old);
     };
-    let bars = Toolbars::default();
+    let mut bars = Toolbars::default();
     let edit = [130., 108., 245., 334., 166., 326.];
+    let with = [130., 108., 245., 334., 166., 166., 326.];
     for room in 0..2600 {
         let room = room as f32;
         // The Edit window is never narrower.
         if room >= 960. {
+            bars.edit.shown[5] = true;
+            let places = bars.edit.places(room, HIGH, toolbar::size);
+            same(places, old(&with, room, HIGH));
+            bars.edit.shown[5] = false;
             let places = bars.edit.places(room, HIGH, toolbar::size);
             same(places, old(&edit, room, HIGH));
         }
     }
     for wide in 520..2600 {
         for (tools, expanded) in [(457., true), (286., false)] {
-            for selection in [false, true] {
+            for (quantize, selection) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
                 let mut layout = Arrangement::new(midi_editor::GROUPS);
-                layout.shown[6] = selection;
-                let midi = [106., 46., tools, 117., 165., 156., 258.];
-                let midi = &midi[..6 + usize::from(selection)];
+                (layout.shown[5], layout.shown[7]) = (quantize, selection);
+                let mut midi = vec![106., 46., tools, 117., 165.];
+                midi.extend(quantize.then_some(324.));
+                midi.push(156.);
+                midi.extend(selection.then_some(258.));
                 let new = midi_editor::places(&layout, wide as f32, expanded);
-                same(new, old(midi, wide as f32 - 44., 37.));
+                same(new, old(&midi, wide as f32 - 44., 37.));
             }
         }
     }
@@ -186,11 +212,27 @@ fn a_group_moves_with_ctrl_and_the_mouse() {
     ctrl(&mut bar);
     // In front of the counters.
     bar.drag(pos2(20., 78.), pos2(LEFT[3] + 20., 40.));
-    let moved = ["zoom", "tools", "modes", "counters", "grid", "transport"];
+    let moved = [
+        "zoom",
+        "tools",
+        "modes",
+        "counters",
+        "grid",
+        "quantize",
+        "transport",
+    ];
     assert_eq!(bar.order(), moved);
     // Behind the last one, also from the empty end of the row.
     bar.drag(pos2(20., 78.), pos2(1800., 40.));
-    let moved = ["tools", "modes", "counters", "grid", "transport", "zoom"];
+    let moved = [
+        "tools",
+        "modes",
+        "counters",
+        "grid",
+        "quantize",
+        "transport",
+        "zoom",
+    ];
     assert_eq!(bar.order(), moved);
     // Let go where it was, it stays.
     bar.drag(pos2(20., 78.), pos2(60., 78.));
@@ -202,7 +244,15 @@ fn a_group_moves_between_rows() {
     ctrl(&mut bar);
     // The second row has the grid and the transport.
     bar.drag(pos2(20., HIGH + 78.), pos2(20., 40.));
-    let moved = ["grid", "modes", "zoom", "tools", "counters", "transport"];
+    let moved = [
+        "grid",
+        "modes",
+        "zoom",
+        "tools",
+        "counters",
+        "quantize",
+        "transport",
+    ];
     assert_eq!(bar.order(), moved);
 }
 #[test]
@@ -261,7 +311,7 @@ fn a_move_works_no_control() {
         let rows = if wide > 1400. { 1 } else { 2 };
         let mut moved = 0;
         for y in (3..HIGH as usize * rows).step_by(9) {
-            for x in (3..LEFT[6].min(wide) as usize).step_by(13) {
+            for x in (3..LEFT[7].min(wide) as usize).step_by(13) {
                 let from = pos2(x as f32, y as f32);
                 let to = pos2(if x < 480 { 780. } else { 30. }, 40.);
                 bar.drag(from, to);
@@ -345,10 +395,10 @@ fn controls_work_as_before_without_ctrl() {
     assert_eq!(bar.order(), PLAIN);
     // They also do after a move, in their new place.
     ctrl(&mut bar);
-    bar.drag(pos2(LEFT[5] + 5., 82.), pos2(20., 40.));
+    bar.drag(pos2(LEFT[6] + 5., 82.), pos2(20., 40.));
     assert_eq!(bar.order()[0], "transport");
     bar.mods = Modifiers::NONE;
-    bar.click(REWIND - vec2(LEFT[5], 0.));
+    bar.click(REWIND - vec2(LEFT[6], 0.));
     assert!(bar.studio.cursor < 480_000);
 }
 fn place(words: &Words, name: &str) -> Pos2 {
@@ -453,13 +503,13 @@ fn a_saved_arrangement_comes_back() {
     bar.click(place(&shown, "Zoom Controls"));
     let back = open();
     assert_eq!(back.edit.order, bar.studio.toolbars.edit.order);
-    assert_eq!(back.edit.order, [1, 2, 0, 3, 4, 5]);
-    assert_eq!(back.edit.shown, [true, false, true, true, true, true]);
-    assert_eq!(back.midi.order, [0, 1, 2, 3, 4, 5, 6]);
+    assert_eq!(back.edit.order, [1, 2, 0, 3, 4, 5, 6]);
+    assert_eq!(back.edit.shown, [true, false, true, true, true, true, true]);
+    assert_eq!(back.midi.order, [0, 1, 2, 3, 4, 5, 6, 7]);
     // A file that is no arrangement is as good as none.
     for bad in ["", "{", "[]", "7", "null", r#"{"edit": 3, "midi": []}"#] {
         std::fs::write(&file, bad).unwrap();
-        assert_eq!(open().edit.order, [0, 1, 2, 3, 4, 5], "{bad}");
+        assert_eq!(open().edit.order, [0, 1, 2, 3, 4, 5, 6], "{bad}");
     }
     // One that cannot be read is not written over.
     #[cfg(unix)]
@@ -484,7 +534,7 @@ fn a_damaged_arrangement_keeps_what_it_can() {
         let ids: Vec<_> = bar.order.iter().map(|n| bar.all[*n].id).collect();
         (ids, bar.shown)
     };
-    let all = vec![true; 6];
+    let all = vec![true; 7];
     // Twice the same one, one nobody knows, and no name at all.
     let order = [
         json!("grid"),
@@ -498,11 +548,27 @@ fn a_damaged_arrangement_keeps_what_it_can() {
         json!("counters"),
         json!("transport"),
     ];
-    let known = ["grid", "modes", "tools", "zoom", "counters", "transport"];
+    let known = [
+        "grid",
+        "quantize",
+        "modes",
+        "tools",
+        "zoom",
+        "counters",
+        "transport",
+    ];
     assert_eq!(read(json!({"order": order})), (known.to_vec(), all.clone()));
     // New ones go behind the one they follow by default, the first in front.
     let order = ["transport", "counters", "tools"];
-    let filled = ["modes", "zoom", "transport", "counters", "grid", "tools"];
+    let filled = [
+        "modes",
+        "zoom",
+        "transport",
+        "counters",
+        "grid",
+        "quantize",
+        "tools",
+    ];
     assert_eq!(
         read(json!({"order": order})),
         (filled.to_vec(), all.clone())
@@ -510,13 +576,53 @@ fn a_damaged_arrangement_keeps_what_it_can() {
     // What cannot be hidden never is, and only a yes or no counts.
     let shown = json!({"modes": false, "zoom": "no", "transport": false, "old": false});
     let mut some = all.clone();
-    some[5] = false;
+    some[6] = false;
     assert_eq!(read(json!({"shown": shown})), (PLAIN.to_vec(), some));
     for junk in [json!(null), json!([1]), json!({"order": {}, "shown": []})] {
         assert_eq!(read(junk), (PLAIN.to_vec(), all.clone()));
     }
 }
 
+#[test]
+fn a_group_added_later_starts_as_by_default() {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("toolbars.json");
+    let open = || {
+        let mut bars = Toolbars {
+            file: Some(file.clone()),
+            ..Default::default()
+        };
+        bars.load();
+        bars
+    };
+    // Saved before there were Quantize Controls.
+    let edit = ["transport", "modes", "zoom", "tools", "counters", "grid"];
+    let midi = ["grid", "switches", "notation", "tools", "modes", "cursor"];
+    let mut midi = midi.to_vec();
+    midi.push("selection");
+    let old = json!({
+        "edit": {"order": edit, "shown": {"zoom": false, "transport": true}},
+        "midi": {"order": midi, "shown": {"selection": true}},
+    });
+    std::fs::write(&file, old.to_string()).unwrap();
+    let mut bars = open();
+    let ids = |v: Value| v["order"].clone();
+    let new = [&edit[..], &["quantize"]].concat();
+    assert_eq!(ids(bars.edit.written()), json!(new));
+    midi.insert(1, "quantize");
+    assert_eq!(ids(bars.midi.written()), json!(midi));
+    assert!(bars.edit.shows(toolbar::Part::Quantize));
+    assert!(!bars.edit.shows(toolbar::Part::Zoom));
+    assert!(!bars.midi.shows(midi_editor::Part::Quantize));
+    assert!(bars.midi.shows(midi_editor::Part::Selection));
+    // From then on the saved choice wins.
+    (bars.edit.shown[5], bars.midi.shown[5]) = (false, true);
+    bars.save(Window::Edit).unwrap();
+    bars.save(Window::Midi).unwrap();
+    let bars = open();
+    assert!(!bars.edit.shows(toolbar::Part::Quantize));
+    assert!(bars.midi.shows(midi_editor::Part::Quantize));
+}
 #[test]
 fn a_control_rests_until_the_button_is_up() {
     let rest = |bar: &mut Bar| {
@@ -595,8 +701,8 @@ fn two_running_programs_keep_what_the_other_saved() {
     b.midi.order.swap(0, 1);
     b.save(Window::Midi).unwrap();
     let both = open();
-    assert_eq!(both.edit.shown, [true, false, true, true, true, true]);
-    assert_eq!(both.midi.order, [1, 0, 2, 3, 4, 5, 6]);
+    assert_eq!(both.edit.shown, [true, false, true, true, true, true, true]);
+    assert_eq!(both.midi.order, [1, 0, 2, 3, 4, 5, 6, 7]);
     // What a newer version saved beside them stays there too.
     std::fs::write(&file, r#"{"score": 5}"#).unwrap();
     b.save(Window::Midi).unwrap();
@@ -699,7 +805,15 @@ fn hidden_groups_stay_where_they_are() {
     }
     // A real move still works.
     bar.drag(pos2(20., 78.), pos2(1800., 40.));
-    let moved = ["zoom", "tools", "counters", "grid", "transport", "modes"];
+    let moved = [
+        "zoom",
+        "tools",
+        "counters",
+        "grid",
+        "quantize",
+        "transport",
+        "modes",
+    ];
     assert_eq!(bar.order(), moved);
 }
 
@@ -967,4 +1081,184 @@ fn a_press_stays_with_its_control_when_the_rows_change() {
     bar.button(REWIND, PointerButton::Primary, false);
     bar.frame(vec![]);
     assert!(bar.studio.cursor < 480_000);
+}
+/// Rewind and Fast Forward in the toolbar and in the Transport window.
+const WINDS: [(&str, mix::View, [Pos2; 2]); 2] = [
+    (
+        "toolbar",
+        mix::View::Edit,
+        [REWIND, pos2(REWIND.x + 35., REWIND.y)],
+    ),
+    ("window", mix::View::Mix, [pos2(101., 25.), pos2(136., 25.)]),
+];
+impl Bar {
+    fn wait(&mut self, frames: usize) -> u64 {
+        for _ in 0..frames {
+            self.frame(vec![]);
+        }
+        self.studio.cursor
+    }
+}
+#[test]
+fn winding_lasts_as_long_as_the_button() {
+    let rate = 48_000;
+    for (name, view, places) in WINDS {
+        for (forward, at) in [false, true].into_iter().zip(places) {
+            let mut bar = Bar::new(1920.);
+            bar.studio.view = view;
+            bar.studio.end = 600 * rate;
+            let start = 300 * rate;
+            bar.studio.cursor = start;
+            bar.frame(vec![Event::PointerMoved(at)]);
+            bar.button(at, PointerButton::Primary, true);
+            let mut last = bar.wait(10);
+            assert_ne!(last, start, "{name} {forward}");
+            // Ten times the normal speed in every second, not only the first.
+            for second in 0..4 {
+                // Also away from the button, and back on it.
+                let to = [at, at + vec2(300., 200.), at + vec2(35., 0.), at][second];
+                bar.frame(vec![Event::PointerMoved(to)]);
+                let now = bar.wait(19);
+                let gone = now.abs_diff(last) as f64 / rate as f64;
+                assert!((gone - 10.).abs() < 1., "{name} {forward} {second} {gone}");
+                assert_eq!(now > last, forward);
+                last = now;
+            }
+            // Letting go ends it, here away from the button.
+            let away = at + vec2(300., 200.);
+            bar.frame(vec![Event::PointerMoved(away)]);
+            bar.button(away, PointerButton::Primary, false);
+            let last = bar.studio.cursor;
+            assert_eq!(bar.wait(20), last);
+            // A press that began elsewhere does not wind.
+            bar.button(away, PointerButton::Primary, true);
+            bar.frame(vec![Event::PointerMoved(at)]);
+            assert_eq!(bar.wait(30), last);
+            bar.button(at, PointerButton::Primary, false);
+            // Nor is a long press a click as well.
+            assert_eq!(bar.wait(2), last);
+        }
+    }
+}
+#[test]
+fn winding_is_as_fast_during_playback() {
+    let rate = 48_000;
+    for (name, view, places) in WINDS {
+        for (forward, at) in [false, true].into_iter().zip(places) {
+            let mut bar = Bar::new(1920.);
+            bar.studio.view = view;
+            bar.studio.end = 600 * rate;
+            bar.studio.cursor = 300 * rate;
+            bar.frame(vec![Event::PointerMoved(at)]);
+            bar.button(at, PointerButton::Primary, true);
+            let mut last = bar.wait(10);
+            for second in 0..3 {
+                for _ in 0..20 {
+                    // What playback adds between two frames.
+                    bar.studio.cursor += rate / 20;
+                    bar.frame(vec![]);
+                }
+                let now = bar.studio.cursor;
+                let gone = now.abs_diff(last) as f64 / rate as f64;
+                assert!((gone - 10.).abs() < 0.1, "{name} {forward} {second} {gone}");
+                assert_eq!(now > last, forward);
+                last = now;
+            }
+            // The next one starts from where the cursor is by then.
+            bar.button(at, PointerButton::Primary, false);
+            bar.studio.cursor = 300 * rate;
+            bar.button(at, PointerButton::Primary, true);
+            let now = bar.wait(10);
+            assert!(now.abs_diff(300 * rate) < 5 * rate, "{name} {forward}");
+        }
+    }
+}
+#[test]
+fn another_button_does_not_end_winding() {
+    let rate = 48_000;
+    for (name, view, places) in WINDS {
+        let at = places[1];
+        let mut bar = Bar::new(1920.);
+        bar.studio.view = view;
+        bar.studio.end = 600 * rate;
+        bar.frame(vec![Event::PointerMoved(at)]);
+        bar.button(at, PointerButton::Primary, true);
+        bar.wait(20);
+        let away = at + vec2(300., 300.);
+        bar.frame(vec![Event::PointerMoved(away)]);
+        for pressed in [true, false] {
+            bar.button(away, PointerButton::Secondary, pressed);
+            let last = bar.studio.cursor;
+            assert!(bar.wait(20) > last + 9 * rate, "{name} {pressed}");
+        }
+        // Let go and pressed again within one frame, away from it.
+        let modifiers = Modifiers::NONE;
+        let event = |pressed| Event::PointerButton {
+            pos: away,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        bar.frame(vec![event(false), event(true)]);
+        let last = bar.studio.cursor;
+        assert_eq!(bar.wait(20), last, "{name}");
+        bar.button(away, PointerButton::Primary, false);
+        assert_eq!(bar.wait(20), last);
+        // Nor does it begin with a button that came to it from elsewhere.
+        bar.button(away, PointerButton::Primary, true);
+        bar.frame(vec![Event::PointerMoved(at)]);
+        bar.button(at, PointerButton::Secondary, true);
+        assert_eq!(bar.wait(20), last, "{name}");
+    }
+}
+#[test]
+fn winding_ends_when_the_buttons_go_away() {
+    // Let go and pressed elsewhere meanwhile, or held all along.
+    for again in [true, false] {
+        for (name, view, places) in WINDS {
+            let at = places[1];
+            let mut bar = Bar::new(1920.);
+            bar.studio.view = view;
+            bar.studio.end = 600 * 48_000;
+            bar.frame(vec![Event::PointerMoved(at)]);
+            bar.button(at, PointerButton::Primary, true);
+            let start = bar.studio.cursor;
+            assert!(bar.wait(20) > start, "{name}");
+            bar.studio.view = match view {
+                mix::View::Edit => mix::View::Mix,
+                _ => mix::View::Edit,
+            };
+            let away = at + vec2(300., 300.);
+            bar.frame(vec![Event::PointerMoved(away)]);
+            if again {
+                bar.button(away, PointerButton::Primary, false);
+                bar.button(away, PointerButton::Primary, true);
+            }
+            let last = bar.studio.cursor;
+            bar.studio.view = view;
+            assert_eq!(bar.wait(20), last, "{name} {again}");
+            bar.frame(vec![Event::PointerMoved(at)]);
+            assert_eq!(bar.wait(20), last, "{name} {again}");
+            // The next press on it winds again.
+            bar.button(at, PointerButton::Primary, false);
+            bar.button(at, PointerButton::Primary, true);
+            assert!(bar.wait(20) > last, "{name} {again}");
+        }
+    }
+}
+#[test]
+fn winding_stops_at_both_ends() {
+    for (name, view, places) in WINDS {
+        for (at, to) in places.into_iter().zip([0, 60 * 48_000]) {
+            let mut bar = Bar::new(1920.);
+            bar.studio.view = view;
+            bar.studio.cursor = 30 * 48_000;
+            bar.frame(vec![Event::PointerMoved(at)]);
+            bar.button(at, PointerButton::Primary, true);
+            assert_eq!(bar.wait(100), to, "{name}");
+            assert_eq!(bar.wait(20), to);
+            bar.button(at, PointerButton::Primary, false);
+            assert_eq!(bar.wait(2), to);
+        }
+    }
 }

@@ -21,7 +21,7 @@ pub(super) fn valid(points: &[GainPoint], most: f32) -> bool {
         && points.windows(2).all(|w| w[0].frame < w[1].frame)
 }
 
-type Points = Arc<[GainPoint]>;
+pub type Points = Arc<[GainPoint]>;
 /// Multiplies the lanes of one edit or one mix, equal ones once. The limit
 /// counts what lanes hold, so it is the same after a session was reopened.
 #[derive(Default)]
@@ -372,6 +372,56 @@ impl Lane {
             None => now,
         })
     }
+}
+
+/// How a strip sounds right now. In this order: the fader pair with balance,
+/// the mute gate next to the plain fader, then the places of the left and the
+/// right input.
+pub(super) type Levels = [Frame; 4];
+/// The same on its way.
+pub(super) type Trims = [Trim; 4];
+
+/// The volume curves of all strips, for a player that has older ones. Made on
+/// the control thread, and freed there once `Player::turn_over` has taken all.
+pub struct Curves {
+    pub(super) own: Turn,
+    /// The same for what plays into key inputs.
+    pub(super) keys: Turn,
+}
+pub(super) struct Turn {
+    /// Leaves with what the player needs no more.
+    pub curves: Vec<Points>,
+}
+impl Curves {
+    pub fn new(all: Vec<Points>) -> Self {
+        let turn = |curves| Turn { curves };
+        Self {
+            own: turn(all.clone()),
+            keys: turn(all),
+        }
+    }
+}
+/// The curve a strip had before. Until that has come through the delays, and
+/// for a short fade more, it still sounds.
+#[derive(Clone, Default)]
+pub(super) struct Fade {
+    pub curve: Points,
+    /// The faders that belong to it, as a pair and next to the mute gate, for as
+    /// long as it sounds.
+    pub was: Option<[Frame; 2]>,
+    /// When it began, on the clock of the player.
+    pub start: u64,
+    /// The faders of the new one come with it, and have not been read yet.
+    pub fresh: bool,
+}
+/// The curves of all strips, and those before them.
+pub(super) struct Moving<'a> {
+    pub curves: &'a [Points],
+    pub fades: &'a [Fade],
+    /// The clock at the first frame.
+    pub now: u64,
+    /// Of a fade.
+    pub length: usize,
 }
 
 /// Time is counted in rendered frames, independently of timeline seeks.
