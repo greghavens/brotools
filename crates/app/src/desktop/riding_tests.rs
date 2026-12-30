@@ -316,7 +316,7 @@ fn automation_goes_off_and_on_while_playing() -> Result<()> {
 const TOUCH: AutomationMode = AutomationMode::Touch;
 const LATCH: AutomationMode = AutomationMode::Latch;
 const WRITE: AutomationMode = AutomationMode::Write;
-fn points(all: &[(u64, f32, bool)]) -> Points {
+pub(super) fn points(all: &[(u64, f32, bool)]) -> Points {
     let point =
         |&(frame, gain, step): &(u64, f32, bool)| brotools_engine::GainPoint { frame, gain, step };
     all.iter().map(point).collect()
