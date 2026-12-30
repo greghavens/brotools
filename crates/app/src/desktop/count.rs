@@ -86,10 +86,13 @@ impl Studio {
             skin::NUMBER_DIM
         };
         write(place.right() - 2., 11., ink, &bars.text);
-        if press.clicked() {
+        // It would turn that off.
+        let waits = press.clicked() && self.tape.wait.on;
+        let refused = waits && self.refuse_take(&Action::Wait);
+        if press.clicked() && !refused {
             self.turn_count();
         }
-        if press.double_clicked() {
+        if press.double_clicked() && !refused {
             self.keep_wait();
             self.open_count();
         }
