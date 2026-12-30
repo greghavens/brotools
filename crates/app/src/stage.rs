@@ -492,11 +492,11 @@ impl Stage {
         if let Some(meddle) = self.after.take() {
             meddle();
         }
+        let count = out.len() / self.channels;
         if let Some(voice) = &mut self.voice {
             let at = self.now.as_ref().map(|p| p.player.position());
-            self.hands.play(voice.set, &mut voice.strips, at);
+            self.hands.play(voice.set, &mut voice.strips, at, count);
         }
-        let count = out.len() / self.channels;
         for p in [&mut self.now, &mut self.leaving].into_iter().flatten() {
             let line = &self.line;
             let settled = || seen.is_some_and(|s| line.settled(s));
@@ -738,6 +738,7 @@ impl Out {
             clock: clock.clone(),
             count: count.player.as_ref().map(|p| (p.mixer(), p.controls())),
             followed: false,
+            let_go: false,
         };
         let mut program = Renderer::new(player, playback.ctrl.clone(), clock);
         program.player.expect_curves()?;
@@ -851,6 +852,8 @@ pub struct Playback {
     pub count: Option<(Mixer, brotools_engine::plugins::Controls)>,
     /// The stage ends it when the next one starts.
     followed: bool,
+    /// It was a take, which let go of all keys when it stopped.
+    pub let_go: bool,
 }
 impl Playback {
     pub fn failed(&self) -> bool {
