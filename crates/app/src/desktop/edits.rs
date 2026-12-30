@@ -9,7 +9,10 @@ use brotools_engine::{
     midi::{Grid, Score},
 };
 use brotools_engine::{Container, Depth, PanDepth};
-use std::{collections::BTreeSet, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Command {
@@ -33,6 +36,8 @@ pub(super) enum Command {
     Move(usize, usize, u64),
     /// Cut at every grid line, this many milliseconds ahead of it.
     SeparateOnGrid(u32),
+    /// Cut each track at these places, which are its transients.
+    SeparateAt(BTreeMap<usize, BTreeSet<u64>>),
     Heal,
     Consolidate,
     Trim(Cut),
@@ -1067,6 +1072,10 @@ impl Studio {
                     doc.separate_range(&area.tracks, pair[0]..end)?;
                 }
                 "Separated on the grid".into()
+            }
+            Command::SeparateAt(cuts) => {
+                doc.separate_at(cuts)?;
+                "Separated at transients".into()
             }
             Command::Heal => {
                 let area = self.work()?;
