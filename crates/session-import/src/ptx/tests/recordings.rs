@@ -407,11 +407,16 @@ pub(super) struct Song {
 }
 impl Song {
     pub(super) fn new(blocks: &[Vec<u8>]) -> Self {
+        Self::with(blocks, &[("Mono.wav", 1, 96_000), ("Wide.wav", 2, 48_000)])
+    }
+    /// One that plays these files.
+    pub(super) fn with(blocks: &[Vec<u8>], media: &[(&str, u16, u32)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let files = dir.path().join("Song/Audio Files");
         fs::create_dir_all(&files).unwrap();
-        wav(&files.join("Mono.wav"), 1, 96_000);
-        wav(&files.join("Wide.wav"), 2, 48_000);
+        for (name, channels, frames) in media {
+            wav(&files.join(name), *channels, *frames);
+        }
         let raw = document(blocks, 0xc5);
         let path = dir.path().join("Song/Song.ptx");
         fs::write(&path, &raw).unwrap();
@@ -433,6 +438,10 @@ impl Song {
     pub(super) fn save(&self) -> (Vec<u8>, Vec<String>) {
         let out = self.original.rewrite(&self.now).unwrap();
         (out.bytes, out.missing)
+    }
+    /// What the app takes for saved from then on.
+    pub(super) fn reopened(&self) -> Session {
+        self.original.rewrite(&self.now).unwrap().reopened
     }
     /// Puts what can be written in place of the file, as the app does.
     pub(super) fn replace(&mut self) {
