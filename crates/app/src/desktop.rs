@@ -1152,7 +1152,8 @@ impl Studio {
         moved
     }
     fn run(&mut self, a: Action) -> Result<()> {
-        // What is done now goes by the cursor on show.
+        self.catch_up();
+        // Nothing moves the cursor under what is done now.
         self.landing = None;
         if let Some(live) = &mut self.tape.live {
             return match a {
@@ -1869,6 +1870,23 @@ impl Studio {
         let ctrl = ctrl.filter(|_| self.preferences.follows);
         self.landing = ctrl.map(|c| (c, self.cursor));
     }
+    /// The cursor, and in a pause the insertion point, go where the output is.
+    fn follow_output(&mut self) {
+        if let Some(p) = &self.playback {
+            let at = p.ctrl.cursor();
+            if std::mem::replace(&mut self.cursor, at) != at {
+                self.settle_point();
+            }
+        }
+    }
+    /// Since a pause or a stop a block may have played that no frame of the
+    /// window has seen yet.
+    fn catch_up(&mut self) {
+        self.land();
+        if self.paused {
+            self.follow_output();
+        }
+    }
     /// A block may have played since the cursor was read for a stop.
     fn land(&mut self) {
         let at = self.landing.as_ref().and_then(|(ctrl, _)| {
@@ -1931,12 +1949,8 @@ impl Studio {
         // Once it is over or lost, the cursor read after that is where.
         let how = |p: &Playback| (p.failed(), p.ctrl.done.load(Acquire));
         let (lost, over) = self.playback.as_ref().map(how).unwrap_or_default();
-        if let Some(p) = &self.playback {
-            let at = p.ctrl.cursor();
-            if std::mem::replace(&mut self.cursor, at) != at {
-                // A block may have played since the pause.
-                self.settle_point();
-            }
+        if self.playback.is_some() {
+            self.follow_output();
             #[cfg(test)]
             if let Some(meddle) = crate::LOOKED.take() {
                 meddle();
@@ -2223,6 +2237,7 @@ impl Studio {
     }
     /// Only if this fails, a pause that it has ended is taken up again.
     fn or_pause(&mut self, begin: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        self.catch_up();
         let kept = self.standing();
         match begin(self) {
             Ok(()) => Ok(()),
