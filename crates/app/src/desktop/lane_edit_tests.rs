@@ -1,0 +1,383 @@
+use super::super::{tools::tests::Window, tracks::MEDIUM};
+use super::*;
+use brotools_engine::{Group, Pan, PanSide, Points};
+use egui::{Event, Modifiers, PointerButton};
+
+const HIGH: f32 = tracks::HEIGHTS[1].1;
+const COMMAND: Modifiers = Modifiers {
+    ctrl: !cfg!(target_os = "macos"),
+    ..Modifiers::COMMAND
+};
+/// A window with a volume lane under its first track.
+fn window(tool: Tool) -> Result<Window> {
+    let mut w = Window::new()?;
+    w.studio.mode = tools::Mode::Slip;
+    w.studio.tool = tool;
+    w.studio.do_lanes(0, auto_lanes::Do::Only(What::Volume));
+    w.frame(vec![]);
+    Ok(w)
+}
+fn doc(w: &Window) -> &Session {
+    w.studio.doc.as_ref().unwrap()
+}
+/// The part of the first lane that has the curve, as high as it is.
+fn lane() -> Rect {
+    let top = tracks::Show::default().rulers() + MEDIUM;
+    Rect::from_x_y_ranges(0. ..=1., top..=top + HIGH)
+}
+fn at(w: &Window, second: f32, part: f32) -> Pos2 {
+    pos2(w.at(second, 0, 0.).x, height(lane(), part))
+}
+fn button(pos: Pos2, pressed: bool, modifiers: Modifiers) -> Event {
+    let button = PointerButton::Primary;
+    Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers,
+    }
+}
+fn click(w: &mut Window, pos: Pos2, keys: Modifiers) {
+    w.run(vec![Event::PointerMoved(pos)], keys);
+    w.run(vec![button(pos, true, keys)], keys);
+    w.run(vec![button(pos, false, keys)], keys);
+    w.frame(vec![]);
+}
+/// Everything but letting go.
+fn pull(w: &mut Window, from: Pos2, to: Pos2, keys: Modifiers) {
+    w.run(vec![Event::PointerMoved(from)], keys);
+    w.run(vec![button(from, true, keys)], keys);
+    for n in 1..=4 {
+        w.run(
+            vec![Event::PointerMoved(from.lerp(to, n as f32 / 4.))],
+            keys,
+        );
+    }
+}
+fn drag(w: &mut Window, from: Pos2, to: Pos2, keys: Modifiers) {
+    pull(w, from, to, keys);
+    w.run(vec![button(to, false, keys)], keys);
+    w.frame(vec![]);
+}
+fn frames(w: &Window, i: usize) -> Vec<u64> {
+    doc(w).tracks[i]
+        .gain_points
+        .iter()
+        .map(|p| p.frame)
+        .collect()
+}
+fn level(w: &Window, i: usize, frame: u64) -> f32 {
+    doc(w).tracks[i].level_at(frame)
+}
+fn near(a: f32, b: f32) {
+    assert!((a - b).abs() < 0.02, "{a} {b}");
+}
+fn curve(w: &mut Window, i: usize, all: &[(u64, f32)]) {
+    let point = |&(frame, gain)| brotools_engine::GainPoint {
+        frame,
+        gain,
+        step: false,
+    };
+    let points: Points = all.iter().map(point).collect();
+    w.studio.doc.as_mut().unwrap().tracks[i].gain_points = points;
+    w.frame(vec![]);
+}
+/// Where the fader is for this level.
+fn part(gain: f32) -> f32 {
+    mix::throw(gain)
+}
+
+#[test]
+fn points_are_added_moved_and_removed_by_the_mouse() -> Result<()> {
+    for tool in [Tool::Grab, Tool::Pencil] {
+        let mut w = window(tool)?;
+        let one = at(&w, 0.3, part(1.));
+        click(&mut w, one, Modifiers::NONE);
+        assert_eq!((frames(&w, 0).len(), w.studio.history.done()), (1, 1));
+        assert!(frames(&w, 0)[0].abs_diff(14_400) < 200);
+        assert_eq!(level(&w, 0, 0), 1.);
+        // Off the line nothing happens.
+        let off = at(&w, 0.6, 0.1);
+        click(&mut w, off, Modifiers::NONE);
+        assert_eq!(w.studio.history.done(), 1);
+        let to = at(&w, 0.5, 0.5);
+        drag(&mut w, one, to, Modifiers::NONE);
+        assert_eq!((frames(&w, 0).len(), w.studio.history.done()), (1, 2));
+        assert!(frames(&w, 0)[0].abs_diff(24_000) < 300);
+        near(part(level(&w, 0, 24_000)), 0.5);
+        // Escape gives it up.
+        let before = doc(&w).clone();
+        let away = at(&w, 0.8, 0.2);
+        pull(&mut w, to, away, Modifiers::NONE);
+        assert!(w.studio.auto_lanes.hand.is_some());
+        let escape = Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        w.frame(vec![escape]);
+        w.frame(vec![button(away, false, Modifiers::NONE)]);
+        assert!(w.studio.auto_lanes.hand.is_none());
+        assert_eq!((doc(&w), w.studio.history.done()), (&before, 2));
+        click(&mut w, to, Modifiers::ALT);
+        assert_eq!((frames(&w, 0).len(), w.studio.history.done()), (0, 3));
+        near(part(level(&w, 0, 0)), 0.5);
+        w.studio.run(Action::Undo(false))?;
+        assert_eq!(doc(&w).tracks[0].gain_points, before.tracks[0].gain_points);
+    }
+    Ok(())
+}
+#[test]
+fn a_new_point_is_dragged_on_in_one_step() -> Result<()> {
+    let mut w = window(Tool::Grab)?;
+    curve(&mut w, 0, &[(4_800, 1.), (43_200, 1.)]);
+    let (from, to) = (at(&w, 0.4, part(1.)), at(&w, 0.4, 0.4));
+    drag(&mut w, from, to, Modifiers::NONE);
+    assert_eq!((frames(&w, 0).len(), w.studio.history.done()), (3, 1));
+    near(part(level(&w, 0, frames(&w, 0)[1])), 0.4);
+    // Up and down with the keys for it, a tenth as far and not sideways.
+    let was = frames(&w, 0);
+    let away = at(&w, 0.7, 0.9);
+    let fine = Modifiers {
+        shift: true,
+        ..COMMAND
+    };
+    drag(&mut w, to, away, fine);
+    assert_eq!(frames(&w, 0), was);
+    near(part(level(&w, 0, was[1])), 0.45);
+    Ok(())
+}
+#[test]
+fn a_new_point_takes_the_value_of_the_next_or_the_last_one() -> Result<()> {
+    let next = Modifiers {
+        shift: true,
+        ..Modifiers::ALT
+    };
+    let last = Modifiers {
+        alt: true,
+        ..COMMAND
+    };
+    for (keys, gain) in [(next, 0.25), (last, 1.)] {
+        let mut w = window(Tool::Grab)?;
+        curve(&mut w, 0, &[(4_800, 1.), (43_200, 0.25)]);
+        let on = level(&w, 0, 24_000);
+        let pos = at(&w, 0.5, part(on));
+        click(&mut w, pos, keys);
+        assert_eq!(frames(&w, 0).len(), 3);
+        near(level(&w, 0, frames(&w, 0)[1]), gain);
+    }
+    Ok(())
+}
+#[test]
+fn a_trim_moves_what_is_selected_or_the_clip() -> Result<()> {
+    let mut w = window(Tool::Trim)?;
+    curve(&mut w, 0, &[(0, 1.), (24_000, 1.), (47_000, 1.)]);
+    w.studio.span = Some(tools::Span::over(0..=0, &(12_000..36_000)));
+    let (from, to) = (at(&w, 0.5, 0.5), at(&w, 0.5, 0.3));
+    let by = mix::gain_at(part(1.) - 0.2);
+    drag(&mut w, from, to, Modifiers::NONE);
+    for (frame, gain) in [(11_999, 1.), (12_000, by), (35_999, by), (36_000, 1.)] {
+        near(level(&w, 0, frame), gain);
+    }
+    assert_eq!(w.studio.history.done(), 1);
+    // What was chosen stays, and is trimmed again without points at its ends.
+    let count = frames(&w, 0).len();
+    drag(&mut w, to, from, Modifiers::ALT);
+    assert_eq!((frames(&w, 0).len(), w.studio.history.done()), (count, 2));
+    // Without a selection it is the clip under the mouse, or nothing.
+    w.studio.span = None;
+    let (start, _, long) = w.clips(0)[0];
+    let old = level(&w, 0, start + long / 2);
+    drag(&mut w, from, to, Modifiers::NONE);
+    assert!(level(&w, 0, start + long / 2) < old * 0.9);
+    w.studio.doc.as_mut().unwrap().tracks[0].clips.clear();
+    drag(&mut w, from, to, Modifiers::NONE);
+    assert_eq!(w.studio.history.done(), 3);
+    assert!(w.studio.status.starts_with("Select a range"));
+    Ok(())
+}
+#[test]
+fn an_edit_group_goes_along() -> Result<()> {
+    let mut w = window(Tool::Grab)?;
+    let session = w.studio.doc.as_mut().unwrap();
+    let mut group = Group::new(1, "Band");
+    (group.edit, group.edit_on, group.mix, group.mix_on) = (true, true, false, false);
+    session.grouping.groups.push(group);
+    session.tracks[1].gain = 0.5;
+    for track in &mut session.tracks[..2] {
+        track.props.groups.insert(1);
+    }
+    for i in 0..2 {
+        curve(&mut w, i, &[(24_000, 1.)]);
+    }
+    let (from, to) = (at(&w, 0.5, part(1.)), at(&w, 0.5, part(0.5)));
+    pull(&mut w, from, to, Modifiers::NONE);
+    // Nothing is changed before it is let go.
+    assert_eq!(level(&w, 1, 0), 0.5);
+    w.frame(vec![button(to, false, Modifiers::NONE)]);
+    near(level(&w, 0, 0), 0.5);
+    near(level(&w, 1, 0), 0.25);
+    // A group that is off does not.
+    w.studio.doc.as_mut().unwrap().grouping.groups[0].edit_on = false;
+    drag(&mut w, to, from, Modifiers::NONE);
+    near(level(&w, 0, 0), 1.);
+    near(level(&w, 1, 0), 0.25);
+    Ok(())
+}
+#[test]
+fn one_side_of_a_pan_is_edited_in_its_lane() -> Result<()> {
+    let mut w = window(Tool::Grab)?;
+    let pan = Pan {
+        left: -1.,
+        right: Some(1.),
+        center: -3.,
+    };
+    w.studio.doc.as_mut().unwrap().tracks[0].pan = Some(pan);
+    w.studio
+        .do_lanes(0, auto_lanes::Do::Only(What::Pan(PanSide::Left)));
+    w.frame(vec![]);
+    // Left is up.
+    let (from, to) = (at(&w, 0.5, 1.), at(&w, 0.5, 0.25));
+    drag(&mut w, from, to, Modifiers::NONE);
+    let now = doc(&w).tracks[0].place_at(24_000).unwrap();
+    near(now.left, 0.5);
+    assert_eq!(now.right, Some(1.));
+    Ok(())
+}
+#[test]
+fn the_smart_tool_goes_by_the_part_of_the_lane() -> Result<()> {
+    let mut w = window(Tool::Smart)?;
+    curve(&mut w, 0, &[(24_000, 0.25)]);
+    // The lower part selects, the point is grabbed and the top trims.
+    let (a, b) = (at(&w, 0.1, 0.1), at(&w, 0.3, 0.1));
+    drag(&mut w, a, b, Modifiers::NONE);
+    let range = w.studio.span.as_ref().unwrap().range();
+    assert!(range.start.abs_diff(4_800) < 200 && range.end.abs_diff(14_400) < 200);
+    assert_eq!(w.studio.history.done(), 0);
+    let line = at(&w, 0.7, part(0.25));
+    click(&mut w, line, Modifiers::NONE);
+    assert_eq!(frames(&w, 0).len(), 1);
+    click(&mut w, line, COMMAND);
+    assert_eq!(frames(&w, 0).len(), 2);
+    let (point, to) = (at(&w, 0.5, part(0.25)), at(&w, 0.5, 0.2));
+    drag(&mut w, point, to, Modifiers::NONE);
+    near(part(level(&w, 0, 24_000)), 0.2);
+    let (top, down) = (at(&w, 0.2, 1.), at(&w, 0.2, 0.9));
+    let old = level(&w, 0, 1_000);
+    w.studio.span = Some(tools::Span::over(0..=0, &(0..20_000)));
+    drag(&mut w, top, down, Modifiers::NONE);
+    assert!(level(&w, 0, 1_000) < old);
+    Ok(())
+}
+#[test]
+fn a_lane_selects_and_places_the_cursor_as_its_track_does() -> Result<()> {
+    let mut w = window(Tool::Select)?;
+    let (a, b) = (at(&w, 0.2, 0.8), at(&w, 0.6, 0.8));
+    drag(&mut w, a, b, Modifiers::NONE);
+    let span = w.studio.span.clone().unwrap();
+    assert_eq!(span.tracks(), 0..=0);
+    assert!(span.range().start.abs_diff(9_600) < 200);
+    assert!(span.range().end.abs_diff(28_800) < 200);
+    let there = at(&w, 0.4, 0.8);
+    click(&mut w, there, Modifiers::NONE);
+    assert!(w.studio.span.is_none() && w.studio.cursor.abs_diff(19_200) < 200);
+    assert_eq!(
+        (w.studio.paste_target, w.studio.history.done()),
+        (Some(0), 0)
+    );
+    Ok(())
+}
+#[test]
+fn a_change_of_the_session_takes_the_point_out_of_the_hand() -> Result<()> {
+    let mut w = window(Tool::Grab)?;
+    let one = at(&w, 0.3, part(1.));
+    click(&mut w, one, Modifiers::NONE);
+    let to = at(&w, 0.5, 0.3);
+    pull(&mut w, one, to, Modifiers::NONE);
+    w.studio.run(Action::Undo(false))?;
+    assert!(w.studio.auto_lanes.hand.is_none());
+    w.frame(vec![Event::PointerMoved(one)]);
+    w.frame(vec![button(one, false, Modifiers::NONE)]);
+    assert_eq!((frames(&w, 0).len(), w.studio.history.done()), (0, 0));
+    Ok(())
+}
+#[test]
+fn a_view_that_follows_counts_the_lanes_of_both_tracks() -> Result<()> {
+    for first in [0, 1] {
+        let mut w = window(Tool::Select)?;
+        w.studio.zooming.toggle.choices.follow = true;
+        let choose = |w: &mut Window, i| {
+            w.studio.choose_lane(i);
+            w.studio.span = Some(tools::Span::over(i..=i, &(4_800..24_000)));
+        };
+        choose(&mut w, first);
+        w.studio.toggle_zoom();
+        w.frame(vec![]);
+        choose(&mut w, 1 - first);
+        w.studio.follow_zoom();
+        let i = 1 - first;
+        let high = w.studio.heights[&i] + w.studio.auto_lanes.high(i);
+        assert!((high - w.studio.zooming.deep).abs() < 1., "{first} {high}");
+    }
+    Ok(())
+}
+#[test]
+fn curves_of_a_session_that_is_gone_are_let_go_of() -> Result<()> {
+    let mut w = window(Tool::Select)?;
+    curve(&mut w, 0, &[(0, 1.), (24_000, 0.5)]);
+    let kept = std::sync::Arc::downgrade(&doc(&w).tracks[0].gain_points);
+    w.studio.auto_lanes.clear();
+    curve(&mut w, 0, &[]);
+    assert!(kept.upgrade().is_none());
+    Ok(())
+}
+#[test]
+fn a_frozen_track_shows_its_curve_and_keeps_it() -> Result<()> {
+    let mut w = window(Tool::Grab)?;
+    w.studio.doc.as_mut().unwrap().tracks[0].frozen = Some(Box::new(brotools_engine::Frozen {
+        made: 1,
+        inserts: 0,
+        clips: vec![],
+    }));
+    let pos = at(&w, 0.3, part(1.));
+    click(&mut w, pos, Modifiers::NONE);
+    assert_eq!((frames(&w, 0).len(), w.studio.history.done()), (0, 0));
+    assert!(w.studio.status.starts_with("Unfreeze"));
+    Ok(())
+}
+#[test]
+fn an_edit_is_heard_while_the_session_plays_on() -> Result<()> {
+    let mut room = super::super::hear::tests::Room::new()?;
+    room.play()?;
+    let before = room.step(20);
+    let loud = |all: &[f32]| all.iter().fold(0f32, |a, b| a.max(b.abs()));
+    assert!(loud(&before) > 0.);
+    let from = room.studio.cursor;
+    let count = room.studio.doc.as_ref().unwrap().tracks.len();
+    for track in 0..count {
+        let hand = Hand {
+            track,
+            lane: 0,
+            what: What::Volume,
+            alone: true,
+            from: Pos2::ZERO,
+            kind: Kind::Point { frame: 0, part: 0. },
+            edits: vec![PointEdit::Add {
+                frame: 0,
+                at: Some(0.),
+            }],
+            reads: String::new(),
+        };
+        room.studio.edit_lane(&hand)?;
+        // The device goes on between two edits.
+        room.step(4);
+    }
+    assert!(room.studio.playback.is_some() && !room.studio.paused);
+    room.step(20);
+    assert!(room.studio.cursor > from);
+    assert!(loud(&room.step(5)) < 1e-4);
+    assert_eq!(room.studio.history.done(), count);
+    Ok(())
+}
