@@ -3469,6 +3469,10 @@ impl Studio {
             || self.suites.busy()
             || self.inspector.is_some()
     }
+    /// The same with the dialogs that leave the session free.
+    pub(super) fn dialog_open(&self) -> bool {
+        self.asked() || self.editors.spot.is_some() || self.rack.asks() || self.setup.asks()
+    }
     /// Decide on a request to close. Comes last, so that an edit made in the
     /// same frame counts.
     fn closing(&mut self, ctx: &egui::Context) {
