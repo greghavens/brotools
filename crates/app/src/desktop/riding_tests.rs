@@ -1850,18 +1850,62 @@ fn a_full_queue_holds_up_all_that_was_set() -> Result<()> {
     let cursor = room.studio.cursor;
     assert!(room.studio.run(Action::Seek(24_000)).is_err());
     assert_eq!(room.studio.cursor, cursor);
-    room.stall(8);
+    room.stall(20);
     listen(&mut room);
     room.studio.meters.clear();
     room.stall(1);
     near(ratio(&mut room, 1), 0.2);
+    let seen = room.studio.playback.as_ref().unwrap().ctrl.cursor();
     room.step(24);
     assert!(!room.studio.riding.late);
     near(heard(&mut room, 1), 0.5);
     room.studio.run(Action::Seek(24_000))?;
     let track = &doc(&room).tracks[1];
-    near(track.level_at(from - 300), 0.2);
-    near(track.level_at(from + 8_000), 0.5);
+    for at in [from - 300, from + 300, seen - 1] {
+        near(track.level_at(at), 0.2);
+    }
+    for at in [seen, from + 8_000] {
+        near(track.level_at(at), 0.5);
+    }
+    Ok(())
+}
+#[test]
+fn a_held_fader_is_written_only_as_far_as_it_is_heard() -> Result<()> {
+    let (mut room, before) = ramps()?;
+    pull(&mut room, 1, 0.2);
+    room.step(4);
+    crowd(&mut room, 0)?;
+    room.studio.set_automation(0, WRITE)?;
+    let from = room.studio.playback.as_ref().unwrap().ctrl.cursor();
+    pull(&mut room, 1, 0.5);
+    room.stall(9);
+    let to = room.studio.playback.as_ref().unwrap().ctrl.cursor();
+    room.studio.run(Action::Stop)?;
+    let track = &doc(&room).tracks[1];
+    for at in [from, from + 300, to - 1] {
+        near(track.level_at(at), 0.2);
+    }
+    near(track.level_at(to + 20_000), before.level_at(to + 20_000));
+    Ok(())
+}
+#[test]
+fn a_jump_in_the_middle_of_a_fade_brings_no_older_curve_back() -> Result<()> {
+    for blocks in 1..6 {
+        let (mut room, _) = ramps()?;
+        pull(&mut room, 0, 0.9);
+        room.step(blocks);
+        room.studio.run(Action::Seek(12_000))?;
+        for blocks in [1, 8, 16] {
+            room.stall(blocks);
+            listen(&mut room);
+            room.studio.meters.clear();
+            let at = room.studio.playback.as_ref().unwrap().ctrl.cursor();
+            room.stall(1);
+            listen(&mut room);
+            let [before, after] = room.level(0);
+            near(after[0] / before[0], doc(&room).tracks[0].level_at(at));
+        }
+    }
     Ok(())
 }
 #[test]
@@ -2043,6 +2087,10 @@ fn an_undo_takes_back_a_move_that_nobody_has_heard() -> Result<()> {
 }
 #[test]
 fn a_latch_let_go_unheard_ends_with_the_turn_that_has_it() -> Result<()> {
+    // One that is written already has a turn of its own end first.
+    [false, true].into_iter().try_for_each(latch_unheard)
+}
+fn latch_unheard(written: bool) -> Result<()> {
     let (mut room, before) = ramped()?;
     mode(&mut room, 0, LATCH);
     room.studio.cycle.recall(Some(8_000..24_000));
@@ -2058,6 +2106,10 @@ fn a_latch_let_go_unheard_ends_with_the_turn_that_has_it() -> Result<()> {
             return now.at;
         }
     };
+    if written {
+        pull(&mut room, 0, 0.4);
+        room.step(2);
+    }
     let together = room.studio.ears.change();
     pull(&mut room, 0, 0.9);
     release(&mut room);
@@ -2076,7 +2128,7 @@ fn a_latch_let_go_unheard_ends_with_the_turn_that_has_it() -> Result<()> {
     Ok(())
 }
 #[test]
-fn a_stop_waits_for_a_callback_that_is_held_up() -> Result<()> {
+fn a_stop_finds_what_was_heard_while_the_callback_is_held_up() -> Result<()> {
     let mut room = Room::new()?;
     mode(&mut room, 0, TOUCH);
     room.play()?;
@@ -2086,19 +2138,44 @@ fn a_stop_waits_for_a_callback_that_is_held_up() -> Result<()> {
     pull(&mut room, 0, 0.5);
     room.stall(8);
     let to = ctrl.cursor();
+    let whole = ctrl.moment();
     // The system lets something else run while it tells where it is.
-    ctrl.moment.fetch_add(1, Relaxed);
-    let callback = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(20));
-        ctrl.moment.fetch_add(1, Release);
-    });
+    let next = (ctrl.moment.load(Relaxed) + 1) % 2;
+    for part in &ctrl.moments[next as usize] {
+        part.store(u64::MAX, Relaxed);
+    }
+    assert_eq!(ctrl.moment(), whole);
     room.studio.run(Action::Stop)?;
-    callback.join().unwrap();
     let track = &doc(&room).tracks[0];
     for at in [from + 1, to - 1] {
         near(track.level_at(at), 0.5);
     }
     Ok(())
+}
+#[test]
+fn a_moment_is_read_again_if_another_one_is_told() {
+    let ctrl = Control::default();
+    let tell = |at| {
+        let now = Moment {
+            began: 0,
+            at,
+            turns: at,
+        };
+        ctrl.publish(now, None, |_| ());
+        now
+    };
+    tell(1);
+    let mut left = 2;
+    let mut last = None;
+    let now = ctrl.moment_with(&mut |_| {
+        if left > 0 {
+            left -= 1;
+            // Both sides are other ones by now.
+            tell(left + 10);
+            last = Some(tell(left + 20));
+        }
+    });
+    assert_eq!((now, left), (last, 0));
 }
 #[test]
 fn nothing_of_a_stream_is_read_before_it_begins() -> Result<()> {
@@ -2111,10 +2188,10 @@ fn nothing_of_a_stream_is_read_before_it_begins() -> Result<()> {
     let next = room.studio.playback.as_ref().unwrap().ctrl.clone();
     assert!(!Arc::ptr_eq(&old, &next));
     let mut reads = 0;
-    let now = next.moment_with(&mut || reads += 1);
+    let now = next.moment_with(&mut |_| reads += 1);
     assert_eq!((now, reads), (old.moment(), 0));
     room.stall(2);
-    assert!(next.moment_with(&mut || reads += 1).is_some());
+    assert!(next.moment_with(&mut |_| reads += 1).is_some());
     assert_eq!(reads, 1);
     Ok(())
 }
