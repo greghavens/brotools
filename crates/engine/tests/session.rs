@@ -792,8 +792,9 @@ fn nested_bus_sums_pre_and_post_sends_in_topological_order() -> Result<()> {
     p.seek(1);
     p.play();
     p.render(&mut out);
-    assert_eq!(out[0], [0.1875, 0.]);
-    assert_eq!(out[1], [-0.125, 0.]);
+    // Its send is ahead of the fader and goes on.
+    assert_eq!(out[0], [0.25, 0.0625]);
+    assert_eq!(out[1], [-0.1875, -0.0625]);
     Ok(())
 }
 
@@ -832,7 +833,7 @@ fn graph_rejects_feedback_collisions_and_invalid_sends_before_publish() -> Resul
 }
 
 #[test]
-fn pre_send_monitor_mute_ramp_crosses_tiles_and_loop_boundaries() -> Result<()> {
+fn send_ramps_cross_tiles_and_loop_boundaries_and_ignore_a_mute() -> Result<()> {
     use brotools_engine::{Send, Track};
     let (_dir, path, mut doc) = fixture()?;
     doc.tracks.truncate(1);
@@ -852,6 +853,11 @@ fn pre_send_monitor_mute_ramp_crosses_tiles_and_loop_boundaries() -> Result<()> 
     doc.tracks[0].mute = true;
     p.mixer().set(0, &doc.tracks[0]);
     let mut out = [[0.; 2]; 600];
+    p.render(&mut out);
+    // Ahead of the fader the mute changes nothing.
+    assert!(out.iter().all(|x| *x == [0.5; 2]));
+    doc.tracks[0].routing.sends[0].gain = 0.;
+    assert!(p.mixer().set(0, &doc.tracks[0]));
     p.render(&mut out);
     for (i, frame) in out.iter().enumerate() {
         let x = 0.5 * (1. - (i + 1).min(240) as f32 / 240.);
