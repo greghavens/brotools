@@ -21,7 +21,7 @@ pub enum MixSource {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Mixdown {
     pub sources: Vec<MixSource>,
-    /// Exactly this time, instead of everything with its echoes.
+    /// Exactly this time, also past the end, instead of everything with its echoes.
     pub range: Option<Range<u64>>,
     pub name: String,
     pub folder: PathBuf,
@@ -56,18 +56,14 @@ impl Session {
         let mut names = (1u32..).map(|n| format!("{like} bounce {n}"));
         names.find(|n| !taken(n)).unwrap_or_default()
     }
-    /// Play what goes to the bus of this track into a new output as well. A plain strip
-    /// takes the place of the bus and hands everything on to it, so that the mixer keeps
-    /// all of it in time.
-    fn tap(&mut self, track: usize) -> Result<usize> {
-        let own = self.tracks.get(track).filter(|t| t.routing.auxiliary);
-        let bus = own.ok_or("a source is no bus")?.name.clone();
-        let output = self.outputs.len();
-        self.outputs.push(HardwareOutput {
-            name: self.unused(&bus),
-            first: 0,
-            stereo: true,
-        });
+    /// Note what goes to the bus of this track under this number, ahead of its plug-ins.
+    fn note(&mut self, track: usize, number: usize) {
+        if self.tracks[track].frozen.is_none() {
+            self.tracks[track].routing.noted = Some(number);
+            return;
+        }
+        // Nothing reaches a frozen bus, so a plain strip gets it in its place.
+        let bus = self.tracks[track].name.clone();
         let behind = self.unused(&bus);
         self.tracks[track].name.clone_from(&behind);
         // Detectors listen to the strip itself.
@@ -79,13 +75,8 @@ impl Session {
         }
         let mut plain = Track::auxiliary(bus);
         plain.routing.output = Some(behind);
-        plain.routing.sends = vec![Send {
-            bus: self.outputs[output].name.clone(),
-            gain: 1.,
-            ..Default::default()
-        }];
+        plain.routing.noted = Some(number);
         self.tracks.push(plain);
-        Ok(output)
     }
 
     /// Write each source to files of its own. Existing files are never touched.
@@ -102,7 +93,10 @@ impl Session {
         if count == 0 || count > MOST_SOURCES {
             return Err(format!("choose between 1 and {MOST_SOURCES} sources").into());
         }
-        let range = self.audible(options.range.as_ref())?;
+        if options.range.as_ref().is_some_and(Range::is_empty) {
+            return Err("select a range first".into());
+        }
+        let known = self.mix_sources();
         let mut doc = self.clone();
         // Where each one plays, the master for none, and the files it becomes.
         let mut jobs = Vec::new();
@@ -110,20 +104,20 @@ impl Session {
             if options.sources[..n].contains(source) {
                 return Err("a source is chosen twice".into());
             }
-            let (from, title, mono) = match *source {
-                MixSource::Master => (None, "Master".to_owned(), false),
-                MixSource::Output(i) => {
-                    let own = self.outputs.get(i).ok_or("a source is no output")?;
-                    (Some(i), own.name.clone(), !own.stereo)
-                }
+            // Of the session itself, before anything is added to it.
+            let own = known.iter().find(|k| k.0 == *source);
+            let (_, title) = own.ok_or("nothing plays into one of the sources any more")?;
+            let (from, mono) = match *source {
+                MixSource::Master => (None, false),
+                MixSource::Output(i) => (Some(i), !self.outputs[i].stereo),
                 MixSource::Bus(i) => {
-                    let at = doc.tap(i)?;
-                    (Some(at), self.tracks[i].name.clone(), false)
+                    doc.note(i, MOST_OUTPUTS + n);
+                    (Some(MOST_OUTPUTS + n), false)
                 }
             };
             let name = match count {
                 1 => base.to_owned(),
-                _ => format!("{base}_{}_{}", render::safe(&title), n + 1),
+                _ => format!("{base}_{}_{}", render::safe(title), n + 1),
             };
             let [whole, left, right] = render::claim(&options.folder, &name, reserved)?;
             jobs.push((from, mono, [whole, left, right]));
@@ -134,7 +128,8 @@ impl Session {
         // Settle live controls first, since they decide how long tails last.
         player.silence();
         let beside = jobs.iter().any(|(from, ..)| from.is_some());
-        let range = range.unwrap_or(0..player.end + player.tail_of(beside));
+        let whole = 0..player.end + player.tail_of(beside);
+        let range = options.range.clone().unwrap_or(whole);
         let frames = range.end - range.start;
         if frames > LONGEST {
             return Err("the mix is too long for one WAV file".into());
@@ -147,9 +142,21 @@ impl Session {
             Ok(Reel { file, writer })
         };
         let mut reels = jobs.iter().map(reel).collect::<Result<Vec<_>>>()?;
-        player.blocks_beside(range.clone(), |at, master, player| {
-            // Copying them out takes about as long again.
-            watch.reach((at - range.start) as f32 / frames.max(1) as f32 / 2.)?;
+        // Echoes depend on all that comes before the range, and go on past the end.
+        let processed = player.processed();
+        let first = if processed { 0 } else { range.start };
+        // Copying them out takes about as long again.
+        let reach = |at: u64| {
+            let all = (range.end - first).max(1);
+            watch.reach((at - first) as f32 / all as f32 / 2.)
+        };
+        let sounding = match processed {
+            true => range.clone(),
+            false => range.start..range.end.min(player.end),
+        };
+        let rest = range.end - sounding.end.max(range.start);
+        let write = |at: u64, master: &[Frame], player: &Player| {
+            reach(at)?;
             for (reel, (from, ..)) in reels.iter_mut().zip(&jobs) {
                 let beside = |i: usize| player.outputs(master.len()).find(|o| o.0 == i);
                 let audio = match from {
@@ -167,7 +174,19 @@ impl Session {
                 }
             }
             Ok(())
-        })?;
+        };
+        if !sounding.is_empty() {
+            player.blocks_beside(sounding, reach, write)?;
+        }
+        for reel in &mut reels {
+            for n in 0..rest {
+                if n.is_multiple_of(BLOCK as u64) {
+                    watch.go_on()?;
+                }
+                reel.writer.write_sample(0f32)?;
+                reel.writer.write_sample(0f32)?;
+            }
+        }
         let mut ready = Vec::new();
         for (n, (reel, (_, mono, paths))) in reels.into_iter().zip(jobs).enumerate() {
             watch.reach(0.5 + n as f32 / count as f32 / 2.)?;
