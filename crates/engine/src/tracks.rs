@@ -22,6 +22,10 @@ pub struct TrackProps {
     pub inactive: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
+    /// The take lane that was heard until its track was muted, unless that was the
+    /// main one.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub chosen: bool,
     /// Where grouped controls would be if they had no ends.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub over: Vec<(Control, f32)>,
@@ -71,6 +75,7 @@ impl TrackProps {
                 comments: self.comments.clone(),
                 listen: self.listen.clone(),
                 mark: self.mark,
+                chosen: self.chosen,
                 automation: Automated {
                     mode: self.automation.mode,
                     still: None,
@@ -199,10 +204,16 @@ impl Session {
     /// and with the faders and mutes of VCA masters and folders applied. Hand
     /// these tracks to the live mixer.
     pub fn heard(&self) -> Result<Cow<'_, Self>> {
-        if self.tracks.iter().all(|t| t.props.is_silent()) {
+        let shut = takes::shut(&self.tracks);
+        let known = shut.iter().zip(&self.tracks);
+        let known = known.map(|(&s, t)| s == t.routing.shut && t.props.is_silent());
+        if known.fold(true, |all, one| all && one) {
             return Ok(Cow::Borrowed(self));
         }
         let mut out = self.clone();
+        for (track, shut) in out.tracks.iter_mut().zip(shut) {
+            track.routing.shut = shut;
+        }
         let mut made = automation::Products::default();
         for (i, track) in out.tracks.iter_mut().enumerate() {
             if !self.is_active(i) {
