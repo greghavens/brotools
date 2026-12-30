@@ -314,11 +314,15 @@ impl Main {
     }
 }
 
+/// The document, what was refused, why the order stays and whether a shared limit
+/// kept clips out.
+type Edited = (Vec<u8>, Vec<Lost>, Option<Stuck>, bool);
 /// The session with these edits in it. Whatever has no record yet stays as it
 /// was, so compare the result with `unwritten`. Moves that were not written
 /// although they changed come back by name. They can be too small to notice in
-/// a comparison that allows for rounding. The last value says why the tracks
-/// could not get their order, if so. They have the one of the original then.
+/// a comparison that allows for rounding. The next value says why the tracks
+/// could not get their order, if so. They have the one of the original then. The
+/// last one tells whether a limit that all tracks share kept clips out.
 pub(super) fn rewrite(
     raw: &[u8],
     doc: &document::Document,
@@ -327,7 +331,7 @@ pub(super) fn rewrite(
     before: &Session,
     (now, order, locked): (&Session, &Order, &BTreeSet<u64>),
     shelf: &Shelf,
-) -> Result<(Vec<u8>, Vec<Lost>, Option<Stuck>)> {
+) -> Result<Edited> {
     let mut refused = Vec::new();
     let mut tree = Document::read(raw)?;
     tree.most = shelf.most;
@@ -368,14 +372,17 @@ pub(super) fn rewrite(
     // the last round counts, as one that goes can make way for another of the
     // same name.
     let mut left = ATTEMPTS;
+    let mut limited = false;
     let last = loop {
         left -= 1;
         if left == 0 {
             // Tracks with new recordings stay as they are then.
             new.clear();
+            limited = true;
         }
         let round = attempt(&units, &new)?;
         if round.written.short {
+            limited = true;
             break fit(units, |units| {
                 attempt(units, &changes.recordings(units, before))
             })?;
@@ -385,6 +392,7 @@ pub(super) fn rewrite(
         }
         new.retain(|media, _| !round.written.unused.contains(media));
     };
+    limited |= last.written.limited;
     tree = last.tree;
     let files = last.files;
     refused.extend(
@@ -402,10 +410,10 @@ pub(super) fn rewrite(
     };
     let bytes = shorter.map_or(full, |s| s.0);
     Ok(match moved {
-        Ok(Arranged::New(bytes)) => (bytes, refused, None),
-        Ok(Arranged::Already) => (bytes, refused, None),
-        Ok(Arranged::Held) => (bytes, refused, Some(Stuck::Held)),
-        Err(_) => (bytes, refused, Some(Stuck::Other)),
+        Ok(Arranged::New(bytes)) => (bytes, refused, None, limited),
+        Ok(Arranged::Already) => (bytes, refused, None, limited),
+        Ok(Arranged::Held) => (bytes, refused, Some(Stuck::Held), limited),
+        Err(_) => (bytes, refused, Some(Stuck::Other), limited),
     })
 }
 /// Why tracks could not get their order.
@@ -743,18 +751,23 @@ pub(super) fn fall_back(now: &Session, last: &Session, lost: &[Lost], homes: &Ho
     keep_names(&mut out, last, homes);
     out
 }
-/// How many tracks have neither the clips they should have nor those of the last save.
-pub(super) fn reverted(lost: &[Lost], undone: &[Lost]) -> usize {
-    let clips = lost.iter().filter(|l| l.what == "clips");
-    clips.filter(|l| undone.iter().any(|u| u.meets(l))).count()
-}
-/// The session with the clips of the last save on every track that had some then.
-pub(super) fn with_clips(session: &Session, last: &Session) -> Session {
-    let mut out = session.clone();
-    let saved = Tracks::of(last);
-    for track in &mut out.tracks {
-        if let Some(old) = track.origin.and_then(|o| saved.get(o)) {
-            (track.clips, track.take) = (old.clips.clone(), old.take);
+/// The tracks whose clips would be neither what the user wants now nor what the last
+/// save put into the file.
+pub(super) fn set_back(now: &Session, lost: &[Lost], undone: &[Lost]) -> Vec<String> {
+    let mut out = Vec::new();
+    for gone in undone.iter().filter(|u| u.what == "clips") {
+        let Some((Some(origin), name)) = &gone.track else {
+            continue;
+        };
+        let mut here = now.tracks.iter().filter(|t| t.origin == Some(*origin));
+        let track = here.next();
+        let written = here.next().is_none() && !lost.iter().any(|l| l.meets(gone));
+        if track.is_some() && written {
+            continue;
+        }
+        let name = track.map_or(name, |t| &t.name);
+        if !out.contains(name) {
+            out.push(name.clone());
         }
     }
     out
