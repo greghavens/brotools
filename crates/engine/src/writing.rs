@@ -569,7 +569,8 @@ fn lost_ends(line: &[Held], frames: &BTreeSet<u64>) -> Vec<u64> {
         if step {
             continue;
         }
-        for turn in edges(at, goal, to - from).map(|n| from + n) {
+        for turn in edges(at, goal, to - from).into_iter().flatten() {
+            let turn = from + turn;
             let before = frames.range(..turn).next_back();
             let (Some(&a), Some(&b)) = (before, frames.range(turn..).next()) else {
                 continue;
@@ -745,11 +746,11 @@ pub fn pan_at(pan: Option<Pan>, points: &[PanPoint], frame: u64) -> Option<Pan> 
     let to = points
         .get(next)
         .filter(|t| !from.step && t.frame > from.frame);
-    let part = to.map_or(0., |t| {
-        frame.saturating_sub(from.frame) as f64 / (t.frame - from.frame) as f64
+    let part = to.map_or((0, 1), |t| {
+        (frame.saturating_sub(from.frame), t.frame - from.frame)
     });
     let to = to.unwrap_or(&from);
-    let mix = |a: f32, b: f32| (a + (b - a) * part as f32).clamp(-1., 1.);
+    let mix = |a, b| along(a, b, part);
     Some(Pan {
         left: mix(from.left, to.left),
         right: from.right.zip(to.right).map(|(a, b)| mix(a, b)),
