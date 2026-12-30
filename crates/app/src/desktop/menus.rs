@@ -291,6 +291,7 @@ impl Studio {
                     ui.close();
                     let toggle = &mut self.zooming.toggle;
                     toggle.draft = Some(toggle.choices);
+                    self.inputs.page = None;
                 }
             });
             ui.menu_button("Window", |ui| {
