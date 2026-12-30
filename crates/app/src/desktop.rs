@@ -1464,20 +1464,7 @@ impl Studio {
                     );
                 }
             }
-            Action::Bounce => {
-                let Some(doc) = &self.doc else { return Ok(()) };
-                if let Some(mut path) = FileDialog::new()
-                    .add_filter("Float WAV", &["wav"])
-                    .set_file_name("Mix.wav")
-                    .save_file()
-                {
-                    if path.extension().is_none() {
-                        path.set_extension("wav");
-                    }
-                    doc.compile(&self.path, &mut self.pool)?.bounce(&path)?;
-                    self.status = format!("Exported full mix · {}", path.display());
-                }
-            }
+            Action::Bounce => self.ask_mix(),
             Action::Play => self.turn_playback()?,
             Action::Pause => match &self.playback {
                 Some(play) if !self.paused => {
