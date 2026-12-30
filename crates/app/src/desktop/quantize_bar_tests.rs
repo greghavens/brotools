@@ -551,8 +551,18 @@ fn every_grid_can_be_reached_in_a_low_window() {
     let first = shown.iter().find(|w| w.0 == "1/1").unwrap().1;
     desk.click(first);
     assert_eq!(desk.settings().grid_name(), "1/1 note");
-    // There is no symbol for this one, rather than a wrong one.
-    assert_eq!(desk.settings().grid_art(), None);
+    assert_eq!(desk.settings().grid_art(), Some("note-whole"));
+    // The Quantize page and the toolbars take it from the same place as others.
+    use brotools_engine::Shape;
+    for part in [1, 2, 4, 8, 16, 32, 64] {
+        for shape in [Shape::Straight, Shape::Dotted, Shape::Triplet] {
+            desk.settings().note = Some((part, shape));
+            let (dotted, triplet) = (shape == Shape::Dotted, shape == Shape::Triplet);
+            let art = icons::note_beside(part.into(), dotted, triplet);
+            assert!(art.is_some());
+            assert_eq!(desk.settings().grid_art(), art);
+        }
+    }
 }
 #[test]
 fn the_button_quantizes_with_these_settings_in_one_step() {
