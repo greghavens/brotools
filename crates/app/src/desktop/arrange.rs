@@ -21,6 +21,8 @@ pub(super) struct Group<T: 'static> {
 #[derive(Clone, Copy, Debug)]
 struct Hold {
     group: usize,
+    /// Where in the group it was pressed.
+    own: egui::Vec2,
     from: Pos2,
     at: Pos2,
     moves: bool,
@@ -147,6 +149,11 @@ impl<T: Copy + PartialEq> Arrangement<T> {
             grip.hold = None;
         }
         grip.clicks.clear();
+        // The groups may lie elsewhere by now, but it was this control.
+        let click = |hold: Hold| {
+            let place = places.list.iter().find(|p| p.0 == hold.group)?.1;
+            Some(area.min + place.min.to_vec2() + hold.own).filter(|_| !hold.moves)
+        };
         let events = ui.input(|i| i.events.clone());
         let mut changed = false;
         for event in events {
@@ -164,6 +171,7 @@ impl<T: Copy + PartialEq> Arrangement<T> {
                     let found = found.filter(|_| ours);
                     grip.hold = found.filter(|_| modifiers.command).map(|p| Hold {
                         group: p.0,
+                        own: near - p.1.min,
                         from: pos,
                         at: pos,
                         moves: false,
@@ -185,8 +193,7 @@ impl<T: Copy + PartialEq> Arrangement<T> {
                     ..
                 } => {
                     let hold = grip.hold.take();
-                    grip.clicks
-                        .extend(hold.filter(|h| !h.moves).map(|h| h.from));
+                    grip.clicks.extend(hold.and_then(click));
                     let moved = hold.filter(|h| h.moves && area.contains(pos));
                     let slot = Self::slot(places, (pos - area.min).to_pos2());
                     if let (Some(hold), Some(slot)) = (moved, slot) {
@@ -207,7 +214,7 @@ impl<T: Copy + PartialEq> Arrangement<T> {
         // Without Ctrl a press belongs to the control, unless a move has begun.
         if !ui.input(|i| i.modifiers.command) {
             let still = grip.hold.take_if(|h| !h.moves);
-            grip.clicks.extend(still.map(|h| h.from));
+            grip.clicks.extend(still.and_then(click));
         }
         if grip.hold.is_some() {
             // No field below the mouse is dragged along.
