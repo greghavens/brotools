@@ -596,7 +596,12 @@ fn wait_for_note_has_a_button_and_a_key() -> Result<()> {
     }]);
     bar.key(Key::F11);
     assert!(bar.studio.tape.wait.on);
+    // Long enough for the clicks before not to count as well.
+    (0..60).for_each(|_| bar.frame(vec![]));
     bar.press("Count Off");
     assert!(!bar.studio.tape.wait.on && bar.studio.count.on);
+    // The second click opens the options and takes the first one back.
+    bar.press("Count Off");
+    assert!(bar.studio.tape.wait.on && !bar.studio.count.on);
     Ok(())
 }
