@@ -2925,3 +2925,26 @@ fn a_solo_leaves_early_sends_of_others_from_the_first_block_on() -> Result<()> {
     assert_ne!(levels(&room)?[1].routing, doc(&room).tracks[1].routing);
     Ok(())
 }
+#[test]
+fn a_lane_shows_moves_as_they_are_written() -> Result<()> {
+    let mut room = Room::new()?;
+    mode(&mut room, 0, AutomationMode::Latch);
+    room.play()?;
+    room.step(10);
+    let from = room.studio.cursor;
+    pull(&mut room, 0, 0.25);
+    room.step(20);
+    let trace = |room: &Room| {
+        let doc = room.studio.doc.as_ref().unwrap();
+        room.studio.riding.trace(doc, 0, What::Volume).unwrap()
+    };
+    let part = trace(&room).at(from + 2_000);
+    assert!((part - mix::throw(0.25)).abs() < 0.01, "{part}");
+    let doc = room.studio.doc.as_ref().unwrap();
+    let words = room
+        .studio
+        .riding
+        .reads(doc, 0, What::Volume, room.studio.cursor);
+    assert_eq!(words.as_deref(), Some("-12.0 dB"));
+    Ok(())
+}
