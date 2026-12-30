@@ -381,6 +381,35 @@ fn quantize_moves_notes_with_a_page_or_a_key() -> Result<()> {
     Ok(())
 }
 #[test]
+fn input_quantize_has_a_page_and_settings_of_its_own() -> Result<()> {
+    let mut w = window()?;
+    mark(&mut w, 0..48_000, (2, 2));
+    let before = w.studio.doc.clone();
+    let grid = Grid::Quarter;
+    assert!(w.studio.editing.midi_ops.input(1, grid).is_none());
+    w.studio.open_midi_ops(Some(Page::Input));
+    w.frame(vec![]);
+    w.studio.editing.midi_ops.input.0 = true;
+    let sixteenths = w.studio.editing.midi_ops.input(1, grid).unwrap()?;
+    assert_eq!((sixteenths.0.lines.note, sixteenths.1), (16, 1));
+    // The first field is a tuplet of so many. Enter changes no note, and the
+    // window stays.
+    write(&mut w, 1, "5");
+    key(&mut w, Key::Enter, Modifiers::NONE);
+    assert!(w.studio.editing.midi_ops.open);
+    assert_eq!(w.studio.doc, before);
+    let ops = &mut w.studio.editing.midi_ops;
+    let five = ops.input(1, grid).unwrap()?.0;
+    assert_eq!(five.lines.tuplet, Some((5, 2)));
+    assert_eq!(ops.settings.how(1, grid)?.to.lines.tuplet, None);
+    // It can follow a grid of beats, and says so if there is none.
+    ops.input.1.note = None;
+    assert_eq!(ops.input(1, grid).unwrap()?.0.lines.note, 4);
+    let wrong = ops.input(1, Grid::Samples(100)).unwrap().unwrap_err();
+    assert!(wrong.to_string().contains("not in bars and beats"));
+    Ok(())
+}
+#[test]
 fn the_session_grid_has_to_be_in_beats() -> Result<()> {
     let mut w = window()?;
     mark(&mut w, 0..48_000, (2, 2));
@@ -970,5 +999,49 @@ fn notes_that_could_not_be_pasted_are_not_cut() -> Result<()> {
     // Without that one it works.
     pick(&mut w, |p| p.duration = (true, (1, QUARTER)));
     assert_eq!(w.studio.status, "Cut 4 notes");
+    Ok(())
+}
+#[test]
+fn the_toolbar_turns_input_quantize_and_opens_its_page() -> Result<()> {
+    use egui::{Event, PointerButton, pos2};
+    // Beside the grid, which is on the second line of the smallest window.
+    for (wide, at) in [(1_200., pos2(1_003., 65.)), (960., pos2(186., 149.))] {
+        let mut w = window()?;
+        let before = w.studio.doc.clone();
+        let ctx = egui::Context::default();
+        let mut time = 0.;
+        let mut click = |studio: &mut Studio, button| {
+            let press = |pressed| Event::PointerButton {
+                pos: at,
+                button,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            for event in [Event::PointerMoved(at), press(true), press(false)] {
+                time += 0.1;
+                let size = egui::vec2(wide, 540.);
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    time: Some(time),
+                    events: vec![event],
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| studio.toolbar(ui));
+                });
+            }
+        };
+        for on in [true, false, true] {
+            click(&mut w.studio, PointerButton::Primary);
+            assert_eq!(w.studio.editing.midi_ops.input.0, on, "{wide}");
+        }
+        assert!(!w.studio.editing.midi_ops.open);
+        click(&mut w.studio, PointerButton::Secondary);
+        let ops = &w.studio.editing.midi_ops;
+        assert!(ops.open && ops.page == Page::Input && ops.input.0, "{wide}");
+        assert_eq!(w.studio.doc, before);
+    }
     Ok(())
 }
