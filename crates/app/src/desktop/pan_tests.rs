@@ -1,7 +1,7 @@
 //! Pans that are moved while the session plays, on the same simulated streams.
 use super::super::hear::tests::Room;
 use super::{
-    tests::{change, doc, mode, release},
+    tests::{change, doc, mode, pull, release},
     *,
 };
 use brotools_engine::Group;
@@ -796,5 +796,67 @@ fn a_desk_gets_all_the_way_to_a_side_from_right_beside_it() -> Result<()> {
             assert_eq!(doc(&room).tracks[0].pan.unwrap().left, at);
         }
     }
+    Ok(())
+}
+#[test]
+fn a_mute_before_the_first_block_keeps_what_is_written_then() -> Result<()> {
+    for pans in [true, false] {
+        let mut room = room()?;
+        mode(&mut room, 0, TOUCH);
+        change(&mut room, |doc| {
+            doc.tracks[0].pan_points = Default::default();
+            doc.tracks[0].gain_points = Default::default();
+        })?;
+        let before = doc(&room).clone();
+        room.play()?;
+        match pans {
+            true => turn(&mut room, 0, 0.5),
+            false => pull(&mut room, 0, 0.5),
+        }
+        let mut next = doc(&room).tracks[1].clone();
+        next.mute = true;
+        room.studio.answer(1, tracks::Ask::Mix(Box::new(next)));
+        room.step(10);
+        release(&mut room);
+        room.studio.rest_mix();
+        room.step(5);
+        room.studio.run(Action::Stop)?;
+        room.studio.commit_pending_mix();
+        assert!(doc(&room).tracks[1].mute);
+        while doc(&room).tracks[1].mute {
+            room.studio.run(Action::Undo(false))?;
+        }
+        let track = &doc(&room).tracks[0];
+        let (pan, gain) = (before.tracks[0].pan, before.tracks[0].gain);
+        assert_eq!((track.pan, track.gain), (pan, gain), "{pans}");
+        assert_eq!(track.pan_points.is_empty(), !pans);
+        assert_eq!(track.gain_points.is_empty(), pans);
+    }
+    Ok(())
+}
+#[test]
+fn a_track_in_write_mode_leaves_the_step_of_another_group_alone() -> Result<()> {
+    let mut room = room()?;
+    band(&mut room, |doc| {
+        doc.tracks[0].props.automation.mode = TOUCH;
+        doc.tracks[1].props.groups.clear();
+        doc.tracks[1].props.automation.mode = AutomationMode::Write;
+    })?;
+    let before = doc(&room).clone();
+    room.play()?;
+    lean(&mut room, 2, 0.5);
+    let moved = doc(&room).clone();
+    release(&mut room);
+    room.studio.rest_mix();
+    room.step(20);
+    room.studio.run(Action::Stop)?;
+    let written = |room: &Room| !doc(room).tracks[1].gain_points.is_empty();
+    assert!(written(&room));
+    room.studio.run(Action::Undo(false))?;
+    assert!(!written(&room));
+    assert_eq!(doc(&room).tracks[2].balance, moved.tracks[2].balance);
+    assert_ne!(before.tracks[2].balance, moved.tracks[2].balance);
+    room.studio.run(Action::Undo(false))?;
+    assert_eq!(doc(&room), &before);
     Ok(())
 }
