@@ -743,12 +743,17 @@ fn a_note_goes_on_behind_a_change_of_what_all_wait_for() -> Result<()> {
     for _ in 0..2 {
         keys.room.press(other, arm::Press::Record);
         let out = whole(&mut keys, FADED);
-        // It fades and comes back, and nothing jumps.
-        let most = |s: &[f32]| s.windows(3).map(|w| (w[2] - w[0]).abs()).fold(0., f32::max);
-        let usual = most(&whole(&mut keys, FADED));
-        assert!(usual > 0.);
-        assert!(most(&out) < usual * 1.5, "{} {usual}", most(&out));
-        assert!(keys.sounds());
+        // It fades to nothing and comes back from there, and nothing jumps.
+        let usual = whole(&mut keys, FADED);
+        let peak = |s: &[f32]| s.iter().fold(0f32, |m, x| m.max(x.abs()));
+        let full = peak(&usual);
+        let quiet = |s: &[f32]| s.windows(32).position(|w| peak(w) < full * 0.08);
+        assert!(full > 0. && quiet(&usual).is_none());
+        let from = quiet(&out).expect("no way down to silence");
+        let rest = &out[from..];
+        let back = rest.iter().position(|x| x.abs() >= full * 0.08).unwrap();
+        assert!(peak(&out[from - 32..from]) < full * 0.3);
+        assert!(peak(&rest[back..back + 32]) < full * 0.3);
     }
     keys.play([0x80, 60, 0]);
     assert!(keys.silent());
