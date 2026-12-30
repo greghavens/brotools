@@ -91,12 +91,26 @@ impl Track {
         self.mute = true;
         Ok(())
     }
-    /// Mute it with its button. Moves that would open it are kept with automation off.
-    pub(super) fn set_aside(&mut self) {
+    /// Mute it with its button. Moves that would open it are kept with automation off,
+    /// which must not hold a send still that goes on without the track. Nothing goes on
+    /// from a take that is not chosen, which is `shut`.
+    pub(super) fn set_aside(&mut self, shut: bool) -> Result<()> {
         if self.is_switched() {
+            let moves = |s: &Send| {
+                !(s.gain_points.is_empty() && s.pan_points.is_empty() && s.mute_points.is_empty())
+            };
+            let mut sends = self.routing.sends.iter();
+            if !shut && sends.any(|s| s.pre_fader && moves(s)) {
+                return Err(format!(
+                    "{} has mute automation, and a pre-fader send with automation that would stop. Choose something else than Mute for the source tracks.",
+                    self.name
+                )
+                .into());
+            }
             self.set_mode(AutomationMode::Off, 0);
         }
         self.mute = true;
+        Ok(())
     }
     /// Mute it where these do as well. The button of a take that is not chosen, which is
     /// `shut`, only says so, and does not count once it is.
@@ -393,6 +407,8 @@ impl Session {
     pub fn live(&self, i: usize, heard: &Track) -> Track {
         let mut out = heard.clone();
         out.gain = self.fader(i);
+        // What plays into its key inputs has been through this already.
+        out.routing.gate = Default::default();
         out.mute |= self.reaching(i).iter().any(|&n| self.tracks[n].mute);
         for (to, own) in out
             .routing
@@ -433,10 +449,14 @@ impl Session {
     /// Where mutes that move silence what all of these reach. Nothing if one of
     /// them is muted all the time.
     pub(super) fn joined_mutes(&self, by: &BTreeSet<usize>) -> Arc<[MutePoint]> {
-        let by = by.iter().map(|&n| &self.tracks[n]);
-        if by.clone().any(Track::stays_mute) {
+        if by.iter().any(|&n| self.tracks[n].stays_mute()) {
             return Default::default();
         }
+        self.moving_mutes(by)
+    }
+    /// The same whatever the buttons of the others say.
+    fn moving_mutes(&self, by: &BTreeSet<usize>) -> Arc<[MutePoint]> {
+        let by = by.iter().map(|&n| &self.tracks[n]);
         let moving = by.filter(|t| t.is_switched()).map(|t| &*t.mute_points);
         automation::any_mute(&moving.collect::<Vec<_>>())
     }
@@ -447,6 +467,10 @@ impl Session {
     /// Where the mutes of VCA masters move, for a track that leaves them.
     pub(super) fn led_mutes(&self, i: usize) -> Arc<[MutePoint]> {
         self.joined_mutes(&self.leading(i))
+    }
+    /// The same for a file that no button empties.
+    pub(super) fn led_moves(&self, i: usize) -> Arc<[MutePoint]> {
+        self.moving_mutes(&self.leading(i))
     }
     /// The tracks whose mute moves and reaches this one.
     pub(super) fn switchers(&self, i: usize) -> BTreeSet<usize> {
