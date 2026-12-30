@@ -375,6 +375,78 @@ impl Lane {
     }
 }
 
+/// Where a strip sits over time, which can change over to something else while
+/// it plays. Without points it sits where the live pan is.
+#[derive(Default)]
+pub(super) struct Path {
+    now: Lane,
+    /// What it had before. Until that has come through the delay, and for a
+    /// short fade more, it still sounds.
+    old: Lane,
+    /// Where the strip sat with it, for as long as it sounds.
+    was: Option<Spot>,
+    /// When the change began, on the clock of the player.
+    pub start: u64,
+}
+impl From<Lane> for Path {
+    fn from(now: Lane) -> Self {
+        Self {
+            now,
+            ..Self::default()
+        }
+    }
+}
+impl Path {
+    pub fn lane(&self) -> &Lane {
+        &self.now
+    }
+    /// It sits still where the live pan is.
+    pub fn is_empty(&self) -> bool {
+        self.now.is_empty() && !self.fades()
+    }
+    pub fn fades(&self) -> bool {
+        self.was.is_some()
+    }
+    pub fn settle(&mut self) {
+        self.was = None;
+    }
+    pub fn delay(&mut self, frames: usize) {
+        self.now.delay(frames);
+    }
+    pub fn reset(&mut self) {
+        self.now.reset();
+        self.old.reset();
+    }
+    pub fn seek(&mut self, frame: u64) {
+        self.now.seek(frame);
+        self.old.seek(frame);
+    }
+    /// Takes this lane, and leaves in it what is needed no more. The strip sat at
+    /// `was` so far, if it is heard.
+    pub fn turn(&mut self, new: &mut Lane, was: Option<Spot>, start: u64) {
+        std::mem::swap(&mut self.now, new);
+        if self.fades() {
+            // What fades is older still, and nothing is heard meanwhile.
+            return;
+        }
+        std::mem::swap(&mut self.old, new);
+        (self.was, self.start) = (was, start);
+    }
+    /// `live` is where the strip sits without points, and `share` how much of
+    /// a change has come through.
+    #[inline]
+    pub fn sample(&mut self, live: Spot, share: f32) -> Spot {
+        let now = self.now.sample().unwrap_or(live);
+        let Some(was) = self.was else { return now };
+        let old = self.old.sample().unwrap_or(was);
+        if share >= 1. {
+            return now;
+        }
+        let mix = |a: Frame, b: Frame| [0, 1].map(|ch| a[ch] * share + b[ch] * (1. - share));
+        [mix(now[0], old[0]), mix(now[1], old[1])]
+    }
+}
+
 /// How a strip sounds right now. In this order: the fader pair with balance,
 /// the mute gate next to the plain fader, then the places of the left and the
 /// right input.
@@ -384,8 +456,9 @@ pub(super) type Trims = [Trim; 4];
 /// The level of a send, and the places of the left and the right input.
 pub(super) type Drawn = [Frame; 3];
 
-/// The volume curves of all strips, for a player that has older ones. Made on
-/// the control thread, and freed there once `Player::turn_over` has taken all.
+/// The volume curves of all strips, and the pans of some, for a player that has
+/// older ones. Made on the control thread, and freed there once
+/// `Player::turn_over` has taken all.
 pub struct Curves {
     pub(super) own: Turn,
     /// The same for what plays into key inputs.
@@ -394,14 +467,49 @@ pub struct Curves {
 pub(super) struct Turn {
     /// Leaves with what the player needs no more.
     pub curves: Vec<Points>,
+    /// The same for the pans of these strips.
+    pub paths: Vec<(usize, Lane)>,
+}
+/// By how many frames each strip of a player trails the timeline, and each strip
+/// of what plays into its key inputs.
+#[derive(Clone, Default)]
+pub struct Delays {
+    pub(super) own: Vec<usize>,
+    pub(super) keys: Option<Vec<usize>>,
 }
 impl Curves {
     pub fn new(all: Vec<Points>) -> Self {
-        let turn = |curves| Turn { curves };
+        let turn = |curves| Turn {
+            curves,
+            paths: vec![],
+        };
         Self {
             own: turn(all.clone()),
             keys: turn(all),
         }
+    }
+    /// Has these strips move by other points of their pans too, which goes with
+    /// the level at the center of each. Without points a strip sits where the
+    /// mixer has it. `delays` are those of the player that this is for.
+    pub fn pans<'a>(
+        mut self,
+        delays: &Delays,
+        all: impl IntoIterator<Item = (usize, &'a [PanPoint], f32)>,
+    ) -> Result<Self> {
+        let mut lanes = Lanes::default();
+        for (i, points, center) in all {
+            let made = lanes.pan(points, center)?;
+            let delayed = |late: &[usize]| {
+                let mut lane = Lane::new(made.knots.clone());
+                lane.delay(late.get(i).copied().unwrap_or(0));
+                (i, lane)
+            };
+            self.own.paths.push(delayed(&delays.own));
+            if let Some(late) = &delays.keys {
+                self.keys.paths.push(delayed(late));
+            }
+        }
+        Ok(self)
     }
 }
 /// The curve a strip had before. Until that has come through the delays, and
@@ -416,6 +524,8 @@ pub(super) struct Fade {
     pub start: u64,
     /// The faders of the new one come with it, and have not been read yet.
     pub fresh: bool,
+    /// The same for a pan.
+    pub moved: bool,
 }
 /// The curves of all strips, and those before them.
 pub(super) struct Moving<'a> {
