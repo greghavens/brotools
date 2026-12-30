@@ -1,5 +1,8 @@
 //! Rewind and Fast Forward: how fast they go, and going on by themselves. The
-//! buttons on the screen and on control surfaces all wind with `wind_by`.
+//! buttons on the screen and on control surfaces all wind through here.
+//!
+//! A press belongs to one wind. Once that is over, for whatever reason, the
+//! press is spent until the button is let go. Only the latest press winds.
 use super::*;
 
 pub(super) const SPEEDS: std::ops::RangeInclusive<u32> = 100..=3200;
@@ -25,36 +28,57 @@ pub(super) struct Winding {
     /// Where the wind has got to, as the cursor may play on meanwhile. None
     /// before its first step.
     at: Option<u64>,
-    /// It goes on by itself, forward or not, until its session goes.
-    latched: Option<(bool, PathBuf)>,
+    /// The session it winds in.
+    path: PathBuf,
+    /// It goes on by itself, forward or not.
+    latched: Option<bool>,
     /// Its own seek runs now, which does not end it.
     own: bool,
-    /// Counts what begins or ends a wind. A button that is still down since
-    /// before that begins no other one.
+    /// The latest press, or a later number once that is spent.
     turns: u64,
 }
+/// A press of a winding button, for as long as that is down.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Press(u64);
+
 impl Studio {
     /// Whether it winds this way by itself.
     pub(super) fn latched(&self, forward: bool) -> bool {
-        let latched = self.winding.latched.as_ref();
-        latched.is_some_and(|l| l.0 == forward)
+        self.winding.latched == Some(forward)
     }
     #[cfg(test)]
     pub(super) fn winding_is_over(&self) -> bool {
         self.winding.latched.is_none()
     }
-    /// A button went down. Returns what a wind that it begins later goes by.
-    pub(super) fn hold_to_wind(&mut self) -> u64 {
+    /// A button went down, which spends every earlier press. A latched wind
+    /// goes on until this press winds.
+    pub(super) fn press_to_wind(&mut self) -> Press {
+        self.winding.turns += 1;
         if self.winding.latched.is_none() {
             self.winding.at = None;
+            self.winding.path.clone_from(&self.path);
         }
-        self.winding.turns
+        Press(self.winding.turns)
     }
-    /// Whether nothing has begun or ended a wind since then.
-    pub(super) fn still_to_wind(&self, turns: u64) -> bool {
-        self.winding.turns == turns
+    /// The step of a click, which belongs to its press.
+    pub(super) fn click_to_wind(&mut self, to: u64) {
+        self.winding.own = true;
+        self.action(Action::Seek(to));
+        self.winding.own = false;
     }
-    /// Something else is asked for. A button that is held goes on from there.
+    /// The button of this press is still down, so many seconds after the last
+    /// time. Does nothing for a press that is spent.
+    pub(super) fn hold_to_wind(&mut self, press: Press, forward: bool, seconds: f64) {
+        if self.winding.turns != press.0 {
+            return;
+        }
+        if self.preferences.winding.latch {
+            self.latch_winding(forward);
+        } else if !self.wind_by(forward, seconds) {
+            self.end_winding();
+        }
+    }
+    /// Something else is asked for, or there is nothing left that way.
     pub(super) fn end_winding(&mut self) {
         if !self.winding.own {
             (self.winding.at, self.winding.latched) = (None, None);
@@ -68,16 +92,22 @@ impl Studio {
         }
         if self.doc.is_some() && !self.latched(forward) {
             self.end_winding();
-            self.winding.latched = Some((forward, self.path.clone()));
+            self.winding.latched = Some(forward);
+            self.winding.path.clone_from(&self.path);
         }
     }
-    /// Winds for so many seconds. Returns false if there is nothing left that
-    /// way, at either end of the session or the edge of a loop that plays.
-    pub(super) fn wind_by(&mut self, forward: bool, seconds: f64) -> bool {
+    /// Winds for so many seconds. Returns false if the wind is over: at either
+    /// end of the session, at the edge of a loop that plays, or without its
+    /// session.
+    fn wind_by(&mut self, forward: bool, seconds: f64) -> bool {
         self.catch_up();
-        let rate = self.doc.as_ref().map_or(48_000, |d| d.sample_rate.max(1));
+        let Some(doc) = &self.doc else { return false };
+        if self.winding.path != self.path {
+            return false;
+        }
+        let rate = f64::from(doc.sample_rate.max(1));
         let speed = f64::from(self.preferences.winding.speed) / 100.;
-        let step = (seconds * speed * f64::from(rate)) as u64;
+        let step = (seconds * speed * rate) as u64;
         let at = self.winding.at.unwrap_or(self.cursor);
         if step == 0 {
             return true;
@@ -104,16 +134,17 @@ impl Studio {
         self.winding.at = Some(to);
         true
     }
-    /// A latched wind goes on, once a frame. A dialog, a take or another
-    /// session ends it.
+    /// Runs once a frame. A latched wind goes on, and a dialog or a take ends
+    /// every wind.
     pub(super) fn wind_on(&mut self, ctx: &egui::Context, free: bool) {
-        let Some((forward, path)) = &self.winding.latched else {
+        if !free || self.taken() {
+            return self.end_winding();
+        }
+        let Some(forward) = self.winding.latched else {
             return;
         };
-        let forward = *forward;
-        let gone = !free || self.taken() || self.doc.is_none() || *path != self.path;
         let seconds = ctx.input(|i| f64::from(i.stable_dt.min(0.1)));
-        if gone || !self.wind_by(forward, seconds) {
+        if !self.wind_by(forward, seconds) {
             self.end_winding();
         }
         ctx.request_repaint();
