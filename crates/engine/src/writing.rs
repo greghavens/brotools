@@ -449,33 +449,48 @@ pub fn write_pan(old: &Path, now: &Path, side: PanSide, ride: &PanRide, back: u6
 /// Without the points that change nothing. They are there for the other side,
 /// which may be elsewhere by now. Those of `old` stay in any case.
 fn thinned(line: Vec<Held>, old: &[PanPoint]) -> Vec<Held> {
-    let known = |frame: u64| old.binary_search_by_key(&frame, |p| p.frame).is_ok();
+    // How far off a point may be, and how near to a side of the field, where
+    // all the way is something else.
+    const SLACK: f64 = 5e-7;
+    const END: f32 = 1. - 1e-5;
+    let mut old = old.iter().map(|p| p.frame).peekable();
     let mut out = Vec::<Held>::with_capacity(line.len());
-    // Left out since the last one that stays.
-    let mut gone = Vec::<Held>::new();
+    // What was left out since the last one that stays: whether all of it is as
+    // that one, and the slopes that lead by it.
+    let any = (f64::NEG_INFINITY, f64::INFINITY);
+    let (mut flat, mut slopes) = (true, any);
     for (n, &point) in line.iter().enumerate() {
-        let next = line.get(n + 1);
-        let spare = !known(point.0.0) && {
-            let ends = [out.last(), next];
-            let ends = ends.into_iter().flatten().copied().collect::<Vec<_>>();
-            let same = |p: &Held| {
-                let (is, was) = (on_side(&ends, p.0.0), p.0.1[0]);
-                // All the way to a side is something else than next to it.
-                is == was || is.abs() < 1. && was.abs() < 1. && (is - was).abs() < 1e-6
-            };
-            let held = |p: &Held| p.1 && next.is_some_and(|n| n.0.1 != p.0.1);
-            let from = ends.first().is_some_and(held);
-            let fits = gone
-                .iter()
-                .chain([&point])
-                .all(|p| same(p) && held(p) == from);
-            !ends.is_empty() && fits
+        let ((frame, [at, _]), step) = point;
+        while old.next_if(|&f| f < frame).is_some() {}
+        let known = old.peek() == Some(&frame);
+        let Some(&((from, [last, _]), held)) = out.last().filter(|_| !known) else {
+            out.push(point);
+            (flat, slopes) = (true, any);
+            continue;
+        };
+        let slope =
+            |to: u64, at: f32, by: f64| (f64::from(at) + by - f64::from(last)) / (to - from) as f64;
+        let level = flat && at == last;
+        let lines = (
+            slopes.0.max(slope(frame, at, -SLACK)),
+            slopes.1.min(slope(frame, at, SLACK)),
+        );
+        let spare = match line.get(n + 1) {
+            None => level,
+            Some(&((_, [next, _]), _)) if held || level && next == at => {
+                // It stays there up to the next one, whatever that is.
+                level && (next == at || step)
+            }
+            Some(&((to, [next, _]), _)) => {
+                let straight = (lines.0..=lines.1).contains(&slope(to, next, 0.));
+                straight && at.abs() < END && (!step || next == at)
+            }
         };
         match spare {
-            true => gone.push(point),
+            true => (flat, slopes) = (level, lines),
             false => {
                 out.push(point);
-                gone.clear();
+                (flat, slopes) = (true, any);
             }
         }
     }
