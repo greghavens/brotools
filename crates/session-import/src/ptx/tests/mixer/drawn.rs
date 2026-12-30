@@ -4,7 +4,7 @@ use super::super::super::{
     tree::{Document as Tree, Node},
 };
 use super::*;
-use brotools_engine::{GainPoint, PanPoint};
+use brotools_engine::{GainPoint, MutePoint, PanPoint};
 
 pub(super) struct Desk {
     pub raw: Vec<u8>,
@@ -222,36 +222,107 @@ fn moves_the_lanes_cannot_hold_are_named() {
         (desk.raw.clone(), vec!["Wide: volume automation".into()])
     );
     desk.track("Wide").gain_points = vec![].into();
-    // The level behind a mute is not known.
-    let mono = desk.track("Mono");
-    let mut points = mono.gain_points.to_vec();
-    points[0].gain = 0.5;
-    mono.gain_points = points.into();
-    let (saved, lost) = desk.save();
-    assert_eq!(
-        (saved, lost),
-        (desk.raw.clone(), vec!["Mono: volume automation".into()])
-    );
+}
+
+fn off(frame: u64, mute: bool) -> MutePoint {
+    MutePoint { frame, mute }
+}
+const SWITCHED: Feed = Feed {
+    mutes: &[(0, 0), (5_000, 1), (5_500, 1), (6_000, 0), (90_000, 0)],
+    ..PLAIN_FEED
+};
+fn at(points: &[(u64, i32)]) -> Vec<(Position, i32)> {
+    let at = |&(n, v): &(u64, i32)| (Position::Samples(n), v);
+    points.iter().map(at).collect()
 }
 
 #[test]
-fn a_small_move_under_a_mute_is_not_taken_for_saved() {
-    let mut desk = Desk::new(&sources(
-        vec![Feed {
-            mutes: &[(0, 0), (5_000, 1), (6_000, 0)],
-            ..PLAIN_FEED
-        }],
-        vec![PLAIN_FEED],
-    ));
+fn volume_and_mute_moves_are_saved_apart() {
+    let feeds = Feed {
+        volumes: &[(0, -100), (48_000, -60)],
+        ..SWITCHED
+    };
+    let mut desk = Desk::new(&sources(vec![feeds], vec![PLAIN_FEED]));
     let mono = desk.track("Mono");
     let mut points = mono.gain_points.to_vec();
-    points[0].gain = 0.99;
+    points[0].gain *= 0.5;
     mono.gain_points = points.into();
+    let (raw, _) = desk.kept();
+    assert_eq!(feed(&raw, "Mono").volumes.points[0].1, -160);
+    assert_eq!(feed(&raw, "Mono").mutes.points, at(SWITCHED.mutes));
+    // A fader that rests while the mute moves.
+    let mut desk = Desk::new(&sources(vec![SWITCHED], vec![PLAIN_FEED]));
+    desk.track("Mono").gain = 0.5;
+    let (raw, _) = desk.kept();
+    assert_eq!(feed(&raw, "Mono").volumes.points, at(&[(0, -60)]));
+    assert_eq!(feed(&raw, "Mono").mutes.points, at(SWITCHED.mutes));
+}
+
+#[test]
+fn mute_moves_are_drawn_changed_and_cleared() {
+    let mut desk = Desk::new(&sources(vec![SWITCHED], vec![PLAIN_FEED]));
+    let old = [off(0, false), off(5_000, true), off(6_000, false)];
+    assert_eq!(*desk.track("Mono").mute_points, old);
+    let mut now = old.to_vec();
+    now.insert(1, off(2_000, true));
+    now.insert(2, off(3_000, false));
+    // One that changes nothing is no loss.
+    now.push(off(7_000, false));
+    desk.track("Mono").mute_points = now.into();
+    let fresh = vec![off(100, true), off(200, false)];
+    desk.track("Wide").mute_points = fresh.clone().into();
+    let (raw, again) = desk.kept();
+    let new = feed(&raw, "Mono").mutes.points;
+    // The point in the middle of the mute that stayed is still there.
+    let first = [
+        (0, 0),
+        (2_000, 1),
+        (3_000, 0),
+        (5_000, 1),
+        (5_500, 1),
+        (6_000, 0),
+    ];
+    assert!(new.starts_with(&at(&first)), "{new:?}");
+    assert_eq!(*find(&again, "Wide").mute_points, *fresh);
+    assert!(feed(&raw, "Wide").mute, "it starts muted");
+    // Clearing them leaves the button.
+    let mono = desk.track("Mono");
+    (mono.mute, mono.mute_points) = (true, vec![].into());
+    let (raw, again) = desk.kept();
+    assert_eq!(feed(&raw, "Mono").mutes.points, at(&[(0, 1)]));
+    assert!(find(&again, "Mono").mute);
+    // So does a line that never changes, whatever the button says.
+    let mono = desk.track("Mono");
+    (mono.mute, mono.mute_points) = (false, vec![off(50, true)].into());
+    assert!(find(&desk.kept().1, "Mono").mute);
+}
+
+#[test]
+fn mute_moves_find_their_place_in_musical_time() {
+    let musical = Feed {
+        volumes: &[(0, -100), (960_000, 0)],
+        mutes: &[(0, 0), (960_000, 1), (1_920_000, 0)],
+        base: Base::Musical,
+        ..PLAIN_FEED
+    };
+    let mut desk = Desk::new(&sources(vec![musical], vec![PLAIN_FEED]));
+    let mut points = desk.track("Mono").mute_points.to_vec();
+    points[1].frame += 1_234;
+    desk.track("Mono").mute_points = points.clone().into();
+    assert_eq!(*find(&desk.kept().1, "Mono").mute_points, *points);
+}
+
+#[test]
+fn mute_moves_without_a_place_are_named() {
+    let bare = Feed {
+        base: Base::Missing,
+        ..PLAIN_FEED
+    };
+    let mut desk = Desk::new(&sources(vec![bare], vec![PLAIN_FEED]));
+    desk.track("Mono").mute_points = vec![off(0, false), off(9, true)].into();
     let (saved, lost) = desk.save();
-    assert_eq!(
-        (saved, lost),
-        (desk.raw.clone(), vec!["Mono: volume automation".into()])
-    );
+    assert_eq!(saved, desk.raw);
+    assert_eq!(lost, ["Mono: mute automation"]);
 }
 
 #[test]
