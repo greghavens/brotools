@@ -439,6 +439,15 @@ impl Song {
         let out = self.original.rewrite(&self.now).unwrap();
         (out.bytes, out.missing)
     }
+    /// The same with this file in its place, which an earlier save left there.
+    pub(super) fn save_over(&self, disk: &[u8]) -> (Vec<u8>, Vec<String>) {
+        let folder = self.dir.path().join("Song");
+        let project = folder.join("Song.brotools");
+        let last = super::super::Before::File(disk).into();
+        let out = super::super::save(&self.raw, &folder, false, &project, &self.now, last);
+        let out = out.unwrap();
+        (out.bytes, out.missing)
+    }
     /// What the app takes for saved from then on.
     pub(super) fn reopened(&self) -> Session {
         self.original.rewrite(&self.now).unwrap().reopened
