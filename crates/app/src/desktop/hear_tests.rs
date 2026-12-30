@@ -1844,6 +1844,35 @@ fn a_take_over_between_two_looks_leaves_the_cursor_there() -> Result<()> {
     Ok(())
 }
 #[test]
+fn loop_passes_that_begin_end_the_pause() -> Result<()> {
+    for lent in [false, true] {
+        for fails in [false, true] {
+            let mut room = Room::new()?;
+            rolled(&mut room, 9000..14_000, [0; 2]);
+            room.play()?;
+            room.step(5);
+            room.studio.run(Action::Pause)?;
+            if lent {
+                room.studio.lend_output();
+            }
+            // They have a stream of their own, not one of the transport.
+            let done = room.studio.or_pause(|s| {
+                s.make_way();
+                if fails {
+                    Err("no input".into())
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(done.is_err(), fails);
+            let studio = &room.studio;
+            let left = [studio.aside, studio.began.is_some(), studio.part.is_some()];
+            assert_eq!(left, [fails; 3], "{lent}");
+        }
+    }
+    Ok(())
+}
+#[test]
 fn loop_passes_that_cannot_begin_leave_the_pause() -> Result<()> {
     for lent in [false, true] {
         let mut room = begun(false, 5000)?;
