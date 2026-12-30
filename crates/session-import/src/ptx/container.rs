@@ -21,6 +21,8 @@ pub(super) struct Block {
     /// Payload after the kind field, including any child blocks.
     pub body: Range<usize>,
     pub children: Vec<Block>,
+    /// It has blocks that are not among its children, as they are too deep.
+    pub cut: bool,
 }
 
 impl Block {
@@ -146,7 +148,8 @@ pub(super) fn unmask(raw: &[u8]) -> Vec<u8> {
     data
 }
 
-fn block(data: &[u8], at: usize, limit: usize, depth: usize, budget: &mut usize) -> Option<Block> {
+/// The kind and the body of what looks like a block here.
+fn head(data: &[u8], at: usize, limit: usize) -> Option<(u16, Range<usize>)> {
     let head = data.get(at..limit)?.get(..PREFIX + 2)?;
     // Version numbers stay below 256, which rejects most stray 5A bytes.
     if head[0] != 0x5a || head[2] != 0 {
@@ -155,13 +158,16 @@ fn block(data: &[u8], at: usize, limit: usize, depth: usize, budget: &mut usize)
     let size = u32::from_le_bytes(head[3..7].try_into().ok()?) as usize;
     let kind = u16::from_le_bytes(head[7..9].try_into().ok()?);
     let end = (at + PREFIX).checked_add(size)?;
-    if size < 2 || end > limit {
-        return None;
-    }
+    (size >= 2 && end <= limit).then_some((kind, at + PREFIX + 2..end))
+}
+fn block(data: &[u8], at: usize, limit: usize, depth: usize, budget: &mut usize) -> Option<Block> {
+    let (kind, Range { start, end }) = head(data, at, limit)?;
     *budget = budget.saturating_sub(1);
-    let start = at + PREFIX + 2;
     let mut children = Vec::new();
-    if depth < MAX_DEPTH {
+    let mut cut = false;
+    if depth == MAX_DEPTH {
+        cut = (start..end).any(|at| head(data, at, end).is_some());
+    } else {
         let mut next = start;
         while next < end && *budget > 0 {
             match block(data, next, end, depth + 1, budget) {
@@ -177,6 +183,7 @@ fn block(data: &[u8], at: usize, limit: usize, depth: usize, budget: &mut usize)
         kind,
         body: start..end,
         children,
+        cut,
     })
 }
 
