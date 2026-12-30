@@ -415,6 +415,31 @@ fn a_fader_moves_during_a_take_and_undoes_after_it() -> Result<()> {
     assert_eq!(desk.studio.doc.as_ref().unwrap().tracks[2].gain, 1.);
     Ok(())
 }
+/// Whatever is automated, a take leaves the modes alone.
+#[test]
+fn no_automation_mode_changes_during_a_take() -> Result<()> {
+    use brotools_engine::AutomationMode::{Off, Read, Write};
+    let mut desk = Desk::new()?;
+    desk.arm(&[2]);
+    desk.record()?;
+    desk.step(20);
+    let (doc, steps) = (desk.studio.doc.clone(), desk.studio.history.done());
+    for mode in [Write, Off] {
+        desk.studio.answer(2, tracks::Ask::Automation(mode));
+        assert_eq!(desk.studio.status, format!("Error · {BUSY}"));
+        assert!(desk.studio.doc == doc && desk.studio.history.done() == steps);
+    }
+    desk.studio.run(Action::Play)?;
+    desk.land();
+    let mode = |desk: &Desk| {
+        let doc = desk.studio.doc.as_ref().unwrap();
+        doc.tracks[2].props.automation.mode
+    };
+    assert_eq!(mode(&desk), Read);
+    desk.studio.answer(2, tracks::Ask::Automation(Write));
+    assert_eq!(mode(&desk), Write);
+    Ok(())
+}
 #[test]
 fn a_lost_device_keeps_what_was_recorded() -> Result<()> {
     let mut desk = Desk::new()?;
