@@ -77,7 +77,7 @@ impl What {
             Knob::SendRight(n) => Self::SendPan(n, PanSide::Right),
         }
     }
-    fn knob(self) -> Knob {
+    pub fn knob(self) -> Knob {
         match self {
             Self::Volume => Knob::Volume,
             Self::Pan(PanSide::Left) => Knob::Left,
@@ -91,14 +91,14 @@ impl What {
         self.knob().attribute()
     }
     /// That of the send it belongs to.
-    fn slot(self) -> Option<usize> {
+    pub fn slot(self) -> Option<usize> {
         match self {
             Self::Volume | Self::Pan(_) => None,
             Self::Send(n) | Self::SendPan(n, _) => Some(n.into()),
         }
     }
     /// The same control after an edit of its track. None if its send is gone.
-    fn after(self, old: &Track, new: &Track) -> Option<Self> {
+    pub fn after(self, old: &Track, new: &Track) -> Option<Self> {
         let Some(n) = self.slot() else {
             return Some(self);
         };
