@@ -1079,6 +1079,14 @@ impl Player {
         let graph = self.graph.as_mut().filter(|g| g.processed);
         graph.map_or(0, |g| (g.tail() * rate).ceil() as u64)
     }
+    /// Where the last sound ends, before anything has played. Plug-ins ring on
+    /// with their controls as they are at the end.
+    fn close(&mut self) -> u64 {
+        if let Some(graph) = &mut self.graph {
+            graph.stand(self.end);
+        }
+        self.end + self.tail()
+    }
     /// Playback reached the end and every plug-in has finished sounding.
     pub fn finished(&self) -> bool {
         self.pos == self.end && !self.playing
@@ -1636,7 +1644,7 @@ impl Player {
     pub fn bounce(mut self, path: &Path) -> Result<()> {
         // Settle live controls first, since they decide how long tails last.
         self.silence();
-        let end = self.end + self.tail();
+        let end = self.close();
         self.write(path, 0..end)
     }
     /// Exactly the chosen frames.
