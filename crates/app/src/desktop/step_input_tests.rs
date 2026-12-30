@@ -990,6 +990,17 @@ fn step_input_comes_before_the_transport_on_the_keypad() -> Result<()> {
     let merge = studio.inputs.take.merge;
     press(studio, '9');
     assert_ne!(studio.inputs.take.merge, merge);
+    // Nor is one of them typed as part of a clip's name.
+    studio.board.focus = focus::Focus::Clips;
+    let input = egui::RawInput {
+        time: Some(5.),
+        events: vec![keypad::tests::key('4'), egui::Event::Text("4".into())],
+        ..Default::default()
+    };
+    let mut own = eframe::Frame::_new_kittest();
+    let _ = ctx.run(input, |ctx| eframe::App::update(studio, ctx, &mut own));
+    assert!(studio.editing.steps.note != 32 && studio.board.typed.0.is_empty());
+    studio.board.focus = focus::Focus::Off;
     studio.editing.steps.keypad = false;
     press(studio, '7');
     assert!(studio.click.on);
