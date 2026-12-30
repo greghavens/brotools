@@ -351,6 +351,12 @@ impl Studio {
         let old = inside.rows.clone();
         let own = old.keys().next();
         let high = own.map(|t| self.heights.get(t).copied().unwrap_or(tracks::MEDIUM));
+        // A track fills the window together with its lanes.
+        let lanes = |t: Option<&usize>| t.map_or(0., |t| self.auto_lanes.high(*t));
+        let high = high.map(|high| match choices.high {
+            High::Window => (high + lanes(own) - lanes(rows.first())).max(LEAST),
+            _ => high,
+        });
         let high = high.or_else(|| self.toggled_height(&rows));
         for (&track, &high) in old.iter().filter(|r| !rows.contains(r.0)) {
             self.set_height(track, high);
