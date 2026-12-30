@@ -15,6 +15,9 @@ pub(super) enum Focus {
     Groups,
 }
 
+/// The place of a clip on the tracks, or the file of one that is on none.
+type Listed = std::result::Result<(usize, usize), PathBuf>;
+
 /// What a single key does.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Press {
@@ -252,17 +255,28 @@ impl Studio {
         *last = now;
         let word = word.clone();
         let Some(doc) = &self.doc else { return };
-        let mut found: Option<(String, (usize, usize))> = None;
+        let mut found: Option<(String, Listed)> = None;
         for (t, track) in doc.tracks.iter().enumerate() {
             for (c, clip) in track.clips.iter().enumerate() {
                 let name = tracks::title(clip).to_lowercase();
                 let first = found.as_ref().is_none_or(|f| name < f.0);
                 if name.starts_with(&word) && first && board::seen(doc, t) {
-                    found = Some((name, (t, c)));
+                    found = Some((name, Ok((t, c))));
                 }
             }
         }
-        if let Some((_, (t, c))) = found {
+        for clip in &doc.loose {
+            let name = tracks::title(clip).to_lowercase();
+            if name.starts_with(&word) && found.as_ref().is_none_or(|f| name < f.0) {
+                found = Some((name, Err(clip.media.clone())));
+            }
+        }
+        if let Some((_, Err(media))) = found {
+            self.picked();
+            self.selection = None;
+            self.board.sought = Some((media, true));
+            self.status = tracks::LOOSE.into();
+        } else if let Some((_, Ok((t, c)))) = found {
             let start = doc.tracks[t].clips[c].start;
             self.picked();
             self.pick_clip(t, c);
