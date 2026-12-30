@@ -28,6 +28,9 @@ pub struct Routing {
     /// comes after it moves with the clock, so it must not hear it sooner.
     #[serde(skip)]
     pub(super) printed: usize,
+    /// It is no track but this output of the session. Only set for playback.
+    #[serde(skip)]
+    pub(super) exit: Option<usize>,
 }
 impl Routing {
     pub fn direct(&self) -> bool {
@@ -188,6 +191,8 @@ struct Node {
     /// Automation of the placement, in place of the live pan.
     path: Path,
     master: Option<Pad>,
+    /// It plays into this one of the exits in place of the master.
+    exit: Option<usize>,
     edges: Vec<Edge>,
 }
 impl Node {
@@ -220,6 +225,8 @@ pub(super) struct Graph {
     /// What live strips let a listener have of each key.
     own: Vec<[Frame; TILE]>,
     pub buffers: Vec<[Frame; TILE]>,
+    /// The outputs beside the master, in the order of their strips.
+    pub exits: Vec<crate::outputs::Exit>,
     /// Scratch for the longest tail reaching each strip, in seconds.
     reach: Vec<f64>,
 }
@@ -448,6 +455,7 @@ impl Graph {
         let mut nodes = Vec::with_capacity(tracks.len());
         let mut lanes = Lanes::default();
         let mut sends = 0;
+        let mut exits = vec![];
         for t in tracks {
             let mut edges = Vec::new();
             let find = |name: &String| {
@@ -487,6 +495,11 @@ impl Graph {
                 level: Pad::new(0),
                 path: Path::from(lanes.pan(&t.pan_points, t.pan.map_or(0., |p| p.center))?),
                 master: t.routing.output.is_none().then(|| Pad::new(0)),
+                exit: t.routing.exit.map(|output| {
+                    let audio = vec![];
+                    exits.push(crate::outputs::Exit { output, audio });
+                    exits.len() - 1
+                }),
                 edges,
             });
         }
@@ -494,7 +507,9 @@ impl Graph {
         let wanted = plans.iter().enumerate();
         let wanted = wanted.flat_map(|(i, p)| p.keys.iter().map(move |k| (i, k)));
         for (target, &(ref name, key, before)) in wanted {
-            let mut found = tracks.iter().enumerate().filter(|(_, t)| t.name == *name);
+            let own = tracks.iter().enumerate();
+            let own = own.filter(|(_, t)| t.routing.exit.is_none());
+            let mut found = own.filter(|(_, t)| t.name == *name);
             let (Some((source, _)), None) = (found.next(), found.next()) else {
                 return Err(format!(
                     "key input {name:?} on {} needs exactly one track with that name",
@@ -624,6 +639,7 @@ impl Graph {
                 keys: vec![[[0.; 2]; TILE]; key_count],
                 own: vec![[[0.; 2]; TILE]; key_count],
                 buffers: vec![[[0.; 2]; TILE]; tracks.len()],
+                exits,
                 reach: vec![0.; tracks.len()],
             }),
             controls,
@@ -863,7 +879,7 @@ impl Graph {
         self.order
             .iter()
             .copied()
-            .filter(|&i| self.nodes[i].master.is_some())
+            .filter(|&i| self.nodes[i].master.is_some() && self.nodes[i].exit.is_none())
     }
     pub fn clear(&mut self, len: usize) {
         for strip in &mut self.buffers {
@@ -892,7 +908,8 @@ impl Graph {
     }
     pub fn sum(
         &mut self,
-        out: &mut [Frame],
+        // These frames, and their place in what the exits hold.
+        (out, first): (&mut [Frame], usize),
         timeline: std::ops::Range<u64>,
         offset: usize,
         (mixer, monitor): (&Mixer, Option<&[Trims]>),
@@ -900,6 +917,7 @@ impl Graph {
         mut link: Link<'_>,
     ) {
         let Self {
+            exits,
             nodes,
             order,
             racks,
@@ -985,6 +1003,11 @@ impl Graph {
                 }
                 if node.master.is_some() {
                     let own = match &mut link {
+                        _ if node.exit.is_some() => {
+                            let exit = node.exit.and_then(|n| exits.get_mut(n));
+                            let to = exit.and_then(|e| e.audio.get_mut(first..first + out.len()));
+                            to.unwrap_or_default()
+                        }
                         Link::Give(_, _, buses, _) if node.auxiliary => &mut **buses,
                         _ => &mut *out,
                     };
@@ -1081,11 +1104,17 @@ impl Graph {
                 if let Some(pad) = &mut node.master {
                     let mixed = pad.step(mixed);
                     let dst = match &mut link {
-                        Link::Give(_, _, buses, _) if node.auxiliary => &mut buses[n],
-                        _ => &mut out[n],
+                        _ if node.exit.is_some() => {
+                            let exit = node.exit.and_then(|n| exits.get_mut(n));
+                            exit.and_then(|e| e.audio.get_mut(first + n))
+                        }
+                        Link::Give(_, _, buses, _) if node.auxiliary => Some(&mut buses[n]),
+                        _ => Some(&mut out[n]),
                     };
-                    dst[0] += mixed[0];
-                    dst[1] += mixed[1];
+                    if let Some(dst) = dst {
+                        dst[0] += mixed[0];
+                        dst[1] += mixed[1];
+                    }
                 }
                 for edge in &mut node.edges {
                     // How much of a change of its own has come through.
