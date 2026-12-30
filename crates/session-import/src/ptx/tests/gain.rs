@@ -644,11 +644,13 @@ fn shared_entries_are_compared_once() {
         far(u64::MAX - 1),
         level(most, 3.),
         level(u64::MAX, 3.),
+        // Whole numbers are no longer exact as `f64` from here on.
+        far(1 << 53),
     ];
-    let one = [0, 1, 2, 3].map(|n| (u64::from(n) * 100_000, PART, n));
+    let one = [0, 1, 2, 3, 4].map(|n| (u64::from(n) * 100_000, PART, n));
     let mut song = song(&lists, [&one, &[]], &[0; 2]);
     assert!(told(&song).iter().all(|l| !l.contains("not applied")));
-    assert_eq!(song.compared().1["clip gains"], 4);
+    assert_eq!(song.compared().1["clip gains"], 5);
     let clips = &song.track("One").clips;
     let first = |c: &Clip| c.gain * c.props.line.first().map_or(1., |p| p.gain);
     assert!(clips.iter().all(|c| (first(c) - 1.412_537_5).abs() < 1e-6));
