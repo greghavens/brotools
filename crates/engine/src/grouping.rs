@@ -374,10 +374,11 @@ impl Session {
         out
     }
     /// The tracks whose automation is edited with that of this one: shown members
-    /// of its edit groups, and the other side of a pair unless it is a pan.
-    pub fn point_followers(&self, track: usize, what: Attribute) -> BTreeSet<usize> {
+    /// of its edit groups unless it goes `alone`, and the other side of a pair
+    /// unless it is a pan.
+    pub fn point_followers(&self, track: usize, what: Attribute, alone: bool) -> BTreeSet<usize> {
         let mut out = BTreeSet::from([track]);
-        if track < self.tracks.len() && !self.grouping.suspended {
+        if track < self.tracks.len() && !self.grouping.suspended && !alone {
             let on = self.groups_of(track).filter(|g| g.edit_on);
             let others = on.flat_map(|g| self.group_peers(&g, track));
             out.extend(others.filter(|&n| self.is_shown(n)));
