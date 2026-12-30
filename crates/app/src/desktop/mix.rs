@@ -278,6 +278,7 @@ impl Turning {
 
 impl Studio {
     pub(super) fn mix_window(&mut self, ui: &mut egui::Ui) {
+        let follows = self.follows();
         let Some(doc) = &self.doc else {
             return self.timeline(ui);
         };
@@ -338,6 +339,7 @@ impl Studio {
                         safe: self.solo.safe(i, track),
                         arm: arm::Lamp {
                             picked,
+                            follows: follows == Some(i),
                             ..self.arm.lamp_now(i, self.io.width(true), &self.tape)
                         },
                         picked: chosen.contains(&i),
