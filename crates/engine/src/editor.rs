@@ -97,14 +97,15 @@ impl Mixer {
     }
     /// Whether the strip was prepared for this. It is not when the track gained
     /// or lost a pan of its own, or a sleeping take lane is to be heard. The
-    /// session then has to be prepared again.
+    /// session then has to be prepared again. A strip without sends takes any, as
+    /// a live input plays them in its place.
     pub fn fits(&self, i: usize, t: &Track) -> bool {
         let strip = self.0.get(i);
         strip.is_some_and(|s| {
             let sends = &t.routing.sends;
             s.placed == t.pan.is_some()
                 && (t.mute || !s.asleep)
-                && s.sends.1 == sends.len()
+                && (s.sends.1 == 0 || s.sends.1 == sends.len())
                 && self
                     .taps(s)
                     .iter()
