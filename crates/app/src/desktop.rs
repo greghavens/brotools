@@ -43,6 +43,7 @@ mod names;
 mod notes;
 mod nudge;
 mod palette;
+mod paths;
 mod picker;
 mod plugins;
 mod preferences;
@@ -2094,7 +2095,7 @@ impl Studio {
                 return;
             }
             if plain(egui::Key::R) {
-                self.open_routes();
+                self.open_routes(routes::Page::Bus);
                 return;
             }
             if self.arm_keys(ctx) {
@@ -2831,12 +2832,7 @@ impl Studio {
         let mut ghosts = Vec::new();
         let mut under = None;
         let mut asked = None;
-        let buses = doc
-            .tracks
-            .iter()
-            .filter(|t| t.routing.auxiliary)
-            .map(|t| t.name.clone())
-            .collect::<Vec<_>>();
+        let paths = paths::Names::of(doc);
         self.hover = pointer
             .filter(|p| p.x >= left && p.x <= r.right() && ui.max_rect().contains(*p))
             .map(|p| frame(p.x));
@@ -2901,7 +2897,7 @@ impl Studio {
                     track: i,
                     folders: &folders,
                     color,
-                    buses: &buses,
+                    paths: &paths,
                     level: self
                         .meters
                         .strips
