@@ -65,7 +65,10 @@ fn press(w: &mut Window, pos: Pos2) {
 }
 /// Where every text like this is.
 fn words(w: &mut Window, word: &str) -> Vec<Pos2> {
-    setup(w, vec![]);
+    // The window needs some frames to settle after its rows have changed.
+    for _ in 0..2 {
+        setup(w, vec![]);
+    }
     let all = setup(w, vec![]);
     let at = |s: &Shape| match s {
         Shape::Text(t) if t.galley.text() == word => Some(t.pos + vec2(3., 5.)),
@@ -135,12 +138,14 @@ fn a_name_that_is_taken_is_refused_and_nothing_is_lost() -> Result<()> {
     let mut w = window(vec![out("Phones", 2, true), out("Desk", 4, true)])?;
     let before = doc(&w).clone();
     w.studio.open_routes(Page::Output);
-    w.studio.routes.as_mut().unwrap().outputs.rows[1].1.name = "Phones".into();
+    let rows = &mut w.studio.routes.as_mut().unwrap().outputs.rows;
+    (rows[0].1.name, rows[1].1.name) = (" Phones ".into(), "Phones".into());
     for button in ["Bus", "Apply"] {
         click(&mut w, button);
         let editor = w.studio.routes.as_ref().unwrap();
         assert!(editor.page == Page::Output && editor.error.contains("Phones"));
         assert_eq!(editor.outputs.rows.len(), 2);
+        assert_eq!(editor.outputs.rows[0].1.name, " Phones ");
     }
     assert_eq!(doc(&w), &before);
     Ok(())
@@ -190,6 +195,65 @@ fn an_output_far_away_or_beyond_the_interface_can_be_shown() -> Result<()> {
         assert_eq!(words(&mut w, text).len(), 1, "{text}");
     }
     assert!(!w.studio.routes_changed());
+    Ok(())
+}
+#[test]
+fn default_leaves_every_path_in_use() -> Result<()> {
+    // The first is not used, and one in use has no pair of its own.
+    let all = [("Spare", 2, true), ("Phones", 2, true), ("Desk", 4, false)];
+    let mut w = window(all.map(|(n, first, s)| out(n, first, s)).into())?;
+    let mut next = doc(&w).clone();
+    next.tracks[0].routing.sends[0].bus = "Phones".into();
+    next.tracks[1].routing.output = Some("Desk".into());
+    let (path, pool) = (w.studio.path.clone(), w.studio.pool.clone());
+    w.studio.refresh(next, path, pool)?;
+    w.studio.open_routes(Page::Output);
+    click(&mut w, "Default");
+    let editor = w.studio.routes.as_ref().unwrap();
+    assert_eq!(editor.outputs.warning(&editor.draft), None);
+    click(&mut w, "Apply");
+    let now = doc(&w);
+    assert_eq!(now.tracks[0].routing.sends[0].bus, "Out 3–4");
+    assert_eq!(now.tracks[1].routing.output.as_deref(), Some("Desk"));
+    let names = now.outputs.iter().map(|o| o.name.as_str());
+    let names = names.collect::<Vec<_>>();
+    assert_eq!(names, ["Out 3–4", "Out 5–6", "Out 7–8", "Desk"]);
+    Ok(())
+}
+#[test]
+fn default_on_a_wide_interface_makes_room_for_what_is_used() -> Result<()> {
+    let mut w = window(vec![out("Far", 101, false)])?;
+    w.studio.io.defaults.output = 128;
+    w.studio.open_routes(Page::Output);
+    click(&mut w, "Default");
+    click(&mut w, "Apply");
+    let now = doc(&w);
+    assert_eq!(now.outputs.len(), MOST_OUTPUTS);
+    assert_eq!(now.outputs.last(), Some(&out("Far", 101, false)));
+    assert_eq!(now.tracks[0].routing.sends[0].bus, "Far");
+    Ok(())
+}
+#[test]
+fn a_warning_stays_in_sight_below_many_paths() -> Result<()> {
+    let many = (0..MOST_OUTPUTS as u16).map(|n| out(&format!("P{n}"), n, false));
+    let mut w = window(many.collect())?;
+    w.studio.open_routes(Page::Output);
+    w.studio.routes.as_mut().unwrap().outputs.rows.remove(0);
+    let apply = words(&mut w, "Apply")[0];
+    let editor = w.studio.routes.as_ref().unwrap();
+    let text = editor.outputs.warning(&editor.draft).unwrap();
+    let warned = words(&mut w, &text)[0];
+    assert!(warned.y < apply.y && apply.y - warned.y < 60. && apply.y < 800.);
+    Ok(())
+}
+#[test]
+fn an_interface_that_is_not_known_yet_says_so() -> Result<()> {
+    let mut w = window(vec![])?;
+    w.studio.open_routes(Page::Output);
+    let text = "The channels of this interface are not known yet.";
+    assert!(words(&mut w, text).is_empty());
+    w.studio.io.scanned = false;
+    assert_eq!(words(&mut w, text).len(), 1);
     Ok(())
 }
 /// Clicks a cell of the first track and then these entries.
