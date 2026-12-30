@@ -1,6 +1,7 @@
 //! Controls of plug-ins that move over time.
 use brotools_engine::{
-    AutomationMode, GainPoint, MediaPool, Moves, Result, Session,
+    AutomationMode, GainPoint, MediaPool, Moves, Result, Session, Thin,
+    midi::{Event, MidiTrack},
     plugins::{BYPASS, CATALOG, Insert, Role, spec},
 };
 use std::path::{Path, PathBuf};
@@ -151,35 +152,172 @@ fn a_reverb_that_grows_rings_out_in_files_too() -> Result<()> {
     Ok(())
 }
 
+/// A bounce is what plays, from the first frame to where nothing is heard any
+/// more. Returns how long it is.
+#[track_caller]
+fn ends_as_it_plays(doc: &Session, path: &Path) -> Result<usize> {
+    let out = tempfile::tempdir()?;
+    let file = out.path().join("out.wav");
+    doc.prepare(path)?.bounce(&file)?;
+    let made = samples(&file)?;
+    let long = made.len() / 2;
+    for block in [64, 997] {
+        let heard = play(doc, path, 0, long + 4 * RATE as usize, block)?;
+        for (n, x) in heard.iter().enumerate() {
+            let own = made.get(n * 2).copied().unwrap_or(0.);
+            assert!((own - x[0]).abs() < 1e-3, "{own} and {} at {n}", x[0]);
+        }
+    }
+    Ok(long)
+}
+
 #[test]
-fn nothing_moves_behind_the_end() -> Result<()> {
+fn what_rings_on_keeps_moving_in_files_too() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    // Behind the end it would ring on for a minute, or be silent at once.
-    let way = [(0, 1.), (LONG as u64, 1.), (LONG as u64 + 4_000, 60.)];
-    let mute = [(0, 0.), (LONG as u64 + 9_000, 1.)];
+    let end = LONG as u64;
+    let grows = [(0, 0.5), (end, 0.5), (end + 4_000, 2.)];
+    let mute = [(0, 0.), (end + 30_000, 1.)];
     let all = vec![
-        moved("verb", "decay", &way, false),
+        moved("verb", "decay", &grows, false),
         moved("trim", "mute", &mute, true),
     ];
-    let (path, doc) = steady(dir.path(), all)?;
-    let mut still = doc.clone();
-    still.tracks[0].inserts = still.tracks[0]
-        .inserts
-        .iter()
-        .map(|i| i.at(LONG as u64))
-        .collect();
-    let mut made = vec![];
-    for (doc, name) in [(&doc, "own.wav"), (&still, "still.wav")] {
-        let out = dir.path().join(name);
-        doc.prepare(&path)?.bounce(&out)?;
-        made.push((
-            samples(&out)?,
-            play(doc, &path, 0, LONG + 3 * RATE as usize, 512)?,
-        ));
+    let (path, mut doc) = steady(dir.path(), all)?;
+    ends_as_it_plays(&doc, &path)?;
+    let heard = play(&doc, &path, 0, LONG + 60_000, 512)?;
+    assert!(heard[LONG + 25_000][0].abs() > 1e-4);
+    assert!(heard[LONG + 35_000..].iter().all(|x| x[0].abs() < 1e-6));
+    // It has a part that is still on its way when the last sample comes.
+    for at in [end, end - 1, end - 20, end - 3_000] {
+        let off = moved("verb", "mix", &[(0, 100.), (at, 0.)], true);
+        doc.tracks[0].inserts = vec![off];
+        assert!(ends_as_it_plays(&doc, &path)? > LONG);
     }
-    assert_eq!(made[0].0.len(), made[1].0.len());
-    assert!(made[0].1 == made[1].1);
-    assert!(made[0].1[LONG + 12_000..].iter().any(|x| x[0].abs() > 1e-4));
+    Ok(())
+}
+#[test]
+fn nothing_starts_as_it_will_end() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let faster = moved("rotor", "speed", &[(0, 1.), (40_000, 2.)], true);
+    let (path, mut doc) = steady(dir.path(), vec![faster])?;
+    ends_as_it_plays(&doc, &path)?;
+    // Both start as one that never gets any faster.
+    let own = play(&doc, &path, 0, 40_000, 512)?;
+    doc.tracks[0].inserts[0].moves.clear();
+    assert!(own == play(&doc, &path, 0, 40_000, 512)?);
+    Ok(())
+}
+#[test]
+fn a_note_rings_as_it_was_struck() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut soon = moved("layers", "release", &[(0, 100.), (20_000, -100.)], true);
+    let sound = spec("layers").unwrap().params.iter();
+    let sound = sound.clone().find(|p| p.id == "a_sound").unwrap();
+    let pad = sound.choices.iter().position(|c| c.contains("ad")).unwrap();
+    soon.set(sound, pad as f32);
+    let (path, mut doc) = steady(dir.path(), vec![soon])?;
+    let mut midi = MidiTrack::empty(480, "Keys");
+    let all = std::sync::Arc::make_mut(&mut midi.events);
+    let mut end = all.pop().unwrap();
+    for (tick, status, level) in [(0, 0x90, 100), (950, 0x80, 0)] {
+        all.push(Event {
+            tick,
+            status,
+            meta: None,
+            data: vec![60, level],
+            was: None,
+        });
+    }
+    end.tick = 960;
+    all.push(end);
+    let keys = &mut doc.tracks[0];
+    keys.clips.clear();
+    keys.midi = Some(midi);
+    let long = ends_as_it_plays(&doc, &path)?;
+    let short = {
+        let mut doc = doc.clone();
+        doc.tracks[0].inserts[0] = doc.tracks[0].inserts[0].at(LONG as u64);
+        ends_as_it_plays(&doc, &path)?
+    };
+    assert!(long > short + 4_000, "{long} and {short}");
+    Ok(())
+}
+#[test]
+fn what_stays_bypassed_adds_no_silence() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut hall = moved("verb", "decay", &[(0, 60.)], false);
+    hall.moves.insert(BYPASS.into(), line(&[(0, 1.)], true));
+    let (path, doc) = steady(dir.path(), vec![hall])?;
+    let long = ends_as_it_plays(&doc, &path)?;
+    assert!(long <= LONG + RATE as usize / 4, "{long}");
+    Ok(())
+}
+#[test]
+fn a_loop_moves_delayed_audio_by_where_it_comes_from() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut pitch = Insert::new("pitch");
+    let grain = spec("pitch").unwrap().params.iter();
+    let grain = grain.clone().find(|p| p.structural).unwrap();
+    pitch.set(grain, 40.);
+    let mute = moved("trim", "mute", &[(0, 0.), (18_000, 1.), (20_000, 0.)], true);
+    let (path, doc) = steady(dir.path(), vec![pitch, mute])?;
+    let mut p = doc.prepare(&path)?;
+    p.set_loop(Some(10_000..20_000))?;
+    p.seek(10_000);
+    p.play();
+    let mut out = vec![[0.; 2]; 40_000];
+    out.chunks_mut(512).for_each(|part| p.render(part));
+    // Two whole rounds, once the delay is full.
+    let quiet = out[20_000..].iter().filter(|x| x[0].abs() < 0.01).count();
+    assert!(quiet.abs_diff(4_000) < 200, "{quiet}");
+    Ok(())
+}
+#[test]
+fn switches_are_never_thinned() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let near = [(0, 0.4999), (24_000, 0.5001), (48_000, 0.4999)];
+    let mut own = moved(
+        "trim",
+        "gain",
+        &[(0, -24.), (20_000, -12.), (40_000, 0.)],
+        false,
+    );
+    own.moves.insert(BYPASS.into(), line(&near, false));
+    own.moves.insert("mute".into(), line(&near, false));
+    let (_, mut doc) = steady(dir.path(), vec![own.clone()])?;
+    let all = [0].into();
+    for degree in [Thin::Little, Thin::Most] {
+        doc.thin_automation(&all, 0..50_000, Moves::Plugins, degree)?;
+        let now = &doc.tracks[0].inserts[0].moves;
+        assert_eq!(now[BYPASS], own.moves[BYPASS]);
+        assert_eq!(now["mute"], own.moves["mute"]);
+        assert_eq!(now["gain"].len(), 2);
+    }
+    Ok(())
+}
+#[test]
+fn moves_that_do_not_count_yet_are_checked_too() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut pitch = Insert::new("pitch");
+    let grain = spec("pitch").unwrap().params.iter();
+    let grain = grain.clone().find(|p| p.structural).unwrap();
+    pitch.moves.insert(grain.id.into(), line(&[(0, 0.5)], true));
+    let mut odd = moved("trim", "gain", &[(0, 0.)], true);
+    odd.moves
+        .insert("gain".into(), line(&[(9, 0.5), (3, 0.5)], true));
+    for bad in [pitch, odd] {
+        let (path, mut doc) = steady(dir.path(), vec![])?;
+        doc.set_automation(0, AutomationMode::Off, 0)?;
+        doc.prepare(&path)?;
+        doc.tracks[0].inserts = vec![bad.clone()];
+        assert!(doc.prepare(&path).is_err());
+        assert!(doc.save_new(&dir.path().join("new.brotools")).is_err());
+        let (path, mut doc) = steady(dir.path(), vec![bad])?;
+        doc.tracks[0].props.inactive = true;
+        assert!(doc.prepare(&path).is_err());
+        // Nobody can tell what one from somewhere else may do.
+        doc.tracks[0].inserts[0].plugin = "from elsewhere".into();
+        doc.prepare(&path)?;
+    }
     Ok(())
 }
 
