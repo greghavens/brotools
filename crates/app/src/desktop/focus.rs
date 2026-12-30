@@ -207,7 +207,7 @@ impl Studio {
                     back,
                     extend: false,
                 };
-                if let Err(e) = self.edits().and_then(|at| self.go_to(step, &at)) {
+                if let Err(e) = self.edits().and_then(|at| self.go_to(&[step], at)) {
                     self.status = format!("Error · {e}");
                 }
                 return;
