@@ -766,3 +766,107 @@ fn a_committed_track_keeps_the_level_of_its_master() -> Result<()> {
     assert!((doc.heard()?.tracks[new].gain - 0.5).abs() < 1e-6);
     Ok(())
 }
+
+fn pan(left: f32, right: Option<f32>) -> Pan {
+    Pan {
+        left,
+        right,
+        center: -3.,
+    }
+}
+fn places(points: &[(u64, f32, Option<f32>, bool)]) -> Arc<[PanPoint]> {
+    let point = |&(frame, left, right, step): &_| PanPoint {
+        frame,
+        left,
+        right,
+        step,
+    };
+    points.iter().map(point).collect()
+}
+fn stands((own, points): &Path, frame: u64) -> [f32; 2] {
+    let pan = pan_at(Some(*own), points, frame).unwrap_or(*own);
+    [pan.left, pan.right.unwrap_or(pan.left)]
+}
+fn near(a: [f32; 2], b: [f32; 2], by: f32) -> bool {
+    a.iter().zip(b).all(|(a, b)| (a - b).abs() <= by)
+}
+#[test]
+fn a_pan_move_changes_nothing_outside_and_returns_to_its_path() -> Result<()> {
+    let one = places(&[(0, -0.5, None, false), (9_000, 0.5, None, false)]);
+    let two = places(&[(0, -1., Some(1.), false), (9_000, 0., Some(0.4), false)]);
+    let held = places(&[(0, -1., Some(1.), true), (3_300, 0.2, Some(0.4), true)]);
+    for (own, old) in [
+        (pan(-0.25, None), Default::default()),
+        (pan(-0.25, Some(0.75)), Default::default()),
+        (pan(0., None), one),
+        (pan(0., Some(0.)), two),
+        (pan(0., Some(0.)), held),
+    ] {
+        let old = (own, old);
+        // The sides turn at different times.
+        let hand = |frame: u64| {
+            let t = (frame - 2_000) as f32 / 1_000.;
+            let left = if t < 0.3 { t } else { 0.3 };
+            let right = if t < 0.7 { 0.9 } else { 0.9 - (t - 0.7) };
+            pan(left, own.right.map(|_| right))
+        };
+        let mut ride = PanRide::new(2_000, hand(2_000));
+        (2_010..=3_000)
+            .step_by(10)
+            .for_each(|n| ride.note(n, hand(n)));
+        let new = write_pan(&old, &ride, 500)?;
+        assert_eq!(new.0, own);
+        for frame in (0..2_000).chain(3_500..10_000) {
+            assert!(
+                near(stands(&new, frame), stands(&old, frame), 1e-5),
+                "{frame}"
+            );
+        }
+        for frame in (2_000..=3_000).step_by(10) {
+            let want = hand(frame);
+            let want = [want.left, want.right.unwrap_or(want.left)];
+            assert!(near(stands(&new, frame), want, 0.0051), "{frame}");
+        }
+        // Half of what it was off by is left half way back.
+        let off = |n: usize| stands(&new, 3_000)[n] - stands(&old, 3_000)[n];
+        let was = stands(&old, 3_250);
+        let half = [was[0] + off(0) / 2., was[1] + off(1) / 2.];
+        assert!(near(stands(&new, 3_250), half, 1e-3));
+        assert!(new.1.len() < old.1.len() + 12, "{}", new.1.len());
+        let mut track = Track::blank("Vox");
+        (track.pan, track.pan_points) = (Some(new.0), new.1);
+        assert!(crate::automation::valid_pans(&track.pan_points, track.pan));
+    }
+    Ok(())
+}
+#[test]
+fn a_pan_move_that_does_not_fit_is_refused() {
+    let mono = (pan(0., None), places(&[(0, 0.2, None, false)]));
+    let wide = (pan(0., Some(0.)), places(&[(0, 0.2, Some(0.3), false)]));
+    let ride = |pan| PanRide::new(100, pan);
+    assert!(write_pan(&mono, &ride(pan(0.1, Some(0.1))), 10).is_err());
+    assert!(write_pan(&wide, &ride(pan(0.1, None)), 10).is_err());
+    for off in [1.01, -1.01, f32::NAN, f32::INFINITY] {
+        assert!(write_pan(&mono, &ride(pan(off, None)), 10).is_err());
+        assert!(write_pan(&wide, &ride(pan(0., Some(off))), 10).is_err());
+    }
+    assert!(write_pan(&mono, &PanRide::new(u64::MAX, pan(0., None)), 10).is_err());
+}
+#[test]
+fn a_pan_move_goes_on_from_its_last_place() -> Result<()> {
+    let old = (pan(-0.4, Some(0.4)), Default::default());
+    let mut ride = PanRide::new(100, pan(-1., Some(1.)));
+    ride.note(200, pan(0., Some(0.5)));
+    // The last of several places for one frame counts.
+    ride.note(200, pan(0., Some(0.)));
+    ride.restart();
+    assert_eq!(ride.last(), Some(200));
+    let new = write_pan(&old, &ride, 100)?;
+    assert_eq!(stands(&new, 199), [-0.4, 0.4]);
+    assert_eq!(stands(&new, 200), [0.; 2]);
+    ride.note(400, pan(0., Some(0.003)));
+    ride.note(600, pan(0., Some(0.)));
+    // Still within the slack after a restart, so it is one line.
+    assert_eq!(ride.lines().len(), 2);
+    Ok(())
+}
