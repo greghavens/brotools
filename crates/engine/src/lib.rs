@@ -861,13 +861,15 @@ impl Player {
         }
     }
     /// What `accept` took on since the last call is heard from this frame on, in
-    /// this turn of the loop. The mixer tells whoever set it, on this side of
-    /// the two that it has.
-    pub fn tell_taken(&mut self, at: u64, turns: u64, side: usize) {
+    /// this turn of the loop. If nothing is played by now, it waits for the next
+    /// call. The mixer tells whoever set it, on this side of the two that it has.
+    pub fn tell_taken(&mut self, from: Option<(u64, u64)>, side: usize) {
         let seen = self.seen.iter_mut();
         let strips = seen.flat_map(|s| s.marks.iter().zip(&mut s.told));
         for (i, ([now, _], told)) in strips.enumerate() {
-            if *now != told[0][0] {
+            if let Some((at, turns)) = from
+                && *now != told[0][0]
+            {
                 told.rotate_right(1);
                 told[0] = [*now, at, turns];
             }
