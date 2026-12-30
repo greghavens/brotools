@@ -103,11 +103,17 @@ impl Outputs {
         self.rows.len() != draft.outputs.len() || !self.rows.iter().enumerate().all(same)
     }
     pub fn settle(&mut self, draft: &mut Session) -> Result<()> {
-        for (_, o) in &mut self.rows {
+        // What is typed stays as it is until it is taken.
+        let mut rows = self.rows.clone();
+        for (_, o) in &mut rows {
             o.name = o.name.trim().into();
         }
+        let was = std::mem::replace(&mut self.rows, rows);
         if self.changed(draft) {
-            draft.set_outputs(self.rows.clone())?;
+            if let Err(e) = draft.set_outputs(self.rows.clone()) {
+                self.rows = was;
+                return Err(e);
+            }
             for (i, (was, _)) in self.rows.iter_mut().enumerate() {
                 *was = Some(i);
             }
@@ -147,35 +153,60 @@ impl Outputs {
         self.rows.push((None, new));
     }
     /// A pair for every two channels of the device beside those of the master.
-    /// One that is there already stays, with all that goes to it.
+    /// One that is there already stays, with all that goes to it. So does every
+    /// other one that is in use, as it is.
     fn restore(&mut self, draft: &Session, main: Pick, wide: u16) {
-        let old = std::mem::take(&mut self.rows);
+        let used = |was: Option<usize>| {
+            let name = was.and_then(|i| draft.outputs.get(i)).map(|o| &o.name);
+            name.is_some_and(|name| uses(draft, |to| to == name) != [0; 2])
+        };
+        let (mut kept, spare) = std::mem::take(&mut self.rows)
+            .into_iter()
+            .partition::<Vec<_>, _>(|(was, _)| used(*was));
         self.chosen = None;
-        let pairs = Pick::all(wide, false).filter(|p| p.stereo && !meet(*p, main));
-        for at in pairs.take(MOST_OUTPUTS) {
-            let was = old.iter().find(|(_, o)| place(o) == at);
+        let mut pairs = vec![];
+        for at in Pick::all(wide, false).filter(|p| p.stereo && !meet(*p, main)) {
+            let same = |(_, o): &(_, HardwareOutput)| place(o) == at;
+            let was = match kept.iter().position(same) {
+                Some(i) => kept.remove(i).0,
+                None => spare.iter().find(|r| same(r)).and_then(|r| r.0),
+            };
+            pairs.push((was, at));
+        }
+        // Those in use come first where there is no room for all.
+        while kept.len() + pairs.len() > MOST_OUTPUTS {
+            let Some(i) = pairs.iter().rposition(|(was, _)| !used(*was)) else {
+                break;
+            };
+            pairs.remove(i);
+        }
+        self.rows = kept;
+        let kept = self.rows.len();
+        for (was, at) in pairs {
             let new = HardwareOutput {
                 name: self.fresh(draft, at),
                 first: at.first,
                 stereo: true,
             };
-            self.rows.push((was.and_then(|(i, _)| *i), new));
+            self.rows.push((was, new));
         }
+        self.rows.rotate_left(kept);
     }
     /// How many tracks and sends of the draft go to outputs that are deleted.
     fn cut_off(&self, draft: &Session) -> [usize; 2] {
-        let gone = |name: &str| {
+        uses(draft, |name| {
             let i = draft.outputs.iter().position(|o| o.name == name);
             i.is_some_and(|i| self.rows.iter().all(|(was, _)| *was != Some(i)))
-        };
-        let tracks = draft.tracks.iter().map(|t| &t.routing);
-        let sends = tracks.clone().flat_map(|r| &r.sends);
-        [
-            tracks
-                .filter(|r| r.output.as_deref().is_some_and(gone))
-                .count(),
-            sends.filter(|s| gone(&s.bus)).count(),
-        ]
+        })
+    }
+    /// What goes away with them, for beside Apply, where it is always in sight.
+    pub fn warning(&self, draft: &Session) -> Option<String> {
+        let [tracks, sends] = self.cut_off(draft);
+        (tracks + sends > 0).then(|| {
+            format!(
+                "A deleted path is still in use. Tracks that will play into Master: {tracks}. Sends that will be removed: {sends}."
+            )
+        })
     }
     pub fn buttons(&mut self, ui: &mut egui::Ui, draft: &Session, main: Pick, there: u16) {
         let room = self.rows.len() < MOST_OUTPUTS;
@@ -200,7 +231,11 @@ impl Outputs {
             self.restore(draft, main, there);
         }
     }
-    pub fn grid(&mut self, ui: &mut egui::Ui, draft: &Session, main: Pick, wide: Option<u16>) {
+    pub fn grid(&mut self, ui: &mut egui::Ui, main: Pick, wide: Option<u16>) {
+        if wide.is_none() {
+            let text = "The channels of this interface are not known yet.";
+            ui.colored_label(DIM, text);
+        }
         // A device that is not known is shown with a few channels.
         let there = wide.filter(|n| *n > 0);
         let columns = there.unwrap_or(8).max(main.last().saturating_add(1));
@@ -226,13 +261,6 @@ impl Outputs {
         let far = |o: &&HardwareOutput| there.is_some_and(|n| place(o).last() >= n);
         for o in self.rows.iter().map(|(_, o)| o).filter(far) {
             let text = format!("{}: this interface has no output {}", o.name, place(o));
-            ui.colored_label(C::LIGHT_RED, text);
-        }
-        let [tracks, sends] = self.cut_off(draft);
-        if tracks + sends > 0 {
-            let text = format!(
-                "A deleted path is still in use. Tracks that will play into Master: {tracks}. Sends that will be removed: {sends}."
-            );
             ui.colored_label(C::LIGHT_RED, text);
         }
     }
@@ -265,6 +293,17 @@ impl Outputs {
             self.chosen = Some(i);
         }
     }
+}
+/// How many tracks and sends go to one of these.
+fn uses(draft: &Session, to: impl Fn(&str) -> bool) -> [usize; 2] {
+    let tracks = draft.tracks.iter().map(|t| &t.routing);
+    let sends = tracks.clone().flat_map(|r| &r.sends);
+    [
+        tracks
+            .filter(|r| r.output.as_deref().is_some_and(&to))
+            .count(),
+        sends.filter(|s| to(&s.bus)).count(),
+    ]
 }
 /// Room for one row of the grid.
 fn line(ui: &mut egui::Ui, columns: u16) -> Rect {
