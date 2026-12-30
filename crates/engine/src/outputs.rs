@@ -25,7 +25,7 @@ fn is_yes(on: &bool) -> bool {
 }
 impl Session {
     /// Which outputs tracks play into, of these tracks as they are heard.
-    fn reached(&self) -> BTreeSet<usize> {
+    pub(super) fn reached(&self) -> BTreeSet<usize> {
         if self.outputs.is_empty() {
             return BTreeSet::new();
         }
