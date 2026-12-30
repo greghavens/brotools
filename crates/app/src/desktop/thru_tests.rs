@@ -553,3 +553,277 @@ fn a_note_behind_a_jump_is_in_the_key_it_jumped_to() -> Result<()> {
     assert!(near(beside, later), "{beside} {later}");
     Ok(())
 }
+/// All that is heard, and not only the last block.
+fn whole(keys: &mut Keys, blocks: usize) -> Vec<f32> {
+    (0..blocks).flat_map(|_| keys.room.step(1)).collect()
+}
+/// Another instrument, which is armed or not while the first one sounds.
+fn second(keys: &mut Keys, inserts: Vec<brotools_engine::plugins::Insert>) -> usize {
+    let doc = keys.room.studio.doc.as_mut().unwrap();
+    let mut track = doc.tracks[keys.synth].clone();
+    track.name = "Other".into();
+    track.inserts = inserts;
+    // It hears nobody, so only the first one is heard.
+    track.props.listen = Listen {
+        port: Some("Nobody".into()),
+        channel: None,
+    };
+    doc.tracks.push(track);
+    doc.tracks.len() - 1
+}
+#[test]
+fn a_held_note_does_not_notice_that_another_track_is_armed() -> Result<()> {
+    use brotools_engine::plugins::Insert;
+    for (playing, late) in [(false, false), (true, false), (false, true)] {
+        // With and without the other one, everything else being the same.
+        let run = |arms: bool| -> Result<Vec<f32>> {
+            let mut keys = Keys::new()?;
+            // One that all others wait for, all the time.
+            let limiter = late.then(|| Insert::new("limiter"));
+            let slow = second(&mut keys, limiter.into_iter().collect());
+            let other = second(&mut keys, vec![]);
+            let doc = keys.room.studio.doc.as_mut().unwrap();
+            doc.minimum_frames = Some(20 * u64::from(RATE));
+            // Has a past of its own, which must come along.
+            doc.tracks[keys.synth].inserts = vec![Insert::new("moddelay")];
+            keys.room.studio.ears.stale();
+            keys.room.press(slow, arm::Press::Record);
+            keys.room.studio.selection = None;
+            if playing {
+                keys.room.play()?;
+            }
+            keys.room.step(FADED);
+            keys.play([0xb0, 64, 127]);
+            keys.play([0xe0, 0, 80]);
+            keys.play([0x90, 60, 100]);
+            keys.play([0x90, 67, 90]);
+            let mut out = whole(&mut keys, 20);
+            // Held by the pedal alone from here on.
+            keys.play([0x80, 67, 0]);
+            for _ in 0..3 {
+                let before = keys.room.studio.ears.gates().unwrap();
+                if arms {
+                    keys.room.press(other, arm::Press::Record);
+                }
+                out.extend(whole(&mut keys, 30));
+                let now = keys.room.studio.ears.gates().unwrap();
+                // The strips really were made anew.
+                assert_eq!(Arc::ptr_eq(&before, &now), !arms);
+            }
+            assert_eq!(keys.room.studio.playback.is_some(), playing);
+            keys.play([0x80, 60, 0]);
+            out.extend(whole(&mut keys, 10));
+            assert!(keys.sounds());
+            keys.play([0xb0, 64, 0]);
+            keys.room.step(40 * FADED);
+            assert!(whole(&mut keys, 4).iter().all(|x| x.abs() < 1e-3));
+            Ok(out)
+        };
+        let (alone, beside) = (run(false)?, run(true)?);
+        assert!(alone[alone.len() / 2..].iter().any(|x| x.abs() > 0.01));
+        let first = alone.iter().zip(&beside).position(|(a, b)| a != b);
+        assert_eq!(first, None, "playing {playing}, late {late}");
+    }
+    Ok(())
+}
+#[test]
+fn an_input_that_opens_leaves_a_held_note_alone() -> Result<()> {
+    let run = |arms: bool| -> Result<Vec<f32>> {
+        let mut keys = Keys::new()?;
+        keys.play([0x90, 60, 100]);
+        let mut out = whole(&mut keys, 20);
+        for open in [true, false] {
+            if arms {
+                keys.room.press(1, arm::Press::Record);
+            }
+            out.extend(whole(&mut keys, 30));
+            if open {
+                assert_eq!(keys.room.open(), [true, arms]);
+            }
+        }
+        keys.play([0x80, 60, 0]);
+        assert!(keys.silent());
+        Ok(out)
+    };
+    assert_eq!(run(false)?, run(true)?);
+    Ok(())
+}
+#[test]
+fn what_went_on_still_follows_its_controls_and_its_keyboard() -> Result<()> {
+    use brotools_engine::plugins::{Insert, spec};
+    let mut keys = Keys::new()?;
+    let other = second(&mut keys, vec![]);
+    let doc = keys.room.studio.doc.as_mut().unwrap();
+    doc.tracks[keys.synth].inserts = vec![Insert::new("trim")];
+    keys.room.studio.ears.stale();
+    keys.room.step(FADED);
+    let loud = |k: &mut Keys| {
+        k.room.step(FADED);
+        whole(k, 20).iter().fold(0f32, |m, x| m.max(x.abs()))
+    };
+    keys.play([0x90, 60, 100]);
+    let full = loud(&mut keys);
+    assert!(full > 0.);
+    for n in 0..4 {
+        keys.room.press(other, arm::Press::Record);
+        keys.room.step(FADED);
+        // The plug-in, then the fader.
+        let gain = spec("trim").unwrap().params.iter().find(|p| p.id == "gain");
+        for db in [-12., 0.] {
+            let doc = keys.room.studio.doc.as_mut().unwrap();
+            doc.tracks[keys.synth].inserts[0].set(gain.unwrap(), db);
+            keys.room.studio.update_inserts();
+            let now = loud(&mut keys);
+            assert!((now < full * 0.5) == (db < 0.), "{n} {db}: {now} {full}");
+        }
+        // One more key, and only that one ends.
+        keys.play([0x90, 72, 100]);
+        assert!(loud(&mut keys) > full * 1.1, "{n}");
+        keys.play([0x80, 72, 0]);
+        assert!((loud(&mut keys) - full).abs() < full * 0.05, "{n}");
+    }
+    // The track that sounds is the one that goes, beside one that stays.
+    keys.room.press(other, arm::Press::Record);
+    keys.room.step(FADED);
+    assert!(keys.sounds());
+    keys.room.press(keys.synth, arm::Press::Record);
+    assert!(keys.silent());
+    keys.room.press(keys.synth, arm::Press::Record);
+    assert!(keys.silent());
+    keys.play([0x90, 60, 100]);
+    assert!(keys.sounds());
+    keys.play([0x80, 60, 0]);
+    assert!(keys.silent());
+    Ok(())
+}
+#[test]
+fn a_control_that_was_turned_does_not_end_a_note_later() -> Result<()> {
+    use brotools_engine::plugins::{Insert, spec};
+    let run = |arms: bool| -> Result<Vec<f32>> {
+        let mut keys = Keys::new()?;
+        let other = second(&mut keys, vec![]);
+        let doc = keys.room.studio.doc.as_mut().unwrap();
+        doc.tracks[keys.synth].inserts = vec![Insert::new("trim")];
+        keys.room.studio.ears.stale();
+        keys.room.step(FADED);
+        keys.play([0x90, 60, 100]);
+        // The plug-in and the fader, both while the note is held.
+        let gain = spec("trim").unwrap().params.iter().find(|p| p.id == "gain");
+        let doc = keys.room.studio.doc.as_mut().unwrap();
+        doc.tracks[keys.synth].inserts[0].set(gain.unwrap(), -6.);
+        let mut next = doc.tracks[keys.synth].clone();
+        next.gain *= 0.5;
+        keys.room.studio.update_inserts();
+        keys.room
+            .studio
+            .answer(keys.synth, tracks::Ask::Mix(Box::new(next)));
+        let mut out = whole(&mut keys, 2 * FADED);
+        for _ in 0..2 {
+            if arms {
+                keys.room.press(other, arm::Press::Record);
+            }
+            out.extend(whole(&mut keys, 30));
+        }
+        assert!(keys.sounds());
+        Ok(out)
+    };
+    assert_eq!(run(false)?, run(true)?);
+    Ok(())
+}
+#[test]
+fn a_note_goes_on_behind_a_change_of_what_all_wait_for() -> Result<()> {
+    use brotools_engine::plugins::Insert;
+    let mut keys = Keys::new()?;
+    // This one makes all others wait.
+    let other = second(&mut keys, vec![Insert::new("limiter")]);
+    keys.room.studio.ears.stale();
+    keys.room.step(FADED);
+    keys.play([0x90, 60, 100]);
+    keys.room.step(FADED);
+    for _ in 0..2 {
+        keys.room.press(other, arm::Press::Record);
+        let out = whole(&mut keys, FADED);
+        // It fades and comes back, and nothing jumps.
+        let most = |s: &[f32]| s.windows(3).map(|w| (w[2] - w[0]).abs()).fold(0., f32::max);
+        let usual = most(&whole(&mut keys, FADED));
+        assert!(usual > 0.);
+        assert!(most(&out) < usual * 1.5, "{} {usual}", most(&out));
+        assert!(keys.sounds());
+    }
+    keys.play([0x80, 60, 0]);
+    assert!(keys.silent());
+    Ok(())
+}
+#[test]
+fn many_changes_at_once_leave_no_note_behind() -> Result<()> {
+    let mut keys = Keys::new()?;
+    let other = second(&mut keys, vec![]);
+    let doc = keys.room.studio.doc.as_mut().unwrap();
+    doc.tracks[other].props.listen = Listen::default();
+    keys.room.studio.ears.stale();
+    let mut seed = 7u32;
+    let mut random = |n: u32| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 16) % n
+    };
+    for _ in 0..400 {
+        let key = 48 + random(12) as u8;
+        match random(6) {
+            0 => keys.room.press(other, arm::Press::Record),
+            1 => keys.room.press(keys.synth, arm::Press::Record),
+            2 | 3 => keys.play([0x90, key, 100]),
+            4 => keys.play([0x80, key, 0]),
+            _ => keys.play([0xb0, 64, random(2) as u8 * 127]),
+        }
+        // Often before the last strips have come in.
+        let blocks = random(4) as usize;
+        keys.room.step(blocks);
+    }
+    keys.play([0xb0, 64, 0]);
+    for key in 48..60 {
+        keys.play([0x80, key, 0]);
+    }
+    assert!(keys.silent());
+    Ok(())
+}
+#[test]
+fn what_is_on_its_way_while_strips_change_arrives() -> Result<()> {
+    let mut keys = Keys::new()?;
+    let other = second(&mut keys, vec![]);
+    keys.room.studio.ears.stale();
+    keys.room.step(FADED);
+    for _ in 0..4 {
+        // Played for the strips before, and taken by those that follow.
+        keys.room.press(other, arm::Press::Record);
+        keys.play([0x90, 60, 100]);
+        keys.room.step(FADED);
+        assert!(keys.sounds());
+        keys.room.press(other, arm::Press::Record);
+        keys.play([0x80, 60, 0]);
+        assert!(keys.silent());
+    }
+    Ok(())
+}
+#[test]
+fn an_input_is_heard_once_while_another_track_is_armed() -> Result<()> {
+    let run = |arms: bool| -> Result<Vec<f32>> {
+        let mut keys = Keys::new()?;
+        let other = second(&mut keys, vec![]);
+        keys.room.studio.doc.as_mut().unwrap().tracks[1].mute = false;
+        keys.room.studio.ears.stale();
+        keys.room.press(1, arm::Press::Record);
+        keys.room.step(FADED);
+        let mut out = vec![];
+        for _ in 0..3 {
+            if arms {
+                keys.room.press(other, arm::Press::Record);
+            }
+            out.extend(whole(&mut keys, 30));
+        }
+        Ok(out)
+    };
+    let (alone, beside) = (run(false)?, run(true)?);
+    assert!(alone.iter().all(|x| *x != 0.));
+    assert_eq!(alone, beside);
+    Ok(())
+}
