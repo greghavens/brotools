@@ -282,16 +282,25 @@ mod tests {
             ..Track::auxiliary("Keys".into())
         }
     }
+    const NOTE: Note = Note {
+        on: 0,
+        off: None,
+        channel: 0,
+        key: 60,
+        velocity: 100,
+        start: 0,
+        stop: OPEN,
+    };
     /// Whatever is played, nothing grows, and every note that began has an end.
     #[test]
     fn no_memory_is_taken_and_no_note_is_left() {
         let mut stack = Insert::new("notestack");
         for p in plugins::spec("notestack").unwrap().params {
-            if p.id.contains("on") {
+            if ["note_2", "note_3"].contains(&p.id) {
                 stack.set(p, 1.);
             }
         }
-        for inserts in [vec![], vec![stack, Insert::new("layers")]] {
+        for (many, inserts) in [(1, vec![]), (3, vec![stack, Insert::new("layers")])] {
             let mut hand = Hand::new(0, &track(inserts), 48_000, &mut Instrument::default());
             let size = |h: &Hand| {
                 let own = h.own.as_ref().map(|o| o.rings.capacity());
@@ -299,6 +308,7 @@ mod tests {
             };
             let before = size(&hand);
             let mut sounding = std::collections::BTreeSet::new();
+            assert_eq!(hand.touch.strike(NOTE, &[]).len(), many);
             // Far more keys at once than can sound, on many keyboards.
             for n in 0..4000u16 {
                 hand.play(n / 128 + 9, [0x90, (n % 128) as u8, 100], 0, &[], |act| {
