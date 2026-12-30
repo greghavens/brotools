@@ -3,7 +3,7 @@
 //! strips come before the player that takes in what they send.
 use super::{
     Feed, Frame, MediaPool, Player, Result, Session, assets,
-    automation::{Points, Trim, Trims},
+    automation::{Lane, Points, Trim, Trims},
     plugins::Pad,
     routing, schedule, takes,
 };
@@ -152,6 +152,12 @@ impl Keys {
         self.player.expect_curves()
     }
     /// Takes this curve along with its owner.
+    pub fn player(&self) -> &Player {
+        &self.player
+    }
+    pub fn change_pans(&mut self, new: &mut [(usize, Lane)]) {
+        self.player.change_pans(new);
+    }
     pub fn change_curve(&mut self, i: usize, new: &mut Points) {
         self.player.change_curve(i, new);
     }
