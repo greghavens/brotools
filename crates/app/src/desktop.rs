@@ -1927,7 +1927,7 @@ impl Studio {
     fn place_or_recover(&mut self, take: &record::Take) -> Result<()> {
         let result = if take.partial {
             let kept = clock(take.kept, take.rate);
-            let told = [take.cause, &take.notices];
+            let told = [take.cause.as_str(), &take.notices];
             let told = told.into_iter().filter(|t| !t.is_empty());
             let told = told.collect::<Vec<_>>().join(" · ");
             Err(format!("cut short, {kept} kept: {told}").into())
@@ -3655,7 +3655,7 @@ mod tests {
                 rate: 48000,
                 passes: None,
                 partial,
-                cause: if partial { "the disk was too slow" } else { "" },
+                cause: String::from(if partial { "the disk was too slow" } else { "" }),
                 kept: 72000,
                 notices: "possible gap".into(),
             };
