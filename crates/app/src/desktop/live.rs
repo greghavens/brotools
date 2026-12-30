@@ -1112,6 +1112,9 @@ impl Studio {
             if self.dialog_open() && ctx.input_mut(record_key) {
                 self.refuse_take(&Action::Record);
             }
+            if self.asked() {
+                keypad::claim_beside_dialog(ctx);
+            }
             return;
         };
         let typing = ctx.wants_keyboard_input();
@@ -1123,6 +1126,9 @@ impl Studio {
             }
         } else if !typing && ctx.input_mut(play_key) {
             live.stop();
+        }
+        if self.asked() {
+            keypad::claim_beside_dialog(ctx);
         }
     }
     /// Follows the running take and places it once its files are written.
