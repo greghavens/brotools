@@ -14,7 +14,7 @@ use super::{
     tree::{Document, Node},
 };
 use brotools_engine::{
-    Clip, Pan, Result, Session, Track, TrackProps,
+    Clip, Pan, Result, Send, Session, Track, TrackProps,
     midi::{self, MidiTrack},
 };
 use std::{
@@ -188,6 +188,8 @@ struct Main {
     start: [i32; 2],
     /// The mute, where it moves or used to.
     switched: Option<Vec<(Position, i32)>>,
+    /// The button that goes with it.
+    button: Option<bool>,
 }
 impl Main {
     fn between(
@@ -206,14 +208,17 @@ impl Main {
         };
         let moves = feed.lefts.moves() || feed.rights.moves();
         let twice = feed.own.is_some();
-        let resting = pans && twice && !moves && now.pan_points.is_empty();
+        let odd = feed.lefts.odd || feed.rights.odd;
+        let resting = pans && twice && !moves && !odd && now.pan_points.is_empty();
         let moved =
             |right| side(now.pan, right).filter(|p| resting && Some(*p) != side(before.pan, right));
         let mut drawn = [None, None, None];
         let mut start = [0; 2];
         let more = offset(feed, master);
         let line = feed.volumes.moves() || !now.gain_points.is_empty();
-        let moved_volume = (before.gain, &before.gain_points) != (now.gain, &now.gain_points);
+        let mixed = lanes::is_mixed(before, now);
+        let moved_volume =
+            !mixed && (before.gain, &before.gain_points) != (now.gain, &now.gain_points);
         if moved_volume && line {
             match lanes::volume(&feed.volumes, clock, before, now) {
                 Ok(None) => {}
@@ -225,7 +230,7 @@ impl Main {
             }
         }
         let volume = tenths(now.gain)
-            .filter(|_| !line && before.gain != now.gain)
+            .filter(|_| !line && !feed.volumes.odd && before.gain != now.gain)
             .and_then(|v| Some([v, raised(v, -i64::from(more?))?]));
         if moved_volume && !line && volume.is_none() {
             refused.push("fader");
@@ -246,17 +251,23 @@ impl Main {
         }
         let (was, is) = (lanes::switches(before), lanes::switches(now));
         let mut switched = None;
-        if was != is && (feed.mutes.moves() || !is.1.is_empty()) {
+        if mixed {
+            refused.extend(["volume automation", "mute automation"]);
+        } else if was != is && (feed.mutes.moves() || !is.1.is_empty()) {
             // What does not fit is missed when the file is opened again.
             let drawn = lanes::mute(&feed.mutes, clock, &was.1, (is.0, &is.1));
             switched = drawn.ok().flatten().filter(|_| twice && strip.active);
         }
-        let resting = !feed.mutes.moves() && is.1.is_empty();
+        let resting = !feed.mutes.moves() && !feed.mutes.odd && is.1.is_empty();
+        // The button of a mute that moves only counts for live inputs.
+        let button = if is.1.is_empty() { is.0 } else { now.mute };
+        let pressed = !mixed && twice && strip.active && was == is && !is.1.is_empty();
         let main = Self {
             volume,
+            button: (switched.is_some() || pressed && button != before.mute).then_some(button),
             switched,
             // An inactive strip is silent whatever its mute says.
-            mute: (twice && strip.active && resting && was.0 != is.0).then_some(is.0),
+            mute: (twice && strip.active && !mixed && resting && was.0 != is.0).then_some(is.0),
             left: moved(false),
             right: moved(true),
             drawn,
@@ -318,8 +329,8 @@ impl Main {
         if volume.is_some() {
             set(values, 1, self.start)?;
         }
-        if let Some((_, first)) = self.switched.as_ref().and_then(|p| p.first()) {
-            set(values, 5, [*first; 2])?;
+        if let Some(button) = self.button {
+            set(values, 5, [i32::from(button); 2])?;
         }
         for (at, points) in [13, 41].into_iter().zip(sides) {
             if let Some((_, first)) = points.as_ref().and_then(|p| p.first()) {
@@ -970,8 +981,13 @@ fn align(a: &Track, b: &mut Track, was: Option<&Track>) {
         (b.gain, b.gain_points) = (a.gain, a.gain_points.clone());
     }
     // Points that change nothing are left out on opening.
-    if lanes::switches(a) == lanes::switches(b) {
-        (b.mute, b.mute_points) = (a.mute, a.mute_points.clone());
+    let (x, y) = (lanes::switches(a), lanes::switches(b));
+    if x == y {
+        b.mute_points = a.mute_points.clone();
+        // The button of one that moves still counts for live inputs.
+        if x.1.is_empty() {
+            b.mute = a.mute;
+        }
     }
     let center = |t: &Track| t.pan.map(|p| p.center);
     if !(a.pan_points.is_empty() && b.pan_points.is_empty())
@@ -1043,13 +1059,14 @@ fn differences(a: &Track, b: &Track, was: Option<&Track>, out: &mut Vec<Lost>) {
     if a.origin.is_some() {
         align(a, &mut b, was);
     }
-    // A send that is not there has none to lose.
+    // Sends change places when others go, and those without moves have none to lose.
     let mutes = |t: &Track| {
-        let all = t.routing.sends.iter().map(|s| s.mute_points.clone());
-        let mut all = all.collect::<Vec<_>>();
-        while all.last().is_some_and(|points| points.is_empty()) {
-            all.pop();
-        }
+        let all = t.routing.sends.iter().filter(|s| !s.mute_points.is_empty());
+        let moves = |s: &Send| s.mute_points.iter().map(|p| (p.frame, p.mute)).collect();
+        let mut all = all
+            .map(|s| (s.bus.clone(), moves(s)))
+            .collect::<Vec<(_, Vec<_>)>>();
+        all.sort();
         all
     };
     let open = |t: &Track| {
