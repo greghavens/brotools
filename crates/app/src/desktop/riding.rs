@@ -8,8 +8,8 @@
 //! a dialog or a render has the session to itself.
 use super::*;
 use brotools_engine::{
-    Attribute, AutomationMode, Control as Knob, Kind, Pan, PanPath, PanPoint, PanRide, Points,
-    Ride, Track, Volume, level_at, pan_at, write, write_pan,
+    Attribute, AutomationMode, Control as Knob, Kind, Pan, PanPath, PanPoint, PanRide, PanSide,
+    Points, Ride, Track, Volume, level_at, pan_at, write, write_pan,
 };
 use std::{
     borrow::Cow,
@@ -34,21 +34,30 @@ type Hands = BTreeMap<Hand, Option<Instant>>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum What {
     Volume,
-    Pan,
+    /// Each side of a pan is written by itself.
+    Pan(PanSide),
 }
 impl What {
-    const ALL: [Self; 2] = [Self::Volume, Self::Pan];
+    const PANS: [Self; 2] = [Self::Pan(PanSide::Left), Self::Pan(PanSide::Right)];
+    const ALL: [Self; 3] = [Self::Volume, Self::PANS[0], Self::PANS[1]];
+    fn knob(self) -> Knob {
+        match self {
+            Self::Volume => Knob::Volume,
+            Self::Pan(PanSide::Left) => Knob::Left,
+            Self::Pan(PanSide::Right) => Knob::Right,
+        }
+    }
     fn attribute(self) -> Attribute {
         match self {
             Self::Volume => Attribute::Volume,
-            Self::Pan => Attribute::Pan,
+            Self::Pan(_) => Attribute::Pan,
         }
     }
     /// The control moves by itself.
     fn moves(self, track: &Track) -> bool {
         match self {
             Self::Volume => track.is_ridden(),
-            Self::Pan => track.is_panned(),
+            Self::Pan(_) => track.is_panned(),
         }
     }
     /// It is written for as long as a hand is on it, and no longer.
@@ -63,20 +72,23 @@ impl What {
     fn rest(self, track: &Track) -> Option<At> {
         match self {
             Self::Volume => Some(At::Level(track.level())),
-            Self::Pan => track.place().map(At::Pan),
+            Self::Pan(side) => At::side(side, track.place()?),
         }
     }
     /// Where its automation has it at this frame.
     fn at(self, track: &Track, frame: u64) -> Option<At> {
         match self {
             Self::Volume => Some(At::Level(track.level_at(frame))),
-            Self::Pan => track.place_at(frame).map(At::Pan),
+            Self::Pan(side) => At::side(side, track.place_at(frame)?),
         }
     }
     fn line(self, track: &Track) -> Option<Line> {
         match self {
             Self::Volume => Some(Line::Volume(track.volume())),
-            Self::Pan => track.path().map(Line::Pan),
+            Self::Pan(side) => {
+                let path = track.path().filter(|p| side.of(p.0).is_some());
+                path.map(|path| Line::Pan(side, path))
+            }
         }
     }
 }
@@ -85,21 +97,29 @@ impl What {
 enum At {
     /// Without the VCA masters above it.
     Level(f32),
-    Pan(Pan),
+    Pan(PanSide, f32),
 }
 impl At {
+    fn side(side: PanSide, pan: Pan) -> Option<Self> {
+        side.of(pan).map(|at| Self::Pan(side, at))
+    }
     /// Puts the control there without its automation.
     fn set(self, track: &mut Track) {
         match self {
             Self::Level(level) => track.set_level(level),
-            Self::Pan(pan) => track.set_place(pan),
+            Self::Pan(side, at) => {
+                if let Some(mut pan) = track.place() {
+                    side.set(&mut pan, at);
+                    track.set_place(pan);
+                }
+            }
         }
     }
     /// The same, and takes its automation away.
     fn stand(self, track: &mut Track) {
         match self {
             Self::Level(level) => track.stand(level),
-            Self::Pan(pan) => track.stand_at(pan),
+            Self::Pan(side, at) => track.stand_side(side, at),
         }
     }
 }
@@ -107,25 +127,39 @@ impl At {
 #[derive(Clone, Debug, PartialEq)]
 enum Line {
     Volume(Volume),
-    Pan(PanPath),
+    /// This side of the path counts.
+    Pan(PanSide, PanPath),
 }
 impl Line {
+    /// All of it as it is. Joining the sides of a pan again could move points,
+    /// and then it would no longer be what was written.
+    fn give(self, track: &mut Track) {
+        match self {
+            Self::Volume(own) => (track.gain, track.gain_points) = own,
+            Self::Pan(_, (pan, points)) => (track.pan, track.pan_points) = (Some(pan), points),
+        }
+    }
+    /// Only what belongs to it. The other side of a pan stays.
     fn put(self, track: &mut Track) {
         match self {
             Self::Volume(own) => (track.gain, track.gain_points) = own,
-            Self::Pan((pan, points)) => (track.pan, track.pan_points) = (Some(pan), points),
+            Self::Pan(side, path) => track.put_side(side, &path),
         }
     }
     fn at(&self, frame: u64) -> Option<At> {
         match self {
             Self::Volume((gain, points)) => Some(At::Level(level_at((*gain, points), frame))),
-            Self::Pan((pan, points)) => pan_at(Some(*pan), points, frame).map(At::Pan),
+            Self::Pan(side, (pan, points)) => At::side(*side, pan_at(Some(*pan), points, frame)?),
         }
     }
-    fn write(&self, moves: &Moves, back: u64) -> Result<Self> {
-        match (self, moves) {
-            (Self::Volume(own), Moves::Level(ride)) => write(own, ride, back).map(Self::Volume),
-            (Self::Pan(own), Moves::Pan(ride)) => write_pan(own, ride, back).map(Self::Pan),
+    /// Puts the moves into it. What does not belong to it is as in `now`.
+    fn write(&self, now: &Self, moves: &Moves, back: u64) -> Result<Self> {
+        match (self, now, moves) {
+            (Self::Volume(own), _, Moves::Level(ride)) => write(own, ride, back).map(Self::Volume),
+            (&Self::Pan(side, ref own), Self::Pan(_, now), Moves::Pan(ride)) => {
+                let done = write_pan(own, now, side, ride, back)?;
+                Ok(Self::Pan(side, done))
+            }
             _ => Err("these moves belong to another control".into()),
         }
     }
@@ -144,13 +178,13 @@ impl Moves {
                 ride.note(frame, level);
                 Self::Level(ride)
             }
-            At::Pan(pan) => Self::Pan(PanRide::new(frame, pan)),
+            At::Pan(_, at) => Self::Pan(PanRide::new(frame, at)),
         }
     }
     fn note(&mut self, frame: u64, to: At) {
         match (self, to) {
             (Self::Level(ride), At::Level(level)) => ride.note(frame, level),
-            (Self::Pan(ride), At::Pan(pan)) => ride.note(frame, pan),
+            (Self::Pan(ride), At::Pan(_, at)) => ride.note(frame, at),
             _ => {}
         }
     }
@@ -244,7 +278,7 @@ impl Hold {
             }
             None => now.clone(),
         };
-        let done = base.write(&ride, back)?;
+        let done = base.write(now, &ride, back)?;
         Ok((base, ride, done))
     }
 }
@@ -305,6 +339,9 @@ pub(super) struct Riding {
     /// It had no room for the next ones, so all that was set waits here and is
     /// tried again.
     late: bool,
+    /// The move of the mixer that goes on belongs to what is written, as both are
+    /// of one group.
+    pub joined: bool,
     /// The last mark that was given out.
     marks: u64,
     /// Whose controls are being moved.
@@ -398,6 +435,9 @@ impl Riding {
         }
         marks
     }
+    pub fn is_held(&self, i: usize, what: What) -> bool {
+        self.open(i, what).is_some()
+    }
     fn open(&self, i: usize, what: What) -> Option<&Hold> {
         self.holds.iter().find(|h| h.open && h.is(i, what))
     }
@@ -430,10 +470,13 @@ impl Riding {
     }
     /// The same for its pan. A track with a balance has none.
     pub fn place(&self, doc: &Session, i: usize, at: u64) -> Option<Pan> {
-        match self.own(doc, i, What::Pan, at)? {
-            At::Pan(pan) => Some(pan),
-            At::Level(_) => None,
+        let mut pan = doc.tracks[i].place_at(at)?;
+        for what in What::PANS {
+            if let Some(At::Pan(side, at)) = self.own(doc, i, what, at) {
+                side.set(&mut pan, at);
+            }
         }
+        Some(pan)
     }
     /// A track with its fader and its pan there.
     pub fn shown<'a>(&self, doc: &'a Session, i: usize, at: u64) -> Cow<'a, Track> {
@@ -553,6 +596,10 @@ impl Studio {
         }
         let at = self.now();
         let Some(doc) = &self.doc else { return };
+        // A mono strip has no right knob that could lead others.
+        if what == What::Pan(PanSide::Right) && what.rest(&doc.tracks[i]).is_none() {
+            return;
+        }
         let hand = self.riding.hand;
         let until = match hand {
             Hand::Desk(desk, id) if !self.surfaces.feels(desk, id) => {
@@ -614,17 +661,22 @@ impl Studio {
     }
     /// Move a fader and its group to what the mixer shows as `goal`.
     pub(super) fn turn_volume(&mut self, i: usize, goal: f32) -> Result<()> {
-        self.turn_control(i, What::Volume, &[(Knob::Volume, goal)])
+        self.turn_control(i, What::Volume, goal)
     }
     /// Move a pan and its group. Both have as many sides.
     pub(super) fn turn_pan(&mut self, i: usize, was: Pan, goal: Pan) -> Result<()> {
-        let left = (was.left != goal.left).then_some((Knob::Left, goal.left));
-        let right = goal.right.filter(|_| was.right != goal.right);
-        let right = right.map(|to| (Knob::Right, to));
-        let moves = left.into_iter().chain(right).collect::<Vec<_>>();
-        self.turn_control(i, What::Pan, &moves)
+        for side in [PanSide::Left, PanSide::Right] {
+            if let Some(to) = side.of(goal).filter(|&to| side.of(was) != Some(to)) {
+                self.turn_control(i, What::Pan(side), to)?;
+            }
+        }
+        Ok(())
     }
-    fn turn_control(&mut self, i: usize, what: What, goals: &[(Knob, f32)]) -> Result<()> {
+    /// Move a balance, which nothing writes, and the pans of its group.
+    pub(super) fn turn_balance(&mut self, i: usize, goal: f32) -> Result<()> {
+        self.turn_control(i, What::Pan(PanSide::Left), goal)
+    }
+    fn turn_control(&mut self, i: usize, what: What, goal: f32) -> Result<()> {
         if !self.is_loose(i, what) {
             self.tell_kept(i, what);
             return Ok(());
@@ -638,18 +690,29 @@ impl Studio {
         // The group moves from where its controls are now.
         let mut moved = doc.clone();
         for (n, track) in moved.tracks.iter_mut().enumerate() {
-            if let Some(own) = self.riding.own(doc, n, what, at) {
-                own.stand(track);
+            match what {
+                // Neither side may move by itself.
+                What::Pan(_) => {
+                    if let Some(pan) = self.riding.place(doc, n, at) {
+                        track.stand_at(pan);
+                    }
+                }
+                What::Volume => {
+                    if let Some(own) = self.riding.own(doc, n, what, at) {
+                        own.stand(track);
+                    }
+                }
             }
         }
-        for &(knob, goal) in goals {
-            moved.turn(i, knob, goal, false)?;
-        }
+        moved.turn(i, what.knob(), goal, false)?;
         let mut kept = None;
+        // Whether some of the group is written, and some simply set.
+        let (mut written, mut set) = (false, false);
         for n in doc.followers(i, what.attribute()) {
             let track = &mut doc.tracks[n];
             let Some(level) = what.rest(&moved.tracks[n]) else {
                 // It has a balance instead, which nothing writes.
+                set |= track.balance != moved.tracks[n].balance;
                 track.balance = moved.tracks[n].balance;
                 track.props.over.clone_from(&moved.tracks[n].props.over);
                 continue;
@@ -662,6 +725,7 @@ impl Studio {
                 }
                 hold.level = level;
                 let early = !begun || hold.stood.is_some();
+                written |= !early;
                 hold.moved = hold.fresh && !early;
                 if hold.fresh && early && !what.moves(track) {
                     hold.stood = hold.stood.or(what.rest(track));
@@ -671,10 +735,12 @@ impl Studio {
                 kept = kept.or((what.at(track, at) != Some(level)).then_some(n));
                 continue;
             } else {
+                set |= what.rest(track) != Some(level);
                 level.set(track);
             }
             track.props.over.clone_from(&moved.tracks[n].props.over);
         }
+        self.riding.joined |= written && set;
         if let Some(n) = kept {
             self.tell_kept(n, what);
         }
@@ -687,7 +753,7 @@ impl Studio {
         };
         let what = match what {
             What::Volume => "volume",
-            What::Pan => "pan",
+            What::Pan(_) => "pan",
         };
         if let Some(doc) = &self.doc {
             let name = &doc.tracks[i].name;
@@ -1019,19 +1085,21 @@ impl Studio {
             let Some(track) = place.and_then(|n| next.tracks.get_mut(n)) else {
                 continue;
             };
-            for what in What::ALL {
-                if what.line(track) == what.line(was) {
+            // Both sides of a pan share its points.
+            let alike = What::ALL.map(|what| what.line(track) == what.line(was));
+            for (what, alike) in What::ALL.into_iter().zip(alike) {
+                if alike {
                     if let Some(line) = what.line(is) {
-                        line.put(track);
+                        line.give(track);
                     }
                     continue;
                 }
                 // The edit has moved or set some of it itself, and this goes on
                 // top.
                 for (.., moves) in tails.iter().filter(|t| t.0 == (i, what)) {
-                    let done = what.line(track).map(|line| line.write(moves, back));
+                    let done = what.line(track).map(|line| line.write(&line, moves, back));
                     if let Some(Ok(done)) = done {
-                        done.put(track);
+                        done.give(track);
                     }
                 }
             }
@@ -1103,7 +1171,11 @@ impl Studio {
         }
         let back = back(doc);
         let mut changed = false;
-        for hold in self.riding.holds.iter_mut().filter(|h| !h.fresh) {
+        for n in 0..self.riding.holds.len() {
+            if self.riding.holds[n].fresh {
+                continue;
+            }
+            let hold = &mut self.riding.holds[n];
             let track = &mut doc.tracks[hold.track];
             let Some(now) = hold.what.line(track) else {
                 hold.open = false;
@@ -1112,7 +1184,19 @@ impl Studio {
             match hold.over(&now, back) {
                 Ok((base, ride, done)) => {
                     changed |= done != now;
-                    done.clone().put(track);
+                    done.clone().give(track);
+                    // What the other side wrote is still there.
+                    if let (Line::Pan(_, was), Line::Pan(_, new)) = (&now, &done) {
+                        let own = hold.track;
+                        for other in self.riding.holds.iter_mut().filter(|h| h.track == own) {
+                            if let Some((_, Line::Pan(_, path))) = &mut other.wrote
+                                && path == was
+                            {
+                                path.clone_from(new);
+                            }
+                        }
+                    }
+                    let hold = &mut self.riding.holds[n];
                     (hold.ride, hold.wrote) = (ride, Some((base, done)));
                     let Some(tails) = &mut self.riding.tails else {
                         hold.rest.restart();
