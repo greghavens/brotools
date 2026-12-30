@@ -1,7 +1,7 @@
 //! Feed-forward stereo graph. All storage and scheduling are prepared before playback.
 use super::{
-    Frame, GainPoint, Mixer, Pan, PanPoint, Result, Track,
-    automation::{Curve, Lane, Lanes, Trim},
+    Frame, GainPoint, Mixer, Pan, PanPoint, Result, Still, Track,
+    automation::{Curve, Lane, Lanes, Moving, Trim, Trims},
     keys,
     pan::place,
     plugins::{self, Controls, Cues, MAX_TAIL, Pad, Plan, Rack},
@@ -50,6 +50,9 @@ pub struct Send {
     /// Moves the pan over time, in place of its positions.
     #[serde(default, skip_serializing_if = "<[PanPoint]>::is_empty")]
     pub pan_points: Arc<[PanPoint]>,
+    /// Where it is while the automation of its track is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub still: Option<Still>,
 }
 impl Track {
     pub fn auxiliary(name: String) -> Self {
@@ -143,6 +146,8 @@ pub(super) struct Graph {
     pub processed: bool,
     /// Strips report their peaks to the mixer.
     pub metered: bool,
+    /// Bytes of all delay lines.
+    pub storage: f64,
     pub latency: usize,
     /// Frames each strip trails the timeline after its inserts.
     pub late: Vec<usize>,
@@ -501,7 +506,8 @@ impl Graph {
             }
         }
         let lines = plans.iter().map(|p| p.bytes).sum::<f64>();
-        plugins::check_storage(lines + frames * size_of::<Frame>() as f64)?;
+        let storage = lines + frames * size_of::<Frame>() as f64;
+        plugins::check_storage(storage)?;
         if let Some(end) = dry {
             if processed {
                 fits(end, latency, rate)?;
@@ -536,6 +542,7 @@ impl Graph {
                 direct_capture: capture && direct,
                 processed,
                 metered: false,
+                storage,
                 latency,
                 late,
                 nodes,
@@ -564,6 +571,25 @@ impl Graph {
         for (rack, notes) in self.racks.iter_mut().zip(notes) {
             rack.attach(notes, beats);
         }
+    }
+    /// Any strip can get a curve while it plays.
+    pub fn expect_curves(&mut self) -> Result<()> {
+        let bare = |n: &Node| n.level.is_empty();
+        let more = self.nodes.iter().zip(&self.late);
+        let more = more.filter(|(n, _)| bare(n)).map(|(_, &late)| late);
+        self.storage += (more.sum::<usize>() * size_of::<Frame>()) as f64;
+        plugins::check_storage(self.storage)?;
+        for (node, &late) in self.nodes.iter_mut().zip(&self.late) {
+            if bare(node) {
+                node.level = Pad::new(late);
+            }
+        }
+        Ok(())
+    }
+    /// This strip had no curve and gets one, so what is under way in its delay
+    /// has to count as one that did nothing.
+    pub fn fill(&mut self, strip: usize) {
+        self.nodes[strip].level.fill([1.; 2]);
     }
     pub fn end_at(&mut self, frame: u64) {
         self.racks.iter_mut().for_each(|r| r.end_at(frame));
@@ -650,8 +676,8 @@ impl Graph {
         out: &mut [Frame],
         timeline: std::ops::Range<u64>,
         offset: usize,
-        (mixer, monitor): (&Mixer, Option<&[[Trim; 4]]>),
-        curves: &[Arc<[GainPoint]>],
+        (mixer, monitor): (&Mixer, Option<&[Trims]>),
+        moving: Moving<'_>,
         mut link: Link<'_>,
     ) {
         let Self {
@@ -708,7 +734,21 @@ impl Graph {
             if let Some(to) = noted {
                 keys::tap(to, &buffers[i], open, offset);
             }
-            let still = !post.active() && !open.active() && !left.active() && !right.active();
+            // Curves that others are taking the place of, with their faders.
+            let curves = moving.curves;
+            let fade = &moving.fades[i];
+            let past = fade
+                .was
+                .map(|was| {
+                    let entry = Entry {
+                        since: moving.now - fade.start,
+                        length: moving.length,
+                    };
+                    (&fade.curve, was, entry)
+                })
+                .filter(|p| p.2.at(0, late[i]) < 1.);
+            let still = [post, open, left, right];
+            let still = !still.iter().any(Trim::active) && past.is_none();
             let aligned = node.master.as_ref().is_none_or(Pad::is_empty)
                 && node
                     .edges
@@ -757,9 +797,21 @@ impl Graph {
                 }
                 continue;
             }
-            let mut curve = Curve::new(&curves[i], timeline.start);
+            let both = || {
+                let old = past.as_ref().map(|p| Curve::new(p.0, timeline.start));
+                (Curve::new(&curves[i], timeline.start), old)
+            };
+            // What enters the delay after the fade already belongs to the next
+            // changeover, which finds the new curve in both places.
+            let fades = |n: usize| past.is_some_and(|p| p.2.at(n, 0) < 1.);
+            let sample = |(now, old): &mut (Curve<'_>, Option<Curve<'_>>), n: usize| {
+                let now = now.sample();
+                let old = old.as_mut().map_or(now, Curve::sample);
+                [now, if fades(n) { old } else { now }]
+            };
+            let mut curve = both();
             let period = (timeline.end - timeline.start) as usize;
-            let held = (period == 1).then(|| curve.sample());
+            let held = (period == 1).then(|| both().0.sample());
             let mut wrap = period;
             node.seek(timeline.start);
             for n in 0..out.len() {
@@ -768,22 +820,36 @@ impl Graph {
                     node.seek(timeline.start);
                 }
                 let gain = post.at(offset + n + 1);
-                let level = held.unwrap_or_else(|| {
+                let was = past.filter(|_| held.is_some() && fades(n));
+                let was = was.map(|p| Curve::new(p.0, timeline.start).sample());
+                let level = held.map(|now| [now, was.unwrap_or(now)]);
+                let level = level.unwrap_or_else(|| {
                     if n == wrap {
-                        curve = Curve::new(&curves[i], timeline.start);
+                        curve = both();
                         wrap += period;
                     }
-                    curve.sample()
+                    sample(&mut curve, n)
                 });
-                let level = node.level.step([level; 2])[0];
+                // Its delay holds nothing yet.
+                let bare = curves[i].is_empty() && past.is_none();
+                let [level, old] = match bare {
+                    true => level,
+                    false => node.level.step(level),
+                };
                 let at = offset + n + 1;
+                // How much of the new curve has come through.
+                let share = past.map_or(1., |p| p.2.at(n + 1, late[i]));
+                let over = |now: f32, was: f32| match share {
+                    1. => now * level,
+                    _ => now * level * share + was * old * (1. - share),
+                };
                 let set = match node.path.sample() {
                     Some(spot) => place(src, spot),
                     None if node.placed => place(src, [left.at(at), right.at(at)]),
                     None => src,
                 };
-                let fade = |x: Frame| [x[0] * gain[0] * level, x[1] * gain[1] * level];
-                let mixed = fade(set);
+                let whole = past.map_or([gain, [0., open.at(at)[1]]], |p| p.1);
+                let mixed = [0, 1].map(|ch| set[ch] * over(gain[ch], whole[0][ch]));
                 louder(&mut after, mixed);
                 if let Some(pad) = &mut node.master {
                     let mixed = pad.step(mixed);
@@ -802,7 +868,7 @@ impl Graph {
                     let signal = if edge.pre {
                         own.unwrap_or(src).map(|x| x * gate)
                     } else {
-                        own.map_or(mixed, |x| x.map(|x| x * fader * level))
+                        own.map_or(mixed, |x| x.map(|x| x * over(fader, whole[1][1])))
                     };
                     let signal = [signal[0] * drawn[0], signal[1] * drawn[1]];
                     let mut signal = signal;
