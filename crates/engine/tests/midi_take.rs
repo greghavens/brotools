@@ -2222,3 +2222,148 @@ fn a_strike_stays_ahead_of_an_edge_at_a_faster_tempo() {
         assert_eq!(heard(&doc).len(), 2);
     }
 }
+#[test]
+fn a_chord_keeps_one_sound_beside_a_note_of_the_track() {
+    // One key of the chord is also struck in the track, ahead of a program.
+    let doc = plain(&[
+        (100, &[0xc0, 5]),
+        (500, &[0xc0, 7]),
+        (800, &[0x90, 60, 1]),
+        (800, &[0xc0, 9]),
+        (1000, &[0x80, 60, 0]),
+    ]);
+    let mut take = round(200, 1200, &[]);
+    let played = [
+        (39_970, [0x90, 60, 90]),
+        (39_970, [0x90, 61, 91]),
+        (45_000, [0x80, 60, 0]),
+        (45_000, [0x80, 61, 0]),
+    ];
+    take.played = played
+        .map(|(frame, bytes)| Struck { frame, bytes })
+        .to_vec();
+    // Without a part it lies a tick ahead of the program.
+    let part = 20_000..39_960;
+    for (parts, meant) in [(vec![], 7), (vec![part], 9)] {
+        take.gone = parts;
+        for how in [LATCH, NEXT] {
+            let mut doc = doc.clone();
+            doc.record_midi(0, &[take.clone()], how).unwrap();
+            let all = sounds(&doc);
+            assert_eq!((all[&90].0, all[&91].0), (meant, meant), "{how:?}");
+        }
+    }
+}
+#[test]
+fn a_strike_ahead_of_an_edge_is_heard_beside_a_silent_note() {
+    let doc = plain(&[
+        (100, &[0xc0, 5]),
+        (800, &[0xc0, 9]),
+        (800, &[0x90, 60, 1]),
+        (800, &[0x80, 60, 0]),
+    ]);
+    let mut take = round(200, 1200, &[]);
+    let played = [(39_980, [0x90, 60, 90]), (45_000, [0x80, 60, 0])];
+    take.played = played
+        .map(|(frame, bytes)| Struck { frame, bytes })
+        .to_vec();
+    let part = 20_000..40_000;
+    take.gone = vec![part];
+    for how in [LATCH, NEXT] {
+        let mut doc = doc.clone();
+        doc.record_midi(0, &[take.clone()], how).unwrap();
+        assert_eq!(sounds(&doc)[&90].0, 5, "{how:?}");
+        let own = heard(&doc).into_iter().find(|x| x.2 == 90).unwrap();
+        assert!(own.0 < own.1, "{how:?}");
+    }
+}
+#[test]
+fn chords_keep_one_sound_and_are_heard_among_any_events() {
+    let mut dice = 23u64;
+    let mut roll = |n: u64| {
+        dice ^= dice << 13;
+        dice ^= dice >> 7;
+        dice ^= dice << 17;
+        dice % n
+    };
+    for seed in 0..3000 {
+        let ppq = [480, 32_767][roll(2) as usize];
+        let ticks = 40_000 * u64::from(ppq) / 24_000;
+        // Notes of one key, silent ones too, and programs around one tick.
+        let (mut at, mut own) = (ticks - 6, 0);
+        let mut old = vec![(0, vec![0xc0, 1])];
+        for program in 2..roll(16) as u8 {
+            at += roll(3);
+            match roll(3) {
+                0 => old.push((at, vec![0xc0, program])),
+                1 => {
+                    old.push((at, vec![0x90, 60, 1]));
+                    old.push((at, vec![0x80, 60, 0]));
+                }
+                _ if own == 0 => {
+                    old.push((at, vec![0x90, 60, 2]));
+                    own = 1;
+                }
+                _ => {
+                    old.push((at, vec![0x80, 60, 0]));
+                    own = 0;
+                }
+            }
+        }
+        if own == 1 {
+            old.push((at + roll(2000), vec![0x80, 60, 0]));
+        }
+        let old = old.iter().map(|x| (x.0, &x.1[..])).collect::<Vec<_>>();
+        let mut frames = (0..roll(4) + 1)
+            .map(|_| 39_700 + 50 * roll(12) as i64 + roll(50) as i64)
+            .collect::<Vec<_>>();
+        frames.sort();
+        let mut played = vec![];
+        for (i, frame) in frames.iter().enumerate() {
+            for key in [60, 61] {
+                let bytes = [0x90, key, 10 + 2 * i as u8 + key - 60];
+                played.push(Struck {
+                    frame: *frame,
+                    bytes,
+                });
+            }
+            for key in [60, 61] {
+                let bytes = [0x80, key, 0];
+                let frame = frame + roll(40) as i64;
+                played.push(Struck { frame, bytes });
+            }
+        }
+        let edge = 39_900 + roll(200);
+        let (ahead, behind) = (20_000..edge, edge..50_000);
+        let parts = [vec![], vec![ahead], vec![behind]];
+        for how in [LATCH, NEXT] {
+            for gone in parts.iter().cloned() {
+                let mut doc = session(48_000, ppq, &old);
+                let mut take = round(200, 1200, &[]);
+                (take.played, take.gone) = (played.clone(), gone);
+                doc.record_midi(0, &[take.clone()], how).unwrap();
+                let all = sounds_of_own(&doc);
+                let told = || format!("{seed} {how:?} {ppq} {old:?} {take:?} {all:?}");
+                assert_eq!(all.len(), 2 * frames.len(), "{}", told());
+                for (i, _) in frames.iter().enumerate() {
+                    let n = 10 + 2 * i as u8;
+                    assert_eq!(all[&n], all[&(n + 1)], "{}", told());
+                }
+                let long = heard(&doc).into_iter().filter(|x| x.2 >= 10 && x.0 < x.1);
+                assert_eq!(long.count(), 2 * frames.len(), "{}", told());
+            }
+        }
+    }
+}
+/// The programs that the new strikes sound with, by their velocity.
+fn sounds_of_own(doc: &Session) -> BTreeMap<u8, u8> {
+    let (mut now, mut all) = (0, BTreeMap::new());
+    for e in doc.tracks[0].midi.as_ref().unwrap().events.iter() {
+        match e.status {
+            0xc0 => now = e.data[0],
+            0x90 if e.data[1] >= 10 => assert!(all.insert(e.data[1], now).is_none()),
+            _ => {}
+        }
+    }
+    all
+}
