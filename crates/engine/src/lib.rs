@@ -1633,19 +1633,17 @@ impl Player {
         if self.processed() {
             // Tails and envelopes depend on everything before the range, and
             // the output trails the timeline by the plug-in latency.
-            self.seek(0);
             let late = self.latency() as u64;
+            let moved = |at: u64| at.checked_add(late).ok_or("this lies too far out");
+            let (start, end) = (moved(range.start)?, moved(range.end)?);
+            self.seek(0);
             let mut buf = [[0.; 2]; routing::TILE];
             let mut at = 0;
-            while at < range.end + late {
-                let from = if at < range.start + late {
-                    range.start + late
-                } else {
-                    range.end + late
-                };
+            while at < end {
+                let from = if at < start { start } else { end };
                 let len = (from - at).min(buf.len() as u64) as usize;
                 self.step(&mut buf[..len]);
-                if at >= range.start + late {
+                if at >= start {
                     consume(at - late, &buf[..len], &self)?;
                 } else {
                     pass(at.saturating_sub(late))?;
