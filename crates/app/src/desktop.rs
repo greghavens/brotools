@@ -1950,6 +1950,12 @@ impl Studio {
         if self.recording.is_some() || self.tape.live.is_some() {
             return Err("a recording is already running".into());
         }
+        if self.dialog_open() {
+            return Err(live::DIALOG.into());
+        }
+        if cfg!(test) {
+            return Err("a test cannot answer a file dialog".into());
+        }
         let ending = self.doc.as_ref().map_or("wav", |d| d.container.ending());
         let Some(mut path) = FileDialog::new()
             .set_title("Record from selected input to a new file")
@@ -3476,6 +3482,10 @@ impl Studio {
             || self.tempo.is_some()
             || self.suites.busy()
             || self.inspector.is_some()
+    }
+    /// The same with the dialogs that leave the session free.
+    pub(super) fn dialog_open(&self) -> bool {
+        self.asked() || self.editors.spot.is_some() || self.rack.asks() || self.setup.asks()
     }
     /// Decide on a request to close. Comes last, so that an edit made in the
     /// same frame counts.

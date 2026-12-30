@@ -73,6 +73,18 @@ pub(super) struct Spot {
     seen: Arc<Vec<Event>>,
 }
 impl Spot {
+    #[cfg(test)]
+    pub fn pretend() -> Self {
+        Self {
+            owner: None,
+            id: Default::default(),
+            end: None,
+            text: String::new(),
+            error: String::new(),
+            from: Default::default(),
+            seen: Default::default(),
+        }
+    }
     fn current(&self, doc: &Session) -> bool {
         let midi = doc.tracks.get(self.id.0).and_then(|t| t.midi.as_ref());
         midi.is_some_and(|m| Arc::ptr_eq(&m.events, &self.seen))
