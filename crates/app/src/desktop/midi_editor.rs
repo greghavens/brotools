@@ -128,6 +128,37 @@ enum Scrolling {
     Continuous,
 }
 
+/// One group of controls in its toolbar.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Part {
+    Switches,
+    Notation,
+    Tools,
+    Modes,
+    Grid,
+    Cursor,
+    Selection,
+}
+const fn group(
+    part: Part,
+    id: &'static str,
+    choice: Option<(&'static str, bool)>,
+) -> arrange::Group<Part> {
+    arrange::Group { part, id, choice }
+}
+pub(super) const GROUPS: &[arrange::Group<Part>] = &[
+    group(Part::Switches, "switches", None),
+    group(Part::Notation, "notation", None),
+    group(Part::Tools, "tools", None),
+    group(Part::Modes, "modes", None),
+    group(Part::Grid, "grid", None),
+    group(Part::Cursor, "cursor", None),
+    group(
+        Part::Selection,
+        "selection",
+        Some(("Selection Display", false)),
+    ),
+];
 pub(super) struct Editor {
     pub id: u64,
     /// Follows the Edit window. Only one window does.
@@ -154,7 +185,8 @@ pub(super) struct Editor {
     show_lanes: bool,
     list: bool,
     expanded: bool,
-    selection: bool,
+    bar: arrange::Arrangement<Part>,
+    rearranged: bool,
     pitch_names: bool,
     key_names: bool,
     velocities: bool,
@@ -196,7 +228,8 @@ impl Editor {
             show_lanes: true,
             list: true,
             expanded: true,
-            selection: false,
+            bar: arrange::Arrangement::new(GROUPS),
+            rearranged: false,
             pitch_names: false,
             key_names: false,
             velocities: false,
@@ -223,6 +256,7 @@ impl Editor {
             shown: self.shown.clone(),
             pencil: self.pencil.clone(),
             lanes: self.lanes.clone(),
+            bar: self.bar.clone(),
             from: self.from,
             wide: self.wide,
             top: self.top,
@@ -264,7 +298,9 @@ impl Studio {
         }
         let id = self.editors.next;
         self.editors.next += 1;
-        self.editors.open.push(Editor::new(id, track));
+        let mut ed = Editor::new(id, track);
+        ed.bar = self.toolbars.midi.clone();
+        self.editors.open.push(ed);
     }
     fn elsewhere(&self) -> Elsewhere {
         (self.editors.picks, self.editors.edit.turn)
@@ -1534,49 +1570,41 @@ impl Studio {
     ) -> f32 {
         const HIGH: f32 = 37.;
         let tools = if ed.expanded { 457. } else { 286. };
-        let mut parts = vec![
-            (0, 106.),
-            (1, 46.),
-            (2, tools),
-            (3, 117.),
-            (4, 165.),
-            (5, 156.),
-        ];
-        if ed.selection {
-            parts.push((6, 258.));
-        }
+        let size = |part| match part {
+            Part::Switches => 106.,
+            Part::Notation => 46.,
+            Part::Tools => tools,
+            Part::Modes => 117.,
+            Part::Grid => 165.,
+            Part::Cursor => 156.,
+            Part::Selection => 258.,
+        };
         // The last two buttons keep their corner.
-        let room = all.width() - 44.;
-        let (mut x, mut y) = (0., 0.);
-        let mut places = Vec::new();
-        for (part, wide) in parts {
-            if x > 0. && x + wide > room {
-                (x, y) = (0., y + HIGH);
-            }
-            places.push((part, all.min + vec2(x, y), wide));
-            x += wide;
-        }
-        let bar = all.with_max_y(all.top() + y + HIGH);
+        let places = ed.bar.places(all.width() - 44., HIGH, |p| (size(p), 0.));
+        let bar = all.with_max_y(all.top() + places.high);
         ui.painter().rect_filled(bar, 0., BAR);
+        ed.rearranged |= ed.bar.follow(ui, bar, &places);
         let back = ui.interact(bar, ui.id().with("toolbar"), egui::Sense::click());
         egui::Popup::context_menu(&back).show(|ui| display_menu(ui, ed));
-        for (part, o, wide) in places {
-            match part {
-                0 => self.midi_switches(ui, o, ed, asked),
-                1 => {
+        for (n, place) in &places.list {
+            let o = bar.min + place.min.to_vec2();
+            match ed.bar.part(*n) {
+                Part::Switches => self.midi_switches(ui, o, ed, asked),
+                Part::Notation => {
                     let place = at(o, 9., 7., 20., 31.);
                     let help = "Notation view is not available yet";
                     key(ui, place, Key::new("Notation", help).enabled(false));
                     icons::mark(ui, place, "note-eighth", LABEL.gamma_multiply(0.4));
                 }
-                2 => self.midi_tools(ui, o, ed),
-                3 => midi_modes(ui, o, ed),
-                4 => midi_grid(ui, o, ed),
-                5 => self.midi_cursor(ui, o, ed),
-                _ => self.midi_selection(ui, o, ed),
+                Part::Tools => self.midi_tools(ui, o, ed),
+                Part::Modes => midi_modes(ui, o, ed),
+                Part::Grid => midi_grid(ui, o, ed),
+                Part::Cursor => self.midi_cursor(ui, o, ed),
+                Part::Selection => self.midi_selection(ui, o, ed),
             }
-            divider(ui, o.x + wide - 2., o.y + 2.0..=o.y + HIGH - 2.);
+            divider(ui, o.x + place.width() - 2., o.y + 2.0..=o.y + HIGH - 2.);
         }
+        ed.bar.mark(ui, bar, &places);
         let place = Rect::from_min_size(pos2(all.right() - 40., all.top() + 10.), vec2(17., 17.));
         let help = "Target · Follow the Edit window";
         let press = key(
@@ -1597,6 +1625,11 @@ impl Studio {
         egui::Popup::menu(&press)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| window_menu(ui, ed));
+        if std::mem::take(&mut ed.rearranged) {
+            // The next window opens like this one.
+            self.toolbars.midi = ed.bar.clone();
+            self.keep_toolbars();
+        }
         bar.bottom()
     }
     fn midi_switches(
@@ -2044,7 +2077,7 @@ fn midi_grid(ui: &mut egui::Ui, o: egui::Pos2, ed: &mut Editor) {
 fn display_menu(ui: &mut egui::Ui, ed: &mut Editor) {
     let mut soon = false;
     ui.add_enabled(false, egui::Checkbox::new(&mut soon, "Quantize Controls"));
-    ui.checkbox(&mut ed.selection, "Selection Display");
+    ed.rearranged |= ed.bar.choice(ui, Part::Selection);
     ui.checkbox(&mut ed.expanded, "Expanded Edit Tools");
     for name in ["Expanded Grid/Nudge Display", "MIDI Input Display"] {
         ui.add_enabled(false, egui::Checkbox::new(&mut soon, name));
