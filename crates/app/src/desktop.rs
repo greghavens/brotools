@@ -104,6 +104,7 @@ fn prepare(ctx: &egui::Context) {
     ctx.set_style(style);
     tools::menus_first(ctx);
     window::space_once(ctx);
+    window::note_modals(ctx);
 }
 pub fn launch(path: Option<PathBuf>) -> Result<()> {
     let options = eframe::NativeOptions {
@@ -180,29 +181,33 @@ fn open_foreign(path: &std::path::Path) -> Result<brotools_session_import::Opene
                 choices.audio = Some(folder);
             }
             Some(Trouble::Takes(why)) => {
-                let answer = picker::ask(
-                    "Alternate takes unavailable",
-                    format!(
-                        "{why}\n\nOpen the main playlists only? Choose No to pick another audio folder."
-                    ),
-                );
-                match answer {
-                    rfd::MessageDialogResult::Yes => choices.main_only = true,
-                    rfd::MessageDialogResult::No => {
-                        let Some(folder) = FileDialog::new()
-                            .set_title("Where is the audio?")
-                            .pick_folder()
-                        else {
-                            return Err(error);
-                        };
-                        choices.audio = Some(folder);
-                    }
-                    _ => return Err(error),
+                if !ask_takes(why, &mut choices) {
+                    return Err(error);
                 }
             }
             _ => return Err(error),
         }
     }
+}
+
+/// Whether to try again, and with what.
+fn ask_takes(why: &str, choices: &mut brotools_session_import::Choices) -> bool {
+    let answer = picker::ask(
+        "Alternate takes unavailable",
+        format!("{why}\n\nOpen the main playlists only? Choose No to pick another audio folder."),
+    );
+    match answer {
+        rfd::MessageDialogResult::Yes => choices.main_only = true,
+        rfd::MessageDialogResult::No => {
+            let folder = FileDialog::new().set_title("Where is the audio?");
+            let Some(folder) = folder.pick_folder() else {
+                return false;
+            };
+            choices.audio = Some(folder);
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// Loop, device, buffer and channels.
@@ -3153,7 +3158,7 @@ fn blank() -> Session {
 }
 impl eframe::App for Studio {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        self.mark_dialogs();
+        self.mark_blocked();
         self.poll_collection(ctx);
         self.poll_scan(ctx);
         self.poll_audiosuite(ctx);
@@ -3458,7 +3463,7 @@ impl eframe::App for Studio {
         if ctx.input(|i| i.viewport().close_requested()) {
             self.give_up_wait();
         }
-        if self.follow_wait(&first) {
+        if self.follow_wait(ctx, &first) {
             // Nothing else may wake the window for it.
             ctx.request_repaint();
         }
