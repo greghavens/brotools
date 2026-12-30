@@ -804,6 +804,8 @@ pub const HEARD: usize = 4;
 struct Seen {
     now: Vec<automation::Levels>,
     next: Vec<automation::Levels>,
+    /// The same for all sends.
+    sends: [Vec<automation::Drawn>; 2],
     /// The marks that came with each.
     marks: Vec<[u64; 2]>,
     /// The last ones that were heard, and the frame and turn since when.
@@ -820,7 +822,10 @@ impl Player {
         let now = now.collect::<Vec<_>>();
         let next = now.clone();
         let marks = (0..now.len()).map(|i| [self.mixer.marked(i); 2]);
+        let sends = (0..self.mixer.sends()).map(|n| self.mixer.send(n));
+        let sends = sends.collect::<Vec<_>>();
         self.seen = Some(Box::new(Seen {
+            sends: [sends.clone(), sends],
             marks: marks.collect(),
             told: vec![Default::default(); now.len()],
             now,
@@ -848,15 +853,25 @@ impl Player {
             *next = self.mixer.read(i);
             marks[1] = self.mixer.marked(i);
         }
+        if let Some(seen) = &mut self.seen {
+            for (n, next) in seen.sends[1].iter_mut().enumerate() {
+                *next = self.mixer.send(n);
+            }
+        }
     }
     /// What was read last counts from the next block on. Without this, all
     /// stays as it was.
     pub fn accept(&mut self) {
         if let Some(seen) = &mut self.seen {
             let Seen {
-                now, next, marks, ..
+                now,
+                next,
+                marks,
+                sends: [sends, new],
+                ..
             } = &mut **seen;
             now.copy_from_slice(next);
+            sends.copy_from_slice(new);
             marks.iter_mut().for_each(|m| m[0] = m[1]);
         }
     }
@@ -1029,6 +1044,12 @@ impl Player {
         }
         if let Some(graph) = &mut self.graph {
             graph.aim();
+            let glide = self.monitor.as_ref().filter(|_| !fresh);
+            let length = glide.map(|_| (self.rate / 200).max(1));
+            graph.draw(length, |n| match &self.seen {
+                Some(seen) => seen.sends[0][n],
+                None => self.mixer.send(n),
+            });
         }
         // Nothing sounds on if it starts at the end.
         self.rest = match self.fed || self.processed() && self.pos < self.end {
@@ -1071,6 +1092,9 @@ impl Player {
                 .map(|i| self.mixer.read(i).map(automation::Trim::fixed))
                 .collect(),
         );
+        if let Some(graph) = &mut self.graph {
+            graph.draw(None, |n| self.mixer.send(n));
+        }
     }
     pub fn set_loop(&mut self, range: Option<std::ops::Range<u64>>) -> Result<()> {
         if range
@@ -1197,7 +1221,7 @@ impl Player {
             .monitor
             .as_ref()
             .is_some_and(|trims| trims.iter().flatten().any(automation::Trim::active));
-        ramping |= fading(&self.fades);
+        ramping |= fading(&self.fades) || self.graph.as_ref().is_some_and(|g| g.glides());
         let processed = self.processed();
         // Nothing may be copied that has to be noted.
         let plain = live.is_empty() && self.tap.is_none();
@@ -1278,6 +1302,10 @@ impl Player {
                     trim.advance(advanced);
                     ramping |= trim.active();
                 }
+                if let Some(graph) = &mut self.graph {
+                    graph.advance(advanced);
+                    ramping |= graph.glides();
+                }
             }
         }
         if self.pos == self.end && self.repeat.is_none() {
@@ -1309,6 +1337,9 @@ impl Player {
             from += count as usize;
             for trim in self.monitor.iter_mut().flatten().flatten() {
                 trim.advance(count as usize);
+            }
+            if let Some(graph) = &mut self.graph {
+                graph.advance(count as usize);
             }
             self.clock += count;
         }
