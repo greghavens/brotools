@@ -3300,10 +3300,12 @@ impl Studio {
             }
         }
         let names = Rect::from_min_max(r.left_bottom(), pos2(left, r.bottom() + below));
-        if let Some(at) = pointer.filter(|_| self.held_clip.is_some()) {
+        // It is let go where the button came up, wherever the mouse is by now.
+        let let_go = ui.input(|i| zooming::released(i).map(|r| r.0));
+        if let Some(at) = let_go.or(pointer).filter(|_| self.held_clip.is_some()) {
             let to = pointer_frame(at.x);
             let lanes = Rect::from_min_max(pos2(left, r.bottom()), pos2(r.right(), names.bottom()));
-            self.drop_clip(ui, lanes, &rows, (x(to), to, scale));
+            self.drop_clip(ui, lanes, &rows, at, (x(to), to, scale));
         }
         self.drop_tracks(ui, names, &rows, false);
         if !ui.input(|i| i.pointer.primary_down()) {
