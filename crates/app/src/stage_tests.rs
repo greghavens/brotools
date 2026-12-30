@@ -1166,7 +1166,7 @@ fn taken(play: &Playback) -> [u64; 3] {
     let mut out = [0; 3];
     let now = play
         .ctrl
-        .moment_with(&mut |side| out = play.mixer.taken(0, side));
+        .moment_with(&mut |side| out = play.mixer.taken(0, side)[0]);
     assert!(now.is_some());
     out
 }
