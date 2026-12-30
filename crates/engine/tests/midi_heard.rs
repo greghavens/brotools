@@ -557,7 +557,7 @@ fn passes_say_as_much_as_all_that_was_played() {
                         bytes,
                     })
                     .collect(),
-                left_out: 0,
+                ..Default::default()
             }
         });
         let naive = naive.collect::<Vec<_>>();

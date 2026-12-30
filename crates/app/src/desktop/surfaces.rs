@@ -559,7 +559,7 @@ impl Studio {
                     StripKey::Solo if self.solo.has(i) != on => {
                         self.answer(i, tracks::Ask::Solo(solo::Press::Toggle));
                     }
-                    StripKey::Arm if self.arm.has(i) != on => {
+                    StripKey::Arm if self.arm.ready(i) != on => {
                         self.arm(i, arm::Press::Record(arm::Reach::One));
                     }
                     _ => {}
@@ -796,7 +796,7 @@ impl Studio {
                     },
                     mute: t.mute,
                     solo: self.solo.has(i),
-                    arm: self.arm.has(i),
+                    arm: self.arm.ready(i),
                     select: picked == Some(i),
                     peak: bars.map(|level| 20. * level.log10()),
                     clip: meter.clipped,
@@ -1106,6 +1106,19 @@ mod tests {
                 true,
             );
             assert_eq!(studio.solo.has(1), on);
+        }
+    }
+    #[test]
+    fn a_track_of_notes_is_armed_and_disarmed() {
+        let mut studio = studio();
+        studio.add_midi(None).unwrap();
+        let (i, key) = (3, StripKey::Arm);
+        let track = studio.surfaces.ids[i];
+        for on in [true, true, false, false] {
+            studio.heed(0, Event::Set { track, key, on }, true);
+            assert_eq!(studio.arm.keys().contains(&i), on);
+            assert_eq!(studio.arm.ready(i), on);
+            assert_eq!(studio.shown().tracks[i].arm, on);
         }
     }
     #[test]

@@ -21,10 +21,11 @@ pub(super) enum Page {
     Duration,
     Transpose,
     Pick,
+    Input,
     Step,
 }
 impl Page {
-    const ALL: [(Self, &str); 8] = [
+    const ALL: [(Self, &str); 9] = [
         (Self::Quantize, "Quantize"),
         (Self::Restore, "Restore Performance"),
         (Self::Flatten, "Flatten Performance"),
@@ -32,6 +33,7 @@ impl Page {
         (Self::Duration, "Change Duration"),
         (Self::Transpose, "Transpose"),
         (Self::Pick, "Select/Split Notes"),
+        (Self::Input, "Input Quantize"),
         (Self::Step, "Step Input"),
     ];
 }
@@ -458,7 +460,8 @@ impl Settings {
         let audio = self.audio;
         Ok(Quantizing { to, audio, seed })
     }
-    fn rows(&mut self, ui: &mut egui::Ui) {
+    /// `clips` tells whether there can be audio clips to move.
+    fn rows(&mut self, ui: &mut egui::Ui, clips: bool) {
         ui.label("What to Quantize:");
         ui.vertical(|ui| {
             ui.horizontal(|ui| {
@@ -468,7 +471,9 @@ impl Settings {
             let one = self.starts != self.ends;
             let keep = egui::Checkbox::new(&mut self.keep, "Preserve Note Duration");
             ui.add_enabled(one, keep);
-            ui.checkbox(&mut self.audio, "Audio Clips");
+            if clips {
+                ui.checkbox(&mut self.audio, "Audio Clips");
+            }
         });
         ui.end_row();
         ui.label("Quantize Grid:");
@@ -906,6 +911,10 @@ pub(super) struct Window {
     to: u8,
     steps: i16,
     pub settings: Settings,
+    /// Whether notes are quantized as they are recorded, and how.
+    input: (bool, Settings),
+    /// Whether a value of these cannot be read.
+    unread: bool,
     performed: Performed,
     picking: Picking,
     /// Quantize once with the settings as they are.
@@ -931,6 +940,8 @@ impl Default for Window {
             to: 60,
             steps: 0,
             settings: Settings::default(),
+            input: Default::default(),
+            unread: false,
             performed: Performed {
                 timing: true,
                 duration: true,
@@ -956,10 +967,20 @@ impl Default for Window {
     }
 }
 impl Window {
+    /// How the notes of a take are quantized, if they are.
+    pub fn input(&self, seed: u64, grid: Grid) -> Option<Result<(brotools_engine::Quantize, u64)>> {
+        let (on, settings) = &self.input;
+        on.then(|| match self.unread {
+            true => Err("a value on the Input Quantize page cannot be read".into()),
+            false => Ok((settings.how(seed, grid)?.to, seed)),
+        })
+    }
     fn change(&self, page: Page, seed: u64, grid: Grid) -> Result<Change> {
         Ok(match page {
             Page::Quantize => Change::Quantize(self.settings.how(seed, grid)?),
-            Page::Pick | Page::Step => return Err("this page changes no notes".into()),
+            Page::Pick | Page::Input | Page::Step => {
+                return Err("this page changes no notes".into());
+            }
             Page::Restore => Change::Restore(self.performed),
             Page::Flatten => Change::Flatten(self.performed),
             Page::Velocity => {
@@ -1038,10 +1059,14 @@ impl Window {
                 ui.checkbox(&mut self.off, "Note Off");
             });
         }
+        if self.page == Page::Input {
+            ui.checkbox(&mut self.input.0, "Enable Input Quantize");
+        }
         egui::Grid::new(("notes", self.page as u8))
             .num_columns(2)
             .show(ui, |ui| match self.page {
-                Page::Quantize => self.settings.rows(ui),
+                Page::Quantize => self.settings.rows(ui, true),
+                Page::Input => self.input.1.rows(ui, false),
                 Page::Restore | Page::Flatten => {
                     let what = &mut self.performed;
                     for (on, name) in [
@@ -1064,6 +1089,10 @@ impl Window {
                 Page::Pick => self.picking.rows(ui),
                 Page::Step => {}
             });
+        // It counts from the next take on.
+        if self.page == Page::Input {
+            return false;
+        }
         ui.separator();
         ui.button("Apply").clicked()
     }
@@ -1126,6 +1155,24 @@ impl Studio {
         let window = &mut self.editing.midi_ops;
         window.open = true;
         window.page = page.unwrap_or(window.page);
+    }
+    /// The button of both toolbars. True if it asks for the page.
+    pub(super) fn input_quantize(&mut self, ui: &mut egui::Ui, place: egui::Rect) -> bool {
+        let on = self.editing.midi_ops.input.0;
+        let name = "Input Quantize";
+        let help = "Quantize notes as they are recorded · right-click for its settings";
+        let face = skin::Key::new(name, help).lit(on, toolbar::BLUE);
+        let press = skin::key(ui, place, face);
+        icons::mark(
+            ui,
+            place,
+            "input-quantize",
+            if on { C::WHITE } else { skin::LABEL },
+        );
+        if press.clicked() {
+            self.editing.midi_ops.input.0 = !on;
+        }
+        press.secondary_clicked()
     }
     /// Quantize what is selected, with the settings of the window.
     pub(super) fn quantize_now(&mut self) {
@@ -1303,6 +1350,10 @@ impl Studio {
         let mut fields = Typed::of(ctx);
         fields.left(ctx);
         let (entered, wrong) = (fields.entered, fields.unreadable());
+        let mut left = fields.wrong.values();
+        let ops = &mut self.editing.midi_ops;
+        ops.unread = left.any(|w| !w.1 && w.2 == Page::Input as u8)
+            || ops.page == Page::Input && wrong.is_some();
         fields.keep(ctx);
         if self.editing.midi_ops.page == Page::Step {
             if entered {
@@ -1317,6 +1368,13 @@ impl Studio {
             return;
         }
         self.step_rest();
+        if self.editing.midi_ops.page == Page::Input {
+            if entered {
+                ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+            }
+            self.editing.midi_ops.open = open;
+            return;
+        }
         // Enter in one of its fields applies and closes it.
         if entered {
             ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));

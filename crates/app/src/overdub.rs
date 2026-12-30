@@ -301,6 +301,9 @@ impl Clock {
     pub fn spare(&self, total: u64) -> u64 {
         spare(self.rate, self.delay, self.independent, total, self.rolls)
     }
+    pub fn rate(&self) -> u32 {
+        self.rate
+    }
     fn since(&self, now: Instant) -> i64 {
         now.saturating_duration_since(self.base).as_nanos() as i64
     }
@@ -413,6 +416,61 @@ impl Clock {
         // A corrected copy must reach the last frame, by an estimate that
         // can still shift a little.
         end.max(last).saturating_add(u64::from(self.rate / 200))
+    }
+    /// Tells where the take was when something was heard, in frames since it
+    /// began and below zero ahead of it. All it tells comes from one look at the
+    /// estimates, so notes keep their distance. Not for a callback.
+    pub fn place(&self) -> Option<impl Fn(Instant) -> i64 + use<>> {
+        let period = 1e9 / f64::from(self.rate);
+        // For each run its first frame, when that was heard, when frame zero
+        // would have been, how long a frame takes, and the gap that ends it.
+        let runs = self.view(|v| {
+            let main = v.heard(self.planned.load(Relaxed).min(v.span()))?;
+            // Keyboards go by the computer, so drift counts even if input and
+            // output share a converter.
+            let slope = main.line(self.rate).map_or(0., |l| l.1);
+            let all = v.output.iter().map(|run| {
+                let middle = (run.from + run.until) as f64 / 2.;
+                let line = run.line(self.rate);
+                let (zero, slope) = line.unwrap_or((run.zero() as f64 - slope * middle, slope));
+                let (first, step) = (run.began as f64, period + slope);
+                (first, zero + first * step, zero, step, run.gap as f64)
+            });
+            Some(all.collect::<Vec<_>>())
+        })?;
+        let (base, before) = (self.base, self.delay.saturating_add(self.rolls[0]));
+        Some(move |at: Instant| {
+            // Keys can be down since before there was a clock.
+            let since = match at.checked_duration_since(base) {
+                Some(after) => after.as_nanos() as f64,
+                None => -(base.duration_since(at).as_nanos() as f64),
+            };
+            let n = runs.iter().rposition(|r| r.1 <= since).unwrap_or(0);
+            let (_, _, zero, step, gap) = runs[n];
+            let mut frame = (since - zero) / step;
+            if let Some(&(first, start, ..)) = runs.get(n + 1)
+                && frame > gap.min(first)
+            {
+                // The take stands still while playback does. Of what lies
+                // between several gaps in one, nobody knows when it was heard.
+                let gap = gap.min(first);
+                let from = zero + gap * step;
+                frame = gap + (since - from) / (start - from) * (first - gap);
+            }
+            (frame.round() as i64).saturating_sub_unsigned(before)
+        })
+    }
+    /// Playback stood still within the take itself.
+    pub fn stalled(&self) -> bool {
+        self.view(|v| {
+            let own = v.own(self.planned.load(Relaxed).min(v.span()));
+            // Several gaps in one reach from the first to the last.
+            v.output.windows(2).any(|runs| {
+                let last = runs[1].began;
+                let first = runs[0].gap.min(last).saturating_sub(self.delay);
+                first < own.end && own.start < last.saturating_sub(self.delay)
+            })
+        })
     }
     /// The output has been given the first `span` timeline frames. Until then
     /// a gap could still delay them.
@@ -1477,6 +1535,133 @@ mod tests {
                 assert_eq!(clock.unbroken(), !ahead);
             }
         }
+    }
+    #[test]
+    fn what_was_played_is_placed_where_the_take_was_heard() {
+        for rate in [44100, 48000, 88200, 96000, 176400, 192000] {
+            for (ppm, independent) in [(-100., false), (0., true), (100., false), (100., true)] {
+                let mut clock = Clock::new(rate, 700, independent);
+                clock.rolls = [u64::from(rate) * 2, 0];
+                // Away from the zero of the clock, so times ahead of it exist.
+                clock.base += Duration::from_secs(100);
+                assert!(clock.place().is_none());
+                let real = f64::from(rate) * (1. + ppm * 1e-6);
+                let begun = clock.base + Duration::from_millis(250);
+                let at = |s: f64| begun + Duration::from_secs_f64(s);
+                let late = |n: u64| (n * 7919 % 101) as f64 * 1e-6;
+                let block = u64::from(rate) / 100;
+                for n in 0..60_000 {
+                    if n % 1000 == 0 {
+                        clock.follow();
+                    }
+                    let first = (n * block) as f64 / real;
+                    let ahead = Duration::from_millis(20);
+                    clock.playing(block as usize, at(first + late(n)), ahead);
+                }
+                let place = clock.place().unwrap();
+                let before = (700 + 2 * u64::from(rate)) as f64;
+                for second in [0., 1., 2.5, 60., 300., 599.] {
+                    let heard = (second - 0.02) * real - before;
+                    let error = (place(at(second)) as f64 - heard).abs() / f64::from(rate);
+                    assert!(error < 100e-6, "{rate} Hz, {ppm} ppm, {second} s: {error}");
+                }
+                // A key pressed long before playback stays there.
+                let early = place(clock.base - Duration::from_secs(50));
+                let wanted = -(50.27 * real + before);
+                assert!((early as f64 - wanted).abs() < f64::from(rate) * 1e-3);
+            }
+        }
+    }
+    #[test]
+    fn notes_follow_playback_through_a_gap() {
+        for (ppm, seconds) in [(0., 4), (100., 4), (-100., 60)] {
+            let clock = Clock::new(48_000, 0, false);
+            clock.plan(seconds * 48_000);
+            let real = 48_000. * (1. + ppm * 1e-6);
+            let at = |s: f64| clock.base + Duration::from_secs_f64(s);
+            // Playback stands still for 100 ms after two seconds.
+            let gap = 96_000;
+            for n in 0..seconds * 100 {
+                let frame = n * 480;
+                if frame == gap {
+                    assert!(!clock.stalled());
+                    clock.missed_output();
+                }
+                let late = if frame >= gap { 0.1 } else { 0. };
+                clock.playing(480, at(1. + frame as f64 / real + late), Duration::ZERO);
+                if n % 50 == 0 {
+                    clock.follow();
+                }
+            }
+            assert!(clock.stalled());
+            let place = clock.place().unwrap();
+            let end = seconds as f64;
+            for heard in [0.1, 1., 1.99, 2.01, 3., end - 0.05] {
+                let late = if heard > 2. { 0.1 } else { 0. };
+                let told = place(at(1. + heard * 48_000. / real + late));
+                assert!(
+                    (told as f64 - heard * 48_000.).abs() < 10.,
+                    "{ppm} {heard} {told}"
+                );
+            }
+            // It never goes back.
+            let all = (0..4000).map(|n| place(at(n as f64 / 1000.)));
+            assert!(all.collect::<Vec<_>>().is_sorted());
+            let still = place(at(1. + 96_000. / real + 0.05));
+            assert!(still.abs_diff(96_000) < 10, "{still}");
+        }
+    }
+    #[test]
+    fn notes_between_two_gaps_in_one_keep_their_order() {
+        let clock = Clock::new(48_000, 0, false);
+        clock.plan(393_600);
+        let at = |frames: u64| clock.base + Duration::from_secs_f64(frames as f64 / 48_000.);
+        let play = |blocks: std::ops::Range<u64>, late: u64| {
+            for n in blocks {
+                clock.playing(16, at(n * 16 + late), Duration::ZERO);
+            }
+        };
+        // Nobody reads for eight seconds, so nothing is known of what is
+        // played between the two times that playback stands still.
+        play(0..24_000, 0);
+        clock.missed_output();
+        play(24_000..24_600, 4800);
+        clock.missed_output();
+        clock.follow();
+        play(24_600..30_000, 9600);
+        let place = clock.place().unwrap();
+        for (heard, late) in [(383_000, 0), (393_700, 9600), (450_000, 9600)] {
+            assert!(
+                place(at(heard + late)).abs_diff(heard as i64) < 3,
+                "{heard}"
+            );
+        }
+        for heard in [384_100, 388_800, 391_200, 393_500] {
+            let told = place(at(heard + 4800));
+            assert!((384_000..393_600).contains(&told), "{heard} {told}");
+            assert!(told.abs_diff(heard as i64) <= 4800, "{heard} {told}");
+        }
+        let all = (380_000..410_000).step_by(10).map(|n| place(at(n)));
+        assert!(all.collect::<Vec<_>>().is_sorted());
+        // The second lies right at the end, but the first is within the take.
+        assert!(clock.stalled());
+        clock.plan(384_000);
+        assert!(!clock.stalled());
+    }
+    #[test]
+    fn a_short_take_places_notes_by_its_first_estimates() {
+        let clock = Clock::new(48000, 0, false);
+        let at = |frames: u64| clock.base + Duration::from_secs_f64(frames as f64 / 48000.);
+        (0..10).for_each(|n| clock.playing(480, at(n * 480), Duration::from_millis(10)));
+        let place = clock.place().unwrap();
+        assert_eq!(
+            [480, 960, 4800, 0].map(|n| place(at(n))),
+            [0, 480, 4320, -480]
+        );
+        // Later estimates do not move what was told already.
+        clock.missed_output();
+        clock.playing(480, at(9600), Duration::from_millis(10));
+        assert_eq!(place(at(960)), 480);
     }
     #[test]
     fn drift_through_the_rolls_has_its_room_as_well() {
