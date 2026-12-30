@@ -296,7 +296,8 @@ struct Studio {
     ears: hear::Ears,
     riding: riding::Riding,
     retiring: Option<(Playback, Instant)>,
-    /// A stop that the output has yet to answer, and the cursor it left.
+    /// A stop that the output has yet to answer, also of a pause that goes on
+    /// without it, and the cursor it left.
     landing: Option<(Arc<Control>, u64)>,
     transport_status: String,
     playback_warning: String,
@@ -1909,6 +1910,10 @@ impl Studio {
             && self.cursor == was
         {
             self.cursor = at.min(self.end);
+            if self.halt == Some(was) {
+                // A pause that nothing has moved goes on from there.
+                self.halt = Some(self.cursor);
+            }
             self.settle_point();
         }
     }
