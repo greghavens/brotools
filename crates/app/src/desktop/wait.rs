@@ -22,6 +22,9 @@ struct Asked {
 pub(super) struct Wait {
     pub on: bool,
     asked: Option<Asked>,
+    /// The project it was asked for, and its Pro Tools file. Save As goes on in
+    /// another one.
+    project: (PathBuf, Option<PathBuf>),
     /// When what ended the wait was played. Any other take has none.
     pub first: Option<Instant>,
     /// Count Off has just turned it off.
@@ -123,16 +126,22 @@ impl Studio {
             since,
             from: since,
         });
+        let file = self.original.as_ref().map(|o| o.path().to_owned());
+        self.tape.wait.project = (self.path.clone(), file);
         self.tape.ready = true;
         self.transport_status = TOLD.into();
         Ok(())
+    }
+    fn moved_on(&self) -> bool {
+        let (path, file) = &self.tape.wait.project;
+        *path != self.path || file.as_deref() != self.original.as_ref().map(|o| o.path())
     }
     /// A wait whose conditions have changed is over.
     fn check_wait(&mut self) -> Option<Asked> {
         let asked = self.tape.wait.asked?;
         if !self.tape.ready {
             self.drop_wait();
-        } else if asked.mode != self.tape.mode || self.recording.is_some() {
+        } else if asked.mode != self.tape.mode || self.recording.is_some() || self.moved_on() {
             self.give_up_wait();
         } else if self.inputs.on().is_empty() {
             self.give_up_wait();
