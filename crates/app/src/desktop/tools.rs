@@ -261,6 +261,27 @@ pub(super) fn held(i: &egui::InputState) -> bool {
     i.pointer.any_down() || i.pointer.any_released()
 }
 
+/// How long the left button has been down since it was pressed on a control. egui itself forgets after 0.8 s
+/// what a press began on, unless the control can be dragged.
+pub(super) fn held_on(press: &egui::Response) -> Option<f64> {
+    let id = press.id.with("held since");
+    let (down, began, now) = press.ctx.input(|i| {
+        let p = &i.pointer;
+        (p.primary_down(), p.press_start_time(), i.time)
+    });
+    let began = began.filter(|_| down);
+    press.ctx.data_mut(|d| {
+        if let Some(began) = began.filter(|_| press.is_pointer_button_down_on()) {
+            d.insert_temp(id, began);
+        }
+        let since = began.filter(|t| d.get_temp(id) == Some(*t));
+        if since.is_none() {
+            d.remove::<f64>(id);
+        }
+        since.map(|t| now - t)
+    })
+}
+
 /// A drag in progress.
 #[derive(Clone, Debug)]
 pub(super) enum Drag {
