@@ -215,7 +215,9 @@ impl Session {
             Source::Inactive => doc.set_active(old, false)?,
             Source::Mute => {
                 takes::remember(&mut doc.tracks);
-                old.iter().for_each(|&i| doc.tracks[i].set_aside());
+                for &i in old {
+                    doc.tracks[i].set_aside(shut[i])?;
+                }
             }
             Source::Delete => {
                 // Finds them again wherever they end up.
