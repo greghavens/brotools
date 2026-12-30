@@ -61,8 +61,11 @@ pub(super) struct Keypad {
     pub choices: Choices,
     /// The number of a location as far as it is typed, and when that was.
     typed: Option<(String, f64)>,
-    /// A dialog was open as this frame began, so its Enter is not for us.
-    pub asked: bool,
+    /// A dialog was open as this frame began. What answers it is not for us,
+    /// and it holds back a recording until the next frame.
+    asked: bool,
+    /// So was a take, which can land before its keys are heard.
+    took: bool,
 }
 /// How long a number waits for its next key.
 const REST: f64 = 2.;
@@ -92,18 +95,45 @@ fn pad(event: &egui::Event) -> Option<(Pad, bool)> {
 fn pressed_id() -> egui::Id {
     egui::Id::new("keys of the keypad")
 }
-fn typing_id(ctx: &egui::Context) -> egui::Id {
-    egui::Id::new("typing as the pass began").with(ctx.viewport_id())
+/// What had the keys of a window as a pass began.
+#[derive(Clone, Copy, Default)]
+struct Focus {
+    on: Option<egui::Id>,
+    field: bool,
 }
-/// Notes in every window whether something has the keys as a pass begins. Enter
-/// takes them away from a field, and is not meant for anything else.
+fn focus_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::new("focus as the pass began").with(ctx.viewport_id())
+}
+/// What has them now. A button has no use for digits, but what got the focus
+/// just now may turn out to be a field.
+fn focus(ctx: &egui::Context, before: Focus) -> Focus {
+    let on = ctx.memory(|m| m.focused());
+    let field = |id| before.on != Some(id) || egui::TextEdit::load_state(ctx, id).is_some();
+    let field = on.is_some_and(field);
+    Focus { on, field }
+}
+/// Notes in every window what has the keys as a pass begins. Enter takes them
+/// away from a field, and is not meant for anything else.
 pub(super) fn note_typing(ctx: &egui::Context) {
     let note = |ctx: &egui::Context| {
-        let id = typing_id(ctx);
-        let typing = ctx.wants_keyboard_input();
-        ctx.data_mut(|d| d.insert_temp(id, typing));
+        let id = focus_id(ctx);
+        let before = ctx.data(|d| d.get_temp(id)).unwrap_or_default();
+        let now = focus(ctx, before);
+        ctx.data_mut(|d| d.insert_temp(id, now));
     };
     ctx.on_begin_pass("typing", std::sync::Arc::new(note));
+}
+/// Takes out the text that comes with the keys of the keypad, where no field
+/// has them. Whatever takes the key after this must not find it typed as well.
+pub(super) fn untype(ctx: &egui::Context) {
+    ctx.input_mut(|i| {
+        let mut after = false;
+        i.events.retain(|e| {
+            let typed = after && matches!(e, egui::Event::Text(_));
+            after = pad(e).is_some();
+            !typed
+        });
+    });
 }
 /// Takes the keys of the keypad out of this window, for `run_pads`. A key that
 /// is held down counts once.
@@ -115,10 +145,14 @@ pub(super) fn claim_beside_dialog(ctx: &egui::Context) {
     take(ctx, false);
 }
 fn take(ctx: &egui::Context, enter: bool) {
-    let typed = ctx.data(|d| d.get_temp(typing_id(ctx))).unwrap_or(false);
-    if typed || ctx.wants_keyboard_input() {
+    let before: Focus = ctx.data(|d| d.get_temp(focus_id(ctx))).unwrap_or_default();
+    let now = focus(ctx, before);
+    if before.field || now.field {
         return;
     }
+    // A button that has the focus is pressed with it.
+    let enter = enter && before.on.is_none() && now.on.is_none();
+    untype(ctx);
     let mut new = vec![];
     ctx.input_mut(|i| {
         i.events.retain(|e| match pad(e) {
@@ -141,6 +175,15 @@ fn take(ctx: &egui::Context, enter: bool) {
 }
 
 impl Studio {
+    /// Notes what holds the session as a frame begins, which may be over by
+    /// the time the keys are heard.
+    pub(super) fn note_pads(&mut self) {
+        self.keypad.asked = self.dialog_open();
+        self.keypad.took = self.tape.live.is_some();
+    }
+    fn records_now(&self) -> bool {
+        self.recording.is_some() || self.tape.live.is_some()
+    }
     /// Does what the keys of the keypad ask for, from all windows. `free` is
     /// false while a dialog or a recording holds the session. Returns whether
     /// one of them stops a recording then.
@@ -156,14 +199,17 @@ impl Studio {
     fn run_pad(&mut self, pad: Pad, now: f64, free: bool) -> bool {
         let Choices { mode, apart } = self.keypad.choices;
         let typed = self.keypad.typed.take();
-        let typed = typed.filter(|t| free && now - t.1 <= REST).map(|t| t.0);
+        // Also where it leads nowhere, or its digits would do something else.
+        let typed = typed.filter(|t| now - t.1 <= REST).map(|t| t.0);
         match (mode, pad, typed) {
             (Mode::Classic, Pad::Digit(n), typed) => {
                 self.keep_typing(typed.unwrap_or_default(), n, now);
             }
             (Mode::Transport, Pad::Digit(n), Some(typed)) => self.keep_typing(typed, n, now),
             (Mode::Transport, Pad::Digit(n), None) => return self.transport_key(n, free),
-            (_, Pad::Point, Some(typed)) if !typed.is_empty() => self.recall_number(&typed),
+            (_, Pad::Point, Some(typed)) if !typed.is_empty() => {
+                self.recall_number(&typed, free);
+            }
             (Mode::Transport, Pad::Point, _) => {
                 self.keypad.typed = Some((String::new(), now));
             }
@@ -180,15 +226,16 @@ impl Studio {
         false
     }
     fn keep_typing(&mut self, mut typed: String, digit: u8, now: f64) {
-        // No location has a longer number.
-        if typed.len() < 10 {
-            typed.push(char::from(b'0' + digit));
-        }
+        typed.push(char::from(b'0' + digit));
         self.keypad.typed = Some((typed, now));
     }
-    fn recall_number(&mut self, typed: &str) {
-        if self.tape.live.is_some() {
-            self.status = format!("Error · {}", live::BUSY);
+    fn recall_number(&mut self, typed: &str, free: bool) {
+        if !free || self.records_now() {
+            let why = match self.records_now() {
+                true => live::BUSY,
+                false => live::DIALOG,
+            };
+            self.status = format!("Error · {why}");
             return;
         }
         let Some(doc) = &self.doc else { return };
@@ -202,22 +249,34 @@ impl Studio {
     /// Enter where it plays. It never stops.
     fn play_key(&mut self, free: bool) {
         let plays = self.playback.is_some() && !self.paused;
-        let records = self.recording.is_some() || self.tape.live.is_some();
-        if !plays && !records && !self.waiting() && !self.keypad.asked {
+        let held = self.records_now() || self.keypad.took || self.keypad.asked;
+        if !plays && !held && !self.waiting() {
             self.window_key(Action::Play, free);
         }
     }
+    /// Whether this would begin a recording in the frame that a dialog ends in.
+    fn refuse_pad(&mut self, a: &Action) -> bool {
+        let refused = self.keypad.asked && !self.records_now() && self.records(a);
+        if refused {
+            self.status = format!("Error · {}", live::DIALOG);
+        }
+        refused || self.refuse_take(a)
+    }
     /// A digit in Transport mode. Returns whether it stops a recording.
     fn transport_key(&mut self, digit: u8, free: bool) -> bool {
-        let records = self.recording.is_some() || self.tape.live.is_some();
+        let records = self.records_now();
         match digit {
+            // It was meant for the take that has landed since.
+            0 | 3 if self.keypad.took && !records => return false,
             0 if self.keypad.choices.apart && !records => {
                 if free {
                     self.stop_key();
                 }
                 return false;
             }
+            0 if self.refuse_pad(&Action::Play) => return false,
             0 => return self.window_key(Action::Play, free),
+            3 if self.refuse_pad(&Action::Record) => return false,
             // At once, like F12.
             3 => return self.window_key(Action::Record, free),
             _ if !free => {}
@@ -227,7 +286,7 @@ impl Studio {
             6 if !records => self.turn_mode(live::Mode::Quick),
             7 => self.turn_click(),
             // It would turn Wait for Note off.
-            8 if self.tape.wait.on && self.refuse_take(&Action::Wait) => {}
+            8 if self.tape.wait.on && self.refuse_pad(&Action::Wait) => {}
             8 => self.turn_count(),
             9 => self.turn_merge(),
             _ => {}
