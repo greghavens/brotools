@@ -346,3 +346,28 @@ fn a_line_counts_where_it_rounds_to() {
         assert_eq!(moved(&mut doc, &to(16)), line - ahead);
     }
 }
+
+#[test]
+fn a_note_cut_short_by_another_is_still_heard() {
+    // So fast and fine that the line and both ends behind it are one frame.
+    let short = (8_191, 8_192, 60);
+    let long = (7_500, 8_100, 60);
+    let mut doc = session(48_000, &[], &[long, short]);
+    let midi = doc.tracks[1].midi.as_mut().unwrap();
+    midi.ppq = 32_760;
+    let mut tempo = event(0, 0xff, &[1, 0x86, 0xa0]);
+    tempo.meta = Some(0x51);
+    Arc::make_mut(&mut midi.events).insert(0, tempo);
+    let score = Score::compile(&doc).unwrap();
+    let frame = |tick| score.frame_at_tick(tick).unwrap();
+    assert_eq!(frame(8_190), frame(8_192));
+    assert!(frame(8_190) < frame(8_790));
+    // The short one stays. The long one would end with it on the line.
+    let to = Quantize {
+        exclude: Some(5),
+        ..to(16)
+    };
+    let all = doc.notes_in(&BTreeSet::from([1]), 0..u64::MAX).unwrap();
+    doc.quantize_notes(&all, &to, 1).unwrap();
+    assert_eq!(played(&doc), [long, short]);
+}
