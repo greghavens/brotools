@@ -296,17 +296,21 @@ fn turn_pan(path: &Path, side: PanSide, place: &Place, turn: Turn) -> Result<Pat
     // Both sides have a point where one of them needs it. The one that went away
     // here goes there as well, if it changes nothing there.
     if let Some(other) = &mut other {
-        let gone = |p: &&Held| find(&out, p.0.0).is_err();
-        let gone = line.iter().filter(gone).map(|p| p.0.0);
-        for gone in gone.collect::<Vec<_>>() {
-            let Ok(n) = find(other, gone) else { continue };
-            if is_spare(other, n) {
-                other.remove(n);
-            } else if let ([only], Some(new)) = (&mut other[..], out.first()) {
-                // A side that stands still shares any point there is.
-                only.0.0 = new.0.0;
+        let gone = |f| find(&out, f).is_err() && find(&line, f).is_ok();
+        let mut kept: Vec<Held> = Vec::with_capacity(other.len());
+        for (n, &own) in other.iter().enumerate() {
+            let next = other.get(n + 1).copied();
+            if !gone(own.0.0) || !is_spare(kept.last().copied(), own, next) {
+                kept.push(own);
             }
         }
+        if let ([only], Some(new)) = (&mut kept[..], out.first())
+            && gone(only.0.0)
+        {
+            // A side that stands still shares any point there is.
+            only.0.0 = new.0.0;
+        }
+        *other = kept;
     }
     let all = join(side, &out, other.as_deref());
     let first = all[0].at(own.center);
@@ -316,20 +320,22 @@ fn turn_pan(path: &Path, side: PanSide, place: &Place, turn: Turn) -> Result<Pat
         false => Ok((*own, all)),
     }
 }
-/// The line is the same without this point.
-fn is_spare(line: &[Held], n: usize) -> bool {
-    if line.len() < 2 {
+/// The line is the same without this point, which lies between these two. Only
+/// they matter, so a long line is gone through once.
+fn is_spare(last: Option<Held>, own: Held, next: Option<Held>) -> bool {
+    let line = |own| [last, own, next].into_iter().flatten().collect::<Vec<_>>();
+    let (with, less) = (line(Some(own)), line(None));
+    if less.is_empty() {
         return false;
     }
-    let mut less = line.to_vec();
-    let ((at, _), _) = less.remove(n);
-    let next = line.get(n + 1).map_or(at.saturating_add(1), |p| p.0.0 - 1);
+    let at = own.0.0;
+    let to = next.map_or(at.saturating_add(1), |p| p.0.0 - 1);
     // All the way to a side is something else than nearly there.
     let same = |f| {
-        let (a, b) = (on_side(line, f), on_side(&less, f));
+        let (a, b) = (on_side(&with, f), on_side(&less, f));
         (a - b).abs() <= 5e-7 && (a.abs() == 1.) == (b.abs() == 1.)
     };
-    [at.saturating_sub(1), at, next].into_iter().all(same)
+    [at.saturating_sub(1), at, to].into_iter().all(same)
 }
 
 impl Session {
@@ -744,6 +750,41 @@ mod tests {
             let new = edit_volume(&old, &nudge(from, to, by));
             assert!(new.is_err(), "{from} {to} {by}");
         }
+    }
+    #[test]
+    fn a_long_pan_is_nudged_at_once() -> Result<()> {
+        let own = Pan {
+            left: -1.,
+            right: Some(1.),
+            center: -3.,
+        };
+        // The right side goes up and down now and then, the left one all along.
+        let count = 200_000;
+        let turn = |n: u64| {
+            if (n / 1_000).is_multiple_of(2) {
+                0.5
+            } else {
+                0.25
+            }
+        };
+        let point = |n: u64| PanPoint {
+            frame: 10 + n * 4,
+            left: -((n % 10) as f32) / 10.,
+            right: Some(turn(n)),
+            step: false,
+        };
+        let old: Path = (own, (0..count).map(point).collect());
+        let since = std::time::Instant::now();
+        let new = edit_pan(&old, PanSide::Left, &nudge(0, u64::MAX, 1))?;
+        assert!(since.elapsed().as_secs() < 20, "{:?}", since.elapsed());
+        let side = |p: &Path, side: PanSide, f| side.of(pan_at(Some(p.0), &p.1, f).unwrap());
+        for f in (0..count * 4).step_by(997) {
+            let two = [&old, &new].map(|p| side(p, PanSide::Right, f).unwrap());
+            close(two[0], two[1]);
+            let two = [(&old, f), (&new, f + 1)].map(|(p, f)| side(p, PanSide::Left, f).unwrap());
+            close(two[0], two[1]);
+        }
+        Ok(())
     }
     #[test]
     fn a_nudged_side_of_a_pan_leaves_the_other_alone() -> Result<()> {
