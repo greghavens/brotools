@@ -2170,9 +2170,15 @@ impl Studio {
         self.record_into(path, passes)
     }
     fn record_into(&mut self, path: PathBuf, passes: Option<record::Passes>) -> Result<()> {
+        self.or_pause(|s| s.try_record_into(path, passes))
+    }
+    /// Only if this fails, a pause that it has ended is taken up again.
+    fn or_pause(&mut self, begin: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
         let kept = self.standing();
-        let done = self.try_record_into(path, passes);
-        self.stand_again(kept, done)
+        match begin(self) {
+            Ok(()) => Ok(()),
+            failed => self.stand_again(kept, failed),
+        }
     }
     fn try_record_into(&mut self, path: PathBuf, passes: Option<record::Passes>) -> Result<()> {
         if let Some(doc) = &self.doc {

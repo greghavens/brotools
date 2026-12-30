@@ -828,9 +828,7 @@ impl Studio {
     /// Starts a take. One for punches is recorded into the session `at_once`,
     /// or once the Record button is pressed.
     fn take(&mut self, at_once: bool) -> Result<()> {
-        let kept = self.standing();
-        let done = self.try_take(at_once);
-        self.stand_again(kept, done)
+        self.or_pause(|s| s.try_take(at_once))
     }
     fn try_take(&mut self, at_once: bool) -> Result<()> {
         // Of this take alone, even if it cannot begin.
