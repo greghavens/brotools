@@ -20,7 +20,7 @@ use super::{Frame, Result, routing::TILE};
 pub use catalog::{CATALOG, Param, Role, Spec, for_identity, spec};
 use feed::Feed;
 pub(super) use feed::{Act, Cues, beats, cues};
-pub(super) use notes::{ROOM, perform};
+pub(super) use notes::{ROOM, TOGETHER, Touch, perform};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -489,6 +489,18 @@ impl Rack {
                 feed.cues = cues.clone();
             }
         }
+    }
+    /// Something is played by hand, now.
+    pub fn cue(&mut self, act: Act) {
+        self.players().for_each(|s| s.process.cue(act));
+    }
+    /// Lets go of every note.
+    pub fn hush(&mut self) {
+        self.players().for_each(|s| s.process.hush());
+    }
+    fn players(&mut self) -> impl Iterator<Item = &mut Slot> {
+        let all = self.slots.iter_mut();
+        all.filter(|s| s.spec.role == Role::Instrument)
     }
     /// No note or beat starts from this frame on, and generators are silent.
     pub fn end_at(&mut self, frame: u64) {
