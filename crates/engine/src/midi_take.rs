@@ -208,9 +208,10 @@ impl Writer<'_> {
         if room.is_empty() {
             return Ok(());
         }
-        // The last value of each kind up to a tick, and when it was set.
+        // The last value of each kind ahead of a tick, and when it was set.
+        // What comes at that tick follows in the order it was played.
         let first = round.range.start.max(self.score.start());
-        let own = |last: u64| -> Result<BTreeMap<Kind, (u64, Vec<u8>)>> {
+        let own = |end: u64| -> Result<BTreeMap<Kind, (u64, Vec<u8>)>> {
             let held = self.set.iter().filter(|x| rest(*x.0).as_ref() != Some(x.1));
             let held = held.map(|(kind, data)| (*kind, (0, data.clone())));
             let mut all = held.collect::<BTreeMap<_, _>>();
@@ -221,7 +222,7 @@ impl Writer<'_> {
                 }
                 let frame = u64::try_from(m.frame).unwrap_or(0).max(first);
                 let tick = self.score.tick_at_frame(frame)?;
-                if tick > last {
+                if tick >= end {
                     break;
                 }
                 all.insert(kind(&part.0), (tick, part.0.data));
