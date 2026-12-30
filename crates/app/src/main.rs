@@ -204,11 +204,10 @@ struct Control {
     heartbeat: AtomicU64,
     /// Frames of the count-off that are left.
     waits: AtomicU64,
-    /// Where it last began, and how often a loop has come round since. Odd
-    /// while the callback changes them and the position.
+    /// How often the callback has told where it is.
     moment: AtomicU64,
-    began: AtomicU64,
-    turns: AtomicU64,
+    /// What it told last and the time before, each as in `Moment`.
+    moments: [[AtomicU64; 3]; 2],
     /// What it goes on from, and whether it has done so.
     prior: Option<std::sync::Weak<Self>>,
     begun: AtomicBool,
@@ -226,11 +225,11 @@ impl Control {
     /// None while a seek is on its way. Until it goes on from another one, that
     /// of the other.
     fn moment(&self) -> Option<Moment> {
-        self.moment_with(&mut || ())
+        self.moment_with(&mut |_| ())
     }
-    /// The same, with all that `read` finds in the mixer of this stream by then.
-    /// It may have to read more than once.
-    fn moment_with(&self, read: &mut dyn FnMut()) -> Option<Moment> {
+    /// The same, with all that `read` finds on this side of the mixer by then. It
+    /// may have to read more than once.
+    fn moment_with(&self, read: &mut dyn FnMut(usize)) -> Option<Moment> {
         if self.requested_seek().is_some() {
             // It begins there, and not where the other one is.
             return None;
@@ -241,42 +240,36 @@ impl Control {
             // This one may begin right now, so nothing of it belongs to that.
             return prior.upgrade()?.moment();
         }
-        // The callback is done within a few instructions.
+        // Only a callback that ends meanwhile could have changed any of this.
         (0..1_000)
             .find_map(|_| {
-                let before = self.moment.load(Acquire);
-                let now = Moment {
-                    began: self.began.load(Relaxed),
-                    at: self.position.load(Relaxed),
-                    turns: self.turns.load(Relaxed),
-                };
-                if before.is_multiple_of(2) {
-                    read();
-                }
+                let count = self.moment.load(Acquire);
+                let side = (count % 2) as usize;
+                let now = self.moments[side].each_ref().map(|n| n.load(Relaxed));
+                read(side);
                 std::sync::atomic::fence(Acquire);
-                let whole = before.is_multiple_of(2) && self.moment.load(Relaxed) == before;
-                if !whole {
-                    std::hint::spin_loop();
-                }
-                whole.then_some(now)
+                let whole = self.moment.load(Relaxed) == count;
+                let [began, at, turns] = now;
+                whole.then_some(Moment { began, at, turns })
             })
             .filter(|_| self.requested_seek().is_none())
     }
-    /// The callback is in the middle of telling where it is.
-    fn tells(&self) -> bool {
-        let prior = self.prior.as_ref().and_then(|p| p.upgrade());
-        let own = !self.moment.load(Acquire).is_multiple_of(2);
-        own || prior.is_some_and(|p| !p.moment.load(Acquire).is_multiple_of(2))
-    }
-    /// The callback's end. `tell` leaves in the mixer what belongs to it.
-    fn publish(&self, now: Moment, applied: Option<u64>, tell: impl FnOnce()) {
-        self.moment.fetch_add(1, Relaxed);
+    /// The callback's end. `tell` leaves in the mixer what belongs to it, on the
+    /// side it is given. Until all is there, the other side tells of the block
+    /// before, even if the system holds up the callback right here.
+    fn publish(&self, now: Moment, applied: Option<u64>, tell: impl FnOnce(usize)) {
+        let count = self.moment.load(Relaxed).wrapping_add(1);
+        let side = (count % 2) as usize;
+        // Whoever sees any of this knows that the last one was told.
         std::sync::atomic::fence(Release);
-        self.began.store(now.began, Relaxed);
-        self.turns.store(now.turns, Relaxed);
+        let all = [now.began, now.at, now.turns];
+        for (to, from) in self.moments[side].iter().zip(all) {
+            to.store(from, Relaxed);
+        }
+        tell(side);
+        self.moment.store(count, Release);
+        // A seek is on its way until that tells of it.
         self.publish_position(now.at, applied);
-        tell();
-        self.moment.fetch_add(1, Release);
     }
     /// Ends the playback, whichever of its players is heard by now.
     fn end(&self) {
@@ -536,7 +529,7 @@ impl Renderer {
                 turns: 0,
             },
             None,
-            || (),
+            |_| (),
         );
         Self {
             player,
@@ -588,7 +581,7 @@ impl Renderer {
             if let Some(pass) = pass {
                 self.began = (pass.began, self.began.1.wrapping_sub(pass.turns));
             }
-            self.ctrl.publish(self.now(), None, || ());
+            self.ctrl.publish(self.now(), None, |_| ());
             self.ctrl.begun.store(true, Release);
             self.wait = old.waits.load(Relaxed);
             self.ctrl.waits.store(self.wait, Relaxed);
@@ -625,6 +618,7 @@ impl Renderer {
     }
     /// Before the first sample of a block of `count` frames. Commands are only
     /// taken while all is `settled` since the faders were read.
+    /// Returns whether it has used up the curves that wait for it.
     fn begin_if(
         &mut self,
         count: usize,
@@ -632,7 +626,7 @@ impl Renderer {
         now: Instant,
         settled: impl Fn() -> bool,
         turning: Option<&mut brotools_engine::Curves>,
-    ) {
+    ) -> bool {
         let rt = &self.ctrl;
         rt.heartbeat.fetch_add(1, Relaxed);
         self.applied = None;
@@ -662,7 +656,9 @@ impl Renderer {
         let was = self.playing;
         // A seek is heard with all that was set by then.
         let moves = commands.iter().any(|c| !matches!(*c, 0 | PLAY | PAUSE));
-        if let Some(curves) = turning.filter(|_| moves) {
+        let turning = turning.filter(|_| moves);
+        let cut = turning.is_some();
+        if let Some(curves) = turning {
             self.player.cut_over(curves);
         }
         for command in commands {
@@ -690,6 +686,7 @@ impl Renderer {
             self.fed = false;
         }
         self.carries = goes_on && self.wait == 0 && self.player.takes_live();
+        cut
     }
     /// At most this many frames before it changes from waiting to playing.
     fn run(&self) -> usize {
@@ -763,7 +760,7 @@ impl Renderer {
     fn end(&mut self, count: usize, time: cpal::OutputStreamTimestamp) {
         let (now, player) = (self.now(), &mut self.player);
         let turns = self.start.1.wrapping_sub(self.began.1);
-        let tell = || player.tell_taken(self.start.0, turns);
+        let tell = |side| player.tell_taken(self.start.0, turns, side);
         self.ctrl.publish(now, self.applied, tell);
         // An overdub may run past the last clip, so only retiring ends it.
         let ended = self.clock.is_none() && self.playing && self.player.finished();
