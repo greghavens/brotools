@@ -406,6 +406,99 @@ fn only_the_left_button_takes_a_point() -> Result<()> {
         w.frame(vec![press(to, false)]);
         assert_eq!((frames(&w, 0), w.studio.history.done()), (vec![24_000], 0));
     }
+    // Nor do they end what the left one does.
+    let other = |pressed| Event::PointerButton {
+        pos: to,
+        button: PointerButton::Secondary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let last = at(&w, 0.7, 0.5);
+    pull(&mut w, from, to, Modifiers::NONE);
+    w.frame(vec![other(true)]);
+    w.frame(vec![other(false)]);
+    w.frame(vec![Event::PointerMoved(last)]);
+    assert!(w.studio.auto_lanes.hand.is_some() && w.studio.history.done() == 0);
+    w.frame(vec![button(last, false, Modifiers::NONE)]);
+    assert_eq!(w.studio.history.done(), 1);
+    assert!(frames(&w, 0)[0].abs_diff(33_600) < 300);
+    near(part(level(&w, 0, 0)), 0.5);
+    Ok(())
+}
+#[test]
+fn what_counts_is_where_and_how_the_button_came_up() -> Result<()> {
+    let mut w = window(Tool::Grab)?;
+    curve(&mut w, 0, &[(24_000, 1.)]);
+    let from = at(&w, 0.5, part(1.));
+    let (to, past) = (at(&w, 0.6, part(1.) - 0.4), at(&w, 0.9, 0.1));
+    let fine = Modifiers {
+        shift: true,
+        ..COMMAND
+    };
+    pull(&mut w, from, to, fine);
+    // The keys come up and the mouse goes on before the window is drawn.
+    w.run(
+        vec![button(to, false, fine), Event::PointerMoved(past)],
+        Modifiers::NONE,
+    );
+    assert_eq!((frames(&w, 0), w.studio.history.done()), (vec![24_000], 1));
+    near(part(level(&w, 0, 0)), part(1.) - 0.04);
+    // The same for the ends of a trim.
+    let mut w = window(Tool::Trim)?;
+    curve(&mut w, 0, &[(24_000, 1.)]);
+    w.studio.paste_target = Some(0);
+    w.studio.span = Some(tools::Span::over(0..=0, &(12_000..36_000)));
+    w.frame(vec![]);
+    pull(&mut w, from, to, Modifiers::ALT);
+    w.run(vec![button(to, false, Modifiers::ALT)], Modifiers::NONE);
+    assert_eq!((frames(&w, 0), w.studio.history.done()), (vec![24_000], 1));
+    Ok(())
+}
+#[test]
+fn a_new_point_is_not_put_over_one_on_the_grid() -> Result<()> {
+    let mut w = window(Tool::Grab)?;
+    w.studio.mode = tools::Mode::Grid;
+    curve(&mut w, 0, &[(2_000, 1.), (24_000, 1.)]);
+    let before = doc(&w).clone();
+    let (from, to) = (at(&w, 0.35, part(1.)), at(&w, 0.35, 0.3));
+    // With the value of the point before it.
+    let last = Modifiers {
+        alt: true,
+        ..COMMAND
+    };
+    for keys in [Modifiers::NONE, last] {
+        click(&mut w, from, keys);
+        drag(&mut w, from, to, keys);
+        assert_eq!((doc(&w), w.studio.history.done()), (&before, 0));
+        assert_eq!(w.studio.status, THERE);
+        w.studio.status.clear();
+    }
+    // Another track of the group has one there.
+    let session = w.studio.doc.as_mut().unwrap();
+    let mut group = Group::new(1, "Band");
+    (group.edit, group.edit_on, group.mix, group.mix_on) = (true, true, false, false);
+    session.grouping.groups.push(group);
+    for track in &mut session.tracks[..2] {
+        track.props.groups.insert(1);
+    }
+    curve(&mut w, 0, &[]);
+    curve(&mut w, 1, &[(24_000, 0.5)]);
+    let before = doc(&w).clone();
+    drag(&mut w, from, to, Modifiers::NONE);
+    assert_eq!((doc(&w), w.studio.status.as_str()), (&before, THERE_TOO));
+    // Only on the line it changes nothing for that one.
+    click(&mut w, from, Modifiers::NONE);
+    assert_eq!((frames(&w, 0), w.studio.history.done()), (vec![24_000], 1));
+    assert_eq!(doc(&w).tracks[1], before.tracks[1]);
+    // One that has none is told of.
+    curve(&mut w, 1, &[]);
+    let point = at(&w, 0.5, part(1.));
+    drag(&mut w, point, to, Modifiers::NONE);
+    assert!(
+        w.studio
+            .status
+            .ends_with("1 track of the group stays as it was")
+    );
     Ok(())
 }
 #[test]
