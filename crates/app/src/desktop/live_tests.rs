@@ -3487,3 +3487,174 @@ fn a_count_off_follows_its_tracks_through_edits() -> Result<()> {
     }
     Ok(())
 }
+
+fn played(bytes: &[u8]) -> brotools_surface::keys::Message {
+    brotools_surface::keys::Message::new("Keys", Instant::now(), bytes).unwrap()
+}
+/// Record and Play with Wait for Note on.
+fn waits(desk: &mut Desk, mode: Mode) -> Result<()> {
+    desk.studio.inputs.pretend("Keys");
+    desk.studio.tape.mode = mode;
+    if !desk.studio.tape.wait.on {
+        desk.studio.run(Action::Wait)?;
+    }
+    desk.rig = Rig::new(4, RATE, 256);
+    desk.studio.press_record()?;
+    desk.studio.run(Action::Play)
+}
+#[test]
+fn a_take_begins_with_the_first_note() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.arm(&[1]);
+    waits(&mut desk, Mode::default())?;
+    // Pre-roll would keep whoever has begun to play waiting.
+    (desk.studio.rolls.amounts, desk.studio.rolls.on) = ([4000, 0], [true; 2]);
+    desk.studio.cursor = 9000;
+    desk.step(20);
+    assert!(desk.studio.waiting() && desk.studio.tape.live.is_none());
+    assert_eq!(desk.studio.transport_status, wait::TOLD);
+    // Letting go of something is no beginning.
+    for bytes in [[0x80, 60, 64], [0x90, 60, 0], [0xb0, 64, 0], [0xb3, 66, 63]] {
+        assert!(desk.studio.follow_wait(&[played(&bytes)]));
+        assert!(desk.studio.waiting(), "{bytes:?}");
+    }
+    // The first of two begins it, whichever is read first.
+    let (early, late) = (played(&[0x90, 60, 80]), played(&[0x90, 64, 80]));
+    let both = [late, early.clone()];
+    assert_eq!(wait::first(&both), Some(early.at));
+    assert!(desk.studio.follow_wait(&both));
+    assert!(!desk.studio.waiting() && !desk.studio.tape.ready);
+    assert_eq!(desk.studio.tape.live.as_ref().unwrap().at, 9000);
+    // It is of this take alone.
+    assert!(desk.studio.tape.wait.first.is_none());
+    desk.step(80);
+    desk.studio.run(Action::Stop)?;
+    desk.land();
+    assert_eq!(desk.clips(1)[0].start, 9000);
+    Ok(())
+}
+#[test]
+fn anything_that_is_played_ends_the_wait() -> Result<()> {
+    for bytes in [
+        &[0xa0, 60, 5][..],
+        &[0xb0, 1, 0],
+        &[0xb0, 64, 127],
+        &[0xc0, 5],
+        &[0xd0, 9],
+        &[0xe0, 0, 64],
+    ] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        waits(&mut desk, Mode::default())?;
+        assert!(desk.studio.follow_wait(&[played(bytes)]));
+        assert!(desk.studio.tape.live.is_some(), "{bytes:?}");
+        desk.studio.run(Action::Cancel)?;
+        desk.land();
+    }
+    Ok(())
+}
+#[test]
+fn a_wait_can_be_given_up() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.arm(&[1]);
+    let note = [played(&[0x90, 60, 80])];
+    for give_up in [
+        Action::Stop,
+        Action::Play,
+        Action::Record,
+        Action::Cancel,
+        Action::Wait,
+    ] {
+        waits(&mut desk, Mode::default())?;
+        desk.studio.cursor = 9000;
+        assert!(desk.studio.waiting());
+        desk.studio.run(give_up)?;
+        assert_eq!(desk.studio.cursor, 9000);
+        assert!(!desk.studio.waiting());
+        // The note is for Step Input again.
+        assert!(!desk.studio.follow_wait(&note));
+        assert_eq!(desk.studio.transport_status, "Stopped");
+        assert!(desk.studio.tape.live.is_none());
+    }
+    // Stop in the transport only lets Record go. Record right after it, in
+    // the same frame, waits for Play.
+    waits(&mut desk, Mode::default())?;
+    desk.studio.tape.ready = false;
+    desk.studio.press_record()?;
+    assert!(!desk.studio.waiting());
+    assert_eq!(desk.studio.transport_status, "Stopped");
+    assert!(!desk.studio.follow_wait(&note));
+    assert!(desk.studio.tape.ready && desk.studio.tape.live.is_none());
+    Ok(())
+}
+#[test]
+fn a_wait_says_at_once_what_is_missing() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.studio.tape.wait.on = true;
+    let told = |desk: &mut Desk| desk.studio.record().unwrap_err().to_string();
+    assert!(
+        told(&mut desk).contains("record-enable"),
+        "{}",
+        told(&mut desk)
+    );
+    desk.arm(&[1]);
+    assert!(told(&mut desk).contains("MIDI input"));
+    assert!(!desk.studio.waiting());
+    // A track disarmed since is told when the note comes.
+    waits(&mut desk, Mode::default())?;
+    desk.arm(&[1]);
+    desk.studio.follow_wait(&[played(&[0x90, 60, 80])]);
+    assert!(desk.studio.status.starts_with("Error"));
+    assert!(!desk.studio.waiting() && !desk.studio.tape.ready);
+    assert!(desk.studio.tape.live.is_none());
+    Ok(())
+}
+#[test]
+fn a_dialog_holds_the_wait() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.arm(&[1]);
+    waits(&mut desk, Mode::default())?;
+    desk.studio.setup_open = true;
+    let note = [played(&[0x90, 60, 80])];
+    assert!(desk.studio.follow_wait(&note));
+    assert!(desk.studio.waiting() && desk.studio.tape.live.is_none());
+    desk.studio.setup_open = false;
+    desk.studio.follow_wait(&note);
+    assert!(desk.studio.tape.live.is_some());
+    desk.studio.run(Action::Cancel)?;
+    desk.land();
+    Ok(())
+}
+#[test]
+fn a_pass_waits_too_and_only_records_if_record_was_pressed() -> Result<()> {
+    for pressed in [false, true] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        desk.studio.inputs.pretend("Keys");
+        desk.studio.tape.wait.on = true;
+        if pressed {
+            desk.studio.press_record()?;
+        }
+        quick(&mut desk)?;
+        assert!(desk.studio.waiting());
+        desk.studio.follow_wait(&[played(&[0x90, 60, 80])]);
+        desk.step(80);
+        let live = desk.studio.tape.live.as_ref().unwrap();
+        assert_eq!(live.records_now(), pressed);
+        desk.studio.run(Action::Stop)?;
+        desk.land();
+        assert_eq!(desk.clips(1).len(), usize::from(pressed));
+    }
+    Ok(())
+}
+#[test]
+fn only_one_of_count_off_and_wait_for_note_is_on() {
+    let mut studio = Studio::default();
+    studio.count.on = true;
+    studio.turn_wait();
+    assert!(studio.tape.wait.on && !studio.count.on);
+    studio.turn_count();
+    assert!(!studio.tape.wait.on && studio.count.on);
+    studio.turn_count();
+    assert!(!studio.tape.wait.on && !studio.count.on);
+}
