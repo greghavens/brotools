@@ -30,6 +30,7 @@ mod icons;
 mod inputs;
 mod keylive;
 mod keytake;
+mod lane_edit;
 mod lanes;
 mod live;
 mod locations;
@@ -2517,6 +2518,7 @@ impl Studio {
         let mut action = None;
         // The toolkit ends a drag on Escape as if the button had been let go.
         if tools::escaped(ui.ctx()) {
+            self.auto_lanes.hand = None;
             match self.drag {
                 Some(tools::Drag::Move { .. } | tools::Drag::Edge { .. }) => self.drag = None,
                 Some(tools::Drag::Roll(_, was)) => {
@@ -2840,8 +2842,14 @@ impl Studio {
         let mut under = None;
         let mut asked = None;
         let mut lanes_asked = None;
+        let mut lane_touched = None;
+        let preview = self.auto_lanes.preview(doc);
         let beside = auto_lanes::Sight {
             doc,
+            drawn: preview.as_ref().unwrap_or(doc),
+            tool: self.tool,
+            records: self.tape.live.is_some(),
+            snap: &snap,
             riding: &self.riding,
             cursor: self.cursor,
             left,
@@ -2884,7 +2892,8 @@ impl Studio {
                     ui.allocate_exact_size(vec2(width + head, high), egui::Sense::hover());
                 let range = self.span.as_ref().map(tools::Span::range);
                 let range = range.filter(|r| !r.is_empty() && marked.contains(&i));
-                let (act, on) = self.auto_lanes.show(ui, i, &beside, range);
+                let (act, ask, on) = self.auto_lanes.show(ui, i, &beside, range);
+                lane_touched = ask.map(|ask| (i, ask)).or(lane_touched.take());
                 lanes_asked = act.map(|act| (i, act)).or(lanes_asked);
                 if on {
                     under = Some(i);
@@ -3398,6 +3407,28 @@ impl Studio {
         if let Some((i, act)) = lanes_asked {
             self.do_lanes(i, act);
         }
+        if let Some((i, ask)) = lane_touched {
+            match ask {
+                lane_edit::Ask::Seek(at) => {
+                    self.choose_lane(i);
+                    action = Some(Action::Seek(at));
+                }
+                lane_edit::Ask::Zoom(at, by) => {
+                    let was = self.sight();
+                    self.magnify(at, by);
+                    self.keep_view(was);
+                }
+                ask => self.answer_lane(i, ask),
+            }
+        }
+        if let Some(hand) = &self.auto_lanes.hand {
+            lane_edit::tell(ui, &hand.reads);
+        }
+        // It was let go where its lane is not in sight.
+        if tools::let_go(ui.ctx()) {
+            self.auto_lanes.hand = None;
+        }
+        self.auto_lanes.tidy();
         if tools::let_go(ui.ctx()) && !self.holding() {
             self.rest_mix();
         }
