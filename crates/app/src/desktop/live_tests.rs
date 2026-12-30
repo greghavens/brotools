@@ -559,15 +559,17 @@ fn an_input_lost_right_before_stop_is_told() -> Result<()> {
 }
 #[test]
 fn playback_that_falls_silent_is_not_blamed_on_the_input() -> Result<()> {
-    for looped in [false, true] {
+    for (planned, looped) in [(false, false), (true, false), (true, true)] {
         let mut desk = Desk::new()?;
         desk.arm(&[2]);
         if looped {
             desk.studio.tape.mode = Mode::Loop;
         }
-        let mut span = tools::Span::new(1, 0);
-        span.extend(1, 960_000);
-        desk.studio.span = Some(span);
+        if planned {
+            let mut span = tools::Span::new(1, 0);
+            span.extend(1, 960_000);
+            desk.studio.span = Some(span);
+        }
         desk.record()?;
         desk.step(40);
         // Only the input goes on.
@@ -2325,19 +2327,33 @@ fn a_take_with_pre_and_post_roll_fills_the_selection_only() -> Result<()> {
 }
 #[test]
 fn a_stop_in_the_pre_roll_leaves_everything_as_it_was() -> Result<()> {
-    let mut desk = Desk::new()?;
-    desk.arm(&[1]);
-    let before = desk.studio.doc.clone();
-    rolled(&mut desk, 20_000..30_000, [15_000, 0])?;
-    desk.step(20);
-    let at = desk.studio.tape.live.as_ref().unwrap().at;
-    assert!((5000..20_000).contains(&at), "{at}");
-    desk.studio.run(Action::Play)?;
-    desk.land();
-    assert_eq!(desk.studio.status, "Stopped before the take began");
-    assert!(desk.studio.doc == before && desk.studio.cursor == 20_000);
-    let folder = desk.dir.path().join("Audio Files");
-    assert_eq!(std::fs::read_dir(folder)?.count(), 0);
+    // An input that goes after that took nothing. One that went before did.
+    for (lost, told) in [
+        (None, "Stopped before the take began"),
+        (Some(false), "Stopped before the take began"),
+        (Some(true), "Error · the input device stopped"),
+    ] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        let before = desk.studio.doc.clone();
+        rolled(&mut desk, 20_000..30_000, [15_000, 0])?;
+        desk.step(20);
+        let at = desk.studio.tape.live.as_ref().unwrap().at;
+        assert!((5000..20_000).contains(&at), "{at}");
+        if lost == Some(true) {
+            desk.studio.ears.unplug();
+        }
+        desk.studio.run(Action::Play)?;
+        if lost == Some(false) {
+            desk.studio.ears.unplug();
+        }
+        desk.land();
+        let status = &desk.studio.status;
+        assert!(status.starts_with(told), "{lost:?} {status}");
+        assert!(desk.studio.doc == before && desk.studio.cursor == 20_000);
+        let folder = desk.dir.path().join("Audio Files");
+        assert_eq!(std::fs::read_dir(folder)?.count(), 0);
+    }
     Ok(())
 }
 #[test]
