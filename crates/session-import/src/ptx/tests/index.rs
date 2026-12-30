@@ -64,10 +64,74 @@ fn session() -> Vec<u8> {
 fn session_with(mixer: Vec<Vec<u8>>) -> Vec<u8> {
     document(&tables_with(mixer), 0xc5)
 }
+/// What newer sessions have behind the rows for tracks of a marker.
+pub(super) const END: [u8; 47] = {
+    let mut end = [0; 47];
+    (end[21], end[22]) = (0xff, 0xff);
+    let mut at = 39;
+    while at < 47 {
+        end[at] = 0xff;
+        at += 1;
+    }
+    end
+};
+/// The rest of a marker as real ones have it, with a byte for each track.
+fn marked(own: &[u8], count: usize, seed: u8) -> Vec<u8> {
+    let number = (count as u32).to_le_bytes();
+    let name = 10 + u32::from_le_bytes(own[6..10].try_into().unwrap()) as usize;
+    let place = &own[name..name + 8];
+    let heights = (0..count)
+        .map(|n| seed.wrapping_add(n as u8))
+        .collect::<Vec<_>>();
+    let two = 2f64.to_le_bytes();
+    let ahead = [&own[..name], place, place, &(-1f64).to_le_bytes(), &[0; 22]].concat();
+    let ahead = [&ahead[..], &two, &two, &[0xff; 4]].concat();
+    // Every other one has the eight bytes more that newer sessions have.
+    let long = (seed / 40).is_multiple_of(2);
+    let more = if long {
+        &[0x88, 0xd1, 0xe5, 0x7c, 0xf2, 0x75, 3, 0x41][..]
+    } else {
+        &[]
+    };
+    let first = [if long { 9 } else { 1 }];
+    // Real ones have numbers on both sides of zero there.
+    let signed = if long { -2i16 } else { 19 }.to_le_bytes();
+    let fixed = [&[0xff; 4][..], &[0; 12], &[0xff; 4], &[0; 12], &signed].concat();
+    [
+        &ahead[..],
+        &number,
+        &heights,
+        &first,
+        &[0; 16],
+        more,
+        &fixed,
+        &number,
+    ]
+    .concat()
+}
+/// How far the second number of tracks is behind the bytes for them.
+pub(super) fn to_second(first: u8) -> usize {
+    match first {
+        1 => 51,
+        9 => 59,
+        _ => panic!("no marker of a real session starts like that"),
+    }
+}
 pub(super) fn tables_with(mixer: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     let mut blocks = recordings::blocks(0);
     blocks.pop();
-    blocks.push(list(0x2030, &save::some_markers()));
+    let strips = mixer.iter().find(|b| b[7..9] == [0x24, 0x26]);
+    let count = strips.map_or(0, |b| check::blocks(b, (9, b.len())).len());
+    let full = |(n, own): (u8, Vec<u8>)| {
+        let rows = order::each(0x2506, count, 9 * n);
+        block(
+            0x2077,
+            14,
+            &[marked(&own[9..], count, 40 * n), rows, END.to_vec()].concat(),
+        )
+    };
+    let markers = (1..).zip(save::some_markers()).map(full);
+    blocks.push(list(0x2030, &markers.collect::<Vec<_>>()));
     blocks.extend(mixer);
     blocks
 }
