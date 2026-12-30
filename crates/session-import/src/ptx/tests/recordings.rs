@@ -402,8 +402,8 @@ fn listing([mono, wide]: [Vec<u8>; 2]) -> Vec<Vec<u8>> {
 pub(super) struct Song {
     dir: tempfile::TempDir,
     pub(super) raw: Vec<u8>,
-    now: Session,
-    original: crate::Original,
+    pub(super) now: Session,
+    pub(super) original: crate::Original,
 }
 impl Song {
     pub(super) fn new(blocks: &[Vec<u8>]) -> Self {
@@ -428,6 +428,9 @@ impl Song {
             original: opened.original.unwrap(),
         }
     }
+    pub(super) fn dir(&self) -> &Path {
+        self.dir.path()
+    }
     pub(super) fn file(&self, name: &str) -> std::path::PathBuf {
         self.dir.path().join("Song/Audio Files").join(name)
     }
@@ -438,6 +441,20 @@ impl Song {
     pub(super) fn save(&self) -> (Vec<u8>, Vec<String>) {
         let out = self.original.rewrite(&self.now).unwrap();
         (out.bytes, out.missing)
+    }
+    /// The same with this file in its place, which an earlier save left there.
+    pub(super) fn save_over(&self, disk: &[u8]) -> (Vec<u8>, Vec<String>) {
+        let out = self.after(super::super::Before::File(disk)).unwrap();
+        (out.bytes, out.missing)
+    }
+    /// A save after what is known of an earlier one.
+    pub(super) fn after(
+        &self,
+        last: super::super::Before,
+    ) -> brotools_engine::Result<crate::Rewritten> {
+        let folder = self.dir.path().join("Song");
+        let project = folder.join("Song.brotools");
+        super::super::save(&self.raw, &folder, false, &project, &self.now, last.into())
     }
     /// What the app takes for saved from then on.
     pub(super) fn reopened(&self) -> Session {
@@ -808,6 +825,7 @@ fn oversized_models_and_sessions_take_no_recording() {
         most: usize::MAX,
         held: Default::default(),
         known: Default::default(),
+        limited: Default::default(),
     };
     let doc = Document::decode(&song.raw).unwrap();
     let fresh = || tree::Document::read(&song.raw).unwrap();
@@ -878,6 +896,7 @@ fn a_record_that_is_not_about_its_file_is_no_model() {
             most: usize::MAX,
             held: Default::default(),
             known: Default::default(),
+            limited: Default::default(),
         };
         let doc = Document::decode(&raw).unwrap();
         let mut tree = tree::Document::read(&raw).unwrap();
@@ -1404,4 +1423,59 @@ fn a_take_with_a_file_for_each_side_is_kept() {
         names.ends_with(&["Vox.L.wav".into(), "Vox.R.wav".into()]),
         "{names:?}"
     );
+}
+/// Each of them makes way for the next one of the same name, but not for ever.
+#[test]
+fn many_takes_of_one_name_on_a_refused_track_are_given_up() {
+    let mut song = Song::new(&blocks(0));
+    let mut other = song.track("Wide").clips[0].clone();
+    other.start += 9_000_000;
+    song.track("Wide").clips.push(other);
+    let (first, lost) = song.save();
+    assert_eq!(lost, Vec::<String>::new());
+    for n in 0..100_u8 {
+        let letters = "abcdefg".chars().enumerate();
+        let name = letters.map(|(bit, c)| match n >> bit & 1 {
+            0 => c,
+            _ => c.to_ascii_uppercase(),
+        });
+        let name = name.collect::<String>() + ".wav";
+        take(&song.file(&name), MONO, 48_000, 90);
+        let start = 900_000 + u64::from(n) * 1_000;
+        song.track("Mono").clips.push(clip(&name, start, 0, 90));
+    }
+    song.track("Mono").clips.last_mut().unwrap().gain = 0.;
+    let (saved, lost) = song.save();
+    assert!(lost.iter().any(|l| l == "Mono: clips"), "{lost:?}");
+    assert!(!lost.iter().any(|l| l.starts_with("Wide")), "{lost:?}");
+    assert_eq!(listed(&saved).len(), 2);
+    // With clip edits in the file, giving up is a reason to leave it alone.
+    let out = song.after(super::super::Before::File(&first));
+    let said = out.err().expect("a refused save").to_string();
+    assert!(
+        said.contains("could be lost on: Wide · L, Wide · R."),
+        "{said}"
+    );
+}
+/// The clip of a new recording has a name as well.
+#[test]
+fn a_cut_gets_no_name_of_a_new_recording() {
+    let mut song = Song::new(&blocks(0));
+    let index = Document::decode(&song.raw).unwrap().playlists[0].events[0].index;
+    let name = Document::decode(&song.raw).unwrap().clips[index]
+        .name
+        .clone();
+    let file = format!("{name}-01.wav");
+    take(&song.file(&file), MONO, 48_000, 900);
+    let mut cut = song.track("Mono").clips[0].clone();
+    (cut.start, cut.fades) = (5_000_000, None);
+    cut.frames -= 10;
+    song.track("Mono").clips.push(cut);
+    song.track("Mono").clips.push(clip(&file, 900_000, 0, 900));
+    let doc = Document::decode(&song.kept()).unwrap();
+    let new = doc.clips.iter().map(|c| c.name.as_str());
+    let new = new.filter(|n| n.starts_with(&format!("{name}-0")));
+    let new = new.collect::<std::collections::BTreeSet<_>>();
+    assert!(new.contains(format!("{name}-01").as_str()), "{new:?}");
+    assert!(new.contains(format!("{name}-02").as_str()), "{new:?}");
 }

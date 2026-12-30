@@ -1094,6 +1094,7 @@ pub(super) fn save(
         most,
         held: gain::held(&doc, &before.lanes, &before.session),
         known: Default::default(),
+        limited: Default::default(),
     };
     type Written = (Vec<u8>, Session, Vec<save::Lost>, Option<save::Stuck>);
     // What the user did to clips that can have a gain shows only before anything
@@ -1168,6 +1169,18 @@ pub(super) fn save(
         // left need not show that.
         if stuck.is_some() && undone.contains(&order) && !lost.contains(&order) {
             lost.push(order);
+        }
+        // All tracks share some limits, so a new edit can take the place of a saved
+        // one, in any attempt. Then the file is left alone if it has any.
+        let saved = save::recut(now, last, &before.session);
+        if shelf.limited.get() && !saved.is_empty() {
+            return Err(format!(
+                "nothing was saved. The new edits need more than one save can hold, and clip \
+                 edits that are in the file could be lost on: {}. Undo some of the new ones \
+                 and save again",
+                saved.join(", ")
+            )
+            .into());
         }
     }
     let why = save::why_tracks_stay(raw, &doc, &before.homes, now, &lost, why);
