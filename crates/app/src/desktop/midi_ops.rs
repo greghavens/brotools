@@ -531,6 +531,8 @@ struct Typed {
     /// The field being written in, its text, whether that can be read and its
     /// page.
     editing: Option<(egui::Id, String, bool, u8)>,
+    /// What the toolkit calls that field while it has the keyboard.
+    own: Option<egui::Id>,
     /// Texts that could not be read when their field was left, until they are
     /// put right. Those of other pages wait there, with the page.
     wrong: HashMap<egui::Id, (String, bool, u8)>,
@@ -563,11 +565,15 @@ impl Typed {
         let mut all = editing.chain(self.wrong.values().map(|w| (w.1, w.2)));
         all.any(|(fine, on)| !fine && on == page as u8)
     }
-    /// The field being written in went away with its page or the window, unless
-    /// it is still there. What cannot be read waits as if it had been left.
-    fn left(&mut self) {
+    /// The field being written in went away with its page or the window, or lost
+    /// the keyboard while a dialog hid it. What cannot be read waits as if the
+    /// field had been left.
+    fn left(&mut self, ctx: &egui::Context) {
+        let focus = ctx.memory(|m| m.focused());
+        let here = focus.is_some() && focus == self.own;
         let shown = &self.shown;
-        let gone = self.editing.take_if(|e| !shown.contains(&e.0));
+        let there = |id| here && shown.contains(&id);
+        let gone = self.editing.take_if(|e| !there(e.0));
         if let Some((id, text, false, page)) = gone {
             self.wrong.insert(id, (text, false, page));
         }
@@ -616,7 +622,7 @@ pub(super) fn typed<T: egui::emath::Numeric>(
             new
         }));
         if let Some(last) = last.into_inner() {
-            all.editing = Some(last);
+            (all.editing, all.own) = (Some(last), Some(field.id));
         }
         if field.lost_focus()
             && let Some((_, text, fine, _)) = all.editing.take_if(|e| e.0 == id)
@@ -696,6 +702,8 @@ pub(super) struct Window {
     picking: Picking,
     /// Quantize once with the settings as they are.
     pub now: bool,
+    /// Nothing is written in its fields yet, whatever stood in the last one's.
+    fresh: bool,
 }
 impl Default for Window {
     fn default() -> Self {
@@ -735,6 +743,7 @@ impl Default for Window {
                 controllers: false,
             },
             now: false,
+            fresh: true,
         }
     }
 }
@@ -1047,6 +1056,9 @@ impl Studio {
         Ok(())
     }
     pub(super) fn midi_ops_window(&mut self, ctx: &egui::Context) {
+        if std::mem::take(&mut self.editing.midi_ops.fresh) {
+            Typed::default().keep(ctx);
+        }
         if std::mem::take(&mut self.editing.midi_ops.now) && self.doc.is_some() {
             let page = Page::Quantize;
             if Typed::of(ctx).unread(page) {
@@ -1059,7 +1071,6 @@ impl Studio {
         let mut fields = Typed::of(ctx);
         (fields.shown, fields.entered) = (vec![], false);
         if !self.editing.midi_ops.open || self.doc.is_none() {
-            fields.left();
             fields.keep(ctx);
             self.step_rest();
             return;
@@ -1078,7 +1089,7 @@ impl Studio {
                 }
             });
         let mut fields = Typed::of(ctx);
-        fields.left();
+        fields.left(ctx);
         let (entered, wrong) = (fields.entered, fields.unreadable());
         fields.keep(ctx);
         if self.editing.midi_ops.page == Page::Step {
