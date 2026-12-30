@@ -797,14 +797,17 @@ pub struct Player {
     /// The end was moved here, away from that of the session.
     until: Option<u64>,
 }
+/// So many marks of a strip are remembered. Whoever sets a new one looks first,
+/// so no more than two are ever new.
+pub const HEARD: usize = 4;
 /// All faders as they were at one moment, and as they are being read.
 struct Seen {
     now: Vec<automation::Levels>,
     next: Vec<automation::Levels>,
     /// The marks that came with each.
     marks: Vec<[u64; 2]>,
-    /// The last one that is heard, and the frame and turn since when.
-    told: Vec<[u64; 3]>,
+    /// The last ones that were heard, and the frame and turn since when.
+    told: Vec<[[u64; 3]; HEARD]>,
 }
 impl Player {
     /// From here on it reads its faders only by `look`, and follows them only
@@ -819,7 +822,7 @@ impl Player {
         let marks = (0..now.len()).map(|i| [self.mixer.marked(i); 2]);
         self.seen = Some(Box::new(Seen {
             marks: marks.collect(),
-            told: vec![[0; 3]; now.len()],
+            told: vec![Default::default(); now.len()],
             now,
             next,
         }));
@@ -864,8 +867,9 @@ impl Player {
         let seen = self.seen.iter_mut();
         let strips = seen.flat_map(|s| s.marks.iter().zip(&mut s.told));
         for (i, ([now, _], told)) in strips.enumerate() {
-            if *now != told[0] {
-                *told = [*now, at, turns];
+            if *now != told[0][0] {
+                told.rotate_right(1);
+                told[0] = [*now, at, turns];
             }
             self.mixer.take(i, side, *told);
         }
@@ -873,7 +877,7 @@ impl Player {
     /// It goes on elsewhere, so what is heard is told of once more.
     pub fn tell_again(&mut self) {
         let told = self.seen.iter_mut().flat_map(|s| &mut s.told);
-        told.for_each(|t| *t = [0; 3]);
+        told.for_each(|t| *t = Default::default());
     }
     /// The same as `turn_over` and `accept` right ahead of a seek, which leaves
     /// nothing that could fade. So nothing waits.
