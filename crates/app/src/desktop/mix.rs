@@ -422,7 +422,6 @@ impl Studio {
             }
             Ask::Mix(mut next) => {
                 let rack = next.inserts != doc.tracks[i].inserts;
-                let before = doc.clone();
                 if next.gain != self.riding.fader(doc, i, self.cursor)
                     && let Err(e) = self.turn_volume(i, next.gain)
                 {
@@ -448,7 +447,8 @@ impl Studio {
                     self.status = format!("Error · {e}");
                 }
                 let Some(doc) = &mut self.doc else { return };
-                // These are where they belong already.
+                // These are where they belong already, and have their step.
+                let before = doc.clone();
                 let now = groups::shown(doc, i);
                 next.gain = now.gain;
                 if bare {
@@ -460,7 +460,6 @@ impl Studio {
                 if let Err(e) = groups::set(doc, i, &next) {
                     self.status = format!("Error · {e}");
                 }
-                // What is only written has its own step.
                 if *doc != before {
                     self.mix_before.get_or_insert(before);
                     self.recovery.changed();
