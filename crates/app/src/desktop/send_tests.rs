@@ -696,3 +696,50 @@ fn escape_brings_back_all_that_a_group_moved_in_one_slot() -> Result<()> {
     assert_eq!(gains(&room, 1), [0.2, 0.3]);
     Ok(())
 }
+#[test]
+fn group_offsets_stay_with_their_sends_when_one_goes() -> Result<()> {
+    let (mut room, _) = room()?;
+    change(&mut room, |doc| {
+        let at = |left| BusSend {
+            pan: Some(Pan {
+                left,
+                right: None,
+                center: -3.,
+            }),
+            ..to("Verb", 0.5)
+        };
+        doc.tracks[0].routing.sends = vec![at(0.), at(0.)];
+        doc.tracks[1].routing.sends = vec![at(0.), at(0.9), at(1.)];
+        for track in &mut doc.tracks[..2] {
+            track.props.groups.insert(1);
+        }
+        let mut group = Group::new(1, "Band");
+        group.attributes = Some(BTreeSet::from([Attribute::SendPan(1)]));
+        doc.grouping.groups.push(group);
+    })?;
+    let lead = |room: &mut Room, left: f32| {
+        let mut send = groups::resting(&doc(room).tracks[0].routing.sends[1]);
+        send.pan.as_mut().unwrap().left = left;
+        room.studio.answer(0, tracks::Ask::Send(1, send));
+    };
+    #[track_caller]
+    fn pans(room: &Room, wanted: &[f32]) {
+        let sends = &doc(room).tracks[1].routing.sends;
+        assert_eq!(sends.len(), wanted.len());
+        for (send, &wanted) in sends.iter().zip(wanted) {
+            near(send.pan.unwrap().left, wanted);
+        }
+    }
+    // The follower runs into its end and remembers how far it would be.
+    lead(&mut room, 0.5);
+    pans(&room, &[0., 1., 1.]);
+    room.studio.rewire(mix::Wire::Unsend(1, 0))?;
+    // The send that is in the slot now has no distance of its own yet.
+    lead(&mut room, -0.2);
+    pans(&room, &[1., 0.3]);
+    room.studio.give_up_send();
+    pans(&room, &[0.9, 1.]);
+    lead(&mut room, -0.25);
+    pans(&room, &[0.9, 0.75]);
+    Ok(())
+}
