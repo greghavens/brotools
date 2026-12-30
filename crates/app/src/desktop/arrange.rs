@@ -43,8 +43,49 @@ pub(super) struct Grip {
     hold: Option<Hold>,
     /// The last time the toolbar was drawn. A hold does not outlast a pause.
     drawn: u64,
+    /// A press with Ctrl on Rewind (false) or Fast Forward that still counts,
+    /// unless it becomes a move.
+    waits: Option<(bool, Pos2)>,
 }
 impl Grip {
+    /// How many of these presses and clicks on Rewind or Fast Forward count
+    /// now. New ones only do if the button got them.
+    pub fn clicks(&mut self, i: &egui::InputState, forward: bool, place: Rect, got: bool) -> usize {
+        let mut waits = self.waits.filter(|w| w.0 == forward);
+        let before = waits.is_some();
+        let mut count = 0;
+        for event in &i.events {
+            match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers,
+                } => {
+                    let ours = got && place.contains(*pos);
+                    count += usize::from(ours && !modifiers.command);
+                    waits = (ours && modifiers.command).then_some((forward, *pos));
+                }
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    ..
+                } => count += usize::from(waits.take().is_some()),
+                egui::Event::PointerMoved(pos) => {
+                    waits = waits.filter(|w| w.1.distance(*pos) <= FAR);
+                }
+                egui::Event::PointerGone => waits = None,
+                _ => {}
+            }
+        }
+        if !i.modifiers.command {
+            count += usize::from(waits.take().is_some());
+        }
+        if before || waits.is_some() {
+            self.waits = waits;
+        }
+        count
+    }
     /// Whether a group is being moved.
     pub fn moves(&self) -> bool {
         self.hold.is_some_and(|h| h.moves)
@@ -141,7 +182,7 @@ impl<T: Copy + PartialEq> Arrangement<T> {
         let now = ui.ctx().cumulative_pass_nr();
         // The button may have been let go while the toolbar was not there.
         if std::mem::replace(&mut grip.drawn, now) + 1 < now {
-            grip.hold = None;
+            (grip.hold, grip.waits) = (None, None);
         }
         let events = ui.input(|i| i.events.clone());
         let mut changed = false;
