@@ -371,50 +371,63 @@ impl Studio {
         let mut presses = self.editing.steps.keys(ctx);
         presses.extend(press.map(|n| PRESSES[n]));
         let played = std::mem::take(&mut self.editing.steps.played);
+        let begun = self.editing.steps.parted.iter().max().copied();
+        // A button comes after a wait that has begun, so what was played before
+        // that goes first.
+        let begun = begun.filter(|_| !presses.is_empty());
+        let (before, rest): (Vec<_>, Vec<_>) = played
+            .into_iter()
+            .partition(|m| begun.is_some_and(|b| m.at < b));
+        for message in before {
+            self.step_heard(&message, wrong);
+        }
         if !presses.is_empty() {
             self.editing.steps.cross(Instant::now());
         }
         for press in presses {
             self.step_said(wrong, |s| s.step_press(press));
         }
-        for message in played {
-            let steps = &mut self.editing.steps;
-            steps.cross(message.at);
-            let late = steps.cut.is_some_and(|cut| message.at < cut);
-            let bytes = message.bytes();
-            let new = trigger(bytes);
-            let (channel, status) = (bytes[0] & 15, bytes[0] >> 4);
-            // A key can come up at any time, also while a trigger is chosen.
-            if let (8 | 9, &[_, key, hard]) = (status, bytes)
-                && (status == 8 || hard == 0)
-            {
-                if !late && self.editing.steps.holds() {
-                    self.step_said(false, |s| s.step_walk(|w, _| w.release(channel, key)));
-                }
-                continue;
-            }
-            if let Some((_, waiting)) = &mut steps.learning {
-                if new.is_some() {
-                    *waiting = new;
-                }
-                continue;
-            }
-            if !steps.on {
-                continue;
-            }
-            let pulled = steps.triggers.iter().position(|t| t.is_some() && *t == new);
-            if let Some(n) = pulled {
-                self.step_said(wrong, |s| s.step_press(PRESSES[n]));
-                continue;
-            }
-            if let (9, &[_, key, hard]) = (status, bytes)
-                && !late
-            {
-                self.step_said(wrong, |s| s.step_key(channel, key, hard));
-            }
+        for message in rest {
+            self.step_heard(&message, wrong);
         }
         if let Some(at) = self.editing.steps.reached.take() {
             self.editing.steps.cross(at);
+        }
+    }
+    fn step_heard(&mut self, message: &Message, wrong: bool) {
+        let steps = &mut self.editing.steps;
+        steps.cross(message.at);
+        let late = steps.cut.is_some_and(|cut| message.at < cut);
+        let bytes = message.bytes();
+        let new = trigger(bytes);
+        let (channel, status) = (bytes[0] & 15, bytes[0] >> 4);
+        // A key can come up at any time, also while a trigger is chosen.
+        if let (8 | 9, &[_, key, hard]) = (status, bytes)
+            && (status == 8 || hard == 0)
+        {
+            if !late && self.editing.steps.holds() {
+                self.step_said(false, |s| s.step_walk(|w, _| w.release(channel, key)));
+            }
+            return;
+        }
+        if let Some((_, waiting)) = &mut steps.learning {
+            if new.is_some() {
+                *waiting = new;
+            }
+            return;
+        }
+        if !steps.on {
+            return;
+        }
+        let pulled = steps.triggers.iter().position(|t| t.is_some() && *t == new);
+        if let Some(n) = pulled {
+            self.step_said(wrong, |s| s.step_press(PRESSES[n]));
+            return;
+        }
+        if let (9, &[_, key, hard]) = (status, bytes)
+            && !late
+        {
+            self.step_said(wrong, |s| s.step_key(channel, key, hard));
         }
     }
     /// The page is not shown, so nothing is entered.
