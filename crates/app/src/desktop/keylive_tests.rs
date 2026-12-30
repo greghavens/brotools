@@ -815,7 +815,9 @@ fn a_take_that_stops_lets_go_of_the_keys_before_its_files_are_written() -> Resul
                 let live = r.0.studio.tape.live.as_ref();
                 live.is_some_and(|l| l.stopping.is_none())
             };
+            let since = Instant::now();
             while runs(r) {
+                assert!(since.elapsed() < Duration::from_secs(20));
                 r.step(1);
             }
             Ok(())
