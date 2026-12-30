@@ -176,7 +176,7 @@ impl StepInput {
         self.walk.as_ref().is_some_and(|w| w.steps.holds())
     }
     /// Forgets keys that are down, for example when the page closes.
-    fn let_go(&mut self) {
+    pub fn let_go(&mut self) {
         if let Some(walk) = &mut self.walk {
             walk.steps.let_go();
         }
