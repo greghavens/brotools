@@ -24,6 +24,7 @@ impl Bar {
             mods: Modifiers::NONE,
             wide,
         };
+        tools::menus_first(&bar.ctx);
         bar.frame(vec![]);
         bar.frame(vec![]);
         bar
@@ -294,6 +295,33 @@ fn a_click_with_ctrl_still_belongs_to_the_control() {
     bar.frame(vec![]);
     assert!(!egui::Popup::is_any_open(&bar.ctx));
     bar.button(PRESET, PointerButton::Primary, false);
+    // Nor does it after a move, or a press, that was given up.
+    for far in [vec2(40., 0.), vec2(0., 0.)] {
+        ctrl(&mut bar);
+        bar.pull(PRESET, PRESET + far);
+        bar.frame(vec![Event::PointerMoved(PRESET)]);
+        bar.frame(vec![Event::WindowFocused(false)]);
+        bar.mods = Modifiers::NONE;
+        for _ in 0..3 {
+            bar.time += 1.;
+            bar.frame(vec![]);
+        }
+        assert!(!egui::Popup::is_any_open(&bar.ctx), "{far:?}");
+        bar.button(PRESET, PointerButton::Primary, false);
+    }
+    // With Ctrl let go in time the press is the preset's.
+    ctrl(&mut bar);
+    bar.button(PRESET, PointerButton::Primary, true);
+    bar.mods = Modifiers::NONE;
+    for _ in 0..3 {
+        bar.time += 1.;
+        bar.frame(vec![]);
+    }
+    assert!(egui::Popup::is_any_open(&bar.ctx));
+    bar.button(PRESET, PointerButton::Primary, false);
+    bar.click(pos2(1000., 500.));
+    assert!(!egui::Popup::is_any_open(&bar.ctx));
+    ctrl(&mut bar);
     // The Zoomer shows everything.
     let zoom = bar.studio.zoom;
     bar.click(ZOOMER);
@@ -767,6 +795,47 @@ fn a_move_left_behind_does_not_reach_the_transport_window() {
     }
 }
 
+#[test]
+fn a_move_beside_an_open_menu_is_given_up_too() {
+    let escape = Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::COMMAND,
+    };
+    let (from, to) = (pos2(20., 78.), pos2(900., 40.));
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::COMMAND,
+    };
+    // The move begins earlier or in the same frame, and so for its end.
+    for (at_once, together) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut bar = Bar::new(1920.);
+        bar.click(pos2(1920. - 7., 8.));
+        ctrl(&mut bar);
+        let mut events = vec![];
+        if at_once {
+            bar.frame(vec![Event::PointerMoved(from)]);
+            events.extend([button(from, true), Event::PointerMoved(to)]);
+        } else {
+            bar.pull(from, to);
+            assert!(bar.studio.toolbars.grip.moves());
+        }
+        assert!(egui::Popup::is_any_open(&bar.ctx));
+        events.push(escape.clone());
+        if !together {
+            bar.frame(std::mem::take(&mut events));
+        }
+        events.push(button(to, false));
+        bar.frame(events);
+        bar.frame(vec![]);
+        assert!(!egui::Popup::is_any_open(&bar.ctx));
+        assert_eq!(bar.order(), PLAIN, "{at_once} {together}");
+    }
+}
 #[test]
 fn a_press_with_ctrl_that_was_given_up_does_nothing() {
     for end in [
