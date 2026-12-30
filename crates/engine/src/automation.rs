@@ -514,8 +514,8 @@ pub(super) struct Turn {
     pub curves: Vec<Points>,
     /// The same for the pans of these strips.
     pub paths: Vec<(usize, Lane)>,
-    /// The levels and the pans of these sends.
-    pub sends: Vec<(usize, [Lane; 2])>,
+    /// The levels and the pans of the sends at these places of these strips.
+    pub sends: Vec<([usize; 2], [Lane; 2])>,
 }
 /// By how many frames each strip of a player trails the timeline, and each strip
 /// of what plays into its key inputs.
@@ -525,13 +525,17 @@ pub struct Delays {
     pub(super) keys: Option<Vec<usize>>,
     /// Which strips have a pan of their own, and whether with two sides.
     pub(super) sides: Vec<Option<bool>>,
-    /// The same for its sends, and those of what plays into its key inputs.
+    /// The same for its sends, and those of what plays into its key inputs. The
+    /// former come strip by strip, and both by their numbers.
     pub(super) sends: [Vec<Tail>; 2],
 }
 /// A send of a player.
 #[derive(Clone, Copy)]
 pub(super) struct Tail {
+    /// Its number in the mixer.
     pub number: usize,
+    /// Its strip, and its place among all that leaves it.
+    pub at: [usize; 2],
     /// By how many frames its level and its pan trail the timeline.
     pub late: [usize; 2],
     /// Whether it has a pan of its own, and whether with two sides.
@@ -588,23 +592,31 @@ impl Curves {
         Ok(self)
     }
     /// Has these sends move by the points they have here too, together with the
-    /// levels and places that the mixer has for them by then. They go by their
-    /// number among all sends of the session.
+    /// levels and places that the mixer has for them by then. Each comes with
+    /// its strip and its place among the sends there. A strip that has none in
+    /// the player, as it is inactive or a live input, is left out.
     pub fn sends<'a>(
         mut self,
         delays: &Delays,
-        all: impl IntoIterator<Item = (usize, &'a Send)>,
+        all: impl IntoIterator<Item = (usize, usize, &'a Send)>,
     ) -> Result<Self> {
         let mut lanes = Lanes::default();
-        for (number, send) in all {
-            if self.own.sends.iter().any(|s| s.0 == number) {
+        let mut seen = std::collections::BTreeSet::new();
+        let [own, keys] = &delays.sends;
+        for (strip, place, send) in all {
+            let first = own.partition_point(|t| t.at[0] < strip);
+            if own.get(first).is_none_or(|t| t.at[0] != strip) {
+                continue;
+            }
+            let Some(tail) = own.get(first + place).filter(|t| t.at[0] == strip) else {
+                return Err("there is no such send".into());
+            };
+            let number = tail.number;
+            if !seen.insert(number) {
                 return Err("a send changes twice at once".into());
             }
-            let tails = delays.sends.each_ref();
-            let tails = tails.map(|all| all.iter().find(|t| t.number == number));
-            if tails[0].is_none() {
-                return Err("there is no such send".into());
-            }
+            let key = keys.binary_search_by_key(&number, |t| t.number);
+            let tails = [Some(tail), key.ok().map(|n| &keys[n])];
             if tails.iter().flatten().any(|t| {
                 t.wide != send.pan.map(|p| p.right.is_some())
                     || !valid(&send.gain_points, MAX_GAIN)
@@ -621,7 +633,7 @@ impl Curves {
                 ];
                 let late = made.iter_mut().zip(tail.late);
                 late.for_each(|(lane, late)| lane.delay(late));
-                turn.sends.push((number, made));
+                turn.sends.push((tail.at, made));
             }
         }
         Ok(self)
