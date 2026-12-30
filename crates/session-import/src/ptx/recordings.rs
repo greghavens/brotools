@@ -4,9 +4,7 @@
 use super::{
     clips::{IDENTITY, cut, packed, random},
     document::Document,
-    exactly,
-    gain::Level,
-    identity,
+    exactly, identity,
     tree::{self, Node, Part},
 };
 use brotools_engine::{Result, broadcast, file_sha256, holds_aiff, inspect_wav, sha256};
@@ -440,6 +438,13 @@ fn ordinary(row: &Node) -> bool {
     rest.is_some_and(|r| r.iter().take(9).all(|b| *b == 0))
 }
 
+/// Channels, bits, whether they are floats, and a recording of the session.
+type Kind = (u8, u8, bool, usize);
+/// Which recordings were found to be of which kind. Their files are opened for
+/// that, so all attempts of a save share it.
+#[derive(Default)]
+pub(super) struct Known(RefCell<HashMap<Kind, bool>>);
+
 /// Puts recordings into the document, each with a clip for every channel. Gives
 /// back where they went, and those it could not take with the reason. They take
 /// up no more than `room` bytes.
@@ -449,6 +454,7 @@ pub(super) fn add(
     new: &BTreeMap<PathBuf, New>,
     shelf: &Shelf,
     mut room: usize,
+    known: &Known,
 ) -> (Added, Refused) {
     let mut refused = Refused::new();
     let mut taken = Vec::new();
@@ -494,7 +500,6 @@ pub(super) fn add(
         .iter()
         .map(|c| c.name.clone())
         .collect::<HashSet<_>>();
-    let known = RefCell::new(HashMap::new());
     for (media, facts) in &taken {
         let number = doc.media.len() + added.len();
         // Each clip of a recording asks again, and every new one of its kind.
@@ -506,7 +511,7 @@ pub(super) fn add(
                 *n,
             );
             let like = || facts.like(doc, &rows, *n, shelf);
-            *known.borrow_mut().entry(kind).or_insert_with(like)
+            *known.0.borrow_mut().entry(kind).or_insert_with(like)
         };
         let mut why = ALONE;
         let mut made = || {
@@ -522,7 +527,7 @@ pub(super) fn add(
             let first = fit.next()?;
             why = RAISED;
             let mut fit = std::iter::once(first).chain(fit);
-            let (_, (_, model)) = fit.find(|(n, _)| doc.level(*n) == Level::None)?;
+            let (_, (_, model)) = fit.find(|(n, _)| !doc.raised(*n))?;
             why = ALONE;
             let clips = facts.clips(model, number, &used)?;
             Some((record, clips))
