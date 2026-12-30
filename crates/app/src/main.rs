@@ -136,7 +136,8 @@ fn main() -> Result<()> {
             if matches!(command.as_str(), "play" | "check" | "render" | "waveform") =>
         {
             let path = Path::new(file);
-            let player = Session::load(path)?.prepare(path)?;
+            let doc = Session::load(path)?;
+            let player = doc.prepare(path)?;
             match (command.as_str(), rest) {
                 ("render", [out, start, end]) => {
                     player.bounce_range(Path::new(out), start.parse()?..end.parse()?)
@@ -145,7 +146,10 @@ fn main() -> Result<()> {
                 ("waveform", [out]) => player.waveform(Path::new(out)),
                 ("check", []) => {
                     println!("{} frames at {} Hz", player.end(), player.sample_rate());
-                    Ok(())
+                    match doc.check_loose(path) {
+                        bad if bad.is_empty() => Ok(()),
+                        bad => Err(format!("Clip List: {}", bad.join(", ")).into()),
+                    }
                 }
                 ("play", [] | [_]) => play(player, rest.first()),
                 _ => Err(USAGE.into()),
@@ -929,6 +933,7 @@ mod tests {
             bar_offset: 0,
             container: Default::default(),
             outputs: vec![],
+            loose: vec![],
             sample_rate: 48000,
             version: 1,
             tracks: vec![],
@@ -1057,6 +1062,7 @@ mod tests {
             bar_offset: 0,
             container: Default::default(),
             outputs: vec![],
+            loose: vec![],
             sample_rate: 48000,
             version: 1,
             tracks: vec![],

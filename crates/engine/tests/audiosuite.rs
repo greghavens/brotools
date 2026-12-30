@@ -77,6 +77,7 @@ impl Rig {
             split_stereo: false,
             container: Default::default(),
             outputs: vec![],
+            loose: vec![],
             bar_offset: 0,
             version: 1,
             locations: vec![],

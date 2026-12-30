@@ -89,6 +89,7 @@ fn bench(rate: u32) -> Result<Bench> {
         bar_offset: 0,
         container: Default::default(),
         outputs: vec![],
+        loose: vec![],
     };
     Ok(Bench {
         path: dir.path().join("song.brotools"),

@@ -164,9 +164,18 @@
 <p>The ruler highlights the range. A seek outside this range restarts at its beginning. The temporary loop defines selection exports, comp edits and explicit pass recording.</p>
 <p>Regular recording and full-mix exports ignore it.</p>
 <h2 id="deliver-mixes-and-stems">Deliver mixes and stems</h2>
+<p>Choose <strong>File → Bounce Mix…</strong> or press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>B</kbd> to write the mix to a file.</p>
+<ul>
+  <li><strong>Mix Source</strong> is what the file is made of: Master, an output such as a headphone mix, or a bus. Click <strong>+</strong> to bounce up to 16 of them at once, each to files of its own.</li>
+  <li>A bus is written as it arrives, ahead of the plug-ins and the fader of its auxiliary track.</li>
+  <li><strong>File Format</strong> is one stereo file, a file for each side, or both sides summed to mono. An output with one channel always gives one mono file.</li>
+  <li>With a time range selected, exactly that range is bounced. Otherwise it is the whole session, until its last echo has faded.</li>
+  <li>With <strong>Import After Bounce</strong> on, the finished files also appear in the Clip List. Drag one from there onto an audio track. <a href="#freeze-commit-and-bounce">Track Bounce</a> has the same option.</li>
+</ul>
+<p>The files go to <strong>Bounced Files</strong> beside your session unless you choose another place. A file that is already there is never replaced.</p>
 <p>Use <strong>Media → Print master stems</strong> to write a stereo float WAV per direct input to Master, including auxiliary returns. The new folder contains Audio, Stems.json with original sample bounds and source track indices, and Stems.brotools with the printed tracks aligned at frame zero.</p>
 <p>Upstream tracks are heard through their buses. Mute, automation, pan and gain are printed. Monitor solo is excluded. Keep the editable source session.</p>
-<p>Enable Loop to use <strong>Print stems in loop</strong> or <strong>Bounce WAV in loop</strong>. The main Bounce WAV button still prints the whole timeline. CLI ranges use zero-based sample frames and an exclusive end.</p>
+<p>Enable Loop to use <strong>Print stems in loop</strong> or <strong>Bounce WAV in loop</strong>. CLI ranges use zero-based sample frames and an exclusive end.</p>
 <pre tabindex="0"><code>brotools render Song.brotools excerpt.wav 48000 144000
 brotools print-stems Song.brotools Prints
 brotools print-stems Song.brotools Selection 48000 144000</code></pre>

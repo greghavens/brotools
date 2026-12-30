@@ -528,6 +528,14 @@ impl Session {
                 return Err(format!("folder {} has an invalid number", t.name).into());
             }
         }
+        let stray = |c: &Clip| {
+            c.frames == 0
+                || c.start.checked_add(c.frames).is_none()
+                || c.props.channel.is_some_and(|n| n > 1 || c.right.is_some())
+        };
+        if self.loose.iter().any(stray) {
+            return Err("invalid clip in the Clip List".into());
+        }
         let mut led = BTreeSet::new();
         for (i, t) in self.tracks.iter().enumerate() {
             let p = &t.props;

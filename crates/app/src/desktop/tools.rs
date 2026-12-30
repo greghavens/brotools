@@ -237,6 +237,10 @@ impl Span {
     pub fn extend(&mut self, track: usize, at: u64) {
         self.head = (track, at);
     }
+    /// The end that moves.
+    pub fn head(&self) -> (usize, u64) {
+        self.head
+    }
     pub fn range(&self) -> std::ops::Range<u64> {
         self.anchor.1.min(self.head.1)..self.anchor.1.max(self.head.1)
     }
@@ -509,6 +513,8 @@ pub(super) mod tests {
         pub ctx: egui::Context,
         pub studio: Studio,
         pub time: f64,
+        /// Shows the Clip List below the tracks.
+        pub list: bool,
         _dir: tempfile::TempDir,
     }
     impl Window {
@@ -539,6 +545,7 @@ pub(super) mod tests {
                 ctx: egui::Context::default(),
                 studio,
                 time: 0.,
+                list: false,
                 _dir: dir,
             };
             menus_first(&window.ctx);
@@ -581,7 +588,7 @@ pub(super) mod tests {
                 events,
                 ..Default::default()
             };
-            let studio = &mut self.studio;
+            let (studio, list) = (&mut self.studio, self.list);
             self.ctx.run(input, |ctx| {
                 studio.heed_escape(ctx);
                 // As the window does, with one dialog at a time.
@@ -602,11 +609,18 @@ pub(super) mod tests {
                 }
                 studio.send_windows(ctx, studio.dialog.is_none());
                 let frame = egui::Frame::NONE;
+                if list {
+                    let panel = egui::TopBottomPanel::bottom("clip list").frame(frame);
+                    panel
+                        .exact_height(150.)
+                        .show(ctx, |ui| studio.clip_list(ui));
+                }
                 let panel = egui::CentralPanel::default().frame(frame);
                 panel.show(ctx, |ui| match studio.view {
                     mix::View::Edit => studio.timeline(ui),
                     mix::View::Mix => studio.mix_window(ui),
                 });
+                studio.settle_drag(ctx);
             })
         }
         /// Where a moment of a track is, `down` being a part of its height.

@@ -12,6 +12,8 @@ mod clips;
 pub use clips::{ClipProps, Clips, Lock, Locked, MAX_CLIP_GAIN};
 mod commit;
 pub use commit::{Bounce, Commit, Committed, Format, Source as CommitSource};
+mod mixdown;
+pub use mixdown::{MOST_SOURCES, MixSource, Mixdown};
 mod consolidate;
 mod crossfade;
 pub use crossfade::FadeShape;
@@ -26,6 +28,7 @@ pub use grouping::{Attribute, Control, Group, Grouping};
 mod groups;
 pub use groups::{ClipGroup, LoopTo, Origin, Pass, Unloop};
 mod keys;
+mod loose;
 pub mod midi;
 pub mod midi_heard;
 pub mod midi_take;
@@ -69,6 +72,8 @@ mod strips;
 pub use routing::Feed;
 pub use stereo::Side;
 mod bars;
+mod beat_detective;
+pub use beat_detective::{Heard, Passage, Pulse, beat_cuts, beats_later, beats_of};
 mod song;
 pub use bars::{Reach, Realign, Shifts};
 pub use song::{Beat, Meter, Place, Song};
@@ -80,6 +85,10 @@ pub use takes::Take;
 pub mod timecode;
 mod tracks;
 pub use tracks::{Duplicate, Folder, Kind, Mark, TrackProps, Vca};
+mod transients;
+pub use transients::{Emphasis, Recorded, Transient, apart};
+mod triggers;
+pub use triggers::{Line, Triggers};
 mod trim;
 pub use trim::{Edge, Trim};
 mod wav;
@@ -141,6 +150,9 @@ pub struct Session {
     /// Outputs beside the stereo master.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<HardwareOutput>,
+    /// Clips of the Clip List that were never on a track.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loose: Vec<Clip>,
 }
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
@@ -351,6 +363,7 @@ impl Session {
             bar_offset: 0,
             container: Default::default(),
             outputs: vec![],
+            loose: vec![],
         })
     }
     pub fn load(path: &Path) -> Result<Self> {
@@ -1187,6 +1200,7 @@ impl Player {
     /// Offline rendering of at most one tile, past the session end if needed.
     fn step(&mut self, out: &mut [Frame]) {
         out.fill([0.; 2]);
+        self.clear_outputs(out.len());
         self.aim();
         self.render_span(out, 0, &[], 0);
     }
@@ -1615,29 +1629,39 @@ impl Player {
         self.blocks_in(0..end, consume)
     }
     fn blocks_in(
-        mut self,
+        self,
         range: std::ops::Range<u64>,
         mut consume: impl FnMut(u64, &[Frame]) -> Result<()>,
+    ) -> Result<()> {
+        self.blocks_beside(range, |_| Ok(()), |at, frames, _| consume(at, frames))
+    }
+    /// The same, with the player for what it has in its outputs. What has to be
+    /// played ahead of the range is passed by.
+    fn blocks_beside(
+        mut self,
+        range: std::ops::Range<u64>,
+        mut pass: impl FnMut(u64) -> Result<()>,
+        mut consume: impl FnMut(u64, &[Frame], &Self) -> Result<()>,
     ) -> Result<()> {
         (self.monitor, self.keys) = (None, None);
         self.repeat = None;
         if self.processed() {
             // Tails and envelopes depend on everything before the range, and
             // the output trails the timeline by the plug-in latency.
-            self.seek(0);
             let late = self.latency() as u64;
+            let moved = |at: u64| at.checked_add(late).ok_or("this lies too far out");
+            let (start, end) = (moved(range.start)?, moved(range.end)?);
+            self.seek(0);
             let mut buf = [[0.; 2]; routing::TILE];
             let mut at = 0;
-            while at < range.end + late {
-                let from = if at < range.start + late {
-                    range.start + late
-                } else {
-                    range.end + late
-                };
+            while at < end {
+                let from = if at < start { start } else { end };
                 let len = (from - at).min(buf.len() as u64) as usize;
                 self.step(&mut buf[..len]);
-                if at >= range.start + late {
-                    consume(at - late, &buf[..len])?;
+                if at >= start {
+                    consume(at - late, &buf[..len], &self)?;
+                } else {
+                    pass(at.saturating_sub(late))?;
                 }
                 at += len as u64;
             }
@@ -1650,7 +1674,7 @@ impl Player {
             let start = self.pos;
             let len = (range.end - start).min(buf.len() as u64) as usize;
             self.render(&mut buf[..len]);
-            consume(start, &buf[..(self.pos - start) as usize])?;
+            consume(start, &buf[..(self.pos - start) as usize], &self)?;
         }
         Ok(())
     }
