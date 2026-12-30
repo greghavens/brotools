@@ -1090,6 +1090,8 @@ pub(super) fn save(
         local: local_audio(folder)?,
         times: disk.map_or(Ok(Default::default()), recordings::times)?,
         most,
+        held: gain::held(&doc, &before.lanes, &before.session),
+        known: Default::default(),
     };
     type Written = (Vec<u8>, Session, Vec<save::Lost>, Option<save::Stuck>);
     let write = |now: &Session, order: &Order| -> Result<Written> {
@@ -1104,11 +1106,14 @@ pub(super) fn save(
         )?;
         let mut reopened = again(&bytes)?;
         unnamed(&mut refused, &reopened);
-        save::settle(&mut reopened, now, &before.session, &refused);
+        save::settle(&mut reopened, now, &before.session, &refused, &shelf.held);
         Ok((bytes, reopened, refused, stuck))
     };
     let (mut bytes, mut parted, mut refused, mut why) = write(now, &Order::of(now))?;
-    let mut lost = save::with_refused(save::unwritten(now, &parted, &before.session), &refused);
+    let mut lost = save::with_refused(
+        save::unwritten(now, &parted, &before.session, &shelf.held),
+        &refused,
+    );
     let mut undone = vec![];
     let held;
     let last = match last {
@@ -1142,8 +1147,14 @@ pub(super) fn save(
             .filter(|l| l.file.is_some() && !refused.contains(l));
         refused.extend(files.cloned().collect::<Vec<_>>());
         unnamed(&mut refused, &parted);
-        lost = save::with_refused(save::unwritten(now, &parted, &before.session), &refused);
-        undone = save::with_refused(save::unwritten(last, &parted, &before.session), &again);
+        lost = save::with_refused(
+            save::unwritten(now, &parted, &before.session, &shelf.held),
+            &refused,
+        );
+        undone = save::with_refused(
+            save::unwritten(last, &parted, &before.session, &shelf.held),
+            &again,
+        );
         // Not even the last order can be written any more. The tracks that are
         // left need not show that.
         if stuck.is_some() && undone.contains(&order) && !lost.contains(&order) {
