@@ -1003,7 +1003,7 @@ fn notes_that_could_not_be_pasted_are_not_cut() -> Result<()> {
 }
 #[test]
 fn the_toolbar_turns_input_quantize_and_opens_its_page() -> Result<()> {
-    use egui::{Event, PointerButton, pos2};
+    use egui::{Event, PointerButton};
     for wide in [1_920., 1_200., 960.] {
         let mut w = window()?;
         let bar = &w.studio.toolbars.edit;
