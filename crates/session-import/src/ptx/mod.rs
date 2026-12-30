@@ -169,7 +169,7 @@ fn describe(v: &Value) -> String {
             "{}: left and right edits differ, so the tracks are not linked",
             text("unlinked_stereo")
         )
-    } else if let Some(line) = describe_mixer(v) {
+    } else if let Some(line) = describe_mixer(v).or_else(|| gain::describe(v)) {
         line
     } else if v.get("letter_case").is_some() {
         format!("{} was used for {}", text("letter_case"), text("requested"))
@@ -1443,6 +1443,8 @@ fn assemble(doc: &Document, folder: &Path, chosen: bool, place: Place) -> Result
     if !unlisted.is_empty() {
         warnings.push(json!({"playlists_without_tracks":unlisted}));
     }
+    let unheard = gain::unheard(doc, &origins);
+    unheard.into_iter().for_each(|w| warnings.push(w));
     let mut score = Vec::new();
     for (i, list) in doc.midi_playlists.iter().enumerate() {
         let mut track = midi(list, doc, i == doc.conductor, &mut warnings, &mut budget)?;
