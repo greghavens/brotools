@@ -700,6 +700,38 @@ fn saved(state: &str, id: &str) -> Option<f64> {
         i32::from_be_bytes(state.get(at..at + 4)?.try_into().unwrap()).into()
     })
 }
+/// The sound that a saved description names, for the clear ones among them.
+fn described(state: &str) -> Option<f64> {
+    let byte = |n: usize| u8::from_str_radix(&state[n..n + 2], 16).unwrap();
+    let state = (0..state.len()).step_by(2).map(byte).collect::<Vec<_>>();
+    let after = |what: &[u8], end: u8| {
+        let at = state.windows(what.len()).position(|w| w == what)? + what.len();
+        let text = state[at..].iter().take_while(|b| **b != end);
+        Some(text.map(|b| char::from(*b)).collect::<String>())
+    };
+    // The second code of these two is that of the chunk, 36 bytes ahead of its data.
+    let own = [&b"WSL1Wzoo"[..], b"monoWzoo"];
+    let own = own
+        .into_iter()
+        .find_map(|code| state.windows(8).position(|w| w == code));
+    let text = match own {
+        Some(at) => {
+            let text = &state[at + 8 + 32 + 626..];
+            let text = text.iter().take_while(|b| **b != 0 && **b != b'.');
+            text.map(|b| char::from(*b)).collect::<String>()
+        }
+        None => after(b"\"blob\":\"", b'"')?.replace("_part1.blob", ""),
+    };
+    let sounds = [
+        ("Piano", 6.),
+        ("Bass", 4.),
+        ("Vibraphone", 7.),
+        ("Dulcimer", 5.),
+        ("Pluck", 5.),
+        ("Pad", 0.),
+    ];
+    sounds.iter().find(|s| text.ends_with(s.0)).map(|s| s.1)
+}
 /// The processor that plays, and the settings that change its character.
 fn native(insert: &Value, wired: bool) {
     let identity = &insert["compatibility"];
@@ -721,6 +753,12 @@ fn native(insert: &Value, wired: bool) {
         _ => {}
     }
     let state = insert["original_state"].as_str().unwrap_or_default();
+    if plugin == "layers"
+        && let Some(sound) = described(state)
+    {
+        println!("sound {sound} as described for {product}");
+        assert_eq!(set("a_sound").unwrap_or(0.), sound, "sound of {product}");
+    }
     // Controls that mean the same on both sides, up to their unit.
     let same: &[(&str, &str, f64)] = match (plugin, maker, product) {
         ("bus", "Digi", "mpct") => &[
