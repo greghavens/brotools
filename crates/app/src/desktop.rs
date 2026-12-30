@@ -93,6 +93,15 @@ const PALETTE: [C; 6] = [
     C::from_rgb(155, 217, 248),
 ];
 
+/// The look and the key rules of every window.
+fn prepare(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+    style.visuals = egui::Visuals::dark();
+    skin::dress(&mut style);
+    ctx.set_style(style);
+    tools::menus_first(ctx);
+    window::space_once(ctx);
+}
 pub fn launch(path: Option<PathBuf>) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -105,11 +114,7 @@ pub fn launch(path: Option<PathBuf>) -> Result<()> {
         "Bro Tools",
         options,
         Box::new(move |cc| {
-            let mut style = (*cc.egui_ctx.style()).clone();
-            style.visuals = egui::Visuals::dark();
-            skin::dress(&mut style);
-            cc.egui_ctx.set_style(style);
-            tools::menus_first(&cc.egui_ctx);
+            prepare(&cc.egui_ctx);
             let mut studio = Studio::default();
             studio.surfaces.load(&cc.egui_ctx);
             let surfaces = &studio.surfaces;
@@ -1885,7 +1890,7 @@ impl Studio {
                 use egui::Key;
                 let with = |key| window::struck(i, key).filter(|m| m.command);
                 let without = |key| window::struck(i, key).filter(|m| !m.command);
-                if window::space(i) {
+                if i.key_pressed(Key::Space) {
                     Some(Action::Play)
                 } else if i.key_pressed(Key::Home) {
                     Some(Action::Stop)
@@ -3161,8 +3166,10 @@ impl eframe::App for Studio {
             let (position, pass_number) = take.pass_position();
             self.cursor = position;
             self.peak = (self.peak * 0.91).max(take.peak());
-            let mut stop =
-                closing || take.failed() || take.reached_out() || ctx.input(window::space);
+            let mut stop = closing
+                || take.failed()
+                || take.reached_out()
+                || ctx.input(|i| i.key_pressed(egui::Key::Space));
             egui::CentralPanel::default().show(ctx, |ui| {
                 ui.add_space(ui.available_height() * 0.28);
                 ui.vertical_centered(|ui| {
@@ -3228,7 +3235,7 @@ impl eframe::App for Studio {
         if !self.confirm_close
             && (self.inspector.is_some() || self.gain_editor.is_some())
             && !ctx.wants_keyboard_input()
-            && ctx.input(window::space)
+            && ctx.input(|i| i.key_pressed(egui::Key::Space))
         {
             self.action(Action::Play);
         }
