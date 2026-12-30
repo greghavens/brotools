@@ -388,6 +388,13 @@ mod tests {
             let marks = doc.tracks[t].clips.iter().filter_map(Clip::sync_point);
             assert_eq!(marks.collect::<Vec<_>>(), [20, 60, 170]);
         }
+        // A clip that begins between the cut and the beat has the beat in it.
+        let mut doc = before.clone();
+        doc.tracks[3].clips = vec![clip(0, 55), clip(55, 145)];
+        doc.separate_beats(&BTreeSet::from([3]), &cuts).unwrap();
+        let marks = doc.tracks[3].clips.iter().filter_map(Clip::sync_point);
+        assert_eq!(marks.collect::<Vec<_>>(), [20, 60, 170]);
+        assert!(doc.tracks[3].clips.iter().any(|c| c.start == 55));
         // Clips of a group are cut, and keep having no sync point.
         let mut doc = before.clone();
         doc.group_clips(&BTreeSet::from([3]), 0..200, None).unwrap();
