@@ -19,14 +19,19 @@ fn doc() -> Session {
 }
 struct Room {
     keys: KeyTake,
+    quantize: Option<Quantize>,
     /// Where the take is heard to begin.
     zero: Instant,
 }
 impl Room {
     fn new() -> Self {
         let zero = Instant::now() + Duration::from_secs(10);
-        let keys = KeyTake::default();
-        Self { keys, zero }
+        let (keys, quantize) = (KeyTake::default(), None);
+        Self {
+            keys,
+            quantize,
+            zero,
+        }
     }
     fn at(&self, ms: i64) -> Instant {
         let far = Duration::from_millis(ms.unsigned_abs());
@@ -46,13 +51,17 @@ impl Room {
             range: 0..96_000,
         };
         let lanes = tracks.iter().map(|&i| (i, vec![pass.clone()])).collect();
-        let (zero, how) = (self.zero, self.keys.how(false));
+        let zero = self.zero;
         let clock = move |at: Instant| match at.checked_duration_since(zero) {
             Some(past) => past.as_millis() as i64 * 48,
             None => -((zero - at).as_millis() as i64) * 48,
         };
-        let first = first.map(|ms| self.at(ms));
-        self.keys.write(doc, &lanes, how, first, clock).unwrap()
+        let way = Way {
+            over: self.keys.how(false),
+            first: first.map(|ms| self.at(ms)),
+            quantize: self.quantize.map(|to| Ok((to, 1))),
+        };
+        self.keys.write(doc, &lanes, &way, clock).unwrap()
     }
 }
 /// Start and length in frames, and the key.
@@ -154,6 +163,63 @@ fn merge_keeps_what_is_there_but_not_in_loop_record() {
     room.keys.release = Merge::UntilNext;
     assert_eq!(room.keys.how(true), Overdub::Replace);
     assert_eq!(room.keys.how(false), Overdub::Merge(Merge::UntilNext));
+}
+
+#[test]
+fn input_quantize_moves_what_is_played_on_every_track() {
+    use brotools_engine::{Lines, Performed, Shape};
+    let (mut room, mut doc) = (Room::new(), doc());
+    // Sixteenths are 125 ms.
+    let lines = Lines {
+        note: 16,
+        kind: Shape::Straight,
+        tuplet: None,
+        offset: 0,
+        swing: 0,
+    };
+    let to = Quantize {
+        starts: true,
+        ends: false,
+        keep: true,
+        lines,
+        include: None,
+        exclude: None,
+        strength: 100,
+        random: 0,
+    };
+    let play = |room: &mut Room| {
+        room.keys.begin();
+        for (port, ms) in [("Left", 110), ("Right", 270)] {
+            room.play(port, ms, &[0x90, 60, 9]);
+            room.play(port, ms + 100, &[0x80, 60, 0]);
+        }
+    };
+    room.quantize = Some(to);
+    play(&mut room);
+    let told = room.write(&mut doc, &[0, 1], None);
+    assert_eq!((told.written.notes, &told.unmoved), (2, &vec![]));
+    assert_eq!(notes(&doc, 0), [(6_000, 4_800, 60)]);
+    assert_eq!(notes(&doc, 1), [(12_000, 4_800, 60)]);
+    // As it was played.
+    let all = doc.notes_in(&[0].into(), 0..96_000).unwrap();
+    let timing = Performed {
+        timing: true,
+        duration: true,
+        velocity: false,
+        pitch: false,
+    };
+    doc.restore_notes(&all, timing).unwrap();
+    assert_eq!(notes(&doc, 0), [(5_300, 4_800, 60)]);
+    // A take is kept, also with settings that cannot work.
+    room.quantize = Some(Quantize {
+        strength: 200,
+        ..to
+    });
+    play(&mut room);
+    let told = room.write(&mut doc, &[0, 1], None);
+    assert_eq!((told.lost.len(), told.unmoved.len()), (0, 2));
+    assert!(told.unmoved[1].starts_with("Right: "), "{told:?}");
+    assert_eq!(notes(&doc, 1), [(12_950, 4_800, 60)]);
 }
 
 #[test]
