@@ -121,27 +121,53 @@ impl Recorded {
         // What went before tells whether a sound begins here or goes on.
         let lead = from.saturating_sub(rate as usize / 10);
         let part = &self.audio[lead..to.max(lead)];
-        let mut all = find(part, self.side, rate, how, stop);
-        all.iter_mut().for_each(|t| t.at += lead as u64);
-        all.retain(|t| t.at + u64::from(rate) / 100 >= range.start);
-        if all.first().is_some_and(|t| t.at < range.start) {
-            let mut filter = Filter::new(how, rate);
-            let mut left = 0_f32;
-            let end = (from - lead + rate as usize / 100).min(part.len());
-            for (n, frame) in part[..end].iter().enumerate() {
-                let frame = filter.as_mut().map_or(*frame, |f| f.pass(*frame));
-                if n >= from - lead {
-                    let own = self.side.map_or(0..2, |n| n..n + 1);
-                    left = frame[own].iter().fold(left, |most, x| most.max(x.abs()));
+        let (begin, near) = (from - lead, u64::from(rate) / APART);
+        let hop = (rate / STEPS).max(2) as usize;
+        // What is heard first, and what went before it.
+        let mut filter = Filter::new(how, rate);
+        let start = part[..(begin + 16 * hop).min(part.len())].iter();
+        let start = start.map(|f| filter.as_mut().map_or(*f, |filter| filter.pass(*f)));
+        let start = start.collect::<Vec<_>>();
+        let level = |part: Range<usize>| {
+            let own = |f: &Frame| self.side.map_or(f[0].abs().max(f[1].abs()), |s| f[s].abs());
+            let end = part.end.min(start.len());
+            start[part.start.min(end)..end]
+                .iter()
+                .map(own)
+                .fold(0_f32, f32::max)
+        };
+        let hidden = find(&part[..start.len()], self.side, rate, how, stop);
+        let hidden = hidden.into_iter().rfind(|t| t.at < begin as u64);
+        let rings = |t: &Transient| {
+            level(begin..begin + hop) * 8. >= level(t.at as usize..begin) && begin < part.len()
+        };
+        let fresh = |t: &Transient| begin - t.at as usize <= rate as usize / 100;
+        let mut all = Vec::new();
+        let rest = match hidden {
+            // It begins right before, and can still be heard.
+            Some(t) if rings(&t) && fresh(&t) => {
+                all.push(Transient {
+                    at: begin as u64,
+                    strength: level(begin..begin + 16 * hop).min(1.),
+                });
+                find(part, self.side, rate, how, stop)
+            }
+            // It is over. What comes next is not measured against it, but
+            // against what is heard first, there and back again.
+            Some(t) if begin < part.len() && !rings(&t) => {
+                let mut part = part.to_vec();
+                let own = hop.min(part.len() - begin);
+                for n in 1..=begin {
+                    let to = (n - 1) % (2 * own);
+                    part[begin - n] = part[begin + to.min(2 * own - 1 - to)];
                 }
+                find(&part, self.side, rate, how, stop)
             }
-            // What is left of a sound that has died away is no beat.
-            all.retain(|t| t.at >= range.start || left >= t.strength / 4.);
-            for t in all.iter_mut().filter(|t| t.at < range.start) {
-                (t.at, t.strength) = (range.start, t.strength.min(left));
-            }
-        }
-        all.dedup_by_key(|t| t.at);
+            _ => find(part, self.side, rate, how, stop),
+        };
+        let first = all.first().map_or(begin as u64, |t| t.at + near + 1);
+        all.extend(rest.into_iter().filter(|t| t.at >= first));
+        all.iter_mut().for_each(|t| t.at += lead as u64);
         all
     }
 }
@@ -634,6 +660,41 @@ mod tests {
             let none = own.transients_in(&(0..48_000), RATE, how, &stop);
             assert!(none.is_empty());
             assert!(measure(&own.audio, None, 48, None, &stop).is_empty());
+        }
+    }
+    #[test]
+    fn a_hit_after_a_hidden_one_is_found_where_it_is() {
+        // 5 ms ahead of what can be heard, and 8 ms after its start. Also one
+        // that would come within 20 ms of a hidden hit further back.
+        for (hidden, next) in [(240, 384), (720, 100)] {
+            let mut audio = vec![[0.; 2]; RATE as usize];
+            let from = 20_000;
+            audio[from - hidden] = [0.8; 2];
+            hit(&mut audio, from + next, 0.5, None, 0.002);
+            let own = Recorded {
+                audio: Arc::new(audio),
+                side: None,
+            };
+            let range = from as u64..48_000;
+            let found = own.transients_in(&range, RATE, Emphasis::Full, &GO_ON);
+            same(
+                &found.iter().map(|t| t.at).collect::<Vec<_>>(),
+                &[from + next],
+            );
+        }
+        // A low note that began there and goes on is a beat of the part.
+        let mut audio = vec![[0.; 2]; RATE as usize];
+        for (n, frame) in audio[19_800..].iter_mut().enumerate() {
+            let time = n as f32 / RATE as f32;
+            *frame = [(time * 50. * std::f32::consts::TAU).sin() * (-time * 8.).exp(); 2];
+        }
+        let own = Recorded {
+            audio: Arc::new(audio),
+            side: None,
+        };
+        for how in [Emphasis::Full, Emphasis::Low] {
+            let found = own.transients_in(&(20_000..48_000), RATE, how, &GO_ON);
+            assert_eq!((found.len(), found[0].at), (1, 20_000), "{how:?}");
         }
     }
     #[test]
