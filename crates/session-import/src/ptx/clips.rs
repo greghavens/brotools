@@ -4,6 +4,7 @@
 use super::{
     Clock, Placed, TOUCH,
     document::{AudioClip, Document, Fade, FadeKind, Position},
+    gain,
     recordings::{Added, New},
     save::{Tracks, find},
     tree::{self, Node, Part},
@@ -77,17 +78,19 @@ struct Event {
     row: Row,
 }
 
-type Span = (usize, u32, u64, u64);
+type Record = (usize, u32, u64, u64);
 
 /// Records added so far, behind those the session came with.
 pub(super) struct Book<'a> {
     doc: &'a Document,
+    /// Recordings whose clips stay as they are.
+    held: &'a BTreeSet<PathBuf>,
     clips: Vec<Node>,
     /// Media, channel, offset and length of every clip record.
-    spans: Vec<Span>,
+    spans: Vec<Record>,
     /// The added record for a span. Copies that were cut alike share one.
-    known: HashMap<Span, usize>,
-    /// The first clip record of every recording and channel.
+    known: HashMap<Record, usize>,
+    /// A clip record of every recording and channel.
     first: BTreeMap<(usize, u32), usize>,
     names: BTreeSet<String>,
     /// How far the numbering of each name got.
@@ -103,14 +106,31 @@ pub(super) struct Book<'a> {
 /// The numbers, identities and frames of a new row take less than this.
 const FIELDS: usize = 256;
 impl<'a> Book<'a> {
-    pub fn new(doc: &'a Document, clip_rows: Vec<Node>, fade_rows: usize, room: usize) -> Self {
+    pub fn new(
+        doc: &'a Document,
+        held: &'a BTreeSet<PathBuf>,
+        clip_rows: Vec<Node>,
+        fade_rows: usize,
+        room: usize,
+    ) -> Self {
+        // No part can be cut out of most stretched clips.
+        let stretched = |n: usize| {
+            let core = clip_rows.get(n).and_then(|r| r.of(0x2628).next());
+            core.is_some_and(|c| c.of(0x2636).next().is_some())
+        };
         let mut first = BTreeMap::new();
         for (n, c) in doc.clips.iter().enumerate() {
-            first.entry((c.media, c.channel)).or_insert(n);
+            if !doc.raised(n) {
+                let found = first.entry((c.media, c.channel)).or_insert(n);
+                if stretched(*found) && !stretched(n) {
+                    *found = n;
+                }
+            }
         }
         let span = |c: &AudioClip| (c.media, c.channel, c.offset, c.frames);
         Self {
             doc,
+            held,
             clips: vec![],
             spans: doc.clips.iter().map(span).collect(),
             known: HashMap::new(),
@@ -260,12 +280,18 @@ pub(super) fn cut(
     let mut rest = head.get(at..)?.to_vec();
     // Newer sessions end the clip with a second identity. The numbers ahead of
     // the rest can look like one.
-    let end = match &mut *core.parts {
-        [_] => Some(&mut rest),
-        [_, .., Part::Bytes(end)] => Some(end),
-        _ => None,
+    let (end, ahead) = match &mut *core.parts {
+        [_] => (
+            Some(&mut rest),
+            4 + usize::from((widths[4] >> 4) + (widths[4] & 15)),
+        ),
+        [_, .., Part::Bytes(end)] => (Some(end), 0),
+        _ => (None, 0),
     };
+    // Older ones have none, and their last bytes say which gain the clip has.
+    let old = |e: &Vec<u8>| gain::PLAIN.iter().any(|n| n + ahead == e.len());
     if let Some(id) = end
+        .filter(|e| !old(e))
         .and_then(|e| e.last_chunk_mut::<16>())
         .filter(|id| random(id))
     {
@@ -341,6 +367,49 @@ fn conform(node: &mut Node, old: (u64, u64), new: (u64, u64)) -> Option<()> {
 
 /// Start and number of the clips that show the same part of a recording.
 type Alike<'a> = HashMap<(&'a Path, u64, u64), Vec<(u64, usize)>>;
+/// The parts of each recording that clips show, by where they start in it.
+type Spans<'a> = HashMap<&'a Path, Parts>;
+struct Span {
+    from: u64,
+    end: u64,
+    /// The last end up to here.
+    reach: u64,
+}
+#[derive(Default)]
+struct Parts {
+    all: Vec<Span>,
+    /// A tree over them, with the last end below each node. The first is unused.
+    tops: Vec<u64>,
+}
+impl Parts {
+    fn sort(&mut self) {
+        self.all.sort_unstable_by_key(|s| (s.from, s.end));
+        let size = self.all.len().next_power_of_two();
+        self.tops = vec![0; 2 * size];
+        let mut reach = 0;
+        for (n, span) in self.all.iter_mut().enumerate() {
+            reach = span.end.max(reach);
+            (span.reach, self.tops[size + n]) = (reach, span.end);
+        }
+        for n in (1..size).rev() {
+            self.tops[n] = self.tops[2 * n].max(self.tops[2 * n + 1]);
+        }
+    }
+    /// Shows those of the first `count` that end at `end` or later, and passes
+    /// over the others together.
+    fn reaching(&self, node: usize, count: usize, end: u64, look: &mut dyn FnMut(&Span)) {
+        let size = self.tops.len() / 2;
+        let first = node * (size >> node.ilog2()) - size;
+        if first >= count || self.tops[node] < end {
+            return;
+        }
+        if node >= size {
+            return look(&self.all[first]);
+        }
+        self.reaching(2 * node, count, end, look);
+        self.reaching(2 * node + 1, count, end, look);
+    }
+}
 /// Recordings by path, with what is known to be in them.
 type Media<'a> = BTreeMap<&'a Path, (usize, Option<&'a str>)>;
 
@@ -413,27 +482,51 @@ impl Lane<'_> {
                     || held.kind != FadeKind::In && near(&ends, at))
         })
     }
-    /// The clip a new one was most likely cut from. Clips that show the same
-    /// part are looked up, as moving a whole playlist asks for all of them.
-    fn parent(&self, clip: &Clip, alike: &Alike) -> Option<usize> {
-        let part = (clip.media.as_path(), clip.offset, clip.frames);
-        if let Some(places) = alike.get(&part) {
+    /// The clip a new one was most likely cut from: one that shows the same part,
+    /// or else the most of it. Of those, it is the closest.
+    fn parent(&self, clip: &Clip, alike: &Alike, spans: &Spans) -> Option<usize> {
+        let path = clip.media.as_path();
+        let closest = |from, end| {
+            let places = alike.get(&(path, from, end))?;
             let next = places.partition_point(|p| p.0 < clip.start);
             let near = &places[next.saturating_sub(1)..(next + 1).min(places.len())];
-            return near
-                .iter()
-                .min_by_key(|p| p.0.abs_diff(clip.start))
-                .map(|p| p.1);
-        }
-        let same = |c: &(usize, &Clip)| c.1.media == clip.media;
-        let shared = |c: &Clip| {
-            let end = (c.offset + c.frames).min(clip.offset + clip.frames);
-            end.saturating_sub(c.offset.max(clip.offset))
+            let near = near.iter().map(|p| (p.0.abs_diff(clip.start), p.1));
+            near.min()
         };
-        let near = |c: &Clip| std::cmp::Reverse(c.start.abs_diff(clip.start));
-        let clips = self.before.iter().enumerate();
-        let best = clips.filter(same).max_by_key(|c| (shared(c.1), near(c.1)));
-        best.map(|c| c.0)
+        let (from, to) = (clip.offset, clip.offset + clip.frames);
+        if let Some((_, same)) = closest(from, to) {
+            return Some(same);
+        }
+        let parts = spans.get(path)?;
+        let count = parts.all.partition_point(|s| s.from <= from);
+        let (ahead, behind) = parts.all.split_at(count);
+        let mut most = 0;
+        let mut best = None;
+        let mut look = |span: &Span| {
+            let shared = span.end.min(to).saturating_sub(span.from.max(from));
+            if shared < most {
+                return most;
+            }
+            let found = closest(span.from, span.end);
+            if shared > most || found < best {
+                (most, best) = (shared, found);
+            }
+            most
+        };
+        // Of those ahead, the ones that end last have the most, or all that end
+        // behind the clip.
+        let last = ahead.last().map_or(0, |s| s.reach.min(to));
+        if last > from {
+            parts.reaching(1, count, last, &mut |s| {
+                look(s);
+            });
+        }
+        for span in behind {
+            if to.saturating_sub(span.from) < look(span) {
+                break;
+            }
+        }
+        best.map(|b| b.1)
     }
 
     /// The events of the changed playlist, in order.
@@ -455,14 +548,29 @@ impl Lane<'_> {
             return None;
         }
         let kept = self.kept()?;
-        let mut alike = Alike::new();
+        let (mut alike, mut spans) = (Alike::new(), Spans::new());
         for (n, c) in self.before.iter().enumerate() {
-            let part = (c.media.as_path(), c.offset, c.frames);
+            let part = (c.media.as_path(), c.offset, c.offset + c.frames);
             alike.entry(part).or_default().push((c.start, n));
         }
+        for &(path, from, end) in alike.keys() {
+            spans.entry(path).or_default().all.push(Span {
+                from,
+                end,
+                reach: 0,
+            });
+        }
+        spans.values_mut().for_each(Parts::sort);
         alike.values_mut().for_each(|p| p.sort_unstable());
         let list = &book.doc.playlists[self.placed.list];
         let stays = kept.iter().flatten().copied().collect::<BTreeSet<_>>();
+        let gone = self.before.iter().zip(&kept);
+        let gone = gone.filter(|c| c.1.is_none()).map(|c| c.0);
+        let new = self.now.iter().enumerate();
+        let new = new.filter(|c| !stays.contains(&c.0)).map(|c| c.1);
+        if gone.chain(new).any(|c| book.held.contains(&c.media)) {
+            return None;
+        }
         let mut dropped = BTreeSet::new();
         for (clip, _) in kept.iter().enumerate().filter(|k| k.1.is_none()) {
             dropped.insert(self.placed.events[clip]);
@@ -530,7 +638,7 @@ impl Lane<'_> {
         }
         for &n in order.iter().filter(|&&n| fresh(n)) {
             let clip = Heard::of(&self.now[n])?;
-            let parent = self.parent(&self.now[n], &alike);
+            let parent = self.parent(&self.now[n], &alike, &spans);
             let look = parent.map(|p| self.placed.events[p]);
             let base = match look {
                 Some(event) => list.events[event].index,
@@ -624,7 +732,13 @@ pub(super) type Unit = std::result::Result<(u32, u32), usize>;
 /// The lanes that are different from what the session has.
 pub(super) struct Changes<'a>(BTreeMap<Unit, Vec<Lane<'a>>>);
 impl<'a> Changes<'a> {
-    pub fn between(lanes: &'a [Placed], before: &'a Session, now: &Tracks<'a>) -> Self {
+    /// `locked` has the origins of tracks that keep their clips.
+    pub fn between(
+        lanes: &'a [Placed],
+        before: &'a Session,
+        now: &Tracks<'a>,
+        locked: &BTreeSet<u64>,
+    ) -> Self {
         let mut users = BTreeMap::<_, usize>::new();
         for placed in lanes {
             *users.entry(placed.list).or_default() += 1;
@@ -639,7 +753,8 @@ impl<'a> Changes<'a> {
             let unit = pair.map_or(Err(n), |t| Ok((t.group, t.lane)));
             // An edit to one track would show on every track that shares the
             // list, and a side that is gone or there twice has no list of its own.
-            let new = now.get(placed.origin).filter(|_| users[&placed.list] == 1);
+            let free = users[&placed.list] == 1 && !locked.contains(&placed.origin);
+            let new = now.get(placed.origin).filter(|_| free);
             let Some(new) = new else {
                 barred.insert(unit);
                 continue;
@@ -697,7 +812,7 @@ pub(super) fn relay(
     clock: &Clock,
     changes: &Changes,
     units: &[Unit],
-    added: &Added,
+    (added, held): (&Added, &BTreeSet<PathBuf>),
 ) -> Result<Written> {
     let mut out = Written {
         unused: added.keys().cloned().collect(),
@@ -736,7 +851,7 @@ pub(super) fn relay(
     }
     let fadeable = tree.tables.iter().any(|t| t.kind == 0x2630);
     let room = tree.room().unwrap_or(0);
-    let mut book = Book::new(doc, clip_rows, fade_rows, room);
+    let mut book = Book::new(doc, held, clip_rows, fade_rows, room);
     let ticks = |list: usize| {
         let events = &doc.playlists[list].events;
         events.first().map(|e| matches!(e.at, Position::Ticks(_)))

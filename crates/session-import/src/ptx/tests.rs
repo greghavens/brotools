@@ -9,6 +9,7 @@ use brotools_engine::Session;
 use std::{fs, path::Path};
 
 pub(super) mod check;
+mod gain;
 mod index;
 mod links;
 mod mixer;
@@ -402,6 +403,7 @@ fn listed_sessions_match_a_separate_reading() {
         drop(dir);
         assert!(rewritten(&raw) == raw, "{song} changed");
         index::is_rebuilt(&raw);
+        gain::is_read(&raw);
         stale::is_told_only_if_it_is_there(&raw);
         stereo_tracks_join(Path::new(song), Path::new(audio), &raw);
         faders_survive_saving(Path::new(song), Path::new(audio), &raw);
