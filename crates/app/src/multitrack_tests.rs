@@ -884,6 +884,34 @@ fn a_cancelled_take_is_deleted_even_when_the_driver_returns_late() -> Result<()>
 }
 
 #[test]
+fn a_take_told_to_be_kept_stays_when_the_driver_returns_late() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (_, player) = backing(dir.path(), 48000, 96_000)?;
+    let mut rig = Rig::new(2, 48000, 480);
+    let armed = arm(dir.path(), &[Inputs::Mono(0)]);
+    let (take, mut capture, mut renderer) =
+        rolled(&armed, &rig, player, 48_000, None, [24_000, 0], false)?;
+    for _ in 0..10 {
+        rig.step(&mut capture, Some(&mut renderer));
+    }
+    // Stopped in the pre-roll, and the driver does not come back.
+    let shared = take.shared.clone();
+    shared.busy.store(true, SeqCst);
+    take.leave();
+    take.lapse();
+    assert!(take.early());
+    let spool = take.spools[0].clone();
+    let done = take.finish();
+    assert!(done.takes.is_empty() && done.lapsed.is_none());
+    assert!(done.errors[0].1.contains(&*spool.to_string_lossy()));
+    shared.busy.store(false, SeqCst);
+    drop((capture, renderer));
+    await_that(|| Arc::strong_count(&shared) == 1);
+    assert!(spool.is_file());
+    Ok(())
+}
+
+#[test]
 fn a_file_that_cannot_be_written_spares_the_others() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let armed = arm(dir.path(), &[Inputs::Mono(0), Inputs::Mono(1)]);
