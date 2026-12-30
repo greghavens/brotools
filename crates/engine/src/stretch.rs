@@ -269,15 +269,39 @@ impl Automation {
         }
         self.frames += new.frames;
     }
-    /// Whether it is for sends or plug-ins too that this track does not have.
-    pub fn misses(&self, track: &Track) -> bool {
-        self.sends.iter().any(|(bus, nth, ..)| {
-            let own = track.routing.sends.iter().filter(|s| s.bus == *bus);
-            own.count() <= *nth
-        }) || self.plugins.iter().any(|(plugin, nth, ..)| {
-            let own = track.inserts.iter().filter(|i| i.plugin == *plugin);
-            own.count() <= *nth
-        })
+    /// What of it cannot go to this track.
+    pub fn missing(&self, track: &Track) -> Missing {
+        Missing {
+            sends: self.sends.iter().any(|(bus, nth, ..)| {
+                let own = track.routing.sends.iter().filter(|s| s.bus == *bus);
+                own.count() <= *nth
+            }),
+            plugins: self.plugins.iter().any(|k| track.slot_for(k).is_none()),
+        }
+    }
+}
+/// What a track has no place for, as it does not have it or it is frozen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Missing {
+    pub sends: bool,
+    pub plugins: bool,
+}
+impl std::ops::BitOr for Missing {
+    type Output = Self;
+    fn bitor(self, other: Self) -> Self {
+        Self {
+            sends: self.sends || other.sends,
+            plugins: self.plugins || other.plugins,
+        }
+    }
+}
+impl Track {
+    /// The insert that takes these points: the same one of its kind, unless the
+    /// frozen audio has it.
+    fn slot_for(&self, (plugin, nth, id, _): &Knob) -> Option<usize> {
+        let all = self.inserts.iter().enumerate();
+        let (n, insert) = all.filter(|(_, i)| i.plugin == *plugin).nth(*nth)?;
+        (!self.holds_insert(n) && insert.resting(id).is_some()).then_some(n)
     }
 }
 /// Copies of these behind their range, as often as the notes in it are repeated,
@@ -817,38 +841,22 @@ impl Session {
                     fill(&mut send.pan_points, all, pans, still(pan));
                 }
             }
-            let held = t.frozen.as_ref().map_or(0, |f| f.inserts);
-            let mut nth = BTreeMap::new();
-            for (n, insert) in t.inserts.iter_mut().enumerate() {
-                let count = nth.entry(insert.plugin.clone()).or_insert(0);
-                let place = *count;
-                *count += 1;
-                if n < held {
+            let knobs = all.iter().flat_map(|(_, new)| &new.plugins);
+            let places = knobs.filter_map(|k| Some(((t.slot_for(k)?, k.2.clone()), k)));
+            for ((n, id), knob) in places.collect::<BTreeMap<_, _>>() {
+                let insert = &mut t.inserts[n];
+                let Some(gain) = insert.resting(&id) else {
                     continue;
-                }
-                let own = |k: &&Knob| k.0 == insert.plugin && k.1 == place;
-                let ids = all
-                    .iter()
-                    .flat_map(|(_, new)| new.plugins.iter().filter(own));
-                let ids = ids.map(|k| k.2.clone()).collect::<BTreeSet<_>>();
-                for id in ids {
-                    let Some(rests) = insert.resting(&id) else {
-                        continue;
-                    };
-                    let lane = |new: &'_ Automation| {
-                        let mut own = new.plugins.iter();
-                        let own = own.find(|k| k.0 == insert.plugin && k.1 == place && k.2 == id);
-                        own.map(|k| k.3.clone()).unwrap_or_default()
-                    };
-                    let mut points = insert.moves.get(&id).cloned().unwrap_or_default();
-                    let rests = GainPoint {
-                        gain: rests,
-                        ..unity
-                    };
-                    fill(&mut points, all, lane, rests);
-                    if !points.is_empty() {
-                        insert.moves.insert(id, points);
-                    }
+                };
+                let lane = |new: &'_ Automation| {
+                    let mut own = new.plugins.iter();
+                    let own = own.find(|k| (&k.0, k.1, &k.2) == (&knob.0, knob.1, &knob.2));
+                    own.map(|k| k.3.clone()).unwrap_or_default()
+                };
+                let mut points = insert.moves.get(&id).cloned().unwrap_or_default();
+                fill(&mut points, all, lane, GainPoint { gain, ..unity });
+                if !points.is_empty() {
+                    insert.moves.insert(id, points);
                 }
             }
             Ok(())
@@ -933,9 +941,15 @@ impl Session {
         }
         let share = degree.slack();
         self.moved(tracks, |_, t| {
+            let before = t.inserts.clone();
             t.lanes(what, &mut |p| Ok(thinned(p, &range, share)), &mut |p| {
                 Ok(thinned(p, &range, share))
-            })
+            })?;
+            // Near where a switch turns, the least difference is all there is.
+            for (own, old) in t.inserts.iter_mut().zip(&before) {
+                own.keep_switches(old);
+            }
+            Ok(())
         })
     }
     /// Edit these tracks and the other sides of their pairs, all or none.
