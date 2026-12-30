@@ -576,6 +576,20 @@ fn all_lines_together_have_a_limit() {
     both[5] = list(0x1015, &[track("One", &[0]), track("Two", &[0])]);
     let lines = told(&Song::new(&both));
     assert!(lines[0].ends_with("not applied: c0"), "{lines:?}");
+    // A clip without a length is not there, so it takes nothing from others.
+    let steps = (0..2_950).map(|n| (n * 1_000, if n % 2 == 0 { 36. } else { -100. }));
+    let line = super::levels::raw(0, &steps.collect::<Vec<_>>());
+    let lists = [line.clone(), line];
+    for (frames, lost) in [(0, false), (PART.1, true)] {
+        let mut shared = all(&lists, [&[(0, (0, frames), 0)], &[(0, PART, 1)]], &[0; 2]);
+        shared[5] = list(
+            0x1015,
+            &["One", "Two", "Three"].map(|name| track(name, &[u16::from(name == "Three")])),
+        );
+        let lines = told(&Song::new(&shared));
+        let named = lines.iter().any(|l| l.ends_with("not applied: c1"));
+        assert_eq!(named, lost, "{lines:?}");
+    }
 }
 /// Many lines that start alike are told apart in no more time than others.
 #[test]
