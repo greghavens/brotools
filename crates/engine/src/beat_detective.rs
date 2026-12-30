@@ -9,7 +9,7 @@ use std::{
 /// A quarter note, as places are counted.
 const TICKS: f64 = 960.;
 /// The weakest sound that Sensitivity can reach, below the strongest.
-const DEEP: f32 = 60.;
+pub(super) const DEEP: f32 = 60.;
 
 /// What a sound falls on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -23,9 +23,9 @@ pub enum Pulse {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Passage {
     range: Range<u64>,
-    /// In ticks since the first bar.
-    from: f64,
-    to: f64,
+    /// Frames and what they stand for, in ticks since the first bar: both ends,
+    /// and what was set between them.
+    points: Vec<(u64, f64)>,
     bar: f64,
     beat: f64,
     /// The smallest part of a beat in it.
@@ -50,37 +50,69 @@ impl Passage {
         }
         let beat = TICKS * 4. / f64::from(meter.unit);
         let bar = beat * f64::from(meter.beats);
-        let place = |p: Place| {
-            if f64::from(p.tick) >= beat {
-                return Err("a beat here has fewer ticks");
-            }
-            if p.bar == 0 || !(1..=u32::from(meter.beats)).contains(&p.beat) {
-                return Err("bars and beats count from 1, up to those of the meter");
-            }
-            Ok((p.bar - 1) as f64 * bar + f64::from(p.beat - 1) * beat + f64::from(p.tick))
-        };
-        let (from, to) = (place(from)?, place(to)?);
-        if to <= from {
-            return Err("the end must be a later beat than the start".into());
-        }
         let step = TICKS * 4. / f64::from(contains) * if triplet { 2. / 3. } else { 1. };
-        Ok(Self {
+        let mut new = Self {
+            points: vec![],
             range,
-            from,
-            to,
             bar,
             beat,
             step,
-        })
+        };
+        let (from, to) = (new.tick(from)?, new.tick(to)?);
+        if to <= from {
+            return Err("the end must be a later beat than the start".into());
+        }
+        new.points = vec![(new.range.start, from), (new.range.end, to)];
+        Ok(new)
+    }
+    /// Ticks since the first bar.
+    pub(super) fn tick(&self, p: Place) -> Result<f64> {
+        if f64::from(p.tick) >= self.beat {
+            return Err("a beat here has fewer ticks".into());
+        }
+        let into = f64::from(p.beat) * self.beat;
+        if p.bar == 0 || p.beat == 0 || into > self.bar {
+            return Err("bars and beats count from 1, up to those of the meter".into());
+        }
+        Ok((p.bar - 1) as f64 * self.bar + into - self.beat + f64::from(p.tick))
+    }
+    /// The place closest to a tick.
+    pub(super) fn place(&self, tick: f64) -> Place {
+        let tick = tick.round();
+        let bar = (tick / self.bar).floor();
+        let into = tick - bar * self.bar;
+        let beat = (into / self.beat).floor();
+        Place {
+            bar: bar as u64 + 1,
+            beat: beat as u32 + 1,
+            tick: (into - beat * self.beat) as u32,
+        }
+    }
+    /// The same with frames whose ticks are known. All must come in order.
+    pub(super) fn pinned(&self, known: impl IntoIterator<Item = (u64, f64)>) -> Result<Self> {
+        let mut new = self.clone();
+        for (at, tick) in known {
+            let n = new.points.partition_point(|p| p.0 < at);
+            match new.points.get_mut(n) {
+                Some(own) if own.0 == at => own.1 = tick,
+                _ => new.points.insert(n, (at, tick)),
+            }
+        }
+        match new.points.windows(2).all(|p| p[0].1 < p[1].1) {
+            true => Ok(new),
+            false => Err("choose a place between those of the beats around it".into()),
+        }
     }
     pub fn range(&self) -> &Range<u64> {
         &self.range
     }
     /// The line that a frame falls on, in ticks, what it is, and how far off.
-    fn line(&self, at: u64) -> (f64, Pulse, f64) {
-        let part = at.saturating_sub(self.range.start) as f64;
-        let long = (self.range.end - self.range.start) as f64;
-        let place = self.from + part * (self.to - self.from) / long;
+    pub(super) fn line(&self, at: u64) -> (f64, Pulse, f64) {
+        let next = self.points.partition_point(|p| p.0 <= at);
+        let next = next.clamp(1, self.points.len() - 1);
+        let (from, to) = (self.points[next - 1], self.points[next]);
+        let part = at.saturating_sub(from.0) as f64 / (to.0 - from.0) as f64;
+        let place = from.1 + part * (to.1 - from.1);
         let bar = (place / self.bar).floor() * self.bar;
         let into = place - bar;
         // Beats count as well where the smallest part is longer than they are.
@@ -124,40 +156,15 @@ pub fn beats_of(tracks: Vec<Vec<Transient>>, rate: u32) -> Vec<Transient> {
     }
     out
 }
-/// The beats that show at a sensitivity in percent, down to this kind. None do
-/// at zero, and at 100 all of them.
-pub fn triggers(
-    all: &[Transient],
-    passage: &Passage,
-    sensitivity: u8,
-    down_to: Pulse,
-) -> Vec<(u64, Pulse)> {
-    if sensitivity == 0 {
-        return vec![];
+/// The place this many beats after another.
+pub fn beats_later(from: Place, beats: u64, meter: Meter) -> Place {
+    let whole = u64::from(from.beat.max(1) - 1) + beats;
+    let bar = u64::from(meter.beats.max(1));
+    Place {
+        bar: from.bar + whole / bar,
+        beat: (whole % bar) as u32 + 1,
+        tick: from.tick,
     }
-    let most = all.iter().fold(0_f32, |most, t| most.max(t.strength));
-    let below = DEEP * f32::from(sensitivity.min(100)) / 100.;
-    let least = match sensitivity {
-        100.. => 0.,
-        _ => most * 10f32.powf(-below / 20.),
-    };
-    let mut out = Vec::<(u64, Pulse, f64, f64)>::new();
-    for t in all.iter().filter(|t| t.strength >= least) {
-        let (line, pulse, far) = passage.line(t.at);
-        if pulse > down_to {
-            continue;
-        }
-        // A bar or a beat has one, the nearest to its line.
-        match out.last_mut() {
-            Some(last) if down_to != Pulse::SubBeat && last.2 == line => {
-                if far < last.3 {
-                    *last = (t.at, pulse, line, far);
-                }
-            }
-            _ => out.push((t.at, pulse, line, far)),
-        }
-    }
-    out.into_iter().map(|(at, pulse, ..)| (at, pulse)).collect()
 }
 /// Where to cut for beats in this range, and the beat that is the sync point of
 /// the clip behind the cut. The cut lies `pad` frames ahead of it, but never
@@ -327,28 +334,33 @@ mod tests {
         assert!(Passage::new(5..5, ends, meter, 16, false).is_err());
     }
     #[test]
-    fn sensitivity_and_resolution_choose_the_beats() {
-        use Pulse::*;
-        // Beat 2 has a flam, of which the second is nearer to it.
-        let all = [
-            sound(1_000, 1.),
-            sound(23_000, 0.5),
-            sound(24_900, 0.5),
-            sound(31_100, 0.05),
-            sound(97_000, 0.8),
-            sound(103_000, 0.0001),
-        ];
-        let of = |sensitivity, down_to| triggers(&all, &passage(16, false), sensitivity, down_to);
-        assert!(of(0, SubBeat).is_empty());
-        assert_eq!(of(1, SubBeat), [(1_000, Bar)]);
-        assert_eq!(of(100, Bar), [(1_000, Bar), (97_000, Bar)]);
-        assert_eq!(of(100, Beat), [(1_000, Bar), (24_900, Beat), (97_000, Bar)]);
-        assert_eq!(of(50, SubBeat).len(), 5);
-        assert_eq!(of(100, SubBeat).len(), 6);
-        // Raising it never takes any away.
-        let counts = (0..=100).map(|s| of(s, SubBeat).len()).collect::<Vec<_>>();
-        assert!(counts.is_sorted(), "{counts:?}");
-        assert!(triggers(&[], &passage(16, false), 100, SubBeat).is_empty());
+    fn beats_are_counted_on_from_a_place() {
+        let of = |beats, unit, bar, beat, more| {
+            let to = beats_later(place(bar, beat), more, Meter { beats, unit });
+            (to.bar, to.beat)
+        };
+        assert_eq!(of(4, 4, 1, 1, 16), (5, 1));
+        assert_eq!(of(4, 4, 2, 3, 3), (3, 2));
+        assert_eq!(of(7, 8, 1, 7, 1), (2, 1));
+        // A tick and its place are the same, in any meter.
+        let odd = Passage::new(
+            0..9,
+            [place(1, 1), place(9, 1)],
+            Meter { beats: 7, unit: 8 },
+            16,
+            false,
+        );
+        let odd = odd.unwrap();
+        for at in [
+            place(1, 1),
+            place(3, 7),
+            Place {
+                tick: 479,
+                ..place(8, 7)
+            },
+        ] {
+            assert_eq!(odd.place(odd.tick(at).unwrap()), at);
+        }
     }
     #[test]
     fn beats_of_several_tracks_are_the_first_ones() {
