@@ -18,6 +18,7 @@ use super::{
     mixer::{Id, Kind, Mixer, TAG},
     numbers::{Numbers, Of},
     save::Homes,
+    seen,
 };
 use brotools_engine::{Result, Session};
 use std::{
@@ -416,6 +417,75 @@ pub(super) fn marks_and_layouts(c: &Container, count: usize) -> Result<Vec<Liste
         false => Err(unknown()),
     }
 }
+/// Where markers have a byte for each track, right behind the number of tracks. What they
+/// mean is unknown. They are taken to belong to the track at their place, and go along
+/// with it. Every marker has to be as those of five real sessions are, down to its last
+/// byte.
+pub(super) fn marked(c: &Container, count: usize) -> Result<Vec<usize>> {
+    // Saved layouts of windows, which markers can recall by their numbers.
+    let windows = c.top(0x2550)?.map(|t| t.of(0x2551));
+    let windows = windows.into_iter().flatten().map(|b| c.read(b).u16());
+    let windows = windows.collect::<Result<BTreeSet<_>>>()?;
+    let mut out = Vec::new();
+    for path in &LISTS[..2] {
+        // The list may have none of the rows for tracks.
+        let (list, row) = (&path[..path.len() - 1], path[path.len() - 2]);
+        let mut lists = Vec::new();
+        along(&c.blocks, list, &mut lists);
+        for row in lists.iter().flat_map(|l| l.of(row)) {
+            let first = row.children.first().ok_or_else(unknown)?;
+            let end = whole(first).start;
+            let mut r = c.cursor(row.body.start..end);
+            r.skip(6)?;
+            r.text()?;
+            r.skip(66)?;
+            if r.u32()? as usize != count {
+                return Err(unknown());
+            }
+            let at = end - r.rest().len();
+            r.skip(count)?;
+            // Newer sessions have eight bytes more there.
+            let known = matches!(r.rest().len(), 55 | 63);
+            let rows = r.rest().last_chunk::<4>().copied();
+            let rows = rows.map(|n| u32::from_le_bytes(n) as usize);
+            if !known || rows != Some(count) || !marked_end(c, row, count, &windows)? {
+                return Err(unknown());
+            }
+            out.push(at);
+        }
+    }
+    Ok(out)
+}
+/// Whether a marker has a row for each track and then what real ones have: the number of
+/// a layout of windows, an identifier, and three blocks more in older sessions.
+fn marked_end(c: &Container, row: &Block, count: usize, windows: &BTreeSet<u16>) -> Result<bool> {
+    let Some((tracks, more)) = row.children.split_at_checked(count) else {
+        return Ok(false);
+    };
+    let last = tracks.last().ok_or_else(unknown)?;
+    let mut r = match more.first() {
+        Some(next) => c.between(last, next)?,
+        None => c.after(row, last),
+    };
+    let window = r.u32()?;
+    let fixed = r.take(17)? == [0; 17] && r.take(2)? == [0xff; 2];
+    r.skip(16)?;
+    let shown = window == 0 || u16::try_from(window).is_ok_and(|n| windows.contains(&n));
+    let sizes = more.iter().map(|b| (b.kind, b.body.len()));
+    let end = match sizes.collect::<Vec<_>>()[..] {
+        [] => r.rest() == [0xff; 8],
+        [(0x4826, 7), (0x4826, 7), (0x4827, 28)] => {
+            let near = more.windows(2).all(|w| w[0].body.end == whole(&w[1]).start);
+            near && r.rest() == [0xff; 12] && c.after(row, &more[2]).rest().len() == 8
+        }
+        _ => false,
+    };
+    // What moves and takes them needs them next to each other.
+    let rows = tracks
+        .iter()
+        .all(|b| b.kind == 0x2506 && b.children.is_empty());
+    Ok(fixed && shown && end && rows)
+}
 /// An identifier of a MIDI input or output.
 pub(super) type Port = [u8; 16];
 /// What groups have ahead of the row of their VCA master: one with a master, others,
@@ -586,6 +656,24 @@ pub(super) fn ports(c: &Container) -> Result<BTreeSet<Port>> {
             return Err(unknown());
         }
         out.extend(all.into_iter().map(|p| p.1));
+    }
+    Ok(out)
+}
+/// The identifiers of tracks that paths of the session belong to. In the one real session
+/// with such paths they are the outputs of a plug-in with many of them.
+pub(super) fn owners(c: &Container) -> Result<BTreeSet<Id>> {
+    let mut out = BTreeSet::new();
+    let paths = c.top(0x1022)?.map(|list| list.of(0x1021));
+    for owner in paths.into_iter().flatten().flat_map(|p| p.of(0x1059)) {
+        let mut r = c.read(owner);
+        if r.u32()? != 0 || r.u32()? != TAG {
+            return Err(unknown());
+        }
+        out.insert(r.take(size_of::<Id>())?.try_into()?);
+        r.text()?;
+        if !r.rest().is_empty() {
+            return Err(unknown());
+        }
     }
     Ok(out)
 }
@@ -829,6 +917,7 @@ pub(super) fn arrange(
     let groups = linked_groups(&c, doc)?;
     // They stay as they are, but one that cannot be read could name any track.
     ports(&c)?;
+    owners(&c)?;
     let mut held = held_rows(&c)?;
     if let Some(full) = full {
         // Tracks only go from behind these rows, so they are still the same.
@@ -836,6 +925,9 @@ pub(super) fn arrange(
     }
     if held.iter().any(|&n| order.get(n) != Some(&n)) {
         return Ok(Arranged::Held);
+    }
+    if seen::unseen(&c).is_some() {
+        return Err(unknown());
     }
     let numbers = Numbers::read(&c, doc)?;
     let mut out = Moves {
@@ -854,6 +946,13 @@ pub(super) fn arrange(
     }
     out.shuffle(&rows, &order, true)?;
     own_lists(&c, doc, &order, &mut out)?;
+    for at in marked(&c, ids.len())? {
+        let old = out.data[at..at + order.len()].to_vec();
+        order
+            .iter()
+            .enumerate()
+            .for_each(|(new, &n)| out.data[at + new] = old[n]);
+    }
     for (_, rows) in marks_and_layouts(&c, ids.len())? {
         out.shuffle(&rows, &order, false)?;
     }
