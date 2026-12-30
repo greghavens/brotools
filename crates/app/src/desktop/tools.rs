@@ -265,20 +265,28 @@ pub(super) fn held(i: &egui::InputState) -> bool {
 /// what a press began on, unless the control can be dragged.
 pub(super) fn held_on(press: &egui::Response) -> Option<f64> {
     let id = press.id.with("held since");
-    let (down, began, now) = press.ctx.input(|i| {
-        let p = &i.pointer;
-        (p.primary_down(), p.press_start_time(), i.time)
+    let (down, fresh, now) = press.ctx.input(|i| {
+        // The other buttons neither begin nor end it.
+        let fresh = i.events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    ..
+                }
+            )
+        });
+        (i.pointer.primary_down(), fresh, i.time)
     });
-    let began = began.filter(|_| down);
+    let ours = down && fresh && press.is_pointer_button_down_on();
     press.ctx.data_mut(|d| {
-        if let Some(began) = began.filter(|_| press.is_pointer_button_down_on()) {
-            d.insert_temp(id, began);
-        }
-        let since = began.filter(|t| d.get_temp(id) == Some(*t));
-        if since.is_none() {
+        if ours {
+            d.insert_temp(id, now);
+        } else if fresh || !down {
             d.remove::<f64>(id);
         }
-        since.map(|t| now - t)
+        d.get_temp::<f64>(id).map(|began| now - began)
     })
 }
 
