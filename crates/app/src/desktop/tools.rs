@@ -943,6 +943,60 @@ pub(super) mod tests {
             assert_eq!(pan(&window) == 0., escapes);
         }
         assert_eq!(window.studio.history.done(), steps + 1);
+        // Its automation holds the dial, but not while that is off.
+        use brotools_engine::{AutomationMode, PanPoint, Send};
+        let point = |frame, left| PanPoint {
+            frame,
+            left,
+            right: None,
+            step: false,
+        };
+        let points = vec![point(0, 0.), point(40_000, 1.)];
+        let set = |w: &mut Window| -> Result<()> {
+            let mut doc = w.studio.doc.clone().unwrap();
+            let send = &mut doc.tracks[0].routing.sends[0];
+            (send.pan, send.pan_points) = (Some(own), points.clone().into());
+            w.studio
+                .refresh(doc, w.studio.path.clone(), w.studio.pool.clone())
+        };
+        set(&mut window)?;
+        let send = |w: &Window| -> Send {
+            w.studio.doc.as_ref().unwrap().tracks[0].routing.sends[0].clone()
+        };
+        for off in [false, true] {
+            let mode = match off {
+                true => AutomationMode::Off,
+                false => AutomationMode::Read,
+            };
+            window.studio.set_automation(0, mode)?;
+            for escapes in [true, false] {
+                let before = send(&window);
+                window.frame(escape());
+                let cell = pos2(142. + 75. + 30., tracks::Show::default().rulers() + 10.);
+                window.hit(cell, egui::PointerButton::Primary);
+                assert!(window.menu());
+                let from = window.word("C").unwrap() + vec2(3., 6.);
+                window.frame(vec![egui::Event::PointerMoved(from)]);
+                window.button(from, true);
+                for n in [10., 20., 30.] {
+                    window.frame(vec![egui::Event::PointerMoved(from + vec2(n, 0.))]);
+                }
+                window.frame(vec![]);
+                let now = send(&window);
+                let held = now.still.and_then(|s| s.pan).map(|p| p.left);
+                assert_eq!(held.is_some_and(|left| left > 0.05), off);
+                if escapes {
+                    window.frame(escape());
+                    assert_eq!(send(&window), before);
+                }
+                window.button(from + vec2(30., 0.), false);
+                window.frame(vec![]);
+                assert_eq!(send(&window) == before, escapes || !off);
+            }
+        }
+        window.studio.set_automation(0, AutomationMode::Read)?;
+        let now = send(&window);
+        assert!(now.still.is_none() && *now.pan_points == *points);
         Ok(())
     }
     #[test]
