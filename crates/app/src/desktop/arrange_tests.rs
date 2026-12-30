@@ -44,6 +44,9 @@ impl Bar {
                 .show(ctx, |ui| {
                     if studio.view == mix::View::Edit {
                         studio.toolbar(ui);
+                    } else {
+                        // The Transport in its own window.
+                        studio.transport(ui, Pos2::ZERO, toolbar::Form::Full);
                     }
                 });
         });
@@ -738,6 +741,23 @@ fn a_click_counts_once_whenever_ctrl_is_let_go() {
     }
 }
 #[test]
+fn a_press_counts_as_soon_as_ctrl_goes_up() {
+    let mut bar = Bar::new(1920.);
+    let step = bar.studio.nudged(480_000, true) - 480_000;
+    ctrl(&mut bar);
+    bar.frame(vec![Event::PointerMoved(REWIND)]);
+    bar.button(REWIND, PointerButton::Primary, true);
+    assert_eq!(bar.studio.cursor, 480_000);
+    bar.mods = Modifiers::NONE;
+    bar.frame(vec![]);
+    bar.frame(vec![]);
+    assert_eq!(bar.studio.cursor, 480_000 - step);
+    // Letting go of the button adds nothing.
+    bar.button(REWIND, PointerButton::Primary, false);
+    bar.frame(vec![]);
+    assert_eq!(bar.studio.cursor, 480_000 - step);
+}
+#[test]
 fn hidden_groups_stay_where_they_are() {
     let mut bar = Bar::new(1920.);
     bar.studio.toolbars.edit.shown[1] = false;
@@ -759,4 +779,229 @@ fn hidden_groups_stay_where_they_are() {
         "modes",
     ];
     assert_eq!(bar.order(), moved);
+}
+
+#[test]
+fn every_click_with_ctrl_counts_within_one_frame() {
+    let forward = REWIND + vec2(35., 0.);
+    for (pos, back) in [(REWIND, true), (forward, false)] {
+        for mods in [Modifiers::COMMAND, Modifiers::NONE] {
+            let mut bar = Bar::new(1920.);
+            let step = bar.studio.nudged(480_000, true) - 480_000;
+            bar.mods = mods;
+            let one = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: mods,
+            };
+            let mut clicks = 0;
+            // The end of one click and all of the next, then two at once.
+            for frame in [
+                vec![Event::PointerMoved(pos)],
+                vec![one(true)],
+                vec![one(false), one(true), one(false)],
+                vec![],
+                vec![one(true), one(false), one(true), one(false)],
+                vec![],
+            ] {
+                clicks += frame.iter().filter(|e| **e == one(true)).count() as u64;
+                bar.frame(frame);
+            }
+            assert_eq!(clicks, 4);
+            let went = 480_000u64.abs_diff(bar.studio.cursor);
+            assert_eq!(went, clicks * step, "{back} {mods:?}");
+            assert_eq!(bar.studio.cursor < 480_000, back);
+            assert_eq!(bar.order(), PLAIN);
+        }
+    }
+}
+#[test]
+fn a_long_press_with_ctrl_counts_and_one_that_moves_does_not() {
+    let mut bar = Bar::new(1920.);
+    ctrl(&mut bar);
+    let to = bar.studio.nudged(480_000, false);
+    bar.frame(vec![Event::PointerMoved(REWIND)]);
+    bar.button(REWIND, PointerButton::Primary, true);
+    bar.time += 3.;
+    bar.frame(vec![]);
+    assert_eq!(bar.studio.cursor, 480_000);
+    bar.button(REWIND, PointerButton::Primary, false);
+    assert_eq!(bar.studio.cursor, to);
+    // Away and back again.
+    bar.pull(REWIND, REWIND + vec2(12., 0.));
+    bar.frame(vec![Event::PointerMoved(REWIND)]);
+    bar.button(REWIND, PointerButton::Primary, false);
+    bar.frame(vec![]);
+    assert_eq!(bar.studio.cursor, to);
+    // Let go in another window.
+    bar.time += 1.;
+    bar.button(REWIND, PointerButton::Primary, true);
+    bar.studio.view = mix::View::Mix;
+    bar.frame(vec![]);
+    bar.button(REWIND, PointerButton::Primary, false);
+    bar.studio.view = mix::View::Edit;
+    bar.frame(vec![]);
+    bar.mods = Modifiers::NONE;
+    bar.frame(vec![]);
+    assert_eq!(bar.studio.cursor, to);
+}
+#[test]
+fn a_move_left_behind_does_not_reach_the_transport_window() {
+    let (rewind, away) = (pos2(101., 26.), pos2(900., 40.));
+    for mods in [Modifiers::COMMAND, Modifiers::NONE] {
+        let mut bar = Bar::new(1920.);
+        ctrl(&mut bar);
+        bar.pull(pos2(20., 78.), away);
+        bar.studio.view = mix::View::Mix;
+        bar.frame(vec![]);
+        bar.button(away, PointerButton::Primary, false);
+        assert!(bar.studio.toolbars.grip.moves());
+        bar.mods = mods;
+        let to = bar.studio.nudged(480_000, false);
+        bar.click(rewind);
+        assert_eq!(bar.studio.cursor, to, "{mods:?}");
+        // Held it goes on.
+        bar.button(rewind, PointerButton::Primary, true);
+        let before = bar.studio.cursor;
+        (0..20).for_each(|_| _ = bar.frame(vec![]));
+        assert!(bar.studio.cursor < before, "{mods:?}");
+        bar.button(rewind, PointerButton::Primary, false);
+        bar.studio.view = mix::View::Edit;
+        bar.frame(vec![]);
+        assert_eq!(bar.order(), PLAIN);
+    }
+}
+
+#[test]
+fn a_press_with_ctrl_that_was_given_up_does_nothing() {
+    for end in [
+        Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        },
+        Event::WindowFocused(false),
+        Event::PointerGone,
+    ] {
+        for ctrl_first in [false, true] {
+            let mut bar = Bar::new(1920.);
+            ctrl(&mut bar);
+            bar.frame(vec![Event::PointerMoved(REWIND)]);
+            bar.button(REWIND, PointerButton::Primary, true);
+            bar.frame(vec![end.clone()]);
+            if ctrl_first {
+                bar.mods = Modifiers::NONE;
+                bar.frame(vec![]);
+            }
+            bar.button(REWIND, PointerButton::Primary, false);
+            bar.mods = Modifiers::NONE;
+            bar.frame(vec![]);
+            assert_eq!(bar.studio.cursor, 480_000, "{end:?} {ctrl_first}");
+            // The next one counts again.
+            bar.click(REWIND);
+            assert!(bar.studio.cursor < 480_000);
+        }
+    }
+}
+#[test]
+fn clicks_on_both_buttons_count_within_one_frame() {
+    let forward = REWIND + vec2(35., 0.);
+    for mods in [Modifiers::COMMAND, Modifiers::NONE] {
+        for (first, second) in [(REWIND, forward), (forward, REWIND)] {
+            let mut bar = Bar::new(1920.);
+            bar.mods = mods;
+            let one = |pos, pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: mods,
+            };
+            bar.frame(vec![Event::PointerMoved(first)]);
+            bar.frame(vec![one(first, true)]);
+            bar.frame(vec![
+                one(first, false),
+                Event::PointerMoved(second),
+                one(second, true),
+            ]);
+            bar.frame(vec![one(second, false)]);
+            bar.frame(vec![]);
+            assert_eq!(bar.studio.cursor, 480_000, "{first:?} {mods:?}");
+            // At the start there is nothing to rewind, so the order shows.
+            bar.studio.cursor = 0;
+            let both = [first, second].map(|p| [one(p, true), one(p, false)]);
+            bar.frame(vec![Event::PointerMoved(first)]);
+            bar.frame(both.concat());
+            bar.frame(vec![]);
+            assert_eq!(bar.studio.cursor > 0, first == REWIND, "{mods:?}");
+        }
+    }
+}
+#[test]
+fn both_ways_stop_at_the_end_of_the_session() {
+    let forward = REWIND + vec2(35., 0.);
+    for mods in [Modifiers::COMMAND, Modifiers::NONE] {
+        for (first, second) in [(REWIND, forward), (forward, REWIND)] {
+            let after = |together: bool| {
+                let mut bar = Bar::new(1920.);
+                bar.studio.cursor = bar.studio.end;
+                bar.mods = mods;
+                let one = |pos, pressed| Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: mods,
+                };
+                let [a, b] = [first, second].map(|p| vec![one(p, true), one(p, false)]);
+                bar.frame(vec![Event::PointerMoved(first)]);
+                if together {
+                    bar.frame([a, b].concat());
+                } else {
+                    bar.frame(a);
+                    bar.frame(vec![]);
+                    bar.frame(b);
+                }
+                bar.frame(vec![]);
+                (bar.studio.cursor, bar.studio.end)
+            };
+            let (at, end) = after(true);
+            assert_eq!((at, end), after(false), "{first:?} {mods:?}");
+            assert_eq!(at < end, second == REWIND);
+        }
+    }
+}
+#[test]
+fn a_press_stays_with_its_control_when_the_rows_change() {
+    // From the grid group, where the transport comes to lie.
+    let mut bar = Bar::new(960.);
+    ctrl(&mut bar);
+    let at = pos2(101., HIGH + 68.);
+    let on = |bar: &Bar, part| {
+        let edit = &bar.studio.toolbars.edit;
+        let places = edit.places(bar.wide, HIGH, toolbar::size).list;
+        places
+            .iter()
+            .any(|p| edit.part(p.0) == part && p.1.contains(at))
+    };
+    assert!(on(&bar, toolbar::Part::Grid));
+    bar.frame(vec![Event::PointerMoved(at)]);
+    bar.button(at, PointerButton::Primary, true);
+    bar.wide = 1280.;
+    bar.frame(vec![]);
+    assert!(on(&bar, toolbar::Part::Transport));
+    bar.button(at, PointerButton::Primary, false);
+    bar.frame(vec![]);
+    assert_eq!(bar.studio.cursor, 480_000);
+    // The one that was pressed counts, wherever it went.
+    let mut bar = Bar::new(1920.);
+    ctrl(&mut bar);
+    bar.frame(vec![Event::PointerMoved(REWIND)]);
+    bar.button(REWIND, PointerButton::Primary, true);
+    bar.wide = 960.;
+    bar.frame(vec![]);
+    bar.button(REWIND, PointerButton::Primary, false);
+    bar.frame(vec![]);
+    assert!(bar.studio.cursor < 480_000);
 }

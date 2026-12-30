@@ -1930,7 +1930,11 @@ impl Studio {
     }
     fn place_or_recover(&mut self, take: &record::Take) -> Result<()> {
         let result = if take.partial {
-            Err("interrupted capture".into())
+            let kept = clock(take.kept, take.rate);
+            let told = [take.cause.as_str(), &take.notices];
+            let told = told.into_iter().filter(|t| !t.is_empty());
+            let told = told.collect::<Vec<_>>().join(" · ");
+            Err(format!("cut short, {kept} kept: {told}").into())
         } else {
             self.place_take(take)
         };
@@ -3655,10 +3659,14 @@ mod tests {
                 rate: 48000,
                 passes: None,
                 partial,
+                cause: String::from(if partial { "the disk was too slow" } else { "" }),
+                kept: 72000,
                 notices: "possible gap".into(),
             };
             let error = studio.place_or_recover(&take).unwrap_err().to_string();
             assert!(error.contains("take.wav") && error.contains("48000"));
+            let told = "cut short, 00:00:01.500 kept: the disk was too slow · possible gap";
+            assert_eq!(error.contains(told), partial, "{error}");
             assert_eq!(studio.doc.as_ref(), Some(&original));
             let recovery = wav.with_added_extension("recovery.brotools");
             let recovered = Session::load(&recovery)?;

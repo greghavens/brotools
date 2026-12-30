@@ -21,6 +21,8 @@ pub(super) struct Group<T: 'static> {
 #[derive(Clone, Copy, Debug)]
 struct Hold {
     group: usize,
+    /// Where in the group it was pressed.
+    own: egui::Vec2,
     from: Pos2,
     at: Pos2,
     moves: bool,
@@ -43,6 +45,9 @@ pub(super) struct Grip {
     hold: Option<Hold>,
     /// The last time the toolbar was drawn. A hold does not outlast a pause.
     drawn: u64,
+    /// Presses of this pass that belong to the controls, in their order. One
+    /// with Ctrl does once it, or Ctrl, is let go without a move.
+    pub clicks: Vec<Pos2>,
 }
 impl Grip {
     /// Whether a group is being moved.
@@ -143,6 +148,12 @@ impl<T: Copy + PartialEq> Arrangement<T> {
         if std::mem::replace(&mut grip.drawn, now) + 1 < now {
             grip.hold = None;
         }
+        grip.clicks.clear();
+        // The groups may lie elsewhere by now, but it was this control.
+        let click = |hold: Hold| {
+            let place = places.list.iter().find(|p| p.0 == hold.group)?.1;
+            (!hold.moves).then(|| area.min + place.min.to_vec2() + hold.own)
+        };
         let events = ui.input(|i| i.events.clone());
         let mut changed = false;
         for event in events {
@@ -157,14 +168,17 @@ impl<T: Copy + PartialEq> Arrangement<T> {
                     let near = (pos - area.min).to_pos2();
                     let mut all = places.list.iter();
                     let found = all.find(|p| p.1.contains(near) && area.contains(pos));
-                    grip.hold = found
-                        .filter(|_| ours && modifiers.command)
-                        .map(|(group, _)| Hold {
-                            group: *group,
-                            from: pos,
-                            at: pos,
-                            moves: false,
-                        });
+                    let found = found.filter(|_| ours);
+                    grip.hold = found.filter(|_| modifiers.command).map(|p| Hold {
+                        group: p.0,
+                        own: near - p.1.min,
+                        from: pos,
+                        at: pos,
+                        moves: false,
+                    });
+                    if found.is_some() && !modifiers.command {
+                        grip.clicks.push(pos);
+                    }
                 }
                 egui::Event::PointerMoved(pos) => {
                     if let Some(hold) = &mut grip.hold {
@@ -179,6 +193,7 @@ impl<T: Copy + PartialEq> Arrangement<T> {
                     ..
                 } => {
                     let hold = grip.hold.take();
+                    grip.clicks.extend(hold.and_then(click));
                     let moved = hold.filter(|h| h.moves && area.contains(pos));
                     let slot = Self::slot(places, (pos - area.min).to_pos2());
                     if let (Some(hold), Some(slot)) = (moved, slot) {
@@ -198,7 +213,8 @@ impl<T: Copy + PartialEq> Arrangement<T> {
         }
         // Without Ctrl a press belongs to the control, unless a move has begun.
         if !ui.input(|i| i.modifiers.command) {
-            grip.hold = grip.hold.filter(|h| h.moves);
+            let still = grip.hold.take_if(|h| !h.moves);
+            grip.clicks.extend(still.and_then(click));
         }
         if grip.hold.is_some() {
             // No field below the mouse is dragged along.

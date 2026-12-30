@@ -152,6 +152,13 @@ fn a_heard_input_never_stops_for_playback_or_a_take() -> Result<()> {
             heard.extend(desk.steps(20));
             playback.ctrl.command.store(PAUSE, SeqCst);
             heard.extend(desk.steps(3));
+            // As the window does, wait for what is still on its way in.
+            let since = Instant::now();
+            while !take.reached_out() {
+                assert!(since.elapsed() < Duration::from_secs(20));
+                heard.extend(desk.steps(1));
+                std::thread::sleep(Duration::from_millis(1));
+            }
             let done = take.finish();
             assert_eq!((done.takes.len(), done.errors.len()), (1, 0));
             assert!(!done.takes[0].partial);
@@ -536,6 +543,11 @@ fn a_failed_device_ends_what_runs_on_it() -> Result<()> {
         // By this computer's clock, the simulated output was never heard.
         let kept = done.takes.first().is_some_and(|t| t.partial);
         assert_eq!((kept, done.errors.len()), (lost == 0, lost));
+        let told = done.errors.iter().map(|e| &e.1);
+        assert!(
+            told.into_iter()
+                .all(|e| e.contains("the playback device failed"))
+        );
         assert_eq!(
             (desk.ear.failed(), desk.out.failed()),
             (lost == 0, lost == 1)
@@ -545,21 +557,40 @@ fn a_failed_device_ends_what_runs_on_it() -> Result<()> {
 }
 #[test]
 fn a_failure_reaches_the_player_and_the_take() -> Result<()> {
-    let mut desk = Desk::new(2, 0, 128, &[])?;
-    let armed = [desk.arm("Take.wav", Inputs::Mono(1))];
-    let player = desk.silence(48000)?;
-    let (ear, out) = (&mut desk.ear, &mut desk.out);
-    let (take, playback) =
-        Multitrack::overdub(&armed, ear, out, player, 0, None, Default::default())?;
-    desk.steps(4);
-    desk.ear.unplug();
-    desk.out.unplug();
-    assert!(take.failed() && playback.failed());
-    assert!(take.notices().contains("playback device failed"));
-    // Nothing starts on it any more.
-    let player = desk.silence(48000)?;
-    assert!(desk.out.play(player, None).is_err());
-    assert!(take.finish().takes.iter().all(|t| t.partial));
+    // Whichever fails first is the reason, whoever learns of it first.
+    for (input_first, slow) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut desk = Desk::new(2, 0, 128, &[])?;
+        let armed = [desk.arm("Take.wav", Inputs::Mono(1))];
+        let player = desk.silence(48000)?;
+        let (ear, out) = (&mut desk.ear, &mut desk.out);
+        let (take, playback) =
+            Multitrack::overdub(&armed, ear, out, player, 0, None, Default::default())?;
+        desk.steps(4);
+        take.shared().hold(slow);
+        let pause = || thread::sleep(Duration::from_millis(if slow { 5 } else { 50 }));
+        if input_first {
+            desk.ear.unplug();
+            pause();
+            desk.out.unplug();
+        } else {
+            desk.out.unplug();
+            pause();
+            desk.ear.unplug();
+        }
+        // The writer sees only the output.
+        pause();
+        assert!(take.failed() && playback.failed());
+        let cause = if input_first {
+            "the input device stopped"
+        } else {
+            "the playback device failed"
+        };
+        assert!(take.trouble().contains(cause), "{}", take.trouble());
+        // Nothing starts on it any more.
+        let player = desk.silence(48000)?;
+        assert!(desk.out.play(player, None).is_err());
+        assert!(take.finish().takes.iter().all(|t| t.partial));
+    }
     Ok(())
 }
 #[test]
