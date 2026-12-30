@@ -1,0 +1,274 @@
+//! Files of the master, outputs and buses.
+use brotools_engine::{
+    Depth, Format, HardwareOutput, MediaPool, MixSource, Mixdown, Reserved, Result, Send, Session,
+    Track, Watch, plugins::Insert,
+};
+use std::path::{Path, PathBuf};
+
+type Frame = [f32; 2];
+
+fn output(name: &str, first: u16) -> HardwareOutput {
+    let name = name.into();
+    HardwareOutput {
+        name,
+        first,
+        stereo: true,
+    }
+}
+fn send(bus: &str, gain: f32, pre_fader: bool) -> Send {
+    Send {
+        bus: bus.into(),
+        gain,
+        pre_fader,
+        ..Default::default()
+    }
+}
+/// Two tracks of noise that never repeats, and the outputs "Cans" and "Desk".
+fn session() -> Result<(tempfile::TempDir, PathBuf, Session)> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("mix.brotools");
+    let mut files = vec![];
+    for seed in 1..3u32 {
+        let file = dir.path().join(format!("T{seed}.wav"));
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut w = hound::WavWriter::create(&file, spec)?;
+        let mut x = seed;
+        for _ in 0..4_800 {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            w.write_sample((x >> 16) as f32 / 65_536. * 0.4 - 0.2)?;
+        }
+        w.finalize()?;
+        files.push(file);
+    }
+    let mut doc = Session::stems(&path, &files)?;
+    doc.outputs = vec![output("Desk", 4), output("Cans", 2)];
+    Ok((dir, path, doc))
+}
+/// What the master and each output play, from the first sample on.
+fn play(doc: &Session, path: &Path, frames: usize, block: usize) -> Result<Vec<Vec<Frame>>> {
+    let mut p = doc.prepare(path)?;
+    p.open_outputs(block);
+    let late = p.latency();
+    let mut out = vec![vec![]; 1 + doc.outputs.len()];
+    p.play();
+    while out[0].len() < frames + late {
+        let mut part = vec![[0.; 2]; block];
+        p.render(&mut part);
+        out[0].extend(part);
+        for (i, part) in p.outputs(block) {
+            out[1 + i].extend(part);
+        }
+    }
+    for one in out.iter_mut().filter(|o| !o.is_empty()) {
+        one.truncate(frames + late);
+        one.drain(..late);
+    }
+    Ok(out)
+}
+fn near(a: &[Frame], b: &[Frame]) {
+    assert_eq!(a.len(), b.len());
+    let same = |(a, b): (&Frame, &Frame)| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6;
+    let odd = a.iter().zip(b).position(|p| !same(p));
+    let from = odd.unwrap_or(0);
+    let some = from..(from + 6).min(a.len());
+    assert_eq!(odd, None, "{:?} for {:?}", &a[some.clone()], &b[some]);
+}
+fn with(plugin: &str, values: &[(&str, f32)]) -> Insert {
+    let mut insert = Insert::new(plugin);
+    for (id, value) in values {
+        insert.params.insert((*id).into(), *value);
+    }
+    insert
+}
+fn options(dir: &Path, name: &str, sources: Vec<MixSource>) -> Mixdown {
+    Mixdown {
+        sources,
+        range: None,
+        name: name.into(),
+        folder: dir.join("out"),
+        format: Format::Interleaved,
+        depth: Depth::Float,
+    }
+}
+fn bounce(doc: &Session, path: &Path, options: &Mixdown) -> Result<Vec<Vec<f32>>> {
+    let (reserved, watch) = (Reserved::default(), Watch::default());
+    let mut pool = MediaPool::default();
+    let files = doc.bounce_mix(path, &mut pool, options, &reserved, &watch)?;
+    let read = |file| -> Result<Vec<f32>> {
+        let all = hound::WavReader::open(file)?.into_samples::<f32>();
+        Ok(all.collect::<std::result::Result<_, _>>()?)
+    };
+    files.iter().map(read).collect()
+}
+fn frames(file: &[f32]) -> Vec<Frame> {
+    file.as_chunks::<2>().0.to_vec()
+}
+/// The first track in the desk with a plug-in that looks ahead, the second in the
+/// master with a send to the cans, and a room that both reach.
+fn mix() -> Result<(tempfile::TempDir, PathBuf, Session)> {
+    let (dir, path, mut doc) = session()?;
+    doc.tracks[0].inserts = vec![with("gate", &[("look_ahead", 1.), ("threshold", -80.)])];
+    doc.tracks[0].routing.output = Some("Desk".into());
+    doc.tracks[0].routing.sends = vec![send("Room", 0.5, true)];
+    doc.tracks[1].routing.sends = vec![send("Cans", 0.25, true), send("Room", 1., false)];
+    doc.tracks[1].gain = 0.7;
+    doc.tracks.push(Track::auxiliary("Room".into()));
+    Ok((dir, path, doc))
+}
+
+#[test]
+fn files_hold_what_the_master_and_the_outputs_play() -> Result<()> {
+    let (dir, path, doc) = mix()?;
+    let live = play(&doc, &path, 4_800, 256)?;
+    let sources = vec![
+        MixSource::Output(1),
+        MixSource::Master,
+        MixSource::Output(0),
+    ];
+    let files = bounce(&doc, &path, &options(dir.path(), "Mix", sources))?;
+    for (file, place) in files.iter().zip([2, 0, 1]) {
+        near(&frames(file)[..4_800], &live[place]);
+        assert!(file.iter().any(|x| x.abs() > 0.01));
+    }
+    for name in ["Mix_Cans_1", "Mix_Master_2", "Mix_Desk_3"] {
+        assert!(
+            dir.path().join(format!("out/{name}.wav")).is_file(),
+            "{name}"
+        );
+    }
+    let names = doc.mix_sources().into_iter().map(|s| s.1);
+    assert_eq!(
+        names.collect::<Vec<_>>(),
+        ["Master", "Desk", "Cans", "Room"]
+    );
+    Ok(())
+}
+#[test]
+fn a_bus_is_taken_ahead_of_its_plug_ins_and_changes_nothing_else() -> Result<()> {
+    let (dir, path, mut doc) = mix()?;
+    // A track that sends nothing to the bus and listens to it.
+    let mut third = doc.tracks[0].clone();
+    third.name = "Third".into();
+    third.inserts.clear();
+    third.routing = Default::default();
+    doc.tracks.push(third);
+    // With nothing in it, the bus plays just what it gets.
+    let mut plain = doc.clone();
+    plain.tracks[2].routing.output = Some("Cans".into());
+    plain.tracks[1].routing.sends.remove(0);
+    let wanted = play(&plain, &path, 4_800, 256)?.remove(2);
+    doc.tracks[2].inserts = vec![with("gate", &[("look_ahead", 1.)]), Insert::new("hall")];
+    doc.tracks[2].gain = 0.3;
+    let mut comp = with("comp", &[("threshold", -50.), ("ratio", 10.)]);
+    comp.key = Some("Room".into());
+    doc.tracks[3].inserts = vec![comp];
+    let alone = bounce(
+        &doc,
+        &path,
+        &options(dir.path(), "A", vec![MixSource::Master]),
+    )?;
+    let sources = vec![MixSource::Bus(2), MixSource::Master];
+    let both = bounce(&doc, &path, &options(dir.path(), "B", sources))?;
+    let len = alone[0].len();
+    near(&frames(&both[1][..len]), &frames(&alone[0]));
+    assert!(both[1].iter().any(|x| x.abs() > 0.01));
+    let bus = bounce(
+        &doc,
+        &path,
+        &options(dir.path(), "C", vec![MixSource::Bus(2)]),
+    )?;
+    near(&frames(&bus[0])[..4_800], &wanted);
+    Ok(())
+}
+#[test]
+fn files_have_the_chosen_shape() -> Result<()> {
+    let (dir, path, mut doc) = mix()?;
+    doc.outputs[1].stereo = false;
+    doc.tracks[1].pan = Some(brotools_engine::Pan {
+        left: -1.,
+        right: None,
+        center: 0.,
+    });
+    // Only the second track reaches the master.
+    doc.tracks[0].routing.sends.clear();
+    doc.tracks[1].routing.sends.truncate(1);
+    let sources = vec![MixSource::Master, MixSource::Output(1)];
+    let mut wide = options(dir.path(), "Wide", sources);
+    let whole = bounce(&doc, &path, &wide)?;
+    let master = frames(&whole[0]);
+    assert!(master.iter().all(|f| f[1] == 0.) && master.iter().any(|f| f[0] != 0.));
+    // An output with one channel is one file of one channel, whatever is asked for.
+    assert_eq!(whole[1].len(), master.len());
+    (wide.format, wide.name) = (Format::MultipleMono, "Split".into());
+    let split = bounce(&doc, &path, &wide)?;
+    assert_eq!(split.len(), 3);
+    assert!(split[0].iter().zip(&master).all(|(x, f)| *x == f[0]));
+    assert!(split[1].iter().all(|x| *x == 0.));
+    assert_eq!(split[2], whole[1]);
+    assert!(dir.path().join("out/Split_Master_1.L.wav").is_file());
+    (wide.format, wide.name) = (Format::Mono, "Sum".into());
+    let sum = bounce(&doc, &path, &wide)?;
+    let half = std::f32::consts::FRAC_1_SQRT_2;
+    assert!(sum[0].iter().zip(&master).all(|(x, f)| *x == f[0] * half));
+    assert_eq!(sum[1], whole[1]);
+    // Exactly the selected time.
+    (wide.format, wide.name) = (Format::Interleaved, "Part".into());
+    wide.range = Some(1_000..1_500);
+    let part = bounce(&doc, &path, &wide)?;
+    near(&frames(&part[0]), &master[1_000..1_500]);
+    Ok(())
+}
+#[test]
+fn echoes_count_where_they_are_written() -> Result<()> {
+    let (dir, path, mut doc) = mix()?;
+    doc.tracks[2].inserts = vec![Insert::new("hall")];
+    doc.tracks[2].routing.output = Some("Cans".into());
+    let length = |name: &str, source: MixSource| -> Result<usize> {
+        let files = bounce(&doc, &path, &options(dir.path(), name, vec![source]))?;
+        Ok(files[0].len() / 2)
+    };
+    let dry = length("Dry", MixSource::Master)?;
+    assert!(length("Wet", MixSource::Output(1))? > dry + 10_000);
+    Ok(())
+}
+#[test]
+fn nothing_is_written_if_a_file_is_there_or_a_choice_is_wrong() -> Result<()> {
+    let (dir, path, doc) = mix()?;
+    let both = vec![MixSource::Master, MixSource::Output(0)];
+    let good = options(dir.path(), "Mix", both.clone());
+    std::fs::create_dir_all(&good.folder)?;
+    let old = good.folder.join("Mix_Desk_2.wav");
+    std::fs::write(&old, b"mine")?;
+    assert!(bounce(&doc, &path, &good).is_err());
+    assert_eq!(std::fs::read(&old)?, b"mine");
+    let one = |source| vec![source];
+    for (name, sources) in [
+        ("a/b", both),
+        ("None", vec![]),
+        ("Twice", vec![MixSource::Master; 2]),
+        ("Many", vec![MixSource::Master; 17]),
+        ("Output", one(MixSource::Output(2))),
+        ("Bus", one(MixSource::Bus(0))),
+        ("Track", one(MixSource::Bus(9))),
+    ] {
+        let wrong = options(dir.path(), name, sources);
+        assert!(bounce(&doc, &path, &wrong).is_err(), "{name}");
+    }
+    assert_eq!(std::fs::read_dir(&good.folder)?.count(), 1);
+    // Cancelled halfway, nothing stays either.
+    let watch = Watch::default();
+    watch.cancel();
+    let good = options(dir.path(), "New", vec![MixSource::Master]);
+    let pool = &mut MediaPool::default();
+    assert!(
+        doc.bounce_mix(&path, pool, &good, &Reserved::default(), &watch)
+            .is_err()
+    );
+    assert_eq!(std::fs::read_dir(&good.folder)?.count(), 1);
+    Ok(())
+}
