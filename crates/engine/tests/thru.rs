@@ -183,7 +183,7 @@ fn pedals_hold_what_was_let_go() -> Result<()> {
         // Another channel is not concerned.
         live.play([0xb1, 64, 0]);
         assert!(live.level() > 0.01);
-        live.strips.leave(1);
+        live.strips.leave(0, 1);
         assert!(live.level() < 1e-4);
     }
     Ok(())
@@ -196,12 +196,12 @@ fn a_keyboard_that_goes_ends_only_its_own_notes() -> Result<()> {
         let one = live.level();
         live.strips.play(0, 2, [0x90, 67, 100]);
         assert!(live.level() > one * 1.1);
-        live.strips.leave(2);
+        live.strips.leave(0, 2);
         assert!((live.level() - one).abs() < one * 0.1);
         // A release from elsewhere does not end it either.
         live.strips.play(0, 2, [0x80, 60, 0]);
         assert!(live.level() > one * 0.9);
-        live.strips.leave(1);
+        live.strips.leave(0, 1);
         assert!(live.level() < 1e-4);
     }
     Ok(())
@@ -272,7 +272,7 @@ fn wheels_of_a_keyboard_that_goes_no_longer_count() -> Result<()> {
                 live.strips.play(0, *port, *bytes);
             }
             match goes {
-                Some(true) => live.strips.leave(1),
+                Some(true) => _ = live.strips.leave(0, 1),
                 Some(false) => _ = live.strips.play(0, 1, [0xb0, 121, 0]),
                 None => {}
             }
