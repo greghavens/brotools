@@ -28,6 +28,7 @@ mod hear;
 mod icons;
 mod inputs;
 mod keylive;
+mod keypad;
 mod keytake;
 mod lanes;
 mod live;
@@ -62,6 +63,7 @@ mod skin;
 mod solo;
 mod sounds;
 mod special;
+mod start;
 mod step_input;
 mod strip;
 mod surfaces;
@@ -108,6 +110,7 @@ fn prepare(ctx: &egui::Context) {
     tools::menus_first(ctx);
     window::space_once(ctx);
     window::note_modals(ctx);
+    keypad::note_typing(ctx);
 }
 pub fn launch(path: Option<PathBuf>) -> Result<()> {
     let options = eframe::NativeOptions {
@@ -117,8 +120,7 @@ pub fn launch(path: Option<PathBuf>) -> Result<()> {
             .with_icon(icons::window().unwrap_or_default()),
         ..Default::default()
     };
-    eframe::run_native(
-        "Bro Tools",
+    start::run(
         options,
         Box::new(move |cc| {
             prepare(&cc.egui_ctx);
@@ -130,7 +132,10 @@ pub fn launch(path: Option<PathBuf>) -> Result<()> {
             studio.rack.shelf.load();
             studio.toolbars.load();
             let zoom = &mut studio.zooming.toggle.choices;
-            studio.preferences.load(zoom, &mut studio.inputs.thru_off);
+            let keypad = &mut studio.keypad.choices;
+            studio
+                .preferences
+                .load(zoom, &mut studio.inputs.thru_off, keypad);
             if let Some(p) = path {
                 studio.action(Action::Open(p));
             } else if recovery::available() {
@@ -139,7 +144,6 @@ pub fn launch(path: Option<PathBuf>) -> Result<()> {
             Ok(Box::new(studio))
         }),
     )
-    .map_err(|e| e.to_string().into())
 }
 
 /// Audio that a session can use as it is.
@@ -310,6 +314,7 @@ struct Studio {
     floats: floats::Floats,
     toolbars: arrange::Toolbars,
     preferences: preferences::Preferences,
+    keypad: keypad::Keypad,
     /// Where playback first began, through every pause since.
     began: Option<u64>,
     palette: palette::Palette,
@@ -2057,6 +2062,8 @@ impl Studio {
             if self.edit_window_notes(ctx) {
                 return;
             }
+            // A 1 of the keypad is no 1 for what follows.
+            keypad::claim(ctx);
             if self.render_keys(ctx)
                 || self.focus_keys(ctx)
                 || self.nudge_keys(ctx)
@@ -3555,6 +3562,8 @@ impl eframe::App for Studio {
             stop |= self.midi_editors(ctx, false);
             stop |= self.audiosuites(ctx, false);
             stop |= self.surfaces(ctx, false);
+            keypad::claim(ctx);
+            stop |= self.run_pads(ctx, false);
             if stop && let Err(e) = self.finish_take() {
                 self.status = format!("Error · {e}");
             }
@@ -3570,6 +3579,7 @@ impl eframe::App for Studio {
                 mix::View::Mix => mix::View::Edit,
             };
         }
+        self.keypad.asked = self.dialog_open();
         self.stop_keys(ctx);
         self.poll_playback(ctx);
         self.poll_devices(ctx);
@@ -3771,6 +3781,8 @@ impl eframe::App for Studio {
         stop |= self.midi_editors(ctx, free) && live;
         stop |= self.audiosuites(ctx, free) && live;
         stop |= self.surfaces(ctx, free && !self.asked());
+        let free = free && !self.asked();
+        stop |= self.run_pads(ctx, free) && live;
         if stop {
             if let Some(live) = &mut self.tape.live {
                 live.stop();
