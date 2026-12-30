@@ -291,22 +291,29 @@ fn mute_moves_are_drawn_changed_and_cleared() {
     let (raw, again) = desk.kept();
     assert_eq!(feed(&raw, "Mono").mutes.points, at(&[(0, 1)]));
     assert!(find(&again, "Mono").mute);
-    // So does a line that never changes, whatever the button says.
+    // A line that never changes is kept, but leaves no room for another button.
     let mono = desk.track("Mono");
     (mono.mute, mono.mute_points) = (false, vec![off(50, true)].into());
-    assert!(find(&desk.kept().1, "Mono").mute);
+    let (raw, lost) = desk.save();
+    assert_eq!(feed(&raw, "Mono").mutes.points, at(&[(0, 1)]));
+    assert_eq!(lost, ["Mono: mute"]);
 }
 
 #[test]
 fn mute_moves_find_their_place_in_musical_time() {
+    const FIRST: u64 = 1_000_000_000_000;
     let musical = Feed {
-        volumes: &[(0, -100), (960_000, 0)],
-        mutes: &[(0, 0), (960_000, 1), (1_920_000, 0)],
+        volumes: &[(FIRST, -100), (FIRST + 960_000, 0)],
+        mutes: &[(FIRST, 0), (FIRST + 960_000, 1), (FIRST + 1_920_000, 0)],
         base: Base::Musical,
         ..PLAIN_FEED
     };
     let mut desk = Desk::new(&sources(vec![musical], vec![PLAIN_FEED]));
     let mut points = desk.track("Mono").mute_points.to_vec();
+    assert_eq!(
+        points,
+        [off(0, false), off(24_000, true), off(48_000, false)]
+    );
     points[1].frame += 1_234;
     desk.track("Mono").mute_points = points.clone().into();
     assert_eq!(*find(&desk.kept().1, "Mono").mute_points, *points);
@@ -946,55 +953,137 @@ fn an_autosave_of_an_earlier_version_keeps_the_mute_moves_of_its_file() {
         let feed = feed(raw, "Mono");
         (feed.volumes.points, feed.mutes.points)
     };
-    // Another edit leaves both lanes alone.
-    let mut desk = older();
-    desk.track("Wide").gain = 0.5;
-    let (raw, again) = desk.kept();
-    assert_eq!(lanes(&raw), (at(&[(0, -60)]), at(SWITCHED.mutes)));
-    assert_eq!(find(&again, "Mono").routing.sends[0].mute_points.len(), 3);
-    // Its fader and its mute button were on top.
-    let mut desk = older();
-    desk.track("Mono").gain = 0.5;
-    assert_eq!(
-        lanes(&desk.kept().0),
-        (at(&[(0, -120)]), at(SWITCHED.mutes))
-    );
-    let mut desk = older();
-    desk.track("Mono").mute = true;
-    assert_eq!(lanes(&desk.kept().0), (at(&[(0, -60)]), at(&[(0, 1)])));
-    // The one saved before can be of that version too. What it has stays.
-    let mut last = older();
-    last.track("Mono").gain = 0.5;
-    let mut now = last.now.clone();
-    let mono = now.tracks.iter_mut().find(|t| t.name == "Mono").unwrap();
-    let mut points = mono.gain_points.to_vec();
-    points[0].gain = 1.;
-    mono.gain_points = points.into();
-    let project = last.dir.path().join("Song.brotools");
-    let before = super::super::super::Before::Known(&last.now).into();
-    let folder = last.dir.path();
-    let out = super::super::super::save(&last.raw, folder, false, &project, &now, before).unwrap();
-    assert_eq!(
-        lanes(&out.bytes),
-        (at(&[(0, -120)]), at(SWITCHED.mutes)),
-        "{:?}",
-        out.missing
-    );
-    // Which part of a changed curve is the mute cannot be told.
-    let mut desk = older();
-    let mut points = desk.track("Mono").gain_points.to_vec();
-    points[0].gain = 1.;
-    desk.track("Mono").gain_points = points.into();
-    let (saved, lost) = desk.save();
-    assert_eq!(saved, desk.raw);
+    let write = |desk: &Desk, now: &Session, last: Option<&Session>, folded: bool| {
+        use super::super::super::{Before, Earlier, save};
+        let project = desk.dir.path().join("Song.brotools");
+        let last = last.map_or(Before::Nothing, Before::Known);
+        let earlier = Earlier {
+            folded,
+            ..last.into()
+        };
+        save(&desk.raw, desk.dir.path(), false, &project, now, earlier).unwrap()
+    };
+    let both = ["Mono: volume automation", "Mono: mute automation"];
+    let stays = (at(&[(0, -60)]), at(SWITCHED.mutes));
+    // Whatever became of the curve since, both lanes stay and are named.
+    let edits: [fn(&mut Vec<GainPoint>); 5] = [
+        |_| {},
+        |all| all[0].gain = 1.,
+        |all| all[2].gain = 0.5,
+        |all| {
+            all.remove(2);
+        },
+        Vec::clear,
+    ];
+    for (n, edit) in edits.into_iter().enumerate() {
+        let mut desk = older();
+        let mut points = desk.track("Mono").gain_points.to_vec();
+        edit(&mut points);
+        desk.track("Mono").gain_points = points.into();
+        desk.track("Wide").gain = 0.5;
+        let last = older().now;
+        for last in [None, Some(&last)] {
+            let out = write(&desk, &desk.now, last, true);
+            assert_eq!(lanes(&out.bytes), stays, "{n}");
+            assert_ne!(out.bytes, desk.raw, "the other edit is saved");
+            let lost = out.missing.iter().map(ToString::to_string);
+            let lost = lost.collect::<Vec<_>>();
+            for what in both {
+                let named = lost.iter().any(|l| l.starts_with(what));
+                assert!(named, "{n}: {lost:?}");
+            }
+        }
+    }
+    // The autosave says which kind it is, and so do all that are made of it.
+    let desk = older();
+    let project = desk.dir.path().join("Song.brotools");
+    let file = desk.dir.path().join("Song.ptx");
+    std::fs::write(&file, &desk.raw).unwrap();
+    let original = crate::Original::new(&file, desk.raw.clone(), None, &project);
+    let snapshot = desk.dir.path().join("1-Song.autosave.brotools");
+    let made = original.keep_beside(&snapshot).unwrap();
+    let again = || crate::Original::of_snapshot(&snapshot);
+    let current = again().unwrap().unwrap();
     assert!(
-        lost.contains(&"Mono: volume automation".to_string()),
-        "{lost:?}"
+        !lanes(&current.rewrite(&desk.now).unwrap().bytes)
+            .0
+            .eq(&stays.0)
     );
-    assert!(
-        lost.contains(&"Mono: mute automation".to_string()),
-        "{lost:?}"
-    );
+    let mut note: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&made[1]).unwrap()).unwrap();
+    note.as_object_mut().unwrap().remove("mutes_apart").unwrap();
+    std::fs::write(&made[1], note.to_string()).unwrap();
+    let mut old = again().unwrap().unwrap();
+    let out = old.rewrite(&desk.now).unwrap();
+    assert_eq!(lanes(&out.bytes), stays);
+    old.replace(out).unwrap();
+    assert_eq!(lanes(&old.rewrite(&desk.now).unwrap().bytes), stays);
+    let snapshot = desk.dir.path().join("2-Song.autosave.brotools");
+    old.keep_beside(&snapshot).unwrap();
+    let next = crate::Original::of_snapshot(&snapshot);
+    let next = next.unwrap().unwrap();
+    assert_eq!(lanes(&next.rewrite(&desk.now).unwrap().bytes), stays);
+}
+/// A curve that looks like a mute of an earlier version is a curve like any other.
+#[test]
+fn a_silent_point_on_an_unmuted_track_is_saved_as_volume() {
+    let muted = Feed {
+        mute: true,
+        ..PLAIN_FEED
+    };
+    let mut desk = Desk::new(&sources(vec![muted], vec![PLAIN_FEED]));
+    let mono = desk.track("Mono");
+    assert!(mono.mute);
+    mono.mute = false;
+    mono.gain_points = vec![up(0, 0., true)].into();
+    let (_, again) = desk.kept();
+    let mono = find(&again, "Mono");
+    assert!(!mono.mute && mono.gain * mono.gain_points.first().map_or(1., |p| p.gain) == 0.);
+}
+/// Both sends go to one bus, so only their other settings tell them apart.
+#[test]
+fn mute_moves_that_change_places_between_sends_are_named() {
+    let send = Feed {
+        to: ("Room", 104),
+        ..SWITCHED
+    };
+    let other = Feed {
+        post: false,
+        mutes: &[(0, 0), (20_000, 1), (30_000, 0)],
+        ..send
+    };
+    let [mono, wide, keys] = sources(vec![PLAIN_FEED, send, other], vec![PLAIN_FEED]);
+    let mut room = strip(0x261e, "Room", vec![PLAIN_FEED]);
+    room.input = Some(("Room", 104));
+    let mut desk = Desk::new(&[mono, wide, keys, room]);
+    assert!(desk.save().1.is_empty());
+    let sends = &mut desk.track("Mono").routing.sends;
+    let first = sends[0].mute_points.clone();
+    assert!(first.len() > 1 && first != sends[1].mute_points);
+    sends[0].mute_points = std::mem::replace(&mut sends[1].mute_points, first);
+    assert_eq!(desk.save().1, ["Mono: mute automation of sends"]);
+}
+#[test]
+fn a_mute_that_never_changes_keeps_the_button_for_inputs() {
+    // The later point at one place counts, and the button is open.
+    let feed = Feed {
+        mutes: &[(0, 0), (0, 1)],
+        ..PLAIN_FEED
+    };
+    let mut desk = Desk::new(&sources(vec![feed], vec![PLAIN_FEED]));
+    let mono = desk.track("Mono");
+    assert!(!mono.mute);
+    let points = mono.mute_points.iter().map(|p| (p.frame, p.mute));
+    assert_eq!(points.collect::<Vec<_>>(), [(0, true)]);
+    assert!(desk.save().1.is_empty());
+    // A lane that rests has no room for a button of its own.
+    let mut desk = Desk::new(&sources(vec![SWITCHED], vec![PLAIN_FEED]));
+    let point = MutePoint {
+        frame: 0,
+        mute: true,
+    };
+    desk.track("Mono").mute_points = vec![point].into();
+    assert_eq!(desk.save().1, ["Mono: mute"]);
 }
 
 #[test]
