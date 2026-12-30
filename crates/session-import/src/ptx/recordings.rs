@@ -10,7 +10,8 @@ use super::{
 use brotools_engine::{Result, broadcast, file_sha256, holds_aiff, inspect_wav, sha256};
 use hound::SampleFormat;
 use std::{
-    collections::{BTreeMap, HashSet},
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -21,6 +22,8 @@ const RECORD: u16 = 0x1003;
 const CLIPS: u16 = 0x262a;
 const CLIP: u16 = 0x2629;
 const ALONE: &str = "new recording, the session has none of the same kind to go by";
+/// A new clip is made after another one, and may not get the gain of that.
+const RAISED: &str = "new recording, every clip it could be made after has clip gain";
 pub(super) const LARGE: &str = "new recording, the session file would get too large";
 /// Records and clips that new ones are made from are not larger. The records of
 /// five real sessions take 329 bytes at most.
@@ -59,6 +62,10 @@ pub(super) struct Shelf<'a> {
     pub times: BTreeMap<[u8; 16], u64>,
     /// Bytes the document may take.
     pub most: usize,
+    /// Recordings whose clips stay as they are.
+    pub held: BTreeSet<PathBuf>,
+    /// What was found out about files. All attempts of a save share it.
+    pub known: Known,
 }
 impl Shelf<'_> {
     fn named(&self, name: &str) -> &[PathBuf] {
@@ -435,6 +442,12 @@ fn ordinary(row: &Node) -> bool {
     rest.is_some_and(|r| r.iter().take(9).all(|b| *b == 0))
 }
 
+/// Channels, bits, whether they are floats, and a recording of the session.
+type Kind = (u8, u8, bool, usize);
+/// Which recordings were found to be of which kind. Files are opened for that.
+#[derive(Default)]
+pub(super) struct Known(RefCell<HashMap<Kind, bool>>);
+
 /// Puts recordings into the document, each with a clip for every channel. Gives
 /// back where they went, and those it could not take with the reason. They take
 /// up no more than `room` bytes.
@@ -491,18 +504,33 @@ pub(super) fn add(
         .collect::<HashSet<_>>();
     for (media, facts) in &taken {
         let number = doc.media.len() + added.len();
-        let alike = |n: &usize| facts.like(doc, &rows, *n, shelf);
-        let made = || {
+        // Each clip of a recording asks again, and every new one of its kind.
+        let alike = |n: &usize| {
+            let kind = (
+                facts.channels,
+                facts.bits,
+                facts.format == SampleFormat::Float,
+                *n,
+            );
+            let like = || facts.like(doc, &rows, *n, shelf);
+            *shelf.known.0.borrow_mut().entry(kind).or_insert_with(like)
+        };
+        let mut why = ALONE;
+        let mut made = || {
             // The last ones are the closest in time.
             let small = |n: &usize| rows[*n].size() <= LARGEST;
             let all = (0..rows.len()).rev().filter(small).filter(alike);
             let mut all = all.filter_map(|n| Some((n, Layout::of(rows[n], n)?)));
             let (n, layout) = all.next()?;
             let record = facts.record(rows[n], &layout, number)?;
-            let mut fit = doc.clips.iter().zip(&cuts);
-            let model = fit
-                .find(|(c, row)| row.size() <= LARGEST && ordinary(row) && alike(&c.media))?
-                .1;
+            let fit = doc.clips.iter().zip(&cuts).enumerate();
+            let mut fit = fit
+                .filter(|(_, (c, row))| row.size() <= LARGEST && ordinary(row) && alike(&c.media));
+            let first = fit.next()?;
+            why = RAISED;
+            let mut fit = std::iter::once(first).chain(fit);
+            let (_, (_, model)) = fit.find(|(n, _)| !doc.raised(*n))?;
+            why = ALONE;
             let clips = facts.clips(model, number, &used)?;
             Some((record, clips))
         };
@@ -523,7 +551,7 @@ pub(super) fn add(
                     clips.push(row);
                 }
             }
-            None => refused.push((media.to_path_buf(), ALONE)),
+            None => refused.push((media.to_path_buf(), why)),
         }
     }
     if !added.is_empty() && put(tree, &listed, records, clips).is_none() {
