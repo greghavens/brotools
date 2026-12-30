@@ -1484,6 +1484,13 @@ fn going_on_after_a_pause_never_records() -> Result<()> {
                 room.studio.tape.live.is_none() && !room.studio.waiting(),
                 "{n}"
             );
+            // Space stops it like Stop, so that the next one only plays.
+            room.studio.run(Action::Play)?;
+            assert!(room.studio.playback.is_none() && !room.studio.tape.ready);
+            if room.studio.tape.mode == live::Mode::Normal {
+                room.studio.run(Action::Play)?;
+                assert!(room.studio.playback.is_some() && room.studio.tape.live.is_none());
+            }
         }
     }
     Ok(())
@@ -2029,6 +2036,61 @@ fn an_output_lost_in_a_pause_is_replaced_before_it_goes_on() -> Result<()> {
             assert_eq!(room.studio.transport_status, "End of selection");
             assert_eq!(room.studio.cursor, 9000);
         }
+    }
+    Ok(())
+}
+#[test]
+fn a_take_begun_while_playing_starts_where_that_got() -> Result<()> {
+    for waits in [false, true] {
+        let mut room = Room::new()?;
+        room.press(1, arm::Press::Record);
+        room.play()?;
+        room.step(6);
+        room.stall(8);
+        let at = room.studio.playback.as_ref().unwrap().ctrl.cursor();
+        assert!(at > room.studio.cursor);
+        room.studio.tape.wait.on = waits;
+        room.studio.inputs.pretend("Keys");
+        room.studio.record()?;
+        assert_eq!(room.studio.waiting(), waits);
+        assert_eq!(room.studio.tape.live.is_none(), waits);
+        assert_eq!(room.studio.place().0, at);
+    }
+    Ok(())
+}
+#[test]
+fn an_edit_that_stops_playback_leaves_the_cursor_where_that_got() -> Result<()> {
+    let ways: [fn(&mut Studio) -> Result<()>; 3] = [
+        |s| s.run(Action::SeparateRange),
+        |s| {
+            s.interrupt("Stopped to change the mix");
+            Ok(())
+        },
+        |s| {
+            s.lend_output();
+            Ok(())
+        },
+    ];
+    for way in ways {
+        let mut room = Room::new()?;
+        rolled(&mut room, 9000..20_000, [0; 2]);
+        room.studio.preferences.follows = true;
+        room.play()?;
+        room.step(6);
+        let ctrl = room.studio.playback.as_ref().unwrap().ctrl.clone();
+        // The window hangs meanwhile.
+        let seen = room.studio.cursor;
+        room.stall(8);
+        way(&mut room.studio)?;
+        assert!(room.studio.playback.is_none());
+        let at = room.studio.cursor;
+        assert!(at == ctrl.cursor() && at >= seen + 8 * BLOCK as u64, "{at}");
+        // One more block before the output hears of it.
+        ask(&ctrl, false);
+        room.stall(1);
+        ask(&ctrl, true);
+        room.step(2);
+        assert_eq!(room.studio.cursor, at + BLOCK as u64);
     }
     Ok(())
 }
