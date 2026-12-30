@@ -226,6 +226,11 @@ impl Control {
     /// None while a seek is on its way. Until it goes on from another one, that
     /// of the other.
     fn moment(&self) -> Option<Moment> {
+        self.moment_with(&mut || ())
+    }
+    /// The same, with all that `read` finds in the mixer of this stream by then.
+    /// It may have to read more than once.
+    fn moment_with(&self, read: &mut dyn FnMut()) -> Option<Moment> {
         if self.requested_seek().is_some() {
             // It begins there, and not where the other one is.
             return None;
@@ -233,6 +238,7 @@ impl Control {
         if let Some(prior) = &self.prior
             && !self.begun.load(Acquire)
         {
+            read();
             return prior.upgrade()?.moment();
         }
         // The callback is done within a few instructions.
@@ -244,6 +250,7 @@ impl Control {
                     at: self.position.load(Relaxed),
                     turns: self.turns.load(Relaxed),
                 };
+                read();
                 std::sync::atomic::fence(Acquire);
                 let whole = before.is_multiple_of(2) && self.moment.load(Relaxed) == before;
                 if !whole {
@@ -253,13 +260,14 @@ impl Control {
             })
             .filter(|_| self.requested_seek().is_none())
     }
-    /// The callback's end.
-    fn publish(&self, now: Moment, applied: Option<u64>) {
+    /// The callback's end. `tell` leaves in the mixer what belongs to it.
+    fn publish(&self, now: Moment, applied: Option<u64>, tell: impl FnOnce()) {
         self.moment.fetch_add(1, Relaxed);
         std::sync::atomic::fence(Release);
         self.began.store(now.began, Relaxed);
         self.turns.store(now.turns, Relaxed);
         self.publish_position(now.at, applied);
+        tell();
         self.moment.fetch_add(1, Release);
     }
     /// Ends the playback, whichever of its players is heard by now.
@@ -504,6 +512,8 @@ struct Renderer {
     wait: u64,
     /// Where the pass began, and what its player counted then.
     began: (u64, u64),
+    /// The same for the current block.
+    start: (u64, u64),
     clicks: Option<Box<Clicks>>,
 }
 impl Renderer {
@@ -518,6 +528,7 @@ impl Renderer {
                 turns: 0,
             },
             None,
+            || (),
         );
         Self {
             player,
@@ -535,6 +546,7 @@ impl Renderer {
             cue: None,
             wait: 0,
             began,
+            start: began,
             clicks: None,
         }
     }
@@ -568,7 +580,7 @@ impl Renderer {
             if let Some(pass) = pass {
                 self.began = (pass.began, self.began.1.wrapping_sub(pass.turns));
             }
-            self.publish(None);
+            self.ctrl.publish(self.now(), None, || ());
             self.ctrl.begun.store(true, Release);
             self.wait = old.waits.load(Relaxed);
             self.ctrl.waits.store(self.wait, Relaxed);
@@ -576,14 +588,14 @@ impl Renderer {
     }
     fn begins(&mut self) {
         self.began = (self.player.position(), self.player.turns());
+        self.player.tell_again();
     }
-    fn publish(&self, applied: Option<u64>) {
-        let now = Moment {
+    fn now(&self) -> Moment {
+        Moment {
             began: self.began.0,
             at: self.player.position(),
             turns: self.player.turns().wrapping_sub(self.began.1),
-        };
-        self.ctrl.publish(now, applied);
+        }
     }
     /// Asked to end, and silent by now.
     fn faded(&self) -> bool {
@@ -601,7 +613,7 @@ impl Renderer {
     }
     #[cfg(test)]
     fn begin(&mut self, count: usize, time: cpal::OutputStreamTimestamp, now: Instant) {
-        self.begin_if(count, time, now, || true);
+        self.begin_if(count, time, now, || true, None);
     }
     /// Before the first sample of a block of `count` frames. Commands are only
     /// taken while all is `settled` since the faders were read.
@@ -611,6 +623,7 @@ impl Renderer {
         time: cpal::OutputStreamTimestamp,
         now: Instant,
         settled: impl Fn() -> bool,
+        turning: Option<&mut brotools_engine::Curves>,
     ) {
         let rt = &self.ctrl;
         rt.heartbeat.fetch_add(1, Relaxed);
@@ -639,6 +652,11 @@ impl Renderer {
             self.drain_until = None;
         }
         let was = self.playing;
+        // A seek is heard with all that was set by then.
+        let moves = commands.iter().any(|c| !matches!(*c, 0 | PLAY | PAUSE));
+        if let Some(curves) = turning.filter(|_| moves) {
+            self.player.cut_over(curves);
+        }
         for command in commands {
             transport_command(&mut self.player, &mut self.playing, command);
         }
@@ -646,6 +664,7 @@ impl Renderer {
         if commands != [0; 2] && !(commands == [PLAY, 0] && was) {
             self.begins();
         }
+        self.start = (self.player.position(), self.player.turns());
         if self.wait > 0 && (self.retiring || !self.playing) {
             self.wait = 0;
             self.ctrl.waits.store(0, Relaxed);
@@ -734,7 +753,10 @@ impl Renderer {
     }
     /// After the last sample of the block.
     fn end(&mut self, count: usize, time: cpal::OutputStreamTimestamp) {
-        self.publish(self.applied);
+        let (now, player) = (self.now(), &mut self.player);
+        let turns = self.start.1.wrapping_sub(self.began.1);
+        let tell = || player.tell_taken(self.start.0, turns);
+        self.ctrl.publish(now, self.applied, tell);
         // An overdub may run past the last clip, so only retiring ends it.
         let ended = self.clock.is_none() && self.playing && self.player.finished();
         if (self.retiring || ended && !self.fed)
