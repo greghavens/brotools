@@ -36,6 +36,13 @@ impl Setup {
     pub fn forget(&mut self) {
         (self.typed, self.ask) = (None, None);
     }
+    #[cfg(test)]
+    pub fn pretend(&mut self, asks: bool) {
+        self.ask = asks.then(Default::default);
+    }
+    pub fn asks(&self) -> bool {
+        self.ask.is_some()
+    }
 }
 
 impl Studio {
