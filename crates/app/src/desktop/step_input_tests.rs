@@ -752,3 +752,41 @@ fn a_key_from_before_a_wait_never_joins_a_later_chord() -> Result<()> {
     assert!(notes(&w, 2).is_empty());
     Ok(())
 }
+#[test]
+fn a_button_comes_after_the_note_from_before_the_wait() -> Result<()> {
+    let at = |bytes: &[u8]| Message::new("Keys", Instant::now(), bytes).unwrap();
+    // Whether the key went up before the wait, and both halves come with it.
+    for (up, together) in [(true, false), (true, true), (false, false)] {
+        let mut w = window()?;
+        w.studio.doc.as_mut().unwrap().tracks[0].input = Some(brotools_engine::Input {
+            first: 0,
+            stereo: false,
+        });
+        w.studio.arm(0, arm::Press::Record(arm::Reach::One));
+        w.studio.inputs.pretend("Keys");
+        // One step is as long as a note.
+        strike(&mut w, 59);
+        let one = w.studio.cursor;
+        let down = at(&[0x90, 60, 90]);
+        let mut queue = vec![down];
+        if !together {
+            hears(&mut w, std::mem::take(&mut queue));
+        }
+        let gone = at(&[0x80, 60, 0]);
+        w.studio.begin_wait(true)?;
+        queue.push(if up { gone } else { at(&[0x80, 60, 0]) });
+        let [_, rest] = w.studio.part_played(queue);
+        w.studio.editing.steps.hear(rest);
+        w.studio.step_input(&w.ctx.clone(), Some(1), false);
+        let keys = notes(&w, 2).iter().map(|n| n.1).collect::<Vec<_>>();
+        // The step of the button follows that of the note.
+        let (all, steps) = if up { (vec![59, 60], 3) } else { (vec![59], 2) };
+        assert_eq!(
+            (keys, w.studio.cursor),
+            (all, steps * one),
+            "{up} {together}"
+        );
+        assert!(!w.studio.editing.steps.holds());
+    }
+    Ok(())
+}
