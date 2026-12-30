@@ -1,7 +1,9 @@
 //! The mixer. Strips show the same tracks as the timeline, from the inserts at
 //! the top to the fader and its meter at the bottom.
 use super::*;
-use brotools_engine::{Control as Knob, Kind, Send as BusSend, Track, plugins::MAX_INSERTS};
+use brotools_engine::{
+    Control as Knob, Kind, PanSide, Send as BusSend, Track, plugins::MAX_INSERTS,
+};
 use skin::*;
 use std::collections::BTreeSet;
 use tracks::Ask;
@@ -437,10 +439,21 @@ impl Studio {
                 {
                     self.status = format!("Error · {e}");
                 }
+                let Some(doc) = &self.doc else { return };
+                let bare = doc.tracks[i].pan.is_none() && next.pan.is_none();
+                if bare
+                    && doc.tracks[i].balance != next.balance
+                    && let Err(e) = self.turn_balance(i, next.balance)
+                {
+                    self.status = format!("Error · {e}");
+                }
                 let Some(doc) = &mut self.doc else { return };
                 // These are where they belong already.
                 let now = groups::shown(doc, i);
                 next.gain = now.gain;
+                if bare {
+                    next.balance = now.balance;
+                }
                 if moved.is_some() {
                     next.pan = now.pan;
                 }
@@ -825,7 +838,7 @@ fn pans(ui: &mut egui::Ui, area: Rect, track: &Track) -> Option<Ask> {
     };
     let knob = |x: f32| Rect::from_min_size(area.min + vec2(x, top), vec2(size, size));
     let field = Rect::from_min_size(area.min + vec2(2., 47.), vec2(area.width() - 4., 16.));
-    let mut held = false;
+    let mut held = None;
     // Their numbers have no room and stand in the hints instead.
     let written = !(narrow && both);
     if written {
@@ -833,7 +846,7 @@ fn pans(ui: &mut egui::Ui, area: Rect, track: &Track) -> Option<Ask> {
     }
     ui.scope(|ui| {
         tracks::numbers(ui);
-        held |= dial(
+        let on = dial(
             ui,
             knob(match (both, narrow) {
                 (true, true) => 1.,
@@ -843,13 +856,15 @@ fn pans(ui: &mut egui::Ui, area: Rect, track: &Track) -> Option<Ask> {
             "Pan",
             &mut sides.left,
         );
+        held = on.then_some(PanSide::Left);
         let half = vec2(if both { 34. } else { field.width() }, 16.);
         let place = Rect::from_min_size(field.min, half);
         if written {
             ui.put(place, tracks::pan_field(&mut sides.left));
         }
         if let Some(right) = &mut sides.right {
-            held |= dial(ui, knob(if narrow { 22. } else { 37. }), "Right pan", right);
+            let on = dial(ui, knob(if narrow { 22. } else { 37. }), "Right pan", right);
+            held = held.or(on.then_some(PanSide::Right));
             let place = place.translate(vec2(35., 0.));
             if written {
                 ui.put(place, tracks::pan_field(right));
@@ -867,7 +882,7 @@ fn pans(ui: &mut egui::Ui, area: Rect, track: &Track) -> Option<Ask> {
         })));
     }
     // Automation gives way to a hand that rests on a knob.
-    held.then_some(Ask::Touch(riding::What::Pan))
+    held.map(|side| Ask::Touch(riding::What::Pan(side)))
 }
 /// Returns whether a button is down on it.
 fn dial(ui: &mut egui::Ui, at: Rect, name: &str, value: &mut f32) -> bool {
@@ -1063,7 +1078,7 @@ pub(super) mod tests {
             }),
             ..Track::auxiliary("Strip".into())
         };
-        for x in [18., 55.] {
+        for (x, side) in [(18., PanSide::Left), (55., PanSide::Right)] {
             let ctx = egui::Context::default();
             let at = pos2(x, 23.);
             let mut asked = vec![];
@@ -1089,7 +1104,8 @@ pub(super) mod tests {
                         .show(ctx, |ui| {
                             let area = Rect::from_min_size(Pos2::ZERO, vec2(76., 66.));
                             let ask = pans(ui, area, &track);
-                            asked.push(matches!(ask, Some(Ask::Touch(riding::What::Pan))));
+                            let own = riding::What::Pan(side);
+                            asked.push(matches!(ask, Some(Ask::Touch(what)) if what == own));
                         });
                 });
             }
