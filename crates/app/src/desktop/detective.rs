@@ -13,7 +13,7 @@ use std::{
 };
 
 pub(super) const NAME: &str = "Beat Detective";
-const SIZE: egui::Vec2 = vec2(616., 250.);
+const SIZE: egui::Vec2 = vec2(630., 212.);
 const CHANGED: &str =
     "The selection, its audio or the kind of analysis changed. Click Analyze again.";
 const MODES: [&str; 5] = [
@@ -412,7 +412,10 @@ impl Detective {
     fn face(&mut self, ui: &mut egui::Ui) -> Option<Press> {
         let mut press = None;
         egui::Frame::NONE.inner_margin(8).show(ui, |ui| {
-            ui.horizontal_top(|ui| {
+            // The lines between the columns would take all the height.
+            let columns = vec2(ui.available_width(), 168.);
+            let across = egui::Layout::left_to_right(egui::Align::TOP);
+            ui.allocate_ui_with_layout(columns, across, |ui| {
                 ui.vertical(|ui| {
                     ui.set_width(182.);
                     self.operation(ui);
