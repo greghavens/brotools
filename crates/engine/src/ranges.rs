@@ -1,7 +1,10 @@
 //! Edits of a stretch of time across several tracks.
 use super::*;
 use groups::Numbers;
-use std::{collections::BTreeSet, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 impl Session {
     /// These tracks and the other sides of any stereo pairs among them.
@@ -81,6 +84,33 @@ impl Session {
             }
             Ok(kept)
         })
+    }
+    /// Cut each of these tracks at all of its positions in one go, without
+    /// moving anything. Both sides of a stereo pair are cut at the same places.
+    pub fn separate_at(&mut self, cuts: &BTreeMap<usize, BTreeSet<u64>>) -> Result<bool> {
+        let mut staged = Vec::new();
+        let mut numbers = Numbers::new(self);
+        for i in self.linked(cuts.keys().copied()) {
+            let sides = self.linked([i]).into_iter();
+            let all = sides.filter_map(|t| cuts.get(&t)).flatten().copied();
+            let all = all.collect::<BTreeSet<_>>();
+            let mut parts = Vec::new();
+            for clip in &self.tracks[i].clips {
+                let inside = all.range(clip.start..).take_while(|at| **at < clip.end());
+                let mut rest = clip.clone();
+                for &at in inside.filter(|at| **at > clip.start) {
+                    clip.editable()?;
+                    parts.extend(takes::portion(&rest, 0..at)?);
+                    rest = takes::portion(&rest, at..u64::MAX)?.ok_or("empty clip")?;
+                }
+                parts.push(rest);
+            }
+            groups::part_groups_at(&mut parts, &all, &mut numbers)?;
+            if parts != self.tracks[i].clips {
+                staged.push((i, parts));
+            }
+        }
+        self.put_clips(staged)
     }
     /// Move everything from this position on later, cutting clips there.
     pub(super) fn make_room(
@@ -255,6 +285,95 @@ mod tests {
         let doc = session();
         assert_eq!(doc.linked([1]), BTreeSet::from([0, 1]));
         assert_eq!(doc.linked([2, 9]), BTreeSet::new());
+    }
+    #[test]
+    fn many_cuts_at_once_are_the_same_as_one_by_one() {
+        let mut doc = session();
+        let pair = doc.linked([0]);
+        doc.group_clips(&pair, 0..200, None).unwrap();
+        let mut single = doc.clone();
+        let mut at = [0, 30, 60, 100, 120, 170];
+        for at in at {
+            single.separate_range(&pair, at..u64::MAX).unwrap();
+        }
+        // One side is enough, and what falls between clips cuts the group.
+        at.reverse();
+        let before = doc.clone();
+        let cuts = BTreeMap::from([(1, BTreeSet::from(at))]);
+        assert!(doc.separate_at(&cuts).unwrap());
+        for track in &doc.tracks[..2] {
+            let wanted = [(0, 30), (30, 30), (60, 40), (150, 20), (170, 30)];
+            let wanted = wanted.map(|(at, frames)| (at, 1_000 + at, frames));
+            assert_eq!(spans(track), wanted);
+        }
+        // Group numbers may differ, but not which clips are in one.
+        let together = |doc: &Session| {
+            let clips = doc.tracks[..2].iter().flat_map(|t| &t.clips);
+            let ids = clips.map(|c| c.props.groups[0].id).collect::<Vec<_>>();
+            let first = |id| ids.iter().position(|i| *i == id);
+            ids.iter().map(|id| first(*id)).collect::<Vec<_>>()
+        };
+        assert_eq!(together(&doc), together(&single));
+        // Nothing changes at the ends of clips, or with one of them locked.
+        let mut again = doc.clone();
+        assert!(!again.separate_at(&cuts).unwrap());
+        assert_eq!(again, doc);
+        let mut locked = before;
+        locked.tracks[1].clips[1].props.lock.edit = true;
+        let was = locked.clone();
+        assert!(locked.separate_at(&cuts).is_err());
+        assert_eq!(locked, was);
+    }
+    #[test]
+    fn cuts_at_transients_keep_to_the_clip_the_range_and_the_limit() {
+        let mut doc = session();
+        doc.sample_rate = 1_000;
+        // The recordings of the sides, with 20 ms as one sound.
+        let sound = |all: &[u64]| {
+            let all = all.iter().map(|&at| Transient { at, strength: 1. });
+            vec![all.collect::<Vec<_>>()]
+        };
+        let found = BTreeMap::from([
+            (
+                0,
+                vec![sound(&[1_000, 1_040, 1_080]), sound(&[1_155, 1_190])],
+            ),
+            (1, vec![sound(&[1_042, 1_083]), sound(&[1_150])]),
+        ]);
+        let at = |range: Range<u64>, ahead| {
+            let cuts = doc.transient_cuts(&found, &range, ahead).unwrap();
+            assert_eq!(cuts.get(&0), cuts.get(&1));
+            cuts.get(&0).map_or(vec![], |c| c.iter().copied().collect())
+        };
+        assert_eq!(at(0..200, 0), [40, 80, 190]);
+        assert_eq!(at(0..200, 10), [30, 70, 180]);
+        assert_eq!(at(35..190, 10), [70]);
+        assert_eq!(at(0..200, 60), [20]);
+        assert_eq!(at(81..190, 0), Vec::<u64>::new());
+        // One too many is refused before anything is cut.
+        let mut long = Track::auxiliary("Hats".into());
+        long.routing.auxiliary = false;
+        long.clips = vec![clip(0, 30 * 20_000)];
+        long.clips[0].offset = 0;
+        doc.tracks.push(long);
+        let hats = |count: u64| {
+            let all = (0..count).map(|n| (n + 1) * 30).collect::<Vec<_>>();
+            BTreeMap::from([(3, vec![sound(&all)])])
+        };
+        let most = doc.transient_cuts(&hats(10_000), &(0..600_000), 0);
+        assert_eq!(most.unwrap()[&3].len(), 10_000);
+        // As many as that in a clip group are cut in a moment.
+        let cuts = doc.transient_cuts(&hats(10_000), &(0..600_000), 0).unwrap();
+        let mut grouped = doc.clone();
+        let hat = BTreeSet::from([3]);
+        grouped.group_clips(&hat, 0..600_000, None).unwrap();
+        let since = std::time::Instant::now();
+        assert!(grouped.separate_at(&cuts).unwrap());
+        assert!(since.elapsed() < std::time::Duration::from_secs(20));
+        assert_eq!(grouped.tracks[3].clips.len(), 10_001);
+        let more = doc.transient_cuts(&hats(10_001), &(0..600_000), 0);
+        let error = more.unwrap_err().to_string();
+        assert!(error.starts_with("Hats has 10001"), "{error}");
     }
     #[test]
     fn clearing_keeps_what_lies_outside_and_can_close_the_gap() {
