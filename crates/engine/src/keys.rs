@@ -120,7 +120,7 @@ impl Session {
         let whole = player.latency();
         let late = |&i: &usize| (i, Pad::new(whole.saturating_sub(graph.late[i])));
         let pads = sources.iter().map(late).collect();
-        own.tap = Some(Feed::new(doc.tracks.len(), sources, most));
+        own.tap = Some(Feed::new(&doc.tracks, sources, most));
         player.keys = Some(Box::new(Keys {
             player: own,
             pads,
@@ -207,7 +207,11 @@ impl Player {
         let tap = keys.player.tap.as_mut()?;
         if runs {
             for (i, pad) in keys.pads.iter_mut().filter(|p| !p.1.is_empty()) {
-                for x in tap.part(*i, 0, count).into_iter().flatten() {
+                for x in tap
+                    .part(crate::routing::Address::Track(*i), 0, count)
+                    .into_iter()
+                    .flatten()
+                {
                     *x = pad.step(*x);
                 }
             }
