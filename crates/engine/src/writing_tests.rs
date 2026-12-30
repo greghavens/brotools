@@ -1921,6 +1921,10 @@ fn automation_that_does_not_fit_its_send_is_refused() -> Result<()> {
     };
     assert!(new().sends(&delays, [(0, 0, &placed)]).is_err());
     assert!(new().sends(&delays, [(0, 1, &send)]).is_err());
+    assert!(new().sends(&delays, [(0, usize::MAX, &send)]).is_err());
+    // Nor does it change twice if that is told one by one.
+    let once = new().sends(&delays, [(0, 0, &send)])?;
+    assert!(once.sends(&delays, [(0, 0, &send)]).is_err());
     // One without any is left out.
     assert!(new().sends(&delays, [(1, 0, &send)]).is_ok());
     let loud = Send {
@@ -1946,7 +1950,7 @@ fn automation_that_does_not_fit_its_send_is_refused() -> Result<()> {
     Ok(())
 }
 #[test]
-fn a_send_is_found_behind_a_track_that_is_off() -> Result<()> {
+fn a_send_is_found_behind_a_track_that_is_off_and_a_frozen_bus() -> Result<()> {
     let (_dir, path, mut doc) = steady(2);
     let send = |bus: &str| Send {
         bus: bus.into(),
@@ -1957,10 +1961,17 @@ fn a_send_is_found_behind_a_track_that_is_off() -> Result<()> {
     doc.tracks[0].props.inactive = true;
     doc.tracks[0].routing.sends = vec![send("Heard")];
     doc.tracks[1].gain = 0.;
-    doc.tracks[1].routing.sends = vec![send("Quiet"), send("Heard")];
+    doc.tracks[1].routing.sends = vec![send("Ice"), send("Quiet"), send("Heard")];
     doc.tracks.push(Track::auxiliary("Heard".into()));
     doc.tracks.push(Track::auxiliary("Quiet".into()));
     doc.tracks[3].gain = 0.;
+    let mut ice = Track::auxiliary("Ice".into());
+    ice.frozen = Some(Box::new(crate::freeze::Frozen {
+        made: 1,
+        inserts: 0,
+        clips: vec![],
+    }));
+    doc.tracks.push(ice);
     let mut player = doc.metered(&path, &mut MediaPool::default())?;
     player.expect_curves()?;
     player.play();
@@ -1974,17 +1985,19 @@ fn a_send_is_found_behind_a_track_that_is_off() -> Result<()> {
     };
     let delays = player.delays();
     let turn = |player: &mut crate::Player, strip, place| -> Result<bool> {
-        let new = crate::Curves::new(vec![Default::default(); 4]);
+        let new = crate::Curves::new(vec![Default::default(); 5]);
         Ok(player.turn_over(&mut new.sends(&delays, [(strip, place, &low)])?))
     };
-    // The one that is off, and the one to the quiet bus, are not heard.
-    for (strip, place, level) in [(0, 0, 1.), (1, 0, 1.), (1, 1, 0.25)] {
+    // Those of the one that is off, to the frozen bus and to the quiet one are
+    // not heard.
+    let turns = [(0, 0, 1.), (1, 0, 1.), (1, 1, 1.), (1, 2, 0.25)];
+    for (strip, place, level) in turns {
         assert!(turn(&mut player, strip, place)?);
         player.render(&mut out);
         let now = out[4_095][0];
         assert!((now - full * level).abs() < 1e-5, "{strip} {place} {now}");
     }
-    assert!(turn(&mut player, 1, 2).is_err());
+    assert!(turn(&mut player, 1, 3).is_err());
     Ok(())
 }
 #[test]
