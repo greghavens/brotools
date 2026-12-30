@@ -101,7 +101,7 @@ pub(super) enum Ask {
     /// A send with other controls.
     Send(usize, brotools_engine::Send),
     /// A hand is on the fader, which may not move yet.
-    Touch,
+    Touch(riding::What),
     Automation(AutomationMode),
     Solo(solo::Press),
     Arm(arm::Press),
@@ -684,19 +684,16 @@ fn levels(ui: &mut egui::Ui, place: Rect, track: &Track) -> Option<Ask> {
             center: 0.,
         };
         let sides = pan.as_mut().unwrap_or(&mut split);
-        let moving = track.is_panned();
         let whole = row(1.);
         let both = sides.right.is_some();
         let half = vec2(whole.width() / if both { 2. } else { 1. }, 17.);
-        ui.add_enabled_ui(!moving, |ui| {
-            let left = Rect::from_min_size(whole.min, half);
-            ui.put(left, pan_field(&mut sides.left))
-                .on_hover_text("Pan");
-            if let Some(right) = &mut sides.right {
-                let place = left.translate(vec2(half.x, 0.));
-                ui.put(place, pan_field(right)).on_hover_text("Right pan");
-            }
-        });
+        let left = Rect::from_min_size(whole.min, half);
+        ui.put(left, pan_field(&mut sides.left))
+            .on_hover_text("Pan");
+        if let Some(right) = &mut sides.right {
+            let place = left.translate(vec2(half.x, 0.));
+            ui.put(place, pan_field(right)).on_hover_text("Right pan");
+        }
         if pan.is_none() {
             balance = split.left;
         }

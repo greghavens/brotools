@@ -96,8 +96,8 @@ pub use wav::{
     inspect as inspect_wav, open as open_audio, stamp, time_reference,
 };
 pub use writing::{
-    Automated, AutomationMode, PanRide, Path as PanPath, Ride, Still, Volume, level_at, write,
-    write_pan,
+    Automated, AutomationMode, PanRide, PanSide, Path as PanPath, Ride, Still, Volume, level_at,
+    pan_at, write, write_pan,
 };
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;

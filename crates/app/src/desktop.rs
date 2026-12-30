@@ -608,16 +608,26 @@ impl Studio {
     /// still become part of the edit.
     fn rest_mix(&mut self) {
         self.turning = None;
-        if !self.riding.is_early() {
+        if self.mix_before.is_some() || !self.riding.is_early() {
             self.settle_mix();
+        }
+        if let Some(doc) = &self.doc
+            && self.riding.is_done()
+        {
+            self.history.close(doc);
         }
     }
     fn settle_mix(&mut self) {
+        let early = self.riding.is_early();
         self.riding.settle();
         if let Some(before) = self.mix_before.take()
             && Some(&before) != self.doc.as_ref()
         {
             self.history.record(before);
+        }
+        if early {
+            // What was simply set stays, whatever is written after it.
+            self.close_step();
         }
     }
     fn clip_draft_changed(&self) -> bool {
@@ -1678,8 +1688,8 @@ impl Studio {
     fn player(&mut self, doc: &Session) -> Result<Player> {
         let doc = &*self.click.apply(doc);
         let mut player = doc.metered(&self.path, &mut self.pool)?;
-        self.riding.fresh(&*doc.heard()?);
         self.add_keys(doc, &mut player);
+        self.riding.fresh(&*doc.heard()?, player.delays());
         self.meters.clear();
         let m = player.mixer();
         for (i, t) in doc.tracks.iter().enumerate() {
