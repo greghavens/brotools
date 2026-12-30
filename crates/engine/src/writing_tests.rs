@@ -1737,14 +1737,20 @@ fn a_side_that_stops_beside_the_end_is_heard_as_before() -> Result<()> {
 #[test]
 fn moves_beside_the_end_do_not_fill_up_the_mix() -> Result<()> {
     let tiny = 1. - f32::EPSILON / 2.;
-    for (rest, side) in [(-1., -tiny), (1., tiny)] {
+    let inside = Some([0., 0.007_812_5]);
+    for (rest, side, other) in [
+        (-1., -tiny, None),
+        (1., tiny, None),
+        (-1., -tiny, inside),
+        (1., tiny, inside),
+    ] {
         let point = |n: u64| PanPoint {
             frame: n * 10,
             left: if n.is_multiple_of(2) { rest } else { side },
-            right: None,
+            right: other.map(|o| o[(n % 2) as usize]),
             step: false,
         };
-        let points = (0..=600_000).map(point).collect::<Vec<_>>();
+        let points = (0..=900_000).map(point).collect::<Vec<_>>();
         crate::automation::Lanes::default().pan(&points, 0.)?;
     }
     Ok(())
