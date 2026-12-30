@@ -93,6 +93,17 @@ fn a_track_that_owns_paths_stays() {
     for (n, odd) in misplaced.into_iter().enumerate() {
         tried(&with(odd), Some(UNKNOWN_PATHS), &format!("place {n}"));
     }
+    // Nor is it lost where blocks are not read any more.
+    let within = |count: usize, own: &[u8]| {
+        let wrap = |b: Vec<u8>, _| block(0x2597, 1, &b);
+        (0..count).fold(own.to_vec(), wrap)
+    };
+    for count in 22..=27 {
+        let odd = with(within(count, &owner));
+        tried(&odd, Some(UNKNOWN_PATHS), &format!("{count} deep"));
+    }
+    // The deepest block that is read can have anything but blocks.
+    tried(&with(within(25, &[0x5a; 40])), None, "nothing deep");
     let odd: [fn(&mut Vec<u8>); 4] = [
         |b| b[0] = 1,
         |b| b[4] = 0x2b,
