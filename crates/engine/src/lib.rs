@@ -936,18 +936,20 @@ impl Player {
         if self.is_busy(&new.own) || keys.is_some_and(|k| k.is_busy(&new.keys)) {
             return false;
         }
+        // One answer for both, as only this one knows what still sounds on.
+        let heard = self.is_heard();
         for i in 0..self.curves.len() {
             if !Arc::ptr_eq(&self.curves[i], &new.own.curves[i]) {
-                self.change_curve(i, &mut new.own.curves[i]);
+                self.change_curve(i, &mut new.own.curves[i], heard);
                 if let Some(keys) = &mut self.keys {
                     // These come through no later than its own.
-                    keys.change_curve(i, &mut new.keys.curves[i]);
+                    keys.change_curve(i, &mut new.keys.curves[i], heard);
                 }
             }
         }
-        self.change_pans(&mut new.own.paths);
+        self.change_pans(&mut new.own.paths, heard);
         if let Some(keys) = &mut self.keys {
-            keys.change_pans(&mut new.keys.paths);
+            keys.change_pans(&mut new.keys.paths, heard);
         }
         true
     }
@@ -970,8 +972,7 @@ impl Player {
         }
     }
     /// The same as `change_curve` for pans.
-    fn change_pans(&mut self, new: &mut [(usize, automation::Lane)]) {
-        let heard = self.is_heard();
+    fn change_pans(&mut self, new: &mut [(usize, automation::Lane)], heard: bool) {
         let Some(graph) = &mut self.graph else { return };
         let trims = self.monitor.as_ref().filter(|_| heard);
         for (i, lane) in new {
@@ -996,9 +997,8 @@ impl Player {
     fn is_heard(&self) -> bool {
         self.playing || self.fed || self.live
     }
-    /// Leaves in `new` what is needed no more.
-    fn change_curve(&mut self, i: usize, new: &mut Points) {
-        let heard = self.is_heard();
+    /// Leaves in `new` what is needed no more. `heard` is whether anything sounds.
+    fn change_curve(&mut self, i: usize, new: &mut Points, heard: bool) {
         let fade = &mut self.fades[i];
         std::mem::swap(&mut self.curves[i], new);
         fade.fresh = true;
