@@ -788,19 +788,14 @@ fn oversized_models_and_sessions_take_no_recording() {
         local: local_audio(&song.file("")).unwrap(),
         times: Default::default(),
         most: usize::MAX,
+        held: Default::default(),
+        known: Default::default(),
     };
     let doc = Document::decode(&song.raw).unwrap();
     let fresh = || tree::Document::read(&song.raw).unwrap();
     let add = |room| {
         let mut tree = fresh();
-        let (added, refused) = writer::add(
-            &mut tree,
-            &doc,
-            &new,
-            &shelf,
-            room,
-            &writer::Known::default(),
-        );
+        let (added, refused) = writer::add(&mut tree, &doc, &new, &shelf, room);
         (added.len(), refused, tree.write().unwrap().len())
     };
     let (all, refused, size) = add(usize::MAX);
@@ -818,19 +813,14 @@ fn oversized_models_and_sessions_take_no_recording() {
     assert_eq!(size - song.raw.len(), more / 2);
     assert_eq!(add(more).0, 2);
     // Another attempt of the same save does not open the files of the session.
-    let known = writer::Known::default();
-    for (gone, seen, count) in [
-        (false, &known, 2),
-        (true, &known, 2),
-        (true, &writer::Known::default(), 0),
-    ] {
-        if gone {
-            fs::write(song.file("Mono.wav"), "").unwrap();
-        }
-        let mut tree = fresh();
-        let (added, _) = writer::add(&mut tree, &doc, &new, &shelf, usize::MAX, seen);
-        assert_eq!(added.len(), count);
-    }
+    fs::write(song.file("Mono.wav"), "").unwrap();
+    assert_eq!(add(usize::MAX).0, 2);
+    let shelf = writer::Shelf {
+        known: Default::default(),
+        ..shelf
+    };
+    let (added, _) = writer::add(&mut fresh(), &doc, &new, &shelf, usize::MAX);
+    assert_eq!(added.len(), 0);
 }
 
 #[test]
@@ -868,17 +858,12 @@ fn a_record_that_is_not_about_its_file_is_no_model() {
             local: local_audio(&song.file("")).unwrap(),
             times: Default::default(),
             most: usize::MAX,
+            held: Default::default(),
+            known: Default::default(),
         };
         let doc = Document::decode(&raw).unwrap();
         let mut tree = tree::Document::read(&raw).unwrap();
-        let (added, refused) = writer::add(
-            &mut tree,
-            &doc,
-            &new.into(),
-            &shelf,
-            usize::MAX,
-            &writer::Known::default(),
-        );
+        let (added, refused) = writer::add(&mut tree, &doc, &new.into(), &shelf, usize::MAX);
         assert_eq!(
             (added.len(), refused.is_empty()),
             (fits.into(), fits),
@@ -1095,7 +1080,8 @@ fn absolute_paths_lead_to_the_same_recordings() {
 fn fades_are_paid_for_before_they_are_made() {
     let raw = document(&blocks(0), 0xc5);
     let doc = Document::decode(&raw).unwrap();
-    let mut book = Book::new(&doc, &[], vec![], 3, 1_000);
+    let held = Default::default();
+    let mut book = Book::new(&doc, &held, vec![], 3, 1_000);
     let made = (0..10).map_while(|_| book.fade(document::FadeKind::In, 0, 10));
     assert_eq!(made.collect::<Vec<_>>(), [3, 4, 5]);
 }
