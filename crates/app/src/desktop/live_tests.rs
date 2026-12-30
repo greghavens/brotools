@@ -732,21 +732,21 @@ fn a_take_with_no_layer_left_is_recovered() -> Result<()> {
 #[test]
 fn an_editor_opened_during_a_take_cannot_undo_it() -> Result<()> {
     let mut desk = Desk::new()?;
-    desk.studio.open_routes();
+    desk.studio.open_routes(routes::Page::Bus);
     desk.arm(&[1]);
     assert!(desk.record().is_err() && desk.studio.tape.live.is_none());
     desk.studio.routes = None;
     desk.record()?;
     desk.step(20);
     desk.studio.run(Action::Stop)?;
-    desk.studio.open_routes();
+    desk.studio.open_routes(routes::Page::Bus);
     // Even if the take lands in the very next frame.
     let since = Instant::now();
     while desk.studio.tape.live.is_some() {
         assert!(since.elapsed() < Duration::from_secs(20));
         desk.step(1);
         assert!(desk.studio.routes.is_none());
-        desk.studio.open_routes();
+        desk.studio.open_routes(routes::Page::Bus);
         thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(desk.clips(1).len(), 1);
