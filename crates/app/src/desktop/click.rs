@@ -155,13 +155,11 @@ impl Counted {
     }
     /// Sets its faders. `levels` has those of the session, as they are heard.
     pub fn level(&self, levels: &[Track], mixer: &brotools_engine::Mixer) {
-        for (i, (strip, _)) in self.strips.iter().enumerate() {
+        for i in 0..self.strips.len() {
             let level = self.trail.track(i).and_then(|i| levels.get(i));
             if level.is_none_or(|level| !mixer.set(i, level)) {
                 // It is gone, or pans in another way now.
-                let mut strip = strip.clone();
-                strip.mute = true;
-                mixer.set(i, &strip);
+                mixer.mute(i);
             }
         }
     }
