@@ -1518,6 +1518,7 @@ mod tests {
             split_stereo: false,
             bar_offset: 0,
             container: Default::default(),
+            outputs: vec![],
             version: 1,
             sample_rate: 48_000,
             locations: vec![],
@@ -1577,6 +1578,7 @@ mod tests {
                 split_stereo: false,
                 bar_offset: 0,
                 container: Default::default(),
+                outputs: vec![],
             };
             let path = dir.path().join("Song").join("Song.brotools");
             studio.refresh(doc, path, MediaPool::default())?;

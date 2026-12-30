@@ -352,6 +352,7 @@ pub(super) fn import(
         split_stereo: false,
         bar_offset: 0,
         container: Default::default(),
+        outputs: vec![],
         version: 1,
         sample_rate: rate,
         locations: vec![],
