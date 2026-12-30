@@ -793,6 +793,10 @@ fn typed_as<T: egui::emath::Numeric>(
             // A new text alone is no new value.
             changed &= last.2;
             (all.editing, all.own) = (Some(last), Some(field.id));
+            // It replaces what another window still has for this value.
+            if field.has_focus() {
+                all.bar.take_if(|b| b.of == id);
+            }
         }
         if field.lost_focus()
             && let Some((_, text, fine, _)) = all.editing.take_if(|e| e.0 == id)
