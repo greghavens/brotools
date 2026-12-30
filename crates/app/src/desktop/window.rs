@@ -59,18 +59,21 @@ pub(super) fn show(
 }
 /// Space counts once while it is held down, in every window and dialog, also
 /// for a button that has the focus, which egui presses with every repeat. A
-/// field gets its blanks as text and keeps them all.
+/// field gets its blanks as text and keeps them all. Enter does the same on a
+/// button, and goes on repeating everywhere else: Step Input walks with it.
 pub(super) fn space_once(ctx: &egui::Context) {
     let drop = |ctx: &egui::Context| {
+        let focused = ctx.memory(|m| m.focused());
+        let button = focused.is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_none());
         let again = |e: &egui::Event| {
             matches!(
                 e,
                 egui::Event::Key {
-                    key: egui::Key::Space,
+                    key,
                     pressed: true,
                     repeat: true,
                     ..
-                }
+                } if *key == egui::Key::Space || button && *key == egui::Key::Enter
             )
         };
         ctx.input_mut(|i| i.events.retain(|e| !again(e)));
