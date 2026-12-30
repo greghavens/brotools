@@ -255,6 +255,12 @@ impl Strips {
     pub fn outputs(&self, count: usize) -> impl Iterator<Item = (usize, &[Frame])> {
         self.player.outputs(count)
     }
+    pub fn placed(&self) -> impl Iterator<Item = ((u16, bool), &[Frame])> {
+        self.player.placed()
+    }
+    pub fn placed_mut(&mut self) -> impl Iterator<Item = &mut [Frame]> {
+        self.player.placed_mut()
+    }
     /// Tracks of the session, heard or not.
     pub fn count(&self) -> usize {
         self.player.curves.len()
