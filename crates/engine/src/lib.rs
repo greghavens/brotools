@@ -843,21 +843,10 @@ impl Player {
     /// What was read last counts from the next block on. Without this, all
     /// stays as it was.
     pub fn accept(&mut self) {
-        self.accept_with(None);
-    }
-    /// The same, but strips that still wait for one of these curves also wait
-    /// for the faders that belong to it.
-    pub fn accept_with(&mut self, curves: Option<&Curves>) {
         if let Some(seen) = &mut self.seen {
-            let waits = |i: usize| curves.is_some_and(|c| c.own.waits.get(i) == Some(&true));
             let Seen { now, next, marks } = &mut **seen;
-            let strips = now.iter_mut().zip(next).zip(marks);
-            for (i, ((now, next), marks)) in strips.enumerate() {
-                if !waits(i) {
-                    *now = *next;
-                    marks[0] = marks[1];
-                }
-            }
+            now.copy_from_slice(next);
+            marks.iter_mut().for_each(|m| m[0] = m[1]);
         }
     }
     /// What `accept` took on since the last call is heard from this frame on, in
@@ -876,41 +865,39 @@ impl Player {
         let marks = self.seen.iter_mut().flat_map(|s| &mut s.marks);
         marks.for_each(|m| m[2] = 0);
     }
-    /// The same as `turn_over` and `accept_with` right ahead of a seek, which
-    /// leaves nothing that could fade. So no strip waits.
+    /// The same as `turn_over` and `accept` right ahead of a seek, which leaves
+    /// nothing that could fade. So nothing waits.
     pub fn cut_over(&mut self, new: &mut Curves) {
         self.fades.iter_mut().for_each(|f| f.was = None);
         self.turn_over(new);
-        self.accept_with(Some(new));
+        self.accept();
     }
-    /// Has each strip play by its new curve from the next block on, with the
-    /// faders that were accepted for it. Both change over within one fade. A
-    /// strip that still fades from an older one takes it later, so call this
-    /// before every block until it returns true. Safe while the device plays.
+    /// Has all strips play by these curves from the next block on, with the
+    /// faders that are accepted for it. Both change over within one fade. While
+    /// a strip that gets another curve still fades from an older one, none of
+    /// them is taken, so that all that was set together is heard together. Call
+    /// this before every block until it returns true, and accept no faders until
+    /// then. Safe while the device plays.
     pub fn turn_over(&mut self, new: &mut Curves) -> bool {
         if new.own.curves.len() != self.curves.len() {
             return true;
         }
         self.settle();
-        let mut all = true;
+        let changes = |i: usize| !Arc::ptr_eq(&self.curves[i], &new.own.curves[i]);
+        let mut strips = 0..self.curves.len();
+        if self.playing && strips.any(|i| self.fades[i].was.is_some() && changes(i)) {
+            return false;
+        }
         for i in 0..self.curves.len() {
-            if !new.own.waits[i] {
-                continue;
-            }
             if !Arc::ptr_eq(&self.curves[i], &new.own.curves[i]) {
-                if self.playing && self.fades[i].was.is_some() {
-                    all = false;
-                    continue;
-                }
                 self.change_curve(i, &mut new.own.curves[i]);
                 if let Some(keys) = &mut self.keys {
                     // These come through no later than its own.
                     keys.change_curve(i, &mut new.keys.curves[i]);
                 }
             }
-            new.own.waits[i] = false;
         }
-        all
+        true
     }
     /// Leaves in `new` what is needed no more.
     fn change_curve(&mut self, i: usize, new: &mut Points) {
