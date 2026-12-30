@@ -98,6 +98,10 @@ pub(super) enum Ask {
     /// A take command, given the track it is for.
     Take(fn(usize) -> Action),
     Mix(Box<Track>),
+    /// A send with other controls.
+    Send(usize, brotools_engine::Send),
+    /// Nothing of what was moved on these sends counts.
+    Unturn(usize),
     /// A hand is on the fader, which may not move yet.
     Touch,
     Automation(AutomationMode),
@@ -578,7 +582,7 @@ pub(super) fn send(
     });
     ask
 }
-/// The level is applied once, on release or when a button is pressed.
+/// The level is heard while it is moved. Escape has it back where it was.
 fn send_level(
     ui: &egui::Ui,
     press: egui::Response,
@@ -586,14 +590,12 @@ fn send_level(
     now: &brotools_engine::Send,
 ) -> Option<Ask> {
     let mut ask = None;
-    let kept = ui.id().with(("send draft", n));
+    let moving = ui.id().with(("send moves", n));
     let press = press.on_hover_text(format!("{} · {} dB", now.bus, mix::written(now.gain)));
     egui::Popup::menu(&press)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
-            let mut draft = ui
-                .data(|d| d.get_temp::<brotools_engine::Send>(kept))
-                .unwrap_or_else(|| now.clone());
+            let mut draft = now.clone();
             ui.strong(&now.bus);
             let mut at = mix::throw(draft.gain);
             let level = ui.horizontal(|ui| {
@@ -612,17 +614,17 @@ fn send_level(
             ui.checkbox(&mut draft.pre_fader, "Pre-fader");
             let held = level.dragged() || level.is_pointer_button_down_on();
             // The toolkit ends a drag on Escape as if the button had been let go.
-            if tools::escaped(ui.ctx()) {
-                ui.data_mut(|d| d.remove::<brotools_engine::Send>(kept));
-            } else if held || draft == *now {
-                ui.data_mut(|d| match held {
-                    true => d.insert_temp(kept, draft),
-                    false => d.remove::<brotools_engine::Send>(kept),
-                });
-            } else {
-                ui.data_mut(|d| d.remove::<brotools_engine::Send>(kept));
-                ask = Some(Ask::Wire(mix::Wire::Change(usize::MAX, n, draft)));
+            let moved = ui.data(|d| d.get_temp::<bool>(moving)).is_some();
+            let escaped = tools::escaped(ui.ctx());
+            if escaped {
+                ask = moved.then_some(Ask::Unturn(n));
+            } else if draft != *now {
+                ask = Some(Ask::Send(n, draft));
             }
+            ui.data_mut(|d| match held && !escaped {
+                true => d.insert_temp(moving, true),
+                false => d.remove::<bool>(moving),
+            });
             if ui.button("More…").clicked() {
                 ask = Some(Ask::Routes);
                 ui.close();
