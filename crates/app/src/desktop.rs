@@ -1942,6 +1942,12 @@ impl Studio {
         if self.recording.is_some() || self.tape.live.is_some() {
             return Err("a recording is already running".into());
         }
+        if self.dialog_open() {
+            return Err(live::DIALOG.into());
+        }
+        if cfg!(test) {
+            return Err("a test cannot answer a file dialog".into());
+        }
         let ending = self.doc.as_ref().map_or("wav", |d| d.container.ending());
         let Some(mut path) = FileDialog::new()
             .set_title("Record from selected input to a new file")
