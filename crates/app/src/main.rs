@@ -762,9 +762,15 @@ impl Renderer {
     /// After the last sample of the block.
     fn end(&mut self, count: usize, time: cpal::OutputStreamTimestamp) {
         let (now, player) = (self.now(), &mut self.player);
-        let turns = self.start.1.wrapping_sub(self.began.1);
-        let tell = |side| player.tell_taken(self.start.0, turns, side);
-        self.ctrl.publish(now, self.applied, tell);
+        if self.retiring {
+            // It plays nothing any more. What it has told of its strips stays,
+            // as the window may not have looked at that yet.
+            self.ctrl.publish_position(now.at, self.applied);
+        } else {
+            let turns = self.start.1.wrapping_sub(self.began.1);
+            let tell = |side| player.tell_taken(self.start.0, turns, side);
+            self.ctrl.publish(now, self.applied, tell);
+        }
         // An overdub may run past the last clip, so only retiring ends it.
         let ended = self.clock.is_none() && self.playing && self.player.finished();
         if (self.retiring || ended && !self.fed)
