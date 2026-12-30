@@ -180,6 +180,8 @@ struct Kept {
     clip: Option<(usize, usize)>,
     /// An edit since then may have removed that clip or moved its place.
     lost: bool,
+    /// The track and the lane of automation in which it was made.
+    lane: Option<(usize, u64)>,
 }
 impl Kept {
     fn same(&self, other: &Self) -> bool {
@@ -1508,6 +1510,7 @@ impl Studio {
                 made: false,
                 clip: Some((t, c)),
                 lost: false,
+                lane: None,
             })
         };
         let now = match &self.span {
@@ -1516,6 +1519,7 @@ impl Studio {
                 made: !self.drawn(),
                 clip: None,
                 lost: false,
+                lane: self.auto_lanes.chosen,
             }),
             _ => clip(),
         };
@@ -1546,7 +1550,10 @@ impl Studio {
             let last = self.editing.last.clone();
             let last = last.filter(|k| *k.span.tracks().end() < tracks);
             let last = last.ok_or("there is no earlier selection")?;
-            let Kept { span, made, .. } = last;
+            let Kept {
+                span, made, lane, ..
+            } = last;
+            self.auto_lanes.chosen = lane;
             let Some((t, c)) = last.clip else {
                 self.editing.made = made.then(|| span.clone());
                 return self.mark(span);
