@@ -149,6 +149,9 @@ impl<T: Copy + PartialEq> Arrangement<T> {
             grip.hold = None;
         }
         grip.clicks.clear();
+        if tools::beside(ui.ctx()) {
+            grip.hold = None;
+        }
         // The groups may lie elsewhere by now, but it was this control.
         let click = |hold: Hold| {
             let place = places.list.iter().find(|p| p.0 == hold.group)?.1;
