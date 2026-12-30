@@ -23,6 +23,8 @@ pub(super) struct Way {
     /// From which frame of the take on, in order. The button can be pressed
     /// while it runs.
     pub over: Vec<(i64, Overdub)>,
+    /// How long controllers count wherever it merges, as chosen last.
+    pub release: Merge,
     /// A pass in which nothing was played leaves the ones before it alone.
     pub heard_only: bool,
     /// What ended a wait: what came from then on, but before playback was
@@ -32,14 +34,6 @@ pub(super) struct Way {
     pub quantize: Option<Result<(Quantize, u64)>>,
 }
 impl Way {
-    fn merge(&self) -> Merge {
-        let mut all = self.over.iter().rev();
-        let last = all.find_map(|(_, how)| match how {
-            Overdub::Merge(release) => Some(*release),
-            Overdub::Replace => None,
-        });
-        last.unwrap_or_default()
-    }
     /// The parts of a pass where it replaces what is there.
     fn gone(&self, pass: &Pass) -> Vec<Range<u64>> {
         let long = pass.range.end - pass.range.start;
@@ -128,7 +122,7 @@ impl KeyTake {
             false => clock(at),
         };
         let bar = Score::compile(doc)?.frame_at_tick(0)?;
-        let how = Overdub::Merge(way.merge());
+        let how = Overdub::Merge(way.release);
         for (i, lane) in lanes {
             let Some(track) = doc.tracks.get(i) else {
                 continue;
