@@ -707,9 +707,39 @@ fn tracks_of_notes_arm_beside_the_others() -> Result<()> {
         w.press(record, 0, Modifiers::ALT | Modifiers::SHIFT);
         assert_eq!(w.studio.arm.keys(), &[4].into());
         assert!(w.armed().is_empty());
-        // They have no input to listen to.
-        w.press("Input Monitor", 4, Modifiers::NONE);
-        assert!(w.studio.arm.only().is_empty());
+        // They play their keyboards, and are in no Input Only.
+        let monitor = "Input Monitor";
+        let lit = |w: &Window| {
+            (0..6)
+                .filter(|&i| w.studio.arm.lamp(i, None).input)
+                .collect::<Vec<_>>()
+        };
+        w.press(monitor, 4, Modifiers::NONE);
+        assert_eq!((lit(&w), w.studio.arm.only().len()), (vec![4], 0));
+        w.press(monitor, 4, Modifiers::NONE);
+        assert!(lit(&w).is_empty());
+        // One click can be for tracks of both kinds.
+        w.press(monitor, 4, Modifiers::ALT);
+        let all = lit(&w);
+        assert!(all.contains(&0) && all.contains(&4), "{all:?}");
+        assert!(!w.studio.arm.only().contains(&4));
+        w.press(monitor, 4, Modifiers::ALT);
+        assert!(!w.studio.arm.any()[1]);
+        // The one that is only selected has a weaker light.
+        w.studio.preferences.monitor = true;
+        for (track, color) in [(4, arm::DIM), (0, arm::DIM)] {
+            w.studio.choose([track].into());
+            w.frame(Modifiers::NONE, vec![]);
+            let at = w.find(monitor, 4);
+            let out = w.frame(Modifiers::NONE, vec![]);
+            assert_eq!(face(&out, at) == color.to_array(), track == 4);
+        }
+        w.studio.choose([4].into());
+        w.press(monitor, 4, Modifiers::NONE);
+        let at = w.find(monitor, 4);
+        w.frame(Modifiers::NONE, vec![Event::PointerMoved(pos2(1., 1.))]);
+        let out = w.frame(Modifiers::NONE, vec![]);
+        assert_eq!(face(&out, at), arm::GREEN.to_array());
         assert_eq!(serde_json::to_string(&w.studio.doc)?, saved);
     }
     Ok(())
@@ -839,5 +869,42 @@ fn no_more_than_32_tracks_of_notes_arm() -> Result<()> {
     // Refused as a whole.
     assert!(arm.press(&doc, 0, &none, all, true).is_err());
     assert!(arm.keys().is_empty() && arm.on.is_empty());
+    Ok(())
+}
+#[test]
+fn monitored_tracks_of_notes_follow_their_places() -> Result<()> {
+    let w = with_notes(mix::View::Edit)?;
+    let mut doc = w.studio.doc.clone().unwrap();
+    let mut arm = Arm::default();
+    arm.press(&doc, 4, &BTreeSet::new(), Press::Input(Reach::One), false)?;
+    let places = (0..doc.tracks.len()).map(|i| i.checked_sub(1));
+    doc.tracks.remove(0);
+    arm.follow(&places.collect::<Vec<_>>(), &doc);
+    assert_eq!(arm.played(), [3].into());
+    // One that cannot play any more is let go.
+    doc.tracks[3].props.inactive = true;
+    let same = (0..doc.tracks.len()).map(Some).collect::<Vec<_>>();
+    arm.follow(&same, &doc);
+    assert!(arm.played().is_empty());
+    Ok(())
+}
+#[test]
+fn no_more_than_32_tracks_of_notes_are_monitored() -> Result<()> {
+    let w = with_notes(mix::View::Edit)?;
+    let mut doc = w.studio.doc.clone().unwrap();
+    let extra = doc.tracks[4].clone();
+    doc.tracks.extend(std::iter::repeat_n(extra, 40));
+    let (mut arm, none) = (Arm::default(), BTreeSet::new());
+    let every = Press::Input(Reach::Every);
+    assert!(arm.press(&doc, 4, &none, every, true).is_err());
+    assert_eq!(arm.any(), [false; 2]);
+    let some = (10..10 + MOST_KEYS).collect::<BTreeSet<_>>();
+    arm.press(&doc, 10, &some, Press::Input(Reach::Picked), true)?;
+    assert_eq!(arm.played(), some);
+    assert!(
+        arm.press(&doc, 4, &none, Press::Input(Reach::One), true)
+            .is_err()
+    );
+    assert_eq!(arm.played(), some);
     Ok(())
 }
