@@ -736,9 +736,10 @@ fn a_pan_fades_without_monitoring_and_through_a_pause() -> Result<()> {
     bare.tracks[0].inserts.clear();
     let pauses = [None, Some(0), Some(60), Some(120), Some(300)];
     let lives = [0, 1, 2, 60, 0].into_iter().cycle();
+    let again = [false, true, true, false].into_iter().cycle();
     let docs = [late, bare];
     let all = docs.iter().flat_map(|d| pauses.map(|p| (d, p)));
-    for ((doc, stops), lives) in all.zip(lives) {
+    for (((doc, stops), lives), again) in all.zip(lives).zip(again) {
         let change = |player: &crate::Player, left: f32| {
             let same = crate::Curves::new(vec![doc.tracks[0].gain_points.clone()]);
             same.pans(&player.delays(), [(0, &pinned(left)[..], 0.)])
@@ -795,10 +796,50 @@ fn a_pan_fades_without_monitoring_and_through_a_pause() -> Result<()> {
         }
         assert_eq!(player.turn_over(&mut next), lives > 9);
         for _ in 0..200 {
+            if again {
+                player.play();
+            }
             player.render(&mut [[0.; 2]; 4_096]);
         }
         assert!(player.finished() && player.turn_over(&mut next));
     }
+    Ok(())
+}
+#[test]
+fn a_tail_that_comes_after_the_end_keeps_its_fades() -> Result<()> {
+    let (_dir, path, mut doc) = placed(None);
+    let mut echo = crate::plugins::Insert::new("moddelay");
+    echo.bypass = true;
+    doc.tracks[0].inserts = vec![echo.clone()];
+    let mut player = doc.metered(&path, &mut MediaPool::default())?;
+    player.expect_curves()?;
+    let change = |player: &crate::Player, left: f32| {
+        let same = crate::Curves::new(vec![doc.tracks[0].gain_points.clone()]);
+        same.pans(&player.delays(), [(0, &pinned(left)[..], 0.)])
+    };
+    player.seek(player.end() - 6_000);
+    player.play();
+    let mut out = vec![[0.; 2]; 4_096];
+    while !player.finished() {
+        player.render(&mut out);
+    }
+    echo.bypass = false;
+    player.controls()[0][0].as_ref().unwrap().update(&echo);
+    player.play();
+    player.render(&mut [[0.; 2]; 60]);
+    assert!(!player.finished());
+    assert!(player.turn_over(&mut change(&player, 1.)?));
+    let mut next = change(&player, 0.)?;
+    player.render(&mut [[0.; 2]; 60]);
+    player.pause();
+    player.render(&mut [[0.; 2]; 60]);
+    assert!(!player.turn_over(&mut next));
+    // It goes on from there, and then the next one has its turn.
+    player.play();
+    player.render(&mut [[0.; 2]; 120]);
+    assert!(!player.turn_over(&mut next));
+    player.render(&mut [[0.; 2]; 60]);
+    assert!(player.turn_over(&mut next));
     Ok(())
 }
 #[test]

@@ -721,6 +721,27 @@ impl MidiTrack {
             }
         }
     }
+    /// The same clock and patch with nothing to play. The keys of the song stay
+    /// if notes follow them.
+    pub(super) fn bare(&self, name: &str, keys: bool) -> Self {
+        let mut bare = Self::empty(self.ppq, name);
+        (bare.format, bare.patch) = (self.format, self.patch);
+        if keys {
+            // Something stays in each place, as a file holds no long gaps.
+            let keep = |e: &Event| matches!(e.meta, Some(0x51 | 0x59 | 0x2f));
+            let empty = |e: &Event| Event {
+                tick: e.tick,
+                status: 0xff,
+                meta: Some(1),
+                data: vec![],
+                was: None,
+            };
+            let all = self.events.iter();
+            let all = all.map(|e| if keep(e) { e.clone() } else { empty(e) });
+            bare.events = Arc::new(all.collect());
+        }
+        bare
+    }
     pub fn empty(ppq: u16, name: &str) -> Self {
         Self {
             patch: Default::default(),
@@ -793,14 +814,15 @@ impl Patch {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Voice {
     step: u32,
-    level: f32,
-    duration: u64,
+    pub level: f32,
+    pub duration: u64,
     attack: u64,
     decay: u64,
     sustain: f32,
-    release: u64,
+    pub release: u64,
     table: usize,
 }
 

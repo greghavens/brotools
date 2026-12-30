@@ -1293,6 +1293,7 @@ impl Studio {
                     }
                     if !self.paused {
                         play.ctrl.command.store(PAUSE, SeqCst);
+                        self.inputs.thru.hush();
                         self.end_pass();
                         self.paused = true;
                         self.settle_point();
@@ -1380,6 +1381,7 @@ impl Studio {
                     // What is written there is heard from its first frame on.
                     let _together = self.ears.change();
                     p.ctrl.seek(self.cursor);
+                    self.inputs.thru.hush();
                     self.ready_writes();
                 }
                 self.settle_point();
@@ -1714,6 +1716,10 @@ impl Studio {
         if let Some(live) = &mut self.tape.live {
             // The stream has to stay until the take is finished.
             return live.stop();
+        }
+        // Keys struck since a take stopped go on.
+        if self.playback.as_ref().is_some_and(|p| !p.let_go) {
+            self.inputs.thru.hush();
         }
         let held = self.finish_pass();
         self.paused = false;
@@ -3171,7 +3177,7 @@ impl Studio {
             });
     }
 }
-fn blank() -> Session {
+pub(crate) fn blank() -> Session {
     Session {
         grouping: Default::default(),
         timecode: Default::default(),

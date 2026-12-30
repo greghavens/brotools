@@ -967,6 +967,10 @@ impl Default for Window {
     }
 }
 impl Window {
+    #[cfg(test)]
+    pub fn quantize_input(&mut self) {
+        self.input.0 = true;
+    }
     /// How the notes of a take are quantized, if they are.
     pub fn input(&self, seed: u64, grid: Grid) -> Option<Result<(brotools_engine::Quantize, u64)>> {
         let (on, settings) = &self.input;

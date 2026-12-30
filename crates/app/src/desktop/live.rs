@@ -124,6 +124,8 @@ pub(super) struct Live {
     take: Option<Reel>,
     /// Must outlive the take, so nothing else may end it.
     ctrl: Arc<Control>,
+    /// What keyboards hold ends with the take, however long its files need.
+    thru: thru::Thru,
     lanes: Vec<Lane>,
     /// The tracks that record keyboards.
     pub keys: KeyLanes,
@@ -174,6 +176,7 @@ impl Live {
                 take.leave();
             }
             self.ctrl.command.store(PAUSE, SeqCst);
+            self.thru.hush();
         }
     }
     /// The Record button or its key, with these tracks armed.
@@ -971,6 +974,7 @@ impl Studio {
         self.tape.live = Some(Live {
             take: Some(take),
             ctrl: playback.ctrl.clone(),
+            thru: self.inputs.thru.clone(),
             lanes: lanes.collect(),
             keys,
             loop_record: self.tape.mode == Mode::Loop,
@@ -1181,6 +1185,9 @@ impl Studio {
         }
         if live.written.as_ref().is_some_and(|w| w.is_finished()) {
             let mut live = self.tape.live.take();
+            if let Some(p) = &mut self.playback {
+                p.let_go = true;
+            }
             let written = live.as_mut().and_then(|l| l.written.take());
             let written = written.map(|w| w.join());
             // It may have ended before its start even with a punch asked for.
