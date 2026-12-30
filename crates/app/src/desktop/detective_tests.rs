@@ -356,7 +356,11 @@ fn find(shapes: &[egui::epaint::ClippedShape], wanted: &str) -> Option<egui::Pos
             _ => None,
         }
     }
-    shapes.iter().find_map(|s| within(&s.shape, wanted))
+    // Only where it is not cut off.
+    let seen = |s: &egui::epaint::ClippedShape| {
+        within(&s.shape, wanted).filter(|at| s.clip_rect.contains(*at))
+    };
+    shapes.iter().find_map(seen)
 }
 struct Screen(egui::Context, f64);
 impl Screen {
@@ -415,6 +419,16 @@ fn its_buttons_capture_analyze_and_separate() -> Result<()> {
         thread::sleep(Duration::from_millis(1));
         screen.frame(&mut w, true, vec![]);
     }
+    // What went wrong can be read.
+    let end = std::mem::replace(
+        &mut w.studio.editing.detective.as_mut().unwrap().end,
+        "1|1".into(),
+    );
+    screen.frame(&mut w, true, vec![]);
+    let (shapes, _) = screen.frame(&mut w, true, vec![]);
+    let detective = w.studio.editing.detective.as_mut().unwrap();
+    assert!(find(&shapes, detective.fault.as_ref().unwrap()).is_some());
+    detective.end = end;
     // At first no beats show, so there is nothing to cut.
     assert!(screen.click(&mut w, true, "Separate").is_none());
     w.studio.editing.detective.as_mut().unwrap().sensitivity = 100;
