@@ -7,7 +7,7 @@ use super::{
 };
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -77,6 +77,8 @@ pub fn audio(
     let mut tracks = list(doc, "tracks")
         .iter()
         .filter(|t| t.get("midi").is_none() && !auxiliary(t));
+    // What a list of points was compared with. Clips share the list.
+    let mut heard = HashSet::new();
     let mut media = BTreeMap::<usize, String>::new();
     for (a, _) in s.rows(0x1015, 0x1014) {
         let (_, at) = s.text(a);
@@ -124,7 +126,11 @@ pub fn audio(
                 // At both ends, on every point and on the way.
                 let line = list(&c["props"], "line");
                 let (first, end) = (whole(&c["offset"]), whole(&c["frames"]));
-                let points = clip.gain.iter().flat_map(|p| [p.0 - 1, p.0, p.0 + 1]);
+                let native = format!("{} {}", c["gain"], c["props"]["line"]);
+                let fresh = heard.insert((clip.gain.as_ptr(), native));
+                let points = if fresh { &clip.gain[..] } else { &[] };
+                *counts.entry("gain points").or_default() += points.len();
+                let points = points.iter().flat_map(|p| [p.0 - 1, p.0, p.0 + 1]);
                 let way = (0..=64).map(|n| first + (end - 1) * n / 64);
                 // Nothing is ahead of a recording.
                 for at in points.chain(way).filter(|at| *at >= 0) {
