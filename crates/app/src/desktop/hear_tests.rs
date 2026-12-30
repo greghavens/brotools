@@ -2563,3 +2563,36 @@ fn stop_on_a_control_surface_stops_and_ends_a_pause() -> Result<()> {
 #[cfg(test)]
 #[path = "thru_tests.rs"]
 mod thru_tests;
+
+/// An output of the session at this channel.
+fn output_at(name: &str, first: u16) -> brotools_engine::HardwareOutput {
+    let name = name.into();
+    brotools_engine::HardwareOutput {
+        name,
+        first,
+        stereo: true,
+    }
+}
+#[test]
+fn a_device_opens_again_only_for_channels_it_was_not_asked_for() -> Result<()> {
+    let mut room = Room::new()?;
+    let mut opened = |outputs: &[(&str, u16)]| -> Result<(usize, String)> {
+        let all = outputs.iter().map(|(name, first)| output_at(name, *first));
+        room.studio.doc.as_mut().unwrap().outputs = all.collect();
+        room.studio.status.clear();
+        room.studio.open_out(RATE)?;
+        Ok((room.opened()[0], room.studio.status.clone()))
+    };
+    assert_eq!(opened(&[])?, (1, String::new()));
+    assert_eq!(opened(&[])?, (1, String::new()));
+    // The simulated device has two channels.
+    let (count, told) = opened(&[("Cans", 2), ("Desk", 0)])?;
+    assert_eq!(count, 2);
+    assert!(told.contains("Cans is not heard") && told.contains("no output 3–4"));
+    assert!(!told.contains("Desk"));
+    // Asked for already, or fewer.
+    assert_eq!(opened(&[("Phones", 2)])?.0, 2);
+    assert_eq!(opened(&[])?.0, 2);
+    assert_eq!(opened(&[("Cans", 4)])?.0, 3);
+    Ok(())
+}
