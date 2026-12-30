@@ -1081,9 +1081,16 @@ impl Player {
     }
     /// Frames after the end in which delays and reverbs still sound.
     pub fn tail(&mut self) -> u64 {
+        self.tail_of(true)
+    }
+    /// The same of the stereo master alone, for files.
+    fn master_tail(&mut self) -> u64 {
+        self.tail_of(false)
+    }
+    fn tail_of(&mut self, beside: bool) -> u64 {
         let rate = f64::from(self.rate);
         let graph = self.graph.as_mut().filter(|g| g.processed);
-        graph.map_or(0, |g| (g.tail() * rate).ceil() as u64)
+        graph.map_or(0, |g| (g.tail(beside) * rate).ceil() as u64)
     }
     /// Playback reached the end and every plug-in has finished sounding.
     pub fn finished(&self) -> bool {
@@ -1313,7 +1320,7 @@ impl Player {
     /// Returns whether anything was rendered.
     fn mix(&mut self, out: &mut [Frame], live: &[&Feed]) -> bool {
         out.fill([0.; 2]);
-        self.clear_outputs();
+        self.clear_outputs(out.len());
         let aimed = std::mem::take(&mut self.aimed);
         self.live = !live.is_empty() && (self.playing || self.finished());
         if !self.playing && !self.live {
@@ -1644,7 +1651,7 @@ impl Player {
     pub fn bounce(mut self, path: &Path) -> Result<()> {
         // Settle live controls first, since they decide how long tails last.
         self.silence();
-        let end = self.end + self.tail();
+        let end = self.end + self.master_tail();
         self.write(path, 0..end)
     }
     /// Exactly the chosen frames.
