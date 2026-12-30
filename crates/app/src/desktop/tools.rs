@@ -261,8 +261,11 @@ pub(super) fn held(i: &egui::InputState) -> bool {
     i.pointer.any_down() || i.pointer.any_released()
 }
 
-/// Where a pass is kept in which Escape closed a menu beside a drag.
-const BESIDE: &str = "escape beside a menu";
+/// Where a window keeps the pass in which Escape closed a menu beside a drag.
+/// Each window counts its own passes.
+fn mark(ctx: &egui::Context) -> egui::Id {
+    egui::Id::new(("escape beside a menu", ctx.viewport_id()))
+}
 /// Escape closes an open menu and does nothing else, in every window and
 /// dialog. The key is gone before anything there asks for it: by the time some
 /// do, the menu would have closed itself. Only what the mouse holds still
@@ -275,7 +278,9 @@ pub(super) fn menus_first(ctx: &egui::Context) {
         if ctx.input(held) {
             // The menu may hold it, and is drawn once more to hear of it.
             let pass = ctx.cumulative_pass_nr();
-            ctx.data_mut(|d| d.insert_temp(egui::Id::new(BESIDE), pass));
+            // The key is found first: the closure holds the lock.
+            let mark = mark(ctx);
+            ctx.data_mut(|d| d.insert_temp(mark, pass));
         } else {
             egui::Popup::close_all(ctx);
         }
@@ -295,12 +300,16 @@ pub(super) fn menus_first(ctx: &egui::Context) {
     let after = |ctx: &egui::Context| {
         if beside(ctx) {
             egui::Popup::close_all(ctx);
+            let mark = mark(ctx);
+            ctx.data_mut(|d| d.remove::<u64>(mark));
         }
     };
     ctx.on_end_pass("menus after", std::sync::Arc::new(after));
 }
-fn beside(ctx: &egui::Context) -> bool {
-    let pass = ctx.data(|d| d.get_temp::<u64>(egui::Id::new(BESIDE)));
+/// Whether an open menu took Escape in this pass from what the mouse holds.
+pub(super) fn beside(ctx: &egui::Context) -> bool {
+    let mark = mark(ctx);
+    let pass = ctx.data(|d| d.get_temp::<u64>(mark));
     pass == Some(ctx.cumulative_pass_nr())
 }
 /// Whether Escape gives up what the mouse holds. Drags ask this and not for
@@ -842,6 +851,64 @@ pub(super) mod tests {
             window.frame(escape());
         }
         Ok(())
+    }
+    #[test]
+    fn escape_in_one_window_is_none_in_another() {
+        let ctx = egui::Context::default();
+        menus_first(&ctx);
+        let id = egui::Id::new("menu");
+        let input = |viewport_id, events| egui::RawInput {
+            viewport_id,
+            viewports: [(viewport_id, Default::default())].into_iter().collect(),
+            events,
+            ..Default::default()
+        };
+        let other = || {
+            let mut seen = (0, false);
+            let from = input(egui::ViewportId::from_hash_of("other"), vec![]);
+            let _ = ctx.run(from, |ctx| {
+                seen = (ctx.cumulative_pass_nr(), escaped(ctx));
+            });
+            seen
+        };
+        // The other window is drawn within this one, as the app does it.
+        let show = |events: Vec<egui::Event>, both: bool| {
+            let mut seen = ((0, false), (0, false));
+            let _ = ctx.run(input(egui::ViewportId::ROOT, events), |ctx| {
+                let own = (ctx.cumulative_pass_nr(), escaped(ctx));
+                if both {
+                    seen.1 = other();
+                }
+                assert_eq!(escaped(ctx), own.1);
+                seen.0 = own;
+                let layer = egui::LayerId::background();
+                let popup = egui::Popup::new(id, ctx.clone(), Pos2::ZERO, layer);
+                popup.open_memory(None).show(|ui| ui.label("Entry"));
+            });
+            seen
+        };
+        show(vec![], false);
+        egui::Popup::open_id(&ctx, id);
+        show(vec![], false);
+        let pos = pos2(300., 300.);
+        let down = egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        };
+        let (own, _) = show(vec![egui::Event::PointerMoved(pos), down], false);
+        // Both come to a pass of the same number.
+        while other().0 < own.0 {}
+        egui::Popup::open_id(&ctx, id);
+        let (own, next) = show(escape(), true);
+        assert_eq!(own.0, next.0);
+        assert!(own.1);
+        assert!(!next.1);
+        let mark = mark(&ctx);
+        assert!(ctx.data(|d| d.get_temp::<u64>(mark)).is_none());
+        let (own, next) = show(vec![], true);
+        assert!(!own.1 && !next.1);
     }
     #[test]
     fn escape_closes_a_list_and_keeps_its_dialog() -> Result<()> {
