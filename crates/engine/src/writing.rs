@@ -413,6 +413,7 @@ fn lay(
     let (Some(&first), Some(&last)) = (ride.first(), ride.last()) else {
         return Ok(old.to_vec());
     };
+    let rest = last.0.checked_add(back.max(1)).ok_or("position overflow")?;
     let lead = old.iter().take_while(|p| p.0.0 < first.0);
     let mut out = lead.copied().collect::<Vec<_>>();
     if let Some(before) = first.0.checked_sub(1)
@@ -422,7 +423,6 @@ fn lay(
         out.push(((before, at(before)), false));
     }
     out.extend(ride.iter().map(|&knot| (knot, false)));
-    let rest = last.0.checked_add(back.max(1)).ok_or("position overflow")?;
     let under = at(last.0);
     let fading = |frame: u64, value: [f32; 2]| {
         let left = (rest - frame) as f64 / (rest - last.0) as f64;
@@ -484,6 +484,7 @@ fn crossings(
             // Only one side of it is beyond.
             if (a - limit) * (b - limit) < 0. {
                 let ahead = ((limit - a) / (b - a) * span as f64) as u64;
+                let ahead = ahead.min(span - 1);
                 frames.extend(
                     [ahead, ahead + 1]
                         .into_iter()
