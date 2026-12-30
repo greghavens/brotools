@@ -24,12 +24,14 @@ fn is_yes(on: &bool) -> bool {
     *on
 }
 impl Session {
-    /// Which outputs tracks play into, of these tracks as they are heard.
+    /// Which outputs tracks play into. Inactive ones play nowhere.
     pub(super) fn reached(&self) -> BTreeSet<usize> {
         if self.outputs.is_empty() {
             return BTreeSet::new();
         }
-        let names = self.tracks.iter().flat_map(|t| {
+        let active = self.tracks.iter().enumerate();
+        let active = active.filter(|(i, _)| self.is_active(*i));
+        let names = active.flat_map(|(_, t)| {
             let sends = t.routing.sends.iter().map(|s| &s.bus);
             t.routing.output.iter().chain(sends)
         });
