@@ -1907,10 +1907,9 @@ fn with_book(names: &[String], test: impl FnOnce(&mut super::super::clips::Book)
     all[2] = list(0x262a, &rows.collect::<Vec<_>>());
     let doc = Document::decode(&document(&all, 0xc5)).unwrap();
     let held = BTreeSet::new();
-    let taken = super::super::clips::Taken::of(&doc.clips);
     test(&mut super::super::clips::Book::new(
         &doc,
-        (&held, &taken),
+        &held,
         vec![],
         0,
         1_000_000,
@@ -2057,7 +2056,28 @@ fn new_clips_come_from_what_a_plain_search_finds() {
         }
     }
 }
-/// Many clips that show all of a new one, and many that show a bit of it.
+/// What a clip came from decides whether it can be cut, so none is left out.
+#[test]
+fn a_clip_behind_many_stretched_ones_is_found() {
+    let mut all = all(&[level(0, 3.)], [&[], &[]], &[0; 2]);
+    let rows = (1..=100).map(|n| bent((n, 10)));
+    let rows = rows.chain([row("plain", (101, 20_000), NONE, &[0; 2])]);
+    all[2] = list(0x262a, &rows.collect::<Vec<_>>());
+    let events = (0..=100).map(|n| At(n, u64::from(n) * 100_000, PLAIN));
+    let one = playlist(0x1052, 0x1050, "", &events.collect::<Vec<_>>());
+    all[4] = list(0x1054, &[one, playlist(0x1052, 0x1050, "", &[])]);
+    let mut song = Song::new(&all);
+    let clips = &mut song.track("One").clips;
+    let mut clip = clips[100].clone();
+    (clip.start, clip.offset, clip.frames, clip.gain) = (20_000_000, 0, 24_000, 0.5);
+    clips.push(clip);
+    let saved = song.kept();
+    assert_eq!(named(&saved, 0)[101], 1);
+    let doc = Document::decode(&saved).unwrap();
+    assert_eq!(doc.clips.last().unwrap().name, "plain-01");
+}
+/// Many clips that show all of a new one, and many that show a bit of it. Those would
+/// all have to be compared with each other, so the track stays as it is.
 #[test]
 fn many_different_parts_are_cut_quickly() {
     const MANY: u32 = 20_000;
@@ -2066,7 +2086,7 @@ fn many_different_parts_are_cut_quickly() {
         (|n| (0, 30_000 + n), |n| (0, 5_000 + n)),
         (|n| (20_000 + n, 1), |n| (n / 2, 60_000 + n % 2)),
     ];
-    for (old, new) in cases {
+    for (n, (old, new)) in cases.into_iter().enumerate() {
         let one = (0..MANY).map(|n| (u64::from(n) * 100_000, old(n), NONE));
         let one = one.collect::<Vec<_>>();
         let mut song = song(&[level(0, 3.)], [&one, &[]], &[0; 2]);
@@ -2080,12 +2100,13 @@ fn many_different_parts_are_cut_quickly() {
         println!("{:?}", clock.elapsed());
         // Comparing all of them takes 400 million steps.
         assert!(clock.elapsed().as_secs() < 20, "{:?}", clock.elapsed());
-        assert_eq!(lost, Vec::<String>::new());
-        assert_eq!(named(&saved, 0), vec![1; MANY as usize]);
+        let (want, gain) = [(&[][..], 1), (&["One: clips"], NONE)][n];
+        assert_eq!(lost, want);
+        assert_eq!(named(&saved, 0), vec![gain; MANY as usize]);
     }
 }
-/// Every attempt of a save that lacks room gives the same names, whatever the
-/// refused tracks tried.
+/// Without room for all, tracks are taken in up to a number of attempts. All that are
+/// not written are named, also the ones that were not reached.
 #[test]
 fn refused_tracks_go_beside_many_names_without_room() {
     const NAMES: usize = 5_000;
@@ -2098,8 +2119,9 @@ fn refused_tracks_go_beside_many_names_without_room() {
     let lists = vec![playlist(0x1052, 0x1050, "", &events); REFUSED + 2];
     all[4] = list(0x1054, &lists);
     let title = |n| match n {
+        0 => "Good".into(),
         REFUSED => "Long".into(),
-        n if n > REFUSED => "Good".into(),
+        n if n > REFUSED => "Late".into(),
         n => format!("T{n}"),
     };
     let tracks = (0..REFUSED + 2).map(|n| track(&title(n), &[n as u16]));
@@ -2111,10 +2133,10 @@ fn refused_tracks_go_beside_many_names_without_room() {
         for cut in 1..=cuts {
             let mut clip = clips[0].clone();
             clip.start += cut * 100_000;
-            clip.frames -= cut + 1_000 * u64::from(n > REFUSED);
+            clip.frames -= cut + 1_000 * u64::from(n == 0);
             clips.push(clip);
         }
-        if n < REFUSED {
+        if (1..REFUSED).contains(&n) {
             clips.last_mut().unwrap().gain = 0.;
         }
     }
@@ -2128,7 +2150,7 @@ fn refused_tracks_go_beside_many_names_without_room() {
     let out = super::super::save(&song.raw, &folder, false, project, &song.now, earlier).unwrap();
     println!("{:?}", clock.elapsed());
     let lost = out.missing.iter().map(|l| l.as_str().to_string());
-    let mut want = (0..=REFUSED)
+    let mut want = (1..REFUSED + 2)
         .map(|n| format!("{}: clips", title(n)))
         .collect::<Vec<_>>();
     let mut lost = lost.collect::<Vec<_>>();
@@ -2139,19 +2161,4 @@ fn refused_tracks_go_beside_many_names_without_room() {
     let new = doc.clips[NAMES..].iter().map(|c| c.name.as_str());
     let last = format!("Take-{}", NAMES + 1);
     assert_eq!(new.collect::<Vec<_>>(), ["Take-01", last.as_str()]);
-}
-/// The clips of new recordings are in the way of new names as well.
-#[test]
-fn names_of_new_recordings_are_taken() {
-    let mut all = all(&[], [&[], &[]], &[0; 2]);
-    let names = ["x", "x-02", "x-04", "x-01", "x-03", "x-05", "x-07"];
-    let rows = names.iter().map(|n| row(n, PART, NONE, &[0; 2]));
-    all[2] = list(0x262a, &rows.collect::<Vec<_>>());
-    let doc = Document::decode(&document(&all, 0xc5)).unwrap();
-    let held = BTreeSet::new();
-    let taken = super::super::clips::Taken::of(&doc.clips[..3]);
-    let names = (&held, &taken);
-    let mut book = super::super::clips::Book::new(&doc, names, vec![], 0, 1_000_000);
-    let names = [(); 3].map(|()| book.name(0).unwrap());
-    assert_eq!(names, ["x-06", "x-08", "x-09"]);
 }
