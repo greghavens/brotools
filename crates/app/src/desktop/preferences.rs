@@ -46,6 +46,7 @@ impl Preferences {
     }
     /// Writes one setting, or those named of a group. The others stay as another running Bro Tools may
     /// have saved them. Leaves a file alone that is there and cannot be read.
+    /// No setting may be a number that does not fit 64 bits.
     fn save(&self, page: &str, name: &str, value: Value) -> Result<()> {
         let file: &Path = self.file.as_deref().ok_or("no settings folder")?;
         std::fs::create_dir_all(file.parent().ok_or("no settings folder")?)?;
