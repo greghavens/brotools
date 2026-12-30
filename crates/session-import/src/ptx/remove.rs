@@ -375,7 +375,7 @@ fn possible(c: &Container, doc: &Document, missing: &[usize]) -> Result<BTreeSet
     // A list that cannot be read could name any track.
     let ports = with_ports(c)?;
     // No track ahead of such a row can go without another one in it.
-    let held = order::held_rows(c, count)?.last().copied();
+    let held = order::held_rows(c)?.last().copied();
     let mut whole = vec![false; count];
     missing.iter().for_each(|&n| whole[n] = true);
     // Lists that only some tracks are in hold no others back.
