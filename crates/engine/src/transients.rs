@@ -9,6 +9,8 @@ const STEPS: u32 = 750;
 /// Steps that a sound has to stand out from, 30 ms. That holds a whole wave of
 /// the lowest notes, whose level goes up and down within it.
 const BEFORE: usize = 23;
+/// Steps between two transients, 20 ms. What comes sooner belongs to the first.
+const APART: usize = 15;
 /// The energy rises at least this many times, which is 6 dB.
 const RISE: f32 = 4.;
 /// What lies this far below the loudest energy, or below this one, is noise.
@@ -84,7 +86,7 @@ fn find(audio: &[Frame], side: Option<usize>, rate: u32) -> Vec<Transient> {
             let most = before.iter().fold(floor[b], |most, s| most.max(s[b]));
             now[b] / most
         });
-        if rise[0].max(rise[1]) < RISE || last.is_some_and(|l| n - l < BEFORE) {
+        if rise[0].max(rise[1]) < RISE || last.is_some_and(|l| n - l < APART) {
             continue;
         }
         last = Some(n);
@@ -242,6 +244,23 @@ mod tests {
         assert!(places(&vec![[1e-5; 2]; long]).is_empty());
         assert!(places(&[]).is_empty());
         assert_eq!(places(&[[0.5; 2]]).len(), 1);
+    }
+    #[test]
+    fn a_second_hit_right_behind_the_first_counts() {
+        for (gap, both) in [(1_920, true), (1_280, true), (1_100, true), (480, false)] {
+            let mut audio = vec![[0.; 2]; RATE as usize];
+            audio[6_400] = [0.2; 2];
+            audio[6_400 + gap] = [0.9; 2];
+            let wanted = [6_400, 6_400 + gap];
+            same(&places(&audio), if both { &wanted } else { &wanted[..1] });
+        }
+        // One that swells within 60 ms is one.
+        let mut audio = vec![[0.; 2]; RATE as usize];
+        for (n, frame) in audio[9_000..].iter_mut().enumerate() {
+            let level = (n as f32 / 2_880.).min(1.) * 0.5;
+            *frame = [(n as f32 * 0.03).sin() * level; 2];
+        }
+        assert_eq!(places(&audio).len(), 1);
     }
     #[test]
     fn a_side_is_searched_by_itself() {
