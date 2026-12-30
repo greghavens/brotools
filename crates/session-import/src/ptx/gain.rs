@@ -90,15 +90,30 @@ pub(super) fn held(doc: &Document, lanes: &[Placed], session: &Session) -> BTree
 /// The mark shows that a clip can have come from elsewhere, though not which gain
 /// it had there. The rest of the track is written, so this is not about its clips.
 const REPLACED: &str = "clip gain of colored or quantized clips";
+/// Time that clips with a gain take, in order and without overlaps.
+pub(super) fn spans<'a>(clips: impl Iterator<Item = &'a Clip>) -> Vec<(u64, u64)> {
+    let mut all = clips
+        .map(|c| (c.start, c.start.saturating_add(c.frames)))
+        .collect::<Vec<_>>();
+    all.sort_unstable();
+    let mut out = Vec::<(u64, u64)>::new();
+    for (start, end) in all {
+        match out.last_mut() {
+            Some(last) if start < last.1 => last.1 = last.1.max(end),
+            _ => out.push((start, end)),
+        }
+    }
+    out
+}
 /// The tracks on which such a clip is not in every field what it was on opening,
-/// both sides of a stereo clip included. They are named, and keep their clips.
-/// `user` has the tracks as the user sees them, with those that `now` has in
-/// two sides.
+/// or anything that plays with it in another channel of the same track. They are
+/// named, and keep their clips. `user` has the tracks as the user sees them,
+/// with those that `now` has in two sides.
 pub(super) fn touched(
     user: &Session,
     whole: &[(&Track, [Option<u64>; 2])],
     now: &Session,
-    before: &Session,
+    (before, lanes): (&Session, &[Placed]),
     held: &BTreeSet<PathBuf>,
 ) -> (Vec<save::Lost>, BTreeSet<u64>) {
     let (mut lost, mut locked) = (Vec::new(), BTreeSet::new());
@@ -107,10 +122,28 @@ pub(super) fn touched(
     }
     let mut joined = before.clone();
     joined.join_sides();
+    // Channels that open apart from each other are still one track in the file.
+    let mut rows = Vec::<Vec<u64>>::new();
+    for lane in lanes {
+        match rows.last_mut() {
+            Some(row) if lane.channel > 0 => row.push(lane.origin),
+            _ => rows.push(vec![lane.origin]),
+        }
+    }
     let raised = |c: &&Clip| c.files().any(|f| held.contains(f.0));
+    let beside = |session: &Session, row: &[u64], origin: u64| {
+        let others = row.iter().filter(|o| **o != origin);
+        let others = others.filter_map(|o| save::find(&session.tracks, *o));
+        spans(others.flat_map(|t| &t.clips).filter(raised))
+    };
+    let near = |c: &Clip, beside: &[(u64, u64)]| {
+        let n = beside.partition_point(|s| s.0 < c.start.saturating_add(c.frames));
+        n > 0 && c.start < beside[n - 1].1
+    };
     // Every field shows in this form.
-    let all = |track: &Track| {
-        let clips = track.clips.iter().filter(raised).map(|c| {
+    let all = |track: &Track, beside: &[(u64, u64)]| {
+        let clips = track.clips.iter();
+        let clips = clips.filter(|c| raised(c) || near(c, beside)).map(|c| {
             let mut c = c.clone();
             (c.props.color, c.props.moved) = (None, 0);
             format!("{c:?}")
@@ -126,16 +159,30 @@ pub(super) fn touched(
         let Some(old) = save::find(&opened.tracks, origin) else {
             continue;
         };
-        if all(track) != all(old) {
-            let sides = pair.unwrap_or([Some(origin), None]);
-            for side in sides.into_iter().flatten() {
-                locked.insert(side);
-                let side = save::find(&now.tracks, side).unwrap_or(track);
-                lost.push(save::Lost::of(side, "clips"));
+        let sides = match pair {
+            Some(sides) => sides.into_iter().flatten().collect(),
+            None => {
+                let row = rows.iter().find(|r| r.contains(&origin));
+                row.cloned().unwrap_or_default()
+            }
+        };
+        let [new, was] = match pair {
+            Some(_) => [vec![], vec![]],
+            None => [user, before].map(|s| beside(s, &sides, origin)),
+        };
+        if all(track, &new) != all(old, &was) {
+            for side in sides {
+                let there = save::find(&now.tracks, side);
+                if locked.insert(side)
+                    && let Some(there) = there
+                {
+                    lost.push(save::Lost::of(there, "clips"));
+                }
             }
         }
         let marked = |c: &Clip| c.props.color.is_some() || c.props.moved != 0;
-        if track.clips.iter().filter(raised).any(marked) {
+        let mut clips = track.clips.iter();
+        if clips.any(|c| marked(c) && (raised(&c) || near(c, &new))) {
             lost.push(save::Lost::of(track, REPLACED));
         }
     }
