@@ -54,16 +54,22 @@ pub(super) fn entry(r: &mut Cursor) -> Result<Level> {
     }
     Ok(Level(points))
 }
+/// What the file holds for a gain. None if it is outside of what can be read.
+fn decibels(gain: f32) -> Option<f32> {
+    let db = (20. * f64::from(gain).log10()) as f32;
+    (gain <= MAX_CLIP_GAIN && db >= -100.).then_some(db.min(36.))
+}
+/// The gain that a clip has once this one was written and read again.
+pub(super) fn kept(value: f32) -> Option<f32> {
+    decibels(value).map(|db| gain(db.into()))
+}
 /// An entry with one gain from a place on, in the form of the 23 real ones.
 /// None if the gain is outside of what can be read.
 pub(super) fn flat(from: u64, gain: f32) -> Option<Vec<u8>> {
-    let db = (20. * f64::from(gain).log10()) as f32;
-    if !(gain <= MAX_CLIP_GAIN && db >= -100.) {
-        return None;
-    }
+    let db = decibels(gain)?;
     let mut row = vec![1, 0x46, 1, 0, 22, 0, 0, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0];
     row.extend(from.to_le_bytes());
-    row.extend(db.min(36.).to_le_bytes());
+    row.extend(db.to_le_bytes());
     Some(row)
 }
 fn value(r: &mut Cursor) -> Result<f32> {
