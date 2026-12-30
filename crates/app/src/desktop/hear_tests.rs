@@ -1973,6 +1973,66 @@ fn a_take_right_after_a_pause_begins_where_that_is() -> Result<()> {
     })
 }
 #[test]
+fn a_step_right_after_a_pause_goes_from_where_that_is() -> Result<()> {
+    use brotools_surface::{Button, Event};
+    let (mut room, at) = paused_late()?;
+    // A bar would go past the end of this session.
+    room.studio.units = rulers::Units::Timecode;
+    let to = room.studio.nudged(at, true);
+    assert!(to < 25_000, "{to}");
+    let button = Button::Forward;
+    room.studio
+        .heed(0, Event::Button { button, down: true }, true);
+    assert_eq!(room.studio.cursor, to);
+    // The keys and the buttons of the window.
+    for keys in [true, false] {
+        let (mut room, at) = paused_late()?;
+        _ = room.ctx.clone().run(Default::default(), |ctx| {
+            if keys {
+                room.studio.shortcuts(ctx);
+            } else {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    room.studio
+                        .transport(ui, egui::Pos2::ZERO, toolbar::Form::Full);
+                });
+            }
+        });
+        assert_eq!(room.studio.cursor, at, "{keys}");
+    }
+    Ok(())
+}
+#[test]
+fn an_output_lost_in_a_pause_is_replaced_before_it_goes_on() -> Result<()> {
+    for how in [Action::Play, Action::Pause] {
+        for fails in [false, true] {
+            let mut room = Room::new()?;
+            rolled(&mut room, 9000..14_000, [0; 2]);
+            room.play()?;
+            room.step(6);
+            room.studio.run(Action::Pause)?;
+            room.stall(2);
+            let there = room.studio.playback.as_ref().unwrap().ctrl.cursor();
+            room.studio.ears.out.as_ref().unwrap().1.unplug();
+            // No frame of the window has seen that yet.
+            if fails {
+                let none = Ports {
+                    output: Box::new(|_| Err("no such output".into())),
+                    input: Box::new(|_, _, _| Err("no such input".into())),
+                };
+                let ports = room.studio.ears.ports.replace(none);
+                assert!(room.studio.run(how.clone()).is_err());
+                assert!(room.studio.aside && room.studio.cursor == there);
+                room.studio.ears.ports = ports;
+            }
+            room.studio.run(how.clone())?;
+            room.step(60);
+            assert_eq!(room.studio.transport_status, "End of selection");
+            assert_eq!(room.studio.cursor, 9000);
+        }
+    }
+    Ok(())
+}
+#[test]
 fn a_late_answer_to_a_stop_moves_nothing_done_since() -> Result<()> {
     type Act = fn(&mut Studio) -> Result<()>;
     let range = |s: &mut Studio| s.mark(tools::Span::over(1..=1, &(7000..9000)));
