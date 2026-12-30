@@ -341,6 +341,7 @@ fn edit(n: &Entered) -> NoteEdit {
 impl Studio {
     /// The page, and what is played while it is open.
     pub(super) fn step_page(&mut self, ui: &mut egui::Ui) -> Option<usize> {
+        self.catch_up();
         let doc = self.doc.as_ref()?;
         let ids = self.surfaces.ids.iter().copied();
         let all = ids.zip(&doc.tracks).filter(|(_, t)| t.midi.is_some());
@@ -365,6 +366,7 @@ impl Studio {
     /// page shows a value that cannot be read if `wrong`.
     pub(super) fn step_input(&mut self, ctx: &egui::Context, press: Option<usize>, wrong: bool) {
         self.editing.steps.seen = true;
+        self.catch_up();
         // The page may have chosen another destination just now.
         self.editing.steps.settle(self.cursor);
         // What is held then is not entered later either.

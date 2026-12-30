@@ -577,6 +577,7 @@ impl Studio {
         }
     }
     pub(super) fn transport(&mut self, ui: &mut egui::Ui, o: egui::Pos2, form: Form) {
+        self.catch_up();
         self.readouts(ui, o, form);
         let (top, start, high, wide) = match form {
             Form::Bar => (58., 10., 20., 31.),

@@ -464,11 +464,13 @@ impl Studio {
         }
     }
     fn nudge(&mut self, seconds: f64) {
+        self.catch_up();
         let Some(doc) = &self.doc else { return };
         let to = self.cursor as f64 + seconds * f64::from(doc.sample_rate);
         self.action(Action::Seek(to.max(0.) as u64));
     }
     pub(super) fn heed(&mut self, desk: usize, event: Event, free: bool) {
+        self.catch_up();
         if matches!(
             event,
             Event::Button {
