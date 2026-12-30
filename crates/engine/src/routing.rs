@@ -1,7 +1,7 @@
 //! Feed-forward stereo graph. All storage and scheduling are prepared before playback.
 use super::{
     Frame, GainPoint, Mixer, Pan, PanPoint, Result, Still, Track,
-    automation::{Curve, Drawn, Lane, Lanes, Moving, Trim, Trims},
+    automation::{Curve, Drawn, Lane, Lanes, MAX_GAIN, Moving, Trim, Trims},
     keys,
     pan::place,
     plugins::{self, Controls, Cues, MAX_TAIL, Pad, Plan, Rack},
@@ -77,6 +77,39 @@ impl Track {
                 ..Default::default()
             },
         }
+    }
+}
+impl Send {
+    /// A single point holds everywhere, so it is part of the level.
+    fn curve(&self) -> &[GainPoint] {
+        match &*self.gain_points {
+            [_] => &[],
+            points => points,
+        }
+    }
+    /// What the level is before anything moves it.
+    pub(super) fn level(&self) -> f32 {
+        let held = match &*self.gain_points {
+            [point] => point.gain,
+            _ => 1.,
+        };
+        // Anything else is refused when a session is prepared.
+        let fine = |gain| (0.0..=MAX_GAIN).contains(&gain);
+        if fine(self.gain) && fine(held) {
+            self.gain * held
+        } else {
+            0.
+        }
+    }
+    /// The same for an input, which has no place on the timeline, so nothing
+    /// can move there.
+    pub fn unmoved(&self) -> Self {
+        let mut send = self.clone();
+        if !send.curve().is_empty() {
+            send.gain_points = Default::default();
+        }
+        send.pan_points = Default::default();
+        send
     }
 }
 struct Edge {
@@ -414,7 +447,7 @@ impl Graph {
                     send: Some(sends),
                     pre: send.pre_fader,
                     placed: send.pan.is_some(),
-                    level: lanes.gain(&send.gain_points)?,
+                    level: lanes.gain(send.curve())?,
                     path: lanes.pan(&send.pan_points, send.pan.map_or(0., |p| p.center))?,
                     ..Edge::new(find(&send.bus)?)
                 });
@@ -579,9 +612,11 @@ impl Graph {
             rack.follow(other);
         }
         for (node, other) in self.nodes.iter_mut().zip(&other.nodes) {
-            // It may have more of them.
+            // It may have more of them. Both are in the same order.
+            let mut others = other.edges.iter().filter(|e| e.send.is_some()).peekable();
             for edge in node.edges.iter_mut().filter(|e| e.send.is_some()) {
-                if let Some(other) = other.edges.iter().find(|e| e.send == edge.send) {
+                while others.next_if(|e| e.send < edge.send).is_some() {}
+                if let Some(other) = others.peek().filter(|e| e.send == edge.send) {
                     edge.drawn = other.drawn;
                 }
             }
