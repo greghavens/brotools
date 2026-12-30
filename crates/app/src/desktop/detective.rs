@@ -114,6 +114,8 @@ pub(super) struct Detective {
     message: String,
     /// Why no beats can show with what is typed.
     fault: Option<String>,
+    /// Why no line can show, for as long as that is so.
+    broken: Option<String>,
 }
 impl Default for Detective {
     fn default() -> Self {
@@ -140,6 +142,7 @@ impl Default for Detective {
             taps: vec![],
             message: String::new(),
             fault: None,
+            broken: None,
         }
     }
 }
@@ -266,7 +269,7 @@ impl Studio {
             brotools_engine::beats_of(heard, rate)
         };
         let work = thread::Builder::new().name("beats".into()).spawn(look)?;
-        d.found = None;
+        (d.found, d.drag, d.chosen, d.fresh) = (None, None, None, None);
         d.job = Some(Job {
             source,
             seen: self.history.revision(),
@@ -345,7 +348,9 @@ impl Studio {
             }
         }
         let new = d.made != made || d.tracks != tracks;
-        d.tracks = tracks;
+        if d.tracks != tracks {
+            (d.tracks, d.drag) = (tracks, None);
+        }
         if d.made != made {
             d.made = made;
             d.draw();
@@ -382,13 +387,14 @@ impl Studio {
     fn next_beat(&mut self, d: &mut Detective, back: bool) {
         let sight = self.sight();
         // At first from the edge of what is in view.
-        let from = d.chosen.unwrap_or_else(|| match back {
-            true => (sight.first() + sight.visible()) as u64,
-            false => (sight.first() as u64).saturating_sub(1),
-        });
-        let next = match back {
-            true => d.shown.iter().rfind(|l| l.at < from),
-            false => d.shown.iter().find(|l| l.at > from),
+        let first = sight.first();
+        let next = match (back, d.chosen) {
+            (true, from) => {
+                let from = from.unwrap_or((first + sight.visible()) as u64);
+                d.shown.iter().rfind(|l| l.at < from)
+            }
+            (false, Some(from)) => d.shown.iter().find(|l| l.at > from),
+            (false, None) => d.shown.iter().find(|l| l.at as f64 >= first.floor()),
         };
         if let Some(line) = next {
             d.chosen = Some(line.at);
@@ -507,6 +513,13 @@ pub(super) enum Handled {
     Ask(u64),
 }
 
+/// The line closest to a frame. They are in order.
+fn nearest(lines: &[Line], at: u64) -> Option<u64> {
+    let n = lines.partition_point(|l| l.at < at).saturating_sub(1);
+    let both = lines[n..].iter().take(2).map(|l| l.at);
+    both.min_by_key(|l| l.abs_diff(at))
+}
+
 impl Detective {
     /// Works out anew what shows.
     fn draw(&mut self) {
@@ -516,14 +529,20 @@ impl Detective {
             }
             _ => Ok(vec![]),
         };
-        self.shown = lines.unwrap_or_else(|e| {
-            self.fault = Some(e.to_string());
-            vec![]
-        });
+        self.broken = lines.as_ref().err().map(|e| e.to_string());
+        self.shown = lines.unwrap_or_default();
     }
     /// Gives up a drag, and leaves the beat where it was.
     pub fn let_go(&mut self) {
         self.drag = None;
+    }
+    /// Gives it up too where the button was let go out of its sight, so that
+    /// what shows is what is cut.
+    pub fn missed(&mut self, ctx: &egui::Context) {
+        if self.drag.is_some() && ctx.input(|i| !i.pointer.any_down() && !i.pointer.any_released())
+        {
+            self.let_go();
+        }
     }
     /// The mouse on a track. As long as lines show, whoever grabs within the
     /// selection has hold of them and not of the clips.
@@ -539,9 +558,8 @@ impl Detective {
         let ctx = &hand.touch.ctx;
         let within = |at: egui::Pos2| range.contains(&(hand.frame)(at.x)) && (hand.grabs)(at);
         let under = |at: egui::Pos2| {
-            let far = |l: &&Line| ((hand.x)(l.at) - at.x).abs();
-            let near = self.shown.iter().min_by(|a, b| far(a).total_cmp(&far(b)));
-            near.filter(|l| far(l) <= 4.).map(|l| l.at)
+            let near = nearest(&self.shown, (hand.frame)(at.x));
+            near.filter(|l| ((hand.x)(*l) - at.x).abs() <= 4.)
         };
         if hand.touch.drag_started() {
             let from = ctx.input(|i| i.pointer.press_origin());
@@ -566,8 +584,8 @@ impl Detective {
                 self.drag = Some((from, to));
             }
             if ends && let Some((from, to)) = self.drag.take() {
-                self.change(|all| all.shift(from, to));
-                self.chosen = Some(to);
+                let done = self.change(|all, passage| all.shift(from, to, passage));
+                self.chosen = Some(if done { to } else { from });
             }
             return Handled::Yes;
         }
@@ -581,10 +599,18 @@ impl Detective {
             let fresh = self.fresh.take();
             match line {
                 Some(line) if held.alt => {
-                    self.change(|all| all.remove(line));
+                    self.change(|all, _| {
+                        all.remove(line);
+                        Ok(())
+                    });
                     self.chosen = self.chosen.filter(|c| *c != line);
                 }
-                Some(line) if held.command => self.change(|all| all.keep(line)),
+                Some(line) if held.command => {
+                    self.change(|all, _| {
+                        all.keep(line);
+                        Ok(())
+                    });
+                }
                 Some(line) => {
                     self.chosen = Some(line);
                     if hand.touch.double_clicked() && fresh != Some(line) {
@@ -595,13 +621,17 @@ impl Detective {
                 None if held.alt || held.command => {}
                 None => {
                     let near = u64::from(hand.rate) / 50;
-                    let far = |l: &&Line| l.at.abs_diff(place);
-                    let next = self.shown.iter().min_by_key(far).filter(|l| far(l) <= near);
-                    match next.map(|l| l.at) {
-                        Some(old) => self.change(|all| all.shift(old, place)),
-                        None => self.change(|all| all.insert(place, near)),
-                    }
-                    (self.chosen, self.fresh) = (Some(place), Some(place));
+                    let next = nearest(&self.shown, place);
+                    let old = next.filter(|l| l.abs_diff(place) <= near);
+                    let done = self.change(|all, passage| match old {
+                        Some(old) => all.shift(old, place, passage),
+                        None => {
+                            all.insert(place, near);
+                            Ok(())
+                        }
+                    });
+                    let own = if done { Some(place) } else { old };
+                    (self.chosen, self.fresh) = (own, own);
                 }
             }
             return Handled::Yes;
@@ -615,11 +645,18 @@ impl Detective {
         }
         Handled::No
     }
-    fn change(&mut self, how: impl FnOnce(&mut Triggers)) {
-        if let Some(found) = &mut self.found {
-            how(&mut found.all);
-            self.draw();
-        }
+    /// Whether it could be done. If not, the message says why.
+    fn change(&mut self, how: impl FnOnce(&mut Triggers, &Passage) -> Result<()>) -> bool {
+        let (Some(found), Some(made)) = (&mut self.found, &self.made) else {
+            return false;
+        };
+        let done = how(&mut found.all, &made.0);
+        self.message = done
+            .as_ref()
+            .err()
+            .map_or_else(String::new, |e| e.to_string());
+        self.draw();
+        done.is_ok()
     }
     /// A line through the track for each beat, the thicker the more it weighs.
     pub fn show(
@@ -697,7 +734,11 @@ impl Detective {
             ui.horizontal(|ui| {
                 let busy = match self.job {
                     Some(_) => "Analyzing…",
-                    None => self.fault.as_ref().unwrap_or(&self.message),
+                    None => self
+                        .fault
+                        .as_ref()
+                        .or(self.broken.as_ref())
+                        .unwrap_or(&self.message),
                 };
                 ui.label(RichText::new(busy).size(11.).color(HEAD));
             });
