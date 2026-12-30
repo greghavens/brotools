@@ -654,7 +654,7 @@ fn pans(ui: &mut egui::Ui, area: Rect, track: &Track) -> Option<Ask> {
         right: None,
         center: 0.,
     };
-    let moving = !track.pan_points.is_empty();
+    let moving = groups::follows_pan(track);
     let sides = pan.as_mut().unwrap_or(&mut split);
     let both = sides.right.is_some();
     let narrow = area.width() < 60.;
@@ -867,7 +867,7 @@ pub(super) fn show_meter(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use egui::Pos2;
 
@@ -906,6 +906,23 @@ mod tests {
         studio: Studio,
         time: f64,
         _dir: tempfile::TempDir,
+    }
+    /// The pan of the first track moves from 37 to the right end.
+    pub fn automate(studio: &mut Studio) -> Result<()> {
+        let mut doc = studio.doc.clone().unwrap();
+        let point = |frame, left| brotools_engine::PanPoint {
+            frame,
+            left,
+            right: None,
+            step: false,
+        };
+        doc.tracks[0].pan = Some(brotools_engine::Pan {
+            left: 0.,
+            right: None,
+            center: -3.,
+        });
+        doc.tracks[0].pan_points = vec![point(0, 0.37), point(4_000, 1.)].into();
+        studio.refresh(doc, studio.path.clone(), studio.pool.clone())
     }
     impl Window {
         fn new() -> Result<Self> {
@@ -977,6 +994,27 @@ mod tests {
         assert!(gain(&window) < 0.8, "{}", gain(&window));
         window.studio.run(Action::Undo(false))?;
         assert_eq!(gain(&window), 1.);
+        Ok(())
+    }
+    #[test]
+    fn a_pan_can_be_turned_while_its_automation_is_off() -> Result<()> {
+        let mut window = Window::new()?;
+        automate(&mut window.studio)?;
+        let pan = |w: &Window| groups::shown(w.studio.doc.as_ref().unwrap(), 0).pan;
+        for off in [false, true] {
+            if off {
+                window
+                    .studio
+                    .set_automation(0, brotools_engine::AutomationMode::Off)?;
+            }
+            let before = pan(&window);
+            let mut y = 690.;
+            while pan(&window) == before && y > 100. {
+                window.drag(pos2(48., y), pos2(78., y));
+                y -= 10.;
+            }
+            assert_eq!(pan(&window) != before, off);
+        }
         Ok(())
     }
     #[test]
