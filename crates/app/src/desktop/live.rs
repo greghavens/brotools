@@ -1215,6 +1215,7 @@ impl Studio {
                 live.trouble = why.clone().unwrap_or_default();
             }
             let home = live.as_ref().is_some_and(|l| l.home);
+            // Also if nothing was punched in or recorded yet.
             let cancelled = live
                 .as_ref()
                 .and_then(|l| l.cancelled.then_some(self.began.unwrap_or(l.start)));
@@ -1222,7 +1223,7 @@ impl Studio {
             let ended = live.as_ref().map(|l| l.trouble.clone());
             let early = unused && live.as_ref().is_some_and(|l| l.button.is_none());
             let early = early || lapsed;
-            let to = cancelled.filter(|_| early);
+            let back = cancelled.filter(|_| self.preferences.follows);
             let cancelled = cancelled.filter(|_| !unused);
             let punches = live.as_ref().filter(|l| l.button.is_some());
             let punches = punches.map(|l| {
@@ -1259,7 +1260,6 @@ impl Studio {
             self.inputs.take.give_up();
             self.end_playback("Stopped");
             self.ears.renew();
-            let back = cancelled.or(to).filter(|_| self.preferences.follows);
             self.cursor = back.unwrap_or(self.cursor).min(self.end);
             if home {
                 self.cursor = 0;
