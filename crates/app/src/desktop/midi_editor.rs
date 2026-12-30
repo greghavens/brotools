@@ -518,7 +518,7 @@ impl Studio {
             return;
         }
         use egui::Key;
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if tools::escaped(ctx) {
             let busy = ed.hand.cancel() | ed.lanes.iter_mut().any(Lane::cancel);
             if !busy && !ctx.input(tools::held) {
                 ed.hand.let_go();
@@ -1224,7 +1224,7 @@ impl Studio {
         }
 
         // The toolkit ends a drag on Escape as if the button had been let go.
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if tools::escaped(ui.ctx()) {
             if ed.ruled.take().is_some() {
                 ed.hand.let_go();
             }

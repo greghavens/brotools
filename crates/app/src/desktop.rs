@@ -109,6 +109,7 @@ pub fn launch(path: Option<PathBuf>) -> Result<()> {
             style.visuals = egui::Visuals::dark();
             skin::dress(&mut style);
             cc.egui_ctx.set_style(style);
+            tools::menus_first(&cc.egui_ctx);
             let mut studio = Studio::default();
             studio.surfaces.load(&cc.egui_ctx);
             let surfaces = &studio.surfaces;
@@ -1859,7 +1860,7 @@ impl Studio {
             }
             // Only a range that is being drawn goes with its drag.
             let other = !matches!(self.drag, Some(tools::Drag::Select)) && ctx.input(tools::held);
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !other {
+            if tools::escaped(ctx) && !other {
                 self.picked();
                 self.span = None;
             }
@@ -2151,7 +2152,7 @@ impl Studio {
         let pointer_frame = |at| snap(frame(at));
         let mut action = None;
         // The toolkit ends a drag on Escape as if the button had been let go.
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if tools::escaped(ui.ctx()) {
             match self.drag {
                 Some(tools::Drag::Move { .. } | tools::Drag::Edge { .. }) => self.drag = None,
                 Some(tools::Drag::Roll(_, was)) => {

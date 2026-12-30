@@ -24,6 +24,7 @@ impl Bar {
             mods: Modifiers::NONE,
             wide,
         };
+        tools::menus_first(&bar.ctx);
         bar.frame(vec![]);
         bar.frame(vec![]);
         bar
@@ -794,6 +795,47 @@ fn a_move_left_behind_does_not_reach_the_transport_window() {
     }
 }
 
+#[test]
+fn a_move_beside_an_open_menu_is_given_up_too() {
+    let escape = Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::COMMAND,
+    };
+    let (from, to) = (pos2(20., 78.), pos2(900., 40.));
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::COMMAND,
+    };
+    // The move begins earlier or in the same frame, and so for its end.
+    for (at_once, together) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut bar = Bar::new(1920.);
+        bar.click(pos2(1920. - 7., 8.));
+        ctrl(&mut bar);
+        let mut events = vec![];
+        if at_once {
+            bar.frame(vec![Event::PointerMoved(from)]);
+            events.extend([button(from, true), Event::PointerMoved(to)]);
+        } else {
+            bar.pull(from, to);
+            assert!(bar.studio.toolbars.grip.moves());
+        }
+        assert!(egui::Popup::is_any_open(&bar.ctx));
+        events.push(escape.clone());
+        if !together {
+            bar.frame(std::mem::take(&mut events));
+        }
+        events.push(button(to, false));
+        bar.frame(events);
+        bar.frame(vec![]);
+        assert!(!egui::Popup::is_any_open(&bar.ctx));
+        assert_eq!(bar.order(), PLAIN, "{at_once} {together}");
+    }
+}
 #[test]
 fn a_press_with_ctrl_that_was_given_up_does_nothing() {
     for end in [

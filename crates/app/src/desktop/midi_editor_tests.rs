@@ -45,6 +45,7 @@ impl Rig {
             time: 0.,
             mods: Modifiers::NONE,
         };
+        tools::menus_first(&rig.ctx);
         rig.frame(vec![]);
         rig.frame(vec![]);
         rig
@@ -289,6 +290,22 @@ fn stalks_and_pencil_change_velocities() {
     let loud: Vec<_> = rig.notes(0).iter().map(|n| n.3).collect();
     assert_eq!(loud, [20, 60, 100]);
     assert_eq!(rig.steps(), 2);
+}
+#[test]
+fn escape_closes_a_menu_and_keeps_the_notes() {
+    let mut rig = Rig::new(&[note(60, 0, 240)]);
+    let place = rig.at(100, 60);
+    rig.click(place);
+    let chosen = rig.ed.hand.chosen.clone();
+    assert!(!chosen.is_empty());
+    rig.click(pos2(1118., 19.));
+    assert!(egui::Popup::is_any_open(&rig.ctx));
+    rig.key(Key::Escape, Modifiers::NONE);
+    assert!(!egui::Popup::is_any_open(&rig.ctx));
+    assert_eq!(rig.ed.hand.chosen, chosen);
+    // The next one is for the notes.
+    rig.key(Key::Escape, Modifiers::NONE);
+    assert!(rig.ed.hand.chosen.is_empty());
 }
 #[test]
 fn escape_gives_up_a_drawn_velocity() {
