@@ -237,6 +237,10 @@ impl Span {
     pub fn extend(&mut self, track: usize, at: u64) {
         self.head = (track, at);
     }
+    /// The end that moves.
+    pub fn head(&self) -> (usize, u64) {
+        self.head
+    }
     pub fn range(&self) -> std::ops::Range<u64> {
         self.anchor.1.min(self.head.1)..self.anchor.1.max(self.head.1)
     }

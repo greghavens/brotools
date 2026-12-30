@@ -65,6 +65,7 @@ mod special;
 mod step_input;
 mod strip;
 mod surfaces;
+mod tabbing;
 mod templates;
 mod tempo;
 mod times;
@@ -322,6 +323,7 @@ struct Studio {
     inputs: inputs::Inputs,
     zoom: f32,
     zooming: zooming::Zooming,
+    tabbing: tabbing::Tabbing,
     /// Position of the scroll bar, 0 to 1.
     scroll: f64,
     /// Level of the input during a plain take.
@@ -2074,6 +2076,7 @@ impl Studio {
                 return;
             }
             if self.render_keys(ctx)
+                || self.tab_keys(ctx)
                 || self.focus_keys(ctx)
                 || self.nudge_keys(ctx)
                 || self.zoom_keys(ctx)
@@ -3495,6 +3498,7 @@ impl eframe::App for Studio {
         self.mark_blocked();
         self.poll_collection(ctx);
         self.poll_scan(ctx);
+        self.poll_tabs(ctx);
         self.poll_audiosuite(ctx);
         let played = self.inputs.hear();
         let [first, played] = self.part_played(played);

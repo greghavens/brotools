@@ -203,7 +203,11 @@ impl Studio {
                 return self.nudge_selection(nudge::What::Clips, later, by);
             }
             Press::Edit(back) => {
-                if let Err(e) = self.next_edit(back) {
+                let step = tabbing::Step {
+                    back,
+                    extend: false,
+                };
+                if let Err(e) = self.edits().and_then(|at| self.go_to(step, &at)) {
                     self.status = format!("Error · {e}");
                 }
                 return;
@@ -269,36 +273,6 @@ impl Studio {
             self.reveal = Some(t);
             self.action(Action::Seek(start));
         }
-    }
-    /// Move the insertion point to the nearest start, end or sync point of a
-    /// clip on its tracks.
-    fn next_edit(&mut self, back: bool) -> Result<()> {
-        let rows = self.under_cursor()?;
-        let doc = self.doc.as_ref().ok_or("open a session")?;
-        let own = match &self.span {
-            Some(span) => span.tracks(),
-            None => {
-                let one = self.selection.map(|s| s.0).or(self.paste_target);
-                let one = one.ok_or("click in an audio track first")?;
-                one..=one
-            }
-        };
-        let range = self.span.as_ref().map(tools::Span::range);
-        let from = match range.filter(|r| !r.is_empty()) {
-            Some(range) if !back => range.end,
-            Some(range) => range.start,
-            None => self.cursor,
-        };
-        let clips = rows.iter().flat_map(|&t| &doc.tracks[t].clips);
-        let marks = clips.flat_map(|c| [Some(c.start), Some(c.start + c.frames), c.sync_point()]);
-        let marks = marks.flatten();
-        let to = match back {
-            true => marks.filter(|&m| m < from).max().unwrap_or(0),
-            false => marks.filter(|&m| m > from).min().unwrap_or(from),
-        };
-        self.mark(tools::Span::over(own, &(to..to)))?;
-        self.picked();
-        Ok(())
     }
 }
 
