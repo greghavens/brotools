@@ -1500,6 +1500,79 @@ fn a_pause_outlives_an_output_that_does_not_open() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_pause_at_the_end_stays_there_if_the_output_does_not_open() -> Result<()> {
+    let mut room = Room::new()?;
+    room.studio.preferences.follows = true;
+    rolled(&mut room, 9000..14_000, [0; 2]);
+    room.play()?;
+    room.step(5);
+    room.studio.run(Action::Pause)?;
+    let end = room.studio.end;
+    room.studio.run(Action::Seek(end))?;
+    assert!(room.studio.playback.is_none() && room.studio.aside);
+    room.studio.ears.ports = Some(Ports {
+        output: Box::new(|_| Err("no such output".into())),
+        input: Box::new(|_, _, _| Err("no such input".into())),
+    });
+    room.studio.ears.shut();
+    assert!(room.studio.run(Action::Pause).is_err());
+    assert_eq!((room.studio.cursor, room.studio.aside), (end, true));
+    room.studio.run(Action::Stop)?;
+    assert_eq!(room.studio.cursor, end);
+    Ok(())
+}
+#[test]
+fn a_seek_out_of_a_loop_is_never_seen_outside() -> Result<()> {
+    for how in [Action::Stop, Action::Pause] {
+        let mut room = Room::new()?;
+        room.studio.preferences.follows = true;
+        room.studio.cycle.recall(Some(20_000..30_000));
+        room.studio.run(Action::Seek(22_000))?;
+        room.play()?;
+        room.step(4);
+        room.studio.run(Action::Seek(40_000))?;
+        // Before the next block.
+        room.studio.run(how)?;
+        assert_eq!(room.studio.cursor, 20_000);
+    }
+    // After a preview there is no stream that would fold it.
+    let mut room = Room::new()?;
+    room.studio.cycle.recall(Some(20_000..30_000));
+    room.studio.run(Action::Seek(22_000))?;
+    room.play()?;
+    room.step(4);
+    room.studio.run(Action::Pause)?;
+    room.studio.lend_output();
+    room.studio.run(Action::Seek(1000))?;
+    assert_eq!(room.studio.cursor, 1000);
+    room.play()?;
+    let from = room.studio.playback.as_ref().unwrap().ctrl.cursor();
+    assert_eq!(from, 20_000);
+    room.studio.run(Action::Stop)?;
+    assert_eq!(room.studio.cursor, 20_000);
+    Ok(())
+}
+#[test]
+fn a_location_keeps_a_pause() -> Result<()> {
+    let mut room = begun(false, 5000)?;
+    room.studio.run(Action::Pause)?;
+    let place = brotools_engine::Location {
+        number: 1,
+        comments: String::new(),
+        name: "Verse".into(),
+        start: 20_000,
+        end: Some(30_000),
+    };
+    room.studio.recall(&place);
+    assert!(room.studio.aside && room.studio.cursor == 20_000);
+    room.studio.run(Action::Pause)?;
+    room.step(4);
+    assert!(room.studio.playback.is_some());
+    room.studio.run(Action::Stop)?;
+    assert_eq!(room.studio.cursor, 20_000);
+    Ok(())
+}
+#[test]
 fn a_loop_keeps_the_place_to_go_back_to_inside() -> Result<()> {
     for paused in [false, true] {
         for (to, back) in [
