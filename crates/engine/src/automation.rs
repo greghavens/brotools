@@ -270,8 +270,7 @@ impl<'a> Lanes<'a> {
             let ahead = next.map_or(vec![0], |to| pieces(p, to, span));
             self.spend(ahead.len())?;
             for ahead in ahead {
-                let part = (ahead as f64 / span as f64) as f32;
-                let mix = |a: f32, b: f32| (a + (b - a) * part).clamp(-1., 1.);
+                let mix = |a, b| along(a, b, (ahead, span));
                 let to = next.unwrap_or(p);
                 let pan = Pan {
                     left: mix(p.left, to.left),
@@ -289,6 +288,30 @@ impl<'a> Lanes<'a> {
         self.pans.push(((points, center), knots.clone()));
         Ok(Lane::new(knots))
     }
+}
+/// Where a side is so many frames into a move.
+pub(super) fn along(from: f32, to: f32, part: (u64, u64)) -> f32 {
+    let part = (part.0 as f64 / part.1 as f64) as f32;
+    (from + (to - from) * part).clamp(-1., 1.)
+}
+/// The first frames of such a move at which it has left hard left or right, and
+/// is there. Next to these the law may jump.
+pub(super) fn edges(from: f32, to: f32, span: u64) -> impl Iterator<Item = u64> {
+    let first = move |so: &dyn Fn(f32) -> bool| {
+        let (mut no, mut yes) = (0, span);
+        while no + 1 < yes {
+            let middle = no + (yes - no) / 2;
+            match so(along(from, to, (middle, span))) {
+                true => yes = middle,
+                false => no = middle,
+            }
+        }
+        yes
+    };
+    let moves = from != to;
+    let left = (moves && from.abs() == 1.).then(|| first(&|x| x != from));
+    let there = (moves && to.abs() == 1.).then(|| first(&|x| x == to));
+    left.into_iter().chain(there)
 }
 /// Frames after `from` at which a move to `to` is worked out, starting at zero.
 fn pieces(from: &PanPoint, to: &PanPoint, span: u64) -> Vec<u64> {
@@ -316,6 +339,9 @@ fn pieces(from: &PanPoint, to: &PanPoint, span: u64) -> Vec<u64> {
     if moves.iter().any(|m| edge(m.1)) {
         out.extend(steps(span - last).map(|n| span - n));
     }
+    // A very slow one stays there for longer.
+    let turns = moves.iter().flat_map(|m| edges(m.0, m.1, span));
+    out.extend(turns.flat_map(|n| [n - 1, n]).filter(|n| *n < span));
     out.sort_unstable();
     out.dedup();
     out
