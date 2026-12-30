@@ -654,7 +654,7 @@ fn pans(ui: &mut egui::Ui, area: Rect, track: &Track) -> Option<Ask> {
         right: None,
         center: 0.,
     };
-    let moving = groups::follows_pan(track);
+    let moving = track.is_panned();
     let sides = pan.as_mut().unwrap_or(&mut split);
     let both = sides.right.is_some();
     let narrow = area.width() < 60.;
