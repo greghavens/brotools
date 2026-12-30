@@ -947,3 +947,16 @@ fn the_way_back_is_cut_off_only_beyond_the_limits() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn moves_at_the_last_frames_there_are_fail_or_fit() -> Result<()> {
+    let last = u64::MAX;
+    let mut one = track(1., &[(last, 0.5)]);
+    assert!(one.write_volume(&[(last, 0.2)], 1).is_err());
+    one.write_volume(&[(last - 1, 0.2)], 1)?;
+    assert_eq!((one.level_at(last - 1), one.level_at(last)), (0.2, 0.5));
+    let mut far = track(1., &[(0, 1.), (1, 0.), (last - 1, 1e-18)]);
+    far.write_volume(&[(0, 0.)], last - 1)?;
+    assert_eq!(far.level_at(0), 0.);
+    Ok(())
+}
