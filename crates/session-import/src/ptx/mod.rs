@@ -1073,11 +1073,12 @@ pub(super) fn save(
         recognize(&mut session, &before.session, project)?;
         Ok(session)
     };
+    let mut user = now.clone();
+    settle_paths(&mut user, project);
     // The document keeps the sides of a stereo track apart.
-    let whole = now.whole_tracks(&before.session);
-    let mut now = now.part_sides(&before.session);
+    let whole = user.whole_tracks(&before.session);
+    let mut now = user.part_sides(&before.session);
     save::follow(&mut now, &before.session);
-    settle_paths(&mut now, project);
     // The document cannot take another depth. Its pans go by their positions.
     let depth = now.pan_depth;
     now.set_pan_depth(before.session.pan_depth);
@@ -1094,26 +1095,33 @@ pub(super) fn save(
         known: Default::default(),
     };
     type Written = (Vec<u8>, Session, Vec<save::Lost>, Option<save::Stuck>);
-    let write = |now: &Session, order: &Order| -> Result<Written> {
+    // What the user did to clips that can have a gain shows only before anything
+    // is taken apart, rounded or left out.
+    let (doubtful, locked) = gain::touched(&user, &whole, now, &before.session, &shelf.held);
+    let none = BTreeSet::new();
+    let write = |now: &Session, order: &Order, first: bool| -> Result<Written> {
+        // Later the tracks in question have their last saved clips.
+        let (locked, doubtful) = match first {
+            true => (&locked, &doubtful[..]),
+            false => (&none, &[][..]),
+        };
         let (bytes, mut refused, stuck) = save::rewrite(
             base,
             &doc,
             &clock,
             from,
             &before.session,
-            (now, order),
+            (now, order, locked),
             &shelf,
         )?;
+        refused.extend_from_slice(doubtful);
         let mut reopened = again(&bytes)?;
         unnamed(&mut refused, &reopened);
-        save::settle(&mut reopened, now, &before.session, &refused, &shelf.held);
+        save::settle(&mut reopened, now, &before.session, &refused);
         Ok((bytes, reopened, refused, stuck))
     };
-    let (mut bytes, mut parted, mut refused, mut why) = write(now, &Order::of(now))?;
-    let mut lost = save::with_refused(
-        save::unwritten(now, &parted, &before.session, &shelf.held),
-        &refused,
-    );
+    let (mut bytes, mut parted, mut refused, mut why) = write(now, &Order::of(now), true)?;
+    let mut lost = save::with_refused(save::unwritten(now, &parted, &before.session), &refused);
     let mut undone = vec![];
     let held;
     let last = match last {
@@ -1132,14 +1140,14 @@ pub(super) fn save(
         // the tracks that stay, that can show only now.
         let round = match lost.contains(&order) {
             true => None,
-            false => Some(write(&held, &Order::after(now, last))?),
+            false => Some(write(&held, &Order::after(now, last), false)?),
         };
         why = why.or(round.as_ref().and_then(|r| r.3));
         let round = round.filter(|r| r.3.is_none());
         let (again, stuck);
         (bytes, parted, again, stuck) = match round {
             Some(round) => round,
-            None => write(&held, &Order::of(last))?,
+            None => write(&held, &Order::of(last), false)?,
         };
         // Recordings of the earlier save can be gone by now.
         let files = again
@@ -1147,14 +1155,8 @@ pub(super) fn save(
             .filter(|l| l.file.is_some() && !refused.contains(l));
         refused.extend(files.cloned().collect::<Vec<_>>());
         unnamed(&mut refused, &parted);
-        lost = save::with_refused(
-            save::unwritten(now, &parted, &before.session, &shelf.held),
-            &refused,
-        );
-        undone = save::with_refused(
-            save::unwritten(last, &parted, &before.session, &shelf.held),
-            &again,
-        );
+        lost = save::with_refused(save::unwritten(now, &parted, &before.session), &refused);
+        undone = save::with_refused(save::unwritten(last, &parted, &before.session), &again);
         // Not even the last order can be written any more. The tracks that are
         // left need not show that.
         if stuck.is_some() && undone.contains(&order) && !lost.contains(&order) {
