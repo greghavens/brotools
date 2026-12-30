@@ -766,6 +766,12 @@ fn sends_are_heard_as_they_are_turned() -> Result<()> {
         let mut room = Room::new()?;
         change(&mut room, |doc| {
             doc.tracks.push(Track::auxiliary("Verb".into()));
+            // One that is recorded, whose sends the live side plays.
+            doc.tracks[2].routing.sends = vec![brotools_engine::Send {
+                bus: "Verb".into(),
+                gain: 0.5,
+                ..Default::default()
+            }];
             for (track, gain) in doc.tracks[..2].iter_mut().zip([0.5, 1e-3]) {
                 track.props.groups.insert(1);
                 track.routing.sends = vec![brotools_engine::Send {
@@ -822,6 +828,22 @@ fn sends_are_heard_as_they_are_turned() -> Result<()> {
         assert_eq!(room.studio.tape.live.is_some(), recording);
         let heard = doc(&room).heard()?;
         assert!(play.mixer.fits(0, &heard.tracks[0]));
+        // The track of the take can be turned too.
+        let mut next = doc(&room).tracks[2].clone();
+        next.gain = 0.4;
+        room.studio.answer(2, tracks::Ask::Mix(Box::new(next)));
+        let mut send = doc(&room).tracks[2].routing.sends[0].clone();
+        send.gain = 0.3;
+        room.studio.answer(2, tracks::Ask::Send(0, send));
+        assert_eq!(doc(&room).tracks[2].gain, 0.4);
+        assert_eq!(doc(&room).tracks[2].routing.sends[0].gain, 0.3);
+        // Whatever a take cannot do would take the mute back.
+        for mute in [true, false] {
+            let mut next = doc(&room).tracks[2].clone();
+            next.mute = mute;
+            room.studio.answer(2, tracks::Ask::Mix(Box::new(next)));
+            assert_eq!(doc(&room).tracks[2].mute, mute);
+        }
         // Other wiring needs another stream, which a take cannot have.
         let mut send = doc(&room).tracks[0].routing.sends[0].clone();
         send.pre_fader = true;
