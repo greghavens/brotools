@@ -2132,7 +2132,8 @@ fn refused_tracks_go_beside_many_names_without_room() {
         .map(|n| format!("{}: clips", title(n)))
         .collect::<Vec<_>>();
     let mut lost = lost.collect::<Vec<_>>();
-    (want.sort(), lost.sort());
+    want.sort();
+    lost.sort();
     assert_eq!(lost, want);
     let doc = Document::decode(&out.bytes).unwrap();
     let new = doc.clips[NAMES..].iter().map(|c| c.name.as_str());
