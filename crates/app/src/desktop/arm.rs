@@ -291,6 +291,11 @@ impl Arm {
         let input = !self.input.is_empty() || !self.monitor.is_empty();
         [!self.on.is_empty(), input]
     }
+    /// A session that is opened has no track of notes monitored by hand, even if
+    /// it is the one that was open.
+    pub fn end_monitor(&mut self) {
+        self.monitor.clear();
+    }
     /// Another session starts afresh.
     pub fn reset(&mut self) {
         *self = Self::default();
