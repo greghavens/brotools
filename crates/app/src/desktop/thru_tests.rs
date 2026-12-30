@@ -100,7 +100,7 @@ fn a_track_hears_the_keyboard_and_channel_it_chose() -> Result<()> {
 #[test]
 fn whatever_happens_no_note_and_no_pedal_is_left() -> Result<()> {
     type End = fn(&mut Keys) -> Result<()>;
-    let ends: [(&str, bool, End); 10] = [
+    let ends: [(&str, bool, End); 11] = [
         ("the keyboard goes", false, |k| {
             k.room.studio.inputs.thru.play(&k.port, None);
             Ok(())
@@ -143,7 +143,8 @@ fn whatever_happens_no_note_and_no_pedal_is_left() -> Result<()> {
             Ok(())
         }),
         ("stop", true, |k| k.room.studio.run(Action::Stop)),
-        ("pause", true, |k| k.room.studio.run(Action::Play)),
+        ("play again", true, |k| k.room.studio.run(Action::Play)),
+        ("pause", true, |k| k.room.studio.run(Action::Pause)),
         ("seek", true, |k| k.room.studio.run(Action::Seek(9000))),
         ("the end", true, |k| {
             k.room.step(RATE as usize / BLOCK + 8);
