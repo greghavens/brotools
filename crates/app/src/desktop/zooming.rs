@@ -395,7 +395,9 @@ impl Studio {
         let held = tools::held_on(&press);
         let mut from_hold = ui.data(|d| d.get_temp(opened).unwrap_or(false));
         if let Some(since) = held.filter(|_| !from_hold) {
-            if since >= HOLD && press.contains_pointer() {
+            // With Ctrl the press may still become a move of the group.
+            let free = !self.toolbars.grip.moves() && !ui.input(|i| i.modifiers.command);
+            if since >= HOLD && free && press.contains_pointer() {
                 (open, from_hold) = (true, true);
             }
             let rest = (HOLD - since).max(0.02);
@@ -407,13 +409,13 @@ impl Studio {
             None => d.remove::<bool>(opened),
         });
         // Letting go over an entry chooses it, as a click there does.
-        let let_go = from_hold && ui.input(|i| i.pointer.primary_released());
+        let let_go = ui.input(released).filter(|_| from_hold);
         egui::Popup::menu(&press)
             .open_memory(open.then_some(egui::SetOpenCommand::Bool(true)))
             .show(|ui| {
                 let mut entry = |text| {
                     let entry = ui.button(text);
-                    let over = let_go && entry.contains_pointer();
+                    let over = let_go.is_some_and(|r| entry.interact_rect.contains(r.0));
                     if over {
                         ui.close();
                     }
