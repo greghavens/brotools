@@ -3,10 +3,10 @@ use super::*;
 use egui::Event;
 
 /// Where the drums on the two tracks begin.
-const HITS: [&[usize]; 2] = [&[10_000, 20_000, 40_000], &[10_300, 30_000]];
+pub(in crate::desktop) const HITS: [&[usize]; 2] = [&[10_000, 20_000, 40_000], &[10_300, 30_000]];
 
 /// Two tracks with drums, and the cursor at the start of the first.
-fn window() -> Result<Window> {
+pub(in crate::desktop) fn window() -> Result<Window> {
     let mut w = Window::new()?;
     let path = w.studio.path.clone();
     let mut files = vec![];
@@ -36,7 +36,7 @@ fn window() -> Result<Window> {
     place(&mut w, 0, (0, 0));
     Ok(w)
 }
-fn place(w: &mut Window, at: u64, tracks: (usize, usize)) {
+pub(in crate::desktop) fn place(w: &mut Window, at: u64, tracks: (usize, usize)) {
     let span = tools::Span::over(tracks.0..=tracks.1, &(at..at));
     w.studio.mark(span).unwrap();
     w.studio.picked();
@@ -66,7 +66,7 @@ fn toggle(w: &mut Window) {
     w.frame(vec![up]);
 }
 /// Until nothing is looked through any more.
-fn settle(w: &mut Window) {
+pub(in crate::desktop) fn search(w: &mut Window) {
     let since = Instant::now();
     while w.studio.tabbing.work.is_some() {
         assert!(since.elapsed() < Duration::from_secs(60));
@@ -74,13 +74,16 @@ fn settle(w: &mut Window) {
         let ctx = w.ctx.clone();
         w.studio.poll_tabs(&ctx);
     }
+}
+pub(in crate::desktop) fn settle(w: &mut Window) {
+    search(w);
     let status = &w.studio.status;
     assert!(!status.starts_with("Error") && status != SEARCH, "{status}");
 }
 fn range(w: &Window) -> std::ops::Range<u64> {
     w.studio.span.as_ref().unwrap().range()
 }
-fn near(at: u64, wanted: usize) {
+pub(in crate::desktop) fn near(at: u64, wanted: usize) {
     let wanted = wanted as u64;
     assert!(at <= wanted && wanted - at < 5, "{at} {wanted}");
 }
@@ -190,17 +193,40 @@ fn a_cursor_put_elsewhere_meanwhile_stays_there() -> Result<()> {
     // The next press begins from there.
     tab(&mut w, Modifiers::NONE);
     near(w.studio.cursor, 40_000);
-    // Another track, with another recording.
-    w.frame(vec![]);
-    place(&mut w, 0, (1, 1));
-    w.frame(one());
-    w.studio.tab_to_transients(false);
+    Ok(())
+}
+#[test]
+fn a_press_counts_as_the_button_was_when_it_came() -> Result<()> {
+    let mut w = window()?;
+    let one = || event(Key::Tab, Modifiers::NONE);
+    let button = || event(TOGGLE, Modifiers::COMMAND | Modifiers::ALT);
+    // With a recording that has to be searched first, and once it is known.
+    for known in [false, true] {
+        w.studio.tab_to_transients(true);
+        place(&mut w, 0, (0, 0));
+        w.quick(vec![one(), button()]);
+        assert_eq!(w.studio.tabbing.work.is_none(), known);
+        settle(&mut w);
+        assert!(!w.studio.tabbing.on);
+        let mut up = button();
+        if let Event::Key { pressed, .. } = &mut up {
+            *pressed = false;
+        }
+        w.frame(vec![up]);
+        near(w.studio.cursor, 10_000);
+        assert_ne!(w.studio.cursor, 0);
+    }
+    // One more with the button off goes on from there, to the end of the clip.
+    let mut w = window()?;
+    w.studio.tab_to_transients(true);
+    let back = event(Key::Tab, BACK | Modifiers::SHIFT);
+    w.quick(vec![one(), button(), one(), back]);
     settle(&mut w);
-    assert_eq!(w.studio.cursor, 0);
+    assert_eq!(range(&w), 0..48_000);
     Ok(())
 }
 /// The same with four notes on a track of their own, a quarter second apart.
-fn with_notes() -> Result<Window> {
+pub(in crate::desktop) fn with_notes() -> Result<Window> {
     use brotools_engine::{
         Track,
         midi::{Event, MidiTrack},
@@ -335,7 +361,7 @@ fn the_keys_for_the_button_work_in_order_and_once() -> Result<()> {
     let one = || event(Key::Tab, Modifiers::NONE);
     // To the end of the clip, and with the button on back to the last drum.
     let back = event(Key::Tab, BACK);
-    w.quick(vec![one(), held(false), held(true), held(true), back]);
+    w.quick(vec![one(), held(false), held(true), back]);
     settle(&mut w);
     assert!(w.studio.tabbing.on);
     near(w.studio.cursor, 40_000);
