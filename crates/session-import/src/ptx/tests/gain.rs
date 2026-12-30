@@ -1492,3 +1492,167 @@ fn a_gain_can_be_rounded_in_the_file() {
     let one = opened.tracks.iter().find(|t| t.name == "One").unwrap();
     assert_eq!(one.clips[0].gain, most);
 }
+/// A clip can name an entry that is not in the list. One more entry would be there
+/// for it, so none is added, whether or not a track plays the clip.
+#[test]
+fn an_added_entry_goes_to_no_clip_that_names_a_missing_one() {
+    let two = [(0, PART, NONE)];
+    // A clip that is not placed, one without a length, and none.
+    for (spare, frames, refused) in [(true, PART.1, true), (false, 0, true), (true, 0, true)] {
+        for (names, refused) in [(1, refused), (9, refused), (0, false), (NONE, false)] {
+            let mut one = vec![(0, PART, NONE)];
+            if !spare {
+                one.push((100_000, (PART.0, frames), names));
+            }
+            let mut all = all(&[level(0, 3.)], [&one, &two], &[0; 2]);
+            if spare {
+                let clips = [
+                    row("c0", PART, NONE, &[0; 2]),
+                    row("c1", PART, NONE, &[0; 2]),
+                    row("spare", (PART.0, frames), names, &[0; 2]),
+                ];
+                all[2] = list(0x262a, &clips);
+            }
+            let mut song = Song::new(&all);
+            song.track("One").clips[0].gain = 0.5;
+            let (saved, lost) = song.save();
+            if refused {
+                assert_eq!(lost, ["One: clips"], "{spare} {frames} {names}");
+                assert!(saved == song.raw);
+            } else {
+                assert_eq!(lost, Vec::<String>::new(), "{spare} {frames} {names}");
+                assert_eq!(entries(&saved).len(), 2);
+            }
+            // Without a new entry there is nothing to refuse.
+            song.track("One").clips[0].gain = 1.;
+            song.track("One").clips[0].start += 5;
+            assert_eq!(song.save().1, Vec::<String>::new());
+        }
+    }
+}
+/// Nothing is added to a list with an entry that no real one looks like, even if no
+/// clip names that.
+#[test]
+fn a_damaged_list_gets_no_entry() {
+    let two = [(0, PART, NONE)];
+    let change = |at: usize, byte: u8| {
+        let mut row = level(0, 3.);
+        row[at] = byte;
+        row
+    };
+    let mut long = level(0, 3.);
+    long.extend([0; 8]);
+    long[4] = 30;
+    let bad = [
+        vec![0; 8],
+        long,
+        change(0, 2),
+        change(8, 1),
+        change(10, 0),
+        change(10, 2),
+        change(14, 8),
+        change(16, 1),
+    ];
+    for (n, row) in bad.into_iter().enumerate() {
+        for levels in [vec![row.clone(), level(0, 6.)], vec![level(0, 6.), row]] {
+            let named = u32::from(levels[0] != level(0, 6.));
+            let mut song = song(&levels, [&[(0, PART, named)], &two], &[0; 2]);
+            song.track("Two").clips[0].gain = 0.5;
+            let (saved, lost) = song.save();
+            assert_eq!(lost, ["Two: clips"], "{n}");
+            assert!(saved == song.raw);
+            // What is there can still be used.
+            let gain = song.track("One").clips[0].gain;
+            song.track("Two").clips[0].gain = gain;
+            let (saved, lost) = song.save();
+            assert_eq!(lost, Vec::<String>::new(), "{n}");
+            assert_eq!(super::gain::named(&saved, 1), [named]);
+        }
+    }
+}
+/// Lines that take this many points when they are opened, up to 136.
+fn points(count: u32) -> Vec<u8> {
+    let steps = (0..count / 136).map(|n| (n * 1_000, if n % 2 == 0 { 36. } else { -100. }));
+    super::levels::raw(0, &steps.collect::<Vec<_>>())
+}
+/// All lines together have a limit. More copies of one must not cost another track
+/// the line it has.
+#[test]
+fn copies_of_a_line_leave_room_for_the_others() {
+    let copy = |song: &mut Song, name: &str, count: u64| {
+        let mut clip = song.track(name).clips[0].clone();
+        for _ in 0..count {
+            clip.start += 100_000;
+            song.track(name).clips.push(clip.clone());
+        }
+    };
+    let (one, two) = ([(0, PART, 0)], [(0, PART, 1)]);
+    let open = |each: u32| song(&[points(each), points(each)], [&one, &two], &[0; 2]);
+    for (each, count, fits) in [(400_000, 1, false), (200_000, 2, true), (200_000, 5, false)] {
+        for name in ["One", "Two"] {
+            let mut song = open(each);
+            copy(&mut song, name, count);
+            // A track that is not to blame is still written.
+            let other = if name == "One" { "Two" } else { "One" };
+            song.track(other).clips[0].start += 5;
+            let (saved, lost) = song.save();
+            let refused = [format!("{name}: clips")];
+            assert_eq!(lost, if fits { &[][..] } else { &refused[..] }, "{each}");
+            let both = Document::decode(&saved).unwrap().levels.heard;
+            assert_eq!(both.len(), 2);
+            song.raw = saved;
+            assert_eq!(told(&song), Vec::<String>::new());
+        }
+    }
+    // Two tracks that play one list have it twice.
+    let mut both = all(&[points(200_000), points(300_000)], [&one, &two], &[0; 2]);
+    both[5] = list(
+        0x1015,
+        &[track("One", &[0]), track("Again", &[0]), track("Two", &[1])],
+    );
+    let mut song = Song::new(&both);
+    copy(&mut song, "One", 1);
+    copy(&mut song, "Again", 1);
+    let (saved, lost) = song.save();
+    assert!(lost.contains(&"One: clips".into()), "{lost:?}");
+    assert!(!lost.iter().any(|l| l.starts_with("Two")), "{lost:?}");
+    assert!(saved == song.raw);
+    // A line that had no room on opening keeps no other track from being written.
+    let mut full = all(&[points(700_000), points(600_000)], [&one, &[]], &[0; 2]);
+    let clips = [row("c0", PART, 0, &[0; 2]), row("spare", PART, 1, &[0; 2])];
+    full[2] = list(0x262a, &clips);
+    let mut song = Song::new(&full);
+    assert_eq!(Document::decode(&song.raw).unwrap().levels.heard.len(), 1);
+    song.track("One").clips[0].start += 5;
+    assert_eq!(song.save().1, Vec::<String>::new());
+}
+/// A clip finds its line among many of one length in no more time than others.
+#[test]
+fn a_line_is_found_quickly_among_many() {
+    const MANY: u32 = 30_000;
+    let levels = (0..MANY).map(|n| super::levels::raw(0, &[(0, 0.), (9, 0.5 + n as f32 / 1e6)]));
+    let levels = levels.collect::<Vec<_>>();
+    let one = (0..MANY).map(|n| (u64::from(n) * 30_000, PART, n));
+    let two = (0..5_000).map(|n| (n * 30_000, PART, NONE));
+    let (one, two) = (one.collect::<Vec<_>>(), two.collect::<Vec<_>>());
+    let mut song = song(&levels, [&one, &two], &[0; 2]);
+    let line = song.track("One").clips[MANY as usize - 1]
+        .props
+        .line
+        .clone();
+    let mut times = Vec::new();
+    for line in [Default::default(), line] {
+        for clip in &mut song.track("Two").clips {
+            clip.start += 5;
+            clip.props.line = std::sync::Arc::clone(&line);
+        }
+        let clock = std::time::Instant::now();
+        let (saved, lost) = song.save();
+        times.push(clock.elapsed());
+        assert_eq!(lost, Vec::<String>::new());
+        let entry = if line.is_empty() { NONE } else { MANY - 1 };
+        assert!(named(&saved, 1).iter().all(|n| *n == entry));
+    }
+    println!("{times:?}");
+    assert!(times[1] < times[0] * 2, "{times:?}");
+}
