@@ -353,9 +353,21 @@ fn long_playlists_are_cut_in_little_more_time_than_they_move() {
     const MANY: u32 = 20_000;
     let mut times = Vec::new();
     // Parts that differ, and one loop over and over.
-    for (step, start, frames) in [(1, 1, 0), (1, 0, 1), (0, 0, 1)] {
-        let clips = (0..MANY).map(|n| (u64::from(n) * 30_000, (n * step, 20_000), NONE));
-        let clips = clips.collect::<Vec<_>>();
+    // At last short parts, and one that shows all of them.
+    let cases = [
+        (1, 1, 0, 20_000),
+        (1, 0, 1, 20_000),
+        (0, 0, 1, 20_000),
+        (1, 0, 1, 2),
+    ];
+    for (step, start, frames, long) in cases {
+        let clips = (0..MANY).map(|n| (u64::from(n) * 30_000, (n * step, long), NONE));
+        let mut clips = clips.collect::<Vec<_>>();
+        if long == 2 {
+            clips[0].1 = (0, MANY + 1);
+            clips[0].0 = u64::from(MANY) * 30_000;
+            clips.rotate_left(1);
+        }
         let mut song = song(&[], [&clips, &[]], &[0; 2]);
         for clip in &mut song.track("One").clips {
             clip.start += start;
@@ -452,6 +464,8 @@ fn a_clip_is_named_after_the_one_it_shows_most_of() {
         (500, 39_500, "c1-01"),
         // One that shows nothing of it lies between the closest and the longest.
         (21_000, 3_000, "c1-01"),
+        // The closest ends ahead of it.
+        (22_500, 2_000, "c1-01"),
     ] {
         let mut song = song(&[], [&one, &[]], &[0; 2]);
         let mut new = song.track("One").clips[0].clone();
@@ -493,6 +507,50 @@ fn a_clip_that_only_sounds_the_same_without_its_gain_is_named() {
             "{gains:?}"
         );
         assert!(saved != song.raw);
+    }
+}
+
+#[test]
+fn a_marked_clip_can_have_had_another_gain() {
+    // The clip on One goes over the one on Two that shows the same.
+    const GAIN: &str = "Two: clip gain of colored or quantized clips";
+    type Mark = fn(&mut Clip);
+    let marks: [(Mark, &str); 2] = [
+        (|c| c.props.color = Some([4, 5, 6]), "Two: clip colors"),
+        (|c| c.props.moved = 10, "Two: performance to restore"),
+    ];
+    for (mark, what) in marks {
+        for gains in [[NONE, 0], [0, NONE], [NONE, NONE]] {
+            let (one, two) = ([(0, PART, gains[0])], [(0, PART, gains[1])]);
+            let mut song = song(&[level(1_000, 3.)], [&one, &two], &[0; 2]);
+            let mut copy = song.track("One").clips[0].clone();
+            mark(&mut copy);
+            song.track("Two").clips = vec![copy];
+            let clear = gains == [NONE; 2];
+            let want = if clear { vec![what] } else { vec![GAIN, what] };
+            let (saved, lost) = song.save();
+            assert_eq!(
+                (&saved, &lost[..]),
+                (
+                    &song.raw,
+                    &want.iter().map(|w| w.to_string()).collect::<Vec<_>>()[..]
+                )
+            );
+            // It stays named, and holds no other edit of the track back.
+            take(&song.file("Vox_01.wav"), MONO, 48_000, 9_000);
+            let new = piece("Vox_01.wav", 0x20_0000, 0, 9_000);
+            song.track("Two").clips.push(new);
+            let (saved, lost) = song.save();
+            assert_eq!(lost, want);
+            assert_eq!(named(&saved, 1), [gains[1], NONE]);
+            // Neither does it take back what is new since an earlier save.
+            song.replace();
+            let new = piece("Vox_01.wav", 0x30_0000, 0, 8_000);
+            song.track("Two").clips.push(new);
+            let (saved, lost) = song.save();
+            assert_eq!(lost, want);
+            assert_eq!(named(&saved, 1), [gains[1], NONE, NONE]);
+        }
     }
 }
 
