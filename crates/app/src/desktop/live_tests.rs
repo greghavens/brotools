@@ -1860,6 +1860,25 @@ fn a_cancelled_pass_keeps_no_punch() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_cancelled_pass_returns_to_its_start_and_not_to_the_pre_roll() -> Result<()> {
+    for follows in [false, true] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        desk.studio.preferences.follows = follows;
+        desk.studio.cursor = 10_000;
+        desk.studio.rolls.amounts = [4000, 0];
+        desk.studio.rolls.on = [true, false];
+        quick(&mut desk)?;
+        desk.step(30);
+        punch(&mut desk, 20)?;
+        desk.studio.run(Action::Cancel)?;
+        desk.land();
+        assert_eq!(desk.studio.status, "Recording canceled");
+        assert_eq!(desk.studio.cursor, 10_000, "{follows}");
+    }
+    Ok(())
+}
+#[test]
 fn a_punch_without_audio_is_told_and_the_recording_kept() -> Result<()> {
     for real in [true, false] {
         let mut desk = Desk::new()?;
@@ -5189,6 +5208,7 @@ fn a_selection_comes_before_a_pause_in_it() -> Result<()> {
 #[test]
 fn a_take_that_cannot_begin_leaves_the_cursor_where_the_pause_was() -> Result<()> {
     let mut desk = Desk::new()?;
+    desk.studio.span = Some(tools::Span::over(1..=1, &(2000..12_000)));
     let there = halted(&mut desk)?;
     let ports = desk.studio.ears.ports.as_mut().ok_or("no ports")?;
     ports.input = Box::new(|_, _, _| Err("no such input".into()));
@@ -5199,6 +5219,12 @@ fn a_take_that_cannot_begin_leaves_the_cursor_where_the_pause_was() -> Result<()
     );
     assert!(desk.studio.tape.live.is_none());
     assert_eq!(desk.studio.cursor, there);
+    // The pause is still there, and ends where it would have.
+    desk.studio.run(Action::Pause)?;
+    assert!(desk.studio.playback.is_some());
+    desk.step(80);
+    assert_eq!(desk.studio.transport_status, "End of selection");
+    assert_eq!(desk.studio.cursor, 2000);
     Ok(())
 }
 #[test]
