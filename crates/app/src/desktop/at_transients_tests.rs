@@ -140,3 +140,164 @@ fn the_most_cuts_at_once_take_no_long_time() -> Result<()> {
     assert!(since.elapsed() < Duration::from_secs(60));
     Ok(())
 }
+/// Until the search has ended, without anything that comes of it.
+fn searched(w: &Window) {
+    let since = Instant::now();
+    while !w.studio.tabbing.searched() {
+        assert!(since.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+#[test]
+fn cuts_and_steps_wait_until_nothing_else_is_under_way() -> Result<()> {
+    let step = tabbing::Step {
+        back: false,
+        extend: false,
+    };
+    // A dialog that knows the clips by their numbers.
+    let mut w = window()?;
+    select(&mut w, 0..48_000, (0, 1));
+    w.studio.separate_at_transients(0);
+    w.studio.ask_names();
+    let ctx = w.ctx.clone();
+    searched(&w);
+    for _ in 0..3 {
+        w.studio.poll_tabs(&ctx);
+        assert_eq!((starts(&w, 0), starts(&w, 1)), (vec![0], vec![0]));
+    }
+    assert!(matches!(
+        w.studio.editing.dialog,
+        Some(edit_dialogs::Dialog::Rename { .. })
+    ));
+    w.studio.editing.dialog = None;
+    w.studio.poll_tabs(&ctx);
+    cut_at(&w, 0, &[0, 10_000, 20_000, 40_000]);
+    cut_at(&w, 1, &[0, 10_300, 30_000]);
+    // A mouse button that is held, for a step as well.
+    for cut in [true, false] {
+        let mut w = window()?;
+        select(&mut w, 0..30_000, (0, 0));
+        w.studio.tab_to_transients(true);
+        match cut {
+            true => w.studio.separate_at_transients(0),
+            false => w.studio.tab(&[step]),
+        }
+        let before = w.studio.span.clone();
+        let ctx = egui::Context::default();
+        let button = |pressed| egui::RawInput {
+            events: vec![egui::Event::PointerButton {
+                pos: egui::pos2(5., 5.),
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        searched(&w);
+        let _ = ctx.run(button(true), |ctx| w.studio.poll_tabs(ctx));
+        assert!(starts(&w, 0) == [0] && w.studio.span == before);
+        let _ = ctx.run(button(false), |ctx| w.studio.poll_tabs(ctx));
+        assert_eq!(starts(&w, 0).len(), if cut { 3 } else { 1 });
+        assert_eq!(w.studio.span == before, cut);
+    }
+    Ok(())
+}
+#[test]
+fn a_session_opened_again_is_left_alone() -> Result<()> {
+    let mut w = window()?;
+    select(&mut w, 0..48_000, (0, 0));
+    w.studio.separate_at_transients(0);
+    let path = w.studio.path.clone();
+    w.studio.run(Action::Open(path))?;
+    select(&mut w, 0..48_000, (0, 0));
+    settle(&mut w);
+    assert_eq!(starts(&w, 0), [0]);
+    Ok(())
+}
+#[test]
+fn a_step_waits_for_the_answer_about_a_locked_clip() -> Result<()> {
+    for yes in [true, false] {
+        let mut w = window()?;
+        w.studio.doc.as_mut().unwrap().tracks[0].clips[0]
+            .props
+            .lock
+            .edit = true;
+        select(&mut w, 0..30_000, (0, 0));
+        w.studio.tab_to_transients(true);
+        w.studio.separate_at_transients(0);
+        let ctx = w.ctx.clone();
+        w.studio.tab(&[tabbing::Step {
+            back: false,
+            extend: false,
+        }]);
+        search(&mut w);
+        let span = w.studio.span.as_ref().unwrap().range();
+        assert_eq!(span, 0..30_000);
+        let Some(edit_dialogs::Dialog::Locked(edit)) = w.studio.editing.dialog.take() else {
+            panic!("no question");
+        };
+        if yes {
+            w.studio.allow(*edit);
+        }
+        assert_eq!(starts(&w, 0).len(), if yes { 3 } else { 1 });
+        w.studio.poll_tabs(&ctx);
+        near(w.studio.cursor, 40_000);
+        assert!(w.studio.cursor > 30_000);
+    }
+    Ok(())
+}
+#[test]
+fn a_picked_clip_is_cut_as_well() -> Result<()> {
+    let mut w = window()?;
+    w.studio.span = None;
+    w.studio.selection = Some((0, 0));
+    w.studio.ask_transients();
+    assert!(w.studio.editing.dialog.take().is_some());
+    separate(&mut w, 0);
+    cut_at(&w, 0, &[0, 10_000, 20_000, 40_000]);
+    assert_eq!(starts(&w, 1), [0]);
+    Ok(())
+}
+#[test]
+fn the_menu_offers_it_for_a_picked_clip() -> Result<()> {
+    let mut w = window()?;
+    w.studio.span = None;
+    w.studio.selection = Some((0, 0));
+    let ctx = egui::Context::default();
+    let mut time = 0.;
+    let mut frame = |w: &mut Window, events: Vec<egui::Event>| {
+        time += 0.4;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1_200., 1_200.))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| w.studio.edit_menu(ui));
+        })
+    };
+    for name in ["Separate Clip", "At Transients…"] {
+        // Drawn once unseen, to find its size.
+        frame(&mut w, vec![]);
+        let shapes = frame(&mut w, vec![]).shapes;
+        let at = shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == name => Some(t.visual_bounding_rect()),
+            _ => None,
+        });
+        let pos = at.ok_or(name)?.center();
+        frame(&mut w, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let click = egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            frame(&mut w, vec![click]);
+        }
+    }
+    let dialog = &w.studio.editing.dialog;
+    assert!(matches!(dialog, Some(edit_dialogs::Dialog::Transients(0))));
+    Ok(())
+}
