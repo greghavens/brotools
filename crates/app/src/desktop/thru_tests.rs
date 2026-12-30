@@ -1,0 +1,236 @@
+//! Keyboards that are heard while they are played, on the simulated devices.
+use super::*;
+use brotools_engine::midi_heard::Listen;
+
+/// Blocks in which any note has faded, once it was let go.
+const FADED: usize = 400;
+
+struct Keys {
+    room: Room,
+    /// The track of notes, which is armed.
+    synth: usize,
+    port: Arc<str>,
+}
+impl Keys {
+    fn new() -> Result<Self> {
+        let mut room = Room::new()?;
+        for track in &mut room.studio.doc.as_mut().unwrap().tracks {
+            track.mute = true;
+        }
+        let synth = instrument(&mut room, 480)?;
+        room.press(synth, arm::Press::Record);
+        room.step(4);
+        let port = "Upper".into();
+        Ok(Self { room, synth, port })
+    }
+    fn play(&self, bytes: [u8; 3]) {
+        self.room.studio.inputs.thru.play(&self.port, Some(bytes));
+    }
+    fn sounds(&mut self) -> bool {
+        self.room.step(1).iter().any(|x| *x != 0.)
+    }
+    /// Whether it is silent once all that was let go has faded.
+    fn silent(&mut self) -> bool {
+        self.room.step(FADED);
+        !self.sounds()
+    }
+    fn listen(&mut self, port: Option<&str>, channel: Option<u8>) {
+        let port = port.map(Into::into);
+        let doc = self.room.studio.doc.as_mut().unwrap();
+        doc.tracks[self.synth].props.listen = Listen { port, channel };
+    }
+}
+
+#[test]
+fn an_armed_track_plays_what_a_keyboard_does() -> Result<()> {
+    let mut keys = Keys::new()?;
+    // Only the output is open for it, and it is silent.
+    assert_eq!(keys.room.open(), [true, false]);
+    assert!(!keys.sounds());
+    keys.play([0x90, 60, 100]);
+    assert!(keys.sounds());
+    // It goes on for as long as the key is down.
+    assert!(!keys.silent());
+    keys.play([0x80, 60, 0]);
+    assert!(keys.silent());
+    // The window hangs, and the keyboard is heard all the same.
+    keys.play([0x90, 60, 100]);
+    assert!(keys.room.stall(2).iter().any(|x| *x != 0.));
+    keys.play([0x90, 60, 0]);
+    keys.room.stall(FADED);
+    assert!(keys.room.stall(1).iter().all(|x| *x == 0.));
+    // Once it is not armed, nothing is heard and the output closes.
+    keys.room.press(keys.synth, arm::Press::Record);
+    keys.room.step(4);
+    keys.play([0x90, 60, 100]);
+    assert!(!keys.sounds());
+    thread::sleep(REST);
+    keys.room.step(3);
+    thread::sleep(REST);
+    keys.room.step(3);
+    assert_eq!(keys.room.open(), [false; 2]);
+    Ok(())
+}
+#[test]
+fn a_track_hears_the_keyboard_and_channel_it_chose() -> Result<()> {
+    let mut keys = Keys::new()?;
+    for (port, channel, heard) in [
+        (None, None, true),
+        (Some("Upper"), None, true),
+        (Some("Lower"), None, false),
+        (None, Some(2), true),
+        (Some("Upper"), Some(3), false),
+    ] {
+        keys.listen(port, channel);
+        keys.room.step(4);
+        keys.play([0x92, 60, 100]);
+        assert_eq!(keys.sounds(), heard, "{port:?} {channel:?}");
+        keys.play([0x82, 60, 0]);
+        assert!(keys.silent());
+    }
+    // One that hears another from now on lets go of what it holds.
+    keys.listen(None, None);
+    keys.room.step(4);
+    keys.play([0x92, 60, 100]);
+    assert!(keys.sounds());
+    keys.listen(Some("Lower"), None);
+    assert!(keys.silent());
+    Ok(())
+}
+#[test]
+fn whatever_happens_no_note_and_no_pedal_is_left() -> Result<()> {
+    type End = fn(&mut Keys) -> Result<()>;
+    let ends: [(&str, bool, End); 10] = [
+        ("the keyboard goes", false, |k| {
+            k.room.studio.inputs.thru.play(&k.port, None);
+            Ok(())
+        }),
+        ("disarmed and armed", false, |k| {
+            k.room.press(k.synth, arm::Press::Record);
+            k.room.step(4);
+            k.room.press(k.synth, arm::Press::Record);
+            Ok(())
+        }),
+        ("switched off and on", false, |k| {
+            k.room.studio.inputs.thru_off = true;
+            k.room.step(4);
+            assert!(k.silent());
+            k.play([0x90, 72, 100]);
+            assert!(!k.sounds());
+            k.room.studio.inputs.thru_off = false;
+            Ok(())
+        }),
+        ("the output fails", false, |k| {
+            k.room.studio.ears.out = None;
+            Ok(())
+        }),
+        ("the session goes", false, |k| {
+            let studio = &mut k.room.studio;
+            studio.saved = studio.doc.clone();
+            let path = k.room._dir.path().join("Next.brotools");
+            k.room.studio.doc.as_ref().unwrap().save_new(&path)?;
+            k.room.studio.run(Action::Open(path))?;
+            k.room.step(4);
+            assert!(!k.sounds());
+            k.room.press(k.synth, arm::Press::Record);
+            Ok(())
+        }),
+        ("the track changes", false, |k| {
+            let doc = k.room.studio.doc.as_mut().unwrap();
+            let gain = brotools_engine::plugins::Insert::new("trim");
+            doc.tracks[k.synth].inserts.push(gain);
+            k.room.studio.ears.stale();
+            Ok(())
+        }),
+        ("stop", true, |k| k.room.studio.run(Action::Stop)),
+        ("pause", true, |k| k.room.studio.run(Action::Play)),
+        ("seek", true, |k| k.room.studio.run(Action::Seek(9000))),
+        ("the end", true, |k| {
+            k.room.step(RATE as usize / BLOCK + 8);
+            assert!(k.room.studio.playback.is_none());
+            Ok(())
+        }),
+    ];
+    for (name, playing, end) in ends {
+        let mut keys = Keys::new()?;
+        if playing {
+            keys.room.studio.selection = None;
+            keys.room.play()?;
+            keys.room.step(10);
+        }
+        // One is held by the key, the other by the pedal.
+        keys.play([0xb0, 64, 127]);
+        keys.play([0x90, 60, 100]);
+        keys.play([0x90, 64, 100]);
+        keys.play([0x80, 64, 0]);
+        assert!(keys.sounds(), "{name}");
+        end(&mut keys).map_err(|e| format!("{name}: {e}"))?;
+        assert!(keys.silent(), "{name}: a note is left");
+        // It can be played again, and the pedal does not hold it.
+        keys.play([0x90, 67, 100]);
+        assert!(keys.sounds(), "{name}: {}", keys.room.studio.status);
+        keys.play([0x80, 67, 0]);
+        assert!(keys.silent(), "{name}: the pedal is left");
+    }
+    Ok(())
+}
+#[test]
+fn an_end_that_finds_no_room_still_ends_the_note() -> Result<()> {
+    for fill in [8100, 8191, 8192, 20_000] {
+        let mut keys = Keys::new()?;
+        keys.play([0x90, 60, 100]);
+        assert!(keys.sounds());
+        // The device stands still while all this is played.
+        for n in 0..fill {
+            keys.play([0xb0, 1, (n % 128) as u8]);
+        }
+        keys.play([0x80, 60, 0]);
+        assert!(keys.silent(), "{fill}");
+        keys.play([0x90, 62, 100]);
+        assert!(keys.sounds(), "{fill}");
+        keys.play([0x80, 62, 0]);
+        assert!(keys.silent(), "{fill}");
+    }
+    Ok(())
+}
+#[test]
+fn a_key_held_into_playback_goes_on() -> Result<()> {
+    let mut keys = Keys::new()?;
+    keys.play([0x90, 60, 100]);
+    assert!(keys.sounds());
+    keys.room.studio.selection = None;
+    keys.room.play()?;
+    keys.room.step(20);
+    assert!(keys.room.studio.playback.is_some());
+    assert!(keys.sounds());
+    keys.play([0x80, 60, 0]);
+    keys.room.step(100);
+    assert!(keys.room.studio.playback.is_some());
+    assert!(!keys.sounds());
+    Ok(())
+}
+#[test]
+fn strips_that_cannot_be_made_anew_leave_no_note() -> Result<()> {
+    let mut keys = Keys::new()?;
+    keys.play([0x90, 60, 100]);
+    assert!(keys.sounds());
+    // No such effect, so the strips in use stay where they are.
+    let doc = keys.room.studio.doc.as_mut().unwrap();
+    let wrong = brotools_engine::plugins::Insert::new("gone");
+    doc.tracks[keys.synth].inserts.push(wrong);
+    keys.room.studio.ears.stale();
+    keys.room.step(4);
+    assert!(keys.room.studio.ears.unmade.is_some());
+    keys.play([0x80, 60, 0]);
+    assert!(keys.silent());
+    // It goes, and the keyboard is heard again.
+    let doc = keys.room.studio.doc.as_mut().unwrap();
+    doc.tracks[keys.synth].inserts.clear();
+    keys.room.studio.ears.stale();
+    keys.room.step(4);
+    keys.play([0x90, 60, 100]);
+    assert!(keys.sounds());
+    keys.play([0x80, 60, 0]);
+    assert!(keys.silent());
+    Ok(())
+}
