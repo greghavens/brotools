@@ -1272,14 +1272,14 @@ fn punches_are_cut_from_one_background_recording() -> Result<()> {
     quick(&mut desk)?;
     desk.step(20);
     let live = desk.studio.tape.live.as_ref().unwrap();
-    assert!(!live.records_now() && !desk.studio.silent(1, &Track::auxiliary("".into())));
+    assert!(!live.records_now() && !desk.studio.replaced(1));
     assert!(!desk.studio.ears.hears(1));
     let first = punch(&mut desk, 20)?;
     desk.step(20);
     desk.studio.press_record()?;
     desk.step(1);
     // While punched, the input is heard and the recording is not.
-    assert!(desk.studio.ears.hears(1) && desk.studio.silent(1, &Track::auxiliary("".into())));
+    assert!(desk.studio.ears.hears(1) && desk.studio.replaced(1));
     desk.step(15);
     desk.studio.press_record()?;
     desk.step(1);
@@ -1489,8 +1489,8 @@ fn each_track_is_punched_by_its_own_button() -> Result<()> {
     desk.step(20);
     // It is recorded, and the others play on.
     assert_eq!(heard(&desk), [true, false, false]);
-    assert!(desk.studio.silent(1, &Track::auxiliary("".into())));
-    assert!(!desk.studio.silent(2, &Track::auxiliary("".into())));
+    assert!(desk.studio.replaced(1));
+    assert!(!desk.studio.replaced(2));
     desk.arm(&[2]);
     let second = at(&desk);
     desk.step(20);
@@ -1747,7 +1747,7 @@ fn a_punch_trades_the_recording_for_the_input_before_the_next_frame() -> Result<
             desk.arm(&[1]);
             for &i in &own {
                 assert_eq!(desk.studio.ears.open(i), on);
-                assert_eq!(desk.studio.silent(i, &Track::auxiliary("".into())), on);
+                assert_eq!(desk.studio.replaced(i), on);
             }
             desk.step(5);
         }
