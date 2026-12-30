@@ -4,7 +4,7 @@ use brotools_engine::{
     Quantize,
     midi::Score,
     midi_heard::{Ears, Pass, Played, passes},
-    midi_take::{Merge, Overdub, Written},
+    midi_take::{Merge, Overdub, Struck, Written},
 };
 use brotools_surface::keys::Message;
 use skin::*;
@@ -21,6 +21,8 @@ pub(super) struct KeyTake {
 /// How a take is written.
 pub(super) struct Way {
     pub over: Overdub,
+    /// A pass in which nothing was played leaves the ones before it alone.
+    pub heard_only: bool,
     /// What ended a wait: what came from then on, but before playback was
     /// heard, begins with the take.
     pub first: Option<Instant>,
@@ -56,6 +58,10 @@ impl KeyTake {
     /// A take begins, or the wait for the first note of one.
     pub fn begin(&mut self) {
         self.ears.begin();
+    }
+    /// Nothing of the take is wanted.
+    pub fn give_up(&mut self) {
+        let _ = self.ears.finish();
     }
     /// How a take is written now. Loop Record leaves no choice.
     pub fn how(&self, looped: bool) -> Overdub {
@@ -94,14 +100,23 @@ impl KeyTake {
             let (name, from) = (track.name.clone(), track.props.listen.clone());
             let mut next = doc.clone();
             let done =
-                passes(&take, &from, lane, bar, |at| Some(place(at))).and_then(|rounds| match &way
-                    .quantize
-                {
-                    Some(Ok((to, seed))) => next.record_quantized(i, &rounds, way.over, to, *seed),
-                    other => {
-                        let new = next.record_midi(i, &rounds, way.over)?;
-                        let why = other.as_ref().and_then(|q| q.as_ref().err());
-                        Ok((new, why.filter(|_| new.notes > 0).map(|e| e.to_string())))
+                passes(&take, &from, lane, bar, |at| Some(place(at))).and_then(|mut rounds| {
+                    if way.heard_only {
+                        let struck = |s: &Struck| s.bytes[0] >> 4 == 9 && s.bytes[2] > 0;
+                        rounds.retain(|r| {
+                            let new = |s: &Struck| s.frame >= r.range.start as i64;
+                            r.played.iter().any(|s| new(s) && struck(s))
+                        });
+                    }
+                    match &way.quantize {
+                        Some(Ok((to, seed))) => {
+                            next.record_quantized(i, &rounds, way.over, to, *seed)
+                        }
+                        other => {
+                            let new = next.record_midi(i, &rounds, way.over)?;
+                            let why = other.as_ref().and_then(|q| q.as_ref().err());
+                            Ok((new, why.filter(|_| new.notes > 0).map(|e| e.to_string())))
+                        }
                     }
                 });
             match done {
