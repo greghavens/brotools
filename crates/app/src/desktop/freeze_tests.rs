@@ -131,6 +131,77 @@ fn bounce_writes_files_and_changes_nothing() -> Result<()> {
     Ok(())
 }
 #[test]
+fn the_mix_is_bounced_from_the_sources_in_the_dialog() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.rework("", |d, _, _| {
+        d.tracks.push(Track::auxiliary("Room".into()));
+        d.tracks[0].routing.sends.push(brotools_engine::Send {
+            bus: "Room".into(),
+            gain: 1.,
+            ..Default::default()
+        });
+        Ok(set([0]))
+    })?;
+    let before = doc(&w).clone();
+    let done = w.studio.history.revision();
+    let open = key(Button::B, Modifiers::COMMAND | Modifiers::ALT);
+    w.frame(open.clone());
+    assert!(w.studio.freezer.open == Some(Dialog::Mix));
+    let named = |w: &Window| {
+        let all = w.studio.freezer.sources.iter();
+        all.map(|s| s.1.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(named(&w), ["Master"]);
+    // The dialog needs some frames to find its size.
+    w.frame(vec![]);
+    w.frame(vec![]);
+    // Texts behind the dialog are drawn before it.
+    let all = w.shapes(vec![]);
+    let plus = all.iter().rev().find_map(|s| match s {
+        egui::Shape::Text(t) if t.galley.text() == "+" => Some(t.pos + vec2(3., 5.)),
+        _ => None,
+    });
+    w.click(plus.ok_or("no button for another source")?);
+    assert_eq!(named(&w), ["Master", "Room"]);
+    w.studio.freezer.mix.name = "Song".into();
+    w.frame(key(Button::Enter, Modifiers::NONE));
+    let status = wait(&mut w);
+    assert!(status.starts_with("Bounced 2 files"), "{status}");
+    let folder = w.studio.path.parent().unwrap().join("Bounced Files");
+    for name in ["Song_Master_1.wav", "Song_Room_2.wav"] {
+        assert!(folder.join(name).is_file(), "{name}");
+    }
+    assert_eq!((doc(&w), w.studio.history.revision()), (&before, done));
+    // The bus is found again in another place, and left out once it is gone.
+    w.studio.rework("", |d, _, _| {
+        d.tracks.swap(1, 2);
+        Ok(set([0]))
+    })?;
+    w.frame(open.clone());
+    assert!(w.studio.freezer.sources[1].0 == MixSource::Bus(1));
+    w.frame(key(Button::Escape, Modifiers::NONE));
+    assert!(!w.studio.freezer.busy());
+    // The name lets go of the keyboard.
+    w.frame(vec![]);
+    w.studio.rework("", |d, _, _| {
+        d.tracks[0].routing.sends.clear();
+        d.tracks.remove(1);
+        Ok(set([0]))
+    })?;
+    w.frame(open.clone());
+    assert!(w.studio.freezer.open == Some(Dialog::Mix));
+    assert_eq!(named(&w), ["Master"]);
+    assert_eq!(w.studio.freezer.mix.name, "Song");
+    // Another session begins with its own name.
+    w.frame(key(Button::Escape, Modifiers::NONE));
+    w.frame(vec![]);
+    w.studio.freezer.sources.clear();
+    w.studio.path.set_file_name("Other.brotools");
+    w.frame(open);
+    assert_eq!(w.studio.freezer.mix.name, "Other");
+    Ok(())
+}
+#[test]
 fn a_cancelled_render_leaves_no_file_behind() -> Result<()> {
     let mut w = Window::new()?;
     let before = doc(&w).clone();
