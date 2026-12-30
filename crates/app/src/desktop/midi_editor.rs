@@ -1540,10 +1540,11 @@ impl Studio {
             (2, tools),
             (3, 117.),
             (4, 165.),
-            (5, 156.),
+            (5, 38.),
+            (6, 156.),
         ];
         if ed.selection {
-            parts.push((6, 258.));
+            parts.push((7, 258.));
         }
         // The last two buttons keep their corner.
         let room = all.width() - 44.;
@@ -1572,7 +1573,12 @@ impl Studio {
                 2 => self.midi_tools(ui, o, ed),
                 3 => midi_modes(ui, o, ed),
                 4 => midi_grid(ui, o, ed),
-                5 => self.midi_cursor(ui, o, ed),
+                5 => {
+                    if self.input_quantize(ui, at(o, 9., 2., 20., 31.)) {
+                        self.operations(ui.ctx(), Some(midi_ops::Page::Input));
+                    }
+                }
+                6 => self.midi_cursor(ui, o, ed),
                 _ => self.midi_selection(ui, o, ed),
             }
             divider(ui, o.x + wide - 2., o.y + 2.0..=o.y + HIGH - 2.);
