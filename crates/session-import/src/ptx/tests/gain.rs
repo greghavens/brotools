@@ -636,6 +636,22 @@ fn shared_entries_are_compared_once() {
     let one = [0, 1, 2, 3].map(|n| (n * 100_000, PART, 0));
     let counts = song(&lists, [&one, &[(0, PART, 1)]], &[0; 2]).compared().1;
     assert_eq!((counts["clip gains"], counts["gain points"]), (5, 4_000));
+    // Those far behind the recording give it their first value.
+    let most = i64::MAX as u64;
+    let far = |from| super::levels::raw(from, &[(0, 3.), (1, -6.)]);
+    let lists = [
+        far(most),
+        far(u64::MAX - 1),
+        level(most, 3.),
+        level(u64::MAX, 3.),
+    ];
+    let one = [0, 1, 2, 3].map(|n| (u64::from(n) * 100_000, PART, n));
+    let mut song = song(&lists, [&one, &[]], &[0; 2]);
+    assert!(told(&song).iter().all(|l| !l.contains("not applied")));
+    assert_eq!(song.compared().1["clip gains"], 4);
+    let clips = &song.track("One").clips;
+    let first = |c: &Clip| c.gain * c.props.line.first().map_or(1., |p| p.gain);
+    assert!(clips.iter().all(|c| (first(c) - 1.412_537_5).abs() < 1e-6));
 }
 /// Damaged counts are refused ahead of any work.
 #[test]
@@ -656,6 +672,13 @@ fn the_separate_reader_trusts_no_count_of_gains() {
         bad[0][10..14].copy_from_slice(&points.to_le_bytes());
         assert_eq!(read(&bad, None), Err("a gain of another length"));
     }
+    // Places are as large as their field allows.
+    let far = |from, later| super::levels::raw(from, &[(0, 3.), (later, -6.)]);
+    let most = i64::MAX as u64;
+    let ends = [far(most, 1), level(most, 3.), level(u64::MAX, 3.)];
+    assert_eq!(read(&ends, None), Ok(3));
+    let beyond = [far(u64::MAX, 1)];
+    assert_eq!(read(&beyond, None), Err("a gain behind all places"));
     // One that would go on behind the list.
     let mut long = two.clone();
     long[1][4..8].copy_from_slice(&38_u32.to_le_bytes());
