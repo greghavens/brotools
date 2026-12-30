@@ -511,18 +511,24 @@ fn framed<'a>(list: &'a Block, ahead: &[usize], behind: usize) -> Option<&'a [Bl
 }
 /// The number and identifier of a port. Those of hardware have neither, but something
 /// else that no strip has.
-fn read_port(c: &Container, port: &Block) -> Result<Option<(u32, Port)>> {
+fn read_port(c: &Container, port: &Block, output: bool) -> Result<Option<(u32, Port)>> {
     let mut last = port;
-    // Each of these ends with the next one, but for four zeros behind the first.
-    for (kind, behind) in [
-        (Some(0x2086), &[0; 4][..]),
-        (Some(0x208c), &[]),
-        (None, &[]),
+    // Ahead of the next block is the name of the port, with these bytes around it. Each
+    // of them ends with the next one, but for four zeros behind the first.
+    let out = u8::from(output);
+    for (kind, [first, end, behind]) in [
+        (Some(0x2086), [&[0xff; 2][..], &[0xff * out], &[0; 4]]),
+        (Some(0x208c), [&[0], &[out, 0, 0, 0], &[]]),
+        (None, [&[0; 2], &[1], &[]]),
     ] {
         let [inner] = last.children.as_slice() else {
             return Err(unknown());
         };
-        if kind.is_some_and(|k| k != inner.kind) || c.after(last, inner).rest() != behind {
+        let mut ahead = c.cursor(last.body.start..whole(inner).start);
+        let first = ahead.take(first.len())? == first;
+        ahead.text()?;
+        let known = first && ahead.rest() == end && c.after(last, inner).rest() == behind;
+        if !known || kind.is_some_and(|k| k != inner.kind) {
             return Err(unknown());
         }
         last = inner;
@@ -573,7 +579,7 @@ pub(super) fn ports(c: &Container) -> Result<BTreeSet<Port>> {
                 return Err(unknown());
             }
             for port in ports {
-                all.extend(read_port(c, port)?);
+                all.extend(read_port(c, port, table == 0x2023)?);
             }
         }
         if !all.is_sorted_by(|a, b| a.0 < b.0) {
@@ -741,7 +747,8 @@ const HEIGHTS: [u16; 5] = [23, 43, 61, 79, 97];
 /// first is there in one real session only, for a track in the row of that number. What
 /// it means is not known, so the track in such a row has to stay in it. The second is 43
 /// or 61, the latter with 53 tracks, so it is taken for a height.
-pub(super) fn held_rows(c: &Container, count: usize) -> Result<BTreeSet<usize>> {
+pub(super) fn held_rows(c: &Container) -> Result<BTreeSet<usize>> {
+    let count = c.top(0x2624)?.ok_or_else(unknown)?.children.len();
     let mut out = BTreeSet::new();
     let mut next = c.blocks.iter().collect::<Vec<_>>();
     while let Some(block) = next.pop() {
@@ -763,9 +770,15 @@ pub(super) fn held_rows(c: &Container, count: usize) -> Result<BTreeSet<usize>> 
         if !known || r.rest() != [0, 0, 0xff, 0xff, 0xff, 0xff] {
             return Err(unknown());
         }
-        out.insert(usize::from(row));
+        match usize::from(row) {
+            _ if row == u16::MAX => {}
+            row if row < count => {
+                out.insert(row);
+            }
+            _ => return Err(unknown()),
+        }
     }
-    Ok(out.into_iter().filter(|n| *n < count).collect())
+    Ok(out)
 }
 
 /// Blocks all over a file can name tracks by their rows. Some of them came to
@@ -779,14 +792,22 @@ pub(super) fn rows_stay() -> bool {
     true
 }
 
-/// The document with its tracks in this order. None if they are, and an error if
-/// they cannot be put there.
+/// What became of an order. An error says that something else keeps the old one.
+pub(super) enum Arranged {
+    Already,
+    New(Vec<u8>),
+    /// A track would leave a row that may be a name for it.
+    Held,
+}
+/// The document with its tracks in this order. `full` is the one before tracks went,
+/// if some did, as they can take along what named a row.
 pub(super) fn arrange(
     raw: &[u8],
+    full: Option<&[u8]>,
     doc: &Document,
     homes: &Homes,
     wish: &Order,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Arranged> {
     let mixer = doc.mixer.as_ref().ok().and_then(|m| m.as_ref());
     let mixer = mixer.ok_or_else(unknown)?;
     let c = Container::parse(raw)?;
@@ -800,7 +821,7 @@ pub(super) fn arrange(
     let folders = folders(&c, &ids)?;
     let order = wanted(mixer, &folders, homes, wish).ok_or_else(unknown)?;
     if order.is_sorted() {
-        return Ok(None);
+        return Ok(Arranged::Already);
     }
     if rows_stay() {
         return Err(unknown());
@@ -808,8 +829,13 @@ pub(super) fn arrange(
     let groups = linked_groups(&c, doc)?;
     // They stay as they are, but one that cannot be read could name any track.
     ports(&c)?;
-    if held_rows(&c, ids.len())?.iter().any(|&n| order[n] != n) {
-        return Err(unknown());
+    let mut held = held_rows(&c)?;
+    if let Some(full) = full {
+        // Tracks only go from behind these rows, so they are still the same.
+        held.extend(held_rows(&Container::parse(full)?)?);
+    }
+    if held.iter().any(|&n| order.get(n) != Some(&n)) {
+        return Ok(Arranged::Held);
     }
     let numbers = Numbers::read(&c, doc)?;
     let mut out = Moves {
@@ -856,7 +882,7 @@ pub(super) fn arrange(
     if index::refresh(data.clone(), pointer)? != data {
         return Err(unknown());
     }
-    Ok(Some(unmask(&data)))
+    Ok(Arranged::New(unmask(&data)))
 }
 
 #[cfg(test)]
