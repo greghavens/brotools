@@ -528,8 +528,9 @@ pub(super) fn whole(text: &str) -> Option<f64> {
 /// What is written in the fields of the window.
 #[derive(Clone, Default)]
 struct Typed {
-    /// The field being written in, its text and whether that can be read.
-    editing: Option<(egui::Id, String, bool)>,
+    /// The field being written in, its text, whether that can be read and its
+    /// page.
+    editing: Option<(egui::Id, String, bool, u8)>,
     /// Texts that could not be read when their field was left, until they are
     /// put right. Those of other pages wait there, with the page.
     wrong: HashMap<egui::Id, (String, bool, u8)>,
@@ -555,6 +556,21 @@ impl Typed {
             own.or(self.wrong.get(*id).map(|w| w.1)) == Some(false)
         };
         self.shown.iter().find(wrong).copied()
+    }
+    /// Whether anything on this page cannot be read, also while it is written.
+    fn unread(&self, page: Page) -> bool {
+        let editing = self.editing.iter().map(|e| (e.2, e.3));
+        let mut all = editing.chain(self.wrong.values().map(|w| (w.1, w.2)));
+        all.any(|(fine, on)| !fine && on == page as u8)
+    }
+    /// The field being written in went away with its page or the window, unless
+    /// it is still there. What cannot be read waits as if it had been left.
+    fn left(&mut self) {
+        let shown = &self.shown;
+        let gone = self.editing.take_if(|e| !shown.contains(&e.0));
+        if let Some((id, text, false, page)) = gone {
+            self.wrong.insert(id, (text, false, page));
+        }
     }
 }
 /// A field to drag or to write in. A text that cannot be read stays there.
@@ -596,14 +612,14 @@ pub(super) fn typed<T: egui::emath::Numeric>(
         let field = field.custom_formatter(|v, _| show(v));
         let field = ui.add(field.custom_parser(|text| {
             let new = read(text);
-            *last.borrow_mut() = Some((id, text.to_owned(), new.is_some()));
+            *last.borrow_mut() = Some((id, text.to_owned(), new.is_some(), all.page));
             new
         }));
         if let Some(last) = last.into_inner() {
             all.editing = Some(last);
         }
         if field.lost_focus()
-            && let Some((_, text, fine)) = all.editing.take_if(|e| e.0 == id)
+            && let Some((_, text, fine, _)) = all.editing.take_if(|e| e.0 == id)
             && !fine
             && !ui.input(|i| i.key_pressed(egui::Key::Escape))
         {
@@ -1033,20 +1049,21 @@ impl Studio {
     pub(super) fn midi_ops_window(&mut self, ctx: &egui::Context) {
         if std::mem::take(&mut self.editing.midi_ops.now) && self.doc.is_some() {
             let page = Page::Quantize;
-            let wrong = |w: &(String, bool, u8)| !w.1 && w.2 == page as u8;
-            if Typed::of(ctx).wrong.values().any(wrong) {
+            if Typed::of(ctx).unread(page) {
                 self.open_midi_ops(Some(page));
                 self.status = "Error · correct the value that is marked first".into();
             } else {
                 self.change_notes(page);
             }
         }
+        let mut fields = Typed::of(ctx);
+        (fields.shown, fields.entered) = (vec![], false);
         if !self.editing.midi_ops.open || self.doc.is_none() {
+            fields.left();
+            fields.keep(ctx);
             self.step_rest();
             return;
         }
-        let mut fields = Typed::of(ctx);
-        (fields.shown, fields.entered) = (vec![], false);
         fields.keep(ctx);
         let (mut open, mut apply, mut press) = (true, false, None);
         egui::Window::new("MIDI Operations")
@@ -1061,8 +1078,7 @@ impl Studio {
                 }
             });
         let mut fields = Typed::of(ctx);
-        let shown = &fields.shown;
-        fields.editing.take_if(|e| !shown.contains(&e.0));
+        fields.left();
         let (entered, wrong) = (fields.entered, fields.unreadable());
         fields.keep(ctx);
         if self.editing.midi_ops.page == Page::Step {
