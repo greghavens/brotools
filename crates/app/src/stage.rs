@@ -845,7 +845,13 @@ impl Out {
     }
     #[cfg(test)]
     pub fn unplug(&self) {
-        self.line.report(cpal::ErrorKind::DeviceNotAvailable);
+        self.plug()();
+    }
+    /// Unplugs it once it is called.
+    #[cfg(test)]
+    pub fn plug(&self) -> impl FnOnce() + use<> {
+        let line = self.line.clone();
+        move || line.report(cpal::ErrorKind::DeviceNotAvailable)
     }
 }
 fn stream<T: SizedSample + FromSample<f32>>(

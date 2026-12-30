@@ -726,7 +726,7 @@ fn tracks_of_notes_arm_beside_the_others() -> Result<()> {
         w.press(monitor, 4, Modifiers::ALT);
         assert!(!w.studio.arm.any()[1]);
         // The one that is only selected has a weaker light.
-        w.studio.inputs.follow = true;
+        w.studio.preferences.monitor = true;
         for (track, color) in [(4, arm::DIM), (0, arm::DIM)] {
             w.studio.choose([track].into());
             w.frame(Modifiers::NONE, vec![]);

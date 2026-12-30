@@ -360,6 +360,7 @@ fn edit(n: &Entered) -> NoteEdit {
 impl Studio {
     /// The page, and what is played while it is open.
     pub(super) fn step_page(&mut self, ui: &mut egui::Ui) -> Option<usize> {
+        self.catch_up();
         let doc = self.doc.as_ref()?;
         let ids = self.surfaces.ids.iter().copied();
         let all = ids.zip(&doc.tracks).filter(|(_, t)| t.midi.is_some());
@@ -383,9 +384,10 @@ impl Studio {
     /// Enters what came from the keyboards, the buttons and the keypad. The
     /// page shows a value that cannot be read if `wrong`.
     pub(super) fn step_input(&mut self, ctx: &egui::Context, press: Option<usize>, wrong: bool) {
-        let steps = &mut self.editing.steps;
-        steps.seen = true;
+        self.editing.steps.seen = true;
+        self.catch_up();
         // It has the keyboard for itself from the moment it is there.
+        let steps = &mut self.editing.steps;
         if !std::mem::replace(&mut steps.shown, true) || steps.on != steps.had {
             steps.had = steps.on;
             self.turn_keys();
@@ -546,9 +548,7 @@ impl Studio {
         }
         if after != before {
             // A paused player would put the cursor back.
-            if self.playback.is_some() {
-                self.end_playback("Stopped");
-            }
+            self.lend_output();
             // Redo comes back here too.
             self.cursor = frame.min(self.end);
             self.action(Action::Seek(frame));

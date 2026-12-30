@@ -100,7 +100,7 @@ fn a_track_hears_the_keyboard_and_channel_it_chose() -> Result<()> {
 #[test]
 fn whatever_happens_no_note_and_no_pedal_is_left() -> Result<()> {
     type End = fn(&mut Keys) -> Result<()>;
-    let ends: [(&str, bool, End); 10] = [
+    let ends: [(&str, bool, End); 13] = [
         ("the keyboard goes", false, |k| {
             k.room.studio.inputs.thru.play(&k.port, None);
             Ok(())
@@ -143,7 +143,28 @@ fn whatever_happens_no_note_and_no_pedal_is_left() -> Result<()> {
             Ok(())
         }),
         ("stop", true, |k| k.room.studio.run(Action::Stop)),
-        ("pause", true, |k| k.room.studio.run(Action::Play)),
+        ("play again", true, |k| k.room.studio.run(Action::Play)),
+        ("pause", true, |k| k.room.studio.run(Action::Pause)),
+        ("stop after a preview in a pause", true, |k| {
+            k.room.studio.run(Action::Pause)?;
+            k.room.studio.lend_output();
+            k.room.step(4);
+            k.play([0xb0, 64, 127]);
+            k.play([0x90, 60, 100]);
+            k.play([0x80, 60, 0]);
+            assert!(k.sounds());
+            k.room.studio.run(Action::Stop)
+        }),
+        ("seek after a preview in a pause", true, |k| {
+            k.room.studio.run(Action::Pause)?;
+            k.room.studio.lend_output();
+            k.room.step(4);
+            k.play([0xb0, 64, 127]);
+            k.play([0x90, 60, 100]);
+            k.play([0x80, 60, 0]);
+            assert!(k.sounds());
+            k.room.studio.run(Action::Seek(9000))
+        }),
         ("seek", true, |k| k.room.studio.run(Action::Seek(9000))),
         ("the end", true, |k| {
             k.room.step(RATE as usize / BLOCK + 8);
@@ -478,7 +499,7 @@ fn armed_and_monitored_is_heard_once() -> Result<()> {
         if monitor {
             keys.room.press(keys.synth, arm::Press::Input);
         }
-        keys.room.studio.inputs.follow = follow;
+        keys.room.studio.preferences.monitor = follow;
         keys.room.studio.choose([keys.synth].into());
         keys.room.step(4);
         let heard = keys.room.studio.thru_tracks();
@@ -520,7 +541,7 @@ fn monitoring_follows_the_selected_track() -> Result<()> {
     // It is off at first.
     choose(&mut keys, &[first]);
     assert!(heard(&keys).is_empty());
-    keys.room.studio.inputs.follow = true;
+    keys.room.studio.preferences.monitor = true;
     keys.room.step(4);
     assert_eq!(heard(&keys), [first]);
     // The topmost track of notes counts, whatever else is selected.
@@ -1346,7 +1367,7 @@ fn a_held_note_goes_on_for_as_long_as_anything_has_its_track_heard() -> Result<(
         let mut keys = monitored()?;
         let (synth, other) = (keys.synth, second(&mut keys, vec![]));
         keys.room.studio.ears.stale();
-        keys.room.studio.inputs.follow = true;
+        keys.room.studio.preferences.monitor = true;
         let chosen = |on: &[usize]| on.iter().copied().collect::<BTreeSet<_>>();
         match held {
             0 => keys.room.press(synth, Press::Record),
@@ -1415,7 +1436,7 @@ fn a_monitored_track_lets_go_like_an_armed_one() -> Result<()> {
         let mut keys = monitored()?;
         match follow {
             true => {
-                keys.room.studio.inputs.follow = true;
+                keys.room.studio.preferences.monitor = true;
                 keys.room.studio.choose([keys.synth].into());
             }
             false => keys.room.press(keys.synth, arm::Press::Input),
@@ -1437,7 +1458,7 @@ fn a_monitored_track_lets_go_like_an_armed_one() -> Result<()> {
         // Both kinds of switch start afresh, but not the option.
         keys.room.studio.arm.reset();
         assert_eq!(keys.room.studio.arm.any(), [false; 2]);
-        assert_eq!(keys.room.studio.inputs.follow, follow);
+        assert_eq!(keys.room.studio.preferences.monitor, follow);
     }
     Ok(())
 }
@@ -1495,7 +1516,7 @@ fn step_input_has_the_keyboard_from_its_first_frame() -> Result<()> {
     // The page comes, or it is there and Enable is ticked.
     for ticked in [false, true] {
         let mut keys = monitored()?;
-        keys.room.studio.inputs.follow = true;
+        keys.room.studio.preferences.monitor = true;
         keys.room.studio.choose([keys.synth].into());
         keys.room.step(4);
         let ctx = keys.room.ctx.clone();
@@ -1536,6 +1557,62 @@ fn a_recording_to_a_file_of_its_own_lets_go_of_the_keys() -> Result<()> {
         assert!(!keys.sounds());
         keys.play([0x90, 64, 100]);
         assert!(keys.sounds());
+    }
+    Ok(())
+}
+#[test]
+fn the_option_to_follow_can_change_at_any_time() -> Result<()> {
+    type Begin = fn(&mut Room) -> Result<()>;
+    let begins: [(&str, Begin); 3] = [
+        ("stopped", |_| Ok(())),
+        ("playing", |r| r.play()),
+        ("recording", |r| r.studio.record()),
+    ];
+    for (name, begin) in begins {
+        // The first track is armed and the second is only selected. Each has
+        // a channel of its own.
+        let mut keys = Keys::new()?;
+        let armed = keys.synth;
+        let second = instrument(&mut keys.room, 480)?;
+        let doc = keys.room.studio.doc.as_mut().unwrap();
+        doc.minimum_frames = Some(40 * u64::from(RATE));
+        doc.tracks[armed].props.listen.channel = Some(0);
+        doc.tracks[second].props.listen.channel = Some(1);
+        doc.tracks[second].name = "Second".into();
+        keys.room.studio.ears.stale();
+        keys.room.studio.selection = None;
+        keys.room.studio.choose([second].into());
+        keys.room.step(4);
+        begin(&mut keys.room)?;
+        keys.room.step(FADED);
+        keys.play([0x91, 60, 100]);
+        assert!(!keys.sounds(), "{name}");
+        keys.play([0x81, 60, 0]);
+        // It is heard from now on.
+        keys.room.studio.follow_selected(true);
+        keys.room.step(4);
+        keys.play([0x91, 60, 100]);
+        assert!(keys.sounds() && !keys.silent(), "{name}");
+        // Its note ends with the option.
+        keys.room.studio.follow_selected(false);
+        assert!(keys.silent(), "{name}");
+        // A note of the armed track goes on, whether it is selected or not.
+        keys.play([0x90, 60, 100]);
+        assert!(keys.sounds(), "{name}");
+        for chosen in [second, armed] {
+            keys.room.studio.choose([chosen].into());
+            for on in [true, false] {
+                keys.room.studio.follow_selected(on);
+                assert!(!keys.silent(), "{name} {chosen} {on}");
+            }
+        }
+        keys.play([0x80, 60, 0]);
+        assert!(keys.silent(), "{name}");
+        // Neither playback nor the take minded any of it.
+        let studio = &keys.room.studio;
+        assert_eq!(studio.tape.live.is_some(), name == "recording", "{name}");
+        assert_eq!(studio.playback.is_none(), name == "stopped", "{name}");
+        assert_eq!(studio.arm.keys(), &[armed].into(), "{name}");
     }
     Ok(())
 }

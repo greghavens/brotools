@@ -240,10 +240,14 @@ impl Studio {
                 if ui.checkbox(&mut on, "Click").changed() {
                     self.turn_click();
                 }
+                let mut on = self.preferences.follows;
+                if ui.checkbox(&mut on, preferences::FOLLOWS).changed() {
+                    self.follow_playback(on);
+                }
                 later(ui, &["Link Timeline and Edit Selection"]);
                 let mut on = !self.inputs.thru_off;
                 if ui.checkbox(&mut on, "MIDI Thru").changed() {
-                    self.inputs.thru_off = !on;
+                    self.choose_thru(on);
                 }
                 ui.menu_button("Edit Window Scrolling", |ui| {
                     for (mode, name) in scrolling::Mode::ALL {
@@ -289,9 +293,7 @@ impl Studio {
                 }
                 if ui.button("Preferences…").clicked() {
                     ui.close();
-                    let toggle = &mut self.zooming.toggle;
-                    toggle.draft = Some(toggle.choices);
-                    self.inputs.page = None;
+                    self.open_preferences();
                 }
             });
             ui.menu_button("Window", |ui| {

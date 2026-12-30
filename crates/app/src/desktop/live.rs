@@ -150,6 +150,10 @@ pub(super) struct Live {
     stopping: Option<Instant>,
     /// Nothing of the take is wanted.
     cancelled: bool,
+    /// The user has said so.
+    called_off: bool,
+    /// The cursor goes to the start of the session afterwards.
+    pub home: bool,
     /// Whether the Record button is down, in a pass for punches.
     button: Option<bool>,
     /// The tracks have buttons for that too.
@@ -266,7 +270,7 @@ impl Live {
     /// Stops and gives up the audio. Too late once the files are finished.
     pub fn cancel(&mut self) {
         if self.take.is_some() {
-            self.cancelled = true;
+            (self.cancelled, self.called_off) = (true, true);
             self.stop();
         }
     }
@@ -673,6 +677,10 @@ pub(super) fn record_key(i: &mut egui::InputState) -> bool {
 pub(super) fn play_key(i: &mut egui::InputState) -> bool {
     went_down(i, egui::Modifiers::NONE, egui::Key::Space)
 }
+/// Control and Space, which pauses on a Mac.
+pub(super) fn pause_key(i: &mut egui::InputState) -> bool {
+    went_down(i, egui::Modifiers::CTRL, egui::Key::Space)
+}
 /// Consumes the key. One that is held down repeats itself, and counts once.
 fn went_down(i: &mut egui::InputState, held: egui::Modifiers, own: egui::Key) -> bool {
     let mut down = false;
@@ -820,6 +828,9 @@ impl Studio {
     /// Starts a take. One for punches is recorded into the session `at_once`,
     /// or once the Record button is pressed.
     fn take(&mut self, at_once: bool) -> Result<()> {
+        self.or_pause(|s| s.try_take(at_once))
+    }
+    fn try_take(&mut self, at_once: bool) -> Result<()> {
         // Of this take alone, even if it cannot begin.
         let played = self.tape.wait.first.take();
         if self.recording.is_some() || self.tape.live.is_some() {
@@ -833,6 +844,7 @@ impl Studio {
         let doc = self.doc.clone().ok_or("open a session")?;
         let quick = self.tape.mode.punches();
         let (mut start, range, looped) = self.place();
+        let began = start;
         let second = u64::from(doc.sample_rate);
         if self.tape.mode == Mode::Loop && range.as_ref().is_none_or(|r| r.end - r.start < second) {
             return Err("select at least one second to loop record".into());
@@ -885,7 +897,7 @@ impl Studio {
             rest.minimum_frames = Some(least.unwrap_or(0).max(far));
         }
         self.quiet_auditions();
-        self.end_playback("Stopped");
+        self.make_way();
         let mut player = match self.player(&rest) {
             // More beats than can be counted still leave a take.
             Err(_) if clicks && !looped => {
@@ -989,6 +1001,8 @@ impl Studio {
             end: self.end,
             stopping: None,
             cancelled: false,
+            called_off: false,
+            home: false,
             button: quick.then_some(at_once),
             by_track: self.tape.mode == Mode::Track,
             trouble: String::new(),
@@ -1002,6 +1016,7 @@ impl Studio {
         self.scrolling.watch(true);
         self.prepared = self.setup();
         self.cursor = first;
+        self.began = Some(began);
         self.playback_warning.clear();
         self.transport_status = self.tape.live.as_ref().map_or("", Live::told).into();
         self.mix();
@@ -1130,6 +1145,10 @@ impl Studio {
             self.transport_status = live.told().into();
         }
         self.cursor = live.at;
+        #[cfg(test)]
+        if let Some(meddle) = crate::LOOKED.take() {
+            meddle();
+        }
         if self.cursor >= self.end {
             // Room ahead of the take, so that the picture rarely changes scale.
             self.end = self.cursor + 30 * u64::from(live.rate);
@@ -1139,14 +1158,18 @@ impl Studio {
             .take
             .as_ref()
             .is_some_and(|t| t.over() || live.stopping.is_some_and(overdue));
-        let ending = over || live.stopping.is_some();
         if over {
             // More may have come in since.
             live.follow();
+            if live.button.is_some() {
+                // A pass ends where playback does, whatever its input did.
+                live.at = live.ctrl.reached();
+            }
+            self.cursor = live.at;
         }
         let unused = live.unused();
         // A pass that was never punched leaves nothing.
-        live.cancelled |= ending && unused && live.button.is_some();
+        live.cancelled |= over && unused && live.button.is_some();
         let over = over || live.cancelled;
         if over && let Some(take) = live.take.take() {
             live.stop();
@@ -1200,12 +1223,17 @@ impl Studio {
                 (live.cancelled, live.early) = (lapsed, lapsed);
                 live.trouble = why.clone().unwrap_or_default();
             }
-            let cancelled = live.as_ref().and_then(|l| l.cancelled.then_some(l.start));
+            let home = live.as_ref().is_some_and(|l| l.home);
+            let cancelled = live
+                .as_ref()
+                .and_then(|l| l.cancelled.then_some(self.began.unwrap_or(l.start)));
             let unused = lapsed || live.as_ref().is_some_and(Live::unused);
             let ended = live.as_ref().map(|l| l.trouble.clone());
             let early = unused && live.as_ref().is_some_and(|l| l.button.is_none());
             let early = early || lapsed;
-            let to = cancelled.filter(|_| early);
+            // Also if nothing was punched in yet, but not after a mere Stop.
+            let off = early || live.as_ref().is_some_and(|l| l.called_off);
+            let back = cancelled.filter(|_| off && self.preferences.follows);
             let cancelled = cancelled.filter(|_| !unused);
             let punches = live.as_ref().filter(|l| l.button.is_some());
             let punches = punches.map(|l| {
@@ -1242,7 +1270,11 @@ impl Studio {
             self.inputs.take.give_up();
             self.end_playback("Stopped");
             self.ears.renew();
-            self.cursor = cancelled.or(to).unwrap_or(self.cursor).min(self.end);
+            self.cursor = back.unwrap_or(self.cursor).min(self.end);
+            if home {
+                self.cursor = 0;
+            }
+            self.settle_point();
         }
     }
     /// Says what became of the take. No audio is given up here.

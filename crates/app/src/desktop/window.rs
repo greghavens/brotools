@@ -59,8 +59,14 @@ pub(super) fn show(
 /// The keys for recording, which every window of its own hears, also while
 /// something is typed.
 pub(super) fn tape_key(i: &mut egui::InputState) -> Option<Action> {
+    tape_keys(i, cfg!(target_os = "macos"))
+}
+pub(super) fn tape_keys(i: &mut egui::InputState, mac: bool) -> Option<Action> {
     if live::cancel_key(i) {
         Some(Action::Cancel)
+    } else if mac && live::pause_key(i) {
+        // Before the windows look for Space, whatever is held with it.
+        Some(Action::Pause)
     } else if live::record_key(i) {
         Some(Action::Record)
     } else {

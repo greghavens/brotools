@@ -266,6 +266,19 @@ impl Studio {
         if press.clicked() {
             self.editing.apart = on;
         }
+        let place = at(o, 55., 150., 20., 31.);
+        let on = self.preferences.follows;
+        let help = "The cursor stays where playback stops · N with Keyboard Focus";
+        let press = key(
+            ui,
+            place,
+            Key::new(preferences::FOLLOWS, help).lit(on, BLUE),
+        );
+        let ink = if on { C::WHITE } else { LABEL };
+        icons::mark(ui, place, "insertion-follows-playback", ink);
+        if press.clicked() {
+            self.follow_playback(!on);
+        }
     }
     pub(super) fn unit_menu(ui: &mut egui::Ui, place: Rect, name: &str, units: &mut Units) {
         let press = ui.interact(place, ui.id().with(name), egui::Sense::click());
@@ -564,6 +577,7 @@ impl Studio {
         }
     }
     pub(super) fn transport(&mut self, ui: &mut egui::Ui, o: egui::Pos2, form: Form) {
+        self.catch_up();
         self.readouts(ui, o, form);
         let (top, start, high, wide) = match form {
             Form::Bar => (58., 10., 20., 31.),
@@ -691,8 +705,8 @@ impl Studio {
         if press.clicked() {
             self.tape.ready = false;
             self.quiet_auditions();
-            if playing {
-                act = Some(Action::Play);
+            if self.playback.is_some() || self.aside || rolling {
+                act = Some(Action::Stop);
             }
         }
         let place = spot(222.);
@@ -704,14 +718,19 @@ impl Studio {
         let press = key(
             ui,
             place,
-            Key::new("Play", "Play · Space")
+            Key::new("Play", "Play · Space · Alt-click to pause")
                 .lit(lit, GREEN)
                 .enabled(open),
         );
         icons::mark(ui, place, art, if lit { C::WHITE } else { NUMBER });
         // Play also ends a running take.
-        if press.clicked() && (!playing || self.tape.live.is_some()) {
-            act = Some(Action::Play);
+        if press.clicked() {
+            let alt = zooming::clicked_with(ui.ctx()).alt && !rolling;
+            act = match (alt, playing && !rolling) {
+                (true, _) => Some(Action::Pause),
+                (_, true) => act,
+                _ => Some(Action::Play),
+            };
         }
         let place = spot(257.);
         // Flashes until it records.

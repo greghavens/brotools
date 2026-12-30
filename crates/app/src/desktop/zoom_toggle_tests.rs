@@ -171,7 +171,12 @@ fn another_session_keeps_the_choices_and_the_usual_grid() -> Result<()> {
 #[test]
 fn preferences_take_effect_with_ok_only() {
     let ctx = egui::Context::default();
-    let (mut draft, mut midi) = (Choices::default(), Default::default());
+    let mut draft = preferences::Draft {
+        follows: false,
+        monitor: false,
+        zoom: Choices::default(),
+    };
+    let mut page = preferences::Page::Editing;
     let mut answers = Vec::new();
     // The window ends 34 points below the row of the buttons.
     for left in [416., 502.] {
@@ -193,7 +198,7 @@ fn preferences_take_effect_with_ok_only() {
             let _ = ctx.run(input, |ctx| {
                 let panel = egui::CentralPanel::default().frame(egui::Frame::NONE);
                 panel.show(ctx, |ui| {
-                    answers.extend(preferences_face(ui, &mut draft, &mut midi))
+                    answers.extend(preferences::face(ui, &mut page, &mut draft))
                 });
             });
         }
@@ -357,69 +362,4 @@ fn tracks_without_audio_and_those_between_count_as_well() -> Result<()> {
     let all = [0, 1, 2].map(|t| height(&w, t));
     assert_eq!(all, [high, tracks::MEDIUM, high]);
     Ok(())
-}
-#[test]
-fn the_midi_page_takes_effect_with_ok_only() {
-    let mut studio = Studio::default();
-    let ctx = egui::Context::default();
-    let mut time = 0.;
-    // Returns where this word is shown.
-    let mut frame = |studio: &mut Studio, word: &str, events: Vec<Event>| {
-        time += 0.05;
-        let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200., 900.))),
-            time: Some(time),
-            events,
-            ..Default::default()
-        };
-        let out = ctx.run(input, |ctx| {
-            studio.preferences_window(ctx);
-        });
-        out.shapes.iter().find_map(|s| match &s.shape {
-            egui::Shape::Text(t) if t.galley.text() == word => Some(t.pos + t.galley.size() / 2.),
-            _ => None,
-        })
-    };
-    let mut click = |studio: &mut Studio, word: &str| {
-        for _ in 0..3 {
-            frame(studio, word, vec![]);
-        }
-        let pos = frame(studio, word, vec![]).unwrap_or_else(|| panic!("no {word}"));
-        frame(studio, word, vec![Event::PointerMoved(pos)]);
-        for pressed in [true, false] {
-            let button = Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: Modifiers::NONE,
-            };
-            frame(studio, word, vec![button]);
-        }
-    };
-    let option = "MIDI Input Monitoring Follows Selected Track";
-    assert!(!studio.inputs.follow);
-    for (answer, after) in [
-        ("Cancel", false),
-        ("OK", true),
-        ("Cancel", true),
-        ("OK", false),
-    ] {
-        studio.zooming.toggle.draft = Some(Choices::default());
-        click(&mut studio, "MIDI");
-        assert!(studio.inputs.page.is_some_and(|p| p.open));
-        let before = studio.inputs.follow;
-        click(&mut studio, option);
-        assert_eq!(studio.inputs.page.map(|p| p.follow), Some(!before));
-        // Nothing has changed yet.
-        assert_eq!(studio.inputs.follow, before);
-        // The other page keeps it.
-        click(&mut studio, "Editing");
-        assert_eq!(
-            studio.inputs.page.map(|p| (p.open, p.follow)),
-            Some((false, !before))
-        );
-        click(&mut studio, answer);
-        assert_eq!(studio.inputs.follow, after);
-        assert!(studio.inputs.page.is_none() && studio.zooming.toggle.draft.is_none());
-    }
 }

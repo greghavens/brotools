@@ -28,21 +28,6 @@ struct Panel {
     unsaved: bool,
 }
 
-#[derive(Clone, Copy, Default)]
-pub(super) struct Page {
-    /// It is the one that is shown.
-    pub open: bool,
-    pub follow: bool,
-}
-impl Page {
-    /// Draws the options below the row of pages.
-    pub fn rows(&mut self, ui: &mut egui::Ui, place: Rect) {
-        let word = "MIDI Input Monitoring Follows Selected Track";
-        let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(place));
-        zoom_toggle::check(&mut inner, &mut self.follow, word);
-    }
-}
-
 #[derive(Default)]
 pub(super) struct Inputs {
     keys: Option<Keyboards>,
@@ -57,10 +42,6 @@ pub(super) struct Inputs {
     pub thru: thru::Thru,
     /// MIDI Thru was switched off.
     pub thru_off: bool,
-    /// MIDI Input Monitoring Follows Selected Track.
-    pub follow: bool,
-    /// The MIDI page of the Preferences, as it is being changed.
-    pub page: Option<Page>,
     /// Played on no keyboard at all.
     #[cfg(test)]
     pub fake: Vec<brotools_surface::keys::Message>,

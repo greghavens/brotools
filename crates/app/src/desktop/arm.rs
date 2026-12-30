@@ -541,7 +541,7 @@ impl Studio {
     /// The track of notes whose keyboard is heard because it is selected. Step
     /// Input takes the keyboard for itself.
     pub(super) fn follows(&self) -> Option<usize> {
-        let doc = self.doc.as_ref().filter(|_| self.inputs.follow)?;
+        let doc = self.doc.as_ref().filter(|_| self.preferences.monitor)?;
         let mut chosen = self.chosen().into_iter();
         chosen.find(|&i| playable(doc, i) && !self.editing.steps.enters())
     }
