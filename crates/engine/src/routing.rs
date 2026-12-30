@@ -1,6 +1,6 @@
 //! Feed-forward stereo graph. All storage and scheduling are prepared before playback.
 use super::{
-    Frame, GainPoint, Mixer, Pan, PanPoint, Result, Still, Track,
+    Frame, GainPoint, Mixer, MutePoint, Pan, PanPoint, Result, Still, Track,
     automation::{Curve, Drawn, Lane, Lanes, MAX_GAIN, Moving, Path, Tail, Trim, Trims},
     keys,
     pan::place,
@@ -62,6 +62,9 @@ pub struct Send {
     /// Multiplies the gain over time.
     #[serde(default, skip_serializing_if = "<[GainPoint]>::is_empty")]
     pub gain_points: Arc<[GainPoint]>,
+    /// Mutes over time, in place of the mute button.
+    #[serde(default, skip_serializing_if = "<[MutePoint]>::is_empty")]
+    pub mute_points: Arc<[MutePoint]>,
     /// Moves the pan over time, in place of its positions.
     #[serde(default, skip_serializing_if = "<[PanPoint]>::is_empty")]
     pub pan_points: Arc<[PanPoint]>,
@@ -85,6 +88,7 @@ impl Track {
             mute: false,
             midi: None,
             gain_points: Default::default(),
+            mute_points: Default::default(),
             input: None,
             inserts: vec![],
             props: Default::default(),
