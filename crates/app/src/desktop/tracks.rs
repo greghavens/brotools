@@ -132,7 +132,7 @@ pub(super) struct Look<'a> {
     pub track: usize,
     pub folders: &'a board::Folders,
     pub color: C,
-    pub buses: &'a [String],
+    pub paths: &'a paths::Names,
     pub level: [f32; 2],
     pub loops: bool,
 }
@@ -332,7 +332,7 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
             let slot = n + column % 2 * 5;
             ask = match column {
                 0 | 1 => insert(ui, place, track, slot),
-                _ => send(ui, place, track, slot, look.buses),
+                _ => send(ui, place, track, slot, look.paths),
             }
             .or(ask);
         }
@@ -354,7 +354,7 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
             ask = choice.map(Ask::Source).or(ask);
         }
         if slots > 1 {
-            ask = output(ui, at(22., x + 3., 17., 79.), track, look.buses).or(ask);
+            ask = output(ui, at(22., x + 3., 17., 79.), track, look.paths).or(ask);
         }
         if slots > 3 {
             ask = levels(ui, at(46., x + 4., 36., 77.), track).or(ask);
@@ -557,7 +557,7 @@ pub(super) fn send(
     place: Rect,
     track: &Track,
     n: usize,
-    buses: &[String],
+    paths: &paths::Names,
 ) -> Option<Ask> {
     let mut ask = None;
     let id = format!("Send {}", letter(n));
@@ -569,11 +569,11 @@ pub(super) fn send(
         return send_level(press, n, now);
     }
     egui::Popup::menu(&press).show(|ui| {
-        for bus in buses.iter().filter(|b| **b != track.name) {
-            if ui.button(bus).clicked() {
-                ask = Some(Ask::Wire(mix::Wire::Send(usize::MAX, bus.clone())));
-            }
+        // The master takes no sends.
+        if let Some(Some(to)) = paths.menu(ui, track, None, false) {
+            ask = Some(Ask::Wire(mix::Wire::Send(usize::MAX, to)));
         }
+        ui.separator();
         if ui.button("New auxiliary").clicked() {
             ask = Some(Ask::Wire(mix::Wire::Bus(usize::MAX)));
         }
@@ -633,19 +633,16 @@ pub(super) fn output(
     ui: &mut egui::Ui,
     place: Rect,
     track: &Track,
-    buses: &[String],
+    paths: &paths::Names,
 ) -> Option<Ask> {
     let mut ask = None;
     let now = track.routing.output.as_deref().unwrap_or("Master");
     let press = field(ui, place, "Output", now, true);
     egui::Popup::menu(&press).show(|ui| {
         let now = &track.routing.output;
-        let all = buses.iter().filter(|b| **b != track.name).map(Some);
-        for bus in std::iter::once(None).chain(all) {
-            let name = bus.map_or("Master", |b| b.as_str());
-            if ui.selectable_label(now.as_ref() == bus, name).clicked() && now.as_ref() != bus {
-                ask = Some(Ask::Wire(mix::Wire::Output(usize::MAX, bus.cloned())));
-            }
+        let to = paths.menu(ui, track, Some(now.as_deref()), true);
+        if let Some(to) = to.filter(|to| to != now) {
+            ask = Some(Ask::Wire(mix::Wire::Output(usize::MAX, to)));
         }
     });
     ask
