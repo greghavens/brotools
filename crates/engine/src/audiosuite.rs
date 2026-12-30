@@ -429,6 +429,7 @@ fn after(bus: &mut Track, clips: &mut [Clip], span: &Range<u64>, printed: bool) 
             bus.routing.sends.push(Send {
                 bus: side.name.clone(),
                 gain: 1.,
+                mute: false,
                 pre_fader: false,
                 pan: None,
                 gain_points: Arc::default(),
