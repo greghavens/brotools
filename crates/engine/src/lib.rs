@@ -447,6 +447,9 @@ impl Session {
             return Ok(player);
         }
         let (mut graph, controls) = routing::Graph::compile(&self.tracks, false, self.sample_rate)?;
+        if let Some(graph) = &mut graph {
+            graph.place_outputs(&self.outputs);
+        }
         let mixer = Mixer::new(&self.tracks);
         let mut regions = Vec::new();
         // Resolve each logical path once per plan. Repeated edits share one

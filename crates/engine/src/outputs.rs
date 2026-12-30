@@ -1,6 +1,6 @@
 //! Outputs beside the stereo master, such as the headphones of a musician. Tracks
 //! and sends reach them by name, as they do a bus.
-use super::*;
+use super::{routing::Graph, *};
 use std::{borrow::Cow, collections::BTreeSet};
 
 /// Most of them in one session.
@@ -13,7 +13,7 @@ pub struct HardwareOutput {
     pub name: String,
     /// The first channel of the device, counted from zero.
     pub first: u16,
-    /// It has the next channel too. Otherwise both sides are added up.
+    /// It has the next channel too. Otherwise it plays the average of both sides.
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub stereo: bool,
 }
@@ -108,9 +108,20 @@ fn names_of(new: &[(Option<usize>, HardwareOutput)], i: usize) -> Option<String>
 /// What one output plays in a block.
 pub(super) struct Exit {
     pub output: usize,
+    /// Its first channel, and whether it has the next one.
+    pub place: (u16, bool),
     pub audio: Vec<Frame>,
     /// How many frames the last block had.
     pub filled: usize,
+}
+impl Graph {
+    pub(super) fn place_outputs(&mut self, all: &[HardwareOutput]) {
+        for exit in &mut self.exits {
+            exit.place = all
+                .get(exit.output)
+                .map_or((0, true), |o| (o.first, o.stereo));
+        }
+    }
 }
 impl Player {
     /// Keep what plays into outputs beside the master, for blocks of up to `most`
@@ -135,5 +146,20 @@ impl Player {
     pub fn outputs(&self, count: usize) -> impl Iterator<Item = (usize, &[Frame])> {
         let exits = self.graph.iter().flat_map(|g| &g.exits);
         exits.filter_map(move |e| Some((e.output, e.audio[..e.filled].get(..count)?)))
+    }
+    /// The same with the first channel of each, and whether it has the next one,
+    /// and all of the last block.
+    pub fn placed(&self) -> impl Iterator<Item = (usize, (u16, bool), &[Frame])> {
+        let exits = self.graph.iter().flat_map(|g| &g.exits);
+        exits.map(|e| (e.output, e.place, &e.audio[..e.filled]))
+    }
+    /// The audio of those, in the same order.
+    pub fn placed_mut(&mut self) -> impl Iterator<Item = &mut [Frame]> {
+        let exits = self.graph.iter_mut().flat_map(|g| &mut g.exits);
+        exits.map(|e| &mut e.audio[..e.filled])
+    }
+    /// This many frames in which nothing is rendered.
+    pub fn rest_outputs(&mut self, count: usize) {
+        self.clear_outputs(count);
     }
 }
