@@ -349,6 +349,11 @@ impl Session {
         let buses = buses.map(|t| t.name.clone()).collect::<BTreeSet<_>>();
         for (i, t) in doc.tracks.iter_mut().enumerate() {
             t.take = None;
+            if t.routing.shut && i != job.track {
+                // Without its take it would be a track that is only muted.
+                t.clips.clear();
+                t.routing.sends.clear();
+            }
             if i == job.track {
                 t.inserts.truncate(job.inserts);
                 t.routing.output = None;
