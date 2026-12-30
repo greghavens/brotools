@@ -95,7 +95,8 @@ pub(super) fn list(
     for (list, count) in playlists.iter().zip(heard) {
         let placed = list.events.iter().filter(|e| !e.fade);
         let placed = placed.filter_map(|e| clips.get(e.index));
-        for n in placed.filter_map(row) {
+        // Opening leaves out those without a length.
+        for n in placed.filter(|c| c.frames > 0).filter_map(row) {
             let uses = uses.entry(n).or_default();
             *uses = uses.saturating_add(count);
         }
