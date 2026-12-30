@@ -368,11 +368,21 @@ impl Studio {
     }
     /// The window holds on to faders while a button is down.
     pub(super) fn release_faders(&mut self, ctx: &egui::Context) {
+        self.held = !tools::let_go(ctx);
+        if std::mem::take(&mut self.overtaken) {
+            ctx.stop_dragging();
+        }
         // A hand on a control surface does not keep what the mouse has let go.
         if tools::let_go(ctx) {
             self.turning = None;
             self.let_go(|hand, _| hand == riding::Hand::Window);
         }
+    }
+    /// What a drag moved so far is gone. The control under the mouse does not
+    /// set it again, and Escape does not bring back what was before it.
+    pub(super) fn overtake(&mut self) {
+        self.turning = None;
+        self.overtaken = self.held;
     }
     /// Escape gives up a send that is dragged, before any control hears of it.
     /// The one under the mouse may not be drawn any more.
@@ -392,6 +402,9 @@ impl Studio {
     }
     /// Carries out what a track's controls asked for, in either window.
     pub(super) fn answer(&mut self, i: usize, ask: Ask) {
+        if self.overtaken && matches!(ask, Ask::Mix(_) | Ask::Send(..)) {
+            return;
+        }
         let Some(doc) = &mut self.doc else { return };
         match ask {
             Ask::Touch => self.touch(i),
@@ -1162,6 +1175,41 @@ pub(super) mod tests {
         let before = gain(&window);
         window.drag(pos2(13., slot + 100.), pos2(13., slot + 30.));
         assert_eq!(gain(&window), before);
+        Ok(())
+    }
+    #[test]
+    fn a_held_fader_does_not_set_again_what_undo_took_back() -> Result<()> {
+        let mut window = Window::new()?;
+        let show = &mut window.studio.mixer_show;
+        (show.narrow, show.inserts, show.sends, show.io) = (true, false, false, false);
+        window.frame(vec![]);
+        let from = pos2(13., COLOR + 215. + 17. + (1. - throw(1.)) * 212.);
+        let gain = |w: &Window| w.studio.doc.as_ref().unwrap().tracks[0].gain;
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let to = |down| egui::Event::PointerMoved(from + vec2(0., down));
+        window.frame(vec![to(0.)]);
+        window.frame(vec![button(from, true)]);
+        window.frame(vec![to(30.)]);
+        window.frame(vec![to(60.)]);
+        let moved = gain(&window);
+        assert!(moved < 0.8, "{moved}");
+        window.studio.run(Action::Undo(false))?;
+        for down in [60., 70., 80.] {
+            window.frame(vec![to(down)]);
+            assert_eq!(gain(&window), 1.);
+        }
+        window.frame(vec![button(from + vec2(0., 80.), false)]);
+        window.frame(vec![]);
+        window.studio.run(Action::Undo(true))?;
+        assert_eq!(gain(&window), moved);
+        // The next drag moves it as ever.
+        window.drag(from + vec2(0., 60.), from + vec2(0., 90.));
+        assert!(gain(&window) < moved);
         Ok(())
     }
     #[test]
