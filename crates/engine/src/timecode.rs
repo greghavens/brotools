@@ -343,11 +343,17 @@ impl Session {
             for point in Arc::make_mut(&mut track.gain_points) {
                 late(&mut point.frame)?;
             }
+            for point in Arc::make_mut(&mut track.mute_points) {
+                late(&mut point.frame)?;
+            }
             for point in Arc::make_mut(&mut track.pan_points) {
                 late(&mut point.frame)?;
             }
             for send in &mut track.routing.sends {
                 for point in Arc::make_mut(&mut send.gain_points) {
+                    late(&mut point.frame)?;
+                }
+                for point in Arc::make_mut(&mut send.mute_points) {
                     late(&mut point.frame)?;
                 }
                 for point in Arc::make_mut(&mut send.pan_points) {
