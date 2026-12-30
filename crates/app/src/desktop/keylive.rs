@@ -3,7 +3,7 @@
 use super::*;
 use brotools_engine::{
     midi_heard::Pass,
-    midi_take::{Overdub, Round},
+    midi_take::{Merge, Overdub, Round},
 };
 use live::FULL;
 use multitrack::Multitrack;
@@ -79,16 +79,22 @@ pub(super) struct KeyLanes {
     lanes: BTreeMap<usize, Vec<Range<i64>>>,
     /// How it is written, from which frame on.
     over: Vec<(i64, Overdub)>,
+    release: Merge,
 }
 impl KeyLanes {
     /// As many parts as one track may have.
     const MOST: usize = 200;
     /// These record from the first frame on.
-    pub fn new(plan: Plan, open: &BTreeSet<usize>, how: Overdub) -> Self {
+    pub fn new(plan: Plan, open: &BTreeSet<usize>, how: Overdub, release: Merge) -> Self {
         let whole = |&i: &usize| (i, std::iter::once(0..i64::MAX).collect());
         let lanes = open.iter().map(whole).collect();
         let over = vec![(0, how)];
-        Self { plan, lanes, over }
+        Self {
+            plan,
+            lanes,
+            over,
+            release,
+        }
     }
     fn is_open(parts: &[Range<i64>]) -> bool {
         parts.last().is_some_and(|p| p.end == i64::MAX)
@@ -135,7 +141,9 @@ impl KeyLanes {
         }
     }
     /// From now on it is written like this.
-    pub fn write_as(&mut self, how: Overdub) {
+    pub fn write_as(&mut self, how: Overdub, release: Merge) {
+        // This counts for all of it, even if it is chosen while Merge is off.
+        self.release = release;
         if self.over.last().is_none_or(|last| last.1 != how) {
             self.over.push((self.plan.heard().max(0), how));
         }
@@ -404,7 +412,8 @@ impl Studio {
     }
     pub(super) fn follow_merge(&mut self) {
         if let Some(live) = &mut self.tape.live {
-            live.keys.write_as(self.inputs.take.how(live.loop_record));
+            let take = &self.inputs.take;
+            live.keys.write_as(take.how(live.loop_record), take.release);
         }
     }
     /// Writes what the keyboards played, in one step with the audio if that is
@@ -435,6 +444,7 @@ impl Studio {
         let seed = seed.map_or(0, |t| t.as_nanos() as u64);
         let way = keytake::Way {
             over: keys.over.clone(),
+            release: keys.release,
             heard_only: looped,
             first: None,
             quantize: self.editing.midi_ops.input(seed, self.grid_value()),
