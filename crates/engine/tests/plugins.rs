@@ -1460,11 +1460,15 @@ fn playback_drives_the_keys_of_a_live_track() -> Result<()> {
 }
 #[test]
 fn a_live_key_follows_whatever_playback_does() -> Result<()> {
-    follows(true)?;
-    follows(false)
+    for sends in [false, true] {
+        follows(true, sends)?;
+        follows(false, sends)?;
+    }
+    Ok(())
 }
-/// With plug-ins on the key track itself, or none.
-fn follows(processed: bool) -> Result<()> {
+/// With plug-ins on the key track itself, or none. The key is that track or a
+/// bus that it sends to.
+fn follows(processed: bool, sends: bool) -> Result<()> {
     use brotools_engine::MediaPool;
     let dir = tempfile::tempdir()?;
     let quiet = || vec![0f32; 48000];
@@ -1474,6 +1478,22 @@ fn follows(processed: bool) -> Result<()> {
     let mut comp = with("comp", &[("key_listen", 1.)]);
     comp.key = Some("Band".into());
     doc.tracks[0].inserts = vec![comp];
+    if sends {
+        doc.tracks[0].inserts[0].key = Some("Key".into());
+        doc.tracks[1].routing.output = Some("Dry".into());
+        doc.tracks[1].routing.sends = [("Dry", 0.9), ("Key", 0.7)]
+            .map(|(bus, gain)| brotools_engine::Send {
+                bus: bus.into(),
+                gain,
+                ..Default::default()
+            })
+            .into();
+        for (name, gain) in [("Dry", 0.), ("Key", 1.)] {
+            let mut bus = brotools_engine::Track::auxiliary(name.into());
+            bus.gain = gain;
+            doc.tracks.push(bus);
+        }
+    }
     // One plug-in that delays, and one to turn while it plays.
     let delay = with("limiter", &[]);
     if processed {
@@ -1488,7 +1508,7 @@ fn follows(processed: bool) -> Result<()> {
     strips.start(|_| true);
     let mut player = doc.metered(&project, &mut pool)?;
     let sources = doc.key_sources(&heard);
-    assert!(sources.iter().eq(&[1]));
+    assert!(sources.iter().eq(&[if sends { 4 } else { 1 }]));
     doc.add_keys(&mut player, &project, &mut pool, &sources, 1024)?;
     player.set_loop(Some(2000..2777))?;
     player.enable_monitoring();
@@ -1512,6 +1532,12 @@ fn follows(processed: bool) -> Result<()> {
             // Mutes, and comes back.
             130 | 140 => {
                 doc.tracks[1].mute ^= true;
+                assert!(mixer.set(1, &doc.tracks[1]));
+            }
+            20 | 160 | 170 if sends => {
+                let own = &mut doc.tracks[1].routing.sends;
+                own[0].gain -= 0.2;
+                own[1].gain += 0.1;
                 assert!(mixer.set(1, &doc.tracks[1]));
             }
             150 if processed => {
