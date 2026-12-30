@@ -2,7 +2,7 @@
 //! every bar.
 use super::*;
 use midi::Score;
-use performance::{Dice, Notes};
+use performance::{Dice, Notes, PEDAL};
 use phrases::Sheet;
 use song::{Meter, meters};
 use std::collections::{BTreeMap, BTreeSet};
@@ -188,6 +188,51 @@ fn toward(from: u64, to: u64, strength: u8) -> u64 {
     }
 }
 
+/// Where the pedal of each channel goes down, and up again.
+struct Pedals([Vec<(u64, u64)>; 16]);
+impl Pedals {
+    /// Also the tick at which each note stops sounding.
+    fn new(sheet: &Sheet) -> (Self, Vec<u64>) {
+        let end = sheet.end.tick;
+        let mut stops = sheet.notes.iter().map(|n| n.stop).collect::<Vec<_>>();
+        let mut spans: [Vec<_>; 16] = Default::default();
+        let mut down = [None; 16];
+        let mut held: [Vec<usize>; 16] = Default::default();
+        for (e, n) in &sheet.events {
+            let channel = usize::from(e.status & 15);
+            match (e.status >> 4, n) {
+                (8 | 9, Some(n)) if !e.on() && down[channel].is_some() => held[channel].push(*n),
+                (0xb, _) if e.data[0] == PEDAL => match (e.data[1] >= 64, down[channel]) {
+                    (true, None) => down[channel] = Some(e.tick),
+                    (false, Some(from)) => {
+                        spans[channel].push((from, e.tick));
+                        down[channel] = None;
+                        for n in held[channel].drain(..) {
+                            stops[n] = e.tick;
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        for channel in 0..16 {
+            spans[channel].extend(down[channel].map(|from| (from, end)));
+            for &n in &held[channel] {
+                stops[n] = end;
+            }
+        }
+        (Self(spans), stops)
+    }
+    /// How long a note sounds at least that is let go here. At the tick of a
+    /// pedal it can end ahead of it.
+    fn rings(&self, channel: u8, stop: u64) -> u64 {
+        let spans = &self.0[usize::from(channel)];
+        let next = spans.partition_point(|s| s.1 <= stop);
+        spans.get(next).filter(|s| s.0 < stop).map_or(stop, |s| s.1)
+    }
+}
+
 impl Session {
     /// Move notes to the lines of a grid. Returns where they are now.
     pub fn quantize_notes(&mut self, notes: &Notes, to: &Quantize, seed: u64) -> Result<Notes> {
@@ -223,6 +268,7 @@ impl Session {
             };
             let old = sheet.notes.iter().map(|n| (n.start, n.stop));
             let old = old.collect::<Vec<_>>();
+            let (pedals, rang) = Pedals::new(sheet);
             // Notes whose ends can give way to others.
             let mut free = BTreeSet::new();
             let mut held = BTreeSet::new();
@@ -303,15 +349,23 @@ impl Session {
                     for &n in all {
                         let note = &sheet.notes[n];
                         let (stop, other) = *short.get(&n).unwrap_or(&(note.stop, n));
-                        let new = (note.start, stop);
-                        if new != old[n] && !heard(new)? && heard(old[n])? {
+                        let rings = pedals.rings(note.key.0, stop);
+                        if (note.start, stop) != old[n]
+                            && !heard((note.start, rings))?
+                            && heard((old[n].0, rang[n]))?
+                        {
                             back.extend(moved(sheet, n, other));
                         }
                     }
                 }
                 if back.is_empty() {
                     for (n, stop, _) in stops {
-                        sheet.notes[n].stop = stop;
+                        let note = &mut sheet.notes[n];
+                        note.stop = stop;
+                        // Nothing is left of its move.
+                        if (note.start, stop) == old[n] {
+                            held.insert(n);
+                        }
                     }
                     stay += held.len();
                     return Ok(());
