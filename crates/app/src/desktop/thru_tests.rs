@@ -520,5 +520,19 @@ fn a_note_behind_a_jump_is_in_the_key_it_jumped_to() -> Result<()> {
     let back = pitch(&mut keys);
     assert!(near(back, low), "{back} {low}");
     assert!(keys.room.studio.playback.is_some());
+    // Playback ends while the cursor is there. Its last blocks have not come
+    // yet, or are under way.
+    for blocks in [0, 1] {
+        keys.room.studio.run(Action::Seek(far))?;
+        keys.room.play()?;
+        keys.room.step(10);
+        keys.room.studio.end_playback("Stopped");
+        keys.room.studio.cursor = far;
+        keys.room.studio.turn_thru();
+        keys.room.stall(blocks);
+        let ending = pitch(&mut keys);
+        assert!(keys.room.studio.playback.is_none());
+        assert!(near(ending, later), "{blocks}: {ending} {later}");
+    }
     Ok(())
 }
