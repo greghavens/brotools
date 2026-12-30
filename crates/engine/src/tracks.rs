@@ -206,8 +206,8 @@ impl Session {
     pub fn heard(&self) -> Result<Cow<'_, Self>> {
         let shut = takes::shut(&self.tracks);
         let known = shut.iter().zip(&self.tracks);
-        let known = known.map(|(&s, t)| s == t.routing.shut && t.props.is_silent());
-        if known.fold(true, |all, one| all && one) {
+        let mut known = known.map(|(&s, t)| s == t.routing.shut && t.props.is_silent());
+        if known.all(|same| same) {
             return Ok(Cow::Borrowed(self));
         }
         let mut out = self.clone();
