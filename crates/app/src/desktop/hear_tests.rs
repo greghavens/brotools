@@ -1734,8 +1734,8 @@ fn a_recorded_loop_pass_leaves_the_cursor_as_stop_does() -> Result<()> {
             let mut room = Room::new()?;
             room.studio.preferences.follows = follows;
             room.studio.span = Some(tools::Span::over(1..=1, &(5000..5000)));
-            // Where the take is by the last frame of the window.
-            room.studio.cursor = 9000;
+            // The last frame of the window came before the last block.
+            room.studio.cursor = 8700;
             let path = room._dir.path().join("Backing.wav");
             let take = record::Take {
                 path,
@@ -1754,6 +1754,49 @@ fn a_recorded_loop_pass_leaves_the_cursor_as_stop_does() -> Result<()> {
             let point = room.studio.span.as_ref().map(tools::Span::range);
             assert!(point.is_none_or(|r| r == (at..at)));
         }
+    }
+    Ok(())
+}
+#[test]
+fn a_take_of_passes_ends_in_the_pass_it_has_reached() {
+    let end = |kept, passes| {
+        let take = record::Take {
+            path: PathBuf::new(),
+            start: 5000,
+            rate: RATE,
+            passes,
+            partial: false,
+            cause: String::new(),
+            kept,
+            notices: String::new(),
+        };
+        take.end()
+    };
+    let three = Some(record::Passes {
+        frames: 1000,
+        count: 3,
+    });
+    for (kept, at) in [(400, 5400), (1100, 5100), (2999, 5999), (3000, 6000)] {
+        assert_eq!(end(kept, three), at);
+    }
+    assert_eq!(end(4000, None), 9000);
+}
+#[test]
+fn a_seek_to_a_selection_in_a_pause_plays_it_alone() -> Result<()> {
+    for lent in [false, true] {
+        let mut room = begun(false, 20_000)?;
+        rolled(&mut room, 9000..14_000, [4000, 0]);
+        room.studio.run(Action::Pause)?;
+        if lent {
+            room.studio.lend_output();
+        }
+        room.studio.run(Action::Seek(9000))?;
+        room.studio.run(Action::Pause)?;
+        let from = room.studio.playback.as_ref().unwrap().ctrl.cursor();
+        assert_eq!(from, 5000, "{lent}");
+        room.step(60);
+        assert_eq!(room.studio.transport_status, "End of selection");
+        assert_eq!(room.studio.cursor, 9000);
     }
     Ok(())
 }
