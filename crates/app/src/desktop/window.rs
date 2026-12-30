@@ -108,6 +108,24 @@ pub(super) fn space_once(ctx: &egui::Context) {
     };
     ctx.on_begin_pass("space once", std::sync::Arc::new(drop));
 }
+fn modal_id() -> egui::Id {
+    egui::Id::new("something modal was open")
+}
+/// Notes in every window whether anything modal was drawn in its last pass, so
+/// that a new dialog needs nothing of its own for it.
+pub(super) fn note_modals(ctx: &egui::Context) {
+    let note = |ctx: &egui::Context| {
+        if ctx.memory(|m| m.top_modal_layer().is_some()) {
+            ctx.data_mut(|d| d.insert_temp(modal_id(), true));
+        }
+    };
+    ctx.on_begin_pass("modals", std::sync::Arc::new(note));
+}
+/// Whether there was one in any window since this was last asked.
+pub(super) fn modal_shown(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|d| d.remove_temp::<bool>(modal_id()))
+        .is_some()
+}
 /// Space as it goes down, or as it repeats, which egui itself tells.
 #[cfg(test)]
 pub(super) fn space_event() -> egui::Event {
