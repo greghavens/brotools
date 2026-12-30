@@ -4264,13 +4264,16 @@ fn a_wait_and_its_take_end_with_the_keys_of_any_window() -> Result<()> {
         };
         if let Some((_, modifiers, key)) = sent.borrow_mut().take_if(|k| k.0 == id) {
             input.modifiers = modifiers;
-            input.events.push(egui::Event::Key {
-                key,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers,
-            });
+            // One that never goes up would only repeat itself.
+            for pressed in [true, false] {
+                input.events.push(egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                });
+            }
         }
         input.viewports.insert(id, Default::default());
         let mut show = Some(window.viewport_ui_cb);
@@ -4286,6 +4289,7 @@ fn a_wait_and_its_take_end_with_the_keys_of_any_window() -> Result<()> {
             (Modifiers::COMMAND, Key::Period),
             (Modifiers::NONE, Key::F11),
             (Modifiers::NONE, Key::F12),
+            (Modifiers::NONE, Key::Space),
         ] {
             let mut desk = Desk::new()?;
             desk.ctx.set_embed_viewports(false);
@@ -4316,6 +4320,52 @@ fn a_wait_and_its_take_end_with_the_keys_of_any_window() -> Result<()> {
             frame(&mut desk, &[(Default::default(), Key::Escape)], false);
             desk.studio.run(Action::Cancel)?;
             assert!(!desk.studio.asked() && desk.studio.tape.live.is_none());
+            // Nor does anything begin behind one that leaves the session free.
+            for waiting in [true, false] {
+                if waiting {
+                    waits(&mut desk, Mode::default())?;
+                } else {
+                    desk.studio.tape.wait.on = false;
+                    desk.studio.tape.ready = true;
+                }
+                for window in [id, ViewportId::ROOT] {
+                    // One that no window draws stays as it is.
+                    let mut spot = midi_edit::Spot::pretend();
+                    spot.owner = Some(99);
+                    desk.studio.editors.spot = Some(spot);
+                    desk.studio.status.clear();
+                    let root = [(modifiers, key)];
+                    let root = if window == id { &[][..] } else { &root };
+                    *keys.borrow_mut() = (window == id).then_some((id, modifiers, key));
+                    frame(&mut desk, root, false);
+                    let up = egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: false,
+                        repeat: false,
+                        modifiers,
+                    };
+                    let input = egui::RawInput {
+                        events: vec![up],
+                        ..Default::default()
+                    };
+                    let _ = desk.ctx.clone().run(input, |_| {});
+                    assert!(keys.borrow().is_none() && desk.studio.tape.live.is_none());
+                    let ends = key == Key::Period;
+                    assert_eq!(desk.studio.waiting(), waiting && !ends);
+                    // Beside its own dialog the editor leaves Space alone.
+                    let still = window == editor && key == Key::Space;
+                    let told = desk.studio.status.contains("close the dialog");
+                    assert_eq!(told, !ends && !still, "{own} {key:?} {waiting}");
+                    assert_eq!(desk.studio.tape.wait.on, waiting);
+                    if waiting && ends {
+                        waits(&mut desk, Mode::default())?;
+                    }
+                }
+                desk.studio.editors.spot = None;
+                desk.studio.run(Action::Cancel)?;
+                desk.studio.tape.ready = false;
+            }
             // The take that a note has begun hears them too.
             if key == Key::F11 {
                 continue;
@@ -4328,8 +4378,8 @@ fn a_wait_and_its_take_end_with_the_keys_of_any_window() -> Result<()> {
             frame(&mut desk, &[], false);
             desk.land();
             assert!(desk.studio.tape.live.is_none());
-            // F12 keeps it.
-            assert_eq!(desk.clips(1).len(), usize::from(key == Key::F12));
+            // Only Cancel does not keep it.
+            assert_eq!(desk.clips(1).len(), usize::from(key != Key::Period));
         }
     }
     Ok(())
