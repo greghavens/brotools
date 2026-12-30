@@ -588,6 +588,88 @@ fn a_bounced_track_has_the_mutes_that_move() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_bounced_track_has_the_moves_of_all_its_masters() -> Result<()> {
+    let mut b = bench()?;
+    let outer = b.doc.add_vca("Outer", 3)?;
+    let inner = b.doc.add_vca("Inner", 4)?;
+    let whole = Group::new(1, "Whole");
+    b.doc
+        .put_group(whole, &BTreeSet::from([inner]), Some(outer), false)?;
+    let kit = Group::new(2, "Kit");
+    b.doc
+        .put_group(kit, &BTreeSet::from([0]), Some(inner), false)?;
+    b.doc.tracks[inner].mute_points = mutes(&[(0, false), (4_000, true), (6_000, false)]);
+    b.doc.tracks[outer].mute = true;
+    let gap = [(1_000, 0.5), (5_000, 0.), (9_000, 0.5)];
+    // The button above does not empty the file, and hides no moves either.
+    let mut last = vec![];
+    for (n, mode) in [AutomationMode::Read, AutomationMode::Off]
+        .iter()
+        .enumerate()
+    {
+        b.doc.set_automation(0, *mode, 0)?;
+        let options = Bounce {
+            tracks: BTreeSet::from([0]),
+            range: None,
+            volume: true,
+            pan: false,
+            name: format!("Masters {n}"),
+            folder: b.dir.path().join("out"),
+            format: Default::default(),
+            depth: Depth::Float,
+        };
+        let path = b.dir.path().join("song.brotools");
+        let mut pool = MediaPool::default();
+        let (reserved, watch) = (Reserved::default(), Watch::default());
+        let files = b
+            .doc
+            .bounce_tracks(&path, &mut pool, &options, &reserved, &watch)?;
+        let file = hound::WavReader::open(&files[0])?;
+        let step = usize::from(file.spec().channels);
+        let all = file.into_samples::<f32>().step_by(step);
+        last = all.collect::<std::result::Result<Vec<_>, _>>()?;
+        at(&last, &gap);
+    }
+    assert_eq!(last.len(), LONG as usize);
+    Ok(())
+}
+#[test]
+fn a_committed_source_never_stops_a_send_that_goes_on() -> Result<()> {
+    let mut b = bench()?;
+    b.doc.tracks[0].mute_points = mutes(&[(0, false), (9_000, true)]);
+    let mut early = send(true, 1.);
+    early.mute_points = mutes(&[(0, false), (5_000, true)]);
+    b.doc.tracks[0].routing.sends = vec![early];
+    let before = b.doc.clone();
+    let failed = commit(&mut b, 0, true, CommitSource::Mute).unwrap_err();
+    assert!(failed.to_string().contains("pre-fader send"), "{failed}");
+    assert_eq!(b.doc, before);
+    // Refused ahead of the render, so there is no file either.
+    assert!(!b.dir.path().join("Rendered Files").exists());
+    // Another choice, or a send that stands still, is fine.
+    let sound = b.heard()?;
+    commit(&mut b, 0, false, CommitSource::Inactive)?;
+    same(&b.heard()?, &sound);
+    b.doc = before;
+    b.doc.tracks[0].routing.sends[0].mute_points = Default::default();
+    let sound = b.heard()?;
+    commit(&mut b, 0, true, CommitSource::Mute)?;
+    same(&b.heard()?, &sound);
+    Ok(())
+}
+#[test]
+fn inputs_are_heard_by_keys_whatever_the_moves_say() -> Result<()> {
+    let mut b = bench()?;
+    let mut comp = Insert::new("comp");
+    comp.key = Some("A".into());
+    b.doc.tracks[1].inserts = vec![comp];
+    b.doc.tracks[0].mute_points = mutes(&[(0, true)]);
+    assert!(!b.doc.heard()?.tracks[0].key_gate().is_empty());
+    let (live, _) = b.doc.stripped(&BTreeSet::from([0, 1]));
+    assert!(live.tracks[0].key_gate().is_empty() && !live.tracks[0].mute);
+    Ok(())
+}
+#[test]
 fn inputs_follow_the_buttons_and_not_the_moves() -> Result<()> {
     let mut b = bench()?;
     b.doc.tracks[0].mute = true;
