@@ -287,9 +287,9 @@ fn a_cut_within_a_crossfade_changes_nothing_that_is_heard() -> Result<()> {
     let one = doc(&mut w).tracks[0].clone();
     let whole = heard(&one, &range);
     assert_eq!(whole.len(), 1);
-    // Two recordings that play together, cut at one place, in any order.
+    // Two recordings that play together, cut at one place, in any order. Then
+    // one that plays twice.
     let tape = |name: &str| (PathBuf::from(name), None, None, 0);
-    let mut both = one.clone();
     let of = |name: &str, start, frames| Clip {
         media: name.into(),
         start,
@@ -297,21 +297,27 @@ fn a_cut_within_a_crossfade_changes_nothing_that_is_heard() -> Result<()> {
         frames,
         ..one.clips[0].clone()
     };
-    both.clips = vec![of("a.wav", 0, 30_000), of("b.wav", 20_000, 20_000)];
     let audible = |t: &brotools_engine::Track| {
         let all = heard(t, &range).into_iter().map(|h| h.0);
         all.collect::<Vec<_>>()
     };
-    let before = audible(&both);
-    let mut parted = Session::clone(doc(&mut w));
-    parted.tracks[0] = both;
-    parted.separate_beats(
-        &BTreeSet::from([0]),
-        &[(10_000, None), (25_000, None)].into(),
-    )?;
-    assert!(parted.tracks[0].clips.len() > 3);
-    assert_eq!(audible(&parted.tracks[0]), before);
-    assert!(before.iter().any(|s| s.1 == tape("b.wav")));
+    for name in ["b.wav", "a.wav"] {
+        let mut both = one.clone();
+        both.clips = vec![of("a.wav", 0, 30_000), of(name, 20_000, 20_000)];
+        let before = audible(&both);
+        let mut parted = Session::clone(doc(&mut w));
+        parted.tracks[0] = both;
+        parted.separate_beats(
+            &BTreeSet::from([0]),
+            &[(10_000, None), (25_000, None)].into(),
+        )?;
+        assert!(parted.tracks[0].clips.len() > 3);
+        assert_eq!(audible(&parted.tracks[0]), before);
+        // In any order of the clips.
+        parted.tracks[0].clips.reverse();
+        assert_eq!(audible(&parted.tracks[0]), before);
+        assert!(before.len() == 2 && before.iter().any(|s| s.1 == tape(name)));
+    }
     Ok(())
 }
 #[test]
