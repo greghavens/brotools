@@ -33,7 +33,7 @@ impl Watch {
             false => Ok(()),
         }
     }
-    fn hash(&self, path: &Path) -> Result<String> {
+    pub(super) fn hash(&self, path: &Path) -> Result<String> {
         let made = assets::transfer(path, Listening(self));
         self.go_on()?;
         made
@@ -688,19 +688,20 @@ pub(super) fn base(name: &str) -> Result<&str> {
     }
     Ok(base)
 }
-/// Put finished files in their places, all of them or none.
+/// Put finished files in their places, all of them or none. Each one tells
+/// whether the next is the right side of the same sound.
 pub(super) fn publish_all(
-    ready: Vec<(tempfile::NamedTempFile, PathBuf)>,
+    ready: Vec<(tempfile::NamedTempFile, PathBuf, bool)>,
     watch: &Watch,
 ) -> Result<Vec<NewFile>> {
     let mut files = Vec::new();
-    for (file, path) in ready {
+    for (file, path, halved) in ready {
         let made = watch.go_on().and_then(|()| {
             let made = NewFile::publish(file, path.clone());
             Ok(made.map_err(|e| format!("{}: {}", path.display(), e.error))?)
         });
         match made {
-            Ok(made) => files.push(made),
+            Ok(made) => files.push(NewFile { halved, ..made }),
             Err(e) => return Err(discard(&files, e)),
         }
     }
@@ -725,6 +726,8 @@ pub(super) fn safe(name: &str) -> String {
 pub struct NewFile {
     path: PathBuf,
     id: Option<Arc<Id>>,
+    /// The next file made with it is the right side of the same sound.
+    pub(super) halved: bool,
 }
 /// Kept open, so that no other file can get the same identity.
 #[derive(Debug)]
@@ -774,7 +777,11 @@ impl NewFile {
     ) -> std::result::Result<Self, tempfile::PersistError> {
         let file = file.persist_noclobber(&path)?;
         let id = Id::of(file).ok().map(Arc::new);
-        Ok(Self { path, id })
+        Ok(Self {
+            path,
+            id,
+            halved: false,
+        })
     }
     /// Why it is still there, if it is.
     fn remove(&self) -> Option<String> {
@@ -788,7 +795,7 @@ impl NewFile {
             false => Some(format!("{shown} was changed meanwhile and stays")),
         }
     }
-    fn ours(&self, path: &Path) -> bool {
+    pub(super) fn ours(&self, path: &Path) -> bool {
         let id = self.id.as_ref();
         id.is_some_and(|id| id.is(path).unwrap_or(false))
     }
