@@ -2,6 +2,7 @@
 use super::super::Before;
 use super::index::{Song, tables_with};
 use super::remove::delete;
+use super::seen::{SURFACE, bare};
 use super::*;
 use brotools_engine::Track;
 use std::collections::BTreeSet;
@@ -45,8 +46,8 @@ pub(super) fn group_of(name: &str, tracks: &[u16], master: u16) -> Vec<u8> {
     block(0x202a, 1, &body)
 }
 /// One block for each track, each with another size and value.
-fn each(kind: u16, count: usize, seed: u8) -> Vec<u8> {
-    let row = |n: usize| block(kind, 1, &vec![seed + n as u8; 4 + n]);
+pub(super) fn each(kind: u16, count: usize, seed: u8) -> Vec<u8> {
+    let row = |n: usize| block(kind, 1, &vec![seed.wrapping_add(n as u8); 4 + n]);
     (0..count).map(row).collect::<Vec<_>>().concat()
 }
 /// Rows of a window layout, which start with a number for each track.
@@ -79,21 +80,11 @@ pub(super) fn bused() -> Vec<Vec<u8>> {
 }
 fn tables_of(mixer: Vec<Vec<u8>>, folders: &[Vec<u8>]) -> Vec<Vec<u8>> {
     let mut blocks = tables_with(mixer);
-    let count = ORDER.len();
     let groups = [group("All", &[0, 1, 2, 3, 4, 5]), group("Two", &[1, 4])];
     blocks.push(table(&groups));
     blocks.push(layout_with(&[3, 0, 5, 1, 4, 2]));
     let list = [&(folders.len() as u32).to_le_bytes()[..], &folders.concat()].concat();
     blocks.push(block(0x210c, 1, &list));
-    let markers = blocks.iter_mut().find(|b| b[7..9] == [0x30, 0x20]).unwrap();
-    let mut rows = Vec::new();
-    for (n, span) in (1..).zip(check::blocks(markers, (9, markers.len()))) {
-        let own = &markers[span.1.0..span.1.1];
-        let number = (count as u32).to_le_bytes();
-        let row = [own, &number, &each(0x2506, count, 9 * n)].concat();
-        rows.push(block(0x2077, 14, &row));
-    }
-    *markers = super::list(0x2030, &rows);
     blocks
 }
 /// The same, but every track is all of a group, so none of them can go.
@@ -248,6 +239,81 @@ fn a_held_row_is_no_reason_if_a_folder_is_one() {
     }
 }
 
+/// Changes the first marker, at its number of tracks, and leaves only that.
+fn in_a_marker(b: &mut Vec<u8>, change: fn(&mut Vec<u8>, usize)) {
+    let (_, (a, z)) = check::blocks(b, (9, b.len()))[0];
+    let mut row = b[a..z].to_vec();
+    let name = u32::from_le_bytes(row[6..10].try_into().unwrap()) as usize;
+    change(&mut row, 10 + name + 66);
+    *b = super::list(0x2030, &[block(0x2077, 14, &row)]);
+}
+/// Where the blocks for the tracks start in a marker.
+fn rows_in(row: &[u8]) -> Vec<usize> {
+    let own = |n: &usize| row[*n] == 0x5a && row[n + 7..n + 9] == [0x06, 0x25];
+    (0..row.len() - 9).filter(own).collect()
+}
+/// The bytes that each marker has for the tracks, with both of their numbers.
+fn in_markers(raw: &[u8], copies: usize) -> Vec<(u8, Vec<u8>, u8)> {
+    let raw = super::super::container::unmask(raw);
+    let mut out = Vec::new();
+    for name in ["Intro", "Verse", "Hook", "Layout"] {
+        let all = raw.windows(name.len()).enumerate().rev();
+        let all = all.filter(|w| w.1 == name.as_bytes()).take(copies);
+        let all = all.map(|(at, _)| {
+            let at = at + name.len() + 66;
+            let count = usize::from(raw[at]);
+            let own = raw[at + 4..at + 4 + count].to_vec();
+            (raw[at], own, raw[at + 4 + count + 51])
+        });
+        let all = all.collect::<Vec<_>>();
+        assert_eq!(all, vec![all[0].clone(); copies], "{name}");
+        out.push(all[0].clone());
+    }
+    out
+}
+#[test]
+fn markers_have_a_byte_that_goes_with_each_track() {
+    let mut blocks = tables(&[]);
+    markers_go_along(&blocks, 1);
+    // Some sessions have them all once more.
+    let own = blocks.iter().find(|b| b[7..9] == [0x30, 0x20]);
+    let again = block(0x271a, 1, own.unwrap());
+    blocks.push(again);
+    markers_go_along(&blocks, 2);
+}
+fn markers_go_along(blocks: &[Vec<u8>], copies: usize) {
+    let (song, raw) = song(blocks);
+    let (first, original) = song.open();
+    let start = |seed: u8| (0..6).map(move |n| seed + n);
+    let all = |f: &dyn Fn(Vec<u8>) -> Vec<u8>| {
+        let rows = [40, 80, 120, 160].map(|seed| f(start(seed).collect()));
+        rows.map(|r| (r.len() as u8, r.clone(), r.len() as u8))
+            .to_vec()
+    };
+    assert_eq!(in_markers(&raw, copies), all(&|r| r));
+    let mut now = first.clone();
+    put(
+        &mut now,
+        &["Master Fader", "Keys", "Room", "Wide", "Mono", "Hall"],
+    );
+    let out = original.rewrite(&now).unwrap();
+    assert_eq!(out.missing, Vec::<String>::new());
+    let turned = |mut r: Vec<u8>| {
+        r.reverse();
+        r
+    };
+    assert_eq!(in_markers(&out.bytes, copies), all(&turned));
+    let mut now = first.clone();
+    now.tracks.retain(|t| t.name != "Room");
+    let out = original.rewrite(&now).unwrap();
+    assert_eq!(out.missing, Vec::<String>::new());
+    let place = ORDER.iter().position(|t| t.0 == "Room").unwrap();
+    let less = |mut r: Vec<u8>| {
+        r.remove(place);
+        r
+    };
+    assert_eq!(in_markers(&out.bytes, copies), all(&less));
+}
 /// Leaves one marker, with less rows than there are tracks.
 fn fewer_in_a_marker(b: &mut Vec<u8>) {
     let kids = check::blocks(b, (9, b.len()));
@@ -258,8 +324,18 @@ fn fewer_in_a_marker(b: &mut Vec<u8>) {
 }
 /// Something the lists of tracks never had, and the table that has it.
 type Edit = (&'static str, u16, fn(&mut Vec<u8>));
-pub(super) fn odd_layouts() -> [Edit; 16] {
+pub(super) fn odd_layouts() -> [Edit; 25] {
     [
+        ("other blocks for the tracks of a marker", 0x2030, |b| {
+            in_a_marker(b, |row, _| {
+                for at in rows_in(row) {
+                    row[at + 7] = 7;
+                }
+            });
+        }),
+        ("a byte between the rows of a marker", 0x2030, |b| {
+            in_a_marker(b, |row, _| row.insert(rows_in(row)[1], 0));
+        }),
         ("number of a track", 0x2519, |b| *b.last_mut().unwrap() = 1),
         ("list of all tracks", 0x2107, |b| {
             *b = block(0x2107, 1, &[0; 12]);
@@ -268,6 +344,33 @@ pub(super) fn odd_layouts() -> [Edit; 16] {
             *b = layout_with(&[3, 0, 1, 4, 2]);
         }),
         ("fewer in a marker", 0x2030, fewer_in_a_marker),
+        ("first number of a marker", 0x2030, |b| {
+            in_a_marker(b, |row, at| row[at] = 5);
+        }),
+        ("second number of a marker", 0x2030, |b| {
+            in_a_marker(b, |row, at| row[at + 4 + 6 + 51] = 5);
+        }),
+        ("a layout of windows that is not there", 0x2030, |b| {
+            in_a_marker(b, |row, _| {
+                let at = row.len() - 47;
+                row[at] = 3;
+            });
+        }),
+        ("no fixed bytes in a marker", 0x2030, |b| {
+            in_a_marker(b, |row, _| {
+                let at = row.len() - 26;
+                row[at] = 0;
+            });
+        }),
+        ("a byte more behind a marker", 0x2030, |b| {
+            in_a_marker(b, |row, _| row.push(0xff));
+        }),
+        ("a block more in a marker", 0x2030, |b| {
+            in_a_marker(b, |row, _| row.extend(block(0x4826, 1, &[0; 7])));
+        }),
+        ("a byte more in a marker", 0x2030, |b| {
+            in_a_marker(b, |row, at| row.insert(at + 4 + 6, 0));
+        }),
         ("group without a track", 0x202b, |b| {
             *b = table(&[group("Odd", &[0, 6])]);
         }),
@@ -395,6 +498,8 @@ fn tracks_with_one_identifier_stay() {
 
 pub(super) const PORTS: &str = "Tracks that a list of MIDI inputs or outputs names cannot be \
                                 removed yet in a Pro Tools file";
+pub(super) const PATHS: &str = "Tracks that own paths of the session cannot be removed yet in \
+                                a Pro Tools file";
 pub(super) const MASTER: &str = "Tracks cannot be moved or removed in this Pro Tools file, because \
                                  its VCA master does not match its groups";
 /// A row with a MIDI input or output, as real sessions have it.
@@ -846,7 +951,7 @@ fn settings_that_look_like_a_list_of_tracks_are_left_alone() {
     let mut blocks = tables(&[]);
     into_strips(&mut blocks, |n| {
         let rows = [&6u32.to_le_bytes()[..], &each(0x2589, 6, 20 * n)].concat();
-        block(0x1038, 1, &[layout(&rows), marks(90 + n)].concat())
+        super::seen::settings(&[layout(&rows), marks(90 + n)].concat())
     });
     let (song, raw) = song(&blocks);
     let (mut now, original) = song.open();
@@ -915,6 +1020,14 @@ pub(super) fn has_master(raw: &[u8]) -> bool {
 /// Turns the tracks of a real session around, with folders as they are.
 pub(super) fn survives_saving(song: &Path, audio: &Path, raw: &[u8]) {
     let project = song.with_extension("brotools");
+    if check::order::tracks(raw).surface {
+        let now = turned(song, audio, raw, true, None);
+        let (bytes, lost) = saved(raw, audio, &project, &now);
+        assert_eq!(lost, ["Track order", SURFACE]);
+        assert!(bytes == raw);
+        println!("control surface: no track moved, the next without its layout");
+        return survives_saving(song, audio, &bare(raw));
+    }
     let last = check::order::tracks(raw).held.last().copied();
     for calm in [false, true] {
         let now = turned(song, audio, raw, calm, last);
