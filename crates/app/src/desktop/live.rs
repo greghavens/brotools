@@ -763,7 +763,7 @@ impl Studio {
         }
     }
     /// Whether this begins a take when nothing runs, or changes how one would.
-    fn records(&self, a: &Action) -> bool {
+    pub(super) fn records(&self, a: &Action) -> bool {
         let idle = self.playback.is_none() || self.paused;
         match a {
             Action::Record | Action::Wait => true,
