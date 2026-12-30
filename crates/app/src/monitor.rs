@@ -7,6 +7,8 @@ pub(crate) struct Transition {
     remaining: usize,
 }
 
+/// Far beyond anything that is mixed, but a fade from it still ends smoothly.
+const MOST: f32 = 16.;
 impl Transition {
     pub fn restart(&mut self, rate: u32) {
         self.origin = self.last;
@@ -32,7 +34,15 @@ impl Transition {
             }
         }
         if let Some(last) = frames.last() {
-            self.last = last.map(|x| if x.is_finite() { x.clamp(-1., 1.) } else { 0. });
+            // Not at full scale: only what the device gets in the end is held there,
+            // and that can be less once sides or outputs come together.
+            self.last = last.map(|x| {
+                if x.is_finite() {
+                    x.clamp(-MOST, MOST)
+                } else {
+                    0.
+                }
+            });
         }
     }
 }
@@ -59,6 +69,24 @@ impl Beside {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sides_beyond_full_scale_fade_from_where_they_were() {
+        let mut f = Transition::default();
+        // A device with one channel for both hears a level of 0.5.
+        f.apply(&mut [[1.5, -0.5]]);
+        f.restart(48000);
+        let mut silence = [[0.; 2]; 240];
+        f.apply(&mut silence);
+        let heard = silence.map(|x| (x[0] + x[1]) / 2.);
+        assert!((heard[0] - 0.5).abs() < 0.01);
+        assert!(heard.windows(2).all(|w| (w[1] - w[0]).abs() < 0.01));
+        assert_eq!(heard[239], 0.);
+        f.apply(&mut [[f32::INFINITY, f32::NAN]]);
+        f.restart(48000);
+        let mut silence = [[0.; 2]; 240];
+        f.apply(&mut silence);
+        assert_eq!(silence, [[0.; 2]; 240]);
+    }
     #[test]
     fn crossfade_preserves_progress_through_repeated_commands() {
         let mut f = Transition::default();
