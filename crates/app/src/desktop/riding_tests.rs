@@ -2330,6 +2330,28 @@ fn a_first_move_just_before_an_edit_leaves_all_before_it_alone() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_jump_to_the_end_before_anything_plays_writes_nothing() -> Result<()> {
+    for how in [WRITE, LATCH, TOUCH] {
+        let mut room = Room::new()?;
+        room.studio.doc.as_mut().unwrap().tracks[0].gain_points =
+            points(&[(0, 0.2, false), (47_000, 1., false)]);
+        mode(&mut room, 0, how);
+        let before = doc(&room).tracks[0].clone();
+        room.play()?;
+        let end = room.studio.end;
+        room.studio.run(Action::Seek(end))?;
+        if how != WRITE {
+            pull(&mut room, 0, 0.5);
+        }
+        room.step(8);
+        room.studio.run(Action::Stop)?;
+        let track = &doc(&room).tracks[0];
+        assert_eq!(track.gain_points, before.gain_points, "{how:?}");
+        assert_eq!(track.props.automation.mode, how);
+    }
+    Ok(())
+}
+#[test]
 fn a_level_that_waits_through_an_edit_of_the_curve_is_written() -> Result<()> {
     let mut room = Room::new()?;
     room.studio.doc.as_mut().unwrap().tracks[0].gain_points =
