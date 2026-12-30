@@ -152,6 +152,38 @@ fn a_reverb_that_grows_rings_out_in_files_too() -> Result<()> {
 }
 
 #[test]
+fn nothing_moves_behind_the_end() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    // Behind the end it would ring on for a minute, or be silent at once.
+    let way = [(0, 1.), (LONG as u64, 1.), (LONG as u64 + 4_000, 60.)];
+    let mute = [(0, 0.), (LONG as u64 + 9_000, 1.)];
+    let all = vec![
+        moved("verb", "decay", &way, false),
+        moved("trim", "mute", &mute, true),
+    ];
+    let (path, doc) = steady(dir.path(), all)?;
+    let mut still = doc.clone();
+    still.tracks[0].inserts = still.tracks[0]
+        .inserts
+        .iter()
+        .map(|i| i.at(LONG as u64))
+        .collect();
+    let mut made = vec![];
+    for (doc, name) in [(&doc, "own.wav"), (&still, "still.wav")] {
+        let out = dir.path().join(name);
+        doc.prepare(&path)?.bounce(&out)?;
+        made.push((
+            samples(&out)?,
+            play(doc, &path, 0, LONG + 3 * RATE as usize, 512)?,
+        ));
+    }
+    assert_eq!(made[0].0.len(), made[1].0.len());
+    assert!(made[0].1 == made[1].1);
+    assert!(made[0].1[LONG + 12_000..].iter().any(|x| x[0].abs() > 1e-4));
+    Ok(())
+}
+
+#[test]
 fn a_switch_jumps_and_has_nothing_in_between() -> Result<()> {
     let dir = tempfile::tempdir()?;
     // Drawn as a slope, it still turns in one go.
