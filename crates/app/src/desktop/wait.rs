@@ -14,7 +14,11 @@ struct Asked {
     mode: live::Mode,
     /// What was played before belongs to something else.
     since: Instant,
+    /// Only what was played from here on can begin it. A dialog moves this on.
+    from: Instant,
 }
+/// How long after a wait something can still arrive that was played in it.
+const LATE: Duration = Duration::from_secs(1);
 #[derive(Default)]
 pub(super) struct Wait {
     pub on: bool,
@@ -23,6 +27,17 @@ pub(super) struct Wait {
     pub first: Option<Instant>,
     /// Count Off has just turned it off.
     displaced: bool,
+    /// Whether a dialog was open as this frame began.
+    held: bool,
+    /// From when to when others have lasted.
+    past: Vec<(Instant, Instant)>,
+}
+impl Wait {
+    fn end(&mut self) -> Option<Asked> {
+        let asked = self.asked.take()?;
+        self.past.push((asked.since, Instant::now()));
+        Some(asked)
+    }
 }
 /// Letting go belongs to something that was struck before.
 fn begins(message: &Message) -> bool {
@@ -37,9 +52,49 @@ fn begins(message: &Message) -> bool {
         _ => true,
     }
 }
-/// When the first of these was played that begins a recording.
-pub(super) fn first(played: &[Message]) -> Option<Instant> {
-    played.iter().filter(|m| begins(m)).map(|m| m.at).min()
+/// When the first of these was played, from then on, that begins a recording.
+pub(super) fn first(played: &[Message], from: Instant) -> Option<Instant> {
+    let begin = played.iter().filter(|m| begins(m)).map(|m| m.at);
+    begin.filter(|at| *at >= from).min()
+}
+/// Leaves out the keys that were still down when a wait began, with all that
+/// was struck together with them. Nothing but the wait hears them go up.
+fn settled(mut played: Vec<Message>, begun: &[Instant]) -> Vec<Message> {
+    played.sort_by_key(|m| m.at);
+    let (mut kept, mut down, mut whole) = (vec![], vec![], 0);
+    let mut begun = begun.iter().peekable();
+    let mut played = played.into_iter().peekable();
+    loop {
+        let next = played.peek().map(|m| m.at);
+        if begun.next_if(|b| next.is_none_or(|at| **b <= at)).is_some() {
+            if !down.is_empty() {
+                kept.truncate(whole);
+                down.clear();
+            }
+            continue;
+        }
+        let Some(m) = played.next() else {
+            return kept;
+        };
+        if let [status, key, value] = *m.bytes() {
+            let own = (status & 15, key);
+            match status >> 4 {
+                9 if value > 0 => {
+                    if down.is_empty() {
+                        whole = kept.len();
+                    }
+                    down.push(own);
+                }
+                8 | 9 => {
+                    if let Some(at) = down.iter().position(|k| *k == own) {
+                        down.swap_remove(at);
+                    }
+                }
+                _ => {}
+            }
+        }
+        kept.push(m);
+    }
 }
 
 impl Studio {
@@ -82,7 +137,7 @@ impl Studio {
     }
     /// Record, pressed again, does not take up a wait that was given up.
     pub(super) fn drop_wait(&mut self) {
-        if self.tape.wait.asked.take().is_some() && self.transport_status == TOLD {
+        if self.tape.wait.end().is_some() && self.transport_status == TOLD {
             self.transport_status = "Stopped".into();
         }
     }
@@ -99,10 +154,13 @@ impl Studio {
         self.end_playback("Stopped");
         // It will not hear them go up.
         self.editing.steps.let_go();
+        self.tape.wait.end();
+        let since = Instant::now();
         self.tape.wait.asked = Some(Asked {
             at_once,
             mode: self.tape.mode,
-            since: Instant::now(),
+            since,
+            from: since,
         });
         self.tape.ready = true;
         self.transport_status = TOLD.into();
@@ -122,24 +180,46 @@ impl Studio {
         self.tape.wait.asked
     }
     /// What was played since the last frame, for the wait and for the rest.
-    pub(super) fn part_played(&mut self, played: Vec<Message>) -> [Vec<Message>; 2] {
-        match self.check_wait() {
-            Some(asked) => played.into_iter().partition(|m| m.at >= asked.since).into(),
-            None => [vec![], played],
+    /// What was played in a wait that is over is for neither.
+    pub(super) fn part_played(&mut self, mut played: Vec<Message>) -> [Vec<Message>; 2] {
+        let asked = self.check_wait();
+        self.tape.wait.held = self.asked() || self.asks_elsewhere();
+        let past = &mut self.tape.wait.past;
+        past.retain(|(_, end)| end.elapsed() < LATE);
+        played.retain(|m| !past.iter().any(|(a, b)| (*a..=*b).contains(&m.at)));
+        let begun = past.iter().map(|p| p.0).chain(asked.map(|a| a.since));
+        let begun = begun.collect::<Vec<_>>();
+        let (first, rest) = match asked {
+            Some(asked) => played.into_iter().partition(|m| m.at >= asked.since),
+            None => (vec![], played),
+        };
+        if begun.is_empty() {
+            return [first, rest];
         }
+        [first, settled(rest, &begun)]
     }
     /// Comes last in a frame, so that a Stop in it still counts. Returns
     /// whether a recording has begun.
     pub(super) fn follow_wait(&mut self, played: &[Message]) -> bool {
+        let picked = picker::shown();
+        let held = std::mem::take(&mut self.tape.wait.held) || picked;
+        let held = held || self.asked() || self.asks_elsewhere();
         let Some(asked) = self.check_wait() else {
             return false;
         };
-        // The wait may be another one than at the beginning of the frame.
-        let first = first(played).filter(|at| *at >= asked.since);
-        if first.is_none() || self.asked() || self.asks_elsewhere() {
+        if held {
+            // Even if it has just closed, this was played while it was open.
+            if let Some(asked) = &mut self.tape.wait.asked {
+                asked.from = Instant::now();
+            }
             return false;
         }
-        self.tape.wait.asked = None;
+        // The wait may be another one than at the beginning of the frame.
+        let first = first(played, asked.from);
+        if first.is_none() {
+            return false;
+        }
+        self.tape.wait.end();
         if let Err(e) = self.begin_recording(asked.at_once, first) {
             self.tape.ready = false;
             self.transport_status = "Stopped".into();
