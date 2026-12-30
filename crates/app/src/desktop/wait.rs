@@ -165,7 +165,7 @@ impl Studio {
         (began || system || open).then_some(open)
     }
     /// What the session itself knows to be open, also if it is not drawn yet.
-    fn blocked(&self) -> bool {
+    pub(super) fn blocked(&self) -> bool {
         self.asked() || self.editors.spot.is_some() || self.rack.asks() || self.setup.asks()
     }
     /// What was played since the last frame, for the wait and for the rest.
