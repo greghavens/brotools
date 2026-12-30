@@ -627,7 +627,7 @@ fn selected_points_are_nudged_and_clips_are_not() -> Result<()> {
     assert_eq!(doc(&w).tracks[0].clips, clips);
     assert!(w.studio.status.ends_with("later"), "{}", w.studio.status);
     // Never over the next one.
-    w.studio.nudge.set(nudge::Value::Samples(30_000));
+    w.studio.nudge.set(nudge::Value::Samples(15_000));
     let before = doc(&w).clone();
     key(&mut w, true);
     assert_eq!((doc(&w), w.studio.history.done()), (&before, 2));
@@ -790,13 +790,13 @@ fn commands_for_clips_are_refused_in_a_lane() -> Result<()> {
     w.studio.run(Action::Copy(false))?;
     let (a, b) = (at(&w, 0.3, 0.1), at(&w, 0.6, 0.1));
     drag(&mut w, a, b, Modifiers::NONE);
-    let (lane, span) = (w.studio.auto_lanes.chosen, w.studio.span.clone());
+    let span = w.studio.span.clone();
     assert!(w.studio.chosen_lane().is_some());
     let (before, steps) = (doc(&w).clone(), w.studio.history.done());
     let stays = |w: &Window, what: &str| {
         assert_eq!(doc(w), &before, "{what}");
         assert_eq!(w.studio.history.done(), steps, "{what}");
-        assert_eq!((w.studio.auto_lanes.chosen, &w.studio.span), (lane, &span));
+        assert_eq!(w.studio.span, span);
         assert!(
             w.studio.status.contains(CLIPS),
             "{what}: {}",
@@ -878,7 +878,7 @@ fn a_command_on_another_track_lets_go_of_the_lane() -> Result<()> {
     // More than the track of the lane, so this is about clips.
     assert!(w.studio.chosen_lane().is_none());
     w.studio.run(Action::Duplicate)?;
-    assert_eq!(w.studio.auto_lanes.chosen, None);
+    assert!(!w.studio.in_lane());
     Ok(())
 }
 #[test]
@@ -888,7 +888,7 @@ fn an_earlier_selection_comes_back_with_its_lane() -> Result<()> {
     let (a, b) = (at(&w, 0.45, 0.1), at(&w, 0.55, 0.1));
     drag(&mut w, a, b, Modifiers::NONE);
     w.frame(vec![]);
-    let (own, range) = (w.studio.auto_lanes.chosen, w.studio.span.clone());
+    let own = w.studio.span.clone();
     let row = |w: &Window, second| {
         let there = at(w, second, 0.5);
         pos2(there.x, lane().top() - MEDIUM / 4.)
@@ -896,11 +896,188 @@ fn an_earlier_selection_comes_back_with_its_lane() -> Result<()> {
     let (a, b) = (row(&w, 0.1), row(&w, 0.8));
     drag(&mut w, a, b, Modifiers::NONE);
     w.frame(vec![]);
-    assert_eq!(w.studio.auto_lanes.chosen, None);
+    assert!(!w.studio.in_lane());
     w.studio.reselect(edits::Select::Restore)?;
     w.frame(vec![]);
-    assert_eq!((w.studio.auto_lanes.chosen, &w.studio.span), (own, &range));
+    assert_eq!(w.studio.span, own);
     w.studio.reselect(edits::Select::Restore)?;
-    assert_eq!(w.studio.auto_lanes.chosen, None);
+    assert!(!w.studio.in_lane());
+    Ok(())
+}
+
+/// The same part of the first track, in its lane or on the track itself.
+fn choice(w: &Window, lane: bool) -> tools::Span {
+    let own = w.studio.auto_lanes.id(0, What::Volume);
+    let own = own.filter(|_| lane);
+    assert_eq!(own.is_some(), lane);
+    tools::Span::over(0..=0, &(12_000..36_000)).in_lane(own)
+}
+#[test]
+fn undo_and_redo_bring_a_selection_back_with_its_lane() -> Result<()> {
+    for lane in [true, false] {
+        let mut w = window(Tool::Select)?;
+        curve(&mut w, 0, &[(24_000, 0.5)]);
+        // A step that changes clips, made with one of the two selected.
+        w.studio.mark(choice(&w, lane))?;
+        w.frame(vec![]);
+        w.studio
+            .run(Action::Edge(0, 0, tools::Zone::TrimStart, 1_000))?;
+        w.studio.span = Some(choice(&w, lane));
+        w.frame(vec![]);
+        for back in [false, true] {
+            // The other one is selected when it is undone or done again.
+            w.studio.mark(choice(&w, !lane))?;
+            w.frame(vec![]);
+            w.studio.run(Action::Undo(back))?;
+            assert_eq!(w.studio.span, Some(choice(&w, lane)), "{lane} {back}");
+            assert_eq!(w.studio.in_lane(), lane);
+        }
+        // A closed lane does not leave its range to the clips.
+        w.studio.mark(choice(&w, !lane))?;
+        w.studio.do_lanes(0, auto_lanes::Do::Hide);
+        w.frame(vec![]);
+        w.studio.run(Action::Undo(false))?;
+        assert_eq!(w.studio.span.is_none(), lane);
+    }
+    Ok(())
+}
+#[test]
+fn a_selection_that_cannot_come_back_leaves_the_lane_alone() -> Result<()> {
+    let mut w = window(Tool::Select)?;
+    w.studio.selection = Some((0, 0));
+    w.frame(vec![]);
+    w.studio.selection = None;
+    w.studio.mark(choice(&w, true))?;
+    w.frame(vec![]);
+    w.studio.editing.lose();
+    let own = w.studio.span.clone();
+    assert!(w.studio.reselect(edits::Select::Restore).is_err());
+    assert_eq!(w.studio.span, own);
+    let before = doc(&w).clone();
+    w.studio.action(Action::ClearRange);
+    assert_eq!(doc(&w), &before);
+    // Nor does the range of a closed lane come back as one of clips.
+    w.studio.mark(tools::Span::over(1..=1, &(0..9_000)))?;
+    w.frame(vec![]);
+    w.studio.do_lanes(0, auto_lanes::Do::Hide);
+    let own = w.studio.span.clone();
+    assert!(w.studio.reselect(edits::Select::Restore).is_err());
+    assert_eq!(w.studio.span, own);
+    Ok(())
+}
+#[test]
+fn the_same_time_in_a_lane_and_on_its_track_are_two_selections() -> Result<()> {
+    let mut w = window(Tool::Select)?;
+    for lane in [true, false] {
+        w.studio.mark(choice(&w, lane))?;
+        w.frame(vec![]);
+    }
+    for lane in [true, false] {
+        w.studio.reselect(edits::Select::Restore)?;
+        w.frame(vec![]);
+        assert_eq!(w.studio.in_lane(), lane);
+    }
+    Ok(())
+}
+#[test]
+fn a_closed_lane_does_not_take_its_selection_back() -> Result<()> {
+    for close in [
+        auto_lanes::Do::Toggle,
+        auto_lanes::Do::Hide,
+        auto_lanes::Do::HideAll,
+    ] {
+        let mut w = window(Tool::Select)?;
+        w.studio.mark(choice(&w, true))?;
+        w.studio.do_lanes(0, close);
+        assert!(!w.studio.in_lane());
+        w.studio.do_lanes(0, auto_lanes::Do::Toggle);
+        w.frame(vec![]);
+        assert!(w.studio.auto_lanes.id(0, What::Volume).is_some());
+        assert!(!w.studio.in_lane());
+    }
+    let mut w = window(Tool::Select)?;
+    w.studio.mark(choice(&w, true))?;
+    let id = w.studio.auto_lanes.id(0, What::Volume).unwrap();
+    w.studio.do_lanes(0, auto_lanes::Do::Remove(id));
+    assert!(!w.studio.in_lane());
+    Ok(())
+}
+#[test]
+fn points_stay_in_the_session() -> Result<()> {
+    let mut w = window(Tool::Select)?;
+    let end = w.studio.end;
+    curve(&mut w, 0, &[(9_600, 1.), (end - 100, 0.5)]);
+    let id = w.studio.auto_lanes.id(0, What::Volume);
+    let last = tools::Span::over(0..=0, &(end - 2_000..end)).in_lane(id);
+    w.studio.mark(last.clone())?;
+    let before = doc(&w).clone();
+    let by = nudge::Value::Samples(1_000);
+    assert!(w.studio.nudge_points(true, by).is_err());
+    assert_eq!((doc(&w), &w.studio.span), (&before, &Some(last)));
+    assert!(w.studio.nudge_points(false, by)?);
+    // Back to the very end is still in it.
+    assert!(w.studio.nudge_points(true, by)?);
+    Ok(())
+}
+#[test]
+fn only_the_notes_of_a_midi_editor_are_meant_beside_a_lane() -> Result<()> {
+    use midi_ops::Change;
+    let mut w = window(Tool::Select)?;
+    w.studio.mark(choice(&w, true))?;
+    let how = |starts, audio| {
+        midi_ops::Settings::only(starts, audio, brotools_engine::midi::Grid::Samples(10_000))
+    };
+    let means = |change: Change| {
+        let (own, sound, _) = change.both().unwrap();
+        sound && !own
+    };
+    assert!(means(how(false, true)) && !means(how(true, true)) && !means(how(true, false)));
+    // With a MIDI Editor used last.
+    let track = w.studio.doc.as_ref().unwrap().tracks.len();
+    let mut next = doc(&w).clone();
+    let event = |tick, status: u8, data: &[u8]| brotools_engine::midi::Event {
+        tick,
+        status,
+        meta: (status == 0xff).then_some(0x2f),
+        data: data.to_vec(),
+        was: None,
+    };
+    let mut keys = brotools_engine::Track::auxiliary("Keys".into());
+    keys.routing.auxiliary = false;
+    keys.midi = Some(brotools_engine::midi::MidiTrack {
+        patch: Default::default(),
+        format: 1,
+        ppq: 480,
+        events: vec![
+            event(100, 0x90, &[60, 64]),
+            event(300, 0x80, &[60, 0]),
+            event(960, 0xff, &[]),
+        ]
+        .into(),
+    });
+    next.tracks.push(keys);
+    let (path, pool) = (w.studio.path.clone(), w.studio.pool.clone());
+    w.studio.refresh(next, path, pool)?;
+    w.studio.mark(choice(&w, true))?;
+    w.studio.open_midi_editor(track);
+    let mut ed = w.studio.editors.open.pop().unwrap();
+    ed.hand.time(Some(0..48_000));
+    w.studio.note_turn(&mut ed);
+    w.studio.editors.open.push(ed);
+    assert!(matches!(
+        w.studio.chosen_notes(),
+        Some((midi_editor::Source::Window(_), _))
+    ));
+    assert!(w.studio.in_lane());
+    let before = doc(&w).clone();
+    w.studio
+        .action(edits::Command::Notes(how(false, true)).into());
+    assert!(w.studio.status.contains(CLIPS), "{}", w.studio.status);
+    assert_eq!(doc(&w), &before);
+    w.studio
+        .action(edits::Command::Notes(how(true, false)).into());
+    assert!(!w.studio.status.contains("Error"), "{}", w.studio.status);
+    assert_eq!(doc(&w).tracks[..track], before.tracks[..track]);
+    assert_ne!(doc(&w), &before);
     Ok(())
 }
