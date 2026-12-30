@@ -1,7 +1,6 @@
 //! Clips, fades, notes and markers.
 use super::{
     Counts, auxiliary, list,
-    mixer::curve,
     source::{Clip, MUSICAL, ORIGIN, QUARTER, Source},
     total, whole,
 };
@@ -12,8 +11,21 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// No clip can be placed behind this one, and all up to it are exact as `f64`.
-const LAST: u64 = 1 << 53;
+/// The gain a line has at a place in the recording. Places are compared as whole
+/// numbers, as large ones are not exact as `f64`.
+fn drawn(line: &[Value], at: u64) -> f64 {
+    let frame = |p: &Value| p["frame"].as_u64().unwrap();
+    let gain = |p: &Value| p["gain"].as_f64().unwrap();
+    let next = line.partition_point(|p| frame(p) <= at);
+    match (next.checked_sub(1).map(|n| &line[n]), line.get(next)) {
+        (Some(a), Some(b)) if a["step"] != true => {
+            let part = (at - frame(a)) as f64 / (frame(b) - frame(a)) as f64;
+            gain(a) + (gain(b) - gain(a)) * part
+        }
+        (Some(p), _) | (None, Some(p)) => gain(p),
+        (None, None) => 1.,
+    }
+}
 /// The converted position may be either neighbour for an exact half only.
 fn rounds_to(at: f64, got: i64) -> bool {
     (at - got as f64).abs() <= 0.5 + 1e-6
@@ -132,13 +144,12 @@ pub fn audio(
                 let fresh = heard.insert((clip.gain.as_ptr(), native));
                 let points = if fresh { &clip.gain[..] } else { &[] };
                 *counts.entry("gain points").or_default() += points.len();
-                // Nothing is ahead of a recording, and no clip is behind the last place.
+                // Nothing is ahead of a recording.
                 let near = |p: &(u64, f64)| p.0.saturating_sub(1)..=p.0.saturating_add(1);
-                let points = points.iter().flat_map(near).filter(|at| *at <= LAST);
+                let points = points.iter().flat_map(near);
                 let way = (0..=64).map(|n| u64::try_from(first + (end - 1) * n / 64).unwrap());
                 for at in points.chain(way) {
-                    let drawn = curve(line, "gain", at as f64).unwrap_or(1.);
-                    let level = c["gain"].as_f64().unwrap() * drawn;
+                    let level = c["gain"].as_f64().unwrap() * drawn(line, at);
                     assert!(
                         (level / clip.level(at)).log10().abs() * 20. < 0.05,
                         "clip gain"
