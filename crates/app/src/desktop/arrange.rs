@@ -74,6 +74,11 @@ impl<T: Copy + PartialEq> Arrangement<T> {
         let all = self.all.iter().zip(&self.shown);
         all.into_iter().any(|(g, on)| *on && g.part == part)
     }
+    #[cfg(test)]
+    pub fn show(&mut self, part: T) {
+        let found = self.all.iter().position(|g| g.part == part);
+        self.shown[found.expect("there is such a group")] = true;
+    }
     /// An entry of the menu. True if it was changed.
     pub fn choice(&mut self, ui: &mut egui::Ui, part: T) -> bool {
         let found = self.all.iter().position(|g| g.part == part);

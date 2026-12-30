@@ -6,6 +6,9 @@ use multitrack::tests::{Rig, backing, signal, time};
 use stage::Stage;
 use std::{cell::RefCell, ops::Range, rc::Rc};
 
+#[path = "keylive_tests.rs"]
+mod keys;
+
 const RATE: u32 = 48000;
 /// Both callbacks.
 type Ends = (Option<Stage>, Option<Intake>);
@@ -438,7 +441,7 @@ fn a_disk_that_cannot_keep_up_is_told_with_tracks_and_length() -> Result<()> {
         desk.record()?;
         desk.step(20);
         let live = desk.studio.tape.live.as_ref().unwrap();
-        let shared = live.take.as_ref().unwrap().shared();
+        let shared = live.take.as_ref().unwrap().audio().shared();
         shared.hold(true);
         let since = Instant::now();
         while desk.studio.tape.live.is_some() {
@@ -604,7 +607,9 @@ fn takes_that_go_to_recovery_are_told_as_fully() -> Result<()> {
     (take.partial, take.cause, take.kept) = (true, "the playback device failed".into(), 24_000);
     take.notices = "1 device change(s)".into();
     let takes = takes.into_iter().map(|t| (t, Err("unreadable".into())));
-    let told = desk.studio.place_live((takes.collect(), vec![]), None);
+    let told = desk
+        .studio
+        .place_live((takes.collect(), vec![]), None, None);
     let wanted = format!(
         "Error · Recorded 0 tracks · {name} cut short, 00:00:00.500 kept: the playback device failed · 1 device change(s) · "
     );
@@ -638,7 +643,10 @@ fn finished(desk: &mut Desk) -> Vec<TrackTake> {
     desk.step(20);
     let mut live = desk.studio.tape.live.take().unwrap();
     live.stop();
-    let done = live.take.take().unwrap().finish();
+    let keylive::Reel::Audio(take) = live.take.take().unwrap() else {
+        panic!("a take without audio");
+    };
+    let done = take.finish();
     assert!(done.errors.is_empty());
     done.takes
 }
@@ -675,7 +683,7 @@ fn half_of_a_pair_clears_nothing_and_can_be_recovered() -> Result<()> {
         (take, made)
     });
     let written = (takes.collect(), vec![]);
-    let told = desk.studio.place_live(written, None);
+    let told = desk.studio.place_live(written, None, None);
     assert!(
         told.starts_with("Error · Recorded 1 track · ") && told.contains("unreadable"),
         "{told}"
@@ -1432,7 +1440,7 @@ fn an_output_lost_before_any_punch_is_told_without_the_writer() -> Result<()> {
         quick(&mut desk)?;
         desk.step(20);
         let live = desk.studio.tape.live.as_ref().unwrap();
-        live.take.as_ref().unwrap().shared().hold(slow);
+        live.take.as_ref().unwrap().audio().shared().hold(slow);
         desk.studio.ears.unplug_output();
         desk.wait();
         let status = &desk.studio.status;
@@ -2512,7 +2520,7 @@ fn a_take_that_ends_in_its_first_block_is_kept() -> Result<()> {
         let last = data.len() - 4;
         data[last..].fill(f32::NAN);
         let live = desk.studio.tape.live.as_ref().unwrap();
-        let shared = live.take.as_ref().unwrap().shared();
+        let shared = live.take.as_ref().unwrap().audio().shared();
         hold(&shared, true);
         let adds = thread::spawn(move || {
             intake.push(&data, now, late);

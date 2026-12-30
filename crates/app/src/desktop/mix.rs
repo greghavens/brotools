@@ -546,7 +546,7 @@ fn strip(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Strip) -> (Option<
         head(ui, y, "I / O");
         if sounds {
             let place = at(y + 14., 5., 17., slot);
-            let choice = arm::source(ui, place, track, look.arm.width);
+            let choice = arm::source(ui, place, look.doc, look.track, look.arm.width);
             ask = choice.map(Ask::Source).or(ask);
             ask = tracks::output(ui, at(y + 32., 5., 17., slot), track, look.buses).or(ask);
         }

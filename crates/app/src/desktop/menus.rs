@@ -177,7 +177,7 @@ impl Studio {
                     }
                     let pick = Some(midi_ops::Page::Pick);
                     item(ui, "Select/Split Notes…", "Alt+Y", pick);
-                    later(ui, &["Input Quantize…"]);
+                    item(ui, "Input Quantize…", "", Some(midi_ops::Page::Input));
                     item(ui, "Step Input…", "", Some(midi_ops::Page::Step));
                 });
                 later(ui, &["Beat Detective"]);

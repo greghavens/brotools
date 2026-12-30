@@ -13,10 +13,12 @@ struct Spots {
     swing: (Rect, Rect),
     now: Rect,
     page: Rect,
+    /// For what is recorded.
+    input: Rect,
 }
 /// Room for the group in the Edit window, and in a MIDI Editor.
 pub(super) const WIDE: f32 = 166.;
-pub(super) const LONG: f32 = 324.;
+pub(super) const LONG: f32 = 358.;
 
 impl Spots {
     fn edit(o: egui::Pos2) -> Self {
@@ -26,8 +28,9 @@ impl Spots {
             grid: at(13., 46., 14., 108.),
             strength: (at(32., 13., 14., 45.), at(32., 58., 14., 30.)),
             swing: (at(32., 92., 14., 34.), at(32., 126., 14., 30.)),
-            now: at(58., 8., 20., 74.),
-            page: at(58., 84., 20., 74.),
+            now: at(58., 8., 20., 48.),
+            page: at(58., 59., 20., 48.),
+            input: at(58., 110., 20., 48.),
         }
     }
     fn midi(o: egui::Pos2) -> Self {
@@ -39,8 +42,14 @@ impl Spots {
             swing: (at(13., 219., 14., 34.), at(13., 253., 14., 30.)),
             now: at(10., 5., 20., 31.),
             page: at(10., 288., 20., 31.),
+            input: at(10., 322., 20., 31.),
         }
     }
+}
+/// Where Input Quantize is in the group that begins at `o`.
+#[cfg(test)]
+pub(super) fn input_spots(o: egui::Pos2) -> [egui::Pos2; 2] {
+    [Spots::edit(o), Spots::midi(o)].map(|s| s.input.center())
 }
 /// A name that switches a value on and off. A new value also turns it on.
 /// Returns whether anything was changed.
@@ -150,6 +159,9 @@ impl Studio {
         let page = Key::new("Quantize Settings", help).lit(more, toolbar::BLUE);
         if button(ui, at.page, page, "quantize-settings") {
             self.operations(ui.ctx(), Some(Page::Quantize));
+        }
+        if self.input_quantize(ui, at.input) {
+            self.operations(ui.ctx(), Some(Page::Input));
         }
         if changed {
             // The other windows show the same.

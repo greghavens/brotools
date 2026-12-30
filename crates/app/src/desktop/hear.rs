@@ -434,7 +434,7 @@ impl Studio {
         sent
     }
     /// The output as now set up. One that is open already stays as it is.
-    fn open_out(&mut self, rate: u32) -> Result<&mut Out> {
+    pub(super) fn open_out(&mut self, rate: u32) -> Result<&mut Out> {
         let route = self.route(rate);
         let fits = |o: &(Route, Out)| o.0 == route && !o.1.failed();
         if !self.ears.out.as_ref().is_some_and(fits) {

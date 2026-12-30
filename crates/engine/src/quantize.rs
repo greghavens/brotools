@@ -218,6 +218,17 @@ fn silences(sheet: &Sheet) -> Vec<u64> {
 impl Session {
     /// Move notes to the lines of a grid. Returns where they are now.
     pub fn quantize_notes(&mut self, notes: &Notes, to: &Quantize, seed: u64) -> Result<Notes> {
+        Ok(self.quantize_counted(notes, to, seed)?.0)
+    }
+    /// Also tells how many notes stay as they were, although a line is near
+    /// enough: another note of the key is in the way, or nothing would be left
+    /// to hear.
+    pub(super) fn quantize_counted(
+        &mut self,
+        notes: &Notes,
+        to: &Quantize,
+        seed: u64,
+    ) -> Result<(Notes, usize)> {
         to.check()?;
         if !to.starts && !to.ends {
             return Err("choose note on or note off to quantize".into());
@@ -232,7 +243,8 @@ impl Session {
                 all.map(|(n, stop)| Ok(score.frame_at_tick(n.start)? < score.frame_at_tick(stop)?));
             all.collect()
         };
-        self.perform_on(notes, |_, _, sheet, all| {
+        let mut stay = 0;
+        let now = self.perform_on(notes, |_, _, sheet, all| {
             // The line, the place on the way to it and where chance puts that.
             let mut moved = |tick: u64| {
                 let line = ruler.aim_tick(tick, to)?;
@@ -245,6 +257,7 @@ impl Session {
             let before = heard(sheet)?;
             // Notes whose ends can give way to others.
             let mut free = BTreeSet::new();
+            let mut held = BTreeSet::new();
             for &n in all {
                 let note = &mut sheet.notes[n];
                 let long = note.stop - note.start;
@@ -256,6 +269,10 @@ impl Session {
                         ((start, start.checked_add(long).ok_or(far)?), true)
                     }
                     (None, Some((_, _, stop))) if to.keep && !to.starts => {
+                        // A note keeps its length and cannot begin ahead of all.
+                        if stop < long && note.start == 0 {
+                            held.insert(n);
+                        }
                         let stop = stop.max(long);
                         ((stop - long, stop), true)
                     }
@@ -274,7 +291,11 @@ impl Session {
                     // An end that is not meant to move does not make way.
                     (Some((_, _, start)), None) if start < note.stop => ((start, note.stop), false),
                     (None, Some((_, _, stop))) if stop > note.start => ((note.start, stop), true),
-                    _ => ((note.start, note.stop), false),
+                    (None, None) => ((note.start, note.stop), false),
+                    _ => {
+                        held.insert(n);
+                        ((note.start, note.stop), false)
+                    }
                 };
                 (note.start, note.stop) = new;
                 if gives {
@@ -336,18 +357,25 @@ impl Session {
                         back.extend(if tied.is_empty() { rest } else { tied });
                     }
                     if back.is_empty() {
-                        for (note, stop) in sheet.notes.iter_mut().zip(stops) {
+                        for (n, (note, stop)) in sheet.notes.iter_mut().zip(stops).enumerate() {
+                            // Nothing is left of its move.
+                            if note.stop != stop && (note.start, stop) == old[n] {
+                                held.insert(n);
+                            }
                             note.stop = stop;
                         }
+                        stay += held.len();
                         return Ok(());
                     }
                 }
+                held.extend(&back);
                 for n in back {
                     (sheet.notes[n].start, sheet.notes[n].stop) = old[n];
                     free.remove(&n);
                 }
             }
-        })
+        })?;
+        Ok((now, stay))
     }
     /// How far each clip goes to the lines of a grid, by its sync point if it
     /// has one.

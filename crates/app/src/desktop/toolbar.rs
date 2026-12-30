@@ -764,7 +764,8 @@ impl Studio {
         {
             self.status = format!("Error · {e}");
         }
-        let any = self.arm.any();
+        let mut any = self.arm.any();
+        any[0] |= !self.arm.keys().is_empty();
         for (n, (name, art, help, color)) in [
             (
                 "Track Record Enabled",
