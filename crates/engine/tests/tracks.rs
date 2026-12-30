@@ -608,6 +608,48 @@ fn groups_share_only_their_attributes() -> Result<()> {
     Ok(())
 }
 #[test]
+fn send_mutes_reach_their_slot_in_the_group() -> Result<()> {
+    let mut b = bench(48_000)?;
+    let send = || Send {
+        bus: "Bus".into(),
+        gain: 0.5,
+        ..Default::default()
+    };
+    b.doc.tracks[0].routing.sends = vec![send(), send(), send()];
+    b.doc.tracks[1].routing.sends = vec![send(), send()];
+    b.doc.tracks[2].routing.sends = vec![send()];
+    let mutes = |doc: &Session| {
+        [0, 1, 2].map(|i| {
+            let sends = doc.tracks[i].routing.sends.iter();
+            sends.map(|s| s.mute).collect::<Vec<_>>()
+        })
+    };
+    // By itself a send mute is not one of the things a group shares.
+    let mut group = Group::new(3, "Sends");
+    b.doc.put_group(group.clone(), &set([0, 1]), None, false)?;
+    b.doc.mute_sends(&set([0]), 1..2, true)?;
+    let one = [vec![false, true, false], vec![false; 2], vec![false]];
+    assert_eq!(mutes(&b.doc), one);
+    let shared = [0, 2].map(Attribute::SendMute);
+    group.attributes = Some(BTreeSet::from(shared));
+    b.doc.put_group(group, &set([0, 1]), None, false)?;
+    // The second slot is not shared, and the other track has no third send.
+    b.doc.mute_sends(&set([0]), 0..usize::MAX, true)?;
+    assert_eq!(
+        mutes(&b.doc),
+        [vec![true; 3], vec![true, false], vec![false]]
+    );
+    b.doc.mute_sends(&set([1, 2]), 0..1, false)?;
+    let back = [vec![false, true, true], vec![false; 2], vec![false]];
+    assert_eq!(mutes(&b.doc), back);
+    assert!(b.doc.tracks[0].routing.sends.iter().all(|s| s.gain == 0.5));
+    assert!(b.doc.mute_sends(&set([99]), 0..1, true).is_err());
+    let saved = again(&b.doc);
+    assert_eq!(saved.tracks[0].routing, b.doc.tracks[0].routing);
+    assert_eq!(saved.grouping, b.doc.grouping);
+    Ok(())
+}
+#[test]
 fn a_vca_moves_its_members_and_leaves_them_as_they_sounded() -> Result<()> {
     for rate in RATES {
         let mut b = bench(rate)?;
