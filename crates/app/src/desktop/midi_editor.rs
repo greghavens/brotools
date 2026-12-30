@@ -507,7 +507,7 @@ impl Studio {
             if free {
                 self.midi_editor_keys(ctx, ed);
             } else {
-                *space |= ctx.input(|i| i.key_pressed(egui::Key::Space));
+                *space |= ctx.input(live::space);
             }
             !ctx.input(|i| i.viewport().close_requested())
         })
@@ -564,7 +564,7 @@ impl Studio {
         }
         let action = ctx.input(|i| {
             let (command, shift) = (i.modifiers.command, i.modifiers.shift);
-            if i.key_pressed(Key::Space) {
+            if live::space(i) {
                 Some(Action::Play)
             } else if command && i.key_pressed(Key::Z) {
                 Some(Action::Undo(shift))

@@ -610,10 +610,38 @@ fn a_wait_for_a_note_forgets_the_keys_that_are_down() -> Result<()> {
     let up = at(&[0x80, 64, 0]);
     w.studio.run(Action::Stop)?;
     let [_, rest] = w.studio.part_played(vec![down, up]);
-    assert!(rest.is_empty());
-    let bytes = rest.iter().map(Message::bytes).collect::<Vec<_>>();
-    play(&mut w, &bytes);
+    w.studio.editing.steps.hear(rest);
+    w.frame(vec![]);
+    assert!(!w.studio.editing.steps.holds());
     strike(&mut w, 65);
     assert_eq!(notes(&w, 2).len(), 2);
+    // A pad that undoes a step does so, although a key is down with it and
+    // neither of them goes up before the wait.
+    w.studio.editing.steps.triggers[0] = Some(vec![0x99, 36]);
+    let both = vec![at(&[0x99, 36, 90]), at(&[0x90, 67, 90])];
+    w.studio.begin_wait(true)?;
+    w.studio.run(Action::Stop)?;
+    let [_, rest] = w.studio.part_played(both);
+    w.studio.editing.steps.hear(rest);
+    w.frame(vec![]);
+    assert_eq!(notes(&w, 2).len(), 1);
+    assert!(!w.studio.editing.steps.holds());
+    // Struck after it, a key is whole in the same batch.
+    let old = at(&[0x90, 70, 90]);
+    w.studio.begin_wait(true)?;
+    w.studio.run(Action::Stop)?;
+    let new = [at(&[0x90, 71, 90]), at(&[0x80, 71, 0])];
+    let [_, rest] = w.studio.part_played([&[old][..], &new].concat());
+    w.studio.editing.steps.hear(rest);
+    w.frame(vec![]);
+    let keys = notes(&w, 2).iter().map(|n| n.1).collect::<Vec<_>>();
+    assert_eq!(keys, [62, 71]);
+    // One that is held for longer after it is not cut by it.
+    for bytes in [[0x90, 72, 90], [0x80, 72, 0]] {
+        let [_, rest] = w.studio.part_played(vec![at(&bytes)]);
+        w.studio.editing.steps.hear(rest);
+        w.frame(vec![]);
+    }
+    assert_eq!(notes(&w, 2).len(), 3);
     Ok(())
 }

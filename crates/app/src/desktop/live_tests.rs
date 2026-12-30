@@ -3731,9 +3731,10 @@ fn what_was_played_before_the_wait_is_not_for_it() -> Result<()> {
     assert!(!desk.studio.follow_wait(std::slice::from_ref(&old)));
     assert!(desk.studio.waiting());
     let new = played(&[0x90, 64, 80]);
-    let all = vec![old.clone(), up.clone(), down, new.clone()];
+    let before = vec![old.clone(), up.clone(), down];
+    let all = [&before[..], &[new.clone()]].concat();
     let parts = desk.studio.part_played(all);
-    assert_eq!(parts, [vec![new], vec![old.clone(), up.clone()]]);
+    assert_eq!(parts, [vec![new], before]);
     // Another wait right after it, and one key that goes up in between.
     let lost = played(&[0x80, 62, 64]);
     desk.studio.run(Action::Stop)?;
@@ -3747,6 +3748,14 @@ fn what_was_played_before_the_wait_is_not_for_it() -> Result<()> {
     assert_eq!(first, [new]);
     assert_eq!(rest, [&[old, up][..], &between].concat());
     desk.studio.run(Action::Stop)?;
+    // The window stood still until long after a wait that was given up.
+    waits(&mut desk, Mode::default())?;
+    let late = [played(&[0x90, 68, 80]), played(&[0x80, 68, 64])];
+    desk.studio.run(Action::Stop)?;
+    std::thread::sleep(Duration::from_millis(1100));
+    let next = played(&[0x90, 69, 80]);
+    let all = [&late[..], &[next.clone()]].concat();
+    assert_eq!(desk.studio.part_played(all), [vec![], vec![next]]);
     // Whatever is struck after it is whole again, even if it is still down.
     let after = played(&[0x90, 67, 80]);
     let parts = desk.studio.part_played(vec![after.clone()]);
@@ -3800,6 +3809,46 @@ fn a_note_behind_a_dialog_is_not_for_the_wait() -> Result<()> {
         assert!(desk.studio.tape.live.is_some());
         desk.studio.run(Action::Cancel)?;
         desk.land();
+    }
+    Ok(())
+}
+#[test]
+fn a_note_behind_a_render_is_not_for_the_wait() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.arm(&[1]);
+    waits(&mut desk, Mode::default())?;
+    // Its window is still there as the frame begins that ends it.
+    desk.studio.pretend_render();
+    frame(&mut desk, &[], false);
+    assert!(!desk.studio.asked());
+    assert!(desk.studio.waiting() && desk.studio.tape.live.is_none());
+    frame(&mut desk, &[], false);
+    assert!(desk.studio.tape.live.is_some());
+    desk.studio.run(Action::Cancel)?;
+    desk.land();
+    Ok(())
+}
+#[test]
+fn a_space_that_is_held_down_gives_up_a_pass_once() -> Result<()> {
+    for mode in [Mode::Quick, Mode::Track] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        if mode == Mode::Track {
+            desk.studio.arm(1, arm::Press::Punch(arm::Reach::One));
+        }
+        desk.studio.inputs.pretend("Keys");
+        desk.studio.tape.wait.on = true;
+        desk.studio.tape.mode = mode;
+        desk.rig = Rig::new(4, RATE, 256);
+        desk.studio.run(Action::Play)?;
+        assert!(desk.studio.waiting());
+        let space = (Default::default(), egui::Key::Space);
+        // egui itself tells which ones repeat.
+        for _ in 0..3 {
+            frame(&mut desk, &[space], false);
+            assert!(!desk.studio.waiting() && desk.studio.tape.live.is_none());
+            assert!(desk.studio.playback.is_none());
+        }
     }
     Ok(())
 }

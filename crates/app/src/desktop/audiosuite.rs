@@ -530,7 +530,7 @@ impl Studio {
                 });
             if !ctx.wants_keyboard_input() {
                 *act = ctx.input(|i| {
-                    if i.key_pressed(egui::Key::Space) {
+                    if live::space(i) {
                         Some(Action::Play)
                     } else if i.modifiers.command && i.key_pressed(egui::Key::Z) {
                         Some(Action::Undo(i.modifiers.shift))
@@ -1010,3 +1010,19 @@ fn plate(ui: &mut egui::Ui, place: Rect, name: &str, words: &str, on: bool) -> e
 #[cfg(test)]
 #[path = "audiosuite_tests.rs"]
 mod tests;
+#[cfg(test)]
+impl Studio {
+    /// A render that is over, but not yet noticed.
+    pub(super) fn pretend_render(&mut self) {
+        let thread = thread::spawn(|| Err("nothing to render".into()));
+        while !thread.is_finished() {
+            thread::yield_now();
+        }
+        self.suites.work = Some(Work {
+            thread,
+            progress: Default::default(),
+            before: self.doc.clone().unwrap(),
+            path: self.path.clone(),
+        });
+    }
+}

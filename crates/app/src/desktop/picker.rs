@@ -1,4 +1,4 @@
-//! The system's own dialogs for files. The window stands still behind them, so
+//! The system's own dialogs. The window stands still behind them, so
 //! whatever is played in the meantime is not meant for it.
 use std::{
     cell::Cell,
@@ -17,6 +17,15 @@ pub(super) fn pretend() {
     SHOWN.set(true);
 }
 
+/// A question with Yes, No and Cancel.
+pub(super) fn ask(title: &str, text: String) -> rfd::MessageDialogResult {
+    SHOWN.set(true);
+    rfd::MessageDialog::new()
+        .set_title(title)
+        .set_description(text)
+        .set_buttons(rfd::MessageButtons::YesNoCancel)
+        .show()
+}
 pub(super) struct FileDialog(rfd::FileDialog);
 impl FileDialog {
     pub fn new() -> Self {

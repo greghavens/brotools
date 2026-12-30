@@ -173,13 +173,12 @@ fn open_foreign(path: &std::path::Path) -> Result<brotools_session_import::Opene
                 choices.audio = Some(folder);
             }
             Some(Trouble::Takes(why)) => {
-                let answer = rfd::MessageDialog::new()
-                    .set_title("Alternate takes unavailable")
-                    .set_description(format!(
+                let answer = picker::ask(
+                    "Alternate takes unavailable",
+                    format!(
                         "{why}\n\nOpen the main playlists only? Choose No to pick another audio folder."
-                    ))
-                    .set_buttons(rfd::MessageButtons::YesNoCancel)
-                    .show();
+                    ),
+                );
                 match answer {
                     rfd::MessageDialogResult::Yes => choices.main_only = true,
                     rfd::MessageDialogResult::No => {
@@ -1846,7 +1845,7 @@ impl Studio {
                 use egui::Key;
                 let with = |key| window::struck(i, key).filter(|m| m.command);
                 let without = |key| window::struck(i, key).filter(|m| !m.command);
-                if i.key_pressed(Key::Space) {
+                if live::space(i) {
                     Some(Action::Play)
                 } else if i.key_pressed(Key::Home) {
                     Some(Action::Stop)
@@ -3090,6 +3089,7 @@ fn blank() -> Session {
 }
 impl eframe::App for Studio {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.mark_dialogs();
         self.poll_collection(ctx);
         self.poll_scan(ctx);
         self.poll_audiosuite(ctx);
@@ -3122,10 +3122,7 @@ impl eframe::App for Studio {
             let (position, pass_number) = take.pass_position();
             self.cursor = position;
             self.peak = (self.peak * 0.91).max(take.peak());
-            let mut stop = closing
-                || take.failed()
-                || take.reached_out()
-                || ctx.input(|i| i.key_pressed(egui::Key::Space));
+            let mut stop = closing || take.failed() || take.reached_out() || ctx.input(live::space);
             egui::CentralPanel::default().show(ctx, |ui| {
                 ui.add_space(ui.available_height() * 0.28);
                 ui.vertical_centered(|ui| {
@@ -3191,7 +3188,7 @@ impl eframe::App for Studio {
         if !self.confirm_close
             && (self.inspector.is_some() || self.gain_editor.is_some())
             && !ctx.wants_keyboard_input()
-            && ctx.input(|i| i.key_pressed(egui::Key::Space))
+            && ctx.input(live::space)
         {
             self.action(Action::Play);
         }

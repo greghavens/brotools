@@ -68,6 +68,9 @@ pub(super) struct StepInput {
     walk: Option<Walk>,
     /// What came since the last frame.
     played: Vec<Message>,
+    /// When waits for a note began amid that. Nobody hears the keys go up that
+    /// were down then.
+    parted: Vec<Instant>,
     /// The page took part in this frame. Behind a dialog it does not.
     seen: bool,
 }
@@ -87,6 +90,7 @@ impl Default for StepInput {
             learning: None,
             walk: None,
             played: vec![],
+            parted: vec![],
             seen: false,
         }
     }
@@ -113,6 +117,11 @@ fn told(trigger: &[u8]) -> String {
     format!("{what}, ch {channel}")
 }
 impl StepInput {
+    /// Notes when waits began that split what is heard next.
+    pub fn part(&mut self, played: &[Message], mut begun: Vec<Instant>) {
+        begun.retain(|b| played.first().is_some_and(|m| m.at < *b));
+        self.parted = begun;
+    }
     /// Takes what was played since the last frame.
     pub fn hear(&mut self, played: Vec<Message>) {
         self.played = played;
@@ -342,11 +351,17 @@ impl Studio {
         let mut presses = self.editing.steps.keys(ctx);
         presses.extend(press.map(|n| PRESSES[n]));
         let played = std::mem::take(&mut self.editing.steps.played);
+        let mut parted = std::mem::take(&mut self.editing.steps.parted);
         for press in presses {
             self.step_said(wrong, |s| s.step_press(press));
         }
         for message in played {
             let steps = &mut self.editing.steps;
+            let before = parted.len();
+            parted.retain(|b| *b > message.at);
+            if parted.len() < before {
+                steps.let_go();
+            }
             let bytes = message.bytes();
             let new = trigger(bytes);
             let (channel, status) = (bytes[0] & 15, bytes[0] >> 4);
@@ -377,11 +392,15 @@ impl Studio {
                 self.step_said(wrong, |s| s.step_key(channel, key, hard));
             }
         }
+        if !parted.is_empty() {
+            self.editing.steps.let_go();
+        }
     }
     /// The page is not shown, so nothing is entered.
     pub(super) fn step_rest(&mut self) {
         let steps = &mut self.editing.steps;
         steps.played.clear();
+        steps.parted.clear();
         steps.learning = None;
         steps.let_go();
     }

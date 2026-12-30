@@ -57,45 +57,6 @@ pub(super) fn first(played: &[Message], from: Instant) -> Option<Instant> {
     let begin = played.iter().filter(|m| begins(m)).map(|m| m.at);
     begin.filter(|at| *at >= from).min()
 }
-/// Leaves out the keys that were still down when a wait began, with all that
-/// was struck together with them. Nothing but the wait hears them go up.
-fn settled(mut played: Vec<Message>, begun: &[Instant]) -> Vec<Message> {
-    played.sort_by_key(|m| m.at);
-    let (mut kept, mut down, mut whole) = (vec![], vec![], 0);
-    let mut begun = begun.iter().peekable();
-    let mut played = played.into_iter().peekable();
-    loop {
-        let next = played.peek().map(|m| m.at);
-        if begun.next_if(|b| next.is_none_or(|at| **b <= at)).is_some() {
-            if !down.is_empty() {
-                kept.truncate(whole);
-                down.clear();
-            }
-            continue;
-        }
-        let Some(m) = played.next() else {
-            return kept;
-        };
-        if let [status, key, value] = *m.bytes() {
-            let own = (status & 15, key);
-            match status >> 4 {
-                9 if value > 0 => {
-                    if down.is_empty() {
-                        whole = kept.len();
-                    }
-                    down.push(own);
-                }
-                8 | 9 => {
-                    if let Some(at) = down.iter().position(|k| *k == own) {
-                        down.swap_remove(at);
-                    }
-                }
-                _ => {}
-            }
-        }
-        kept.push(m);
-    }
-}
 
 impl Studio {
     pub(super) fn waiting(&self) -> bool {
@@ -179,24 +140,30 @@ impl Studio {
         }
         self.tape.wait.asked
     }
+    /// Notes whether a dialog is open. Comes first in a frame, as one that has
+    /// done its work closes right after.
+    pub(super) fn mark_dialogs(&mut self) {
+        self.tape.wait.held = self.asked() || self.asks_elsewhere();
+    }
     /// What was played since the last frame, for the wait and for the rest.
     /// What was played in a wait that is over is for neither.
     pub(super) fn part_played(&mut self, mut played: Vec<Message>) -> [Vec<Message>; 2] {
         let asked = self.check_wait();
-        self.tape.wait.held = self.asked() || self.asks_elsewhere();
         let past = &mut self.tape.wait.past;
-        past.retain(|(_, end)| end.elapsed() < LATE);
         played.retain(|m| !past.iter().any(|(a, b)| (*a..=*b).contains(&m.at)));
         let begun = past.iter().map(|p| p.0).chain(asked.map(|a| a.since));
         let begun = begun.collect::<Vec<_>>();
-        let (first, rest) = match asked {
+        // Only now, as a window that stood still hears everything late.
+        past.retain(|(_, end)| end.elapsed() < LATE);
+        let (first, mut rest): (Vec<_>, Vec<_>) = match asked {
             Some(asked) => played.into_iter().partition(|m| m.at >= asked.since),
             None => (vec![], played),
         };
-        if begun.is_empty() {
-            return [first, rest];
+        if !begun.is_empty() {
+            rest.sort_by_key(|m| m.at);
         }
-        [first, settled(rest, &begun)]
+        self.editing.steps.part(&rest, begun);
+        [first, rest]
     }
     /// Comes last in a frame, so that a Stop in it still counts. Returns
     /// whether a recording has begun.
