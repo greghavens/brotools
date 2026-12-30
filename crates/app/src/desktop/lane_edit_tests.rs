@@ -490,6 +490,8 @@ fn a_new_point_is_not_put_over_one_on_the_grid() -> Result<()> {
     click(&mut w, from, Modifiers::NONE);
     assert_eq!((frames(&w, 0), w.studio.history.done()), (vec![24_000], 1));
     assert_eq!(doc(&w).tracks[1], before.tracks[1]);
+    let told = "1 track of the group stays as it was";
+    assert!(w.studio.status.ends_with(told));
     // One that has none is told of.
     curve(&mut w, 1, &[]);
     let point = at(&w, 0.5, part(1.));
@@ -499,6 +501,64 @@ fn a_new_point_is_not_put_over_one_on_the_grid() -> Result<()> {
             .status
             .ends_with("1 track of the group stays as it was")
     );
+    Ok(())
+}
+#[test]
+fn the_grid_goes_by_the_keys_of_the_release() -> Result<()> {
+    let shift = Modifiers::SHIFT;
+    // What is held at the release, and what at the end of the frame.
+    for (held, later) in [(shift, Modifiers::NONE), (Modifiers::NONE, shift)] {
+        let mut w = window(Tool::Grab)?;
+        w.studio.mode = tools::Mode::Grid;
+        w.frame(vec![]);
+        let (from, to) = (at(&w, 0.35, part(1.)), at(&w, 0.65, part(1.)));
+        let free = held.shift;
+        let is_there = |w: &Window, on_grid: u64, off: u64| {
+            let all = frames(w, 0);
+            assert_eq!(all.len(), 1);
+            match free {
+                true => assert!(all[0].abs_diff(off) < 200, "{all:?}"),
+                false => assert_eq!(all, [on_grid]),
+            }
+        };
+        // Added by a click.
+        w.run(vec![Event::PointerMoved(from)], held);
+        w.run(vec![button(from, true, held)], held);
+        w.run(vec![button(from, false, held)], later);
+        w.frame(vec![]);
+        is_there(&w, 24_000, 16_800);
+        // Moved by a drag.
+        curve(&mut w, 0, &[(16_800, 1.)]);
+        pull(&mut w, from, to, held);
+        w.run(vec![button(to, false, held)], later);
+        w.frame(vec![]);
+        is_there(&w, 24_000, 31_200);
+        // Added and dragged on.
+        curve(&mut w, 0, &[]);
+        pull(&mut w, from, to, held);
+        w.run(vec![button(to, false, held)], later);
+        w.frame(vec![]);
+        is_there(&w, 24_000, 31_200);
+    }
+    Ok(())
+}
+#[test]
+fn a_new_point_of_a_pan_is_dragged_and_leaves_none_behind() -> Result<()> {
+    let mut w = window(Tool::Grab)?;
+    w.studio.doc.as_mut().unwrap().tracks[0].pan = Some(Pan {
+        left: -1.,
+        right: Some(1.),
+        center: -3.,
+    });
+    w.studio
+        .do_lanes(0, auto_lanes::Do::Only(What::Pan(PanSide::Left)));
+    w.frame(vec![]);
+    let (from, to) = (at(&w, 0.3, 1.), at(&w, 0.6, 0.25));
+    drag(&mut w, from, to, Modifiers::NONE);
+    let points = &doc(&w).tracks[0].pan_points;
+    assert_eq!((points.len(), w.studio.history.done()), (1, 1));
+    assert!(points[0].frame.abs_diff(28_800) < 200);
+    assert_eq!(points[0].right, Some(1.));
     Ok(())
 }
 #[test]
