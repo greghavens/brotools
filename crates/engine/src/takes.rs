@@ -72,6 +72,10 @@ impl Session {
     pub fn chosen(&self) -> Vec<bool> {
         shut(&self.tracks).into_iter().map(|s| !s).collect()
     }
+    /// Note them, so that a mute that is only held or written does not choose.
+    pub fn note_chosen(&mut self) {
+        remember(&mut self.tracks);
+    }
 }
 /// Note which lanes are chosen, so that mutes written into them do not change it.
 pub(super) fn remember(tracks: &mut [Track]) {
