@@ -3514,8 +3514,14 @@ fn a_take_begins_with_the_first_note() -> Result<()> {
     assert!(desk.studio.waiting() && desk.studio.tape.live.is_none());
     assert_eq!(desk.studio.transport_status, wait::TOLD);
     // Letting go of something is no beginning.
-    for bytes in [[0x80, 60, 64], [0x90, 60, 0], [0xb0, 64, 0], [0xb3, 66, 63]] {
-        assert!(desk.studio.follow_wait(&[played(&bytes)]));
+    for bytes in [
+        [0x80, 60, 64],
+        [0x90, 60, 0],
+        [0xb0, 64, 0],
+        [0xb3, 66, 63],
+        [0xb0, 67, 0],
+    ] {
+        assert!(!desk.studio.follow_wait(&[played(&bytes)]));
         assert!(desk.studio.waiting(), "{bytes:?}");
     }
     // The first of two begins it, whichever is read first.
@@ -3572,6 +3578,8 @@ fn a_wait_can_be_given_up() -> Result<()> {
         assert_eq!(desk.studio.cursor, 9000);
         assert!(!desk.studio.waiting());
         // The note is for Step Input again.
+        let [first, rest] = desk.studio.part_played(note.to_vec());
+        assert!(first.is_empty() && rest.len() == 1);
         assert!(!desk.studio.follow_wait(&note));
         assert_eq!(desk.studio.transport_status, "Stopped");
         assert!(desk.studio.tape.live.is_none());
@@ -3614,11 +3622,21 @@ fn a_dialog_holds_the_wait() -> Result<()> {
     let mut desk = Desk::new()?;
     desk.arm(&[1]);
     waits(&mut desk, Mode::default())?;
-    desk.studio.setup_open = true;
     let note = [played(&[0x90, 60, 80])];
-    assert!(desk.studio.follow_wait(&note));
-    assert!(desk.studio.waiting() && desk.studio.tape.live.is_none());
+    desk.studio.setup_open = true;
+    assert!(!desk.studio.follow_wait(&note));
     desk.studio.setup_open = false;
+    // One that holds only its own window.
+    desk.studio.setup.pretend(true);
+    assert!(!desk.studio.follow_wait(&note));
+    desk.studio.setup.pretend(false);
+    desk.studio.editors.spot = Some(midi_edit::Spot::pretend());
+    assert!(!desk.studio.follow_wait(&note));
+    desk.studio.editors.spot = None;
+    desk.studio.rack.pretend();
+    assert!(!desk.studio.follow_wait(&note));
+    desk.studio.rack = Default::default();
+    assert!(desk.studio.waiting() && desk.studio.tape.live.is_none());
     desk.studio.follow_wait(&note);
     assert!(desk.studio.tape.live.is_some());
     desk.studio.run(Action::Cancel)?;
@@ -3656,5 +3674,126 @@ fn only_one_of_count_off_and_wait_for_note_is_on() {
     studio.turn_count();
     assert!(!studio.tape.wait.on && studio.count.on);
     studio.turn_count();
+    assert!(!studio.tape.wait.on && !studio.count.on);
+}
+#[test]
+fn a_wait_ends_when_what_it_was_for_changes() -> Result<()> {
+    let note = [played(&[0x90, 60, 80])];
+    let quits: [fn(&mut Studio) -> Result<()>; 5] = [
+        |s| {
+            s.tape.mode = Mode::Normal;
+            Ok(())
+        },
+        |s| {
+            s.tape.mode = Mode::Loop;
+            Ok(())
+        },
+        |s| {
+            s.inputs.unplug();
+            Ok(())
+        },
+        |s| s.run(Action::Open(s.path.clone())),
+        |s| s.revert(),
+    ];
+    for (n, quit) in quits.into_iter().enumerate() {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        desk.studio.inputs.pretend("Keys");
+        desk.studio.tape.wait.on = true;
+        // Play alone, so nothing at all may be recorded.
+        quick(&mut desk)?;
+        assert!(desk.studio.waiting());
+        quit(&mut desk.studio)?;
+        assert!(!desk.studio.follow_wait(&note), "{n}");
+        assert!(!desk.studio.waiting() && !desk.studio.tape.ready, "{n}");
+        assert!(desk.studio.tape.live.is_none(), "{n}");
+        assert_ne!(desk.studio.transport_status, wait::TOLD);
+        assert_eq!(desk.studio.status.contains("no MIDI input"), n == 2);
+    }
+    Ok(())
+}
+#[test]
+fn what_was_played_before_the_wait_is_not_for_it() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.arm(&[1]);
+    let old = played(&[0x90, 60, 80]);
+    waits(&mut desk, Mode::default())?;
+    assert!(!desk.studio.follow_wait(std::slice::from_ref(&old)));
+    assert!(desk.studio.waiting());
+    let new = played(&[0x90, 64, 80]);
+    let [first, rest] = desk.studio.part_played(vec![old.clone(), new.clone()]);
+    assert_eq!((first[0].at, rest[0].at), (new.at, old.at));
+    assert_eq!((first.len(), rest.len()), (1, 1));
+    Ok(())
+}
+#[test]
+fn a_stop_in_the_same_frame_comes_before_the_note() -> Result<()> {
+    for stopped in [true, false] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        waits(&mut desk, Mode::default())?;
+        desk.studio.inputs.fake = vec![played(&[0x90, 60, 80])];
+        let space = egui::Event::Key {
+            key: egui::Key::Space,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        let input = egui::RawInput {
+            events: stopped.then_some(space).into_iter().collect(),
+            ..Default::default()
+        };
+        let mut frame = eframe::Frame::_new_kittest();
+        let ctx = desk.ctx.clone();
+        let _ = ctx.run(input, |ctx| {
+            eframe::App::update(&mut desk.studio, ctx, &mut frame)
+        });
+        assert_eq!(desk.studio.tape.live.is_some(), !stopped);
+        assert!(!desk.studio.waiting());
+        if !stopped {
+            desk.studio.run(Action::Cancel)?;
+            desk.land();
+        }
+    }
+    Ok(())
+}
+#[test]
+fn a_surface_shows_what_waits() -> Result<()> {
+    use brotools_surface::Button;
+    for pressed in [false, true] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        desk.studio.inputs.pretend("Keys");
+        desk.studio.tape.wait.on = true;
+        if pressed {
+            desk.studio.press_record()?;
+        }
+        let lights = |desk: &Desk| {
+            let lights = desk.studio.shown().lights;
+            [Button::Stop, Button::Play, Button::Record].map(|b| lights.contains(&b))
+        };
+        assert_eq!(lights(&desk), [true, false, pressed]);
+        quick(&mut desk)?;
+        assert_eq!(lights(&desk), [false, true, pressed]);
+        desk.studio.run(Action::Stop)?;
+        assert_eq!(lights(&desk), [true, false, false]);
+    }
+    Ok(())
+}
+#[test]
+fn two_clicks_on_count_off_leave_wait_for_note_on() {
+    let mut studio = Studio::default();
+    studio.turn_wait();
+    studio.turn_count();
+    studio.turn_count();
+    studio.keep_wait();
+    assert!(studio.tape.wait.on && !studio.count.on);
+    // One that was turned off long before stays off.
+    studio.turn_count();
+    studio.turn_count();
+    studio.turn_count();
+    studio.turn_count();
+    studio.keep_wait();
     assert!(!studio.tape.wait.on && !studio.count.on);
 }
