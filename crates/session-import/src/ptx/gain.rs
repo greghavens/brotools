@@ -394,6 +394,10 @@ impl<'a> Entries<'a> {
         }
         true
     }
+    /// Whether there is a limit to go by. Without one no change is taken at all.
+    pub fn counts(&self) -> bool {
+        self.left.is_some()
+    }
     pub fn added(&self) -> usize {
         self.new.len()
     }
