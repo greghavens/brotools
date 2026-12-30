@@ -4,10 +4,12 @@
 //! That the list holds clip gain is inferred: the values fit in five real
 //! sessions, and so do the clips that name them.
 use super::{
+    Placed,
     container::{Block, Container, Cursor},
     document::Document,
 };
-use brotools_engine::Result;
+use brotools_engine::{Result, Session};
+use std::{collections::BTreeSet, path::PathBuf};
 
 /// What a clip says about its gain.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -66,4 +68,21 @@ impl Document {
             Named::Unread => self.gains,
         }
     }
+}
+/// The recordings that a clip with a gain shows. Clips do not say yet which one
+/// they have, so nothing tells a copy of it from the same file imported anew.
+/// All clips of such a recording have to stay as they are.
+pub(super) fn held(doc: &Document, lanes: &[Placed], session: &Session) -> BTreeSet<PathBuf> {
+    let mut out = BTreeSet::new();
+    for lane in lanes {
+        let Some(track) = super::save::find(&session.tracks, lane.origin) else {
+            continue;
+        };
+        for (clip, &event) in track.clips.iter().zip(&lane.events) {
+            if doc.raised(doc.playlists[lane.list].events[event].index) {
+                out.insert(clip.media.clone());
+            }
+        }
+    }
+    out
 }
