@@ -1788,3 +1788,98 @@ fn a_controller_after_a_note_stays_behind_it_where_a_part_begins_or_ends() {
         assert_eq!(value(&doc, 0xb0, Some(7), 1100), Some(0));
     }
 }
+#[test]
+fn a_pedal_pressed_where_a_part_begins_holds_the_note_let_go_there() {
+    let doc = plain(&[(100, &[0xb0, 64, 127]), (1100, &[0xb0, 64, 0])]);
+    let new = [
+        (300, [0x90, 60, 90]),
+        (400, [0xb0, 64, 127]),
+        (400, [0x80, 60, 0]),
+        (600, [0xb0, 64, 0]),
+    ];
+    let mut take = round(200, 1200, &new);
+    let part = (400 * T) as u64..(800 * T) as u64;
+    take.gone = vec![part];
+    for how in [LATCH, NEXT] {
+        let mut doc = doc.clone();
+        doc.record_midi(0, &[take.clone()], how).unwrap();
+        let t = T as u64;
+        assert_eq!(heard(&doc), [(300 * t, 600 * t, 90)], "{how:?}");
+    }
+}
+#[test]
+fn what_is_played_in_a_replaced_part_sounds_as_in_a_replaced_pass() {
+    let mut dice = 11u64;
+    let mut roll = |n: u64| {
+        dice ^= dice << 13;
+        dice ^= dice >> 7;
+        dice ^= dice << 17;
+        dice % n
+    };
+    for seed in 0..3000 {
+        // Few ticks, so that much comes at one of them.
+        let (from, to) = (100, 160);
+        let old = (0..roll(8))
+            .map(|_| {
+                (
+                    roll(30) * 10,
+                    [0xb0, [64, 66, 7][roll(3) as usize], roll(2) as u8 * 127],
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let old = old.iter().map(|x| (*x.0, &x.1[..])).collect::<Vec<_>>();
+        let mut at = (0..roll(12) + 2)
+            .map(|_| from + roll(6) * 10)
+            .collect::<Vec<_>>();
+        at.sort();
+        let (mut down, mut new) = ([false; 3], vec![]);
+        // The key can be down already when the part begins.
+        if roll(2) == 0 {
+            down[0] = true;
+            new.push((from as i64 - 5, [0x90, 60, 100]));
+        }
+        for t in at {
+            let n = roll(3) as usize;
+            down[n] = !down[n];
+            new.push((
+                t as i64,
+                match (n, down[n]) {
+                    (0, true) => [0x90, 60, 1 + seed as u8 % 99],
+                    (0, false) => [0x80, 60, 0],
+                    (n, on) => [0xb0, [64, 66][n - 1], on as u8 * 127],
+                },
+            ));
+        }
+        // All is let go before the part ends.
+        for (n, bytes) in [[0x80, 60, 0], [0xb0, 64, 0], [0xb0, 66, 0]]
+            .iter()
+            .enumerate()
+        {
+            if down[n] {
+                new.push((to - 5, *bytes));
+            }
+        }
+        let start = plain(&old);
+        let mut alone = start.clone();
+        let own = round(from as i64, to, &new);
+        alone.record_midi(0, &[own], Overdub::Replace).unwrap();
+        for how in [LATCH, NEXT] {
+            let mut doc = start.clone();
+            let mut take = round(0, 250, &new);
+            let part = (from * T as u64)..(to as u64 * T as u64);
+            take.gone = vec![part];
+            doc.record_midi(0, &[take], how).unwrap();
+            let (mut all, mut alone) = (heard(&doc), heard(&alone));
+            // Recorded alone, a note that is held begins with the pass. One
+            // that ends there gets the least length.
+            let from = from * T as u64;
+            if all.iter().any(|n| n.2 == 100 && n.1 <= from) {
+                assert!(alone.contains(&(from, from + T as u64, 100)));
+                all.retain(|n| n.2 != 100);
+                alone.retain(|n| n.2 != 100);
+            }
+            all.iter_mut().for_each(|n| n.0 = n.0.max(from));
+            assert_eq!(all, alone, "{seed} {how:?} {old:?} {new:?}");
+        }
+    }
+}
