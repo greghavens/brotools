@@ -462,7 +462,7 @@ impl Session {
         player.silence();
         let end = match &job.range {
             Some(range) => range.end,
-            None => player.end() + player.tail(),
+            None => player.close(),
         };
         // What came before still sounds in the plug-ins, so they hear it all.
         let first = tape.spans.first().map_or(0, |s| s.start);
