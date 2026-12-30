@@ -735,7 +735,10 @@ fn a_pan_fades_without_monitoring_and_through_a_pause() -> Result<()> {
     let mut bare = late.clone();
     bare.tracks[0].inserts.clear();
     let pauses = [None, Some(0), Some(60), Some(120), Some(300)];
-    for (doc, stops) in [late, bare].iter().flat_map(|d| pauses.map(|p| (d, p))) {
+    let lives = [0, 1, 2, 60, 0].into_iter().cycle();
+    let docs = [late, bare];
+    let all = docs.iter().flat_map(|d| pauses.map(|p| (d, p)));
+    for ((doc, stops), lives) in all.zip(lives) {
         let change = |player: &crate::Player, left: f32| {
             let same = crate::Curves::new(vec![doc.tracks[0].gain_points.clone()]);
             same.pans(&player.delays(), [(0, &pinned(left)[..], 0.)])
@@ -777,6 +780,20 @@ fn a_pan_fades_without_monitoring_and_through_a_pause() -> Result<()> {
         let mut next = change(&player, 0.)?;
         player.render(&mut [[0.; 2]; 10]);
         assert!(!player.turn_over(&mut next));
+        // It may be paused in what still sounds, which goes on later. Without
+        // a delay that ends with the session.
+        let more = if late > 0 { 30 } else { 10 };
+        player.render(&mut vec![[0.; 2]; more]);
+        player.pause();
+        player.render(&mut [[0.; 2]; 20]);
+        assert!(!player.turn_over(&mut next));
+        player.play();
+        // Inputs that are live go on for a while after the end.
+        let feed = crate::routing::Feed::default();
+        for _ in 0..lives {
+            player.render_with(&mut [[0.; 2]; 60], &[&feed]);
+        }
+        assert_eq!(player.turn_over(&mut next), lives > 9);
         for _ in 0..200 {
             player.render(&mut [[0.; 2]; 4_096]);
         }
