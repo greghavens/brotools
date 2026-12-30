@@ -358,13 +358,15 @@ mod tests {
             Act::Wheel(c, x) => now[usize::from(c)][1] = x,
             _ => {}
         };
+        // The first is the only one on its channel, and counts to the end.
+        hand.play(700, [0xef, 0, 100], 0, &[], &mut to);
         for port in 0..700 {
-            let channel = (port % 16) as u8;
+            let channel = (port % 15) as u8;
             hand.play(port, [0xe0 | channel, 0, 100], 0, &[], &mut to);
             hand.play(port, [0xb0 | channel, 1, 100], 0, &[], &mut to);
         }
         assert_eq!(hand.wheels.len(), TOGETHER);
-        for port in 0..700 {
+        for port in 0..=700 {
             hand.leave(port, &mut to);
         }
         assert!(hand.wheels.is_empty() && hand.wheels.capacity() == size);
