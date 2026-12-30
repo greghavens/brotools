@@ -361,7 +361,7 @@ impl Studio {
         if let Some((i, ask)) = asked {
             self.answer(i, ask);
         }
-        if !ui.input(|i| i.pointer.any_down()) && !self.holding() {
+        if tools::let_go(ui.ctx()) && !self.holding() {
             self.rest_mix();
         }
         self.release_faders(ui.ctx());
@@ -369,11 +369,8 @@ impl Studio {
     /// The window holds on to faders while a button is down.
     pub(super) fn release_faders(&mut self, ctx: &egui::Context) {
         // A hand on a control surface does not keep what the mouse has let go.
-        // Any button drags, and the toolkit ends that when any is let go.
-        if ctx.input(|i| !i.pointer.any_down() || i.pointer.any_released()) {
+        if tools::let_go(ctx) {
             self.turning = None;
-        }
-        if !ctx.input(|i| i.pointer.any_down()) {
             self.let_go(|hand, _| hand == riding::Hand::Window);
         }
     }
