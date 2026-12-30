@@ -273,6 +273,10 @@ impl Live {
 /// Controls by track, then by insert. Unavailable inserts have none.
 pub type Controls = Arc<Vec<Vec<Option<Arc<Live>>>>>;
 
+/// A plug-in, whether it has a key input, and what only applies once it is
+/// prepared again.
+pub(super) type Kind = (&'static str, bool, Vec<u32>);
+
 /// What a rack needs, worked out before any of it exists.
 #[derive(Default)]
 pub(super) struct Plan {
@@ -493,22 +497,27 @@ impl Rack {
             }
         }
     }
-    /// Whether this is made of the same plug-ins, prepared in the same way.
-    pub fn alike(&self, other: &Self) -> bool {
-        let same = |(a, b): (&Slot, &Slot)| {
-            let mut fixed = a.spec.params.iter().zip(a.current.iter().zip(&b.current));
-            a.spec.id == b.spec.id
-                && a.key.is_some() == b.key.is_some()
-                && fixed.all(|(p, (x, y))| !p.structural || x == y)
+    /// Which plug-ins it is made of, and how they were prepared.
+    pub fn kinds(&self) -> Vec<Kind> {
+        let kind = |s: &Slot| {
+            let fixed = s.spec.params.iter().zip(&s.current);
+            let fixed = fixed.filter(|(p, _)| p.structural);
+            let fixed = fixed.map(|(_, x)| x.to_bits()).collect();
+            (s.spec.id, s.key.is_some(), fixed)
         };
-        self.slots.len() == other.slots.len() && self.slots.iter().zip(&other.slots).all(same)
+        self.slots.iter().map(kind).collect()
     }
-    /// Goes on with all that sounds in one that is `alike`, which gets what is
-    /// here. Each keeps its own controls and its place in its graph.
+    /// Follows these controls from now on.
+    pub fn share(&mut self, controls: &[Option<Arc<Live>>]) {
+        for (slot, live) in self.slots.iter_mut().zip(controls.iter().flatten()) {
+            slot.live = live.clone();
+        }
+    }
+    /// Goes on with all that sounds in one of the same `kinds`, which gets what
+    /// is here. Each keeps its place in its graph.
     pub fn trade(&mut self, other: &mut Self) {
         for (a, b) in self.slots.iter_mut().zip(&mut other.slots) {
             std::mem::swap(a, b);
-            std::mem::swap(&mut a.live, &mut b.live);
             std::mem::swap(&mut a.key, &mut b.key);
             std::mem::swap(&mut a.feed, &mut b.feed);
             std::mem::swap(&mut a.late, &mut b.late);
