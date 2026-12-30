@@ -847,14 +847,18 @@ impl Studio {
             self.board.press_focus(focus::Focus::Clips);
         }
         let Some(doc) = &self.doc else { return };
-        let mut go = None;
+        let (mut go, mut held) = (None, None);
         let mut names = std::collections::BTreeMap::new();
         for (i, t) in doc.tracks.iter().enumerate() {
             for (j, c) in t.clips.iter().enumerate() {
                 let right = c.right.as_ref().map(|r| &r.media);
                 let key = (title(c), &c.media, right);
-                names.entry(key).or_insert((i, j, c.start));
+                names.entry(key).or_insert((Some((i, j)), c));
             }
+        }
+        for c in &doc.loose {
+            let key = (title(c), &c.media, c.right.as_ref().map(|r| &r.media));
+            names.entry(key).or_insert((None, c));
         }
         let names = names.into_iter().collect::<Vec<_>>();
         // Recordings of the same name also show their folder.
@@ -882,23 +886,33 @@ impl Studio {
             .show_rows(ui, 16., names.len(), |ui, seen| {
                 ui.spacing_mut().item_spacing.y = 0.;
                 for n in seen {
-                    let (i, j, start) = names[n].1;
+                    let (spot, clip) = names[n].1;
                     let name = &label(n);
-                    let on = self.selection == Some((i, j));
+                    let on = spot.is_some() && self.selection == spot;
                     let (r, press) = row(ui, n, on);
                     let icon = Rect::from_min_size(r.min, vec2(18., r.height()));
-                    icons::mark(ui, icon, "track-audio", clip_color(doc, i, j));
+                    let ink = spot.map_or(LABEL, |(i, j)| clip_color(doc, i, j));
+                    icons::mark(ui, icon, "track-audio", ink);
                     let place = Rect::from_min_max(r.min + vec2(20., 0.), r.max);
                     fitted(ui, place, 11., C::WHITE, name);
                     press.widget_info(|| {
                         egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, name)
                     });
                     if press.clicked() {
-                        go = Some((i, j, start));
+                        go = Some((spot, clip.start));
+                    }
+                    if press.drag_started() {
+                        held = Some(clip.clone());
                     }
                 }
             });
-        if let Some((i, j, start)) = go {
+        if held.is_some() {
+            self.held_clip = held;
+        }
+        if let Some((None, _)) = go {
+            self.status = "Drag this clip onto an audio track".into();
+        }
+        if let Some((Some((i, j)), start)) = go {
             if self.doc.as_ref().is_some_and(|d| board::seen(d, i)) {
                 self.picked();
                 self.pick_clip(i, j);
@@ -907,6 +921,53 @@ impl Studio {
                 self.status = "This clip is on a hidden track".into();
             }
             self.action(Action::Seek(start));
+        }
+    }
+}
+impl Studio {
+    /// Shows where a clip from the Clip List lands, and puts it there when it is
+    /// let go. `rows` are the places of the tracks, and `to` is where the mouse
+    /// is: on screen, in time, and how wide a sample is.
+    pub(super) fn drop_clip(
+        &mut self,
+        ui: &egui::Ui,
+        lanes: Rect,
+        rows: &[(usize, Rect)],
+        to: (f32, u64, f64),
+    ) {
+        if tools::escaped(ui.ctx()) {
+            self.held_clip = None;
+        }
+        let Some(clip) = &self.held_clip else { return };
+        let (at, down) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down()));
+        let at = at.filter(|p| lanes.contains(*p));
+        let row = at.and_then(|p| rows.iter().find(|(_, r)| r.y_range().contains(p.y)));
+        let Some((track, row)) = row else {
+            if !down {
+                self.held_clip = None;
+            }
+            return;
+        };
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        let width = (clip.frames as f64 * to.2) as f32;
+        let ghost = Rect::from_min_size(pos2(to.0, row.top()), vec2(width, row.height()));
+        let p = ui.painter().with_clip_rect(lanes);
+        let edge = Stroke::new(2_f32, C::WHITE);
+        p.rect_stroke(ghost, 0., edge, egui::StrokeKind::Inside);
+        if down {
+            return;
+        }
+        let (track, shuffle) = (*track, self.mode == tools::Mode::Shuffle);
+        let Some(clip) = self.held_clip.take() else {
+            return;
+        };
+        let done = format!("Placed {}", title(&clip));
+        let done = self.rework(&done, |doc, _, _| {
+            doc.lay_clip(&clip, track, to.1, shuffle)?;
+            Ok([track].into())
+        });
+        if let Err(e) = done {
+            self.status = format!("Error · {e}");
         }
     }
 }
