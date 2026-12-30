@@ -294,6 +294,33 @@ fn a_click_with_ctrl_still_belongs_to_the_control() {
     bar.frame(vec![]);
     assert!(!egui::Popup::is_any_open(&bar.ctx));
     bar.button(PRESET, PointerButton::Primary, false);
+    // Nor does it after a move, or a press, that was given up.
+    for far in [vec2(40., 0.), vec2(0., 0.)] {
+        ctrl(&mut bar);
+        bar.pull(PRESET, PRESET + far);
+        bar.frame(vec![Event::PointerMoved(PRESET)]);
+        bar.frame(vec![Event::WindowFocused(false)]);
+        bar.mods = Modifiers::NONE;
+        for _ in 0..3 {
+            bar.time += 1.;
+            bar.frame(vec![]);
+        }
+        assert!(!egui::Popup::is_any_open(&bar.ctx), "{far:?}");
+        bar.button(PRESET, PointerButton::Primary, false);
+    }
+    // With Ctrl let go in time the press is the preset's.
+    ctrl(&mut bar);
+    bar.button(PRESET, PointerButton::Primary, true);
+    bar.mods = Modifiers::NONE;
+    for _ in 0..3 {
+        bar.time += 1.;
+        bar.frame(vec![]);
+    }
+    assert!(egui::Popup::is_any_open(&bar.ctx));
+    bar.button(PRESET, PointerButton::Primary, false);
+    bar.click(pos2(1000., 500.));
+    assert!(!egui::Popup::is_any_open(&bar.ctx));
+    ctrl(&mut bar);
     // The Zoomer shows everything.
     let zoom = bar.studio.zoom;
     bar.click(ZOOMER);
