@@ -721,7 +721,8 @@ pub(super) mod tests {
         let before = window.studio.doc.clone();
         let steps = window.studio.history.done();
         let send = |w: &Window| w.studio.doc.as_ref().unwrap().tracks[0].routing.sends[0].gain;
-        let level = format!("{} dB", mix::written(send(&window)));
+        let quiet = send(&window);
+        let level = format!("{} dB", mix::written(quiet));
         for escapes in [true, false] {
             // The names are 142 points wide, and each rack 75.
             let cell = pos2(142. + 75. + 30., tracks::Show::default().rulers() + 10.);
@@ -739,7 +740,8 @@ pub(super) mod tests {
             window.button(to, false);
             window.frame(vec![]);
             if !escapes {
-                assert_ne!(send(&window), 1.);
+                assert!(send(&window) > quiet);
+                assert_eq!(window.studio.history.done(), steps + 1);
                 break;
             }
             assert!(!window.menu());
