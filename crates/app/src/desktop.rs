@@ -967,10 +967,9 @@ impl Studio {
                     }
                 }
                 Err(e) => {
-                    self.cursor = old.ctrl.reached().min(end);
                     self.playback = Some(old);
                     self.give_up();
-                    self.end_playback("Stopped");
+                    self.leave_off("Stopped");
                     // The edit itself is done.
                     self.playback_warning = format!("Playback stopped: {e}");
                 }
@@ -1469,7 +1468,6 @@ impl Studio {
                 _ => {}
             },
             Action::Stop | Action::Home => {
-                self.tape.ready = false;
                 self.quiet_auditions();
                 self.stop_playback();
                 if matches!(a, Action::Home) {
@@ -1858,9 +1856,16 @@ impl Studio {
             self.mix();
         }
     }
-    /// Stop, as someone asked for it.
+    /// Stop, as someone asked for it. A later Play does not record.
     fn stop_playback(&mut self) {
-        let ctrl = self.playback.as_ref().map(|p| p.ctrl.clone());
+        self.tape.ready = false;
+        self.leave_off("Stopped");
+    }
+    /// End playback before its own end, where the output has got to.
+    fn leave_off(&mut self, reason: &str) {
+        // A take knows by itself where it ended, also while it is placed.
+        let own = |p: &&Playback| self.tape.live.is_none() && !p.let_go;
+        let ctrl = self.playback.as_ref().filter(own).map(|p| p.ctrl.clone());
         if let Some(ctrl) = &ctrl {
             self.cursor = ctrl.cursor();
             #[cfg(test)]
@@ -1868,7 +1873,7 @@ impl Studio {
                 meddle();
             }
         }
-        self.end_playback("Stopped");
+        self.end_playback(reason);
         let ctrl = ctrl.filter(|_| self.preferences.follows);
         self.landing = ctrl.map(|c| (c, self.cursor));
     }
@@ -1883,6 +1888,7 @@ impl Studio {
     }
     /// Since a pause or a stop a block may have played that no frame of the
     /// window has seen yet. Whatever is asked for goes by the cursor after this.
+    /// While it plays, what is written goes by the frames of the window.
     fn catch_up(&mut self) {
         self.land();
         if self.paused {
@@ -1916,7 +1922,7 @@ impl Studio {
         if self.paused {
             self.lend_output();
         } else if !self.aside {
-            self.end_playback(reason);
+            self.leave_off(reason);
         }
     }
     /// Let go of the stream only. The transport keeps its place, and what it
@@ -2240,7 +2246,11 @@ impl Studio {
     }
     /// Only if this fails, a pause that it has ended is taken up again.
     fn or_pause(&mut self, begin: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
-        self.catch_up();
+        self.land();
+        if self.tape.live.is_none() {
+            // It ends what plays, so it begins where that has got to.
+            self.follow_output();
+        }
         let kept = self.standing();
         match begin(self) {
             Ok(()) => Ok(()),

@@ -558,11 +558,10 @@ impl Studio {
     /// also one that an earlier preview ended.
     pub(super) fn lend_output(&mut self) {
         if let Some(play) = &self.playback {
-            self.cursor = play.ctrl.cursor();
-            let paused = self.paused;
-            if !paused {
-                return self.end_playback("Stopped");
+            if !self.paused {
+                return self.leave_off("Stopped");
             }
+            self.cursor = play.ctrl.cursor();
             self.release("Paused");
             self.set_aside();
         }
