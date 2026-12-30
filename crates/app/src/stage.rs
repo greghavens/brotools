@@ -837,6 +837,10 @@ impl Playback {
         }
         lost.is_some()
     }
+    /// What ties it to a take.
+    pub fn clock(&self) -> Option<Arc<Clock>> {
+        self.clock.clone()
+    }
     /// The output it plays on.
     pub fn line(&self) -> Arc<Line> {
         self.line.clone()

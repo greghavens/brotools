@@ -325,7 +325,7 @@ pub(super) fn rewrite(
     clock: &Clock,
     (homes, lanes): (&Homes, &[Placed]),
     before: &Session,
-    (now, order): (&Session, &Order),
+    (now, order, locked): (&Session, &Order, &BTreeSet<u64>),
     shelf: &Shelf,
 ) -> Result<(Vec<u8>, Vec<Lost>, Option<Stuck>)> {
     let mut refused = Vec::new();
@@ -341,7 +341,7 @@ pub(super) fn rewrite(
     }
     refused.extend(stranded(before, now, &reached));
     names::rename(&mut tree, doc, homes, before, &tracks)?;
-    let changes = Changes::between(lanes, before, &tracks);
+    let changes = Changes::between(lanes, before, &tracks, locked);
     let units = changes.units();
     let mut new = changes.recordings(&units, before);
     let attempt = |units: &[Unit], new: &BTreeMap<PathBuf, New>| -> Result<Round> {
@@ -355,7 +355,8 @@ pub(super) fn rewrite(
         };
         let doc = longer.as_ref().unwrap_or(doc);
         let from = (lanes, before);
-        let mut written = clips::relay(&mut trial, doc, from, clock, &changes, units, &added)?;
+        let files_of = (&added, &shelf.held);
+        let mut written = clips::relay(&mut trial, doc, from, clock, &changes, units, files_of)?;
         written.short |= files.iter().any(|f| f.1 == recordings::LARGE);
         Ok(Round {
             tree: trial,
@@ -540,7 +541,7 @@ pub(super) struct Lost {
     what: &'static str,
 }
 impl Lost {
-    fn of(track: &Track, what: &'static str) -> Self {
+    pub fn of(track: &Track, what: &'static str) -> Self {
         Self {
             track: Some((track.origin, track.name.clone())),
             file: None,
@@ -582,7 +583,7 @@ impl std::fmt::Display for Lost {
 /// What a track has beside its sound, and whether two tracks agree in it. Every
 /// part has a name of its own, so that the user reads exactly what gets lost.
 /// The mark only lives while the program runs.
-fn states(a: &TrackProps, b: &TrackProps) -> [(&'static str, bool); 10] {
+fn states(a: &TrackProps, b: &TrackProps) -> [(&'static str, bool); 11] {
     let TrackProps {
         folder,
         within,
@@ -593,6 +594,7 @@ fn states(a: &TrackProps, b: &TrackProps) -> [(&'static str, bool); 10] {
         over,
         color,
         comments,
+        listen,
         automation,
         mark: _,
     } = a;
@@ -606,6 +608,7 @@ fn states(a: &TrackProps, b: &TrackProps) -> [(&'static str, bool); 10] {
         ("grouped controls beyond their ends", *over == b.over),
         ("color", *color == b.color),
         ("comments", *comments == b.comments),
+        ("MIDI input", *listen == b.listen),
         ("automation mode", *automation == b.automation),
     ]
 }
@@ -771,6 +774,10 @@ pub(super) fn settle(
         }
         if not("pan automation") || not("pan") {
             (track.pan, track.pan_points) = (stored.pan, stored.pan_points.clone());
+        }
+        // They can sound the same without the gain that the file has for them.
+        if not("clips") {
+            track.clips = stored.clips;
         }
     }
 }

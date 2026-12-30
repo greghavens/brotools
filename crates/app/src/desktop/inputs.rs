@@ -37,6 +37,7 @@ pub(super) struct Inputs {
     asked: Option<Receiver<Names>>,
     /// Where the choice is kept.
     file: Option<PathBuf>,
+    pub take: keytake::KeyTake,
 }
 impl Inputs {
     /// The names of the keyboards that are switched on.
@@ -63,6 +64,7 @@ impl Inputs {
         if !on.is_empty() && self.keys(ctx).choose(&on, &[]).is_ok() {
             self.on = on;
         }
+        arm::show_boards(ctx, &self.on);
     }
     pub fn open(&mut self, ctx: &egui::Context) {
         // One that is ready may be old by now.
@@ -81,7 +83,9 @@ impl Inputs {
     }
     /// Takes what was played, so the keyboards never wait for a reader.
     pub fn hear(&mut self) -> Vec<brotools_surface::keys::Message> {
-        self.keys.as_ref().map(Keyboards::hear).unwrap_or_default()
+        let played = self.keys.as_ref().map(Keyboards::hear).unwrap_or_default();
+        self.take.hear(&played);
+        played
     }
     fn look(&mut self, panel: &mut Panel, ctx: &egui::Context) {
         match self.asked.as_ref().map(Receiver::try_recv) {
@@ -125,6 +129,7 @@ impl Inputs {
         }
         chosen?;
         self.on = on;
+        arm::show_boards(ctx, &self.on);
         Ok(())
     }
 }

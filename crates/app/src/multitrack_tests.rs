@@ -85,7 +85,7 @@ pub(crate) struct Rig {
     block: usize,
     /// Converter and driver delays in frames.
     pub(crate) late: [usize; 2],
-    epoch: Instant,
+    pub(crate) epoch: Instant,
     pub(crate) now: usize,
     cable: Vec<[f32; 2]>,
 }

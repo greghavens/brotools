@@ -395,7 +395,7 @@ impl Studio {
         }
         let stop = self.heed_all(heard, free);
         self.wind(ctx, free && !self.taken());
-        if !self.surfaces.holding() && !ctx.input(|i| i.pointer.primary_down()) {
+        if !self.surfaces.holding() && tools::let_go(ctx) {
             self.rest_mix();
         }
         if let Some(turned) = self.surfaces.turned {
@@ -522,6 +522,14 @@ impl Studio {
                 self.status = format!("{} {how}", name.unwrap_or_default());
                 return;
             }
+            Event::Button { button, down: true } if !free => {
+                match button {
+                    Button::Record => self.refuse_take(&Action::Record),
+                    Button::Play => self.refuse_take(&Action::Play),
+                    _ => {}
+                }
+                return;
+            }
             _ if !free => return,
             _ => {}
         }
@@ -555,7 +563,7 @@ impl Studio {
                     StripKey::Solo if self.solo.has(i) != on => {
                         self.answer(i, tracks::Ask::Solo(solo::Press::Toggle));
                     }
-                    StripKey::Arm if self.arm.has(i) != on => {
+                    StripKey::Arm if self.arm.ready(i) != on => {
                         self.arm(i, arm::Press::Record(arm::Reach::One));
                     }
                     _ => {}
@@ -792,7 +800,7 @@ impl Studio {
                     },
                     mute: t.mute,
                     solo: self.solo.has(i),
-                    arm: self.arm.has(i),
+                    arm: self.arm.ready(i),
                     select: picked == Some(i),
                     peak: bars.map(|level| 20. * level.log10()),
                     clip: meter.clipped,
@@ -1099,6 +1107,19 @@ mod tests {
         }
     }
     #[test]
+    fn a_track_of_notes_is_armed_and_disarmed() {
+        let mut studio = studio();
+        studio.add_midi(None).unwrap();
+        let (i, key) = (3, StripKey::Arm);
+        let track = studio.surfaces.ids[i];
+        for on in [true, true, false, false] {
+            studio.heed(0, Event::Set { track, key, on }, true);
+            assert_eq!(studio.arm.keys().contains(&i), on);
+            assert_eq!(studio.arm.ready(i), on);
+            assert_eq!(studio.shown().tracks[i].arm, on);
+        }
+    }
+    #[test]
     fn a_wide_strip_moves_both_sides_and_centers_apart() {
         let mut studio = studio();
         let id = studio.surfaces.ids[1];
@@ -1353,6 +1374,35 @@ mod tests {
         assert!(studio.cursor > 245_000);
         studio.heed(0, turn(false), true);
         assert!(studio.surfaces.winding.is_none());
+    }
+    #[test]
+    fn a_move_goes_on_while_any_mouse_button_is_down() {
+        use egui::PointerButton::{Middle, Primary, Secondary};
+        for button in [Primary, Secondary, Middle] {
+            let mut studio = studio();
+            studio.surfaces.desks.push(Desk {
+                profile: "HUI".into(),
+                main: 0,
+                pairs: vec![],
+                worker: Err("not started".into()),
+            });
+            studio.mix_before = studio.doc.clone();
+            let ctx = egui::Context::default();
+            for pressed in [true, false] {
+                let events = vec![egui::Event::PointerButton {
+                    pos: egui::Pos2::ZERO,
+                    button,
+                    pressed,
+                    modifiers: Default::default(),
+                }];
+                let input = egui::RawInput {
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| _ = studio.surfaces(ctx, true));
+                assert_eq!(studio.mix_before.is_some(), pressed, "{button:?}");
+            }
+        }
     }
     #[test]
     fn a_knob_at_rest_lets_the_window_sleep() {

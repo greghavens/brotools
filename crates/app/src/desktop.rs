@@ -27,6 +27,8 @@ mod groups;
 mod hear;
 mod icons;
 mod inputs;
+mod keylive;
+mod keytake;
 mod lanes;
 mod live;
 mod locations;
@@ -317,6 +319,12 @@ struct Studio {
     said: Option<(String, Instant)>,
     inspector: Option<ClipEdit>,
     mix_before: Option<Session>,
+    /// The send that the mouse moves, until it lets go.
+    turning: Option<mix::Turning>,
+    /// Whether the mouse dragged anything when the mix was last drawn, and whether
+    /// other values took the place of what it moved since.
+    held: bool,
+    overtaken: bool,
     rack: plugins::Racks,
     editing: edits::Editing,
     choices: choices::Choices,
@@ -532,10 +540,8 @@ fn clock(frame: u64, hz: u32) -> String {
     )
 }
 /// A mono strip has one position. A stereo strip places each side.
-/// Automation takes over the dials while it is there. Returns whether a hand is
-/// on one.
-fn pan_dials(ui: &mut egui::Ui, pan: &mut brotools_engine::Pan, moving: bool) -> bool {
-    let mut held = false;
+/// Automation takes over the dials while it is there.
+fn pan_dials(ui: &mut egui::Ui, pan: &mut brotools_engine::Pan, moving: bool) {
     ui.horizontal(|ui| {
         if moving {
             ui.disable();
@@ -563,7 +569,6 @@ fn pan_dials(ui: &mut egui::Ui, pan: &mut brotools_engine::Pan, moving: bool) ->
                     .custom_formatter(shown)
                     .custom_parser(read),
             );
-            held |= dial.dragged() || dial.is_pointer_button_down_on();
             if dial.on_hover_text(name).changed() {
                 *at = value as f32 / 100.;
             }
@@ -581,7 +586,6 @@ fn pan_dials(ui: &mut egui::Ui, pan: &mut brotools_engine::Pan, moving: bool) ->
         }
         ui.label(if moving { "Pan •" } else { "Pan" });
     });
-    held
 }
 
 impl Studio {
@@ -595,6 +599,7 @@ impl Studio {
     /// No control is held any more. A move that waits for the first block may
     /// still become part of the edit.
     fn rest_mix(&mut self) {
+        self.turning = None;
         if !self.riding.is_early() {
             self.settle_mix();
         }
@@ -737,6 +742,7 @@ impl Studio {
             self.history.go(&mut doc, from);
             return Err(err);
         }
+        self.overtake();
         self.editing.lose();
         if self.history.done().abs_diff(from) > 1 {
             self.editing.steps.lose();
@@ -805,7 +811,10 @@ impl Studio {
         let carry = carry && !self.paused && self.playback.is_some();
         // Nothing can fail from here on.
         match replaces {
-            true => self.riding.forget(),
+            true => {
+                self.riding.forget();
+                self.overtake();
+            }
             false => self.carry_rides(&mut doc, carry),
         }
         let names = |d: &Session| d.tracks.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
@@ -1000,7 +1009,10 @@ impl Studio {
             self.end_pass();
             // The stream is where the pass has ended until it hears of this.
             self.write_rides();
-            self.settle_mix();
+            // A send that is still held can be given up yet.
+            if self.turning.is_none() {
+                self.settle_mix();
+            }
         } else {
             self.commit_pending_mix();
         }
@@ -1652,9 +1664,7 @@ impl Studio {
         let m = player.mixer();
         for (i, t) in doc.tracks.iter().enumerate() {
             if self.silent(i, t) {
-                let mut muted = t.clone();
-                muted.mute = true;
-                m.set(i, &muted);
+                m.mute(i);
             }
         }
         Ok(player)
@@ -1945,6 +1955,12 @@ impl Studio {
     fn begin_take(&mut self, passes: Option<record::Passes>) -> Result<()> {
         if self.recording.is_some() || self.tape.live.is_some() {
             return Err("a recording is already running".into());
+        }
+        if self.dialog_open() {
+            return Err(live::DIALOG.into());
+        }
+        if cfg!(test) {
+            return Err("a test cannot answer a file dialog".into());
         }
         let ending = self.doc.as_ref().map_or("wav", |d| d.container.ending());
         let Some(mut path) = FileDialog::new()
@@ -3005,9 +3021,9 @@ impl Studio {
             });
         }
         if let Some((i, ask)) = asked {
-            self.answer(i, ask);
+            self.answer_mouse(i, ask);
         }
-        if !ui.input(|i| i.pointer.primary_down()) && !self.holding() {
+        if tools::let_go(ui.ctx()) && !self.holding() {
             self.rest_mix();
         }
         self.release_faders(ui.ctx());
@@ -3224,6 +3240,7 @@ impl eframe::App for Studio {
             ctx.request_repaint_after(Duration::from_millis(25));
             return;
         }
+        self.heed_escape(ctx);
         // Taken in every state, or the key would enlarge the whole interface.
         let switch = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Equals);
         if ctx.input_mut(|i| i.consume_shortcut(&switch)) {
@@ -3472,6 +3489,10 @@ impl Studio {
             || self.tempo.is_some()
             || self.suites.busy()
             || self.inspector.is_some()
+    }
+    /// The same with the dialogs that leave the session free.
+    pub(super) fn dialog_open(&self) -> bool {
+        self.asked() || self.editors.spot.is_some() || self.rack.asks() || self.setup.asks()
     }
     /// Decide on a request to close. Comes last, so that an edit made in the
     /// same frame counts.

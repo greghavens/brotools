@@ -1,6 +1,7 @@
 //! Field decoding for the records Bro Tools understands. No conversion here.
 use super::{
     container::{Block, Container, Cursor},
+    gain,
     mixer::Mixer,
 };
 use brotools_engine::Result;
@@ -56,6 +57,7 @@ pub(super) struct AudioClip {
     pub frames: u64,
     pub media: usize,
     pub channel: u32,
+    pub gain: gain::Named,
 }
 pub(super) struct MidiClip {
     pub name: String,
@@ -132,6 +134,9 @@ pub(super) struct Document {
     pub notes: Vec<Vec<Note>>,
     pub tempos: Vec<Tempo>,
     pub markers: Vec<Marker>,
+    pub gains: bool,
+    /// How many gains can be read. Clips can name others.
+    pub levels: u32,
     pub plugins: Vec<PluginRef>,
     /// The reason when the mixer could not be read. Edits still open.
     pub mixer: std::result::Result<Option<Mixer>, String>,
@@ -156,10 +161,13 @@ impl Document {
             Ok(list) => (list, Mixer::decode(&c).map_err(|e| e.to_string())),
             Err(e) => (vec![], Err(e.to_string())),
         };
+        let clips = rows(&c, 0x262a, 0x2629, audio_clip)?;
         let doc = Self {
             rate,
             media: media(&c)?,
-            clips: rows(&c, 0x262a, 0x2629, audio_clip)?,
+            gains: gain::any(&c),
+            levels: gain::count(&c),
+            clips,
             midi_clips: rows(&c, 0x2634, 0x2633, midi_clip)?,
             fades: rows(&c, 0x2630, 0x262f, fade)?,
             playlists: rows(&c, 0x1054, 0x1052, |c, b| playlist(c, b, 0x1050))?,
@@ -300,6 +308,7 @@ fn audio_clip(c: &Container, b: &Block) -> Result<AudioClip> {
         frames,
         media: tail.u32()? as usize,
         channel: tail.u32()?,
+        gain: gain::named(c, core),
     })
 }
 fn midi_clip(c: &Container, b: &Block) -> Result<MidiClip> {

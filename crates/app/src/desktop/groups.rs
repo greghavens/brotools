@@ -125,6 +125,42 @@ pub(super) fn resting(send: &Send) -> Send {
     }
     send
 }
+/// The controls of a send in this slot that differ in the other one.
+pub(super) fn turned(now: &Send, next: &Send, slot: u8) -> BTreeSet<Control> {
+    let now = resting(now);
+    let sides = |s: &Send| (s.pan.map(|p| p.left), s.pan.and_then(|p| p.right));
+    let ((left, right), (to_left, to_right)) = (sides(&now), sides(next));
+    let all = [
+        (now.gain != next.gain, Control::SendLevel(slot)),
+        (left != to_left, Control::SendLeft(slot)),
+        (right != to_right, Control::SendRight(slot)),
+    ];
+    all.into_iter().filter(|c| c.0).map(|c| c.1).collect()
+}
+/// Puts one control of a send where another one has it. Returns false if they
+/// are of another kind by now.
+pub(super) fn put_back(control: Control, from: &Send, to: &mut Send) -> bool {
+    let (was_gain, was_pan) = match (from.still, to.still) {
+        (Some(still), Some(_)) => (still.gain, still.pan),
+        (None, None) => (from.gain, from.pan),
+        _ => return false,
+    };
+    let (gain, pan) = match &mut to.still {
+        Some(still) => (&mut still.gain, &mut still.pan),
+        None => (&mut to.gain, &mut to.pan),
+    };
+    match (control, pan, was_pan) {
+        (Control::SendLevel(_), ..) => *gain = was_gain,
+        (Control::SendLeft(_), Some(pan), Some(was)) => pan.left = was.left,
+        (Control::SendRight(_), Some(pan), Some(was))
+            if pan.right.is_some() == was.right.is_some() =>
+        {
+            pan.right = was.right;
+        }
+        _ => return false,
+    }
+    true
+}
 /// The pan of a send moves by itself. While automation is off it rests.
 pub(super) fn is_panned(send: &Send) -> bool {
     send.still.is_none() && !send.pan_points.is_empty()
