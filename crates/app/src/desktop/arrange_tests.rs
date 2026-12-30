@@ -1352,45 +1352,208 @@ fn a_press_that_was_answered_begins_no_other_wind() {
         }
     }
 }
+/// A winding button on the screen or on a control surface.
+#[derive(Clone, Copy)]
+enum Hold {
+    Screen(mix::View, Pos2),
+    Desk,
+}
+impl Hold {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Screen(mix::View::Edit, _) => "toolbar",
+            Self::Screen(..) => "window",
+            Self::Desk => "surface",
+        }
+    }
+    fn all(forward: bool) -> Vec<Self> {
+        let screen =
+            WINDS.map(|(_, view, places)| Self::Screen(view, places[usize::from(forward)]));
+        screen.into_iter().chain([Self::Desk]).collect()
+    }
+    fn turn(self, bar: &mut Bar, forward: bool, down: bool) {
+        use brotools_surface::{Button as Desk, Event as Told};
+        match self {
+            Self::Screen(view, at) => {
+                bar.studio.view = view;
+                bar.frame(vec![Event::PointerMoved(at)]);
+                bar.button(at, PointerButton::Primary, down);
+            }
+            Self::Desk => {
+                let button = if forward { Desk::Forward } else { Desk::Rewind };
+                bar.studio.heed(0, Told::Button { button, down }, true);
+                if let Some(held) = &mut bar.studio.surfaces.winding {
+                    // It counts as a hold at once.
+                    held.2 = std::time::Instant::now();
+                }
+            }
+        }
+    }
+}
+impl Bar {
+    /// A frame of the window so many seconds after the last one, for the
+    /// buttons of the screen and of the surfaces.
+    fn tick(&mut self, seconds: f64) {
+        if let Some(held) = &mut self.studio.surfaces.winding {
+            let ago = std::time::Duration::from_secs_f64(seconds);
+            held.2 = std::time::Instant::now() - ago;
+        }
+        let ctx = self.ctx.clone();
+        self.studio.wind(&ctx, true);
+        self.time += seconds - 0.05;
+        self.frame(vec![]);
+    }
+}
+/// The callbacks run while the studio is back in its room.
+fn blocks(room: &mut hear::tests::Room, bar: &mut Bar, blocks: usize) {
+    std::mem::swap(&mut room.studio, &mut bar.studio);
+    room.step(blocks);
+    std::mem::swap(&mut room.studio, &mut bar.studio);
+}
 #[test]
 fn a_wind_ends_at_the_edge_of_a_loop_that_plays() -> Result<()> {
-    for latch in [true, false] {
-        for forward in [true, false] {
+    for (latch, forward) in [(true, true), (true, false), (false, true), (false, false)] {
+        for hold in Hold::all(forward) {
+            let told = format!("{latch} {forward} {}", hold.name());
             let mut room = hear::tests::Room::new()?;
-            room.studio.preferences.winding = winding::Choices { latch, speed: 100 };
             room.studio.cycle.recall(Some(10_000..30_000));
             room.studio.run(Action::Seek(20_000))?;
             room.play()?;
             room.step(3);
-            if latch {
-                room.studio.latch_winding(forward);
-            }
-            let mut last = room.studio.cursor;
-            let mut on = true;
-            for _ in 0..200 {
-                on = on && room.studio.wind_by(forward, 0.01);
-                if !on {
-                    break;
-                }
-                let now = room.studio.cursor;
-                assert!((now > last) == forward && (10_000..30_000).contains(&now));
+            let mut bar = Bar::new(1920.);
+            std::mem::swap(&mut room.studio, &mut bar.studio);
+            bar.studio.preferences.winding = winding::Choices { latch, speed: 100 };
+            // A click moves by so little that it stays in the loop.
+            bar.studio.units = rulers::Units::Timecode;
+            hold.turn(&mut bar, forward, true);
+            let first = bar.studio.cursor;
+            let mut last = first;
+            // Until a tick would lead out of the loop.
+            for _ in 0..60 {
+                bar.tick(0.05);
+                let now = bar.studio.cursor;
+                let on = if forward { now >= last } else { now <= last };
+                assert!(on && (10_000..30_000).contains(&now), "{told} {last} {now}");
                 last = now;
             }
-            assert!(!on);
-            // It stopped short of the edge without a jump, and plays on.
-            assert_eq!(room.studio.cursor, last);
             let edge = if forward { 30_000 } else { 10_000 };
-            assert!(last.abs_diff(edge) <= 480);
-            let ctx = egui::Context::default();
+            assert!(
+                last != first && last.abs_diff(edge) <= 2400,
+                "{told} {last}"
+            );
+            // The button stays down. No tick winds again, however short, also
+            // after playback has gone round.
             for _ in 0..3 {
-                _ = ctx.run(Default::default(), |ctx| room.studio.wind_on(ctx, true));
+                for seconds in [0.001, 0.1, 0.002, 0.05, 0.01] {
+                    let last = bar.studio.cursor;
+                    bar.tick(seconds);
+                    assert_eq!(bar.studio.cursor, last, "{told} {seconds}");
+                }
+                blocks(&mut room, &mut bar, 30);
             }
-            assert!(room.studio.winding_is_over() && room.studio.cursor == last);
-            room.step(2);
-            assert!(room.studio.playback.is_some());
+            assert!(bar.studio.winding_is_over() && bar.studio.playback.is_some());
+            // The next press winds again.
+            hold.turn(&mut bar, forward, false);
+            bar.studio.run(Action::Seek(20_000))?;
+            hold.turn(&mut bar, forward, true);
+            for _ in 0..10 {
+                bar.tick(0.05);
+            }
+            let now = bar.studio.cursor;
+            assert!(now != 20_000 && (now > 20_000) == forward, "{told} {now}");
         }
     }
     Ok(())
+}
+#[test]
+fn only_the_latest_press_winds() {
+    let rate = 48_000;
+    for (latch, first) in [(false, true), (false, false), (true, true), (true, false)] {
+        for second in [true, false] {
+            for (name, view, places) in WINDS {
+                for desk_first in [true, false] {
+                    let told = format!("{latch} {first} {second} {name} {desk_first}");
+                    let mut bar = latched(view, 100);
+                    bar.studio.preferences.winding.latch = latch;
+                    let hold = |desk, forward| match desk {
+                        true => Hold::Desk,
+                        false => Hold::Screen(view, places[usize::from(forward)]),
+                    };
+                    let (old, new) = (hold(desk_first, first), hold(!desk_first, second));
+                    old.turn(&mut bar, first, true);
+                    for _ in 0..12 {
+                        bar.tick(0.05);
+                    }
+                    new.turn(&mut bar, second, true);
+                    for _ in 0..12 {
+                        bar.tick(0.05);
+                    }
+                    // One speed and one direction with both of them down.
+                    let last = bar.studio.cursor;
+                    for _ in 0..20 {
+                        bar.tick(0.05);
+                    }
+                    let now = bar.studio.cursor;
+                    let gone = now.abs_diff(last) as f64 / rate as f64;
+                    assert!((gone - 1.).abs() < 0.05, "{told} {gone}");
+                    assert_eq!(now > last, second, "{told}");
+                    // The older one does not take over again.
+                    new.turn(&mut bar, second, false);
+                    if latch {
+                        bar.studio.button(brotools_surface::Button::Stop);
+                    }
+                    let last = bar.studio.cursor;
+                    for _ in 0..20 {
+                        bar.tick(0.05);
+                    }
+                    assert_eq!(bar.studio.cursor, last, "{told}");
+                }
+            }
+        }
+    }
+}
+#[test]
+fn whatever_ends_a_held_wind_spends_the_press() {
+    type End = fn(&mut Bar);
+    let ends: [(&str, End); 5] = [
+        ("stop", |bar| {
+            bar.studio.button(brotools_surface::Button::Stop)
+        }),
+        ("seek", |bar| _ = bar.studio.run(Action::Seek(48_000_000))),
+        ("undo", |bar| _ = bar.studio.run(Action::Undo(false))),
+        ("session", |bar| bar.studio.path = "other".into()),
+        ("dialog", |bar| {
+            bar.studio.confirm_close = true;
+            let ctx = bar.ctx.clone();
+            bar.studio.wind(&ctx, false);
+            bar.frame(vec![]);
+            bar.studio.confirm_close = false;
+        }),
+    ];
+    for (what, end) in ends {
+        for latch in [false, true] {
+            for forward in [true, false] {
+                for hold in Hold::all(forward) {
+                    let told = format!("{what} {latch} {forward} {}", hold.name());
+                    let mut bar = latched(mix::View::Edit, 100);
+                    bar.studio.preferences.winding.latch = latch;
+                    hold.turn(&mut bar, forward, true);
+                    let last = bar.studio.cursor;
+                    for _ in 0..12 {
+                        bar.tick(0.05);
+                    }
+                    assert_ne!(bar.studio.cursor, last, "{told}");
+                    end(&mut bar);
+                    bar.tick(0.05);
+                    let last = bar.studio.cursor;
+                    for seconds in [0.001, 0.1, 0.05, 0.05, 0.1, 0.1, 0.1, 0.1, 0.1] {
+                        bar.tick(seconds);
+                    }
+                    assert_eq!(bar.studio.cursor, last, "{told}");
+                }
+            }
+        }
+    }
 }
 #[test]
 fn what_ends_a_latched_wind() -> Result<()> {
@@ -1438,6 +1601,7 @@ fn what_ends_a_latched_wind() -> Result<()> {
     let mut bar = latched(mix::View::Edit, 1000);
     bar.click(REWIND);
     _ = bar.studio.run(Action::RecoveryCopy);
+    bar.studio.drop_marker();
     assert!(bar.studio.latched(false));
     // A dialog, another session, and none.
     let changes: [fn(&mut Bar); 4] = [
