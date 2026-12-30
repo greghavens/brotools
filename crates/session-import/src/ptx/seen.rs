@@ -3,6 +3,7 @@
 use super::{
     container::{Block, Container},
     order::unknown,
+    settings::chunk,
 };
 use brotools_engine::Result;
 
@@ -75,7 +76,12 @@ fn surface(c: &Container, block: &Block) -> Result<bool> {
     let mut r = c.cursor(block.body.clone());
     match (r.u32()?, block.children.as_slice()) {
         (0, []) if r.rest().is_empty() => Ok(true),
-        (1, [one]) if one.kind == 0x2301 && one.body.end == block.body.end => {
+        // Nothing is between the number, the layout with its head of nine bytes, and the end.
+        (1, [one])
+            if one.kind == 0x2301
+                && one.body.start == block.body.start + 4 + 9
+                && one.body.end == block.body.end =>
+        {
             Ok(one.body.len() == 23)
         }
         _ => Err(unknown()),
@@ -96,9 +102,7 @@ fn settings(body: &[u8]) -> Option<()> {
         return None;
     }
     while !rest.is_empty() {
-        let size = u32::from_be_bytes(*rest.first_chunk()?) as usize;
-        let (chunk, behind) = rest.split_at_checked(size)?;
-        let (head, data) = chunk.split_at_checked(56)?;
+        let (head, data, behind) = chunk(rest)?;
         let end = head[24..].iter().position(|b| *b == 0)?;
         let (name, fill) = head[24..].split_at(end);
         if !matches!(name, b"" | b"Complete Controls State") || fill.iter().any(|b| *b != 0) {
