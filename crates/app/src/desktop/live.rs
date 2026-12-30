@@ -1161,6 +1161,10 @@ impl Studio {
         if over {
             // More may have come in since.
             live.follow();
+            if live.button.is_some() {
+                // A pass ends where playback does, whatever its input did.
+                live.at = live.ctrl.reached();
+            }
             self.cursor = live.at;
         }
         let unused = live.unused();
