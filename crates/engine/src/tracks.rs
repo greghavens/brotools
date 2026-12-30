@@ -393,8 +393,11 @@ impl Session {
         out.insert(i);
         out
     }
+    /// Names that a new track cannot have.
     pub(super) fn names(&self) -> BTreeSet<String> {
-        self.tracks.iter().map(|t| t.name.clone()).collect()
+        let outputs = self.outputs.iter().map(|o| o.name.clone());
+        let tracks = self.tracks.iter().map(|t| t.name.clone());
+        tracks.chain(outputs).collect()
     }
 
     pub fn set_active(&mut self, tracks: &BTreeSet<usize>, on: bool) -> Result<()> {
