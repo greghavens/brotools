@@ -27,6 +27,10 @@ impl View {
     pub(super) fn visible(&self) -> f64 {
         self.visible
     }
+    /// The first frame in view.
+    pub(super) fn first(&self) -> f64 {
+        self.first
+    }
     /// The same part of the session, apart from rounding.
     fn beside(&self, other: &Self) -> bool {
         // A step of one frame counts, unless it is less than the zoom can tell.

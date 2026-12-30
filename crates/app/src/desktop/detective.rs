@@ -1,7 +1,7 @@
 //! The Beat Detective window. It finds the beats in the selection, shows them
 //! as lines in the tracks and cuts clips there.
 use super::*;
-use brotools_engine::{Clip, Emphasis, Meter, Passage, Pulse, Transient};
+use brotools_engine::{Clip, Emphasis, Line, Meter, Passage, Pulse, Transient, Triggers};
 use edits::Command;
 use rulers::Bars;
 use skin::*;
@@ -13,7 +13,7 @@ use std::{
 };
 
 pub(super) const NAME: &str = "Beat Detective";
-const SIZE: egui::Vec2 = vec2(630., 212.);
+const SIZE: egui::Vec2 = vec2(660., 240.);
 const CHANGED: &str =
     "The selection, its audio or the kind of analysis changed. Click Analyze again.";
 const MODES: [&str; 5] = [
@@ -80,7 +80,7 @@ impl Drop for Job {
 }
 struct Found {
     source: Source,
-    all: Vec<Transient>,
+    all: Triggers,
     seen: u64,
 }
 pub(super) struct Detective {
@@ -98,13 +98,24 @@ pub(super) struct Detective {
     job: Option<Job>,
     found: Option<Found>,
     /// The beats that show, on these tracks.
-    shown: Vec<(u64, Pulse)>,
+    shown: Vec<Line>,
     /// What they were made with.
     made: Option<(Passage, u8, Pulse)>,
     tracks: BTreeSet<usize>,
+    /// The beat chosen last, for the button that goes on to the next.
+    chosen: Option<u64>,
+    /// One that is being dragged, from where to where.
+    drag: Option<(u64, u64)>,
+    /// One that the last click made, as a second click there is no question.
+    fresh: Option<u64>,
+    times: bool,
+    /// When End was tapped, in seconds.
+    taps: Vec<f64>,
     message: String,
     /// Why no beats can show with what is typed.
     fault: Option<String>,
+    /// Why no line can show, for as long as that is so.
+    broken: Option<String>,
 }
 impl Default for Detective {
     fn default() -> Self {
@@ -124,8 +135,14 @@ impl Default for Detective {
             shown: vec![],
             made: None,
             tracks: BTreeSet::new(),
+            chosen: None,
+            drag: None,
+            fresh: None,
+            times: false,
+            taps: vec![],
             message: String::new(),
             fault: None,
+            broken: None,
         }
     }
 }
@@ -134,6 +151,10 @@ enum Press {
     Capture,
     Analyze,
     Separate,
+    /// Go to the next beat, or the one before.
+    Next(bool),
+    /// The beat was tapped, at this second.
+    Tap(f64),
 }
 
 /// What is heard on a track in a range, each with a clip that plays it. Where
@@ -248,7 +269,7 @@ impl Studio {
             brotools_engine::beats_of(heard, rate)
         };
         let work = thread::Builder::new().name("beats".into()).spawn(look)?;
-        d.found = None;
+        (d.found, d.drag, d.chosen, d.fresh) = (None, None, None, None);
         d.job = Some(Job {
             source,
             seen: self.history.revision(),
@@ -288,13 +309,14 @@ impl Studio {
                 .as_mut()
                 .is_none_or(|f| holds(&f.source, &mut f.seen));
         if !same {
-            (d.job, d.found) = (None, None);
+            (d.job, d.found, d.drag) = (None, None, None);
             d.message = CHANGED.into();
         }
         let ready = |j: &mut Job| j.work.as_ref().is_some_and(|w| w.is_finished());
         if let Some(mut job) = d.job.take_if(ready) {
             match job.work.take().map(thread::JoinHandle::join) {
                 Some(Ok(all)) => {
+                    let all = Triggers::new(&all);
                     d.message = match all.is_empty() {
                         true => "No beats were found".into(),
                         false => String::new(),
@@ -326,17 +348,88 @@ impl Studio {
             }
         }
         let new = d.made != made || d.tracks != tracks;
-        if d.made != made {
-            d.shown = match (&made, &d.found) {
-                (Some((passage, sensitivity, down_to)), Some(found)) => {
-                    brotools_engine::triggers(&found.all, passage, *sensitivity, *down_to)
-                }
-                _ => vec![],
-            };
-            d.made = made;
+        if d.tracks != tracks {
+            (d.tracks, d.drag) = (tracks, None);
         }
-        d.tracks = tracks;
+        if d.made != made {
+            d.made = made;
+            d.draw();
+        }
         new
+    }
+    /// The bar and beat of the end, from beats that were tapped along.
+    fn tap(&self, d: &mut Detective, at: f64) -> Result<()> {
+        // A longer pause begins anew.
+        if d.taps.last().is_some_and(|last| at - last > 3.) {
+            d.taps.clear();
+        }
+        d.taps.push(at);
+        let range = self.work()?.range;
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let bars = Bars::new(doc, &self.score);
+        let start = beats::place(&d.start, &bars)?;
+        let (first, last) = (d.taps[0], at);
+        if last <= first {
+            return Err("Go on tapping with the beat".into());
+        }
+        let pace = (d.taps.len() - 1) as f64 / (last - first);
+        let long = (range.end - range.start) as f64 / f64::from(doc.sample_rate);
+        let meter = Meter {
+            beats: d.beats,
+            unit: d.unit,
+        };
+        let count = (long * pace).round().max(1.) as u64;
+        let end = brotools_engine::beats_later(start, count, meter);
+        d.end = format!("{}|{}|{:03}", bars.number(end.bar), end.beat, end.tick);
+        Ok(())
+    }
+    /// Shows the next beat, or the one before, in the middle of the window.
+    fn next_beat(&mut self, d: &mut Detective, back: bool) {
+        let sight = self.sight();
+        // At first from the edge of what is in view.
+        let first = sight.first();
+        let next = match (back, d.chosen) {
+            (true, from) => {
+                let from = from.unwrap_or((first + sight.visible()) as u64);
+                d.shown.iter().rfind(|l| l.at < from)
+            }
+            (false, Some(from)) => d.shown.iter().find(|l| l.at > from),
+            (false, None) => d.shown.iter().find(|l| l.at as f64 >= first.floor()),
+        };
+        if let Some(line) = next {
+            d.chosen = Some(line.at);
+            let first = line.at as f64 - sight.visible() / 2.;
+            self.show_from(first.max(0.), sight.visible());
+        }
+    }
+    /// Opens the question which bar and beat a line stands for.
+    pub(super) fn ask_trigger(&mut self, at: u64) {
+        let (Some(doc), Some(d)) = (&self.doc, &self.editing.detective) else {
+            return;
+        };
+        let bars = Bars::new(doc, &self.score);
+        if let Some(line) = d.shown.iter().find(|l| l.at == at) {
+            let place = written(line, &bars);
+            self.editing.dialog = Some(edit_dialogs::Dialog::Trigger { at, place });
+        }
+    }
+    pub(super) fn set_trigger(&mut self, at: u64, place: String) {
+        let done = (|| -> Result<()> {
+            let doc = self.doc.as_ref().ok_or("open a session")?;
+            let to = beats::place(&place, &Bars::new(doc, &self.score))?;
+            let d = self.editing.detective.as_mut();
+            let d = d.ok_or("Beat Detective is closed")?;
+            let (Some(found), Some(made)) = (&mut d.found, &d.made) else {
+                return Err(CHANGED.into());
+            };
+            found.all.set(at, to, &made.0)?;
+            d.draw();
+            Ok(())
+        })();
+        if let Err(e) = done {
+            self.status = format!("Error · {e}");
+            self.editing.dialog = Some(edit_dialogs::Dialog::Trigger { at, place });
+        }
     }
     /// The window with a key pressed in it for the session, and an edit. `free`
     /// is false while a dialog or a recording holds the session.
@@ -361,6 +454,7 @@ impl Studio {
         let done = match press {
             Some(Press::Capture) => self.capture(&mut d),
             Some(Press::Analyze) => self.analyze(&mut d),
+            Some(Press::Tap(at)) => self.tap(&mut d, at),
             _ => Ok(()),
         };
         match done {
@@ -369,6 +463,10 @@ impl Studio {
             Ok(()) => {}
         }
         let new = self.follow_beats(&mut d);
+        if let Some(Press::Next(back)) = press {
+            self.next_beat(&mut d, back);
+            ctx.request_repaint();
+        }
         let act = (press == Some(Press::Separate))
             .then(|| d.cuts(self))
             .flatten();
@@ -385,27 +483,230 @@ impl Studio {
         (key, act)
     }
 }
+/// The bar and beat that a line stands for.
+fn written(line: &Line, bars: &Bars) -> String {
+    let place = line.place;
+    format!(
+        "{}|{}|{:03}",
+        bars.number(place.bar),
+        place.beat,
+        place.tick
+    )
+}
+/// A track under the mouse, while lines show there.
+pub(super) struct Hand<'a> {
+    pub touch: &'a egui::Response,
+    /// Whether the mouse grabs here, by the tool and the part of the clip.
+    pub grabs: &'a dyn Fn(egui::Pos2) -> bool,
+    pub x: &'a dyn Fn(u64) -> f32,
+    pub frame: &'a dyn Fn(f32) -> u64,
+    /// Frames in a second.
+    pub rate: u32,
+}
+/// What the mouse did to the lines of a track.
+#[derive(Debug, PartialEq)]
+pub(super) enum Handled {
+    /// Nothing, so the clips can have it.
+    No,
+    Yes,
+    /// It asks for the bar and beat of this one.
+    Ask(u64),
+}
+
+/// The line closest to a frame. They are in order.
+fn nearest(lines: &[Line], at: u64) -> Option<u64> {
+    let n = lines.partition_point(|l| l.at < at).saturating_sub(1);
+    let both = lines[n..].iter().take(2).map(|l| l.at);
+    both.min_by_key(|l| l.abs_diff(at))
+}
+
 impl Detective {
+    /// Works out anew what shows.
+    fn draw(&mut self) {
+        let lines = match (&self.made, &self.found) {
+            (Some((passage, sensitivity, down_to)), Some(found)) => {
+                found.all.lines(passage, *sensitivity, *down_to)
+            }
+            _ => Ok(vec![]),
+        };
+        self.broken = lines.as_ref().err().map(|e| e.to_string());
+        self.shown = lines.unwrap_or_default();
+    }
+    /// Gives up a drag, and leaves the beat where it was.
+    pub fn let_go(&mut self) {
+        self.drag = None;
+    }
+    /// Gives it up too where the button was let go out of its sight, so that
+    /// what shows is what is cut.
+    pub fn missed(&mut self, ctx: &egui::Context) {
+        if self.drag.is_some() && ctx.input(|i| !i.pointer.any_down() && !i.pointer.any_released())
+        {
+            self.let_go();
+        }
+    }
+    /// The mouse on a track. As long as lines show, whoever grabs within the
+    /// selection has hold of them and not of the clips.
+    pub fn touch(&mut self, track: usize, hand: &Hand) -> Handled {
+        let Some(range) = self.found.as_ref().map(|f| f.source.range.clone()) else {
+            return Handled::No;
+        };
+        let ends = self.drag.is_some() && hand.touch.drag_stopped();
+        if !self.tracks.contains(&track) || self.shown.is_empty() {
+            self.drag = self.drag.filter(|_| !hand.touch.dragged() && !ends);
+            return Handled::No;
+        }
+        let ctx = &hand.touch.ctx;
+        let within = |at: egui::Pos2| range.contains(&(hand.frame)(at.x)) && (hand.grabs)(at);
+        let under = |at: egui::Pos2| {
+            let near = nearest(&self.shown, (hand.frame)(at.x));
+            near.filter(|l| ((hand.x)(*l) - at.x).abs() <= 4.)
+        };
+        if hand.touch.drag_started() {
+            let from = ctx.input(|i| i.pointer.press_origin());
+            let Some(from) = from.filter(|at| within(*at)) else {
+                return Handled::No;
+            };
+            self.drag = under(from).map(|at| (at, at));
+            self.fresh = None;
+            return Handled::Yes;
+        }
+        if let Some((from, _)) = self.drag
+            && (hand.touch.dragged() || ends)
+        {
+            if let Some(at) = hand.touch.interact_pointer_pos() {
+                // It stays between the ones beside it.
+                let own = self.shown.partition_point(|l| l.at < from);
+                let least = own
+                    .checked_sub(1)
+                    .map_or(range.start, |n| self.shown[n].at + 1);
+                let most = self.shown.get(own + 1).map_or(range.end, |l| l.at) - 1;
+                let to = (hand.frame)(at.x).max(least).min(most.max(least));
+                self.drag = Some((from, to));
+            }
+            if ends && let Some((from, to)) = self.drag.take() {
+                let done = self.change(|all, passage| all.shift(from, to, passage));
+                self.chosen = Some(if done { to } else { from });
+            }
+            return Handled::Yes;
+        }
+        if hand.touch.clicked() || hand.touch.double_clicked() {
+            let at = hand.touch.interact_pointer_pos();
+            let Some(at) = at.filter(|at| within(*at)) else {
+                return Handled::No;
+            };
+            let held = zooming::clicked_with(ctx);
+            let (line, place) = (under(at), (hand.frame)(at.x));
+            let fresh = self.fresh.take();
+            match line {
+                Some(line) if held.alt => {
+                    self.change(|all, _| {
+                        all.remove(line);
+                        Ok(())
+                    });
+                    self.chosen = self.chosen.filter(|c| *c != line);
+                }
+                Some(line) if held.command => {
+                    self.change(|all, _| {
+                        all.keep(line);
+                        Ok(())
+                    });
+                }
+                Some(line) => {
+                    self.chosen = Some(line);
+                    if hand.touch.double_clicked() && fresh != Some(line) {
+                        return Handled::Ask(line);
+                    }
+                }
+                // Those keys are for a line that was missed.
+                None if held.alt || held.command => {}
+                None => {
+                    let near = u64::from(hand.rate) / 50;
+                    let next = nearest(&self.shown, place);
+                    let old = next.filter(|l| l.abs_diff(place) <= near);
+                    let done = self.change(|all, passage| match old {
+                        Some(old) => all.shift(old, place, passage),
+                        None => {
+                            all.insert(place, near);
+                            Ok(())
+                        }
+                    });
+                    let own = if done { Some(place) } else { old };
+                    (self.chosen, self.fresh) = (own, own);
+                }
+            }
+            return Handled::Yes;
+        }
+        if let Some(at) = hand.touch.hover_pos().filter(|at| within(*at)) {
+            ctx.set_cursor_icon(match under(at) {
+                Some(_) => egui::CursorIcon::ResizeHorizontal,
+                None => egui::CursorIcon::PointingHand,
+            });
+            return Handled::Yes;
+        }
+        Handled::No
+    }
+    /// Whether it could be done. If not, the message says why.
+    fn change(&mut self, how: impl FnOnce(&mut Triggers, &Passage) -> Result<()>) -> bool {
+        let (Some(found), Some(made)) = (&mut self.found, &self.made) else {
+            return false;
+        };
+        let done = how(&mut found.all, &made.0);
+        self.message = done
+            .as_ref()
+            .err()
+            .map_or_else(String::new, |e| e.to_string());
+        self.draw();
+        done.is_ok()
+    }
     /// A line through the track for each beat, the thicker the more it weighs.
-    pub fn show(&self, p: &egui::Painter, track: usize, lane: Rect, x: impl Fn(u64) -> f32) {
+    pub fn show(
+        &self,
+        p: &egui::Painter,
+        track: usize,
+        lane: Rect,
+        x: impl Fn(u64) -> f32,
+        bars: &Bars,
+    ) {
         if !self.tracks.contains(&track) {
             return;
         }
-        let first = self.shown.partition_point(|b| x(b.0) < lane.left());
-        for (at, pulse) in &self.shown[first..] {
-            let x = x(*at);
+        // One line more, as its time can reach into view.
+        let first = self.shown.partition_point(|l| x(l.at) < lane.left());
+        let mut free = f32::NEG_INFINITY;
+        for line in &self.shown[first.saturating_sub(1)..] {
+            let at = match self.drag {
+                Some((from, to)) if from == line.at => to,
+                _ => line.at,
+            };
+            let x = x(at);
             if x > lane.right() {
                 break;
             }
-            let wide = PULSES.iter().find(|(p, ..)| p == pulse).map_or(1., |p| p.2);
-            p.vline(x, lane.y_range(), Stroke::new(wide, C::WHITE));
+            let wide = PULSES
+                .iter()
+                .find(|(p, ..)| *p == line.pulse)
+                .map_or(1., |p| p.2);
+            let ink = match self.chosen == Some(line.at) {
+                true => ACCENT,
+                false => C::WHITE,
+            };
+            let p = p.with_clip_rect(p.clip_rect().intersect(lane));
+            p.vline(x, lane.y_range(), Stroke::new(wide, ink));
+            if self.times && x > free {
+                let text =
+                    p.layout_no_wrap(written(line, bars), egui::FontId::proportional(10.), ink);
+                let own = Rect::from_min_size(pos2(x + 3., lane.top() + 14.), text.size());
+                p.rect_filled(own.expand2(vec2(2., 0.)), 2., C::from_black_alpha(190));
+                p.galley(own.min, text, ink);
+                free = own.right() + 2.;
+            }
         }
     }
     /// Cuts at the beats that show. A setting can have changed in this very
     /// frame.
     fn cuts(&self, studio: &Studio) -> Option<Action> {
         let range = &self.found.as_ref()?.source.range;
-        let beats = self.shown.iter().map(|b| b.0);
+        let beats = self.shown.iter().map(|l| l.at);
         let cuts: BTreeMap<_, _> =
             brotools_engine::beat_cuts(beats, range, studio.frames_of(self.pad));
         (!self.shown.is_empty()).then_some(Action::Command(Command::SeparateBeats(cuts)))
@@ -414,7 +715,7 @@ impl Detective {
         let mut press = None;
         egui::Frame::NONE.inner_margin(8).show(ui, |ui| {
             // The lines between the columns would take all the height.
-            let columns = vec2(ui.available_width(), 168.);
+            let columns = vec2(ui.available_width(), 196.);
             let across = egui::Layout::left_to_right(egui::Align::TOP);
             ui.allocate_ui_with_layout(columns, across, |ui| {
                 ui.vertical(|ui| {
@@ -433,7 +734,11 @@ impl Detective {
             ui.horizontal(|ui| {
                 let busy = match self.job {
                     Some(_) => "Analyzing…",
-                    None => self.fault.as_ref().unwrap_or(&self.message),
+                    None => self
+                        .fault
+                        .as_ref()
+                        .or(self.broken.as_ref())
+                        .unwrap_or(&self.message),
                 };
                 ui.label(RichText::new(busy).size(11.).color(HEAD));
             });
@@ -491,7 +796,15 @@ impl Detective {
                 .on_hover_text("Triplet");
         });
         let press = ui.button("Capture Selection");
-        press.clicked().then_some(Press::Capture)
+        let press = press.clicked().then_some(Press::Capture);
+        let tap = ui
+            .button("Tap End B|B")
+            .on_hover_text("Tap along with the beat");
+        // When the button went down counts, not when it was let go.
+        let down = tap.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed());
+        let key = tap.clicked() && !ui.input(|i| i.pointer.primary_released());
+        let tapped = (down || key).then(|| Press::Tap(ui.input(|i| i.time)));
+        press.or(tapped)
     }
     fn detection(&mut self, ui: &mut egui::Ui) -> Option<Press> {
         let mut press = None;
@@ -536,6 +849,14 @@ impl Detective {
             {
                 press = Some(Press::Separate);
             }
+        });
+        ui.horizontal(|ui| {
+            let next = ui.add_enabled(!self.shown.is_empty(), egui::Button::new("Scroll Next"));
+            let next = next.on_hover_text("Alt-click for the beat before");
+            if next.clicked() {
+                press = Some(Press::Next(ui.input(|i| i.modifiers.alt)));
+            }
+            ui.checkbox(&mut self.times, "Show Trigger Time");
         });
         press
     }
