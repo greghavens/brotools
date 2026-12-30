@@ -1,0 +1,139 @@
+//! Outputs beside the stereo master, such as the headphones of a musician. Tracks
+//! and sends reach them by name, as they do a bus.
+use super::*;
+use std::{borrow::Cow, collections::BTreeSet};
+
+/// Most of them in one session.
+pub const MOST_OUTPUTS: usize = 64;
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HardwareOutput {
+    /// Shares its names with the buses.
+    pub name: String,
+    /// The first channel of the device, counted from zero.
+    pub first: u16,
+    /// It has the next channel too. Otherwise both sides are added up.
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub stereo: bool,
+}
+fn yes() -> bool {
+    true
+}
+fn is_yes(on: &bool) -> bool {
+    *on
+}
+impl Session {
+    /// Which outputs tracks play into, of these tracks as they are heard.
+    fn reached(&self) -> BTreeSet<usize> {
+        if self.outputs.is_empty() {
+            return BTreeSet::new();
+        }
+        let names = self.tracks.iter().flat_map(|t| {
+            let sends = t.routing.sends.iter().map(|s| &s.bus);
+            t.routing.output.iter().chain(sends)
+        });
+        let names = names.collect::<BTreeSet<_>>();
+        let all = self.outputs.iter().enumerate();
+        all.filter(|(_, o)| names.contains(&o.name))
+            .map(|(i, _)| i)
+            .collect()
+    }
+    /// The same tracks, and behind them a strip for each output that is reached.
+    pub(super) fn with_outputs<'a>(doc: Cow<'a, Self>) -> Cow<'a, Self> {
+        let there = doc.tracks.iter().any(|t| t.routing.exit.is_some());
+        let reached = doc.reached();
+        if there || reached.is_empty() {
+            return doc;
+        }
+        let mut doc = doc.into_owned();
+        for i in reached {
+            let mut strip = Track::auxiliary(doc.outputs[i].name.clone());
+            strip.routing.exit = Some(i);
+            doc.tracks.push(strip);
+        }
+        Cow::Owned(doc)
+    }
+    pub(super) fn check_outputs(&self) -> Result<()> {
+        if self.outputs.len() > MOST_OUTPUTS {
+            return Err("too many outputs".into());
+        }
+        let mut names = BTreeSet::new();
+        for o in &self.outputs {
+            let bus = |t: &Track| t.routing.auxiliary && t.routing.exit.is_none();
+            let taken = self.tracks.iter().any(|t| bus(t) && t.name == o.name);
+            let odd = o.name.is_empty()
+                || o.name.trim() != o.name
+                || o.name.eq_ignore_ascii_case("master");
+            if odd || taken || o.first.checked_add(1).is_none() || !names.insert(&o.name) {
+                return Err(format!("invalid or taken output name {:?}", o.name).into());
+            }
+        }
+        Ok(())
+    }
+    /// Give the session these outputs. Each comes with the place of the one it was
+    /// before. What went to one that is gone stops there: sends are taken away, and
+    /// tracks play into the master again.
+    pub fn set_outputs(&mut self, new: Vec<(Option<usize>, HardwareOutput)>) -> Result<()> {
+        let mut known = BTreeSet::new();
+        let mut before = new.iter().filter_map(|(was, _)| *was);
+        if before.any(|i| i >= self.outputs.len() || !known.insert(i)) {
+            return Err("an output is unknown or named twice".into());
+        }
+        self.staged(|doc| {
+            let old = std::mem::take(&mut doc.outputs);
+            let names = old.iter().enumerate();
+            let names = names.map(|(i, o)| (o.name.clone(), names_of(&new, i)));
+            let names = names.collect::<BTreeMap<_, _>>();
+            for t in &mut doc.tracks {
+                if let Some(to) = t.routing.output.as_ref().and_then(|o| names.get(o)) {
+                    t.routing.output = to.clone();
+                }
+                t.keep_sends(|s| names.get(&s.bus).is_none_or(Option::is_some));
+                for s in &mut t.routing.sends {
+                    if let Some(Some(to)) = names.get(&s.bus) {
+                        s.bus.clone_from(to);
+                    }
+                }
+            }
+            doc.outputs = new.iter().map(|(_, o)| o.clone()).collect();
+            doc.check_mix()
+        })
+    }
+}
+fn names_of(new: &[(Option<usize>, HardwareOutput)], i: usize) -> Option<String> {
+    let now = new.iter().find(|(was, _)| *was == Some(i));
+    now.map(|(_, o)| o.name.clone())
+}
+/// What one output plays in a block.
+pub(super) struct Exit {
+    pub output: usize,
+    pub audio: Vec<Frame>,
+    /// How many frames the last block had.
+    pub filled: usize,
+}
+impl Player {
+    /// Keep what plays into outputs beside the master, for blocks of up to `most`
+    /// frames. Otherwise it is not heard. Call on the control thread.
+    pub fn open_outputs(&mut self, most: usize) {
+        if let Some(graph) = &mut self.graph {
+            for exit in &mut graph.exits {
+                exit.audio = vec![[0.; 2]; most];
+                exit.filled = 0;
+            }
+        }
+    }
+    /// Make them ready for a block of this many frames.
+    pub(super) fn clear_outputs(&mut self, count: usize) {
+        for exit in self.graph.iter_mut().flat_map(|g| &mut g.exits) {
+            exit.filled = count.min(exit.audio.len());
+            exit.audio[..exit.filled].fill([0.; 2]);
+        }
+    }
+    /// The outputs that something plays into, by their places in the session, with
+    /// the first `count` frames of the last block.
+    pub fn outputs(&self, count: usize) -> impl Iterator<Item = (usize, &[Frame])> {
+        let exits = self.graph.iter().flat_map(|g| &g.exits);
+        exits.filter_map(move |e| Some((e.output, e.audio[..e.filled].get(..count)?)))
+    }
+}

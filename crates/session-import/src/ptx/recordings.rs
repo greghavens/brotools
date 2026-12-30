@@ -4,14 +4,16 @@
 use super::{
     clips::{IDENTITY, cut, packed, random},
     document::Document,
-    exactly, identity,
+    exactly,
+    gain::NONE,
+    identity,
     tree::{self, Node, Part},
 };
 use brotools_engine::{Result, broadcast, file_sha256, holds_aiff, inspect_wav, sha256};
 use hound::SampleFormat;
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -63,9 +65,11 @@ pub(super) struct Shelf<'a> {
     /// Bytes the document may take.
     pub most: usize,
     /// Recordings whose clips stay as they are.
-    pub held: super::gain::Held,
+    pub held: BTreeSet<PathBuf>,
     /// What was found out about files. All attempts of a save share it.
     pub known: Known,
+    /// Whether any attempt of this save met a limit that all tracks share.
+    pub limited: std::cell::Cell<bool>,
 }
 impl Shelf<'_> {
     fn named(&self, name: &str) -> &[PathBuf] {
@@ -414,7 +418,7 @@ fn enlist(table: &mut Node, names: &[&str]) -> Option<()> {
 
 /// A row for the whole of a new recording, from a clip of the same kind.
 fn whole(model: &Node, name: &str, media: usize, side: u32, facts: &Facts) -> Option<Node> {
-    let mut row = cut(model, name, 0, facts.frames, Some(facts.time))?;
+    let mut row = cut(model, name, 0, facts.frames, (Some(facts.time), None))?;
     let Some(Part::Bytes(tail)) = row.parts.iter_mut().find(|p| matches!(p, Part::Bytes(_))) else {
         return None;
     };
@@ -529,7 +533,7 @@ pub(super) fn add(
             let first = fit.next()?;
             why = RAISED;
             let mut fit = std::iter::once(first).chain(fit);
-            let (_, (_, model)) = fit.find(|(n, _)| !doc.raised(*n))?;
+            let (_, (_, model)) = fit.find(|(n, _)| doc.entry(*n) == Some(NONE))?;
             why = ALONE;
             let clips = facts.clips(model, number, &used)?;
             Some((record, clips))

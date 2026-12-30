@@ -325,14 +325,6 @@ pub(super) fn clips_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
     now.bind_media(&project).unwrap();
     let (mut moved, mut cut) = (0, 0);
     let mut beyond = Vec::new();
-    // A copy gets no gain if it is not clear which. Both sides go or stay.
-    let unclear = |origin: Option<u64>| {
-        let lane = opened.lanes.iter().find(|l| Some(l.origin) == origin);
-        let lane = lane.unwrap();
-        let like = doc.playlists[lane.list].events[lane.events[0]].index;
-        !gain::is_clear(raw, &doc, &opened.lanes, like)
-    };
-    let mut held = 0;
     let mut placed = Vec::new();
     for track in now.tracks.iter_mut().filter(|t| !t.clips.is_empty()) {
         let end = track
@@ -344,11 +336,9 @@ pub(super) fn clips_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
         let mut again = track.clips[0].clone();
         again.fades = None;
         // No part can be cut out of a stretched clip, and there is no place yet
-        // for the gain and the effects of one.
+        // for the effects of one.
         let bent = again.frames > 1_000 && stretched(track.origin);
-        let unclear = unclear(track.origin);
-        held += usize::from(unclear);
-        let copies = if bent || unclear || Heard::of(&again).is_none() {
+        let copies = if bent || Heard::of(&again).is_none() {
             beyond.push(format!("{}: clips", track.name));
             0
         } else {
@@ -366,13 +356,16 @@ pub(super) fn clips_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
             again.frames = 500;
             again.offset += 250;
             faded(&mut again, 100, 50);
+            // No session has this one yet.
+            again.gain = gain::NEW;
+            again.props.line = Default::default();
             track.clips.push(again);
             cut += 1;
         }
     }
     let (bytes, lost) = saved(raw, audio, &project, &now);
     println!(
-        "{moved} clips copied, {cut} cut, {held} with an unclear gain, {} differences",
+        "{moved} clips copied, {cut} cut with another gain, {} differences",
         lost.len()
     );
     lost.iter().take(12).for_each(|l| println!("  {l}"));

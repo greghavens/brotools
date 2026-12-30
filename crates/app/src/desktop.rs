@@ -730,6 +730,8 @@ impl Studio {
         let misfits = |doc: &Session| {
             let heard = doc.heard().ok();
             let all = heard.iter().flat_map(|d| d.tracks.iter().enumerate());
+            // The outputs behind the tracks always fit.
+            let all = all.take(doc.tracks.len());
             let held = all.filter(|(i, t)| !play.mixer.fits(*i, t));
             held.map(|(i, _)| i).collect::<Vec<_>>()
         };
@@ -1372,6 +1374,7 @@ impl Studio {
                     split_stereo: false,
                     bar_offset: 0,
                     container: Default::default(),
+                    outputs: vec![],
                     version: 1,
                     locations: vec![],
                     minimum_frames: None,
@@ -3479,6 +3482,7 @@ pub(crate) fn blank() -> Session {
         split_stereo: false,
         bar_offset: 0,
         container: Default::default(),
+        outputs: vec![],
         locations: vec![],
         minimum_frames: None,
         version: 1,
@@ -4036,6 +4040,7 @@ mod tests {
             split_stereo: false,
             bar_offset: 0,
             container: Default::default(),
+            outputs: vec![],
             version: 1,
             sample_rate: 48000,
             locations: vec![],

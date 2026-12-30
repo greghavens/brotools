@@ -527,7 +527,8 @@ impl Studio {
             Do::Scroll => self.reveal = some()?.first().copied(),
             Do::NewFolder => {
                 some()?;
-                let taken = |n: &String| doc.tracks.iter().any(|t| t.name == *n);
+                let output = |n: &String| doc.outputs.iter().any(|o| o.name == *n);
+                let taken = |n: &String| output(n) || doc.tracks.iter().any(|t| t.name == *n);
                 let mut names = (1..).map(|n| format!("Folder {n}"));
                 self.board.dialog = Some(Dialog::Folder {
                     name: names.find(|n| !taken(n)).unwrap_or_default(),

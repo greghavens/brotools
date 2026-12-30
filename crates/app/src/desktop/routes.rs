@@ -91,6 +91,7 @@ impl Editor {
                 .tracks
                 .iter()
                 .any(|t| t.routing.auxiliary && t.name == name)
+            || self.draft.outputs.iter().any(|o| o.name == name)
         {
             self.error = "Choose a unique bus name other than Master".into();
             return;

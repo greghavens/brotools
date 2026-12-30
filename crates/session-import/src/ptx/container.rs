@@ -10,7 +10,7 @@ pub(super) const HEADER: usize = 20;
 const PAGE: usize = 4096;
 /// Tag, version and size. The size counts the kind field and the payload.
 const PREFIX: usize = 7;
-const MAX_NAME: usize = 4096;
+pub(super) const MAX_NAME: usize = 4096;
 const MAX_DEPTH: usize = 24;
 /// The largest local session holds well under a tenth of this.
 const MAX_BLOCKS: usize = 2_000_000;
