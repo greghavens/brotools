@@ -60,6 +60,39 @@ impl Default for Choices {
     }
 }
 
+impl Choices {
+    /// Takes over what was saved. The rest stays.
+    pub fn read(&mut self, saved: &serde_json::Value) {
+        match saved["horizontal"].as_str() {
+            Some("selection") => self.across = Across::Selection,
+            Some("last used") => self.across = Across::LastUsed,
+            _ => {}
+        }
+        let high = |h: &High| saved["track_height"] == h.name();
+        self.high = High::all().into_iter().find(high).unwrap_or(self.high);
+        for (own, name) in [
+            (&mut self.collapse, "remove_range"),
+            (&mut self.own_grid, "separate_grid"),
+            (&mut self.follow, "follows_selection"),
+        ] {
+            *own = saved[name].as_bool().unwrap_or(*own);
+        }
+    }
+    pub fn written(self) -> serde_json::Value {
+        let across = match self.across {
+            Across::Selection => "selection",
+            Across::LastUsed => "last used",
+        };
+        serde_json::json!({
+            "horizontal": across,
+            "track_height": self.high.name(),
+            "remove_range": self.collapse,
+            "separate_grid": self.own_grid,
+            "follows_selection": self.follow,
+        })
+    }
+}
+
 /// The view that was last toggled out of.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Kept {
@@ -82,8 +115,6 @@ struct Inside {
 #[derive(Default)]
 pub(super) struct Toggle {
     pub choices: Choices,
-    /// The Preferences, as they are being changed.
-    pub draft: Option<Choices>,
     kept: Option<Kept>,
     inside: Option<Inside>,
     /// The tracks that come into view go to the top of the window.
@@ -353,50 +384,13 @@ impl Studio {
             }
         }
     }
-    /// The Preferences window. Returns a key meant for the session.
-    pub(super) fn preferences_window(&mut self, ctx: &egui::Context) -> Option<Action> {
-        let mut draft = self.zooming.toggle.draft?;
-        let shell = window::Shell {
-            id: egui::Id::new("Preferences"),
-            title: "Preferences",
-            size: SIZE,
-            least: SIZE,
-        };
-        let mut answer = None;
-        let (open, key) = window::show(ctx, &shell, |ui| {
-            answer = preferences_face(ui, &mut draft).or(answer);
-        });
-        if answer == Some(true) {
-            self.zooming.toggle.choices = draft;
-        }
-        self.zooming.toggle.draft = (open && answer.is_none()).then_some(draft);
-        key
-    }
 }
 
-/// Returns true for OK and false for Cancel.
-fn preferences_face(ui: &mut egui::Ui, draft: &mut Choices) -> Option<bool> {
-    let (all, _) = ui.allocate_exact_size(SIZE, egui::Sense::hover());
+/// Its part of the Editing page.
+pub(super) fn page(ui: &mut egui::Ui, all: Rect, draft: &mut Choices) {
     let at = |top: f32, left: f32, h: f32, w: f32| {
         Rect::from_min_size(all.min + vec2(left, top), vec2(w, h))
     };
-    ui.painter().rect_filled(all, 0., FACE);
-    ui.painter().rect_filled(at(0., 0., 28., SIZE.x), 0., BAR);
-    let pages = [
-        "Display",
-        "Operation",
-        "Editing",
-        "Mixing",
-        "Metering",
-        "Processing",
-        "MIDI",
-    ];
-    for (n, name) in pages.into_iter().enumerate() {
-        let place = at(5., 8. + n as f32 * 78., 18., 76.);
-        let own = name == "Editing";
-        let face = Key::new(name, name).lit(own, toolbar::BLUE).enabled(own);
-        window::plate(ui, place, face, name);
-    }
     let head = at(40., 14., 16., 200.).left_center();
     text(ui, head, Align2::LEFT_CENTER, 11., HEAD, "Zoom Toggle");
     let row = |ui: &mut egui::Ui, n: usize, word: &str, value: &str, on: bool| {
@@ -442,27 +436,8 @@ fn preferences_face(ui: &mut egui::Ui, draft: &mut Choices) -> Option<bool> {
     .enumerate()
     {
         let place = at(172. + n as f32 * 25., 152., 20., 380.);
-        ui.put(place, |ui: &mut egui::Ui| {
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                // The box would have the color of the window.
-                let seen = &mut ui.visuals_mut().widgets;
-                for state in [&mut seen.inactive, &mut seen.hovered, &mut seen.active] {
-                    state.bg_fill = WELL;
-                    state.bg_stroke = Stroke::new(1_f32, LABEL.gamma_multiply(0.6));
-                }
-                ui.checkbox(on, word)
-            })
-            .inner
-        });
+        preferences::check(ui, place, on, word);
     }
-    let mut answer = None;
-    for (left, word, yes) in [(376., "Cancel", false), (462., "OK", true)] {
-        let place = at(SIZE.y - 34., left, 22., 80.);
-        if window::plate(ui, place, Key::new(word, word), word).clicked() {
-            answer = Some(yes);
-        }
-    }
-    answer
 }
 
 #[cfg(test)]
