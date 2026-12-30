@@ -1349,6 +1349,7 @@ impl Studio {
                 } else {
                     "Project loaded".into()
                 };
+                self.tell_loose();
             }
             Action::Import(files, spot) => {
                 if files.is_empty() {
@@ -1423,6 +1424,7 @@ impl Studio {
                 {
                     let backup = doc.save_revision(&self.path, old, &mut self.pool)?;
                     self.status = format!("Saved · Previous version in {}", backup.display());
+                    self.tell_loose();
                 } else {
                     let mut dialog =
                         FileDialog::new().add_filter("Bro Tools session", &["brotools", "json"]);
@@ -3399,6 +3401,7 @@ impl Studio {
         self.doc = Some(next);
         self.history = History::default();
         self.status = "Saved new project · Undo history reset for new media paths".into();
+        self.tell_loose();
         Ok(())
     }
     fn window_title(&mut self, ctx: &egui::Context) {
@@ -3769,6 +3772,7 @@ impl eframe::App for Studio {
                 mix::View::Edit => self.timeline(ui),
                 mix::View::Mix => self.mix_window(ui),
             });
+        self.settle_drag(ctx);
         self.poll_recovery(ctx);
         // A take or a dialog can have begun since, and holds the session. The
         // faders of a surface go on working through a take on armed tracks.
