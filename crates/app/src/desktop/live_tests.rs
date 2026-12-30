@@ -4249,6 +4249,91 @@ fn a_wait_does_not_follow_into_another_project() -> Result<()> {
     }
     Ok(())
 }
+/// Every window of its own hears these keys, along with a note.
+#[test]
+fn a_wait_and_its_take_end_with_the_keys_of_any_window() -> Result<()> {
+    use egui::{Key, Modifiers, ViewportId};
+    type Keys = Rc<RefCell<Option<(ViewportId, Modifiers, Key)>>>;
+    let keys = Keys::default();
+    let sent = keys.clone();
+    egui::Context::set_immediate_viewport_renderer(move |ctx, window| {
+        let id = window.ids.this;
+        let mut input = egui::RawInput {
+            viewport_id: id,
+            ..Default::default()
+        };
+        if let Some((_, modifiers, key)) = sent.borrow_mut().take_if(|k| k.0 == id) {
+            input.modifiers = modifiers;
+            input.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            });
+        }
+        input.viewports.insert(id, Default::default());
+        let mut show = Some(window.viewport_ui_cb);
+        let _ = ctx.run(input, |ctx| {
+            if let Some(mut show) = show.take() {
+                show(ctx);
+            }
+        });
+    });
+    let editor = ViewportId::from_hash_of(("midi editor", 7u64));
+    for own in 0..2 {
+        for (modifiers, key) in [
+            (Modifiers::COMMAND, Key::Period),
+            (Modifiers::NONE, Key::F11),
+            (Modifiers::NONE, Key::F12),
+        ] {
+            let mut desk = Desk::new()?;
+            desk.ctx.set_embed_viewports(false);
+            desk.arm(&[1]);
+            let id = if own == 0 {
+                let ed = midi_editor::Editor::new(7, 1);
+                desk.studio.editors.open.push(ed);
+                editor
+            } else {
+                desk.studio
+                    .open_audiosuite(brotools_engine::plugins::spec("trim").unwrap());
+                ViewportId::from_hash_of(("audiosuite", 0u64))
+            };
+            waits(&mut desk, Mode::default())?;
+            *keys.borrow_mut() = Some((id, modifiers, key));
+            frame(&mut desk, &[], false);
+            assert!(keys.borrow().is_none(), "{own} {key:?} was not heard");
+            assert!(!desk.studio.waiting() && !desk.studio.tape.ready);
+            assert!(desk.studio.tape.live.is_none(), "{own} {key:?}");
+            assert_eq!(desk.studio.tape.wait.on, key != Key::F11);
+            // Behind a dialog only Cancel ends the wait.
+            waits(&mut desk, Mode::default())?;
+            desk.studio.open_count();
+            *keys.borrow_mut() = Some((id, modifiers, key));
+            frame(&mut desk, &[], false);
+            assert!(desk.studio.asked() && keys.borrow().is_none());
+            assert_eq!(desk.studio.waiting(), key != Key::Period);
+            frame(&mut desk, &[(Default::default(), Key::Escape)], false);
+            desk.studio.run(Action::Cancel)?;
+            assert!(!desk.studio.asked() && desk.studio.tape.live.is_none());
+            // The take that a note has begun hears them too.
+            if key == Key::F11 {
+                continue;
+            }
+            waits(&mut desk, Mode::default())?;
+            frame(&mut desk, &[], false);
+            assert!(desk.studio.tape.live.is_some());
+            desk.step(40);
+            *keys.borrow_mut() = Some((id, modifiers, key));
+            frame(&mut desk, &[], false);
+            desk.land();
+            assert!(desk.studio.tape.live.is_none());
+            // F12 keeps it.
+            assert_eq!(desk.clips(1).len(), usize::from(key == Key::F12));
+        }
+    }
+    Ok(())
+}
 #[test]
 fn every_dialog_of_the_system_is_noted() -> Result<()> {
     let mut folders = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
