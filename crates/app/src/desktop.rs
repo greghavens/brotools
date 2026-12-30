@@ -1673,12 +1673,13 @@ impl Studio {
         Ok(())
     }
     fn end_playback(&mut self, reason: &str) {
-        if self.playback.is_some() {
-            self.inputs.thru.hush();
-        }
         if let Some(live) = &mut self.tape.live {
             // The stream has to stay until the take is finished.
             return live.stop();
+        }
+        // Keys struck since a take stopped go on.
+        if self.playback.as_ref().is_some_and(|p| !p.let_go) {
+            self.inputs.thru.hush();
         }
         let held = self.finish_pass();
         self.paused = false;
@@ -3130,7 +3131,7 @@ impl Studio {
             });
     }
 }
-fn blank() -> Session {
+pub(crate) fn blank() -> Session {
     Session {
         grouping: Default::default(),
         timecode: Default::default(),
