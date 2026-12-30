@@ -171,7 +171,11 @@ fn another_session_keeps_the_choices_and_the_usual_grid() -> Result<()> {
 #[test]
 fn preferences_take_effect_with_ok_only() {
     let ctx = egui::Context::default();
-    let mut draft = Choices::default();
+    let mut draft = preferences::Draft {
+        follows: false,
+        zoom: Choices::default(),
+    };
+    let mut page = preferences::Page::Editing;
     let mut answers = Vec::new();
     // The window ends 34 points below the row of the buttons.
     for left in [416., 502.] {
@@ -192,7 +196,9 @@ fn preferences_take_effect_with_ok_only() {
             };
             let _ = ctx.run(input, |ctx| {
                 let panel = egui::CentralPanel::default().frame(egui::Frame::NONE);
-                panel.show(ctx, |ui| answers.extend(preferences_face(ui, &mut draft)));
+                panel.show(ctx, |ui| {
+                    answers.extend(preferences::face(ui, &mut page, &mut draft))
+                });
             });
         }
     }
