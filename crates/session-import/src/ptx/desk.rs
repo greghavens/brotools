@@ -7,7 +7,7 @@ use super::{
     settings, spend,
 };
 use brotools_engine::{
-    GainPoint, Pan, PanPoint, Result, Send, Track,
+    GainPoint, MutePoint, Pan, PanPoint, Result, Send, Track,
     plugins::{Identity, Insert, spec},
 };
 use serde_json::json;
@@ -117,14 +117,8 @@ pub(super) fn frame(at: Position, clock: &Clock) -> Result<u64> {
     }
 }
 
-/// Volume and mute breakpoints as one absolute gain curve.
-fn curve(
-    volumes: &Lane,
-    mutes: &Lane,
-    clock: &Clock,
-    budget: &mut usize,
-    fader: i32,
-) -> Result<Vec<GainPoint>> {
+/// Volume breakpoints as an absolute gain curve.
+fn curve(volumes: &Lane, clock: &Clock, budget: &mut usize) -> Result<Vec<GainPoint>> {
     let mut line = Vec::<(u64, f32)>::new();
     let mut from = 0;
     // Where the ramp into the last point began.
@@ -166,71 +160,43 @@ fn curve(
         line.push((at, level(v)));
         (origin, from) = ((before, from), v);
     }
-    let point = |frame, gain, step| GainPoint { frame, gain, step };
-    let value = |at: u64| {
-        let after = line.partition_point(|p| p.0 <= at);
-        match (after.checked_sub(1).map(|n| line[n]), line.get(after)) {
-            (Some((a, x)), Some(&(b, y))) => {
-                let part = (at - a) as f32 / (b - a) as f32;
-                x + (y - x) * part
-            }
-            (Some((_, x)), None) => x,
-            (None, Some(&(_, y))) => y,
-            (None, None) => level(fader),
-        }
+    let point = |(frame, gain)| GainPoint {
+        frame,
+        gain,
+        step: false,
     };
-    let mut gates = Vec::<(u64, bool)>::new();
-    for &(at, v) in &mutes.points {
-        let at = frame(at, clock)?;
-        while gates.last().is_some_and(|g| g.0 >= at) {
-            gates.pop();
-        }
-        if gates.last().is_none_or(|g| g.1 != (v != 0)) {
-            gates.push((at, v != 0));
-        }
-    }
-    if gates.is_empty() {
-        gates.push((0, false));
-    }
-    // The first value also covers everything ahead of it.
-    gates[0].0 = 0;
-    let mut out = Vec::<GainPoint>::new();
-    for (n, &(from, muted)) in gates.iter().enumerate() {
-        let until = gates.get(n + 1).map_or(u64::MAX, |g| g.0);
-        if muted {
-            out.push(point(from, 0., true));
-            continue;
-        }
-        spend(budget, 2)?;
-        let start = GainPoint {
-            frame: from,
-            gain: value(from),
-            step: false,
-        };
-        out.push(start);
-        let first = line.partition_point(|p| p.0 <= from);
-        let last = line.partition_point(|p| p.0 < until).max(first);
-        out.extend(line[first..last].iter().map(|&(at, v)| point(at, v, false)));
-        if until != u64::MAX && out.last().is_some_and(|p| p.frame < until - 1) {
-            out.push(GainPoint {
-                frame: until - 1,
-                gain: value(until - 1),
-                step: false,
-            });
-        }
-    }
-    Ok(out)
+    Ok(line.into_iter().map(point).collect())
 }
 
-/// Volume and mute of a strip or send as a fixed gain and a curve on top.
+/// Volume of a strip or send as a fixed gain or a curve.
 fn gains(feed: &Feed, clock: &Clock, budget: &mut usize) -> Result<(f32, Vec<GainPoint>)> {
-    if !feed.volumes.moves() && !feed.mutes.moves() {
+    if !feed.volumes.moves() {
         return Ok((level(feed.volume), vec![]));
     }
-    let still = Lane::default();
-    let moving = |lane| if Lane::moves(lane) { lane } else { &still };
-    let (volumes, mutes) = (moving(&feed.volumes), moving(&feed.mutes));
-    Ok((1., curve(volumes, mutes, clock, budget, feed.volume)?))
+    Ok((1., curve(&feed.volumes, clock, budget)?))
+}
+/// The button and the moves of a mute. Moves count, not where the button stood on saving.
+fn mutes(feed: &Feed, clock: &Clock, budget: &mut usize) -> Result<(bool, Arc<[MutePoint]>)> {
+    let mut out = Vec::<MutePoint>::new();
+    if !feed.mutes.moves() {
+        return Ok((feed.mute, out.into()));
+    }
+    spend(budget, feed.mutes.points.len())?;
+    for &(at, v) in &feed.mutes.points {
+        let (frame, mute) = (frame(at, clock)?, v != 0);
+        // The last one of several at one place counts.
+        while out.last().is_some_and(|p| p.frame >= frame) {
+            out.pop();
+        }
+        if out.last().is_none_or(|p| p.mute != mute) {
+            out.push(MutePoint { frame, mute });
+        }
+    }
+    // All of the moves can lie ahead of the session.
+    if let [one] = out[..] {
+        return Ok((one.mute, Default::default()));
+    }
+    Ok((false, out.into()))
 }
 /// Position of a panner in the engine's range.
 fn spot(at: i32) -> f32 {
@@ -554,7 +520,7 @@ impl Desk<'_> {
         track.balance = 0.;
         track.pan = pan(main);
         track.props.inactive = !strip.active;
-        track.mute = main.mute && !main.mutes.moves();
+        (track.mute, track.mute_points) = mutes(main, clock, budget)?;
         let (gain, drawn) = gains(main, clock, budget)?;
         track.gain = gain;
         track.gain_points = drawn.into();
@@ -604,6 +570,7 @@ impl Desk<'_> {
             };
             let (gain, drawn) = gains(feed, clock, budget)?;
             let drawn: Arc<[GainPoint]> = drawn.into();
+            let (mute, mute_points) = mutes(feed, clock, budget)?;
             let mut reached = false;
             for path in &feed.to {
                 for target in self.follow(path, false) {
@@ -615,11 +582,11 @@ impl Desk<'_> {
                     let along = feed.follows && feed.post && carried && target.fit == Fit::Same;
                     let own_path = !along && target.fit == Fit::Same;
                     track.routing.sends.push(Send {
-                        mute_points: Default::default(),
+                        mute_points: mute_points.clone(),
                         mark: Default::default(),
                         bus,
                         gain,
-                        mute: feed.mute && !feed.mutes.moves(),
+                        mute,
                         gain_points: drawn.clone(),
                         pan_points: if own_path {
                             drift.clone()
@@ -750,7 +717,8 @@ pub(super) fn build(
             origin: *own,
             pans,
         });
-        let moved = track.gain != 1. || track.mute || !track.gain_points.is_empty();
+        let drawn = !track.gain_points.is_empty() || !track.mute_points.is_empty();
+        let moved = track.gain != 1. || track.mute || drawn;
         if strip.kind == Kind::Master && !inserts.is_empty() && moved {
             // Master fader inserts sit behind the fader, ours ahead of it.
             let mut rack = Track::auxiliary(desk.names.claim(&format!("{} inserts", track.name)));
