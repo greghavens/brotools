@@ -559,7 +559,7 @@ fn a_held_level_above_the_control_gives_way_to_a_new_one() -> Result<()> {
     assert!((play(&mut player) - unity).abs() < 1e-6);
     // An input sounds the same.
     let live = heard.stripped(&[0].into()).0;
-    assert!((live.tracks[0].routing.sends[0].level() - 6.).abs() < 1e-6);
+    assert!((live.tracks[0].routing.sends[0].start() - 6.).abs() < 1e-6);
     Ok(())
 }
 #[test]
@@ -1821,6 +1821,7 @@ fn a_send_changes_over_to_a_hand_and_back_without_a_jump() -> Result<()> {
         doc.tracks[1].routing.output = Some("Bus".into());
         doc.tracks[0].gain = 0.;
         doc.tracks[0].routing.sends = vec![Send {
+            mark: Default::default(),
             bus: "Bus".into(),
             gain: 0.8,
             mute: false,
@@ -1928,11 +1929,26 @@ fn automation_that_does_not_fit_its_send_is_refused() -> Result<()> {
     assert!(once.sends(&delays, [(0, 0, &send)]).is_err());
     // One without any is left out.
     assert!(new().sends(&delays, [(1, 0, &send)]).is_ok());
+    let send_to_bus = send.clone();
     let loud = Send {
         gain_points: vec![point(0, 1e9)].into(),
         ..send
     };
     assert!(new().sends(&delays, [(0, 0, &loud)]).is_err());
+    // Nor is there any place that far behind the sends of another strip.
+    doc.tracks.push(Track::auxiliary("Deep".into()));
+    let deep = Send {
+        bus: "Deep".into(),
+        ..send_to_bus.clone()
+    };
+    doc.tracks[1].routing.sends = vec![deep.clone()];
+    let player = doc.metered(&path, &mut MediaPool::default())?;
+    let delays = player.delays();
+    let three = || crate::Curves::new(vec![Default::default(); 3]);
+    assert!(three().sends(&delays, [(1, 0, &deep)]).is_ok());
+    assert!(three().sends(&delays, [(1, usize::MAX, &deep)]).is_err());
+    doc.tracks.pop();
+    doc.tracks[1].routing.sends.clear();
     // A pan with one side is not one with two.
     doc.tracks[0].routing.sends = vec![placed.clone()];
     let player = doc.metered(&path, &mut MediaPool::default())?;
@@ -2034,4 +2050,65 @@ fn a_hand_glides_after_a_change_ahead_of_the_first_block() -> Result<()> {
     assert!(out[0][0] > full * 0.99, "{} {full}", out[0][0]);
     assert!((out[479][0] - full / 2.).abs() < 1e-5);
     Ok(())
+}
+
+/// What the controls of a track or a send are asked and told, with all answers.
+macro_rules! answers {
+    ($of:expr, $kind:ty) => {{
+        let of: &mut $kind = &mut $of;
+        let mut all = vec![];
+        let mut look = |of: &mut $kind| {
+            all.push((
+                (of.is_automation_off(), of.is_ridden(), of.is_panned()),
+                (of.level(), of.level_at(500), of.place(), of.place_at(500)),
+                (of.volume(), of.path()),
+            ));
+        };
+        look(of);
+        of.put_side(PanSide::Left, &(pan(0.5, Some(0.5)), Default::default()));
+        look(of);
+        of.stand_side(PanSide::Right, 0.25);
+        look(of);
+        of.set_level(0.5);
+        of.set_place(pan(-0.5, Some(0.75)));
+        look(of);
+        of.stand(0.125);
+        of.stand_at(pan(0., Some(0.)));
+        look(of);
+        all
+    }};
+}
+#[test]
+fn a_send_answers_and_moves_as_a_track_does() {
+    let point = |frame, gain| GainPoint {
+        frame,
+        gain,
+        step: false,
+    };
+    let own = pan(-1., Some(1.));
+    let gain_points: Points = vec![point(0, 1.), point(1_000, 0.5)].into();
+    let pan_points = places(&[(0, -1., Some(1.), false), (1_000, 0., Some(-1.), false)]);
+    for off in [false, true] {
+        let still = off.then_some(crate::Still {
+            gain: 0.75,
+            pan: Some(pan(0.1, Some(0.2))),
+        });
+        let mut track = Track::auxiliary("Verb".into());
+        (track.gain, track.gain_points) = (0.8, gain_points.clone());
+        (track.pan, track.pan_points) = (Some(own), pan_points.clone());
+        track.props.automation.still = still;
+        let mut send = crate::Send {
+            gain: 0.8,
+            gain_points: gain_points.clone(),
+            pan: Some(own),
+            pan_points: pan_points.clone(),
+            still,
+            ..Default::default()
+        };
+        let (a, b) = (answers!(track, Track), answers!(send, crate::Send));
+        assert_eq!(a, b);
+        // They do say something else after each of these.
+        assert!(a.windows(2).skip(1).all(|w| w[0] != w[1]), "{off}");
+        assert_eq!(a[0].0, (off, !off, !off));
+    }
 }

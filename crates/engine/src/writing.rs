@@ -1,6 +1,6 @@
 //! Automation modes, and faders that are moved while the session plays.
 use super::{
-    GainPoint, Pan, PanPoint, Result, Session, Track,
+    GainPoint, Pan, PanPoint, Result, Send, Session, Track,
     automation::{Curve, MAX_GAIN, Points, along, edges, valid_pans},
     grouping::Attribute,
 };
@@ -225,92 +225,126 @@ pub fn level_at((gain, points): (f32, &[GainPoint]), frame: u64) -> f32 {
     gain * Curve::new(points, frame).sample()
 }
 
-impl Track {
-    pub fn is_automation_off(&self) -> bool {
-        self.props.automation.still.is_some()
-    }
-    /// The fader without its automation.
-    pub fn level(&self) -> f32 {
-        self.props.automation.still.map_or(self.gain, |s| s.gain)
-    }
-    /// Set the fader where it stands without its automation.
-    pub fn set_level(&mut self, level: f32) {
-        match &mut self.props.automation.still {
-            Some(still) => still.gain = level,
-            None => self.gain = level,
-        }
-    }
-    /// Take the volume automation away, with the fader at this level.
-    pub fn stand(&mut self, level: f32) {
-        self.set_level(level);
-        self.gain_points = Default::default();
-    }
-    /// Where the automation has the fader at this frame.
-    pub fn level_at(&self, frame: u64) -> f32 {
-        match self.is_automation_off() {
-            true => self.level(),
-            false => level_at((self.gain, &self.gain_points), frame),
-        }
-    }
-    /// The pan without its automation.
-    pub fn place(&self) -> Option<Pan> {
-        self.props.automation.still.map_or(self.pan, |s| s.pan)
-    }
-    /// Set the pan where it stands without its automation.
-    pub fn set_place(&mut self, pan: Pan) {
-        match &mut self.props.automation.still {
-            Some(still) => still.pan = Some(pan),
-            None => self.pan = Some(pan),
-        }
-    }
-    /// Take the pan automation away, with the pan at this place.
-    pub fn stand_at(&mut self, pan: Pan) {
-        self.set_place(pan);
-        self.pan_points = Default::default();
-    }
-    /// The same for one side of it. The other one keeps its own moves.
-    pub fn stand_side(&mut self, side: PanSide, at: f32) {
-        let Some(mut pan) = self.place() else { return };
-        side.set(&mut pan, at);
-        self.set_place(pan);
-        if let Some(path) = self.path().filter(|p| !p.1.is_empty()) {
-            let (_, points) = with_side(&path, side, &[((0, [at; 2]), true)]);
-            let first = points[0];
-            let alike = |p: &PanPoint| (p.left, p.right) == (first.left, first.right);
-            self.pan_points = match points.iter().all(alike) {
-                true => {
-                    self.set_place(first.at(pan.center));
-                    Default::default()
+/// A track and a send have a level and a pan alike, with points that move them
+/// and a place where they rest while automation is off.
+macro_rules! controls {
+    ($of:ty, $($still:ident).+) => {
+        impl $of {
+            pub fn is_automation_off(&self) -> bool {
+                self.$($still).+.is_some()
+            }
+            /// The fader without its automation.
+            pub fn level(&self) -> f32 {
+                self.$($still).+.map_or(self.gain, |s| s.gain)
+            }
+            /// Set the fader where it stands without its automation.
+            pub fn set_level(&mut self, level: f32) {
+                match &mut self.$($still).+ {
+                    Some(still) => still.gain = level,
+                    None => self.gain = level,
                 }
-                false => points,
-            };
-        }
-    }
-    /// Take one side of a path over, and leave the other one as it is.
-    pub fn put_side(&mut self, side: PanSide, from: &Path) {
-        if let (Some(own), Some(line)) = (self.path(), one_side(from, side)) {
-            let bare = own.1.is_empty() && from.1.is_empty();
-            match (bare, &mut self.pan) {
-                (true, Some(pan)) => side.set(pan, line[0].0.1[0]),
-                _ => self.pan_points = with_side(&own, side, &line).1,
+            }
+            /// Take the volume automation away, with the fader at this level.
+            pub fn stand(&mut self, level: f32) {
+                self.set_level(level);
+                self.gain_points = Default::default();
+            }
+            /// Where the automation has the fader at this frame.
+            pub fn level_at(&self, frame: u64) -> f32 {
+                match self.is_automation_off() {
+                    true => self.level(),
+                    false => level_at((self.gain, &self.gain_points), frame),
+                }
+            }
+            /// The pan without its automation.
+            pub fn place(&self) -> Option<Pan> {
+                self.$($still).+.map_or(self.pan, |s| s.pan)
+            }
+            /// Set the pan where it stands without its automation.
+            pub fn set_place(&mut self, pan: Pan) {
+                match &mut self.$($still).+ {
+                    Some(still) => still.pan = Some(pan),
+                    None => self.pan = Some(pan),
+                }
+            }
+            /// Take the pan automation away, with the pan at this place.
+            pub fn stand_at(&mut self, pan: Pan) {
+                self.set_place(pan);
+                self.pan_points = Default::default();
+            }
+            /// The same for one side of it. The other one keeps its own moves.
+            pub fn stand_side(&mut self, side: PanSide, at: f32) {
+                let Some(mut pan) = self.place() else { return };
+                side.set(&mut pan, at);
+                self.set_place(pan);
+                if let Some(path) = self.path().filter(|p| !p.1.is_empty()) {
+                    let (_, points) = with_side(&path, side, &[((0, [at; 2]), true)]);
+                    let first = points[0];
+                    let alike = |p: &PanPoint| (p.left, p.right) == (first.left, first.right);
+                    self.pan_points = match points.iter().all(alike) {
+                        true => {
+                            self.set_place(first.at(pan.center));
+                            Default::default()
+                        }
+                        false => points,
+                    };
+                }
+            }
+            /// Take one side of a path over, and leave the other one as it is.
+            pub fn put_side(&mut self, side: PanSide, from: &Path) {
+                if let (Some(own), Some(line)) = (self.path(), one_side(from, side)) {
+                    let bare = own.1.is_empty() && from.1.is_empty();
+                    match (bare, &mut self.pan) {
+                        (true, Some(pan)) => side.set(pan, line[0].0.1[0]),
+                        _ => self.pan_points = with_side(&own, side, &line).1,
+                    }
+                }
+            }
+            /// Where the automation has the pan at this frame.
+            pub fn place_at(&self, frame: u64) -> Option<Pan> {
+                match self.is_automation_off() {
+                    true => self.place(),
+                    false => pan_at(self.pan, &self.pan_points, frame),
+                }
+            }
+            /// The volume moves by itself.
+            pub fn is_ridden(&self) -> bool {
+                !self.is_automation_off() && !self.gain_points.is_empty()
+            }
+            /// The pan moves by itself. While automation is off it rests, and can be set.
+            pub fn is_panned(&self) -> bool {
+                !self.is_automation_off() && !self.pan_points.is_empty()
+            }
+            pub fn volume(&self) -> Volume {
+                (self.gain, self.gain_points.clone())
+            }
+            /// The pan with its points, if there is one.
+            pub fn path(&self) -> Option<Path> {
+                Some((self.pan?, self.pan_points.clone()))
             }
         }
-    }
-    /// Where the automation has the pan at this frame.
-    pub fn place_at(&self, frame: u64) -> Option<Pan> {
-        match self.is_automation_off() {
-            true => self.place(),
-            false => pan_at(self.pan, &self.pan_points, frame),
+    };
+}
+controls!(Track, props.automation.still);
+controls!(Send, still);
+
+impl Send {
+    /// Play at this level and nothing else. Louder than the control alone can be,
+    /// a point makes up for it.
+    pub fn hold(&mut self, level: f32) {
+        (self.gain, self.gain_points) = (level, Default::default());
+        if level > MAX_GAIN {
+            self.gain = level / MAX_GAIN;
+            self.gain_points = vec![GainPoint {
+                frame: 0,
+                gain: MAX_GAIN,
+                step: true,
+            }]
+            .into();
         }
     }
-    /// The volume moves by itself.
-    pub fn is_ridden(&self) -> bool {
-        !self.is_automation_off() && !self.gain_points.is_empty()
-    }
-    /// The pan moves by itself. While automation is off it rests, and can be set.
-    pub fn is_panned(&self) -> bool {
-        !self.is_automation_off() && !self.pan_points.is_empty()
-    }
+}
+impl Track {
     /// Take automation that is off away, with the controls where they rest.
     pub fn rest(&mut self) {
         let Some(still) = self.props.automation.still.take() else {
@@ -322,16 +356,7 @@ impl Track {
         for send in &mut self.routing.sends {
             (send.gain_points, send.pan_points) = Default::default();
             if let Some(still) = send.still.take() {
-                // Louder than the control alone can be, a point makes up for it.
-                send.gain = still.gain.min(MAX_GAIN);
-                if still.gain > MAX_GAIN {
-                    send.gain_points = vec![GainPoint {
-                        frame: 0,
-                        gain: still.gain / MAX_GAIN,
-                        step: true,
-                    }]
-                    .into();
-                }
+                send.hold(still.gain);
                 send.pan = still.pan;
             }
         }
@@ -377,13 +402,6 @@ impl Track {
                 send.pan = still.pan;
             }
         }
-    }
-    pub fn volume(&self) -> Volume {
-        (self.gain, self.gain_points.clone())
-    }
-    /// The pan with its points, on a track that has one.
-    pub fn path(&self) -> Option<Path> {
-        Some((self.pan?, self.pan_points.clone()))
     }
 }
 /// Put what a fader did into its volume. Ahead of it nothing changes. Behind it

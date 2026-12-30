@@ -218,13 +218,8 @@ impl Turning {
         let moved = vec![];
         Self { track, slot, moved }
     }
-    /// These controls move next, from where this session has them.
-    fn note(&mut self, before: &Session, turned: &BTreeSet<Knob>) {
-        let mut fresh = BTreeSet::new();
-        for &control in turned {
-            let all = before.followers(self.track, control.attribute());
-            fresh.extend(all.into_iter().map(|i| (i, control)));
-        }
+    /// These controls of tracks were set, from where this session has them.
+    fn note(&mut self, before: &Session, mut fresh: BTreeSet<(usize, Knob)>) {
         for (old, known) in &self.moved {
             let places = solo::Solo::places(old, before);
             for &(i, control) in known {
@@ -253,7 +248,7 @@ impl Turning {
         let Some((send, was)) = send.zip(old.routing.sends.get(self.slot)) else {
             return;
         };
-        if send.bus != was.bus || !groups::put_back(control, was, send) {
+        if send.mark.id() != was.mark.id() || !groups::put_back(control, was, send) {
             return;
         }
         // All other offsets stay, and in their order, as this is no change then.
@@ -517,27 +512,61 @@ impl Studio {
         let before = self.doc.as_ref().ok_or("open a session")?;
         let own = before.tracks[i].routing.sends.get(n);
         let own = own.ok_or("this send is gone")?;
-        let wired = |s: &BusSend| (s.bus.clone(), s.pre_fader, s.pan.is_some());
+        let wired = |s: &BusSend| (s.bus.clone(), s.pre_fader);
         if wired(own) != wired(&send) {
-            return self.rewire(Wire::Change(i, n, send));
+            // The level and the pan are as they show, with their automation.
+            let mut next = groups::resting(own);
+            (next.bus, next.pre_fader) = (send.bus, send.pre_fader);
+            return self.rewire(Wire::Change(i, n, next));
         }
-        let turned = groups::turned(own, &send, u8::try_from(n)?);
         let mut next = before.clone();
-        groups::set_send(&mut next, i, n, send)?;
+        groups::set_send(&mut next, i, n, send.clone())?;
         before.check_frozen(&next)?;
-        if next != *before {
-            let before = self.doc.replace(next);
-            if let Some(before) = &before {
-                let same = self.turning.take().filter(|t| (t.track, t.slot) == (i, n));
-                let mut turning = same.unwrap_or_else(|| Turning::new(i, n));
-                turning.note(before, &turned);
-                self.turning = Some(turning);
+        // It was turned from where its automation had it.
+        let shown = self.riding.shown(before, i, self.cursor);
+        let turned = groups::turned(&shown.routing.sends[n], &send, u8::try_from(n)?);
+        for control in turned {
+            let goal = match (control, send.pan) {
+                (Knob::SendLevel(_), _) => Some(send.gain),
+                (Knob::SendLeft(_), Some(pan)) => Some(pan.left),
+                (_, pan) => pan.and_then(|p| p.right),
+            };
+            if let Some(goal) = goal {
+                self.turn_one(i, n, control, goal)?;
             }
-            self.mix_before = self.mix_before.take().or(before);
-            self.recovery.changed();
-            self.mix();
         }
+        self.mix();
         Ok(())
+    }
+    /// One control of a send. Escape takes back what was simply set, and nothing
+    /// that is written.
+    fn turn_one(&mut self, i: usize, n: usize, control: Knob, goal: f32) -> Result<()> {
+        let before = self.doc.clone().ok_or("open a session")?;
+        let done = self.turn_control(i, riding::What::of(control), goal);
+        let Some(doc) = self.doc.as_ref().filter(|d| **d != before) else {
+            return done;
+        };
+        let all = before.followers(i, control.attribute()).into_iter();
+        let set = |&k: &usize| {
+            let own = |d: &Session| {
+                (
+                    d.tracks[k].routing.sends.get(n).cloned(),
+                    d.tracks[k].props.over.clone(),
+                )
+            };
+            own(doc) != own(&before) && !self.riding.is_held(k, riding::What::of(control))
+        };
+        let set = all
+            .filter(set)
+            .map(|k| (k, control))
+            .collect::<BTreeSet<_>>();
+        if !set.is_empty() {
+            let same = self.turning.take().filter(|t| (t.track, t.slot) == (i, n));
+            let mut turning = same.unwrap_or_else(|| Turning::new(i, n));
+            turning.note(&before, set);
+            self.turning = Some(turning);
+        }
+        done
     }
     /// The controls that the mouse has moved on this send and its group go back
     /// to before that. Whatever else was done meanwhile stays.
@@ -545,8 +574,11 @@ impl Studio {
         let (Some(doc), Some(turning)) = (&mut self.doc, self.turning.take()) else {
             return;
         };
-        // An edit may have come between and made a step of the move so far.
-        self.mix_before.get_or_insert_with(|| doc.clone());
+        // A step that still goes on takes it in. Otherwise an edit may have come
+        // between and made a step of the move so far.
+        if !self.history.is_open() {
+            self.mix_before.get_or_insert_with(|| doc.clone());
+        }
         turning.undo(doc);
         self.recovery.changed();
         self.mix();

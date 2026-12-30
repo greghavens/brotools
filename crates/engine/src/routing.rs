@@ -56,6 +56,9 @@ pub struct Send {
     /// Where it is while the automation of its track is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub still: Option<Still>,
+    /// Tells it from others of its track that play into the same bus.
+    #[serde(skip)]
+    pub mark: crate::Mark,
 }
 impl Track {
     pub fn auxiliary(name: String) -> Self {
@@ -91,7 +94,7 @@ impl Send {
         }
     }
     /// What the level is before anything moves it. Nothing moves a muted one.
-    pub(super) fn level(&self) -> f32 {
+    pub(super) fn start(&self) -> f32 {
         if self.mute {
             return 0.;
         }

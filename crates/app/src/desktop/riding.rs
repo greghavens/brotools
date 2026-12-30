@@ -9,7 +9,7 @@
 use super::*;
 use brotools_engine::{
     Attribute, AutomationMode, Control as Knob, Kind, Pan, PanPath, PanPoint, PanRide, PanSide,
-    Points, Ride, Track, Volume, level_at, pan_at, write, write_pan,
+    Points, Ride, Send as BusSend, Track, Volume, level_at, pan_at, write, write_pan,
 };
 use std::{
     borrow::Cow,
@@ -36,29 +36,93 @@ pub(super) enum What {
     Volume,
     /// Each side of a pan is written by itself.
     Pan(PanSide),
+    /// The level of the send in this slot.
+    Send(u8),
+    SendPan(u8, PanSide),
+}
+/// Does the same with a track or with its send, whichever has the control.
+macro_rules! owner {
+    ($what:expr, $track:expr, $get:ident, $own:ident => $done:expr) => {
+        match $what.slot() {
+            None => {
+                let $own = $track;
+                Some($done)
+            }
+            Some(n) => match $track.routing.sends.$get(n) {
+                Some($own) => Some($done),
+                None => None,
+            },
+        }
+    };
 }
 impl What {
-    const PANS: [Self; 2] = [Self::Pan(PanSide::Left), Self::Pan(PanSide::Right)];
-    const ALL: [Self; 3] = [Self::Volume, Self::PANS[0], Self::PANS[1]];
+    /// All controls that a track has. A side that its pan lacks is among them.
+    fn all(track: &Track) -> Vec<Self> {
+        let sides = [PanSide::Left, PanSide::Right];
+        let mut all = vec![Self::Volume];
+        all.extend(sides.map(Self::Pan));
+        for n in (0..=u8::MAX).take(track.routing.sends.len()) {
+            all.push(Self::Send(n));
+            all.extend(sides.map(|side| Self::SendPan(n, side)));
+        }
+        all
+    }
+    pub fn of(knob: Knob) -> Self {
+        match knob {
+            Knob::Volume => Self::Volume,
+            Knob::Left => Self::Pan(PanSide::Left),
+            Knob::Right => Self::Pan(PanSide::Right),
+            Knob::SendLevel(n) => Self::Send(n),
+            Knob::SendLeft(n) => Self::SendPan(n, PanSide::Left),
+            Knob::SendRight(n) => Self::SendPan(n, PanSide::Right),
+        }
+    }
     fn knob(self) -> Knob {
         match self {
             Self::Volume => Knob::Volume,
             Self::Pan(PanSide::Left) => Knob::Left,
             Self::Pan(PanSide::Right) => Knob::Right,
+            Self::Send(n) => Knob::SendLevel(n),
+            Self::SendPan(n, PanSide::Left) => Knob::SendLeft(n),
+            Self::SendPan(n, PanSide::Right) => Knob::SendRight(n),
         }
     }
     fn attribute(self) -> Attribute {
+        self.knob().attribute()
+    }
+    /// That of the send it belongs to.
+    fn slot(self) -> Option<usize> {
         match self {
-            Self::Volume => Attribute::Volume,
-            Self::Pan(_) => Attribute::Pan,
+            Self::Volume | Self::Pan(_) => None,
+            Self::Send(n) | Self::SendPan(n, _) => Some(n.into()),
+        }
+    }
+    /// The same control after an edit of its track. None if its send is gone.
+    fn after(self, old: &Track, new: &Track) -> Option<Self> {
+        let Some(n) = self.slot() else {
+            return Some(self);
+        };
+        let id = old.routing.sends.get(n)?.mark.id()?;
+        let is = |s: &BusSend| s.mark.id() == Some(id);
+        let n = u8::try_from(new.routing.sends.iter().position(is)?).ok()?;
+        Some(match self {
+            Self::SendPan(_, side) => Self::SendPan(n, side),
+            _ => Self::Send(n),
+        })
+    }
+    fn side(self) -> Option<PanSide> {
+        match self {
+            Self::Volume | Self::Send(_) => None,
+            Self::Pan(side) | Self::SendPan(_, side) => Some(side),
         }
     }
     /// The control moves by itself.
     fn moves(self, track: &Track) -> bool {
-        match self {
-            Self::Volume => track.is_ridden(),
-            Self::Pan(_) => track.is_panned(),
-        }
+        let moves = owner!(self, track, get, own => match self.side() {
+            None => own.is_ridden(),
+            Some(_) => own.is_panned(),
+        });
+        moves.unwrap_or(false)
     }
     /// It is written for as long as a hand is on it, and no longer.
     fn is_brief(self, mode: AutomationMode) -> bool {
@@ -70,26 +134,60 @@ impl What {
     }
     /// Where the control stands without its automation.
     fn rest(self, track: &Track) -> Option<At> {
-        match self {
-            Self::Volume => Some(At::Level(track.level())),
-            Self::Pan(side) => At::side(side, track.place()?),
-        }
+        owner!(self, track, get, own => match self.side() {
+            None => Some(At::Level(own.level())),
+            Some(side) => own.place().and_then(|pan| At::side(side, pan)),
+        })?
     }
     /// Where its automation has it at this frame.
     fn at(self, track: &Track, frame: u64) -> Option<At> {
-        match self {
-            Self::Volume => Some(At::Level(track.level_at(frame))),
-            Self::Pan(side) => At::side(side, track.place_at(frame)?),
-        }
+        owner!(self, track, get, own => match self.side() {
+            None => Some(At::Level(own.level_at(frame))),
+            Some(side) => own.place_at(frame).and_then(|pan| At::side(side, pan)),
+        })?
     }
     fn line(self, track: &Track) -> Option<Line> {
-        match self {
-            Self::Volume => Some(Line::Volume(track.volume())),
-            Self::Pan(side) => {
-                let path = track.path().filter(|p| side.of(p.0).is_some());
+        owner!(self, track, get, own => match self.side() {
+            None => Some(Line::Volume(own.volume())),
+            Some(side) => {
+                let path = own.path().filter(|p| side.of(p.0).is_some());
                 path.map(|path| Line::Pan(side, path))
             }
-        }
+        })?
+    }
+    /// Puts the control there without its automation.
+    fn set(self, track: &mut Track, to: At) {
+        owner!(self, track, get_mut, own => match to {
+            At::Level(level) => own.set_level(level),
+            At::Pan(side, at) => {
+                if let Some(mut pan) = own.place() {
+                    side.set(&mut pan, at);
+                    own.set_place(pan);
+                }
+            }
+        });
+    }
+    /// The same, and takes its automation away.
+    fn stand(self, track: &mut Track, to: At) {
+        owner!(self, track, get_mut, own => match to {
+            At::Level(level) => own.stand(level),
+            At::Pan(side, at) => own.stand_side(side, at),
+        });
+    }
+    /// Has all of this line as it is. Joining the sides of a pan again could move
+    /// points, and then it would no longer be what was written.
+    fn give(self, track: &mut Track, line: Line) {
+        owner!(self, track, get_mut, own => match line {
+            Line::Volume(line) => (own.gain, own.gain_points) = line,
+            Line::Pan(_, (pan, points)) => (own.pan, own.pan_points) = (Some(pan), points),
+        });
+    }
+    /// Only what belongs to it. The other side of a pan stays.
+    fn put(self, track: &mut Track, line: Line) {
+        owner!(self, track, get_mut, own => match line {
+            Line::Volume(line) => (own.gain, own.gain_points) = line,
+            Line::Pan(side, path) => own.put_side(side, &path),
+        });
     }
 }
 /// Where a control stands.
@@ -103,25 +201,6 @@ impl At {
     fn side(side: PanSide, pan: Pan) -> Option<Self> {
         side.of(pan).map(|at| Self::Pan(side, at))
     }
-    /// Puts the control there without its automation.
-    fn set(self, track: &mut Track) {
-        match self {
-            Self::Level(level) => track.set_level(level),
-            Self::Pan(side, at) => {
-                if let Some(mut pan) = track.place() {
-                    side.set(&mut pan, at);
-                    track.set_place(pan);
-                }
-            }
-        }
-    }
-    /// The same, and takes its automation away.
-    fn stand(self, track: &mut Track) {
-        match self {
-            Self::Level(level) => track.stand(level),
-            Self::Pan(side, at) => track.stand_side(side, at),
-        }
-    }
 }
 /// A control with the points that move it.
 #[derive(Clone, Debug, PartialEq)]
@@ -131,21 +210,6 @@ enum Line {
     Pan(PanSide, PanPath),
 }
 impl Line {
-    /// All of it as it is. Joining the sides of a pan again could move points,
-    /// and then it would no longer be what was written.
-    fn give(self, track: &mut Track) {
-        match self {
-            Self::Volume(own) => (track.gain, track.gain_points) = own,
-            Self::Pan(_, (pan, points)) => (track.pan, track.pan_points) = (Some(pan), points),
-        }
-    }
-    /// Only what belongs to it. The other side of a pan stays.
-    fn put(self, track: &mut Track) {
-        match self {
-            Self::Volume(own) => (track.gain, track.gain_points) = own,
-            Self::Pan(side, path) => track.put_side(side, &path),
-        }
-    }
     fn at(&self, frame: u64) -> Option<At> {
         match self {
             Self::Volume((gain, points)) => Some(At::Level(level_at((*gain, points), frame))),
@@ -385,6 +449,21 @@ impl Riding {
             });
         }
     }
+    /// An edit may have taken a send away or put another one in its slot. Nobody
+    /// holds that one. `places` has the new place of each track.
+    pub fn check_sends(&mut self, old: &Session, new: &Session, places: &[Option<usize>]) {
+        self.holds.retain_mut(|h| {
+            let there = places.get(h.track).copied().flatten();
+            let pair = old
+                .tracks
+                .get(h.track)
+                .zip(there.and_then(|n| new.tracks.get(n)));
+            let Some((a, b)) = pair else { return true };
+            let now = h.what.after(a, b);
+            h.what = now.unwrap_or(h.what);
+            now.is_some()
+        });
+    }
     /// Another session.
     pub fn forget(&mut self) {
         (self.streams, self.holds, self.place) = Default::default();
@@ -440,7 +519,6 @@ impl Riding {
         }
         marks
     }
-    #[cfg(test)]
     pub fn is_held(&self, i: usize, what: What) -> bool {
         self.open(i, what).is_some()
     }
@@ -476,15 +554,20 @@ impl Riding {
     }
     /// The same for its pan. A track with a balance has none.
     pub fn place(&self, doc: &Session, i: usize, at: u64) -> Option<Pan> {
-        let mut pan = doc.tracks[i].place_at(at)?;
-        for what in What::PANS {
-            if let Some(At::Pan(side, at)) = self.own(doc, i, what, at) {
+        self.pan(doc, i, What::Pan, at)
+    }
+    /// The pan that has these two sides.
+    fn pan(&self, doc: &Session, i: usize, of: impl Fn(PanSide) -> What, at: u64) -> Option<Pan> {
+        let track = &doc.tracks[i];
+        let mut pan = owner!(of(PanSide::Left), track, get, own => own.place_at(at))??;
+        for side in [PanSide::Left, PanSide::Right] {
+            if let Some(At::Pan(side, at)) = self.own(doc, i, of(side), at) {
                 side.set(&mut pan, at);
             }
         }
         Some(pan)
     }
-    /// A track with its fader and its pan there.
+    /// A track with its fader, its pan and its sends there.
     pub fn shown<'a>(&self, doc: &'a Session, i: usize, at: u64) -> Cow<'a, Track> {
         let mut track = groups::shown(doc, i);
         let gain = self.fader(doc, i, at);
@@ -494,6 +577,19 @@ impl Riding {
         let pan = self.place(doc, i, at);
         if track.pan != pan {
             track.to_mut().pan = pan;
+        }
+        for (n, send) in (0..=u8::MAX).zip(&doc.tracks[i].routing.sends) {
+            let what = What::Send(n);
+            if let Some(to) = self
+                .own(doc, i, what, at)
+                .filter(|to| *to != At::Level(send.level()))
+            {
+                what.set(track.to_mut(), to);
+            }
+            let pan = self.pan(doc, i, |side| What::SendPan(n, side), at);
+            if let Some(pan) = pan.filter(|_| pan != send.place()) {
+                track.to_mut().routing.sends[usize::from(n)].set_place(pan);
+            }
         }
         track
     }
@@ -508,10 +604,18 @@ impl Riding {
         for (i, what) in held.collect::<BTreeSet<_>>() {
             let track = &mut out.tracks[i];
             match self.open(i, what) {
-                Some(hold) => hold.level.stand(track),
+                Some(hold) => {
+                    what.stand(track, hold.level);
+                    // A send takes no more than that by its level alone.
+                    if let (Some(n), At::Level(level)) = (what.slot(), hold.level)
+                        && let Some(send) = track.routing.sends.get_mut(n)
+                    {
+                        send.hold(level);
+                    }
+                }
                 None => {
                     if let Some(line) = self.line(doc, i, what) {
-                        line.put(track);
+                        what.put(track, line);
                     }
                 }
             }
@@ -532,14 +636,17 @@ impl Riding {
                 false => same = false,
             }
         }
-        (!same || next.paths != self.sent.paths).then_some(next)
+        (!same || next.paths != self.sent.paths || next.turned(&self.sent).next().is_some())
+            .then_some(next)
     }
     /// That for a player that is so late, and plays by what was sent before.
     fn curves(&self, next: &Sent) -> Result<brotools_engine::Curves> {
         let pairs = next.paths.iter().zip(&self.sent.paths).enumerate();
         let other = pairs.filter(|(_, (new, old))| new != old);
         let other = other.map(|(i, ((center, points), _))| (i, &**points, *center));
-        brotools_engine::Curves::new(next.curves.clone()).pans(&self.delays, other)
+        brotools_engine::Curves::new(next.curves.clone())
+            .pans(&self.delays, other)?
+            .sends(&self.delays, next.turned(&self.sent))
     }
 }
 /// The volume curves of all tracks, and the pans that move with their level at
@@ -548,6 +655,7 @@ impl Riding {
 struct Sent {
     curves: Vec<Points>,
     paths: Vec<(f32, Arc<[PanPoint]>)>,
+    sends: Vec<Vec<BusSend>>,
 }
 impl Sent {
     fn of(tracks: &[Track]) -> Self {
@@ -558,7 +666,21 @@ impl Sent {
         Self {
             curves: tracks.iter().map(|t| t.gain_points.clone()).collect(),
             paths: tracks.iter().map(path).collect(),
+            sends: tracks.iter().map(|t| t.routing.sends.clone()).collect(),
         }
+    }
+    /// The sends that move otherwise than there, each with its track and slot.
+    fn turned<'a>(&'a self, old: &'a Self) -> impl Iterator<Item = (usize, usize, &'a BusSend)> {
+        let tracks = self.sends.iter().zip(&old.sends).enumerate();
+        tracks.flat_map(|(i, (new, old))| {
+            let moves = |s: &'a BusSend| {
+                let center = s.pan.filter(|_| !s.pan_points.is_empty()).map(|p| p.center);
+                (&s.gain_points, &s.pan_points, center)
+            };
+            let pairs = new.iter().zip(old).enumerate();
+            let other = pairs.filter(move |(_, (new, old))| moves(new) != moves(old));
+            other.map(move |(n, (new, _))| (i, n, new))
+        })
     }
 }
 /// Only a basic folder has no controls to write.
@@ -603,7 +725,7 @@ impl Studio {
         let at = self.now();
         let Some(doc) = &self.doc else { return };
         // A mono strip has no right knob that could lead others.
-        if what == What::Pan(PanSide::Right) && what.rest(&doc.tracks[i]).is_none() {
+        if what.side() == Some(PanSide::Right) && what.rest(&doc.tracks[i]).is_none() {
             return;
         }
         let hand = self.riding.hand;
@@ -692,7 +814,7 @@ impl Studio {
     pub(super) fn turn_balance(&mut self, i: usize, goal: f32) -> Result<()> {
         self.turn_control(i, What::Pan(PanSide::Left), goal)
     }
-    fn turn_control(&mut self, i: usize, what: What, goal: f32) -> Result<()> {
+    pub(super) fn turn_control(&mut self, i: usize, what: What, goal: f32) -> Result<()> {
         if !self.is_loose(i, what) {
             self.tell_kept(i, what);
             return Ok(());
@@ -707,18 +829,19 @@ impl Studio {
         let before = doc.clone();
         let mut moved = doc.clone();
         for (n, track) in moved.tracks.iter_mut().enumerate() {
-            match what {
-                // Neither side may move by itself.
-                What::Pan(_) => {
-                    if let Some(pan) = self.riding.place(doc, n, at) {
-                        track.stand_at(pan);
-                    }
+            if what.side().is_none() {
+                if let Some(own) = self.riding.own(doc, n, what, at) {
+                    what.stand(track, own);
                 }
-                What::Volume => {
-                    if let Some(own) = self.riding.own(doc, n, what, at) {
-                        own.stand(track);
-                    }
-                }
+                continue;
+            }
+            // Neither side may move by itself.
+            let both = |side| match what {
+                What::SendPan(n, _) => What::SendPan(n, side),
+                _ => What::Pan(side),
+            };
+            if let Some(pan) = self.riding.pan(doc, n, both, at) {
+                owner!(what, track, get_mut, own => own.stand_at(pan));
             }
         }
         moved.turn(i, what.knob(), goal, false)?;
@@ -728,6 +851,9 @@ impl Studio {
         for &n in &group {
             let track = &mut doc.tracks[n];
             let Some(level) = what.rest(&moved.tracks[n]) else {
+                if what.slot().is_some() {
+                    continue;
+                }
                 // It has a balance instead, which nothing writes.
                 track.balance = moved.tracks[n].balance;
                 track.props.over.clone_from(&moved.tracks[n].props.over);
@@ -744,13 +870,13 @@ impl Studio {
                 hold.moved = hold.fresh && !early;
                 if hold.fresh && early && !what.moves(track) {
                     hold.stood = hold.stood.or(what.rest(track));
-                    level.set(track);
+                    what.set(track, level);
                 }
             } else if what.moves(track) {
                 kept = kept.or((what.at(track, at) != Some(level)).then_some(n));
                 continue;
             } else {
-                level.set(track);
+                what.set(track, level);
             }
             track.props.over.clone_from(&moved.tracks[n].props.over);
         }
@@ -794,6 +920,8 @@ impl Studio {
         let what = match what {
             What::Volume => "volume",
             What::Pan(_) => "pan",
+            What::Send(_) => "send level",
+            What::SendPan(..) => "send pan",
         };
         if let Some(doc) = &self.doc {
             let name = &doc.tracks[i].name;
@@ -900,7 +1028,7 @@ impl Studio {
                 let old = mix.and_then(|d| d.tracks.get_mut(hold.track));
                 for track in doc.tracks.get_mut(hold.track).into_iter().chain(old) {
                     if !hold.what.moves(track) && hold.what.rest(track) == Some(hold.level) {
-                        level.set(track);
+                        hold.what.set(track, level);
                     }
                 }
             }
@@ -1012,7 +1140,7 @@ impl Studio {
         for (i, track) in doc.tracks.iter().enumerate() {
             let writes = self.riding.mode(doc, i) == AutomationMode::Write;
             let writes = writes && !self.riding.leaving.contains(&i) && fits(track);
-            for what in What::ALL.into_iter().filter(|_| writes) {
+            for what in What::all(track).into_iter().filter(|_| writes) {
                 if self.riding.open(i, what).is_none()
                     && let Some(level) = self.riding.own(doc, i, what, from)
                 {
@@ -1130,20 +1258,25 @@ impl Studio {
                 continue;
             };
             // Both sides of a pan share its points.
-            let alike = What::ALL.map(|what| what.line(track) == what.line(was));
-            for (what, alike) in What::ALL.into_iter().zip(alike) {
+            let all = What::all(was).into_iter();
+            // The edit may have put its sends into other slots.
+            let all = all.filter_map(|what| {
+                let now = what.after(was, track)?;
+                Some((what, now, now.line(track) == what.line(was)))
+            });
+            for (what, now, alike) in all.collect::<Vec<_>>() {
                 if alike {
                     if let Some(line) = what.line(is) {
-                        line.give(track);
+                        now.give(track, line);
                     }
                     continue;
                 }
                 // The edit has moved or set some of it itself, and this goes on
                 // top.
                 for (.., moves) in tails.iter().filter(|t| t.0 == (i, what)) {
-                    let done = what.line(track).map(|line| line.write(&line, moves, back));
+                    let done = now.line(track).map(|line| line.write(&line, moves, back));
                     if let Some(Ok(done)) = done {
-                        done.give(track);
+                        now.give(track, done);
                     }
                 }
             }
@@ -1233,15 +1366,16 @@ impl Studio {
             match hold.over(&now, back) {
                 Ok((base, ride, done)) => {
                     changed |= done != now;
-                    done.clone().give(track);
+                    hold.what.give(track, done.clone());
                     let old = mix.as_mut().and_then(|d| d.tracks.get_mut(hold.track));
                     if let Some(old) = old.filter(|t| hold.what.line(t).as_ref() == Some(&now)) {
-                        done.clone().give(old);
+                        hold.what.give(old, done.clone());
                     }
                     // What the other side wrote is still there.
                     if let (Line::Pan(_, was), Line::Pan(_, new)) = (&now, &done) {
-                        let own = hold.track;
-                        for other in self.riding.holds.iter_mut().filter(|h| h.track == own) {
+                        let own = (hold.track, hold.what.slot());
+                        let same = |h: &&mut Hold| (h.track, h.what.slot()) == own;
+                        for other in self.riding.holds.iter_mut().filter(same) {
                             if let Some((_, Line::Pan(_, path))) = &mut other.wrote
                                 && path == was
                             {
@@ -1403,6 +1537,9 @@ fn new(track: usize, what: What, level: At, at: u64) -> Hold {
 #[cfg(test)]
 #[path = "pan_tests.rs"]
 mod pans;
+#[cfg(test)]
+#[path = "send_tests.rs"]
+mod sends;
 #[cfg(test)]
 #[path = "riding_tests.rs"]
 mod tests;
