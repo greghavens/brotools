@@ -10,6 +10,7 @@ use std::{
 };
 
 pub(super) const BUSY: &str = "stop recording first";
+const DIALOG: &str = "close the dialog that is open first";
 /// The picture of a running take holds this many columns a second.
 const COLUMNS: u32 = 20;
 const FULL: &str = "a pass holds 200 punches. Stop to go on";
@@ -671,6 +672,8 @@ impl Studio {
     pub(super) fn press_record(&mut self) -> Result<()> {
         if self.tape.live.is_some() {
             return self.press_live();
+        } else if !self.tape.ready && self.dialog_open() {
+            return Err(DIALOG.into());
         } else if self.doc.is_none() {
             return self.begin_take(None);
         } else if !self.tape.ready && self.playback.is_some() && !self.paused {
@@ -724,6 +727,23 @@ impl Studio {
             _ => false,
         }
     }
+    /// Whether this begins a take when nothing runs.
+    fn records(&self, a: &Action) -> bool {
+        let idle = self.playback.is_none() || self.paused;
+        match a {
+            Action::Record => true,
+            Action::Play => idle && (self.tape.ready || self.punches()),
+            _ => false,
+        }
+    }
+    /// Tells why nothing was recorded while a dialog holds the session, where
+    /// buttons and keys are otherwise ignored.
+    pub(super) fn refuse_take(&mut self, a: &Action) {
+        let runs = self.recording.is_some() || self.tape.live.is_some();
+        if !runs && self.dialog_open() && self.records(a) {
+            self.status = format!("Error · {DIALOG}");
+        }
+    }
     /// Plays from the cursor and records in the background, for punches.
     pub(super) fn begin_punches(&mut self) -> Result<()> {
         self.take(self.tape.ready)?;
@@ -743,8 +763,9 @@ impl Studio {
         if self.recording.is_some() || self.tape.live.is_some() {
             return Err("a recording is already running".into());
         }
-        if self.drafting() {
-            return Err("close the open editor before recording".into());
+        // Every way to a take comes through here.
+        if self.dialog_open() {
+            return Err(DIALOG.into());
         }
         self.commit_pending_mix();
         let doc = self.doc.clone().ok_or("open a session")?;
@@ -977,6 +998,9 @@ impl Studio {
     /// The keys that end a take work ahead of any dialog.
     pub(super) fn stop_keys(&mut self, ctx: &egui::Context) {
         let Some(live) = &mut self.tape.live else {
+            if self.dialog_open() && ctx.input_mut(record_key) {
+                self.refuse_take(&Action::Record);
+            }
             return;
         };
         let typing = ctx.wants_keyboard_input();
