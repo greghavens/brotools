@@ -208,7 +208,8 @@ struct Voice {
     way: u64,
     /// See `Out::set`.
     set: u64,
-    /// Frames of a change to or from it, and how many are left.
+    /// Frames of a change to or from it, and how many are left. New ones stay
+    /// silent for as long as nothing can have come through them.
     fade: [usize; 2],
 }
 /// A track, and the input channels of its left and right side.
@@ -304,7 +305,7 @@ impl Voice {
             });
         let [length, left] = self.fade;
         let gain = |n: usize| {
-            let gone = left.saturating_sub(n + 1) as f32 / length as f32;
+            let gone = left.saturating_sub(n + 1).min(length) as f32 / length as f32;
             if into { 1. - gone } else { gone }
         };
         for (to, from) in [(&mut *mix, own), (buses, bus)] {
@@ -381,7 +382,8 @@ impl Stage {
             self.voices.give_back(old);
         }
         // One that still comes in is not told to leave.
-        let settled = self.voice.as_ref().is_none_or(|v| v.fade[1] == 0);
+        let settled = self.voice.as_ref();
+        let settled = settled.is_none_or(|v| v.fade[1] == 0 && v.strips.settled());
         if self.before.is_none() && settled && self.fresh.is_none() {
             self.fresh = self.voices.next();
         }
@@ -401,7 +403,23 @@ impl Stage {
             }
         }
         if let Some(mut new) = self.fresh.take() {
-            // The gates may have moved while it waited.
+            let old = self.voice.as_mut();
+            let last = old.filter(|old| new.strips.follows(old.set));
+            if let Some(old) = last {
+                if !old.strips.make_way(&new.strips) {
+                    self.fresh = Some(new);
+                    return;
+                }
+                // The gates may have moved while it waited.
+                new.start();
+                new.strips.take_over(&mut old.strips);
+                new.fade[1] = 0;
+                // Nothing is left there to be heard.
+                if let Some(old) = self.voice.replace(new) {
+                    self.voices.give_back(old);
+                }
+                return;
+            }
             new.start();
             self.before = self.voice.replace(new);
             if let Some(old) = &mut self.before {
@@ -493,10 +511,6 @@ impl Stage {
             meddle();
         }
         let count = out.len() / self.channels;
-        if let Some(voice) = &mut self.voice {
-            let at = self.now.as_ref().map(|p| p.player.position());
-            self.hands.play(voice.set, &mut voice.strips, at, count);
-        }
         for p in [&mut self.now, &mut self.leaving].into_iter().flatten() {
             let line = &self.line;
             let settled = || seen.is_some_and(|s| line.settled(s));
@@ -514,6 +528,14 @@ impl Stage {
                     p.begin_if(count, time, now, settled, None);
                 }
             }
+        }
+        // A jump has been made by now, so notes go by where this block plays.
+        // One that ends has gone back to the start, and what is tried has a
+        // start of its own. Neither is where the cursor is.
+        if let Some(voice) = &mut self.voice {
+            let on = self.now.as_ref().filter(|p| !p.retiring && !p.aside);
+            let at = on.map(|p| p.player.position());
+            self.hands.play(voice.set, &mut voice.strips, at, count);
         }
         if let Some(heard) = &mut self.heard {
             heard.begin(count);
@@ -690,7 +712,11 @@ impl Out {
         cue: Option<Cue>,
         count: Count,
     ) -> Result<Playback> {
-        self.take_on(player, clock, cue, None, count)
+        self.take_on(player, clock, cue, None, count, false)
+    }
+    /// Something to try, which is not on the timeline.
+    pub fn audition(&mut self, player: Player) -> Result<Playback> {
+        self.take_on(player, None, None, None, Count::default(), true)
     }
     /// How often `turn` would be taken now.
     pub fn turns(&self) -> usize {
@@ -705,7 +731,7 @@ impl Out {
     /// What that one has left of its count-off goes on unchanged.
     pub fn follow(&mut self, player: Player, last: &mut Playback) -> Result<Playback> {
         let (follows, count) = (Some(last.ctrl.clone()), Count::default());
-        let mut next = self.take_on(player, None, None, follows, count)?;
+        let mut next = self.take_on(player, None, None, follows, count, false)?;
         next.count = last.count.take();
         last.followed = true;
         Ok(next)
@@ -717,6 +743,7 @@ impl Out {
         cue: Option<Cue>,
         follows: Option<Arc<Control>>,
         count: Count,
+        aside: bool,
     ) -> Result<Playback> {
         if self.failed() {
             return Err("the output device has stopped".into());
@@ -744,6 +771,7 @@ impl Out {
         program.player.expect_curves()?;
         program.follows = follows;
         program.cue = cue;
+        program.aside = aside;
         program.count(count);
         program.players().for_each(Player::lead);
         self.programs.send(Box::new(program))?;
@@ -771,6 +799,7 @@ impl Out {
         let of = |i| routes.iter().position(|r| r.0 == i);
         strips.lead(|i| of(i).is_some_and(|n| gates[n].load(Relaxed)));
         let fade = (strips.sample_rate() as usize / 200).max(1);
+        let late = strips.latency();
         self.voices.send(Box::new(Voice {
             routes_of: (0..strips.count()).map(of).collect(),
             strips,
@@ -778,7 +807,7 @@ impl Out {
             gates,
             way,
             set: self.set + 1,
-            fade: [fade; 2],
+            fade: [fade, fade + late],
         }))?;
         self.set += 1;
         Ok(())

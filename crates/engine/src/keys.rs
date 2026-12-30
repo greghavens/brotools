@@ -3,7 +3,7 @@
 //! strips come before the player that takes in what they send.
 use super::{
     Feed, Frame, MediaPool, Player, Result, Session, assets,
-    automation::{Points, Trim, Trims},
+    automation::{Lane, Points, Trim, Trims},
     plugins::Pad,
     routing, schedule, takes,
 };
@@ -152,8 +152,20 @@ impl Keys {
         self.player.expect_curves()
     }
     /// Takes this curve along with its owner.
-    pub fn change_curve(&mut self, i: usize, new: &mut Points) {
-        self.player.change_curve(i, new);
+    pub fn player(&self) -> &Player {
+        &self.player
+    }
+    pub fn player_mut(&mut self) -> &mut Player {
+        &mut self.player
+    }
+    pub fn change_pans(&mut self, new: &mut [(usize, Lane)], heard: bool) {
+        self.player.change_pans(new, heard);
+    }
+    pub fn change_sends(&mut self, new: &mut [([usize; 2], [Lane; 2])], heard: bool) {
+        self.player.change_sends(new, heard);
+    }
+    pub fn change_curve(&mut self, i: usize, new: &mut Points, heard: bool) {
+        self.player.change_curve(i, new, heard);
     }
     pub fn seek(&mut self, frame: u64) {
         self.player.seek(frame);

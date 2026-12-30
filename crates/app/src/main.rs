@@ -505,6 +505,8 @@ struct Renderer {
     drain_until: Option<cpal::StreamInstant>,
     transition: monitor::Transition,
     retiring: bool,
+    /// Its frames are not those of the session.
+    aside: bool,
     playing: bool,
     applied: Option<u64>,
     /// Live inputs sound through its buses in this block.
@@ -545,6 +547,7 @@ impl Renderer {
             drain_until: None,
             transition: monitor::Transition::default(),
             retiring: false,
+            aside: false,
             playing: true,
             applied: None,
             carries: false,

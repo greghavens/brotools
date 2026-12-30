@@ -39,6 +39,9 @@ struct Own {
 /// What is played on one track. Nothing here allocates after `new`.
 pub(super) struct Hand {
     pub track: usize,
+    /// The waves that its voices are made of. They stay together, whichever
+    /// strips play them.
+    pub waves: Arc<Instrument>,
     touch: Touch,
     keys: Vec<Key>,
     /// Sustain pedals that are down, by keyboard and channel.
@@ -77,6 +80,7 @@ impl Hand {
         });
         Self {
             track,
+            waves: Default::default(),
             touch: Touch::new(&t.inserts),
             keys: Vec::with_capacity(TOGETHER),
             pedals: Vec::with_capacity(TOGETHER),
@@ -123,9 +127,9 @@ impl Hand {
                     }
                 }
                 64 => self.lift(port, channel, &mut to),
-                // All sound off, and all notes off.
-                120 | 123 => {
-                    let held = key == 123 && self.pedal(channel);
+                // All sound off, and all notes off. A change of mode is one too.
+                120 | 123..=127 => {
+                    let held = key != 120 && self.pedal(channel);
                     for k in &mut self.keys {
                         k.up |= held && (k.port, k.channel) == (port, channel);
                     }
@@ -281,7 +285,7 @@ impl Hand {
         }
     }
     /// Adds the built-in sound.
-    pub fn mix(&mut self, instrument: &Instrument, out: &mut [Frame]) {
+    pub fn mix(&mut self, out: &mut [Frame]) {
         let Some(own) = &mut self.own else { return };
         for ring in &mut own.rings {
             let left = ring.voice.duration - ring.at;
@@ -290,7 +294,8 @@ impl Hand {
                 automation::Trim::fixed([1.; 2]),
                 automation::Curve::new(&[], 0),
             );
-            instrument.mix(&ring.voice, ring.at, trim, curve, &mut out[..count]);
+            self.waves
+                .mix(&ring.voice, ring.at, trim, curve, &mut out[..count]);
             ring.at += count as u64;
         }
         own.rings.retain(|r| r.at < r.voice.duration);

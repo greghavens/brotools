@@ -1,7 +1,7 @@
 //! Feed-forward stereo graph. All storage and scheduling are prepared before playback.
 use super::{
     Frame, GainPoint, Mixer, Pan, PanPoint, Result, Still, Track,
-    automation::{Curve, Drawn, Lane, Lanes, MAX_GAIN, Moving, Trim, Trims},
+    automation::{Curve, Drawn, Lane, Lanes, MAX_GAIN, Moving, Path, Tail, Trim, Trims},
     keys,
     pan::place,
     plugins::{self, Controls, Cues, MAX_TAIL, Pad, Plan, Rack},
@@ -53,6 +53,9 @@ pub struct Send {
     /// Where it is while the automation of its track is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub still: Option<Still>,
+    /// Tells it from others of its track that play into the same bus.
+    #[serde(skip)]
+    pub mark: crate::Mark,
 }
 impl Track {
     pub fn auxiliary(name: String) -> Self {
@@ -81,14 +84,14 @@ impl Track {
 }
 impl Send {
     /// A single point holds everywhere, so it is part of the level.
-    fn curve(&self) -> &[GainPoint] {
+    pub(super) fn curve(&self) -> &[GainPoint] {
         match &*self.gain_points {
             [_] => &[],
             points => points,
         }
     }
     /// What the level is before anything moves it.
-    pub(super) fn level(&self) -> f32 {
+    pub(super) fn start(&self) -> f32 {
         let held = match &*self.gain_points {
             [point] => point.gain,
             _ => 1.,
@@ -128,9 +131,15 @@ struct Edge {
     played: Pad,
     /// A send that does not follow its strip.
     placed: bool,
-    /// Automation of the level and the placement.
-    level: Lane,
-    path: Lane,
+    /// That pan has two sides.
+    wide: bool,
+    /// It goes to its next level and place at once, as its curves have changed.
+    turned: bool,
+    /// Automation of the level, which acts where it arrives, and of the place.
+    level: Path,
+    path: Path,
+    /// Frames its audio trails the timeline behind the pad.
+    due: usize,
 }
 impl Edge {
     fn new(target: usize) -> Self {
@@ -144,15 +153,18 @@ impl Edge {
             pad: Pad::new(0),
             played: Pad::new(0),
             placed: false,
-            level: Lane::default(),
-            path: Lane::default(),
+            wide: false,
+            turned: false,
+            level: Path::default(),
+            path: Path::default(),
+            due: 0,
         }
     }
     fn moves(&self) -> bool {
         self.glides() || !self.level.is_empty() || !self.path.is_empty()
     }
     fn glides(&self) -> bool {
-        self.drawn.iter().any(Trim::active)
+        self.drawn.iter().any(Trim::active) || self.level.fades() || self.path.fades()
     }
     fn place(&self, offset: usize) -> Option<[Frame; 2]> {
         let [_, left, right] = &self.drawn;
@@ -160,9 +172,13 @@ impl Edge {
     }
 }
 struct Node {
+    /// The numbers of its sends, with those to frozen buses.
+    sends: std::ops::Range<usize>,
     auxiliary: bool,
     /// The strip places each side itself.
     placed: bool,
+    /// That pan has two sides.
+    wide: bool,
     /// Frames its input trails the timeline.
     arrive: usize,
     /// Holds local audio until the slowest input of the strip arrives.
@@ -170,11 +186,104 @@ struct Node {
     /// Automation travels with the audio it belongs to, through loops too.
     level: Pad,
     /// Automation of the placement, in place of the live pan.
-    path: Lane,
+    path: Path,
     master: Option<Pad>,
     edges: Vec<Edge>,
 }
+/// Where an edge goes, whether to a key input, and how long it waits.
+#[derive(Clone, Copy, PartialEq)]
+struct Line {
+    target: usize,
+    key: bool,
+    wait: usize,
+}
+impl Line {
+    fn of(edge: &Edge) -> Self {
+        Self {
+            target: edge.target,
+            key: edge.key.is_some(),
+            wait: edge.pad.len(),
+        }
+    }
+    fn way(&self) -> (usize, bool) {
+        (self.target, self.key)
+    }
+}
+/// All that another strip must have in common to go on with what sounds here.
+pub(super) struct Shape {
+    kinds: Vec<plugins::Kind>,
+    entry: usize,
+    master: Option<usize>,
+    lines: Vec<Line>,
+    /// Something that is heard live gets there.
+    pub reached: bool,
+}
+impl Shape {
+    /// The key lines here and there that lead to the same plug-ins, which `stay`,
+    /// and wait as long. What plays into those goes on, whatever becomes of the
+    /// strip it comes from.
+    pub fn keys(&self, old: &Self, stay: impl Fn(usize) -> bool) -> Vec<(usize, usize)> {
+        let to = |shape: &Self| {
+            let all = shape.lines.iter().copied().enumerate();
+            all.filter(|(_, l)| l.key && stay(l.target))
+                .collect::<Vec<_>>()
+        };
+        let mut left = to(old);
+        let pair = |(n, line): (usize, Line)| {
+            let found = left.iter().position(|(_, l)| l.way() == line.way())?;
+            let (its, old) = left.remove(found);
+            (old == line).then_some((n, its))
+        };
+        to(self).into_iter().filter_map(pair).collect()
+    }
+    /// Whether the plug-ins can go on.
+    pub fn alike(&self, old: &Self) -> bool {
+        self.kinds == old.kinds
+    }
+    /// The lines here and there that belong together, if all delays are the
+    /// same. A line that only one of them has may lead to what is not `kept`, and
+    /// so has one to a number that was `moved` to another strip.
+    pub fn lines(
+        &self,
+        old: &Self,
+        kept: impl Fn(usize) -> bool,
+        moved: impl Fn(usize) -> bool,
+    ) -> Option<Vec<(usize, usize)>> {
+        let mut left = old.lines.iter().map(Some).collect::<Vec<_>>();
+        let mut pairs = vec![];
+        for (n, line) in self.lines.iter().enumerate() {
+            // Those that go the same way are in the same order in both.
+            let same = |l: &Option<&Line>| l.is_some_and(|l| l.way() == line.way());
+            let found = left.iter().position(same);
+            let Some(found) = found.filter(|_| !moved(line.target)) else {
+                if kept(line.target) {
+                    return None;
+                }
+                continue;
+            };
+            if left[found].take() != Some(line) {
+                return None;
+            }
+            pairs.push((n, found));
+        }
+        let lost = left.iter().flatten().any(|l| kept(l.target));
+        let same = (self.entry, self.master) == (old.entry, old.master);
+        (same && !lost).then_some(pairs)
+    }
+}
 impl Node {
+    /// Goes on with what is under way in the delays of another, given the pairs
+    /// of lines that belong together.
+    fn trade(&mut self, other: &mut Self, lines: &[(usize, usize)]) {
+        std::mem::swap(&mut self.entry, &mut other.entry);
+        std::mem::swap(&mut self.master, &mut other.master);
+        for &(own, its) in lines {
+            let (own, its) = (&mut self.edges[own], &mut other.edges[its]);
+            std::mem::swap(&mut own.pad, &mut its.pad);
+            std::mem::swap(&mut own.played, &mut its.played);
+            own.drawn = its.drawn;
+        }
+    }
     /// Point all automation at this frame of the session.
     fn seek(&mut self, frame: u64) {
         self.path.seek(frame);
@@ -192,6 +301,8 @@ pub(super) struct Graph {
     pub metered: bool,
     /// Bytes of all delay lines.
     pub storage: f64,
+    /// There is room in that for other pans.
+    roomy: bool,
     pub latency: usize,
     /// Frames each strip trails the timeline after its inserts.
     pub late: Vec<usize>,
@@ -447,8 +558,11 @@ impl Graph {
                     send: Some(sends),
                     pre: send.pre_fader,
                     placed: send.pan.is_some(),
-                    level: lanes.gain(send.curve())?,
-                    path: lanes.pan(&send.pan_points, send.pan.map_or(0., |p| p.center))?,
+                    wide: send.pan.is_some_and(|p| p.right.is_some()),
+                    level: Path::from(lanes.gain(send.curve())?),
+                    path: Path::from(
+                        lanes.pan(&send.pan_points, send.pan.map_or(0., |p| p.center))?,
+                    ),
                     ..Edge::new(find(&send.bus)?)
                 });
                 sends += 1;
@@ -457,12 +571,14 @@ impl Graph {
                 incoming[edge.target] += 1;
             }
             nodes.push(Node {
+                sends: sends - t.routing.sends.len()..sends,
                 auxiliary: t.routing.auxiliary && !t.routing.frozen,
                 placed: t.pan.is_some(),
+                wide: t.pan.is_some_and(|p| p.right.is_some()),
                 arrive: 0,
                 entry: Pad::new(0),
                 level: Pad::new(0),
-                path: lanes.pan(&t.pan_points, t.pan.map_or(0., |p| p.center))?,
+                path: Path::from(lanes.pan(&t.pan_points, t.pan.map_or(0., |p| p.center))?),
                 master: t.routing.output.is_none().then(|| Pad::new(0)),
                 edges,
             });
@@ -541,9 +657,11 @@ impl Graph {
                 // Notes wait as long as the audio beside them.
                 frames += (tracks[i].inserts.len() * late[i]) as f64;
             }
-            let lanes = node.edges.iter().flat_map(|e| [&e.level, &e.path]);
-            let lanes = lanes.chain([&node.path]).filter(|l| !l.is_empty());
+            let lanes = node.edges.iter().map(|e| e.path.lane());
+            let lanes = lanes.chain([node.path.lane()]).filter(|l| !l.is_empty());
             frames += (lanes.count() * 2 * late[i]) as f64;
+            let levels = node.edges.iter().filter(|e| !e.level.is_empty());
+            frames += levels.map(|e| 2 * arrive[e.target]).sum::<usize>() as f64;
             for edge in &node.edges {
                 let extra = edge.key.map_or(0, |k| ahead[k]);
                 // A key has a second line, for what is played into it.
@@ -574,7 +692,8 @@ impl Graph {
             }
             node.path.delay(late);
             for edge in &mut node.edges {
-                edge.level.delay(late);
+                edge.due = arrive[edge.target];
+                edge.level.delay(edge.due);
                 edge.path.delay(late);
                 let extra = edge.key.map_or(0, |k| ahead[k]);
                 edge.pad = Pad::new(arrive[edge.target] + extra - late);
@@ -589,6 +708,7 @@ impl Graph {
                 processed,
                 metered: false,
                 storage,
+                roomy: false,
                 latency,
                 late,
                 nodes,
@@ -634,7 +754,8 @@ impl Graph {
             let Some(to) = edge.send.map(&read) else {
                 continue;
             };
-            match length {
+            let turned = std::mem::take(&mut edge.turned);
+            match length.filter(|_| !turned) {
                 None => edge.drawn = to.map(Trim::fixed),
                 Some(length) => {
                     let all = edge.drawn.iter_mut().zip(to);
@@ -643,9 +764,94 @@ impl Graph {
             }
         }
     }
-    /// A send is on its way to another level or place.
+    /// A send is on its way to another level or place, or a strip from one pan
+    /// to another.
     pub fn glides(&self) -> bool {
-        self.nodes.iter().flat_map(|n| &n.edges).any(Edge::glides)
+        let moves = |n: &Node| n.path.fades() || n.edges.iter().any(Edge::glides);
+        self.nodes.iter().any(moves)
+    }
+    /// Whether this strip still changes from one pan to another.
+    pub fn pans_over(&self, strip: usize) -> bool {
+        self.nodes.get(strip).is_some_and(|n| n.path.fades())
+    }
+    /// Whether each strip has a pan of its own, and that has two sides.
+    pub fn sides(&self) -> Vec<Option<bool>> {
+        let sides = |n: &Node| n.placed.then_some(n.wide);
+        self.nodes.iter().map(sides).collect()
+    }
+    /// See `Path::turn`.
+    pub fn turn_pan(&mut self, strip: usize, new: &mut Lane, was: Option<[Frame; 2]>, start: u64) {
+        if let Some(node) = self.nodes.get_mut(strip).filter(|n| n.placed) {
+            node.path.turn(new, was, start);
+        }
+    }
+    /// How many sends each strip has, with those to frozen buses.
+    pub fn counts(&self) -> Vec<usize> {
+        self.nodes.iter().map(|n| n.sends.len()).collect()
+    }
+    /// All sends, with what `Curves::sends` has to know of them.
+    pub fn tails(&self) -> Vec<Tail> {
+        let nodes = self.nodes.iter().zip(&self.late).enumerate();
+        let edges = nodes.flat_map(|(i, (n, &late))| {
+            let edges = n.edges.iter().enumerate();
+            edges.map(move |(k, e)| ([i, k], e, n.sends.start, late))
+        });
+        let tail = |(at, e, first, late): ([usize; 2], &Edge, usize, usize)| {
+            Some(Tail {
+                number: e.send?,
+                at,
+                place: e.send? - first,
+                late: [e.due, late],
+                wide: e.placed.then_some(e.wide),
+            })
+        };
+        edges.filter_map(tail).collect()
+    }
+    /// Whether this send still changes from one curve or pan to another.
+    pub fn send_turns(&self, [strip, place]: [usize; 2]) -> bool {
+        let edge = self.nodes.get(strip).and_then(|n| n.edges.get(place));
+        edge.is_some_and(|e| e.level.fades() || e.path.fades())
+    }
+    /// The same as `turn_pan` for the level and the pan of a send. What it was
+    /// heard with until now fades out if anything is heard.
+    pub fn turn_send(
+        &mut self,
+        [strip, place]: [usize; 2],
+        new: &mut [Lane; 2],
+        heard: bool,
+        start: u64,
+    ) {
+        let node = self.nodes.get_mut(strip);
+        let Some(edge) = node.and_then(|n| n.edges.get_mut(place)) else {
+            return;
+        };
+        let [gain, left, right] = edge.drawn.each_ref().map(|t| t.at(0));
+        let [level, path] = new;
+        edge.level.turn(level, heard.then_some([gain; 2]), start);
+        if edge.placed {
+            edge.path.turn(path, heard.then_some([left, right]), start);
+        }
+        edge.turned = true;
+    }
+    /// Forgets the pans and the curves of sends that have faded by this time.
+    pub fn settle(&mut self, clock: u64, length: usize) {
+        for (node, &late) in self.nodes.iter_mut().zip(&self.late) {
+            let edges = node.edges.iter_mut();
+            let sends = edges.flat_map(|e| [(&mut e.level, e.due), (&mut e.path, late)]);
+            for (path, late) in sends.chain([(&mut node.path, late)]) {
+                if clock - path.start >= (late + length) as u64 {
+                    path.settle();
+                }
+            }
+        }
+    }
+    /// Nothing is left that could fade.
+    pub fn rest_pans(&mut self) {
+        for node in &mut self.nodes {
+            let edges = node.edges.iter_mut();
+            let sends = edges.flat_map(|e| [&mut e.level, &mut e.path]);
+            sends.chain([&mut node.path]).for_each(Path::settle);
+        }
     }
     pub fn advance(&mut self, frames: usize) {
         let edges = self.nodes.iter_mut().flat_map(|n| &mut n.edges);
@@ -659,6 +865,44 @@ impl Graph {
             rack.attach(notes, beats);
         }
     }
+    /// How each strip was prepared, and whether anything of these tracks gets
+    /// there.
+    pub fn shapes(&self, tracks: &[usize]) -> Vec<Shape> {
+        let shape = |(node, rack): (&Node, &plugins::Rack)| Shape {
+            kinds: rack.kinds(),
+            entry: node.entry.len(),
+            master: node.master.as_ref().map(Pad::len),
+            lines: node.edges.iter().map(Line::of).collect(),
+            reached: false,
+        };
+        let shapes = self.nodes.iter().zip(&self.racks).map(shape);
+        let mut shapes = shapes.collect::<Vec<_>>();
+        let mut next = tracks.to_vec();
+        while let Some(i) = next.pop() {
+            if !std::mem::replace(&mut shapes[i].reached, true) {
+                next.extend(shapes[i].lines.iter().map(|l| l.target));
+            }
+        }
+        shapes
+    }
+    /// See `Rack::share`.
+    pub fn share(&mut self, strip: usize, controls: &[Option<Arc<plugins::Live>>]) {
+        self.racks[strip].share(controls);
+    }
+    /// Goes on with what sounds on this strip of the other, and with what is
+    /// under way in its delays, if they were found to be the same.
+    pub fn trade(&mut self, other: &mut Self, strip: usize, lines: Option<&[(usize, usize)]>) {
+        self.racks[strip].trade(&mut other.racks[strip]);
+        if let Some(lines) = lines {
+            self.nodes[strip].trade(&mut other.nodes[strip], lines);
+        }
+    }
+    /// Goes on with what a player plays into one key input.
+    pub fn trade_key(&mut self, other: &mut Self, [own, its]: [(usize, usize); 2]) {
+        let own = &mut self.nodes[own.0].edges[own.1];
+        let its = &mut other.nodes[its.0].edges[its.1];
+        std::mem::swap(&mut own.played, &mut its.played);
+    }
     /// Something is played by hand on this strip.
     pub fn cue(&mut self, strip: usize, act: plugins::Act) {
         self.racks[strip].cue(act);
@@ -671,7 +915,19 @@ impl Graph {
         let bare = |n: &Node| n.level.is_empty();
         let more = self.nodes.iter().zip(&self.late);
         let more = more.filter(|(n, _)| bare(n)).map(|(_, &late)| late);
-        self.storage += (more.sum::<usize>() * size_of::<Frame>()) as f64;
+        let mut more = more.sum::<usize>();
+        if !std::mem::replace(&mut self.roomy, true) {
+            // Two paths for each side, while one takes the place of the other.
+            let placed = self.nodes.iter().zip(&self.late);
+            more += placed
+                .map(|(n, late)| usize::from(n.placed) * 4 * late)
+                .sum::<usize>();
+            // The same for the level and the pan of each send.
+            let tails = self.tails();
+            let each = |t: &Tail| 4 * (t.late[0] + t.wide.map_or(0, |_| t.late[1]));
+            more += tails.iter().map(each).sum::<usize>();
+        }
+        self.storage += (more * size_of::<Frame>()) as f64;
         plugins::check_storage(self.storage)?;
         for (node, &late) in self.nodes.iter_mut().zip(&self.late) {
             if bare(node) {
@@ -908,6 +1164,10 @@ impl Graph {
             let period = (timeline.end - timeline.start) as usize;
             let held = (period == 1).then(|| both().0.sample());
             let mut wrap = period;
+            let panned = node.path.fades().then(|| Entry {
+                since: moving.now - node.path.start,
+                length: moving.length,
+            });
             node.seek(timeline.start);
             for n in 0..out.len() {
                 let src = buffers[i][n];
@@ -938,10 +1198,13 @@ impl Graph {
                     1. => now * level,
                     _ => now * level * share + was * old * (1. - share),
                 };
-                let set = match node.path.sample() {
-                    Some(spot) => place(src, spot),
-                    None if node.placed => place(src, [left.at(at), right.at(at)]),
-                    None => src,
+                let set = match node.placed {
+                    true => {
+                        let share = panned.map_or(1., |p| p.at(n + 1, late[i]));
+                        let live = [left.at(at), right.at(at)];
+                        place(src, node.path.sample(live, share))
+                    }
+                    false => src,
                 };
                 let whole = past.map_or([gain, [0., open.at(at)[1]]], |p| p.1);
                 let mixed = [0, 1].map(|ch| set[ch] * over(gain[ch], whole[0][ch]));
@@ -956,16 +1219,24 @@ impl Graph {
                     dst[1] += mixed[1];
                 }
                 for edge in &mut node.edges {
-                    let spot = edge.path.sample().or(edge.place(at));
+                    // How much of a change of its own has come through.
+                    let come = |path: &Path, late: usize| match path.fades() {
+                        true => Entry {
+                            since: moving.now - path.start,
+                            length: moving.length,
+                        }
+                        .at(n + 1, late),
+                        false => 1.,
+                    };
+                    let share = come(&edge.path, late[i]);
+                    let spot = edge.place(at).map(|live| edge.path.sample(live, share));
                     let own = spot.map(|spot| place(src, spot));
-                    let drawn = edge.level.sample().map_or([1.; 2], |l| l[0]);
                     let [gate, fader] = open.at(at);
                     let signal = if edge.pre {
                         own.unwrap_or(src).map(|x| x * gate)
                     } else {
                         own.map_or(mixed, |x| x.map(|x| x * over(fader, whole[1][1])))
                     };
-                    let signal = [signal[0] * drawn[0], signal[1] * drawn[1]];
                     let mut signal = signal;
                     if let Link::Take(feeds, from, gain) = &link
                         && edge.key.is_some()
@@ -995,7 +1266,9 @@ impl Graph {
                     }
                     let to = &mut buffers[edge.target][n];
                     let gain = edge.drawn[0].at(at)[0];
-                    let sent = signal.map(|x| x * gain);
+                    let share = come(&edge.level, edge.due);
+                    let level = edge.level.level(gain, share);
+                    let sent = signal.map(|x| x * level[0] * level[1]);
                     to[0] += sent[0];
                     to[1] += sent[1];
                     if let Link::Give(feed, from, ..) = &mut link

@@ -353,6 +353,48 @@ fn another_input_or_device_opens_only_what_changed() -> Result<()> {
     Ok(())
 }
 #[test]
+fn an_input_of_another_device_comes_in_from_silence() -> Result<()> {
+    let mut room = Room::new()?;
+    room.press(1, arm::Press::Record);
+    room.step(12);
+    room.studio.io.input = Some("other".into());
+    let out = (0..20).flat_map(|_| room.step(1)).collect::<Vec<_>>();
+    assert_eq!(room.opened(), [1, 2]);
+    let left = out.iter().step_by(2).copied().collect::<Vec<_>>();
+    assert_eq!(left.last(), Some(&0.1));
+    assert!(left.iter().any(|x| *x < 0.002));
+    assert!(left.windows(2).all(|w| w[1] - w[0] < 0.002));
+    Ok(())
+}
+#[test]
+fn an_input_behind_a_long_delay_comes_in_from_silence() -> Result<()> {
+    use brotools_engine::plugins::Insert;
+    for beside in [false, true] {
+        let mut room = Room::new()?;
+        room.press(2, arm::Press::Record);
+        room.step(12);
+        let doc = room.studio.doc.as_mut().unwrap();
+        // Together they take longer than any fade.
+        doc.tracks[1].inserts = vec![Insert::new("limiter"); 8];
+        room.studio.ears.stale();
+        room.press(1, arm::Press::Record);
+        if !beside {
+            room.press(2, arm::Press::Record);
+        }
+        let out = (0..60).flat_map(|_| room.step(1)).collect::<Vec<_>>();
+        let sound = room.studio.ears.sound.as_ref().unwrap();
+        assert_eq!(sound.kept.1.contains(&2), beside);
+        let left = out.iter().step_by(2).copied().collect::<Vec<_>>();
+        let wanted = if beside { 0.4 } else { 0.1 };
+        assert!((left.last().unwrap() - wanted).abs() < 1e-3);
+        assert!(left.iter().any(|x| *x < 0.002));
+        let steps = left.windows(2).map(|w| (w[1] - w[0]).abs());
+        // Its gate and the change may fade it at the same time.
+        assert!(steps.fold(0., f32::max) < 0.004, "{beside}");
+    }
+    Ok(())
+}
+#[test]
 fn an_input_the_device_lacks_costs_no_other() -> Result<()> {
     let mut room = Room::new()?;
     room.studio.doc.as_mut().unwrap().tracks[2].input = Some(Input {
@@ -492,7 +534,7 @@ fn an_input_is_heard_through_the_inserts_and_sends_of_its_track() -> Result<()> 
     room.step(40);
     assert_ne!(made(&room), first);
     assert!(!every(&room.step(1), [0.3, 0.4]));
-    assert!(room.studio.ears.controls().is_some_and(|c| c[2].len() == 1));
+    assert!(room.studio.ears.controls(2).is_some_and(|c| c.len() == 1));
     assert_eq!(room.opened(), [1; 2]);
     Ok(())
 }
@@ -527,7 +569,7 @@ fn strips_that_cannot_be_made_silence_only_what_changed() -> Result<()> {
     let mut doc = room.studio.doc.clone().unwrap();
     doc.tracks[2].inserts.clear();
     let player = room.studio.player(&doc)?;
-    room.studio.playback = Some(room.studio.start(player, None)?);
+    room.studio.playback = Some(room.studio.start_after(player, None, Default::default())?);
     room.studio.paused = false;
     assert!(every(&room.step(12), [0.; 2]));
     room.studio.end_playback("Stopped");

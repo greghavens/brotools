@@ -810,7 +810,14 @@ fn a_take_that_stops_lets_go_of_the_keys_before_its_files_are_written() -> Resul
         ("cancel", |r| r.0.studio.run(Action::Cancel)),
         ("record", |r| r.0.studio.press_live()),
         ("by itself", |r| {
-            while r.0.studio.tape.live.as_ref().unwrap().stopping.is_none() {
+            // Its files may be finished, and the take placed, in the same frame.
+            let runs = |r: &Room| {
+                let live = r.0.studio.tape.live.as_ref();
+                live.is_some_and(|l| l.stopping.is_none())
+            };
+            let since = Instant::now();
+            while runs(r) {
+                assert!(since.elapsed() < Duration::from_secs(20));
                 r.step(1);
             }
             Ok(())
@@ -836,7 +843,8 @@ fn a_take_that_stops_lets_go_of_the_keys_before_its_files_are_written() -> Resul
             // The window does nothing more, as if a disk had stalled.
             (0..200).for_each(|_| _ = room.0.turn());
             assert_eq!(room.0.turn(), 0., "{name} {audio}");
-            assert!(room.0.studio.tape.live.is_some());
+            let placed = room.0.studio.tape.live.is_none();
+            assert!(!placed || name == "by itself", "{name} {audio}");
             // A key struck by now has nothing to do with the take.
             room.touch([0x90, 62, 90]);
             room.land();
