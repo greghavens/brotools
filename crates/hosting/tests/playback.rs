@@ -264,11 +264,71 @@ fn another_delay_takes_a_new_start() -> Result<()> {
     let (late, status) = (player.latency(), hosting.statuses()[0].clone());
     let mut out = vec![];
     play(&mut player, &mut out, 40_000, 1.);
-    heard(&out, &room.music, late);
+    let all = heard(&out, &room.music, late);
+    // Nothing is heard from the block on that has another delay.
+    assert_eq!(count(&all[50 * BLOCK..], Heard::Made), 0);
+    let rest = &all[51 * BLOCK..];
+    assert_eq!(count(rest, Heard::Dry), rest.len());
     until(&status, |s| s.state() == State::Changed);
     assert!(status.told().unwrap().contains("delay"));
     // The delay it was prepared with stays as it is meanwhile.
     assert_eq!(player.latency(), late);
+    Ok(())
+}
+#[test]
+fn one_that_is_always_too_slow_counts_as_hung() -> Result<()> {
+    let mut room = Room::new(5);
+    let hosting = Hosting::open(helper(), "test/drag/50/100", RATE)?;
+    let mut player = room.player(&hosting);
+    let (late, status) = (player.latency(), hosting.statuses()[0].clone());
+    let mut out = vec![];
+    // It answers again and again, but each time later.
+    play(&mut player, &mut out, 4 * RATE as usize, 1.);
+    heard(&out, &room.music, late);
+    until(&status, |s| s.restarts() > 0);
+    Ok(())
+}
+#[test]
+fn a_delayed_plug_in_that_starts_again_brings_no_silence() -> Result<()> {
+    let mut room = Room::new(3);
+    let hosting = Hosting::open(helper(), "test/crash/100/1000", RATE)?;
+    let mut player = room.player(&hosting);
+    let late = player.latency();
+    assert_eq!(late, brotools_hosting::LEAD * BLOCK + 1000);
+    let mut out = vec![];
+    play(&mut player, &mut out, 3 * RATE as usize, 1.);
+    let all = heard(&out, &room.music, late);
+    assert!(count(&all, Heard::Made) > 0 && count(&all, Heard::Dry) > 0);
+    Ok(())
+}
+#[test]
+fn a_session_with_one_is_not_saved_without_it() -> Result<()> {
+    let mut room = Room::new(1);
+    let hosting = Hosting::open(helper(), "test/half", RATE)?;
+    let (path, before) = (room.dir.path().join("Room.brotools"), room.doc.clone());
+    before.save_new(&path).map_err(|e| e.to_string())?;
+    let bytes = std::fs::read(&path)?;
+    room.doc.tracks[0].inserts = vec![hosting.insert()];
+    let (new, copy) = (
+        path.with_file_name("New.brotools"),
+        path.with_file_name("Copy.brotools"),
+    );
+    let mut pool = MediaPool::default();
+    let all = [
+        room.doc.save_new(&new).map_err(|e| e.to_string()),
+        room.doc
+            .save_recovery_copy(&path, &copy)
+            .map_err(|e| e.to_string()),
+        room.doc
+            .save_revision(&path, &before, &mut pool)
+            .map(drop)
+            .map_err(|e| e.to_string()),
+    ];
+    for told in all {
+        assert!(told.unwrap_err().contains("cannot be saved yet"));
+    }
+    assert!(!new.exists() && !copy.exists());
+    assert_eq!(std::fs::read(&path)?, bytes);
     Ok(())
 }
 #[test]
