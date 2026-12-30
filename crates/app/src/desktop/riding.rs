@@ -97,6 +97,19 @@ impl What {
             Self::Send(n) | Self::SendPan(n, _) => Some(n.into()),
         }
     }
+    /// The same control after an edit of its track. None if its send is gone.
+    fn after(self, old: &Track, new: &Track) -> Option<Self> {
+        let Some(n) = self.slot() else {
+            return Some(self);
+        };
+        let id = old.routing.sends.get(n)?.mark.id()?;
+        let is = |s: &BusSend| s.mark.id() == Some(id);
+        let n = u8::try_from(new.routing.sends.iter().position(is)?).ok()?;
+        Some(match self {
+            Self::SendPan(_, side) => Self::SendPan(n, side),
+            _ => Self::Send(n),
+        })
+    }
     fn side(self) -> Option<PanSide> {
         match self {
             Self::Volume | Self::Send(_) => None,
@@ -439,14 +452,16 @@ impl Riding {
     /// An edit may have taken a send away or put another one in its slot. Nobody
     /// holds that one. `places` has the new place of each track.
     pub fn check_sends(&mut self, old: &Session, new: &Session, places: &[Option<usize>]) {
-        self.holds.retain(|h| {
+        self.holds.retain_mut(|h| {
             let there = places.get(h.track).copied().flatten();
             let pair = old
                 .tracks
                 .get(h.track)
                 .zip(there.and_then(|n| new.tracks.get(n)));
-            let same = |slot| pair.is_none_or(|(a, b)| same_sends(a, b, slot));
-            h.what.slot().is_none_or(same)
+            let Some((a, b)) = pair else { return true };
+            let now = h.what.after(a, b);
+            h.what = now.unwrap_or(h.what);
+            now.is_some()
         });
     }
     /// Another session.
@@ -589,7 +604,15 @@ impl Riding {
         for (i, what) in held.collect::<BTreeSet<_>>() {
             let track = &mut out.tracks[i];
             match self.open(i, what) {
-                Some(hold) => what.stand(track, hold.level),
+                Some(hold) => {
+                    what.stand(track, hold.level);
+                    // A send takes no more than that by its level alone.
+                    if let (Some(n), At::Level(level)) = (what.slot(), hold.level)
+                        && let Some(send) = track.routing.sends.get_mut(n)
+                    {
+                        send.hold(level);
+                    }
+                }
                 None => {
                     if let Some(line) = self.line(doc, i, what) {
                         what.put(track, line);
@@ -659,11 +682,6 @@ impl Sent {
             other.map(move |(n, (new, _))| (i, n, new))
         })
     }
-}
-/// The sends up to this slot go where they went in the other track.
-fn same_sends(a: &Track, b: &Track, slot: usize) -> bool {
-    let to = |t: &Track, n: usize| t.routing.sends.get(n).map(|s| s.bus.clone());
-    (0..=slot).all(|n| to(a, n).is_some() && to(a, n) == to(b, n))
 }
 /// Only a basic folder has no controls to write.
 fn fits(track: &Track) -> bool {
@@ -1241,22 +1259,24 @@ impl Studio {
             };
             // Both sides of a pan share its points.
             let all = What::all(was).into_iter();
-            // The edit may have put other sends into the slots.
-            let all = all.filter(|w| w.slot().is_none_or(|n| same_sends(was, track, n)));
-            let all = all.map(|what| (what, what.line(track) == what.line(was)));
-            for (what, alike) in all.collect::<Vec<_>>() {
+            // The edit may have put its sends into other slots.
+            let all = all.filter_map(|what| {
+                let now = what.after(was, track)?;
+                Some((what, now, now.line(track) == what.line(was)))
+            });
+            for (what, now, alike) in all.collect::<Vec<_>>() {
                 if alike {
                     if let Some(line) = what.line(is) {
-                        what.give(track, line);
+                        now.give(track, line);
                     }
                     continue;
                 }
                 // The edit has moved or set some of it itself, and this goes on
                 // top.
                 for (.., moves) in tails.iter().filter(|t| t.0 == (i, what)) {
-                    let done = what.line(track).map(|line| line.write(&line, moves, back));
+                    let done = now.line(track).map(|line| line.write(&line, moves, back));
                     if let Some(Ok(done)) = done {
-                        what.give(track, done);
+                        now.give(track, done);
                     }
                 }
             }
