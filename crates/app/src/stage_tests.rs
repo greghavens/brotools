@@ -1274,3 +1274,182 @@ fn a_change_reaches_a_count_off_with_one_block() -> Result<()> {
     assert!(!loud(&desk.steps(40).split_off(30 * 64 * 4)));
     Ok(())
 }
+
+fn output(name: &str, first: u16, stereo: bool) -> brotools_engine::HardwareOutput {
+    let name = name.into();
+    brotools_engine::HardwareOutput {
+        name,
+        first,
+        stereo,
+    }
+}
+/// A full level on one track that sends to these outputs, each at its gain.
+fn sent(dir: &Path, to: &[(brotools_engine::HardwareOutput, f32)]) -> Result<Session> {
+    drop(steady(dir)?);
+    let mut doc = Session::stems(&dir.join("Steady.brotools"), &[dir.join("Steady.wav")])?;
+    for (output, gain) in to {
+        doc.tracks[0].routing.sends.push(brotools_engine::Send {
+            bus: output.name.clone(),
+            gain: *gain,
+            ..Default::default()
+        });
+        doc.outputs.push(output.clone());
+    }
+    Ok(doc)
+}
+/// The largest step from one frame to the next on this channel.
+fn step_of(heard: &[f32], channels: usize, channel: usize) -> f32 {
+    let all = heard.chunks_exact(channels).map(|f| f[channel]);
+    let all = all.collect::<Vec<_>>();
+    let steps = all.windows(2).map(|w| (w[1] - w[0]).abs());
+    steps.fold(0., f32::max)
+}
+#[test]
+fn each_output_plays_on_its_own_channels() -> Result<()> {
+    for block in [32, 480, 4096] {
+        let mut desk = Desk::new(8, 0, block, &[])?;
+        let doc = sent(
+            desk.dir.path(),
+            &[
+                (output("Cans", 2, true), 0.5),
+                (output("Beside", 3, true), 0.125),
+                (output("Wedge", 5, false), 0.25),
+                // The device has no such channels.
+                (output("Edge", 7, true), 1.),
+                (output("Far", 60, true), 1.),
+            ],
+        )?;
+        let path = desk.dir.path().join("Steady.brotools");
+        let playing = desk.out.play(doc.prepare(&path)?, None)?;
+        let heard = desk.steps(9600 / block);
+        for (n, frame) in heard.as_chunks::<8>().0.iter().enumerate() {
+            assert_eq!(
+                *frame,
+                [1., 1., 0.5, 0.625, 0.125, 0.25, 0., 0.],
+                "{block} {n}"
+            );
+        }
+        // The meter is that of the master.
+        assert_eq!(desk.out.take_peak(), [1.; 2]);
+        drop(playing);
+    }
+    Ok(())
+}
+#[test]
+fn outputs_fade_with_their_player() -> Result<()> {
+    let mut desk = Desk::new(4, 0, 64, &[])?;
+    let doc = sent(desk.dir.path(), &[(output("Cans", 2, true), 0.5)])?;
+    let path = desk.dir.path().join("Steady.brotools");
+    let mut playing = desk.out.play(doc.prepare(&path)?, None)?;
+    let last = |heard: &[f32]| heard[heard.len() - 4..].to_vec();
+    let full = [1., 1., 0.5, 0.5];
+    assert_eq!(last(&desk.steps(10)), full);
+    let mut all = Vec::new();
+    for (command, end) in [
+        (PAUSE, [0.; 4]),
+        (PLAY, full),
+        (PAUSE, [0.; 4]),
+        (PLAY, full),
+    ] {
+        playing.ctrl.command.store(command, SeqCst);
+        all.extend(desk.steps(10));
+        assert_eq!(last(&all), end);
+    }
+    // One takes the place of the other, and then nobody does.
+    playing = desk.out.play(doc.prepare(&path)?, None)?;
+    all.extend(desk.steps(10));
+    assert_eq!(last(&all), full);
+    // The new one begins at full level, so only the way out can be smooth.
+    let from = all.len();
+    drop(playing);
+    all.extend(desk.steps(10));
+    assert_eq!(last(&all), [0.; 4]);
+    for channel in [0, 2] {
+        let most = [1., 0., 0.5][channel] / 200.;
+        assert!(step_of(&all[from - 4..], 4, channel) < most);
+        assert!(step_of(&all[..4 * 64 * 10], 4, channel) < most);
+    }
+    Ok(())
+}
+#[test]
+fn a_live_input_keeps_its_level_in_an_output_through_any_player() -> Result<()> {
+    let (inputs, mut track) = listen(Inputs::Mono(1), 1.);
+    let mut desk = Desk::new(4, 0, 64, &[(inputs, track.clone())])?;
+    let mut doc = sent(desk.dir.path(), &[])?;
+    doc.tracks.clear();
+    track.routing.output = Some("Cans".into());
+    doc.tracks.push(track);
+    doc.outputs = vec![output("Cans", 2, true)];
+    doc.minimum_frames = Some(4800);
+    desk.rig.late[1] = 0;
+    desk.constant = Some(0.5);
+    let mut changing = desk.steps(20);
+    desk.tune(&doc)?;
+    changing.extend(desk.steps(20));
+    assert!(step_of(&changing, 4, 2) < 0.5 / 200.);
+    let level = |desk: &mut Desk, blocks: usize, what: &str| {
+        for frame in desk.steps(blocks).as_chunks::<4>().0 {
+            let near = |(a, b): (&f32, f32)| (a - b).abs() < 1e-4;
+            let all = frame.iter().zip([0., 0., 0.5, 0.5]).all(near);
+            assert!(all, "{what}: {frame:?}");
+        }
+    };
+    level(&mut desk, 4, "alone");
+    // Both are heard while they change over.
+    desk.tune(&doc)?;
+    level(&mut desk, 20, "tuned alone");
+    // Its recording is silent, as the input is heard.
+    let mut played = doc.clone();
+    played.tracks[0].mute = true;
+    let path = desk.dir.path().join("Live.brotools");
+    let mut pool = MediaPool::default();
+    let mut all = Vec::new();
+    for blocks in [1, 1, 2, 20] {
+        all.push(desk.out.play(played.metered(&path, &mut pool)?, None)?);
+        level(&mut desk, blocks, "replaced");
+    }
+    let last = all.pop().unwrap();
+    for (command, blocks) in [(PAUSE, 1), (PLAY, 2), (PAUSE, 20), (PLAY, 20), (100, 20)] {
+        last.ctrl.command.store(command, SeqCst);
+        level(&mut desk, blocks, "moved");
+    }
+    // Other strips for the same input.
+    desk.tune(&doc)?;
+    level(&mut desk, 20, "tuned");
+    while !last.ctrl.done.load(Relaxed) {
+        assert!(desk.rig.now < 1_000_000);
+        level(&mut desk, 1, "ended");
+    }
+    drop(last);
+    level(&mut desk, 20, "alone again");
+    Ok(())
+}
+#[test]
+fn clicks_of_a_count_off_reach_their_output_in_time() -> Result<()> {
+    let mut desk = Desk::new(4, 0, 100, &[])?;
+    let path = desk.dir.path().join("Steady.brotools");
+    let mut click = sent(desk.dir.path(), &[(output("Cans", 2, true), 0.5)])?;
+    click.tracks[0].gain = 0.5;
+    let mut music = sent(desk.dir.path(), &[])?;
+    let slow = brotools_engine::plugins::Insert::new("limiter");
+    music.tracks[0].inserts = vec![slow];
+    music.tracks[0].mute = true;
+    let (click, music) = (click.prepare(&path)?, music.prepare(&path)?);
+    let late = music.latency();
+    assert!(late > 0 && late % 100 != 0, "{late}");
+    let count = Count {
+        frames: 9600,
+        player: Some(click),
+    };
+    let playing = desk.out.play_cued(music, None, None, count)?;
+    for (n, frame) in desk.steps(60).as_chunks::<4>().0.iter().enumerate() {
+        let own = f32::from(n >= late);
+        assert_eq!(*frame, [0.5, 0.5, 0.25, 0.25].map(|x| x * own), "{n}");
+    }
+    let mut heard = desk.steps(1);
+    playing.ctrl.command.store(PAUSE, SeqCst);
+    heard.extend(desk.steps(10));
+    assert!(step_of(&heard, 4, 2) < 0.25 / 200.);
+    assert!(heard[heard.len() - 400..].iter().all(|x| *x == 0.));
+    Ok(())
+}
