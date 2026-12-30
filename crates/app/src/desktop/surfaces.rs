@@ -958,7 +958,7 @@ impl Studio {
         if let Some(n) = remove {
             self.surfaces.desks.remove(n);
             self.surfaces.held.clear();
-            self.let_go(|hand, _| hand != Hand::Window);
+            self.let_go(|hand, _| matches!(hand, Hand::Desk(..) | Hand::Knob(..)));
             self.surfaces.winding = None;
         }
         if add && let Some(profile) = panel.profiles.get(panel.picked) {
