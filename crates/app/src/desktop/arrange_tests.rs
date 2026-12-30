@@ -1,0 +1,534 @@
+//! The toolbars, driven with the mouse and the keys.
+use super::*;
+use egui::{Event, Key, Modifiers, PointerButton, RawInput};
+use toolbar::{GROUPS, HIGH, Part};
+
+struct Bar {
+    ctx: egui::Context,
+    studio: Studio,
+    time: f64,
+    mods: Modifiers,
+    wide: f32,
+}
+type Words = Vec<(String, Pos2)>;
+impl Bar {
+    fn new(wide: f32) -> Self {
+        let mut studio = Studio::default();
+        studio.add_midi(None).unwrap();
+        studio.end = 60 * 48_000;
+        studio.cursor = 480_000;
+        let mut bar = Self {
+            ctx: egui::Context::default(),
+            studio,
+            time: 0.,
+            mods: Modifiers::NONE,
+            wide,
+        };
+        bar.frame(vec![]);
+        bar.frame(vec![]);
+        bar
+    }
+    fn frame(&mut self, events: Vec<Event>) -> Words {
+        self.time += 0.05;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.wide, 540.))),
+            time: Some(self.time),
+            modifiers: self.mods,
+            events,
+            ..Default::default()
+        };
+        let studio = &mut self.studio;
+        let out = self.ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| studio.toolbar(ui));
+        });
+        let texts = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some((
+                t.galley.text().to_owned(),
+                t.visual_bounding_rect().center(),
+            )),
+            _ => None,
+        });
+        texts.collect()
+    }
+    fn button(&mut self, pos: Pos2, button: PointerButton, pressed: bool) -> Words {
+        let modifiers = self.mods;
+        self.frame(vec![Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers,
+        }])
+    }
+    fn click_with(&mut self, pos: Pos2, button: PointerButton) -> Words {
+        // No double click.
+        self.time += 1.;
+        self.frame(vec![Event::PointerMoved(pos)]);
+        self.button(pos, button, true);
+        self.button(pos, button, false);
+        self.frame(vec![])
+    }
+    fn click(&mut self, pos: Pos2) -> Words {
+        self.click_with(pos, PointerButton::Primary)
+    }
+    /// Takes hold there and goes to the other place, without letting go.
+    fn pull(&mut self, from: Pos2, to: Pos2) {
+        self.time += 1.;
+        self.frame(vec![Event::PointerMoved(from)]);
+        self.button(from, PointerButton::Primary, true);
+        for n in 1..=4 {
+            let at = from + (to - from) * (n as f32 / 4.);
+            self.frame(vec![Event::PointerMoved(at)]);
+        }
+    }
+    fn drag(&mut self, from: Pos2, to: Pos2) {
+        self.pull(from, to);
+        self.button(to, PointerButton::Primary, false);
+        self.frame(vec![]);
+    }
+    fn order(&self) -> Vec<&'static str> {
+        let bar = &self.studio.toolbars.edit;
+        bar.order.iter().map(|n| bar.all[*n].id).collect()
+    }
+    /// All that a control of the toolbar could change.
+    fn state(&self) -> String {
+        let s = &self.studio;
+        let show = [s.show.grid, s.show.tracks, s.show.clips, s.show.inserts];
+        format!(
+            "{:?} {:?} {} {:?} {:?} {} {:?} {} {} {show:?} {} {} {} {} {}",
+            s.mode,
+            s.tool,
+            s.cursor,
+            s.grid,
+            s.editors.entry,
+            s.editors.silent,
+            s.zooming.presets,
+            s.zoom,
+            s.cycle.enabled,
+            s.editing.apart,
+            s.view == mix::View::Edit,
+            s.units == rulers::Units::default(),
+            s.playback.is_some(),
+            egui::Popup::is_any_open(&self.ctx),
+        )
+    }
+}
+fn ctrl(bar: &mut Bar) {
+    bar.mods = Modifiers::COMMAND;
+}
+const PLAIN: [&str; 6] = ["modes", "zoom", "tools", "counters", "grid", "transport"];
+/// Where groups begin by default, and the middle of the zoom buttons' group.
+const LEFT: [f32; 7] = [0., 130., 238., 483., 817., 983., 1309.];
+const PRESET: Pos2 = pos2(145., 60.);
+const ZOOMER: Pos2 = pos2(263., 29.);
+const REWIND: Pos2 = pos2(1084., 68.);
+const VELOCITY: Pos2 = pos2(691., 66.);
+
+#[test]
+fn nothing_has_moved_by_default() {
+    // How groups were laid out before they could be moved.
+    let old = |sizes: &[f32], room: f32, high: f32| {
+        let (mut x, mut y) = (0., 0.);
+        let mut all = Vec::new();
+        for wide in sizes {
+            if x > 0. && x + wide > room {
+                (x, y) = (0., y + high);
+            }
+            all.push(Rect::from_min_size(pos2(x, y), vec2(*wide, high)));
+            x += wide;
+        }
+        all
+    };
+    let same = |places: Places, old: Vec<Rect>| {
+        assert_eq!(places.high, old.last().unwrap().bottom());
+        let new: Vec<_> = places.list.iter().map(|p| p.1).collect();
+        assert_eq!(new, old);
+    };
+    let bars = Toolbars::default();
+    let edit = [130., 108., 245., 334., 166., 326.];
+    let midi = [106., 46., 457., 117., 165., 156.];
+    for room in 0..2600 {
+        let room = room as f32;
+        // The Edit window is never narrower.
+        if room >= 960. {
+            let places = bars.edit.places(room, HIGH, toolbar::size);
+            same(places, old(&edit, room, HIGH));
+        }
+        let size = |p: midi_editor::Part| (midi[p as usize], 0.);
+        same(bars.midi.places(room, 40., size), old(&midi, room, 40.));
+    }
+}
+#[test]
+fn a_group_moves_with_ctrl_and_the_mouse() {
+    let mut bar = Bar::new(1920.);
+    assert_eq!(bar.order(), PLAIN);
+    // Without Ctrl nothing does.
+    bar.drag(pos2(20., 78.), pos2(900., 40.));
+    assert_eq!(bar.order(), PLAIN);
+    ctrl(&mut bar);
+    // In front of the counters.
+    bar.drag(pos2(20., 78.), pos2(LEFT[3] + 20., 40.));
+    let moved = ["zoom", "tools", "modes", "counters", "grid", "transport"];
+    assert_eq!(bar.order(), moved);
+    // Behind the last one, also from the empty end of the row.
+    bar.drag(pos2(20., 78.), pos2(1800., 40.));
+    let moved = ["tools", "modes", "counters", "grid", "transport", "zoom"];
+    assert_eq!(bar.order(), moved);
+    // Let go where it was, it stays.
+    bar.drag(pos2(20., 78.), pos2(60., 78.));
+    assert_eq!(bar.order(), moved);
+}
+#[test]
+fn a_group_moves_between_rows() {
+    let mut bar = Bar::new(960.);
+    ctrl(&mut bar);
+    // The second row has the grid and the transport.
+    bar.drag(pos2(20., HIGH + 78.), pos2(20., 40.));
+    let moved = ["grid", "modes", "zoom", "tools", "counters", "transport"];
+    assert_eq!(bar.order(), moved);
+}
+#[test]
+fn a_move_given_up_changes_nothing() {
+    let from = pos2(20., 78.);
+    let to = pos2(900., 40.);
+    let escape = Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::COMMAND,
+    };
+    for end in [
+        escape,
+        Event::PointerGone,
+        Event::WindowFocused(false),
+        Event::PointerButton {
+            pos: to,
+            button: PointerButton::Secondary,
+            pressed: true,
+            modifiers: Modifiers::COMMAND,
+        },
+    ] {
+        let mut bar = Bar::new(1920.);
+        ctrl(&mut bar);
+        let before = bar.state();
+        bar.pull(from, to);
+        bar.frame(vec![end.clone()]);
+        bar.frame(vec![Event::PointerMoved(to + vec2(3., 0.))]);
+        bar.button(to, PointerButton::Secondary, false);
+        bar.button(to, PointerButton::Primary, false);
+        bar.frame(vec![]);
+        assert_eq!(bar.order(), PLAIN, "{end:?}");
+        if !matches!(end, Event::PointerButton { .. }) {
+            assert_eq!(bar.state(), before, "{end:?}");
+        }
+        // The next one works.
+        bar.drag(from, to);
+        assert_ne!(bar.order(), PLAIN, "{end:?}");
+    }
+    // Let go below the toolbar, above it and beside the window.
+    for out in [pos2(900., 300.), pos2(900., -30.), pos2(2300., 40.)] {
+        let mut bar = Bar::new(1920.);
+        ctrl(&mut bar);
+        bar.drag(from, out);
+        assert_eq!(bar.order(), PLAIN, "{out:?}");
+    }
+}
+#[test]
+fn a_move_works_no_control() {
+    for wide in [1920., 960.] {
+        let mut bar = Bar::new(wide);
+        ctrl(&mut bar);
+        let before = bar.state();
+        let rows = if wide > 1400. { 1 } else { 2 };
+        let mut moved = 0;
+        for y in (3..HIGH as usize * rows).step_by(9) {
+            for x in (3..LEFT[6].min(wide) as usize).step_by(13) {
+                let from = pos2(x as f32, y as f32);
+                let to = pos2(if x < 480 { 780. } else { 30. }, 40.);
+                bar.drag(from, to);
+                moved += usize::from(bar.order() != PLAIN);
+                assert_eq!(bar.state(), before, "from {from:?}");
+                bar.studio.toolbars = Toolbars::default();
+            }
+        }
+        assert!(moved > 600, "{moved}");
+    }
+}
+#[test]
+fn a_click_with_ctrl_still_belongs_to_the_control() {
+    let mut bar = Bar::new(1920.);
+    ctrl(&mut bar);
+    bar.studio.zoom = 3.;
+    // Preset 1 is saved, with a mouse that is not quite still.
+    let old = bar.studio.zooming.presets;
+    bar.frame(vec![Event::PointerMoved(PRESET)]);
+    bar.button(PRESET, PointerButton::Primary, true);
+    bar.frame(vec![Event::PointerMoved(PRESET + vec2(3., 1.))]);
+    bar.button(PRESET + vec2(3., 1.), PointerButton::Primary, false);
+    bar.frame(vec![]);
+    assert_ne!(bar.studio.zooming.presets[0], old[0]);
+    assert_eq!(bar.studio.zooming.presets[1..], old[1..]);
+    assert!(!egui::Popup::is_any_open(&bar.ctx));
+    assert_eq!(bar.order(), PLAIN);
+    // Held for long it opens no menu, as it may still become a move.
+    bar.button(PRESET, PointerButton::Primary, true);
+    bar.time += 2.;
+    bar.frame(vec![]);
+    assert!(!egui::Popup::is_any_open(&bar.ctx));
+    bar.button(PRESET, PointerButton::Primary, false);
+    // The Zoomer shows everything.
+    let zoom = bar.studio.zoom;
+    bar.click(ZOOMER);
+    assert_ne!(bar.studio.zoom, zoom);
+    // Rewind goes one step, with Ctrl and without.
+    for mods in [Modifiers::COMMAND, Modifiers::NONE] {
+        bar.mods = mods;
+        bar.studio.cursor = 480_000;
+        let to = bar.studio.nudged(480_000, false);
+        assert_ne!(to, 480_000);
+        bar.click(REWIND);
+        assert_eq!(bar.studio.cursor, to, "{mods:?}");
+    }
+}
+#[test]
+fn controls_work_as_before_without_ctrl() {
+    let mut bar = Bar::new(1920.);
+    let before = bar.studio.editors.entry.velocity;
+    bar.drag(VELOCITY, VELOCITY + vec2(30., 0.));
+    assert_ne!(bar.studio.editors.entry.velocity, before);
+    assert_eq!(bar.order(), PLAIN);
+    // They also do after a move, in their new place.
+    ctrl(&mut bar);
+    bar.drag(pos2(LEFT[5] + 5., 82.), pos2(20., 40.));
+    assert_eq!(bar.order()[0], "transport");
+    bar.mods = Modifiers::NONE;
+    bar.click(REWIND - vec2(LEFT[5], 0.));
+    assert!(bar.studio.cursor < 480_000);
+}
+fn place(words: &Words, name: &str) -> Pos2 {
+    let found = words.iter().rfind(|w| w.0 == name);
+    found.unwrap_or_else(|| panic!("no {name}")).1
+}
+#[test]
+fn the_menu_hides_and_shows_groups() {
+    let mut bar = Bar::new(1920.);
+    let shown = bar.click(pos2(1920. - 7., 8.));
+    let zoom = place(&shown, "Zoom Controls");
+    bar.click(zoom);
+    assert!(!bar.studio.toolbars.edit.shows(Part::Zoom));
+    // The menu stays open for more.
+    let shown = bar.frame(vec![]);
+    bar.click(place(&shown, "Transport"));
+    assert!(!bar.studio.toolbars.edit.shows(Part::Transport));
+    bar.click(pos2(1000., 500.));
+    // The tools have closed up to the modes.
+    bar.click(ZOOMER - vec2(108., 0.));
+    assert_eq!(bar.studio.tool, tools::Tool::Zoom);
+    // Between the controls a right-click opens the same menu.
+    let shown = bar.click_with(pos2(1500., 40.), PointerButton::Secondary);
+    bar.click(place(&shown, "Zoom Controls"));
+    assert!(bar.studio.toolbars.edit.shows(Part::Zoom));
+    assert_eq!(bar.order(), PLAIN);
+    // What cannot be hidden is not in the menu.
+    for name in ["Edit Modes", "Edit Tools", "Counters", "Grid"] {
+        assert!(!shown.iter().any(|w| w.0 == name && w.1.y > HIGH));
+    }
+}
+#[test]
+fn every_group_fits_beside_the_menu_button() {
+    for wide in [960., 1280., 1366., 1440., 1920.] {
+        for last in 0..GROUPS.len() {
+            // Each of them once at the end of the first row, just filling it.
+            let mut bar = Bar::new(wide);
+            let edit = &mut bar.studio.toolbars.edit;
+            edit.order.retain(|n| *n != last);
+            edit.order.insert(0, last);
+            let own = toolbar::size(edit.part(last));
+            let places = edit.places(own.0 + own.1, HIGH, toolbar::size);
+            assert_eq!(places.list[0].1.right(), own.0);
+            let places = edit.places(wide, HIGH, toolbar::size);
+            assert_eq!(places.list.len(), GROUPS.len());
+            for (n, (_, r)) in places.list.iter().enumerate() {
+                assert!(r.right() <= wide && r.bottom() <= places.high);
+                let mut rest = places.list[n + 1..].iter();
+                assert!(rest.all(|o| !o.1.shrink(0.1).intersects(r.shrink(0.1))));
+            }
+            let shown = bar.click(pos2(wide - 7., 8.));
+            place(&shown, "Zoom Controls");
+        }
+    }
+}
+#[test]
+fn a_group_that_reaches_the_menu_button_wraps() {
+    for (n, group) in GROUPS.iter().enumerate().skip(1) {
+        let mut bar = Arrangement::new(GROUPS);
+        bar.order.retain(|o| *o == 0 || *o == n);
+        let wide = toolbar::size(Part::Modes).0 + toolbar::size(group.part).0;
+        let places = bar.places(wide, HIGH, toolbar::size);
+        let below = matches!(group.part, Part::Zoom | Part::Tools | Part::Counters);
+        assert_eq!(places.list[1].1.top() > 0., below, "{}", group.id);
+    }
+}
+#[test]
+fn a_group_at_the_corner_leaves_the_button_free() {
+    // The window is just as wide as the one group in the first row.
+    for (n, group) in GROUPS.iter().enumerate() {
+        let (own, corner) = toolbar::size(group.part);
+        let mut bar = Bar::new(own + corner);
+        let edit = &mut bar.studio.toolbars.edit;
+        edit.order.retain(|o| *o != n);
+        edit.order.insert(0, n);
+        bar.frame(vec![]);
+        let before = bar.state();
+        let shown = bar.click(pos2(own + corner - 7., 8.));
+        place(&shown, "Zoom Controls");
+        let shut = |s: &str| s.rsplit_once(' ').unwrap().0.to_owned();
+        assert_eq!(shut(&bar.state()), shut(&before), "{}", group.id);
+    }
+}
+#[test]
+fn a_saved_arrangement_comes_back() {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("toolbars.json");
+    let open = || {
+        let mut bars = Toolbars {
+            file: Some(file.clone()),
+            ..Default::default()
+        };
+        bars.load();
+        bars
+    };
+    let mut bar = Bar::new(1920.);
+    bar.studio.toolbars = open();
+    ctrl(&mut bar);
+    bar.drag(pos2(20., 78.), pos2(LEFT[3] + 20., 40.));
+    bar.mods = Modifiers::NONE;
+    let shown = bar.click(pos2(1920. - 7., 8.));
+    bar.click(place(&shown, "Zoom Controls"));
+    let back = open();
+    assert_eq!(back.edit.order, bar.studio.toolbars.edit.order);
+    assert_eq!(back.edit.order, [1, 2, 0, 3, 4, 5]);
+    assert_eq!(back.edit.shown, [true, false, true, true, true, true]);
+    assert_eq!(back.midi.order, [0, 1, 2, 3, 4, 5, 6]);
+    // A file that is no arrangement is as good as none.
+    for bad in ["", "{", "[]", "7", "null", r#"{"edit": 3, "midi": []}"#] {
+        std::fs::write(&file, bad).unwrap();
+        assert_eq!(open().edit.order, [0, 1, 2, 3, 4, 5], "{bad}");
+    }
+    // One that cannot be read is not written over.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |to| std::fs::set_permissions(&file, PermissionsExt::from_mode(to)).unwrap();
+        std::fs::write(&file, "mine").unwrap();
+        mode(0);
+        // Root reads it all the same.
+        if std::fs::read(&file).is_err() {
+            assert!(open().save().is_err());
+            mode(0o600);
+            assert_eq!(std::fs::read(&file).unwrap(), b"mine");
+        }
+    }
+}
+#[test]
+fn a_damaged_arrangement_keeps_what_it_can() {
+    let read = |saved: Value| {
+        let mut bar = Arrangement::new(GROUPS);
+        bar.read(&saved);
+        let ids: Vec<_> = bar.order.iter().map(|n| bar.all[*n].id).collect();
+        (ids, bar.shown)
+    };
+    let all = vec![true; 6];
+    // Twice the same one, one nobody knows, and no name at all.
+    let order = [
+        json!("grid"),
+        json!("grid"),
+        json!("old"),
+        json!(5),
+        json!(null),
+        json!("modes"),
+        json!("tools"),
+        json!("zoom"),
+        json!("counters"),
+        json!("transport"),
+    ];
+    let known = ["grid", "modes", "tools", "zoom", "counters", "transport"];
+    assert_eq!(read(json!({"order": order})), (known.to_vec(), all.clone()));
+    // New ones go behind the one they follow by default, the first in front.
+    let order = ["transport", "counters", "tools"];
+    let filled = ["modes", "zoom", "transport", "counters", "grid", "tools"];
+    assert_eq!(
+        read(json!({"order": order})),
+        (filled.to_vec(), all.clone())
+    );
+    // What cannot be hidden never is, and only a yes or no counts.
+    let shown = json!({"modes": false, "zoom": "no", "transport": false, "old": false});
+    let mut some = all.clone();
+    some[5] = false;
+    assert_eq!(read(json!({"shown": shown})), (PLAIN.to_vec(), some));
+    for junk in [json!(null), json!([1]), json!({"order": {}, "shown": []})] {
+        assert_eq!(read(junk), (PLAIN.to_vec(), all.clone()));
+    }
+}
+
+#[test]
+fn a_control_rests_until_the_button_is_up() {
+    let rest = |bar: &mut Bar| {
+        for _ in 0..3 {
+            bar.time += 0.5;
+            bar.frame(vec![]);
+        }
+    };
+    let away = pos2(30., 40.);
+    // Ctrl can be let go once the move has begun. Rewind does not start then.
+    let mut bar = Bar::new(1920.);
+    ctrl(&mut bar);
+    let before = bar.state();
+    bar.pull(REWIND, away);
+    bar.mods = Modifiers::NONE;
+    rest(&mut bar);
+    assert_eq!(bar.state(), before);
+    bar.button(away, PointerButton::Primary, false);
+    assert_eq!(bar.order()[0], "transport");
+    assert_eq!(bar.state(), before);
+    // It does not start either after a move that was given up.
+    let mut bar = Bar::new(1920.);
+    ctrl(&mut bar);
+    bar.pull(REWIND, away);
+    bar.frame(vec![Event::PointerMoved(REWIND)]);
+    bar.frame(vec![Event::WindowFocused(false)]);
+    bar.mods = Modifiers::NONE;
+    rest(&mut bar);
+    bar.button(REWIND, PointerButton::Primary, false);
+    bar.frame(vec![]);
+    assert_eq!((bar.state(), bar.order()), (before.clone(), PLAIN.to_vec()));
+    // Before it has begun, the press is that of the control.
+    ctrl(&mut bar);
+    bar.frame(vec![Event::PointerMoved(REWIND)]);
+    bar.button(REWIND, PointerButton::Primary, true);
+    bar.mods = Modifiers::NONE;
+    rest(&mut bar);
+    assert!(bar.studio.cursor < 480_000);
+    bar.frame(vec![Event::PointerMoved(away)]);
+    bar.button(away, PointerButton::Primary, false);
+    assert_eq!(bar.order(), PLAIN);
+}
+#[test]
+fn a_field_is_not_dragged_with_ctrl() {
+    let mut bar = Bar::new(1920.);
+    ctrl(&mut bar);
+    let before = bar.state();
+    bar.frame(vec![Event::PointerMoved(VELOCITY)]);
+    bar.button(VELOCITY, PointerButton::Primary, true);
+    // Held for long, a field takes the slightest move for a drag.
+    for n in 0..8 {
+        bar.time += 0.3;
+        let by = vec2((n % 5) as f32, 0.);
+        bar.frame(vec![Event::PointerMoved(VELOCITY + by)]);
+        assert_eq!(bar.state(), before, "{n}");
+    }
+    bar.button(VELOCITY, PointerButton::Primary, false);
+    assert_eq!(bar.order(), PLAIN);
+}
