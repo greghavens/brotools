@@ -4,7 +4,7 @@
 use super::{
     Clock, Placed, TOUCH,
     document::{AudioClip, Document, Fade, FadeKind, Position},
-    gain::Levels,
+    gain::{Gains, Levels, Shown},
     recordings::{Added, New},
     save::{Tracks, find},
     tree::{self, Node, Part},
@@ -666,6 +666,32 @@ impl<'a> Changes<'a> {
         changed.retain(|unit, _| !barred.contains(unit));
         Self(changed)
     }
+    /// Where a clip went that shows the same as one that stayed, with another
+    /// gain. It can just as well have taken its place, as clips do not say yet
+    /// which gain they have.
+    fn mixed(&self, doc: &Document, shown: &[((u64, usize), Shown)]) -> BTreeSet<Unit> {
+        if doc.gains == Gains::None {
+            return BTreeSet::new();
+        }
+        let mut gone = BTreeMap::new();
+        for (unit, lane) in self
+            .0
+            .iter()
+            .flat_map(|(u, l)| l.iter().map(move |l| (u, l)))
+        {
+            // Without an answer the track is refused anyway.
+            let kept = lane.kept().unwrap_or_default();
+            let kept = kept.iter().enumerate().filter(|k| k.1.is_none());
+            gone.extend(kept.map(|(n, _)| ((lane.placed.origin, n), *unit)));
+        }
+        let left = shown.iter().filter(|s| !gone.contains_key(&s.0));
+        let left = Levels::new(doc, left.map(|s| s.1));
+        let mixed = shown.iter().filter_map(|(place, s)| {
+            let unit = gone.get(place)?;
+            (!left.is_alone(doc, *s)).then_some(*unit)
+        });
+        mixed.collect()
+    }
     pub fn units(&self) -> Vec<Unit> {
         self.0.keys().copied().collect()
     }
@@ -726,12 +752,19 @@ pub(super) fn relay(
         nodes.collect()
     };
     let mut media = BTreeMap::new();
+    let mut shown = Vec::new();
     for placed in lanes {
         let Some(track) = find(&before.tracks, placed.origin) else {
             continue;
         };
-        for (clip, &event) in track.clips.iter().zip(&placed.events) {
+        for (n, (clip, &event)) in track.clips.iter().zip(&placed.events).enumerate() {
             let index = doc.playlists[placed.list].events[event].index;
+            let seen = Shown {
+                record: index,
+                offset: clip.offset,
+                frames: clip.frames,
+            };
+            shown.push(((placed.origin, n), seen));
             let known = (doc.clips[index].media, clip.sha256.as_deref());
             media.insert(clip.media.as_path(), known);
         }
@@ -744,9 +777,11 @@ pub(super) fn relay(
     if (clip_rows.len(), fade_rows) != (doc.clips.len(), doc.fades.len()) {
         return Err("the session's clip list has an unknown layout".into());
     }
+    let levels = Levels::new(doc, shown.iter().map(|s| s.1));
+    let mixed = changes.mixed(doc, &shown);
     let fadeable = tree.tables.iter().any(|t| t.kind == 0x2630);
     let room = tree.room().unwrap_or(0);
-    let mut book = Book::new(doc, Levels::new(doc, lanes), clip_rows, fade_rows, room);
+    let mut book = Book::new(doc, levels, clip_rows, fade_rows, room);
     let ticks = |list: usize| {
         let events = &doc.playlists[list].events;
         events.first().map(|e| matches!(e.at, Position::Ticks(_)))
@@ -754,6 +789,9 @@ pub(super) fn relay(
     let usual = (0..doc.playlists.len()).find_map(ticks).unwrap_or(false);
     for id in units {
         let unit = changes.0.get(id).ok_or("unknown track")?;
+        if mixed.contains(id) {
+            continue;
+        }
         let mark = (book.clips.len(), book.fades.len(), book.room);
         let mut write = |lane: &Lane| -> Option<Vec<Node>> {
             let events = lane.events(&mut book, &media)?;
