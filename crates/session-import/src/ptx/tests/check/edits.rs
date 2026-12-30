@@ -127,7 +127,8 @@ pub fn audio(
                 let (first, end) = (whole(&c["offset"]), whole(&c["frames"]));
                 let points = clip.gain.iter().flat_map(|p| [p.0 - 1, p.0, p.0 + 1]);
                 let way = (0..=64).map(|n| first + (end - 1) * n / 64);
-                for at in points.chain(way) {
+                // Nothing is ahead of a recording.
+                for at in points.chain(way).filter(|at| *at >= 0) {
                     let drawn = curve(line, "gain", at as f64).unwrap_or(1.);
                     let level = c["gain"].as_f64().unwrap() * drawn;
                     assert!(
