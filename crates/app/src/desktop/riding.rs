@@ -339,9 +339,8 @@ pub(super) struct Riding {
     /// It had no room for the next ones, so all that was set waits here and is
     /// tried again.
     late: bool,
-    /// The move of the mixer that goes on belongs to what is written, as both are
-    /// of one group.
-    pub joined: bool,
+    /// The step that is open has only what was simply set so far.
+    bare: bool,
     /// The last mark that was given out.
     marks: u64,
     /// Whose controls are being moved.
@@ -401,6 +400,10 @@ impl Riding {
     pub fn is_early(&self) -> bool {
         self.holds.iter().any(|h| h.stood.is_some())
     }
+    /// What was set is an edit already, as nothing can be written with it.
+    pub fn is_done(&self) -> bool {
+        self.bare && self.holds.is_empty()
+    }
     /// Those moves are part of an edit that is done.
     pub fn settle(&mut self) {
         self.holds.iter_mut().for_each(|h| h.stood = None);
@@ -435,6 +438,7 @@ impl Riding {
         }
         marks
     }
+    #[cfg(test)]
     pub fn is_held(&self, i: usize, what: What) -> bool {
         self.open(i, what).is_some()
     }
@@ -698,6 +702,7 @@ impl Studio {
             return Ok(());
         };
         // The group moves from where its controls are now.
+        let before = doc.clone();
         let mut moved = doc.clone();
         for (n, track) in moved.tracks.iter_mut().enumerate() {
             match what {
@@ -716,10 +721,9 @@ impl Studio {
         }
         moved.turn(i, what.knob(), goal, false)?;
         let mut kept = None;
-        // What is simply set goes into one step with what is written, also if
-        // that begins later.
-        let mut joined = false;
-        for n in doc.followers(i, what.attribute()) {
+        let group = doc.followers(i, what.attribute());
+        let writes = group.iter().any(|&n| self.riding.open(n, what).is_some());
+        for n in group {
             let track = &mut doc.tracks[n];
             let Some(level) = what.rest(&moved.tracks[n]) else {
                 // It has a balance instead, which nothing writes.
@@ -735,7 +739,6 @@ impl Studio {
                 }
                 hold.level = level;
                 let early = !begun || hold.stood.is_some();
-                joined = true;
                 hold.moved = hold.fresh && !early;
                 if hold.fresh && early && !what.moves(track) {
                     hold.stood = hold.stood.or(what.rest(track));
@@ -749,11 +752,31 @@ impl Studio {
             }
             track.props.over.clone_from(&moved.tracks[n].props.over);
         }
-        self.riding.joined |= joined;
+        self.keep_step(before, writes);
         if let Some(n) = kept {
             self.tell_kept(n, what);
         }
         Ok(())
+    }
+    /// A group was moved. What was simply set goes into one step with what the
+    /// others write, also if that begins later.
+    fn keep_step(&mut self, before: Session, writes: bool) {
+        if self.doc.as_ref() == Some(&before) {
+            return;
+        }
+        self.recovery.changed();
+        if !writes {
+            self.mix_before.get_or_insert(before);
+            return;
+        }
+        // Whatever else was set until now is an edit of its own.
+        if let Some(other) = self.mix_before.take().filter(|other| *other != before) {
+            self.history.record(other);
+        }
+        if !self.history.is_open() {
+            self.riding.bare = true;
+            self.history.open(|| before);
+        }
     }
     fn tell_kept(&mut self, i: usize, what: What) {
         let how = match self.tape.live {
@@ -1161,8 +1184,13 @@ impl Studio {
         if self.riding.holds.iter().any(|h| !h.fresh) {
             return;
         }
+        self.close_step();
+    }
+    pub(super) fn close_step(&mut self) {
+        let bare = std::mem::take(&mut self.riding.bare);
         if let Some(doc) = &self.doc
             && self.history.close(doc)
+            && !bare
         {
             self.status = "Automation written".into();
         }
@@ -1174,10 +1202,10 @@ impl Studio {
             return;
         }
         let Some(doc) = &mut self.doc else { return };
-        // A move of the mixer that goes on has a step already.
-        if self.mix_before.is_none() {
-            self.history.open(|| doc.clone());
-        }
+        // An edit of the mixer that still goes on is another step. What is written
+        // meanwhile was there before it.
+        let mut mix = self.mix_before.as_mut();
+        self.history.open(|| mix.as_deref().unwrap_or(doc).clone());
         let back = back(doc);
         let mut changed = false;
         for n in 0..self.riding.holds.len() {
@@ -1194,6 +1222,10 @@ impl Studio {
                 Ok((base, ride, done)) => {
                     changed |= done != now;
                     done.clone().give(track);
+                    let old = mix.as_mut().and_then(|d| d.tracks.get_mut(hold.track));
+                    if let Some(old) = old.filter(|t| hold.what.line(t).as_ref() == Some(&now)) {
+                        done.clone().give(old);
+                    }
                     // What the other side wrote is still there.
                     if let (Line::Pan(_, was), Line::Pan(_, new)) = (&now, &done) {
                         let own = hold.track;
@@ -1229,18 +1261,22 @@ impl Studio {
         }
         self.riding.holds.retain(|h| h.open);
         for i in std::mem::take(&mut self.riding.punched) {
-            let mode = &mut doc.tracks[i].props.automation.mode;
-            changed |= *mode == AutomationMode::Write;
-            if *mode == AutomationMode::Write {
-                *mode = AutomationMode::Touch;
+            let old = mix.as_mut().and_then(|d| d.tracks.get_mut(i));
+            for track in doc.tracks.get_mut(i).into_iter().chain(old) {
+                let mode = &mut track.props.automation.mode;
+                if *mode == AutomationMode::Write {
+                    *mode = AutomationMode::Touch;
+                    changed = true;
+                }
             }
         }
         if changed {
             self.recovery.changed();
+            self.riding.bare = false;
         }
-        if self.riding.place.is_none() && self.riding.holds.is_empty() && self.history.close(doc) {
+        if self.riding.place.is_none() && self.riding.holds.is_empty() {
             // The pass was over while a dialog was open.
-            self.status = "Automation written".into();
+            self.close_step();
         }
     }
     /// The strips and curves that the stream should play by. False if it has
