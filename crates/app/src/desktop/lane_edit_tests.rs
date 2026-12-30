@@ -385,3 +385,66 @@ fn an_edit_is_heard_while_the_session_plays_on() -> Result<()> {
     assert_eq!(room.studio.history.done(), count);
     Ok(())
 }
+#[test]
+fn only_the_left_button_takes_a_point() -> Result<()> {
+    let mut w = window(Tool::Grab)?;
+    curve(&mut w, 0, &[(24_000, 1.)]);
+    let (from, to) = (at(&w, 0.5, part(1.)), at(&w, 0.3, 0.3));
+    for button in [PointerButton::Secondary, PointerButton::Middle] {
+        let press = |pos, pressed| Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        w.frame(vec![Event::PointerMoved(from)]);
+        w.frame(vec![press(from, true)]);
+        for n in 1..=4 {
+            w.frame(vec![Event::PointerMoved(from.lerp(to, n as f32 / 4.))]);
+            assert!(w.studio.auto_lanes.hand.is_none());
+        }
+        w.frame(vec![press(to, false)]);
+        assert_eq!((frames(&w, 0), w.studio.history.done()), (vec![24_000], 0));
+    }
+    Ok(())
+}
+#[test]
+fn a_point_is_not_let_go_into_what_a_fader_writes() -> Result<()> {
+    let mut room = super::super::hear::tests::Room::new()?;
+    let mode = brotools_engine::AutomationMode::Touch;
+    room.studio.set_automation(0, mode)?;
+    let hand = Hand {
+        track: 0,
+        lane: 0,
+        what: What::Volume,
+        alone: true,
+        from: Pos2::ZERO,
+        kind: Kind::Point { frame: 0, part: 0. },
+        edits: vec![PointEdit::Add {
+            frame: 40_000,
+            at: Some(0.1),
+        }],
+        reads: String::new(),
+    };
+    room.play()?;
+    room.step(10);
+    room.studio.touch(0, What::Volume);
+    room.studio.turn_volume(0, 0.5)?;
+    room.step(4);
+    let steps = room.studio.history.done();
+    let refused = room.studio.edit_lane(&hand).unwrap_err();
+    assert_eq!(refused.to_string(), TAKEN);
+    let has = |room: &super::super::hear::tests::Room| {
+        let track = &room.studio.doc.as_ref().unwrap().tracks[0];
+        track.gain_points.iter().any(|p| p.frame == 40_000)
+    };
+    assert!(!has(&room) && room.studio.history.done() == steps);
+    // Once that is over it goes in.
+    room.studio.let_go(|_, _| true);
+    room.step(10);
+    room.studio.run(Action::Stop)?;
+    room.step(2);
+    room.studio.edit_lane(&hand)?;
+    assert!(has(&room));
+    Ok(())
+}
