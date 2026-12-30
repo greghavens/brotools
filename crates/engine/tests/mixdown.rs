@@ -1,7 +1,7 @@
 //! Files of the master, outputs and buses.
 use brotools_engine::{
-    Depth, Format, HardwareOutput, MediaPool, MixSource, Mixdown, Reserved, Result, Send, Session,
-    Take, Track, Watch, plugins::Insert,
+    Cancelled, Depth, Format, GainPoint, HardwareOutput, MediaPool, MixSource, Mixdown, Pan,
+    Reserved, Result, Send, Session, Take, Track, Watch, plugins::Insert,
 };
 use std::path::{Path, PathBuf};
 
@@ -473,7 +473,7 @@ fn bounced_files_become_clips_that_can_be_laid_on_tracks() -> Result<()> {
     let (reserved, watch) = (Reserved::default(), Watch::default());
     let mut pool = MediaPool::default();
     let files = doc.bounce_mix(&path, &mut pool, &all, &reserved, &watch)?;
-    let clips = doc.clips_of(&path, &files, 1_000, true)?;
+    let clips = doc.clips_of(&path, &files, 1_000, &watch)?;
     let [clip] = &clips[..] else {
         panic!("{clips:?}")
     };
@@ -483,7 +483,6 @@ fn bounced_files_become_clips_that_can_be_laid_on_tracks() -> Result<()> {
         clip.right.as_ref().unwrap().media,
         Path::new("out/Song.R.wav")
     );
-    assert_eq!(doc.clips_of(&path, &files, 0, false)?.len(), 2);
     // It changes nothing that is heard, and is saved with the session.
     let before = play(&doc, &path, 4_800, 256)?;
     doc.loose = clips.clone();
@@ -500,7 +499,7 @@ fn bounced_files_become_clips_that_can_be_laid_on_tracks() -> Result<()> {
     let master = play(&doc, &path, 4_800, 256)?;
     let mut laid = doc.clone();
     laid.tracks[1].mute = true;
-    assert_eq!(laid.lay_clip(clip, 0, 2_000, false)?, 2_000);
+    assert_eq!(laid.lay_clip(&path, clip, 0, 2_000, (false, true))?, 2_000);
     let mut spans = laid.tracks[0].clips.iter().map(|c| (c.start, c.frames));
     let mut spans = spans.by_ref().collect::<Vec<_>>();
     spans.sort();
@@ -509,15 +508,18 @@ fn bounced_files_become_clips_that_can_be_laid_on_tracks() -> Result<()> {
     near(&heard[0][2_000..4_000], &master[0][1_000..3_000]);
     // Shuffle makes room at the nearest edge.
     let mut laid = doc.clone();
-    assert_eq!(laid.lay_clip(clip, 0, 1_500, true)?, 0);
+    assert_eq!(laid.lay_clip(&path, clip, 0, 1_500, (true, true))?, 0);
     assert_eq!(laid.tracks[0].clips[0].start, 2_000);
-    assert_eq!(laid.lay_clip(clip, 0, 6_000, true)?, 6_800);
+    assert_eq!(laid.lay_clip(&path, clip, 0, 6_000, (true, true))?, 6_800);
     // Nothing else takes audio.
     laid.tracks.push(Track::auxiliary("Room".into()));
     let kept = laid.clone();
-    assert!(laid.lay_clip(clip, 2, 0, false).is_err());
-    assert!(laid.lay_clip(clip, 9, 0, false).is_err());
-    assert!(laid.lay_clip(clip, 0, u64::MAX, false).is_err());
+    assert!(laid.lay_clip(&path, clip, 2, 0, (false, true)).is_err());
+    assert!(laid.lay_clip(&path, clip, 9, 0, (false, true)).is_err());
+    assert!(
+        laid.lay_clip(&path, clip, 0, u64::MAX, (false, true))
+            .is_err()
+    );
     assert_eq!(laid, kept);
     // On a linked pair each side gets its own side of the sound, and a mono
     // recording goes to both.
@@ -531,15 +533,16 @@ fn bounced_files_become_clips_that_can_be_laid_on_tracks() -> Result<()> {
         pair.tracks[i].clips.clear();
     }
     let mut stereo = pair.clone();
-    assert_eq!(stereo.lay_clip(clip, 1, 0, false)?, 0);
+    assert_eq!(stereo.lay_clip(&path, clip, 1, 0, (false, true))?, 0);
     let sides = [0, 1].map(|i| stereo.tracks[i].clips[0].media.clone());
     assert_eq!(
         sides,
         ["out/Song.L.wav", "out/Song.R.wav"].map(PathBuf::from)
     );
     play(&stereo, &path, 4_800, 256)?;
-    let mono = doc.clips_of(&path, &files, 0, false)?.remove(0);
-    pair.lay_clip(&mono, 0, 0, false)?;
+    let mut mono = clip.clone();
+    mono.right = None;
+    pair.lay_clip(&path, &mono, 0, 0, (false, true))?;
     let [left, right] = [0, 1].map(|i| {
         let mut one = pair.clone();
         one.tracks[1 - i].mute = true;
@@ -561,5 +564,132 @@ fn bounced_files_become_clips_that_can_be_laid_on_tracks() -> Result<()> {
             .is_err()
     );
     assert!(!copy.exists());
+    Ok(())
+}
+
+/// Whole files and pairs stand beside each other in one bounce.
+#[test]
+fn each_bounced_sound_becomes_one_clip() -> Result<()> {
+    let (dir, path, mut doc) = session()?;
+    doc.outputs[1].stereo = false;
+    doc.tracks[1].routing.output = Some("Cans".into());
+    let phones = MixSource::Output(1);
+    let (reserved, watch) = (Reserved::default(), Watch::default());
+    for (n, sources) in [
+        vec![phones.clone(), MixSource::Master],
+        vec![MixSource::Master, phones],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut all = options(dir.path(), &format!("Mix{n}"), sources);
+        all.format = Format::MultipleMono;
+        let files = doc.bounce_mix(&path, &mut MediaPool::default(), &all, &reserved, &watch)?;
+        assert_eq!(files.len(), 3);
+        let clips = doc.clips_of(&path, &files, 0, &watch)?;
+        let pairs = clips.iter().map(|c| c.right.is_some()).collect::<Vec<_>>();
+        assert_eq!(pairs, [n == 1, n == 0]);
+        for clip in clips.iter().filter(|c| c.right.is_some()) {
+            let name = |p: &Path| p.to_string_lossy().into_owned();
+            let left = name(&clip.media);
+            let right = name(&clip.right.as_ref().unwrap().media);
+            assert_eq!(left.replace(".L.", ".R."), right);
+            assert_ne!(left, right);
+        }
+    }
+    Ok(())
+}
+#[test]
+fn a_file_that_took_the_place_of_a_bounce_is_no_clip() -> Result<()> {
+    let (dir, path, doc) = session()?;
+    let all = options(dir.path(), "Song", vec![MixSource::Master]);
+    let (reserved, watch) = (Reserved::default(), Watch::default());
+    let files = doc.bounce_mix(&path, &mut MediaPool::default(), &all, &reserved, &watch)?;
+    let other = dir.path().join("other.wav");
+    std::fs::copy(&files[0], &other)?;
+    std::fs::rename(&other, &files[0])?;
+    let refused = doc.clips_of(&path, &files, 0, &watch).unwrap_err();
+    assert!(
+        refused.to_string().contains("changed meanwhile"),
+        "{refused}"
+    );
+    // Cancelled, nothing more is read.
+    watch.cancel();
+    let refused = doc.clips_of(&path, &files, 0, &watch).unwrap_err();
+    assert!(refused.is::<Cancelled>());
+    assert!(files[0].exists());
+    Ok(())
+}
+#[test]
+fn a_clip_from_the_list_fits_where_it_lands() -> Result<()> {
+    let (dir, path, mut doc) = session()?;
+    let all = options(dir.path(), "Song", vec![MixSource::Master]);
+    let (reserved, watch) = (Reserved::default(), Watch::default());
+    let files = doc.bounce_mix(&path, &mut MediaPool::default(), &all, &reserved, &watch)?;
+    let clip = doc.clips_of(&path, &files, 0, &watch)?.remove(0);
+    // A mono track would lose the right side.
+    let mut mono = doc.clone();
+    mono.tracks[0].pan = Some(Pan {
+        left: 0.,
+        right: None,
+        center: -3.,
+    });
+    let kept = mono.clone();
+    assert!(mono.lay_clip(&path, &clip, 0, 0, (false, true)).is_err());
+    assert_eq!(mono, kept);
+    let mut one = clip.clone();
+    one.props.channel = Some(1);
+    mono.lay_clip(&path, &one, 0, 0, (false, true))?;
+    // Automation moves with what makes room, unless it stays apart.
+    let fade = [(1_000, 1.), (2_000, 0.5)].map(|(frame, gain)| GainPoint {
+        frame,
+        gain,
+        step: false,
+    });
+    doc.tracks[0].gain_points = fade.to_vec().into();
+    let at = |doc: &Session| {
+        let points = doc.tracks[0].gain_points.iter();
+        points.map(|p| p.frame).max()
+    };
+    let mut apart = doc.clone();
+    apart.lay_clip(&path, &clip, 0, 0, (true, false))?;
+    assert_eq!(at(&apart), Some(2_000));
+    let mut along = doc.clone();
+    along.lay_clip(&path, &clip, 0, 0, (true, true))?;
+    assert_eq!(at(&along), Some(2_000 + clip.frames));
+    // A copy of a grouped clip leaves the group alone.
+    doc.group_clips(&[0].into(), 0..1_000, None)?;
+    let grouped = doc.tracks[0]
+        .clips
+        .iter()
+        .find(|c| !c.props.groups.is_empty());
+    let grouped = grouped.unwrap().clone();
+    doc.lay_clip(&path, &grouped, 1, 0, (false, true))?;
+    let copy = doc.tracks[1]
+        .clips
+        .iter()
+        .position(|c| c.start == 0)
+        .unwrap();
+    assert_eq!(doc.whole_clips(&[(1, copy)].into())?, [(1, copy)].into());
+    Ok(())
+}
+#[test]
+fn files_that_only_the_list_uses_are_checked() -> Result<()> {
+    let (dir, path, mut doc) = session()?;
+    let all = options(dir.path(), "Song", vec![MixSource::Master]);
+    let (reserved, watch) = (Reserved::default(), Watch::default());
+    let files = doc.bounce_mix(&path, &mut MediaPool::default(), &all, &reserved, &watch)?;
+    doc.loose = doc.clips_of(&path, &files, 0, &watch)?;
+    assert!(doc.check_loose(&path).is_empty());
+    let mut long = doc.clone();
+    long.loose[0].frames += 1;
+    assert_eq!(long.check_loose(&path).len(), 1);
+    let mut other = doc.clone();
+    other.loose[0].sha256 = Some("0".repeat(64));
+    assert_eq!(other.check_loose(&path).len(), 1);
+    std::fs::rename(&files[0], dir.path().join("moved.wav"))?;
+    assert!(doc.check_loose(&path)[0].ends_with("is missing"));
+    // It is no reason to refuse the rest.
+    assert!(doc.prepare(&path).is_ok());
     Ok(())
 }
