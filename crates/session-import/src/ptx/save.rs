@@ -787,15 +787,19 @@ fn keep_names(session: &mut Session, last: &Session, homes: &Homes) {
         }
     }
 }
+/// What the edits of a save are compared with.
+#[derive(Clone, Copy)]
+pub(super) struct Was<'a> {
+    pub opened: &'a Session,
+    /// The last save, if it is known as the user had it.
+    pub last: Option<&'a Session>,
+}
 /// Gives a reopened session the exact values it was written from, where the
 /// original format rounds them.
-pub(super) fn settle(
-    reopened: &mut Session,
-    written: &Session,
-    before: &Session,
-    refused: &[Lost],
-) {
+pub(super) fn settle(reopened: &mut Session, written: &Session, was: Was, refused: &[Lost]) {
+    let before = was.opened;
     let tracks = Tracks::of(written);
+    let kept = kept_links(written, reopened, was);
     for track in &mut reopened.tracks {
         let Some(from) = track.origin.and_then(|o| tracks.get(o)) else {
             continue;
@@ -815,8 +819,75 @@ pub(super) fn settle(
         }
         // They can sound the same without the gain that the file has for them.
         if not("clips") {
-            (track.clips, track.take) = (stored.clips, stored.take);
+            track.clips = stored.clips;
         }
+    }
+    relink(reopened, &tracks, &kept);
+}
+/// Everything each track is linked with, itself included, whatever the numbers are.
+fn links(session: &Session) -> BTreeMap<u64, Vec<(Option<u64>, u32, u8)>> {
+    let mut groups = BTreeMap::<u32, Vec<_>>::new();
+    for track in &session.tracks {
+        if let Some(take) = track.take {
+            let own = (track.origin, take.lane, take.side);
+            groups.entry(take.group).or_default().push(own);
+        }
+    }
+    groups.values_mut().for_each(|g| g.sort_unstable());
+    let own = session.tracks.iter().filter_map(|t| {
+        let group = t.take.map(|take| groups[&take.group].clone());
+        Some((t.origin?, group.unwrap_or_default()))
+    });
+    own.collect()
+}
+/// The tracks whose link is no loss. Opening links the sides of a track by where their
+/// clips are, so an edit of clips can end or make a link. That is a loss only if the
+/// user changed the link since the last save, or since the file was opened if that
+/// save is not known. The sides of a track always get the same answer.
+fn kept_links(now: &Session, file: &Session, was: Was) -> BTreeSet<u64> {
+    let (now, file, opened) = (links(now), links(file), links(was.opened));
+    let last = was.last.map(links).unwrap_or_default();
+    let kept = now.into_iter().filter(|(origin, link)| {
+        let was = last.get(origin).or_else(|| opened.get(origin));
+        Some(link) == file.get(origin) || Some(link) == was
+    });
+    kept.map(|(origin, _)| origin).collect()
+}
+/// Gives kept links the numbers the user has them by. No other link may share one of
+/// those, and none may stay that lacks a side or its main lane.
+fn relink(session: &mut Session, from: &Tracks, kept: &BTreeSet<u64>) {
+    let is_kept = |t: &Track| t.origin.is_some_and(|o| kept.contains(&o));
+    let mut used = BTreeSet::new();
+    for track in session.tracks.iter_mut().filter(|t| is_kept(t)) {
+        if let Some(user) = track.origin.and_then(|o| from.get(o)) {
+            track.take = user.take;
+        }
+        used.extend(track.take.map(|t| t.group));
+    }
+    let all = session.tracks.iter().filter_map(|t| t.take);
+    let mut taken = all.map(|t| t.group).collect::<BTreeSet<_>>();
+    let mut fresh = BTreeMap::new();
+    for track in session.tracks.iter_mut().filter(|t| !is_kept(t)) {
+        if let Some(take) = track.take.as_mut().filter(|t| used.contains(&t.group)) {
+            take.group = *fresh.entry(take.group).or_insert_with(|| {
+                let free = (1..=u32::MAX).find(|n| !taken.contains(n));
+                let free = free.unwrap_or_default();
+                taken.insert(free);
+                free
+            });
+        }
+    }
+    let mut lanes = BTreeMap::<u32, BTreeMap<u32, Vec<u8>>>::new();
+    for take in session.tracks.iter().filter_map(|t| t.take) {
+        let lane = lanes.entry(take.group).or_default().entry(take.lane);
+        lane.or_default().push(take.side);
+    }
+    lanes.retain(|_, lanes| {
+        lanes.values_mut().for_each(|l| l.sort_unstable());
+        lanes.contains_key(&0) && lanes.values().all(|l| matches!(l[..], [0] | [1, 2]))
+    });
+    for track in &mut session.tracks {
+        track.take = track.take.filter(|t| lanes.contains_key(&t.group));
     }
 }
 /// Adds what the writer refused, unless the comparison found it as well.
@@ -830,7 +901,9 @@ pub(super) fn with_refused(mut lost: Vec<Lost>, refused: &[Lost]) -> Vec<Lost> {
 }
 
 /// Edits that a reopened session does not show.
-pub(super) fn unwritten(now: &Session, reopened: &Session, before: &Session) -> Vec<Lost> {
+pub(super) fn unwritten(now: &Session, reopened: &Session, was: Was) -> Vec<Lost> {
+    let before = was.opened;
+    let kept = kept_links(now, reopened, was);
     let mut out = Vec::new();
     if now.sample_rate != reopened.sample_rate {
         out.push("Sample rate".into());
@@ -886,7 +959,11 @@ pub(super) fn unwritten(now: &Session, reopened: &Session, before: &Session) -> 
         left.remove(&twin);
         sorted &= last.replace(twin).is_none_or(|l| l < twin);
         let was = a.origin.and_then(|o| find(&before.tracks, o));
-        differences(a, &reopened.tracks[twin], was, &mut out);
+        let mut b = reopened.tracks[twin].clone();
+        if a.origin.is_some_and(|o| kept.contains(&o)) {
+            b.take = a.take;
+        }
+        differences(a, &b, was, &mut out);
     }
     if !sorted {
         out.push("Track order".into());
@@ -963,12 +1040,6 @@ fn align(a: &Track, b: &mut Track, was: Option<&Track>) {
         b.clips.clone_from(&a.clips);
         for (clip, own) in b.clips.iter_mut().zip(kept) {
             (clip.props.color, clip.props.moved) = own;
-        }
-        // Opening links the sides of a track by where their clips are, so an edit of
-        // clips can end or make a link. That is a loss only if the user changed it.
-        let alone = was.is_some_and(|w| w.take == a.take);
-        if alone && (a.take.is_none() || b.take.is_none()) {
-            b.take = a.take;
         }
     }
     if let (Some(x), Some(y)) = (&a.midi, &mut b.midi) {
