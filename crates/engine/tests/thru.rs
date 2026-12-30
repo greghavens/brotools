@@ -251,6 +251,27 @@ fn all_notes_off_waits_for_the_pedal() -> Result<()> {
     assert!(live.level() < 1e-4);
     Ok(())
 }
+/// They mean that all notes are off, as they do in a take.
+#[test]
+fn a_change_of_mode_ends_the_notes_of_its_channel() -> Result<()> {
+    for mode in 124..=127 {
+        let mut live = Live::new(&session(vec![Insert::new("organ")], &[]))?;
+        live.play([0x90, 60, 100]);
+        // Neither another keyboard nor another channel ends it.
+        live.strips.play(0, 1, [0xb0, mode, 1]);
+        live.play([0xb1, mode, 1]);
+        assert!(live.level() > 0.01, "{mode}");
+        live.play([0xb0, mode, 1]);
+        assert!(live.level() < 1e-4, "{mode}");
+        live.play([0xb0, 64, 127]);
+        live.play([0x90, 60, 100]);
+        live.play([0xb0, mode, 1]);
+        assert!(live.level() > 0.01, "{mode}");
+        live.play([0xb0, 64, 0]);
+        assert!(live.level() < 1e-4, "{mode}");
+    }
+    Ok(())
+}
 #[test]
 fn wheels_of_a_keyboard_that_goes_no_longer_count() -> Result<()> {
     type Played = (u16, [u8; 3]);

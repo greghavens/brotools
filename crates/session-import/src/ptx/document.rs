@@ -2,10 +2,12 @@
 use super::{
     container::{Block, Container, Cursor},
     gain,
+    levels::Heard,
     mixer::Mixer,
 };
 use brotools_engine::Result;
 use serde::Serialize;
+use std::collections::HashMap;
 
 /// Musical positions set this bit and count from TICK_ORIGIN.
 const MUSICAL: u64 = 1 << 62;
@@ -135,8 +137,9 @@ pub(super) struct Document {
     pub tempos: Vec<Tempo>,
     pub markers: Vec<Marker>,
     pub gains: bool,
-    /// How many gains can be read. Clips can name others.
-    pub levels: u32,
+    /// What the entries of the list of clip gain that clips name sound like, if
+    /// they can be read.
+    pub levels: HashMap<u32, Heard>,
     pub plugins: Vec<PluginRef>,
     /// The reason when the mixer could not be read. Edits still open.
     pub mixer: std::result::Result<Option<Mixer>, String>,
@@ -162,17 +165,19 @@ impl Document {
             Err(e) => (vec![], Err(e.to_string())),
         };
         let clips = rows(&c, 0x262a, 0x2629, audio_clip)?;
+        let playlists = rows(&c, 0x1054, 0x1052, |c, b| playlist(c, b, 0x1050))?;
+        let tracks = rows(&c, 0x1015, 0x1014, track)?;
         let doc = Self {
             rate,
             media: media(&c)?,
             gains: gain::any(&c),
-            levels: gain::count(&c),
+            levels: gain::list(&c, &clips, &playlists, &tracks),
             clips,
             midi_clips: rows(&c, 0x2634, 0x2633, midi_clip)?,
             fades: rows(&c, 0x2630, 0x262f, fade)?,
-            playlists: rows(&c, 0x1054, 0x1052, |c, b| playlist(c, b, 0x1050))?,
+            playlists,
             midi_playlists: rows(&c, 0x1058, 0x1057, |c, b| playlist(c, b, 0x1056))?,
-            tracks: rows(&c, 0x1015, 0x1014, track)?,
+            tracks,
             notes: notes(&c)?,
             tempos: tempos(&c)?,
             markers: markers(&c)?,
