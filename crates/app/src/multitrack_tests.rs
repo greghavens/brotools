@@ -664,9 +664,31 @@ fn a_bad_sample_stops_all_tracks_together() -> Result<()> {
     Ok(())
 }
 
-/// A stop or a writer that fails in between must find the reason there.
+/// Waits for something that must come, and fails if it does not.
+pub(crate) fn await_that(mut done: impl FnMut() -> bool) {
+    let since = Instant::now();
+    while !done() {
+        assert!(since.elapsed() < Duration::from_secs(5));
+        std::hint::spin_loop();
+    }
+}
+
+/// Holds back the input callback where its block cannot be seen yet.
+pub(crate) fn midway(take: &Multitrack) -> &AtomicBool {
+    &take.shared.midway
+}
+/// It got there, and has a reason to end the take.
+pub(crate) fn noted(take: &Multitrack) -> bool {
+    take.shared.busy.load(SeqCst) && take.shared.cause.load(SeqCst) != 0
+}
+pub(crate) fn break_off(take: &Multitrack) {
+    take.shared.fail(Cause::File);
+}
+
+/// A stop or a writer that fails in between must find the reason there, and
+/// whoever sees the end must find the whole take.
 #[test]
-fn a_bad_sample_is_told_before_what_came_ahead_of_it_is_out() -> Result<()> {
+fn a_bad_sample_is_noted_before_its_block_and_ends_the_take_after_it() -> Result<()> {
     let dir = tempfile::tempdir()?;
     // Many meters lie between the queue and the end of the block.
     let armed = arm(dir.path(), &[Inputs::Stereo(0, 1); 64]);
@@ -677,14 +699,48 @@ fn a_bad_sample_is_told_before_what_came_ahead_of_it_is_out() -> Result<()> {
         let (sender, queue) = RingBuffer::new(1024);
         let mut capture = Capture::new(&armed, 2, shared.clone(), sender);
         let looks = thread::spawn(move || {
-            while queue.slots() == 0 {
-                std::hint::spin_loop();
-            }
-            shared.failed.load(Acquire)
+            await_that(|| queue.slots() > 0);
+            let noted = shared.cause.load(Relaxed) != 0;
+            await_that(|| shared.failed.load(Acquire));
+            (noted, shared.frames.load(Relaxed))
         });
         push(&mut capture, &data);
-        assert!(looks.join().unwrap());
-        assert_eq!(capture.shared.frames.load(Relaxed), 3);
+        assert_eq!(looks.join().unwrap(), (true, 3));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_full_file_is_noted_before_its_last_block() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let armed = arm(dir.path(), &[Inputs::Mono(0)]);
+    // What is refused or bad within that block still comes first.
+    for (queued, bad, cause) in [
+        (64, false, Cause::Full),
+        (64, true, Cause::Sample),
+        (2, false, Cause::Disk),
+    ] {
+        let mut small = Shared::new(&armed, 48000, None, None);
+        (small.ceiling, small.limit) = (4, AtomicU64::new(4));
+        let shared = Arc::new(small);
+        shared.midway.store(true, SeqCst);
+        let mut capture = Capture::new(&armed, 1, shared.clone(), RingBuffer::new(queued).0);
+        let mut data = vec![0.5; 6];
+        if bad {
+            data[2] = f32::NAN;
+        }
+        let adds = thread::spawn(move || push(&mut capture, &data));
+        await_that(|| shared.cause.load(SeqCst) != 0);
+        if queued > 4 {
+            assert!(!shared.failed.load(SeqCst));
+        }
+        // Neither takes its place, nor hides that it ended the take.
+        shared.leaving.store(true, SeqCst);
+        shared.fail(Cause::File);
+        shared.midway.store(false, SeqCst);
+        adds.join().unwrap();
+        assert_eq!(shared.why(), WHY[cause as usize]);
+        assert!(shared.broke());
     }
     Ok(())
 }
