@@ -2227,3 +2227,145 @@ fn a_jump_right_after_the_start_takes_all_curves_along() -> Result<()> {
     }
     Ok(())
 }
+/// Moves a held fader after the stream went on since the window last looked.
+fn slip(room: &mut Room, i: usize, gain: f32) {
+    let riding = &mut room.studio.riding;
+    riding.marks += 1;
+    let mark = riding.marks;
+    let mut open = riding.holds.iter_mut().filter(|h| h.open);
+    let hold = open.find(|h| h.track == i).unwrap();
+    hold.waits.push((mark, gain));
+    hold.level = gain;
+    room.studio.mix();
+}
+#[test]
+fn a_level_that_was_heard_between_two_looks_is_written() -> Result<()> {
+    let (mut room, _) = ramps()?;
+    pull(&mut room, 1, 0.2);
+    room.step(4);
+    let at = room.studio.cursor;
+    pull(&mut room, 1, 0.5);
+    room.stall(16);
+    slip(&mut room, 1, 0.9);
+    room.stall(16);
+    room.studio.run(Action::Stop)?;
+    let track = &doc(&room).tracks[1];
+    near(track.level_at(at - 300), 0.2);
+    for at in [at + 300, at + 3_800] {
+        near(track.level_at(at), 0.5);
+    }
+    for at in [at + 4_400, at + 7_900] {
+        near(track.level_at(at), 0.9);
+    }
+    Ok(())
+}
+#[test]
+fn what_the_last_stream_played_is_written_too() -> Result<()> {
+    // The next one may not even begin before all is over.
+    for (blocks, moves) in [(0, false), (8, false), (0, true), (8, true)] {
+        let (mut room, _) = ramps()?;
+        pull(&mut room, 1, 0.2);
+        room.step(4);
+        let at = room.studio.cursor;
+        pull(&mut room, 1, 0.5);
+        let mut next = doc(&room).clone();
+        next.tracks[0].name = "Lead".into();
+        if moves {
+            next.tracks.swap(1, 2);
+        }
+        let studio = &mut room.studio;
+        studio.carry_rides(&mut next, true);
+        // The old one plays on while the next one is made ready.
+        room.stall(16);
+        let studio = &mut room.studio;
+        let places = if moves { [0, 2, 1] } else { [0, 1, 2] };
+        studio.riding.follow(&places.map(Some));
+        let mut old = studio.playback.take().unwrap();
+        studio.cursor = old.ctrl.reached();
+        let player = studio.successor(&next)?;
+        studio.doc = Some(next);
+        studio.roll(player, Some(&mut old), Default::default())?;
+        studio.retiring = Some((old, Instant::now()));
+        room.stall(blocks);
+        room.studio.follow_ride();
+        // Once the next one plays, the last one has nothing more to tell.
+        let streams = room.studio.riding.streams.len();
+        assert_eq!(streams, if blocks > 0 { 1 } else { 2 });
+        room.studio.run(Action::Stop)?;
+        let track = &doc(&room).tracks[places[1]];
+        near(track.level_at(at - 300), 0.2);
+        for at in [at + 300, at + 3_900] {
+            near(track.level_at(at), 0.5);
+        }
+    }
+    Ok(())
+}
+#[test]
+fn a_level_that_waits_through_an_edit_of_the_curve_is_written() -> Result<()> {
+    let mut room = Room::new()?;
+    room.studio.doc.as_mut().unwrap().tracks[0].gain_points =
+        points(&[(0, 1., false), (47_000, 1., false)]);
+    mode(&mut room, 0, LATCH);
+    room.play()?;
+    room.step(4);
+    pull(&mut room, 0, 0.5);
+    room.step(8);
+    let at = room.studio.cursor;
+    pull(&mut room, 0, 0.25);
+    room.studio.editing.carry = true;
+    change(&mut room, |doc| {
+        doc.tracks[0].gain_points = points(&[(100, 0.8, false), (47_100, 0.8, false)]);
+    })?;
+    room.stall(16);
+    room.studio.run(Action::Stop)?;
+    let track = &doc(&room).tracks[0];
+    for at in [at + 600, at + 2_000, at + 3_900] {
+        near(track.level_at(at), 0.25);
+    }
+    Ok(())
+}
+#[test]
+fn an_undo_takes_back_an_unheard_move_of_a_latched_fader() -> Result<()> {
+    let mut room = Room::new()?;
+    mode(&mut room, 0, LATCH);
+    room.play()?;
+    room.step(4);
+    pull(&mut room, 0, 0.2);
+    release(&mut room);
+    room.step(8);
+    room.studio.editing.carry = true;
+    let before = doc(&room).clone();
+    change(&mut room, |doc| doc.tracks[1].clips[0].start += 100)?;
+    room.studio.history.record(before);
+    let edited = doc(&room).clone();
+    pull(&mut room, 0, 0.5);
+    room.studio.run(Action::Undo(false))?;
+    assert_eq!(doc(&room), &edited);
+    room.studio.run(Action::Undo(false))?;
+    assert_eq!(doc(&room).tracks[1].clips[0].start, 0);
+    Ok(())
+}
+#[test]
+fn an_undo_takes_back_a_move_that_waits_through_a_turn() -> Result<()> {
+    let (mut room, _) = ramped()?;
+    mode(&mut room, 0, LATCH);
+    room.studio.cycle.recall(Some(8_000..24_000));
+    room.studio.cursor = 22_000;
+    room.play()?;
+    room.step(4);
+    pull(&mut room, 0, 0.4);
+    room.step(2);
+    let together = room.studio.ears.change();
+    pull(&mut room, 0, 0.9);
+    release(&mut room);
+    room.stall(12);
+    room.studio.follow_ride();
+    let passed = doc(&room).clone();
+    near(passed.tracks[0].level_at(23_900), 0.4);
+    assert!(room.studio.dirty());
+    room.studio.run(Action::Undo(false))?;
+    drop(together);
+    // The pass before it stays.
+    assert_eq!(doc(&room), &passed);
+    Ok(())
+}
