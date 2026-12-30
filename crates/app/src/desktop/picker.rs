@@ -71,6 +71,10 @@ impl FileDialog {
     }
     pub fn save_file(self) -> Option<PathBuf> {
         SHOWN.set(true);
+        #[cfg(test)]
+        if let Some(file) = FOLDER.take() {
+            return file;
+        }
         self.0.save_file()
     }
 }
