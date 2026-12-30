@@ -5128,6 +5128,7 @@ fn a_take_goes_back_to_its_start_unless_the_cursor_follows() -> Result<()> {
             desk.studio.preferences.follows = follows;
             desk.arm(&[1]);
             desk.studio.cursor = 5000;
+            desk.studio.span = Some(tools::Span::over(1..=1, &(5000..5000)));
             desk.record()?;
             desk.step(60);
             let canceled = matches!(how, Action::Cancel);
@@ -5135,6 +5136,8 @@ fn a_take_goes_back_to_its_start_unless_the_cursor_follows() -> Result<()> {
             desk.land();
             let there = desk.studio.cursor;
             assert_eq!(there == 5000, !follows || canceled, "{there}");
+            let point = desk.studio.span.as_ref().map(tools::Span::range);
+            assert!(point.is_none_or(|r| r == (there..there)), "{there}");
             assert!(there == 5000 || there > 15_000);
         }
         // Also with a selection, and with a pass that was punched.
