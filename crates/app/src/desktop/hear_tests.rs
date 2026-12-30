@@ -534,7 +534,7 @@ fn an_input_is_heard_through_the_inserts_and_sends_of_its_track() -> Result<()> 
     room.step(40);
     assert_ne!(made(&room), first);
     assert!(!every(&room.step(1), [0.3, 0.4]));
-    assert!(room.studio.ears.controls().is_some_and(|c| c[2].len() == 1));
+    assert!(room.studio.ears.controls(2).is_some_and(|c| c.len() == 1));
     assert_eq!(room.opened(), [1; 2]);
     Ok(())
 }
