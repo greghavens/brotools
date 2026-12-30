@@ -391,15 +391,10 @@ pub struct Curves {
 pub(super) struct Turn {
     /// Leaves with what the player needs no more.
     pub curves: Vec<Points>,
-    /// Strips that have not taken theirs yet.
-    pub waits: Vec<bool>,
 }
 impl Curves {
     pub fn new(all: Vec<Points>) -> Self {
-        let turn = |curves: Vec<Points>| Turn {
-            waits: vec![true; curves.len()],
-            curves,
-        };
+        let turn = |curves| Turn { curves };
         Self {
             own: turn(all.clone()),
             keys: turn(all),
