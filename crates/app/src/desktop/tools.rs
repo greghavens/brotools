@@ -599,6 +599,7 @@ pub(super) mod tests {
                     mix::View::Edit => studio.timeline(ui),
                     mix::View::Mix => studio.mix_window(ui),
                 });
+                studio.settle_drag(ctx);
             })
         }
         /// Where a moment of a track is, `down` being a part of its height.
