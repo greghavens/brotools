@@ -1823,6 +1823,7 @@ fn a_send_changes_over_to_a_hand_and_back_without_a_jump() -> Result<()> {
         doc.tracks[0].routing.sends = vec![Send {
             bus: "Bus".into(),
             gain: 0.8,
+            mute: false,
             pre_fader: true,
             pan: Some(pan(1., None)),
             gain_points: vec![point(0, 0.5), point(1_000, 0.5)].into(),
