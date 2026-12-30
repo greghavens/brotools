@@ -1678,7 +1678,7 @@ fn follows(processed: bool, sends: bool) -> Result<()> {
                 let gains = doc.tracks.iter().map(|t| t.gain_points.clone());
                 let new = brotools_engine::Curves::new(gains.collect());
                 let send = &doc.tracks[1].routing.sends[1];
-                let mut new = new.sends(&player.delays(), [(1, send)])?;
+                let mut new = new.sends(&player.delays(), [(1, 1, send)])?;
                 assert!(player.turn_over(&mut new), "{n}");
                 assert!(mixer.set(1, &doc.tracks[1]));
             }
