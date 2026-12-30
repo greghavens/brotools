@@ -574,9 +574,9 @@ fn a_step_that_fails_leaves_a_pause_alone() -> Result<()> {
     silent(&mut w);
     w.studio.editing.steps.note = 2;
     strike(&mut w, 60);
+    w.studio.action(Action::Seek(12_000));
     w.studio.run(Action::Play)?;
     w.studio.run(Action::Pause)?;
-    w.studio.action(Action::Seek(12_000));
     let ctx = w.ctx.clone();
     w.studio.poll_playback(&ctx);
     w.studio.cursor = 12_000;
