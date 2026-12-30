@@ -2231,3 +2231,70 @@ fn a_mute_before_the_first_block_leaks_nothing() -> Result<()> {
     assert!(out[0][0].abs() < 0.01 && out[511][0].abs() > 0.3);
     Ok(())
 }
+
+#[test]
+fn a_muted_send_is_silent_and_keeps_its_level() -> Result<()> {
+    use brotools_engine::{GainPoint, Send, Track};
+    let dir = tempfile::tempdir()?;
+    let (path, mut doc) = session(dir.path(), vec![("Voice", vec![0.5; 2000])])?;
+    doc.tracks.push(Track::auxiliary("Verb".into()));
+    let play = |doc: &Session| -> Result<Vec<Frame>> {
+        let mut p = doc.prepare(&path)?;
+        let mut out = vec![[0.; 2]; 1000];
+        p.play();
+        p.render(&mut out);
+        Ok(out)
+    };
+    let bare = play(&doc)?;
+    let ride = [(0, 1.), (900, 0.5)].map(|(frame, gain)| GainPoint {
+        frame,
+        gain,
+        step: false,
+    });
+    for pre_fader in [false, true] {
+        for points in [&ride[..0], &ride[..1], &ride] {
+            let send = Send {
+                bus: "Verb".into(),
+                gain: 0.5,
+                pre_fader,
+                gain_points: points.into(),
+                ..Default::default()
+            };
+            doc.tracks[0].routing.sends = vec![send.clone()];
+            let heard = play(&doc)?;
+            assert_ne!(heard, bare);
+            // It is written only where it is on, so older files stay as they are.
+            let text = serde_json::to_string(&doc.tracks[0].routing)?;
+            assert_eq!(text.matches("mute").count(), 0);
+            doc.tracks[0].routing.sends[0].mute = true;
+            assert_eq!(play(&doc)?, bare, "{pre_fader} {points:?}");
+            let text = serde_json::to_string(&doc.tracks[0].routing)?;
+            let read: brotools_engine::Routing = serde_json::from_str(&text)?;
+            assert_eq!(read, doc.tracks[0].routing);
+            assert_eq!(read.sends[0].gain, 0.5);
+            doc.tracks[0].routing.sends[0].mute = false;
+            assert_eq!(play(&doc)?, heard);
+
+            // Pressed while it plays, it fades and comes back.
+            let mut p = doc.prepare(&path)?;
+            p.enable_monitoring();
+            let mixer = p.mixer();
+            p.play();
+            let mut out = vec![[0.; 2]; 900];
+            p.render(&mut out[..100]);
+            let mut track = doc.tracks[0].clone();
+            track.routing.sends[0].mute = true;
+            assert!(mixer.set(0, &track));
+            p.render(&mut out[100..500]);
+            track.routing.sends[0].mute = false;
+            assert!(mixer.set(0, &track));
+            p.render(&mut out[500..]);
+            let off = |n: usize, like: &[Frame]| (out[n][0] - like[n][0]).abs();
+            assert!(off(99, &heard) < 1e-6 && off(499, &bare) < 1e-6);
+            assert!(off(899, &heard) < 1e-6);
+            let steps = out.windows(2).map(|w| (w[1][0] - w[0][0]).abs());
+            assert!(steps.fold(0., f32::max) < 0.02, "it glides");
+        }
+    }
+    Ok(())
+}
