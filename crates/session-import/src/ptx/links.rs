@@ -149,6 +149,13 @@ impl Links {
         }
         Self(Some(Places::new(from, out)))
     }
+    /// The same with places that are known from elsewhere.
+    pub fn with(mut self, more: BTreeMap<u64, u64>) -> Self {
+        if let Some(places) = &mut self.0 {
+            places.tracks.extend(more);
+        }
+        self
+    }
     /// The tempo stays with the MIDI track that showed it in the other document.
     pub fn conduct(&self, from: &mut Document) {
         let Some(places) = &self.0 else { return };
