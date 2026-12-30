@@ -3747,6 +3747,8 @@ type Seen = Vec<(egui::ViewportId, String, egui::Pos2)>;
 thread_local! {
     static SENT: RefCell<Option<(egui::ViewportId, Vec<egui::Event>)>> = const { RefCell::new(None) };
     static SEEN: RefCell<Seen> = const { RefCell::new(vec![]) };
+    /// The window that is closed next.
+    static CLOSED: std::cell::Cell<Option<egui::ViewportId>> = const { std::cell::Cell::new(None) };
 }
 fn note_labels(ctx: &egui::Context, id: egui::ViewportId) {
     let labels = ctx.viewport(|v| {
@@ -3790,7 +3792,12 @@ impl Windows {
             if let Some((_, events)) = SENT.with_borrow_mut(|s| s.take_if(|s| s.0 == id)) {
                 input.events = events;
             }
-            input.viewports.insert(id, Default::default());
+            let mut info = egui::ViewportInfo::default();
+            if CLOSED.get() == Some(id) {
+                CLOSED.set(None);
+                info.events.push(egui::ViewportEvent::Close);
+            }
+            input.viewports.insert(id, info);
             let mut show = Some(window.viewport_ui_cb);
             let _ = ctx.run(input, |ctx| {
                 note_labels(ctx, id);
@@ -4008,6 +4015,23 @@ fn nothing_begins_a_take_behind_a_dialog() -> Result<()> {
             }
         }
     }
+    // The recorder of loop passes would ask for its file first.
+    for dialog in ["spot", "start", "name", "count"] {
+        w.dialog(Some(dialog));
+        let passes = record::Passes {
+            frames: 48_000,
+            count: 2,
+        };
+        let refused = w.0.studio.begin_take(Some(passes)).unwrap_err();
+        assert_eq!(refused.to_string(), DIALOG, "{dialog}");
+    }
+    // A question goes with its window, within the same frame.
+    w.dialog(Some("start"));
+    w.frame(main, vec![]);
+    assert!(w.0.studio.dialog_open());
+    CLOSED.set(Some(ViewportId(egui::Id::new("Session Setup"))));
+    w.frame(main, vec![]);
+    assert!(!w.0.studio.setup.open && !w.0.studio.dialog_open());
     // Without one all is as it was, and Record can always be taken back.
     w.dialog(Some("spot"));
     w.0.studio.tape.ready = true;
