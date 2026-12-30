@@ -1,44 +1,55 @@
 //! Files that earlier versions took tracks out of, without the bytes that their markers
 //! had for those or the paths that belonged to them.
-use super::super::{Stale, original::Strips, tree};
+use super::super::{Stale, marks, original::Strips, tree};
 use super::order::{odd_layouts, several, tables};
 use super::{block, check, document, index::Song, numbers};
 use std::{fs, path::Path};
 
-/// The same markers with a byte for one more track.
-pub(super) fn aged(raw: &[u8]) -> Vec<u8> {
+/// Changes the bytes ahead of the first track in each marker, at the number of tracks.
+fn markers(raw: &[u8], mut change: impl FnMut(usize, &mut Vec<u8>, usize)) -> Vec<u8> {
     let mut tree = tree::Document::read(raw).unwrap();
-    for part in &mut tree.table(0x2030).unwrap().parts {
-        let tree::Part::Node(marker) = part else {
-            continue;
-        };
-        let Some(tree::Part::Bytes(b)) = marker.parts.first_mut() else {
-            panic!("no bytes ahead of the tracks");
-        };
+    for (n, marker) in tree.table(0x2030).unwrap().nodes().enumerate() {
+        let b = marker.head(10).unwrap();
         let name = u32::from_le_bytes(b[6..10].try_into().unwrap()) as usize;
-        let at = 10 + name + 66;
-        let count = u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
-        let more = (count + 1).to_le_bytes();
-        let second = at + 4 + count as usize;
-        let second = second + super::index::to_second(b[second]);
-        b[second..second + 4].copy_from_slice(&more);
-        b[at..at + 4].copy_from_slice(&more);
-        b.insert(at + 4, 0xb1);
+        change(n, b, 10 + name + 66);
     }
     tree.write().unwrap()
 }
+fn number(b: &[u8], at: usize) -> usize {
+    u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize
+}
+/// The same markers with a byte for one track more, or for one less.
+fn sized(raw: &[u8], more: fn(usize) -> bool) -> Vec<u8> {
+    markers(raw, |n, b, at| {
+        let count = number(b, at);
+        let second = at + 4 + count;
+        let second = second + super::index::to_second(b[second]);
+        let now = if more(n) { count + 1 } else { count - 1 };
+        for at in [second, at] {
+            b[at..at + 4].copy_from_slice(&(now as u32).to_le_bytes());
+        }
+        if more(n) {
+            b.insert(at + 4, 0xb1);
+        } else {
+            b.remove(at + 4);
+        }
+    })
+}
+pub(super) fn aged(raw: &[u8]) -> Vec<u8> {
+    sized(raw, |_| true)
+}
 /// The same with something unknown behind the bytes for tracks of each marker.
 fn odd_markers(raw: &[u8]) -> Vec<u8> {
+    markers(raw, |_, b, at| {
+        let behind = at + 4 + number(b, at);
+        b[behind] = 2;
+    })
+}
+/// The same with a byte between the rows of the first two tracks in each marker.
+fn parted_markers(raw: &[u8]) -> Vec<u8> {
     let mut tree = tree::Document::read(raw).unwrap();
-    for part in &mut tree.table(0x2030).unwrap().parts {
-        if let tree::Part::Node(marker) = part
-            && let Some(tree::Part::Bytes(b)) = marker.parts.first_mut()
-        {
-            let name = u32::from_le_bytes(b[6..10].try_into().unwrap()) as usize;
-            let at = 10 + name + 66;
-            let count = u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
-            b[at + 4 + count as usize] = 2;
-        }
+    for marker in tree.table(0x2030).unwrap().nodes() {
+        marker.parts.insert(2, tree::Part::Bytes(vec![0]));
     }
     tree.write().unwrap()
 }
@@ -136,6 +147,12 @@ fn what_is_only_unknown_is_not_told() {
     let old = aged(&document(&tables(&[]), 0xc5));
     assert!(Stale::of(&old).markers);
     assert_eq!(Stale::of(&odd_markers(&old)), Stale::default());
+    assert_eq!(Stale::of(&parted_markers(&old)), Stale::default());
+    // With too few in any marker it cannot be said that there is one for each track.
+    let plain = document(&tables(&[]), 0xc5);
+    assert_eq!(Stale::of(&sized(&plain, |_| false)), Stale::default());
+    let mixed = Stale::of(&sized(&plain, |n| n > 0));
+    assert_eq!(mixed, left(true, false, false));
     // Without markers there are none that could be wrong.
     let mut blocks = tables(&[]);
     blocks.retain(|b| b[7..9] != [0x30, 0x20]);
@@ -146,6 +163,18 @@ fn what_is_only_unknown_is_not_told() {
     blocks.push(orphans());
     assert_eq!(told(&blocks), Stale::default());
 }
+/// The track that each path with an owner names, read on its own.
+fn owned_paths(plain: &[u8], all: &[(u16, (usize, usize))]) -> Vec<[u8; 8]> {
+    let of = |spans: Vec<(usize, usize)>, kind: u16| {
+        let inner = spans.into_iter().flat_map(|s| check::blocks(plain, s));
+        let inner = inner.filter(|b| b.0 == kind).map(|b| b.1);
+        inner.collect::<Vec<_>>()
+    };
+    let lists = all.iter().filter(|b| b.0 == 0x1022).map(|b| b.1).collect();
+    let owners = of(of(lists, 0x1021), 0x1059);
+    let id = |(at, _): (usize, usize)| plain[at + 8..at + 16].try_into().unwrap();
+    owners.into_iter().map(id).collect()
+}
 /// Real sessions have nothing of this, and it is found once they are made like that.
 pub(super) fn is_told_only_if_it_is_there(raw: &[u8]) {
     let own = Stale::of(raw);
@@ -153,6 +182,19 @@ pub(super) fn is_told_only_if_it_is_there(raw: &[u8]) {
     // None may go unread, or nothing would ever be told about them.
     let plain = super::super::container::unmask(raw);
     let all = check::blocks(&plain, (20, plain.len()));
+    let own_paths = owned_paths(&plain, &all);
+    let c = super::super::container::Container::parse(raw).unwrap();
+    let found = marks::owners(&c).unwrap();
+    assert_eq!(found, own_paths.iter().copied().collect());
+    if !own_paths.is_empty() {
+        let mut tree = tree::Document::read(raw).unwrap();
+        let paths = tree.table(0x1022).unwrap().nodes().flat_map(|p| p.nodes());
+        let owner = paths.filter(|n| n.kind == 0x1059).last().unwrap();
+        owner.head(16).unwrap()[8..16].copy_from_slice(&[0xe7; 8]);
+        let told = Stale::of(&tree.write().unwrap());
+        assert_eq!(told, left(false, true, own.marked));
+    }
+    println!("paths with an owner: {}", own_paths.len());
     let mut lists = all.iter().filter(|b| b.0 == 0x2030);
     let any = lists.any(|b| check::blocks(&plain, b.1).iter().any(|b| b.0 == 0x2077));
     assert_eq!(own.marked, any, "markers that were not read");
