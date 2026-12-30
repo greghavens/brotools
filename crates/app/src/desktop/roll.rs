@@ -964,7 +964,7 @@ impl Hand {
         }
         // egui ends a drag at Escape as if the button had come up. The keys of
         // the window give it up.
-        if self.dragging() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if self.dragging() && tools::escaped(ui.ctx()) {
             return did;
         }
         if let Some(drag) = self.drag.clone() {
