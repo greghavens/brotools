@@ -1039,8 +1039,9 @@ impl Studio {
     }
     fn play_or_stop(&mut self, halted: bool) -> Result<()> {
         // A preview ends a pause only on the output.
-        let aside = std::mem::take(&mut self.aside);
-        let mut resumed = aside && self.prepared == self.setup();
+        self.aside = false;
+        // Another device or buffer needs a stream, but no pre-roll again.
+        let resumed = halted && self.prepared.0 == self.cycle.active();
         if let Some(play) = &self.playback {
             self.cursor = play.ctrl.cursor();
             if !self.paused {
@@ -1050,9 +1051,9 @@ impl Studio {
             }
             // A count-off comes before every start.
             let counts = self.count.on && !self.count.recording;
-            resumed = self.prepared == self.setup();
+            let same = self.prepared == self.setup();
             // Tracks in write mode need a stream made for that.
-            if !counts && resumed && !self.writes_next() {
+            if !counts && same && !self.writes_next() {
                 // Auditions end where the transport begins.
                 let ctrl = play.ctrl.clone();
                 self.quiet_auditions();
@@ -1849,7 +1850,8 @@ impl Studio {
     /// knows of where playback began and ends.
     fn release(&mut self, reason: &str) {
         // Keys struck since a take stopped go on.
-        if self.playback.as_ref().is_some_and(|p| !p.let_go) {
+        let ends = self.playback.as_ref().map(|p| !p.let_go);
+        if ends.unwrap_or(self.aside) {
             self.inputs.thru.hush();
         }
         self.paused = false;
@@ -1882,7 +1884,14 @@ impl Studio {
         }
         if let Some(p) = &self.playback {
             if p.failed() {
-                self.end_playback("Output stream error");
+                let told = "Output stream error";
+                if self.paused {
+                    // It goes on once there is an output again.
+                    self.lend_output();
+                    self.transport_status = told.into();
+                } else {
+                    self.end_playback(told);
+                }
             } else if p.ctrl.done.load(Relaxed) {
                 let reason = if p.ctrl.requested_seek().is_some() {
                     "Stopped at seek target"
