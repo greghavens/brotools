@@ -423,21 +423,15 @@ impl Lane<'_> {
     /// Which clip of `now` still is which clip of `before`. A clip stays only
     /// together with every fade that touches it.
     fn kept(&self) -> Option<Vec<Option<usize>>> {
-        // Every field shows in this form, so equal text is an equal clip. The
-        // color and what Quantize did are reported on their own.
-        let whole = |c: &Clip| {
-            let mut c = c.clone();
-            (c.props.color, c.props.moved) = (None, 0);
-            format!("{c:?}")
-        };
+        let mut texts = gain::Texts::default();
         let mut free = HashMap::<_, VecDeque<usize>>::new();
         for (n, clip) in self.now.iter().enumerate() {
-            free.entry(whole(clip)).or_default().push_back(n);
+            free.entry(texts.of(clip)).or_default().push_back(n);
         }
         let mut kept = self
             .before
             .iter()
-            .map(|c| free.get_mut(&whole(c))?.pop_front())
+            .map(|c| free.get_mut(&texts.of(c))?.pop_front())
             .collect::<Vec<_>>();
         let mut touching = vec![vec![]; kept.len()];
         for held in &self.placed.ramps {

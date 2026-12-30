@@ -493,10 +493,6 @@ impl Stage {
             meddle();
         }
         let count = out.len() / self.channels;
-        if let Some(voice) = &mut self.voice {
-            let at = self.now.as_ref().map(|p| p.player.position());
-            self.hands.play(voice.set, &mut voice.strips, at, count);
-        }
         for p in [&mut self.now, &mut self.leaving].into_iter().flatten() {
             let line = &self.line;
             let settled = || seen.is_some_and(|s| line.settled(s));
@@ -514,6 +510,14 @@ impl Stage {
                     p.begin_if(count, time, now, settled, None);
                 }
             }
+        }
+        // A jump has been made by now, so notes go by where this block plays.
+        // One that ends has gone back to the start, and what is tried has a
+        // start of its own. Neither is where the cursor is.
+        if let Some(voice) = &mut self.voice {
+            let on = self.now.as_ref().filter(|p| !p.retiring && !p.aside);
+            let at = on.map(|p| p.player.position());
+            self.hands.play(voice.set, &mut voice.strips, at, count);
         }
         if let Some(heard) = &mut self.heard {
             heard.begin(count);
@@ -690,7 +694,11 @@ impl Out {
         cue: Option<Cue>,
         count: Count,
     ) -> Result<Playback> {
-        self.take_on(player, clock, cue, None, count)
+        self.take_on(player, clock, cue, None, count, false)
+    }
+    /// Something to try, which is not on the timeline.
+    pub fn audition(&mut self, player: Player) -> Result<Playback> {
+        self.take_on(player, None, None, None, Count::default(), true)
     }
     /// How often `turn` would be taken now.
     pub fn turns(&self) -> usize {
@@ -705,7 +713,7 @@ impl Out {
     /// What that one has left of its count-off goes on unchanged.
     pub fn follow(&mut self, player: Player, last: &mut Playback) -> Result<Playback> {
         let (follows, count) = (Some(last.ctrl.clone()), Count::default());
-        let mut next = self.take_on(player, None, None, follows, count)?;
+        let mut next = self.take_on(player, None, None, follows, count, false)?;
         next.count = last.count.take();
         last.followed = true;
         Ok(next)
@@ -717,6 +725,7 @@ impl Out {
         cue: Option<Cue>,
         follows: Option<Arc<Control>>,
         count: Count,
+        aside: bool,
     ) -> Result<Playback> {
         if self.failed() {
             return Err("the output device has stopped".into());
@@ -744,6 +753,7 @@ impl Out {
         program.player.expect_curves()?;
         program.follows = follows;
         program.cue = cue;
+        program.aside = aside;
         program.count(count);
         program.players().for_each(Player::lead);
         self.programs.send(Box::new(program))?;
