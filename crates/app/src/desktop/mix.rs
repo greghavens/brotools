@@ -1,7 +1,9 @@
 //! The mixer. Strips show the same tracks as the timeline, from the inserts at
 //! the top to the fader and its meter at the bottom.
 use super::*;
-use brotools_engine::{Control as Knob, Kind, Send as BusSend, Track, plugins::MAX_INSERTS};
+use brotools_engine::{
+    Control as Knob, Kind, PanSide, Send as BusSend, Track, plugins::MAX_INSERTS,
+};
 use skin::*;
 use std::collections::BTreeSet;
 use tracks::Ask;
@@ -412,7 +414,7 @@ impl Studio {
     pub(super) fn answer(&mut self, i: usize, ask: Ask) {
         let Some(doc) = &mut self.doc else { return };
         match ask {
-            Ask::Touch => self.touch(i),
+            Ask::Touch(what) => self.touch(i, what),
             Ask::Automation(mode) => {
                 if let Err(e) = self.set_automation(i, mode) {
                     self.status = format!("Error · {e}");
@@ -420,19 +422,44 @@ impl Studio {
             }
             Ask::Mix(mut next) => {
                 let rack = next.inserts != doc.tracks[i].inserts;
-                let before = doc.clone();
                 if next.gain != self.riding.fader(doc, i, self.cursor)
                     && let Err(e) = self.turn_volume(i, next.gain)
                 {
                     self.status = format!("Error · {e}");
                 }
+                let Some(doc) = &self.doc else { return };
+                let same = |a: &brotools_engine::Pan, b: &brotools_engine::Pan| {
+                    a.right.is_some() == b.right.is_some() && a.center == b.center
+                };
+                let place = self.riding.place(doc, i, self.cursor);
+                let moved = place.zip(next.pan).filter(|(a, b)| same(a, b));
+                if let Some((was, to)) = moved.filter(|(a, b)| a != b)
+                    && let Err(e) = self.turn_pan(i, was, to)
+                {
+                    self.status = format!("Error · {e}");
+                }
+                let Some(doc) = &self.doc else { return };
+                let bare = doc.tracks[i].pan.is_none() && next.pan.is_none();
+                if bare
+                    && doc.tracks[i].balance != next.balance
+                    && let Err(e) = self.turn_balance(i, next.balance)
+                {
+                    self.status = format!("Error · {e}");
+                }
                 let Some(doc) = &mut self.doc else { return };
-                // The fader is where it belongs already.
-                next.gain = groups::shown(doc, i).gain;
+                // These are where they belong already, and have their step.
+                let before = doc.clone();
+                let now = groups::shown(doc, i);
+                next.gain = now.gain;
+                if bare {
+                    next.balance = now.balance;
+                }
+                if moved.is_some() {
+                    next.pan = now.pan;
+                }
                 if let Err(e) = groups::set(doc, i, &next) {
                     self.status = format!("Error · {e}");
                 }
-                // What is only written has its own step.
                 if *doc != before {
                     self.mix_before.get_or_insert(before);
                     self.recovery.changed();
@@ -752,7 +779,7 @@ fn strip(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Strip) -> (Option<
         let (cap, meter) = if narrow { (20., 19.) } else { (30., 40.) };
         if !folder {
             let held = fader(ui, at(y + 215., 3., 246., cap), &mut gain);
-            ask = held.then_some(Ask::Touch).or(ask);
+            ask = held.then_some(Ask::Touch(riding::What::Volume)).or(ask);
         }
         let bars = look.meter.level[usize::from(!look.ahead)];
         let place = at(y + 218., 3. + cap, 234., meter);
@@ -800,7 +827,6 @@ fn pans(ui: &mut egui::Ui, area: Rect, track: &Track) -> Option<Ask> {
         right: None,
         center: 0.,
     };
-    let moving = track.is_panned();
     let sides = pan.as_mut().unwrap_or(&mut split);
     let both = sides.right.is_some();
     let narrow = area.width() < 60.;
@@ -811,6 +837,7 @@ fn pans(ui: &mut egui::Ui, area: Rect, track: &Track) -> Option<Ask> {
     };
     let knob = |x: f32| Rect::from_min_size(area.min + vec2(x, top), vec2(size, size));
     let field = Rect::from_min_size(area.min + vec2(2., 47.), vec2(area.width() - 4., 16.));
+    let mut held = None;
     // Their numbers have no room and stand in the hints instead.
     let written = !(narrow && both);
     if written {
@@ -818,10 +845,7 @@ fn pans(ui: &mut egui::Ui, area: Rect, track: &Track) -> Option<Ask> {
     }
     ui.scope(|ui| {
         tracks::numbers(ui);
-        if moving {
-            ui.disable();
-        }
-        dial(
+        let on = dial(
             ui,
             knob(match (both, narrow) {
                 (true, true) => 1.,
@@ -831,13 +855,15 @@ fn pans(ui: &mut egui::Ui, area: Rect, track: &Track) -> Option<Ask> {
             "Pan",
             &mut sides.left,
         );
+        held = on.then_some(PanSide::Left);
         let half = vec2(if both { 34. } else { field.width() }, 16.);
         let place = Rect::from_min_size(field.min, half);
         if written {
             ui.put(place, tracks::pan_field(&mut sides.left));
         }
         if let Some(right) = &mut sides.right {
-            dial(ui, knob(if narrow { 22. } else { 37. }), "Right pan", right);
+            let on = dial(ui, knob(if narrow { 22. } else { 37. }), "Right pan", right);
+            held = held.or(on.then_some(PanSide::Right));
             let place = place.translate(vec2(35., 0.));
             if written {
                 ui.put(place, tracks::pan_field(right));
@@ -847,15 +873,18 @@ fn pans(ui: &mut egui::Ui, area: Rect, track: &Track) -> Option<Ask> {
     if pan.is_none() {
         balance = split.left;
     }
-    ((balance, pan) != (track.balance, track.pan)).then(|| {
-        Ask::Mix(Box::new(Track {
+    if (balance, pan) != (track.balance, track.pan) {
+        return Some(Ask::Mix(Box::new(Track {
             balance,
             pan,
             ..track.clone()
-        }))
-    })
+        })));
+    }
+    // Automation gives way to a hand that rests on a knob.
+    held.map(|side| Ask::Touch(riding::What::Pan(side)))
 }
-fn dial(ui: &mut egui::Ui, at: Rect, name: &str, value: &mut f32) {
+/// Returns whether a button is down on it.
+fn dial(ui: &mut egui::Ui, at: Rect, name: &str, value: &mut f32) -> bool {
     let touch = ui.interact(at, ui.id().with(name), egui::Sense::click_and_drag());
     let on = ui.is_enabled();
     touch.widget_info(|| egui::WidgetInfo::slider(on, f64::from(*value), name));
@@ -870,6 +899,7 @@ fn dial(ui: &mut egui::Ui, at: Rect, name: &str, value: &mut f32) {
         *value = (*value + (moved.x - moved.y) * speed).clamp(-1., 1.);
     }
     let lit = touch.hovered() || touch.dragged();
+    let held = touch.is_pointer_button_down_on();
     let touch = touch.on_hover_text(format!(
         "{name} {} · drag to pan, double-click for the center",
         tracks::pan_text(*value)
@@ -894,6 +924,7 @@ fn dial(ui: &mut egui::Ui, at: Rect, name: &str, value: &mut f32) {
         [on(*value, size * 0.3), on(*value, size - 1.)],
         Stroke::new(2_f32, C::WHITE),
     );
+    held
 }
 /// The slot, its scale and the cap. Marks sit where the cap's line meets them.
 /// Returns whether the pointer holds it.
@@ -1035,6 +1066,51 @@ pub(super) mod tests {
         assert_eq!(understood("40"), Some(LOUDEST));
         assert_eq!(understood("loud"), None);
         assert!((understood("-6,0").unwrap() - 0.501).abs() < 0.001);
+    }
+    #[test]
+    fn a_hand_that_rests_on_a_pan_knob_is_told() {
+        let track = Track {
+            pan: Some(brotools_engine::Pan {
+                left: 0.2,
+                right: Some(0.4),
+                center: 0.,
+            }),
+            ..Track::auxiliary("Strip".into())
+        };
+        for (x, side) in [(18., PanSide::Left), (55., PanSide::Right)] {
+            let ctx = egui::Context::default();
+            let at = pos2(x, 23.);
+            let mut asked = vec![];
+            for events in [
+                vec![],
+                vec![egui::Event::PointerMoved(at)],
+                vec![],
+                vec![egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                }],
+                vec![],
+            ] {
+                let input = egui::RawInput {
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    egui::Area::new("strip".into())
+                        .fixed_pos(Pos2::ZERO)
+                        .show(ctx, |ui| {
+                            let area = Rect::from_min_size(Pos2::ZERO, vec2(76., 66.));
+                            let ask = pans(ui, area, &track);
+                            let own = riding::What::Pan(side);
+                            asked.push(matches!(ask, Some(Ask::Touch(what)) if what == own));
+                        });
+                });
+            }
+            assert_eq!(asked.first(), Some(&false));
+            assert_eq!(asked.last(), Some(&true), "at {x}");
+        }
     }
     #[test]
     fn meters_fall_and_the_clip_light_stays() {

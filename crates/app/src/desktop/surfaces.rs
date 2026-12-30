@@ -1,7 +1,7 @@
 //! Control surfaces: their threads, what their controls do to the session, and
 //! the Peripherals window that sets them up.
 use super::{riding::Hand, *};
-use brotools_engine::Track;
+use brotools_engine::{PanSide, Track};
 use brotools_surface::{
     Button, Counter, Driver, Event, Midi, Names, Pair, Ports, Pot, Profile, Protocol, State,
     StripKey, Target, Udp, Wheel, built_in,
@@ -493,7 +493,7 @@ impl Studio {
                 if held {
                     self.surfaces.held.push((desk, on));
                     if let Some(i) = self.surfaces.track(id).filter(|_| free) {
-                        self.by(own, |studio| studio.touch(i));
+                        self.by(own, |studio| studio.touch(i, riding::What::Volume));
                     }
                 } else {
                     self.let_go(|hand, _| hand == own);
@@ -546,13 +546,17 @@ impl Studio {
             Event::Pan { track, ticks } => {
                 self.surfaces.turned = Some(Instant::now());
                 self.surfaces.wide.remove(&track);
-                self.turn(track, |t| shift(t, ticks as f32 * 0.02));
+                self.by(Hand::Knob(desk, track), |studio| {
+                    studio.turn_knob(track, true, |t| shift(t, ticks as f32 * 0.02));
+                });
             }
             Event::PanTo { track, at } => {
                 self.surfaces.turned = Some(Instant::now());
-                self.pan_to(track, at);
+                self.by(Hand::Knob(desk, track), |studio| studio.pan_to(track, at));
             }
-            Event::Strip { track, key } => self.strip(track, key),
+            Event::Strip { track, key } => {
+                self.by(Hand::Knob(desk, track), |studio| studio.strip(track, key));
+            }
             Event::Set { track, key, on } => {
                 let Some(i) = self.surfaces.track(track) else {
                     return;
@@ -601,6 +605,24 @@ impl Studio {
             self.answer(i, tracks::Ask::Mix(Box::new(next)));
         }
     }
+    /// The same for a knob that turns a pan. A hand is still on it where the pan
+    /// is already. That alone holds nothing new unless it `begins`, as a desk may
+    /// only repeat what it was told.
+    fn turn_knob(&mut self, id: u64, begins: bool, change: impl FnOnce(&mut Track)) {
+        self.turn(id, change);
+        let Some(i) = self.surfaces.track(id) else {
+            return;
+        };
+        for side in [PanSide::Left, PanSide::Right] {
+            let what = riding::What::Pan(side);
+            match begins {
+                true => self.touch(i, what),
+                // Only where this knob has a hand already, be it on its own
+                // track or on others that it leads.
+                false => self.renew(what),
+            }
+        }
+    }
     /// Puts the middle of a strip at a place. The sides stay as far apart as
     /// they were before the move, or as far as there is room.
     fn pan_to(&mut self, id: u64, at: f32) {
@@ -609,7 +631,7 @@ impl Studio {
         };
         let pan = |s: &Self| {
             let doc = s.doc.as_ref().filter(|d| i < d.tracks.len())?;
-            groups::shown(doc, i).pan
+            s.riding.place(doc, i, s.cursor)
         };
         let now = pan(self);
         let last = self.surfaces.wide.get(&id);
@@ -618,7 +640,16 @@ impl Studio {
             let sides = now.and_then(|p| Some((p.right? - p.left) / 2.));
             sides.unwrap_or(0.)
         });
-        self.turn(id, |t| place(t, at, apart));
+        // The sides would be rounded once more, which is no move. All the way to
+        // a side is another place than right beside it.
+        let middle = now.map(|p| p.right.map_or(p.left, |r| (p.left + r) / 2.));
+        let end = |at: f32| at.abs() == 1.;
+        let still = middle.is_some_and(|m| (m - at).abs() < 1e-6 && end(m) == end(at));
+        self.turn_knob(id, false, |t| {
+            if !still {
+                place(t, at, apart);
+            }
+        });
         let wide = Wide {
             apart,
             left_at: pan(self),
@@ -640,7 +671,7 @@ impl Studio {
             }
             StripKey::Pot => {
                 self.surfaces.wide.remove(&id);
-                self.turn(id, |t| place(t, 0., 1.));
+                self.turn_knob(id, true, |t| place(t, 0., 1.));
             }
             StripKey::Insert => {
                 let used = self.doc.as_ref().and_then(|d| d.tracks.get(i));
@@ -787,7 +818,7 @@ impl Studio {
                 let gain = self.riding.fader(doc, i, self.cursor);
                 let meter = self.meters.strips.get(i).copied().unwrap_or_default();
                 let bars = meter.level[usize::from(!self.meters.ahead)];
-                let pan = t.props.automation.still.map_or(t.pan, |s| s.pan);
+                let pan = self.riding.place(doc, i, self.cursor);
                 brotools_surface::Track {
                     id,
                     name: t.name.clone(),
@@ -944,11 +975,8 @@ impl Studio {
         }
     }
 }
-/// Moves both sides of a strip together. Automation keeps its own way.
+/// Moves both sides of a strip together.
 fn shift(track: &mut Track, step: f32) {
-    if track.is_panned() {
-        return;
-    }
     let Some(pan) = &mut track.pan else {
         track.balance = (track.balance + step).clamp(-1., 1.);
         return;
@@ -961,9 +989,6 @@ fn shift(track: &mut Track, step: f32) {
 /// Puts the middle of a strip at a place, with each side `apart` from it as
 /// far as there is room.
 fn place(track: &mut Track, at: f32, apart: f32) {
-    if track.is_panned() {
-        return;
-    }
     let at = at.clamp(-1., 1.);
     let Some(pan) = &mut track.pan else {
         track.balance = at;

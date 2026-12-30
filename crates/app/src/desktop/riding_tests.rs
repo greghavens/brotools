@@ -2,22 +2,22 @@
 use super::{hear::tests::Room, *};
 use brotools_engine::Group;
 
-fn doc(room: &Room) -> &Session {
+pub(super) fn doc(room: &Room) -> &Session {
     room.studio.doc.as_ref().unwrap()
 }
-fn mode(room: &mut Room, i: usize, mode: AutomationMode) {
+pub(super) fn mode(room: &mut Room, i: usize, mode: AutomationMode) {
     room.studio.answer(i, tracks::Ask::Automation(mode));
     assert_eq!(doc(room).tracks[i].props.automation.mode, mode);
 }
 /// Moves the fader as the mixer does, with the hand still on it.
-fn pull(room: &mut Room, i: usize, gain: f32) {
+pub(super) fn pull(room: &mut Room, i: usize, gain: f32) {
     let at = room.studio.cursor;
     let mut next = room.studio.riding.shown(doc(room), i, at).into_owned();
     next.gain = gain;
     room.studio.answer(i, tracks::Ask::Mix(Box::new(next)));
 }
 /// The window lets go of the controls once no button is down.
-fn release(room: &mut Room) {
+pub(super) fn release(room: &mut Room) {
     room.studio.rest_mix();
     room.studio.let_go(|hand, _| hand == Hand::Window);
 }
@@ -89,7 +89,7 @@ fn a_fader_that_is_only_touched_holds_its_level() -> Result<()> {
     room.play()?;
     room.step(30);
     let level = shown(&room, 0);
-    room.studio.answer(0, tracks::Ask::Touch);
+    room.studio.answer(0, tracks::Ask::Touch(What::Volume));
     room.step(60);
     near(shown(&room, 0), level);
     near(heard(&mut room, 0), level);
@@ -321,7 +321,7 @@ fn points(all: &[(u64, f32, bool)]) -> Points {
         |&(frame, gain, step): &(u64, f32, bool)| brotools_engine::GainPoint { frame, gain, step };
     all.iter().map(point).collect()
 }
-fn change(room: &mut Room, change: impl FnOnce(&mut Session)) -> Result<()> {
+pub(super) fn change(room: &mut Room, change: impl FnOnce(&mut Session)) -> Result<()> {
     let mut next = doc(room).clone();
     change(&mut next);
     let (path, pool) = (room.studio.path.clone(), room.studio.pool.clone());
@@ -1379,7 +1379,10 @@ fn a_track_that_goes_off_in_a_write_pass_keeps_its_curve() -> Result<()> {
     room.step(40);
     assert_eq!(doc(&room).tracks[0].gain_points, kept);
     // The other one is still written.
-    assert!(room.studio.riding.open(1).is_some() && room.studio.riding.open(0).is_none());
+    assert!(
+        room.studio.riding.open(1, What::Volume).is_some()
+            && room.studio.riding.open(0, What::Volume).is_none()
+    );
     mode(&mut room, 0, AutomationMode::Read);
     room.step(4);
     assert_eq!(doc(&room).tracks[0].gain_points, kept);
@@ -1642,7 +1645,7 @@ fn a_desk_that_lets_go_before_anything_plays_writes_nothing() -> Result<()> {
         begin(&mut room, start)?;
         let own = Hand::Desk(0, 0);
         room.studio.riding.hand = own;
-        room.studio.touch(0);
+        room.studio.touch(0, What::Volume);
         pull(&mut room, 0, 0.5);
         room.studio.riding.hand = Hand::Window;
         // Another control is still held, so the mixer settles much later.
@@ -2589,8 +2592,8 @@ fn slip(room: &mut Room, i: usize, gain: f32) {
     let mark = riding.marks;
     let mut open = riding.holds.iter_mut().filter(|h| h.open);
     let hold = open.find(|h| h.track == i).unwrap();
-    hold.waits.push((mark, gain));
-    hold.level = gain;
+    hold.waits.push((mark, At::Level(gain)));
+    hold.level = At::Level(gain);
     room.studio.mix();
 }
 #[test]

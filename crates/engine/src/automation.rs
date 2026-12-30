@@ -184,7 +184,7 @@ pub struct PanPoint {
     pub step: bool,
 }
 impl PanPoint {
-    fn at(&self, center: f32) -> Pan {
+    pub(super) fn at(&self, center: f32) -> Pan {
         Pan {
             left: self.left,
             right: self.right,
@@ -270,8 +270,7 @@ impl<'a> Lanes<'a> {
             let ahead = next.map_or(vec![0], |to| pieces(p, to, span));
             self.spend(ahead.len())?;
             for ahead in ahead {
-                let part = (ahead as f64 / span as f64) as f32;
-                let mix = |a: f32, b: f32| (a + (b - a) * part).clamp(-1., 1.);
+                let mix = |a, b| along(a, b, (ahead, span));
                 let to = next.unwrap_or(p);
                 let pan = Pan {
                     left: mix(p.left, to.left),
@@ -290,6 +289,31 @@ impl<'a> Lanes<'a> {
         Ok(Lane::new(knots))
     }
 }
+/// Where a side is so many frames into a move. In double precision to the end,
+/// so that rounding takes nothing hard over that does not go there.
+pub(super) fn along(from: f32, to: f32, part: (u64, u64)) -> f32 {
+    let (a, b) = (f64::from(from), f64::from(to));
+    (a + (b - a) * (part.0 as f64 / part.1 as f64)) as f32
+}
+/// The first frames of such a move at which it has left hard left or right, and
+/// is there. Next to these the law may jump.
+pub(super) fn edges(from: f32, to: f32, span: u64) -> [Option<u64>; 2] {
+    let first = move |so: &dyn Fn(f32) -> bool| {
+        let (mut no, mut yes) = (0, span);
+        while no + 1 < yes {
+            let middle = no + (yes - no) / 2;
+            match so(along(from, to, (middle, span))) {
+                true => yes = middle,
+                false => no = middle,
+            }
+        }
+        yes
+    };
+    let moves = from != to;
+    let left = (moves && from.abs() == 1.).then(|| first(&|x| x != from));
+    let there = (moves && to.abs() == 1.).then(|| first(&|x| x == to));
+    [left, there]
+}
 /// Frames after `from` at which a move to `to` is worked out, starting at zero.
 fn pieces(from: &PanPoint, to: &PanPoint, span: u64) -> Vec<u64> {
     let sides = [(from.left, to.left)]
@@ -302,20 +326,26 @@ fn pieces(from: &PanPoint, to: &PanPoint, span: u64) -> Vec<u64> {
     let count = ((far / 2. * PIECES).ceil() as u64).clamp(1, span);
     let place = |i| (u128::from(span) * i / u128::from(count)) as u64;
     let mut out = (0..u128::from(count)).map(place).collect::<Vec<_>>();
-    // Hard left and right are silent on the far side, and the law is steep
-    // next to them. Close in on them sample by sample.
-    let edge = |at: f32| at.abs() == 1.;
     let first = out.get(1).copied().unwrap_or(span);
     let last = out.last().copied().unwrap_or(0);
     let steps = |room: u64| {
         std::iter::successors(Some(1u64), |n| n.checked_mul(2)).take_while(move |n| *n < room)
     };
-    if moves.iter().any(|m| edge(m.0)) {
-        out.extend(steps(first));
+    // Hard left and right are silent on the far side, and the law is steep next
+    // to them. Close in on them sample by sample. A slow move stays there for
+    // longer, and nothing changes meanwhile.
+    for (a, b) in moves {
+        let [left, there] = edges(a, b, span);
+        if let Some(left) = left {
+            out.extend(steps(first).filter(|n| *n > left));
+            out.extend([left - 1, left]);
+        }
+        if let Some(there) = there {
+            out.extend(steps(span - last).map(|n| span - n).filter(|n| *n < there));
+            out.extend([there - 1, there]);
+        }
     }
-    if moves.iter().any(|m| edge(m.1)) {
-        out.extend(steps(span - last).map(|n| span - n));
-    }
+    out.retain(|n| *n < span);
     out.sort_unstable();
     out.dedup();
     out

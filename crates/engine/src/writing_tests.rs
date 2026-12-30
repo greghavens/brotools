@@ -1288,6 +1288,32 @@ fn stands((own, points): &Path, frame: u64) -> [f32; 2] {
     let pan = pan_at(Some(*own), points, frame).unwrap_or(*own);
     [pan.left, pan.right.unwrap_or(pan.left)]
 }
+/// What both sides of a pan did, each written by itself.
+#[derive(Clone)]
+struct Both(PanRide, Option<PanRide>);
+impl Both {
+    fn new(frame: u64, pan: Pan) -> Self {
+        let side = |at| PanRide::new(frame, at);
+        Self(side(pan.left), pan.right.map(side))
+    }
+    fn note(&mut self, frame: u64, pan: Pan) {
+        self.0.note(frame, pan.left);
+        if let (Some(ride), Some(at)) = (&mut self.1, pan.right) {
+            ride.note(frame, at);
+        }
+    }
+    fn restart(&mut self) {
+        self.0.restart();
+        self.1.iter_mut().for_each(PanRide::restart);
+    }
+    fn write(&self, old: &Path, back: u64) -> Result<Path> {
+        let left = write_pan(old, old, PanSide::Left, &self.0, back)?;
+        match &self.1 {
+            Some(ride) => write_pan(old, &left, PanSide::Right, ride, back),
+            None => Ok(left),
+        }
+    }
+}
 fn near(a: [f32; 2], b: [f32; 2], by: f32) -> bool {
     a.iter().zip(b).all(|(a, b)| (a - b).abs() <= by)
 }
@@ -1311,11 +1337,11 @@ fn a_pan_move_changes_nothing_outside_and_returns_to_its_path() -> Result<()> {
             let right = if t < 0.7 { 0.9 } else { 0.9 - (t - 0.7) };
             pan(left, own.right.map(|_| right))
         };
-        let mut ride = PanRide::new(2_000, hand(2_000));
+        let mut ride = Both::new(2_000, hand(2_000));
         (2_010..=3_000)
             .step_by(10)
             .for_each(|n| ride.note(n, hand(n)));
-        let new = write_pan(&old, &ride, 500)?;
+        let new = ride.write(&old, 500)?;
         assert_eq!(new.0, own);
         for frame in (0..2_000).chain(3_500..10_000) {
             assert!(
@@ -1344,31 +1370,161 @@ fn a_pan_move_changes_nothing_outside_and_returns_to_its_path() -> Result<()> {
 fn a_pan_move_that_does_not_fit_is_refused() {
     let mono = (pan(0., None), places(&[(0, 0.2, None, false)]));
     let wide = (pan(0., Some(0.)), places(&[(0, 0.2, Some(0.3), false)]));
-    let ride = |pan| PanRide::new(100, pan);
-    assert!(write_pan(&mono, &ride(pan(0.1, Some(0.1))), 10).is_err());
-    assert!(write_pan(&wide, &ride(pan(0.1, None)), 10).is_err());
+    let ride = |pan| Both::new(100, pan);
+    let right = write_pan(&mono, &mono, PanSide::Right, &PanRide::new(100, 0.1), 10);
+    assert!(right.is_err());
     for off in [1.01, -1.01, f32::NAN, f32::INFINITY] {
-        assert!(write_pan(&mono, &ride(pan(off, None)), 10).is_err());
-        assert!(write_pan(&wide, &ride(pan(0., Some(off))), 10).is_err());
+        assert!(ride(pan(off, None)).write(&mono, 10).is_err());
+        assert!(ride(pan(0., Some(off))).write(&wide, 10).is_err());
     }
-    assert!(write_pan(&mono, &PanRide::new(u64::MAX, pan(0., None)), 10).is_err());
+    assert!(Both::new(u64::MAX, pan(0., None)).write(&mono, 10).is_err());
 }
 #[test]
 fn a_pan_move_goes_on_from_its_last_place() -> Result<()> {
     let old = (pan(-0.4, Some(0.4)), Default::default());
-    let mut ride = PanRide::new(100, pan(-1., Some(1.)));
+    let mut ride = Both::new(100, pan(-1., Some(1.)));
     ride.note(200, pan(0., Some(0.5)));
     // The last of several places for one frame counts.
     ride.note(200, pan(0., Some(0.)));
     ride.restart();
-    assert_eq!(ride.last(), Some(200));
-    let new = write_pan(&old, &ride, 100)?;
+    assert_eq!(ride.0.last(), Some(200));
+    let new = ride.write(&old, 100)?;
     assert_eq!(stands(&new, 199), [-0.4, 0.4]);
     assert_eq!(stands(&new, 200), [0.; 2]);
     ride.note(400, pan(0., Some(0.003)));
     ride.note(600, pan(0., Some(0.)));
     // Still within the slack after a restart, so it is one line.
-    assert_eq!(ride.lines().len(), 2);
+    assert_eq!(ride.1.unwrap().ride.lines().len(), 2);
+    Ok(())
+}
+#[test]
+fn a_pan_move_leaves_the_other_side_alone() -> Result<()> {
+    let ramp = [(0, -1., Some(1.), false), (9_000, 0.5, Some(-1.), false)];
+    let held = [
+        (100, -1., Some(1.), true),
+        (2_400, 0.2, Some(0.4), true),
+        (3_300, 0.6, Some(-0.4), false),
+        (3_301, 0.1, Some(0.9), true),
+        (5_000, -0.3, Some(0.2), true),
+    ];
+    let bare = pan(-0.25, Some(0.75));
+    for points in [Arc::default(), places(&ramp), places(&held)] {
+        let old = (bare, points);
+        for (n, side) in [PanSide::Left, PanSide::Right].into_iter().enumerate() {
+            let mut ride = PanRide::new(2_000, -0.9);
+            ride.note(2_500, 0.3);
+            ride.note(3_000, -0.6);
+            let new = write_pan(&old, &old, side, &ride, 500)?;
+            for frame in 0..10_000 {
+                let (is, was) = (stands(&new, frame), stands(&old, frame));
+                assert!((is[1 - n] - was[1 - n]).abs() < 1e-5, "{side:?} {frame}");
+                let outside = !(2_000..3_500).contains(&frame);
+                assert!(
+                    !outside || (is[n] - was[n]).abs() < 1e-5,
+                    "{side:?} {frame}"
+                );
+            }
+            assert!((stands(&new, 2_500)[n] - 0.3).abs() < 0.0051);
+            // The other side then goes over what it has by now.
+            let both = write_pan(&old, &new, [PanSide::Right, PanSide::Left][n], &ride, 500)?;
+            for frame in 0..10_000 {
+                let (is, was) = (stands(&both, frame)[n], stands(&new, frame)[n]);
+                assert!((is - was).abs() < 1e-5, "{side:?} {frame}");
+            }
+            // A side that stands still leaves the moves of the other one.
+            let mut track = Track::blank("Vox");
+            (track.pan, track.pan_points) = (Some(old.0), old.1.clone());
+            track.stand_side(side, 0.4);
+            for frame in 0..10_000 {
+                let is = track.place_at(frame).unwrap();
+                let is = [is.left, is.right.unwrap()];
+                assert!((is[n] - 0.4).abs() < 1e-6);
+                assert!(
+                    (is[1 - n] - stands(&old, frame)[1 - n]).abs() < 1e-5,
+                    "{frame}"
+                );
+            }
+            track.stand_side([PanSide::Right, PanSide::Left][n], 0.1);
+            assert!(track.pan_points.is_empty());
+        }
+    }
+    Ok(())
+}
+#[test]
+fn points_that_change_nothing_go_unless_they_were_there() -> Result<()> {
+    let line = [
+        (0, -1., Some(0.), true),
+        (100, -1., Some(0.), true),
+        (200, -1., Some(0.4), false),
+        (300, 0., Some(0.6), false),
+        (400, 1., Some(0.8), false),
+        (500, 1., Some(0.8), true),
+        (600, 0.99, Some(0.8), true),
+        (700, 1., Some(-0.2), true),
+    ];
+    let path = (pan(0., Some(0.)), places(&line));
+    for side in [PanSide::Left, PanSide::Right] {
+        let all = one_side(&path, side).unwrap();
+        let thin = thinned(all.clone(), &[]);
+        for frame in 0..1_000 {
+            let off = on_side(&thin, frame) - on_side(&all, frame);
+            assert!(off.abs() < 1e-6, "{side:?} {frame}");
+        }
+        assert!(thin.len() < 7, "{side:?} {}", thin.len());
+        assert_eq!(thinned(all.clone(), &path.1), all);
+    }
+    Ok(())
+}
+#[test]
+fn a_long_pan_is_thinned_in_one_go() {
+    // One side stays and the other one has a corner everywhere.
+    let line = |at: fn(u64) -> f32| {
+        let point = |n: u64| ((n * 256, [at(n); 2]), false);
+        (0..200_000).map(point).collect::<Vec<_>>()
+    };
+    let still = thinned(line(|_| -0.8), &[]);
+    assert_eq!(still.len(), 1);
+    let ramp = line(|n| n as f32 / 200_000.);
+    let thin = thinned(ramp.clone(), &[]);
+    assert!(thin.len() < 100, "{}", thin.len());
+    for n in (0..200_000).step_by(997) {
+        let (frame, was) = (n * 256 + 100, on_side(&ramp, n * 256 + 100));
+        assert!((on_side(&thin, frame) - was).abs() < 2e-6);
+    }
+    let bent = line(|n| (n % 2) as f32 / 2.);
+    assert_eq!(thinned(bent.clone(), &[]), bent);
+    // Right next to a side is not all the way there, and the other way round.
+    let near = 1. - f32::EPSILON;
+    for (all, one) in [(1., near), (near, 1.), (-1., -near), (-near, -1.)] {
+        let brief = [all, one, all].into_iter().zip([0, 256, 512]);
+        let brief = brief.map(|(at, frame)| ((frame, [at; 2]), false));
+        let brief = brief.collect::<Vec<_>>();
+        assert_eq!(thinned(brief.clone(), &[]), brief);
+    }
+}
+#[test]
+fn a_pan_that_leaves_the_far_end_for_a_moment_is_heard_again() -> Result<()> {
+    for (end, near) in [(-1., -0.997), (1., 0.997)] {
+        let own = Pan {
+            center: 0.,
+            ..pan(end, None)
+        };
+        let old = (own, Arc::default());
+        let mut ride = PanRide::new(0, end);
+        let hand = |n: u64| if n == 50 { near } else { end };
+        (1..=100).for_each(|n| ride.note(n * 100, hand(n)));
+        let new = write_pan(&old, &old, PanSide::Left, &ride, 10)?;
+        for n in 0..=100 {
+            let is = pan_at(Some(new.0), &new.1, n * 100).unwrap();
+            let far = |p: Pan| p.spread()[0].map(|v| v > 0.);
+            let want = Pan {
+                left: hand(n),
+                ..own
+            };
+            assert_eq!(far(is), far(want), "{n}");
+        }
+        assert!(new.1.len() < 10, "{}", new.1.len());
+    }
     Ok(())
 }
 
@@ -1378,35 +1534,34 @@ fn a_pan_that_was_nowhere_is_refused_even_between_corners() -> Result<()> {
     let wide = (pan(0., Some(0.)), Arc::default());
     let ways = [
         (&mono, pan(1., None), pan(1.004, None)),
-        (&mono, pan(1., None), pan(1., Some(0.))),
-        (&mono, pan(1., None), pan(1., Some(f32::NAN))),
+        (&mono, pan(1., None), pan(f32::NAN, None)),
         (&wide, pan(0., Some(-1.)), pan(0., Some(-1.004))),
-        (&wide, pan(-1., Some(1.)), pan(0.25, None)),
+        (&wide, pan(-1., Some(1.)), pan(-1.1, Some(1.))),
     ];
     for (old, fine, wrong) in ways {
-        let mut ride = PanRide::new(0, fine);
+        let mut ride = Both::new(0, fine);
         ride.note(1, wrong);
-        assert!(write_pan(old, &ride, 10).is_err());
+        assert!(ride.write(old, 10).is_err());
         // The last one for a frame counts.
         let mut mended = ride.clone();
         mended.note(1, fine);
         mended.note(2, fine);
-        assert!(write_pan(old, &mended, 10).is_ok());
+        assert!(mended.write(old, 10).is_ok());
         ride.note(2, fine);
-        assert!(write_pan(old, &ride, 10).is_err());
+        assert!(ride.write(old, 10).is_err());
         ride.restart();
         ride.note(3, fine);
-        assert!(write_pan(old, &ride, 10).is_ok());
+        assert!(ride.write(old, 10).is_ok());
         // One it goes on from still counts.
         ride.note(4, wrong);
         ride.restart();
-        assert!(write_pan(old, &ride, 10).is_err());
+        assert!(ride.write(old, 10).is_err());
     }
     Ok(())
 }
 #[test]
 fn a_path_that_makes_no_sense_stays_as_it_is() {
-    let ride = PanRide::new(10, pan(0., None));
+    let ride = Both::new(10, pan(0., None));
     let late = places(&[(0, 0., None, false), (90, 1.2, None, false)]);
     let turned = places(&[(9, 0., None, false), (4, 0., None, false)]);
     let off = Pan {
@@ -1419,7 +1574,7 @@ fn a_path_that_makes_no_sense_stays_as_it_is() {
         (pan(0., None), turned),
         (off, Arc::default()),
     ] {
-        assert!(write_pan(&old, &ride, 10).is_err());
+        assert!(ride.write(&old, 10).is_err());
     }
 }
 #[test]
@@ -1427,7 +1582,7 @@ fn the_way_back_is_cut_off_only_beyond_the_limits() -> Result<()> {
     let own = pan(0., Some(0.));
     let rise = places(&[(0, -1., Some(1.), false), (100, 1., Some(-0.5), false)]);
     let old = (own, rise);
-    let new = write_pan(&old, &PanRide::new(0, pan(0., Some(0.9))), 200)?;
+    let new = Both::new(0, pan(0., Some(0.9))).write(&old, 200)?;
     let mut cut = 0;
     for frame in 1..=200 {
         let was = stands(&old, frame);
@@ -1459,6 +1614,44 @@ fn moves_at_the_last_frames_there_are_fail_or_fit() -> Result<()> {
     let mut far = track(1., &[(0, 1.), (1, 0.), (last - 1, 1e-18)]);
     far.write_volume(&[(0, 0.)], last - 1)?;
     assert_eq!(far.level_at(0), 0.);
+    Ok(())
+}
+/// A flat law sends a side to both speakers until it is all the way over.
+#[test]
+fn the_other_side_is_all_the_way_over_from_the_same_frame_on() -> Result<()> {
+    let tiny = 1. - f32::EPSILON / 2.;
+    let ramps = [
+        (-1., -tiny),
+        (-tiny, -1.),
+        (1., tiny),
+        (tiny, 1.),
+        (-1., 1.),
+        (-1., -0.999_99),
+    ];
+    for (from, to) in ramps {
+        let line = [(0, 0.1, Some(from), false), (48_000, 0.1, Some(to), false)];
+        let old = (pan(0., Some(0.)), places(&line));
+        for last in [1, 700, 25_600, 47_000] {
+            let mut ride = PanRide::new(0, -0.5);
+            ride.note(last / 2, 0.3);
+            ride.note(last, -0.2);
+            let new = write_pan(&old, &old, PanSide::Left, &ride, 100)?;
+            assert!(new.1.len() < 16, "{}", new.1.len());
+            let mut lanes = crate::automation::Lanes::default();
+            let mut heard = [&new, &old].map(|p| lanes.pan(&p.1, 0.).unwrap());
+            for frame in 0..48_100 {
+                let [is, was] = heard.each_mut().map(|l| l.sample().unwrap()[1]);
+                assert!(
+                    near(is, was, 1e-5),
+                    "{from} {to} {last} {frame} {is:?} {was:?}"
+                );
+                let (is, was) = (stands(&new, frame)[1], stands(&old, frame)[1]);
+                let over = |at: f32| at.abs() == 1.;
+                assert_eq!(over(is), over(was), "{from} {to} {last} {frame}");
+                assert!((is - was).abs() < 1e-6);
+            }
+        }
+    }
     Ok(())
 }
 #[test]
@@ -1515,6 +1708,73 @@ fn a_bus_that_live_inputs_play_changes_without_a_jump_after_the_end() -> Result<
         assert!(player.turn_over(&mut change(&player, -1., 1.)?));
         player.render_with(&mut block, &[&feed]);
         assert!(near(block[0], [full, 0.], 1e-5), "{:?}", block[0]);
+    }
+    Ok(())
+}
+/// Rounding must not take a side all the way over that stops right beside it.
+#[test]
+fn a_side_that_stops_beside_the_end_is_heard_as_before() -> Result<()> {
+    let end = 67_108_864;
+    let tiny = 1. - f32::EPSILON / 2.;
+    for (from, to) in [(-1., tiny), (1., -tiny), (-tiny, tiny)] {
+        let line = [(0, 0.1, Some(from), false), (end, 0.1, Some(to), false)];
+        let old = (pan(0., Some(0.)), places(&line));
+        let mut ride = PanRide::new(0, -0.5);
+        ride.note(end - 101, -0.2);
+        let new = write_pan(&old, &old, PanSide::Left, &ride, 100)?;
+        let mut lanes = crate::automation::Lanes::default();
+        let mut heard = [&new, &old].map(|p| lanes.pan(&p.1, 0.).unwrap());
+        heard.iter_mut().for_each(|l| l.seek(end - 200));
+        for frame in end - 200..end + 2 {
+            let [is, was] = heard.each_mut().map(|l| l.sample().unwrap()[1]);
+            assert!(near(is, was, 1e-5), "{from} {to} {frame} {is:?} {was:?}");
+            assert!(stands(&new, frame)[1].abs() < 1.);
+        }
+    }
+    Ok(())
+}
+/// As many short moves next to an end as could always be played.
+#[test]
+fn moves_beside_the_end_do_not_fill_up_the_mix() -> Result<()> {
+    let tiny = 1. - f32::EPSILON / 2.;
+    let inside = Some([0., 0.007_812_5]);
+    for (rest, side, other) in [
+        (-1., -tiny, None),
+        (1., tiny, None),
+        (-1., -tiny, inside),
+        (1., tiny, inside),
+    ] {
+        let point = |n: u64| PanPoint {
+            frame: n * 10,
+            left: if n.is_multiple_of(2) { rest } else { side },
+            right: other.map(|o| o[(n % 2) as usize]),
+            step: false,
+        };
+        let points = (0..=900_000).map(point).collect::<Vec<_>>();
+        crate::automation::Lanes::default().pan(&points, 0.)?;
+    }
+    Ok(())
+}
+/// One side stays at its end for long, and the other one is heard moving.
+#[test]
+fn a_side_at_rest_beside_the_end_does_not_hold_up_the_other() -> Result<()> {
+    let tiny = 1. - f32::EPSILON / 2.;
+    let end = 48_000;
+    let side = |from, to| [(0, from, Some(-1.), false), (end, to, Some(-tiny), false)];
+    for (from, to) in [(-1., 1.), (1., -1.), (-0.4, 0.7)] {
+        let both = places(&side(from, to));
+        let alone = [0, end].map(|frame| PanPoint {
+            frame,
+            left: if frame == 0 { from } else { to },
+            right: None,
+            step: false,
+        });
+        let mut lanes = crate::automation::Lanes::default();
+        let mut heard = [lanes.pan(&both, 0.)?, lanes.pan(&alone, 0.)?];
+        for frame in 0..end + 2 {
+            let [is, was] = heard.each_mut().map(|l| l.sample().unwrap()[0]);
+            assert!(near(is, was, 1e-5), "{from} {to} {frame} {is:?} {was:?}");
+        }
     }
     Ok(())
 }
