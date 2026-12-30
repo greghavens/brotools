@@ -405,10 +405,61 @@ fn echoes_that_reach_a_frozen_bus_are_written_whole() -> Result<()> {
     let (pool, reserved) = (&mut MediaPool::default(), Reserved::default());
     doc.freeze_tracks(&path, pool, &[(2, None)], &reserved, &Watch::default())?;
     doc.tracks[1].routing.output = Some("Room".into());
+    // Nothing else may lead it out, or its echoes would count there.
+    doc.tracks[1].routing.sends.clear();
     let bus = |name| options(dir.path(), name, vec![MixSource::Bus(2)]);
     let dry = bounce(&doc, &path, &bus("Dry"))?;
     doc.tracks[1].inserts = vec![Insert::new("hall")];
     let wet = bounce(&doc, &path, &bus("Wet"))?;
     assert!(wet[0].len() > dry[0].len() + 20_000);
+    Ok(())
+}
+#[test]
+fn echoes_of_a_bus_that_ends_in_a_frozen_one_are_written_whole() -> Result<()> {
+    let (dir, path, mut doc) = session()?;
+    doc.tracks.truncate(1);
+    doc.tracks[0].routing.output = Some("First".into());
+    let mut first = Track::auxiliary("First".into());
+    first.routing.output = Some("Second".into());
+    doc.tracks
+        .extend([first, Track::auxiliary("Second".into())]);
+    let (pool, reserved) = (&mut MediaPool::default(), Reserved::default());
+    doc.freeze_tracks(&path, pool, &[(2, None)], &reserved, &Watch::default())?;
+    let bus = |name| options(dir.path(), name, vec![MixSource::Bus(1)]);
+    let dry = bounce(&doc, &path, &bus("Dry"))?;
+    doc.tracks[0].inserts = vec![Insert::new("hall")];
+    let wet = bounce(&doc, &path, &bus("Wet"))?;
+    assert!(wet[0].len() > dry[0].len() + 20_000);
+    Ok(())
+}
+#[test]
+fn a_frozen_bus_beside_it_changes_no_bit_of_the_master() -> Result<()> {
+    let (dir, path, mut doc) = session()?;
+    doc.tracks[0].routing.output = Some("Room".into());
+    let mut third = doc.tracks[1].clone();
+    (third.name, third.gain) = ("Third".into(), 0.31);
+    doc.tracks.insert(1, Track::auxiliary("Room".into()));
+    doc.tracks.push(third);
+    let (pool, reserved) = (&mut MediaPool::default(), Reserved::default());
+    doc.freeze_tracks(&path, pool, &[(1, None)], &reserved, &Watch::default())?;
+    let master = options(dir.path(), "A", vec![MixSource::Master]);
+    let alone = bounce(&doc, &path, &master)?;
+    let sources = vec![MixSource::Master, MixSource::Bus(1)];
+    let both = bounce(&doc, &path, &options(dir.path(), "B", sources))?;
+    assert_eq!(both[0], alone[0]);
+    assert!(both[1].iter().any(|x| x.abs() > 0.01));
+    Ok(())
+}
+#[test]
+fn a_selection_at_the_end_of_time_is_refused() -> Result<()> {
+    let (dir, path, mut doc) = mix()?;
+    doc.tracks[0].inserts = vec![with("gate", &[("look_ahead", 1.)])];
+    let mut last = options(dir.path(), "Last", vec![MixSource::Master]);
+    last.range = Some(u64::MAX - 1..u64::MAX);
+    assert!(bounce(&doc, &path, &last).is_err());
+    let files = std::fs::read_dir(dir.path())?;
+    let names = files.map(|f| Ok(f?.file_name().into_string().unwrap()));
+    let names = names.collect::<Result<Vec<_>>>()?;
+    assert!(!names.iter().any(|n| n.starts_with("Last")), "{names:?}");
     Ok(())
 }
