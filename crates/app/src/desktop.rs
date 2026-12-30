@@ -1646,8 +1646,8 @@ impl Studio {
     fn player(&mut self, doc: &Session) -> Result<Player> {
         let doc = &*self.click.apply(doc);
         let mut player = doc.metered(&self.path, &mut self.pool)?;
-        self.riding.fresh(&*doc.heard()?);
         self.add_keys(doc, &mut player);
+        self.riding.fresh(&*doc.heard()?, player.delays());
         self.meters.clear();
         let m = player.mixer();
         for (i, t) in doc.tracks.iter().enumerate() {
