@@ -495,26 +495,15 @@ impl Session {
         }
         Ok(())
     }
-    /// Mute a track with its group. Of several takes the main one returns.
+    /// Mute a track with its group. Of several takes the chosen ones return.
     pub fn set_mute(&mut self, track: usize, on: bool) -> Result<()> {
         self.tracks.get(track).ok_or("unknown track")?;
         let own = self.sides(track);
-        takes::remember(&mut self.tracks);
-        for i in self.followers(track, Attribute::Mute) {
-            let take = self.tracks[i].take;
-            let other = take.is_some_and(|mine| {
-                let mut lanes = self.tracks.iter().filter(|t| !t.mute);
-                mine.lane != 0
-                    || lanes.any(|t| {
-                        t.take
-                            .is_some_and(|t| t.group == mine.group && t.lane != mine.lane)
-                    })
-            });
-            if on || own.contains(&i) || !other {
-                self.tracks[i].mute = on;
-            }
-        }
-        takes::remember(&mut self.tracks);
+        let shut = takes::shut(&self.tracks);
+        let all = self.followers(track, Attribute::Mute).into_iter();
+        let all = all.filter(|i| on || own.contains(i) || !shut[*i]);
+        let mutes = all.map(|i| (i, on)).collect::<Vec<_>>();
+        takes::press(&mut self.tracks, &mutes);
         Ok(())
     }
     /// Mute every track, or open them with the take that each had.
