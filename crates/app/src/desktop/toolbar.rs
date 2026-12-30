@@ -602,12 +602,14 @@ impl Studio {
                     // group, so the grip tells which ones count.
                     let bar = form == Form::Bar;
                     let ctrl = bar && ui.input(|i| i.modifiers.command);
-                    let moves = bar && self.toolbars.grip.moves();
+                    let kept = bar && self.toolbars.grip.keeps();
                     let down = press.is_pointer_button_down_on();
-                    let held = down && !moves && !ctrl;
+                    // It goes on for as long as the button is down, wherever
+                    // the pointer is.
+                    let since = tools::held_on(&press).filter(|_| open && press.enabled());
+                    let held = since.is_some() && !kept && !ctrl;
                     let clicked = press.clicked();
                     let (presses, long, spent) = ui.input(|i| {
-                        let since = i.pointer.press_start_time().unwrap_or(i.time);
                         let spent = f64::from(i.stable_dt.min(0.1));
                         // Every press counts, also several within one frame.
                         let presses = i.events.iter().filter(|e| {
@@ -623,7 +625,7 @@ impl Studio {
                         } else {
                             presses.count()
                         };
-                        (presses, held && i.time - since > 0.4, spent)
+                        (presses, held && since > Some(0.4), spent)
                     });
                     if bar {
                         winds.push((place, forward));
