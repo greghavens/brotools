@@ -2590,8 +2590,11 @@ fn a_device_opens_again_only_for_channels_it_was_not_asked_for() -> Result<()> {
     assert_eq!(count, 2);
     assert!(told.contains("Cans is not heard") && told.contains("no output 3–4"));
     assert!(!told.contains("Desk"));
-    // Asked for already, or fewer.
-    assert_eq!(opened(&[("Phones", 2)])?.0, 2);
+    // Asked for already, or fewer. Another name is still told, but only once.
+    let (count, told) = opened(&[("Phones", 2)])?;
+    assert_eq!(count, 2);
+    assert!(told.contains("Phones is not heard") && !told.contains("Cans"));
+    assert_eq!(opened(&[("Phones", 2)])?, (2, String::new()));
     assert_eq!(opened(&[])?.0, 2);
     assert_eq!(opened(&[("Cans", 4)])?.0, 3);
     Ok(())
