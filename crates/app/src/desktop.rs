@@ -2522,6 +2522,9 @@ impl Studio {
         let snap = |sample| self.score.snap(sample, sample_rate, grid);
         let pointer_frame = |at| snap(frame(at));
         let mut action = None;
+        if let Some(detective) = &mut self.editing.detective {
+            detective.missed(ui.ctx());
+        }
         // The toolkit ends a drag on Escape as if the button had been let go.
         if tools::escaped(ui.ctx()) {
             if let Some(detective) = &mut self.editing.detective {
