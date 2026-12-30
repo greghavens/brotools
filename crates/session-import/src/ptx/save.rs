@@ -344,8 +344,6 @@ pub(super) fn rewrite(
     let changes = Changes::between(lanes, before, &tracks, locked);
     let units = changes.units();
     let mut new = changes.recordings(&units, before);
-    // The same for every attempt.
-    let taken = clips::Taken::of(&doc.clips);
     let attempt = |units: &[Unit], new: &BTreeMap<PathBuf, New>| -> Result<Round> {
         let mut trial = tree.clone();
         let room = trial.room().unwrap_or(0);
@@ -357,7 +355,7 @@ pub(super) fn rewrite(
         };
         let doc = longer.as_ref().unwrap_or(doc);
         let from = (lanes, before);
-        let files_of = (&added, (&shelf.held, &taken));
+        let files_of = (&added, &shelf.held);
         let mut written = clips::relay(&mut trial, doc, from, clock, &changes, units, files_of)?;
         written.short |= files.iter().any(|f| f.1 == recordings::LARGE);
         Ok(Round {
@@ -369,7 +367,13 @@ pub(super) fn rewrite(
     // A recording has no place in the list if its track cannot be written. Only
     // the last round counts, as one that goes can make way for another of the
     // same name.
+    let mut left = ATTEMPTS;
     let last = loop {
+        left -= 1;
+        if left == 0 {
+            // Tracks with new recordings stay as they are then.
+            new.clear();
+        }
         let round = attempt(&units, &new)?;
         if round.written.short {
             break fit(units, |units| {
@@ -417,15 +421,22 @@ struct Round {
     files: recordings::Refused,
     written: Written,
 }
+/// Every attempt goes through the whole session, so there is a limit for sessions
+/// in which most tracks have to be tried one by one.
+const ATTEMPTS: usize = 64;
 /// Takes in tracks as long as there is room. A group of them comes in if all of
 /// it is written next to those that are in already, and is split otherwise. So
-/// only tracks stay out that cannot be written next to those.
+/// only tracks stay out that cannot be written next to those, or that are not
+/// reached within the limit. The comparison afterwards names them all.
 fn fit(units: Vec<Unit>, attempt: impl Fn(&[Unit]) -> Result<Round>) -> Result<Round> {
     let mut taken = Vec::new();
     let mut best = attempt(&taken)?;
     let mut files = Vec::new();
     let mut groups = vec![units];
-    while let Some(mut group) = groups.pop() {
+    for _ in 1..ATTEMPTS {
+        let Some(mut group) = groups.pop() else {
+            break;
+        };
         let all = [&taken[..], &group].concat();
         let round = attempt(&all)?;
         if all.iter().all(|unit| round.written.units.contains(unit)) {
