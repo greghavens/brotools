@@ -450,6 +450,8 @@ fn a_clip_is_named_after_the_one_it_shows_most_of() {
         (4_500, 8_400, "c2-01"),
         (500, 300, "c0-01"),
         (500, 39_500, "c1-01"),
+        // One that shows nothing of it lies between the closest and the longest.
+        (21_000, 3_000, "c1-01"),
     ] {
         let mut song = song(&[], [&one, &[]], &[0; 2]);
         let mut new = song.track("One").clips[0].clone();
@@ -457,5 +459,59 @@ fn a_clip_is_named_after_the_one_it_shows_most_of() {
         song.track("One").clips.push(new);
         let doc = Document::decode(&song.kept()).unwrap();
         assert_eq!(doc.clips.last().unwrap().name, want);
+    }
+}
+
+#[test]
+fn a_clip_that_only_sounds_the_same_without_its_gain_is_named() {
+    // A part of the clip on One goes over the one on Two that shows just that.
+    let (long, part) = ((1_000, 9_000), (3_000, 5_000));
+    for gains in [[NONE, 0], [0, NONE], [NONE, NONE]] {
+        let (one, two) = ([(0, long, gains[0])], [(2_000, part, gains[1])]);
+        let mut song = song(&[level(1_000, 3.)], [&one, &two], &[0; 2]);
+        let mut part = song.track("One").clips[0].clone();
+        // What a cut leaves of a fade in lies ahead of the part.
+        part.fades = Some(whole(&part, 100, 0));
+        (part.start, part.offset, part.frames) = (2_000, 3_000, 5_000);
+        song.track("Two").clips = vec![part];
+        let (saved, lost) = song.save();
+        let clear = gains == [NONE; 2];
+        assert_eq!(
+            lost,
+            if clear { &[][..] } else { &["Two: clips"] },
+            "{gains:?}"
+        );
+        assert_eq!(named(&saved, 1), [gains[1]]);
+        // The name does not go away with another edit that is written.
+        take(&song.file("Vox_01.wav"), MONO, 48_000, 9_000);
+        let new = piece("Vox_01.wav", 0x20_0000, 0, 9_000);
+        song.track("One").clips.push(new);
+        let (saved, lost) = song.save();
+        assert_eq!(
+            lost,
+            if clear { &[][..] } else { &["Two: clips"] },
+            "{gains:?}"
+        );
+        assert!(saved != song.raw);
+    }
+}
+
+#[test]
+fn of_clips_that_show_as_much_the_closest_is_cut() {
+    // A stretched one far away shows more, though not more of what is left.
+    let cases = [((0, 20_000), 900_000), ((1_500, 20_000), 900_000)];
+    for (far, at) in cases {
+        let mut all = all(&[], [&[], &[]], &[0; 2]);
+        all[1] = list(0x2637, &[]);
+        let near = (1_000, 10_000);
+        all[2] = list(0x262a, &[bent(far), row("near", near, NONE, &[0; 2])]);
+        let events = [At(1, 0, PLAIN), At(0, at, PLAIN)];
+        let place = playlist(0x1052, 0x1050, "", &events);
+        all[4] = list(0x1054, &[place, playlist(0x1052, 0x1050, "", &[])]);
+        let mut song = Song::new(&all);
+        let clip = &mut song.track("One").clips[0];
+        (clip.start, clip.offset, clip.frames) = (500, 1_500, 9_000);
+        let doc = Document::decode(&song.kept()).unwrap();
+        assert_eq!(doc.clips.last().unwrap().name, "near-01");
     }
 }
