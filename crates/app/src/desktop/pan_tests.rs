@@ -675,3 +675,126 @@ fn a_desk_that_repeats_a_wide_pan_holds_nothing() -> Result<()> {
     assert!(sides.iter().all(|&s| room.studio.riding.is_held(0, s)));
     Ok(())
 }
+#[test]
+fn a_group_let_go_early_is_one_step_with_what_write_mode_adds() -> Result<()> {
+    for plays in [true, false] {
+        let mut room = room()?;
+        band(&mut room, |doc| {
+            doc.tracks[0].props.automation.mode = AutomationMode::Write;
+            doc.tracks[0].pan_points = path(&[(0, 0.), (40_000, 0.1)]);
+        })?;
+        let before = doc(&room).clone();
+        room.play()?;
+        lean(&mut room, 2, 0.5);
+        release(&mut room);
+        room.studio.rest_mix();
+        if plays {
+            room.step(20);
+        }
+        room.studio.run(Action::Stop)?;
+        room.studio.commit_pending_mix();
+        assert!((doc(&room).tracks[2].balance - 0.5).abs() < 1e-6);
+        let same = doc(&room).tracks[0].pan_points == before.tracks[0].pan_points;
+        assert_eq!(same, !plays);
+        room.studio.run(Action::Undo(false))?;
+        assert_eq!(doc(&room), &before, "{plays}");
+    }
+    Ok(())
+}
+#[test]
+fn a_stop_in_the_second_drag_of_a_group_keeps_the_pass_one_step() -> Result<()> {
+    let mut room = room()?;
+    band(&mut room, |doc| {
+        doc.tracks[0].props.automation.mode = LATCH;
+        doc.tracks[0].pan_points = path(&[(0, 0.), (40_000, 0.1)]);
+    })?;
+    let before = doc(&room).clone();
+    room.play()?;
+    room.step(10);
+    lean(&mut room, 2, 0.3);
+    room.step(10);
+    release(&mut room);
+    room.studio.rest_mix();
+    room.step(10);
+    lean(&mut room, 2, 0.6);
+    room.step(10);
+    room.studio.run(Action::Stop)?;
+    release(&mut room);
+    room.studio.rest_mix();
+    room.studio.commit_pending_mix();
+    let after = doc(&room).clone();
+    assert!((after.tracks[2].balance - 0.6).abs() < 1e-6);
+    room.studio.run(Action::Undo(false))?;
+    assert_eq!(doc(&room), &before);
+    room.studio.run(Action::Undo(true))?;
+    assert_eq!(doc(&room), &after);
+    Ok(())
+}
+#[test]
+fn a_mute_in_a_pass_is_a_step_of_its_own() -> Result<()> {
+    let mut room = room()?;
+    mode(&mut room, 0, LATCH);
+    let before = doc(&room).clone();
+    room.play()?;
+    room.step(10);
+    turn(&mut room, 0, 0.5);
+    room.step(10);
+    let mut next = doc(&room).tracks[1].clone();
+    next.mute = true;
+    room.studio.answer(1, tracks::Ask::Mix(Box::new(next)));
+    // The hand is still on the pan, so the mixer does not rest yet.
+    turn(&mut room, 0, -0.5);
+    room.step(10);
+    release(&mut room);
+    room.studio.rest_mix();
+    room.studio.run(Action::Stop)?;
+    room.studio.commit_pending_mix();
+    let after = doc(&room).clone();
+    assert!(after.tracks[1].mute);
+    // Whatever was written before and after the mute, it comes off alone.
+    while doc(&room).tracks[1].mute {
+        room.studio.run(Action::Undo(false))?;
+    }
+    let written = doc(&room).tracks[0].pan_points.clone();
+    assert!(!written.is_empty());
+    for at in [0.5, -0.5] {
+        assert!(written.iter().any(|p| p.left == at), "{at}");
+    }
+    let steps = room.studio.history.done();
+    room.studio.run(Action::Undo(false))?;
+    assert_eq!(room.studio.history.done(), steps - 1);
+    assert_eq!(doc(&room), &before);
+    Ok(())
+}
+#[test]
+fn a_desk_that_only_repeats_does_not_keep_what_the_mouse_held() -> Result<()> {
+    use brotools_surface::Event;
+    let mut room = room()?;
+    mode(&mut room, 0, TOUCH);
+    room.play()?;
+    room.step(10);
+    turn(&mut room, 0, 0.5);
+    room.step(5);
+    let track = room.studio.surfaces.ids[0];
+    let repeat = Event::PanTo { track, at: 0.5 };
+    room.studio.heed(0, repeat, true);
+    assert!(room.studio.riding.is_held(0, What::Pan(PanSide::Left)));
+    release(&mut room);
+    room.step(1);
+    room.studio.heed(0, repeat, true);
+    assert!(!room.studio.riding.is_held(0, What::Pan(PanSide::Left)));
+    Ok(())
+}
+#[test]
+fn a_desk_gets_all_the_way_to_a_side_from_right_beside_it() -> Result<()> {
+    use brotools_surface::Event;
+    for end in [-1f32, 1.] {
+        let mut room = room()?;
+        let track = room.studio.surfaces.ids[0];
+        for at in [end * 0.999_999_5, end] {
+            room.studio.heed(0, Event::PanTo { track, at }, true);
+            assert_eq!(doc(&room).tracks[0].pan.unwrap().left, at);
+        }
+    }
+    Ok(())
+}
