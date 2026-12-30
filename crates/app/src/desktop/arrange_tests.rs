@@ -11,6 +11,12 @@ struct Bar {
     wide: f32,
 }
 type Words = Vec<(String, Pos2)>;
+impl Grip {
+    /// Whether a group is being moved.
+    fn moves(&self) -> bool {
+        self.hold.is_some_and(|h| h.moves)
+    }
+}
 impl Bar {
     fn new(wide: f32) -> Self {
         let mut studio = Studio::default();
