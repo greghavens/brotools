@@ -20,10 +20,6 @@ pub(super) fn shown(doc: &Session, i: usize) -> Cow<'_, Track> {
     }
     Cow::Owned(track)
 }
-/// The pan moves by itself. While automation is off it rests, and can be set.
-pub(super) fn follows_pan(track: &Track) -> bool {
-    !track.is_automation_off() && !track.pan_points.is_empty()
-}
 /// The strips as they play: under their VCA masters, folders and solos.
 pub(super) fn levels(doc: &Session, solo: &solo::Solo) -> Result<Vec<Track>> {
     let mut heard = doc.heard()?.into_owned().tracks;
