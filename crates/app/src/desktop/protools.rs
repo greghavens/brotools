@@ -12,11 +12,11 @@ const SHARE: &str = "two different values, not repaired. An earlier edit can hav
     original after Save As";
 
 const MARKERS: &str = "Markers: they have entries for more tracks than the file has, and were not \
-    repaired. A copy from before the first deleted track can have the right ones: \
+    repaired. If tracks were deleted, a copy from before that can have the right ones: \
     a brotools-backup-….ptx next to the file, or the original after Save As";
 
-const PATHS: &str = "Paths: some belong to a track that is not in the file, and were not repaired. \
-    A copy from before that track was deleted can still have it: \
+const PATHS: &str = "Paths: some name a track that is not in the file, and were not repaired. \
+    If that track was deleted, a copy from before that can still have it: \
     a brotools-backup-….ptx next to the file, or the original after Save As";
 
 /// What to do with track numbers that look wrong.
@@ -347,7 +347,7 @@ impl Studio {
                 format!("Not saved yet · Track numbers in {file} are wrong")
             }
             0 if asked.out.stale.markers || asked.out.stale.paths => {
-                format!("Not saved yet · {file} has entries of deleted tracks")
+                format!("Not saved yet · {file} has entries for tracks it does not have")
             }
             0 => format!("Not saved yet · Volumes in {file} have two different values"),
             1 => format!("Not saved yet · 1 thing cannot go into {file}"),
@@ -573,7 +573,7 @@ impl Studio {
             ui.heading(match missing {
                 true => "Not everything can be saved",
                 false if numbers => "The file has wrong track numbers",
-                false if stale => "The file has entries of deleted tracks",
+                false if stale => "The file has entries for tracks it does not have",
                 false => "Some volumes have two different values",
             });
             for wrong in &wrong {
@@ -1360,8 +1360,15 @@ mod tests {
             studio.run(Action::Save(false))?;
             assert!(studio.unwritten.is_some() && !asked(studio));
             assert!(std::fs::read(&song.path)? == before);
-            assert!(studio.status.contains("has entries of deleted tracks"));
+            assert!(
+                studio
+                    .status
+                    .contains("has entries for tracks it does not have")
+            );
             let shown = shown(studio);
+            // Whether a track was deleted is not known.
+            let heading = "The file has entries for tracks it does not have";
+            assert!(shown.iter().any(|s| s == heading), "{shown:?}");
             for text in [MARKERS, PATHS] {
                 assert!(shown.contains(&format!("{text}.")), "{shown:?}");
             }
