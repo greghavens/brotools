@@ -326,6 +326,11 @@ pub(super) fn drag_events(ctx: &egui::Context) -> Vec<egui::Event> {
         None => ctx.input(|i| i.events.clone()),
     }
 }
+/// The mouse drags nothing any more. Any button drags, and the toolkit ends that
+/// when any is let go, even if others stay down.
+pub(super) fn let_go(ctx: &egui::Context) -> bool {
+    ctx.input(|i| !i.pointer.any_down() || i.pointer.any_released())
+}
 /// Whether Escape gives up what the mouse holds. Drags ask this and not for
 /// the key, which an open menu takes.
 pub(super) fn escaped(ctx: &egui::Context) -> bool {
@@ -1019,6 +1024,58 @@ pub(super) mod tests {
             window.frame(vec![]);
         }
         assert_eq!(window.studio.history.done(), steps + 1);
+        Ok(())
+    }
+    #[test]
+    fn a_drag_is_over_though_another_button_stays_down() -> Result<()> {
+        use egui::PointerButton::{Middle, Primary};
+        let mut window = Window::new()?;
+        window.studio.rewire(mix::Wire::Bus(0))?;
+        let own = brotools_engine::Pan {
+            left: 0.,
+            right: None,
+            center: 0.,
+        };
+        window.studio.doc.as_mut().unwrap().tracks[0].routing.sends[0].pan = Some(own);
+        window.frame(vec![]);
+        let steps = window.studio.history.done();
+        let pan = |w: &Window| {
+            let send = &w.studio.doc.as_ref().unwrap().tracks[0].routing.sends[0];
+            send.pan.unwrap().left
+        };
+        let cell = pos2(142. + 75. + 30., tracks::Show::default().rulers() + 10.);
+        window.hit(cell, Primary);
+        let from = window.word("C").unwrap() + vec2(3., 6.);
+        let press = |pos, button, pressed| {
+            vec![egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Default::default(),
+            }]
+        };
+        let to = from + vec2(30., 0.);
+        let mut places = vec![];
+        for step in 1..=2 {
+            window.frame(vec![egui::Event::PointerMoved(from)]);
+            window.frame(press(from, Primary, true));
+            for n in [10., 20., 30.] {
+                window.frame(vec![egui::Event::PointerMoved(from + vec2(n, 0.))]);
+            }
+            if step == 1 {
+                window.frame(press(to, Middle, true));
+            }
+            window.frame(press(to, Primary, false));
+            window.frame(vec![]);
+            assert_eq!(window.studio.history.done(), steps + step);
+            places.push(pan(&window));
+        }
+        assert!(
+            0.05 < places[0] && places[0] + 0.05 < places[1],
+            "{places:?}"
+        );
+        window.studio.run(Action::Undo(false))?;
+        assert_eq!(pan(&window), places[0]);
         Ok(())
     }
     #[test]
