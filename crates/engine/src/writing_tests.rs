@@ -2186,3 +2186,14 @@ fn copies_without_their_sends_have_no_offsets_of_them() -> Result<()> {
     assert_eq!(new.props.over, [(Volume, 2.)]);
     Ok(())
 }
+#[test]
+fn a_send_goes_from_a_track_with_more_than_controls_reach() {
+    use crate::Control::*;
+    let (_dir, _path, mut doc) = steady(1);
+    let track = &mut doc.tracks[0];
+    track.routing.sends = vec![crate::Send::default(); 258];
+    track.props.over = vec![(SendLevel(255), 3.), (SendLeft(0), 1.4), (SendLeft(1), 1.2)];
+    track.remove_send(0);
+    assert_eq!(track.routing.sends.len(), 257);
+    assert_eq!(track.props.over, [(SendLevel(254), 3.), (SendLeft(0), 1.2)]);
+}
