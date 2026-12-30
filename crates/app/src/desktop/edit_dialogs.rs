@@ -24,6 +24,11 @@ pub(super) enum Dialog {
     Beat(beats::Ask),
     /// The number of a bar and its new one.
     Number(i64, i64),
+    /// The bar and beat of a line of Beat Detective.
+    Trigger {
+        at: u64,
+        place: String,
+    },
 }
 impl Dialog {
     fn title(&self) -> &'static str {
@@ -38,6 +43,7 @@ impl Dialog {
             Self::Grid(_) | Self::Transients(_) => "Pre-Separate Amount",
             Self::Beat(_) => "Bar|Beat Markers",
             Self::Number(..) => "Renumber Bars",
+            Self::Trigger { .. } => "Identify Trigger",
         }
     }
 }
@@ -321,6 +327,19 @@ impl Studio {
                     done |= press(ui, at(ui, 59., 12., 17., 78.), "Cancel", false);
                     ok |= press(ui, at(ui, 59., 97., 17., 78.), "OK", true);
                 }),
+                Dialog::Trigger { place, .. } => sized(ui, 88., 210., |ui| {
+                    label(
+                        ui,
+                        at(ui, 17., 16., 18., 60.),
+                        Align2::LEFT_CENTER,
+                        "Location:",
+                    );
+                    let edit = egui::TextEdit::singleline(place);
+                    let edit = ui.put(at(ui, 17., 82., 18., 112.), edit);
+                    first(ui, &edit);
+                    done |= press(ui, at(ui, 58., 32., 17., 78.), "Cancel", false);
+                    ok |= press(ui, at(ui, 58., 116., 17., 78.), "OK", true);
+                }),
                 Dialog::Number(from, to) => sized(ui, 114., 188., |ui| {
                     let rows = [("Renumber bar:", from), ("To bar:", to)];
                     for (n, (name, value)) in rows.into_iter().enumerate() {
@@ -453,6 +472,7 @@ impl Studio {
             Dialog::Locked(edit) => return self.allow(*edit),
             Dialog::Beat(ask) => return self.identify(ask),
             Dialog::Number(from, to) => Command::Renumber(from, to),
+            Dialog::Trigger { at, place } => return self.set_trigger(at, place),
             Dialog::Repeat(times) => Command::Repeat(times),
             Dialog::Grid(ms) => Command::SeparateOnGrid(ms),
             Dialog::Transients(ms) => return self.separate_at_transients(ms),
