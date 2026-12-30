@@ -3,8 +3,9 @@
 use super::*;
 use midi::Score;
 use performance::{Dice, Notes};
+use phrases::Sheet;
 use song::{Meter, meters};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Shape {
@@ -190,13 +191,29 @@ fn toward(from: u64, to: u64, strength: u8) -> u64 {
 impl Session {
     /// Move notes to the lines of a grid. Returns where they are now.
     pub fn quantize_notes(&mut self, notes: &Notes, to: &Quantize, seed: u64) -> Result<Notes> {
+        Ok(self.quantize_counted(notes, to, seed)?.0)
+    }
+    /// Also tells how many notes stay as they were, although a line is near
+    /// enough: another note of the key is in the way, or nothing would be left
+    /// to hear.
+    pub(super) fn quantize_counted(
+        &mut self,
+        notes: &Notes,
+        to: &Quantize,
+        seed: u64,
+    ) -> Result<(Notes, usize)> {
         to.check()?;
         if !to.starts && !to.ends {
             return Err("choose note on or note off to quantize".into());
         }
         let ruler = Ruler::new(self, &to.lines);
         let mut dice = Dice(seed);
-        self.perform_on(notes, |_, _, sheet, all| {
+        let score = Score::compile(self)?;
+        let heard = |(start, stop): (u64, u64)| -> Result<bool> {
+            Ok(score.frame_at_tick(start)? < score.frame_at_tick(stop)?)
+        };
+        let mut stay = 0;
+        let now = self.perform_on(notes, |_, _, sheet, all| {
             // The line, the place on the way to it and where chance puts that.
             let mut moved = |tick: u64| {
                 let line = ruler.aim_tick(tick, to)?;
@@ -208,6 +225,7 @@ impl Session {
             let old = old.collect::<Vec<_>>();
             // Notes whose ends can give way to others.
             let mut free = BTreeSet::new();
+            let mut held = BTreeSet::new();
             for &n in all {
                 let note = &mut sheet.notes[n];
                 let long = note.stop - note.start;
@@ -237,7 +255,11 @@ impl Session {
                     // An end that is not meant to move does not make way.
                     (Some((_, _, start)), None) if start < note.stop => ((start, note.stop), false),
                     (None, Some((_, _, stop))) if stop > note.start => ((note.start, stop), true),
-                    _ => ((note.start, note.stop), false),
+                    (None, None) => ((note.start, note.stop), false),
+                    _ => {
+                        held.insert(n);
+                        ((note.start, note.stop), false)
+                    }
                 };
                 (note.start, note.stop) = new;
                 if gives {
@@ -256,34 +278,52 @@ impl Session {
                 let mut next: Option<((u8, u8), u64, usize)> = None;
                 let mut stops = vec![];
                 let mut back = BTreeSet::new();
+                // One of the two keeps its place.
+                let moved = |sheet: &Sheet, n: usize, other: usize| {
+                    let is = |n: &usize| {
+                        let note = &sheet.notes[*n];
+                        (note.start, note.stop) != old[*n]
+                    };
+                    [n, other].into_iter().find(is)
+                };
                 for &n in order.iter().rev() {
                     let note = &sheet.notes[n];
                     let behind = next.filter(|x| x.0 == note.key && x.1 < note.stop);
                     match behind {
-                        Some((_, stop, _)) if free.contains(&n) => stops.push((n, stop)),
-                        // One of the two keeps its place for this end to stay.
-                        Some((_, _, other)) => {
-                            let moved = |n: &usize| {
-                                let note = &sheet.notes[*n];
-                                (note.start, note.stop) != old[*n]
-                            };
-                            back.extend([n, other].into_iter().find(moved));
-                        }
+                        Some((_, stop, other)) if free.contains(&n) => stops.push((n, stop, other)),
+                        // This end stays.
+                        Some((_, _, other)) => back.extend(moved(sheet, n, other)),
                         None => next = Some((note.key, note.stop, n)),
                     }
                 }
                 if back.is_empty() {
-                    for (n, stop) in stops {
+                    // Whose end is another one now, and whose it is.
+                    let short = stops.iter().map(|&(n, stop, other)| (n, (stop, other)));
+                    let short = short.collect::<BTreeMap<_, _>>();
+                    for &n in all {
+                        let note = &sheet.notes[n];
+                        let (stop, other) = *short.get(&n).unwrap_or(&(note.stop, n));
+                        let new = (note.start, stop);
+                        if new != old[n] && !heard(new)? && heard(old[n])? {
+                            back.extend(moved(sheet, n, other));
+                        }
+                    }
+                }
+                if back.is_empty() {
+                    for (n, stop, _) in stops {
                         sheet.notes[n].stop = stop;
                     }
+                    stay += held.len();
                     return Ok(());
                 }
+                held.extend(&back);
                 for n in back {
                     (sheet.notes[n].start, sheet.notes[n].stop) = old[n];
                     free.remove(&n);
                 }
             }
-        })
+        })?;
+        Ok((now, stay))
     }
     /// How far each clip goes to the lines of a grid, by its sync point if it
     /// has one.
