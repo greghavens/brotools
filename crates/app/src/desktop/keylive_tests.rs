@@ -583,3 +583,51 @@ fn a_note_is_heard_as_played_and_written_on_the_grid() -> Result<()> {
     assert!(start.abs_diff(played) > 2 * TICK, "{played}");
     Ok(())
 }
+#[test]
+fn a_take_that_stops_lets_go_of_the_keys_before_its_files_are_written() -> Result<()> {
+    type End = fn(&mut Room) -> Result<()>;
+    let ends: [(&str, End); 5] = [
+        ("stop", |r| r.0.studio.run(Action::Stop)),
+        ("space", |r| r.0.studio.run(Action::Play)),
+        ("cancel", |r| r.0.studio.run(Action::Cancel)),
+        ("record", |r| r.0.studio.press_live()),
+        ("by itself", |r| {
+            while r.0.studio.tape.live.as_ref().unwrap().stopping.is_none() {
+                r.step(1);
+            }
+            Ok(())
+        }),
+    ];
+    for (name, end) in ends {
+        for audio in [false, true] {
+            let mut room = Room::new()?;
+            if audio {
+                room.0.arm(&[1]);
+            }
+            if name == "by itself" {
+                room.0.studio.span = Some(tools::Span::over(1..=1, &(0..20_000)));
+            }
+            room.0.record()?;
+            room.step(30);
+            room.touch([0xb0, 64, 127]);
+            room.touch([0x90, 60, 90]);
+            room.touch([0x80, 60, 0]);
+            room.step(8);
+            assert!(room.0.turn() > 0., "{name} {audio}");
+            end(&mut room).map_err(|e| format!("{name}: {e}"))?;
+            // The window does nothing more, as if a disk had stalled.
+            (0..200).for_each(|_| _ = room.0.turn());
+            assert_eq!(room.0.turn(), 0., "{name} {audio}");
+            assert!(room.0.studio.tape.live.is_some());
+            // A key struck by now has nothing to do with the take.
+            room.touch([0x90, 62, 90]);
+            room.land();
+            room.step(8);
+            assert!(room.0.turn() > 0., "{name} {audio}");
+            room.touch([0x80, 62, 0]);
+            room.step(200);
+            assert_eq!(room.0.turn(), 0., "{name} {audio}");
+        }
+    }
+    Ok(())
+}
