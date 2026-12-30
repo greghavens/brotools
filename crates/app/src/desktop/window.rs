@@ -68,13 +68,22 @@ pub(super) fn tape_key(i: &mut egui::InputState) -> Option<Action> {
     }
 }
 impl Studio {
-    /// Does what a key in a window of its own asks for. `free` is false while a
-    /// dialog or a recording holds the session. Returns whether the key stops a
-    /// recording then.
+    /// Does what a key asks for. `free` is false while a dialog or a recording
+    /// holds the session. Returns whether the key stops a recording then.
     pub(super) fn window_key(&mut self, key: Action, free: bool) -> bool {
+        let live = self.tape.live.is_some();
+        let records = match key {
+            Action::Record | Action::Wait => true,
+            Action::Play => self.tape.ready,
+            _ => false,
+        };
+        // Not every dialog holds the session, and one can have opened just now.
+        if free && !live && records && self.blocked() {
+            self.status = "Error · close the dialog that is open first".into();
+            return false;
+        }
         // Cancel works even while a dialog holds the session.
-        let live = matches!(key, Action::Record) && self.tape.live.is_some();
-        if free || live || matches!(key, Action::Cancel) {
+        if free || live && matches!(key, Action::Record) || matches!(key, Action::Cancel) {
             self.action(key);
             return false;
         }
