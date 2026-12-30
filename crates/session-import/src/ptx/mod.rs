@@ -1099,9 +1099,9 @@ pub(super) fn save(
         most,
         held: gain::held(&doc, &before.lanes, &before.session),
         known: Default::default(),
+        limited: Default::default(),
     };
-    // The last value tells whether a limit that all tracks share kept clips out.
-    type Written = (Vec<u8>, Session, Vec<save::Lost>, Option<save::Stuck>, bool);
+    type Written = (Vec<u8>, Session, Vec<save::Lost>, Option<save::Stuck>);
     // What the user did to clips that can have a gain shows only before anything
     // is taken apart, rounded or left out.
     let (doubtful, locked) = gain::touched(
@@ -1118,7 +1118,7 @@ pub(super) fn save(
             true => (&locked, &doubtful[..]),
             false => (&none, &[][..]),
         };
-        let (bytes, mut refused, stuck, limited) = save::rewrite(
+        let (bytes, mut refused, stuck) = save::rewrite(
             base,
             &doc,
             &clock,
@@ -1131,9 +1131,9 @@ pub(super) fn save(
         let mut reopened = again(&bytes)?;
         unnamed(&mut refused, &reopened);
         save::settle(&mut reopened, now, &before.session, &refused);
-        Ok((bytes, reopened, refused, stuck, limited))
+        Ok((bytes, reopened, refused, stuck))
     };
-    let (mut bytes, mut parted, mut refused, mut why, _) = write(now, &Order::of(now), true)?;
+    let (mut bytes, mut parted, mut refused, mut why) = write(now, &Order::of(now), true)?;
     let mut lost = save::with_refused(save::unwritten(now, &parted, &before.session), &refused);
     let mut undone = vec![];
     let held;
@@ -1157,8 +1157,8 @@ pub(super) fn save(
         };
         why = why.or(round.as_ref().and_then(|r| r.3));
         let round = round.filter(|r| r.3.is_none());
-        let (again, stuck, limited);
-        (bytes, parted, again, stuck, limited) = match round {
+        let (again, stuck);
+        (bytes, parted, again, stuck) = match round {
             Some(round) => round,
             None => write(&held, &Order::of(last), false)?,
         };
@@ -1176,14 +1176,14 @@ pub(super) fn save(
             lost.push(order);
         }
         // All tracks share some limits, so a new edit can take the place of a saved
-        // one. The file is left alone then.
-        let back = save::set_back(now, &lost, &undone);
-        if limited && !back.is_empty() {
+        // one, in any attempt. Then the file is left alone if it has any.
+        let saved = save::recut(now, last, &before.session);
+        if shelf.limited.get() && !saved.is_empty() {
             return Err(format!(
-                "nothing was saved. The new clip edits need more than one save can hold, and \
-                 clip edits that are in the file would be lost on: {}. Undo some of the new \
-                 ones and save again",
-                back.join(", ")
+                "nothing was saved. The new edits need more than one save can hold, and clip \
+                 edits that are in the file could be lost on: {}. Undo some of the new ones \
+                 and save again",
+                saved.join(", ")
             )
             .into());
         }
