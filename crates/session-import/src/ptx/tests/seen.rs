@@ -76,6 +76,23 @@ fn a_track_that_owns_paths_stays() {
         original.rewrite(&now).unwrap().missing,
         Vec::<String>::new()
     );
+    // Anywhere else, alone or next to one in the right place, it is unknown.
+    let own = paths(&room, |_| ());
+    let owner = own[9 + 9 + 7..].to_vec();
+    let path = |body: &[u8]| block(0x1021, 1, &[&[0; 7][..], body].concat());
+    let deep = path(&block(0x1021, 1, &owner));
+    let table = |rows: &[Vec<u8>]| block(0x1022, 1, &rows.concat());
+    let misplaced = [
+        table(std::slice::from_ref(&owner)),
+        table(std::slice::from_ref(&deep)),
+        table(&[path(&owner), owner.clone()]),
+        table(&[path(&owner), deep]),
+        owner.clone(),
+        block(0x2597, 1, &owner),
+    ];
+    for (n, odd) in misplaced.into_iter().enumerate() {
+        tried(&with(odd), Some(UNKNOWN_PATHS), &format!("place {n}"));
+    }
     let odd: [fn(&mut Vec<u8>); 4] = [
         |b| b[0] = 1,
         |b| b[4] = 0x2b,
@@ -163,6 +180,8 @@ fn a_layout_for_a_control_surface_keeps_the_tracks() {
         list(2, &[full(23), full(23)].concat()),
         list(1, &[full(23), vec![0]].concat()),
         list(1, &block(0x2303, 1, &[0; 23])),
+        list(1, &[&[3, 0, 0, 0][..], &full(23)].concat()),
+        list(1, &[&[0][..], &full(23)].concat()),
     ];
     for (n, odd) in odd.into_iter().enumerate() {
         tried(&with(odd), Some(OTHER), &n.to_string());
