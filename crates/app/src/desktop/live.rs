@@ -150,6 +150,8 @@ pub(super) struct Live {
     stopping: Option<Instant>,
     /// Nothing of the take is wanted.
     cancelled: bool,
+    /// The user has said so.
+    called_off: bool,
     /// The cursor goes to the start of the session afterwards.
     pub home: bool,
     /// Whether the Record button is down, in a pass for punches.
@@ -268,7 +270,7 @@ impl Live {
     /// Stops and gives up the audio. Too late once the files are finished.
     pub fn cancel(&mut self) {
         if self.take.is_some() {
-            self.cancelled = true;
+            (self.cancelled, self.called_off) = (true, true);
             self.stop();
         }
     }
@@ -1001,6 +1003,7 @@ impl Studio {
             end: self.end,
             stopping: None,
             cancelled: false,
+            called_off: false,
             home: false,
             button: quick.then_some(at_once),
             by_track: self.tape.mode == Mode::Track,
@@ -1215,7 +1218,6 @@ impl Studio {
                 live.trouble = why.clone().unwrap_or_default();
             }
             let home = live.as_ref().is_some_and(|l| l.home);
-            // Also if nothing was punched in or recorded yet.
             let cancelled = live
                 .as_ref()
                 .and_then(|l| l.cancelled.then_some(self.began.unwrap_or(l.start)));
@@ -1223,7 +1225,9 @@ impl Studio {
             let ended = live.as_ref().map(|l| l.trouble.clone());
             let early = unused && live.as_ref().is_some_and(|l| l.button.is_none());
             let early = early || lapsed;
-            let back = cancelled.filter(|_| self.preferences.follows);
+            // Also if nothing was punched in yet, but not after a mere Stop.
+            let off = early || live.as_ref().is_some_and(|l| l.called_off);
+            let back = cancelled.filter(|_| off && self.preferences.follows);
             let cancelled = cancelled.filter(|_| !unused);
             let punches = live.as_ref().filter(|l| l.button.is_some());
             let punches = punches.map(|l| {
