@@ -612,9 +612,10 @@ impl Studio {
         };
         for side in [PanSide::Left, PanSide::Right] {
             let what = riding::What::Pan(side);
-            match begins || self.riding.is_held(i, what) {
+            match begins {
                 true => self.touch(i, what),
-                // It may lead others without a hold of its own.
+                // Only where this knob has a hand already, be it on its own
+                // track or on others that it leads.
                 false => self.renew(what),
             }
         }
@@ -636,9 +637,11 @@ impl Studio {
             let sides = now.and_then(|p| Some((p.right? - p.left) / 2.));
             sides.unwrap_or(0.)
         });
-        // The sides would be rounded once more, which is no move.
+        // The sides would be rounded once more, which is no move. All the way to
+        // a side is another place than right beside it.
         let middle = now.map(|p| p.right.map_or(p.left, |r| (p.left + r) / 2.));
-        let still = middle.is_some_and(|m| (m - at).abs() < 1e-6);
+        let end = |at: f32| at.abs() == 1.;
+        let still = middle.is_some_and(|m| (m - at).abs() < 1e-6 && end(m) == end(at));
         self.turn_knob(id, false, |t| {
             if !still {
                 place(t, at, apart);
