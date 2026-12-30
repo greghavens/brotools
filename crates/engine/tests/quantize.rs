@@ -371,3 +371,34 @@ fn a_note_cut_short_by_another_is_still_heard() {
     doc.quantize_notes(&all, &to, 1).unwrap();
     assert_eq!(played(&doc), [long, short]);
 }
+#[test]
+fn a_note_that_the_pedal_holds_is_still_heard() {
+    // Both ends are one frame, before and after.
+    let tap = (5_001, 5_002, 60);
+    // The pedal ends ahead of the line, on it, behind it, or never.
+    let cases = [
+        (Some(5_500), 5_001),
+        (Some(8_192), 5_001),
+        (Some(9_000), 8_191),
+        (None, 8_191),
+    ];
+    for (up, want) in cases {
+        let mut doc = session(48_000, &[], &[tap, (12_000, 13_000, 72)]);
+        let midi = doc.tracks[1].midi.as_mut().unwrap();
+        midi.ppq = 32_761;
+        let events = Arc::make_mut(&mut midi.events);
+        events.push(event(4_900, 0xb0, &[64, 127]));
+        events.extend(up.map(|up| event(up, 0xb0, &[64, 0])));
+        events.sort_by_key(|e| (e.tick, e.meta.is_some()));
+        let sounds = |doc: &Session| {
+            let score = Score::compile(doc).unwrap();
+            score.notes[1].iter().all(|n| n.start < n.stop)
+        };
+        assert!(sounds(&doc));
+        let all = doc.notes_in(&BTreeSet::from([1]), 0..3_700).unwrap();
+        assert_eq!(all.len(), 1);
+        doc.quantize_notes(&all, &to(16), 1).unwrap();
+        assert_eq!(played(&doc)[0], (want, want + 1, 60), "{up:?}");
+        assert!(sounds(&doc), "{up:?}");
+    }
+}
