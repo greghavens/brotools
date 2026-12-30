@@ -1980,6 +1980,69 @@ fn a_take_right_after_a_pause_begins_where_that_is() -> Result<()> {
     })
 }
 #[test]
+fn a_block_that_plays_into_a_pause_without_a_stream_counts() -> Result<()> {
+    for records in [false, true] {
+        let mut room = Room::new()?;
+        room.press(1, arm::Press::Record);
+        room.step(2);
+        room.studio.cycle.recall(Some(20_000..30_000));
+        room.studio.span = Some(tools::Span::over(1..=1, &(20_000..20_000)));
+        room.studio.run(Action::Seek(20_000))?;
+        room.play()?;
+        while room.studio.cursor + (BLOCK as u64) < 30_000 {
+            room.step(1);
+            room.studio.poll_playback(&room.ctx);
+        }
+        let ctrl = room.studio.playback.as_ref().unwrap().ctrl.clone();
+        room.studio.run(Action::Pause)?;
+        room.studio.lend_output();
+        // It plays one more block before it hears of either.
+        ctrl.command.store(0, SeqCst);
+        ask(&ctrl, false);
+        room.stall(1);
+        ask(&ctrl, true);
+        room.stall(2);
+        let at = ctrl.reached();
+        assert!(room.studio.cursor > 29_000 && at < 21_000, "{at}");
+        room.studio.tape.ready = records;
+        room.play()?;
+        assert_eq!(room.studio.tape.live.is_some(), records);
+        if records {
+            assert_eq!(room.studio.began, Some(at));
+            continue;
+        }
+        let play = room.studio.playback.as_ref().unwrap();
+        assert_eq!(play.ctrl.cursor(), at);
+        // It has not been moved, so Stop still goes back to its beginning.
+        assert_eq!(room.studio.began, Some(20_000));
+    }
+    Ok(())
+}
+#[test]
+fn a_pass_without_a_punch_ends_where_the_output_got() -> Result<()> {
+    let mut room = Room::new()?;
+    room.press(1, arm::Press::Record);
+    room.studio.preferences.follows = true;
+    room.studio.tape.mode = live::Mode::Quick;
+    room.play()?;
+    room.step(12);
+    let ctrl = room.studio.playback.as_ref().unwrap().ctrl.clone();
+    room.studio.run(Action::Stop)?;
+    let command = ctrl.command.swap(0, SeqCst);
+    // The window looks before the output has heard of it.
+    room.studio.poll_live(&room.ctx);
+    room.stall(1);
+    ctrl.command.store(command, SeqCst);
+    let since = Instant::now();
+    while room.studio.tape.live.is_some() {
+        assert!(since.elapsed() < Duration::from_secs(20));
+        room.step(1);
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(room.studio.cursor, ctrl.reached());
+    Ok(())
+}
+#[test]
 fn a_step_right_after_a_pause_goes_from_where_that_is() -> Result<()> {
     use brotools_surface::{Button, Event};
     let (mut room, at) = paused_late()?;
