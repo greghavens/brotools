@@ -213,7 +213,7 @@ impl Studio {
             Self::unit_menu(ui, place, name, units);
         }
     }
-    fn midi_controls(&mut self, ui: &mut egui::Ui, o: egui::Pos2, full: bool) {
+    pub(super) fn midi_controls(&mut self, ui: &mut egui::Ui, o: egui::Pos2, full: bool) {
         use egui::Align2;
         if full {
             well(ui, at(o, 11., 8., 48., 145.));
@@ -252,8 +252,21 @@ impl Studio {
         } else if press.clicked() {
             self.turn_click();
         }
+        let place = at(o, top, 11., 20., 31.);
+        let on = self.tape.wait.on;
+        let lit = on && (!self.waiting() || arm::blink(ui));
+        let help = "Wait for Note · recording starts with the first note · F11";
+        let press = key(ui, place, Key::new(wait::NAME, help).lit(lit, BLUE));
+        icons::mark(
+            ui,
+            place,
+            "wait-for-note",
+            if lit { C::WHITE } else { LABEL },
+        );
+        if press.clicked() {
+            self.turn_wait();
+        }
         for (left, name, art, on) in [
-            (11., "Wait for Note", "wait-for-note", false),
             (81., "MIDI Merge", "midi-merge", false),
             // The session always follows its tempo map.
             (116., "Tempo Ruler Enable", "conductor", true),
