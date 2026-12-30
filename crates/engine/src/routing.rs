@@ -729,8 +729,9 @@ impl Graph {
         )))
     }
     /// Read the controls of all plug-ins, for all of the next block.
-    pub fn aim(&mut self) {
-        self.racks.iter_mut().for_each(Rack::aim);
+    /// Nothing moves by itself from the end on.
+    pub fn aim(&mut self, end: u64) {
+        self.racks.iter_mut().for_each(|r| r.aim(end));
     }
     /// Take what another graph of the same tracks has read.
     pub fn follow(&mut self, other: &Self) {
