@@ -169,6 +169,8 @@ impl Edge {
     }
 }
 struct Node {
+    /// The numbers of its sends, with those to frozen buses.
+    sends: std::ops::Range<usize>,
     auxiliary: bool,
     /// The strip places each side itself.
     placed: bool,
@@ -473,6 +475,7 @@ impl Graph {
                 incoming[edge.target] += 1;
             }
             nodes.push(Node {
+                sends: sends - t.routing.sends.len()..sends,
                 auxiliary: t.routing.auxiliary && !t.routing.frozen,
                 placed: t.pan.is_some(),
                 wide: t.pan.is_some_and(|p| p.right.is_some()),
@@ -686,17 +689,22 @@ impl Graph {
             node.path.turn(new, was, start);
         }
     }
+    /// How many sends each strip has, with those to frozen buses.
+    pub fn counts(&self) -> Vec<usize> {
+        self.nodes.iter().map(|n| n.sends.len()).collect()
+    }
     /// All sends, with what `Curves::sends` has to know of them.
     pub fn tails(&self) -> Vec<Tail> {
         let nodes = self.nodes.iter().zip(&self.late).enumerate();
         let edges = nodes.flat_map(|(i, (n, &late))| {
             let edges = n.edges.iter().enumerate();
-            edges.map(move |(k, e)| ([i, k], e, late))
+            edges.map(move |(k, e)| ([i, k], e, n.sends.start, late))
         });
-        let tail = |(at, e, late): ([usize; 2], &Edge, usize)| {
+        let tail = |(at, e, first, late): ([usize; 2], &Edge, usize, usize)| {
             Some(Tail {
                 number: e.send?,
                 at,
+                place: e.send? - first,
                 late: [e.due, late],
                 wide: e.placed.then_some(e.wide),
             })
