@@ -398,6 +398,9 @@ impl Studio {
         before.check_frozen(&next)?;
         if next != *before {
             let before = self.doc.replace(next);
+            if self.sends_before.is_none() {
+                self.sends_before.clone_from(&before);
+            }
             self.mix_before = self.mix_before.take().or(before);
             self.recovery.changed();
             self.mix();
@@ -406,19 +409,35 @@ impl Studio {
     }
     /// Every send in this slot goes back to before the move that is going on.
     fn unturn_sends(&mut self, n: usize) {
-        let (Some(doc), Some(before)) = (&mut self.doc, &self.mix_before) else {
+        let (Some(doc), Some(before)) = (&mut self.doc, self.sends_before.take()) else {
             return;
         };
-        for (track, old) in doc.tracks.iter_mut().zip(&before.tracks) {
+        // An edit may have come between and made a step of the move so far.
+        self.mix_before.get_or_insert_with(|| doc.clone());
+        for (old, place) in before.tracks.iter().zip(solo::Solo::places(&before, doc)) {
+            let Some(track) = place.and_then(|i| doc.tracks.get_mut(i)) else {
+                continue;
+            };
             let send = track.routing.sends.get_mut(n);
-            if let Some((send, was)) = send.zip(old.routing.sends.get(n)) {
-                send.clone_from(was);
-                // A fader may have moved meanwhile, and keeps its own.
-                let over = &mut track.props.over;
-                over.retain(|(control, _)| !groups::is_send(*control, n));
-                let own = old.props.over.iter().copied();
-                over.extend(own.filter(|(control, _)| groups::is_send(*control, n)));
+            let Some((send, was)) = send.zip(old.routing.sends.get(n)) else {
+                continue;
+            };
+            if send.bus != was.bus {
+                continue;
             }
+            send.clone_from(was);
+            // A fader may have moved meanwhile, and keeps its own. All others
+            // stay in their order, as this is no change then.
+            let mut now = std::mem::take(&mut track.props.over);
+            now.retain(|(control, _)| !groups::is_send(*control, n));
+            for &(control, offset) in &old.props.over {
+                if groups::is_send(control, n) {
+                    track.props.over.push((control, offset));
+                } else if let Some(at) = now.iter().position(|o| o.0 == control) {
+                    track.props.over.push(now.remove(at));
+                }
+            }
+            track.props.over.append(&mut now);
         }
         self.recovery.changed();
         self.mix();
