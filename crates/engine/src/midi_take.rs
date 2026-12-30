@@ -784,8 +784,8 @@ impl Session {
     }
     /// The same, with the notes of the take moved to the lines of a grid. What
     /// was there stays where it is, and Restore Performance brings back what was
-    /// played. A take that cannot be moved is written as it was played, and the
-    /// second value tells why.
+    /// played. What cannot be moved is written as it was played, and the second
+    /// value tells why.
     pub fn record_quantized(
         &mut self,
         track: usize,
@@ -795,11 +795,21 @@ impl Session {
         seed: u64,
     ) -> Result<(Written, Option<String>)> {
         let (out, notes) = self.write_take(track, take, how)?;
-        let moved = match notes.is_empty() {
-            true => None,
-            false => self.quantize_notes(&notes, to, seed).err(),
+        if notes.is_empty() {
+            return Ok((out, None));
+        }
+        let all = notes.len();
+        let why = match self.quantize_counted(&notes, to, seed) {
+            Ok((_, 0)) => None,
+            Ok((_, 1)) => Some(format!(
+                "1 of {all} notes stays as played, as the grid leaves no room for it"
+            )),
+            Ok((_, n)) => Some(format!(
+                "{n} of {all} notes stay as played, as the grid leaves no room for them"
+            )),
+            Err(e) => Some(e.to_string()),
         };
-        Ok((out, moved.map(|e| e.to_string())))
+        Ok((out, why))
     }
     /// Returns the notes of the take as well.
     fn write_take(
