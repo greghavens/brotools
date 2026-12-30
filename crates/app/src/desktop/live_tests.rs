@@ -3491,6 +3491,7 @@ fn a_count_off_follows_its_tracks_through_edits() -> Result<()> {
 fn a_space_that_is_held_down_plays_or_stops_once() -> Result<()> {
     let mut desk = Desk::new()?;
     desk.rig = Rig::new(4, RATE, 256);
+    window::space_once(&desk.ctx);
     // Beside an open clip inspector another line hears it.
     let clips = desk.studio.doc.iter().flat_map(|d| &d.tracks);
     let clip = clips.flat_map(|t| &t.clips).next().unwrap().clone();
@@ -3530,4 +3531,102 @@ fn a_space_that_is_held_down_plays_or_stops_once() -> Result<()> {
         let _ = desk.ctx.clone().run(input, |_| {});
     }
     Ok(())
+}
+#[test]
+fn a_held_space_presses_a_button_with_the_focus_once() -> Result<()> {
+    let mut desk = Desk::new()?;
+    window::space_once(&desk.ctx);
+    desk.arm(&[1]);
+    quick(&mut desk)?;
+    desk.step(20);
+    let frame = |desk: &mut Desk, event| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1600., 900.),
+            )),
+            events: vec![event],
+            ..Default::default()
+        };
+        let mut frame = eframe::Frame::_new_kittest();
+        let ctx = desk.ctx.clone();
+        let out = ctx.run(input, |ctx| {
+            eframe::App::update(&mut desk.studio, ctx, &mut frame)
+        });
+        let events = out.platform_output.events.into_iter();
+        let mut gained = events.filter_map(|e| match e {
+            egui::output::OutputEvent::FocusGained(info) => info.label,
+            _ => None,
+        });
+        gained.any(|label| label == "Record")
+    };
+    let key = |key, pressed| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Default::default(),
+    };
+    let mut found = false;
+    for _ in 0..300 {
+        found = found || frame(&mut desk, key(egui::Key::Tab, true));
+        if found {
+            break;
+        }
+        frame(&mut desk, key(egui::Key::Tab, false));
+    }
+    assert!(found);
+    // The key goes up and down again: it punches in, and then out.
+    for punched in [true, false] {
+        for _ in 0..4 {
+            frame(&mut desk, window::space_event());
+            let live = desk.studio.tape.live.as_ref().unwrap();
+            assert_eq!(live.records_now(), punched);
+        }
+        frame(&mut desk, key(egui::Key::Space, false));
+    }
+    Ok(())
+}
+#[test]
+fn only_space_stops_repeating_and_each_window_hears_it_once() {
+    let ctx = egui::Context::default();
+    prepare(&ctx);
+    let pressed = |id: egui::ViewportId, key| {
+        let mut input = egui::RawInput {
+            viewport_id: id,
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+            ..Default::default()
+        };
+        input.viewports.insert(id, Default::default());
+        let mut heard = false;
+        let _ = ctx.run(input, |ctx| heard = ctx.input(|i| i.key_pressed(key)));
+        heard
+    };
+    let main = egui::ViewportId::ROOT;
+    let new = egui::ViewportId::from_hash_of("opened while Space is down");
+    use egui::Key;
+    assert_eq!(
+        [(); 3].map(|_| pressed(main, Key::Space)),
+        [true, false, false]
+    );
+    assert_eq!(
+        [(); 3].map(|_| pressed(new, Key::Space)),
+        [true, false, false]
+    );
+    for key in [
+        Key::ArrowLeft,
+        Key::ArrowUp,
+        Key::Comma,
+        Key::Period,
+        Key::T,
+        Key::Enter,
+    ] {
+        assert_eq!([(); 3].map(|_| pressed(main, key)), [true; 3]);
+    }
 }
