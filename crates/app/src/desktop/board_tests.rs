@@ -331,6 +331,183 @@ fn grouped_controls_move_together_and_vcas_show_on_faders() -> Result<()> {
     assert_eq!(gains(&w), [0.25, 0.5]);
     Ok(())
 }
+fn up(key: Key) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers::SHIFT,
+    }
+}
+/// Presses a key with Shift and lets go of it.
+fn tap(w: &mut Window, pressed: Key) {
+    w.frame(key(pressed, Modifiers::SHIFT));
+    w.frame(vec![up(pressed)]);
+}
+#[test]
+fn sends_of_chosen_tracks_are_muted_and_come_back() -> Result<()> {
+    let mut w = Window::new()?;
+    let send = || brotools_engine::Send {
+        bus: "Verb".into(),
+        ..Default::default()
+    };
+    w.studio.arrange("", |d| {
+        d.tracks.push(Track::auxiliary("Verb".into()));
+        d.tracks[0].routing.sends = (0..7).map(|_| send()).collect();
+        d.tracks[1].routing.sends = vec![send()];
+        Ok(())
+    })?;
+    let mutes = |w: &Window| {
+        [0, 1].map(|i| {
+            let sends = doc(w).tracks[i].routing.sends.iter();
+            sends.map(|s| u8::from(s.mute)).collect::<Vec<_>>()
+        })
+    };
+    let (none, all) = ([vec![0; 7], vec![0]], [vec![1; 7], vec![1]]);
+    w.studio.choose(set([0, 1]));
+    // Some of them are open, so all are muted first.
+    act(&mut w, Do::MuteSends(Bank::Second));
+    assert_eq!(mutes(&w), [vec![0, 0, 0, 0, 0, 1, 1], vec![0]]);
+    tap(&mut w, Key::Q);
+    assert_eq!(mutes(&w), all);
+    // Held down it is still one press, and no other key gets it.
+    let steps = w.studio.history.done();
+    for _ in 0..3 {
+        w.frame(key(Key::Num4, Modifiers::SHIFT));
+        assert_eq!(mutes(&w), [vec![0, 0, 0, 0, 0, 1, 1], vec![0]]);
+        assert_eq!(w.studio.history.done(), steps + 1);
+    }
+    w.frame(vec![up(Key::Num4)]);
+    assert_eq!(mutes(&w), [vec![0, 0, 0, 0, 0, 1, 1], vec![0]]);
+    tap(&mut w, Key::Num5);
+    assert_eq!(mutes(&w), none);
+    // Each of them is one step.
+    undo(&mut w);
+    undo(&mut w);
+    assert_eq!(mutes(&w), all);
+    // Tracks that are not chosen keep theirs.
+    w.studio.choose(set([1]));
+    tap(&mut w, Key::Q);
+    assert_eq!(mutes(&w), [vec![1; 7], vec![0]]);
+    w.studio.track_do(Do::MuteSends(Bank::Second));
+    assert!(w.studio.status.starts_with("Error"), "{}", w.studio.status);
+    Ok(())
+}
+/// What a send answers to a click on it with these keys held, and to another at
+/// `next` in the menu that opens.
+fn click_send(mute: bool, held: Modifiers, next: Option<Pos2>) -> Option<tracks::Ask> {
+    let mut track = Track::auxiliary("Verb".into());
+    let send = brotools_engine::Send {
+        bus: "Hall".into(),
+        gain: 0.5,
+        mute,
+        ..Default::default()
+    };
+    track.routing.sends = vec![send.clone(), send.clone(), send];
+    let (ctx, mut ask) = (egui::Context::default(), None);
+    let place = Rect::from_min_size(Pos2::ZERO, vec2(80., 17.));
+    let mut frame = |events| {
+        let input = egui::RawInput {
+            events,
+            modifiers: held,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::Area::new("send".into())
+                .fixed_pos(Pos2::ZERO)
+                .show(ctx, |ui| {
+                    let new = tracks::send(ui, place, &track, 1, &Default::default());
+                    // Resting on a control is no answer.
+                    ask = new
+                        .filter(|a| !matches!(a, tracks::Ask::Touch(_)))
+                        .or(ask.take());
+                });
+        });
+    };
+    frame(vec![]);
+    for at in [Some(place.center()), next].into_iter().flatten() {
+        frame(vec![Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            frame(vec![Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: held,
+            }]);
+        }
+        frame(vec![]);
+    }
+    ask
+}
+#[test]
+fn a_send_is_muted_in_its_menu_or_with_all_below_it() {
+    for mute in [false, true] {
+        assert!(click_send(mute, Modifiers::NONE, None).is_none());
+        // The button is somewhere at the top of the menu.
+        let places = (18..70)
+            .step_by(6)
+            .flat_map(|y| (4..60).step_by(8).map(move |x| (x, y)));
+        let asks = places.filter_map(|(x, y)| {
+            click_send(mute, Modifiers::NONE, Some(Pos2::new(x as f32, y as f32)))
+        });
+        let mutes = asks.filter_map(|ask| match ask {
+            tracks::Ask::MuteSends { slots, every, on } => Some((slots, every, on)),
+            _ => None,
+        });
+        let mutes = mutes.collect::<Vec<_>>();
+        assert!(!mutes.is_empty());
+        assert!(
+            mutes.iter().all(|m| *m == (1..2, false, !mute)),
+            "{mutes:?}"
+        );
+        for alt in [false, true] {
+            let held = Modifiers {
+                ctrl: true,
+                alt,
+                ..Default::default()
+            };
+            let Some(tracks::Ask::MuteSends { slots, every, on }) = click_send(mute, held, None)
+            else {
+                panic!("the click does nothing")
+            };
+            assert_eq!((slots, every, on), (1..usize::MAX, alt, !mute));
+        }
+    }
+}
+#[test]
+fn a_send_and_all_below_it_are_muted_here_or_everywhere() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.arrange("", |d| {
+        d.tracks.push(Track::auxiliary("Verb".into()));
+        for track in &mut d.tracks[..2] {
+            track.routing.sends = (0..3)
+                .map(|_| brotools_engine::Send {
+                    bus: "Verb".into(),
+                    ..Default::default()
+                })
+                .collect();
+        }
+        Ok(())
+    })?;
+    let mutes = |w: &Window| {
+        [0, 1].map(|i| {
+            let sends = doc(w).tracks[i].routing.sends.iter();
+            sends.map(|s| s.mute).collect::<Vec<_>>()
+        })
+    };
+    let ask = |every| tracks::Ask::MuteSends {
+        slots: 1..usize::MAX,
+        every,
+        on: true,
+    };
+    w.studio.answer(0, ask(false));
+    let below = vec![false, true, true];
+    assert_eq!(mutes(&w), [below.clone(), vec![false; 3]]);
+    w.studio.answer(0, ask(true));
+    assert_eq!(mutes(&w), [below.clone(), below]);
+    Ok(())
+}
 #[test]
 fn soloed_folders_and_masters_are_heard_with_their_tracks() -> Result<()> {
     let mut w = Window::new()?;

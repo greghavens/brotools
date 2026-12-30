@@ -936,3 +936,28 @@ fn the_buttons_say_what_they_do_after_a_wait() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn the_page_keeps_the_keyboard_from_the_selected_track() -> Result<()> {
+    let mut w = window()?;
+    w.studio.preferences.monitor = true;
+    w.studio.choose([2].into());
+    let mut follows = |page, on| {
+        w.studio.open_midi_ops(Some(page));
+        w.studio.editing.steps.on = on;
+        // As in the app, each frame begins with what was played.
+        play(&mut w, &[]);
+        play(&mut w, &[]);
+        w.studio.follows()
+    };
+    assert_eq!(follows(midi_ops::Page::Step, true), None);
+    assert_eq!(follows(midi_ops::Page::Step, false), Some(2));
+    assert_eq!(follows(midi_ops::Page::Step, true), None);
+    // Nothing is entered while another page is there.
+    assert_eq!(follows(midi_ops::Page::Quantize, true), Some(2));
+    assert_eq!(follows(midi_ops::Page::Step, true), None);
+    w.studio.editing.midi_ops.open = false;
+    play(&mut w, &[]);
+    play(&mut w, &[]);
+    assert_eq!(w.studio.follows(), Some(2));
+    Ok(())
+}

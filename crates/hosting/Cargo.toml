@@ -1,0 +1,22 @@
+[package]
+name="brotools-hosting"
+version="0.1.0"
+edition.workspace=true
+license.workspace=true
+publish.workspace=true
+
+[lints]
+workspace=true
+
+[[bin]]
+name="brotools-plugin-helper"
+path="src/main.rs"
+
+[dependencies]
+brotools-engine={path="../engine"}
+# Lock-free rings between the audio callback and the threads that serve a helper.
+rtrb="0.4.1"
+
+[dev-dependencies]
+hound="3.5"
+tempfile="3"

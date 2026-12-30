@@ -355,9 +355,13 @@ pub(super) fn rewrite(
         };
         let doc = longer.as_ref().unwrap_or(doc);
         let from = (lanes, before);
-        let files_of = (&added, &shelf.held.all);
+        let files_of = (&added, &shelf.held);
         let mut written = clips::relay(&mut trial, doc, from, clock, &changes, units, files_of)?;
         written.short |= files.iter().any(|f| f.1 == recordings::LARGE);
+        // Whatever is tried next, the save has met a limit.
+        if written.short || written.limited {
+            shelf.limited.set(true);
+        }
         Ok(Round {
             tree: trial,
             files,
@@ -367,7 +371,14 @@ pub(super) fn rewrite(
     // A recording has no place in the list if its track cannot be written. Only
     // the last round counts, as one that goes can make way for another of the
     // same name.
+    let mut left = ATTEMPTS;
     let last = loop {
+        left -= 1;
+        if left == 0 {
+            // Tracks with new recordings stay as they are then.
+            new.clear();
+            shelf.limited.set(true);
+        }
         let round = attempt(&units, &new)?;
         if round.written.short {
             break fit(units, |units| {
@@ -415,15 +426,22 @@ struct Round {
     files: recordings::Refused,
     written: Written,
 }
+/// Every attempt goes through the whole session, so there is a limit for sessions
+/// in which most tracks have to be tried one by one.
+const ATTEMPTS: usize = 64;
 /// Takes in tracks as long as there is room. A group of them comes in if all of
 /// it is written next to those that are in already, and is split otherwise. So
-/// only tracks stay out that cannot be written next to those.
+/// only tracks stay out that cannot be written next to those, or that are not
+/// reached within the limit. The comparison afterwards names them all.
 fn fit(units: Vec<Unit>, attempt: impl Fn(&[Unit]) -> Result<Round>) -> Result<Round> {
     let mut taken = Vec::new();
     let mut best = attempt(&taken)?;
     let mut files = Vec::new();
     let mut groups = vec![units];
-    while let Some(mut group) = groups.pop() {
+    for _ in 1..ATTEMPTS {
+        let Some(mut group) = groups.pop() else {
+            break;
+        };
         let all = [&taken[..], &group].concat();
         let round = attempt(&all)?;
         if all.iter().all(|unit| round.written.units.contains(unit)) {
@@ -514,7 +532,12 @@ fn heard(clips: &[Clip]) -> Vec<(u64, u64, Option<Heard>, &Clip)> {
     out.sort_by_key(|c| (c.0, c.1));
     out
 }
+/// Whether the clips `b` of a file are what `a` asks for.
 fn same_clips(a: &[Clip], b: &[Clip]) -> bool {
+    let like = |a: &Option<Heard>, b: &Option<Heard>| {
+        let both = a.as_ref().zip(b.as_ref());
+        both.is_some_and(|(a, b)| a.is_in(b))
+    };
     // A file can be swapped for another recording under the same name.
     let source = |a: &Clip, b: &Clip| {
         let known = |a: Option<&str>, b| a.is_none() || a == b;
@@ -528,7 +551,7 @@ fn same_clips(a: &[Clip], b: &[Clip]) -> bool {
             && heard(a)
                 .iter()
                 .zip(heard(b))
-                .all(|(a, b)| a.3 == b.3 || source(a.3, b.3) && a.2.is_some() && a.2 == b.2)
+                .all(|(a, b)| a.3 == b.3 || source(a.3, b.3) && like(&a.2, &b.2))
 }
 
 /// An edit that a reopened session does not show.
@@ -727,6 +750,19 @@ pub(super) fn fall_back(now: &Session, last: &Session, lost: &[Lost], homes: &Ho
     keep_names(&mut out, last, homes);
     out
 }
+/// The tracks whose clips the last save left otherwise than they were opened.
+pub(super) fn recut(now: &Session, last: &Session, before: &Session) -> Vec<String> {
+    let mut out = Vec::new();
+    for track in &last.tracks {
+        let Some(origin) = track.origin else { continue };
+        let old = find(&before.tracks, origin).map_or(&[][..], |t| &t.clips);
+        let name = &find(&now.tracks, origin).unwrap_or(track).name;
+        if track.clips[..] != *old && !out.contains(name) {
+            out.push(name.clone());
+        }
+    }
+    out
+}
 /// Tracks that got their saved name back have it alone. One that wanted the same
 /// gets its own back as well, and so on. Only names of strips are in the file.
 fn keep_names(session: &mut Session, last: &Session, homes: &Homes) {
@@ -751,15 +787,19 @@ fn keep_names(session: &mut Session, last: &Session, homes: &Homes) {
         }
     }
 }
+/// What the edits of a save are compared with.
+#[derive(Clone, Copy)]
+pub(super) struct Was<'a> {
+    pub opened: &'a Session,
+    /// The last save, if it is known as the user had it.
+    pub last: Option<&'a Session>,
+}
 /// Gives a reopened session the exact values it was written from, where the
 /// original format rounds them.
-pub(super) fn settle(
-    reopened: &mut Session,
-    written: &Session,
-    before: &Session,
-    refused: &[Lost],
-) {
+pub(super) fn settle(reopened: &mut Session, written: &Session, was: Was, refused: &[Lost]) {
+    let before = was.opened;
     let tracks = Tracks::of(written);
+    let kept = kept_links(written, reopened, was);
     for track in &mut reopened.tracks {
         let Some(from) = track.origin.and_then(|o| tracks.get(o)) else {
             continue;
@@ -782,6 +822,73 @@ pub(super) fn settle(
             track.clips = stored.clips;
         }
     }
+    relink(reopened, &tracks, &kept);
+}
+/// Everything each track is linked with, itself included, whatever the numbers are.
+fn links(session: &Session) -> BTreeMap<u64, Vec<(Option<u64>, u32, u8)>> {
+    let mut groups = BTreeMap::<u32, Vec<_>>::new();
+    for track in &session.tracks {
+        if let Some(take) = track.take {
+            let own = (track.origin, take.lane, take.side);
+            groups.entry(take.group).or_default().push(own);
+        }
+    }
+    groups.values_mut().for_each(|g| g.sort_unstable());
+    let own = session.tracks.iter().filter_map(|t| {
+        let group = t.take.map(|take| groups[&take.group].clone());
+        Some((t.origin?, group.unwrap_or_default()))
+    });
+    own.collect()
+}
+/// The tracks whose link is no loss. Opening links the sides of a track by where their
+/// clips are, so an edit of clips can end or make a link. That is a loss only if the
+/// user changed the link since the last save, or since the file was opened if that
+/// save is not known. The sides of a track always get the same answer.
+fn kept_links(now: &Session, file: &Session, was: Was) -> BTreeSet<u64> {
+    let (now, file, opened) = (links(now), links(file), links(was.opened));
+    let last = was.last.map(links).unwrap_or_default();
+    let kept = now.into_iter().filter(|(origin, link)| {
+        let was = last.get(origin).or_else(|| opened.get(origin));
+        Some(link) == file.get(origin) || Some(link) == was
+    });
+    kept.map(|(origin, _)| origin).collect()
+}
+/// Gives kept links the numbers the user has them by. No other link may share one of
+/// those, and none may stay that lacks a side or its main lane.
+fn relink(session: &mut Session, from: &Tracks, kept: &BTreeSet<u64>) {
+    let is_kept = |t: &Track| t.origin.is_some_and(|o| kept.contains(&o));
+    let mut used = BTreeSet::new();
+    for track in session.tracks.iter_mut().filter(|t| is_kept(t)) {
+        if let Some(user) = track.origin.and_then(|o| from.get(o)) {
+            track.take = user.take;
+        }
+        used.extend(track.take.map(|t| t.group));
+    }
+    let all = session.tracks.iter().filter_map(|t| t.take);
+    let mut taken = all.map(|t| t.group).collect::<BTreeSet<_>>();
+    let mut fresh = BTreeMap::new();
+    for track in session.tracks.iter_mut().filter(|t| !is_kept(t)) {
+        if let Some(take) = track.take.as_mut().filter(|t| used.contains(&t.group)) {
+            take.group = *fresh.entry(take.group).or_insert_with(|| {
+                let free = (1..=u32::MAX).find(|n| !taken.contains(n));
+                let free = free.unwrap_or_default();
+                taken.insert(free);
+                free
+            });
+        }
+    }
+    let mut lanes = BTreeMap::<u32, BTreeMap<u32, Vec<u8>>>::new();
+    for take in session.tracks.iter().filter_map(|t| t.take) {
+        let lane = lanes.entry(take.group).or_default().entry(take.lane);
+        lane.or_default().push(take.side);
+    }
+    lanes.retain(|_, lanes| {
+        lanes.values_mut().for_each(|l| l.sort_unstable());
+        lanes.contains_key(&0) && lanes.values().all(|l| matches!(l[..], [0] | [1, 2]))
+    });
+    for track in &mut session.tracks {
+        track.take = track.take.filter(|t| lanes.contains_key(&t.group));
+    }
 }
 /// Adds what the writer refused, unless the comparison found it as well.
 pub(super) fn with_refused(mut lost: Vec<Lost>, refused: &[Lost]) -> Vec<Lost> {
@@ -794,7 +901,9 @@ pub(super) fn with_refused(mut lost: Vec<Lost>, refused: &[Lost]) -> Vec<Lost> {
 }
 
 /// Edits that a reopened session does not show.
-pub(super) fn unwritten(now: &Session, reopened: &Session, before: &Session) -> Vec<Lost> {
+pub(super) fn unwritten(now: &Session, reopened: &Session, was: Was) -> Vec<Lost> {
+    let before = was.opened;
+    let kept = kept_links(now, reopened, was);
     let mut out = Vec::new();
     if now.sample_rate != reopened.sample_rate {
         out.push("Sample rate".into());
@@ -856,7 +965,11 @@ pub(super) fn unwritten(now: &Session, reopened: &Session, before: &Session) -> 
         left.remove(&twin);
         sorted &= last.replace(twin).is_none_or(|l| l < twin);
         let was = a.origin.and_then(|o| find(&before.tracks, o));
-        differences(a, &reopened.tracks[twin], was, &mut out);
+        let mut b = reopened.tracks[twin].clone();
+        if a.origin.is_some_and(|o| kept.contains(&o)) {
+            b.take = a.take;
+        }
+        differences(a, &b, was, &mut out);
     }
     if !sorted {
         out.push("Track order".into());

@@ -519,6 +519,41 @@ fn a_clip_lands_where_the_button_came_up() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_clip_is_placed_on_a_track_and_not_on_its_lanes() -> Result<()> {
+    let mut w = with_loose()?;
+    w.studio.do_lanes(0, auto_lanes::Do::Toggle);
+    w.frame(vec![]);
+    let before = doc(&w).clone();
+    let high = w.studio.auto_lanes.high(0);
+    assert!(high > 0.);
+    // The middle of the lane of the first track, then the second track below it.
+    let lane = w.at(0.5, 0, 1.) + vec2(0., high / 2.);
+    let track = w.at(0.5, 1, 0.7) + vec2(0., high);
+    for (to, placed) in [(lane, 0), (track, 1)] {
+        let row = w.word("Zebra").ok_or("not in the list")? + vec2(3., 5.);
+        w.frame(vec![Event::PointerMoved(row)]);
+        w.frame(button(row, true));
+        w.frame(vec![Event::PointerMoved(row.lerp(to, 0.5))]);
+        assert!(w.studio.held_clip.is_some());
+        w.frame(vec![Event::PointerMoved(to)]);
+        w.frame(button(to, false));
+        w.frame(vec![]);
+        assert!(w.studio.held_clip.is_none());
+        let media = &before.loose[0].media;
+        let on = |i: usize| {
+            let own = doc(&w).tracks[i].clips.iter();
+            own.filter(|c| c.media == *media).count()
+        };
+        let was = |i: usize| {
+            let own = before.tracks[i].clips.iter();
+            own.filter(|c| c.media == *media).count()
+        };
+        assert_eq!(on(0), was(0));
+        assert_eq!(on(1), was(1) + placed);
+    }
+    Ok(())
+}
+#[test]
 fn a_side_on_its_own_stays_one_side() -> Result<()> {
     let w = with_loose()?;
     let mut doc = doc(&w).clone();

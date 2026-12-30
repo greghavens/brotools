@@ -610,6 +610,137 @@ fn groups_share_only_their_attributes() -> Result<()> {
     Ok(())
 }
 #[test]
+fn the_all_group_mutes_sends_of_each_chosen_kind_of_track() -> Result<()> {
+    let mut b = bench(48_000)?;
+    b.doc.tracks.push(Track::auxiliary("Other".into()));
+    for track in &mut b.doc.tracks {
+        track.routing.sends = vec![Send {
+            bus: "Far".into(),
+            ..Default::default()
+        }];
+    }
+    b.doc.tracks.push(Track::auxiliary("Far".into()));
+    let mut all = b.doc.group(0).ok_or("no All group")?;
+    (all.mix, all.mix_on) = (true, true);
+    all.attributes = Some(BTreeSet::from([Attribute::SendMute(0)]));
+    let none = BTreeSet::new();
+    b.doc.put_group(all, &none, None, false)?;
+    // Four tracks of audio, then two auxiliaries.
+    for (chosen, wanted) in [
+        (set([0]), [true, true, true, true, false, false]),
+        (set([5]), [false, false, false, false, true, true]),
+        (set([0, 4]), [true; 6]),
+    ] {
+        let mut doc = b.doc.clone();
+        doc.mute_sends(&chosen, 0..1, true)?;
+        let mutes = doc.tracks[..6].iter().map(|t| t.routing.sends[0].mute);
+        assert_eq!(mutes.collect::<Vec<_>>(), wanted, "{chosen:?}");
+    }
+    Ok(())
+}
+#[test]
+fn sends_of_very_many_tracks_are_muted_with_their_groups_and_pairs() -> Result<()> {
+    const PAIRS: u32 = 1_500;
+    let mut b = bench(48_000)?;
+    b.doc.tracks.truncate(1);
+    let mut one = b.doc.tracks.remove(0);
+    let send = Send {
+        bus: "Far".into(),
+        ..Default::default()
+    };
+    one.routing.sends = vec![send; 10];
+    // First all left sides and then all right ones.
+    for side in [1, 2] {
+        for group in 1..=PAIRS {
+            let mut track = one.clone();
+            track.name = format!("{group}.{side}");
+            track.take = Some(Take {
+                group,
+                lane: 0,
+                side,
+            });
+            b.doc.tracks.push(track);
+        }
+    }
+    b.doc.tracks.push(Track::auxiliary("Far".into()));
+    let n = PAIRS as usize;
+    // Of the first track the larger group counts, of the second the last of two
+    // equal ones. The third and the last have none.
+    let mut group = Group::new(1, "Small");
+    group.attributes = Some((0..10).map(Attribute::SendMute).collect());
+    b.doc
+        .put_group(group.clone(), &set([0, 1, 5]), None, false)?;
+    (group.id, group.name) = (2, "Large".into());
+    b.doc
+        .put_group(group.clone(), &(9..n).chain([0]).collect(), None, false)?;
+    (group.id, group.name) = (3, "Equal".into());
+    b.doc.put_group(group, &set([1, 6, 7]), None, false)?;
+    b.doc.tracks[1].props.groups = BTreeSet::from([1, 3]);
+    let chosen = set([0, 1, 2]);
+    let start = std::time::Instant::now();
+    b.doc.mute_sends(&chosen, 0..usize::MAX, true)?;
+    let left = [0, 1, 2, 6, 7].into_iter().chain(9..n);
+    let wanted = left.flat_map(|i| [i, i + n]).collect::<BTreeSet<_>>();
+    let muted = |doc: &Session, slot: usize| {
+        let all = 0..2 * n;
+        all.filter(|&i| doc.tracks[i].routing.sends[slot].mute)
+            .collect::<BTreeSet<_>>()
+    };
+    for slot in [0, 9] {
+        assert_eq!(muted(&b.doc, slot), wanted);
+    }
+    let all = (0..2 * n).collect();
+    b.doc.mute_sends(&all, 0..usize::MAX, true)?;
+    assert_eq!(muted(&b.doc, 9), all);
+    // Looking each pair and group up for every track takes minutes.
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    Ok(())
+}
+#[test]
+fn send_mutes_reach_their_slot_in_the_group() -> Result<()> {
+    let mut b = bench(48_000)?;
+    let send = || Send {
+        bus: "Bus".into(),
+        gain: 0.5,
+        ..Default::default()
+    };
+    b.doc.tracks[0].routing.sends = vec![send(), send(), send()];
+    b.doc.tracks[1].routing.sends = vec![send(), send()];
+    b.doc.tracks[2].routing.sends = vec![send()];
+    let mutes = |doc: &Session| {
+        [0, 1, 2].map(|i| {
+            let sends = doc.tracks[i].routing.sends.iter();
+            sends.map(|s| s.mute).collect::<Vec<_>>()
+        })
+    };
+    // By itself a send mute is not one of the things a group shares.
+    let mut group = Group::new(3, "Sends");
+    b.doc.put_group(group.clone(), &set([0, 1]), None, false)?;
+    b.doc.mute_sends(&set([0]), 1..2, true)?;
+    let one = [vec![false, true, false], vec![false; 2], vec![false]];
+    assert_eq!(mutes(&b.doc), one);
+    let shared = [0, 2].map(Attribute::SendMute);
+    group.attributes = Some(BTreeSet::from(shared));
+    b.doc.put_group(group, &set([0, 1]), None, false)?;
+    // The second slot is not shared, and the other track has no third send.
+    b.doc.mute_sends(&set([0]), 0..usize::MAX, true)?;
+    assert_eq!(
+        mutes(&b.doc),
+        [vec![true; 3], vec![true, false], vec![false]]
+    );
+    b.doc.mute_sends(&set([1, 2]), 0..1, false)?;
+    let back = [vec![false, true, true], vec![false; 2], vec![false]];
+    assert_eq!(mutes(&b.doc), back);
+    assert!(b.doc.tracks[0].routing.sends.iter().all(|s| s.gain == 0.5));
+    // Nothing is muted when one of the tracks does not exist.
+    assert!(b.doc.mute_sends(&set([0, 99]), 0..1, true).is_err());
+    assert_eq!(mutes(&b.doc), back);
+    let saved = again(&b.doc);
+    assert_eq!(saved.tracks[0].routing, b.doc.tracks[0].routing);
+    assert_eq!(saved.grouping, b.doc.grouping);
+    Ok(())
+}
+#[test]
 fn a_vca_moves_its_members_and_leaves_them_as_they_sounded() -> Result<()> {
     for rate in RATES {
         let mut b = bench(rate)?;
@@ -1042,6 +1173,7 @@ fn commands_refuse_what_a_session_cannot_hold() -> Result<()> {
             compatibility: None,
             original_state: None,
             impulse: None,
+            outside: None,
         });
     }
     b.doc.set_param(0, 0, "trim", 6.)?;
@@ -1200,6 +1332,7 @@ fn copies_keep_the_sound_files_of_their_plug_ins() -> Result<()> {
                 media: "S.wav".into(),
                 sha256: Some(hash),
             }),
+            outside: None,
         });
     let sound = b.doc.tracks[0].inserts.clone();
     b.doc.duplicate_tracks(&set([0]), &Duplicate::default())?;
@@ -1227,6 +1360,7 @@ fn insert(plugin: &str) -> brotools_engine::plugins::Insert {
         compatibility: None,
         original_state: None,
         impulse: None,
+        outside: None,
     }
 }
 fn sound(file: &str, hash: Option<String>) -> brotools_engine::plugins::Insert {

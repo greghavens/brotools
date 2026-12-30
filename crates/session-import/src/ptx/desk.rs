@@ -602,12 +602,7 @@ impl Desk<'_> {
             } else {
                 (pan(feed), pans(feed, clock, budget)?.into())
             };
-            let closed = feed.mute && !feed.mutes.moves();
-            let (gain, drawn) = if closed {
-                (0., vec![])
-            } else {
-                gains(feed, clock, budget)?
-            };
+            let (gain, drawn) = gains(feed, clock, budget)?;
             let drawn: Arc<[GainPoint]> = drawn.into();
             let mut reached = false;
             for path in &feed.to {
@@ -623,6 +618,7 @@ impl Desk<'_> {
                         mark: Default::default(),
                         bus,
                         gain,
+                        mute: feed.mute && !feed.mutes.moves(),
                         gain_points: drawn.clone(),
                         pan_points: if own_path {
                             drift.clone()
@@ -641,9 +637,6 @@ impl Desk<'_> {
             }
             if !reached {
                 silent.extend(feed.to.iter().map(|p| p.name.clone()));
-            }
-            if closed {
-                warnings.push(json!({"track":strip.name,"muted_send":feed.volume}));
             }
         }
         if !silent.is_empty() {

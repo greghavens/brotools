@@ -165,6 +165,18 @@ impl Mixer {
             strip.level.store(MUTED, Relaxed);
         }
     }
+    /// Silences a strip that does not fit this track any more as far as the track is
+    /// silent. With no more than a mute, its sends ahead of the fader go on.
+    pub fn hush(&self, i: usize, t: &Track) {
+        let strip = self.0.get(i).filter(|s| t.mute && !s.asleep);
+        if let Some(strip) = strip {
+            let level = match t.routing.shut {
+                true => MUTED,
+                false => pack([QUIET, 0.]),
+            };
+            strip.level.store(level, Relaxed);
+        }
+    }
     /// Set this with a strip to learn from `taken` when that is heard.
     pub fn mark(&self, i: usize, mark: u64) {
         if let Some(strip) = self.0.get(i) {
