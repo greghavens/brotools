@@ -1855,10 +1855,12 @@ impl Studio {
                 return ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             if ctx.input_mut(live::record_key) {
-                return self.action(Action::Record);
+                self.window_key(Action::Record, true);
+                return;
             }
             if ctx.input(|i| window::presses(i, Key::F11)) > 0 {
-                return self.action(Action::Wait);
+                self.window_key(Action::Wait, true);
+                return;
             }
             for (held, key, action) in [
                 (all | Modifiers::ALT, Key::B, Action::Bounce),
@@ -1953,7 +1955,7 @@ impl Studio {
                 }
             });
             if let Some(a) = action {
-                self.action(a);
+                self.window_key(a, true);
             }
         }
     }
