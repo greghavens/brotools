@@ -2,15 +2,20 @@
 //! audio thread, and every clip of it takes its part from what was found.
 use super::*;
 use clips::Layers;
-use std::ops::Range;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 /// Steps in a second. Each is measured as one.
 const STEPS: u32 = 750;
 /// Steps that a sound has to stand out from, 30 ms. That holds a whole wave of
 /// the lowest notes, whose level goes up and down within it.
 const BEFORE: usize = 23;
-/// Steps between two transients, 20 ms. What comes sooner belongs to the first.
-const APART: usize = 15;
+/// What comes this soon after a transient, in parts of a second, belongs to it.
+const APART: u64 = 50;
+/// Cuts on one track that are still quick to make and to show.
+const MOST: usize = 10_000;
 /// The energy rises at least this many times, which is 6 dB.
 const RISE: f32 = 4.;
 /// What lies this far below the loudest energy, or below this one, is noise.
@@ -77,8 +82,8 @@ fn find(audio: &[Frame], side: Option<usize>, rate: u32) -> Vec<Transient> {
         let step = |c: usize| (audio[n][c] - audio[n.saturating_sub(1)][c]).abs();
         side.map_or_else(|| step(0).max(step(1)), step)
     };
+    let near = u64::from(rate) / APART;
     let mut out = Vec::<Transient>::new();
-    let mut last = None;
     for (n, now) in steps.iter().enumerate() {
         // The step right before may hold the beginning already.
         let before = &steps[n.saturating_sub(BEFORE)..n.saturating_sub(1)];
@@ -86,10 +91,9 @@ fn find(audio: &[Frame], side: Option<usize>, rate: u32) -> Vec<Transient> {
             let most = before.iter().fold(floor[b], |most, s| most.max(s[b]));
             now[b] / most
         });
-        if rise[0].max(rise[1]) < RISE || last.is_some_and(|l| n - l < APART) {
+        if rise[0].max(rise[1]) < RISE {
             continue;
         }
-        last = Some(n);
         let sharp = rise[1] > rise[0];
         let level = |n: usize| if sharp { edge(n) } else { loud(n) };
         let highest =
@@ -107,7 +111,8 @@ fn find(audio: &[Frame], side: Option<usize>, rate: u32) -> Vec<Transient> {
         while at > least && loud(at - 1) < loud(at) && edge(at) >= steep {
             at -= 1;
         }
-        if out.last().is_some_and(|l| l.at >= at as u64) {
+        // Counted from the last one that is kept, however many lie between.
+        if out.last().is_some_and(|l| at as u64 <= l.at + near) {
             continue;
         }
         let after = highest(at..(at + 16 * hop).min(audio.len()), &loud);
@@ -120,10 +125,75 @@ fn find(audio: &[Frame], side: Option<usize>, rate: u32) -> Vec<Transient> {
     out
 }
 
+/// Leaves out what comes right after another one, in a list in order. The first
+/// of them counts.
+pub fn apart<T>(all: &mut Vec<T>, rate: u32, at: impl Fn(&T) -> u64) {
+    let near = u64::from(rate) / APART;
+    let mut last = None;
+    all.retain(|one| {
+        let own = last.is_none_or(|l| at(one) - l > near);
+        if own {
+            last = Some(at(one));
+        }
+        own
+    });
+}
+
+impl Session {
+    /// Where to cut each track so that a clip begins `ahead` frames before each
+    /// transient in this range. `found` holds, for each track, the transients of
+    /// the recordings of its clips. Every track is cut at its own, but both
+    /// sides of a stereo pair at the same places.
+    pub fn transient_cuts<T: AsRef<[Transient]>>(
+        &self,
+        found: &BTreeMap<usize, Vec<Vec<T>>>,
+        range: &Range<u64>,
+        ahead: u64,
+    ) -> Result<BTreeMap<usize, BTreeSet<u64>>> {
+        let mut out = BTreeMap::new();
+        for &i in found.keys() {
+            if out.contains_key(&i) {
+                continue;
+            }
+            let sides = self.linked([i]);
+            let mut all = Vec::new();
+            for t in &sides {
+                let own = found.get(t).map_or(&[][..], |f| f);
+                all.extend(self.tracks[*t].heard(own));
+            }
+            all.sort_by_key(|(_, t)| t.at);
+            apart(&mut all, self.sample_rate, |(_, t)| t.at);
+            // A clip that begins with the sound needs no cut, and the one
+            // before it keeps its end.
+            let cuts = all.iter().filter(|(_, t)| range.contains(&t.at));
+            let cuts = cuts.filter_map(|(start, t)| {
+                let at = t.at.checked_sub(ahead)?;
+                (at > range.start.max(*start)).then_some(at)
+            });
+            let cuts = cuts.collect::<BTreeSet<_>>();
+            if cuts.len() > MOST {
+                let (name, count) = (&self.tracks[i].name, cuts.len());
+                return Err(format!(
+                    "{name} has {count} transients here, and {MOST} is the most. Select less."
+                )
+                .into());
+            }
+            out.extend(sides.into_iter().map(|t| (t, cuts.clone())));
+        }
+        out.retain(|_, cuts| !cuts.is_empty());
+        Ok(out)
+    }
+}
 impl Track {
     /// The transients that can be heard of its clips, on the timeline and in
     /// order. `found` holds those of the recordings of each clip that sounds.
     pub fn transients<T: AsRef<[Transient]>>(&self, found: &[Vec<T>]) -> Vec<Transient> {
+        let mut out = self.heard(found);
+        out.sort_by_key(|(_, t)| t.at);
+        out.into_iter().map(|(_, t)| t).collect()
+    }
+    /// The same in no order, each with where the clip begins to be heard.
+    fn heard<T: AsRef<[Transient]>>(&self, found: &[Vec<T>]) -> Vec<(u64, Transient)> {
         let clips = self.sounding();
         let layers = Layers::new(clips);
         let mut out = Vec::new();
@@ -136,14 +206,13 @@ impl Track {
                     let all = all.as_ref();
                     let first = all.partition_point(|t| t.at < from);
                     let all = all[first..].iter().take_while(|t| t.at < to);
-                    out.extend(all.map(|t| Transient {
-                        at: t.at - from + part.start,
-                        ..*t
+                    out.extend(all.map(|t| {
+                        let at = t.at - from + part.start;
+                        (part.start, Transient { at, ..*t })
                     }));
                 }
             }
         }
-        out.sort_by_key(|t| t.at);
         out
     }
 }
@@ -261,6 +330,25 @@ mod tests {
             *frame = [(n as f32 * 0.03).sin() * level; 2];
         }
         assert_eq!(places(&audio).len(), 1);
+    }
+    #[test]
+    fn a_hit_that_belongs_to_another_hides_no_later_one() {
+        let hits = [(6_463, 0.1), (7_360, 0.3), (8_192, 0.9)];
+        let mut audio = vec![[0.; 2]; RATE as usize];
+        for (at, level) in hits {
+            audio[at] = [level; 2];
+        }
+        // The second is 19 ms after the first, and the third 36 ms.
+        same(&places(&audio), &[6_463, 8_192]);
+        // The same as on tracks of their own.
+        let mut all = vec![];
+        for (at, level) in hits {
+            let mut audio = vec![[0.; 2]; RATE as usize];
+            audio[at] = [level; 2];
+            all.extend(places(&audio));
+        }
+        apart(&mut all, RATE, |at| *at);
+        same(&all, &[6_463, 8_192]);
     }
     #[test]
     fn a_side_is_searched_by_itself() {

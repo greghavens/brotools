@@ -4,13 +4,13 @@ use super::*;
 use brotools_engine::{Kind, Recorded, Transient};
 use egui::{Key, Modifiers};
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Weak,
     thread,
 };
 
 pub(super) const NAME: &str = "Tab to Transients";
-const SEARCH: &str = "Looking for transients…";
+pub(super) const SEARCH: &str = "Looking for transients…";
 /// Held with Tab it goes back.
 const BACK: Modifiers = if cfg!(target_os = "macos") {
     Modifiers::ALT
@@ -22,9 +22,6 @@ const TOGGLE: Key = if cfg!(target_os = "macos") {
 } else {
     Key::T
 };
-/// Transients of several tracks this close together, in parts of a second, are
-/// one. The first of them counts.
-const ALIGNED: u64 = 50;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Step {
@@ -57,9 +54,18 @@ pub(super) struct Tabbing {
     /// While this keeps the place of a recording, no other can get it.
     known: HashMap<Recording, (Alive, Arc<Vec<Transient>>)>,
     work: Option<thread::JoinHandle<Found>>,
-    /// Keys that came before the transients were known.
-    waiting: Vec<Step>,
+    /// Keys that came before the transients were known, each with whether the
+    /// button was on.
+    waiting: Vec<(Step, bool)>,
     from: Option<Spot>,
+    /// Clips to separate once they are known.
+    pub cut: Option<at_transients::Cut>,
+}
+#[cfg(test)]
+impl Tabbing {
+    pub fn searched(&self) -> bool {
+        self.work.as_ref().is_none_or(|w| w.is_finished())
+    }
 }
 fn key(of: &Recorded) -> Recording {
     (Arc::as_ptr(of.audio()) as usize, of.side())
@@ -138,17 +144,10 @@ impl Studio {
     }
     pub(super) fn tab_to_transients(&mut self, on: bool) {
         self.tabbing.on = on;
-        self.forget_tabs();
         self.status = format!("{NAME} {}", if on { "on" } else { "off" });
     }
     pub(super) fn tab(&mut self, steps: &[Step]) {
         if steps.is_empty() {
-            return;
-        }
-        if !self.tabbing.on {
-            if let Err(e) = self.edits().and_then(|at| self.go_to(steps, at)) {
-                self.status = format!("Error · {e}");
-            }
             return;
         }
         // Whoever put the cursor elsewhere wants no more of the earlier ones,
@@ -158,15 +157,26 @@ impl Studio {
         if same == Some(false) {
             self.forget_tabs();
         }
-        self.tabbing.waiting.extend(steps);
+        let on = self.tabbing.on;
+        self.tabbing.waiting.extend(steps.iter().map(|s| (*s, on)));
+        if self.tabbing.cut.is_some() {
+            // Cuts that were asked for before come first.
+            self.tabbing.from = Some(self.spot());
+            return;
+        }
         if same != Some(true) || self.tabbing.work.is_none() {
             self.run_tabs();
         }
     }
+    /// Another session takes the place of this one.
+    pub(super) fn forget_searches(&mut self) {
+        self.tabbing.cut = None;
+        self.forget_tabs();
+    }
     fn forget_tabs(&mut self) {
         self.tabbing.waiting.clear();
         self.tabbing.from = None;
-        if self.status == SEARCH {
+        if self.status == SEARCH && self.tabbing.cut.is_none() {
             self.status.clear();
         }
     }
@@ -192,10 +202,23 @@ impl Studio {
         if self.tabbing.waiting.is_empty() {
             return;
         }
-        let done = match self.sounds_begin() {
+        let sounds = match self.tabbing.waiting.iter().any(|(_, on)| *on) {
+            true => self.sounds_begin(),
+            false => Ok(Ok(vec![])),
+        };
+        let done = match sounds {
             Ok(Ok(marks)) => {
-                let steps = std::mem::take(&mut self.tabbing.waiting);
-                self.go_to(&steps, marks)
+                let waiting = std::mem::take(&mut self.tabbing.waiting);
+                // Those struck with the button on or off in a row at once.
+                let mut rows = waiting.chunk_by(|a, b| a.1 == b.1);
+                rows.try_for_each(|row| {
+                    let steps = row.iter().map(|(step, _)| *step).collect::<Vec<_>>();
+                    let marks = match row[0].1 {
+                        true => marks.clone(),
+                        false => self.edits()?,
+                    };
+                    self.go_to(&steps, marks)
+                })
             }
             Ok(Err(missing)) => match self.look_through(missing) {
                 Ok(()) => {
@@ -212,28 +235,44 @@ impl Studio {
             self.status = format!("Error · {e}");
         }
     }
+    /// Nothing is under way that goes by the clips or the selection as they are.
+    fn at_rest(&self, ctx: &egui::Context) -> bool {
+        !self.dialog_open()
+            && !egui::Popup::is_any_open(ctx)
+            && !ctx.wants_keyboard_input()
+            // The timeline takes a drag in the frame that lets go of it.
+            && !ctx.input(tools::held)
+    }
+    /// Carries out what waits for a search, once that has ended and nothing
+    /// else is under way.
     pub(super) fn poll_tabs(&mut self, ctx: &egui::Context) {
-        let Some(work) = &self.tabbing.work else {
-            return;
-        };
-        if !work.is_finished() {
+        if let Some(work) = self.tabbing.work.take_if(|w| w.is_finished()) {
+            let Ok(found) = work.join() else {
+                self.forget_searches();
+                self.status = "Error · the search for transients failed".into();
+                return;
+            };
+            let known = &mut self.tabbing.known;
+            known.retain(|_, (audio, _)| audio.strong_count() > 0);
+            for (of, all) in found {
+                known.insert(key(&of), (Arc::downgrade(of.audio()), all));
+            }
+        }
+        if self.tabbing.work.is_none() && self.at_rest(ctx) {
+            // Steps would move the selection that is to be separated. They
+            // also wait for the answer when a locked clip is in the way.
+            self.run_cut();
+            if self.tabbing.cut.is_none() && !self.dialog_open() {
+                self.run_tabs();
+            }
+        }
+        let waits = self.tabbing.cut.is_some() || !self.tabbing.waiting.is_empty();
+        if self.tabbing.work.is_some() || waits {
             ctx.request_repaint_after(Duration::from_millis(16));
-            return;
         }
-        let Some(Ok(found)) = self.tabbing.work.take().map(thread::JoinHandle::join) else {
-            self.forget_tabs();
-            self.status = "Error · the search for transients failed".into();
-            return;
-        };
-        let known = &mut self.tabbing.known;
-        known.retain(|_, (audio, _)| audio.strong_count() > 0);
-        for (of, all) in found {
-            known.insert(key(&of), (Arc::downgrade(of.audio()), all));
-        }
-        self.run_tabs();
     }
     /// Begins to look through these recordings, if nothing is looked through yet.
-    fn look_through(&mut self, all: Vec<Recorded>) -> Result<()> {
+    pub(super) fn look_through(&mut self, all: Vec<Recorded>) -> Result<()> {
         if self.tabbing.work.is_none() {
             let rate = self.doc.as_ref().ok_or("open a session")?.sample_rate;
             let look = move || {
@@ -261,9 +300,30 @@ impl Studio {
     fn sounds_begin(&self) -> Result<std::result::Result<Vec<u64>, Vec<Recorded>>> {
         let rows = self.tab_rows()?;
         let doc = self.doc.as_ref().ok_or("open a session")?;
-        let (mut found, mut missing) = (vec![], vec![]);
-        let mut asked = HashSet::new();
+        let hits = match self.hits(&rows) {
+            Ok(hits) => hits,
+            Err(missing) => return Ok(Err(missing)),
+        };
+        let all = hits
+            .iter()
+            .flat_map(|(&t, own)| doc.tracks[t].transients(own));
+        let mut found = all.map(|t| t.at).collect::<Vec<_>>();
+        found.sort_unstable();
+        brotools_engine::apart(&mut found, doc.sample_rate, |at| *at);
         for &t in &rows {
+            let clips = doc.tracks[t].clips.iter();
+            found.extend(clips.flat_map(|c| [c.start, c.start + c.frames]));
+            let notes = self.score.notes.get(t).into_iter().flatten();
+            found.extend(notes.flat_map(|n| [n.start, n.stop]));
+        }
+        Ok(Ok(found))
+    }
+    /// The transients of the recordings of each clip on these tracks, or the
+    /// recordings that have to be looked through first.
+    pub(super) fn hits(&self, rows: &BTreeSet<usize>) -> std::result::Result<Hits, Vec<Recorded>> {
+        let (mut found, mut missing) = (Hits::new(), vec![]);
+        let mut asked = HashSet::new();
+        for &t in rows {
             let sides = self.peaks.get(t).into_iter().flatten().map(|clip| {
                 let sides = clip.iter().map(|sound| {
                     let of = sound.source();
@@ -276,29 +336,12 @@ impl Studio {
                 });
                 sides.map(Known).collect::<Vec<_>>()
             });
-            let sides = sides.collect::<Vec<_>>();
-            found.extend(doc.tracks[t].transients(&sides).iter().map(|t| t.at));
+            found.insert(t, sides.collect());
         }
-        if !missing.is_empty() {
-            return Ok(Err(missing));
+        match missing.is_empty() {
+            true => Ok(found),
+            false => Err(missing),
         }
-        found.sort_unstable();
-        let near = u64::from(doc.sample_rate) / ALIGNED;
-        let mut last = None;
-        found.retain(|&at| {
-            let own = last.is_none_or(|l| at - l > near);
-            if own {
-                last = Some(at);
-            }
-            own
-        });
-        for &t in &rows {
-            let clips = doc.tracks[t].clips.iter();
-            found.extend(clips.flat_map(|c| [c.start, c.start + c.frames]));
-            let notes = self.score.notes.get(t).into_iter().flatten();
-            found.extend(notes.flat_map(|n| [n.start, n.stop]));
-        }
-        Ok(Ok(found))
     }
     /// Goes from mark to mark, and puts the cursor or the selection where that
     /// ends.
@@ -361,8 +404,10 @@ impl Studio {
         Ok(one..=one)
     }
 }
+/// For each track, its clips and the recordings of each.
+pub(super) type Hits = BTreeMap<usize, Vec<Vec<Known>>>;
 /// What is known of one recording.
-struct Known(Arc<Vec<Transient>>);
+pub(super) struct Known(Arc<Vec<Transient>>);
 impl AsRef<[Transient]> for Known {
     fn as_ref(&self) -> &[Transient] {
         &self.0
@@ -371,4 +416,4 @@ impl AsRef<[Transient]> for Known {
 
 #[cfg(test)]
 #[path = "tabbing_tests.rs"]
-mod tests;
+pub(super) mod tests;

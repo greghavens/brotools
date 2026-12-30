@@ -20,6 +20,7 @@ pub(super) enum Dialog {
     },
     /// Milliseconds that each cut lies ahead of the grid.
     Grid(u32),
+    Transients(u32),
     Beat(beats::Ask),
     /// The number of a bar and its new one.
     Number(i64, i64),
@@ -34,7 +35,7 @@ impl Dialog {
             Self::Loop(_) => "Clip Looping",
             Self::Unloop => "Remove or Flatten Clip Loops",
             Self::Rename { .. } => "Name",
-            Self::Grid(_) => "Pre-Separate Amount",
+            Self::Grid(_) | Self::Transients(_) => "Pre-Separate Amount",
             Self::Beat(_) => "Bar|Beat Markers",
             Self::Number(..) => "Renumber Bars",
         }
@@ -219,6 +220,9 @@ impl Studio {
     pub(super) fn ask_grid(&mut self) {
         self.open_edit(Dialog::Grid(0));
     }
+    pub(super) fn ask_transients(&mut self) {
+        self.open_edit(Dialog::Transients(0));
+    }
     /// One name for every selected clip or clip group, in order.
     pub(super) fn ask_names(&mut self) {
         let list = || -> Result<Vec<_>> {
@@ -308,7 +312,7 @@ impl Studio {
                     done |= press(ui, at(ui, 58., 13., 17., 78.), "Cancel", false);
                     ok |= press(ui, at(ui, 58., 97., 17., 78.), "OK", true);
                 }),
-                Dialog::Grid(ms) => sized(ui, 88., 187., |ui| {
+                Dialog::Grid(ms) | Dialog::Transients(ms) => sized(ui, 88., 187., |ui| {
                     let value = egui::DragValue::new(ms).range(0..=99);
                     let edit = ui.put(at(ui, 24., 24., 17., 69.), value);
                     first(ui, &edit);
@@ -451,6 +455,7 @@ impl Studio {
             Dialog::Number(from, to) => Command::Renumber(from, to),
             Dialog::Repeat(times) => Command::Repeat(times),
             Dialog::Grid(ms) => Command::SeparateOnGrid(ms),
+            Dialog::Transients(ms) => return self.separate_at_transients(ms),
             Dialog::Unloop => Command::Unloop(Unloop::Remove),
             Dialog::Shift(mut shift) => {
                 if let Err(e) = shift.settle(&bars) {

@@ -84,7 +84,7 @@ pub mod timecode;
 mod tracks;
 pub use tracks::{Duplicate, Folder, Kind, Mark, TrackProps, Vca};
 mod transients;
-pub use transients::{Recorded, Transient};
+pub use transients::{Recorded, Transient, apart};
 mod trim;
 pub use trim::{Edge, Trim};
 mod wav;
