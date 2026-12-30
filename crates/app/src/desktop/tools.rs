@@ -1161,6 +1161,41 @@ pub(super) mod tests {
         Ok(())
     }
     #[test]
+    fn a_held_send_does_not_set_again_what_undo_took_back() -> Result<()> {
+        for key in [false, true] {
+            let (mut window, at) = send_menu()?;
+            let was = level(&window);
+            let to = |part| egui::Event::PointerMoved(at(part));
+            window.frame(vec![to(0.3)]);
+            window.frame(vec![primary(at(0.3), true)]);
+            window.frame(vec![to(0.4)]);
+            let moved = level(&window);
+            assert_ne!(moved, was);
+            if key {
+                window.frame(vec![egui::Event::Key {
+                    key: egui::Key::Z,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                }]);
+            } else {
+                window.studio.run(Action::Undo(false))?;
+            }
+            for part in [0.4, 0.5, 0.6] {
+                window.frame(vec![to(part)]);
+                assert_eq!(level(&window), was, "{key} {part}");
+            }
+            window.frame(escape());
+            window.frame(vec![primary(at(0.6), false)]);
+            window.frame(vec![]);
+            assert_eq!(level(&window), was);
+            window.studio.run(Action::Undo(true))?;
+            assert_eq!(level(&window), moved);
+        }
+        Ok(())
+    }
+    #[test]
     fn escape_gives_up_a_send_whose_menu_is_gone() -> Result<()> {
         let (mut window, at) = send_menu()?;
         let (steps, was) = (window.studio.history.done(), level(&window));
