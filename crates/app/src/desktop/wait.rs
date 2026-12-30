@@ -18,8 +18,6 @@ struct Asked {
     /// moves this on.
     from: Instant,
 }
-/// How long after a wait something can still arrive that was played in it.
-const LATE: Duration = Duration::from_secs(1);
 #[derive(Default)]
 pub(super) struct Wait {
     pub on: bool,
@@ -30,7 +28,8 @@ pub(super) struct Wait {
     displaced: bool,
     /// Whether the app was blocked as this frame began.
     blocked: bool,
-    /// From when to when others have lasted.
+    /// From when to when others have lasted. Nobody knows how late something
+    /// that was played in them can still arrive, so none is forgotten.
     past: Vec<(Instant, Instant)>,
 }
 impl Wait {
@@ -114,10 +113,10 @@ impl Studio {
         }
         self.quiet_auditions();
         self.end_playback("Stopped");
-        // It will not hear them go up.
-        self.editing.steps.let_go();
         self.tape.wait.end();
         let since = Instant::now();
+        // Step Input will not hear the keys go up that are down now.
+        self.editing.steps.part(since);
         self.tape.wait.asked = Some(Asked {
             at_once,
             mode: self.tape.mode,
@@ -146,13 +145,15 @@ impl Studio {
         self.tape.wait.blocked = self.blocked();
     }
     /// Whether the app was not free to record at any time since this was last
-    /// asked. The one place that decides it. A dialog that egui or the system
-    /// shows counts without being named here.
-    fn was_blocked(&mut self, ctx: &egui::Context) -> bool {
+    /// asked, and then whether something may still be open. The one place that
+    /// decides it. A dialog that egui or the system shows counts without being
+    /// named here.
+    fn was_blocked(&mut self, ctx: &egui::Context) -> Option<bool> {
         let began = std::mem::take(&mut self.tape.wait.blocked);
         // Each of them forgets what it tells.
         let [modal, system] = [window::modal_shown(ctx), picker::shown()];
-        began || modal || system || self.blocked()
+        let open = modal || self.blocked();
+        (began || system || open).then_some(open)
     }
     /// What the session itself knows to be open, also if it is not drawn yet.
     fn blocked(&self) -> bool {
@@ -162,20 +163,17 @@ impl Studio {
     /// What was played in a wait that is over is for neither.
     pub(super) fn part_played(&mut self, mut played: Vec<Message>) -> [Vec<Message>; 2] {
         let asked = self.check_wait();
-        let past = &mut self.tape.wait.past;
+        self.editing.steps.reach(played.iter().map(|m| m.at).max());
+        let past = &self.tape.wait.past;
         played.retain(|m| !past.iter().any(|(a, b)| (*a..=*b).contains(&m.at)));
-        let begun = past.iter().map(|p| p.0).chain(asked.map(|a| a.since));
-        let begun = begun.collect::<Vec<_>>();
-        // Only now, as a window that stood still hears everything late.
-        past.retain(|(_, end)| end.elapsed() < LATE);
+        let any = asked.is_some() || !past.is_empty();
         let (first, mut rest): (Vec<_>, Vec<_>) = match asked {
             Some(asked) => played.into_iter().partition(|m| m.at >= asked.since),
             None => (vec![], played),
         };
-        if !begun.is_empty() {
+        if any {
             rest.sort_by_key(|m| m.at);
         }
-        self.editing.steps.part(&rest, begun);
         [first, rest]
     }
     /// Comes last in a frame, so that a Stop in it still counts. Returns
@@ -185,10 +183,13 @@ impl Studio {
         let Some(asked) = self.check_wait() else {
             return false;
         };
-        if blocked {
+        if let Some(open) = blocked {
             // The next frame tells whether it is over, and must not wait for
-            // the first note.
-            ctx.request_repaint();
+            // the first note. What closes a dialog asks for a frame itself.
+            match open {
+                true => ctx.request_repaint_after(Duration::from_millis(250)),
+                false => ctx.request_repaint(),
+            }
             // Even if it has just closed, this was played while it was open.
             if let Some(asked) = &mut self.tape.wait.asked {
                 asked.from = Instant::now();
