@@ -13,6 +13,7 @@ mod clipboard;
 mod count;
 mod curves;
 mod cycle;
+mod detective;
 mod devices;
 mod dialogs;
 mod edit_dialogs;
@@ -3157,6 +3158,9 @@ impl Studio {
                 clip_view::groups(&p, shown, self.clip_show.name, lane, x);
                 if let Some(strip) = &self.editing.strip {
                     strip.show(&p, i, lane, x);
+                }
+                if let Some(detective) = &self.editing.detective {
+                    detective.show(&p, i, lane, x);
                 }
                 let at = pointer.map_or(left, |p| p.x);
                 match self.drag {
