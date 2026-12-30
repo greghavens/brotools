@@ -22,8 +22,8 @@ pub struct TrackProps {
     pub inactive: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
-    /// The take lane that was heard until its track was muted, unless that was the
-    /// main one.
+    /// The take lane is one of those that are heard, but for mutes. No lane has this
+    /// if that is only the main one.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub chosen: bool,
     /// Where grouped controls would be if they had no ends.
