@@ -86,10 +86,14 @@ fn marked_end(c: &Container, row: &Block, count: usize, windows: &BTreeSet<u16>)
         }
         _ => false,
     };
-    // What moves and takes them needs them next to each other.
     let rows = tracks
         .iter()
         .all(|b| b.kind == 0x2506 && b.children.is_empty());
+    // Nothing is between them either.
+    let rows = rows
+        && tracks
+            .windows(2)
+            .all(|w| w[0].body.end == whole(&w[1]).start);
     Ok(fixed && shown && end && rows)
 }
 /// The identifiers of tracks that paths of the session belong to. In the one real session
