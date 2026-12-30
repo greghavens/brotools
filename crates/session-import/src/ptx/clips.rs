@@ -83,9 +83,8 @@ type Record = (usize, u32, u64, u64);
 /// Records added so far, behind those the session came with.
 pub(super) struct Book<'a> {
     doc: &'a Document,
-    /// Recordings that a clip with a gain shows. Clips do not say yet which one
-    /// they have, so nothing tells a copy of it from the same file imported anew.
-    raised: BTreeSet<usize>,
+    /// Recordings whose clips stay as they are.
+    held: &'a BTreeSet<PathBuf>,
     clips: Vec<Node>,
     /// Media, channel, offset and length of every clip record.
     spans: Vec<Record>,
@@ -109,13 +108,11 @@ const FIELDS: usize = 256;
 impl<'a> Book<'a> {
     pub fn new(
         doc: &'a Document,
-        shown: &[usize],
+        held: &'a BTreeSet<PathBuf>,
         clip_rows: Vec<Node>,
         fade_rows: usize,
         room: usize,
     ) -> Self {
-        let raised = shown.iter().filter(|&&n| doc.raised(n));
-        let raised = raised.map(|&n| doc.clips[n].media).collect();
         // No part can be cut out of most stretched clips.
         let stretched = |n: usize| {
             let core = clip_rows.get(n).and_then(|r| r.of(0x2628).next());
@@ -133,7 +130,7 @@ impl<'a> Book<'a> {
         let span = |c: &AudioClip| (c.media, c.channel, c.offset, c.frames);
         Self {
             doc,
-            raised,
+            held,
             clips: vec![],
             spans: doc.clips.iter().map(span).collect(),
             known: HashMap::new(),
@@ -458,29 +455,42 @@ impl Lane<'_> {
             let places = alike.get(&(path, from, end))?;
             let next = places.partition_point(|p| p.0 < clip.start);
             let near = &places[next.saturating_sub(1)..(next + 1).min(places.len())];
-            let near = near.iter().min_by_key(|p| p.0.abs_diff(clip.start));
-            near.map(|p| p.1)
+            let near = near.iter().map(|p| (p.0.abs_diff(clip.start), p.1));
+            near.min()
         };
         let (from, to) = (clip.offset, clip.offset + clip.frames);
-        if let Some(same) = closest(from, to) {
+        if let Some((_, same)) = closest(from, to) {
             return Some(same);
         }
         let spans = spans.get(path)?;
         let (ahead, behind) = spans.split_at(spans.partition_point(|s| s.from <= from));
-        let ahead = ahead.last().map(|s| &spans[s.furthest]);
-        let mut best = ahead.map(|s| (s.end.min(to).saturating_sub(from), s));
-        for span in behind {
-            let most = best.map_or(0, |b| b.0);
-            if to.saturating_sub(span.from) <= most {
+        let mut most = 0;
+        let mut best = None;
+        let mut look = |span: &Span| {
+            let shared = span.end.min(to).saturating_sub(span.from.max(from));
+            if shared < most {
+                return most;
+            }
+            let found = closest(span.from, span.end);
+            if shared > most || found < best {
+                (most, best) = (shared, found);
+            }
+            most
+        };
+        // The furthest has the most of those ahead. Others can have as much.
+        for span in ahead.iter().rev() {
+            let furthest = &spans[span.furthest];
+            if furthest.end.min(to).saturating_sub(from) < look(furthest) {
                 break;
             }
-            let shared = span.end.min(to) - span.from;
-            if shared > most {
-                best = Some((shared, span));
+            look(span);
+        }
+        for span in behind {
+            if to.saturating_sub(span.from) < look(span) {
+                break;
             }
         }
-        let (_, span) = best.filter(|b| b.0 > 0)?;
-        closest(span.from, span.end)
+        best.map(|b| b.1)
     }
 
     /// The events of the changed playlist, in order.
@@ -533,11 +543,7 @@ impl Lane<'_> {
         let gone = gone.filter(|c| c.1.is_none()).map(|c| c.0);
         let new = self.now.iter().enumerate();
         let new = new.filter(|c| !stays.contains(&c.0)).map(|c| c.1);
-        let raised = |c: &Clip| {
-            let media = media.get(c.media.as_path()).map(|m| m.0);
-            media.is_some_and(|m| book.raised.contains(&m))
-        };
-        if gone.chain(new).any(raised) {
+        if gone.chain(new).any(|c| book.held.contains(&c.media)) {
             return None;
         }
         let mut dropped = BTreeSet::new();
@@ -774,7 +780,7 @@ pub(super) fn relay(
     clock: &Clock,
     changes: &Changes,
     units: &[Unit],
-    added: &Added,
+    (added, held): (&Added, &BTreeSet<PathBuf>),
 ) -> Result<Written> {
     let mut out = Written {
         unused: added.keys().cloned().collect(),
@@ -793,14 +799,12 @@ pub(super) fn relay(
         nodes.collect()
     };
     let mut media = BTreeMap::new();
-    let mut shown = Vec::new();
     for placed in lanes {
         let Some(track) = find(&before.tracks, placed.origin) else {
             continue;
         };
         for (clip, &event) in track.clips.iter().zip(&placed.events) {
             let index = doc.playlists[placed.list].events[event].index;
-            shown.push(index);
             let known = (doc.clips[index].media, clip.sha256.as_deref());
             media.insert(clip.media.as_path(), known);
         }
@@ -815,7 +819,7 @@ pub(super) fn relay(
     }
     let fadeable = tree.tables.iter().any(|t| t.kind == 0x2630);
     let room = tree.room().unwrap_or(0);
-    let mut book = Book::new(doc, &shown, clip_rows, fade_rows, room);
+    let mut book = Book::new(doc, held, clip_rows, fade_rows, room);
     let ticks = |list: usize| {
         let events = &doc.playlists[list].events;
         events.first().map(|e| matches!(e.at, Position::Ticks(_)))
