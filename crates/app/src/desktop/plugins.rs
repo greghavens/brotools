@@ -361,18 +361,16 @@ impl Studio {
     }
     pub(super) fn update_inserts(&mut self) {
         let Some(doc) = &self.doc else { return };
-        let playing = self.playback.as_ref().map(|p| (&p.inserts, true));
-        let ears = self.ears.controls().into_iter().map(|all| (all, false));
         let take = self.tape.live.as_ref();
-        for (all, plays) in playing.into_iter().chain(ears) {
+        if let Some(play) = &self.playback {
+            let all = &play.inserts;
             for (i, (track, live)) in doc.tracks.iter().zip(all.iter()).enumerate() {
                 for (insert, live) in track.inserts.iter().zip(live) {
-                    match (live, take.filter(|_| plays)) {
+                    match (live, take) {
                         (Some(live), Some(take)) => {
                             live.update(&self.click.heard(&take.heard(i, insert)));
                         }
-                        (Some(live), None) if plays => live.update(&self.click.heard(insert)),
-                        (Some(live), None) => live.update(insert),
+                        (Some(live), None) => live.update(&self.click.heard(insert)),
                         _ => {}
                     }
                 }
@@ -381,7 +379,7 @@ impl Studio {
         if let Some((_, count)) = self.playback.as_ref().and_then(|p| p.count.as_ref()) {
             self.counted.wire(doc, &self.click, count);
         }
-        self.ears.rewired(doc);
+        self.ears.rewire(doc);
         self.ears.retry();
     }
     /// Change the chain as one operation. Returns whether there was a change.
@@ -585,11 +583,10 @@ impl Studio {
             .as_ref()
             .map(|i| shelf.origin((rack.track, rack.slot), i, session.as_deref()));
         let playing = self.playback.as_ref().map(|p| &p.inserts);
-        let all = match self.ears.hears(rack.track) {
-            true => self.ears.controls(),
-            false => playing,
+        let lane = match self.ears.hears(rack.track) {
+            true => self.ears.controls(rack.track),
+            false => playing.and_then(|all| all.get(rack.track)),
         };
-        let lane = all.and_then(|all| all.get(rack.track));
         rack.listen(lane.and_then(|l| l.get(rack.slot)?.as_deref()));
         let s = insert.as_ref().and_then(|i| spec(&i.plugin));
         let face = s.map(Face::new);
