@@ -138,6 +138,8 @@ pub(super) struct Live {
     /// Length of the session before the take.
     end: u64,
     stopping: Option<Instant>,
+    /// Since when it is over, but for a block that is still being added.
+    held: Option<Instant>,
     /// Nothing of the take is wanted.
     cancelled: bool,
     /// Whether the Record button is down, in a pass for punches.
@@ -874,6 +876,7 @@ impl Studio {
             rate: doc.sample_rate,
             end: self.end,
             stopping: None,
+            held: None,
             cancelled: false,
             button: quick.then_some(at_once),
             by_track: self.tape.mode == Mode::Track,
@@ -1020,6 +1023,10 @@ impl Studio {
             .as_ref()
             .is_some_and(|t| t.broken() || t.reached_out() || live.stopping.is_some_and(overdue));
         let ending = over || live.stopping.is_some();
+        // What the last block brings may be the first of the take. A driver
+        // that never returns is not waited for.
+        let adding = live.take.as_ref().is_some_and(Multitrack::adding);
+        let over = over && (!adding || overdue(*live.held.get_or_insert_with(Instant::now)));
         // A pass that was never punched leaves nothing.
         if over {
             // More may have come in since.
