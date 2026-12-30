@@ -7,7 +7,7 @@ mod assets;
 pub mod audiosuite;
 pub use assets::{file_sha256, sha256};
 mod automation;
-pub use automation::{Curves, GainPoint, PanPoint, Points};
+pub use automation::{Curves, Delays, GainPoint, PanPoint, Points};
 mod clips;
 pub use clips::{ClipProps, Clips, Lock, Locked, MAX_CLIP_GAIN};
 mod commit;
@@ -902,7 +902,7 @@ impl Player {
     /// The same as `turn_over` and `accept` right ahead of a seek, which leaves
     /// nothing that could fade. So nothing waits.
     pub fn cut_over(&mut self, new: &mut Curves) {
-        self.fades.iter_mut().for_each(|f| f.was = None);
+        self.stop_fades();
         self.turn_over(new);
         self.accept();
     }
@@ -922,6 +922,11 @@ impl Player {
         if self.playing && strips.any(|i| self.fades[i].was.is_some() && changes(i)) {
             return false;
         }
+        let graph = self.graph.as_ref().filter(|_| self.playing);
+        let mut paths = new.own.paths.iter();
+        if graph.is_some_and(|g| paths.any(|&(i, _)| g.pans_over(i))) {
+            return false;
+        }
         for i in 0..self.curves.len() {
             if !Arc::ptr_eq(&self.curves[i], &new.own.curves[i]) {
                 self.change_curve(i, &mut new.own.curves[i]);
@@ -931,7 +936,37 @@ impl Player {
                 }
             }
         }
+        self.change_pans(&mut new.own.paths);
+        if let Some(keys) = &mut self.keys {
+            keys.change_pans(&mut new.keys.paths);
+        }
         true
+    }
+    fn stop_fades(&mut self) {
+        self.fades.iter_mut().for_each(|f| f.was = None);
+        self.graph.iter_mut().for_each(routing::Graph::rest_pans);
+    }
+    /// The same as `change_curve` for pans.
+    fn change_pans(&mut self, new: &mut [(usize, automation::Lane)]) {
+        let heard = self.playing || self.fed;
+        let Some(graph) = &mut self.graph else { return };
+        let trims = self.monitor.as_ref().filter(|_| heard);
+        for (i, lane) in new {
+            let was = trims.and_then(|t| t.get(*i));
+            let was = was.map(|t| [t[2].at(0), t[3].at(0)]);
+            graph.turn_pan(*i, lane, was, self.clock);
+            if let Some(fade) = self.fades.get_mut(*i) {
+                fade.moved = true;
+            }
+        }
+    }
+    /// What `Curves::pans` has to know of this player.
+    pub fn delays(&self) -> automation::Delays {
+        let late = |p: &Self| p.graph.as_ref().map_or(vec![], |g| g.late.clone());
+        automation::Delays {
+            own: late(self),
+            keys: self.keys.as_ref().map(|k| late(k.player())),
+        }
     }
     /// Leaves in `new` what is needed no more.
     fn change_curve(&mut self, i: usize, new: &mut Points) {
@@ -965,6 +1000,9 @@ impl Player {
             if self.clock - fade.start >= (late + length) as u64 {
                 fade.was = None;
             }
+        }
+        if let Some(graph) = &mut self.graph {
+            graph.settle(self.clock, length);
         }
     }
     /// How often the loop has come round since the player was made.
@@ -1002,7 +1040,7 @@ impl Player {
         self.fed = false;
         self.drained = 0;
         // Nothing is left that could fade.
-        self.fades.iter_mut().for_each(|f| f.was = None);
+        self.stop_fades();
         if self.monitor.is_some() {
             self.since = 0;
         }
@@ -1031,6 +1069,7 @@ impl Player {
                     None => self.mixer.read(i),
                 };
                 let turned = std::mem::take(&mut self.fades[i].fresh);
+                let moved = std::mem::take(&mut self.fades[i].moved);
                 if fresh {
                     *trim = levels.map(automation::Trim::fixed);
                     continue;
@@ -1039,6 +1078,10 @@ impl Player {
                     // They fade together with their curve.
                     trim[0] = automation::Trim::fixed(levels[0]);
                     trim[1] = automation::Trim::fixed(levels[1]);
+                }
+                if moved {
+                    trim[2] = automation::Trim::fixed(levels[2]);
+                    trim[3] = automation::Trim::fixed(levels[3]);
                 }
                 for (t, level) in trim.iter_mut().zip(levels) {
                     t.retarget(level, (self.rate / 200).max(1));
