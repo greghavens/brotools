@@ -432,7 +432,7 @@ impl Sheet {
         self.end.tick = place(self.end.tick).ok_or(FAR)?;
         Ok(())
     }
-    fn at(&self, tick: u64) -> impl Iterator<Item = &Part> {
+    pub fn at(&self, tick: u64) -> impl Iterator<Item = &Part> {
         let first = self.events.partition_point(|(e, _)| e.tick < tick);
         let all = self.events[first..].iter();
         all.take_while(move |(e, _)| e.tick == tick)
