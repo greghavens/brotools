@@ -106,11 +106,13 @@ pub(super) struct Book<'a> {
     gains: gain::Entries<'a>,
     /// A clip record of every recording and channel.
     first: BTreeMap<(usize, u32), usize>,
-    names: BTreeSet<String>,
-    /// How far the numbering of each name got.
-    numbers: HashMap<String, u32>,
-    /// The names given to added records, with the one they come from and their number.
-    given: Vec<(String, String, u32)>,
+    /// The names that the session came with.
+    names: BTreeSet<&'a str>,
+    /// How far the numbering of each name got, and the numbers below that are free
+    /// again, the lowest one last.
+    numbers: HashMap<&'a str, (u32, Vec<u32>)>,
+    /// Names that got a number since the last mark.
+    given: Vec<(&'a str, u32)>,
     fades: Vec<Node>,
     fade_rows: usize,
     clip_rows: Vec<Node>,
@@ -119,8 +121,8 @@ pub(super) struct Book<'a> {
     /// Whether that was not enough at any time.
     short: bool,
 }
-/// How many clips, fades, gains and names were added, and the room there was.
-type Mark = (usize, usize, usize, usize, usize);
+/// How many clips, fades and gains were added, and the room there was.
+pub(super) type Mark = (usize, usize, usize, usize);
 /// The numbers, identities and frames of a new row take less than this.
 const FIELDS: usize = 256;
 impl<'a> Book<'a> {
@@ -157,7 +159,7 @@ impl<'a> Book<'a> {
             first,
             numbers: HashMap::new(),
             given: vec![],
-            names: doc.clips.iter().map(|c| c.name.clone()).collect(),
+            names: doc.clips.iter().map(|c| c.name.as_str()).collect(),
             fades: vec![],
             fade_rows,
             clip_rows,
@@ -213,23 +215,31 @@ impl<'a> Book<'a> {
         Some(self.spans.len() - 1)
     }
     /// A name that no clip has yet. None if it is too long to be read again.
-    fn name(&mut self, base: usize) -> Option<String> {
-        let old = &self.doc.clips.get(base)?.name;
+    ///
+    /// No two numbers or names to start from lead to the same one, so only those
+    /// that the session came with can be in the way.
+    pub fn name(&mut self, base: usize) -> Option<String> {
+        let old = self.doc.clips.get(base)?.name.as_str();
         // Both sides of a stereo clip share a name up to the side.
         let (stem, side) = match old.rsplit_once('.') {
             Some((stem, side @ ("L" | "R"))) => (stem, format!(".{side}")),
-            _ => (old.as_str(), String::new()),
+            _ => (old, String::new()),
         };
-        let last = self.numbers.entry(old.clone()).or_default();
+        let (last, free) = self.numbers.entry(old).or_default();
         loop {
-            let next = last.checked_add(1)?;
+            let next = match free.pop() {
+                Some(number) => number,
+                None => {
+                    *last = last.checked_add(1)?;
+                    *last
+                }
+            };
             let name = format!("{stem}-{next:02}{side}");
             if name.len() > MAX_NAME {
                 return None;
             }
-            *last = next;
-            if self.names.insert(name.clone()) {
-                self.given.push((name.clone(), old.clone(), next));
+            if !self.names.contains(name.as_str()) {
+                self.given.push((old, next));
                 return Some(name);
             }
         }
@@ -240,18 +250,17 @@ impl<'a> Book<'a> {
         let &(.., frames, entry) = self.spans.get(record)?;
         entry.filter(|n| *n != gain::NONE && frames > 0)
     }
-    fn mark(&self) -> Mark {
+    /// Starts the next track. What was added before stays.
+    pub fn mark(&mut self) -> Mark {
+        self.given.clear();
         let gains = self.gains.added();
-        let names = self.given.len();
-        (self.clips.len(), self.fades.len(), gains, names, self.room)
+        (self.clips.len(), self.fades.len(), gains, self.room)
     }
-    /// Forgets the records added after these counts, and frees their names.
-    fn rewind(&mut self, (clips, fades, gains, names, room): Mark) {
+    /// Forgets the records added since the last mark, which had these counts.
+    pub fn rewind(&mut self, (clips, fades, gains, room): Mark) {
         self.room = room;
-        // Numbers below the first one that is free again stay taken.
-        for (name, from, number) in self.given.drain(names..).rev() {
-            self.names.remove(&name);
-            self.numbers.insert(from, number - 1);
+        for (name, number) in self.given.drain(..).rev() {
+            self.numbers.entry(name).or_default().1.push(number);
         }
         self.gains.rewind(gains);
         self.clips.truncate(clips);
