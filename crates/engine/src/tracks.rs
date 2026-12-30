@@ -74,14 +74,56 @@ impl Track {
     }
 }
 impl Track {
-    /// Mute it all the time.
-    pub(super) fn silence(&mut self) {
-        (self.mute, self.mute_points) = (true, Default::default());
+    /// Where key inputs hear it, if its mute moves. Only `heard` knows.
+    pub fn key_gate(&self) -> &Points {
+        &self.routing.gate
     }
-    /// Mute it where these do as well.
-    pub(super) fn take_mutes(&mut self, moving: Arc<[MutePoint]>) -> Result<()> {
-        if moving.is_empty() || self.stays_mute() {
+    /// Mute it all the time, as a master that it leaves did. Moves of its own would
+    /// open it again, and are not thrown away.
+    pub(super) fn silence(&mut self) -> Result<()> {
+        if !self.mute_points.is_empty() {
+            return Err(format!(
+                "{} has mute automation and cannot take over the mute of its master as well. Unmute the master first.",
+                self.name
+            )
+            .into());
+        }
+        self.mute = true;
+        Ok(())
+    }
+    /// Mute it with its button. Moves that would open it are kept with automation off,
+    /// which must not hold a send still that goes on without the track. Nothing goes on
+    /// from a take that is not chosen, which is `shut`.
+    pub(super) fn set_aside(&mut self, shut: bool) -> Result<()> {
+        if self.is_switched() {
+            let moves = |s: &Send| {
+                !(s.gain_points.is_empty() && s.pan_points.is_empty() && s.mute_points.is_empty())
+            };
+            let mut sends = self.routing.sends.iter();
+            if !shut && sends.any(|s| s.pre_fader && moves(s)) {
+                return Err(format!(
+                    "{} has mute automation, and a pre-fader send with automation that would stop. Choose something else than Mute for the source tracks.",
+                    self.name
+                )
+                .into());
+            }
+            self.set_mode(AutomationMode::Off, 0);
+        }
+        self.mute = true;
+        Ok(())
+    }
+    /// Mute it where these do as well. The button of a take that is not chosen, which is
+    /// `shut`, only says so, and does not count once it is.
+    pub(super) fn take_mutes(&mut self, moving: Arc<[MutePoint]>, shut: bool) -> Result<()> {
+        if moving.is_empty() {
             return Ok(());
+        }
+        if self.stays_mute() && !shut {
+            return Err(format!(
+                "{} is muted and cannot take over mutes that move. Unmute it first.",
+                self.name
+            )
+            .into());
         }
         if self.is_automation_off() {
             return Err(format!(
@@ -98,14 +140,20 @@ impl Track {
     }
     /// Have the volume close where the mutes do, for the track and its sends. Sends
     /// ahead of the fader do not follow the mute of the track.
-    pub(super) fn fold_mutes(&mut self, rate: u32, made: &mut automation::Products) -> Result<()> {
+    /// Keys that listen to it, if it is `keyed`, follow the mute and not the volume.
+    pub(super) fn fold_mutes(
+        &mut self,
+        rate: u32,
+        keyed: bool,
+        made: &mut automation::Products,
+    ) -> Result<()> {
         // Five milliseconds do not click.
         let glide = u64::from(rate / 200).max(1);
         let mut fold = |mutes: Arc<[MutePoint]>, gain: &mut f32, line: &mut automation::Points| {
             if mutes.is_empty() {
                 return Ok::<_, Box<dyn std::error::Error>>(());
             }
-            let gate = automation::gate(&mutes, glide);
+            let gate = automation::gate(&mutes, glide)?;
             let lanes = [line.clone(), gate].into_iter().filter(|l| !l.is_empty());
             let (share, points) = made.of(lanes.collect())?;
             *gain *= share;
@@ -113,6 +161,9 @@ impl Track {
             Ok(())
         };
         let mutes = std::mem::take(&mut self.mute_points);
+        if keyed && !mutes.is_empty() {
+            self.routing.gate = automation::gate(&mutes, glide)?;
+        }
         fold(mutes, &mut self.gain, &mut self.gain_points)?;
         for send in &mut self.routing.sends {
             let mutes = std::mem::take(&mut send.mute_points);
@@ -276,6 +327,9 @@ impl Session {
         if known.all(|same| same) {
             return Ok(Cow::Borrowed(self));
         }
+        let keys = self.tracks.iter().flat_map(|t| &t.inserts);
+        let keys = keys.filter_map(|i| i.key.as_deref());
+        let keys = keys.collect::<BTreeSet<_>>();
         let mut out = self.clone();
         for (track, shut) in out.tracks.iter_mut().zip(shut) {
             track.routing.shut = shut;
@@ -303,7 +357,8 @@ impl Session {
                 true => Default::default(),
                 false => self.joined_mutes(&self.reaching(i)),
             };
-            track.fold_mutes(self.sample_rate, &mut made)?;
+            let keyed = keys.contains(track.name.as_str());
+            track.fold_mutes(self.sample_rate, keyed, &mut made)?;
         }
         Ok(Cow::Owned(out))
     }
@@ -346,6 +401,29 @@ impl Session {
     pub fn is_muted(&self, i: usize) -> bool {
         !self.muters(i).is_empty()
     }
+    /// A track of what `heard` returned, for an input. That has no place on the
+    /// timeline, so its fader and mutes are where the controls stand, whatever
+    /// automation does to the rest.
+    pub fn live(&self, i: usize, heard: &Track) -> Track {
+        let mut out = heard.clone();
+        out.gain = self.fader(i);
+        // What plays into its key inputs has been through this already.
+        out.routing.gate = Default::default();
+        out.mute |= self.reaching(i).iter().any(|&n| self.tracks[n].mute);
+        for (to, own) in out
+            .routing
+            .sends
+            .iter_mut()
+            .zip(&self.tracks[i].routing.sends)
+        {
+            // With automation off there are none left, and it rests where it was.
+            if !own.mute_points.is_empty() && !self.tracks[i].is_automation_off() {
+                (to.mute, to.gain) = (own.mute, own.gain);
+                to.gain_points = own.gain_points.clone();
+            }
+        }
+        out
+    }
     /// The tracks with a mute of their own that reaches this one.
     pub(super) fn muters(&self, i: usize) -> BTreeSet<usize> {
         let mut seen = self.reaching(i);
@@ -371,10 +449,14 @@ impl Session {
     /// Where mutes that move silence what all of these reach. Nothing if one of
     /// them is muted all the time.
     pub(super) fn joined_mutes(&self, by: &BTreeSet<usize>) -> Arc<[MutePoint]> {
-        let by = by.iter().map(|&n| &self.tracks[n]);
-        if by.clone().any(Track::stays_mute) {
+        if by.iter().any(|&n| self.tracks[n].stays_mute()) {
             return Default::default();
         }
+        self.moving_mutes(by)
+    }
+    /// The same whatever the buttons of the others say.
+    fn moving_mutes(&self, by: &BTreeSet<usize>) -> Arc<[MutePoint]> {
+        let by = by.iter().map(|&n| &self.tracks[n]);
         let moving = by.filter(|t| t.is_switched()).map(|t| &*t.mute_points);
         automation::any_mute(&moving.collect::<Vec<_>>())
     }
@@ -385,6 +467,10 @@ impl Session {
     /// Where the mutes of VCA masters move, for a track that leaves them.
     pub(super) fn led_mutes(&self, i: usize) -> Arc<[MutePoint]> {
         self.joined_mutes(&self.leading(i))
+    }
+    /// The same for a file that no button empties.
+    pub(super) fn led_moves(&self, i: usize) -> Arc<[MutePoint]> {
+        self.moving_mutes(&self.leading(i))
     }
     /// The tracks whose mute moves and reaches this one.
     pub(super) fn switchers(&self, i: usize) -> BTreeSet<usize> {
@@ -765,7 +851,7 @@ impl Session {
             doc.tracks.append(&mut made);
             for (n, by) in silent {
                 if !by.is_subset(&doc.muters(n)) {
-                    doc.tracks[n].silence();
+                    doc.tracks[n].silence()?;
                 }
             }
             if doc.tracks[count..].iter().any(|t| t.midi.is_some()) {
@@ -795,6 +881,7 @@ impl Session {
         let (mut takes, mut folders) = (BTreeMap::new(), BTreeMap::new());
         let (mut renamed, mut buses) = (BTreeMap::new(), BTreeMap::new());
         let mut out = Vec::new();
+        let shut = takes::shut(&self.tracks);
         for &i in unit {
             let mut t = self.tracks[i].clone();
             t.origin = None;
@@ -807,7 +894,7 @@ impl Session {
             if !what.groups {
                 if what.automation {
                     self.apply(&mut t, &self.masters(i), lanes)?;
-                    t.take_mutes(self.led_mutes(i))?;
+                    t.take_mutes(self.led_mutes(i), shut[i])?;
                 } else {
                     t.set_level(self.fader(i));
                 }

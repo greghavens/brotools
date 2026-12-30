@@ -741,6 +741,7 @@ impl Session {
         }
         // Mutes that come from there are written into the tracks below.
         takes::remember(&mut self.tracks);
+        let shut = takes::shut(&self.tracks);
         let mut made = automation::Products::default();
         for (track, own) in self.tracks.iter_mut().zip(&own) {
             before.apply(track, own, &mut made)?;
@@ -759,12 +760,12 @@ impl Session {
         let mut moved = (0..lost.len()).map(moved).collect::<Vec<_>>();
         skip.iter().for_each(|&i| moved[i].clear());
         for i in own {
-            self.tracks[i].silence();
+            self.tracks[i].silence()?;
         }
         // Masters and folders around each other pass everything in a ring.
         for (i, quiet) in quiet.iter().enumerate() {
             if !quiet.is_empty() && !self.is_muted(i) {
-                self.tracks[i].silence();
+                self.tracks[i].silence()?;
             }
         }
         let mut given = vec![BTreeSet::new(); moved.len()];
@@ -781,7 +782,7 @@ impl Session {
             }
         }
         for (i, own) in given.iter().enumerate() {
-            self.tracks[i].take_mutes(before.joined_mutes(own))?;
+            self.tracks[i].take_mutes(before.joined_mutes(own), shut[i])?;
         }
         Ok(())
     }

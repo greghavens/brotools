@@ -736,7 +736,9 @@ pub(super) fn fall_back(now: &Session, last: &Session, lost: &[Lost], homes: &Ho
                 }
                 "clips" => (track.clips, track.take) = (old.clips.clone(), old.take),
                 "notes" => track.midi.clone_from(&old.midi),
-                "output and sends" => track.routing.clone_from(&old.routing),
+                "mute automation of sends" | "output and sends" => {
+                    track.routing.clone_from(&old.routing)
+                }
                 "plug-ins" => track.inserts.clone_from(&old.inserts),
                 _ => {}
             }
@@ -1005,6 +1007,17 @@ fn differences(a: &Track, b: &Track, was: Option<&Track>, out: &mut Vec<Lost>) {
     if a.origin.is_some() {
         align(a, &mut b, was);
     }
+    let mutes = |t: &Track| {
+        let all = t.routing.sends.iter().map(|s| s.mute_points.clone());
+        all.collect::<Vec<_>>()
+    };
+    let open = |t: &Track| {
+        let mut routing = t.routing.clone();
+        for send in &mut routing.sends {
+            send.mute_points = Default::default();
+        }
+        routing
+    };
     for (what, same) in [
         ("name", a.name == b.name),
         ("fader", a.gain == b.gain),
@@ -1017,7 +1030,8 @@ fn differences(a: &Track, b: &Track, was: Option<&Track>, out: &mut Vec<Lost>) {
         ("notes", a.midi == b.midi),
         ("frozen audio", a.frozen == b.frozen),
         ("input", a.input == b.input),
-        ("output and sends", a.routing == b.routing),
+        ("mute automation of sends", mutes(a) == mutes(&b)),
+        ("output and sends", open(a) == open(&b)),
         ("plug-ins", a.inserts == b.inserts),
         ("clip colors", !painted),
         ("performance to restore", !changed),

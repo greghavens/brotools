@@ -378,7 +378,7 @@ impl Track {
             }
         }
     }
-    fn set_mode(&mut self, mode: AutomationMode, frame: u64) {
+    pub(super) fn set_mode(&mut self, mode: AutomationMode, frame: u64) {
         let own = &mut self.props.automation;
         let was = std::mem::replace(&mut own.mode, mode);
         if was == mode {
@@ -762,8 +762,15 @@ impl Session {
     /// session is, for controls that stop there.
     pub fn set_automation(&mut self, track: usize, mode: AutomationMode, frame: u64) -> Result<()> {
         self.tracks.get(track).ok_or("unknown track")?;
+        // A mute that is where a move left it does not choose between takes.
+        let shut = crate::takes::shut(&self.tracks);
+        crate::takes::remember(&mut self.tracks);
         for i in self.followers(track, Attribute::AutomationMode) {
+            let button = self.tracks[i].mute;
             self.tracks[i].set_mode(mode, frame);
+            if shut[i] {
+                self.tracks[i].mute = button;
+            }
         }
         Ok(())
     }

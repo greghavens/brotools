@@ -183,7 +183,7 @@ impl Session {
             if shut[i] {
                 // A lane that is not chosen is silent, and stays so without the
                 // others. A mute alone would let its sends sound.
-                new.props.inactive |= new.mute || new.is_switched();
+                new.props.inactive |= new.mute || source.is_switched();
             } else if options.source == Source::Mute {
                 // The source goes on with these, all along the timeline.
                 new.keep_sends(|s| !s.pre_fader);
@@ -192,9 +192,9 @@ impl Session {
             if !options.groups {
                 if !options.volume {
                     self.apply(&mut new, &self.masters(i), &mut lanes)?;
-                    new.take_mutes(self.led_mutes(i))?;
+                    new.take_mutes(self.led_mutes(i), shut[i])?;
                     if self.is_led_mute(i) {
-                        new.silence();
+                        new.silence()?;
                     }
                 }
                 new.props.groups.clear();
@@ -215,7 +215,9 @@ impl Session {
             Source::Inactive => doc.set_active(old, false)?,
             Source::Mute => {
                 takes::remember(&mut doc.tracks);
-                old.iter().for_each(|&i| doc.tracks[i].silence());
+                for &i in old {
+                    doc.tracks[i].set_aside(shut[i])?;
+                }
             }
             Source::Delete => {
                 // Finds them again wherever they end up.
@@ -278,6 +280,8 @@ impl Session {
             }
             let job = Job {
                 volume: options.volume,
+                // A mute button does not empty the file, but moves belong to the mix.
+                switched: options.volume,
                 masters: true,
                 pan: options.pan,
                 range: range.clone(),
