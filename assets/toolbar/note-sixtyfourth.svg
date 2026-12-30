@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 13 13">
+  <g fill="#FFFFFF">
+    <g transform="translate(5.5 10.25)">
+      <path d="M-2 0C-2 -2 2 -2.8 2 -1V0C2 2 -2 2.8 -2 0Z"/>
+      <path stroke="#FFFFFF" stroke-width="1.5" d="M1.25 -1V-9.5"/>
+    </g>
+    <g transform="translate(6 .75)">
+      <path d="M0 0H1.5C1.5 1.5 5 1.5 4.5 4C3.5 2.65 1.5 2.75 0 1.5Z"/>
+      <path transform="translate(0 2.5)" d="M0 0H1.5C1.5 1.5 5 1.5 4.5 4C3.5 2.65 1.5 2.75 0 1.5Z"/>
+      <path transform="translate(0 5)" d="M0 0H1.5C1.5 1.5 5 1.5 4.5 4C3.5 2.65 1.5 2.75 0 1.5Z"/>
+      <path transform="translate(0 7.5)" d="M0 0H1.5C1.5 1.5 5 1.5 4.5 4C3.5 2.65 1.5 2.75 0 1.5Z"/>
+    </g>
+  </g>
+</svg>
