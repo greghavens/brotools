@@ -1,7 +1,7 @@
 //! Automation modes, and faders that are moved while the session plays.
 use super::{
     GainPoint, Pan, PanPoint, Result, Session, Track,
-    automation::{Curve, MAX_GAIN, Points, valid_pans},
+    automation::{Curve, MAX_GAIN, Points, along, edges, valid_pans},
     grouping::Attribute,
 };
 use serde::{Deserialize, Serialize};
@@ -513,10 +513,7 @@ fn on_side(line: &[Held], frame: u64) -> f32 {
         return 0.;
     };
     match line.get(next).filter(|_| !step && next > 0) {
-        Some(((to, [goal, _]), _)) => {
-            let part = (frame - from) as f64 / (to - from) as f64;
-            (at + (goal - at) * part as f32).clamp(-1., 1.)
-        }
+        Some(((to, [goal, _]), _)) => along(at, *goal, (frame - from, to - from)),
         None => at,
     }
 }
@@ -569,24 +566,10 @@ fn lost_ends(line: &[Held], frames: &BTreeSet<u64>) -> Vec<u64> {
     for w in line.windows(2) {
         let ((from, [at, _]), step) = w[0];
         let (to, [goal, _]) = w[1].0;
-        if step || at == goal {
+        if step {
             continue;
         }
-        // The first frame from which on this is so.
-        let first = |so: &dyn Fn(f32) -> bool| {
-            let (mut no, mut yes) = (from, to);
-            while no + 1 < yes {
-                let middle = no + (yes - no) / 2;
-                match so(on_side(w, middle)) {
-                    true => yes = middle,
-                    false => no = middle,
-                }
-            }
-            yes
-        };
-        let left = (at.abs() == 1.).then(|| first(&|x| x != at));
-        let there = (goal.abs() == 1.).then(|| first(&|x| x == goal));
-        for turn in left.into_iter().chain(there) {
+        for turn in edges(at, goal, to - from).map(|n| from + n) {
             let before = frames.range(..turn).next_back();
             let (Some(&a), Some(&b)) = (before, frames.range(turn..).next()) else {
                 continue;
