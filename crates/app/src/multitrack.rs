@@ -603,7 +603,9 @@ fn write(
     let (frames, faults) = fill(queue, shared, &mut files, rate);
     // Only now is all of it known that a last block may have brought.
     shared.bound();
-    if shared.lapses.load(Acquire) && shared.early() {
+    // A stalled one stays where its caller was told.
+    let told = shared.stalled.load(Acquire);
+    if shared.lapses.load(Acquire) && !told && shared.early() {
         shared.cancelled.store(true, Release);
     }
     let publish = |(n, (file, fault)): (usize, (File, Option<String>))| {
