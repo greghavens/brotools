@@ -22,6 +22,8 @@ struct Desk {
     bar: bool,
     /// Whether it is another window with that toolbar that gets the events.
     other: bool,
+    /// Whether the one that gets no events is drawn as often, as in the app.
+    both: bool,
     /// The keys that were lit in the last frame.
     lit: Vec<Rect>,
 }
@@ -54,6 +56,7 @@ impl Desk {
             high: 1_000.,
             bar: true,
             other: false,
+            both: false,
             lit: vec![],
         };
         desk.frame(vec![]);
@@ -61,6 +64,14 @@ impl Desk {
         desk
     }
     fn frame(&mut self, events: Vec<Event>) -> Vec<(String, Pos2)> {
+        if std::mem::take(&mut self.both) {
+            self.other ^= true;
+            self.frame(vec![]);
+            self.other ^= true;
+            let shown = self.frame(events);
+            self.both = true;
+            return shown;
+        }
         self.time += 0.05;
         let mut input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1_920., self.high))),
@@ -338,6 +349,49 @@ fn a_value_left_for_another_window_is_not_forgotten() {
     assert!(desk.blocked());
     let shown = desk.frame(vec![]);
     assert!(shown.iter().any(|w| w.0 == "soft" && w.1.y < 100.));
+}
+#[test]
+fn the_latest_text_counts_when_two_toolbars_write_one_value() {
+    for first in [false, true] {
+        for (old, text) in [("soft", "100"), ("soft", "60"), ("30", "100")] {
+            let mut desk = Desk::new();
+            desk.both = true;
+            desk.settings().strength = (true, 60);
+            desk.other = first;
+            desk.write(STRONG, old);
+            // The first field keeps the keyboard in its own window.
+            desk.other = !first;
+            desk.write(STRONG, text);
+            for other in [first, !first] {
+                desk.other = other;
+                let shown = desk.frame(vec![]);
+                assert!(!shown.iter().any(|w| w.0 == old), "{old} {text} {shown:?}");
+            }
+            // Leaving it does not bring its text back either.
+            desk.other = first;
+            desk.click(SWUNG);
+            desk.other = false;
+            desk.frame(vec![]);
+            assert_eq!(desk.settings().strength, (true, text.parse().unwrap()));
+            assert!(!desk.blocked(), "{old} {text}");
+        }
+        // A text that cannot be read is the one that is marked.
+        let mut desk = Desk::new();
+        desk.both = true;
+        desk.other = first;
+        desk.write(STRONG, "soft");
+        desk.other = !first;
+        desk.write(STRONG, "half");
+        desk.click(SWUNG);
+        for other in [first, !first] {
+            desk.other = other;
+            let shown = desk.frame(vec![]);
+            assert!(shown.iter().any(|w| w.0 == "half"), "{shown:?}");
+            assert!(!shown.iter().any(|w| w.0 == "soft"), "{shown:?}");
+        }
+        desk.other = false;
+        assert!(desk.blocked());
+    }
 }
 #[test]
 fn apply_waits_for_what_is_being_written_in_a_toolbar() {
