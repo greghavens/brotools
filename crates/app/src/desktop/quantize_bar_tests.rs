@@ -354,8 +354,7 @@ fn every_grid_can_be_reached_in_a_low_window() {
     let first = shown.iter().find(|w| w.0 == "1/1").unwrap().1;
     desk.click(first);
     assert_eq!(desk.settings().grid_name(), "1/1 note");
-    // There is no symbol for this one, rather than a wrong one.
-    assert_eq!(desk.settings().grid_art(), None);
+    assert_eq!(desk.settings().grid_art(), Some("note-whole"));
 }
 #[test]
 fn the_button_quantizes_with_these_settings_in_one_step() {
