@@ -189,6 +189,14 @@ impl Racks {
             error: String::new(),
         });
     }
+    #[cfg(test)]
+    pub fn pretend_deletion(&mut self) {
+        self.show(0, 0);
+        self.open[0].question = Some(Question::Delete {
+            preset: Preset::pretend(),
+            error: String::new(),
+        });
+    }
     /// Whether one of the windows asks for a name or an answer.
     pub fn asks(&self) -> bool {
         self.open.iter().any(|r| r.question.is_some())

@@ -72,6 +72,10 @@ pub(super) struct Preset {
     pub locked: bool,
 }
 impl Preset {
+    #[cfg(test)]
+    pub fn pretend() -> Self {
+        Self::made("Loud", Params::default())
+    }
     fn made(name: &str, params: Params) -> Self {
         Self {
             path: None,
