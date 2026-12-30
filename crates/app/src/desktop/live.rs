@@ -897,9 +897,10 @@ impl Studio {
         };
         // Nothing can fail from here on, so the end of the take lets go of it.
         self.inputs.take.begin();
+        let release = self.inputs.take.release;
         let keys = match at_once || !quick {
-            true => KeyLanes::new(plan, self.arm.keys(), how),
-            false => KeyLanes::new(plan, &BTreeSet::new(), how),
+            true => KeyLanes::new(plan, self.arm.keys(), how, release),
+            false => KeyLanes::new(plan, &BTreeSet::new(), how, release),
         };
         let lanes = armed.iter().map(|a| Lane {
             track: a.track,
