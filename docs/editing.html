@@ -129,6 +129,16 @@
 <h3>Separate clips at transients</h3>
 <p>Select a range or a clip and choose <strong>Edit &gt; Separate Clip &gt; At Transients…</strong> to begin a new clip at each sudden sound. Type how many milliseconds ahead of the sounds to cut, or leave 0. Each selected track is cut at its own hits, and both sides of a stereo pair at the same places. MIDI notes stay as they are. If you change the selection while Bro Tools is still listening, nothing is cut.</p>
 <p>Up to 10,000 cuts on one track can be made at once. With more, select a shorter range.</p>
+<h2 id="beat-detective">Beat Detective</h2>
+<p>Beat Detective finds the beats in a recording and cuts the selected tracks there, all at the same places. Open it with <strong>Event &gt; Beat Detective</strong> or <kbd>Ctrl 8</kbd> (Command+8 on a Mac).</p>
+<ol>
+<li>Select whole bars or beats on one or more audio tracks.</li>
+<li>Click <strong>Capture Selection</strong>, or type the first and last bar and beat and the time signature. Under <strong>Contains</strong>, choose the shortest notes that are played.</li>
+<li>Choose what to listen for. <strong>High Emphasis</strong> suits cymbals and hi-hats, <strong>Low Emphasis</strong> suits bass drums and basses, and <strong>Enhanced Resolution</strong> suits mixes and loops. Click <strong>Analyze</strong>.</li>
+<li>Raise <strong>Sensitivity</strong> until a line stands at each beat you want. <strong>Resolution</strong> shows bars only, beats too, or sub-beats as well. The thickest lines are bars.</li>
+<li>Click <strong>Separate</strong>. With a <strong>Trigger Pad</strong>, the clips begin that many milliseconds ahead of the beats, and each beat becomes the sync point of its clip.</li>
+</ol>
+<p>To use the beats of one track on others, such as a bass drum for a whole kit, analyze it by itself. Then add the other tracks to the selection without changing its start or end, and click <strong>Separate</strong>.</p>
 <h2 id="zoom">Zoom</h2>
 <p>The zoom buttons sit beside the edit modes. The outer two zoom out and in along the timeline. The one with the waveform makes every waveform higher or lower. Click for one step, or drag to zoom smoothly.</p>
 <ul>
@@ -179,6 +189,7 @@
       <a href="#toolbar">Toolbar</a>
       <a href="#keyboard-focus">Keyboard Focus</a>
       <a href="#tab">Tab to Transients</a>
+      <a href="#beat-detective">Beat Detective</a>
       <a href="#clipboard">Clipboard</a>
       <a href="#clip-mute-and-stereo-edits">Clip mute and stereo edits</a>
       <a href="#crossfades">Crossfades</a>
