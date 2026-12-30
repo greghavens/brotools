@@ -166,17 +166,18 @@ impl Document {
         };
         let clips = rows(&c, 0x262a, 0x2629, audio_clip)?;
         let playlists = rows(&c, 0x1054, 0x1052, |c, b| playlist(c, b, 0x1050))?;
+        let tracks = rows(&c, 0x1015, 0x1014, track)?;
         let doc = Self {
             rate,
             media: media(&c)?,
             gains: gain::any(&c),
-            levels: gain::list(&c, &clips, &playlists),
+            levels: gain::list(&c, &clips, &playlists, &tracks),
             clips,
             midi_clips: rows(&c, 0x2634, 0x2633, midi_clip)?,
             fades: rows(&c, 0x2630, 0x262f, fade)?,
             playlists,
             midi_playlists: rows(&c, 0x1058, 0x1057, |c, b| playlist(c, b, 0x1056))?,
-            tracks: rows(&c, 0x1015, 0x1014, track)?,
+            tracks,
             notes: notes(&c)?,
             tempos: tempos(&c)?,
             markers: markers(&c)?,
