@@ -549,9 +549,63 @@ fn join(side: PanSide, line: &[Held], other: Option<&[Held]>) -> Arc<[PanPoint]>
         }
     };
     let both = [line, other];
-    let frames = both.into_iter().flatten().map(|p| p.0.0);
-    let frames = frames.collect::<BTreeSet<_>>().into_iter();
-    let frames = frames.collect::<Vec<_>>();
+    let mut frames = both.into_iter().flatten().map(|p| p.0.0).collect();
+    loop {
+        let out = lay_both(both, &frames, point);
+        // Where a side is all the way over is heard, so it has to be there from
+        // the same frame on.
+        frames = out.iter().map(|p| p.frame).collect();
+        let lost = both.map(|line| lost_ends(line, &frames));
+        if lost.iter().all(Vec::is_empty) {
+            return out.into();
+        }
+        frames.extend(lost.into_iter().flatten());
+    }
+}
+/// The frames around those where a side reaches or leaves the end of the field,
+/// as far as rounding moves them if the line has points at all of these.
+fn lost_ends(line: &[Held], frames: &BTreeSet<u64>) -> Vec<u64> {
+    let mut out = vec![];
+    for w in line.windows(2) {
+        let ((from, [at, _]), step) = w[0];
+        let (to, [goal, _]) = w[1].0;
+        if step || at == goal {
+            continue;
+        }
+        // The first frame from which on this is so.
+        let first = |so: &dyn Fn(f32) -> bool| {
+            let (mut no, mut yes) = (from, to);
+            while no + 1 < yes {
+                let middle = no + (yes - no) / 2;
+                match so(on_side(w, middle)) {
+                    true => yes = middle,
+                    false => no = middle,
+                }
+            }
+            yes
+        };
+        let left = (at.abs() == 1.).then(|| first(&|x| x != at));
+        let there = (goal.abs() == 1.).then(|| first(&|x| x == goal));
+        for turn in left.into_iter().chain(there) {
+            let before = frames.range(..turn).next_back();
+            let (Some(&a), Some(&b)) = (before, frames.range(turn..).next()) else {
+                continue;
+            };
+            let part = [a, b].map(|f| ((f, [on_side(w, f); 2]), false));
+            let same = |f| (on_side(&part, f).abs() == 1.) == (on_side(w, f).abs() == 1.);
+            if !same(turn - 1) || !same(turn) {
+                out.extend([turn - 1, turn]);
+            }
+        }
+    }
+    out
+}
+fn lay_both(
+    both: [&[Held]; 2],
+    frames: &BTreeSet<u64>,
+    point: impl Fn(u64, [f32; 2], bool) -> PanPoint,
+) -> Vec<PanPoint> {
+    let frames = frames.iter().copied().collect::<Vec<_>>();
     let mut out = Vec::with_capacity(frames.len());
     for (n, &frame) in frames.iter().enumerate() {
         let at = both.map(|line| on_side(line, frame));
@@ -581,7 +635,7 @@ fn join(side: PanSide, line: &[Held], other: Option<&[Held]>) -> Arc<[PanPoint]>
             out.push(point(next - 1, last, false));
         }
     }
-    out.into()
+    out
 }
 /// Moves in place of a part of a curve. `at` tells what the curve is anywhere.
 /// Behind the moves, what they are off by fades within `back` frames.
