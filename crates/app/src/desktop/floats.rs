@@ -9,7 +9,7 @@ use toolbar::{BLUE, Form, at};
 /// What the Transport window shows beside the buttons.
 pub(super) struct Parts {
     counters: bool,
-    midi: bool,
+    pub(super) midi: bool,
     meters: bool,
     expanded: bool,
     /// One of the window's menus is open.
@@ -251,7 +251,7 @@ impl Studio {
             "wait-for-note",
             if lit { C::WHITE } else { LABEL },
         );
-        if press.clicked() {
+        if press.clicked() && !self.refuse_take(&Action::Wait) {
             self.turn_wait();
         }
         for (left, name, art, on) in [
