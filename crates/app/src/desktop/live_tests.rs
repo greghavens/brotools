@@ -1978,6 +1978,21 @@ fn a_pass_starts_at_the_cursor_even_at_the_end_of_the_session() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn the_cursor_stays_inside_the_session_after_a_pass_beyond_its_end() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.arm(&[1]);
+    desk.studio.preferences.follows = true;
+    let end = desk.studio.end;
+    desk.studio.cursor = end;
+    quick(&mut desk)?;
+    desk.step(20);
+    assert!(desk.studio.cursor > end);
+    desk.studio.run(Action::Stop)?;
+    desk.land();
+    assert_eq!((desk.studio.cursor, desk.studio.end), (end, end));
+    Ok(())
+}
 /// Lays and softens punches on Kick, over these clips.
 fn softened(old: &[Range<u64>], locked: usize, punches: &[Range<u64>]) -> Result<Vec<Clip>> {
     let desk = Desk::new()?;
@@ -2795,8 +2810,10 @@ fn a_silent_input_is_no_trouble_of_a_pass_without_a_punch() -> Result<()> {
     let mut desk = Desk::new()?;
     desk.arm(&[1]);
     count(&mut desk);
+    desk.studio.preferences.follows = true;
     desk.studio.tape.mode = Mode::Quick;
     desk.studio.run(Action::Play)?;
+    let ctrl = desk.studio.playback.as_ref().unwrap().ctrl.clone();
     desk.step(20);
     let intake = desk.ends.borrow_mut().1.take();
     desk.step((BAR as usize + 12_000) / 256);
@@ -2804,6 +2821,9 @@ fn a_silent_input_is_no_trouble_of_a_pass_without_a_punch() -> Result<()> {
     desk.land();
     drop(intake);
     assert_eq!(desk.studio.status, "Stopped · nothing was punched in");
+    // Playback went on without that input, and the cursor with it.
+    assert!(desk.studio.cursor > 12_000);
+    assert_eq!(desk.studio.cursor, ctrl.reached());
     Ok(())
 }
 #[test]
