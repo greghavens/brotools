@@ -450,6 +450,7 @@ impl Studio {
         } = asked;
         let original = self.original.as_mut().ok_or("no Pro Tools file is open")?;
         let lost = out.edits;
+        let numbers = out.numbers.clone();
         let mut said = match lost {
             0 => "Saved".to_owned(),
             1 => "Saved without 1 edit, which is still open here".to_owned(),
@@ -472,7 +473,7 @@ impl Studio {
         for wrong in wrong(&out) {
             said += &format!(" · {wrong}");
         }
-        let (doc, mut reopened) = match to {
+        let (mut doc, mut reopened) = match to {
             None => {
                 let reopened = out.reopened.clone();
                 let backup = original.replace(out)?;
@@ -505,6 +506,11 @@ impl Studio {
         if let (Some(original), Numbers::Keep) = (&mut self.original, numbers) {
             original.keep_numbers();
         }
+        // New tracks are known by a number from now on. That is no edit.
+        for (at, origin) in numbers {
+            doc.tracks[at].origin = Some(origin);
+        }
+        keep_marks(&mut reopened, &doc);
         // Read back from the file, but still the same tracks. Those of the last
         // save are the ones in the file, even if they are deleted here.
         keep_marks(&mut reopened, self.saved.as_ref().unwrap_or(&doc));
