@@ -88,7 +88,7 @@ impl Send {
         }
     }
     /// What the level is before anything moves it.
-    pub(super) fn level(&self) -> f32 {
+    pub(super) fn start(&self) -> f32 {
         let held = match &*self.gain_points {
             [point] => point.gain,
             _ => 1.,
