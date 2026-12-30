@@ -695,7 +695,7 @@ fn levels(ui: &mut egui::Ui, place: Rect, track: &Track) -> Option<Ask> {
             center: 0.,
         };
         let sides = pan.as_mut().unwrap_or(&mut split);
-        let moving = !track.pan_points.is_empty();
+        let moving = track.is_panned();
         let whole = row(1.);
         let both = sides.right.is_some();
         let half = vec2(whole.width() / if both { 2. } else { 1. }, 17.);
