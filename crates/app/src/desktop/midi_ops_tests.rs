@@ -1034,6 +1034,68 @@ fn a_field_left_with_its_page_or_window_keeps_what_was_written() -> Result<()> {
 }
 
 #[test]
+fn a_field_hidden_by_a_dialog_keeps_what_was_written() -> Result<()> {
+    let mut w = window()?;
+    mark(&mut w, 12_000..36_000, (2, 2));
+    w.studio.editing.midi_ops.settings.note = Some((1, Shape::Straight));
+    w.studio.editing.midi_ops.settings.tuplet = (true, (3, 2));
+    w.studio.open_midi_ops(Some(Page::Quantize));
+    w.frame(vec![]);
+    w.frame(vec![]);
+    let before = w.studio.doc.clone();
+    write(&mut w, 1, "many");
+    w.frame(vec![]);
+    // It has the keyboard for as long as nothing hides it.
+    assert!(Typed::of(&w.ctx).wrong.is_empty() && w.ctx.wants_keyboard_input());
+    w.studio.choose([0, 1].into());
+    w.studio.group_act(groups::Act::New)?;
+    for _ in 0..4 {
+        w.frame(vec![]);
+    }
+    assert!(w.studio.board.dialog.take().is_some());
+    w.frame(vec![]);
+    assert!(wrong(&w));
+    // Writing in the second field of the tuplet leaves the first one marked.
+    write(&mut w, 2, "5");
+    mark(&mut w, 12_000..36_000, (2, 2));
+    w.studio.quantize_now();
+    w.frame(vec![]);
+    assert_eq!(w.studio.doc, before);
+    assert!(w.studio.status.starts_with("Error"));
+    let all = Typed::of(&w.ctx).wrong;
+    assert!(all.values().any(|w| w.0 == "many"));
+    Ok(())
+}
+#[test]
+fn another_session_starts_with_clean_fields() -> Result<()> {
+    for revert in [false, true] {
+        let mut w = window()?;
+        w.studio.run(Action::Save(false))?;
+        let path = w.studio.path.clone();
+        w.studio.editing.midi_ops.settings.tuplet = (true, (3, 2));
+        w.studio.open_midi_ops(Some(Page::Quantize));
+        w.frame(vec![]);
+        w.frame(vec![]);
+        write(&mut w, 1, "many");
+        w.studio.open_midi_ops(Some(Page::Transpose));
+        w.frame(vec![]);
+        assert!(Typed::of(&w.ctx).unread(Page::Quantize));
+        match revert {
+            true => w.studio.revert()?,
+            false => w.studio.run(Action::Open(path))?,
+        }
+        w.frame(vec![]);
+        w.frame(vec![]);
+        mark(&mut w, 12_000..36_000, (2, 2));
+        w.studio.editing.midi_ops.settings.note = Some((1, Shape::Straight));
+        let before = w.studio.doc.clone();
+        w.studio.quantize_now();
+        w.frame(vec![]);
+        assert_ne!(w.studio.doc, before, "{revert} {}", w.studio.status);
+    }
+    Ok(())
+}
+#[test]
 fn a_mark_on_another_page_does_not_stop_the_quantize_key() -> Result<()> {
     for left in [false, true] {
         let mut w = window()?;
