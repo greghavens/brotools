@@ -523,6 +523,11 @@ impl Capture {
                 break;
             }
         }
+        // Told before anyone can act on what it still adds. `busy` has the
+        // writer wait for that.
+        if let Some(cause) = fault {
+            shared.fail(cause);
+        }
         let lanes = &self.lanes;
         let samples = frames
             .take(count)
@@ -535,9 +540,6 @@ impl Capture {
             shared.peaks[*meter].fetch_max(peak.to_bits(), Relaxed);
         }
         shared.frames.fetch_add(count as u64, Release);
-        if let Some(cause) = fault {
-            shared.fail(cause);
-        }
     }
 }
 
@@ -699,13 +701,15 @@ fn fill(
             let container = Container::of(&file.path).unwrap_or_default();
             let out = file.temp.as_file_mut();
             let writer = WavTake::within(container, out, file.channels, rate, file.depth);
-            // The next file may take long.
-            let failed = writer.as_ref().err().map(|e| e.to_string());
-            if failed.is_some() {
-                broken();
-                *fault = failed;
+            match writer {
+                Ok(writer) => Some(writer),
+                Err(e) => {
+                    // Before anything else, as the next file may take long.
+                    broken();
+                    *fault = Some(e.to_string());
+                    None
+                }
             }
-            writer.ok()
         })
         .collect::<Vec<_>>();
     let mut frames = 0;
