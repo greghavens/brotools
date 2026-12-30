@@ -2019,6 +2019,30 @@ fn a_block_that_plays_into_a_pause_without_a_stream_counts() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_stop_of_a_pause_without_a_stream_waits_for_the_output_too() -> Result<()> {
+    for follows in [false, true] {
+        let mut room = begun(follows, 5000)?;
+        let ctrl = room.studio.playback.as_ref().unwrap().ctrl.clone();
+        room.studio.run(Action::Pause)?;
+        room.studio.lend_output();
+        // One more block before the output hears of any of this.
+        ctrl.command.store(0, SeqCst);
+        ask(&ctrl, false);
+        // Another stop changes nothing.
+        for _ in 0..2 {
+            room.studio.run(Action::Stop)?;
+        }
+        let seen = room.studio.cursor;
+        room.stall(1);
+        ask(&ctrl, true);
+        room.step(2);
+        let (at, played) = (room.studio.cursor, BLOCK as u64);
+        assert_eq!(at, if follows { seen + played } else { 5000 });
+        assert!(!room.studio.aside);
+    }
+    Ok(())
+}
+#[test]
 fn a_pass_without_a_punch_ends_where_the_output_got() -> Result<()> {
     let mut room = Room::new()?;
     room.press(1, arm::Press::Record);
