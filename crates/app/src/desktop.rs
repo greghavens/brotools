@@ -1168,8 +1168,12 @@ impl Studio {
     }
     fn run(&mut self, a: Action) -> Result<()> {
         self.catch_up();
-        // Nothing moves the cursor under what is done now.
-        self.landing = None;
+        // Nothing moves the cursor under what is done now. A stop while nothing
+        // plays still waits for where the last pause or stop was.
+        let waits = matches!(a, Action::Stop) && self.playback.is_none();
+        if !waits || !self.preferences.follows {
+            self.landing = None;
+        }
         if let Some(live) = &mut self.tape.live {
             return match a {
                 Action::Play | Action::Stop | Action::Home => {
@@ -1888,8 +1892,9 @@ impl Studio {
             }
         }
         self.end_playback(reason);
-        let ctrl = ctrl.filter(|_| self.preferences.follows);
-        self.landing = ctrl.map(|c| (c, self.cursor));
+        if let Some(ctrl) = ctrl.filter(|_| self.preferences.follows) {
+            self.landing = Some((ctrl, self.cursor));
+        }
     }
     /// The cursor, and in a pause the insertion point, go where the output is.
     fn follow_output(&mut self) {
