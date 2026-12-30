@@ -33,7 +33,7 @@ pub(super) struct Told {
     pub written: Written,
     /// Tracks that got nothing, and why.
     pub lost: Vec<String>,
-    /// Tracks whose notes stay as they were played, and why.
+    /// Tracks where notes stay as they were played, and why.
     pub unmoved: Vec<String>,
     /// Too much was played, and the end of it is missing.
     pub full: bool,
