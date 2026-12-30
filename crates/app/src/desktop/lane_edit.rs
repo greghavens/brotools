@@ -9,6 +9,9 @@ use riding::{Trace, What};
 use std::{collections::BTreeSet, ops::Range};
 use tools::Tool;
 
+/// Why a command for clips does nothing.
+pub(super) const CLIPS: &str =
+    "the selection is in an automation lane. Select on the track to edit its clips.";
 /// So near to a point or to the line the mouse is on it.
 const NEAR: f32 = 6.;
 /// Holding the keys for it, a control moves by this much of the way.
@@ -420,12 +423,62 @@ pub(super) fn tell(ui: &egui::Ui, reads: &str) {
 }
 impl Studio {
     /// The lane in which the selection was made, while it is still that one.
-    fn chosen_lane(&self) -> Option<(usize, u64, What)> {
+    pub(super) fn chosen_lane(&self) -> Option<(usize, u64, What)> {
         let (track, lane) = self.auto_lanes.chosen?;
         let what = self.auto_lanes.what(track, lane)?;
         let span = self.span.as_ref()?;
         let own = self.selection.is_none() && span.tracks() == (track..=track);
         (own && !span.range().is_empty()).then_some((track, lane, what))
+    }
+    /// Whether this would change or copy the clips or notes that are selected.
+    /// Every action and command is named, so that a new one has to decide.
+    pub(super) fn is_for_clips(&self, a: &Action) -> bool {
+        use edits::{Command, Paint};
+        use special::Special;
+        let in_editor = || {
+            let notes = self.chosen_notes();
+            matches!(notes, Some((midi_editor::Source::Window(_), _)))
+        };
+        match a {
+            Action::Edit(_) | Action::Split | Action::Crossfade { .. } => true,
+            Action::Delete | Action::ClearRange | Action::SeparateRange => true,
+            Action::ToggleClipMute | Action::Copy(_) | Action::Paste => true,
+            Action::Duplicate | Action::Extend | Action::CompTake(_) => true,
+            Action::AudioSuite(_) => true,
+            Action::Pick(..) => !in_editor(),
+            // These name their clip or track, or are about none.
+            Action::Move(..) | Action::Edge(..) => false,
+            Action::DuplicateTake(_) | Action::ChooseTake(_) => false,
+            Action::Open(_) | Action::Import(..) | Action::Save(_) => false,
+            Action::RecoveryCopy | Action::Bounce => false,
+            Action::Play | Action::Pause | Action::Stop | Action::Home => false,
+            Action::Record | Action::Wait | Action::Cancel => false,
+            Action::Undo(_) | Action::Recall(_) => false,
+            Action::Seek(_) | Action::Select(_) => false,
+            Action::Command(command) => match command {
+                Command::EditLock | Command::TimeLock | Command::Front(_) => true,
+                Command::Mute | Command::Color(Paint::Clips, _) => true,
+                Command::Delete | Command::Split | Command::SeparateOnGrid(_) => true,
+                Command::Heal | Command::Consolidate | Command::Trim(_) => true,
+                Command::Fade(_) | Command::Crossfade | Command::Snap(_) => true,
+                Command::Shift(_) | Command::Nudge(..) | Command::NudgeEnd(..) => true,
+                Command::Repeat(_) | Command::Silence | Command::Strip(..) => true,
+                Command::Group | Command::Ungroup { .. } | Command::Regroup => true,
+                Command::Loop(..) | Command::Unloop(_) | Command::Rename(_) => true,
+                Command::ClearGain | Command::Sync | Command::Unsync => true,
+                Command::Quantize | Command::ToMain => true,
+                Command::Notes(_) => !in_editor(),
+                Command::Special(Special::Merge) => true,
+                Command::Special(Special::Paste { .. }) => !self.holds_curves(),
+                Command::Special(Special::Clear(_) | Special::Thin) => false,
+                Command::Color(Paint::Tracks, _) | Command::Move(..) => false,
+                Command::Clock(..) | Command::Depth(_) | Command::Bits(_) => false,
+                Command::Interleaved(_) | Command::Container(_) => false,
+                Command::Meter(..) | Command::SongStart(..) | Command::Renumber(..) => false,
+                Command::InsertTime(..) | Command::CutTime(..) => false,
+                Command::InsertFrames(..) | Command::CutFrames(..) => false,
+            },
+        }
     }
     /// Moves the points that are selected in a lane. Returns whether it was
     /// theirs to move.
