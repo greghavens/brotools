@@ -70,7 +70,7 @@ mod bars;
 mod song;
 pub use bars::{Reach, Realign, Shifts};
 pub use song::{Beat, Meter, Place, Song};
-pub use stretch::{Automation, Beats, Moves, Thin};
+pub use stretch::{Automation, Beats, Missing, Moves, Thin};
 pub use strips::{Cuts, Handle, Strips};
 mod takes;
 mod thru;
@@ -525,7 +525,7 @@ impl Session {
         if let Some(graph) = graph.as_ref().filter(|g| g.processed) {
             routing::fits(end, graph.latency, self.sample_rate)?;
         }
-        Ok(Player {
+        let mut player = Player {
             graph,
             controls,
             monitor: None,
@@ -556,7 +556,9 @@ impl Session {
             turns: 0,
             ahead: false,
             until: None,
-        })
+        };
+        player.foresee();
+        Ok(player)
     }
 
     fn has_clicks(&self) -> bool {
@@ -1079,13 +1081,13 @@ impl Player {
         let graph = self.graph.as_mut().filter(|g| g.processed);
         graph.map_or(0, |g| (g.tail() * rate).ceil() as u64)
     }
-    /// Where the last sound ends, before anything has played. Plug-ins ring on
-    /// with their controls as they are at the end.
-    fn close(&mut self) -> u64 {
-        if let Some(graph) = &mut self.graph {
-            graph.stand(self.end);
+    /// Work out ahead of playback how long what moves in plug-ins rings on.
+    fn foresee(&mut self) {
+        let moves = |g: &&mut routing::Graph| g.moves();
+        if let Some(graph) = self.graph.as_mut().filter(moves) {
+            graph.foresee(self.end, self.rate);
+            graph.reset(self.pos);
         }
-        self.end + self.tail()
     }
     /// Playback reached the end and every plug-in has finished sounding.
     pub fn finished(&self) -> bool {
@@ -1102,9 +1104,9 @@ impl Player {
         }
         if let Some(graph) = &mut self.graph {
             if self.tap.is_none() {
-                graph.aim(self.end);
+                graph.aim();
             }
-            graph.reset();
+            graph.reset(self.pos);
         }
         if let Some(keys) = &mut self.keys {
             keys.follow(self.graph.as_ref(), self.monitor.as_deref());
@@ -1145,7 +1147,7 @@ impl Player {
             }
         }
         if let Some(graph) = &mut self.graph {
-            graph.aim(self.end);
+            graph.aim();
             let glide = self.monitor.as_ref().filter(|_| !fresh);
             let length = glide.map(|_| (self.rate / 200).max(1));
             self.draw_sends(length);
@@ -1274,6 +1276,7 @@ impl Player {
             if let Some(keys) = &mut self.keys {
                 keys.end_at(frame);
             }
+            self.foresee();
         }
     }
     /// Only the beats go on from here, up to the end. Call before it plays.
@@ -1644,7 +1647,7 @@ impl Player {
     pub fn bounce(mut self, path: &Path) -> Result<()> {
         // Settle live controls first, since they decide how long tails last.
         self.silence();
-        let end = self.close();
+        let end = self.end + self.tail();
         self.write(path, 0..end)
     }
     /// Exactly the chosen frames.
