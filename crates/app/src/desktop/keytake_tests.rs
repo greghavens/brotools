@@ -58,6 +58,7 @@ impl Room {
         };
         let way = Way {
             over: self.keys.how(false),
+            heard_only: false,
             first: first.map(|ms| self.at(ms)),
             quantize: self.quantize.map(|to| Ok((to, 1))),
         };
