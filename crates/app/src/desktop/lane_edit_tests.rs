@@ -719,3 +719,188 @@ fn a_nudge_is_refused_where_an_edit_is() -> Result<()> {
     assert!(!w.studio.nudge_points(true, by)?);
     Ok(())
 }
+/// Every command for the clips of a selection.
+fn for_clips() -> Vec<Action> {
+    use brotools_engine::{LoopTo, Snap, Unloop};
+    use edits::{Command, Cut, Paint};
+    let crossfade = Action::Crossfade {
+        batch: true,
+        linear: false,
+    };
+    let quantize = midi_ops::Change::Transpose(brotools_engine::Pitch::By(1));
+    let mut all = vec![
+        Action::Split,
+        Action::Delete,
+        Action::ClearRange,
+        Action::SeparateRange,
+        Action::ToggleClipMute,
+        Action::Copy(false),
+        Action::Copy(true),
+        Action::Paste,
+        Action::Duplicate,
+        Action::Extend,
+        Action::CompTake(0),
+        Action::AudioSuite(0),
+        crossfade,
+    ];
+    let commands = [
+        Command::EditLock,
+        Command::TimeLock,
+        Command::Front(true),
+        Command::Mute,
+        Command::Color(Paint::Clips, Some([1, 2, 3])),
+        Command::Delete,
+        Command::Split,
+        Command::SeparateOnGrid(0),
+        Command::Heal,
+        Command::Consolidate,
+        Command::Trim(Cut::ToSelection),
+        Command::Trim(Cut::StartToInsertion),
+        Command::Fade(true),
+        Command::Crossfade,
+        Command::Snap(Snap::Next),
+        Command::Shift(100),
+        Command::Nudge(nudge::Value::Samples(100), true),
+        Command::NudgeEnd(None, true, nudge::Value::Samples(100), true),
+        Command::Repeat(2),
+        Command::Silence,
+        Command::Group,
+        Command::Ungroup { all: true },
+        Command::Regroup,
+        Command::Loop(LoopTo::Count(2), None),
+        Command::Unloop(Unloop::Remove),
+        Command::Rename(vec![((0, 0), "New".into())]),
+        Command::ClearGain,
+        Command::Sync,
+        Command::Unsync,
+        Command::Quantize,
+        Command::ToMain,
+        Command::Notes(quantize),
+        Command::Special(special::Special::Merge),
+    ];
+    all.extend(commands.map(Action::Command));
+    all
+}
+#[test]
+fn commands_for_clips_are_refused_in_a_lane() -> Result<()> {
+    let mut w = window(Tool::Select)?;
+    curve(&mut w, 0, &[(9_600, 1.), (24_000, 0.5), (40_000, 1.)]);
+    // Something to paste, from the track.
+    w.studio.mark(tools::Span::over(0..=0, &(0..12_000)))?;
+    w.studio.run(Action::Copy(false))?;
+    let (a, b) = (at(&w, 0.3, 0.1), at(&w, 0.6, 0.1));
+    drag(&mut w, a, b, Modifiers::NONE);
+    let (lane, span) = (w.studio.auto_lanes.chosen, w.studio.span.clone());
+    assert!(w.studio.chosen_lane().is_some());
+    let (before, steps) = (doc(&w).clone(), w.studio.history.done());
+    let stays = |w: &Window, what: &str| {
+        assert_eq!(doc(w), &before, "{what}");
+        assert_eq!(w.studio.history.done(), steps, "{what}");
+        assert_eq!((w.studio.auto_lanes.chosen, &w.studio.span), (lane, &span));
+        assert!(
+            w.studio.status.contains(CLIPS),
+            "{what}: {}",
+            w.studio.status
+        );
+    };
+    for (n, a) in for_clips().into_iter().enumerate() {
+        let what = format!("number {n}");
+        w.studio.status.clear();
+        w.studio.action(a);
+        stays(&w, &what);
+    }
+    // By the keys, a menu that asks first, and a surface.
+    for event in [Event::Cut, Event::Paste("x".into())] {
+        w.studio.status.clear();
+        let what = format!("{event:?}");
+        w.frame(vec![event]);
+        stays(&w, &what);
+    }
+    type Ask = fn(&mut Studio);
+    let asks: [Ask; 7] = [
+        Studio::ask_repeat,
+        Studio::ask_shift,
+        Studio::ask_loop,
+        Studio::ask_unloop,
+        Studio::ask_grid,
+        Studio::ask_names,
+        Studio::open_strip,
+    ];
+    for (n, ask) in asks.into_iter().enumerate() {
+        w.studio.status.clear();
+        ask(&mut w.studio);
+        stays(&w, &format!("dialog {n}"));
+        assert!(w.studio.editing.dialog.is_none() && w.studio.editing.strip.is_none());
+    }
+    w.studio.status.clear();
+    w.studio.button(brotools_surface::Button::Delete);
+    stays(&w, "surface");
+    // What is not about clips goes on.
+    w.studio.run(Action::Select(edits::Select::Halve))?;
+    assert!(w.studio.chosen_lane().is_some());
+    w.studio.run(Action::Seek(100))?;
+    w.studio
+        .run(edits::Command::Color(edits::Paint::Tracks, Some([1, 2, 3])).into())?;
+    assert_ne!(doc(&w), &before);
+    Ok(())
+}
+#[test]
+fn commands_for_clips_work_again_on_the_track() -> Result<()> {
+    for (n, a) in for_clips().into_iter().enumerate() {
+        let mut w = window(Tool::Select)?;
+        let (from, to) = (at(&w, 0.3, 0.1), at(&w, 0.6, 0.1));
+        drag(&mut w, from, to, Modifiers::NONE);
+        assert!(w.studio.chosen_lane().is_some());
+        let row = |w: &Window, second| {
+            let there = at(w, second, 0.5);
+            pos2(there.x, lane().top() - MEDIUM / 4.)
+        };
+        let (from, to) = (row(&w, 0.3), row(&w, 0.6));
+        drag(&mut w, from, to, Modifiers::NONE);
+        let what = format!("number {n}");
+        let before = doc(&w).clone();
+        let changes = matches!(
+            a,
+            Action::ClearRange | Action::SeparateRange | Action::Copy(true) | Action::Duplicate
+        );
+        w.studio.action(a);
+        assert!(!w.studio.status.contains(CLIPS), "{what}");
+        assert!(!changes || doc(&w) != &before, "{what}");
+    }
+    Ok(())
+}
+#[test]
+fn a_command_on_another_track_lets_go_of_the_lane() -> Result<()> {
+    let mut w = window(Tool::Select)?;
+    let (a, b) = (at(&w, 0.3, 0.1), at(&w, 0.6, 0.1));
+    drag(&mut w, a, b, Modifiers::NONE);
+    w.studio.reselect(edits::Select::ExtendDown)?;
+    // More than the track of the lane, so this is about clips.
+    assert!(w.studio.chosen_lane().is_none());
+    w.studio.run(Action::Duplicate)?;
+    assert_eq!(w.studio.auto_lanes.chosen, None);
+    Ok(())
+}
+#[test]
+fn an_earlier_selection_comes_back_with_its_lane() -> Result<()> {
+    let mut w = window(Tool::Select)?;
+    curve(&mut w, 0, &[(9_600, 1.), (24_000, 0.5), (40_000, 1.)]);
+    let (a, b) = (at(&w, 0.45, 0.1), at(&w, 0.55, 0.1));
+    drag(&mut w, a, b, Modifiers::NONE);
+    w.frame(vec![]);
+    let (own, range) = (w.studio.auto_lanes.chosen, w.studio.span.clone());
+    let row = |w: &Window, second| {
+        let there = at(w, second, 0.5);
+        pos2(there.x, lane().top() - MEDIUM / 4.)
+    };
+    let (a, b) = (row(&w, 0.1), row(&w, 0.8));
+    drag(&mut w, a, b, Modifiers::NONE);
+    w.frame(vec![]);
+    assert_eq!(w.studio.auto_lanes.chosen, None);
+    w.studio.reselect(edits::Select::Restore)?;
+    w.frame(vec![]);
+    assert_eq!((w.studio.auto_lanes.chosen, &w.studio.span), (own, &range));
+    w.studio.reselect(edits::Select::Restore)?;
+    assert_eq!(w.studio.auto_lanes.chosen, None);
+    Ok(())
+}
