@@ -427,6 +427,7 @@ fn after(bus: &mut Track, clips: &mut [Clip], span: &Range<u64>, printed: bool) 
             bus.routing.output = Some(side.name.clone());
         } else {
             bus.routing.sends.push(Send {
+                mark: Default::default(),
                 bus: side.name.clone(),
                 gain: 1.,
                 pre_fader: false,
