@@ -100,7 +100,7 @@ fn a_track_hears_the_keyboard_and_channel_it_chose() -> Result<()> {
 #[test]
 fn whatever_happens_no_note_and_no_pedal_is_left() -> Result<()> {
     type End = fn(&mut Keys) -> Result<()>;
-    let ends: [(&str, bool, End); 10] = [
+    let ends: [(&str, bool, End); 13] = [
         ("the keyboard goes", false, |k| {
             k.room.studio.inputs.thru.play(&k.port, None);
             Ok(())
@@ -143,7 +143,28 @@ fn whatever_happens_no_note_and_no_pedal_is_left() -> Result<()> {
             Ok(())
         }),
         ("stop", true, |k| k.room.studio.run(Action::Stop)),
-        ("pause", true, |k| k.room.studio.run(Action::Play)),
+        ("play again", true, |k| k.room.studio.run(Action::Play)),
+        ("pause", true, |k| k.room.studio.run(Action::Pause)),
+        ("stop after a preview in a pause", true, |k| {
+            k.room.studio.run(Action::Pause)?;
+            k.room.studio.lend_output();
+            k.room.step(4);
+            k.play([0xb0, 64, 127]);
+            k.play([0x90, 60, 100]);
+            k.play([0x80, 60, 0]);
+            assert!(k.sounds());
+            k.room.studio.run(Action::Stop)
+        }),
+        ("seek after a preview in a pause", true, |k| {
+            k.room.studio.run(Action::Pause)?;
+            k.room.studio.lend_output();
+            k.room.step(4);
+            k.play([0xb0, 64, 127]);
+            k.play([0x90, 60, 100]);
+            k.play([0x80, 60, 0]);
+            assert!(k.sounds());
+            k.room.studio.run(Action::Seek(9000))
+        }),
         ("seek", true, |k| k.room.studio.run(Action::Seek(9000))),
         ("the end", true, |k| {
             k.room.step(RATE as usize / BLOCK + 8);

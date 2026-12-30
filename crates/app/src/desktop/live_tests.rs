@@ -1359,7 +1359,7 @@ fn a_pass_without_a_punch_leaves_nothing() -> Result<()> {
     assert_eq!(desk.studio.status, "Stopped · nothing was punched in");
     assert_eq!(desk.studio.doc, before);
     assert_eq!(desk.studio.history.done(), steps);
-    assert!(desk.studio.cursor > 5000);
+    assert_eq!(desk.studio.cursor, 0);
     let folder = desk.dir.path().join("Audio Files");
     assert_eq!(std::fs::read_dir(folder)?.count(), 0);
     // Without an armed track it is ordinary playback.
@@ -1860,6 +1860,38 @@ fn a_cancelled_pass_keeps_no_punch() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_cancelled_pass_returns_to_its_start_and_not_to_the_pre_roll() -> Result<()> {
+    for (follows, punched) in [(false, true), (true, true), (false, false), (true, false)] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        desk.studio.preferences.follows = follows;
+        desk.studio.cursor = 10_000;
+        desk.studio.rolls.amounts = [4000, 0];
+        desk.studio.rolls.on = [true, false];
+        quick(&mut desk)?;
+        desk.step(30);
+        if punched {
+            punch(&mut desk, 20)?;
+        }
+        desk.studio.run(Action::Cancel)?;
+        desk.land();
+        assert_eq!(desk.studio.status == "Recording canceled", punched);
+        assert_eq!(desk.studio.cursor, 10_000, "{follows} {punched}");
+        // A mere Stop follows, also without a punch.
+        desk.studio.run(Action::Seek(10_000))?;
+        quick(&mut desk)?;
+        desk.step(60);
+        if punched {
+            punch(&mut desk, 20)?;
+        }
+        desk.studio.run(Action::Stop)?;
+        desk.land();
+        let at = desk.studio.cursor;
+        assert_eq!(at > 12_000, follows, "{at} {punched}");
+    }
+    Ok(())
+}
+#[test]
 fn a_punch_without_audio_is_told_and_the_recording_kept() -> Result<()> {
     for real in [true, false] {
         let mut desk = Desk::new()?;
@@ -1944,6 +1976,21 @@ fn a_pass_starts_at_the_cursor_even_at_the_end_of_the_session() -> Result<()> {
         assert!(clip.start >= end && clip.frames > 4000);
         assert!(ahead == (clip.start == end));
     }
+    Ok(())
+}
+#[test]
+fn the_cursor_stays_inside_the_session_after_a_pass_beyond_its_end() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.arm(&[1]);
+    desk.studio.preferences.follows = true;
+    let end = desk.studio.end;
+    desk.studio.cursor = end;
+    quick(&mut desk)?;
+    desk.step(20);
+    assert!(desk.studio.cursor > end);
+    desk.studio.run(Action::Stop)?;
+    desk.land();
+    assert_eq!((desk.studio.cursor, desk.studio.end), (end, end));
     Ok(())
 }
 /// Lays and softens punches on Kick, over these clips.
@@ -2763,8 +2810,10 @@ fn a_silent_input_is_no_trouble_of_a_pass_without_a_punch() -> Result<()> {
     let mut desk = Desk::new()?;
     desk.arm(&[1]);
     count(&mut desk);
+    desk.studio.preferences.follows = true;
     desk.studio.tape.mode = Mode::Quick;
     desk.studio.run(Action::Play)?;
+    let ctrl = desk.studio.playback.as_ref().unwrap().ctrl.clone();
     desk.step(20);
     let intake = desk.ends.borrow_mut().1.take();
     desk.step((BAR as usize + 12_000) / 256);
@@ -2772,6 +2821,9 @@ fn a_silent_input_is_no_trouble_of_a_pass_without_a_punch() -> Result<()> {
     desk.land();
     drop(intake);
     assert_eq!(desk.studio.status, "Stopped · nothing was punched in");
+    // Playback went on without that input, and the cursor with it.
+    assert!(desk.studio.cursor > 12_000);
+    assert_eq!(desk.studio.cursor, ctrl.reached());
     Ok(())
 }
 #[test]
@@ -2798,7 +2850,7 @@ fn playback_is_counted_off_each_time_unless_only_recordings_are() -> Result<()> 
     let at = desk.studio.cursor;
     assert_eq!(at, 2000 + 8 * 256);
     // Paused and played again, it is counted off again.
-    desk.studio.run(Action::Play)?;
+    desk.studio.run(Action::Pause)?;
     desk.step(8);
     desk.studio.run(Action::Play)?;
     assert_eq!(left(&desk), BAR);
@@ -2922,7 +2974,7 @@ fn a_paused_session_goes_on_from_there_behind_a_count_off() -> Result<()> {
         for blocks in [8, BAR as usize / 256 + 4, BAR as usize / 256 + 20] {
             desk.step(blocks);
             let there = at(&desk);
-            desk.studio.run(Action::Play)?;
+            desk.studio.run(Action::Pause)?;
             desk.step(8);
             desk.studio.run(Action::Play)?;
             desk.step(1);
@@ -3093,7 +3145,7 @@ fn a_pause_silences_the_count_off() -> Result<()> {
     count(&mut desk);
     desk.studio.run(Action::Play)?;
     assert!(loud(&listened(&mut desk, 10)));
-    desk.studio.run(Action::Play)?;
+    desk.studio.run(Action::Pause)?;
     listened(&mut desk, 4);
     assert!(!loud(&listened(&mut desk, 40)));
     // It goes on without a count, and without what was left of the last one.
@@ -3388,7 +3440,7 @@ fn a_pause_starts_no_click() -> Result<()> {
             studio.refresh(doc, studio.path.clone(), studio.pool.clone())?;
             desk.studio.run(Action::Play)?;
             assert!(!loud(&listened(&mut desk, blocks)));
-            desk.studio.run(Action::Play)?;
+            desk.studio.run(Action::Pause)?;
             let heard = listened(&mut desk, 40);
             assert!(!loud(&heard), "{own} {more} {blocks}");
         }
@@ -5088,5 +5140,153 @@ fn the_buttons_of_the_wait_are_refused_behind_a_dialog() -> Result<()> {
     // That one alone can still be turned off.
     w.click(transport, count::TOLD);
     assert_eq!(on(&w), (false, false));
+    Ok(())
+}
+/// Playback is paused here, having begun at 2000.
+fn halted(desk: &mut Desk) -> Result<u64> {
+    desk.studio.cursor = 2000;
+    desk.rig = Rig::new(4, RATE, 256);
+    desk.studio.run(Action::Play)?;
+    desk.step(20);
+    desk.studio.run(Action::Pause)?;
+    desk.step(1);
+    assert!(desk.studio.paused && desk.studio.cursor > 3000);
+    Ok(desk.studio.cursor)
+}
+#[test]
+fn a_take_goes_back_to_its_start_unless_the_cursor_follows() -> Result<()> {
+    for follows in [false, true] {
+        for how in [Action::Stop, Action::Play, Action::Cancel] {
+            let mut desk = Desk::new()?;
+            desk.studio.preferences.follows = follows;
+            desk.arm(&[1]);
+            desk.studio.cursor = 5000;
+            desk.studio.span = Some(tools::Span::over(1..=1, &(5000..5000)));
+            desk.record()?;
+            desk.step(60);
+            let canceled = matches!(how, Action::Cancel);
+            desk.studio.run(how)?;
+            desk.land();
+            let there = desk.studio.cursor;
+            assert_eq!(there == 5000, !follows || canceled, "{there}");
+            let point = desk.studio.span.as_ref().map(tools::Span::range);
+            assert!(point.is_none_or(|r| r == (there..there)), "{there}");
+            assert!(there == 5000 || there > 15_000);
+        }
+        // Also with a selection, and with a pass that was punched.
+        let mut desk = Desk::new()?;
+        desk.studio.preferences.follows = follows;
+        desk.arm(&[1]);
+        desk.studio.span = Some(tools::Span::over(1..=1, &(4000..9000)));
+        desk.record()?;
+        desk.land();
+        assert_eq!(desk.studio.cursor, if follows { 9000 } else { 4000 });
+        desk.studio.span = None;
+        desk.studio.cursor = 5000;
+        quick(&mut desk)?;
+        desk.step(30);
+        desk.studio.press_record()?;
+        desk.step(30);
+        desk.studio.run(Action::Stop)?;
+        desk.land();
+        assert_eq!(desk.studio.cursor == 5000, !follows);
+    }
+    Ok(())
+}
+#[test]
+fn a_take_after_a_pause_begins_where_that_was() -> Result<()> {
+    for waited in [false, true] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        let there = halted(&mut desk)?;
+        if waited {
+            waits(&mut desk, Mode::Normal)?;
+            assert_eq!(desk.studio.cursor, there);
+            let note = [played(&[0x90, 60, 80])];
+            assert!(desk.studio.follow_wait(&desk.ctx, &note));
+        } else {
+            desk.record()?;
+        }
+        desk.step(60);
+        desk.studio.run(Action::Stop)?;
+        desk.land();
+        assert_eq!(desk.clips(1)[0].start, there, "{waited}");
+        assert_eq!(desk.studio.cursor, there);
+    }
+    Ok(())
+}
+#[test]
+fn a_selection_comes_before_a_pause_in_it() -> Result<()> {
+    for waited in [false, true] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        desk.studio.span = Some(tools::Span::over(1..=1, &(4000..12_000)));
+        desk.studio.cursor = 4000;
+        desk.rig = Rig::new(4, RATE, 256);
+        desk.studio.run(Action::Play)?;
+        desk.step(10);
+        desk.studio.run(Action::Pause)?;
+        assert!(desk.studio.paused && desk.studio.cursor > 5000);
+        if waited {
+            waits(&mut desk, Mode::Normal)?;
+            let note = [played(&[0x90, 60, 80])];
+            assert!(desk.studio.follow_wait(&desk.ctx, &note));
+        } else {
+            desk.record()?;
+        }
+        desk.land();
+        let clip = &desk.clips(1)[0];
+        assert_eq!((clip.start, clip.frames), (4000, 8000), "{waited}");
+        assert_eq!(desk.studio.cursor, 4000);
+    }
+    Ok(())
+}
+#[test]
+fn a_take_that_cannot_begin_leaves_the_cursor_where_the_pause_was() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.studio.span = Some(tools::Span::over(1..=1, &(2000..12_000)));
+    let there = halted(&mut desk)?;
+    let ports = desk.studio.ears.ports.as_mut().ok_or("no ports")?;
+    ports.input = Box::new(|_, _, _| Err("no such input".into()));
+    desk.arm(&[1]);
+    assert_eq!(
+        desk.record().unwrap_err().to_string(),
+        "the default input: no such input"
+    );
+    assert!(desk.studio.tape.live.is_none());
+    assert_eq!(desk.studio.cursor, there);
+    // The pause is still there, and ends where it would have.
+    desk.studio.run(Action::Pause)?;
+    assert!(desk.studio.playback.is_some());
+    desk.step(80);
+    assert_eq!(desk.studio.transport_status, "End of selection");
+    assert_eq!(desk.studio.cursor, 2000);
+    Ok(())
+}
+#[test]
+fn home_ends_a_take_and_a_wait() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.arm(&[1]);
+    desk.studio.cursor = 5000;
+    waits(&mut desk, Mode::Normal)?;
+    desk.studio.run(Action::Home)?;
+    assert!(!desk.studio.waiting() && desk.studio.cursor == 0);
+    desk.studio.run(Action::Wait)?;
+    desk.studio.cursor = 5000;
+    desk.record()?;
+    desk.step(30);
+    assert!(desk.studio.run(Action::Pause).is_err());
+    assert!(desk.studio.tape.live.is_some());
+    desk.studio.run(Action::Home)?;
+    desk.land();
+    assert_eq!(desk.clips(1).len(), 1);
+    assert_eq!(desk.studio.cursor, 0);
+    desk.studio.preferences.follows = true;
+    desk.studio.cursor = 24_000;
+    desk.record()?;
+    desk.step(30);
+    desk.studio.run(Action::Home)?;
+    desk.land();
+    assert_eq!(desk.studio.cursor, 0);
     Ok(())
 }

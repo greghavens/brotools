@@ -558,10 +558,14 @@ impl Studio {
     /// also one that an earlier preview ended.
     pub(super) fn lend_output(&mut self) {
         if let Some(play) = &self.playback {
-            self.cursor = play.ctrl.cursor();
-            let paused = self.paused;
-            self.end_playback(if paused { "Paused" } else { "Stopped" });
-            self.aside = paused;
+            if !self.paused {
+                return self.leave_off("Stopped");
+            }
+            let ctrl = play.ctrl.clone();
+            self.follow_output();
+            self.release("Paused");
+            self.set_aside();
+            self.landing = Some((ctrl, self.cursor));
         }
     }
     fn try_sound(&mut self, track: usize, key: u8, velocity: u8) -> Result<()> {

@@ -522,6 +522,36 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn control_and_space_pause_in_every_window_of_a_mac() {
+        use egui::{Key, Modifiers};
+        for (held, mac, wanted) in [
+            (Modifiers::CTRL, true, true),
+            (Modifiers::CTRL, false, false),
+            (Modifiers::NONE, true, false),
+        ] {
+            let ctx = egui::Context::default();
+            let input = egui::RawInput {
+                modifiers: held,
+                events: vec![egui::Event::Key {
+                    key: Key::Space,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: held,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                let found = ctx.input_mut(|i| window::tape_keys(i, mac));
+                assert_eq!(matches!(found, Some(Action::Pause)), wanted);
+                assert_eq!(found.is_some(), wanted);
+                // The windows would take what is left for Play.
+                let left = ctx.input(|i| i.key_pressed(Key::Space));
+                assert_eq!(left, !wanted);
+            });
+        }
+    }
+    #[test]
     fn the_keys_that_record_work_in_a_window_of_its_own() -> Result<()> {
         for (key, held) in [
             (egui::Key::F12, egui::Modifiers::NONE),
