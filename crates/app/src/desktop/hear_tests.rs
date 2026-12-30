@@ -290,7 +290,7 @@ fn a_pause_lets_armed_tracks_hear_again() -> Result<()> {
     room.press(1, arm::Press::Record);
     room.play()?;
     room.step(4);
-    room.studio.run(Action::Play)?;
+    room.studio.run(Action::Pause)?;
     assert!(room.studio.paused);
     assert!(every(&room.step(12), [0.1; 2]));
     room.studio.run(Action::Play)?;
@@ -781,7 +781,7 @@ fn a_nudge_lets_the_session_play_on() -> Result<()> {
     assert!(room.studio.playback.is_some());
     assert!(room.studio.cursor >= before);
     // One that is paused stays where it is, and does not go on.
-    room.play()?;
+    room.studio.run(Action::Pause)?;
     assert!(room.studio.paused);
     room.studio.action(edits::Command::EditLock.into());
     nudge(&mut room, 100, true);
@@ -806,26 +806,29 @@ fn playback_stops_where_a_nudge_ends_the_session() -> Result<()> {
 }
 /// The window learns of the end only later.
 #[test]
-fn a_nudge_right_after_the_end_leaves_the_cursor_there() -> Result<()> {
-    let mut room = Room::new()?;
-    room.studio.pick_clip(0, 0);
-    room.studio.run(Action::Seek(46_000))?;
-    room.play()?;
-    let over = |s: &Studio| {
-        s.playback
-            .as_ref()
-            .is_none_or(|p| p.ctrl.done.load(Relaxed))
-    };
-    for _ in 0..200 {
-        if !over(&room.studio) {
-            room.step(1);
+fn a_nudge_right_after_the_end_leaves_the_cursor_to_the_setting() -> Result<()> {
+    for (follows, there) in [(false, 46_000), (true, 48_000)] {
+        let mut room = Room::new()?;
+        room.studio.preferences.follows = follows;
+        room.studio.pick_clip(0, 0);
+        room.studio.run(Action::Seek(46_000))?;
+        room.play()?;
+        let over = |s: &Studio| {
+            s.playback
+                .as_ref()
+                .is_none_or(|p| p.ctrl.done.load(Relaxed))
+        };
+        for _ in 0..200 {
+            if !over(&room.studio) {
+                room.step(1);
+            }
         }
+        assert!(room.studio.playback.is_some() && over(&room.studio));
+        nudge(&mut room, 100, true);
+        assert_eq!(room.studio.end, 48_100);
+        assert!(room.studio.playback.is_none());
+        assert_eq!(room.studio.cursor, there);
     }
-    assert!(room.studio.playback.is_some() && over(&room.studio));
-    nudge(&mut room, 100, true);
-    assert_eq!(room.studio.end, 48_100);
-    assert!(room.studio.playback.is_none());
-    assert_eq!(room.studio.cursor, 48_000);
     Ok(())
 }
 /// Selects this on Kick, with so much to play before and after.
@@ -1290,7 +1293,7 @@ fn goes_on(room: &mut Room, tries: [Tried; 2]) -> Result<()> {
         room.play()?;
         assert_eq!(at(room), 16_000);
         room.step(20);
-        room.studio.run(Action::Play)?;
+        room.studio.run(Action::Pause)?;
         assert!(room.studio.paused);
         let there = at(room);
         assert!(there > 16_000);
@@ -1312,5 +1315,159 @@ fn goes_on(room: &mut Room, tries: [Tried; 2]) -> Result<()> {
     room.studio.run(Action::Seek(20_000))?;
     room.studio.run(Action::Play)?;
     assert_eq!(at(room), 16_000);
+    Ok(())
+}
+/// Plays from there for a while.
+fn begun(follows: bool, from: u64) -> Result<Room> {
+    let mut room = Room::new()?;
+    room.studio.preferences.follows = follows;
+    room.studio.run(Action::Seek(from))?;
+    room.play()?;
+    room.step(12);
+    Ok(room)
+}
+#[test]
+fn stop_goes_back_to_where_playback_began_unless_the_cursor_follows() -> Result<()> {
+    for follows in [false, true] {
+        for how in [Action::Play, Action::Stop, Action::Home] {
+            let home = matches!(how, Action::Home);
+            for paused in [false, true] {
+                // Play goes on from a pause, so that is no way to stop it.
+                if paused && matches!(how, Action::Play) {
+                    continue;
+                }
+                let mut room = begun(follows, 5000)?;
+                let there = room.studio.playback.as_ref().unwrap().ctrl.cursor();
+                assert!(there > 7000);
+                if paused {
+                    room.studio.run(Action::Pause)?;
+                }
+                room.studio.run(how.clone())?;
+                assert!(room.studio.playback.is_none() && !room.studio.paused);
+                let wanted = match (home, follows) {
+                    (true, _) => 0,
+                    (_, true) => there,
+                    _ => 5000,
+                };
+                assert_eq!(room.studio.cursor, wanted, "{follows} {paused}");
+                // Once it has stopped, that moves nothing.
+                room.studio.run(Action::Seek(9000))?;
+                room.studio.run(Action::Stop)?;
+                assert_eq!(room.studio.cursor, 9000);
+            }
+        }
+        // The end of the session is a stop as well.
+        let mut room = begun(follows, 46_000)?;
+        room.step(30);
+        assert!(room.studio.playback.is_none());
+        assert_eq!(room.studio.cursor, if follows { 48_000 } else { 46_000 });
+    }
+    Ok(())
+}
+#[test]
+fn a_pause_keeps_where_playback_began() -> Result<()> {
+    type Meddle = fn(&mut Room) -> Result<()>;
+    let all: [(&str, u64, Meddle); 5] = [
+        ("nothing", 5000, |_| Ok(())),
+        ("a preview", 5000, |r| {
+            r.studio.lend_output();
+            Ok(())
+        }),
+        ("an edit", 5000, |r| {
+            nudge(r, 100, true);
+            Ok(())
+        }),
+        ("another loop", 5000, |r| {
+            r.studio.cycle.recall(Some(0..40_000));
+            Ok(())
+        }),
+        ("a seek", 9000, |r| r.studio.run(Action::Seek(9000))),
+    ];
+    for (name, back, meddle) in all {
+        for goes_on in [true, false] {
+            let mut room = begun(false, 5000)?;
+            room.studio.run(Action::Pause)?;
+            assert_eq!(room.studio.transport_status, "Paused");
+            let there = room.studio.cursor;
+            assert!(there > 7000);
+            room.studio.pick_clip(0, 0);
+            meddle(&mut room)?;
+            if goes_on {
+                // Pause itself goes on too.
+                room.studio.run(Action::Pause)?;
+                assert!(!room.studio.paused && !room.studio.aside, "{name}");
+                let from = room.studio.playback.as_ref().unwrap().ctrl.cursor();
+                let from = from.abs_diff(if back == 9000 { 9000 } else { there });
+                assert!(from <= 256, "{name}");
+                room.step(4);
+            }
+            room.studio.run(Action::Stop)?;
+            assert_eq!(room.studio.cursor, back, "{name} {goes_on}");
+            assert!(!room.studio.aside);
+        }
+    }
+    Ok(())
+}
+#[test]
+fn a_pause_in_a_selection_still_ends_with_it() -> Result<()> {
+    for follows in [false, true] {
+        for lent in [false, true] {
+            let mut room = Room::new()?;
+            room.studio.preferences.follows = follows;
+            rolled(&mut room, 9000..14_000, [0, 1000]);
+            room.play()?;
+            room.step(5);
+            room.studio.run(Action::Pause)?;
+            assert!(room.studio.paused);
+            if lent {
+                room.studio.lend_output();
+            }
+            room.studio.run(Action::Play)?;
+            room.step(60);
+            assert!(room.studio.playback.is_none());
+            assert_eq!(room.studio.transport_status, "End of selection");
+            assert_eq!(room.studio.cursor, if follows { 15_000 } else { 9000 });
+        }
+    }
+    // Sent elsewhere in the pause, it goes on past the end.
+    let mut room = Room::new()?;
+    rolled(&mut room, 9000..10_000, [0; 2]);
+    room.play()?;
+    room.step(1);
+    room.studio.run(Action::Pause)?;
+    room.studio.run(Action::Seek(5000))?;
+    room.play()?;
+    room.step(40);
+    assert!(room.studio.playback.is_some() && room.studio.cursor > 11_000);
+    Ok(())
+}
+#[test]
+fn another_session_has_no_pause_and_no_place_to_go_back_to() -> Result<()> {
+    let mut room = begun(false, 5000)?;
+    room.studio.run(Action::Pause)?;
+    room.studio.lend_output();
+    let path = room.studio.path.clone();
+    room.studio.run(Action::Open(path))?;
+    assert!(!room.studio.aside && room.studio.began.is_none());
+    assert_eq!(room.studio.cursor, 0);
+    room.studio.run(Action::Stop)?;
+    assert_eq!(room.studio.cursor, 0);
+    Ok(())
+}
+#[test]
+fn stop_on_a_control_surface_stops_and_ends_a_pause() -> Result<()> {
+    use brotools_surface::{Button, Event};
+    for paused in [false, true] {
+        let mut room = begun(false, 5000)?;
+        if paused {
+            room.studio.run(Action::Pause)?;
+        }
+        let button = Button::Stop;
+        for down in [true, false] {
+            room.studio.heed(0, Event::Button { button, down }, true);
+        }
+        assert!(room.studio.playback.is_none() && !room.studio.paused);
+        assert_eq!(room.studio.cursor, 5000);
+    }
     Ok(())
 }
