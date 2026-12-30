@@ -86,12 +86,11 @@ impl Studio {
             skin::NUMBER_DIM
         };
         write(place.right() - 2., 11., ink, &bars.text);
+        if press.clicked() {
+            self.turn_count();
+        }
         if press.double_clicked() {
-            // The first of both clicks has turned it over.
-            self.count.on = !on;
             self.open_count();
-        } else if press.clicked() {
-            self.count.on = !on;
         }
         press.on_hover_text("Count Off · click to turn on or off, double-click for its options");
     }
