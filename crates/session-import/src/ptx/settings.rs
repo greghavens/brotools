@@ -12,19 +12,22 @@ type Values = BTreeMap<String, f64>;
 fn chunks(state: &[u8]) -> BTreeMap<&[u8], &[u8]> {
     split(state).0
 }
+/// The head of the first chunk, its data and whatever is behind it. The size at its
+/// start counts all of the chunk, as in every state of five real sessions.
+pub(super) fn chunk(state: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    let size = u32::from_be_bytes(*state.first_chunk()?) as usize;
+    let (own, behind) = state.split_at_checked(size)?;
+    let (head, data) = own.split_at_checked(56)?;
+    Some((head, data, behind))
+}
 /// The chunks, and whatever follows the last whole one.
 fn split(state: &[u8]) -> (BTreeMap<&[u8], &[u8]>, &[u8]) {
     let mut out = BTreeMap::new();
     // Chunks follow a version and a size.
     let mut rest = state.get(8..).unwrap_or_default();
-    while let Some((head, tail)) = rest.split_at_checked(56) {
-        let size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
-        // The size leaves itself out.
-        let Some(body) = size.checked_sub(52).and_then(|n| tail.get(..n)) else {
-            break;
-        };
-        out.insert(&head[20..24], body);
-        rest = &tail[body.len()..];
+    while let Some((head, data, behind)) = chunk(rest) {
+        out.entry(&head[20..24]).or_insert(data);
+        rest = behind;
     }
     (out, rest)
 }
@@ -34,9 +37,9 @@ fn named(state: &[u8]) -> (Vec<(String, f64)>, bool) {
     let mut out = vec![];
     let (chunks, after) = split(state);
     let rest = chunks.get(&b"elck"[..]).map(|b| controls(b, &mut out));
-    // One word that starts with a zero closes the list.
-    let whole = rest.is_none_or(|r| r.is_empty() || (r.len() == 4 && r[0] == 0));
-    (out, whole && after.is_empty())
+    // Four zeros close the state.
+    let whole = rest.is_none_or(<[u8]>::is_empty) && (state.is_empty() || after == [0; 4]);
+    (out, whole)
 }
 /// Older plug-ins store positions alone, from the lowest integer to the highest.
 fn positions(state: &[u8], code: &[u8], skip: usize) -> Vec<f64> {
@@ -920,7 +923,7 @@ fn auto_pan(r: &mut Reader) {
 /// one the saved description names.
 fn layers(r: &mut Reader, slot: &Slot) {
     let chunks = chunks(&slot.state);
-    let body = chunks.get(&[0; 4][..]).copied().unwrap_or_default();
+    let of = |code: &[u8]| chunks.get(code).copied().unwrap_or_default();
     let about = if r.row.len() >= 107 {
         // The knobs around zero, then twenty-five controls for each part.
         r.line(&[
@@ -946,11 +949,12 @@ fn layers(r: &mut Reader, slot: &Slot) {
             "Part B, C and D",
             "Effects",
         ]);
-        let text = body.get(618..).unwrap_or_default();
+        let text = of(b"Wzoo").get(626..).unwrap_or_default();
         text.split(|&b| b == 0).next().unwrap_or_default()
     } else {
         r.tell(&["all settings"]);
         let key = b"\"blob\":\"";
+        let body = of(b"juce");
         let at = body.windows(key.len()).position(|w| w == key);
         let text = at.map_or(&[][..], |at| &body[at + key.len()..]);
         text.split(|&b| b == b'"').next().unwrap_or_default()
@@ -1086,12 +1090,13 @@ mod tests {
                 body.extend((*value as i32).to_be_bytes());
             }
         }
-        let mut out = vec![1, 0, 0, 0, 0, 0, 0, 0];
-        out.extend((body.len() as u32 + 52).to_be_bytes());
+        let size = body.len() as u32 + 56;
+        let mut out = [[1, 0, 0, 0], size.to_le_bytes(), size.to_be_bytes()].concat();
         out.extend([255; 4]);
         out.extend(b"TESTTESTTESTelck");
         out.extend([0; 32]);
         out.extend(body);
+        out.extend([0; 4]);
         out
     }
     fn slot(records: &[(&str, f64)]) -> Slot {
@@ -1144,6 +1149,37 @@ mod tests {
         assert_eq!(apply(&odd, &mut comp), ["all settings"]);
         assert!(comp.params.is_empty());
     }
+    /// Built by hand as real files have it: the size of a chunk counts its own head,
+    /// and the description is not in the first one.
+    #[test]
+    fn a_sound_in_a_later_chunk_is_found() {
+        let chunk = |code: &[u8; 4], name: &[u8], data: &[u8]| {
+            let mut head = (56 + data.len() as u32).to_be_bytes().to_vec();
+            head.extend([[0; 4], *b"Wzoo", *b"WSL1", *b"WSL1", *code].concat());
+            head.extend(name);
+            head.resize(56, 0);
+            [&head, data].concat()
+        };
+        let mut words = vec![0; 758];
+        let about = b"Natural Grand Piano.\0ar With Light Reverb";
+        words[626..626 + about.len()].copy_from_slice(about);
+        let chunks = [
+            chunk(b"elck", b"Complete Controls State", &unnamed(&[0.; 120])),
+            chunk(b"Wzoo", b"", &words),
+            chunk(b"midi", b"", &[0; 9]),
+            chunk(b"ArUI", b"", &[0; 76]),
+        ];
+        let chunks = chunks.concat();
+        let size = (chunks.len() as u32).to_le_bytes();
+        let saved = Slot {
+            state: [&[1, 0, 0, 0][..], &size, &chunks, &[0; 4]].concat(),
+            ..slot(&[])
+        };
+        let mut insert = stand_in("Wzoo", "WSL1");
+        let unread = apply(&saved, &mut insert);
+        near(&insert, "a_sound", 6.);
+        assert!(!told(&unread, "unrecognized data"));
+    }
     #[test]
     fn stored_positions_become_settings() {
         let state = |code: &[u8; 4], skip: usize, at: &[f64]| {
@@ -1152,16 +1188,7 @@ mod tests {
                 let word = ((v * 2. - 1.) * 2f64.powi(31)).clamp(-(2f64.powi(31)), 2147483647.);
                 body.extend((word as i32).to_be_bytes());
             }
-            let mut out = vec![0; 8];
-            out.extend((body.len() as u32 + 52).to_be_bytes());
-            out.extend([0; 16]);
-            out.extend(code);
-            out.extend([0; 32]);
-            out.extend(body);
-            Slot {
-                state: out,
-                ..slot(&[])
-            }
+            state_of(&[(code, body)])
         };
         // 631.6 ms is a quarter note at 95 BPM, the tempo of the measured session.
         let at = [
@@ -1328,14 +1355,17 @@ mod tests {
         }
     }
     fn state_of(chunks: &[(&[u8; 4], Vec<u8>)]) -> Slot {
-        let mut out = vec![0; 8];
+        let sizes = chunks.iter().map(|c| c.1.len() as u32 + 56);
+        let size = sizes.sum::<u32>();
+        let mut out = [[1, 0, 0, 0], size.to_le_bytes()].concat();
         for (code, body) in chunks {
-            out.extend((body.len() as u32 + 52).to_be_bytes());
+            out.extend((body.len() as u32 + 56).to_be_bytes());
             out.extend([0; 16]);
             out.extend(*code);
             out.extend([0; 32]);
             out.extend(body);
         }
+        out.extend([0; 4]);
         Slot {
             state: out,
             ..slot(&[])
@@ -1527,11 +1557,11 @@ mod tests {
             (b"Round Bass.", 4.),
             (b"Nothing we know.", 0.),
         ] {
-            let mut text = vec![0; 618];
+            let mut text = vec![0; 626];
             text.extend(about);
             text.extend([0; 40]);
             let mut insert = stand_in("Wzoo", "WSL1");
-            let saved = state_of(&[(b"elck", unnamed(&row)), (&[0; 4], text)]);
+            let saved = state_of(&[(b"elck", unnamed(&row)), (b"Wzoo", text)]);
             let unread = apply(&saved, &mut insert);
             assert!(told(&unread, "Sound") && told(&unread, "Part A Level"));
             near(&insert, "a_sound", sound);
@@ -1541,7 +1571,7 @@ mod tests {
         }
         let mut insert = stand_in("AVID", "AVPC");
         let text = b"{\"dependencies\":{\"blob\":\"Tiny_Pluck.blob\"}}".to_vec();
-        let unread = apply(&state_of(&[(&[0; 4], text)]), &mut insert);
+        let unread = apply(&state_of(&[(b"juce", text)]), &mut insert);
         assert!(told(&unread, "all settings"));
         let mut row = vec![0.; 32];
         (row[3], row[6], row[11], row[17]) = (1., 0.375, 0.5, 0.75);
@@ -1608,12 +1638,19 @@ mod tests {
         assert_eq!(apply(&slot(&saved), &mut insert), ["Ratio"]);
         // A record of an unknown kind stops the reading.
         saved[2].1 = 1.;
-        let records = &state(&saved)[8 + 56..];
+        let records = state(&saved);
+        let records = &records[8 + 56..records.len() - 4];
         let odd = [records, b"x_New\0\0\0\0\0\0\x01"].concat();
         let unread = apply(&state_of(&[(b"elck", odd)]), &mut insert);
         assert_eq!(unread, ["unrecognized data"]);
-        let closed = [records, &[0, 0, 6, 80]].concat();
-        assert!(apply(&state_of(&[(b"elck", closed)]), &mut insert).is_empty());
+        // The chunks behind it are no part of it.
+        let two = state_of(&[(b"elck", records.to_vec()), (b"midi", vec![7; 9])]);
+        assert!(apply(&two, &mut insert).is_empty());
+        for cut in 1..4 {
+            let mut two = state_of(&[(b"elck", records.to_vec()), (b"midi", vec![7; 9])]);
+            two.state.truncate(two.state.len() - cut);
+            assert_eq!(apply(&two, &mut insert), ["unrecognized data"]);
+        }
         // Missing switches keep our defaults.
         let saved = [("l_Note_Control_1_NoteOffset", 3.)];
         let mut stack = stand_in("AVID", "NtSt");
