@@ -60,6 +60,13 @@ pub(super) fn shut(tracks: &[Track]) -> Vec<bool> {
     };
     tracks.iter().map(shut).collect()
 }
+impl Session {
+    /// Which tracks are heard but for mutes: all except take lanes that are not
+    /// chosen.
+    pub fn chosen(&self) -> Vec<bool> {
+        shut(&self.tracks).into_iter().map(|s| !s).collect()
+    }
+}
 /// Note which lanes are heard, for when they are all muted.
 pub(super) fn remember(tracks: &mut [Track]) {
     let open = tracks.iter().filter(|t| !t.mute).filter_map(|t| t.take);
