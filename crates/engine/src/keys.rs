@@ -158,11 +158,11 @@ impl Keys {
     pub fn player_mut(&mut self) -> &mut Player {
         &mut self.player
     }
-    pub fn change_pans(&mut self, new: &mut [(usize, Lane)]) {
-        self.player.change_pans(new);
+    pub fn change_pans(&mut self, new: &mut [(usize, Lane)], heard: bool) {
+        self.player.change_pans(new, heard);
     }
-    pub fn change_curve(&mut self, i: usize, new: &mut Points) {
-        self.player.change_curve(i, new);
+    pub fn change_curve(&mut self, i: usize, new: &mut Points, heard: bool) {
+        self.player.change_curve(i, new, heard);
     }
     pub fn seek(&mut self, frame: u64) {
         self.player.seek(frame);
