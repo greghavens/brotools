@@ -1,8 +1,13 @@
 //! A take on the armed tracks while the rest of the session plays. Nothing may
 //! rebuild the session until the take has its place in it.
 use super::*;
-use brotools_engine::{Clip, plugins::Insert};
-use multitrack::{Armed, Inputs, Multitrack, TrackTake};
+use brotools_engine::{
+    Clip,
+    midi_take::{Overdub, Round},
+    plugins::Insert,
+};
+use keylive::{KeyLanes, Plan, Reel};
+use multitrack::{Armed, Inputs, TrackTake};
 use record::Passes;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -12,7 +17,7 @@ use std::{
 pub(super) const BUSY: &str = "stop recording first";
 /// The picture of a running take holds this many columns a second.
 const COLUMNS: u32 = 20;
-const FULL: &str = "a pass holds 200 punches. Stop to go on";
+pub(super) const FULL: &str = "a pass holds 200 punches. Stop to go on";
 /// Milliseconds of the crossfade beside each end of a punch.
 const FADE: u64 = 10;
 
@@ -117,10 +122,14 @@ type Placed = (TrackTake, std::result::Result<Vec<Clip>, String>);
 type Written = (Vec<Placed>, Vec<(usize, String)>);
 pub(super) struct Live {
     /// Gone once the files are being finished.
-    take: Option<Multitrack>,
+    take: Option<Reel>,
     /// Must outlive the take, so nothing else may end it.
     ctrl: Arc<Control>,
     lanes: Vec<Lane>,
+    /// The tracks that record keyboards.
+    pub keys: KeyLanes,
+    /// Each pass is a take of its own.
+    loop_record: bool,
     pub start: u64,
     /// Where the take ends and playback goes on.
     until: u64,
@@ -181,7 +190,15 @@ impl Live {
     /// Punches every track in or out at one moment, so that each one records
     /// while both the Record button and its own are on. All of them, or none.
     fn turn(&mut self, down: bool, armed: &BTreeSet<usize>) -> Result<()> {
-        if self.button.is_none() || self.stopping.is_some() {
+        if self.stopping.is_some() {
+            return Ok(());
+        }
+        let keys = armed.iter().copied().filter(|&i| !self.holds(i));
+        let keys = keys.filter(|_| down || self.button.is_none());
+        let keys = keys.collect::<BTreeSet<_>>();
+        self.keys.check(&keys)?;
+        if self.button.is_none() {
+            self.keys.set(&keys);
             return Ok(());
         }
         self.follow();
@@ -196,6 +213,7 @@ impl Live {
                 lane.punches.press(Mark { at, taken })?;
             }
         }
+        self.keys.set(&keys);
         self.button = Some(down);
         Ok(())
     }
@@ -229,7 +247,10 @@ impl Live {
     }
     /// Whether what is played now goes into the session.
     pub fn records_now(&self) -> bool {
-        !self.counting && (self.within() || self.lanes.iter().any(|l| l.punches.open.is_some()))
+        !self.counting
+            && (self.within()
+                || self.keys.any_open() && self.button.is_some()
+                || self.lanes.iter().any(|l| l.punches.open.is_some()))
     }
     /// The same, on a track whose recording would play otherwise.
     pub fn punched(&self, track: usize) -> bool {
@@ -267,7 +288,7 @@ impl Live {
     /// before its start.
     fn unused(&self) -> bool {
         match self.button {
-            Some(_) => !self.lanes.iter().any(|l| l.punches.any()),
+            Some(_) => !self.keys.any() && !self.lanes.iter().any(|l| l.punches.any()),
             None => self.early,
         }
     }
@@ -425,6 +446,11 @@ fn clips(take: &TrackTake, project: &Path) -> Result<Vec<Clip>> {
     let doc = take.session(project)?;
     Ok(doc.tracks.into_iter().flat_map(|t| t.clips).collect())
 }
+/// Says how much is kept of a take that ended too early.
+pub(super) fn short(names: &str, kept: u64, planned: Option<u64>, rate: u32) -> String {
+    let planned = planned.map_or(String::new(), |p| format!(" of {}", clock(p, rate)));
+    format!("{names} cut short, {}{planned} kept", clock(kept, rate))
+}
 /// Which tracks miss their end, how much they have, and why.
 fn cut_short<'a>(
     doc: Option<&Session>,
@@ -439,10 +465,8 @@ fn cut_short<'a>(
     let name = |t: usize| Some(doc?.tracks.get(t)?.name.as_str());
     let names = tracks.into_iter().filter_map(name);
     let names = names.collect::<Vec<_>>().join(", ");
-    let planned = one.passes.map(|p| clock(p.total(), one.rate));
-    let planned = planned.map_or(String::new(), |p| format!(" of {p}"));
-    let kept = clock(one.kept, one.rate);
-    let told = format!("{names} cut short, {kept}{planned} kept");
+    let planned = one.passes.map(|p| p.total());
+    let told = short(&names, one.kept, planned, one.rate);
     Some(match one.cause.as_str() {
         "" => told,
         cause => format!("{told}: {cause}"),
@@ -714,13 +738,14 @@ impl Studio {
         let Some(doc) = &self.doc else {
             return BTreeSet::new();
         };
-        doc.linked((0..doc.tracks.len()).filter(|&i| self.arm.has(i)))
+        let audio = doc.linked((0..doc.tracks.len()).filter(|&i| self.arm.has(i)));
+        &audio | self.arm.keys()
     }
     /// Whether Play starts a pass to punch into.
     pub(super) fn punches(&self) -> bool {
         match self.tape.mode {
-            Mode::Quick => self.arm.any()[0],
-            Mode::Track => !self.arm.punchable().is_empty(),
+            Mode::Quick => self.arm.any()[0] || !self.arm.keys().is_empty(),
+            Mode::Track => !self.arm.punchable().is_empty() || !self.arm.keys().is_empty(),
             _ => false,
         }
     }
@@ -750,14 +775,20 @@ impl Studio {
         let doc = self.doc.clone().ok_or("open a session")?;
         let range = self.span.as_ref().map(tools::Span::range);
         let quick = self.tape.mode.punches();
-        let range = range.filter(|r| !r.is_empty() && !quick);
-        let mut start = range.as_ref().map_or(self.cursor, |r| r.start);
-        let looped = self.tape.mode == Mode::Loop;
+        let mut range = range.filter(|r| !r.is_empty() && !quick);
         let second = u64::from(doc.sample_rate);
-        if looped && range.as_ref().is_none_or(|r| r.end - r.start < second) {
+        if self.tape.mode == Mode::Loop && range.as_ref().is_none_or(|r| r.end - r.start < second) {
             return Err("select at least one second to loop record".into());
         }
         let armed = self.armed(&doc)?;
+        // Loop Playback goes round for keyboards, but not for audio.
+        let cycle = armed.is_empty() && self.tape.mode == Mode::Normal;
+        let cycle = self.cycle.active().filter(|_| cycle);
+        if cycle.is_some() && range.is_none() {
+            range = cycle.clone();
+        }
+        let mut start = range.as_ref().map_or(self.cursor, |r| r.start);
+        let looped = self.tape.mode == Mode::Loop || cycle.is_some();
         let [before, after] = self.rolls.active();
         let before = before.min(start);
         let length = range.as_ref().map(|r| r.end - r.start);
@@ -783,6 +814,18 @@ impl Studio {
             false if rolled => around(&doc, &tracks, start..until)?,
             false => backing(&doc, &tracks)?,
         };
+        if !quick && self.inputs.take.how(self.tape.mode == Mode::Loop) == Overdub::Replace {
+            // What the take replaces is not heard either.
+            let end = if length.is_some() { end } else { rest.end()? };
+            for &i in self.arm.keys() {
+                let range = start..end.max(start);
+                let gone = Round {
+                    range,
+                    ..Default::default()
+                };
+                rest.record_midi(i, &[gone], Overdub::Replace)?;
+            }
+        }
         // The loop may reach past the last clip, and so may the click.
         let clicks = !click::clicking(&doc).is_empty();
         let least = rest.minimum_frames;
@@ -845,9 +888,25 @@ impl Studio {
             rolls: if rolled { [before, after] } else { [0; 2] },
             cue: cue.clone(),
         };
-        let (take, playback) = self.start_take(&armed, player, start, passes, &open, around)?;
-        take.reserve(self.history.reserved(&self.path, &doc));
-        take.clock(doc.timecode);
+        self.inputs.take.begin();
+        let (take, playback) = if armed.is_empty() {
+            self.start_keys(player, (start, length, looped), around)?
+        } else {
+            let (take, playback) = self.start_take(&armed, player, start, passes, &open, around)?;
+            take.reserve(self.history.reserved(&self.path, &doc));
+            take.clock(doc.timecode);
+            (Reel::Audio(take), playback)
+        };
+        let plan = Plan {
+            clock: playback.clock().ok_or("the take has no clock")?,
+            start,
+            length,
+            looped,
+        };
+        let keys = match at_once || !quick {
+            true => KeyLanes::new(plan, self.arm.keys()),
+            false => KeyLanes::new(plan, &BTreeSet::new()),
+        };
         let lanes = armed.iter().map(|a| Lane {
             track: a.track,
             stereo: matches!(a.inputs, Inputs::Stereo(..)),
@@ -864,6 +923,8 @@ impl Studio {
             take: Some(take),
             ctrl: playback.ctrl.clone(),
             lanes: lanes.collect(),
+            keys,
+            loop_record: self.tape.mode == Mode::Loop,
             start,
             until,
             cue,
@@ -897,9 +958,9 @@ impl Studio {
     fn armed(&self, doc: &Session) -> Result<Vec<Armed>> {
         let tracks = match self.tape.mode {
             Mode::Track => doc.linked(self.arm.punchable()),
-            _ => self.armed_lanes(),
+            _ => &self.armed_lanes() - self.arm.keys(),
         };
-        if tracks.is_empty() {
+        if tracks.is_empty() && self.arm.keys().is_empty() {
             return Err("record-enable a track first".into());
         }
         if let Some(&i) = tracks.iter().find(|&&i| !arm::able(doc, i)) {
@@ -1018,7 +1079,7 @@ impl Studio {
         let over = live
             .take
             .as_ref()
-            .is_some_and(|t| t.broken() || t.reached_out() || live.stopping.is_some_and(overdue));
+            .is_some_and(|t| t.over() || live.stopping.is_some_and(overdue));
         let ending = over || live.stopping.is_some();
         if over {
             // More may have come in since.
@@ -1035,7 +1096,9 @@ impl Studio {
             }
             // Of any other take the last block may still bring the first
             // audio, so that is only known when its files are finished.
-            take.lapse();
+            if let Reel::Audio(take) = &take {
+                take.lapse();
+            }
             self.transport_status = "Finishing the take".into();
             let project = self.path.clone();
             let cancelled = live.cancelled;
@@ -1043,7 +1106,11 @@ impl Studio {
             let idle = live.lanes.iter().filter(|l| !l.punches.any());
             let idle = idle.filter(|_| live.button.is_some()).map(|l| l.track);
             let idle = idle.collect::<BTreeSet<_>>();
+            let early = (take.early() || cancelled).then(|| take.trouble());
             live.written = Some(thread::spawn(move || {
+                let Reel::Audio(take) = take else {
+                    return ((vec![], vec![]), early.filter(|_| !cancelled));
+                };
                 if cancelled {
                     let left = take.cancel().into_iter().map(|e| (0, e));
                     return ((vec![], left.collect()), None);
@@ -1103,20 +1170,28 @@ impl Studio {
                             false => format!("Error · {}", all.join(" · ")),
                         }
                     }
-                    Ok(written) => self.place_live(written, punches),
+                    Ok(written) => self.place_live(written, punches, Some(&live)),
                     Err(_) => {
                         "Error · the take could not be finished. Its audio is in Audio Files".into()
                     }
                 };
             }
+            // Whatever became of it, nothing more is kept of what is played.
+            self.inputs.take.give_up();
             self.end_playback("Stopped");
             self.ears.renew();
             self.cursor = cancelled.or(to).unwrap_or(self.cursor).min(self.end);
         }
     }
     /// Says what became of the take. No audio is given up here.
-    fn place_live(&mut self, (takes, errors): Written, punches: Option<Cuts>) -> String {
+    fn place_live(
+        &mut self,
+        (takes, errors): Written,
+        punches: Option<Cuts>,
+        live: Option<&Live>,
+    ) -> String {
         let mut trouble = errors.into_iter().map(|e| e.1).collect::<Vec<_>>();
+        let mut recorded = false;
         // Told of every take, wherever it ends up.
         let mut notes = Vec::from_iter(cut_short(self.doc.as_ref(), takes.iter().map(|t| &t.0)));
         notes.extend(takes.iter().map(|t| t.0.notices.clone()));
@@ -1182,7 +1257,10 @@ impl Studio {
                     .and_then(|()| self.refresh(next, self.path.clone(), self.pool.clone()));
                 match placed {
                     Ok(()) if new.is_empty() => {}
-                    Ok(()) => self.history.record(before),
+                    Ok(()) => {
+                        self.history.record(before);
+                        recorded = true;
+                    }
                     Err(e) => {
                         trouble.push(e.to_string());
                         lost.append(&mut kept);
@@ -1206,9 +1284,13 @@ impl Studio {
                 format!("{e}. Audio kept at {}{at}", paths.join(" and "))
             }
         }));
+        let keys = live.map(|l| self.place_keys(&l.keys, l.loop_record, recorded));
+        let (played, [more, lost]) = keys.unwrap_or_default();
+        notes.extend(more);
+        trouble.extend(lost);
         notes.retain(|n| !n.is_empty());
         notes.dedup();
-        let count = kept.len();
+        let count = kept.len() + played;
         let what = format!(
             "Recorded {count} track{}",
             if count == 1 { "" } else { "s" }
