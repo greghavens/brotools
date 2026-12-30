@@ -41,6 +41,7 @@ mod names;
 mod notes;
 mod nudge;
 mod palette;
+mod picker;
 mod plugins;
 mod preflight;
 mod presets;
@@ -75,7 +76,7 @@ mod zooming;
 use super::*;
 use brotools_engine::{Depth, History, MediaPool};
 use eframe::egui::{self, Align2, Color32 as C, FontId, Rect, RichText, Stroke, pos2, vec2};
-use rfd::FileDialog;
+use picker::FileDialog;
 
 const BG: C = skin::WINDOW;
 const PANEL: C = skin::BAR;
@@ -1782,6 +1783,7 @@ impl Studio {
                 return self.open();
             }
             if pressed(all, Key::Q) {
+                self.give_up_wait();
                 return ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             if ctx.input_mut(live::record_key) {
@@ -3387,6 +3389,9 @@ impl eframe::App for Studio {
             } else if let Err(e) = self.finish_take() {
                 self.status = format!("Error · {e}");
             }
+        }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.give_up_wait();
         }
         if self.follow_wait(&first) {
             // Nothing else may wake the window for it.
