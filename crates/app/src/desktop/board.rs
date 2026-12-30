@@ -1020,14 +1020,23 @@ impl Studio {
                     .any(|k| k.1 == *key && modifiers.matches_exact(k.0))
             })?;
             match i.events.remove(at) {
-                egui::Event::Key { key, modifiers, .. } => keys
+                egui::Event::Key {
+                    key,
+                    modifiers,
+                    repeat,
+                    ..
+                } => keys
                     .iter()
-                    .find(|k| k.1 == key && modifiers.matches_exact(k.0)),
+                    .find(|k| k.1 == key && modifiers.matches_exact(k.0))
+                    .map(|k| (k.2, repeat)),
                 _ => None,
             }
         });
-        if let Some((_, _, what)) = hit {
-            self.track_do(*what);
+        // A key that is held down would mute and open them in turn.
+        if let Some((what, repeat)) = hit
+            && !(repeat && matches!(what, Do::MuteSends(_)))
+        {
+            self.track_do(what);
         }
         hit.is_some()
     }
