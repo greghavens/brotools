@@ -374,6 +374,22 @@ impl Studio {
             self.let_go(|hand, _| hand == riding::Hand::Window);
         }
     }
+    /// Escape gives up a send that is dragged, before any control hears of it.
+    /// The one under the mouse may not be drawn any more.
+    pub(super) fn heed_escape(&mut self, ctx: &egui::Context) {
+        for event in tools::drag_events(ctx) {
+            match event {
+                egui::Event::Key {
+                    key: egui::Key::Escape,
+                    pressed: true,
+                    ..
+                } => self.give_up_send(),
+                // The drag was over before that.
+                egui::Event::PointerButton { pressed: false, .. } => return,
+                _ => {}
+            }
+        }
+    }
     /// Carries out what a track's controls asked for, in either window.
     pub(super) fn answer(&mut self, i: usize, ask: Ask) {
         let Some(doc) = &mut self.doc else { return };
@@ -413,7 +429,6 @@ impl Studio {
                     self.status = format!("Error · {e}");
                 }
             }
-            Ask::Unturn(n) => self.unturn_send(i, n),
             Ask::Solo(how) => {
                 self.solo.press(doc, i, how);
                 self.mix();
@@ -481,10 +496,8 @@ impl Studio {
     }
     /// The controls that the mouse has moved on this send and its group go back
     /// to before that. Whatever else was done meanwhile stays.
-    fn unturn_send(&mut self, i: usize, n: usize) {
-        let turning = self.turning.take();
-        let turning = turning.filter(|t| (t.track, t.slot) == (i, n));
-        let (Some(doc), Some(turning)) = (&mut self.doc, turning) else {
+    pub(super) fn give_up_send(&mut self) {
+        let (Some(doc), Some(turning)) = (&mut self.doc, self.turning.take()) else {
             return;
         };
         // An edit may have come between and made a step of the move so far.
