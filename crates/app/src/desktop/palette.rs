@@ -53,6 +53,8 @@ impl Studio {
                 let tracks = self.painted_tracks().unwrap_or_default();
                 tracks.into_iter().map(|t| (t, 0)).collect()
             }
+            // A range in a lane is not about its clips.
+            Paint::Clips if self.chosen_lane().is_some() => vec![],
             Paint::Clips => {
                 let clips = self.area().map(|a| a.clips).unwrap_or_default();
                 clips.into_iter().collect()
