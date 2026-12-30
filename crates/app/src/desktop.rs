@@ -3579,7 +3579,7 @@ impl eframe::App for Studio {
                 mix::View::Mix => mix::View::Edit,
             };
         }
-        self.keypad.asked = self.dialog_open();
+        self.note_pads();
         self.stop_keys(ctx);
         self.poll_playback(ctx);
         self.poll_devices(ctx);
@@ -3782,6 +3782,8 @@ impl eframe::App for Studio {
         stop |= self.audiosuites(ctx, free) && live;
         stop |= self.surfaces(ctx, free && !self.asked());
         let free = free && !self.asked();
+        // Those that nothing else has asked for, as beside a button.
+        keypad::claim(ctx);
         stop |= self.run_pads(ctx, free) && live;
         if stop {
             if let Some(live) = &mut self.tape.live {
