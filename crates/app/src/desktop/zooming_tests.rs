@@ -316,6 +316,15 @@ fn a_held_preset_takes_the_entry_the_button_comes_up_on() -> Result<()> {
     near(w.studio.zooming.presets[3], own);
     part(&mut w, vec![]);
     assert!(!menu(&w));
+    // Where it came up counts, not where the pointer went in the same frame.
+    w.studio.look(Look::Closer(2.));
+    hold(&mut w, 1.);
+    let recall = entry(&mut w, "Recall Zoom Preset");
+    part(&mut w, vec![Event::PointerMoved(recall)]);
+    let up = button(recall, false, Modifiers::NONE);
+    part(&mut w, vec![up, Event::PointerMoved(at)]);
+    near(w.studio.density(), own);
+    near(w.studio.zooming.presets[3], own);
     Ok(())
 }
 #[test]
