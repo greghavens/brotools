@@ -1,7 +1,7 @@
 //! Feed-forward stereo graph. All storage and scheduling are prepared before playback.
 use super::{
     Frame, GainPoint, Mixer, Pan, PanPoint, Result, Still, Track,
-    automation::{Curve, Drawn, Lane, Lanes, MAX_GAIN, Moving, Path, Trim, Trims},
+    automation::{Curve, Drawn, Lane, Lanes, MAX_GAIN, Moving, Path, Tail, Trim, Trims},
     keys,
     pan::place,
     plugins::{self, Controls, Cues, MAX_TAIL, Pad, Plan, Rack},
@@ -81,7 +81,7 @@ impl Track {
 }
 impl Send {
     /// A single point holds everywhere, so it is part of the level.
-    fn curve(&self) -> &[GainPoint] {
+    pub(super) fn curve(&self) -> &[GainPoint] {
         match &*self.gain_points {
             [_] => &[],
             points => points,
@@ -128,6 +128,10 @@ struct Edge {
     played: Pad,
     /// A send that does not follow its strip.
     placed: bool,
+    /// That pan has two sides.
+    wide: bool,
+    /// It goes to its next level and place at once, as its curves have changed.
+    turned: bool,
     /// Automation of the level, which acts where it arrives, and of the place.
     level: Path,
     path: Path,
@@ -146,6 +150,8 @@ impl Edge {
             pad: Pad::new(0),
             played: Pad::new(0),
             placed: false,
+            wide: false,
+            turned: false,
             level: Path::default(),
             path: Path::default(),
             due: 0,
@@ -454,6 +460,7 @@ impl Graph {
                     send: Some(sends),
                     pre: send.pre_fader,
                     placed: send.pan.is_some(),
+                    wide: send.pan.is_some_and(|p| p.right.is_some()),
                     level: Path::from(lanes.gain(send.curve())?),
                     path: Path::from(
                         lanes.pan(&send.pan_points, send.pan.map_or(0., |p| p.center))?,
@@ -648,7 +655,7 @@ impl Graph {
             let Some(to) = edge.send.map(&read) else {
                 continue;
             };
-            match length {
+            match length.filter(|_| !std::mem::take(&mut edge.turned)) {
                 None => edge.drawn = to.map(Trim::fixed),
                 Some(length) => {
                     let all = edge.drawn.iter_mut().zip(to);
@@ -678,17 +685,61 @@ impl Graph {
             node.path.turn(new, was, start);
         }
     }
-    /// Forgets the pans that have faded by this time.
+    /// All sends, with what `Curves::sends` has to know of them.
+    pub fn tails(&self) -> Vec<Tail> {
+        let nodes = self.nodes.iter().zip(&self.late);
+        let edges = nodes.flat_map(|(n, &late)| n.edges.iter().map(move |e| (e, late)));
+        let tail = |(e, late): (&Edge, usize)| {
+            Some(Tail {
+                number: e.send?,
+                late: [e.due, late],
+                wide: e.placed.then_some(e.wide),
+            })
+        };
+        edges.filter_map(tail).collect()
+    }
+    fn send(&mut self, number: usize) -> Option<&mut Edge> {
+        let mut edges = self.nodes.iter_mut().flat_map(|n| &mut n.edges);
+        edges.find(|e| e.send == Some(number))
+    }
+    /// Whether this send still changes from one curve or pan to another.
+    pub fn send_turns(&self, number: usize) -> bool {
+        let mut edges = self.nodes.iter().flat_map(|n| &n.edges);
+        edges.any(|e| e.send == Some(number) && (e.level.fades() || e.path.fades()))
+    }
+    /// The same as `turn_pan` for the level and the pan of a send. What it was
+    /// heard with until now fades out if anything is heard.
+    pub fn turn_send(&mut self, number: usize, new: &mut [Lane; 2], heard: bool, start: u64) {
+        let Some(edge) = self.send(number) else {
+            return;
+        };
+        let [gain, left, right] = edge.drawn.each_ref().map(|t| t.at(0));
+        let [level, path] = new;
+        edge.level.turn(level, heard.then_some([gain; 2]), start);
+        if edge.placed {
+            edge.path.turn(path, heard.then_some([left, right]), start);
+        }
+        edge.turned = true;
+    }
+    /// Forgets the pans and the curves of sends that have faded by this time.
     pub fn settle(&mut self, clock: u64, length: usize) {
-        for (node, late) in self.nodes.iter_mut().zip(&self.late) {
-            if clock - node.path.start >= (late + length) as u64 {
-                node.path.settle();
+        for (node, &late) in self.nodes.iter_mut().zip(&self.late) {
+            let edges = node.edges.iter_mut();
+            let sends = edges.flat_map(|e| [(&mut e.level, e.due), (&mut e.path, late)]);
+            for (path, late) in sends.chain([(&mut node.path, late)]) {
+                if clock - path.start >= (late + length) as u64 {
+                    path.settle();
+                }
             }
         }
     }
     /// Nothing is left that could fade.
     pub fn rest_pans(&mut self) {
-        self.nodes.iter_mut().for_each(|n| n.path.settle());
+        for node in &mut self.nodes {
+            let edges = node.edges.iter_mut();
+            let sends = edges.flat_map(|e| [&mut e.level, &mut e.path]);
+            sends.chain([&mut node.path]).for_each(Path::settle);
+        }
     }
     pub fn advance(&mut self, frames: usize) {
         let edges = self.nodes.iter_mut().flat_map(|n| &mut n.edges);
@@ -721,6 +772,10 @@ impl Graph {
             more += placed
                 .map(|(n, late)| usize::from(n.placed) * 4 * late)
                 .sum::<usize>();
+            // The same for the level and the pan of each send.
+            let tails = self.tails();
+            let each = |t: &Tail| 4 * (t.late[0] + t.wide.map_or(0, |_| t.late[1]));
+            more += tails.iter().map(each).sum::<usize>();
         }
         self.storage += (more * size_of::<Frame>()) as f64;
         plugins::check_storage(self.storage)?;
