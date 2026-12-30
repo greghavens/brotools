@@ -986,11 +986,11 @@ impl Player {
         }
     }
     /// The same for the levels and pans of sends.
-    fn change_sends(&mut self, new: &mut [(usize, [automation::Lane; 2])]) {
+    fn change_sends(&mut self, new: &mut [([usize; 2], [automation::Lane; 2])]) {
         let heard = self.monitor.is_some() && self.is_heard();
         if let Some(graph) = &mut self.graph {
-            for (number, lanes) in new {
-                graph.turn_send(*number, lanes, heard, self.clock);
+            for (at, lanes) in new {
+                graph.turn_send(*at, lanes, heard, self.clock);
             }
         }
     }
