@@ -37,6 +37,12 @@ pub struct Strips {
     scales: Vec<(u64, u16)>,
     /// Where the timeline is, for effects that follow its keys.
     pub now: u64,
+    /// The first of all strips that count their cuts together with these.
+    pub since: Option<u64>,
+    /// The tracks and buses that go on from the strips before.
+    kept: Vec<bool>,
+    /// Those that others went on with. Their inputs are heard there.
+    gone: Vec<bool>,
 }
 impl Session {
     /// The same session with nothing but what these tracks sound through, and
@@ -106,6 +112,31 @@ impl Session {
         };
         (bare, reached)
     }
+    /// The tracks and buses that sound through the same plug-ins and go the same
+    /// way in both of what `stripped` returned. Levels and pans may differ.
+    pub fn same_strips(&self, other: &Self) -> BTreeSet<usize> {
+        if (self.sample_rate, self.tracks.len()) != (other.sample_rate, other.tracks.len()) {
+            return BTreeSet::new();
+        }
+        let pan = |p: Option<super::Pan>| p.map(|p| (p.center, p.right.is_some()));
+        let sends = |t: &Track| {
+            let all = t.routing.sends.iter().cloned();
+            let bare = all.map(|s| (s.bus, s.pre_fader, pan(s.pan)));
+            bare.collect::<Vec<_>>()
+        };
+        let same = |(a, b): (&Track, &Track)| {
+            a.name == b.name
+                && a.inserts == b.inserts
+                && a.midi.as_ref().map(|m| m.patch) == b.midi.as_ref().map(|m| m.patch)
+                && pan(a.pan) == pan(b.pan)
+                && (a.routing.auxiliary, a.routing.frozen)
+                    == (b.routing.auxiliary, b.routing.frozen)
+                && a.routing.output == b.routing.output
+                && sends(a) == sends(b)
+        };
+        let both = self.tracks.iter().zip(&other.tracks).enumerate();
+        both.filter(|(_, t)| same(*t)).map(|(i, _)| i).collect()
+    }
     /// Prepares what `stripped` returned, for inputs on these tracks and blocks
     /// of `most` frames.
     pub fn live_strips(
@@ -142,6 +173,9 @@ impl Session {
             instrument,
             scales,
             now: 0,
+            since: None,
+            kept: vec![false; self.tracks.len()],
+            gone: vec![false; self.tracks.len()],
             feed: Feed::new(self.tracks.len(), &fed.collect(), most),
             player,
             tracks: heard.iter().copied().filter(there).collect(),
@@ -169,6 +203,61 @@ impl Strips {
     }
     pub fn cuts(&self) -> Cuts {
         self.cuts.clone()
+    }
+    /// These tracks and buses are to go on from the strips that come before,
+    /// which were counted like this `since` some set.
+    pub fn keep(&mut self, tracks: &BTreeSet<usize>, cuts: Cuts, since: u64) {
+        if cuts.len() != self.cuts.len() {
+            return;
+        }
+        for (i, kept) in self.kept.iter_mut().enumerate() {
+            *kept = tracks.contains(&i);
+        }
+        (self.cuts, self.since) = (cuts, Some(since));
+    }
+    /// Whether anything goes on from these, and if so, whether it can without a
+    /// gap. It cannot if it has to wait longer or shorter for others now.
+    pub fn follows(&self, old: &Self) -> Option<bool> {
+        let (Some(new), Some(was)) = (&self.player.graph, &old.player.graph) else {
+            return None;
+        };
+        let all = self.kept.iter().zip(&old.kept).enumerate();
+        let kept = all.filter(|(_, k)| *k.0).map(|(i, _)| i);
+        let mut kept = kept.filter(|&i| new.alike(was, i)).peekable();
+        kept.peek()?;
+        Some(kept.all(|i| new.fits(was, i)))
+    }
+    /// Goes on with all that sounds on the kept tracks of these, right after
+    /// `start`. If it does so `at_once`, those are at the level they had, others
+    /// come in from silence, and what is left behind has to fade.
+    pub fn take_over(&mut self, old: &mut Self, at_once: bool) {
+        let (new, was) = (&mut self.player, &mut old.player);
+        let (Some(graph), Some(before)) = (&mut new.graph, &mut was.graph) else {
+            return;
+        };
+        self.at = old.at;
+        for i in 0..self.kept.len().min(old.kept.len()) {
+            let goes_on = self.kept[i] && graph.alike(before, i);
+            if goes_on {
+                graph.trade(before, i, at_once);
+                old.gone[i] = true;
+                let mut own = self.hands.iter_mut().filter(|h| h.track == i);
+                let mut its = old.hands.iter_mut().filter(|h| h.track == i);
+                if let (Some(own), Some(its)) = (own.next(), its.next()) {
+                    std::mem::swap(own, its);
+                }
+            }
+            if !at_once {
+                continue;
+            }
+            let (Some(trims), Some(last)) = (&mut new.monitor, &was.monitor) else {
+                continue;
+            };
+            trims[i] = match goes_on {
+                true => last[i],
+                false => shut(trims[i].map(|t| t.at(0))).map(Trim::fixed),
+            };
+        }
     }
     /// See `Player::lead`. That goes for which tracks are open as well, so
     /// `start` and `render` do not ask any more.
@@ -290,6 +379,11 @@ impl Strips {
         for (i, trim) in trims.iter_mut().enumerate() {
             let closed = || self.tracks.contains(&i) && !open(i);
             let levels = levels(&player.mixer, player.seen.as_deref(), i, closed);
+            // What a bus has left to say still comes from here.
+            if self.gone[i] && self.tracks.contains(&i) {
+                *trim = shut(levels).map(Trim::fixed);
+                continue;
+            }
             for (t, level) in trim.iter_mut().zip(levels) {
                 t.retarget(level, glide);
             }
@@ -298,7 +392,7 @@ impl Strips {
         for (n, (tile, bus)) in tiles.enumerate() {
             let count = tile.len();
             graph.clear(count);
-            for &i in &self.tracks {
+            for &i in self.tracks.iter().filter(|&&i| !self.gone[i]) {
                 input(i, n * TILE, &mut graph.buffers[i][..count]);
             }
             for hand in &mut self.hands {
