@@ -4,12 +4,13 @@ use super::{
     Clock, Placed, Position,
     clips::{self, Changes, Heard, Unit, Written},
     desk::level,
-    document, lanes, markers,
+    document, lanes, markers, marks,
     mixer::{Feed, Mixer, Strip},
     names,
     order::{self, Arranged, Order},
     recordings::{self, New, Shelf},
     remove,
+    seen::{self, Unseen},
     tree::{Document, Node},
 };
 use brotools_engine::{
@@ -1029,10 +1030,20 @@ pub(super) fn why_tracks_stay(
         let what = "its lists of MIDI inputs and outputs have an unknown layout";
         return Some(format!("{all} {what}"));
     }
+    if marks::owners(&c).is_err() {
+        return Some(format!("{all} its paths have an unknown layout"));
+    }
     let gone = super::remove::missing(doc, homes, now).ok()?;
     let Ok(held) = order::held_rows(&c) else {
         return Some(format!("{all} its tracks have an unknown layout"));
     };
+    if let Some(what) = seen::unseen(&c) {
+        let why = match what {
+            Unseen::Surface => "its layout for a control surface has places of tracks",
+            Unseen::Other => "windows or plug-ins in it have an unknown layout",
+        };
+        return Some(format!("{all} {why}"));
+    }
     let last = held.last().copied();
     let order = lost.contains(&Lost::from("Track order")) && stuck == Some(Stuck::Held);
     if order || last.is_some_and(|last| gone.iter().any(|n| *n <= last)) {
@@ -1043,5 +1054,10 @@ pub(super) fn why_tracks_stay(
     let named = super::remove::with_ports(&c).ok()?;
     let why = "Tracks that a list of MIDI inputs or outputs names cannot be removed yet in a \
                Pro Tools file";
-    gone.iter().any(|n| named.contains(n)).then(|| why.into())
+    if gone.iter().any(|n| named.contains(n)) {
+        return Some(why.into());
+    }
+    let owners = super::remove::with_paths(&c, doc).ok()?;
+    let why = "Tracks that own paths of the session cannot be removed yet in a Pro Tools file";
+    gone.iter().any(|n| owners.contains(n)).then(|| why.into())
 }

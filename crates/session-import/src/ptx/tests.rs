@@ -19,6 +19,7 @@ mod original;
 mod recordings;
 mod remove;
 mod save;
+mod seen;
 mod stale;
 
 thread_local! {

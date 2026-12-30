@@ -57,6 +57,37 @@ pub(super) fn show(
         })
     })
 }
+/// Space counts once while it is held down, in every window and dialog, also
+/// for a button that has the focus, which egui presses with every repeat. A
+/// field gets its blanks as text and keeps them all.
+pub(super) fn space_once(ctx: &egui::Context) {
+    let drop = |ctx: &egui::Context| {
+        let again = |e: &egui::Event| {
+            matches!(
+                e,
+                egui::Event::Key {
+                    key: egui::Key::Space,
+                    pressed: true,
+                    repeat: true,
+                    ..
+                }
+            )
+        };
+        ctx.input_mut(|i| i.events.retain(|e| !again(e)));
+    };
+    ctx.on_begin_pass("space once", std::sync::Arc::new(drop));
+}
+/// Space as it goes down, or as it repeats, which egui itself tells.
+#[cfg(test)]
+pub(super) fn space_event() -> egui::Event {
+    egui::Event::Key {
+        key: egui::Key::Space,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Default::default(),
+    }
+}
 /// How often a key alone went down in this frame. Holding it adds nothing.
 pub(super) fn presses(i: &egui::InputState, key: egui::Key) -> usize {
     let down = |e: &&egui::Event| {

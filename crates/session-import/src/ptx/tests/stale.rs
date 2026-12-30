@@ -1,8 +1,9 @@
 //! Files that earlier versions took tracks out of, without the bytes that their markers
 //! had for those or the paths that belonged to them.
 use super::super::{Stale, marks, original::Strips, tree};
-use super::order::{odd_layouts, several, tables};
-use super::{block, check, document, index::Song, numbers};
+use super::order::{odd_layouts, put, several, tables};
+use super::remove::delete;
+use super::{block, check, document, index::Song, numbers, seen};
 use std::{fs, path::Path};
 
 /// Changes the bytes ahead of the first track in each marker, at the number of tracks.
@@ -60,16 +61,9 @@ fn left(markers: bool, paths: bool, marked: bool) -> Stale {
         marked,
     }
 }
-/// Paths that belong to the track with this identifier.
-fn paths(id: &[u8], change: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
-    let mut owner = [&[0, 0, 0, 0, 0x2a, 0, 0, 0][..], id, &[4, 0, 0, 0], b"Many"].concat();
-    change(&mut owner);
-    let path = [&[0; 7][..], &block(0x1059, 1, &owner)].concat();
-    block(0x1022, 1, &block(0x1021, 1, &path))
-}
 /// Paths of a track that is not there.
 fn orphans() -> Vec<u8> {
-    paths(&[0xe7; 8], |_| ())
+    seen::paths(&[0xe7; 8], |_| ())
 }
 fn old_markers() -> Vec<u8> {
     let mut blocks = several(&[]);
@@ -118,6 +112,22 @@ fn what_earlier_versions_left_is_told_on_every_save() {
     }
 }
 #[test]
+fn tracks_stay_in_files_with_old_markers() {
+    let raw = aged(&document(&tables(&[]), 0xc5));
+    let song = Song::new(&raw);
+    for (what, gone) in [("Room: removed track", true), ("Track order", false)] {
+        let (mut now, original) = song.open();
+        if gone {
+            delete(&mut now, &["Room"]);
+        } else {
+            put(&mut now, &["Wide", "Hall", "Mono"]);
+        }
+        let out = original.rewrite(&now).unwrap();
+        assert_eq!(out.missing, [what]);
+        assert!(out.stale.markers && out.bytes == raw);
+    }
+}
+#[test]
 fn what_is_only_unknown_is_not_told() {
     let told = |blocks: &[Vec<u8>]| Stale::of(&document(blocks, 0xc5));
     for (what, kind, edit) in odd_layouts() {
@@ -134,11 +144,11 @@ fn what_is_only_unknown_is_not_told() {
         told(&blocks).paths
     };
     assert!(with(orphans()));
-    assert!(!with(paths(&room, |_| ())));
-    assert!(!with(paths(&[0xe7; 8], |b| b[0] = 1)));
-    assert!(!with(paths(&[0xe7; 8], |b| b.push(0))));
+    assert!(!with(seen::paths(&room, |_| ())));
+    assert!(!with(seen::paths(&[0xe7; 8], |b| b[0] = 1)));
+    assert!(!with(seen::paths(&[0xe7; 8], |b| b.push(0))));
     // An owner right in the list of paths, not in one of them.
-    let own = paths(&[0xe7; 8], |_| ());
+    let own = seen::paths(&[0xe7; 8], |_| ());
     let owner = check::blocks(&own, (0, own.len()))[0].1;
     let path = check::blocks(&own, owner)[0].1;
     let owner = check::blocks(&own, path)[0].1;

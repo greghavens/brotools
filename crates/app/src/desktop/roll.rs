@@ -122,14 +122,9 @@ impl Value {
             _ => name.into(),
         }
     }
-    pub fn art(self) -> &'static str {
-        match self.part {
-            0..=4 => "note-quarter",
-            8 if self.triplet => "note-eighth-triplet",
-            8 => "note-eighth",
-            16 => "note-sixteenth",
-            _ => "note-thirtysecond",
-        }
+    /// Its symbol, to go with its name.
+    pub fn art(self) -> Option<&'static str> {
+        icons::note_beside(self.part.into(), self.dotted, self.triplet)
     }
     /// The next longer or shorter value.
     pub fn step(self, longer: bool) -> Self {
