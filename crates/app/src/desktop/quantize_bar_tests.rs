@@ -381,6 +381,69 @@ fn apply_waits_for_what_is_being_written_in_a_toolbar() {
     }
 }
 #[test]
+fn the_latest_text_counts_when_two_windows_write_one_value() {
+    let page = |desk: &mut Desk| {
+        desk.settings().strength = (true, 60);
+        desk.click(PAGE);
+        let shown = desk.frame(vec![]);
+        let value = shown.iter().find(|w| w.0 == "60%" && w.1.y > 100.);
+        value.unwrap().1
+    };
+    // Both draw in turn, as in the app.
+    let there = |desk: &mut Desk| {
+        desk.other = true;
+        let shown = desk.frame(vec![]);
+        desk.other = false;
+        shown
+    };
+    let pressed = |key, modifiers| Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    let has = |shown: &[(String, Pos2)], text| shown.iter().any(|w| w.0 == text);
+    for (text, starts) in [("half", PLAYED), ("100", [0, 240, 480, 720])] {
+        let mut desk = Desk::new();
+        let field = page(&mut desk);
+        desk.other = true;
+        desk.write(STRONG, "soft");
+        desk.other = false;
+        for events in [vec![Event::PointerMoved(field)], vec![]] {
+            desk.frame(events);
+            there(&mut desk);
+        }
+        for pressed in [true, false] {
+            desk.button(field, pressed);
+            there(&mut desk);
+        }
+        desk.mods = Modifiers::COMMAND;
+        desk.frame(vec![pressed(egui::Key::A, Modifiers::COMMAND)]);
+        desk.mods = Modifiers::NONE;
+        there(&mut desk);
+        desk.frame(vec![Event::Text(text.into())]);
+        there(&mut desk);
+        desk.frame(vec![pressed(egui::Key::Enter, Modifiers::NONE)]);
+        there(&mut desk);
+        let shown = [desk.frame(vec![]), there(&mut desk)];
+        assert_eq!(desk.starts(), starts, "{text}");
+        if text == "half" {
+            assert!(has(&shown[0], text) && has(&shown[1], text), "{shown:?}");
+            assert!(!has(&shown[0], "soft") && !has(&shown[1], "soft"));
+        }
+    }
+    // A field that is only left has written nothing.
+    let mut desk = Desk::new();
+    let field = page(&mut desk);
+    desk.click(field);
+    desk.other = true;
+    desk.write(STRONG, "soft");
+    desk.other = false;
+    desk.click(SWUNG);
+    assert!(desk.blocked());
+}
+#[test]
 fn escape_gives_up_a_marked_value_too() {
     for (field, on_page) in [
         (STRONG, false),
