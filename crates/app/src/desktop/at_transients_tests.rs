@@ -106,6 +106,15 @@ fn nothing_is_cut_once_the_selection_or_the_session_is_another() -> Result<()> {
     w.studio.separate_at_transients(0);
     settle(&mut w);
     cut_at(&w, 0, &[0, 10_000, 20_000]);
+    // So does one that needs no search, struck after the cuts were asked for.
+    let mut w = window()?;
+    select(&mut w, 0..30_000, (0, 0));
+    w.studio.separate_at_transients(0);
+    w.studio.tab(&[step]);
+    assert_eq!(w.studio.span.as_ref().unwrap().range(), 0..30_000);
+    settle(&mut w);
+    cut_at(&w, 0, &[0, 10_000, 20_000]);
+    assert_eq!(w.studio.cursor, 48_000);
     Ok(())
 }
 #[test]
