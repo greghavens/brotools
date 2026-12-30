@@ -1,0 +1,137 @@
+//! The values of clip gain, and the line a clip plays them with.
+//!
+//! Inferred from five real sessions: that the list holds clip gain in decibels,
+//! that the places of later points count from the first one, and that the first
+//! and last value go on to both sides. Only one session has entries with more
+//! than one point. That ramps are straight in decibels is taken from volume
+//! automation, as neither the files nor the guide say so.
+use super::container::Cursor;
+use brotools_engine::{GainPoint, MAX_CLIP_GAIN, Result};
+use std::sync::Arc;
+
+/// Places in the recording and decibels there.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Level(Vec<(u64, f32)>);
+
+/// The gain and the line of a clip.
+pub(super) type Heard = (f32, Arc<[GainPoint]>);
+
+/// More points than any real session has by far.
+const MOST: usize = 100_000;
+/// A straight line in level stays within 0.02 dB of one in decibels over this.
+const PIECE: f64 = 1.;
+
+/// One entry of the list. Any form that was not seen is refused.
+pub(super) fn entry(r: &mut Cursor) -> Result<Level> {
+    let odd = || "a clip gain has an unknown layout";
+    if r.take(4)? != [1, 0x46, 1, 0] {
+        return Err(odd().into());
+    }
+    let size = r.u32()? as usize;
+    let base = r.u16()?;
+    let count = r.u32()? as usize;
+    let (width, more) = (r.u16()?, r.u16()?);
+    let fits = (1..=MOST).contains(&count) && size == 14 + 8 * count;
+    if !fits || (base, width) != (0, 4) || usize::from(more) != count - 1 {
+        return Err(odd().into());
+    }
+    let first = r.u64()?;
+    let mut points = Vec::with_capacity(count);
+    points.push((first, value(r)?));
+    for _ in 1..count {
+        let at = first.checked_add(r.u32()?.into()).ok_or_else(odd)?;
+        if at < points[points.len() - 1].0 {
+            return Err("a clip gain runs backwards".into());
+        }
+        points.push((at, value(r)?));
+    }
+    Ok(Level(points))
+}
+fn value(r: &mut Cursor) -> Result<f32> {
+    let db = f32::from_bits(r.u32()?);
+    // The lowest value that is surely one, not a mark for silence.
+    if !(-100.0..=36.).contains(&db) {
+        return Err("a clip gain has an unknown value".into());
+    }
+    Ok(db)
+}
+fn gain(db: f64) -> f32 {
+    (10f64.powf(db / 20.) as f32).min(MAX_CLIP_GAIN)
+}
+/// A place in the recording, with the decibels up to it and from it on.
+type Knot = (u64, f64, f64);
+/// How many pieces a ramp to the next place takes, and whether a point has to
+/// keep it up to the sample ahead of a jump there.
+fn pieces(from: Knot, to: Knot) -> (u64, bool) {
+    let span = to.0 - from.0;
+    let change = (to.1 - from.2).abs() / PIECE;
+    // Whole samples, so that no piece is longer than it may be.
+    let most = (span as f64 / change).min(span as f64) as u64;
+    let pieces = match change > 0. {
+        true => span.div_ceil(most.max(1)).max(1),
+        false => 1,
+    };
+    let last = from.0 + span * (pieces - 1) / pieces;
+    (pieces, to.1 != to.2 && last + 1 < to.0)
+}
+impl Level {
+    /// Of more values at one place the first counts ahead of it, the last after.
+    fn knots(&self) -> impl Iterator<Item = Knot> {
+        let same = |a: &(u64, f32), b: &(u64, f32)| a.0 == b.0;
+        let ends = |all: &[(u64, f32)]| (all[0].0, all[0].1, all[all.len() - 1].1);
+        let all = self.0.chunk_by(same).map(ends);
+        all.map(|(at, a, b)| (at, a.into(), b.into()))
+    }
+    fn is_flat(&self) -> bool {
+        self.0.iter().all(|p| p.1 == self.0[0].1)
+    }
+    /// How many points the engine needs for it.
+    pub fn points(&self) -> u64 {
+        if self.is_flat() {
+            return 0;
+        }
+        let mut last = None;
+        let count = |knot: Knot| match last.replace(knot) {
+            None => 1 + u64::from(knot.1 != knot.2 && knot.0 > 0),
+            Some(from) => {
+                let (pieces, keep) = pieces(from, knot);
+                pieces + u64::from(keep)
+            }
+        };
+        self.knots().map(count).sum()
+    }
+    /// What the engine plays. It goes straight in level from point to point, so
+    /// ramps get more points than the session has.
+    pub fn heard(&self) -> Heard {
+        if self.is_flat() {
+            return (gain(self.0[0].1.into()), Arc::default());
+        }
+        let mut out = Vec::<GainPoint>::new();
+        let mut last = None;
+        for to in self.knots() {
+            match last.replace(to) {
+                None if to.1 != to.2 && to.0 > 0 => out.push(point(to.0 - 1, to.1)),
+                None => {}
+                Some(from) => {
+                    let span = to.0 - from.0;
+                    let on = |frame: u64| {
+                        let part = (frame - from.0) as f64 / span as f64;
+                        point(frame, from.2 + (to.1 - from.2) * part)
+                    };
+                    let (pieces, keep) = pieces(from, to);
+                    out.extend((1..pieces).map(|n| on(from.0 + span * n / pieces)));
+                    out.extend(keep.then(|| on(to.0 - 1)));
+                }
+            }
+            out.push(point(to.0, to.2));
+        }
+        (1., out.into())
+    }
+}
+fn point(frame: u64, db: f64) -> GainPoint {
+    GainPoint {
+        frame,
+        gain: gain(db),
+        step: false,
+    }
+}
