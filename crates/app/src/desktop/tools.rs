@@ -667,6 +667,94 @@ pub(super) mod tests {
         assert_eq!(window.studio.loopable(), None);
         Ok(())
     }
+    fn escape() -> Vec<egui::Event> {
+        vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }]
+    }
+    impl Window {
+        fn hit(&mut self, pos: Pos2, button: egui::PointerButton) {
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                self.frame(vec![egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: Default::default(),
+                }]);
+            }
+            self.frame(vec![]);
+        }
+        fn menu(&self) -> bool {
+            egui::Popup::is_any_open(&self.ctx)
+        }
+        /// Where the last such word is drawn.
+        fn word(&mut self, word: &str) -> Option<Pos2> {
+            fn find(shape: &egui::Shape, word: &str) -> Option<Pos2> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text() == word => Some(t.pos),
+                    egui::Shape::Vec(all) => all.iter().rev().find_map(|s| find(s, word)),
+                    _ => None,
+                }
+            }
+            let shapes = self.shapes(vec![]);
+            shapes.iter().rev().find_map(|s| find(s, word))
+        }
+        fn button(&mut self, pos: Pos2, pressed: bool) {
+            self.frame(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            }]);
+        }
+    }
+    #[test]
+    fn escape_gives_up_the_level_of_a_send() -> Result<()> {
+        let mut window = Window::new()?;
+        window.studio.rewire(mix::Wire::Bus(0))?;
+        window.frame(vec![]);
+        let before = window.studio.doc.clone();
+        let steps = window.studio.history.done();
+        let send = |w: &Window| w.studio.doc.as_ref().unwrap().tracks[0].routing.sends[0].gain;
+        let quiet = send(&window);
+        let level = format!("{} dB", mix::written(quiet));
+        for escapes in [true, false] {
+            // The names are 142 points wide, and each rack 75.
+            let cell = pos2(142. + 75. + 30., tracks::Show::default().rulers() + 10.);
+            window.hit(cell, egui::PointerButton::Primary);
+            assert!(window.menu());
+            let from = window.word(&level).unwrap() + vec2(-60., 6.);
+            window.frame(vec![egui::Event::PointerMoved(from)]);
+            window.button(from, true);
+            let to = from - vec2(25., 0.);
+            window.frame(vec![egui::Event::PointerMoved(to)]);
+            window.frame(vec![]);
+            if escapes {
+                window.frame(escape());
+            }
+            window.button(to, false);
+            window.frame(vec![]);
+            if !escapes {
+                assert!(send(&window) > quiet);
+                assert_eq!(window.studio.history.done(), steps + 1);
+                break;
+            }
+            assert!(!window.menu());
+            // Nor does it come back with the menu.
+            window.hit(cell, egui::PointerButton::Primary);
+            assert!(window.menu());
+            window.frame(vec![]);
+            assert_eq!(window.studio.doc, before);
+            assert_eq!(window.studio.history.done(), steps);
+            window.frame(escape());
+        }
+        Ok(())
+    }
     #[test]
     fn escape_gives_up_a_move_or_a_trim() -> Result<()> {
         for (from, to) in [(0.3, 0.6), (0.998, 0.75), (0.002, 0.25)] {
