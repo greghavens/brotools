@@ -1575,3 +1575,34 @@ fn moves_at_the_last_frames_there_are_fail_or_fit() -> Result<()> {
     assert_eq!(far.level_at(0), 0.);
     Ok(())
 }
+/// A flat law sends a side to both speakers until it is all the way over.
+#[test]
+fn the_other_side_is_all_the_way_over_from_the_same_frame_on() -> Result<()> {
+    let tiny = 1. - f32::EPSILON / 2.;
+    let ramps = [
+        (-1., -tiny),
+        (-tiny, -1.),
+        (1., tiny),
+        (tiny, 1.),
+        (-1., 1.),
+        (-1., -0.999_99),
+    ];
+    for (from, to) in ramps {
+        let line = [(0, 0.1, Some(from), false), (48_000, 0.1, Some(to), false)];
+        let old = (pan(0., Some(0.)), places(&line));
+        for last in [1, 700, 25_600, 47_000] {
+            let mut ride = PanRide::new(0, -0.5);
+            ride.note(last / 2, 0.3);
+            ride.note(last, -0.2);
+            let new = write_pan(&old, &old, PanSide::Left, &ride, 100)?;
+            assert!(new.1.len() < 16, "{}", new.1.len());
+            for frame in 0..48_100 {
+                let (is, was) = (stands(&new, frame)[1], stands(&old, frame)[1]);
+                let over = |at: f32| at.abs() == 1.;
+                assert_eq!(over(is), over(was), "{from} {to} {last} {frame}");
+                assert!((is - was).abs() < 1e-6);
+            }
+        }
+    }
+    Ok(())
+}
