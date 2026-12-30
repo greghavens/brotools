@@ -296,6 +296,8 @@ struct Studio {
     ears: hear::Ears,
     riding: riding::Riding,
     retiring: Option<(Playback, Instant)>,
+    /// A stop that the output has yet to answer, and the cursor it left.
+    landing: Option<(Arc<Control>, u64)>,
     transport_status: String,
     playback_warning: String,
     cycle: cycle::Cycle,
@@ -1046,7 +1048,7 @@ impl Studio {
             self.cursor = play.ctrl.cursor();
             if !self.paused {
                 self.quiet_auditions();
-                self.end_playback("Stopped");
+                self.stop_playback();
                 return Ok(());
             }
             // A count-off comes before every start.
@@ -1140,6 +1142,8 @@ impl Studio {
         moved
     }
     fn run(&mut self, a: Action) -> Result<()> {
+        // What is done now goes by the cursor on show.
+        self.landing = None;
         if let Some(live) = &mut self.tape.live {
             return match a {
                 Action::Play | Action::Stop | Action::Home => {
@@ -1454,11 +1458,9 @@ impl Studio {
             Action::Stop | Action::Home => {
                 self.tape.ready = false;
                 self.quiet_auditions();
-                if let Some(play) = &self.playback {
-                    self.cursor = play.ctrl.cursor();
-                }
-                self.end_playback("Stopped");
+                self.stop_playback();
                 if matches!(a, Action::Home) {
+                    self.landing = None;
                     self.cursor = 0;
                     self.settle_point();
                 }
@@ -1473,6 +1475,7 @@ impl Studio {
                     let to = self.cursor;
                     self.end_playback("Stopped");
                     self.cursor = to;
+                    self.settle_point();
                     return self.play_on();
                 }
                 if self.paused {
@@ -1842,6 +1845,28 @@ impl Studio {
             self.mix();
         }
     }
+    /// Stop, as someone asked for it.
+    fn stop_playback(&mut self) {
+        let ctrl = self.playback.as_ref().map(|p| p.ctrl.clone());
+        if let Some(ctrl) = &ctrl {
+            self.cursor = ctrl.cursor();
+        }
+        self.end_playback("Stopped");
+        let ctrl = ctrl.filter(|_| self.preferences.follows);
+        self.landing = ctrl.map(|c| (c, self.cursor));
+    }
+    /// A block may have played since the cursor was read for a stop.
+    fn land(&mut self) {
+        let at = self.landing.as_ref().and_then(|l| l.0.stopped());
+        if let Some(at) = at
+            && let Some((_, was)) = self.landing.take()
+            && self.playback.is_none()
+            && self.cursor == was
+        {
+            self.cursor = at.min(self.end);
+            self.settle_point();
+        }
+    }
     /// End playback for a take, which begins where the cursor is now.
     fn make_way(&mut self) {
         self.began = None;
@@ -1876,6 +1901,7 @@ impl Studio {
         }
     }
     fn poll_playback(&mut self, ctx: &egui::Context) {
+        self.land();
         let strips = self.doc.as_ref().map_or(0, |d| d.tracks.len());
         let mixer = self.playback.as_ref().map(|p| &p.mixer);
         let mut other = self.arm.only().clone();
