@@ -344,10 +344,11 @@ pub(super) fn rewrite(
     let changes = Changes::between(lanes, before, &tracks);
     let units = changes.units();
     let mut new = changes.recordings(&units, before);
+    let known = recordings::Known::default();
     let attempt = |units: &[Unit], new: &BTreeMap<PathBuf, New>| -> Result<Round> {
         let mut trial = tree.clone();
         let room = trial.room().unwrap_or(0);
-        let (added, files) = recordings::add(&mut trial, doc, new, shelf, room);
+        let (added, files) = recordings::add(&mut trial, doc, new, shelf, room, &known);
         // The new rows count like those that were there.
         let longer = match added.is_empty() {
             true => None,
