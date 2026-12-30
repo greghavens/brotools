@@ -261,7 +261,7 @@ pub(super) struct Surfaces {
     pub(super) wide: std::collections::BTreeMap<u64, Wide>,
     /// The winding button that is down, and when it last moved the cursor. That
     /// lies ahead for as long as the press may be a tap.
-    pub(super) winding: Option<(usize, Button, Instant)>,
+    pub(super) winding: Option<(usize, Button, Instant, winding::Press)>,
     panel: Option<Panel>,
     /// One at a time, also if the window closes and opens again.
     asked: Asked,
@@ -456,8 +456,12 @@ impl Studio {
         stop
     }
     /// Moves the cursor for as long as a winding button is down.
-    fn wind(&mut self, ctx: &egui::Context, free: bool) {
-        let Some((_, button, since)) = &mut self.surfaces.winding else {
+    pub(super) fn wind(&mut self, ctx: &egui::Context, free: bool) {
+        if !free {
+            // A dialog or a take came in between, which spends the press.
+            self.surfaces.winding = None;
+        }
+        let Some((_, button, since, press)) = &mut self.surfaces.winding else {
             return;
         };
         let now = Instant::now();
@@ -468,11 +472,9 @@ impl Studio {
         }
         let passed = (now - *since).min(Duration::from_millis(100));
         *since = now;
-        let back = *button == Button::Rewind;
+        let (forward, press) = (*button == Button::Forward, *press);
         ctx.request_repaint_after(Duration::from_millis(16));
-        if free {
-            self.wind_by(!back, passed.as_secs_f64());
-        }
+        self.hold_to_wind(press, forward, passed.as_secs_f64());
     }
     fn nudge(&mut self, seconds: f64) {
         self.catch_up();
@@ -521,14 +523,12 @@ impl Studio {
                     if down && free {
                         self.latch_winding(button == Button::Forward);
                     }
-                } else if down {
-                    self.end_winding();
-                    self.surfaces.winding = Some((desk, button, Instant::now() + HOLD));
+                } else if down && free {
+                    let press = self.press_to_wind();
                     // A tap can be over before the next look at the clock.
-                    if free {
-                        let to = self.nudged(self.cursor, button == Button::Forward);
-                        self.action(Action::Seek(to));
-                    }
+                    let to = self.nudged(self.cursor, button == Button::Forward);
+                    self.click_to_wind(to);
+                    self.surfaces.winding = Some((desk, button, Instant::now() + HOLD, press));
                 } else if self
                     .surfaces
                     .winding
