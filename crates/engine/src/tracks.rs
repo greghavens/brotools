@@ -706,7 +706,7 @@ impl Session {
             }
             t.restamp(&mut stamp)?;
             if !what.sends {
-                t.routing.sends.clear();
+                t.keep_sends(|_| false);
             }
             // One group has one master.
             if let Some(vca) = &mut t.props.vca {
