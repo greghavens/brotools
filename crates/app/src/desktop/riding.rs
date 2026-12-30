@@ -110,6 +110,48 @@ impl What {
             _ => Self::Send(n),
         })
     }
+    /// Those that an automation lane of this track can show.
+    pub fn lanes(track: &Track) -> Vec<Self> {
+        match track.kind() {
+            // It holds other tracks and has no sound of its own.
+            Kind::Folder => Vec::new(),
+            Kind::Vca => vec![Self::Volume],
+            _ => {
+                let all = Self::all(track).into_iter();
+                all.filter(|w| w.is_there(track)).collect()
+            }
+        }
+    }
+    pub fn is_there(self, track: &Track) -> bool {
+        self.line(track).is_some()
+    }
+    /// What a lane is called.
+    pub fn name(self, track: &Track) -> String {
+        let pan = match self {
+            Self::Volume => return "volume".into(),
+            Self::Send(_) => "level",
+            // A mono strip has only one.
+            Self::Pan(PanSide::Left) if !Self::Pan(PanSide::Right).is_there(track) => "pan",
+            Self::SendPan(n, PanSide::Left)
+                if !Self::SendPan(n, PanSide::Right).is_there(track) =>
+            {
+                "pan"
+            }
+            Self::Pan(PanSide::Left) | Self::SendPan(_, PanSide::Left) => "pan left",
+            Self::Pan(PanSide::Right) | Self::SendPan(_, PanSide::Right) => "pan right",
+        };
+        match self.slot() {
+            None => pan.into(),
+            Some(n) => {
+                let bus = track.routing.sends.get(n).map_or("", |s| &s.bus);
+                format!("{} {bus} {pan}", tracks::letter(n))
+            }
+        }
+    }
+    /// There are points that move it, here or anywhere.
+    pub fn is_automated(self, track: &Track, within: Option<&std::ops::Range<u64>>) -> bool {
+        self.line(track).is_some_and(|line| line.moves(within))
+    }
     fn side(self) -> Option<PanSide> {
         match self {
             Self::Volume | Self::Send(_) => None,
@@ -228,6 +270,97 @@ impl Line {
         }
     }
 }
+impl Line {
+    fn len(&self) -> usize {
+        match self {
+            Self::Volume((_, points)) => points.len(),
+            Self::Pan(_, (_, points)) => points.len(),
+        }
+    }
+    fn frame(&self, n: usize) -> u64 {
+        match self {
+            Self::Volume((_, points)) => points[n].frame,
+            Self::Pan(_, (_, points)) => points[n].frame,
+        }
+    }
+    fn is_step(&self, n: usize) -> bool {
+        match self {
+            Self::Volume((_, points)) => points[n].step,
+            Self::Pan(_, (_, points)) => points[n].step,
+        }
+    }
+    /// How many points come before this frame.
+    fn before(&self, frame: u64) -> usize {
+        match self {
+            Self::Volume((_, points)) => points.partition_point(|p| p.frame < frame),
+            Self::Pan(_, (_, points)) => points.partition_point(|p| p.frame < frame),
+        }
+    }
+    /// A pan has its points for both sides, and one of them can rest.
+    fn moves(&self, within: Option<&std::ops::Range<u64>>) -> bool {
+        if self.len() == 0 {
+            return false;
+        }
+        if let Self::Pan(side, (pan, points)) = self
+            && pan.right.is_some()
+        {
+            let rests = |side: PanSide| {
+                let at = |p: &PanPoint| match side {
+                    PanSide::Left => Some(p.left),
+                    PanSide::Right => p.right,
+                };
+                points.iter().all(|p| at(p) == at(&points[0]))
+            };
+            let other = match side {
+                PanSide::Left => PanSide::Right,
+                PanSide::Right => PanSide::Left,
+            };
+            if rests(*side) && !rests(other) {
+                return false;
+            }
+        }
+        // A point counts, and so does a ramp that only passes through.
+        within.is_none_or(|r| {
+            self.before(r.start) < self.before(r.end) || self.at(r.start) != self.at(r.end)
+        })
+    }
+}
+/// The curve of a control for a lane, from 0 at its foot to 1 at its top.
+pub(super) struct Trace(Line);
+impl Trace {
+    fn part(at: At) -> f32 {
+        match at {
+            At::Level(level) => mix::throw(level),
+            // Left is up.
+            At::Pan(_, at) => (1. - at) / 2.,
+        }
+    }
+    pub fn at(&self, frame: u64) -> f32 {
+        self.0.at(frame).map_or(0., Self::part)
+    }
+    pub fn before(&self, frame: u64) -> usize {
+        self.0.before(frame)
+    }
+    /// The frame and the height of a point.
+    pub fn point(&self, n: usize) -> (u64, f32) {
+        let frame = self.0.frame(n);
+        (frame, self.at(frame))
+    }
+    /// Where the curve stood until this point, if it jumps there.
+    pub fn held(&self, n: usize) -> Option<f32> {
+        let last = n.checked_sub(1).filter(|n| self.0.is_step(*n))?;
+        Some(self.point(last).1)
+    }
+    /// The heights that have a line of their own.
+    pub fn marks(&self) -> [(f32, &'static str); 3] {
+        match self.0 {
+            Line::Volume(_) => [(4., "+12"), (1., "0"), (0.251_19, "-12")]
+                .map(|(gain, name)| (mix::throw(gain), name)),
+            Line::Pan(..) => [(1., "L"), (0.5, "C"), (0., "R")],
+        }
+    }
+}
+
 /// What a control did while it was held.
 #[derive(Clone, Debug)]
 enum Moves {
@@ -534,6 +667,17 @@ impl Riding {
             }
         }
         Some(now)
+    }
+    /// Its curve for a lane, with all that was written.
+    pub fn trace(&self, doc: &Session, i: usize, what: What) -> Option<Trace> {
+        self.line(doc, i, what).map(Trace)
+    }
+    /// Where it stands, in words.
+    pub fn reads(&self, doc: &Session, i: usize, what: What, at: u64) -> Option<String> {
+        Some(match self.own(doc, i, what, at)? {
+            At::Level(level) => format!("{} dB", mix::written(level)),
+            At::Pan(_, at) => tracks::pan_text(at),
+        })
     }
     fn own(&self, doc: &Session, i: usize, what: What, at: u64) -> Option<At> {
         if let Some(hold) = self.open(i, what) {
