@@ -134,7 +134,7 @@ pub(super) struct Document {
     pub notes: Vec<Vec<Note>>,
     pub tempos: Vec<Tempo>,
     pub markers: Vec<Marker>,
-    pub gains: gain::Gains,
+    pub gains: bool,
     pub plugins: Vec<PluginRef>,
     /// The reason when the mixer could not be read. Edits still open.
     pub mixer: std::result::Result<Option<Mixer>, String>,
@@ -163,7 +163,7 @@ impl Document {
         let doc = Self {
             rate,
             media: media(&c)?,
-            gains: gain::gains(&c, &clips),
+            gains: gain::any(&c),
             clips,
             midi_clips: rows(&c, 0x2634, 0x2633, midi_clip)?,
             fades: rows(&c, 0x2630, 0x262f, fade)?,
