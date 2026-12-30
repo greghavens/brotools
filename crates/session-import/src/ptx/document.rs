@@ -2,12 +2,10 @@
 use super::{
     container::{Block, Container, Cursor},
     gain,
-    levels::Heard,
     mixer::Mixer,
 };
 use brotools_engine::Result;
 use serde::Serialize;
-use std::collections::HashMap;
 
 /// Musical positions set this bit and count from TICK_ORIGIN.
 const MUSICAL: u64 = 1 << 62;
@@ -137,9 +135,8 @@ pub(super) struct Document {
     pub tempos: Vec<Tempo>,
     pub markers: Vec<Marker>,
     pub gains: bool,
-    /// What the entries of the list of clip gain that clips name sound like, if
-    /// they can be read.
-    pub levels: HashMap<u32, Heard>,
+    /// The list of clip gain, as far as clips name its entries.
+    pub levels: gain::Levels,
     pub plugins: Vec<PluginRef>,
     /// The reason when the mixer could not be read. Edits still open.
     pub mixer: std::result::Result<Option<Mixer>, String>,
