@@ -1351,7 +1351,7 @@ fn a_pass_without_a_punch_leaves_nothing() -> Result<()> {
     assert_eq!(desk.studio.status, "Stopped · nothing was punched in");
     assert_eq!(desk.studio.doc, before);
     assert_eq!(desk.studio.history.done(), steps);
-    assert!(desk.studio.cursor > 5000);
+    assert_eq!(desk.studio.cursor, 0);
     let folder = desk.dir.path().join("Audio Files");
     assert_eq!(std::fs::read_dir(folder)?.count(), 0);
     // Without an armed track it is ordinary playback.
@@ -2790,7 +2790,7 @@ fn playback_is_counted_off_each_time_unless_only_recordings_are() -> Result<()> 
     let at = desk.studio.cursor;
     assert_eq!(at, 2000 + 8 * 256);
     // Paused and played again, it is counted off again.
-    desk.studio.run(Action::Play)?;
+    desk.studio.run(Action::Pause)?;
     desk.step(8);
     desk.studio.run(Action::Play)?;
     assert_eq!(left(&desk), BAR);
@@ -2914,7 +2914,7 @@ fn a_paused_session_goes_on_from_there_behind_a_count_off() -> Result<()> {
         for blocks in [8, BAR as usize / 256 + 4, BAR as usize / 256 + 20] {
             desk.step(blocks);
             let there = at(&desk);
-            desk.studio.run(Action::Play)?;
+            desk.studio.run(Action::Pause)?;
             desk.step(8);
             desk.studio.run(Action::Play)?;
             desk.step(1);
@@ -3085,7 +3085,7 @@ fn a_pause_silences_the_count_off() -> Result<()> {
     count(&mut desk);
     desk.studio.run(Action::Play)?;
     assert!(loud(&listened(&mut desk, 10)));
-    desk.studio.run(Action::Play)?;
+    desk.studio.run(Action::Pause)?;
     listened(&mut desk, 4);
     assert!(!loud(&listened(&mut desk, 40)));
     // It goes on without a count, and without what was left of the last one.
@@ -3380,7 +3380,7 @@ fn a_pause_starts_no_click() -> Result<()> {
             studio.refresh(doc, studio.path.clone(), studio.pool.clone())?;
             desk.studio.run(Action::Play)?;
             assert!(!loud(&listened(&mut desk, blocks)));
-            desk.studio.run(Action::Play)?;
+            desk.studio.run(Action::Pause)?;
             let heard = listened(&mut desk, 40);
             assert!(!loud(&heard), "{own} {more} {blocks}");
         }
@@ -5080,5 +5080,109 @@ fn the_buttons_of_the_wait_are_refused_behind_a_dialog() -> Result<()> {
     // That one alone can still be turned off.
     w.click(transport, count::TOLD);
     assert_eq!(on(&w), (false, false));
+    Ok(())
+}
+/// Playback is paused here, having begun at 2000.
+fn halted(desk: &mut Desk) -> Result<u64> {
+    desk.studio.cursor = 2000;
+    desk.rig = Rig::new(4, RATE, 256);
+    desk.studio.run(Action::Play)?;
+    desk.step(20);
+    desk.studio.run(Action::Pause)?;
+    desk.step(1);
+    assert!(desk.studio.paused && desk.studio.cursor > 3000);
+    Ok(desk.studio.cursor)
+}
+#[test]
+fn a_take_goes_back_to_its_start_unless_the_cursor_follows() -> Result<()> {
+    for follows in [false, true] {
+        for how in [Action::Stop, Action::Play, Action::Cancel] {
+            let mut desk = Desk::new()?;
+            desk.studio.preferences.follows = follows;
+            desk.arm(&[1]);
+            desk.studio.cursor = 5000;
+            desk.record()?;
+            desk.step(60);
+            let canceled = matches!(how, Action::Cancel);
+            desk.studio.run(how)?;
+            desk.land();
+            let there = desk.studio.cursor;
+            assert_eq!(there == 5000, !follows || canceled, "{there}");
+            assert!(there == 5000 || there > 15_000);
+        }
+        // Also with a selection, and with a pass that was punched.
+        let mut desk = Desk::new()?;
+        desk.studio.preferences.follows = follows;
+        desk.arm(&[1]);
+        desk.studio.span = Some(tools::Span::over(1..=1, &(4000..9000)));
+        desk.record()?;
+        desk.land();
+        assert_eq!(desk.studio.cursor, if follows { 9000 } else { 4000 });
+        desk.studio.span = None;
+        desk.studio.cursor = 5000;
+        quick(&mut desk)?;
+        desk.step(30);
+        desk.studio.press_record()?;
+        desk.step(30);
+        desk.studio.run(Action::Stop)?;
+        desk.land();
+        assert_eq!(desk.studio.cursor == 5000, !follows);
+    }
+    Ok(())
+}
+#[test]
+fn a_take_after_a_pause_begins_where_that_was() -> Result<()> {
+    for waited in [false, true] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        let there = halted(&mut desk)?;
+        if waited {
+            waits(&mut desk, Mode::Normal)?;
+            assert_eq!(desk.studio.cursor, there);
+            let note = [played(&[0x90, 60, 80])];
+            assert!(desk.studio.follow_wait(&desk.ctx, &note));
+        } else {
+            desk.record()?;
+        }
+        desk.step(60);
+        desk.studio.run(Action::Stop)?;
+        desk.land();
+        assert_eq!(desk.clips(1)[0].start, there, "{waited}");
+        assert_eq!(desk.studio.cursor, there);
+    }
+    Ok(())
+}
+#[test]
+fn a_take_that_cannot_begin_leaves_the_cursor_where_the_pause_was() -> Result<()> {
+    let mut desk = Desk::new()?;
+    let there = halted(&mut desk)?;
+    let ports = desk.studio.ears.ports.as_mut().ok_or("no ports")?;
+    ports.input = Box::new(|_, _, _| Err("no such input".into()));
+    desk.arm(&[1]);
+    assert_eq!(
+        desk.record().unwrap_err().to_string(),
+        "the default input: no such input"
+    );
+    assert!(desk.studio.tape.live.is_none());
+    assert_eq!(desk.studio.cursor, there);
+    Ok(())
+}
+#[test]
+fn home_ends_a_take_and_a_wait() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.arm(&[1]);
+    desk.studio.cursor = 5000;
+    waits(&mut desk, Mode::Normal)?;
+    desk.studio.run(Action::Home)?;
+    assert!(!desk.studio.waiting() && desk.studio.cursor == 0);
+    desk.studio.run(Action::Wait)?;
+    desk.studio.cursor = 5000;
+    desk.record()?;
+    desk.step(30);
+    assert!(desk.studio.run(Action::Pause).is_err());
+    assert!(desk.studio.tape.live.is_some());
+    desk.studio.run(Action::Home)?;
+    desk.land();
+    assert_eq!(desk.clips(1).len(), 1);
     Ok(())
 }
