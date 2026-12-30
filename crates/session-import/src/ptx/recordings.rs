@@ -11,7 +11,7 @@ use brotools_engine::{Result, broadcast, file_sha256, holds_aiff, inspect_wav, s
 use hound::SampleFormat;
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -62,6 +62,10 @@ pub(super) struct Shelf<'a> {
     pub times: BTreeMap<[u8; 16], u64>,
     /// Bytes the document may take.
     pub most: usize,
+    /// Recordings whose clips stay as they are.
+    pub held: BTreeSet<PathBuf>,
+    /// What was found out about files. All attempts of a save share it.
+    pub known: Known,
 }
 impl Shelf<'_> {
     fn named(&self, name: &str) -> &[PathBuf] {
@@ -440,8 +444,7 @@ fn ordinary(row: &Node) -> bool {
 
 /// Channels, bits, whether they are floats, and a recording of the session.
 type Kind = (u8, u8, bool, usize);
-/// Which recordings were found to be of which kind. Their files are opened for
-/// that, so all attempts of a save share it.
+/// Which recordings were found to be of which kind. Files are opened for that.
 #[derive(Default)]
 pub(super) struct Known(RefCell<HashMap<Kind, bool>>);
 
@@ -454,7 +457,6 @@ pub(super) fn add(
     new: &BTreeMap<PathBuf, New>,
     shelf: &Shelf,
     mut room: usize,
-    known: &Known,
 ) -> (Added, Refused) {
     let mut refused = Refused::new();
     let mut taken = Vec::new();
@@ -511,7 +513,7 @@ pub(super) fn add(
                 *n,
             );
             let like = || facts.like(doc, &rows, *n, shelf);
-            *known.0.borrow_mut().entry(kind).or_insert_with(like)
+            *shelf.known.0.borrow_mut().entry(kind).or_insert_with(like)
         };
         let mut why = ALONE;
         let mut made = || {
