@@ -1652,9 +1652,7 @@ impl Studio {
         let m = player.mixer();
         for (i, t) in doc.tracks.iter().enumerate() {
             if self.silent(i, t) {
-                let mut muted = t.clone();
-                muted.mute = true;
-                m.set(i, &muted);
+                m.mute(i);
             }
         }
         Ok(player)
