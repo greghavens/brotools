@@ -353,6 +353,20 @@ fn another_input_or_device_opens_only_what_changed() -> Result<()> {
     Ok(())
 }
 #[test]
+fn an_input_of_another_device_comes_in_from_silence() -> Result<()> {
+    let mut room = Room::new()?;
+    room.press(1, arm::Press::Record);
+    room.step(12);
+    room.studio.io.input = Some("other".into());
+    let out = (0..20).flat_map(|_| room.step(1)).collect::<Vec<_>>();
+    assert_eq!(room.opened(), [1, 2]);
+    let left = out.iter().step_by(2).copied().collect::<Vec<_>>();
+    assert_eq!(left.last(), Some(&0.1));
+    assert!(left.iter().any(|x| *x < 0.002));
+    assert!(left.windows(2).all(|w| w[1] - w[0] < 0.002));
+    Ok(())
+}
+#[test]
 fn an_input_the_device_lacks_costs_no_other() -> Result<()> {
     let mut room = Room::new()?;
     room.studio.doc.as_mut().unwrap().tracks[2].input = Some(Input {
