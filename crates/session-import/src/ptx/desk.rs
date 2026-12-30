@@ -175,15 +175,24 @@ fn gains(feed: &Feed, clock: &Clock, budget: &mut usize) -> Result<(f32, Vec<Gai
     }
     Ok((1., curve(&feed.volumes, clock, budget)?))
 }
-/// The button and the moves of a mute. Moves count, not where the button stood on saving.
-fn mutes(feed: &Feed, clock: &Clock, budget: &mut usize) -> Result<(bool, Arc<[MutePoint]>)> {
+/// The button and the moves of a mute. The button only counts for live inputs then.
+/// Says with a warning if points run backwards, which this program never writes.
+fn mutes(
+    feed: &Feed,
+    clock: &Clock,
+    name: &str,
+    warnings: &mut Warnings,
+    budget: &mut usize,
+) -> Result<(bool, Arc<[MutePoint]>)> {
     let mut out = Vec::<MutePoint>::new();
     if !feed.mutes.moves() {
         return Ok((feed.mute, out.into()));
     }
     spend(budget, feed.mutes.points.len())?;
+    let (mut before, mut backwards) = (0, false);
     for &(at, v) in &feed.mutes.points {
         let (frame, mute) = (frame(at, clock)?, v != 0);
+        backwards |= std::mem::replace(&mut before, frame) > frame;
         // The last one of several at one place counts.
         while out.last().is_some_and(|p| p.frame >= frame) {
             out.pop();
@@ -192,11 +201,23 @@ fn mutes(feed: &Feed, clock: &Clock, budget: &mut usize) -> Result<(bool, Arc<[M
             out.push(MutePoint { frame, mute });
         }
     }
+    if backwards {
+        warnings.push(json!({"track":name,"mute_automation_runs_backwards":true}));
+    }
+    // The first value counts ahead of the first point, also if that is a jump.
+    let first = feed.mutes.points[0].1 != 0;
+    if !backwards && out.first().is_some_and(|p| p.frame > 0 && p.mute != first) {
+        let anchor = MutePoint {
+            frame: 0,
+            mute: first,
+        };
+        out.insert(0, anchor);
+    }
     // All of the moves can lie ahead of the session.
     if let [one] = out[..] {
         return Ok((one.mute, Default::default()));
     }
-    Ok((false, out.into()))
+    Ok((feed.mute, out.into()))
 }
 /// Position of a panner in the engine's range.
 fn spot(at: i32) -> f32 {
@@ -520,7 +541,7 @@ impl Desk<'_> {
         track.balance = 0.;
         track.pan = pan(main);
         track.props.inactive = !strip.active;
-        (track.mute, track.mute_points) = mutes(main, clock, budget)?;
+        (track.mute, track.mute_points) = mutes(main, clock, &strip.name, warnings, budget)?;
         let (gain, drawn) = gains(main, clock, budget)?;
         track.gain = gain;
         track.gain_points = drawn.into();
@@ -570,7 +591,7 @@ impl Desk<'_> {
             };
             let (gain, drawn) = gains(feed, clock, budget)?;
             let drawn: Arc<[GainPoint]> = drawn.into();
-            let (mute, mute_points) = mutes(feed, clock, budget)?;
+            let (mute, mute_points) = mutes(feed, clock, &strip.name, warnings, budget)?;
             let mut reached = false;
             for path in &feed.to {
                 for target in self.follow(path, false) {
@@ -747,19 +768,26 @@ pub(super) fn build(
         out.push(Track::auxiliary(name));
     }
     out.append(&mut desk.picking);
+    for i in untangle(&mut out, warnings) {
+        // Silence is safer than sending a loop to the speakers. Moves can open the
+        // mute, and without an output it would play into the master.
+        out[i].mute = true;
+        out[i].routing.output = Some(desk.sink());
+    }
     if let Some(name) = desk.sink.take() {
         let mut sink = Track::auxiliary(name);
         sink.mute = true;
         out.push(sink);
     }
-    untangle(&mut out, warnings);
     desk.report(warnings);
     Ok((out, homes))
 }
 
 /// The engine runs strips in order, so a loop through buses has to open
-/// somewhere. Only connections that are part of a loop are candidates.
-fn untangle(tracks: &mut [Track], warnings: &mut Warnings) {
+/// somewhere. Only connections that are part of a loop are candidates. Returns the
+/// tracks that lost their output.
+fn untangle(tracks: &mut [Track], warnings: &mut Warnings) -> Vec<usize> {
+    let mut cut = Vec::new();
     let index = tracks
         .iter()
         .enumerate()
@@ -788,14 +816,15 @@ fn untangle(tracks: &mut [Track], warnings: &mut Warnings) {
                 found = next;
             }
         }
-        let Some((i, kind, n)) = found else { return };
+        let Some((i, kind, n)) = found else {
+            return cut;
+        };
         let track = &mut tracks[i];
         warnings.push(match kind {
             0 => json!({"track":track.name,"feedback_send":track.routing.sends.remove(n).bus}),
             1 => json!({"track":track.name,"feedback_key":track.inserts[n].key.take()}),
             _ => {
-                // Silence is safer than sending a loop to the speakers.
-                track.mute = true;
+                cut.push(i);
                 json!({"track":track.name,"feedback_output":track.routing.output.take()})
             }
         });
