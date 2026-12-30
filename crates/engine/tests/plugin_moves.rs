@@ -1,6 +1,7 @@
 //! Controls of plug-ins that move over time.
 use brotools_engine::{
-    AutomationMode, GainPoint, MediaPool, Moves, Result, Session, Thin,
+    AutomationMode, GainPoint, HardwareOutput, MediaPool, Moves, Result, Send, Session, Thin,
+    Track,
     midi::{Event, MidiTrack},
     plugins::{BYPASS, CATALOG, Insert, Role, spec},
 };
@@ -149,6 +150,50 @@ fn a_reverb_that_grows_rings_out_in_files_too() -> Result<()> {
     for at in (0..LONG).step_by(997) {
         near(made[at * 2], heard[at][0], 1e-3);
     }
+    Ok(())
+}
+
+#[test]
+fn a_growing_reverb_beside_the_master_adds_nothing_to_files() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (path, mut doc) = steady(dir.path(), vec![])?;
+    let length = |doc: &Session| -> Result<u64> {
+        let out = tempfile::tempdir()?;
+        let file = out.path().join("out.wav");
+        doc.prepare(&path)?.bounce(&file)?;
+        Ok(hound::WavReader::open(&file)?.duration().into())
+    };
+    let dry = length(&doc)?;
+    doc.outputs = vec![HardwareOutput {
+        name: "Cans".into(),
+        first: 2,
+        stereo: true,
+    }];
+    let mut room = Track::auxiliary("Room".into());
+    room.inserts = vec![moved("verb", "decay", &[(0, 0.2), (40_000, 3.)], false)];
+    room.routing.output = Some("Cans".into());
+    doc.tracks.push(room);
+    doc.tracks[0].routing.sends = vec![Send {
+        bus: "Room".into(),
+        gain: 1.,
+        ..Default::default()
+    }];
+    let grown = |doc: &Session| {
+        let mut doc = doc.clone();
+        let room = &mut doc.tracks[1].inserts[0];
+        *room = room.at(LONG as u64);
+        doc
+    };
+    // Playback goes on until the output is silent, and a file does not.
+    let rings = doc.prepare(&path)?.tail();
+    assert!(rings > 2 * u64::from(RATE), "{rings}");
+    assert_eq!(rings, grown(&doc).prepare(&path)?.tail());
+    assert_eq!(length(&doc)?, dry);
+    // In the master it counts in both, for as long as it is by the end.
+    doc.tracks[1].routing.output = None;
+    let long = length(&doc)?;
+    assert!(long > dry + 2 * u64::from(RATE), "{long}");
+    assert_eq!(long, length(&grown(&doc))?);
     Ok(())
 }
 

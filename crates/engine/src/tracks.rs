@@ -210,10 +210,14 @@ impl Session {
         let place = |id: Option<u64>| now.iter().position(|n| id.is_some() && *n == id);
         known.then(|| ids(before).into_iter().map(place).collect())
     }
-    /// The tracks as they play, in the same order: without what is inactive,
+    /// The tracks as they play, in the same order, and behind them the outputs
+    /// that they reach: without what is inactive,
     /// and with the faders and mutes of VCA masters and folders applied. Hand
     /// these tracks to the live mixer.
     pub fn heard(&self) -> Result<Cow<'_, Self>> {
+        self.heard_tracks().map(Self::with_outputs)
+    }
+    fn heard_tracks(&self) -> Result<Cow<'_, Self>> {
         let shut = takes::shut(&self.tracks);
         let known = shut.iter().zip(&self.tracks);
         let mut known = known.map(|(&s, t)| s == t.routing.shut && t.props.is_silent());
@@ -310,6 +314,7 @@ impl Session {
     /// Everything a saved document has to keep about folders, groups and VCAs.
     pub(super) fn check_tracks(&self) -> Result<()> {
         self.grouping.validate()?;
+        self.check_outputs()?;
         let mut folders = BTreeSet::new();
         for t in &self.tracks {
             // Checked here, as inactive clips never reach the player.
@@ -400,8 +405,11 @@ impl Session {
         out.insert(i);
         out
     }
+    /// Names that a new track cannot have.
     pub(super) fn names(&self) -> BTreeSet<String> {
-        self.tracks.iter().map(|t| t.name.clone()).collect()
+        let outputs = self.outputs.iter().map(|o| o.name.clone());
+        let tracks = self.tracks.iter().map(|t| t.name.clone());
+        tracks.chain(outputs).collect()
     }
 
     pub fn set_active(&mut self, tracks: &BTreeSet<usize>, on: bool) -> Result<()> {

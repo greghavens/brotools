@@ -540,6 +540,29 @@ fn an_input_the_device_lacks_costs_no_other() -> Result<()> {
     Ok(())
 }
 #[test]
+fn an_input_and_an_output_that_are_missing_are_both_named() -> Result<()> {
+    let mut room = Room::new()?;
+    let doc = room.studio.doc.as_mut().unwrap();
+    doc.tracks[2].input = Some(Input {
+        first: 8,
+        stereo: false,
+    });
+    doc.outputs = vec![output_at("Phones", 2)];
+    room.press(2, arm::Press::Input);
+    room.step(10);
+    room.studio.tell_silent_outputs();
+    let status = std::mem::take(&mut room.studio.status);
+    for part in ["Keys is not heard", "Phones is not heard"] {
+        assert!(status.contains(part), "{status}");
+    }
+    // Said once.
+    room.step(5);
+    room.studio.open_out(RATE)?;
+    room.studio.tell_silent_outputs();
+    assert!(room.studio.status.is_empty());
+    Ok(())
+}
+#[test]
 fn a_lost_input_leaves_playback_alone() -> Result<()> {
     let mut room = Room::new()?;
     room.press(2, arm::Press::Record);
@@ -2611,3 +2634,40 @@ fn stop_on_a_control_surface_stops_and_ends_a_pause() -> Result<()> {
 #[cfg(test)]
 #[path = "thru_tests.rs"]
 mod thru_tests;
+
+/// An output of the session at this channel.
+fn output_at(name: &str, first: u16) -> brotools_engine::HardwareOutput {
+    let name = name.into();
+    brotools_engine::HardwareOutput {
+        name,
+        first,
+        stereo: true,
+    }
+}
+#[test]
+fn a_device_opens_again_only_for_channels_it_was_not_asked_for() -> Result<()> {
+    let mut room = Room::new()?;
+    let mut opened = |outputs: &[(&str, u16)]| -> Result<(usize, String)> {
+        let all = outputs.iter().map(|(name, first)| output_at(name, *first));
+        room.studio.doc.as_mut().unwrap().outputs = all.collect();
+        room.studio.status.clear();
+        room.studio.open_out(RATE)?;
+        room.studio.tell_silent_outputs();
+        Ok((room.opened()[0], room.studio.status.clone()))
+    };
+    assert_eq!(opened(&[])?, (1, String::new()));
+    assert_eq!(opened(&[])?, (1, String::new()));
+    // The simulated device has two channels.
+    let (count, told) = opened(&[("Cans", 2), ("Desk", 0)])?;
+    assert_eq!(count, 2);
+    assert!(told.contains("Cans is not heard") && told.contains("no output 3–4"));
+    assert!(!told.contains("Desk"));
+    // Asked for already, or fewer. Another name is still told, but only once.
+    let (count, told) = opened(&[("Phones", 2)])?;
+    assert_eq!(count, 2);
+    assert!(told.contains("Phones is not heard") && !told.contains("Cans"));
+    assert_eq!(opened(&[("Phones", 2)])?, (2, String::new()));
+    assert_eq!(opened(&[])?.0, 2);
+    assert_eq!(opened(&[("Cans", 4)])?.0, 3);
+    Ok(())
+}

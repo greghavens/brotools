@@ -11,6 +11,7 @@ mod level;
 mod motion;
 mod moves;
 mod notes;
+mod outside;
 mod pedals;
 mod room;
 mod space;
@@ -18,12 +19,14 @@ mod synth;
 mod tools;
 mod vintage;
 use super::{Frame, Result, routing::TILE};
+use catalog::PLAIN;
 pub use catalog::{CATALOG, Param, Role, Spec, for_identity, spec};
 pub(super) use feed::{Act, Cues, beats, cues};
 use feed::{Feed, NONE, Times};
 use moves::Lines;
 pub use moves::{BYPASS, Paths};
 pub(super) use notes::{ROOM, TOGETHER, Touch, perform};
+pub use outside::{Host, Hosted, Outside};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -84,10 +87,27 @@ pub struct Insert {
     /// Original settings, kept byte for byte in hexadecimal until understood.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_state: Option<String>,
+    /// Plays it in place of a plug-in of the catalog. A session with one cannot
+    /// be written yet, as it would come back without it.
+    #[serde(
+        skip_deserializing,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "outside::refuse"
+    )]
+    pub outside: Option<Hosted>,
 }
 impl Insert {
+    fn spec(&self) -> Option<&'static Spec> {
+        match self.outside {
+            Some(_) => Some(&outside::OUTSIDE),
+            None => spec(&self.plugin),
+        }
+    }
     /// Frames of delay this insert adds, known without building it.
     fn latency(&self, spec: &Spec, rate: u32) -> usize {
+        if let Some(outside) = &self.outside {
+            return outside.0.latency();
+        }
         (spec.late)(f64::from(rate), &self.values(spec))
     }
     fn values(&self, spec: &Spec) -> Vec<f32> {
@@ -97,8 +117,8 @@ impl Insert {
     /// controls alone.
     pub fn reaches(&self, other: &Self) -> bool {
         // Effects on notes have no controls.
-        let live = spec(&self.plugin).filter(|s| s.role != Role::Notes);
-        let Some(spec) = live else {
+        let live = self.spec().filter(|s| s.role != Role::Notes);
+        let Some(spec) = live.filter(|_| self.outside == other.outside) else {
             return self == other;
         };
         let mut fixed = spec.params.iter().filter(|p| p.structural);
@@ -121,7 +141,7 @@ impl Insert {
         }
     }
     pub fn role(&self) -> Option<Role> {
-        spec(&self.plugin).map(|s| s.role)
+        self.spec().map(|s| s.role)
     }
     /// Sounds the notes of its track, even while bypassed.
     pub(super) fn plays(&self) -> bool {
@@ -156,7 +176,8 @@ impl Insert {
                 Err(format!("unnamed insert on {track}").into())
             };
         }
-        let spec = spec(&self.plugin)
+        let spec = self
+            .spec()
             .ok_or_else(|| format!("unknown plug-in {} on {track}", self.plugin))?;
         if self.key.is_some() && !spec.keyed {
             return Err(format!("{} on {track} has no key input", spec.name).into());
@@ -340,7 +361,7 @@ impl Plan {
         let mut plan = Self::default();
         for insert in inserts {
             insert.validate(track)?;
-            let Some(spec) = spec(&insert.plugin) else {
+            let Some(spec) = insert.spec() else {
                 continue;
             };
             if spec.role == Role::Notes {
@@ -484,13 +505,19 @@ impl Rack {
         let mut controls = Vec::new();
         for insert in inserts {
             // Notes are changed before playback, so nothing here runs.
-            let heard = spec(&insert.plugin).filter(|s| s.role != Role::Notes);
+            let heard = insert.spec().filter(|s| s.role != Role::Notes);
             let Some(spec) = heard else {
                 controls.push(None);
                 continue;
             };
             let values = insert.values(spec);
-            let mut process = (spec.make)(f64::from(rate), &values);
+            let mut process = match &insert.outside {
+                Some(outside) => Box::new(outside::Far {
+                    own: outside.0.start(rate),
+                    late: outside.0.latency(),
+                }),
+                None => (spec.make)(f64::from(rate), &values),
+            };
             process.set(&values);
             let key = insert.key.as_ref().map(|_| {
                 *keys += 1;
