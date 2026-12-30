@@ -1,14 +1,46 @@
 //! The Preferences window, and the file that keeps what is chosen there for
 //! the next start. A page opens once one of its settings does something.
 use super::*;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, value::RawValue};
 use skin::*;
+use std::collections::BTreeMap;
 use std::path::Path;
 use zoom_toggle::{Choices, SIZE};
 
 const FILE: &str = "preferences.json";
 pub(super) const FOLLOWS: &str = "Insertion Follows Playback";
 
+/// An object with its values as they are written, which may be more than can be
+/// read here. Empty if it is nonsense.
+fn members(text: &str) -> BTreeMap<String, Box<RawValue>> {
+    serde_json::from_str(text).unwrap_or_default()
+}
+/// What can be read, so many objects deep. The rest is null.
+fn known(text: &str, deep: usize) -> Value {
+    if deep == 0 || !text.trim_start().starts_with('{') {
+        return serde_json::from_str(text).unwrap_or_default();
+    }
+    let all = members(text).into_iter();
+    all.map(|(name, own)| (name, known(own.get(), deep - 1)))
+        .collect()
+}
+/// The text with one value set, or those of a group. All others stay as they
+/// are written.
+fn put(text: &str, path: &[&str], value: &Value) -> Result<String> {
+    let Some((name, path)) = path.split_first() else {
+        return match value.as_object() {
+            Some(group) => {
+                let each = |text: String, (name, value): (&String, _)| put(&text, &[name], value);
+                group.iter().try_fold(text.to_owned(), each)
+            }
+            None => Ok(value.to_string()),
+        };
+    };
+    let mut all = members(text);
+    let new = put(all.get(*name).map_or("", |own| own.get()), path, value)?;
+    all.insert((*name).to_owned(), RawValue::from_string(new)?);
+    Ok(serde_json::to_string_pretty(&all)?)
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) enum Page {
     Operation,
@@ -38,7 +70,7 @@ impl Preferences {
         let Some(Ok(bytes)) = self.file.as_ref().map(std::fs::read) else {
             return;
         };
-        let saved: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        let saved = known(std::str::from_utf8(&bytes).unwrap_or_default(), 3);
         let follows = &saved["operation"]["insertion_follows_playback"];
         self.follows = follows.as_bool().unwrap_or(self.follows);
         *thru_off = !saved["midi"]["thru"].as_bool().unwrap_or(!*thru_off);
@@ -46,7 +78,6 @@ impl Preferences {
     }
     /// Writes one setting, or those named of a group. The others stay as another running Bro Tools may
     /// have saved them. Leaves a file alone that is there and cannot be read.
-    /// No setting may be a number that does not fit 64 bits.
     fn save(&self, page: &str, name: &str, value: Value) -> Result<()> {
         let file: &Path = self.file.as_deref().ok_or("no settings folder")?;
         std::fs::create_dir_all(file.parent().ok_or("no settings folder")?)?;
@@ -57,16 +88,8 @@ impl Preferences {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
             read => read.unwrap_or_default(),
         };
-        let mut all: Map<_, _> = serde_json::from_slice(&saved).unwrap_or_default();
-        let own = all.entry(page).or_insert_with(|| json!({}));
-        if !own.is_object() {
-            *own = json!({});
-        }
-        match (own.get_mut(name).and_then(Value::as_object_mut), value) {
-            (Some(own), Value::Object(new)) => own.extend(new),
-            (_, value) => own[name] = value,
-        }
-        surfaces::keep(file, &all.into())
+        let saved = std::str::from_utf8(&saved).unwrap_or_default();
+        surfaces::write(file, put(saved, &[page, name], &value)?.as_bytes())
     }
 }
 impl Studio {

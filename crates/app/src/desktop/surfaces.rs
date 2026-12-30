@@ -354,10 +354,13 @@ pub(super) fn settings(name: &str) -> Result<PathBuf> {
     Ok(recovery::root()?.with_file_name(name))
 }
 pub(super) fn keep(file: &Path, value: &Value) -> Result<()> {
+    write(file, &serde_json::to_vec_pretty(value)?)
+}
+pub(super) fn write(file: &Path, bytes: &[u8]) -> Result<()> {
     let folder = file.parent().ok_or("no settings folder")?;
     std::fs::create_dir_all(folder)?;
     let mut temp = tempfile::NamedTempFile::new_in(folder)?;
-    serde_json::to_writer_pretty(temp.as_file_mut(), value)?;
+    std::io::Write::write_all(&mut temp, bytes)?;
     temp.as_file().sync_all()?;
     temp.persist(file)?;
     Ok(())
