@@ -1711,3 +1711,64 @@ fn a_bus_that_live_inputs_play_changes_without_a_jump_after_the_end() -> Result<
     }
     Ok(())
 }
+/// Rounding must not take a side all the way over that stops right beside it.
+#[test]
+fn a_side_that_stops_beside_the_end_is_heard_as_before() -> Result<()> {
+    let end = 67_108_864;
+    let tiny = 1. - f32::EPSILON / 2.;
+    for (from, to) in [(-1., tiny), (1., -tiny), (-tiny, tiny)] {
+        let line = [(0, 0.1, Some(from), false), (end, 0.1, Some(to), false)];
+        let old = (pan(0., Some(0.)), places(&line));
+        let mut ride = PanRide::new(0, -0.5);
+        ride.note(end - 101, -0.2);
+        let new = write_pan(&old, &old, PanSide::Left, &ride, 100)?;
+        let mut lanes = crate::automation::Lanes::default();
+        let mut heard = [&new, &old].map(|p| lanes.pan(&p.1, 0.).unwrap());
+        heard.iter_mut().for_each(|l| l.seek(end - 200));
+        for frame in end - 200..end + 2 {
+            let [is, was] = heard.each_mut().map(|l| l.sample().unwrap()[1]);
+            assert!(near(is, was, 1e-5), "{from} {to} {frame} {is:?} {was:?}");
+            assert!(stands(&new, frame)[1].abs() < 1.);
+        }
+    }
+    Ok(())
+}
+/// As many short moves next to an end as could always be played.
+#[test]
+fn moves_beside_the_end_do_not_fill_up_the_mix() -> Result<()> {
+    let tiny = 1. - f32::EPSILON / 2.;
+    for (rest, side) in [(-1., -tiny), (1., tiny)] {
+        let point = |n: u64| PanPoint {
+            frame: n * 10,
+            left: if n.is_multiple_of(2) { rest } else { side },
+            right: None,
+            step: false,
+        };
+        let points = (0..=600_000).map(point).collect::<Vec<_>>();
+        crate::automation::Lanes::default().pan(&points, 0.)?;
+    }
+    Ok(())
+}
+/// One side stays at its end for long, and the other one is heard moving.
+#[test]
+fn a_side_at_rest_beside_the_end_does_not_hold_up_the_other() -> Result<()> {
+    let tiny = 1. - f32::EPSILON / 2.;
+    let end = 48_000;
+    let side = |from, to| [(0, from, Some(-1.), false), (end, to, Some(-tiny), false)];
+    for (from, to) in [(-1., 1.), (1., -1.), (-0.4, 0.7)] {
+        let both = places(&side(from, to));
+        let alone = [0, end].map(|frame| PanPoint {
+            frame,
+            left: if frame == 0 { from } else { to },
+            right: None,
+            step: false,
+        });
+        let mut lanes = crate::automation::Lanes::default();
+        let mut heard = [lanes.pan(&both, 0.)?, lanes.pan(&alone, 0.)?];
+        for frame in 0..end + 2 {
+            let [is, was] = heard.each_mut().map(|l| l.sample().unwrap()[0]);
+            assert!(near(is, was, 1e-5), "{from} {to} {frame} {is:?} {was:?}");
+        }
+    }
+    Ok(())
+}
