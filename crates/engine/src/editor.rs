@@ -18,6 +18,10 @@ struct Strip {
     places: [AtomicU64; 2],
     /// Loudest samples since the last look, ahead of the fader and behind it.
     peaks: [[AtomicU32; 2]; 2],
+    /// Tells what was set last from what was before, if anybody asks.
+    mark: AtomicU64,
+    /// The mark that is heard, and the frame and turn of the loop since when.
+    taken: [AtomicU64; 3],
 }
 /// Outside the finite coefficient domain. A zero fader still feeds pre sends.
 const MUTED: u64 = u64::MAX;
@@ -39,6 +43,8 @@ impl Mixer {
             level: Default::default(),
             places: Default::default(),
             peaks: Default::default(),
+            mark: Default::default(),
+            taken: Default::default(),
         };
         let m = Self(tracks.iter().zip(asleep).map(strip).collect());
         for (i, t) in tracks.iter().enumerate() {
@@ -71,6 +77,26 @@ impl Mixer {
         };
         strip.level.store(level, Relaxed);
         true
+    }
+    /// Set this with a strip to learn from `taken` when that is heard.
+    pub fn mark(&self, i: usize, mark: u64) {
+        if let Some(strip) = self.0.get(i) {
+            strip.mark.store(mark, Relaxed);
+        }
+    }
+    pub(super) fn marked(&self, i: usize) -> u64 {
+        self.0[i].mark.load(Relaxed)
+    }
+    /// The last mark that is heard, and the frame and the turn it began with.
+    /// See `Player::tell_taken`, which writes the three one by one.
+    pub fn taken(&self, i: usize) -> [u64; 3] {
+        let strip = self.0.get(i);
+        strip.map_or([0; 3], |s| s.taken.each_ref().map(|t| t.load(Relaxed)))
+    }
+    pub(super) fn take(&self, i: usize, taken: [u64; 3]) {
+        for (to, from) in self.0[i].taken.iter().zip(taken) {
+            to.store(from, Relaxed);
+        }
     }
     /// Called while the device plays. Peaks are magnitudes, and the bits of
     /// those sort like the numbers.
