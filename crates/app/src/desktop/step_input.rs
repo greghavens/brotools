@@ -251,9 +251,11 @@ impl StepInput {
         ui.checkbox(&mut self.keypad, "Enable Numeric Keypad Shortcuts");
         ui.separator();
         let steps = self.walk.as_ref().map(|w| &w.steps);
-        let holds = self.holds();
+        // A button lets go of what was held as a wait began, so it is for the
+        // steps before that.
+        let holds = self.holds() && self.parted.is_empty();
         let can = [
-            steps.is_some_and(Stepper::can_undo),
+            steps.is_some_and(Stepper::can_undo) || self.holds() && !holds,
             self.on && self.to.is_some(),
             steps.is_some_and(Stepper::can_redo),
         ];
@@ -397,7 +399,10 @@ impl Studio {
     fn step_heard(&mut self, message: &Message, wrong: bool) {
         let steps = &mut self.editing.steps;
         steps.cross(message.at);
-        let late = steps.cut.is_some_and(|cut| message.at < cut);
+        // Neither a key nor a trigger may change what came after it.
+        if steps.cut.is_some_and(|cut| message.at < cut) {
+            return;
+        }
         let bytes = message.bytes();
         let new = trigger(bytes);
         let (channel, status) = (bytes[0] & 15, bytes[0] >> 4);
@@ -405,7 +410,7 @@ impl Studio {
         if let (8 | 9, &[_, key, hard]) = (status, bytes)
             && (status == 8 || hard == 0)
         {
-            if !late && self.editing.steps.holds() {
+            if self.editing.steps.holds() {
                 self.step_said(false, |s| s.step_walk(|w, _| w.release(channel, key)));
             }
             return;
@@ -424,9 +429,7 @@ impl Studio {
             self.step_said(wrong, |s| s.step_press(PRESSES[n]));
             return;
         }
-        if let (9, &[_, key, hard]) = (status, bytes)
-            && !late
-        {
+        if let (9, &[_, key, hard]) = (status, bytes) {
             self.step_said(wrong, |s| s.step_key(channel, key, hard));
         }
     }
