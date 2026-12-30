@@ -562,6 +562,7 @@ fn automation_survives_saving(song: &Path, audio: &Path, raw: &[u8]) {
     let mut now = opened.session;
     now.bind_media(&project).unwrap();
     let (mut drawn, mut changed) = (0, 0);
+    let mut lowered = Vec::new();
     let homes = opened.homes.iter().map(|h| h.origin).collect::<Vec<_>>();
     let tracks = now.tracks.iter_mut();
     let tracks = tracks.filter(|t| t.origin.is_some_and(|o| homes.contains(&o)));
@@ -577,7 +578,10 @@ fn automation_survives_saving(song: &Path, audio: &Path, raw: &[u8]) {
                 point(at + 200_001, 0.7, false),
                 point(at + 300_000, 0., false),
             ];
-            t.gain = t.gain.min(1.);
+            if t.gain > 1. {
+                t.gain = 1.;
+                lowered.push(format!("{}: fader", t.name));
+            }
             drawn += 1;
         } else {
             let middle = points.len() / 2;
@@ -604,7 +608,10 @@ fn automation_survives_saving(song: &Path, audio: &Path, raw: &[u8]) {
     let apart = apart.collect::<Vec<_>>();
     println!("{} resting strips have two different volumes", apart.len());
     for line in &lost {
-        let name = line.strip_suffix(": volume automation");
+        // A level that was lowered for the drawing stays out along with it.
+        let level = line.strip_suffix(": fader");
+        let level = level.filter(|_| lowered.contains(line));
+        let name = level.or(line.strip_suffix(": volume automation"));
         assert!(name.is_some_and(|n| apart.contains(&n)), "{line}");
     }
     for name in apart {
