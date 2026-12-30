@@ -282,8 +282,14 @@ fn only_what_waits_longer_is_interrupted() -> Result<()> {
     let beside = run(true, 4)?;
     assert!(alone != beside);
     assert!(jump(&beside) < jump(&alone) * 1.2);
+    // In the end it waits as long as if it had never been otherwise.
+    let mut fresh = Live::new(&doc, &all)?;
+    fresh.hold(4, 60);
+    fresh.blocks(beside.len() / BLOCK);
     let end = beside.len() - 5 * BLOCK;
-    assert!((peak(&beside[end..]) / peak(&alone[end..]) - 1.).abs() < 0.05);
+    let pairs = beside[end..].iter().zip(&fresh.out[end..]);
+    let furthest = pairs.fold(0f32, |m, (a, b)| m.max((a[0] - b[0]).abs()));
+    assert!(furthest < peak(&fresh.out[end..]) * 0.01, "{furthest}");
     Ok(())
 }
 #[test]
