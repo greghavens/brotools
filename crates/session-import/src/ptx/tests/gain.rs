@@ -556,9 +556,53 @@ fn all_lines_together_have_a_limit() {
     let steps = (0..5_000).map(|n| (n * 1_000, if n % 2 == 0 { 36. } else { -100. }));
     let line = super::levels::raw(0, &steps.collect::<Vec<_>>());
     let one = [0, 1, 2].map(|n| (u64::from(n) * 100_000, PART, n));
-    let song = song(&[line.clone(), line, level(0, 3.)], [&one, &[]], &[0; 2]);
-    let lines = told(&song);
+    let lines = told(&song(
+        &[line.clone(), line, level(0, 3.)],
+        [&one, &[]],
+        &[0; 2],
+    ));
     assert!(lines[0].ends_with("not applied: c1"), "{lines:?}");
+    // Two clips take one line twice, as a session holds a clip for each.
+    let steps = (0..5_000).map(|n| (n * 1_000, if n % 2 == 0 { 36. } else { -100. }));
+    let line = super::levels::raw(0, &steps.collect::<Vec<_>>());
+    let two = [(0, PART, 0), (100_000, PART, 0)];
+    let lines = told(&song(&[line], [&two, &[]], &[0; 2]));
+    assert!(lines[0].ends_with("not applied: c0, c1"), "{lines:?}");
+}
+
+/// Entries that no clip names cost nothing, whatever they hold.
+#[test]
+fn only_entries_that_clips_name_are_read() {
+    let mut levels = vec![vec![0; 8]; 5_000];
+    // This one could be read.
+    levels[9] = level(0, 1.);
+    levels.push(level(0, 6.));
+    let one = [(0, PART, 5_000), (100_000, PART, 7)];
+    let mut song = song(&levels, [&one, &[]], &[0; 2]);
+    assert!((song.track("One").clips[0].gain - 1.995_262_3).abs() < 1e-6);
+    let doc = Document::decode(&song.raw).unwrap();
+    assert_eq!(doc.levels.keys().collect::<Vec<_>>(), [&5_000]);
+    assert!(told(&song)[0].ends_with("not applied: c1"));
+}
+
+/// Lines are compared by what they say, wherever they are in memory.
+#[test]
+fn clips_with_equal_lines_are_the_same() {
+    use super::super::gain::Texts;
+    let line = super::levels::raw(0, &[(0, 0.), (9_000, 6.)]);
+    let other = super::levels::raw(0, &[(0, 0.), (9_000, 5.5)]);
+    let one = [(0, PART, 0), (100_000, PART, 1)];
+    let mut song = song(&[line, other], [&one, &[]], &[0; 2]);
+    let clips = song.track("One").clips.clone();
+    let mut again = clips[0].clone();
+    again.props.line = again.props.line.to_vec().into();
+    let mut changed = clips[0].clone();
+    changed.props.line = clips[1].props.line.clone();
+    assert_eq!(changed.props.line.len(), again.props.line.len());
+    let plain = piece("Mono.wav", 0, 0, 9);
+    let mut texts = Texts::default();
+    let of = [&clips[0], &again, &changed, &plain].map(|c| texts.of(c));
+    assert!(of[0] == of[1] && of[0] != of[2] && of[3].starts_with("0 "));
 }
 
 /// The first thing that clips with a gain of their own have to do.
@@ -963,7 +1007,7 @@ fn both_sides_of_a_stereo_clip_are_named_once() {
     all[5] = list(0x1015, &[track("Wide", &[0, 1]), track("Own", &[2])]);
     let song = Song::new(&all);
     let lines = told(&song);
-    let want = "applied: Air, Bell.R, Hat.L, Kick.L, Low, Mid.L, Mid.R, Pad.L, Pad.R, Tom.L, Tom.R, Top and 2 more";
+    let want = "applied: Air.L, Bell.R, Hat.L, Kick.L, Low, Mid.L, Mid.R, Pad.L, Pad.R, Tom.L, Tom.R, Top and 2 more";
     assert_eq!(lines.len(), 2);
     assert!(lines[0].ends_with(want), "{lines:?}");
 }
