@@ -1,7 +1,7 @@
 //! Freezing, committing and bouncing tracks through the public session API.
 use brotools_engine::{
     Bounce, Cancelled, Commit, CommitSource, Depth, Duplicate, FadeShape, Format, GainPoint, Group,
-    History, MediaPool, NewFile, Pan, Reserved, Result, Send, Session, Take, Track, Watch,
+    History, MediaPool, Moves, NewFile, Pan, Reserved, Result, Send, Session, Take, Track, Watch,
     midi::{Event, MidiTrack},
     plugins::{Insert, spec},
 };
@@ -246,6 +246,35 @@ fn a_frozen_track_keeps_the_inserts_behind_the_chosen_one() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn plug_ins_that_move_freeze_with_their_moves() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 1), ("B", 2)])?;
+    let ridden = |plugin: &str, id: &str, points: &[(u64, f32)]| {
+        let mut insert = Insert::new(plugin);
+        insert.moves.insert(id.into(), line(points));
+        insert
+    };
+    let chain = vec![
+        ridden("trim", "gain", &[(0, 0.4), (30_000, 0.7), (47_000, 0.6)]),
+        ridden("verb", "decay", &[(0, 0.1), (40_000, 0.6)]),
+        ridden("trim", "bypass", &[(0, 1.), (20_000, 0.)]),
+    ];
+    for t in &mut b.doc.tracks {
+        t.inserts.clone_from(&chain);
+        t.inserts[2].params.insert("gain".into(), -9.);
+    }
+    let live = b.doc.clone();
+    b.stays_the_same(&[(0, None), (1, Some(0))], 5.)?;
+    // Frozen audio keeps its moves, whatever becomes of the automation.
+    assert!(
+        b.doc
+            .clear_automation(&[0, 1].into(), 10_000..60_000, Moves::All)?
+    );
+    assert_eq!(b.doc.tracks[0].inserts, live.tracks[0].inserts);
+    assert_eq!(b.doc.tracks[1].inserts[0], live.tracks[1].inserts[0]);
+    assert_ne!(b.doc.tracks[1].inserts[1], live.tracks[1].inserts[1]);
+    Ok(())
+}
 #[test]
 fn instruments_freeze_with_their_notes_and_tempo() -> Result<()> {
     for plugin in [None, Some("layers")] {
