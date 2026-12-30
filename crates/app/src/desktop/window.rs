@@ -59,26 +59,48 @@ pub(super) fn show(
 }
 /// Space counts once while it is held down, in every window and dialog, also
 /// for a button that has the focus, which egui presses with every repeat. A
-/// field gets its blanks as text and keeps them all. Enter does the same on a
-/// button, and goes on repeating everywhere else: Step Input walks with it.
+/// field gets its blanks as text and keeps them all. Enter goes on repeating,
+/// as Step Input walks with it, until a button has the focus or Tab moves it.
+/// From then on it has to go down again.
 pub(super) fn space_once(ctx: &egui::Context) {
+    use egui::{Event, Key};
     let drop = |ctx: &egui::Context| {
+        let id = egui::Id::new("enter is spent").with(ctx.viewport_id());
+        let mut spent = ctx.data(|d| d.get_temp(id)).unwrap_or(false);
         let focused = ctx.memory(|m| m.focused());
         let button = focused.is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_none());
-        let again = |e: &egui::Event| {
-            matches!(
-                e,
-                egui::Event::Key {
+        ctx.input_mut(|i| {
+            if i.events.iter().any(|e| goes_down(e, Key::Enter)) {
+                spent = false;
+            }
+            // The next button gets the focus later in this pass or in the next.
+            let tab = |e: &Event| {
+                matches!(
+                    e,
+                    Event::Key {
+                        key: Key::Tab,
+                        pressed: true,
+                        ..
+                    }
+                )
+            };
+            spent |= button || i.events.iter().any(tab);
+            i.events.retain(|e| match e {
+                Event::Key {
                     key,
                     pressed: true,
                     repeat: true,
                     ..
-                } if *key == egui::Key::Space || button && *key == egui::Key::Enter
-            )
-        };
-        ctx.input_mut(|i| i.events.retain(|e| !again(e)));
+                } => *key != Key::Space && !(spent && *key == Key::Enter),
+                _ => true,
+            });
+        });
+        ctx.data_mut(|d| d.insert_temp(id, spent));
     };
     ctx.on_begin_pass("space once", std::sync::Arc::new(drop));
+}
+fn goes_down(event: &egui::Event, wanted: egui::Key) -> bool {
+    matches!(event, egui::Event::Key { key, pressed: true, repeat: false, .. } if *key == wanted)
 }
 /// Space as it goes down, or as it repeats, which egui itself tells.
 #[cfg(test)]
