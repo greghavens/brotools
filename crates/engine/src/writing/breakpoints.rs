@@ -163,10 +163,9 @@ fn edited(line: &[Held], still: f32, place: &Place, new: &dyn Fn(f32) -> f32) ->
             };
             let before = own.start > 0 && slopes(own.start - 1, own.start);
             let behind = slopes(own.end - 1, own.end);
-            for frame in [before.then_some(from), behind.then_some(to)] {
-                if let Some(frame) = frame {
-                    put(&mut out, still, frame);
-                }
+            let ends = [before.then_some(from), behind.then_some(to)];
+            for frame in ends.into_iter().flatten() {
+                put(&mut out, still, frame);
             }
             let own = within(&out);
             for n in own.clone() {
