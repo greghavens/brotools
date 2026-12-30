@@ -2506,15 +2506,17 @@ impl Studio {
             value => value,
         };
         let gridded = self.mode == tools::Mode::Grid;
-        // Holding Shift lets go of the grid but leaves it in view.
-        let held = gridded && !ui.input(|i| i.modifiers.shift);
-        let grid = if held {
-            chosen
-        } else {
-            brotools_engine::midi::Grid::Slip
-        };
         let sample_rate = doc.sample_rate;
-        let snap = |sample| self.score.snap(sample, sample_rate, grid);
+        // Holding Shift lets go of the grid but leaves it in view.
+        let snap_with = |sample, keys: egui::Modifiers| {
+            let grid = match gridded && !keys.shift {
+                true => chosen,
+                false => brotools_engine::midi::Grid::Slip,
+            };
+            self.score.snap(sample, sample_rate, grid)
+        };
+        let now = ui.input(|i| i.modifiers);
+        let snap = |sample| snap_with(sample, now);
         let pointer_frame = |at| snap(frame(at));
         let mut action = None;
         // The toolkit ends a drag on Escape as if the button had been let go.
@@ -2850,7 +2852,7 @@ impl Studio {
             drawn: preview.as_ref().unwrap_or(doc),
             tool: self.tool,
             records: self.tape.live.is_some(),
-            snap: &snap,
+            snap: &snap_with,
             riding: &self.riding,
             cursor: self.cursor,
             left,
