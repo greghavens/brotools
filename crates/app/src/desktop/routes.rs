@@ -1,4 +1,5 @@
-//! Staged stereo routing edits commit as a single undo step.
+//! I/O Setup: outputs on one page, buses on the other. Everything that is done
+//! there commits as a single undo step.
 use super::*;
 use brotools_engine::{Pan, PanDepth, Send as BusSend, Track};
 
@@ -13,24 +14,28 @@ fn wide(depth: PanDepth) -> Pan {
 
 pub(super) struct Editor {
     draft: Session,
+    /// The outputs as they are typed. They reach the draft when their page is left.
+    pub outputs: paths::Outputs,
+    pub page: Page,
     name: String,
-    error: String,
+    pub error: String,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Page {
+    Output,
+    Bus,
 }
 
 impl Studio {
-    pub(super) fn open_routes(&mut self) {
+    pub(super) fn open_routes(&mut self, page: Page) {
         if let Some(doc) = &self.doc {
-            self.routes = Some(Editor {
-                draft: doc.clone(),
-                name: String::new(),
-                error: String::new(),
-            });
+            self.routes = Some(Editor::new(doc.clone(), page));
         }
     }
     pub(super) fn routes_changed(&self) -> bool {
         self.routes
             .as_ref()
-            .is_some_and(|r| Some(&r.draft) != self.doc.as_ref())
+            .is_some_and(|r| Some(&r.draft) != self.doc.as_ref() || r.outputs.changed(&r.draft))
     }
     pub(super) fn routing_window(&mut self, ctx: &egui::Context) {
         let Some(mut editor) = self.routes.take() else {
@@ -38,30 +43,58 @@ impl Studio {
         };
         let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut apply = false;
-        egui::Modal::new("mix-routing".into()).show(ctx,|ui|{
-            ui.set_width((ctx.content_rect().width()-110.).clamp(650.,960.));
+        let main = self.io.output_pick.unwrap_or(audio_io::Pick::MAIN);
+        let wide = self.io.width(false);
+        egui::Modal::new("mix-routing".into()).show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 110.).clamp(650., 960.));
             ui.horizontal(|ui| {
-                ui.heading("Stereo routing");
+                ui.heading("I/O Setup");
                 ui.separator();
-                let field=ui.add(egui::TextEdit::singleline(&mut editor.name).hint_text("New bus name"));
-                if ui.button("+ Auxiliary").clicked() || (field.lost_focus() && ui.input(|i|i.key_pressed(egui::Key::Enter))) {
+                let mut page = editor.page;
+                ui.selectable_value(&mut page, Page::Output, "Output");
+                ui.selectable_value(&mut page, Page::Bus, "Bus");
+                if page != editor.page {
+                    editor.turn_to(page);
+                }
+                ui.separator();
+                if editor.page == Page::Output {
+                    editor
+                        .outputs
+                        .buttons(ui, &editor.draft, main, wide.unwrap_or(0));
+                    return;
+                }
+                let field =
+                    ui.add(egui::TextEdit::singleline(&mut editor.name).hint_text("New bus name"));
+                if ui.button("+ Auxiliary").clicked()
+                    || (field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                {
                     editor.add_aux();
                 }
             });
-            ui.label("Pre bypasses gain, pan and automation. Mute silences all sends. Apply stops playback.");
+            ui.label(match editor.page {
+                Page::Output => {
+                    "Click the grid to choose the channels of an output. Apply stops playback."
+                }
+                Page::Bus => "Pre bypasses gain, pan and automation. Apply stops playback.",
+            });
             ui.separator();
-            egui::ScrollArea::vertical().max_height((ctx.content_rect().height()-240.).max(150.)).show(ui, |ui|editor.strips(ui));
+            egui::ScrollArea::vertical()
+                .max_height((ctx.content_rect().height() - 240.).max(150.))
+                .show(ui, |ui| match editor.page {
+                    Page::Output => editor.outputs.grid(ui, &editor.draft, main, wide),
+                    Page::Bus => editor.strips(ui),
+                });
             ui.separator();
-            ui.horizontal(|ui|{
-                apply=ui.button("Apply routing").clicked();
-                cancel|=ui.button("Cancel").clicked();
-                ui.colored_label(C::LIGHT_RED,&editor.error);
+            ui.horizontal(|ui| {
+                apply = ui.button("Apply").clicked();
+                cancel |= ui.button("Cancel").clicked();
+                ui.colored_label(C::LIGHT_RED, &editor.error);
             });
         });
         if cancel {
             return;
         }
-        if apply {
+        if apply && editor.settle() {
             if self.doc.as_ref() == Some(&editor.draft) {
                 return;
             }
@@ -71,7 +104,7 @@ impl Studio {
             match self.refresh(editor.draft.clone(), self.path.clone(), self.pool.clone()) {
                 Ok(()) => {
                     self.history.record(before);
-                    self.status = "Routing applied · stereo master".into();
+                    self.status = "I/O Setup applied".into();
                     return;
                 }
                 Err(e) => editor.error = e.to_string(),
@@ -82,6 +115,31 @@ impl Studio {
 }
 
 impl Editor {
+    fn new(draft: Session, page: Page) -> Self {
+        Self {
+            outputs: paths::Outputs::of(&draft),
+            draft,
+            page,
+            name: String::new(),
+            error: String::new(),
+        }
+    }
+    /// Has the draft take the outputs, or says why it cannot.
+    fn settle(&mut self) -> bool {
+        self.error.clear();
+        match self.outputs.settle(&mut self.draft) {
+            Ok(()) => true,
+            Err(e) => {
+                self.error = e.to_string();
+                false
+            }
+        }
+    }
+    fn turn_to(&mut self, page: Page) {
+        if self.settle() {
+            self.page = page;
+        }
+    }
     fn add_aux(&mut self) {
         let name = self.name.trim();
         if name.is_empty()
@@ -108,22 +166,13 @@ impl Editor {
         }
     }
     fn strips(&mut self, ui: &mut egui::Ui) {
-        let names: Vec<_> = self
-            .draft
-            .tracks
-            .iter()
-            .filter(|t| t.routing.auxiliary)
-            .map(|t| t.name.clone())
-            .collect();
+        let paths = paths::Names::of(&self.draft);
         let (mut remove, mut turned) = (None, None);
         let depth = self.draft.pan_depth;
         for (i, t) in self.draft.tracks.iter_mut().enumerate() {
             ui.push_id(i, |ui| {
-                let possible = || {
-                    names
-                        .iter()
-                        .filter(|name| !t.routing.auxiliary || **name != t.name)
-                };
+                let own = t.routing.auxiliary.then(|| t.name.clone());
+                let possible = || paths.all().filter(|name| own.as_ref() != Some(*name));
                 ui.horizontal(|ui| {
                     ui.colored_label(
                         if t.routing.auxiliary { ACCENT } else { DIM },
@@ -289,11 +338,7 @@ fn sends_move_their_group_here_too() {
     let mut group = Group::new(1, "G");
     group.attributes = Some([Attribute::SendLevel(0)].into());
     draft.put_group(group, &[0, 1].into(), None, true).unwrap();
-    let mut editor = Editor {
-        draft,
-        name: String::new(),
-        error: String::new(),
-    };
+    let mut editor = Editor::new(draft, Page::Bus);
     let mut send = editor.draft.tracks[0].routing.sends[0].clone();
     send.gain = 0.5;
     editor.turn((0, 0), send);
