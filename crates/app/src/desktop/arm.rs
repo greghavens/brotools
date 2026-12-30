@@ -378,6 +378,7 @@ pub(super) fn source(
     ask
 }
 
+const LATE: &str = "only tracks that were TrackPunch-enabled before Play can be punched";
 impl Studio {
     pub(super) fn stopped(&self) -> bool {
         self.tape.live.is_none() && (self.playback.is_none() || self.paused)
@@ -397,13 +398,20 @@ impl Studio {
             self.status = format!("Error · {}", live::BUSY);
             return;
         }
-        let before = self.arm.on.clone();
+        let before = self.arm.clone();
         if let Err(e) = self.arm.press(doc, i, &picked, how, stopped) {
             self.status = format!("Error · {e}");
         }
         if self.tape.mode == live::Mode::Track {
-            let new = &self.arm.on - &before;
+            let new = &self.arm.on - &before.on;
             self.arm.punch.extend(new);
+            // Play was pressed, although the pass has yet to begin.
+            let late = &self.arm.punchable() - &before.punchable();
+            if self.waiting() && !late.is_empty() {
+                self.arm.on.retain(|n| !late.contains(n));
+                self.arm.punch.retain(|n| !late.contains(n));
+                self.status = format!("Error · {LATE}");
+            }
         }
     }
     /// Record Enable during a TrackPunch pass, which records these lanes.
@@ -417,9 +425,7 @@ impl Studio {
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let one = how == Press::Record(Reach::One);
         if one && arm::able(doc, i) && !lanes.contains(&i) {
-            return Err(
-                "only tracks that were TrackPunch-enabled before Play can be punched".into(),
-            );
+            return Err(LATE.into());
         }
         let before = self.arm.clone();
         self.arm.press(doc, i, picked, how, true)?;
