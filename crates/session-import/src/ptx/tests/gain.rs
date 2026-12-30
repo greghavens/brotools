@@ -1907,9 +1907,10 @@ fn with_book(names: &[String], test: impl FnOnce(&mut super::super::clips::Book)
     all[2] = list(0x262a, &rows.collect::<Vec<_>>());
     let doc = Document::decode(&document(&all, 0xc5)).unwrap();
     let held = BTreeSet::new();
+    let taken = super::super::clips::Taken::of(&doc.clips);
     test(&mut super::super::clips::Book::new(
         &doc,
-        &held,
+        (&held, &taken),
         vec![],
         0,
         1_000_000,
@@ -1942,6 +1943,17 @@ fn only_a_refused_track_frees_numbers() {
         // Names from an added one keep clear of its own.
         assert_eq!(get(book, 1, 1), ["x-02-01"]);
     });
+    // Only names in the form of new ones are in the way of them.
+    let names = [
+        "x", "x-1", "x-002", "x-+3", "x-03", "x-04", "x-04", "x-05.L", "x-06", "x-99", "x-100",
+        "x.R", "x-01.R", "x-02.L", "y-01", "-01",
+    ];
+    with_book(&names.map(String::from), |book| {
+        let names = (0..100).map(|_| book.name(0).unwrap()).collect::<Vec<_>>();
+        assert_eq!(names[..4], ["x-01", "x-02", "x-05", "x-07"]);
+        assert_eq!(names[94..96], ["x-98", "x-101"]);
+        assert_eq!(book.name(11).unwrap(), "x-02.R");
+    });
 }
 /// Names that are taken are gone through once, however many tracks are refused.
 #[test]
@@ -1958,4 +1970,187 @@ fn many_refused_tracks_go_beside_many_names() {
         // Going through them each time takes 100 million steps.
         assert!(clock.elapsed().as_secs() < 5, "{:?}", clock.elapsed());
     });
+}
+/// Refused tracks leave nothing behind in the lookup, however many gains they try.
+#[test]
+fn refused_gains_are_forgotten() {
+    use super::super::gain::Entries;
+    let one = [(0, PART, 0), (100_000, PART, NONE)];
+    for levels in [&[level(0, 3.)][..], &[]] {
+        let mut all = all(levels, [&one, &[]], &[0; 2]);
+        if levels.is_empty() {
+            all.retain(|b| b != &list(0x2637, &[]));
+        }
+        let doc = Document::decode(&Song::new(&all).raw).unwrap();
+        let mut entries = Entries::of(&doc);
+        let came = entries.same.len();
+        assert_eq!(came, levels.len());
+        let try_out = |entries: &mut Entries, from, gain| {
+            let found = entries.find((0, from), Some(NONE), &(gain, [].into()));
+            assert_eq!(found.is_some(), !levels.is_empty());
+        };
+        for n in 0..1_000 {
+            let had = entries.added();
+            // One goes behind another that sounds the same.
+            let gain = 0.1 + n as f32 / 10_000.;
+            try_out(&mut entries, 500, gain);
+            try_out(&mut entries, 0, gain);
+            assert_eq!(entries.added(), had + 2 * levels.len());
+            entries.rewind(had);
+            assert_eq!(entries.same.len(), came);
+        }
+        // What was there before is found as ever.
+        if let Some(gain) = doc.sounds(0).filter(|_| came > 0) {
+            assert_eq!(entries.find((0, 0), None, &gain), Some(0));
+        }
+    }
+}
+/// The clip that each new one is named after is what a plain search finds.
+#[test]
+fn new_clips_come_from_what_a_plain_search_finds() {
+    use super::super::document::Position;
+    let mut seed = 7_u64;
+    let mut random = |below: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) % below
+    };
+    for round in 0..40 {
+        // Few different places, so that many show as much.
+        let steps = [4, 12, 60][round % 3];
+        let mut part = || {
+            let (a, b) = (random(steps), random(steps));
+            (100 * a.min(b), 100 * (a.max(b) + 1))
+        };
+        let old = (0..30).map(|_| part()).collect::<Vec<_>>();
+        let new = (0..30).map(|_| part()).collect::<BTreeSet<_>>();
+        let place = |n: usize| (n as u64 * 37 % 64) * 10_000;
+        let one = old.iter().enumerate();
+        let one = one.map(|(n, &(a, b))| (place(n), (a as u32, (b - a) as u32), NONE));
+        let one = one.collect::<Vec<_>>();
+        let mut song = song(&[], [&one, &[]], &[0; 2]);
+        let like = song.track("One").clips[0].clone();
+        let mut want = Vec::new();
+        for (n, &(a, b)) in new.iter().enumerate() {
+            let at = place(30 + n);
+            let mut clip = like.clone();
+            (clip.start, clip.offset, clip.frames) = (at, a, b - a);
+            song.track("One").clips.push(clip);
+            let best = (0..old.len()).max_by_key(|&n| {
+                let shared = old[n].1.min(b).saturating_sub(old[n].0.max(a));
+                let away = std::cmp::Reverse((place(n).abs_diff(at), n));
+                (old[n] == (a, b), shared, away)
+            });
+            let best = best.filter(|&n| old[n].1.min(b) > old[n].0.max(a));
+            want.push((at, best));
+        }
+        let doc = Document::decode(&song.kept()).unwrap();
+        for (at, best) in want {
+            // Without one it is made after any clip of the recording.
+            let Some(best) = best else { continue };
+            let events = &doc.playlists[0].events;
+            let found = events
+                .iter()
+                .find(|e| matches!(e.at, Position::Samples(s) if s == at));
+            let clip = &doc.clips[found.unwrap().index];
+            let from = clip.name.split('-').next().unwrap();
+            assert_eq!(from, format!("c{best}"), "round {round} at {at}");
+        }
+    }
+}
+/// Many clips that show all of a new one, and many that show a bit of it.
+#[test]
+fn many_different_parts_are_cut_quickly() {
+    const MANY: u32 = 20_000;
+    type Part = fn(u32) -> (u32, u32);
+    let cases: [(Part, Part); 2] = [
+        (|n| (0, 30_000 + n), |n| (0, 5_000 + n)),
+        (|n| (20_000 + n, 1), |n| (n / 2, 60_000 + n % 2)),
+    ];
+    for (old, new) in cases {
+        let one = (0..MANY).map(|n| (u64::from(n) * 100_000, old(n), NONE));
+        let one = one.collect::<Vec<_>>();
+        let mut song = song(&[level(0, 3.)], [&one, &[]], &[0; 2]);
+        for (n, clip) in song.track("One").clips.iter_mut().enumerate() {
+            let (offset, frames) = new(n as u32);
+            (clip.offset, clip.frames) = (offset.into(), frames.into());
+            clip.gain = 0.5;
+        }
+        let clock = std::time::Instant::now();
+        let (saved, lost) = song.save();
+        println!("{:?}", clock.elapsed());
+        // Comparing all of them takes 400 million steps.
+        assert!(clock.elapsed().as_secs() < 20, "{:?}", clock.elapsed());
+        assert_eq!(lost, Vec::<String>::new());
+        assert_eq!(named(&saved, 0), vec![1; MANY as usize]);
+    }
+}
+/// Every attempt of a save that lacks room gives the same names, whatever the
+/// refused tracks tried.
+#[test]
+fn refused_tracks_go_beside_many_names_without_room() {
+    const NAMES: usize = 5_000;
+    const REFUSED: usize = 200;
+    let mut all = all(&[], [&[], &[]], &[0; 2]);
+    let names = std::iter::once("Take".into()).chain((2..=NAMES).map(|n| format!("Take-{n:02}")));
+    let rows = names.map(|n: String| row(&n, PART, NONE, &[0; 2]));
+    all[2] = list(0x262a, &rows.collect::<Vec<_>>());
+    let events = [At(0, 0, PLAIN)];
+    let lists = vec![playlist(0x1052, 0x1050, "", &events); REFUSED + 2];
+    all[4] = list(0x1054, &lists);
+    let title = |n| match n {
+        REFUSED => "Long".into(),
+        n if n > REFUSED => "Good".into(),
+        n => format!("T{n}"),
+    };
+    let tracks = (0..REFUSED + 2).map(|n| track(&title(n), &[n as u16]));
+    all[5] = list(0x1015, &tracks.collect::<Vec<_>>());
+    let mut song = Song::new(&all);
+    for n in 0..REFUSED + 2 {
+        let clips = &mut song.track(&title(n)).clips;
+        let cuts = if n == REFUSED { 400 } else { 2 };
+        for cut in 1..=cuts {
+            let mut clip = clips[0].clone();
+            clip.start += cut * 100_000;
+            clip.frames -= cut + 1_000 * u64::from(n > REFUSED);
+            clips.push(clip);
+        }
+        if n < REFUSED {
+            clips.last_mut().unwrap().gain = 0.;
+        }
+    }
+    let folder = song.file("");
+    let project = song.original.project();
+    let earlier = super::super::Earlier {
+        most: song.raw.len() + 20_000,
+        ..super::super::Before::Nothing.into()
+    };
+    let clock = std::time::Instant::now();
+    let out = super::super::save(&song.raw, &folder, false, project, &song.now, earlier).unwrap();
+    println!("{:?}", clock.elapsed());
+    let lost = out.missing.iter().map(|l| l.as_str().to_string());
+    let mut want = (0..=REFUSED)
+        .map(|n| format!("{}: clips", title(n)))
+        .collect::<Vec<_>>();
+    let mut lost = lost.collect::<Vec<_>>();
+    (want.sort(), lost.sort());
+    assert_eq!(lost, want);
+    let doc = Document::decode(&out.bytes).unwrap();
+    let new = doc.clips[NAMES..].iter().map(|c| c.name.as_str());
+    let last = format!("Take-{}", NAMES + 1);
+    assert_eq!(new.collect::<Vec<_>>(), ["Take-01", last.as_str()]);
+}
+/// The clips of new recordings are in the way of new names as well.
+#[test]
+fn names_of_new_recordings_are_taken() {
+    let mut all = all(&[], [&[], &[]], &[0; 2]);
+    let names = ["x", "x-02", "x-04", "x-01", "x-03", "x-05", "x-07"];
+    let rows = names.iter().map(|n| row(n, PART, NONE, &[0; 2]));
+    all[2] = list(0x262a, &rows.collect::<Vec<_>>());
+    let doc = Document::decode(&document(&all, 0xc5)).unwrap();
+    let held = BTreeSet::new();
+    let taken = super::super::clips::Taken::of(&doc.clips[..3]);
+    let names = (&held, &taken);
+    let mut book = super::super::clips::Book::new(&doc, names, vec![], 0, 1_000_000);
+    let names = [(); 3].map(|()| book.name(0).unwrap());
+    assert_eq!(names, ["x-06", "x-08", "x-09"]);
 }
