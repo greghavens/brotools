@@ -188,49 +188,31 @@ fn toward(from: u64, to: u64, strength: u8) -> u64 {
     }
 }
 
-/// Where the pedal of each channel goes down, and up again.
-struct Pedals([Vec<(u64, u64)>; 16]);
-impl Pedals {
-    /// Also the tick at which each note stops sounding.
-    fn new(sheet: &Sheet) -> (Self, Vec<u64>) {
-        let end = sheet.end.tick;
-        let mut stops = sheet.notes.iter().map(|n| n.stop).collect::<Vec<_>>();
-        let mut spans: [Vec<_>; 16] = Default::default();
-        let mut down = [None; 16];
-        let mut held: [Vec<usize>; 16] = Default::default();
-        for (e, n) in &sheet.events {
-            let channel = usize::from(e.status & 15);
-            match (e.status >> 4, n) {
-                (8 | 9, Some(n)) if !e.on() && down[channel].is_some() => held[channel].push(*n),
-                (0xb, _) if e.data[0] == PEDAL => match (e.data[1] >= 64, down[channel]) {
-                    (true, None) => down[channel] = Some(e.tick),
-                    (false, Some(from)) => {
-                        spans[channel].push((from, e.tick));
-                        down[channel] = None;
-                        for n in held[channel].drain(..) {
-                            stops[n] = e.tick;
-                        }
+/// The tick at which each note stops sounding, with the pedal.
+fn silences(sheet: &Sheet) -> Vec<u64> {
+    let mut stops = sheet.notes.iter().map(|n| n.stop).collect::<Vec<_>>();
+    let mut down = [false; 16];
+    let mut held: [Vec<usize>; 16] = Default::default();
+    for (e, n) in &sheet.events {
+        let channel = usize::from(e.status & 15);
+        match (e.status >> 4, n) {
+            (8 | 9, Some(n)) if !e.on() && down[channel] => held[channel].push(*n),
+            (0xb, _) if e.data[0] == PEDAL => {
+                down[channel] = e.data[1] >= 64;
+                if !down[channel] {
+                    for n in held[channel].drain(..) {
+                        stops[n] = e.tick;
                     }
-                    _ => {}
-                },
-                _ => {}
+                }
             }
+            _ => {}
         }
-        for channel in 0..16 {
-            spans[channel].extend(down[channel].map(|from| (from, end)));
-            for &n in &held[channel] {
-                stops[n] = end;
-            }
-        }
-        (Self(spans), stops)
     }
-    /// How long a note sounds at least that is let go here. At the tick of a
-    /// pedal it can end ahead of it.
-    fn rings(&self, channel: u8, stop: u64) -> u64 {
-        let spans = &self.0[usize::from(channel)];
-        let next = spans.partition_point(|s| s.1 <= stop);
-        spans.get(next).filter(|s| s.0 < stop).map_or(stop, |s| s.1)
+    let last = sheet.events.last().map_or(0, |e| e.0.tick);
+    for n in held.into_iter().flatten() {
+        stops[n] = sheet.end.tick.max(last);
     }
+    stops
 }
 
 impl Session {
@@ -254,8 +236,12 @@ impl Session {
         let ruler = Ruler::new(self, &to.lines);
         let mut dice = Dice(seed);
         let score = Score::compile(self)?;
-        let heard = |(start, stop): (u64, u64)| -> Result<bool> {
-            Ok(score.frame_at_tick(start)? < score.frame_at_tick(stop)?)
+        // Whether each note of a track is heard.
+        let heard = |sheet: &Sheet| -> Result<Vec<bool>> {
+            let all = sheet.notes.iter().zip(silences(sheet));
+            let all =
+                all.map(|(n, stop)| Ok(score.frame_at_tick(n.start)? < score.frame_at_tick(stop)?));
+            all.collect()
         };
         let mut stay = 0;
         let now = self.perform_on(notes, |_, _, sheet, all| {
@@ -268,7 +254,7 @@ impl Session {
             };
             let old = sheet.notes.iter().map(|n| (n.start, n.stop));
             let old = old.collect::<Vec<_>>();
-            let (pedals, rang) = Pedals::new(sheet);
+            let before = heard(sheet)?;
             // Notes whose ends can give way to others.
             let mut free = BTreeSet::new();
             let mut held = BTreeSet::new();
@@ -324,51 +310,59 @@ impl Session {
                 let mut next: Option<((u8, u8), u64, usize)> = None;
                 let mut stops = vec![];
                 let mut back = BTreeSet::new();
-                // One of the two keeps its place.
-                let moved = |sheet: &Sheet, n: usize, other: usize| {
-                    let is = |n: &usize| {
-                        let note = &sheet.notes[*n];
-                        (note.start, note.stop) != old[*n]
-                    };
-                    [n, other].into_iter().find(is)
+                let moved = |sheet: &Sheet, n: usize| {
+                    let note = &sheet.notes[n];
+                    (note.start, note.stop) != old[n]
                 };
                 for &n in order.iter().rev() {
                     let note = &sheet.notes[n];
                     let behind = next.filter(|x| x.0 == note.key && x.1 < note.stop);
                     match behind {
                         Some((_, stop, other)) if free.contains(&n) => stops.push((n, stop, other)),
-                        // This end stays.
-                        Some((_, _, other)) => back.extend(moved(sheet, n, other)),
+                        // One of the two keeps its place for this end to stay.
+                        Some((_, _, other)) => {
+                            back.extend([n, other].into_iter().find(|&n| moved(sheet, n)));
+                        }
                         None => next = Some((note.key, note.stop, n)),
                     }
                 }
                 if back.is_empty() {
-                    // Whose end is another one now, and whose it is.
-                    let short = stops.iter().map(|&(n, stop, other)| (n, (stop, other)));
-                    let short = short.collect::<BTreeMap<_, _>>();
-                    for &n in all {
-                        let note = &sheet.notes[n];
-                        let (stop, other) = *short.get(&n).unwrap_or(&(note.stop, n));
-                        let rings = pedals.rings(note.key.0, stop);
-                        if (note.start, stop) != old[n]
-                            && !heard((note.start, rings))?
-                            && heard((old[n].0, rang[n]))?
-                        {
-                            back.extend(moved(sheet, n, other));
-                        }
+                    // Ends that meet at a tick can change places there, so only
+                    // the finished track tells what is heard.
+                    let mut made = sheet.clone();
+                    let mut other = BTreeMap::new();
+                    for (n, stop, whose) in stops {
+                        made.notes[n].stop = stop;
+                        other.insert(n, whose);
                     }
-                }
-                if back.is_empty() {
-                    for (n, stop, _) in stops {
-                        let note = &mut sheet.notes[n];
-                        note.stop = stop;
-                        // Nothing is left of its move.
-                        if (note.start, stop) == old[n] {
-                            held.insert(n);
+                    let stops = made.notes.iter().map(|n| n.stop).collect::<Vec<_>>();
+                    made.renew(all);
+                    let after = heard(&made)?;
+                    for n in (0..after.len()).filter(|&n| before[n] && !after[n]) {
+                        // Its own move, that of the one which cuts it short,
+                        // those that end with it, or all of its key.
+                        let own = [Some(n), other.get(&n).copied()].into_iter().flatten();
+                        if let Some(own) = own.into_iter().find(|&n| moved(sheet, n)) {
+                            back.insert(own);
+                            continue;
                         }
+                        let key = sheet.notes[n].key;
+                        let same = |o: &usize| sheet.notes[*o].key == key && moved(sheet, *o);
+                        let beside = all.iter().copied().filter(same);
+                        let (tied, rest) = beside.partition::<Vec<_>, _>(|&o| stops[o] == stops[n]);
+                        back.extend(if tied.is_empty() { rest } else { tied });
                     }
-                    stay += held.len();
-                    return Ok(());
+                    if back.is_empty() {
+                        for (n, (note, stop)) in sheet.notes.iter_mut().zip(stops).enumerate() {
+                            // Nothing is left of its move.
+                            if note.stop != stop && (note.start, stop) == old[n] {
+                                held.insert(n);
+                            }
+                            note.stop = stop;
+                        }
+                        stay += held.len();
+                        return Ok(());
+                    }
                 }
                 held.extend(&back);
                 for n in back {

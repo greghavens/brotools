@@ -402,3 +402,106 @@ fn a_note_that_the_pedal_holds_is_still_heard() {
         assert!(sounds(&doc), "{up:?}");
     }
 }
+#[test]
+fn a_start_does_not_go_where_its_own_end_is_heard() {
+    // A line and the tick behind it are one frame.
+    let mut doc = session(48_000, &[], &[(5_000, 8_192, 60)]);
+    doc.tracks[1].midi.as_mut().unwrap().ppq = 32_761;
+    let all = doc.notes_in(&BTreeSet::from([1]), 0..u64::MAX).unwrap();
+    let to = Quantize {
+        keep: false,
+        ..to(16)
+    };
+    doc.quantize_notes(&all, &to, 1).unwrap();
+    assert_eq!(played(&doc), [(5_000, 8_192, 60)]);
+}
+/// Notes of different velocities among pedals, so fine that several ticks are
+/// one frame.
+fn fine(notes: &[(u64, u64, u8)], pedal: &[(u64, u8)]) -> Session {
+    let mut doc = session(48_000, &[], &[]);
+    let midi = doc.tracks[1].midi.as_mut().unwrap();
+    midi.ppq = 32_760;
+    let mut tempo = event(0, 0xff, &[1, 0x86, 0xa0]);
+    tempo.meta = Some(0x51);
+    let mut all = vec![(0, tempo)];
+    all.extend(pedal.iter().map(|&(at, v)| (1, event(at, 0xb0, &[64, v]))));
+    for (n, &(start, stop, key)) in notes.iter().enumerate() {
+        all.push((3, event(start, 0x90, &[key, n as u8 + 1])));
+        all.push((2, event(stop, 0x80, &[key, 0])));
+    }
+    all.sort_by_key(|(rank, e)| (e.tick, *rank));
+    let events = Arc::make_mut(&mut midi.events);
+    let mut end = events.pop().unwrap();
+    end.tick = 40_000;
+    *events = all.into_iter().map(|a| a.1).chain([end]).collect();
+    doc
+}
+/// The velocities of the notes that are heard.
+fn sounding(doc: &Session) -> BTreeSet<u8> {
+    let score = Score::compile(doc).unwrap();
+    let all = score.notes[1].iter().filter(|n| n.start < n.stop);
+    all.map(|n| n.velocity).collect()
+}
+#[test]
+fn ends_that_meet_at_a_pedal_are_both_held() {
+    // The second one is heard as its end comes behind the pedal.
+    let notes = [(8_187, 8_189, 60), (8_189, 8_192, 60)];
+    let mut doc = fine(&notes, &[(8_192, 127), (9_000, 0)]);
+    assert_eq!(sounding(&doc), BTreeSet::from([2]));
+    let all = doc.notes_in(&BTreeSet::from([1]), 0..u64::MAX).unwrap();
+    let first = all.first().copied().into_iter().collect();
+    doc.quantize_notes(&first, &to(16), 1).unwrap();
+    // The moved end goes behind the pedal as well.
+    assert_eq!(sounding(&doc), BTreeSet::from([1, 2]));
+    assert_eq!(played(&doc), [(8_189, 8_192, 60), (8_190, 8_192, 60)]);
+}
+#[test]
+fn whatever_was_heard_is_heard_after_it() {
+    let seeds: u64 = std::env::var("QUANTIZE_SEEDS").map_or(3_000, |n| n.parse().unwrap());
+    let (mut moved, mut short) = (0, 0);
+    for seed in 0..seeds {
+        let mut dice = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5bd1;
+        let mut roll = |n: u64| {
+            dice ^= dice << 13;
+            dice ^= dice >> 7;
+            dice ^= dice << 17;
+            dice % n
+        };
+        // Close to two lines. The first end of a key is that of its first note.
+        let mut near = || [8_190, 16_380][roll(2) as usize] - 12 + roll(24);
+        let mut notes = Vec::new();
+        for key in [60, 61] {
+            let (mut on, mut off) = (vec![], vec![]);
+            for _ in 0..4 {
+                let start = near();
+                on.push(start);
+                off.push(start + 1 + near() % 9);
+            }
+            on.sort();
+            off.sort();
+            notes.extend(on.into_iter().zip(off).map(|(a, b)| (a, b, key)));
+        }
+        let mut pedal = (0..4).map(|n| (near(), 127 * (n % 2))).collect::<Vec<_>>();
+        pedal.sort();
+        let mut doc = fine(&notes, &pedal);
+        let before = doc.clone();
+        let all = doc.notes_in(&BTreeSet::from([1]), 0..u64::MAX).unwrap();
+        let some = all
+            .into_iter()
+            .filter(|_| roll(3) > 0)
+            .collect::<BTreeSet<_>>();
+        if some.is_empty() {
+            continue;
+        }
+        let mut to = to(16);
+        (to.starts, to.keep) = (roll(4) > 0, roll(2) == 0);
+        to.ends = !to.starts || roll(2) == 0;
+        (to.strength, to.random) = (roll(101) as u8, roll(3) as u8);
+        doc.quantize_notes(&some, &to, seed).unwrap();
+        let (old, new) = (sounding(&before), sounding(&doc));
+        assert!(old.is_subset(&new), "{seed}: {old:?} {new:?}");
+        moved += u64::from(played(&doc) != played(&before));
+        short += u64::from(old.len() < notes.len());
+    }
+    assert!(moved > seeds / 2 && short > seeds / 2, "{moved} {short}");
+}
