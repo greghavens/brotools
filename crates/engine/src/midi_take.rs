@@ -3,7 +3,7 @@
 use super::*;
 use midi::{Event, Score};
 use performance::Notes;
-use phrases::{Held, Part, Sheet, first_tick, kind};
+use phrases::{Held, Part, Sheet, first_tick, kind, sounds};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
@@ -494,7 +494,8 @@ impl Writer<'_> {
             *tick += u64::from(self.cleared.contains(&(*tick, kind.0 & 15)));
         }
         self.make_room(sheet, &room, ticks.end, &first);
-        let bounds = bounds(&new, notes.len(), &self.edges);
+        let mut bounds = bounds(&new, notes.len());
+        stay_between(sheet, &notes, &mut bounds);
         settle(self.score, sheet, &mut notes, &bounds)?;
         for ((e, n), _) in &mut new {
             if let Some(n) = *n {
@@ -506,31 +507,17 @@ impl Writer<'_> {
             }
         }
         let (mut new, ahead) = ends_first(new, &self.cleared, &self.edges);
-        let early = ahead.iter().map(|&i| &new[i].0).filter(|x| x.0.on());
-        let early = early.filter_map(|x| x.1).collect::<BTreeSet<_>>();
         if self.how == Overdub::Merge(Merge::UntilNext) {
             new = again(sheet, new, &ahead);
         }
         let own = sheet.notes.len();
         let keys = notes.iter().map(|n| n.key).collect();
-        let begins = notes.iter().map(|n| (n.start, n.key.0)).collect::<Vec<_>>();
-        let ids = |all: Vec<usize>| all.into_iter().map(|i| own + i).collect::<BTreeSet<_>>();
+        let added = (own..own + notes.len()).collect();
         self.own.extend(own..own + notes.len());
         sheet.add(notes, new);
-        // One that comes behind a controller of its tick has to stay there, and
-        // so has one from ahead of an edge where the channel has any.
-        let edges = early.iter().map(|&i| begins[i].0).collect::<BTreeSet<_>>();
-        let steered = edges.into_iter().flat_map(|tick| {
-            let all = sheet.at(tick).filter(|x| steers(x));
-            all.map(move |x| (tick, x.0.status & 15))
-        });
-        let steered = steered.collect::<BTreeSet<_>>();
-        let stays = |i: &usize| {
-            let at = begins[*i];
-            bounds[*i].0 == Some(at.0) || early.contains(i) && steered.contains(&at)
-        };
-        let (stay, free) = (0..begins.len()).partition::<Vec<_>, _>(stays);
-        sheet.order(&ids(free), true, &ids(stay));
+        // They get no end that would make them silent, nor pass a controller.
+        sheet.order(&added, true, true);
+        self.let_sound(sheet, own)?;
         sheet.read_ends(&keys);
         self.end(sheet, was, &there, ticks.end);
         Ok(())
@@ -552,6 +539,31 @@ impl Writer<'_> {
         note.stop = tick.max(self.least(note.start)?);
         note.off = off;
         new.push((note.end(), Some(n)));
+        Ok(())
+    }
+    /// A note of the track can stay behind a new one of its key and tick. Its
+    /// end, which is the first, has to let the new one be heard.
+    fn let_sound(&self, sheet: &mut Sheet, own: usize) -> Result<()> {
+        let mut last = BTreeMap::new();
+        let mut short = BTreeMap::new();
+        for (e, n) in sheet.events.iter().filter(|x| x.0.on()) {
+            let Some(n) = *n else { continue };
+            let note = &sheet.notes[n];
+            if n >= own {
+                last.insert(note.key, e.tick);
+            } else if last.get(&note.key) == Some(&e.tick) {
+                let least = self.least(e.tick)?;
+                if note.stop < least {
+                    short.insert(n, least);
+                }
+            }
+        }
+        for (n, stop) in &short {
+            sheet.notes[*n].shorten(*stop);
+        }
+        let short = short.into_keys().collect();
+        sheet.renew(&short);
+        sheet.order(&short, false, false);
         Ok(())
     }
     /// Wheels and pedals as they are at the beginning.
@@ -704,8 +716,8 @@ fn revoice(
 /// The tick of the last controller ahead of a note, and of the next one.
 type Bounds = (Option<u64>, u64);
 /// The ticks between which each note can begin without passing a controller of
-/// the take, or the edge of a part that it was played ahead of.
-fn bounds(new: &[Timed], count: usize, edges: &BTreeMap<u64, i64>) -> Vec<Bounds> {
+/// the take.
+fn bounds(new: &[Timed], count: usize) -> Vec<Bounds> {
     let mut all = vec![(None, u64::MAX); count];
     let mut last = None;
     for ((e, n), _) in new {
@@ -716,17 +728,29 @@ fn bounds(new: &[Timed], count: usize, edges: &BTreeMap<u64, i64>) -> Vec<Bounds
         }
     }
     let mut next = u64::MAX;
-    for ((e, n), when) in new.iter().rev() {
+    for ((e, n), _) in new.iter().rev() {
         match n {
-            Some(n) if e.on() => {
-                let edge = edges.range(e.tick..).find(|x| when < x.1);
-                all[*n].1 = edge.map_or(next, |x| next.min(*x.0));
-            }
+            Some(n) if e.on() => all[*n].1 = next,
             Some(_) => {}
             None => next = e.tick,
         }
     }
     all
+}
+/// Nor can it pass a controller of the track.
+fn stay_between(sheet: &Sheet, notes: &[Held], bounds: &mut [Bounds]) {
+    let all = sheet.events.iter().filter(|x| sounds(&x.0));
+    let all = all.map(|(e, _)| (e.status & 15, e.tick));
+    let all = all.collect::<BTreeSet<_>>();
+    for (note, (last, next)) in notes.iter().zip(bounds) {
+        let (channel, start) = (note.key.0, note.start);
+        let ahead = all.range((channel, 0)..=(channel, start)).next_back();
+        *last = ahead.map(|x| x.1).max(*last);
+        let behind = all.range((channel, start)..=(channel, u64::MAX)).next();
+        if let Some((_, tick)) = behind {
+            *next = (*next).min(start.max(tick.saturating_sub(1)));
+        }
+    }
 }
 /// Behind all that a track has at a tick.
 const LAST: usize = u32::MAX as usize;
