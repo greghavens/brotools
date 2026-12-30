@@ -1108,17 +1108,19 @@ fn a_track_never_gets_the_note_of_one_that_looks_the_same() -> Result<()> {
     let other = second(&mut keys, vec![]);
     let doc = keys.room.studio.doc.as_mut().unwrap();
     doc.tracks[other].name = doc.tracks[keys.synth].name.clone();
+    doc.tracks[other].props.listen = Listen::default();
     doc.mark_tracks();
     keys.room.studio.ears.stale();
-    keys.room.press(other, arm::Press::Record);
     keys.room.step(FADED);
+    // Only the first of them is armed by now, and holds it.
     keys.play([0x90, 60, 100]);
     keys.room.step(FADED);
-    // Both are armed, and only their marks tell that they changed places.
+    keys.room.press(other, arm::Press::Record);
+    keys.room.step(FADED);
+    assert!(keys.sounds());
+    // Nothing but their marks tells that they changed places.
     let doc = keys.room.studio.doc.as_mut().unwrap();
     doc.tracks.swap(keys.synth, other);
-    let listen = doc.tracks[keys.synth].props.listen.clone();
-    assert!(listen.port.is_some());
     keys.room.studio.ears.stale();
     assert!(keys.silent());
     Ok(())
