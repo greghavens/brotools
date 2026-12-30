@@ -25,11 +25,14 @@ pub(super) struct Sends {
     spent: bool,
     /// Where the pan stood when the button went down.
     origin: Option<Pan>,
-    /// How the two sides of each send go together, by its mark.
-    links: BTreeMap<u64, Link>,
+    /// How the two sides of each send go together.
+    links: BTreeMap<Whose, Link>,
     #[cfg(test)]
     pub area: Option<Rect>,
 }
+/// The marks of a track and of its send. A copy of a track has sends with the
+/// same marks.
+type Whose = (u64, u64);
 #[derive(Clone, Copy)]
 struct View {
     id: u64,
@@ -102,7 +105,10 @@ impl Sends {
             };
             let (was, now) = (&old.tracks[view.track], &new.tracks[to]);
             view.track = to;
-            if view.slot >= was.routing.sends.len() {
+            let (had, has) = (was.routing.sends.len(), now.routing.sends.len());
+            if view.slot >= had {
+                // The free slot, which shows a send that was added there.
+                view.slot = had.min(has);
                 return true;
             }
             let what = u8::try_from(view.slot).ok().map(What::Send);
@@ -143,6 +149,8 @@ struct Look<'a> {
     link: Link,
     origin: Option<Pan>,
     target: bool,
+    /// Armed tracks are being recorded.
+    taking: bool,
 }
 impl Look<'_> {
     /// Also notes the controls that a button is down on.
@@ -205,9 +213,11 @@ impl Look<'_> {
                 wish = Some(Wish::Do(ask));
             }
         });
-        if let Some(ask) = tracks::automated(ui, at(7., 46., 96., 17.), self.track) {
-            wish = Some(Wish::Do(ask));
-        }
+        ui.add_enabled_ui(!self.taking, |ui| {
+            if let Some(ask) = tracks::automated(ui, at(7., 46., 96., 17.), self.track) {
+                wish = Some(Wish::Do(ask));
+            }
+        });
         let safe = Key::new("Automation Safe", "Automation Safe is not available yet");
         plate(ui, at(107., 46., 32., 17.), safe.enabled(false), "Safe");
         let Some(now) = now else {
@@ -423,7 +433,8 @@ impl Studio {
         // The slot after the last send takes a new one.
         view.slot = view.slot.min(doc.tracks[view.track].routing.sends.len());
         let track = self.riding.shown(doc, view.track, self.cursor);
-        let mark = track.routing.sends.get(view.slot).and_then(|s| s.mark.id());
+        let sent = track.routing.sends.get(view.slot);
+        let mark = track.props.mark.id().zip(sent.and_then(|s| s.mark.id()));
         let whose = (mark, mark.is_none().then_some((view.track, view.slot)));
         let link = mark.and_then(|m| self.sends.links.get(&m)).copied();
         let look = Look {
@@ -434,6 +445,7 @@ impl Studio {
             link: link.unwrap_or_default(),
             origin: self.sends.origin,
             target: self.sends.target == Some(view.id),
+            taking: self.tape.live.is_some(),
         };
         let own = track.routing.sends.get(view.slot).map(groups::resting);
         let origin = own.and_then(|s| s.pan);
@@ -447,11 +459,12 @@ impl Studio {
         let spent = self.sends.spent;
         let (mut wish, mut touched) = (None, Vec::new());
         let (mut down, mut escapes, mut alt) = (false, false, false);
+        let mut released = false;
         let mut area = Rect::NOTHING;
         let (stays, key) = window::show(ctx, &shell, |ui| {
             down = !tools::let_go(ui.ctx());
             escapes = tools::gives_up(ui.ctx());
-            alt = ui.input(|i| i.modifiers.alt);
+            (alt, released) = ui.input(|i| (i.modifiers.alt, i.pointer.any_released()));
             if spent {
                 ui.ctx().stop_dragging();
             }
@@ -468,7 +481,8 @@ impl Studio {
         if down && self.sends.origin.is_none() {
             self.sends.origin = origin;
         }
-        if escapes && down {
+        if escapes && (down || released) {
+            // Escape came first, also when the button is up again by now.
             self.give_up_send();
             self.sends.spent = true;
         } else if free && !(spent && down) {
@@ -496,7 +510,7 @@ impl Studio {
         }
         (stays && down && free, key)
     }
-    fn grant_send(&mut self, view: View, mark: Option<u64>, wish: Wish) {
+    fn grant_send(&mut self, view: View, mark: Option<Whose>, wish: Wish) {
         let (track, slot) = match wish {
             Wish::Do(ask) => return self.answer(view.track, ask),
             Wish::Target => {
@@ -510,7 +524,11 @@ impl Studio {
                 }
                 return;
             }
-            Wish::Track(track) => (track, view.slot),
+            Wish::Track(track) => {
+                let there = self.doc.as_ref().and_then(|d| d.tracks.get(track));
+                let sends = there.map_or(0, |t| t.routing.sends.len());
+                (track, view.slot.min(sends))
+            }
             Wish::Slot(slot) => (view.track, slot),
         };
         // One window for each send.
