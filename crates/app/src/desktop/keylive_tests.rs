@@ -362,3 +362,92 @@ fn what_a_take_replaces_is_not_heard_under_it() -> Result<()> {
     room.wrote(&[(60, 2000..4000), (64, 18_000..20_000)]);
     Ok(())
 }
+#[test]
+fn merge_counts_from_where_it_was_pressed() -> Result<()> {
+    for on in [true, false] {
+        let mut room = Room::new()?;
+        room.0.record()?;
+        room.step(4);
+        room.note(60, 2000..4000);
+        room.note(62, 20_000..22_000);
+        room.step(100);
+        room.stop()?;
+        room.0.studio.cursor = 0;
+        room.0.studio.inputs.take.merge = on;
+        room.0.record()?;
+        room.step(40);
+        // One is held across the change.
+        room.note(70, 6000..15_000);
+        room.0.studio.inputs.take.merge = !on;
+        room.0.studio.follow_merge();
+        room.step(70);
+        room.stop()?;
+        room.wrote(&match on {
+            true => [(60, 2000..4000), (70, 6000..15_000)],
+            false => [(70, 6000..15_000), (62, 20_000..22_000)],
+        });
+        // It is one step all the same.
+        assert_eq!(room.0.studio.history.done(), 2);
+    }
+    Ok(())
+}
+#[test]
+fn a_key_held_into_loop_record_counts_as_played() -> Result<()> {
+    let mut room = Room::new()?;
+    count(&mut room.0);
+    let second = u64::from(RATE);
+    room.0.studio.tape.mode = Mode::Loop;
+    room.0.studio.span = Some(tools::Span::over(1..=1, &(0..second)));
+    room.0.record()?;
+    room.step(4);
+    room.note(60, BAR - 5000..BAR + 24_000);
+    room.step((BAR + second * 2 + 9000) as usize / 256);
+    room.stop()?;
+    room.wrote(&[(60, 0..24_000)]);
+    Ok(())
+}
+#[test]
+fn an_output_lost_before_anything_was_heard_is_told() -> Result<()> {
+    let mut room = Room::new()?;
+    let before = room.0.studio.doc.clone();
+    room.0.record()?;
+    let clock = room.0.studio.playback.as_ref().unwrap().clock().unwrap();
+    clock.lose(Instant::now());
+    room.0.studio.ears.unplug_output();
+    room.0.wait();
+    let status = &room.0.studio.status;
+    assert_eq!(status, "Error · the playback device failed");
+    assert!(room.0.studio.doc == before);
+    assert_eq!(room.0.studio.history.done(), 0);
+    Ok(())
+}
+#[test]
+fn a_take_that_cannot_start_keeps_nothing_that_is_played() -> Result<()> {
+    for audio in [false, true] {
+        let mut room = Room::new()?;
+        if audio {
+            room.0.arm(&[1]);
+        }
+        let ports = room.0.studio.ears.ports.as_mut().unwrap();
+        ports.output = Box::new(|_| Err("no output there".into()));
+        room.0.studio.record().unwrap_err();
+        assert!(room.0.studio.tape.live.is_none());
+        room.note(60, 1000..2000);
+        assert_eq!(room.0.studio.inputs.take.kept(), 0);
+    }
+    Ok(())
+}
+#[test]
+fn a_very_short_loop_is_refused_before_it_starts() -> Result<()> {
+    let mut room = Room::new()?;
+    for (long, fits) in [(1, false), (4799, false), (4800, true)] {
+        room.0.studio.span = Some(tools::Span::over(1..=1, &(0..long)));
+        room.0.studio.cycle.recall(Some(0..long));
+        let told = room.0.record();
+        assert_eq!(told.is_ok(), fits, "{long}");
+        assert_eq!(room.0.studio.tape.live.is_some(), fits);
+    }
+    room.step(100);
+    room.stop()?;
+    Ok(())
+}
