@@ -3760,10 +3760,10 @@ fn waits(desk: &mut Desk, mode: Mode) -> Result<()> {
 fn a_take_begins_with_the_first_note() -> Result<()> {
     let mut desk = Desk::new()?;
     desk.arm(&[1]);
+    desk.studio.cursor = 9000;
     waits(&mut desk, Mode::default())?;
     // Pre-roll would keep whoever has begun to play waiting.
     (desk.studio.rolls.amounts, desk.studio.rolls.on) = ([4000, 0], [true; 2]);
-    desk.studio.cursor = 9000;
     desk.step(20);
     assert!(desk.studio.waiting() && desk.studio.tape.live.is_none());
     assert_eq!(desk.studio.transport_status, wait::TOLD);
@@ -4389,6 +4389,65 @@ fn a_wait_and_its_take_end_with_the_keys_of_any_window() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_wait_ends_when_the_place_to_record_changes() -> Result<()> {
+    type Change = fn(&mut Studio) -> Result<()>;
+    let changes: [(&str, bool, Change); 5] = [
+        ("nothing", true, |_| Ok(())),
+        ("a click track", false, |s| {
+            let doc = s.doc.clone().unwrap();
+            let mut next = doc.clone();
+            next.tracks.push(Track::auxiliary("Click".into()));
+            s.refresh(next, s.path.clone(), s.pool.clone())
+        }),
+        ("another range", false, |s| {
+            s.span = Some(tools::Span::over(1..=1, &(9000..12_000)));
+            Ok(())
+        }),
+        ("no range", false, |s| {
+            s.span = None;
+            Ok(())
+        }),
+        ("the cursor", false, |s| {
+            s.cursor += 1;
+            Ok(())
+        }),
+    ];
+    for ranged in [true, false] {
+        for (name, stays, change) in &changes {
+            let mut desk = Desk::new()?;
+            desk.arm(&[1]);
+            desk.studio.cursor = 9000;
+            desk.studio.span = ranged.then(|| tools::Span::over(1..=1, &(9000..30_000)));
+            waits(&mut desk, Mode::default())?;
+            let before = desk.studio.place();
+            change(&mut desk.studio)?;
+            // The cursor counts only without a range, and the other way round.
+            let same = before == desk.studio.place();
+            assert!(same || !stays, "{name}");
+            let begun = desk
+                .studio
+                .follow_wait(&desk.ctx, &[played(&[0x90, 60, 80])]);
+            assert_eq!(begun, same, "{name} {ranged}");
+            assert_eq!(desk.studio.tape.live.is_some(), same, "{name} {ranged}");
+            assert_eq!(desk.studio.status.contains("has changed"), !same);
+            assert!(!desk.studio.waiting() && !desk.studio.tape.ready);
+            if ranged && ["a click track", "another range", "no range"].contains(name) {
+                assert!(!same, "{name}");
+            }
+            if !same {
+                continue;
+            }
+            desk.step(200);
+            desk.studio.run(Action::Stop)?;
+            desk.land();
+            let clip = &desk.clips(1)[0];
+            assert_eq!(clip.start, 9000);
+            assert_eq!(clip.frames == 21_000, ranged, "{name}");
+        }
+    }
+    Ok(())
+}
+#[test]
 fn every_dialog_of_the_system_is_noted() -> Result<()> {
     let mut folders = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
     let mut seen = 0;
@@ -4955,5 +5014,36 @@ fn a_take_ends_behind_a_dialog() -> Result<()> {
             assert_eq!(w.0.clips(1).len(), usize::from(kept), "{name} {dialog}");
         }
     }
+    Ok(())
+}
+#[test]
+fn the_buttons_of_the_wait_are_refused_behind_a_dialog() -> Result<()> {
+    let transport = egui::ViewportId(egui::Id::new("Transport"));
+    let mut w = Windows::new()?;
+    w.0.studio.floats.parts.midi = true;
+    w.0.arm(&[1]);
+    let on = |w: &Windows| (w.0.studio.tape.wait.on, w.0.studio.count.on);
+    for name in [wait::NAME, count::TOLD] {
+        waits(&mut w.0, Mode::Normal)?;
+        for dialog in ["spot", "count"] {
+            w.dialog(Some(dialog));
+            w.0.studio.status.clear();
+            w.click(transport, name);
+            assert!(w.0.studio.waiting(), "{name} {dialog}");
+            assert_eq!(on(&w), (true, false), "{name} {dialog}");
+            assert!(w.0.studio.status.contains("close the dialog"));
+        }
+        w.dialog(None);
+        w.click(transport, name);
+        assert!(!w.0.studio.waiting());
+        assert_eq!(on(&w), (false, name == count::TOLD));
+    }
+    // Nor does it take the place of Count Off there.
+    w.dialog(Some("spot"));
+    w.click(transport, wait::NAME);
+    assert_eq!(on(&w), (false, true));
+    // That one alone can still be turned off.
+    w.click(transport, count::TOLD);
+    assert_eq!(on(&w), (false, false));
     Ok(())
 }
