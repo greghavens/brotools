@@ -498,7 +498,7 @@ fn the_window_menu_opens_beside_its_button() {
     };
     let place = find(&shown, "Selection Display").expect("the menu is open");
     rig.click(place);
-    assert!(rig.ed.selection);
+    assert!(rig.ed.bar.shows(Part::Selection));
     let place = find(&shown, "Track List").unwrap();
     rig.click(place);
     assert!(!rig.ed.list);
@@ -1824,4 +1824,42 @@ fn escape_in_the_window_belongs_to_what_the_mouse_holds() {
     assert_eq!(rig.ed.hand.turn, turn);
     rig.frame(vec![escape()]);
     assert!(rig.ed.hand.chosen.is_empty());
+}
+
+#[test]
+fn a_group_of_the_toolbar_moves_and_the_next_window_has_it_too() {
+    let mut rig = Rig::new(&[note(60, 0, 960)]);
+    rig.click(rig.at(480, 60));
+    let chosen = rig.ed.hand.chosen.clone();
+    assert_eq!(chosen.len(), 1);
+    let order = |ed: &Editor| {
+        let places = ed.bar.places(9000., 40., |_| (10., 0.));
+        places.list.iter().map(|p| p.0).collect::<Vec<_>>()
+    };
+    // The solo button is in the first group, and the grid lies in the second row.
+    let solo = pos2(52., 19.);
+    rig.drag(solo, pos2(130., 19.));
+    assert_eq!(order(&rig.ed), [0, 1, 2, 3, 4, 5]);
+    rig.mods = Modifiers::COMMAND;
+    // Escape gives the move up, and leaves alone what is chosen.
+    rig.frame(vec![Event::PointerMoved(solo)]);
+    rig.button(solo, true);
+    rig.frame(vec![Event::PointerMoved(pos2(300., 19.))]);
+    rig.key(Key::Escape, Modifiers::COMMAND);
+    rig.button(pos2(300., 19.), false);
+    rig.frame(vec![]);
+    assert_eq!(order(&rig.ed), [0, 1, 2, 3, 4, 5]);
+    assert_eq!(rig.ed.hand.chosen, chosen);
+    rig.mods = Modifiers::COMMAND;
+    rig.drag(solo, pos2(150., 19.));
+    rig.mods = Modifiers::NONE;
+    assert_eq!(order(&rig.ed), [1, 0, 2, 3, 4, 5]);
+    assert!(!rig.studio.solo.any());
+    assert_eq!(rig.ed.hand.chosen, chosen);
+    // Its own window and the next one, but none that is open already.
+    rig.studio.open_midi_editor(0);
+    assert_eq!(order(&rig.studio.editors.open[0]), [1, 0, 2, 3, 4, 5]);
+    // In its new place the button works.
+    rig.click(solo + vec2(46., 0.));
+    assert!(rig.studio.solo.any());
 }
