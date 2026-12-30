@@ -155,3 +155,66 @@ fn clips_of_a_side_that_are_not_written_are_still_named() {
         }
     }
 }
+
+/// One side is written and makes the sides level, while the other is refused. What
+/// counts as saved has whole links only, and nothing is open once the refused clip
+/// is gone.
+#[test]
+fn a_refused_side_leaves_no_half_of_a_link() {
+    for (opened, moved, refused) in [(900, LEFT, RIGHT), (900, RIGHT, LEFT)] {
+        let mut song = wide(opened);
+        let other = song.track(refused).clips[0].start;
+        song.track(moved).clips[0].start = other;
+        let gone = clip("Gone.wav", 0x20_0000, 0, 9_000);
+        song.track(refused).clips.push(gone);
+        let (first, lost) = song.save();
+        assert!(lost.contains(&format!("{refused}: clips")), "{lost:?}");
+        assert!(!lost.contains(&format!("{moved}: clips")), "{lost:?}");
+        assert_eq!(stored(&song, &first).1, [true; 2]);
+        let known = song.reopened();
+        assert_eq!(linked(&known), [false; 2]);
+        song.replace();
+        song.track(refused).clips.pop();
+        assert!(song.now == known);
+        let (again, lost) = song.save();
+        assert!(again == first && lost.is_empty(), "{lost:?}");
+    }
+    // Sides that open linked are refused together.
+    let mut song = wide(100);
+    song.track(LEFT).clips[0].start = 700;
+    let gone = clip("Gone.wav", 0x20_0000, 0, 9_000);
+    song.track(RIGHT).clips.push(gone);
+    let (saved, lost) = song.save();
+    assert_eq!(lost[..2], ["Wide · L: clips", "Wide · R: clips"]);
+    assert_eq!(stored(&song, &saved), ([100; 2], [true; 2]));
+    assert_eq!(linked(&song.reopened()), [true; 2]);
+}
+
+/// The last save had no link, so one that is made after it is an edit, even if the
+/// file was opened with the same.
+#[test]
+fn a_link_that_is_made_again_after_a_save_is_named() {
+    let mut song = wide(100);
+    let takes = [LEFT, RIGHT].map(|name| song.track(name).take.take());
+    song.track(RIGHT).clips[0].start = 900;
+    let (first, lost) = song.save();
+    assert_eq!(lost, NOTHING);
+    song.replace();
+    for (name, take) in [LEFT, RIGHT].into_iter().zip(takes) {
+        song.track(name).take = take;
+    }
+    let (saved, lost) = song.save();
+    assert_eq!(lost.len(), 2, "{lost:?}");
+    assert!(lost[0].starts_with("Wide · L: clips") && lost[1].starts_with("Wide · R: clips"));
+    assert!(saved == first);
+    assert_eq!(linked(&song.reopened()), [false; 2]);
+    // The file has it as soon as the sides are level, whatever its number is.
+    song.track(RIGHT).clips[0].start = 100;
+    for name in [LEFT, RIGHT] {
+        song.track(name).take.as_mut().unwrap().group = 9;
+    }
+    let (saved, lost) = song.save();
+    assert_eq!(lost, NOTHING);
+    assert_eq!(stored(&song, &saved), ([100, 100], [true; 2]));
+    assert!(song.reopened() == song.now);
+}
