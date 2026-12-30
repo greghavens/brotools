@@ -66,8 +66,13 @@ fn a_take_goes_on_whatever_a_plug_in_does() -> Result<()> {
         while since.elapsed() < Duration::from_millis(time)
             || (!ready(&desk, heard) && since.elapsed() < LIMIT)
         {
+            // A slow computer can leave a late answer enough time. Then blocks
+            // come faster than any answer, for longer than one may take.
+            let all = all[0].statuses();
+            let none = id != "test/half" && all.last().is_some_and(|p| p.missed() == 0);
+            let rush = none && since.elapsed() > Duration::from_millis(time);
             // The callbacks alone, as if the window hung as well.
-            for _ in 0..4 {
+            for _ in 0..if rush { 16 } else { 4 } {
                 heard += usize::from(desk.turn() > 0.);
             }
             desk.poll();
@@ -85,6 +90,7 @@ fn a_take_goes_on_whatever_a_plug_in_does() -> Result<()> {
             assert!(playing.missed() > 0 && playing.told().is_some(), "{id}");
         }
         assert_eq!(playing.restarts() > 0, again, "{id} {playing:?}");
+        let given = desk.rig.now as u64;
         desk.studio.run(Action::Stop)?;
         desk.land();
         assert_eq!(desk.studio.status, "Recorded 3 tracks", "{id}");
@@ -92,9 +98,9 @@ fn a_take_goes_on_whatever_a_plug_in_does() -> Result<()> {
         for (i, channels) in [(2, vec![3]), (3, vec![2, 3])] {
             let clip = desk.clips(i)[0].clone();
             assert_eq!(clip.start, 5000, "{id} {i}");
-            // All that was taken before the stop is there.
-            let end = clip.start + clip.frames;
-            assert!(end >= at, "{id} {i} ends at {end}, but got to {at}");
+            // All that the inputs gave before the stop is there.
+            let end = clip.offset + clip.frames;
+            assert!(end >= given, "{id} {i} ends at {end} of {given}");
             let wanted = (0..clip.frames).flat_map(|n| {
                 let at = (clip.offset + n) as usize;
                 channels.iter().map(move |c| signal(*c, at))
