@@ -66,6 +66,7 @@ mod tools;
 mod tracks;
 mod universe;
 mod usage;
+mod wait;
 mod waves;
 mod window;
 mod zoom_toggle;
@@ -476,6 +477,8 @@ enum Action {
     Stop,
     /// Record at once, or stop the running take.
     Record,
+    /// Turn Wait for Note on or off.
+    Wait,
     /// Give up the running take and its audio.
     Cancel,
     Undo(bool),
@@ -949,6 +952,17 @@ impl Studio {
         }
         if matches!(a, Action::Cancel) {
             // The take is over already.
+            if self.waiting() {
+                self.give_up_wait();
+            }
+            return Ok(());
+        }
+        if matches!(a, Action::Wait) {
+            self.turn_wait();
+            return Ok(());
+        }
+        if self.waiting() && matches!(a, Action::Play | Action::Stop | Action::Record) {
+            self.give_up_wait();
             return Ok(());
         }
         let idle = self.playback.is_none() || self.paused;
@@ -1770,6 +1784,9 @@ impl Studio {
             }
             if ctx.input_mut(live::record_key) {
                 return self.action(Action::Record);
+            }
+            if ctx.input(|i| window::presses(i, Key::F11)) > 0 {
+                return self.action(Action::Wait);
             }
             for (held, key, action) in [
                 (all | Modifiers::ALT, Key::B, Action::Bounce),
@@ -3072,7 +3089,8 @@ impl eframe::App for Studio {
         self.poll_scan(ctx);
         self.poll_audiosuite(ctx);
         let played = self.inputs.hear();
-        self.editing.steps.hear(played);
+        let kept = self.follow_wait(&played);
+        self.editing.steps.hear(if kept { vec![] } else { played });
         self.editors.sweep();
         if !self.editors.ringing.is_empty() {
             // Nothing else wakes an idle window to close the output.
