@@ -1,6 +1,6 @@
 //! What a keyboard played, written into tracks through the public API.
 use brotools_engine::{
-    Session, Song, Track,
+    Lines, Performed, Quantize, Session, Shape, Song, Track,
     midi::{Event, MidiTrack, Score},
     midi_take::{Merge, Overdub, Round, Struck, Written},
 };
@@ -1316,4 +1316,163 @@ fn any_take_fits_any_track() {
         }
         assert!(all.len() >= done.notes || how == Overdub::Replace);
     }
+}
+
+fn sixteenths() -> Quantize {
+    Quantize {
+        starts: true,
+        ends: false,
+        keep: true,
+        lines: Lines {
+            note: 16,
+            kind: Shape::Straight,
+            tuplet: None,
+            offset: 0,
+            swing: 0,
+        },
+        include: None,
+        exclude: None,
+        strength: 100,
+        random: 0,
+    }
+}
+#[test]
+fn only_the_notes_of_a_take_are_quantized() {
+    let old: &[(u64, &[u8])] = &[
+        (130, &[0x90, 50, 1]),
+        (170, &[0x80, 50, 0]),
+        (250, &[0x90, 60, 2]),
+        (270, &[0x80, 60, 0]),
+    ];
+    let mut doc = plain(old);
+    // Two passes of a loop, as on a drum machine.
+    let one = [(110, [0x90, 60, 90]), (150, [0x80, 60, 0])];
+    let two = [
+        (370, [0x90, 64, 90]),
+        (380, [0xb0, 1, 7]),
+        (400, [0x80, 64, 0]),
+    ];
+    let take = [round(0, 960, &one), round(0, 960, &two)];
+    let done = doc.record_quantized(0, &take, LATCH, &sixteenths(), 1);
+    let (done, why) = done.unwrap();
+    assert_eq!((done.notes, why), (2, None));
+    let want = [
+        (120, 160, 60, 90),
+        (130, 170, 50, 1),
+        (250, 270, 60, 2),
+        (360, 390, 64, 90),
+    ];
+    assert_eq!(notes(&doc), want);
+    // Controllers stay where they were played.
+    assert!(rest(&doc).contains(&(380, vec![0xb0, 1, 7])));
+    let all = doc.notes_in(&[0].into(), 0..96_000).unwrap();
+    let timing = Performed {
+        timing: true,
+        duration: true,
+        velocity: true,
+        pitch: true,
+    };
+    doc.restore_notes(&all, timing).unwrap();
+    let mut played = plain(old);
+    played.record_midi(0, &take, LATCH).unwrap();
+    assert_eq!(notes(&doc), notes(&played));
+}
+#[test]
+fn a_take_that_cannot_be_quantized_stays_as_it_was_played() {
+    let played = [(110, [0x90, 60, 90]), (150, [0x80, 60, 0])];
+    let take = [round(0, 960, &played)];
+    let (mut one, mut two) = (plain(&[]), plain(&[]));
+    let wrong = Quantize {
+        strength: 101,
+        ..sixteenths()
+    };
+    let (done, why) = one.record_quantized(0, &take, LATCH, &wrong, 1).unwrap();
+    assert!(done.notes == 1 && why.is_some());
+    two.record_midi(0, &take, LATCH).unwrap();
+    assert_eq!(one, two);
+    // Nothing was played, so there is nothing to say either.
+    let none = [round(0, 960, &[])];
+    let (_, why) = one.record_quantized(0, &none, LATCH, &wrong, 1).unwrap();
+    assert_eq!(why, None);
+}
+#[test]
+fn a_quantized_note_is_found_behind_a_gap_that_needs_filler() {
+    let far = 300_000_000;
+    let old: &[(u64, &[u8])] = &[(0, &[0x90, 60, 1]), (10, &[0x80, 60, 0])];
+    let mut doc = session(48_000, 32_760, old);
+    let score = Score::compile(&doc).unwrap();
+    let at = |tick| score.frame_at_tick(tick).unwrap();
+    let line = far / 8190 * 8190;
+    let played = [
+        (at(line + 900) as i64, [0x90, 60, 9]),
+        (at(line + 5000) as i64, [0x80, 60, 0]),
+    ];
+    let take = [frames(0, at(line + 90_000), &played)];
+    let done = doc.record_quantized(0, &take, LATCH, &sixteenths(), 1);
+    assert_eq!(done.unwrap().1, None);
+    let events = &doc.tracks[0].midi.as_ref().unwrap().events;
+    assert!(events.iter().any(|e| e.meta == Some(1)));
+    let all = notes(&doc);
+    assert_eq!((all[0], all[1].0, all.len()), ((0, 10, 60, 1), line, 2));
+}
+/// Input Quantize is Quantize for the notes that were played, whatever else is
+/// on the track, and a take is written in any case.
+#[test]
+fn any_take_can_be_quantized() {
+    let seeds: u64 = std::env::var("TAKE_SEEDS").map_or(3_000, |n| n.parse().unwrap());
+    let mut moved = 0;
+    for seed in 0..seeds {
+        let mut dice = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5bd1;
+        let mut roll = |n: u64| {
+            dice ^= dice << 13;
+            dice ^= dice >> 7;
+            dice ^= dice << 17;
+            dice % n
+        };
+        let mut old = Vec::<(u64, Vec<u8>)>::new();
+        for _ in 0..roll(8) {
+            let (at, key) = (roll(900), 60 + roll(3) as u8);
+            old.push((at, vec![0x90, key, 1]));
+            old.push((at + 1 + roll(200), vec![0x80, key, 0]));
+        }
+        old.sort_by_key(|e| e.0);
+        let old = old.iter().map(|(t, b)| (*t, &b[..])).collect::<Vec<_>>();
+        let mut take = Vec::new();
+        for _ in 0..1 + roll(3) {
+            let mut at = 0;
+            let mut played = Vec::new();
+            for _ in 0..roll(12) {
+                at += roll(120) as i64;
+                let (key, on) = (60 + roll(3) as u8, roll(2) as u8);
+                played.push((at, [0x80 | on << 4, key, 70 * on]));
+            }
+            take.push(round(0, 960, &played));
+        }
+        let how = [Overdub::Replace, LATCH, NEXT][roll(3) as usize];
+        let (mut plainly, mut doc) = (plain(&old), plain(&old));
+        let one = plainly.record_midi(0, &take, how).unwrap();
+        let mut to = sixteenths();
+        (to.strength, to.random) = (roll(101) as u8, roll(101) as u8);
+        (to.ends, to.keep) = (roll(2) == 0, roll(2) == 0);
+        let (two, why) = doc.record_quantized(0, &take, how, &to, seed).unwrap();
+        assert_eq!(one, two, "{seed}");
+        if why.is_some() {
+            assert_eq!(doc, plainly, "{seed}");
+            continue;
+        }
+        moved += u64::from(doc != plainly);
+        // Every note is there, and those of old did not move.
+        let struck = |doc: &Session, own: bool| {
+            let all = notes(doc).into_iter().filter(|n| (n.3 == 70) == own);
+            let all = all.map(|n| (if own { 0 } else { n.0 }, n.2));
+            let mut all = all.collect::<Vec<_>>();
+            all.sort();
+            all
+        };
+        for own in [false, true] {
+            assert_eq!(struck(&doc, own), struck(&plainly, own), "{seed}");
+        }
+        assert_eq!(rest(&doc), rest(&plainly), "{seed}");
+    }
+    assert!(moved > seeds / 2, "{moved} of {seeds}");
 }
