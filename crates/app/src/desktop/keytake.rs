@@ -1,6 +1,7 @@
 //! What keyboards play while a take runs, and how it gets into the tracks.
 use super::*;
 use brotools_engine::{
+    Quantize,
     midi::Score,
     midi_heard::{Ears, Pass, Played, passes},
     midi_take::{Merge, Overdub, Written},
@@ -17,12 +18,23 @@ pub(super) struct KeyTake {
     pub merge: bool,
     pub release: Merge,
 }
+/// How a take is written.
+pub(super) struct Way {
+    pub over: Overdub,
+    /// What ended a wait: what came from then on, but before playback was
+    /// heard, begins with the take.
+    pub first: Option<Instant>,
+    /// Input Quantize with its seed, or why it cannot work.
+    pub quantize: Option<Result<(Quantize, u64)>>,
+}
 /// What came of a take.
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct Told {
     pub written: Written,
     /// Tracks that got nothing, and why.
     pub lost: Vec<String>,
+    /// Tracks whose notes stay as they were played, and why.
+    pub unmoved: Vec<String>,
     /// Too much was played, and the end of it is missing.
     pub full: bool,
 }
@@ -54,14 +66,12 @@ impl KeyTake {
     }
     /// The take is over. Each track gets the passes that it recorded, and one
     /// that cannot take them leaves the others alone. `clock` tells where the
-    /// take was when something was played. `first` ended a wait: what came from
-    /// then on, but before playback was heard, begins with the take.
+    /// take was when something was played.
     pub fn write(
         &mut self,
         doc: &mut Session,
         lanes: &BTreeMap<usize, Vec<Pass>>,
-        how: Overdub,
-        first: Option<Instant>,
+        way: &Way,
         clock: impl Fn(Instant) -> i64,
     ) -> Result<Told> {
         let (take, full) = match self.ears.finish() {
@@ -72,7 +82,7 @@ impl KeyTake {
             full,
             ..Default::default()
         };
-        let place = |at| match first.is_some_and(|first| at >= first) {
+        let place = |at| match way.first.is_some_and(|first| at >= first) {
             true => clock(at).max(0),
             false => clock(at),
         };
@@ -83,10 +93,20 @@ impl KeyTake {
             };
             let (name, from) = (track.name.clone(), track.props.listen.clone());
             let mut next = doc.clone();
-            let done = passes(&take, &from, lane, bar, |at| Some(place(at)))
-                .and_then(|rounds| next.record_midi(i, &rounds, how));
+            let done =
+                passes(&take, &from, lane, bar, |at| Some(place(at))).and_then(|rounds| match &way
+                    .quantize
+                {
+                    Some(Ok((to, seed))) => next.record_quantized(i, &rounds, way.over, to, *seed),
+                    other => {
+                        let new = next.record_midi(i, &rounds, way.over)?;
+                        let why = other.as_ref().and_then(|q| q.as_ref().err());
+                        Ok((new, why.filter(|_| new.notes > 0).map(|e| e.to_string())))
+                    }
+                });
             match done {
-                Ok(new) => {
+                Ok((new, why)) => {
+                    told.unmoved.extend(why.map(|why| format!("{name}: {why}")));
                     *doc = next;
                     told.written.notes += new.notes;
                     told.written.left_out += new.left_out;
