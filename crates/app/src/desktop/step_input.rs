@@ -79,6 +79,10 @@ pub(super) struct StepInput {
     reached: Option<Instant>,
     /// The page took part in this frame. Behind a dialog it does not.
     seen: bool,
+    /// The page was there in the last frame.
+    shown: bool,
+    /// Whether it was on when the keyboards were last given out.
+    had: bool,
 }
 impl Default for StepInput {
     fn default() -> Self {
@@ -100,6 +104,8 @@ impl Default for StepInput {
             cut: None,
             reached: None,
             seen: false,
+            shown: false,
+            had: false,
         }
     }
 }
@@ -142,10 +148,23 @@ impl StepInput {
             self.let_go();
         }
     }
+    #[cfg(test)]
+    pub fn pretend_on(&mut self, on: bool) {
+        self.on = on;
+    }
+    #[cfg(test)]
+    pub fn pretend_shown(&mut self, shown: bool) {
+        (self.on, self.shown) = (true, shown);
+    }
+    /// Whether what is played is entered. That takes the page as well.
+    pub fn enters(&self) -> bool {
+        self.on && self.shown
+    }
     /// Takes what was played since the last frame.
     pub fn hear(&mut self, played: Vec<Message>) {
         self.played = played;
-        if !std::mem::take(&mut self.seen) {
+        self.shown = std::mem::take(&mut self.seen);
+        if !self.shown {
             self.let_go();
         }
     }
@@ -367,6 +386,12 @@ impl Studio {
     pub(super) fn step_input(&mut self, ctx: &egui::Context, press: Option<usize>, wrong: bool) {
         self.editing.steps.seen = true;
         self.catch_up();
+        // It has the keyboard for itself from the moment it is there.
+        let steps = &mut self.editing.steps;
+        if !std::mem::replace(&mut steps.shown, true) || steps.on != steps.had {
+            steps.had = steps.on;
+            self.turn_keys();
+        }
         // The page may have chosen another destination just now.
         self.editing.steps.settle(self.cursor);
         // What is held then is not entered later either.

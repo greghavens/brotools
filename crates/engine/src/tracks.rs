@@ -63,6 +63,16 @@ impl Mark {
         self.0.map(Into::into)
     }
 }
+impl Track {
+    /// Whether this is the same track in another state of the session. One that
+    /// nobody has marked goes by its name.
+    pub fn is(&self, other: &Self) -> bool {
+        match [self, other].map(|t| t.props.mark.id()) {
+            [Some(a), Some(b)] => a == b,
+            _ => self.name == other.name,
+        }
+    }
+}
 impl TrackProps {
     pub fn is_plain(&self) -> bool {
         *self == Self::default()
