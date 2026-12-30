@@ -422,6 +422,7 @@ fn backing(doc: &Session, armed: &BTreeSet<usize>) -> Result<Session> {
 pub(super) fn still(insert: &mut Insert) {
     if insert.plugin == "signal" {
         insert.params.insert("level".into(), -95.);
+        insert.moves.remove("level");
     }
 }
 /// The same if something plays around the take. The tracks are heard as they
