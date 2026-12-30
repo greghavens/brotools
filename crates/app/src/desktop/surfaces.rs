@@ -465,7 +465,7 @@ impl Studio {
         let to = self.cursor as f64 + seconds * f64::from(doc.sample_rate);
         self.action(Action::Seek(to.max(0.) as u64));
     }
-    fn heed(&mut self, desk: usize, event: Event, free: bool) {
+    pub(super) fn heed(&mut self, desk: usize, event: Event, free: bool) {
         if matches!(
             event,
             Event::Button {
