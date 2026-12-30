@@ -473,8 +473,9 @@ fn a_mute_that_comes_with_other_changes_is_as_fast_as_ever() -> Result<()> {
 #[test]
 fn a_bus_that_is_muted_with_other_changes_leaves_the_headphones_alone() -> Result<()> {
     use brotools_engine::{Pan, plugins::Insert};
-    // Its sends go on, unless they are taken away too or go elsewhere.
-    for (how, left) in [0.1, 0., 0., 0.].into_iter().enumerate() {
+    // Its sends go on, unless they are taken away too, go elsewhere or
+    // leave behind the fader.
+    for (how, left) in [0.1, 0., 0., 0., 0.].into_iter().enumerate() {
         let mut room = Room::new()?;
         let doc = room.studio.doc.as_mut().unwrap();
         doc.tracks[1].routing.output = Some("Group".into());
@@ -503,7 +504,8 @@ fn a_bus_that_is_muted_with_other_changes_leaves_the_headphones_alone() -> Resul
             0 => {}
             1 => group.props.inactive = true,
             2 => group.routing.sends.clear(),
-            _ => group.routing.sends[0].bus = "Other".into(),
+            3 => group.routing.sends[0].bus = "Other".into(),
+            _ => group.routing.sends[0].pre_fader = false,
         }
         room.studio.ears.stale();
         let heard = room.step(12);
