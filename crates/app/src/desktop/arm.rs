@@ -105,6 +105,10 @@ impl Arm {
     pub fn has(&self, i: usize) -> bool {
         self.on.contains(&i)
     }
+    /// Whether it records its input or keyboards.
+    pub fn ready(&self, i: usize) -> bool {
+        self.has(i) || self.keys.contains(&i)
+    }
     /// The tracks that record keyboards.
     pub fn keys(&self) -> &BTreeSet<usize> {
         &self.keys
@@ -119,7 +123,7 @@ impl Arm {
     }
     pub fn lamp(&self, i: usize, width: Option<u16>) -> Lamp {
         Lamp {
-            on: self.has(i) || self.keys.contains(&i),
+            on: self.ready(i),
             safe: self.safe.contains(&i),
             input: self.input.contains(&i),
             width,
