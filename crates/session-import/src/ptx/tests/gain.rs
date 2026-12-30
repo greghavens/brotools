@@ -2,7 +2,7 @@
 use super::super::tree::{Document as Tree, Part};
 use super::recordings::{MONO, Song, blocks, clip as piece, take};
 use super::*;
-use brotools_engine::{Clip, FadeShape, Fades, GainPoint};
+use brotools_engine::{Clip, FadeShape, Fades, GainPoint, Track};
 use std::collections::BTreeSet;
 
 const NONE: u32 = u32::MAX;
@@ -1476,6 +1476,8 @@ fn a_gain_can_be_rounded_in_the_file() {
     let gains = gains.filter(|g| *g < 60.).collect::<Vec<_>>();
     assert!(*gains.last().unwrap() > 30.);
     let far = |g: f32| (back(g) - g).abs() / g;
+    // Of a clip with a line that is the only gain the file can say.
+    assert!(back(1.) == 1. && back(1_f32.next_up()) != 1. && back(1_f32.next_down()) != 1.);
     assert!(gains.iter().all(|&g| far(g) < 9e-7));
     let most = gains
         .iter()
@@ -1570,7 +1572,7 @@ fn a_damaged_list_gets_no_entry() {
         }
     }
 }
-/// Lines that take this many points when they are opened, up to 136.
+/// Lines that take about this many points when they are opened, up to 5% more.
 fn points(count: u32) -> Vec<u8> {
     let steps = (0..count / 136).map(|n| (n * 1_000, if n % 2 == 0 { 36. } else { -100. }));
     super::levels::raw(0, &steps.collect::<Vec<_>>())
@@ -1655,4 +1657,190 @@ fn a_line_is_found_quickly_among_many() {
     }
     println!("{times:?}");
     assert!(times[1] < times[0] * 2, "{times:?}");
+}
+/// This clip row on a channel of another recording.
+fn on(mut row: Vec<u8>, media: u8, channel: u8) -> Vec<u8> {
+    // Both numbers follow the core.
+    let core = u32::from_le_bytes(row[12..16].try_into().unwrap()) as usize;
+    (row[16 + core], row[20 + core]) = (media, channel);
+    row
+}
+/// A line that had no room on opening stays out. An edit elsewhere must not bring
+/// it back, as the track that has it would sound different.
+#[test]
+fn a_line_without_room_does_not_come_back() {
+    let one = [(0, PART, 0), (100_000, PART, 0), (200_000, PART, NONE)];
+    let open = |second: u32| {
+        let levels = [points(400_000), points(second / 2)];
+        let mut all = all(&levels, [&one, &[(0, PART, 1)]], &[0; 2]);
+        let mut rows = [0, 0, NONE]
+            .map(|gain| row("c", PART, gain, &[0; 2]))
+            .to_vec();
+        for channel in 0..2 {
+            let name = ["other.L", "other.R"][usize::from(channel)];
+            rows.push(on(row(name, PART, 1, &[0; 2]), 1, channel));
+        }
+        all[2] = list(0x262a, &rows);
+        let first = [(0, 0), (1, 100_000), (2, 200_000)].map(|(n, at)| At(n, at, PLAIN));
+        let lists = [&first[..], &[At(3, 0, PLAIN)], &[At(4, 0, PLAIN)]];
+        let lists = lists.map(|events| playlist(0x1052, 0x1050, "", events));
+        all[4] = list(0x1054, &lists);
+        all[5] = list(0x1015, &[track("One", &[0]), track("Two", &[1, 2])]);
+        Song::new(&all)
+    };
+    type Edit = (&'static str, bool, fn(&mut Track));
+    let edits: [Edit; 5] = [
+        ("one copy less", false, |t| drop(t.clips.remove(1))),
+        ("none", false, |t| drop(t.clips.drain(..2))),
+        ("one more", false, |t| {
+            let mut clip = t.clips[0].clone();
+            clip.start = 300_000;
+            t.clips.push(clip);
+        }),
+        ("moved", true, |t| t.clips[1].start += 5),
+        ("plain one gone", true, |t| drop(t.clips.remove(2))),
+    ];
+    for (what, fine, edit) in edits {
+        let mut song = open(500_000);
+        let lines = told(&song);
+        assert!(lines[0].ends_with("not applied: other"), "{lines:?}");
+        edit(song.track("One"));
+        let (saved, lost) = song.save();
+        if fine {
+            assert_eq!(lost, Vec::<String>::new(), "{what}");
+            song.raw = saved;
+            assert_eq!(told(&song), lines, "{what}");
+        } else {
+            assert_eq!(lost, ["One: clips"], "{what}");
+            assert!(saved == song.raw, "{what}");
+        }
+        // With room for all of them, copies can come and go.
+        let mut song = open(100_000);
+        assert_eq!(told(&song), Vec::<String>::new());
+        edit(song.track("One"));
+        let (_, lost) = song.save();
+        let full = what == "one more";
+        assert_eq!(lost, if full { &["One: clips"][..] } else { &[] }, "{what}");
+    }
+    // What one track gives up is there for the next.
+    let two = [(0, PART, 1)];
+    let levels = [points(400_000), points(100_000)];
+    for (less, lost) in [(true, &[][..]), (false, &["Two: clips"])] {
+        let mut song = song(&levels, [&one, &two], &[0; 2]);
+        if less {
+            song.track("One").clips.remove(1);
+        }
+        let mut clip = song.track("Two").clips[0].clone();
+        for start in [100_000, 200_000] {
+            clip.start = start;
+            song.track("Two").clips.push(clip.clone());
+        }
+        assert_eq!(song.save().1, lost);
+    }
+}
+/// The same when the whole track goes.
+#[test]
+fn a_track_stays_if_a_line_would_come_back() {
+    for (each, stays) in [(250_000, true), (50_000, false)] {
+        let mut blocks = super::order::tables(&[]);
+        let put = |blocks: &mut Vec<Vec<u8>>, kind: u16, new: Vec<u8>| {
+            let old = blocks.iter_mut().find(|b| b[7..9] == kind.to_le_bytes());
+            *old.unwrap() = new;
+        };
+        let clip = |name, gain| row(name, PART, gain, &[0; 2]);
+        let rows = [
+            clip("a", 0),
+            clip("b", 0),
+            on(clip("w.L", 1), 1, 0),
+            on(clip("w.R", 1), 1, 1),
+        ];
+        put(&mut blocks, 0x262a, list(0x262a, &rows));
+        let at = |n, beat| At(n, MUSICAL | (ORIGIN + beat * BEAT), PLAIN);
+        let lists = [
+            ("Mono", vec![at(0, 0), at(1, 8)]),
+            ("Wide", vec![at(2, 0)]),
+            ("Wide", vec![at(3, 0)]),
+        ];
+        let lists = lists.map(|(name, events)| playlist(0x1052, 0x1050, name, &events));
+        put(&mut blocks, 0x1054, list(0x1054, &lists));
+        blocks.insert(1, list(0x2637, &[points(400_000), points(each)]));
+        let song = super::index::Song::new(&document(&blocks, 0xc5));
+        let (mut now, original) = song.open();
+        super::remove::delete(&mut now, &["Mono"]);
+        let out = original.rewrite(&now).unwrap();
+        if stays {
+            assert_eq!(out.missing, ["Mono: removed track"]);
+            assert!(out.bytes == document(&blocks, 0xc5));
+        } else {
+            assert_eq!(out.missing, Vec::<String>::new());
+        }
+    }
+}
+/// Each track costs what it changes, however many lines the session has.
+#[test]
+fn many_tracks_go_beside_many_lines() {
+    use super::super::gain::Entries;
+    const MANY: u32 = 20_000;
+    let levels = (0..MANY).map(|_| super::levels::raw(0, &[(0, 0.), (9, 0.5)]));
+    let one = (0..MANY).map(|n| (u64::from(n) * 30_000, PART, n));
+    let (levels, one) = (levels.collect::<Vec<_>>(), one.collect::<Vec<_>>());
+    let song = song(&levels, [&one, &[(0, PART, NONE)]], &[0; 2]);
+    let doc = Document::decode(&song.raw).unwrap();
+    let mut entries = Entries::of(&doc);
+    let clock = std::time::Instant::now();
+    for _ in 0..MANY {
+        assert!(entries.play(&[(1, vec![NONE])]));
+        assert!(entries.play(&[(1, vec![0])]));
+    }
+    // The other way takes 800 million steps.
+    assert!(clock.elapsed().as_secs() < 5, "{:?}", clock.elapsed());
+}
+/// The first copy of a line that no track plays is free, as it is read once anyway.
+/// The next one is not, even if another track has the first.
+#[test]
+fn a_line_that_two_tracks_start_to_play_counts_twice() {
+    use super::super::gain::Entries;
+    for (each, fits) in [(600_000, false), (400_000, true)] {
+        let mut all = all(
+            &[points(each)],
+            [&[(0, PART, NONE)], &[(0, PART, NONE)]],
+            &[0; 2],
+        );
+        let rows = [NONE, NONE, 0].map(|gain| row("c", PART, gain, &[0; 2]));
+        all[2] = list(0x262a, &rows);
+        let doc = Document::decode(&Song::new(&all).raw).unwrap();
+        let mut entries = Entries::of(&doc);
+        assert!(entries.play(&[(0, vec![0])]));
+        assert_eq!(entries.play(&[(1, vec![0])]), fits);
+    }
+}
+/// Rounding is no loss only where the file has the rounded gain in it.
+#[test]
+fn a_small_change_that_is_refused_is_named() {
+    let line = super::levels::raw(500, &[(0, 0.), (6_000, -12.)]);
+    // A clip that names a missing entry keeps new ones out.
+    let clips = [
+        row("line", PART, 1, &[0; 2]),
+        row("flat", PART, 0, &[0; 2]),
+        row("none", PART, NONE, &[0; 2]),
+        row("spare", PART, 9, &[0; 2]),
+    ];
+    let one = [(0, PART, 1), (100_000, PART, 0), (200_000, PART, NONE)];
+    for n in 0..3 {
+        for by in [1. - 5e-7, 1. + 5e-7] {
+            let mut all = all(&[level(0, 3.), line.clone()], [&one, &[]], &[0; 2]);
+            all[2] = list(0x262a, &clips);
+            let mut song = Song::new(&all);
+            let clip = &mut song.track("One").clips[n];
+            let was = clip.gain;
+            clip.gain *= by;
+            assert!(clip.gain != was);
+            let (saved, lost) = song.save();
+            assert_eq!(lost, ["One: clips"], "{n} {by}");
+            assert!(saved == song.raw);
+            let opened = song.reopened();
+            let one = opened.tracks.iter().find(|t| t.name == "One").unwrap();
+            assert_eq!(one.clips[n].gain, was);
+        }
+    }
 }
