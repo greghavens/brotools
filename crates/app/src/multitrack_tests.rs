@@ -38,8 +38,9 @@ impl Multitrack {
     }
 }
 impl Shared {
-    pub(crate) fn failed(&self) -> bool {
-        self.failed.load(Acquire)
+    /// The writer waits, as for a slow disk.
+    pub(crate) fn hold(&self, held: bool) {
+        self.held.store(held, Release);
     }
 }
 impl Renderer {
@@ -591,10 +592,10 @@ fn overload_cuts_every_track_at_the_same_frame() -> Result<()> {
     let armed = arm(dir.path(), &inputs);
     let (mut capture, mut queue, shared, files) = queued(&armed, 10);
     push(&mut capture, &block(4, 0..8));
-    assert!(!shared.failed.load(Acquire));
+    assert!(!shared.failed());
     push(&mut capture, &block(4, 8..16));
     push(&mut capture, &block(4, 16..17));
-    assert!(shared.failed.load(Acquire));
+    assert!(shared.failed());
     assert_eq!(shared.frames.load(Relaxed), 8);
     let (frames, written) = finish(capture, &mut queue, &shared, files);
     assert_eq!(frames, 8);
@@ -607,7 +608,7 @@ fn overload_cuts_every_track_at_the_same_frame() -> Result<()> {
     for n in 0..150 {
         push(&mut capture, &block(4, n * 480..(n + 1) * 480));
     }
-    assert!(!shared.failed.load(Acquire));
+    assert!(!shared.failed());
     assert_eq!(shared.high_water.load(Relaxed), 72000 * 32);
     assert!(capacity(192_000, 256) <= 16384 * 1024);
     Ok(())
@@ -660,6 +661,71 @@ fn a_bad_sample_stops_all_tracks_together() -> Result<()> {
     Ok(())
 }
 
+/// Waits for something that must come, and fails if it does not.
+pub(crate) fn await_that(mut done: impl FnMut() -> bool) {
+    let since = Instant::now();
+    while !done() {
+        assert!(since.elapsed() < Duration::from_secs(5));
+        std::hint::spin_loop();
+    }
+}
+
+/// Holds back the input callback where its block cannot be seen yet.
+pub(crate) fn hold(shared: &Shared, held: bool) {
+    shared.midway.store(held.into(), SeqCst);
+}
+/// A block was queued, but not counted.
+pub(crate) fn midway(shared: &Shared) -> bool {
+    shared.midway.load(SeqCst) == 2
+}
+pub(crate) fn break_off(shared: &Shared) {
+    shared.fail(Cause::File);
+}
+
+/// Whoever sees the end must find the whole take.
+#[test]
+fn a_bad_sample_ends_the_take_only_once_what_came_before_is_counted() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    // Many meters lie between the queue and the end of the block.
+    let armed = arm(dir.path(), &[Inputs::Stereo(0, 1); 64]);
+    let mut data = block(2, 0..4);
+    data[3 * 2] = f32::NAN;
+    for _ in 0..500 {
+        let shared = Arc::new(Shared::new(&armed, 48000, None, None));
+        let (sender, queue) = RingBuffer::new(1024);
+        let mut capture = Capture::new(&armed, 2, shared.clone(), sender);
+        let looks = thread::spawn(move || {
+            await_that(|| queue.slots() > 0);
+            await_that(|| shared.failed());
+            shared.frames.load(Relaxed)
+        });
+        push(&mut capture, &data);
+        assert_eq!(looks.join().unwrap(), 3);
+    }
+    Ok(())
+}
+
+#[test]
+fn all_that_failed_is_named_whatever_came_first() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let armed = arm(dir.path(), &[Inputs::Mono(0)]);
+    let told = |causes: &[Cause]| {
+        let shared = Shared::new(&armed, 48000, None, None);
+        causes.iter().for_each(|c| shared.fail(*c));
+        shared.why()
+    };
+    assert_eq!(told(&[]), "");
+    assert_eq!(told(&[Cause::Disk; 2]), WHY[Cause::Disk as usize]);
+    let two = "the input device stopped and a file could not be written";
+    assert_eq!(told(&[Cause::File, Cause::Input]), two);
+    assert_eq!(told(&[Cause::Input, Cause::File]), two);
+    assert_eq!(
+        told(&[Cause::Full, Cause::Input, Cause::Output]),
+        "the playback device failed, the input device stopped and the file reached its largest size"
+    );
+    Ok(())
+}
+
 #[test]
 fn planned_passes_end_inside_a_block() -> Result<()> {
     for total in [5, 9] {
@@ -705,6 +771,8 @@ fn late_capture_starts_later_and_an_unheard_take_is_empty() {
         rate: 48000,
         passes: None,
         partial: false,
+        cause: String::new(),
+        kept: 0,
         notices: String::new(),
     };
     let place = |pass, start, offset, frames| Placement {
@@ -725,8 +793,10 @@ fn late_capture_starts_later_and_an_unheard_take_is_empty() {
         place(2, 1000, 160, 90),
     ];
     assert_eq!(take.placements(250), placed);
+    assert_eq!(take.held(250), 250);
     (take.passes, take.lead) = (None, 500);
     assert_eq!(take.placements(500), []);
+    assert_eq!(take.held(500), 0);
 }
 
 #[test]
@@ -814,6 +884,34 @@ fn a_cancelled_take_is_deleted_even_when_the_driver_returns_late() -> Result<()>
 }
 
 #[test]
+fn a_take_told_to_be_kept_stays_when_the_driver_returns_late() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (_, player) = backing(dir.path(), 48000, 96_000)?;
+    let mut rig = Rig::new(2, 48000, 480);
+    let armed = arm(dir.path(), &[Inputs::Mono(0)]);
+    let (take, mut capture, mut renderer) =
+        rolled(&armed, &rig, player, 48_000, None, [24_000, 0], false)?;
+    for _ in 0..10 {
+        rig.step(&mut capture, Some(&mut renderer));
+    }
+    // Stopped in the pre-roll, and the driver does not come back.
+    let shared = take.shared.clone();
+    shared.busy.store(true, SeqCst);
+    take.leave();
+    take.lapse();
+    assert!(take.early());
+    let spool = take.spools[0].clone();
+    let done = take.finish();
+    assert!(done.takes.is_empty() && done.lapsed.is_none());
+    assert!(done.errors[0].1.contains(&*spool.to_string_lossy()));
+    shared.busy.store(false, SeqCst);
+    drop((capture, renderer));
+    await_that(|| Arc::strong_count(&shared) == 1);
+    assert!(spool.is_file());
+    Ok(())
+}
+
+#[test]
 fn a_file_that_cannot_be_written_spares_the_others() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let armed = arm(dir.path(), &[Inputs::Mono(0), Inputs::Mono(1)]);
@@ -829,7 +927,8 @@ fn a_file_that_cannot_be_written_spares_the_others() -> Result<()> {
     files.insert(0, read_only);
     push(&mut capture, &block(4, 0..9000));
     let (_, written) = finish(capture, &mut queue, &shared, files);
-    assert!(shared.failed.load(Acquire));
+    // Capture was over by then.
+    assert!(!shared.failed());
     let error = written[0].as_ref().unwrap_err();
     assert!(error.contains(&*kept.to_string_lossy()) && kept.is_file());
     check(&written[1].as_ref().unwrap().0, Inputs::Mono(1), 0..9000);
@@ -852,11 +951,11 @@ fn a_block_added_while_another_track_fails_is_kept() -> Result<()> {
     let status = shared.clone();
     let writer = thread::spawn(move || write(&mut queue, &status, files, 48000));
     // The callback is past its own check when the failure is raised.
-    shared.failed.store(true, Release);
+    shared.causes.store(1 << Cause::Disk as u32, SeqCst);
     thread::sleep(Duration::from_millis(30));
-    shared.failed.store(false, Release);
+    shared.causes.store(0, SeqCst);
     push(&mut capture, &block(4, 100..200));
-    shared.failed.store(true, Release);
+    shared.causes.store(1 << Cause::Disk as u32, SeqCst);
     drop(capture);
     shared.stop.store(true, Release);
     let (frames, written) = writer.join().unwrap();
@@ -879,16 +978,16 @@ fn the_callback_refuses_what_a_wav_cannot_hold() -> Result<()> {
     let (sender, mut queue) = RingBuffer::new(18000);
     let mut capture = Capture::new(&armed, 4, shared.clone(), sender);
     push(&mut capture, &block(4, 0..100));
-    assert!(!shared.failed.load(Acquire));
+    assert!(!shared.failed());
     push(&mut capture, &block(4, 100..200));
-    assert!(shared.failed.load(Acquire));
+    assert!(shared.failed());
     // An exact fit is no planned end either.
     let mut exact = Shared::new(&armed, 48000, None, None);
     (exact.ceiling, exact.limit) = (100, AtomicU64::new(100));
     let exact = Arc::new(exact);
     let mut other = Capture::new(&armed, 4, exact.clone(), RingBuffer::new(18000).0);
     push(&mut other, &block(4, 0..100));
-    assert!(exact.failed.load(Acquire) && exact.frames.load(Relaxed) == 100);
+    assert!(exact.failed() && exact.frames.load(Relaxed) == 100);
     let (frames, written) = finish(capture, &mut queue, &shared, files);
     assert_eq!(frames, 150);
     check(
@@ -931,27 +1030,53 @@ fn audio_is_kept_when_playback_cannot_start() -> Result<()> {
 
 #[test]
 fn a_lost_output_ends_an_overdub_as_partial() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (_, player) = backing(dir.path(), 48000, 40000)?;
-    let mut rig = Rig::new(2, 48000, 128);
-    let armed = arm(dir.path(), &[Inputs::Mono(0)]);
-    let (take, mut capture, mut renderer) = duplex(&armed, &rig, player, 0, None)?;
-    for _ in 0..80 {
-        rig.step(&mut capture, Some(&mut renderer));
+    // A bad block may come as well, just before that or behind it.
+    for bad in [None, Some(false), Some(true)] {
+        let dir = tempfile::tempdir()?;
+        let (_, player) = backing(dir.path(), 48000, 40000)?;
+        let mut rig = Rig::new(2, 48000, 128);
+        let armed = arm(dir.path(), &[Inputs::Mono(0)]);
+        let (take, mut capture, mut renderer) = duplex(&armed, &rig, player, 0, None)?;
+        for _ in 0..80 {
+            rig.step(&mut capture, Some(&mut renderer));
+        }
+        let lost = rig.now;
+        let clock = take.shared.clock.clone().unwrap();
+        // The writer learns of nothing until both have happened.
+        take.shared.hold(bad.is_some());
+        let since = Instant::now();
+        while bad.is_some() && !take.shared.waits.load(Acquire) {
+            assert!(since.elapsed() < Duration::from_secs(20));
+            thread::sleep(Duration::from_millis(1));
+        }
+        if bad == Some(false) {
+            push(&mut capture, &[0.; 3]);
+        }
+        clock.lose(rig.epoch + rig.time(lost));
+        if bad == Some(true) {
+            push(&mut capture, &[0.; 3]);
+        }
+        take.shared.hold(false);
+        while !take.failed() {
+            assert!(rig.now < 40000);
+            rig.step(&mut capture, None);
+            thread::sleep(Duration::from_micros(200));
+        }
+        let take = takes(take.finish()).remove(0);
+        let first = bad == Some(false);
+        let wanted = if first { "incomplete block" } else { WHY[0] };
+        assert!(
+            take.partial && take.cause.contains(wanted),
+            "{}",
+            take.cause
+        );
+        let placed = take.placements(samples(&take.path).len() as u64);
+        assert_eq!(placed[0].frames, take.kept);
+        if bad.is_none() {
+            // Playback was heard `late` frames after each block was asked for.
+            assert_eq!(take.kept, (lost - rig.late[1]) as u64);
+        }
     }
-    let lost = rig.now;
-    let clock = take.shared.clock.clone().unwrap();
-    clock.lose(rig.epoch + rig.time(lost));
-    while !take.failed() {
-        assert!(rig.now < 40000);
-        rig.step(&mut capture, None);
-        thread::sleep(Duration::from_micros(200));
-    }
-    let take = takes(take.finish()).remove(0);
-    assert!(take.partial && take.notices.contains("playback device failed"));
-    let placed = take.placements(samples(&take.path).len() as u64);
-    // Playback was heard `late` frames after each block was asked for.
-    assert_eq!(placed[0].frames, (lost - rig.late[1]) as u64);
     Ok(())
 }
 
@@ -1010,7 +1135,7 @@ fn drifted(ppm: f64, passes: Option<Passes>, gap: Option<u32>) -> Result<()> {
     if let Some(p) = passes {
         player.set_loop(Some(0..p.frames))?;
     }
-    let mut renderer = Renderer::new(player, Arc::default(), Some(clock));
+    let mut renderer = Renderer::new(player, Arc::default(), Some(clock.clone()));
     // Playback times a tone, and the input captures it at its own rate.
     let real = 48000. * (1. + ppm * 1e-6);
     let tone = |s: f64| (s * 440. * std::f64::consts::TAU).sin() as f32 * 0.5;
@@ -1032,7 +1157,12 @@ fn drifted(ppm: f64, passes: Option<Passes>, gap: Option<u32>) -> Result<()> {
             playback: zero + Duration::from_millis(10),
         };
         let now = Duration::from_secs_f64(from / 48000.);
-        renderer.render(&mut out, [2, 0], time, epoch + now);
+        // The input has a little more to tell after playback stopped.
+        match n {
+            0..1190 => renderer.render(&mut out, [2, 0], time, epoch + now),
+            1190 => clock.moved(),
+            _ => {}
+        }
         thread::sleep(Duration::from_micros(200));
         // In real time the writer keeps the queue near empty, and sets the end
         // long before capture gets there. It may have hardly run yet here.
@@ -1044,7 +1174,7 @@ fn drifted(ppm: f64, passes: Option<Passes>, gap: Option<u32>) -> Result<()> {
             thread::sleep(Duration::from_millis(1));
         }
     }
-    assert_eq!(take.reached_out(), passes.is_some());
+    await_that(|| take.reached_out());
     let takes = takes(take.finish());
     for take in &takes {
         if gap.is_some_and(|n| n < 1000) {
@@ -1808,7 +1938,106 @@ fn a_lost_output_is_seen_after_the_limit() -> Result<()> {
         shared.frames.store(9600, Release);
         shared.bound();
         // Losing the output after the take was heard costs nothing.
-        assert_eq!(shared.failed.load(Acquire), lost == 50);
+        assert_eq!(shared.failed(), lost == 50);
+    }
+    Ok(())
+}
+
+#[test]
+fn every_track_tells_what_ended_the_take() -> Result<()> {
+    type End = fn(&mut Capture);
+    let cases: [(&str, u64, End); 5] = [
+        ("largest size", 1500, |c| {
+            c.shared.limit.store(1500, Release);
+            push(c, &block(4, 1000..2000));
+        }),
+        ("disk was too slow", 1000, |c| {
+            c.shared.held.store(true, Release);
+            while !c.shared.waits.load(Acquire) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            // More than the queue holds.
+            push(c, &vec![0.; 4 * 480_001]);
+            c.shared.held.store(false, Release);
+        }),
+        ("device stopped", 1000, |c| {
+            c.shared.fault(ErrorKind::DeviceNotAvailable)
+        }),
+        ("incomplete block", 1000, |c| push(c, &[0.; 3])),
+        ("no sound", 1001, |c| {
+            let mut data = block(4, 1000..1010);
+            data[4 + 1] = f32::NAN;
+            push(c, &data);
+        }),
+    ];
+    for (cause, kept, end) in cases {
+        for inputs in [
+            vec![Inputs::Mono(1)],
+            vec![Inputs::Mono(0), Inputs::Stereo(1, 2)],
+        ] {
+            let dir = tempfile::tempdir()?;
+            let armed = arm(dir.path(), &inputs);
+            let (take, mut capture) = Multitrack::prepare(&armed, 4, 48000, 0, None, None)?;
+            push(&mut capture, &block(4, 0..1000));
+            end(&mut capture);
+            assert!(take.failed() && take.trouble().contains(cause));
+            capture.shared.fail(Cause::File);
+            let takes = takes(take.finish());
+            assert_eq!(takes.len(), inputs.len());
+            for (take, inputs) in takes.iter().zip(inputs) {
+                assert!(take.partial && take.cause.contains(cause), "{}", take.cause);
+                assert_eq!(take.kept, kept);
+                check(&take.path, inputs, 0..kept as usize);
+            }
+        }
+    }
+    // Without any audio the message still says why.
+    let dir = tempfile::tempdir()?;
+    let armed = arm(dir.path(), &[Inputs::Mono(0)]);
+    let (take, mut capture) = Multitrack::prepare(&armed, 2, 48000, 0, None, None)?;
+    push(&mut capture, &[f32::NAN; 2]);
+    let told = &take.finish().errors[0].1;
+    assert!(
+        told.starts_with("capture stopped") && told.ends_with("no sound"),
+        "{told}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_queue_that_fills_behind_the_end_leaves_a_whole_take() -> Result<()> {
+    // With two seconds planned it does, with twenty it does not.
+    // What comes before the start is not part of what was kept.
+    for (before, own, whole) in [
+        (0, 96_000, true),
+        (48_000, 96_000, true),
+        (48_000, 960_000, false),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let mut run = Ended::start(dir.path(), before, own, 30)?;
+        for _ in 0..20 {
+            run.step(0., true);
+        }
+        run.drain();
+        run.hold();
+        while !run.take.failed() {
+            assert!(run.n < 1100);
+            run.step(0., true);
+        }
+        let shared = run.take.shared();
+        assert!(shared.why().contains("disk") && run.take.frames() > 480_000);
+        // The rest plays, as the take has to have been heard.
+        while !shared.clock.as_ref().unwrap().given(before + own) {
+            run.step(0., false);
+        }
+        shared.held.store(false, Release);
+        let take = takes(run.take.finish()).remove(0);
+        assert_eq!(take.partial, !whole);
+        assert_eq!(take.cause.contains("disk"), !whole);
+        let kept = if whole { 96_000 } else { take.kept };
+        assert!(take.kept == kept && (whole || (470_000..490_000).contains(&(kept + before))));
+        let file = samples(&take.path).len() as u64;
+        assert_eq!(take.placements(file)[0].frames, kept);
     }
     Ok(())
 }
@@ -1832,7 +2061,9 @@ fn a_planned_take_that_came_up_short_is_partial() -> Result<()> {
         take.shared.limit.store(limit, Release);
         push(&mut capture, &block(2, 0..1200));
         assert!(take.reached_out() && !take.failed());
-        assert_eq!(takes(take.finish())[0].partial, limit == 900);
+        let take = takes(take.finish()).remove(0);
+        assert_eq!((take.partial, take.kept), (limit == 900, limit));
+        assert_eq!(take.cause.contains("timing"), limit == 900);
     }
     Ok(())
 }
@@ -1914,6 +2145,7 @@ fn capture_waits_for_playback_that_stalls_in_a_short_pass() -> Result<()> {
         assert_eq!(take.reached_out(), resumes);
         let take = takes(take.finish()).remove(0);
         assert_eq!(take.partial, !resumes);
+        assert_eq!(take.cause.contains("playback stopped"), !resumes);
         assert_eq!(take.lead, if resumes { 2400 } else { 0 });
         let held = samples(&take.path).len() as u64;
         assert_eq!(take.placements(held)[0].frames, 2400);
@@ -1977,11 +2209,14 @@ fn both_files_of_a_drifting_take_are_corrected_alike() -> Result<()> {
     let (take, mut capture) = Multitrack::prepare(&armed, 2, 48000, 90_000, None, link)?;
     let epoch = Instant::now() + Duration::from_secs(1);
     let data = [0.25, 0.5].repeat(480);
-    for n in 0..1100u64 {
+    for n in 0..1110u64 {
         let at = epoch + Duration::from_secs_f64((n * 480) as f64 / 48048.);
         capture.push(&data, at, Duration::ZERO);
-        if n >= 100 {
-            clock.playing(480, epoch + Duration::from_millis(n * 10), Duration::ZERO);
+        // The input has a little more to tell after playback stopped.
+        match n {
+            100..1100 => clock.playing(480, epoch + Duration::from_millis(n * 10), Duration::ZERO),
+            1100 => clock.moved(),
+            _ => {}
         }
         thread::sleep(Duration::from_micros(100));
     }
@@ -2092,15 +2327,108 @@ fn a_writer_that_failed_once_writes_no_more() -> Result<()> {
     let take = |stuck| WavTake::new(Stuck(Default::default(), stuck), 1, 48000);
     let mut writers = [Some(take(&bad)?), Some(take(&good)?)];
     let mut faults = [None, None];
-    flush(&mut writers, &mut faults);
+    flush(&mut writers, &mut faults, || ());
     assert!(writers.iter().all(Option::is_some) && faults == [None, None]);
     bad.set(true);
-    flush(&mut writers, &mut faults);
+    flush(&mut writers, &mut faults, || ());
     // Gone before another sample can land in the header.
     assert!(writers[0].is_none() && writers[1].is_some());
     let told = faults[0].take().unwrap();
     assert!(told.contains("header was not updated"), "{told}");
     assert_eq!(faults[1], None);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_fails_halfway_ends_the_take_at_once() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let armed = arm(dir.path(), &[Inputs::Mono(0), Inputs::Mono(1)]);
+    let (mut capture, mut queue, shared, mut files) = queued(&armed, 45_000);
+    push(&mut capture, &block(4, 0..45_000));
+    // Whoever reads the second one goes away after its first bytes. The rest
+    // is more than a pipe holds.
+    let (mut reader, writer) = std::io::pipe()?;
+    let bad = files.pop().unwrap();
+    let file = std::fs::File::from(std::os::fd::OwnedFd::from(writer));
+    let temp = tempfile::NamedTempFile::from_parts(file, bad.temp.into_temp_path());
+    files.push(File { temp, ..bad });
+    let reads = thread::spawn(move || std::io::Read::read_exact(&mut reader, &mut [0; 64]));
+    assert!(!shared.failed());
+    let own = shared.clone();
+    let writes = thread::spawn(move || write(&mut queue, &own, files, 48000));
+    // Nobody has stopped the take.
+    let since = Instant::now();
+    while !shared.failed() {
+        assert!(since.elapsed() < Duration::from_secs(20) || shared.stop.swap(true, SeqCst));
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!shared.stop.swap(true, SeqCst));
+    let (frames, written) = writes.join().unwrap();
+    reads.join().unwrap()?;
+    assert_eq!(frames, 45_000);
+    assert!(written[0].is_ok() && written[1].is_err());
+    assert_eq!(shared.why(), WHY[Cause::File as usize]);
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn a_file_that_cannot_begin_is_the_reason_before_the_next_begins() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let armed = arm(dir.path(), &[Inputs::Mono(0), Inputs::Mono(1)]);
+    let (_capture, mut queue, shared, files) = queued(&armed, 9000);
+    let line = Arc::new(Line::default());
+    assert!(shared.input.set(line.clone()).is_ok());
+    // The first one cannot be written, and the second one takes its time.
+    let (reader, pipe) = std::io::pipe()?;
+    let mut full = pipe.try_clone()?;
+    let fills = thread::spawn(move || while full.write_all(&[0; 4096]).is_ok() {});
+    thread::sleep(Duration::from_millis(50));
+    let mut slow = Some(std::fs::File::from(std::os::fd::OwnedFd::from(pipe)));
+    let mut swapped = Vec::new();
+    for (n, file) in files.into_iter().enumerate() {
+        let path = file.temp.into_temp_path();
+        let out = match n {
+            0 => std::fs::File::open(&path)?,
+            _ => slow.take().unwrap(),
+        };
+        let temp = tempfile::NamedTempFile::from_parts(out, path);
+        swapped.push(File { temp, ..file });
+    }
+    let own = shared.clone();
+    let writes = thread::spawn(move || write(&mut queue, &own, swapped, 48000));
+    let since = Instant::now();
+    while !shared.failed() && since.elapsed() < Duration::from_secs(5) {
+        thread::sleep(Duration::from_millis(1));
+    }
+    line.report(cpal::ErrorKind::DeviceNotAvailable);
+    shared.stop.store(true, SeqCst);
+    drop(reader);
+    fills.join().unwrap();
+    let (_, written) = writes.join().unwrap();
+    assert!(written.iter().all(|w| w.is_err()));
+    assert_eq!(shared.why(), WHY[Cause::File as usize]);
+    Ok(())
+}
+
+/// Nothing can be synced to the null device, though it takes all that is
+/// written.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_file_that_fails_as_it_is_closed_is_no_reason_for_the_others() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let armed = arm(dir.path(), &[Inputs::Mono(0), Inputs::Mono(1)]);
+    let (mut capture, mut queue, shared, mut files) = queued(&armed, 9000);
+    let bad = files.pop().unwrap();
+    let path = bad.temp.into_temp_path();
+    let null = std::fs::File::options().write(true).open("/dev/null")?;
+    let temp = tempfile::NamedTempFile::from_parts(null, path);
+    files.push(File { temp, ..bad });
+    push(&mut capture, &block(4, 0..500));
+    let (_, written) = finish(capture, &mut queue, &shared, files);
+    assert!(written[0].is_ok() && written[1].is_err());
+    assert!(!shared.failed());
     Ok(())
 }
 
@@ -2144,6 +2472,243 @@ fn a_fault_of_an_unwanted_file_is_told_and_the_file_deleted() -> Result<()> {
         "{told}"
     );
     assert!(!spool.exists() && !armed[1].path.exists());
+    Ok(())
+}
+
+#[test]
+fn a_pause_after_a_failure_does_not_hide_it() -> Result<()> {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Stop {
+        Never,
+        /// Playback had not heard of it.
+        Asked,
+        Heard,
+    }
+    for planned in [false, true] {
+        for stop in [Stop::Never, Stop::Asked, Stop::Heard] {
+            let dir = tempfile::tempdir()?;
+            let (_, player) = backing(dir.path(), 48000, 96_000)?;
+            let mut rig = Rig::new(2, 48000, 480);
+            // Everything that was asked for has come in.
+            rig.late = [0, 0];
+            let armed = arm(dir.path(), &[Inputs::Mono(0)]);
+            let passes = planned.then_some(Passes {
+                frames: 90_000,
+                count: 1,
+            });
+            let (take, mut capture, mut renderer) =
+                rolled(&armed, &rig, player, 0, passes, [0; 2], false)?;
+            for _ in 0..40 {
+                rig.step(&mut capture, Some(&mut renderer));
+            }
+            let pause = || renderer.ctrl.command.store(PAUSE, SeqCst);
+            match stop {
+                Stop::Never => {}
+                Stop::Asked => take.leave(),
+                Stop::Heard => {
+                    take.leave();
+                    pause();
+                    rig.step(&mut capture, Some(&mut renderer));
+                }
+            }
+            // Half a frame.
+            capture.push(&[0.; 3], Instant::now(), Duration::ZERO);
+            assert!(take.failed());
+            // As the window does.
+            renderer.ctrl.command.store(PAUSE, SeqCst);
+            rig.step(&mut capture, Some(&mut renderer));
+            let take = takes(take.finish()).remove(0);
+            let cause = match stop {
+                Stop::Never => "the input sent an incomplete block",
+                _ => "",
+            };
+            let told = (take.partial, take.cause);
+            assert_eq!(
+                told,
+                (stop == Stop::Never, cause.into()),
+                "{planned} {stop:?}"
+            );
+            assert_eq!(take.kept, 40 * 480);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_failure_before_playback_answers_goes_by_what_was_asked_first() -> Result<()> {
+    // Playback stands still while the input goes on, or both keep up. If it
+    // stands still, it may still hear of the pause.
+    for (stalled, asked, heard) in [
+        (true, false, true),
+        (true, false, false),
+        (false, false, false),
+        (false, true, false),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let (_, player) = backing(dir.path(), 48000, 96_000)?;
+        let mut rig = Rig::new(2, 48000, 480);
+        rig.late = [0, 0];
+        let armed = arm(dir.path(), &[Inputs::Mono(0)]);
+        let passes = stalled.then_some(Passes {
+            frames: 19_440,
+            count: 1,
+        });
+        let (take, mut capture, mut renderer) =
+            rolled(&armed, &rig, player, 0, passes, [0; 2], false)?;
+        for _ in 0..40 {
+            rig.step(&mut capture, Some(&mut renderer));
+        }
+        if stalled {
+            rig.step(&mut capture, None);
+            rig.step(&mut capture, None);
+            assert!(take.frames() > 19_440);
+        }
+        if asked {
+            take.leave();
+        }
+        capture.push(&[0.; 3], Instant::now(), Duration::ZERO);
+        // Only a stop that was asked for is waited for.
+        assert!(take.failed() && take.broken() != asked);
+        if heard {
+            renderer.ctrl.command.store(PAUSE, SeqCst);
+            rig.step(&mut capture, Some(&mut renderer));
+        }
+        let take = takes(take.finish()).remove(0);
+        let cause = if asked {
+            ""
+        } else {
+            "the input sent an incomplete block"
+        };
+        // Without an answer, more than what was played may have been kept.
+        let kept = if stalled && !heard { 19_440 } else { 40 * 480 };
+        let told = (take.partial, take.cause, take.kept);
+        assert_eq!(told, (!asked, cause.into(), kept), "{stalled} {heard}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_take_without_its_beginning_is_not_whole() -> Result<()> {
+    // The input comes a block late, which a pre-roll makes up for.
+    let missed = 480 - 211;
+    for (count, before, missed) in [(1, 0, missed), (3, 0, missed), (1, 2400, 0)] {
+        let dir = tempfile::tempdir()?;
+        let (_, mut player) = backing(dir.path(), 48000, 96_000)?;
+        let mut rig = Rig::new(2, 48000, 480);
+        let armed = arm(dir.path(), &[Inputs::Mono(0)]);
+        let passes = Passes {
+            frames: 4800,
+            count,
+        };
+        if count > 1 {
+            player.set_loop(Some(9600..14_400))?;
+        }
+        let rolls = [before, 0];
+        let (take, mut capture, mut renderer) =
+            rolled(&armed, &rig, player, 9600, Some(passes), rolls, false)?;
+        rig.turn(
+            |out, time, now| renderer.render(out, [2, 0], time, now),
+            |_, _, _| (),
+        );
+        let since = Instant::now();
+        while !take.reached_out() {
+            assert!(since.elapsed() < Duration::from_secs(10));
+            rig.step(&mut capture, Some(&mut renderer));
+            // The writer sets the end.
+            thread::sleep(Duration::from_millis(1));
+        }
+        let take = takes(take.finish()).remove(0);
+        let cause = match missed {
+            0 => "",
+            _ => "the input began too late",
+        };
+        let told = (take.partial, &*take.cause, take.kept);
+        assert_eq!(told, (missed > 0, cause, passes.total() - missed));
+    }
+    Ok(())
+}
+
+#[test]
+fn an_input_lost_after_the_last_frame_is_no_trouble() -> Result<()> {
+    let passes = Some(Passes {
+        frames: 1000,
+        count: 1,
+    });
+    for (captured, whole) in [(999, false), (1000, true)] {
+        let dir = tempfile::tempdir()?;
+        let armed = arm(dir.path(), &[Inputs::Mono(0)]);
+        let (take, mut capture) = Multitrack::prepare(&armed, 4, 48000, 0, passes, None)?;
+        let line = Arc::new(Line::default());
+        assert!(take.shared.input.set(line.clone()).is_ok());
+        push(&mut capture, &block(4, 0..captured));
+        line.report(ErrorKind::DeviceNotAvailable);
+        assert_eq!(take.failed(), !whole);
+        let take = takes(take.finish()).remove(0);
+        let cause = if whole {
+            ""
+        } else {
+            WHY[Cause::Input as usize]
+        };
+        let told = (take.partial, take.cause, take.kept);
+        assert_eq!(told, (!whole, cause.into(), captured as u64));
+    }
+    Ok(())
+}
+
+#[test]
+fn an_output_lost_in_the_post_roll_takes_nothing_from_the_take() -> Result<()> {
+    let (before, own) = (4800, 24_000);
+    for arrives in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let (_, player) = backing(dir.path(), 48000, 96_000)?;
+        let mut rig = Rig::new(2, 48000, 480);
+        rig.late[0] = 2400;
+        let armed = arm(dir.path(), &[Inputs::Mono(0)]);
+        let passes = Some(Passes {
+            frames: own,
+            count: 1,
+        });
+        let rolls = [before, 48_000];
+        let (take, mut capture, mut renderer) =
+            rolled(&armed, &rig, player, 10_000, passes, rolls, false)?;
+        // Blocks arrive as late as they say.
+        let mut coming = std::collections::VecDeque::new();
+        let end = (before + own) as usize;
+        let lost = end + 1440;
+        while !take.reached_out() && rig.now < 96_000 {
+            let plays = rig.now < lost;
+            let wide = [2, 0];
+            rig.turn(
+                |out, time, now| {
+                    if plays {
+                        renderer.render(out, wide, time, now);
+                    }
+                },
+                |data, now, late| coming.push_back((data.to_vec(), now, late)),
+            );
+            let now = rig.epoch + rig.time(rig.now);
+            if rig.now == lost {
+                assert!(take.frames() < end as u64);
+                take.shared.clock.as_ref().unwrap().lose(now);
+                assert!(!take.failed());
+            }
+            while coming.front().is_some_and(|b| b.1 <= now) && (arrives || rig.now < lost) {
+                let (data, now, late) = coming.pop_front().unwrap();
+                capture.push(&data, now, late);
+            }
+            // The writer sets the end.
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(take.reached_out(), arrives);
+        let take = takes(take.finish()).remove(0);
+        let cause = if arrives {
+            ""
+        } else {
+            "the last of the input never came in"
+        };
+        assert_eq!((take.partial, &*take.cause), (!arrives, cause));
+        assert!(!arrives || take.kept == own);
+    }
     Ok(())
 }
 
