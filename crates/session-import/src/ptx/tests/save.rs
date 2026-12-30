@@ -337,6 +337,7 @@ pub(super) fn clips_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
         !parts.iter().all(clear)
     };
     let mut held = 0;
+    let mut placed = Vec::new();
     for track in now.tracks.iter_mut().filter(|t| !t.clips.is_empty()) {
         let end = track
             .clips
@@ -351,9 +352,16 @@ pub(super) fn clips_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
         let bent = again.frames > 1_000 && stretched(track.origin);
         let unclear = unclear(track.origin, &again);
         held += usize::from(unclear);
-        if bent || unclear || Heard::of(&again).is_none() {
+        let copies = if bent || unclear || Heard::of(&again).is_none() {
             beyond.push(format!("{}: clips", track.name));
-        }
+            0
+        } else {
+            1 + usize::from(again.frames > 1_000)
+        };
+        let lane = opened.lanes.iter().find(|l| Some(l.origin) == track.origin);
+        let lane = lane.unwrap();
+        let like = doc.playlists[lane.list].events[lane.events[0]].index;
+        placed.push((lane.list, like, copies));
         again.start = end + 48_000;
         track.clips.push(again.clone());
         moved += 1;
@@ -374,6 +382,9 @@ pub(super) fn clips_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
     lost.iter().take(12).for_each(|l| println!("  {l}"));
     assert_eq!(lost, beyond);
     gain::is_read(&bytes);
+    for (list, like, copies) in placed {
+        gain::is_kept(raw, &bytes, list, like, copies);
+    }
     let [had, had_second] = identities(raw);
     let [has, second] = identities(&bytes);
     assert!(has.starts_with(&had) && has.len() >= had.len() + cut - 2 * lost.len());
