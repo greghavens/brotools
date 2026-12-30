@@ -11,6 +11,12 @@ struct Bar {
     wide: f32,
 }
 type Words = Vec<(String, Pos2)>;
+impl Grip {
+    /// Whether a group is being moved.
+    fn moves(&self) -> bool {
+        self.hold.is_some_and(|h| h.moves)
+    }
+}
 impl Bar {
     fn new(wide: f32) -> Self {
         let mut studio = Studio::default();
@@ -47,7 +53,9 @@ impl Bar {
                         studio.toolbar(ui);
                     } else {
                         // The Transport in its own window.
-                        studio.transport(ui, Pos2::ZERO, toolbar::Form::Full);
+                        ui.push_id("window", |ui| {
+                            studio.transport(ui, Pos2::ZERO, toolbar::Form::Full);
+                        });
                     }
                 });
         });
@@ -967,4 +975,184 @@ fn a_press_stays_with_its_control_when_the_rows_change() {
     bar.button(REWIND, PointerButton::Primary, false);
     bar.frame(vec![]);
     assert!(bar.studio.cursor < 480_000);
+}
+/// Rewind and Fast Forward in the toolbar and in the Transport window.
+const WINDS: [(&str, mix::View, [Pos2; 2]); 2] = [
+    (
+        "toolbar",
+        mix::View::Edit,
+        [REWIND, pos2(REWIND.x + 35., REWIND.y)],
+    ),
+    ("window", mix::View::Mix, [pos2(101., 25.), pos2(136., 25.)]),
+];
+impl Bar {
+    fn wait(&mut self, frames: usize) -> u64 {
+        for _ in 0..frames {
+            self.frame(vec![]);
+        }
+        self.studio.cursor
+    }
+}
+#[test]
+fn winding_lasts_as_long_as_the_button() {
+    let rate = 48_000;
+    for (name, view, places) in WINDS {
+        for (forward, at) in [false, true].into_iter().zip(places) {
+            let mut bar = Bar::new(1920.);
+            bar.studio.view = view;
+            bar.studio.end = 600 * rate;
+            let start = 300 * rate;
+            bar.studio.cursor = start;
+            bar.frame(vec![Event::PointerMoved(at)]);
+            bar.button(at, PointerButton::Primary, true);
+            let mut last = bar.wait(10);
+            assert_ne!(last, start, "{name} {forward}");
+            // Ten times the normal speed in every second, not only the first.
+            for second in 0..4 {
+                // Also away from the button, and back on it.
+                let to = [at, at + vec2(300., 200.), at + vec2(35., 0.), at][second];
+                bar.frame(vec![Event::PointerMoved(to)]);
+                let now = bar.wait(19);
+                let gone = now.abs_diff(last) as f64 / rate as f64;
+                assert!((gone - 10.).abs() < 1., "{name} {forward} {second} {gone}");
+                assert_eq!(now > last, forward);
+                last = now;
+            }
+            // Letting go ends it, here away from the button.
+            let away = at + vec2(300., 200.);
+            bar.frame(vec![Event::PointerMoved(away)]);
+            bar.button(away, PointerButton::Primary, false);
+            let last = bar.studio.cursor;
+            assert_eq!(bar.wait(20), last);
+            // A press that began elsewhere does not wind.
+            bar.button(away, PointerButton::Primary, true);
+            bar.frame(vec![Event::PointerMoved(at)]);
+            assert_eq!(bar.wait(30), last);
+            bar.button(at, PointerButton::Primary, false);
+            // Nor is a long press a click as well.
+            assert_eq!(bar.wait(2), last);
+        }
+    }
+}
+#[test]
+fn winding_is_as_fast_during_playback() {
+    let rate = 48_000;
+    for (name, view, places) in WINDS {
+        for (forward, at) in [false, true].into_iter().zip(places) {
+            let mut bar = Bar::new(1920.);
+            bar.studio.view = view;
+            bar.studio.end = 600 * rate;
+            bar.studio.cursor = 300 * rate;
+            bar.frame(vec![Event::PointerMoved(at)]);
+            bar.button(at, PointerButton::Primary, true);
+            let mut last = bar.wait(10);
+            for second in 0..3 {
+                for _ in 0..20 {
+                    // What playback adds between two frames.
+                    bar.studio.cursor += rate / 20;
+                    bar.frame(vec![]);
+                }
+                let now = bar.studio.cursor;
+                let gone = now.abs_diff(last) as f64 / rate as f64;
+                assert!((gone - 10.).abs() < 0.1, "{name} {forward} {second} {gone}");
+                assert_eq!(now > last, forward);
+                last = now;
+            }
+            // The next one starts from where the cursor is by then.
+            bar.button(at, PointerButton::Primary, false);
+            bar.studio.cursor = 300 * rate;
+            bar.button(at, PointerButton::Primary, true);
+            let now = bar.wait(10);
+            assert!(now.abs_diff(300 * rate) < 5 * rate, "{name} {forward}");
+        }
+    }
+}
+#[test]
+fn another_button_does_not_end_winding() {
+    let rate = 48_000;
+    for (name, view, places) in WINDS {
+        let at = places[1];
+        let mut bar = Bar::new(1920.);
+        bar.studio.view = view;
+        bar.studio.end = 600 * rate;
+        bar.frame(vec![Event::PointerMoved(at)]);
+        bar.button(at, PointerButton::Primary, true);
+        bar.wait(20);
+        let away = at + vec2(300., 300.);
+        bar.frame(vec![Event::PointerMoved(away)]);
+        for pressed in [true, false] {
+            bar.button(away, PointerButton::Secondary, pressed);
+            let last = bar.studio.cursor;
+            assert!(bar.wait(20) > last + 9 * rate, "{name} {pressed}");
+        }
+        // Let go and pressed again within one frame, away from it.
+        let modifiers = Modifiers::NONE;
+        let event = |pressed| Event::PointerButton {
+            pos: away,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        bar.frame(vec![event(false), event(true)]);
+        let last = bar.studio.cursor;
+        assert_eq!(bar.wait(20), last, "{name}");
+        bar.button(away, PointerButton::Primary, false);
+        assert_eq!(bar.wait(20), last);
+        // Nor does it begin with a button that came to it from elsewhere.
+        bar.button(away, PointerButton::Primary, true);
+        bar.frame(vec![Event::PointerMoved(at)]);
+        bar.button(at, PointerButton::Secondary, true);
+        assert_eq!(bar.wait(20), last, "{name}");
+    }
+}
+#[test]
+fn winding_ends_when_the_buttons_go_away() {
+    // Let go and pressed elsewhere meanwhile, or held all along.
+    for again in [true, false] {
+        for (name, view, places) in WINDS {
+            let at = places[1];
+            let mut bar = Bar::new(1920.);
+            bar.studio.view = view;
+            bar.studio.end = 600 * 48_000;
+            bar.frame(vec![Event::PointerMoved(at)]);
+            bar.button(at, PointerButton::Primary, true);
+            let start = bar.studio.cursor;
+            assert!(bar.wait(20) > start, "{name}");
+            bar.studio.view = match view {
+                mix::View::Edit => mix::View::Mix,
+                _ => mix::View::Edit,
+            };
+            let away = at + vec2(300., 300.);
+            bar.frame(vec![Event::PointerMoved(away)]);
+            if again {
+                bar.button(away, PointerButton::Primary, false);
+                bar.button(away, PointerButton::Primary, true);
+            }
+            let last = bar.studio.cursor;
+            bar.studio.view = view;
+            assert_eq!(bar.wait(20), last, "{name} {again}");
+            bar.frame(vec![Event::PointerMoved(at)]);
+            assert_eq!(bar.wait(20), last, "{name} {again}");
+            // The next press on it winds again.
+            bar.button(at, PointerButton::Primary, false);
+            bar.button(at, PointerButton::Primary, true);
+            assert!(bar.wait(20) > last, "{name} {again}");
+        }
+    }
+}
+#[test]
+fn winding_stops_at_both_ends() {
+    for (name, view, places) in WINDS {
+        for (at, to) in places.into_iter().zip([0, 60 * 48_000]) {
+            let mut bar = Bar::new(1920.);
+            bar.studio.view = view;
+            bar.studio.cursor = 30 * 48_000;
+            bar.frame(vec![Event::PointerMoved(at)]);
+            bar.button(at, PointerButton::Primary, true);
+            assert_eq!(bar.wait(100), to, "{name}");
+            assert_eq!(bar.wait(20), to);
+            bar.button(at, PointerButton::Primary, false);
+            assert_eq!(bar.wait(2), to);
+        }
+    }
 }

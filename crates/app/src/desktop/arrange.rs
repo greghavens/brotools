@@ -52,10 +52,6 @@ pub(super) struct Grip {
     pub clicks: Vec<Pos2>,
 }
 impl Grip {
-    /// Whether a group is being moved.
-    pub fn moves(&self) -> bool {
-        self.hold.is_some_and(|h| h.moves)
-    }
     /// Whether the last press is for moving a group, also once that was given
     /// up. It does not count as holding a control then.
     pub fn keeps(&self) -> bool {
