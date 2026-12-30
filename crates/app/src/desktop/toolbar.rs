@@ -370,7 +370,7 @@ impl Studio {
         let muted = self
             .doc
             .as_ref()
-            .is_some_and(|d| d.tracks.iter().any(|t| t.mute));
+            .is_some_and(|d| (0..d.tracks.len()).any(|i| self.riding.mute(d, i, self.cursor)));
         for (left, art, on, color) in [
             (282., "status-solo", self.solo.any(), AMBER),
             (300., "status-mute", muted, AMBER),
