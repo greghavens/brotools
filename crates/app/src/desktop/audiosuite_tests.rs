@@ -17,6 +17,15 @@ impl Studio {
         self.suites.open.insert(0, own);
         done
     }
+    /// Render with the first window, and maybe change one's mind.
+    pub(in crate::desktop) fn render_first(&mut self, cancel: bool) -> Result<()> {
+        let id = self.suites.open[0].id;
+        self.render_audiosuite(id)?;
+        if let Some(work) = self.suites.work.as_ref().filter(|_| cancel) {
+            work.progress.cancel();
+        }
+        Ok(())
+    }
 }
 fn tone(n: usize) -> f32 {
     (n as f32 * 0.05).sin() * 0.25

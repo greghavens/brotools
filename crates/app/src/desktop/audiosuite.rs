@@ -257,14 +257,15 @@ impl Studio {
     fn begin_audiosuite(&mut self, own: &Suite, preview: bool) -> Result<()> {
         self.commit_pending_mix();
         let target = self.audiosuite_target()?;
-        let before = self.doc.clone().ok_or("open a session")?;
         let allow = self.allowed();
         if !preview {
             // Here a lock can still be asked about.
-            edits::permit(allow, &mut before.clone(), |doc| {
-                AudioSuite::may_render(doc, &target)
-            })?;
+            let mut doc = self.doc.clone().ok_or("open a session")?;
+            edits::permit(allow, &mut doc, |doc| AudioSuite::may_render(doc, &target))?;
+            // It can be over before anyone looks.
+            self.rest_rides();
         }
+        let before = self.doc.clone().ok_or("open a session")?;
         let job = own.order(before.sample_rate);
         let path = self.path.clone();
         if preview {

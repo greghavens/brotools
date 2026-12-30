@@ -9,11 +9,15 @@ use std::{borrow::Cow, collections::BTreeSet};
 /// A track with its fader where the VCA masters above it put it.
 pub(super) fn shown(doc: &Session, i: usize) -> Cow<'_, Track> {
     let (track, gain) = (&doc.tracks[i], doc.fader(i));
-    if gain == track.gain {
+    let still = track.props.automation.still;
+    if gain == track.gain && still.is_none() {
         return Cow::Borrowed(track);
     }
     let mut track = track.clone();
     track.gain = gain;
+    if let Some(still) = still {
+        track.pan = still.pan;
+    }
     Cow::Owned(track)
 }
 /// The strips as they play: under their VCA masters, folders and solos.
@@ -43,7 +47,13 @@ pub(super) fn set(doc: &mut Session, i: usize, next: &Track) -> Result<()> {
             doc.turn(i, Control::Left, next.balance, false)?;
         }
         (None, None) => {}
-        _ => (doc.tracks[i].pan, doc.tracks[i].balance) = (next.pan, next.balance),
+        _ => {
+            let track = &mut doc.tracks[i];
+            (track.pan, track.balance) = (next.pan, next.balance);
+            if let Some(still) = &mut track.props.automation.still {
+                still.pan = next.pan;
+            }
+        }
     }
     if next.mute != now.mute {
         doc.set_mute(i, next.mute)?;
@@ -107,15 +117,25 @@ pub(super) fn set_insert(doc: &mut Session, track: usize, slot: usize, next: Ins
         }
     }
 }
+/// A send with its controls where they rest while automation is off.
+pub(super) fn resting(send: &Send) -> Send {
+    let mut send = send.clone();
+    if let Some(still) = send.still {
+        (send.gain, send.pan) = (still.gain, still.pan);
+    }
+    send
+}
 /// The same for a send.
 pub(super) fn set_send(doc: &mut Session, i: usize, n: usize, next: Send) -> Result<()> {
     let slot = u8::try_from(n)?;
-    let now = doc.tracks[i].routing.sends[n].clone();
+    let own = doc.tracks[i].routing.sends[n].clone();
     doc.tracks[i].routing.sends[n] = Send {
-        gain: now.gain,
-        pan: now.pan,
+        gain: own.gain,
+        pan: own.pan,
+        still: own.still,
         ..next.clone()
     };
+    let now = resting(&own);
     if next.gain != now.gain {
         doc.turn(i, Control::SendLevel(slot), next.gain, false)?;
     }
@@ -128,7 +148,13 @@ pub(super) fn set_send(doc: &mut Session, i: usize, n: usize, next: Send) -> Res
                 doc.turn(i, Control::SendRight(slot), right, false)?;
             }
         }
-        _ => doc.tracks[i].routing.sends[n].pan = next.pan,
+        _ => {
+            let send = &mut doc.tracks[i].routing.sends[n];
+            send.pan = next.pan;
+            if let Some(still) = &mut send.still {
+                still.pan = next.pan;
+            }
+        }
     }
     Ok(())
 }

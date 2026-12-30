@@ -100,7 +100,7 @@ impl Session {
                 if from >= to {
                     continue;
                 }
-                let [gain, _, left, right] = player.mixer.read(index);
+                let [gain, _, left, right, ..] = player.mixer.read(index);
                 let placed = doc.tracks[index].pan.is_some();
                 let mut curve = automation::Curve::new(&player.curves[index], from - late);
                 let path = &mut paths[slot];

@@ -331,6 +331,8 @@ pub(super) struct Pad {
     at: usize,
     /// Entries written since the last reset, so clearing takes constant time.
     valid: usize,
+    /// What the others count as.
+    rest: Frame,
 }
 impl Pad {
     pub fn new(frames: usize) -> Self {
@@ -338,6 +340,7 @@ impl Pad {
             data: vec![[0.; 2]; frames],
             at: 0,
             valid: 0,
+            rest: [0.; 2],
         }
     }
     pub fn is_empty(&self) -> bool {
@@ -355,12 +358,16 @@ impl Pad {
         }
         if self.valid < self.data.len() {
             self.valid += 1;
-            return [0.; 2];
+            return self.rest;
         }
         old
     }
     pub fn reset(&mut self) {
-        self.valid = 0;
+        self.fill([0.; 2]);
+    }
+    /// As if it had held this all the time.
+    pub fn fill(&mut self, x: Frame) {
+        (self.valid, self.rest) = (0, x);
     }
 }
 
