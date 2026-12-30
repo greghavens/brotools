@@ -655,7 +655,7 @@ impl Studio {
         if !clicks.is_empty() {
             let to = clicks
                 .iter()
-                .fold(self.cursor, |at, to| self.nudged(at, *to));
+                .fold(self.cursor, |at, to| self.nudged(at, *to).min(self.end));
             act = Some(Action::Seek(to));
         }
         let place = spot(0.);
