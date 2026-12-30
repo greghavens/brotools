@@ -317,8 +317,8 @@ struct Studio {
     said: Option<(String, Instant)>,
     inspector: Option<ClipEdit>,
     mix_before: Option<Session>,
-    /// The session before the sends that are held were moved.
-    sends_before: Option<Session>,
+    /// The send that the mouse moves, until it lets go.
+    turning: Option<mix::Turning>,
     rack: plugins::Racks,
     editing: edits::Editing,
     choices: choices::Choices,
@@ -597,7 +597,7 @@ impl Studio {
     /// No control is held any more. A move that waits for the first block may
     /// still become part of the edit.
     fn rest_mix(&mut self) {
-        self.sends_before = None;
+        self.turning = None;
         if !self.riding.is_early() {
             self.settle_mix();
         }
@@ -1004,7 +1004,7 @@ impl Studio {
             // The stream is where the pass has ended until it hears of this.
             self.write_rides();
             // A send that is still held can be given up yet.
-            if self.sends_before.is_none() {
+            if self.turning.is_none() {
                 self.settle_mix();
             }
         } else {
