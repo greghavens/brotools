@@ -22,9 +22,15 @@ pub struct Slot<T> {
 }
 /// Most things one callback holds at a time, with the next one.
 const HELD: usize = 3;
+/// Sets of curves that may be on their way. Only the last one counts, and more
+/// than this are never made while a device answers.
+const CURVES: usize = 32;
 pub fn slot<T>() -> (Feed<T>, Slot<T>) {
-    let (sender, fresh) = RingBuffer::new(2);
-    let (spent, old) = RingBuffer::new(8);
+    slot_for(2)
+}
+fn slot_for<T>(room: usize) -> (Feed<T>, Slot<T>) {
+    let (sender, fresh) = RingBuffer::new(room);
+    let (spent, old) = RingBuffer::new(room + 2 * HELD);
     let feed = Feed {
         fresh: sender,
         spent: old,
@@ -408,10 +414,9 @@ impl Stage {
                 voice.look();
             }
             // They belong to the faders that were set in the same change.
-            for _ in 0..2 {
-                if let Some(new) = self.curves.next()
-                    && let Some(old) = self.turning.replace(new)
-                {
+            for _ in 0..CURVES {
+                let Some(new) = self.curves.next() else { break };
+                if let Some(old) = self.turning.replace(new) {
                     self.curves.give_back(old);
                 }
             }
@@ -427,9 +432,11 @@ impl Stage {
                 done = p.player.turn_over(curves);
             }
             for p in players.into_iter().flatten() {
-                // Only what still fades waits with its fader.
-                let own = self.turning.as_ref().filter(|t| Arc::ptr_eq(&t.0, &p.ctrl));
-                p.player.accept_with(own.map(|t| &t.1));
+                // The faders wait with the curves that they came with.
+                let own = |t: &Turning| Arc::ptr_eq(&t.0, &p.ctrl);
+                if done || !self.turning.as_ref().is_some_and(own) {
+                    p.player.accept();
+                }
                 if let Some(clicks) = &mut p.clicks {
                     clicks.player.accept();
                 }
@@ -593,7 +600,7 @@ impl Out {
         let line = Arc::<Line>::default();
         let (programs, next) = slot();
         let (inputs, heard) = slot();
-        let (curves, turning) = slot();
+        let (curves, turning) = slot_for(CURVES);
         let (voices, voice) = slot();
         let stage = Stage {
             programs: next,
@@ -645,9 +652,9 @@ impl Out {
     ) -> Result<Playback> {
         self.take_on(player, clock, cue, None, count)
     }
-    /// Whether `turn` would be taken now.
-    pub fn turns(&self) -> bool {
-        self.curves.room()
+    /// How often `turn` would be taken now.
+    pub fn turns(&self) -> usize {
+        self.curves.fresh.slots()
     }
     /// Volume curves for this player, in one change with its faders.
     pub fn turn(&mut self, play: &Playback, curves: brotools_engine::Curves) -> Result<()> {
