@@ -703,6 +703,7 @@ fn went_down(i: &mut egui::InputState, held: egui::Modifiers, own: egui::Key) ->
 impl Studio {
     /// The Record button of the transport.
     pub(super) fn press_record(&mut self) -> Result<()> {
+        self.end_winding();
         if self.tape.live.is_some() {
             return self.press_live();
         } else if !self.tape.ready && self.dialog_open() {
