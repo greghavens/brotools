@@ -228,7 +228,7 @@ pub(super) struct Editor {
     hover: Option<(u64, u8)>,
 }
 impl Editor {
-    fn new(id: u64, track: usize) -> Self {
+    pub(super) fn new(id: u64, track: usize) -> Self {
         Self {
             id,
             target: true,
@@ -469,6 +469,9 @@ impl Studio {
             if let Some(action) = self.editors.pending.take() {
                 self.action(action);
             }
+        }
+        if space {
+            self.refuse_take(&Action::Play);
         }
         space
     }
