@@ -223,7 +223,7 @@ fn default_leaves_every_path_in_use() -> Result<()> {
 #[test]
 fn default_on_a_wide_interface_makes_room_for_what_is_used() -> Result<()> {
     let mut w = window(vec![out("Far", 101, false)])?;
-    w.studio.io.defaults.output = 128;
+    w.studio.io.defaults.output = 132;
     w.studio.open_routes(Page::Output);
     click(&mut w, "Default");
     click(&mut w, "Apply");
