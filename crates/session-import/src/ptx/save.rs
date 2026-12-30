@@ -325,7 +325,7 @@ pub(super) fn rewrite(
     clock: &Clock,
     (homes, lanes): (&Homes, &[Placed]),
     before: &Session,
-    (now, order): (&Session, &Order),
+    (now, order, locked): (&Session, &Order, &BTreeSet<u64>),
     shelf: &Shelf,
 ) -> Result<(Vec<u8>, Vec<Lost>, Option<Stuck>)> {
     let mut refused = Vec::new();
@@ -341,7 +341,7 @@ pub(super) fn rewrite(
     }
     refused.extend(stranded(before, now, &reached));
     names::rename(&mut tree, doc, homes, before, &tracks)?;
-    let changes = Changes::between(lanes, before, &tracks);
+    let changes = Changes::between(lanes, before, &tracks, locked);
     let units = changes.units();
     let mut new = changes.recordings(&units, before);
     let attempt = |units: &[Unit], new: &BTreeMap<PathBuf, New>| -> Result<Round> {
@@ -505,11 +505,6 @@ fn stranded(before: &Session, now: &Session, reached: &BTreeSet<u64>) -> Vec<Los
     out
 }
 
-/// The mark shows that a clip can have come from elsewhere, though not which gain
-/// it had there. The rest of the track is written, so this is not about its clips.
-const REPLACED: &str = "clip gain of colored or quantized clips";
-/// Recordings that clips with a gain show. See `gain::held`.
-type Held = BTreeSet<PathBuf>;
 /// Clips by what they sound like, in the order they play.
 fn heard(clips: &[Clip]) -> Vec<(u64, u64, Option<Heard>, &Clip)> {
     let mut out = clips
@@ -519,7 +514,7 @@ fn heard(clips: &[Clip]) -> Vec<(u64, u64, Option<Heard>, &Clip)> {
     out.sort_by_key(|c| (c.0, c.1));
     out
 }
-fn same_clips(a: &[Clip], b: &[Clip], held: &Held) -> bool {
+fn same_clips(a: &[Clip], b: &[Clip]) -> bool {
     // A file can be swapped for another recording under the same name.
     let source = |a: &Clip, b: &Clip| {
         let known = |a: Option<&str>, b| a.is_none() || a == b;
@@ -528,18 +523,12 @@ fn same_clips(a: &[Clip], b: &[Clip], held: &Held) -> bool {
                 .zip(b.files())
                 .all(|(a, b)| a.0 == b.0 && known(a.1, b.1))
     };
-    // No clip says which gain it has, so one with another history can sound
-    // different.
-    let other = |a: &Clip, b: &Clip| {
-        let mut b = b.clone();
-        b.sha256.clone_from(&a.sha256);
-        held.contains(&a.media) && *a != b
-    };
     a == b
         || a.len() == b.len()
-            && heard(a).iter().zip(heard(b)).all(|(a, b)| {
-                a.3 == b.3 || source(a.3, b.3) && !other(a.3, b.3) && a.2.is_some() && a.2 == b.2
-            })
+            && heard(a)
+                .iter()
+                .zip(heard(b))
+                .all(|(a, b)| a.3 == b.3 || source(a.3, b.3) && a.2.is_some() && a.2 == b.2)
 }
 
 /// An edit that a reopened session does not show.
@@ -552,7 +541,7 @@ pub(super) struct Lost {
     what: &'static str,
 }
 impl Lost {
-    fn of(track: &Track, what: &'static str) -> Self {
+    pub fn of(track: &Track, what: &'static str) -> Self {
         Self {
             track: Some((track.origin, track.name.clone())),
             file: None,
@@ -628,13 +617,7 @@ pub(super) fn unite(lost: Vec<Lost>, whole: &[(&Track, [Option<u64>; 2])]) -> Ve
     let states = states(&plain, &plain).map(|s| s.0);
     let mut out = Vec::<Lost>::new();
     for mut one in lost {
-        let whole_track = [
-            "clip colors",
-            REPLACED,
-            "input",
-            "name",
-            "performance to restore",
-        ];
+        let whole_track = ["clip colors", "input", "name", "performance to restore"];
         if (whole_track.contains(&one.what) || states.contains(&one.what))
             && let Some((Some(origin), _)) = one.track
             && let Some((track, _)) = whole.iter().find(|w| w.1.contains(&Some(origin)))
@@ -771,7 +754,6 @@ pub(super) fn settle(
     written: &Session,
     before: &Session,
     refused: &[Lost],
-    held: &Held,
 ) {
     let tracks = Tracks::of(written);
     for track in &mut reopened.tracks {
@@ -783,7 +765,6 @@ pub(super) fn settle(
             from,
             track,
             track.origin.and_then(|o| find(&before.tracks, o)),
-            held,
         );
         let not = |what| refused.iter().any(|r| r.meets(&Lost::of(&stored, what)));
         if not("volume automation") || not("fader") {
@@ -791,6 +772,10 @@ pub(super) fn settle(
         }
         if not("pan automation") || not("pan") {
             (track.pan, track.pan_points) = (stored.pan, stored.pan_points.clone());
+        }
+        // They can sound the same without the gain that the file has for them.
+        if not("clips") {
+            track.clips = stored.clips;
         }
     }
 }
@@ -805,12 +790,7 @@ pub(super) fn with_refused(mut lost: Vec<Lost>, refused: &[Lost]) -> Vec<Lost> {
 }
 
 /// Edits that a reopened session does not show.
-pub(super) fn unwritten(
-    now: &Session,
-    reopened: &Session,
-    before: &Session,
-    held: &Held,
-) -> Vec<Lost> {
+pub(super) fn unwritten(now: &Session, reopened: &Session, before: &Session) -> Vec<Lost> {
     let mut out = Vec::new();
     if now.sample_rate != reopened.sample_rate {
         out.push("Sample rate".into());
@@ -866,7 +846,7 @@ pub(super) fn unwritten(
         left.remove(&twin);
         sorted &= last.replace(twin).is_none_or(|l| l < twin);
         let was = a.origin.and_then(|o| find(&before.tracks, o));
-        differences(a, &reopened.tracks[twin], (was, held), &mut out);
+        differences(a, &reopened.tracks[twin], was, &mut out);
     }
     if !sorted {
         out.push("Track order".into());
@@ -910,7 +890,7 @@ fn unmarked(midi: &MidiTrack) -> MidiTrack {
     midi
 }
 /// Gives `b` the values of `a` that the original format cannot tell apart.
-fn align(a: &Track, b: &mut Track, was: Option<&Track>, held: &Held) {
+fn align(a: &Track, b: &mut Track, was: Option<&Track>) {
     // The original format is coarser than ours. Half a step is no loss.
     if tenths(a.gain).is_some_and(|g| tenths(b.gain) == Some(g)) {
         b.gain = a.gain;
@@ -936,11 +916,7 @@ fn align(a: &Track, b: &mut Track, was: Option<&Track>, held: &Held) {
     {
         (b.pan, b.pan_points) = (a.pan, a.pan_points.clone());
     }
-    if same_clips(
-        &clips::uncolored(&a.clips),
-        &clips::uncolored(&b.clips),
-        held,
-    ) {
+    if same_clips(&clips::uncolored(&a.clips), &clips::uncolored(&b.clips)) {
         // The file has no place for the colors, so they are not taken along.
         let kept = b.clips.iter().map(|c| (c.props.color, c.props.moved));
         let kept = kept.collect::<Vec<_>>();
@@ -965,7 +941,7 @@ fn align(a: &Track, b: &mut Track, was: Option<&Track>, held: &Held) {
         }
     }
 }
-fn differences(a: &Track, b: &Track, (was, held): (Option<&Track>, &Held), out: &mut Vec<Lost>) {
+fn differences(a: &Track, b: &Track, was: Option<&Track>, out: &mut Vec<Lost>) {
     // Whatever a track has is compared below. This stops the build when it gets
     // something new, which would be lost without a word.
     let Track {
@@ -988,8 +964,6 @@ fn differences(a: &Track, b: &Track, (was, held): (Option<&Track>, &Held), out: 
     } = a;
     // The format has no place for them.
     let painted = a.clips.iter().any(|c| c.props.color.is_some());
-    let marked = |c: &Clip| c.props.color.is_some() || c.props.moved != 0;
-    let replaced = a.clips.iter().any(|c| held.contains(&c.media) && marked(c));
     let changed = |m: &MidiTrack| m.events.iter().any(|e| e.was.is_some());
     let changed =
         a.midi.as_ref().is_some_and(changed) || a.clips.iter().any(|c| c.props.moved != 0);
@@ -1002,7 +976,7 @@ fn differences(a: &Track, b: &Track, (was, held): (Option<&Track>, &Held), out: 
     // Tracks made up on opening have no place in the file, so nothing of them is
     // rounded there.
     if a.origin.is_some() {
-        align(a, &mut b, was, held);
+        align(a, &mut b, was);
     }
     for (what, same) in [
         ("name", a.name == b.name),
@@ -1012,7 +986,6 @@ fn differences(a: &Track, b: &Track, (was, held): (Option<&Track>, &Held), out: 
         ("volume automation", a.gain_points == b.gain_points),
         ("pan automation", a.pan_points == b.pan_points),
         ("clips", (&a.clips, a.take) == (&b.clips, b.take)),
-        (REPLACED, !replaced),
         ("notes", a.midi == b.midi),
         ("frozen audio", a.frozen == b.frozen),
         ("input", a.input == b.input),
