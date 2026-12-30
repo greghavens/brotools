@@ -117,6 +117,9 @@ pub(super) enum Ask {
     Rack(usize),
     /// A plug-in window beside the others.
     Another(usize),
+    /// The window of a send, and one beside the others.
+    SendWindow(usize),
+    AnotherSend(usize),
     Roll,
     Curve,
     Routes,
@@ -599,75 +602,31 @@ pub(super) fn send(
                 on: !now.mute,
             });
         }
-        return send_level(press, n, now);
-    }
-    egui::Popup::menu(&press).show(|ui| {
-        // The master takes no sends.
-        if let Some(Some(to)) = paths.menu(ui, track, None, false) {
-            ask = Some(Ask::Wire(mix::Wire::Send(usize::MAX, to)));
-        }
-        ui.separator();
-        if ui.button("New auxiliary").clicked() {
-            ask = Some(Ask::Wire(mix::Wire::Bus(usize::MAX)));
-        }
-    });
-    ask
-}
-/// The level and the pan are heard while they are moved. Escape has them back
-/// where they were.
-fn send_level(press: egui::Response, n: usize, now: &brotools_engine::Send) -> Option<Ask> {
-    let mut ask = None;
-    let press = press.on_hover_text(format!("{} · {} dB", now.bus, mix::written(now.gain)));
-    egui::Popup::menu(&press)
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .show(|ui| {
-            let mut draft = now.clone();
-            ui.strong(&now.bus);
-            let (place, _) = ui.allocate_exact_size(vec2(20., 16.), egui::Sense::hover());
-            let look = Key::new("Mute send", "Mute").lit(now.mute, ORANGE);
-            let mute = key(ui, place, look).clicked();
-            let ink = if now.mute { C::BLACK } else { LABEL };
-            text(ui, place.center(), Align2::CENTER_CENTER, 11., ink, "M");
-            let mut at = mix::throw(draft.gain);
-            let level = ui.horizontal(|ui| {
-                let slider = egui::Slider::new(&mut at, 0.0..=1.).show_value(false);
-                let slider = ui.add(slider);
-                ui.monospace(format!("{} dB", mix::written(draft.gain)));
-                slider
+        if press.clicked() {
+            ask = Some(match held.shift {
+                true => Ask::AnotherSend(n),
+                false => Ask::SendWindow(n),
             });
-            let level = level.inner;
-            if level.changed() {
-                draft.gain = mix::gain_at(at);
-            }
-            if ui.button("0 dB").clicked() {
-                draft.gain = 1.;
-            }
-            let side = draft.pan.as_mut();
-            let side = side.and_then(|pan| pan_dials(ui, pan, false));
-            ui.checkbox(&mut draft.pre_fader, "Pre-fader");
-            // The toolkit ends a drag on Escape as if the button had been let go.
-            if mute {
-                let slots = n..n + 1;
-                let (every, on) = (false, !now.mute);
-                ask = Some(Ask::MuteSends { slots, every, on });
-            } else if draft != *now && !tools::escaped(ui.ctx()) {
-                ask = Some(Ask::Send(n, draft));
-            } else if let Ok(slot) = u8::try_from(n) {
-                // Automation gives way to a hand that rests on it.
-                let level = level.is_pointer_button_down_on();
-                let level = level.then_some(riding::What::Send(slot));
-                let side = side.map(|side| riding::What::SendPan(slot, side));
-                ask = level.or(side).map(Ask::Touch);
+        }
+        let press = press.on_hover_text(format!(
+            "{} · {} dB\nShift-click for another window",
+            now.bus,
+            mix::written(now.gain)
+        ));
+        egui::Popup::context_menu(&press).show(|ui| {
+            if let Some(chosen) = sends::path_menu(ui, track, n, Some(now), paths) {
+                ask = Some(chosen);
             }
             if ui.button("More…").clicked() {
                 ask = Some(Ask::Routes);
                 ui.close();
             }
-            if ui.button("No send").clicked() {
-                ask = Some(Ask::Wire(mix::Wire::Unsend(usize::MAX, n)));
-                ui.close();
-            }
         });
+        return ask;
+    }
+    egui::Popup::menu(&press).show(|ui| {
+        ask = sends::path_menu(ui, track, n, None, paths);
+    });
     ask
 }
 /// Where the sound of a track comes from.
