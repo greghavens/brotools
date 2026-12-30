@@ -77,15 +77,18 @@ impl Plan {
 pub(super) struct KeyLanes {
     plan: Plan,
     lanes: BTreeMap<usize, Vec<Range<i64>>>,
+    /// How it is written, from which frame on.
+    over: Vec<(i64, Overdub)>,
 }
 impl KeyLanes {
     /// As many parts as one track may have.
     const MOST: usize = 200;
     /// These record from the first frame on.
-    pub fn new(plan: Plan, open: &BTreeSet<usize>) -> Self {
+    pub fn new(plan: Plan, open: &BTreeSet<usize>, how: Overdub) -> Self {
         let whole = |&i: &usize| (i, std::iter::once(0..i64::MAX).collect());
         let lanes = open.iter().map(whole).collect();
-        Self { plan, lanes }
+        let over = vec![(0, how)];
+        Self { plan, lanes, over }
     }
     fn is_open(parts: &[Range<i64>]) -> bool {
         parts.last().is_some_and(|p| p.end == i64::MAX)
@@ -131,54 +134,53 @@ impl KeyLanes {
             }
         }
     }
-    /// What each track recorded, cut where the take went back to its start.
-    pub fn passes(&self) -> BTreeMap<usize, Vec<Pass>> {
+    /// From now on it is written like this.
+    pub fn write_as(&mut self, how: Overdub) {
+        if self.over.last().is_none_or(|last| last.1 != how) {
+            self.over.push((self.plan.heard().max(0), how));
+        }
+    }
+    /// What each track recorded, up to the end of the take.
+    fn recorded(&self) -> BTreeMap<usize, Vec<Range<i64>>> {
+        let end = self.plan.end();
+        let end = match self.plan.length.filter(|_| !self.plan.looped) {
+            Some(n) => end.min(i64::try_from(n).unwrap_or(i64::MAX)),
+            None => end,
+        };
+        let cut = |p: &Range<i64>| p.start..p.end.min(end);
+        let lanes = self.lanes.iter().map(|(i, parts)| {
+            let parts = parts.iter().map(cut).filter(|p| !p.is_empty());
+            (*i, parts.collect::<Vec<_>>())
+        });
+        lanes.filter(|l| !l.1.is_empty()).collect()
+    }
+    /// The passes of one track, cut where the take went back to its start. A
+    /// short loop has very many, so they come one by one.
+    fn passes(&self, parts: Vec<Range<i64>>) -> impl Iterator<Item = Pass> + use<> {
         let Plan { start, length, .. } = self.plan;
-        let long = length
-            .map_or(i64::MAX, |n| n.min(i64::MAX as u64) as i64)
-            .max(1);
-        let end = match self.plan.looped {
-            true => self.plan.end(),
-            false => self.plan.end().min(long),
-        };
-        let pass = |from: i64, to: i64| {
-            let place = |at: i64| start.saturating_add(at as u64);
-            let round = if self.plan.looped {
-                from / long * long
-            } else {
-                0
-            };
-            Pass {
-                from,
-                range: place(from - round)..place(to - round),
-            }
-        };
-        let cut = |part: &Range<i64>| {
-            let (mut at, end) = (part.start, part.end.min(end));
-            let mut out = vec![];
-            while at < end {
-                let next = match self.plan.looped {
-                    true => ((at / long + 1).saturating_mul(long)).min(end),
-                    false => end,
-                };
-                out.push(pass(at, next));
-                at = next;
-            }
-            out
-        };
-        let lanes = self.lanes.iter();
-        let lanes = lanes.map(|(i, parts)| (*i, parts.iter().flat_map(cut).collect::<Vec<_>>()));
-        lanes.filter(|(_, passes)| !passes.is_empty()).collect()
+        let long = length.filter(|_| self.plan.looped);
+        let long = long.map_or(i64::MAX, |n| i64::try_from(n).unwrap_or(i64::MAX).max(1));
+        parts.into_iter().flat_map(move |part| {
+            let mut at = part.start;
+            std::iter::from_fn(move || {
+                let from = at;
+                let lap = from / long * long;
+                at = lap.saturating_add(long).min(part.end);
+                let place = |at: i64| start.saturating_add((at - lap) as u64);
+                let range = place(from)..place(at);
+                (from < part.end).then_some(Pass { from, range })
+            })
+        })
     }
     /// Tells of a take that the output cut short.
-    fn cut_short(&self, doc: &Session, tracks: &BTreeMap<usize, Vec<Pass>>) -> Option<String> {
+    fn cut_short(&self, doc: &Session, tracks: &BTreeSet<usize>) -> Option<String> {
         let Plan { clock, length, .. } = &self.plan;
         let planned = length.filter(|_| !self.plan.looped);
         let end = self.plan.end().max(0) as u64;
         if !clock.lost() || planned.is_some_and(|n| end >= n) {
             return None;
         }
-        let names = tracks.keys().filter_map(|&i| doc.tracks.get(i));
+        let names = tracks.iter().filter_map(|&i| doc.tracks.get(i));
         let names = names.map(|t| t.name.as_str()).collect::<Vec<_>>();
         let names = Some(names.join(", ")).filter(|n| !n.is_empty())?;
         let told = live::short(&names, end, planned, doc.sample_rate);
@@ -266,6 +268,13 @@ impl Reel {
                 let end = take.plan.end().min(take.plan.heard());
                 take.plan.clock.rolls[0] > 0 && end <= 0
             }
+        }
+    }
+    /// It ended before anything of the take was heard.
+    pub fn empty(&self) -> bool {
+        match self {
+            Self::Audio(take) => take.early(),
+            Self::Keys(take) => take.plan.end().min(take.plan.heard()) <= 0,
         }
     }
     pub fn counting(&self) -> bool {
@@ -387,6 +396,17 @@ impl Studio {
             self.status = format!("Error · {e}");
         }
     }
+    /// The button of MIDI Merge, which also counts from now on in a take.
+    pub(super) fn merge_key(&mut self, ui: &mut egui::Ui, place: Rect) {
+        let looped = self.tape.mode == live::Mode::Loop;
+        self.inputs.take.merge_button(ui, place, looped);
+        self.follow_merge();
+    }
+    pub(super) fn follow_merge(&mut self) {
+        if let Some(live) = &mut self.tape.live {
+            live.keys.write_as(self.inputs.take.how(live.loop_record));
+        }
+    }
     /// Writes what the keyboards played, in one step with the audio if that is
     /// `placed` already. Returns the number of tracks, and what to tell of them,
     /// first what is only good to know.
@@ -397,7 +417,8 @@ impl Studio {
         placed: bool,
     ) -> (usize, [Vec<String>; 2]) {
         let mut told = [vec![], vec![]];
-        let lanes = keys.passes();
+        let lanes = keys.recorded();
+        let tracks = lanes.keys().copied().collect::<BTreeSet<_>>();
         let clock = keys.plan.clock.place();
         let (Some(clock), false) = (clock, lanes.is_empty()) else {
             self.inputs.take.give_up();
@@ -409,17 +430,22 @@ impl Studio {
         let Some(before) = self.doc.clone() else {
             return (0, told);
         };
-        told[0].extend(keys.cut_short(&before, &lanes));
+        told[0].extend(keys.cut_short(&before, &tracks));
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
         let seed = seed.map_or(0, |t| t.as_nanos() as u64);
         let way = keytake::Way {
-            over: self.inputs.take.how(looped),
+            over: keys.over.clone(),
             heard_only: looped,
             first: None,
             quantize: self.editing.midi_ops.input(seed, self.grid_value()),
         };
         let mut next = before.clone();
-        let new = match self.inputs.take.write(&mut next, &lanes, &way, clock) {
+        let lanes = lanes.into_iter().map(|(i, parts)| (i, keys.passes(parts)));
+        let new = match self
+            .inputs
+            .take
+            .write(&mut next, lanes.collect(), &way, clock)
+        {
             Ok(new) => new,
             Err(e) => {
                 told[1].push(e.to_string());
@@ -435,7 +461,12 @@ impl Studio {
                 self.history.record(before);
             }
         }
-        let count = lanes.len() - new.lost.len();
+        if keys.plan.clock.stalled() {
+            told[0].push(
+                "playback stood still for a moment, and the notes follow what was heard".into(),
+            );
+        }
+        let count = tracks.len() - new.lost.len();
         match new.written.left_out {
             0 => {}
             1 => told[0].push("1 note ended ahead of bar 1 and is left out".into()),
