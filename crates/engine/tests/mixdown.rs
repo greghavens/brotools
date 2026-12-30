@@ -689,6 +689,29 @@ fn files_that_only_the_list_uses_are_checked() -> Result<()> {
     assert_eq!(other.check_loose(&path).len(), 1);
     std::fs::rename(&files[0], dir.path().join("moved.wav"))?;
     assert!(doc.check_loose(&path)[0].ends_with("is missing"));
+    // It still can be saved elsewhere, and says where the file was.
+    let old = path.parent().unwrap().join(&doc.loose[0].media);
+    let there = path.with_file_name("elsewhere");
+    std::fs::create_dir(&there)?;
+    let to = there.join("Copy.brotools");
+    let copy = doc.rebase(&path, &to)?;
+    copy.save_new(&to)?;
+    let (Some(was), Some(is)) = (old.file_name(), copy.loose[0].media.file_name()) else {
+        return Err("no name".into());
+    };
+    assert_eq!(was, is);
+    assert!(
+        there
+            .join(&copy.loose[0].media)
+            .parent()
+            .unwrap()
+            .canonicalize()?
+            == old.parent().unwrap().canonicalize()?
+    );
+    // What a track plays has to be there.
+    let mut heard = doc.clone();
+    heard.tracks[0].clips.push(doc.loose[0].clone());
+    assert!(heard.rebase(&path, &to).is_err());
     // It is no reason to refuse the rest.
     assert!(doc.prepare(&path).is_ok());
     Ok(())
