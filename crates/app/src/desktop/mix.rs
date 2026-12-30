@@ -340,6 +340,12 @@ impl Studio {
                 }
                 self.mix();
             }
+            Ask::Send(n, send) => {
+                if let Err(e) = self.turn_send(i, n, send) {
+                    self.status = format!("Error · {e}");
+                }
+            }
+            Ask::Unturn(n) => self.unturn_sends(n),
             Ask::Solo(how) => {
                 self.solo.press(doc, i, how);
                 self.mix();
@@ -377,6 +383,41 @@ impl Studio {
                 self.gain_editor = Some(automation::GainEditor::new(i, points));
             }
         }
+    }
+    /// Moves the controls of a send and its group, which is heard at once.
+    pub(super) fn turn_send(&mut self, i: usize, n: usize, send: BusSend) -> Result<()> {
+        let before = self.doc.as_ref().ok_or("open a session")?;
+        let own = before.tracks[i].routing.sends.get(n);
+        let own = own.ok_or("this send is gone")?;
+        let wired = |s: &BusSend| (s.bus.clone(), s.pre_fader, s.pan.is_some());
+        if wired(own) != wired(&send) {
+            return self.rewire(Wire::Change(i, n, send));
+        }
+        let mut next = before.clone();
+        groups::set_send(&mut next, i, n, send)?;
+        before.check_frozen(&next)?;
+        if next != *before {
+            let before = self.doc.replace(next);
+            self.mix_before = self.mix_before.take().or(before);
+            self.recovery.changed();
+            self.mix();
+        }
+        Ok(())
+    }
+    /// Every send in this slot goes back to before the move that is going on.
+    fn unturn_sends(&mut self, n: usize) {
+        let (Some(doc), Some(before)) = (&mut self.doc, &self.mix_before) else {
+            return;
+        };
+        for (track, old) in doc.tracks.iter_mut().zip(&before.tracks) {
+            let send = track.routing.sends.get_mut(n);
+            if let Some((send, was)) = send.zip(old.routing.sends.get(n)) {
+                send.clone_from(was);
+                track.props.over.clone_from(&old.props.over);
+            }
+        }
+        self.recovery.changed();
+        self.mix();
     }
     /// Prepares the session with another wiring, as one undo step.
     pub(super) fn rewire(&mut self, wire: Wire) -> Result<()> {
