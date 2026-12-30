@@ -235,16 +235,64 @@ pub(super) fn part_groups(
         groups.retain(|g| !open.contains(&g.key(clip)));
         for group in &mut groups {
             if group.pass.is_none() && across(group, clip) {
-                let (start, end) = (group.begin(clip), group.stop(clip));
-                let root = group.root(clip);
-                // Both sides, as other tracks may keep the group uncut.
-                let right = clip.start >= at;
-                group.id = numbers.of(group.key(clip), Some((at, right)))?;
-                match right {
-                    true => group.place(clip, edge, end)?,
-                    false => group.place(clip, start, edge)?,
+                part(group, clip, at, numbers)?;
+            }
+        }
+        clip.props.groups = groups;
+    }
+    Ok(())
+}
+/// Give the part of a group that this clip is in, to one side of a cut, a
+/// number of its own.
+fn part(group: &mut ClipGroup, clip: &Clip, at: u64, numbers: &mut Numbers) -> Result<()> {
+    let (start, end) = (group.begin(clip), group.stop(clip));
+    let root = group.root(clip);
+    // Both sides, as other tracks may keep the group uncut.
+    let right = clip.start >= at;
+    group.id = numbers.of(group.key(clip), Some((at, right)))?;
+    match right {
+        true => group.place(clip, i128::from(at), end)?,
+        false => group.place(clip, start, i128::from(at))?,
+    }
+    group.set_root(clip, root)
+}
+/// The same as `part_groups` for many cuts, which the clips themselves have had
+/// already. Each clip only goes by the cuts next to it, so that the work does
+/// not grow with both.
+pub(super) fn part_groups_at(
+    clips: &mut [Clip],
+    all: &BTreeSet<u64>,
+    numbers: &mut Numbers,
+) -> Result<()> {
+    let across = |g: &ClipGroup, c: &Clip| {
+        // Positions on the timeline that lie inside the group.
+        let from = u64::try_from(g.begin(c)).map_or(0, |b| b.saturating_add(1));
+        let to = u64::try_from(g.stop(c)).unwrap_or(0);
+        from < to && all.range(from..to).next().is_some()
+    };
+    let mut open = BTreeSet::new();
+    for clip in clips.iter() {
+        let groups = clip.props.groups.iter();
+        let cut = groups.filter(|g| g.pass.is_some() && across(g, clip));
+        open.extend(cut.map(|g| g.key(clip)));
+    }
+    for clip in clips {
+        let opens = |g: &ClipGroup| open.contains(&g.key(clip));
+        let parts = |g: &ClipGroup| g.pass.is_none() && across(g, clip);
+        if !clip.props.groups.iter().any(|g| opens(g) || parts(g)) {
+            continue;
+        }
+        clip.editable()?;
+        let mut groups = std::mem::take(&mut clip.props.groups);
+        groups.retain(|g| !open.contains(&g.key(clip)));
+        let before = all.range(..=clip.start).next_back();
+        let after = all.range(clip.end()..).next();
+        for group in groups.iter_mut().filter(|g| g.pass.is_none()) {
+            for &at in before.into_iter().chain(after) {
+                let edge = i128::from(at);
+                if group.begin(clip) < edge && edge < group.stop(clip) {
+                    part(group, clip, at, numbers)?;
                 }
-                group.set_root(clip, root)?;
             }
         }
         clip.props.groups = groups;
