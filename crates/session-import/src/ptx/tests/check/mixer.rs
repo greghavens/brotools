@@ -546,7 +546,7 @@ impl Project<'_> {
     }
 }
 /// None without any points.
-pub(super) fn curve(points: &[Value], key: &str, at: f64) -> Option<f64> {
+fn curve(points: &[Value], key: &str, at: f64) -> Option<f64> {
     let frame = |p: &Value| p["frame"].as_f64().unwrap();
     let value = |p: &Value| p[key].as_f64().unwrap();
     let after = points.partition_point(|p| frame(p) <= at);
