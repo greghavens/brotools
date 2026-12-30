@@ -1715,12 +1715,10 @@ impl Studio {
                         None => self.pick_made(&pasted.clips),
                     }
                     self.status = "Pasted range".into();
-                    if pasted.short {
-                        self.status += follow::SHORT;
-                    }
+                    self.status += follow::left_out(pasted.missing);
                     return Ok(());
                 }
-                let (chosen, made, short) = if matches!(a, Action::Duplicate) {
+                let (chosen, made, missing) = if matches!(a, Action::Duplicate) {
                     // Not on a hidden track.
                     self.area()?;
                     let (i, j) = self.selection.ok_or("select a clip to duplicate")?;
@@ -1754,9 +1752,7 @@ impl Studio {
                 // The same clips from the side that was asked for.
                 self.selection = self.selection.map(|_| chosen);
                 self.status = "Inserted audio reference · Overlaps sum".into();
-                if short {
-                    self.status += follow::SHORT;
-                }
+                self.status += follow::left_out(missing);
             }
             edit => {
                 let Some(mut next) = self.doc.clone() else {
@@ -1845,8 +1841,9 @@ impl Studio {
     }
     /// The session as the solo and input buttons leave it.
     fn player(&mut self, doc: &Session) -> Result<Player> {
-        let doc = &*self.click.apply(doc);
         let mut player = doc.metered(&self.path, &mut self.pool)?;
+        // Read once it is told where to begin.
+        self.click.wire(doc, &player.controls());
         self.add_keys(doc, &mut player);
         self.riding.fresh(&*doc.heard()?, player.delays());
         self.meters.clear();
