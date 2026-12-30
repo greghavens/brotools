@@ -1,5 +1,6 @@
 //! Native editing surface. All document and filesystem work stays off the audio callback.
 mod arm;
+mod arrange;
 mod audiosuite;
 mod automation;
 mod beats;
@@ -114,6 +115,7 @@ pub fn launch(path: Option<PathBuf>) -> Result<()> {
             let used = |name: &str| surfaces.user(name).is_some();
             studio.inputs.load(&cc.egui_ctx, used);
             studio.rack.shelf.load();
+            studio.toolbars.load();
             if let Some(p) = path {
                 studio.action(Action::Open(p));
             } else if recovery::available() {
@@ -272,6 +274,7 @@ struct Studio {
     solo: solo::Solo,
     arm: arm::Arm,
     floats: floats::Floats,
+    toolbars: arrange::Toolbars,
     palette: palette::Palette,
     setup: session_setup::Setup,
     scrolling: scrolling::Scrolling,
