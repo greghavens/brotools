@@ -141,6 +141,27 @@ fn the_keypad_changes_a_held_note() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_held_enter_goes_on_stepping() -> Result<()> {
+    let mut w = window()?;
+    super::super::prepare(&w.ctx);
+    w.studio.editing.steps.keypad = true;
+    let from = w.studio.cursor;
+    let down = || egui::Event::Key {
+        key: Key::Enter,
+        physical_key: Some(Key::Enter),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    w.frame(vec![down()]);
+    let step = w.studio.cursor - from;
+    assert!(step > 0);
+    w.frame(vec![down()]);
+    w.frame(vec![down()]);
+    assert_eq!(w.studio.cursor, from + 3 * step);
+    Ok(())
+}
+#[test]
 fn a_pad_can_trigger_the_buttons() -> Result<()> {
     let mut w = window()?;
     w.studio.editing.steps.learning = Some((1, None));
