@@ -220,7 +220,7 @@ mod tests {
         // A weak one next to it that does not show gives way.
         all.insert(49_000, 960);
         assert_eq!(at(&all, 100, Pulse::SubBeat), [1_000, 25_000, 49_000]);
-        let mut shift = |all: &mut Triggers, from, to| all.shift(from, to, &passage()).unwrap();
+        let shift = |all: &mut Triggers, from, to| all.shift(from, to, &passage()).unwrap();
         shift(&mut all, 25_000, 60_000);
         assert_eq!(at(&all, 100, Pulse::SubBeat), [1_000, 49_000, 60_000]);
         shift(&mut all, 60_000, 49_000);
