@@ -356,6 +356,11 @@ impl Studio {
     /// The Preferences window. Returns a key meant for the session.
     pub(super) fn preferences_window(&mut self, ctx: &egui::Context) -> Option<Action> {
         let mut draft = self.zooming.toggle.draft?;
+        let follow = self.inputs.follow;
+        let mut midi = self.inputs.page.unwrap_or(inputs::Page {
+            open: false,
+            follow,
+        });
         let shell = window::Shell {
             id: egui::Id::new("Preferences"),
             title: "Preferences",
@@ -364,18 +369,25 @@ impl Studio {
         };
         let mut answer = None;
         let (open, key) = window::show(ctx, &shell, |ui| {
-            answer = preferences_face(ui, &mut draft).or(answer);
+            answer = preferences_face(ui, &mut draft, &mut midi).or(answer);
         });
         if answer == Some(true) {
             self.zooming.toggle.choices = draft;
+            self.inputs.follow = midi.follow;
         }
-        self.zooming.toggle.draft = (open && answer.is_none()).then_some(draft);
+        let stays = open && answer.is_none();
+        self.zooming.toggle.draft = stays.then_some(draft);
+        self.inputs.page = stays.then_some(midi);
         key
     }
 }
 
 /// Returns true for OK and false for Cancel.
-fn preferences_face(ui: &mut egui::Ui, draft: &mut Choices) -> Option<bool> {
+fn preferences_face(
+    ui: &mut egui::Ui,
+    draft: &mut Choices,
+    midi: &mut inputs::Page,
+) -> Option<bool> {
     let (all, _) = ui.allocate_exact_size(SIZE, egui::Sense::hover());
     let at = |top: f32, left: f32, h: f32, w: f32| {
         Rect::from_min_size(all.min + vec2(left, top), vec2(w, h))
@@ -393,10 +405,44 @@ fn preferences_face(ui: &mut egui::Ui, draft: &mut Choices) -> Option<bool> {
     ];
     for (n, name) in pages.into_iter().enumerate() {
         let place = at(5., 8. + n as f32 * 78., 18., 76.);
-        let own = name == "Editing";
-        let face = Key::new(name, name).lit(own, toolbar::BLUE).enabled(own);
-        window::plate(ui, place, face, name);
+        let own = ["Editing", "MIDI"].contains(&name);
+        let on = own && midi.open == (name == "MIDI");
+        let face = Key::new(name, name).lit(on, toolbar::BLUE).enabled(own);
+        if window::plate(ui, place, face, name).clicked() {
+            midi.open = name == "MIDI";
+        }
     }
+    match midi.open {
+        true => midi.rows(ui, at(44., 14., 20., 420.)),
+        false => zoom_rows(ui, draft),
+    }
+    let mut answer = None;
+    for (left, word, yes) in [(376., "Cancel", false), (462., "OK", true)] {
+        let place = at(SIZE.y - 34., left, 22., 80.);
+        if window::plate(ui, place, Key::new(word, word), word).clicked() {
+            answer = Some(yes);
+        }
+    }
+    answer
+}
+/// One option with its box.
+pub(super) fn check(ui: &mut egui::Ui, on: &mut bool, word: &str) -> egui::Response {
+    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        // The box would have the color of the window.
+        let seen = &mut ui.visuals_mut().widgets;
+        for state in [&mut seen.inactive, &mut seen.hovered, &mut seen.active] {
+            state.bg_fill = WELL;
+            state.bg_stroke = Stroke::new(1_f32, LABEL.gamma_multiply(0.6));
+        }
+        ui.checkbox(on, word)
+    })
+    .inner
+}
+fn zoom_rows(ui: &mut egui::Ui, draft: &mut Choices) {
+    let all = ui.min_rect();
+    let at = |top: f32, left: f32, h: f32, w: f32| {
+        Rect::from_min_size(all.min + vec2(left, top), vec2(w, h))
+    };
     let head = at(40., 14., 16., 200.).left_center();
     text(ui, head, Align2::LEFT_CENTER, 11., HEAD, "Zoom Toggle");
     let row = |ui: &mut egui::Ui, n: usize, word: &str, value: &str, on: bool| {
@@ -442,27 +488,8 @@ fn preferences_face(ui: &mut egui::Ui, draft: &mut Choices) -> Option<bool> {
     .enumerate()
     {
         let place = at(172. + n as f32 * 25., 152., 20., 380.);
-        ui.put(place, |ui: &mut egui::Ui| {
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                // The box would have the color of the window.
-                let seen = &mut ui.visuals_mut().widgets;
-                for state in [&mut seen.inactive, &mut seen.hovered, &mut seen.active] {
-                    state.bg_fill = WELL;
-                    state.bg_stroke = Stroke::new(1_f32, LABEL.gamma_multiply(0.6));
-                }
-                ui.checkbox(on, word)
-            })
-            .inner
-        });
+        ui.put(place, |ui: &mut egui::Ui| check(ui, on, word));
     }
-    let mut answer = None;
-    for (left, word, yes) in [(376., "Cancel", false), (462., "OK", true)] {
-        let place = at(SIZE.y - 34., left, 22., 80.);
-        if window::plate(ui, place, Key::new(word, word), word).clicked() {
-            answer = Some(yes);
-        }
-    }
-    answer
 }
 
 #[cfg(test)]
