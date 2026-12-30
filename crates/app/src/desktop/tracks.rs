@@ -851,15 +851,12 @@ impl Studio {
         let mut names = std::collections::BTreeMap::new();
         for (i, t) in doc.tracks.iter().enumerate() {
             for (j, c) in t.clips.iter().enumerate() {
-                let right = c.right.as_ref().map(|r| &r.media);
-                let key = (title(c), &c.media, right);
-                names.entry(key).or_insert((Some((i, j)), c));
+                names.entry(row_of(c)).or_insert((Some((i, j)), c));
             }
         }
         for c in &doc.loose {
-            let key = (title(c), &c.media, c.right.as_ref().map(|r| &r.media));
             // The whole recording is what gets dragged, not a trimmed copy.
-            let row = names.entry(key).or_insert((None, c));
+            let row = names.entry(row_of(c)).or_insert((None, c));
             row.1 = c;
         }
         let names = names.into_iter().collect::<Vec<_>>();
@@ -871,7 +868,7 @@ impl Studio {
                 other.is_some_and(|o| o.0.0 == *name)
             };
             let twin = twin(n.checked_sub(1)) || twin(Some(n + 1));
-            let files = std::iter::once(*media).chain(*right);
+            let files = std::iter::once(media).chain(right);
             let folders = files.filter_map(|m| m.parent());
             let mut folders = folders
                 .map(|f| f.display().to_string())
@@ -884,22 +881,20 @@ impl Studio {
             }
         };
         let sought = self.board.sought.as_ref();
-        let is_sought = |c: &brotools_engine::Clip| sought.is_some_and(|s| s.0 == c.media);
+        let is_sought = |n: usize| sought.is_some_and(|s| s.0 == names[n].0);
         let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
         if sought.is_some_and(|s| s.1)
-            && let Some(n) = names.iter().position(|n| is_sought(n.1.1))
+            && let Some(n) = (0..names.len()).find(|n| is_sought(*n))
         {
             area = area.vertical_scroll_offset(n as f32 * 16.);
         }
+        // Which rows are seen goes by this too.
+        let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, 0.);
         area.show_rows(ui, 16., names.len(), |ui, seen| {
-            ui.spacing_mut().item_spacing.y = 0.;
             for n in seen {
                 let (spot, clip) = names[n].1;
                 let name = &label(n);
-                let on = match spot {
-                    Some(_) => self.selection == spot,
-                    None => is_sought(clip),
-                };
+                let on = is_sought(n) || spot.is_some() && self.selection == spot;
                 let (r, press) = row(ui, n, on);
                 let icon = Rect::from_min_size(r.min, vec2(18., r.height()));
                 let ink = spot.map_or(LABEL, |(i, j)| clip_color(doc, i, j));
@@ -910,23 +905,24 @@ impl Studio {
                     egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, name)
                 });
                 if press.clicked() {
-                    go = Some((spot, clip.start, clip.media.clone()));
+                    go = Some((spot, clip.start, row_of(clip)));
                 }
                 if press.drag_started() {
-                    held = Some(whole(doc, clip));
+                    held = Some(whole(doc, spot, clip));
                 }
             }
         });
+        ui.spacing_mut().item_spacing.y = gap;
         if held.is_some() {
             self.held_clip = held;
         }
         if let Some((_, first)) = &mut self.board.sought {
             *first = false;
         }
-        if let Some((None, _, media)) = &go {
+        if let Some((None, _, row)) = &go {
             self.picked();
             self.selection = None;
-            self.board.sought = Some((media.clone(), false));
+            self.board.sought = Some((row.clone(), false));
             self.status = LOOSE.into();
         }
         if let Some((Some((i, j)), start, _)) = go {
@@ -943,21 +939,22 @@ impl Studio {
 }
 impl Studio {
     /// Shows where a clip from the Clip List lands, and puts it there when it is
-    /// let go. `rows` are the places of the tracks, and `to` is where the mouse
-    /// is: on screen, in time, and how wide a sample is.
+    /// let go. `rows` are the places of the tracks, and `at` is where the mouse
+    /// is, or was when it let go. `to` says that in time, also on screen, and how
+    /// wide a sample is.
     pub(super) fn drop_clip(
         &mut self,
         ui: &egui::Ui,
         lanes: Rect,
         rows: &[(usize, Rect)],
+        at: egui::Pos2,
         to: (f32, u64, f64),
     ) {
         if tools::escaped(ui.ctx()) {
             self.held_clip = None;
         }
         let Some(clip) = &self.held_clip else { return };
-        let (at, down) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down()));
-        let at = at.filter(|p| lanes.contains(*p));
+        let at = Some(at).filter(|p| lanes.contains(*p));
         let row = at.and_then(|p| rows.iter().find(|(_, r)| r.y_range().contains(p.y)));
         // `settle_drag` forgets a clip that is let go anywhere else.
         let Some((track, row)) = row else { return };
@@ -971,7 +968,7 @@ impl Studio {
         let p = ui.painter().with_clip_rect(lanes);
         let edge = Stroke::new(2_f32, C::WHITE);
         p.rect_stroke(ghost, 0., edge, egui::StrokeKind::Inside);
-        if down || !ui.input(|i| i.pointer.primary_released()) {
+        if ui.input(|i| zooming::released(i).is_none()) {
             return;
         }
         let how = (shuffle, !self.editing.apart);
@@ -990,8 +987,8 @@ impl Studio {
     /// A clip from the Clip List is let go wherever the button comes up, also
     /// where no track could take it.
     pub(super) fn settle_drag(&mut self, ctx: &egui::Context) {
-        let down = ctx.input(|i| i.pointer.primary_down());
-        if !down || self.view != mix::View::Edit {
+        let held = ctx.input(|i| i.pointer.primary_down() && zooming::released(i).is_none());
+        if !held || self.view != mix::View::Edit {
             self.held_clip = None;
         }
     }
@@ -1005,17 +1002,30 @@ impl Studio {
     }
 }
 pub(super) const LOOSE: &str = "Drag this clip onto an audio track";
-/// What a row of the Clip List stands for. Where each side of a pair plays its
-/// own channel of one recording, that is both of them.
-fn whole(doc: &brotools_engine::Session, clip: &brotools_engine::Clip) -> brotools_engine::Clip {
+/// What tells the rows of the Clip List apart: the name and the recordings.
+pub(super) type Row = (String, std::path::PathBuf, Option<std::path::PathBuf>);
+pub(super) fn row_of(clip: &brotools_engine::Clip) -> Row {
+    let right = clip.right.as_ref().map(|r| r.media.clone());
+    (title(clip), clip.media.clone(), right)
+}
+/// What a row of the Clip List stands for, which is on a track at `spot`. Where
+/// each side of a linked pair plays its own channel of one recording, that is
+/// both of them.
+pub(super) fn whole(
+    doc: &brotools_engine::Session,
+    spot: Option<(usize, usize)>,
+    clip: &brotools_engine::Clip,
+) -> brotools_engine::Clip {
     let mut out = clip.clone();
+    let Some((i, _)) = spot else { return out };
+    let mut others = doc.linked([i]).into_iter().filter(|t| *t != i);
     let twin = |c: &brotools_engine::Clip| {
         (&c.media, c.start, c.offset, c.frames)
             == (&clip.media, clip.start, clip.offset, clip.frames)
             && c.props.channel.is_some()
             && c.props.channel != clip.props.channel
     };
-    if clip.props.channel.is_some() && doc.tracks.iter().flat_map(|t| &t.clips).any(twin) {
+    if clip.props.channel.is_some() && others.any(|t| doc.tracks[t].clips.iter().any(twin)) {
         out.props.channel = None;
     }
     out
