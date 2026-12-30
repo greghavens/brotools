@@ -3,6 +3,7 @@
 use super::*;
 use clips::Layers;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     ops::Range,
 };
@@ -21,6 +22,58 @@ const RISE: f32 = 4.;
 /// What lies this far below the loudest energy, or below this one, is noise.
 const FLOOR: f32 = 1e-5;
 const LEAST: f32 = 1e-7;
+
+/// Which part of a sound to go by.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Emphasis {
+    /// Cymbals and hi-hats.
+    High,
+    /// Bass drums, basses and most notes.
+    Low,
+    /// All of it, as for mixes and loops.
+    #[default]
+    Full,
+}
+/// Lets one side of a pitch pass, 12 dB an octave from there on.
+#[derive(Clone, Copy)]
+struct Filter {
+    /// Of the input and of what came out.
+    ins: [f32; 3],
+    outs: [f32; 2],
+    was: [[[f32; 2]; 2]; 2],
+}
+impl Filter {
+    fn new(how: Emphasis, rate: u32) -> Option<Self> {
+        let (hz, high) = match how {
+            Emphasis::High => (2_500., true),
+            Emphasis::Low => (150., false),
+            Emphasis::Full => return None,
+        };
+        let turn = (hz / rate as f32).min(0.4) * std::f32::consts::TAU;
+        let (wide, cos) = (turn.sin() * std::f32::consts::FRAC_1_SQRT_2, turn.cos());
+        let whole = 1. + wide;
+        let (middle, side) = match high {
+            true => (-1. - cos, (1. + cos) / 2.),
+            false => (1. - cos, (1. - cos) / 2.),
+        };
+        Some(Self {
+            ins: [side, middle, side].map(|x| x / whole),
+            outs: [-2. * cos, 1. - wide].map(|x| x / whole),
+            was: Default::default(),
+        })
+    }
+    fn pass(&mut self, frame: Frame) -> Frame {
+        std::array::from_fn(|c| {
+            let [ins, outs] = &mut self.was[c];
+            let new = self.ins[0] * frame[c] + self.ins[1] * ins[0] + self.ins[2] * ins[1]
+                - self.outs[0] * outs[0]
+                - self.outs[1] * outs[1];
+            *ins = [frame[c], ins[0]];
+            *outs = [new, outs[0]];
+            new
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Transient {
@@ -46,47 +99,69 @@ impl Recorded {
     /// All transients of the recording, in order. This goes through every
     /// sample, so it is nothing for the audio thread or a window.
     pub fn transients(&self, rate: u32) -> Vec<Transient> {
-        find(&self.audio, self.side, rate)
+        find(&self.audio, self.side, rate, Emphasis::Full)
+    }
+    /// The same within a part of it. A sound that began right before the part
+    /// counts as beginning with it.
+    pub fn transients_in(&self, range: &Range<u64>, rate: u32, how: Emphasis) -> Vec<Transient> {
+        let long = self.audio.len();
+        let place = |at: u64| usize::try_from(at).unwrap_or(long).min(long);
+        let (from, to) = (place(range.start), place(range.end));
+        // What went before tells whether a sound begins here or goes on.
+        let lead = from.saturating_sub(rate as usize / 10);
+        let mut all = find(&self.audio[lead..to.max(lead)], self.side, rate, how);
+        all.iter_mut().for_each(|t| t.at += lead as u64);
+        all.retain(|t| t.at + u64::from(rate) / 100 >= range.start);
+        for t in &mut all {
+            t.at = t.at.max(range.start);
+        }
+        all.dedup_by_key(|t| t.at);
+        all
     }
 }
 
 /// Mean energy of the samples and of the steps between them. A soft click on a
 /// loud low note only shows in the second.
-fn measure(audio: &[Frame], side: Option<usize>, hop: usize) -> Vec<[f32; 2]> {
-    let mut last = audio.first().copied().unwrap_or_default();
+fn measure(
+    audio: &[Frame],
+    side: Option<usize>,
+    hop: usize,
+    mut filter: Option<Filter>,
+) -> Vec<[f32; 2]> {
+    let mut last = match filter {
+        Some(_) => [0.; 2],
+        None => audio.first().copied().unwrap_or_default(),
+    };
     let step = |part: &[Frame]| {
         let mut sums = [0.; 2];
         for frame in part {
+            let frame = filter.as_mut().map_or(*frame, |f| f.pass(*frame));
             for c in side.map_or(0..2, |n| n..n + 1) {
                 sums[0] += frame[c] * frame[c];
                 sums[1] += (frame[c] - last[c]).powi(2);
             }
-            last = *frame;
+            last = frame;
         }
         sums.map(|sum| sum / part.len() as f32)
     };
     audio.chunks(hop).map(step).collect()
 }
-fn find(audio: &[Frame], side: Option<usize>, rate: u32) -> Vec<Transient> {
+fn find(audio: &[Frame], side: Option<usize>, rate: u32, how: Emphasis) -> Vec<Transient> {
     let hop = (rate / STEPS).max(1) as usize;
-    let steps = measure(audio, side, hop);
+    let filter = Filter::new(how, rate);
+    let steps = measure(audio, side, hop, filter);
     let floor = [0, 1].map(|b| {
         let most = steps.iter().fold(0_f32, |most, s| most.max(s[b]));
         (most * FLOOR).max(LEAST)
     });
-    let loud = |n: usize| match side {
-        Some(c) => audio[n][c].abs(),
-        None => audio[n][0].abs().max(audio[n][1].abs()),
-    };
-    let edge = |n: usize| {
-        let step = |c: usize| (audio[n][c] - audio[n.saturating_sub(1)][c]).abs();
-        side.map_or_else(|| step(0).max(step(1)), step)
-    };
     let near = u64::from(rate) / APART;
+    // Low notes take longer to rise.
+    let slow = if how == Emphasis::Low { 5 } else { 1 };
     let mut out = Vec::<Transient>::new();
     for (n, now) in steps.iter().enumerate() {
-        // The step right before may hold the beginning already.
-        let before = &steps[n.saturating_sub(BEFORE)..n.saturating_sub(1)];
+        // The steps right before may hold the beginning already.
+        let quiet = n.saturating_sub(slow);
+        let before = &steps[n.saturating_sub(BEFORE).min(quiet)..quiet];
         let rise = [0, 1].map(|b| {
             let most = before.iter().fold(floor[b], |most, s| most.max(s[b]));
             now[b] / most
@@ -94,12 +169,37 @@ fn find(audio: &[Frame], side: Option<usize>, rate: u32) -> Vec<Transient> {
         if rise[0].max(rise[1]) < RISE {
             continue;
         }
+        if out
+            .last()
+            .is_some_and(|l| ((n + 6) * hop) as u64 <= l.at + near)
+        {
+            continue;
+        }
+        // Only what lies around it is filtered once more.
+        let base = n.saturating_sub(9 + slow) * hop;
+        let end = ((n + 23) * hop).min(audio.len());
+        let audio = match filter {
+            None => Cow::Borrowed(&audio[base..end]),
+            Some(mut filter) => {
+                let lead = base.saturating_sub(rate as usize / 20);
+                let all = audio[lead..end].iter().map(|f| filter.pass(*f));
+                Cow::Owned(all.skip(base - lead).collect::<Vec<_>>())
+            }
+        };
+        let loud = |n: usize| match side {
+            Some(c) => audio[n][c].abs(),
+            None => audio[n][0].abs().max(audio[n][1].abs()),
+        };
+        let edge = |n: usize| {
+            let step = |c: usize| (audio[n][c] - audio[n.saturating_sub(1)][c]).abs();
+            side.map_or_else(|| step(0).max(step(1)), step)
+        };
         let sharp = rise[1] > rise[0];
         let level = |n: usize| if sharp { edge(n) } else { loud(n) };
         let highest =
             |part: Range<usize>, of: &dyn Fn(usize) -> f32| part.map(of).fold(0_f32, f32::max);
-        let from = n.saturating_sub(1) * hop;
-        let to = ((n + 6) * hop).min(audio.len());
+        let from = quiet * hop - base;
+        let to = ((n + 6) * hop - base).min(audio.len());
         let quiet = highest(from.saturating_sub(8 * hop)..from, &level);
         let top = highest(from..to, &level);
         let over = quiet + (top - quiet).max(0.) * 0.1;
@@ -112,19 +212,30 @@ fn find(audio: &[Frame], side: Option<usize>, rate: u32) -> Vec<Transient> {
             at -= 1;
         }
         // Counted from the last one that is kept, however many lie between.
-        if out.last().is_some_and(|l| at as u64 <= l.at + near) {
+        let place = (base + at) as u64;
+        if out.last().is_some_and(|l| place <= l.at + near) {
             continue;
         }
         let after = highest(at..(at + 16 * hop).min(audio.len()), &loud);
         let ahead = highest(at.saturating_sub(8 * hop)..at, &loud);
         out.push(Transient {
-            at: at as u64,
+            at: place,
             strength: (after - ahead).clamp(0., 1.),
         });
     }
     out
 }
 
+/// Refuses more cuts than can be made in a moment.
+pub(super) fn sensible(count: usize, whose: &str) -> Result<()> {
+    match count > MOST {
+        true => Err(format!(
+            "{whose} has {count} transients here, and {MOST} is the most. Select less."
+        )
+        .into()),
+        false => Ok(()),
+    }
+}
 /// Leaves out what comes right after another one, in a list in order. The first
 /// of them counts.
 pub fn apart<T>(all: &mut Vec<T>, rate: u32, at: impl Fn(&T) -> u64) {
@@ -171,13 +282,7 @@ impl Session {
                 (at > range.start.max(*start)).then_some(at)
             });
             let cuts = cuts.collect::<BTreeSet<_>>();
-            if cuts.len() > MOST {
-                let (name, count) = (&self.tracks[i].name, cuts.len());
-                return Err(format!(
-                    "{name} has {count} transients here, and {MOST} is the most. Select less."
-                )
-                .into());
-            }
+            sensible(cuts.len(), &self.tracks[i].name)?;
             out.extend(sides.into_iter().map(|t| (t, cuts.clone())));
         }
         out.retain(|_, cuts| !cuts.is_empty());
@@ -240,7 +345,10 @@ mod tests {
         }
     }
     fn places(audio: &[Frame]) -> Vec<u64> {
-        find(audio, None, RATE).iter().map(|t| t.at).collect()
+        find(audio, None, RATE, Emphasis::Full)
+            .iter()
+            .map(|t| t.at)
+            .collect()
     }
     /// Each found just ahead of where it is, and nothing else.
     fn same(found: &[u64], wanted: &[usize]) {
@@ -350,17 +458,133 @@ mod tests {
         apart(&mut all, RATE, |at| *at);
         same(&all, &[6_463, 8_192]);
     }
+    fn heard(audio: &[Frame], how: Emphasis) -> Vec<u64> {
+        find(audio, None, RATE, how).iter().map(|t| t.at).collect()
+    }
+    /// Each within two milliseconds of where it is.
+    fn close(found: &[u64], wanted: &[usize]) {
+        let near = |(f, w): (&u64, &usize)| f.abs_diff(*w as u64) < 96;
+        let all = found.len() == wanted.len() && found.iter().zip(wanted).all(near);
+        assert!(all, "{found:?} {wanted:?}");
+    }
+    #[test]
+    fn each_emphasis_hears_its_own_instruments() {
+        let mut audio = vec![[0.; 2]; 3 * RATE as usize];
+        let (kicks, hats) = ([20_000, 68_000, 116_000], [32_000, 44_000, 56_000, 92_000]);
+        for at in kicks {
+            // Without a click at the start.
+            for (n, frame) in audio[at..].iter_mut().enumerate() {
+                let time = n as f32 / RATE as f32;
+                let x = (time * 60. * std::f32::consts::TAU).sin() * (-time * 15.).exp() * 0.7;
+                frame.iter_mut().for_each(|s| *s += x);
+            }
+        }
+        // Hiss without low notes, as of a cymbal.
+        let mut seed = 5;
+        for at in hats {
+            let mut last = 0.;
+            for (n, frame) in audio[at..].iter_mut().enumerate().take(6_000) {
+                let new = noise(&mut seed);
+                let x = (new - last) * 0.1 * (-(n as f32) / 1_200.).exp();
+                last = new;
+                frame.iter_mut().for_each(|s| *s += x);
+            }
+        }
+        // The others are 20 dB below at least, if they are heard at all.
+        let strong = |how| {
+            let all = find(&audio, None, RATE, how);
+            let most = all.iter().fold(0_f32, |most, t| most.max(t.strength));
+            let all = all.iter().filter(|t| t.strength > most / 10.);
+            all.map(|t| t.at).collect::<Vec<_>>()
+        };
+        close(&strong(Emphasis::Low), &kicks);
+        close(&strong(Emphasis::High), &hats);
+        let mut all = [&kicks[..], &hats[..]].concat();
+        all.sort_unstable();
+        close(&heard(&audio, Emphasis::Full), &all);
+    }
+    #[test]
+    fn hits_stand_out_from_a_sustained_bass() {
+        let bass = |audio: &mut [Frame]| {
+            for (n, frame) in audio.iter_mut().enumerate() {
+                let time = n as f32 / RATE as f32;
+                let rise = (time * 4.).min(1.);
+                let x = (time * 55. * std::f32::consts::TAU).sin() * 0.3 * rise;
+                frame.iter_mut().for_each(|s| *s += x);
+            }
+        };
+        let hits = [60_000, 84_000, 120_000];
+        for (how, hz) in [
+            (Emphasis::Full, None),
+            (Emphasis::High, None),
+            (Emphasis::Low, Some(70.)),
+        ] {
+            let mut audio = vec![[0.; 2]; 3 * RATE as usize];
+            bass(&mut audio);
+            for at in hits {
+                hit(&mut audio, at, 0.9, hz, 0.08);
+            }
+            let found = heard(&audio, how);
+            // The bass itself begins softly at the start.
+            let later = found.iter().copied().filter(|at| *at > 20_000);
+            close(&later.collect::<Vec<_>>(), &hits);
+        }
+    }
+    #[test]
+    fn quiet_hits_and_flams_are_found() {
+        let mut audio = vec![[0.; 2]; 3 * RATE as usize];
+        let hits = [(9_000, 0.9), (48_000, 0.01), (60_000, 0.02), (100_000, 0.8)];
+        for (at, level) in hits {
+            hit(&mut audio, at, level, None, 0.05);
+        }
+        same(&places(&audio), &hits.map(|h| h.0));
+        // A grace note 30 ms ahead of the hit is one of its own, and one 12 ms
+        // ahead is the beginning of the same.
+        for (gap, both) in [(1_440, true), (576, false)] {
+            let mut audio = vec![[0.; 2]; RATE as usize];
+            hit(&mut audio, 20_000, 0.15, None, 0.02);
+            hit(&mut audio, 20_000 + gap, 0.9, None, 0.1);
+            let wanted = [20_000, 20_000 + gap];
+            same(&places(&audio), if both { &wanted } else { &wanted[..1] });
+        }
+    }
+    #[test]
+    fn a_part_is_searched_like_the_whole() {
+        let mut audio = vec![[0.; 2]; 2 * RATE as usize];
+        let hits = [10_000, 30_000, 50_000, 70_000];
+        for at in hits {
+            hit(&mut audio, at, 0.7, Some(120.), 0.4);
+        }
+        let whole = Recorded {
+            audio: Arc::new(audio),
+            side: None,
+        };
+        let of = |range: Range<u64>, how| {
+            let all = whole.transients_in(&range, RATE, how);
+            all.iter().map(|t| t.at).collect::<Vec<_>>()
+        };
+        for how in [Emphasis::Full, Emphasis::Low] {
+            close(&of(0..96_000, how), &hits);
+            // In the middle of a note nothing begins.
+            close(&of(12_000..60_000, how), &hits[1..3]);
+            assert!(of(33_000..45_000, how).is_empty());
+        }
+        // Cut right behind the attack it begins there, and never earlier.
+        assert_eq!(of(30_100..45_000, Emphasis::Full), [30_100]);
+        assert!(of(96_000..99_000, Emphasis::Full).is_empty());
+        assert!(of(5..5, Emphasis::Full).is_empty());
+    }
     #[test]
     fn a_side_is_searched_by_itself() {
         let mut audio = vec![[0.; 2]; RATE as usize];
         hit(&mut audio, 30_000, 0.5, None, 0.1);
         audio.iter_mut().for_each(|f| f[0] = 0.);
-        assert!(find(&audio, Some(0), RATE).is_empty());
-        assert_eq!(find(&audio, Some(1), RATE).len(), 1);
-        assert_eq!(find(&audio, None, RATE).len(), 1);
+        assert!(find(&audio, Some(0), RATE, Emphasis::Full).is_empty());
+        assert_eq!(find(&audio, Some(1), RATE, Emphasis::Full).len(), 1);
+        assert_eq!(find(&audio, None, RATE, Emphasis::Full).len(), 1);
         // Any rate works, and says how strong it is.
         for rate in [1, 8_000, 44_100, 192_000] {
-            let found = find(&audio, Some(1), rate);
+            let found = find(&audio, Some(1), rate, Emphasis::Full);
             assert!(found.iter().all(|t| t.strength > 0.), "{rate} {found:?}");
         }
     }
