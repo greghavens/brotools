@@ -27,6 +27,8 @@ pub struct Round {
     pub played: Vec<Struck>,
     /// Notes that ended ahead of bar 1 and are not in `played`.
     pub left_out: usize,
+    /// Parts of the range where a take that merges replaces what is there.
+    pub gone: Vec<Range<u64>>,
 }
 /// What becomes of the notes and controllers that are there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,6 +178,26 @@ impl Writer<'_> {
         if rest(kind(&e)).is_some() {
             self.set.insert(kind(&e), e.data);
         }
+    }
+    fn pass(&mut self, sheet: &mut Sheet, round: &Round, how: Overdub) -> Result<()> {
+        let all = std::slice::from_ref(&round.range);
+        if how != Overdub::Replace && round.gone != all {
+            // Only what is there goes, so nothing that is held counts here.
+            let set = std::mem::take(&mut self.set);
+            self.how = Overdub::Replace;
+            for range in &round.gone {
+                let range = range.clone();
+                let empty = Round {
+                    range,
+                    ..Default::default()
+                };
+                self.round(sheet, &empty)?;
+            }
+            (self.set, self.how) = (set, how);
+        } else {
+            self.how = Overdub::Replace;
+        }
+        self.round(sheet, round)
     }
     fn round(&mut self, sheet: &mut Sheet, round: &Round) -> Result<()> {
         let Range { start, end } = round.range;
@@ -834,7 +856,7 @@ impl Session {
         let mut struck = BTreeSet::new();
         self.each_sheet(&BTreeSet::from([track]), |_, _, sheet| {
             let mut all = take.iter();
-            all.try_for_each(|round| writer.round(sheet, round))?;
+            all.try_for_each(|round| writer.pass(sheet, round, how))?;
             let on = sheet.events.iter().filter(|x| x.0.on()).enumerate();
             let on = on.filter(|(_, x)| x.1.is_some_and(|n| writer.own.contains(&n)));
             struck = on.map(|(i, _)| i).collect();
