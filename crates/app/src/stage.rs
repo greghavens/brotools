@@ -22,9 +22,17 @@ pub struct Slot<T> {
 }
 /// Most things one callback holds at a time, with the next one.
 const HELD: usize = 3;
+/// Sets of curves that may be on their way. Only the last one counts, and more
+/// than this are never made while a device answers.
+const CURVES: usize = 32;
+/// Players that may be on an output or on their way to it.
+const PLAYERS: usize = 5;
 pub fn slot<T>() -> (Feed<T>, Slot<T>) {
-    let (sender, fresh) = RingBuffer::new(2);
-    let (spent, old) = RingBuffer::new(8);
+    slot_for(2, HELD)
+}
+fn slot_for<T>(room: usize, held: usize) -> (Feed<T>, Slot<T>) {
+    let (sender, fresh) = RingBuffer::new(room);
+    let (spent, old) = RingBuffer::new(room + 2 * held);
     let feed = Feed {
         fresh: sender,
         spent: old,
@@ -70,6 +78,8 @@ pub struct Line {
     /// Counts the beginning and the end of each `Change`, so it is odd during
     /// one.
     changes: AtomicU64,
+    /// Changes under way, one within the other. Only the control thread knows.
+    nested: AtomicU32,
 }
 impl Default for Line {
     fn default() -> Self {
@@ -81,34 +91,45 @@ impl Default for Line {
             lost: AtomicU64::new(0),
             trouble: Trouble::default(),
             changes: AtomicU64::new(0),
+            nested: AtomicU32::new(0),
         }
     }
 }
-/// While this lives, blocks keep to the faders and gates they had before. What
-/// is set meanwhile reaches playback and inputs with one block. Only one at a
-/// time, on the control thread.
+/// While this lives, blocks keep to the faders and gates they had before, and
+/// playback stays where it is. What is set meanwhile reaches playback and
+/// inputs with one block, and so do commands and seeks. Make them
+/// on the control thread. One within another belongs to that.
 pub struct Change(Arc<Line>);
 impl Change {
     fn new(line: Arc<Line>) -> Self {
         // Whoever sees anything that is set from here on sees this as well.
-        line.changes.fetch_add(1, Relaxed);
-        fence(Release);
+        if line.nested.fetch_add(1, Relaxed) == 0 {
+            line.changes.fetch_add(1, Relaxed);
+            fence(Release);
+        }
         Self(line)
     }
 }
 impl Drop for Change {
     fn drop(&mut self) {
-        self.0.changes.fetch_add(1, Release);
+        if self.0.nested.fetch_sub(1, Relaxed) == 1 {
+            self.0.changes.fetch_add(1, Release);
+        }
     }
 }
 impl Line {
-    /// The callback's end, which never waits. Returns whether no change ran
-    /// into what `read` did, so that all of it belongs together.
-    fn whole(&self, read: impl FnOnce()) -> bool {
+    /// The callback's end, which never waits. If no change ran into what `read`
+    /// did, all of it belongs together. Returns what `settled` goes by.
+    fn whole(&self, read: impl FnOnce()) -> Option<u64> {
         let before = self.changes.load(Acquire);
         read();
+        (before.is_multiple_of(2) && self.settled(before)).then_some(before)
+    }
+    /// Whether no change has begun since then, as far as anything that was read
+    /// up to now can tell.
+    fn settled(&self, then: u64) -> bool {
         fence(Acquire);
-        before.is_multiple_of(2) && self.changes.load(Relaxed) == before
+        self.changes.load(Relaxed) == then
     }
     /// When the device failed, if it has.
     pub fn lost(&self) -> Option<Instant> {
@@ -294,6 +315,12 @@ impl Voice {
 /// What has arrived of all channels, how many there are, and by which way.
 type Heard<'a> = Option<(&'a [f32], usize, u64)>;
 
+/// Volume curves for the player with this control.
+type Turning = (Arc<Control>, brotools_engine::Curves);
+fn owns(curves: &Turning, ctrl: &Arc<Control>) -> bool {
+    Arc::ptr_eq(&curves.0, ctrl)
+}
+
 /// Everything the output callback owns.
 pub struct Stage {
     programs: Slot<Box<Renderer>>,
@@ -302,6 +329,10 @@ pub struct Stage {
     leaving: Option<Box<Renderer>>,
     /// Starts once its faders were read together with all others.
     coming: Option<Box<Renderer>>,
+    curves: Slot<Turning>,
+    /// Taken in, but their players are not there yet, or some strips still have
+    /// older ones to finish. Each player has at most one.
+    turning: [Option<Turning>; PLAYERS],
     inputs: Slot<MonitorOut>,
     heard: Option<MonitorOut>,
     voices: Slot<Box<Voice>>,
@@ -321,6 +352,9 @@ pub struct Stage {
     /// Runs in the middle of the next look.
     #[cfg(test)]
     meddle: Option<Box<dyn FnOnce() + Send>>,
+    /// Runs right after that look.
+    #[cfg(test)]
+    after: Option<Box<dyn FnOnce() + Send>>,
 }
 impl Stage {
     /// Between two blocks. What is new is taken in, but does not start yet.
@@ -369,8 +403,8 @@ impl Stage {
     }
     /// Reads all faders and gates for the block. If a change runs into that,
     /// the block keeps those of the last one, for playback and inputs alike, and
-    /// nothing new starts.
-    fn look(&mut self) {
+    /// nothing new starts. Returns what `Line::settled` goes by.
+    fn look(&mut self) -> Option<u64> {
         let mut players = [&mut self.now, &mut self.leaving, &mut self.coming];
         let mut voices = [&mut self.voice, &mut self.before, &mut self.fresh];
         let whole = self.line.whole(|| {
@@ -384,16 +418,47 @@ impl Stage {
             for voice in voices.iter_mut().filter_map(|v| v.as_mut()) {
                 voice.look();
             }
+            // They belong to the faders that were set in the same change.
+            for _ in 0..CURVES {
+                let Some(new) = self.curves.next() else { break };
+                let gone = |t: &Turning| t.0.done.load(Relaxed);
+                let mut places = self.turning.iter();
+                let own = places.position(|t| t.as_ref().is_some_and(|t| owns(t, &new.0)));
+                let mut places = self.turning.iter();
+                let free = || places.position(|t| t.as_ref().is_none_or(gone));
+                let place = own.or_else(free).unwrap_or(0);
+                if let Some(old) = self.turning[place].replace(new) {
+                    self.curves.give_back(old);
+                }
+            }
         });
-        if whole {
+        if whole.is_some() {
             for p in players.into_iter().flatten() {
-                p.players().for_each(Player::accept);
+                // The faders wait with the curves that they came with.
+                let mut all = self.turning.iter_mut();
+                let own = all.find(|t| t.as_ref().is_some_and(|t| owns(t, &p.ctrl)));
+                let mut done = true;
+                if let Some(place) = own
+                    && let Some((_, curves)) = place
+                {
+                    done = p.player.turn_over(curves);
+                    if let Some(old) = place.take_if(|_| done) {
+                        self.curves.give_back(old);
+                    }
+                }
+                if done {
+                    p.player.accept();
+                }
+                if let Some(clicks) = &mut p.clicks {
+                    clicks.player.accept();
+                }
             }
             for voice in voices.into_iter().flatten() {
                 voice.strips.accept();
             }
             self.start();
         }
+        whole
     }
     pub fn render<T: SizedSample + FromSample<f32>>(
         &mut self,
@@ -414,10 +479,29 @@ impl Stage {
         {
             self.inputs.give_back(old);
         }
-        self.look();
+        let seen = self.look();
+        #[cfg(test)]
+        if let Some(meddle) = self.after.take() {
+            meddle();
+        }
         let count = out.len() / self.channels;
         for p in [&mut self.now, &mut self.leaving].into_iter().flatten() {
-            p.begin(count, time, now);
+            let line = &self.line;
+            let settled = || seen.is_some_and(|s| line.settled(s));
+            let mut all = self.turning.iter_mut();
+            let own = all.find(|t| t.as_ref().is_some_and(|t| owns(t, &p.ctrl)));
+            match own {
+                Some(place) => {
+                    let curves = place.as_mut().map(|t| &mut t.1);
+                    let used = p.begin_if(count, time, now, settled, curves);
+                    if let Some(old) = place.take_if(|_| used) {
+                        self.curves.give_back(old);
+                    }
+                }
+                None => {
+                    p.begin_if(count, time, now, settled, None);
+                }
+            }
         }
         if let Some(heard) = &mut self.heard {
             heard.begin(count);
@@ -494,6 +578,7 @@ pub struct Out {
     pub id: String,
     line: Arc<Line>,
     programs: Feed<Box<Renderer>>,
+    curves: Feed<Turning>,
     inputs: Feed<MonitorOut>,
     voices: Feed<Box<Voice>>,
 }
@@ -535,12 +620,15 @@ impl Out {
         let line = Arc::<Line>::default();
         let (programs, next) = slot();
         let (inputs, heard) = slot();
+        let (curves, turning) = slot_for(CURVES, PLAYERS);
         let (voices, voice) = slot();
         let stage = Stage {
             programs: next,
             now: None,
             leaving: None,
             coming: None,
+            curves: turning,
+            turning: Default::default(),
             inputs: heard,
             heard: None,
             voices: voice,
@@ -554,12 +642,15 @@ impl Out {
             scratch: Box::new([[[0.; 2]; CHUNK]; 6]),
             #[cfg(test)]
             meddle: None,
+            #[cfg(test)]
+            after: None,
         };
         let out = Self {
             _stream: None,
             id,
             line,
             programs,
+            curves,
             inputs,
             voices,
         };
@@ -580,6 +671,14 @@ impl Out {
         count: Count,
     ) -> Result<Playback> {
         self.take_on(player, clock, cue, None, count)
+    }
+    /// How often `turn` would be taken now.
+    pub fn turns(&self) -> usize {
+        self.curves.fresh.slots()
+    }
+    /// Volume curves for this player, in one change with its faders.
+    pub fn turn(&mut self, play: &Playback, curves: brotools_engine::Curves) -> Result<()> {
+        self.curves.send((play.ctrl.clone(), curves))
     }
     /// The same, from exactly where the last one is by then. That one plays
     /// until the new one starts, even if it is dropped before.
@@ -606,6 +705,7 @@ impl Out {
         // It goes on with what the last one has left of its count-off.
         let left = follows.as_ref().map(|last| last.waits.load(Relaxed));
         let ctrl = Control {
+            prior: follows.as_ref().map(Arc::downgrade),
             waits: AtomicU64::new(left.unwrap_or(count.frames)),
             halt: halt.unwrap_or_default(),
             ..Default::default()
@@ -620,6 +720,7 @@ impl Out {
             followed: false,
         };
         let mut program = Renderer::new(player, playback.ctrl.clone(), clock);
+        program.player.expect_curves()?;
         program.follows = follows;
         program.cue = cue;
         program.count(count);
@@ -681,6 +782,7 @@ impl Out {
     /// Frees players that have ended. Call it now and then.
     pub fn sweep(&mut self) {
         self.programs.sweep();
+        self.curves.sweep();
         self.inputs.sweep();
         self.voices.sweep();
     }

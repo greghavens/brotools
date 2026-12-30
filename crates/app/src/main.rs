@@ -179,6 +179,11 @@ fn devices() -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Runs right after the next seek.
+    static SOUGHT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
 /// The desktop is in the middle of publishing a seek.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Contested;
@@ -199,8 +204,76 @@ struct Control {
     heartbeat: AtomicU64,
     /// Frames of the count-off that are left.
     waits: AtomicU64,
+    /// How often the callback has told where it is.
+    moment: AtomicU64,
+    /// What it told last and the time before, each as in `Moment`.
+    moments: [[AtomicU64; 3]; 2],
+    /// What it goes on from, and whether it has done so.
+    prior: Option<std::sync::Weak<Self>>,
+    begun: AtomicBool,
+}
+/// Where a stream is, and how it got there.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Moment {
+    /// Its first frame since the last command.
+    began: u64,
+    at: u64,
+    /// How often the loop came round in between.
+    turns: u64,
 }
 impl Control {
+    /// None while a seek is on its way. Until it goes on from another one, that
+    /// of the other.
+    fn moment(&self) -> Option<Moment> {
+        self.moment_with(&mut |_| ())
+    }
+    /// The same, with all that `read` finds on this side of the mixer by then. It
+    /// may have to read more than once.
+    fn moment_with(&self, read: &mut dyn FnMut(usize)) -> Option<Moment> {
+        if self.requested_seek().is_some() {
+            // It begins there, and not where the other one is.
+            return None;
+        }
+        if let Some(prior) = &self.prior
+            && !self.begun.load(Acquire)
+        {
+            // This one may begin right now, so nothing of it belongs to that.
+            return prior.upgrade()?.moment();
+        }
+        self.told_with(read)
+            .filter(|_| self.requested_seek().is_none())
+    }
+    /// What the callback has told of this very one, wherever it goes next.
+    fn told_with(&self, read: &mut dyn FnMut(usize)) -> Option<Moment> {
+        // Only a callback that ends meanwhile could have changed any of this.
+        (0..1_000).find_map(|_| {
+            let count = self.moment.load(Acquire);
+            let side = (count % 2) as usize;
+            let now = self.moments[side].each_ref().map(|n| n.load(Relaxed));
+            read(side);
+            std::sync::atomic::fence(Acquire);
+            let whole = self.moment.load(Relaxed) == count;
+            let [began, at, turns] = now;
+            whole.then_some(Moment { began, at, turns })
+        })
+    }
+    /// The callback's end. `tell` leaves in the mixer what belongs to it, on the
+    /// side it is given. Until all is there, the other side tells of the block
+    /// before, even if the system holds up the callback right here.
+    fn publish(&self, now: Moment, applied: Option<u64>, tell: impl FnOnce(usize)) {
+        let count = self.moment.load(Relaxed).wrapping_add(1);
+        let side = (count % 2) as usize;
+        // Whoever sees any of this knows that the last one was told.
+        std::sync::atomic::fence(Release);
+        let all = [now.began, now.at, now.turns];
+        for (to, from) in self.moments[side].iter().zip(all) {
+            to.store(from, Relaxed);
+        }
+        tell(side);
+        self.moment.store(count, Release);
+        // A seek is on its way until that tells of it.
+        self.publish_position(now.at, applied);
+    }
     /// Ends the playback, whichever of its players is heard by now.
     fn end(&self) {
         self.retire.store(true, Relaxed);
@@ -212,6 +285,10 @@ impl Control {
         self.seek_generation.fetch_add(1, SeqCst);
         self.seek_target.store(frame.min(STOP - 2), SeqCst);
         self.seek_generation.fetch_add(1, SeqCst);
+        #[cfg(test)]
+        if let Some(meddle) = SOUGHT.take() {
+            meddle();
+        }
     }
     fn requested_seek(&self) -> Option<(u64, u64)> {
         self.pending_seek().ok().flatten()
@@ -230,11 +307,22 @@ impl Control {
     }
     /// The next command, and the seek to apply right after it. The two never
     /// come back in an order the desktop did not ask for.
+    #[cfg(test)]
     fn take(&self) -> (u64, Option<(u64, u64)>) {
         self.collect(|_| ())
     }
+    #[cfg(test)]
+    fn collect(&self, between: impl FnMut(u8)) -> (u64, Option<(u64, u64)>) {
+        self.collect_if(between, || true)
+    }
     /// `between` lets tests act as the desktop after each of the two reads.
-    fn collect(&self, mut between: impl FnMut(u8)) -> (u64, Option<(u64, u64)>) {
+    /// Unless all is `settled` after both, they wait for the next block, as
+    /// they belong to faders that this one has not read.
+    fn collect_if(
+        &self,
+        mut between: impl FnMut(u8),
+        settled: impl Fn() -> bool,
+    ) -> (u64, Option<(u64, u64)>) {
         // One command per callback. The terminal queues its seeks in this slot,
         // so a second one could replace a Pause that was never applied.
         let command = self.command.swap(0, SeqCst);
@@ -242,6 +330,13 @@ impl Control {
         // Read after the command, so every seek made before Play is seen.
         let seek = self.pending_seek();
         between(1);
+        if !settled() {
+            if command != 0 {
+                // A newer one replaces it.
+                let _ = self.command.compare_exchange(0, command, SeqCst, SeqCst);
+            }
+            return (0, None);
+        }
         if seek == Ok(None) {
             return (command, None);
         }
@@ -419,13 +514,26 @@ struct Renderer {
     cue: Option<stage::Cue>,
     /// Frames of a count-off before the player starts.
     wait: u64,
+    /// Where the pass began, and what its player counted then.
+    began: (u64, u64),
+    /// The same for the current block.
+    start: (u64, u64),
     clicks: Option<Box<Clicks>>,
 }
 impl Renderer {
     fn new(mut player: Player, ctrl: Arc<Control>, clock: Option<Arc<overdub::Clock>>) -> Self {
         player.enable_monitoring();
-        ctrl.position.store(player.position(), Relaxed);
         player.play();
+        let began = (player.position(), player.turns());
+        ctrl.publish(
+            Moment {
+                began: began.0,
+                at: began.0,
+                turns: 0,
+            },
+            None,
+            |_| (),
+        );
         Self {
             player,
             ctrl,
@@ -441,6 +549,8 @@ impl Renderer {
             share: [0.; 2],
             cue: None,
             wait: 0,
+            began,
+            start: began,
             clicks: None,
         }
     }
@@ -465,12 +575,30 @@ impl Renderer {
     }
     /// Between two blocks, before its first one.
     fn catch_up(&mut self) {
-        if let Some(old) = &self.follows {
+        if let Some(old) = self.follows.clone() {
+            // The pass goes on, unless a seek ends it.
+            let pass = old.moment();
             self.player.go_on(old.reached());
             self.player.play();
-            self.ctrl.position.store(self.player.position(), Relaxed);
+            self.begins();
+            if let Some(pass) = pass {
+                self.began = (pass.began, self.began.1.wrapping_sub(pass.turns));
+            }
+            self.ctrl.publish(self.now(), None, |_| ());
+            self.ctrl.begun.store(true, Release);
             self.wait = old.waits.load(Relaxed);
             self.ctrl.waits.store(self.wait, Relaxed);
+        }
+    }
+    fn begins(&mut self) {
+        self.began = (self.player.position(), self.player.turns());
+        self.player.tell_again();
+    }
+    fn now(&self) -> Moment {
+        Moment {
+            began: self.began.0,
+            at: self.player.position(),
+            turns: self.player.turns().wrapping_sub(self.began.1),
         }
     }
     /// Asked to end, and silent by now.
@@ -487,8 +615,21 @@ impl Renderer {
         let at = self.ctrl.position.load(Relaxed);
         self.ctrl.notices.add(kind, count, at);
     }
-    /// Before the first sample of a block of `count` frames.
+    #[cfg(test)]
     fn begin(&mut self, count: usize, time: cpal::OutputStreamTimestamp, now: Instant) {
+        self.begin_if(count, time, now, || true, None);
+    }
+    /// Before the first sample of a block of `count` frames. Commands are only
+    /// taken while all is `settled` since the faders were read.
+    /// Returns whether it has used up the curves that wait for it.
+    fn begin_if(
+        &mut self,
+        count: usize,
+        time: cpal::OutputStreamTimestamp,
+        now: Instant,
+        settled: impl Fn() -> bool,
+        turning: Option<&mut brotools_engine::Curves>,
+    ) -> bool {
         let rt = &self.ctrl;
         rt.heartbeat.fetch_add(1, Relaxed);
         self.applied = None;
@@ -500,7 +641,7 @@ impl Renderer {
         } else if self.retiring || rt.done.load(Relaxed) {
             [0; 2]
         } else {
-            let (command, seek) = rt.take();
+            let (command, seek) = rt.collect_if(|_| (), settled);
             self.applied = seek.map(|s| s.0);
             [command, seek.map_or(0, |s| s.1 + 1)]
         };
@@ -515,9 +656,22 @@ impl Renderer {
             self.change();
             self.drain_until = None;
         }
+        let was = self.playing;
+        // A seek is heard with all that was set by then.
+        let moves = commands.iter().any(|c| !matches!(*c, 0 | PLAY | PAUSE));
+        let turning = turning.filter(|_| moves);
+        let cut = turning.is_some();
+        if let Some(curves) = turning {
+            self.player.cut_over(curves);
+        }
         for command in commands {
             transport_command(&mut self.player, &mut self.playing, command);
         }
+        // Playing on does not begin anything.
+        if commands != [0; 2] && !(commands == [PLAY, 0] && was) {
+            self.begins();
+        }
+        self.start = (self.player.position(), self.player.turns());
         if self.wait > 0 && (self.retiring || !self.playing) {
             self.wait = 0;
             self.ctrl.waits.store(0, Relaxed);
@@ -535,6 +689,7 @@ impl Renderer {
             self.fed = false;
         }
         self.carries = goes_on && self.wait == 0 && self.player.takes_live();
+        cut
     }
     /// At most this many frames before it changes from waiting to playing.
     fn run(&self) -> usize {
@@ -606,8 +761,19 @@ impl Renderer {
     }
     /// After the last sample of the block.
     fn end(&mut self, count: usize, time: cpal::OutputStreamTimestamp) {
-        self.ctrl
-            .publish_position(self.player.position(), self.applied);
+        let (now, player) = (self.now(), &mut self.player);
+        if self.retiring {
+            // It plays nothing any more. What it has told of its strips stays,
+            // as the window may not have looked at that yet.
+            self.ctrl.publish_position(now.at, self.applied);
+        } else {
+            let turns = self.start.1.wrapping_sub(self.began.1);
+            // At the end, or in a pause, nobody hears where the faders are.
+            let played = (player.position(), player.turns()) != self.start;
+            let from = played.then_some((self.start.0, turns));
+            let tell = |side| player.tell_taken(from, side);
+            self.ctrl.publish(now, self.applied, tell);
+        }
         // An overdub may run past the last clip, so only retiring ends it.
         let ended = self.clock.is_none() && self.playing && self.player.finished();
         if (self.retiring || ended && !self.fed)
@@ -807,6 +973,28 @@ mod tests {
         control.seek_generation.fetch_add(1, SeqCst);
         assert_eq!(control.take().0, PLAY);
         Ok(())
+    }
+    #[test]
+    fn commands_wait_for_the_faders_they_came_with() {
+        let control = Control::default();
+        for command in [PLAY, PAUSE] {
+            control.command.store(command, SeqCst);
+            control.seek(100);
+            let early = control.collect_if(|_| (), || false);
+            assert_eq!((early, control.cursor()), ((0, None), 100));
+            let (taken, seek) = control.take();
+            assert_eq!((taken, seek.map(|s| s.1)), (command, Some(100)));
+            control.publish_position(100, seek.map(|s| s.0));
+        }
+        // One that came meanwhile is newer.
+        control.command.store(PLAY, SeqCst);
+        let between = |step| {
+            if step == 1 {
+                control.command.store(PAUSE, SeqCst);
+            }
+        };
+        assert_eq!(control.collect_if(between, || false), (0, None));
+        assert_eq!(control.take(), (PAUSE, None));
     }
     #[test]
     fn seek_after_last_sample_resumes_until_explicit_pause() -> Result<()> {

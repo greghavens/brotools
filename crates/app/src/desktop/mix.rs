@@ -242,7 +242,7 @@ impl Studio {
                 let size = vec2(wide * shown.len() as f32, high);
                 let (area, _) = ui.allocate_exact_size(size, egui::Sense::hover());
                 for (n, i) in shown.into_iter().enumerate() {
-                    let track = &*groups::shown(doc, i);
+                    let track = &*self.riding.shown(doc, i, self.cursor);
                     let left = area.left() + n as f32 * wide;
                     let place = Rect::from_min_size(pos2(left, area.top()), vec2(wide, high));
                     if self.reveal == Some(i) {
@@ -296,20 +296,45 @@ impl Studio {
             self.answer(i, ask);
         }
         if !ui.input(|i| i.pointer.primary_down()) && !self.holding() {
-            self.commit_pending_mix();
+            self.rest_mix();
+        }
+        self.release_faders(ui.ctx());
+    }
+    /// The window holds on to faders while a button is down.
+    pub(super) fn release_faders(&mut self, ctx: &egui::Context) {
+        if !ctx.input(|i| i.pointer.primary_down()) {
+            self.let_go(|hand, _| hand == riding::Hand::Window);
         }
     }
     /// Carries out what a track's controls asked for, in either window.
     pub(super) fn answer(&mut self, i: usize, ask: Ask) {
         let Some(doc) = &mut self.doc else { return };
         match ask {
-            Ask::Mix(next) => {
+            Ask::Touch => self.touch(i),
+            Ask::Automation(mode) => {
+                if let Err(e) = self.set_automation(i, mode) {
+                    self.status = format!("Error · {e}");
+                }
+            }
+            Ask::Mix(mut next) => {
                 let rack = next.inserts != doc.tracks[i].inserts;
-                self.mix_before.get_or_insert_with(|| doc.clone());
+                let before = doc.clone();
+                if next.gain != self.riding.fader(doc, i, self.cursor)
+                    && let Err(e) = self.turn_volume(i, next.gain)
+                {
+                    self.status = format!("Error · {e}");
+                }
+                let Some(doc) = &mut self.doc else { return };
+                // The fader is where it belongs already.
+                next.gain = groups::shown(doc, i).gain;
                 if let Err(e) = groups::set(doc, i, &next) {
                     self.status = format!("Error · {e}");
                 }
-                self.recovery.changed();
+                // What is only written has its own step.
+                if *doc != before {
+                    self.mix_before.get_or_insert(before);
+                    self.recovery.changed();
+                }
                 if rack {
                     self.update_inserts();
                 }
@@ -580,7 +605,8 @@ fn strip(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Strip) -> (Option<
     if look.show.faders {
         let (cap, meter) = if narrow { (20., 19.) } else { (30., 40.) };
         if !folder {
-            fader(ui, at(y + 215., 3., 246., cap), &mut gain);
+            let held = fader(ui, at(y + 215., 3., 246., cap), &mut gain);
+            ask = held.then_some(Ask::Touch).or(ask);
         }
         let bars = look.meter.level[usize::from(!look.ahead)];
         let place = at(y + 218., 3. + cap, 234., meter);
@@ -724,7 +750,8 @@ fn dial(ui: &mut egui::Ui, at: Rect, name: &str, value: &mut f32) {
     );
 }
 /// The slot, its scale and the cap. Marks sit where the cap's line meets them.
-fn fader(ui: &mut egui::Ui, area: Rect, gain: &mut f32) {
+/// Returns whether the pointer holds it.
+fn fader(ui: &mut egui::Ui, area: Rect, gain: &mut f32) -> bool {
     let touch = ui.interact(area, ui.id().with("fader"), egui::Sense::click_and_drag());
     let level = f64::from(decibels(*gain).max(-144.));
     touch.widget_info(|| egui::WidgetInfo::slider(true, level, "Volume"));
@@ -752,6 +779,7 @@ fn fader(ui: &mut egui::Ui, area: Rect, gain: &mut f32) {
         *gain = gain_at((slot.bottom() - place) / slot.height());
     }
     let lit = touch.hovered() || touch.dragged();
+    let holds = touch.is_pointer_button_down_on();
     touch.on_hover_text("Double-click for 0 dB · Ctrl/Cmd-drag for fine moves");
     let p = ui.painter_at(area);
     for mark in [12i32, 6, 0, -5, -10, -15, -20, -30, -40, -60] {
@@ -781,6 +809,7 @@ fn fader(ui: &mut egui::Ui, area: Rect, gain: &mut f32) {
     p.rect_filled(lower.shrink2(vec2(1., 3.)), 1., shade(96));
     p.rect_stroke(cap, 3., Stroke::new(1_f32, EDGE), egui::StrokeKind::Outside);
     p.hline(cap.x_range(), cap.center().y, Stroke::new(2_f32, C::WHITE));
+    holds
 }
 /// Returns whether the clip light was clicked.
 pub(super) fn show_meter(

@@ -1,7 +1,7 @@
 //! What stands to the left of every track, and the lists at the window's sides.
 use super::*;
 use brotools_engine::{
-    Kind, Pan, Track,
+    AutomationMode, Kind, Pan, Track,
     plugins::{CATALOG, Insert, spec},
 };
 use skin::*;
@@ -98,6 +98,9 @@ pub(super) enum Ask {
     /// A take command, given the track it is for.
     Take(fn(usize) -> Action),
     Mix(Box<Track>),
+    /// A hand is on the fader, which may not move yet.
+    Touch,
+    Automation(AutomationMode),
     Solo(solo::Press),
     Arm(arm::Press),
     Source(arm::Choice),
@@ -412,10 +415,37 @@ pub(super) fn name(ui: &mut egui::Ui, place: Rect, track: &Track, picked: bool) 
     press.on_hover_text(&track.name)
 }
 pub(super) fn automated(ui: &mut egui::Ui, place: Rect, track: &Track) -> Option<Ask> {
-    let on = !track.gain_points.is_empty();
-    let press = field(ui, place, "Automation", if on { "read" } else { "off" }, on);
-    let press = press.on_hover_text("Volume automation · click to edit");
-    press.clicked().then_some(Ask::Curve)
+    let mode = track.props.automation.mode;
+    let press = field(ui, place, "Automation", "", true);
+    // Green plays and red writes.
+    let ink = match mode {
+        AutomationMode::Off => LABEL,
+        AutomationMode::Read => NUMBER,
+        _ => RED,
+    };
+    // The longest one has no room for more.
+    let value = match mode {
+        AutomationMode::TouchLatch => mode.name().to_owned(),
+        _ => format!("auto {}", mode.name()),
+    };
+    let mut room = place.shrink2(vec2(4., 0.));
+    if place.width() > 64. {
+        let arrow = Rect::from_min_max(pos2(place.right() - 13., place.top()), place.max);
+        icons::mark(ui, arrow, "dropdown", LABEL);
+        room.max.x = arrow.left();
+    }
+    fitted(ui, room, 10., ink, &value);
+    let mut ask = None;
+    window::choices(&press, |ui| {
+        for (choice, name) in AutomationMode::ALL {
+            if ui.selectable_label(choice == mode, name).clicked() {
+                ask = Some(Ask::Automation(choice));
+            }
+        }
+        ui.separator();
+        ui.add_enabled(false, egui::Button::new("trim"));
+    });
+    ask
 }
 /// Record, input, solo and mute, in this order. Places may be left empty.
 pub(super) fn switches(
@@ -529,7 +559,8 @@ pub(super) fn send(
 ) -> Option<Ask> {
     let mut ask = None;
     let id = format!("Send {}", letter(n));
-    let now = track.routing.sends.get(n);
+    let now = track.routing.sends.get(n).map(groups::resting);
+    let now = now.as_ref();
     let name = now.map_or("", |s| s.bus.as_str());
     let press = field(ui, place, &id, name, now.is_some_and(|s| s.gain > 0.));
     if let Some(now) = now {
