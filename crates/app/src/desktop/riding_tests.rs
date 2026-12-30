@@ -986,6 +986,74 @@ fn a_fader_that_moves_while_a_send_is_given_up_keeps_its_group() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_send_can_be_given_up_after_the_transport_was_used() -> Result<()> {
+    let mut room = Room::new()?;
+    change(&mut room, |doc| {
+        doc.tracks.push(Track::auxiliary("Verb".into()));
+        for (track, gain) in doc.tracks[..2].iter_mut().zip([1., 0.25]) {
+            track.gain = gain;
+            track.props.groups.insert(1);
+            track.routing.sends = vec![brotools_engine::Send {
+                bus: "Verb".into(),
+                gain,
+                ..Default::default()
+            }];
+        }
+        let mut group = brotools_engine::Group::new(1, "Band");
+        let all = [Attribute::Volume, Attribute::SendLevel(0)];
+        group.attributes = Some(BTreeSet::from(all));
+        doc.grouping.groups.push(group);
+    })?;
+    let turn = |room: &mut Room, gain: f32| {
+        let mut send = doc(room).tracks[0].routing.sends[0].clone();
+        send.gain = gain;
+        room.studio.answer(0, tracks::Ask::Send(0, send));
+    };
+    // The follower has an offset for either control, and the send comes first.
+    turn(&mut room, 0.);
+    room.studio.rest_mix();
+    pull(&mut room, 0, 0.);
+    release(&mut room);
+    let offsets = doc(&room).tracks[1].props.over.clone();
+    assert!(matches!(
+        offsets[..],
+        [(Knob::SendLevel(0), _), (Knob::Volume, _)]
+    ));
+    let (before, steps) = (doc(&room).clone(), room.studio.history.done());
+    for uses in [
+        &[][..],
+        &[Action::Play, Action::Stop],
+        &[Action::Play, Action::Seek(12_000), Action::Play],
+    ] {
+        turn(&mut room, 0.5);
+        for action in uses {
+            room.studio.run(action.clone())?;
+            room.step(2);
+            turn(&mut room, 0.6);
+        }
+        room.studio.answer(0, tracks::Ask::Unturn(0));
+        assert_eq!(*doc(&room), before);
+        release(&mut room);
+        assert_eq!(room.studio.history.done(), steps);
+        room.studio.run(Action::Stop)?;
+    }
+    // An edit makes a step of the move so far, and Escape still takes it back.
+    turn(&mut room, 0.5);
+    room.studio.commit_pending_mix();
+    assert_eq!(room.studio.history.done(), steps + 1);
+    room.studio.answer(0, tracks::Ask::Unturn(0));
+    assert_eq!(*doc(&room), before);
+    release(&mut room);
+    assert_eq!(room.studio.history.done(), steps + 2);
+    // One that was let go is an edit like any other.
+    turn(&mut room, 0.5);
+    release(&mut room);
+    room.studio.answer(0, tracks::Ask::Unturn(0));
+    assert_eq!(doc(&room).tracks[0].routing.sends[0].gain, 0.5);
+    assert_eq!(room.studio.history.done(), steps + 3);
+    Ok(())
+}
+#[test]
 fn a_take_writes_nothing_even_as_it_ends() -> Result<()> {
     for cancel in [false, true] {
         let mut room = Room::new()?;
