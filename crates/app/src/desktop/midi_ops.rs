@@ -407,11 +407,14 @@ impl Settings {
     pub fn grid_art(&self) -> Option<&'static str> {
         Some(match self.note {
             None => "timebase-ticks",
+            Some((1, _)) => "note-whole",
+            Some((2, _)) => "note-half",
             Some((4, _)) => "note-quarter",
             Some((8, Shape::Triplet)) => "note-eighth-triplet",
             Some((8, _)) => "note-eighth",
             Some((16, _)) => "note-sixteenth",
             Some((32, _)) => "note-thirtysecond",
+            Some((64, _)) => "note-sixtyfourth",
             Some(_) => return None,
         })
     }
