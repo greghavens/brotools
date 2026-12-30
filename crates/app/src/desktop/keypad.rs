@@ -1,0 +1,293 @@
+//! The numeric keypad: transport and record functions, and memory locations.
+//!
+//! Every window hands over the keys of the keypad that were pressed in it, and
+//! `run_pads` does them once a frame. A field that is written in keeps them,
+//! and Step Input comes first.
+use super::*;
+use brotools_surface::Button;
+use egui::Key;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Pad {
+    Digit(u8),
+    Point,
+    Enter,
+}
+/// What the keys mean, as `start` places them.
+const PADS: [(Key, Pad); 12] = [
+    (Key::F20, Pad::Digit(0)),
+    (Key::F21, Pad::Digit(1)),
+    (Key::F22, Pad::Digit(2)),
+    (Key::F23, Pad::Digit(3)),
+    (Key::F24, Pad::Digit(4)),
+    (Key::F25, Pad::Digit(5)),
+    (Key::F26, Pad::Digit(6)),
+    (Key::F27, Pad::Digit(7)),
+    (Key::F28, Pad::Digit(8)),
+    (Key::F29, Pad::Digit(9)),
+    (Key::F30, Pad::Point),
+    (Key::F31, Pad::Enter),
+];
+const DIGITS: [Key; 10] = [
+    Key::Num0,
+    Key::Num1,
+    Key::Num2,
+    Key::Num3,
+    Key::Num4,
+    Key::Num5,
+    Key::Num6,
+    Key::Num7,
+    Key::Num8,
+    Key::Num9,
+];
+/// Numeric Keypad Mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Mode {
+    Classic,
+    #[default]
+    Transport,
+}
+impl Mode {
+    pub const ALL: [(Self, &str); 2] = [(Self::Classic, "classic"), (Self::Transport, "transport")];
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Choices {
+    pub mode: Mode,
+    /// Enter plays and 0 stops.
+    pub apart: bool,
+}
+#[derive(Default)]
+pub(super) struct Keypad {
+    pub choices: Choices,
+    /// The number of a location as far as it is typed, and when that was.
+    typed: Option<(String, f64)>,
+    /// A dialog was open as this frame began, so its Enter is not for us.
+    pub asked: bool,
+}
+/// How long a number waits for its next key.
+const REST: f64 = 2.;
+
+/// The key of the keypad that went down here. With Num Lock off the keys are
+/// arrows and the like, and stay that.
+fn pad(event: &egui::Event) -> Option<(Pad, bool)> {
+    let egui::Event::Key {
+        key,
+        physical_key: Some(place),
+        pressed: true,
+        repeat,
+        modifiers,
+    } = event
+    else {
+        return None;
+    };
+    let pad = PADS.iter().find(|p| p.0 == *place)?.1;
+    let means = match pad {
+        Pad::Digit(n) => *key == DIGITS[usize::from(n)],
+        // Which can be a comma.
+        Pad::Point => *key != Key::Delete,
+        Pad::Enter => true,
+    };
+    (means && modifiers.is_none()).then_some((pad, *repeat))
+}
+fn pressed_id() -> egui::Id {
+    egui::Id::new("keys of the keypad")
+}
+fn typing_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::new("typing as the pass began").with(ctx.viewport_id())
+}
+/// Notes in every window whether something has the keys as a pass begins. Enter
+/// takes them away from a field, and is not meant for anything else.
+pub(super) fn note_typing(ctx: &egui::Context) {
+    let note = |ctx: &egui::Context| {
+        let id = typing_id(ctx);
+        let typing = ctx.wants_keyboard_input();
+        ctx.data_mut(|d| d.insert_temp(id, typing));
+    };
+    ctx.on_begin_pass("typing", std::sync::Arc::new(note));
+}
+/// Takes the keys of the keypad out of this window, for `run_pads`. A key that
+/// is held down counts once.
+pub(super) fn claim(ctx: &egui::Context) {
+    take(ctx, true);
+}
+/// The same where a dialog is open, which keeps Enter.
+pub(super) fn claim_beside_dialog(ctx: &egui::Context) {
+    take(ctx, false);
+}
+fn take(ctx: &egui::Context, enter: bool) {
+    let typed = ctx.data(|d| d.get_temp(typing_id(ctx))).unwrap_or(false);
+    if typed || ctx.wants_keyboard_input() {
+        return;
+    }
+    let mut new = vec![];
+    ctx.input_mut(|i| {
+        i.events.retain(|e| match pad(e) {
+            Some((Pad::Enter, _)) if !enter => true,
+            Some((pad, repeat)) => {
+                if !repeat {
+                    new.push(pad);
+                }
+                false
+            }
+            None => true,
+        });
+    });
+    if !new.is_empty() {
+        ctx.data_mut(|d| {
+            d.get_temp_mut_or_default::<Vec<Pad>>(pressed_id())
+                .extend(new);
+        });
+    }
+}
+
+impl Studio {
+    /// Does what the keys of the keypad ask for, from all windows. `free` is
+    /// false while a dialog or a recording holds the session. Returns whether
+    /// one of them stops a recording then.
+    pub(super) fn run_pads(&mut self, ctx: &egui::Context, free: bool) -> bool {
+        let all = ctx.data_mut(|d| d.remove_temp::<Vec<Pad>>(pressed_id()));
+        let now = ctx.input(|i| i.time);
+        let mut stop = false;
+        for pad in all.unwrap_or_default() {
+            stop |= self.run_pad(pad, now, free);
+        }
+        stop
+    }
+    fn run_pad(&mut self, pad: Pad, now: f64, free: bool) -> bool {
+        let Choices { mode, apart } = self.keypad.choices;
+        let typed = self.keypad.typed.take();
+        let typed = typed.filter(|t| free && now - t.1 <= REST).map(|t| t.0);
+        match (mode, pad, typed) {
+            (Mode::Classic, Pad::Digit(n), typed) => {
+                self.keep_typing(typed.unwrap_or_default(), n, now);
+            }
+            (Mode::Transport, Pad::Digit(n), Some(typed)) => self.keep_typing(typed, n, now),
+            (Mode::Transport, Pad::Digit(n), None) => return self.transport_key(n, free),
+            (_, Pad::Point, Some(typed)) if !typed.is_empty() => self.recall_number(&typed),
+            (Mode::Transport, Pad::Point, _) => {
+                self.keypad.typed = Some((String::new(), now));
+            }
+            (Mode::Classic, Pad::Point, _) => {}
+            // A number was begun, and is given up.
+            (_, Pad::Enter, Some(typed)) if !typed.is_empty() => {}
+            (Mode::Transport, Pad::Enter, None) if apart => self.play_key(free),
+            (_, Pad::Enter, _) => {
+                if free && !self.keypad.asked {
+                    self.drop_marker();
+                }
+            }
+        }
+        false
+    }
+    fn keep_typing(&mut self, mut typed: String, digit: u8, now: f64) {
+        // No location has a longer number.
+        if typed.len() < 10 {
+            typed.push(char::from(b'0' + digit));
+        }
+        self.keypad.typed = Some((typed, now));
+    }
+    fn recall_number(&mut self, typed: &str) {
+        if self.tape.live.is_some() {
+            self.status = format!("Error · {}", live::BUSY);
+            return;
+        }
+        let Some(doc) = &self.doc else { return };
+        let number = typed.parse::<u32>().ok();
+        let found = doc.locations.iter().find(|l| Some(l.number) == number);
+        match found.cloned() {
+            Some(location) => self.recall(&location),
+            None => self.status = format!("There is no memory location {typed}"),
+        }
+    }
+    /// Enter where it plays. It never stops.
+    fn play_key(&mut self, free: bool) {
+        let plays = self.playback.is_some() && !self.paused;
+        let records = self.recording.is_some() || self.tape.live.is_some();
+        if !plays && !records && !self.waiting() && !self.keypad.asked {
+            self.window_key(Action::Play, free);
+        }
+    }
+    /// A digit in Transport mode. Returns whether it stops a recording.
+    fn transport_key(&mut self, digit: u8, free: bool) -> bool {
+        let records = self.recording.is_some() || self.tape.live.is_some();
+        match digit {
+            0 if self.keypad.choices.apart && !records => {
+                if free {
+                    self.stop_key();
+                }
+                return false;
+            }
+            0 => return self.window_key(Action::Play, free),
+            // At once, like F12.
+            3 => return self.window_key(Action::Record, free),
+            _ if !free => {}
+            1 | 2 => self.action(Action::Seek(self.nudged(self.cursor, digit == 2))),
+            4 if !records => self.button(Button::Loop),
+            5 if !records => self.turn_mode(live::Mode::Loop),
+            6 if !records => self.turn_mode(live::Mode::Quick),
+            7 => self.turn_click(),
+            // It would turn Wait for Note off.
+            8 if self.tape.wait.on && self.refuse_take(&Action::Wait) => {}
+            8 => self.turn_count(),
+            9 => self.turn_merge(),
+            _ => {}
+        }
+        false
+    }
+    /// The Stop button.
+    fn stop_key(&mut self) {
+        self.tape.ready = false;
+        self.quiet_auditions();
+        if self.playback.is_some() || self.aside || self.waiting() {
+            self.action(Action::Stop);
+        }
+    }
+    fn turn_mode(&mut self, mode: live::Mode) {
+        self.tape.mode = match self.tape.mode == mode {
+            true => live::Mode::Normal,
+            false => mode,
+        };
+    }
+}
+
+/// Its part of the Operation page.
+pub(super) fn page(ui: &mut egui::Ui, all: Rect, own: &mut Choices) {
+    let at =
+        |top: f32, left: f32, w: f32| Rect::from_min_size(all.min + vec2(left, top), vec2(w, 20.));
+    let head = at(98., 14., 200.).left_center();
+    let ink = C::from_gray(225);
+    skin::text(
+        ui,
+        head,
+        Align2::LEFT_CENTER,
+        11.,
+        ink,
+        "Numeric Keypad Mode",
+    );
+    for (n, (mode, name)) in [
+        (Some(Mode::Classic), "Classic"),
+        (Some(Mode::Transport), "Transport"),
+        (None, "Shuttle"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let place = at(98., 150. + n as f32 * 100., 96.);
+        ui.put(place, |ui: &mut egui::Ui| {
+            let on = mode == Some(own.mode);
+            let press = ui.add_enabled(mode.is_some(), egui::RadioButton::new(on, name));
+            if let Some(mode) = mode.filter(|_| press.clicked()) {
+                own.mode = mode;
+            }
+            press.on_disabled_hover_text("Not available yet")
+        });
+    }
+    ui.add_enabled_ui(own.mode == Mode::Transport, |ui| {
+        let name = "Use Separate Play and Stop Keys";
+        preferences::check(ui, at(122., 14., 400.), &mut own.apart, name);
+    });
+}
+
+#[cfg(test)]
+#[path = "keypad_tests.rs"]
+pub(super) mod tests;
