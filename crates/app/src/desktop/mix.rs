@@ -413,7 +413,11 @@ impl Studio {
             let send = track.routing.sends.get_mut(n);
             if let Some((send, was)) = send.zip(old.routing.sends.get(n)) {
                 send.clone_from(was);
-                track.props.over.clone_from(&old.props.over);
+                // A fader may have moved meanwhile, and keeps its own.
+                let over = &mut track.props.over;
+                over.retain(|(control, _)| !groups::is_send(*control, n));
+                let own = old.props.over.iter().copied();
+                over.extend(own.filter(|(control, _)| groups::is_send(*control, n)));
             }
         }
         self.recovery.changed();
