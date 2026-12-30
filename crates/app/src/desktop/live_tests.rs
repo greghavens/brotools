@@ -4160,6 +4160,72 @@ fn a_question_of_the_system_holds_the_wait() -> Result<()> {
     Ok(())
 }
 #[test]
+fn an_open_dialog_does_not_redraw_the_window_all_the_time() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.arm(&[1]);
+    waits(&mut desk, Mode::default())?;
+    let quiet = egui::Context::default();
+    prepare(&quiet);
+    let mut delays = vec![];
+    for n in 0..30 {
+        let input = egui::RawInput {
+            time: Some(f64::from(n)),
+            ..Default::default()
+        };
+        let out = quiet.run(input, |ctx| {
+            if n < 20 {
+                egui::Modal::new("a new dialog".into()).show(ctx, |ui| ui.label("?"));
+            }
+            assert!(!desk.studio.follow_wait(ctx, &[]));
+        });
+        delays.push(out.viewport_output[&egui::ViewportId::ROOT].repaint_delay);
+    }
+    // It looks again from time to time, and not at all once it is free.
+    let some = Duration::from_millis(100)..Duration::from_secs(1);
+    assert!(
+        delays[10..20].iter().all(|d| some.contains(d)),
+        "{delays:?}"
+    );
+    assert!(delays[25..].iter().all(|d| *d > some.end), "{delays:?}");
+    assert!(desk.studio.waiting());
+    Ok(())
+}
+#[test]
+fn a_track_that_is_made_ready_during_the_wait_is_not_in_the_pass() -> Result<()> {
+    use arm::{Press, Reach};
+    let mut desk = Desk::new()?;
+    desk.arm(&[1]);
+    waits(&mut desk, Mode::Track)?;
+    let ready = desk.studio.arm.punchable();
+    assert_eq!(ready, [1].into());
+    for how in [Press::Record, Press::Punch] {
+        for reach in [Reach::One, Reach::Every] {
+            desk.studio.status.clear();
+            desk.studio.arm(0, how(reach));
+            assert!(desk.studio.status.contains("before Play"));
+            assert!(desk.studio.arm.punchable().is_subset(&ready));
+            assert!(!desk.studio.arm.has(0));
+        }
+    }
+    assert!(desk.studio.waiting());
+    if !desk.studio.arm.has(1) {
+        desk.studio.arm(1, Press::Record(Reach::One));
+    }
+    assert_eq!(desk.studio.arm.punchable(), ready);
+    assert!(
+        desk.studio
+            .follow_wait(&desk.ctx, &[played(&[0x90, 60, 80])])
+    );
+    let live = desk.studio.tape.live.as_ref().unwrap();
+    assert!(live.lanes.iter().all(|l| l.track == 1));
+    desk.studio.run(Action::Cancel)?;
+    desk.land();
+    // Without a wait it can be made ready as before.
+    desk.studio.arm(0, Press::Punch(Reach::One));
+    assert!(desk.studio.arm.punchable().contains(&0));
+    Ok(())
+}
+#[test]
 fn every_dialog_of_the_system_is_noted() -> Result<()> {
     let mut folders = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
     let mut seen = 0;
