@@ -71,6 +71,8 @@ pub(super) struct Job {
     /// The fader and mute include those of VCA masters.
     pub masters: bool,
     pub mute: bool,
+    /// Only the mutes that move, and not one that is on all the time.
+    pub switched: bool,
     pub pan: bool,
     /// Exactly this time, instead of everything with its echoes.
     pub range: Option<Range<u64>>,
@@ -89,6 +91,7 @@ impl Job {
             volume: false,
             masters: false,
             mute: false,
+            switched: false,
             pan: false,
             range: None,
             whole: false,
@@ -309,22 +312,24 @@ impl Session {
         let mut line = own.clone();
         line.rest();
         line.routing.sends.clear();
-        line.mute = line.stays_mute();
+        line.mute = line.stays_mute() && job.mute;
         let mut made = automation::Products::default();
         if job.masters {
             self.apply(&mut line, &self.masters(job.track), &mut made)?;
-            line.take_mutes(self.led_mutes(job.track))?;
-            if self.is_led_mute(job.track) {
-                line.silence();
+            if self.is_led_mute(job.track) && job.mute {
+                (line.mute, line.mute_points) = (true, Default::default());
+            }
+            if !line.stays_mute() {
+                line.take_mutes(self.led_mutes(job.track), false)?;
             }
         }
         if !job.volume {
             (line.gain, line.gain_points) = (1., Default::default());
         }
-        if !job.mute {
-            (line.mute, line.mute_points) = (false, Default::default());
+        if !job.mute && !job.switched {
+            line.mute_points = Default::default();
         }
-        line.fold_mutes(self.sample_rate, &mut made)?;
+        line.fold_mutes(self.sample_rate, false, &mut made)?;
         let track = &mut doc.tracks[job.track];
         track.mute = line.mute;
         (track.gain, track.gain_points) = (line.gain, line.gain_points);
