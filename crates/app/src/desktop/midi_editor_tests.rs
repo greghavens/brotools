@@ -1888,3 +1888,18 @@ fn a_group_of_the_toolbar_moves_in_every_window() {
     rig.click(entry.expect("the menu is open") + vec2(4., 6.));
     assert_eq!(order(&rig.studio), [1, 0, 2, 3, 4, 5, 6]);
 }
+#[test]
+fn a_space_that_is_held_down_counts_once() {
+    let mut rig = Rig::new(&[note(60, 0, 960)]);
+    window::space_once(&rig.ctx);
+    for n in 0..3 {
+        let input = egui::RawInput {
+            events: vec![window::space_event()],
+            ..Default::default()
+        };
+        let (studio, ed) = (&mut rig.studio, &mut rig.ed);
+        let _ = rig.ctx.run(input, |ctx| studio.midi_editor_keys(ctx, ed));
+        let pressed = matches!(studio.editors.pending.take(), Some(Action::Play));
+        assert_eq!(pressed, n == 0);
+    }
+}
