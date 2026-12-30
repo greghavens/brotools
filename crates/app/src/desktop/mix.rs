@@ -626,7 +626,7 @@ impl Studio {
             }
             Wire::Change(i, n, send) => groups::set_send(&mut next, i, n, send)?,
             Wire::Unsend(i, n) => {
-                next.tracks[i].routing.sends.remove(n);
+                next.tracks[i].remove_send(n);
             }
         }
         self.refresh(next, self.path.clone(), self.pool.clone())?;
