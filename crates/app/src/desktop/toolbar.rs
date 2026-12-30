@@ -597,40 +597,34 @@ impl Studio {
                 Some(action) if press.clicked() => act = Some(action),
                 None => {
                     let forward = name == "Fast Forward";
-                    // With Ctrl it may become a move of the group, so that
-                    // counts once it is let go.
-                    let ctrl = ui.input(|i| i.modifiers.command);
-                    let moves = self.toolbars.grip.moves();
-                    let down = press.is_pointer_button_down_on() && !moves;
-                    let held = down && !ctrl;
+                    // With Ctrl it may become a move of the group in the
+                    // toolbar, so that counts once it is let go.
+                    let bar = matches!(form, Form::Bar);
+                    let ctrl = bar && ui.input(|i| i.modifiers.command);
+                    let moves = bar && self.toolbars.grip.moves();
+                    let down = press.is_pointer_button_down_on();
+                    let held = down && !moves && !ctrl;
                     let clicked = press.clicked();
-                    let kept = press.id.with("kept for later");
-                    let mut later = ui.data(|d| d.get_temp(kept)).unwrap_or(false);
+                    let grip = &mut self.toolbars.grip;
                     let (presses, long, spent) = ui.input(|i| {
                         let since = i.pointer.press_start_time().unwrap_or(i.time);
                         let spent = f64::from(i.stable_dt.min(0.1));
                         // Every press counts, also several within one frame.
-                        let presses = i.events.iter().filter(|e| {
-                            matches!(e, egui::Event::PointerButton {
-                                pos, button: egui::PointerButton::Primary, pressed: true, ..
-                            } if place.contains(*pos))
-                        });
-                        let presses = presses.count();
-                        let presses = if !down && !clicked {
-                            later = false;
-                            0
-                        } else if clicked && !down && !i.pointer.primary_released() {
+                        let presses = if clicked && !down && !i.pointer.primary_released() {
                             // A key pressed the button.
                             1
-                        } else if ctrl {
-                            later |= presses > 0;
-                            usize::from(clicked && std::mem::take(&mut later))
+                        } else if bar {
+                            grip.clicks(i, forward, place, down || clicked)
                         } else {
-                            presses + usize::from(std::mem::take(&mut later))
+                            let here = i.events.iter().filter(|e| {
+                                matches!(e, egui::Event::PointerButton {
+                                    pos, button: egui::PointerButton::Primary, pressed: true, ..
+                                } if place.contains(*pos))
+                            });
+                            if down || clicked { here.count() } else { 0 }
                         };
                         (presses, held && i.time - since > 0.4, spent)
                     });
-                    ui.data_mut(|d| d.insert_temp(kept, later));
                     if presses > 0 {
                         let to = (0..presses).fold(self.cursor, |at, _| self.nudged(at, forward));
                         act = Some(Action::Seek(to));
