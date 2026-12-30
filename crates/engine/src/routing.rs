@@ -634,6 +634,7 @@ impl Graph {
                 exit: t.routing.exit.map(|output| {
                     exits.push(crate::outputs::Exit {
                         output,
+                        place: (0, true),
                         audio: vec![],
                         filled: 0,
                     });
