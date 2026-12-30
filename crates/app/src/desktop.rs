@@ -3733,6 +3733,7 @@ impl eframe::App for Studio {
             }
         }
         self.zoom = self.zoom.max(1.);
+        self.tell_silent_outputs();
         self.window_title(ctx);
         let flat = egui::Frame::new().fill(PANEL);
         egui::TopBottomPanel::top("menus")
