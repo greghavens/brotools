@@ -240,19 +240,22 @@ impl Control {
             // This one may begin right now, so nothing of it belongs to that.
             return prior.upgrade()?.moment();
         }
-        // Only a callback that ends meanwhile could have changed any of this.
-        (0..1_000)
-            .find_map(|_| {
-                let count = self.moment.load(Acquire);
-                let side = (count % 2) as usize;
-                let now = self.moments[side].each_ref().map(|n| n.load(Relaxed));
-                read(side);
-                std::sync::atomic::fence(Acquire);
-                let whole = self.moment.load(Relaxed) == count;
-                let [began, at, turns] = now;
-                whole.then_some(Moment { began, at, turns })
-            })
+        self.told_with(read)
             .filter(|_| self.requested_seek().is_none())
+    }
+    /// What the callback has told of this very one, wherever it goes next.
+    fn told_with(&self, read: &mut dyn FnMut(usize)) -> Option<Moment> {
+        // Only a callback that ends meanwhile could have changed any of this.
+        (0..1_000).find_map(|_| {
+            let count = self.moment.load(Acquire);
+            let side = (count % 2) as usize;
+            let now = self.moments[side].each_ref().map(|n| n.load(Relaxed));
+            read(side);
+            std::sync::atomic::fence(Acquire);
+            let whole = self.moment.load(Relaxed) == count;
+            let [began, at, turns] = now;
+            whole.then_some(Moment { began, at, turns })
+        })
     }
     /// The callback's end. `tell` leaves in the mixer what belongs to it, on the
     /// side it is given. Until all is there, the other side tells of the block
