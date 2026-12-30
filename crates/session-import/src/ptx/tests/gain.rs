@@ -5,7 +5,7 @@ use super::*;
 use brotools_engine::{Clip, FadeShape, Fades, GainPoint, Track};
 use std::collections::BTreeSet;
 
-const NONE: u32 = u32::MAX;
+pub(super) const NONE: u32 = u32::MAX;
 
 /// A clip of the first recording, with the end that all 911 clips of five real
 /// sessions have. It names a row in the list of gains. Written down apart from
@@ -38,7 +38,7 @@ fn level(from: u64, db: f32) -> Vec<u8> {
     row
 }
 /// Where a clip starts, its part of the recording and its gain.
-type Placed = (u64, (u32, u32), u32);
+pub(super) type Placed = (u64, (u32, u32), u32);
 /// Two mono tracks, One and Two, that play the same recording.
 fn song(levels: &[Vec<u8>], tracks: [&[Placed]; 2], last: &[u8]) -> Song {
     Song::new(&all(levels, tracks, last))
@@ -47,7 +47,11 @@ fn song(levels: &[Vec<u8>], tracks: [&[Placed]; 2], last: &[u8]) -> Song {
 fn all(levels: &[Vec<u8>], [one, two]: [&[Placed]; 2], last: &[u8]) -> Vec<Vec<u8>> {
     all_of(levels, &[("One", one), ("Two", two)], last)
 }
-fn all_of(levels: &[Vec<u8>], tracks: &[(&str, &[Placed])], last: &[u8]) -> Vec<Vec<u8>> {
+pub(super) fn all_of(
+    levels: &[Vec<u8>],
+    tracks: &[(&str, &[Placed])],
+    last: &[u8],
+) -> Vec<Vec<u8>> {
     let mut all = blocks(0);
     let mut rows = Vec::new();
     let mut lists = Vec::new();
@@ -81,7 +85,7 @@ fn named(raw: &[u8], list: usize) -> Vec<u32> {
     let clips = doc.playlists[list].events.iter().filter(|e| !e.fade);
     clips.map(|e| ends[e.index]).collect()
 }
-const PART: (u32, u32) = (1_000, 24_000);
+pub(super) const PART: (u32, u32) = (1_000, 24_000);
 
 #[test]
 fn a_new_recording_gets_no_gain() {
