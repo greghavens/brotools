@@ -16,6 +16,14 @@ struct Key {
     /// Let go, but held by the pedal.
     up: bool,
 }
+/// Where a keyboard has put a wheel of one channel.
+#[derive(Clone, Copy, PartialEq)]
+struct Wheel {
+    port: u16,
+    /// The channel, and whether it bends the pitch.
+    of: (u8, bool),
+    at: f32,
+}
 /// A note of the built-in sound.
 struct Ring {
     id: u32,
@@ -35,10 +43,14 @@ pub(super) struct Hand {
     keys: Vec<Key>,
     /// Sustain pedals that are down, by keyboard and channel.
     pedals: Vec<(u16, u8)>,
+    /// The last place of each wheel, in the order they were moved.
+    wheels: Vec<Wheel>,
     /// Notes that sound or are held.
     count: u32,
     next: u32,
     own: Option<Own>,
+    /// Notes begun, ended and gone through by effects, ever.
+    pub work: usize,
 }
 impl Hand {
     pub fn new(track: usize, t: &Track, rate: u32, instrument: &mut Instrument) -> Self {
@@ -66,9 +78,11 @@ impl Hand {
             touch: Touch::new(&t.inserts),
             keys: Vec::with_capacity(TOGETHER),
             pedals: Vec::with_capacity(TOGETHER),
+            wheels: Vec::with_capacity(TOGETHER),
             count: 0,
             next: 0,
             own,
+            work: 0,
         }
     }
     /// Takes one message of a channel. `to` is the instrument of the track.
@@ -98,7 +112,7 @@ impl Hand {
                 }
             }
             11 => match key {
-                1 => to(Act::Wheel(channel, f32::from(value) / 127.)),
+                1 => self.wheel(port, (channel, false), f32::from(value) / 127., &mut to),
                 64 if value >= 64 => {
                     let down = (port, channel);
                     if !self.pedals.contains(&down) && self.pedals.len() < TOGETHER {
@@ -118,14 +132,14 @@ impl Hand {
                 }
                 121 => {
                     self.lift(port, channel, &mut to);
-                    to(Act::Bend(channel, 0.));
-                    to(Act::Wheel(channel, 0.));
+                    self.give_back(port, channel, &mut to);
                 }
                 _ => {}
             },
             14 => {
                 let at = i32::from(value) * 128 + i32::from(key) - 8192;
-                to(Act::Bend(channel, (at as f32 / 8191.).max(-1.)));
+                let at = (at as f32 / 8191.).max(-1.);
+                self.wheel(port, (channel, true), at, &mut to);
             }
             _ => {}
         }
@@ -148,7 +162,9 @@ impl Hand {
             start: now,
             stop: OPEN,
         };
-        let notes = self.touch.strike(note, scales);
+        self.touch.strike(note, scales);
+        self.work += self.touch.work;
+        let notes = &self.touch.notes;
         let many = notes.len() as u32;
         // More than sound together on the timeline are not begun, so none of
         // those that sound loses its end.
@@ -179,6 +195,36 @@ impl Hand {
             up: false,
         });
     }
+    /// Where the wheel is: where it was put last, by whichever keyboard.
+    fn wheel_now(&self, of: (u8, bool)) -> f32 {
+        let last = self.wheels.iter().rfind(|w| w.of == of);
+        last.map_or(0., |w| w.at)
+    }
+    fn wheel(&mut self, port: u16, of: (u8, bool), at: f32, to: &mut impl FnMut(Act)) {
+        self.wheels.retain(|w| (w.port, w.of) != (port, of));
+        if self.wheels.len() == TOGETHER {
+            // There are fewer wheels than places, so one of them has two.
+            let old = (0..TOGETHER).find(|&i| {
+                let later = &self.wheels[i + 1..];
+                later.iter().any(|w| w.of == self.wheels[i].of)
+            });
+            self.wheels.remove(old.unwrap_or(0));
+        }
+        self.wheels.push(Wheel { port, of, at });
+        to(turned(of, at));
+    }
+    /// The wheels of this keyboard no longer count, as in a take. Those of
+    /// another do again.
+    fn give_back(&mut self, port: u16, channel: u8, to: &mut impl FnMut(Act)) {
+        for of in [(channel, true), (channel, false)] {
+            let was = self.wheel_now(of);
+            self.wheels.retain(|w| (w.port, w.of) != (port, of));
+            let now = self.wheel_now(of);
+            if now != was {
+                to(turned(of, now));
+            }
+        }
+    }
     fn pedal(&self, channel: u8) -> bool {
         self.pedals.iter().any(|p| p.1 == channel)
     }
@@ -191,6 +237,7 @@ impl Hand {
     }
     fn end(&mut self, key: Key, to: &mut impl FnMut(Act)) {
         self.count -= key.notes;
+        self.work += key.notes as usize;
         for n in 0..key.notes {
             let id = key.first.wrapping_add(n);
             match &mut self.own {
@@ -216,11 +263,15 @@ impl Hand {
         while let Some(&(_, channel)) = self.pedals.iter().find(|p| p.0 == port) {
             self.lift(port, channel, &mut to);
         }
+        for channel in 0..16 {
+            self.give_back(port, channel, &mut to);
+        }
     }
     /// Lets go of everything. The instrument has to be told as well.
     pub fn hush(&mut self) {
         self.keys.clear();
         self.pedals.clear();
+        self.wheels.clear();
         self.count = 0;
         if let Some(own) = &mut self.own {
             own.rings.iter_mut().for_each(Ring::release);
@@ -244,6 +295,12 @@ impl Hand {
 }
 /// Nobody holds a key this long, and nothing overflows on the way there.
 const OPEN: u64 = u64::MAX / 4;
+fn turned((channel, bends): (u8, bool), at: f32) -> Act {
+    match bends {
+        true => Act::Bend(channel, at),
+        false => Act::Wheel(channel, at),
+    }
+}
 impl Own {
     fn strike(&mut self, id: u32, note: &Note) {
         // Those that were let go still ring for a moment.
@@ -291,6 +348,28 @@ mod tests {
         start: 0,
         stop: OPEN,
     };
+    /// More keyboards than there is room for, and still each wheel goes back.
+    #[test]
+    fn wheels_go_back_once_every_keyboard_has_gone() {
+        let mut hand = Hand::new(0, &track(vec![]), 48_000, &mut Instrument::default());
+        let (size, mut now) = (hand.wheels.capacity(), [[0f32; 2]; 16]);
+        let mut to = |act| match act {
+            Act::Bend(c, x) => now[usize::from(c)][0] = x,
+            Act::Wheel(c, x) => now[usize::from(c)][1] = x,
+            _ => {}
+        };
+        for port in 0..700 {
+            let channel = (port % 16) as u8;
+            hand.play(port, [0xe0 | channel, 0, 100], 0, &[], &mut to);
+            hand.play(port, [0xb0 | channel, 1, 100], 0, &[], &mut to);
+        }
+        assert_eq!(hand.wheels.len(), TOGETHER);
+        for port in 0..700 {
+            hand.leave(port, &mut to);
+        }
+        assert!(hand.wheels.is_empty() && hand.wheels.capacity() == size);
+        assert_eq!(now, [[0.; 2]; 16]);
+    }
     /// Whatever is played, nothing grows, and every note that began has an end.
     #[test]
     fn no_memory_is_taken_and_no_note_is_left() {
@@ -304,7 +383,8 @@ mod tests {
             let mut hand = Hand::new(0, &track(inserts), 48_000, &mut Instrument::default());
             let size = |h: &Hand| {
                 let own = h.own.as_ref().map(|o| o.rings.capacity());
-                (h.keys.capacity(), h.pedals.capacity(), h.touch.size(), own)
+                let held = [h.keys.capacity(), h.pedals.capacity(), h.wheels.capacity()];
+                (held, h.touch.size(), own)
             };
             let before = size(&hand);
             let mut sounding = std::collections::BTreeSet::new();
