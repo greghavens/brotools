@@ -24,6 +24,7 @@ impl Bar {
             mods: Modifiers::NONE,
             wide,
         };
+        tools::menus_first(&bar.ctx);
         bar.frame(vec![]);
         bar.frame(vec![]);
         bar
@@ -767,6 +768,39 @@ fn a_move_left_behind_does_not_reach_the_transport_window() {
     }
 }
 
+#[test]
+fn a_move_beside_an_open_menu_is_given_up_too() {
+    let escape = Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::COMMAND,
+    };
+    for together in [false, true] {
+        let mut bar = Bar::new(1920.);
+        bar.click(pos2(1920. - 7., 8.));
+        ctrl(&mut bar);
+        bar.pull(pos2(20., 78.), pos2(900., 40.));
+        assert!(bar.studio.toolbars.grip.moves());
+        assert!(egui::Popup::is_any_open(&bar.ctx));
+        let up = Event::PointerButton {
+            pos: pos2(900., 40.),
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::COMMAND,
+        };
+        if together {
+            bar.frame(vec![escape.clone(), up]);
+        } else {
+            bar.frame(vec![escape.clone()]);
+            bar.frame(vec![up]);
+        }
+        bar.frame(vec![]);
+        assert!(!egui::Popup::is_any_open(&bar.ctx));
+        assert_eq!(bar.order(), PLAIN, "{together}");
+    }
+}
 #[test]
 fn a_press_with_ctrl_that_was_given_up_does_nothing() {
     for end in [
