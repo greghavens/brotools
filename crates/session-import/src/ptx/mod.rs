@@ -1174,6 +1174,27 @@ pub(super) fn save(
         if stuck.is_some() && undone.contains(&order) && !lost.contains(&order) {
             lost.push(order);
         }
+        // Limits are for all tracks together, so a new edit can take what a saved
+        // one needs. Without any new clips the saved ones fit as they did before.
+        let reverted = save::reverted(&lost, &undone);
+        if reverted > 0 {
+            let held = save::with_clips(&held, last);
+            let order = match why {
+                None => Order::after(now, last),
+                Some(_) => Order::of(last),
+            };
+            let round = write(&held, &order, false)?;
+            let mut not = refused.clone();
+            unnamed(&mut not, &round.1);
+            let new = save::with_refused(save::unwritten(now, &round.1, &before.session), &not);
+            let old = save::unwritten(last, &round.1, &before.session);
+            let old = save::with_refused(old, &round.2);
+            // It does not help if a recording is gone, for example.
+            if save::reverted(&new, &old) < reverted {
+                (bytes, parted, lost, undone) = (round.0, round.1, new, old);
+                why = why.or(round.3);
+            }
+        }
     }
     let why = save::why_tracks_stay(raw, &doc, &before.homes, now, &lost, why);
     let mut missing = save::lines(&save::unite(lost, &whole), &undone);
