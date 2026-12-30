@@ -182,16 +182,13 @@ impl Hands {
         let (mut most, mut work) = (BLOCK, frames * WORK);
         for _ in 0..ROOM {
             // What is for later strips waits until they are here.
-            let Some(item) = self.queue.peek().ok().copied().filter(|i| i.set <= set) else {
-                break;
-            };
-            // Nothing else has to wait for what is over.
-            let over = item.set < set || !strips.reaches(item.track, item.cut);
-            if !over && (most == 0 || work == 0) {
+            let ready = self.queue.peek().is_ok_and(|i| i.set <= set);
+            if !ready || most == 0 || work == 0 {
                 break;
             }
-            _ = self.queue.pop();
-            if over {
+            let Ok(item) = self.queue.pop() else { break };
+            // What is over costs nothing.
+            if item.set < set || !strips.reaches(item.track, item.cut) {
                 continue;
             }
             most -= 1;
