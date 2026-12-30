@@ -400,7 +400,7 @@ fn a_dialog_ends_the_ride_and_finds_all_of_it() -> Result<()> {
         pull(&mut room, 0, 0.5);
         release(&mut room);
         room.step(10);
-        room.studio.open_routes();
+        room.studio.open_routes(routes::Page::Bus);
         let draft = doc(&room).clone();
         let to = room.studio.cursor;
         room.step(20);
@@ -1349,7 +1349,7 @@ fn a_turn_behind_a_dialog_ends_no_later_ride() -> Result<()> {
     room.studio.cursor = range.start;
     room.play()?;
     room.step(4);
-    room.studio.open_routes();
+    room.studio.open_routes(routes::Page::Bus);
     // Once round, and a little further.
     room.step(130);
     room.studio.routes = None;
@@ -2009,7 +2009,7 @@ fn a_dialog_before_anything_plays_keeps_the_early_move() -> Result<()> {
     nudge(&mut room, 0, 0.5);
     let found = doc(&room).clone();
     assert_eq!([0, 1].map(|i| found.tracks[i].gain), [0.5; 2]);
-    room.studio.open_routes();
+    room.studio.open_routes(routes::Page::Bus);
     room.step(10);
     // It has the session as it was when it came up.
     assert_eq!(doc(&room), &found);

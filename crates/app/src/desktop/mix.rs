@@ -293,12 +293,7 @@ impl Studio {
         let inserts = Show::banks(show.inserts, show.more_inserts, inserts);
         let sends = banks(|t| t.routing.sends.len(), usize::MAX);
         let sends = Show::banks(show.sends, show.more_sends, sends);
-        let buses = doc
-            .tracks
-            .iter()
-            .filter(|t| t.routing.auxiliary)
-            .map(|t| t.name.clone())
-            .collect::<Vec<_>>();
+        let paths = paths::Names::of(doc);
         let high = COLOR
             + (inserts.len() + sends.len()) as f32 * RACK
             + if show.io { PATHS } else { 0. }
@@ -348,7 +343,7 @@ impl Studio {
                         show,
                         inserts: inserts.clone(),
                         sends: sends.clone(),
-                        buses: &buses,
+                        paths: &paths,
                     };
                     let (ask, clear) = ui
                         .push_id(("strip", i), |ui| strip(ui, place, track, &look))
@@ -516,7 +511,7 @@ impl Studio {
             Ask::Take(kind) => self.action(kind(i)),
             Ask::Rack(slot) => self.open_rack_at(i, slot),
             Ask::Another(slot) => self.rack.beside(i, slot),
-            Ask::Routes => self.open_routes(),
+            Ask::Routes => self.open_routes(routes::Page::Bus),
             Ask::Wire(wire) => {
                 if let Err(e) = self.rewire(wire.on(i)) {
                     self.status = format!("Error · {e}");
@@ -702,7 +697,7 @@ struct Strip<'a> {
     show: &'a Show,
     inserts: std::ops::Range<usize>,
     sends: std::ops::Range<usize>,
-    buses: &'a [String],
+    paths: &'a paths::Names,
 }
 /// One channel from top to bottom. Also tells whether to put out the light.
 fn strip(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Strip) -> (Option<Ask>, bool) {
@@ -765,7 +760,7 @@ fn strip(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Strip) -> (Option<
         for n in 0..BANK {
             let place = at(y + 16. + 18. * n as f32, 5., 17., slot);
             if sounds {
-                ask = tracks::send(ui, place, track, bank * BANK + n, look.buses).or(ask);
+                ask = tracks::send(ui, place, track, bank * BANK + n, look.paths).or(ask);
             }
         }
         y += RACK;
@@ -778,7 +773,7 @@ fn strip(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Strip) -> (Option<
             let place = at(y + 14., 5., 17., slot);
             let choice = arm::source(ui, place, look.doc, look.track, look.arm.width);
             ask = choice.map(Ask::Source).or(ask);
-            ask = tracks::output(ui, at(y + 32., 5., 17., slot), track, look.buses).or(ask);
+            ask = tracks::output(ui, at(y + 32., 5., 17., slot), track, look.paths).or(ask);
         }
         if vca {
             let place = at(y + 14., 5., 17., slot);
