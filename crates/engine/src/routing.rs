@@ -579,9 +579,18 @@ impl Graph {
             rack.follow(other);
         }
         for (node, other) in self.nodes.iter_mut().zip(&other.nodes) {
-            for (edge, other) in node.edges.iter_mut().zip(&other.edges) {
-                edge.drawn = other.drawn;
+            // It may have more of them.
+            for edge in node.edges.iter_mut().filter(|e| e.send.is_some()) {
+                if let Some(other) = other.edges.iter().find(|e| e.send == edge.send) {
+                    edge.drawn = other.drawn;
+                }
             }
+        }
+    }
+    /// These are what is left of the sends of a mixer, by their numbers there.
+    pub fn name_sends(&mut self, numbers: &[usize]) {
+        for edge in self.nodes.iter_mut().flat_map(|n| &mut n.edges) {
+            edge.send = edge.send.map(|n| numbers[n]);
         }
     }
     /// Has all sends go to these levels and places, at once without a `length`.
