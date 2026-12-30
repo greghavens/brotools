@@ -447,6 +447,7 @@ mod tests {
             bit_depth: Default::default(),
             container: Default::default(),
             outputs: vec![],
+            loose: vec![],
             song: None,
             split_stereo: false,
             bar_offset: 0,
