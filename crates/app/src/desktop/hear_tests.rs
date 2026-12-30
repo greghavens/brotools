@@ -1843,6 +1843,89 @@ fn a_take_over_between_two_looks_leaves_the_cursor_there() -> Result<()> {
     assert_eq!(room.studio.cursor, 14_000);
     Ok(())
 }
+/// Lets the output hear of a stop, or not yet.
+fn ask(ctrl: &Control, on: bool) {
+    ctrl.retire.store(on, SeqCst);
+    ctrl.halt.store(on, SeqCst);
+}
+#[test]
+fn a_stop_ends_where_the_output_has_heard_of_it() -> Result<()> {
+    for how in [Action::Play, Action::Stop] {
+        // The block that plays meanwhile goes over the end of the loop.
+        let mut room = Room::new()?;
+        room.studio.preferences.follows = true;
+        room.studio.cycle.recall(Some(20_000..30_000));
+        room.studio.run(Action::Seek(20_000))?;
+        room.play()?;
+        while room.studio.cursor + (BLOCK as u64) < 30_000 {
+            room.step(1);
+            room.studio.poll_playback(&room.ctx);
+        }
+        let ctrl = room.studio.playback.as_ref().unwrap().ctrl.clone();
+        let seen = room.studio.cursor;
+        room.studio.run(how)?;
+        assert_eq!(room.studio.cursor, seen);
+        // As if one was on its way when it was asked to stop.
+        ask(&ctrl, false);
+        room.stall(1);
+        room.studio.poll_playback(&room.ctx);
+        assert_eq!(room.studio.cursor, seen);
+        ask(&ctrl, true);
+        room.step(2);
+        let at = room.studio.cursor;
+        assert!((20_000..20_000 + BLOCK as u64).contains(&at), "{at}");
+    }
+    Ok(())
+}
+#[test]
+fn a_late_answer_to_a_stop_moves_nothing_done_since() -> Result<()> {
+    type Act = fn(&mut Studio) -> Result<()>;
+    let range = |s: &mut Studio| s.mark(tools::Span::over(1..=1, &(7000..9000)));
+    let after: [(Act, Option<u64>); 4] = [
+        (|s| s.run(Action::Seek(7000)), Some(7000)),
+        (|s| s.run(Action::Home), Some(0)),
+        (|s| s.run(Action::Seek(s.cursor)), None),
+        (range, Some(7000)),
+    ];
+    for (act, to) in after {
+        let mut room = begun(true, 5000)?;
+        let ctrl = room.studio.playback.as_ref().unwrap().ctrl.clone();
+        room.studio.run(Action::Stop)?;
+        let to = to.unwrap_or(room.studio.cursor);
+        ask(&ctrl, false);
+        room.stall(1);
+        ask(&ctrl, true);
+        act(&mut room.studio)?;
+        room.step(3);
+        assert_eq!(room.studio.cursor, to);
+    }
+    // Home stops as well, also where it goes.
+    let mut room = Room::new()?;
+    room.studio.preferences.follows = true;
+    room.play()?;
+    let ctrl = room.studio.playback.as_ref().unwrap().ctrl.clone();
+    room.studio.run(Action::Home)?;
+    ask(&ctrl, false);
+    room.stall(1);
+    ask(&ctrl, true);
+    room.step(3);
+    assert_eq!(room.studio.cursor, 0);
+    Ok(())
+}
+#[test]
+fn a_seek_to_the_end_out_of_a_selection_takes_the_insertion_point_along() -> Result<()> {
+    let mut room = Room::new()?;
+    rolled(&mut room, 9000..14_000, [0; 2]);
+    room.play()?;
+    room.step(4);
+    // As Zoom Toggle does, if it removes the range.
+    room.studio.span = Some(tools::Span::over(1..=1, &(9000..9000)));
+    let end = room.studio.end;
+    room.studio.run(Action::Seek(end))?;
+    assert!(room.studio.playback.is_none() && room.studio.cursor == end);
+    assert_eq!(room.studio.span.as_ref().unwrap().range(), end..end);
+    Ok(())
+}
 #[test]
 fn loop_passes_that_begin_end_the_pause() -> Result<()> {
     for lent in [false, true] {
