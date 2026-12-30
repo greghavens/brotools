@@ -871,6 +871,42 @@ fn sends_are_heard_as_they_are_turned() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_track_that_starts_silent_keeps_the_sends_it_is_held_at() -> Result<()> {
+    let mut room = Room::new()?;
+    change(&mut room, |doc| {
+        doc.tracks.push(Track::auxiliary("Verb".into()));
+        doc.tracks[1].routing.sends = vec![brotools_engine::Send {
+            bus: "Verb".into(),
+            gain: 1.,
+            pre_fader: true,
+            ..Default::default()
+        }];
+    })?;
+    mode(&mut room, 1, AutomationMode::Off);
+    let mut send = groups::resting(&doc(&room).tracks[1].routing.sends[0]);
+    send.gain = 0.;
+    room.studio.answer(1, tracks::Ask::Send(0, send));
+    room.studio.rest_mix();
+    let send = &doc(&room).tracks[1].routing.sends[0];
+    assert_eq!((send.gain, send.still.unwrap().gain), (1., 0.));
+    let solo = |room: &mut Room| {
+        room.studio
+            .answer(0, tracks::Ask::Solo(solo::Press::Toggle))
+    };
+    solo(&mut room);
+    room.play()?;
+    room.step(6);
+    assert!(room.studio.silent(1, &doc(&room).tracks[1]));
+    solo(&mut room);
+    // Nothing gets to the reverb, not even as the track is heard again.
+    for _ in 0..4 {
+        room.step(1);
+        assert_eq!(room.level(3), [[0.; 2]; 2]);
+    }
+    assert!(room.level(1)[1][0] > 0.);
+    Ok(())
+}
+#[test]
 fn a_take_writes_nothing_even_as_it_ends() -> Result<()> {
     for cancel in [false, true] {
         let mut room = Room::new()?;
