@@ -6,7 +6,7 @@ pub const QUARTER: f64 = 960_000.;
 pub const MUSICAL: u64 = 1 << 62;
 pub type Span = (usize, usize);
 /// Places in a recording and decibels there. Clips share them.
-pub type Points = Rc<[(i64, f64)]>;
+pub type Points = Rc<[(u64, f64)]>;
 
 pub struct Source {
     pub d: Vec<u8>,
@@ -24,7 +24,7 @@ pub struct Clip {
 }
 impl Clip {
     /// The level the clip gain gives a place in the recording.
-    pub fn level(&self, at: i64) -> f64 {
+    pub fn level(&self, at: u64) -> f64 {
         let next = self.gain.partition_point(|p| p.0 <= at);
         let db = match (
             next.checked_sub(1).map(|n| self.gain[n]),
@@ -159,11 +159,12 @@ impl Source {
             if points == 0 || size != 14 + 8 * points || at + 8 + size > z {
                 return Err("a gain of another length");
             }
-            let first = self.u64(at + 18) as i64;
+            let first = self.u64(at + 18);
             let mut row = vec![(first, db(at + 26))];
             for n in 1..points {
                 let p = at + 22 + 8 * n;
-                row.push((first + i64::from(self.u32(p)), db(p + 4)));
+                let place = first.checked_add(self.u32(p).into());
+                row.push((place.ok_or("a gain behind all places")?, db(p + 4)));
             }
             at += 8 + size;
             rows.push(Rc::from(row));
