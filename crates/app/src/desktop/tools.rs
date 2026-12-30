@@ -932,6 +932,50 @@ pub(super) mod tests {
         Ok(())
     }
     #[test]
+    fn escape_gives_up_only_the_last_drag_of_a_send() -> Result<()> {
+        let mut window = Window::new()?;
+        window.studio.rewire(mix::Wire::Bus(0))?;
+        let own = brotools_engine::Pan {
+            left: 0.,
+            right: None,
+            center: 0.,
+        };
+        window.studio.doc.as_mut().unwrap().tracks[0].routing.sends[0].pan = Some(own);
+        window.frame(vec![]);
+        // A hand rests on a fader of a control surface all the time.
+        let id = window.studio.surfaces.ids[0];
+        let on = brotools_surface::Target::Track(id);
+        let touch = brotools_surface::Event::Touch { on, held: true };
+        window.studio.heed(0, touch, true);
+        assert!(window.studio.surfaces.holding());
+        let pan = |w: &Window| {
+            let send = &w.studio.doc.as_ref().unwrap().tracks[0].routing.sends[0];
+            send.pan.unwrap().left
+        };
+        let cell = pos2(142. + 75. + 30., tracks::Show::default().rulers() + 10.);
+        window.hit(cell, egui::PointerButton::Primary);
+        let from = window.word("C").unwrap() + vec2(3., 6.);
+        let mut kept = 0.;
+        for escapes in [false, true] {
+            window.frame(vec![egui::Event::PointerMoved(from)]);
+            window.button(from, true);
+            for n in [10., 20., 30.] {
+                window.frame(vec![egui::Event::PointerMoved(from + vec2(n, 0.))]);
+            }
+            window.frame(vec![]);
+            assert!(pan(&window) > kept + 0.05, "{}", pan(&window));
+            if escapes {
+                window.frame(escape());
+                assert_eq!(pan(&window), kept);
+            }
+            window.button(from + vec2(30., 0.), false);
+            window.frame(vec![]);
+            assert_eq!(pan(&window) == kept, escapes);
+            kept = pan(&window);
+        }
+        Ok(())
+    }
+    #[test]
     fn the_pan_of_a_send_is_turned_in_its_menu() -> Result<()> {
         let mut window = Window::new()?;
         window.studio.rewire(mix::Wire::Bus(0))?;
