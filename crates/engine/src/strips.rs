@@ -158,6 +158,7 @@ impl Session {
             bar_offset: 0,
             container: Default::default(),
             outputs: self.outputs.clone(),
+            loose: vec![],
             tracks: all.tracks.iter().enumerate().map(strip).collect(),
         };
         (bare, reached)
