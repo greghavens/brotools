@@ -131,9 +131,9 @@
   <li><p>Turn on your keyboard in <strong>Setup → MIDI → Input Devices…</strong>.</p></li>
   <li><p>Click <strong>Wait for Note</strong> in the MIDI controls of the transport, or press <kbd>F11</kbd>. This turns <strong>Count Off</strong> off, as only one of them can be on.</p></li>
   <li><p>Record-enable an audio or instrument track, press <strong>Record</strong> and then <strong>Play</strong>. <strong>Record</strong>, <strong>Play</strong> and <strong>Wait for Note</strong> flash until you play.</p></li>
-  <li><p>A note, a pedal, a controller, pitch bend, pressure or a program change starts the recording. Letting go of a key or a pedal does not. <strong>Stop</strong> gives up the wait, and so does another record mode, another session, or a change of the cursor, the selection or the loop.</p></li>
+  <li><p>A note, a pedal, a controller, pitch bend, pressure or a program change starts the recording. Letting go of a key or a pedal does not. <strong>Stop</strong> always gives up the wait. Another record mode or session does too, and so does any change to where the recording would start, how far it would go, or whether it would repeat.</p></li>
 </ul>
-<p>The recording has no pre-roll. On an instrument track the first note lies at its very start. While a dialog is open, playing does not start it. Step Input hears nothing during the wait.</p>
+<p>The recording has no pre-roll. If a note starts it, that note lies at the very start on an instrument track, unless Input Quantize moves it. If a pedal or another controller starts it, the notes that follow stay where you play them. While a dialog is open, playing does not start it. Step Input hears nothing during the wait.</p>
 <h2 id="record-loop-passes">Record loop passes</h2>
 <p>Define the in and exclusive out points in <strong>Loop</strong>, enable repeat, then choose <strong>Media → Record loop passes…</strong>. Set 1 to 128 passes. Choose a name for the new WAV or AIFF.</p>
 <p>This records the selected input continuously with playback stopped. Each pass begins at the loop in point on a separate linked take lane. The first pass is audible. Choose <strong>T</strong> on a lane to audition alternatives or build a comp.</p>
