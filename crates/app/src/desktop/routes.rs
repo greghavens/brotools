@@ -13,7 +13,7 @@ fn wide(depth: PanDepth) -> Pan {
 }
 
 pub(super) struct Editor {
-    draft: Session,
+    pub draft: Session,
     /// The outputs as they are typed. They reach the draft when their page is left.
     pub outputs: paths::Outputs,
     pub page: Page,
@@ -30,6 +30,11 @@ impl Studio {
     pub(super) fn open_routes(&mut self, page: Page) {
         if let Some(doc) = &self.doc {
             self.routes = Some(Editor::new(doc.clone(), page));
+            // A scan may open devices, which no recording should notice.
+            let quiet = self.tape.live.is_none();
+            if page == Page::Output && quiet && self.io.width(false).is_none() {
+                self.io.scan();
+            }
         }
     }
     pub(super) fn routes_changed(&self) -> bool {
@@ -78,13 +83,19 @@ impl Studio {
                 Page::Bus => "Pre bypasses gain, pan and automation. Apply stops playback.",
             });
             ui.separator();
+            // At once as high as it needs to be, so that Apply does not slide away.
+            let high = (ctx.content_rect().height() - 240.).max(150.);
             egui::ScrollArea::vertical()
-                .max_height((ctx.content_rect().height() - 240.).max(150.))
+                .max_height(high)
+                .min_scrolled_height(high)
                 .show(ui, |ui| match editor.page {
-                    Page::Output => editor.outputs.grid(ui, &editor.draft, main, wide),
+                    Page::Output => editor.outputs.grid(ui, main, wide),
                     Page::Bus => editor.strips(ui),
                 });
             ui.separator();
+            if let Some(text) = editor.outputs.warning(&editor.draft) {
+                ui.colored_label(C::LIGHT_RED, text);
+            }
             ui.horizontal(|ui| {
                 apply = ui.button("Apply").clicked();
                 cancel |= ui.button("Cancel").clicked();
