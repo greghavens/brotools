@@ -10,8 +10,8 @@ pub struct Stale {
     pub markers: bool,
     /// Paths belong to a track that is not there.
     pub paths: bool,
-    /// There are markers with bytes for tracks. If tracks moved, those can be wrong
-    /// too, and nothing shows it.
+    /// There are markers, and each has bytes for all tracks. If tracks moved, those can
+    /// be wrong too, and nothing shows it.
     pub marked: bool,
 }
 impl Stale {
@@ -26,7 +26,7 @@ impl Stale {
             Some(Self {
                 markers: counts.iter().any(|n| *n > ids.len()),
                 paths: owners.iter().any(|o| !ids.contains(o)),
-                marked: !counts.is_empty(),
+                marked: !counts.is_empty() && counts.iter().all(|n| *n >= ids.len()),
             })
         };
         read().unwrap_or_default()
