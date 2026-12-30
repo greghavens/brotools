@@ -371,6 +371,10 @@ impl Control {
         };
         self.requested_seek().map_or_else(played, |s| s.1)
     }
+    /// Where it was asked to end, once the callback has heard of that.
+    fn stopped(&self) -> Option<u64> {
+        (self.left.load(Relaxed) > 0).then(|| self.reached())
+    }
     fn publish_position(&self, frame: u64, applied: Option<u64>) {
         self.position.store(frame, Relaxed);
         if let Some(generation) = applied {
