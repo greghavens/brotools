@@ -902,6 +902,32 @@ pub(super) mod tests {
         Ok(())
     }
     #[test]
+    fn the_pan_field_is_free_while_automation_is_off() -> Result<()> {
+        use brotools_engine::AutomationMode;
+        let mut window = Window::new()?;
+        mix::tests::automate(&mut window.studio)?;
+        let pan = |w: &Window| groups::shown(w.studio.doc.as_ref().unwrap(), 0).pan;
+        for off in [false, true] {
+            if off {
+                window.studio.set_automation(0, AutomationMode::Off)?;
+            }
+            window.frame(vec![]);
+            let before = pan(&window);
+            // The text is all there is to see while automation is off.
+            let shown = tracks::pan_text(before.unwrap().left);
+            let from = window.word(&shown).unwrap() + vec2(4., 5.);
+            window.frame(vec![egui::Event::PointerMoved(from)]);
+            window.button(from, true);
+            for n in [10., 20., 30.] {
+                window.frame(vec![egui::Event::PointerMoved(from + vec2(n, 0.))]);
+            }
+            window.button(from + vec2(30., 0.), false);
+            window.frame(vec![]);
+            assert_eq!(pan(&window) != before, off);
+        }
+        Ok(())
+    }
+    #[test]
     fn escape_in_one_window_is_none_in_another() {
         let ctx = egui::Context::default();
         menus_first(&ctx);
