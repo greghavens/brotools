@@ -870,3 +870,80 @@ fn a_pan_move_goes_on_from_its_last_place() -> Result<()> {
     assert_eq!(ride.lines().len(), 2);
     Ok(())
 }
+
+#[test]
+fn a_pan_that_was_nowhere_is_refused_even_between_corners() -> Result<()> {
+    let mono = (pan(0., None), Arc::default());
+    let wide = (pan(0., Some(0.)), Arc::default());
+    let ways = [
+        (&mono, pan(1., None), pan(1.004, None)),
+        (&mono, pan(1., None), pan(1., Some(0.))),
+        (&mono, pan(1., None), pan(1., Some(f32::NAN))),
+        (&wide, pan(0., Some(-1.)), pan(0., Some(-1.004))),
+        (&wide, pan(-1., Some(1.)), pan(0.25, None)),
+    ];
+    for (old, fine, wrong) in ways {
+        let mut ride = PanRide::new(0, fine);
+        ride.note(1, wrong);
+        assert!(write_pan(old, &ride, 10).is_err());
+        // The last one for a frame counts.
+        let mut mended = ride.clone();
+        mended.note(1, fine);
+        mended.note(2, fine);
+        assert!(write_pan(old, &mended, 10).is_ok());
+        ride.note(2, fine);
+        assert!(write_pan(old, &ride, 10).is_err());
+        ride.restart();
+        ride.note(3, fine);
+        assert!(write_pan(old, &ride, 10).is_ok());
+        // One it goes on from still counts.
+        ride.note(4, wrong);
+        ride.restart();
+        assert!(write_pan(old, &ride, 10).is_err());
+    }
+    Ok(())
+}
+#[test]
+fn a_path_that_makes_no_sense_stays_as_it_is() {
+    let ride = PanRide::new(10, pan(0., None));
+    let late = places(&[(0, 0., None, false), (90, 1.2, None, false)]);
+    let turned = places(&[(9, 0., None, false), (4, 0., None, false)]);
+    let off = Pan {
+        center: 1.,
+        ..pan(0., None)
+    };
+    for old in [
+        (pan(1.2, None), Arc::default()),
+        (pan(0., None), late),
+        (pan(0., None), turned),
+        (off, Arc::default()),
+    ] {
+        assert!(write_pan(&old, &ride, 10).is_err());
+    }
+}
+#[test]
+fn the_way_back_is_cut_off_only_beyond_the_limits() -> Result<()> {
+    let own = pan(0., Some(0.));
+    let rise = places(&[(0, -1., Some(1.), false), (100, 1., Some(-0.5), false)]);
+    let old = (own, rise);
+    let new = write_pan(&old, &PanRide::new(0, pan(0., Some(0.9))), 200)?;
+    let mut cut = 0;
+    for frame in 1..=200 {
+        let was = stands(&old, frame);
+        let left = (200 - frame) as f32 / 200.;
+        let free = [was[0] + left, was[1] - 0.1 * left];
+        let want = free.map(|v| v.clamp(-1., 1.));
+        cut += usize::from(free != want);
+        assert!(near(stands(&new, frame), want, 1e-4), "{frame} {want:?}");
+    }
+    assert!(cut > 50, "{cut}");
+    // The same for a volume that comes back from above to silence.
+    let old = track(1., &[(0, 1.), (100, 0.), (300, 0.)]);
+    let mut new = old.clone();
+    new.write_volume(&[(0, 0.5)], 200)?;
+    for frame in 1..=200 {
+        let want = old.level_at(frame) - 0.5 * (200 - frame) as f32 / 200.;
+        assert!((new.level_at(frame) - want.max(0.)).abs() < 1e-4, "{frame}");
+    }
+    Ok(())
+}
