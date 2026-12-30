@@ -26,7 +26,8 @@ fn all() -> Detective {
 /// Until the search has ended and what it found is taken.
 fn wait(w: &Window, d: &mut Detective) {
     let since = Instant::now();
-    while d.job.as_ref().is_some_and(|j| !j.work.is_finished()) {
+    let busy = |j: &Job| j.work.as_ref().is_some_and(|w| !w.is_finished());
+    while d.job.as_ref().is_some_and(busy) {
         assert!(since.elapsed() < Duration::from_secs(60));
         thread::sleep(Duration::from_millis(1));
     }
@@ -203,6 +204,132 @@ fn a_locked_clip_asks_before_it_is_cut() -> Result<()> {
     };
     w.studio.allow(*edit);
     assert_eq!(starts(&w, 0).len(), 4);
+    Ok(())
+}
+/// Changes the session as an edit does.
+fn edit(w: &mut Window, how: impl FnOnce(&mut Session)) {
+    let before = doc(w).clone();
+    how(doc(w));
+    doc(w).mark_tracks();
+    w.studio.history.record(before);
+}
+#[test]
+fn a_copy_of_the_audio_does_not_stand_in_for_it() -> Result<()> {
+    let mut w = window()?;
+    edit(&mut w, |doc| {
+        let mut copy = doc.tracks[0].clone();
+        copy.name = "Copy".into();
+        doc.tracks.push(copy);
+    });
+    select(&mut w, 0..48_000, (0, 0));
+    let mut d = analyzed(&w);
+    shows(&d, &[10_000, 20_000, 40_000]);
+    // The track may go elsewhere and get another name.
+    edit(&mut w, |doc| {
+        doc.tracks.swap(0, 1);
+        doc.tracks[1].name = "Drum".into();
+    });
+    w.studio.follow_beats(&mut d);
+    shows(&d, &[10_000, 20_000, 40_000]);
+    edit(&mut w, |doc| {
+        let clip = &mut doc.tracks[1].clips[0];
+        (clip.offset, clip.frames) = (100, 47_900);
+    });
+    w.studio.follow_beats(&mut d);
+    assert!(d.found.is_none() && d.shown.is_empty() && d.message == CHANGED);
+    Ok(())
+}
+#[test]
+fn another_kind_of_analysis_needs_a_new_search() -> Result<()> {
+    for early in [true, false] {
+        let mut w = window()?;
+        select(&mut w, 0..48_000, (0, 0));
+        let mut d = all();
+        w.studio.capture(&mut d)?;
+        w.studio.analyze(&mut d)?;
+        if !early {
+            wait(&w, &mut d);
+            assert!(!d.shown.is_empty());
+        }
+        d.how = Emphasis::Low;
+        w.studio.follow_beats(&mut d);
+        assert!(d.job.is_none() && d.found.is_none() && d.cuts(&w.studio).is_none());
+    }
+    Ok(())
+}
+#[test]
+fn a_search_ends_with_the_selection_it_was_for() -> Result<()> {
+    for how in 0..3 {
+        let mut w = window()?;
+        select(&mut w, 0..48_000, (0, 0));
+        let mut d = all();
+        w.studio.capture(&mut d)?;
+        w.studio.analyze(&mut d)?;
+        let gone = d.job.as_ref().unwrap().gone.clone();
+        match how {
+            0 => select(&mut w, 0..30_000, (0, 0)),
+            1 => select(&mut w, 0..48_000, (0, 1)),
+            _ => w.studio.span = None,
+        }
+        w.studio.follow_beats(&mut d);
+        assert!(d.job.is_none() && gone.load(Relaxed), "{how}");
+        // The old selection does not bring it back.
+        select(&mut w, 0..48_000, (0, 0));
+        w.studio.follow_beats(&mut d);
+        assert!(d.found.is_none() && d.shown.is_empty());
+    }
+    Ok(())
+}
+#[test]
+fn a_cut_within_a_crossfade_changes_nothing_that_is_heard() -> Result<()> {
+    let mut w = window()?;
+    let range = 0..48_000;
+    let one = doc(&mut w).tracks[0].clone();
+    let whole = heard(&one, &range);
+    assert_eq!(whole.len(), 1);
+    // Two recordings that play together, cut at one place, in any order.
+    let tape = |name: &str| (PathBuf::from(name), None, None, 0);
+    let mut both = one.clone();
+    let of = |name: &str, start, frames| Clip {
+        media: name.into(),
+        start,
+        offset: start,
+        frames,
+        ..one.clips[0].clone()
+    };
+    both.clips = vec![of("a.wav", 0, 30_000), of("b.wav", 20_000, 20_000)];
+    let audible = |t: &brotools_engine::Track| {
+        let all = heard(t, &range).into_iter().map(|h| h.0);
+        all.collect::<Vec<_>>()
+    };
+    let before = audible(&both);
+    let mut parted = Session::clone(doc(&mut w));
+    parted.tracks[0] = both;
+    parted.separate_beats(
+        &BTreeSet::from([0]),
+        &[(10_000, None), (25_000, None)].into(),
+    )?;
+    assert!(parted.tracks[0].clips.len() > 3);
+    assert_eq!(audible(&parted.tracks[0]), before);
+    assert!(before.iter().any(|s| s.1 == tape("b.wav")));
+    Ok(())
+}
+#[test]
+fn thousands_of_clips_are_looked_through_in_a_moment() -> Result<()> {
+    let mut w = window()?;
+    let mut track = doc(&mut w).tracks[0].clone();
+    let clip = track.clips[0].clone();
+    // None of them goes on in the next one.
+    let own = |n: u64| Clip {
+        start: n * 100,
+        offset: 40_000 - n * 4,
+        frames: 50,
+        ..clip.clone()
+    };
+    track.clips = (0..10_000).map(own).collect();
+    let since = Instant::now();
+    assert_eq!(heard(&track, &(0..1_000_000)).len(), 10_000);
+    assert!(since.elapsed() < Duration::from_secs(20));
     Ok(())
 }
 #[test]
