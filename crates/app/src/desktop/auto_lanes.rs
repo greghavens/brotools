@@ -3,6 +3,7 @@
 //! lanes belong to the window and not to the session.
 use super::*;
 use egui::Pos2;
+use lane_edit::{Ask, Hand};
 use riding::{Trace, What};
 use skin::*;
 use std::collections::BTreeMap;
@@ -52,6 +53,12 @@ pub(super) enum Do {
 /// What the timeline knows and every lane needs.
 pub(super) struct Sight<'a> {
     pub doc: &'a Session,
+    /// The same, with what the mouse is doing to a curve.
+    pub drawn: &'a Session,
+    pub tool: tools::Tool,
+    /// A take is running.
+    pub records: bool,
+    pub snap: &'a dyn Fn(u64) -> u64,
     pub riding: &'a riding::Riding,
     pub cursor: u64,
     /// Where the timeline begins.
@@ -68,6 +75,8 @@ pub(super) struct Lanes {
     own: BTreeMap<usize, Own>,
     next: u64,
     sums: riding::Sums,
+    /// What the mouse holds in one of them.
+    pub hand: Option<Hand>,
 }
 impl Lanes {
     /// The lanes that a track shows.
@@ -79,11 +88,22 @@ impl Lanes {
     pub fn high(&self, i: usize) -> f32 {
         self.shown(i).iter().map(|l| l.high).sum()
     }
+    /// How it looks while the mouse does something to a curve.
+    pub fn preview(&self, doc: &Session) -> Option<Session> {
+        let hand = self.hand.as_ref().filter(|h| !h.edits.is_empty())?;
+        hand.applied(doc).ok()
+    }
+    /// Once a frame.
+    pub fn tidy(&mut self) {
+        self.sums.tidy();
+    }
     pub fn clear(&mut self) {
+        self.hand = None;
         self.own.clear();
     }
     /// The tracks have moved to other places, or are gone, and so have sends.
     pub fn follow(&mut self, old: &Session, new: &Session, places: &[Option<usize>]) {
+        self.hand = None;
         let all = std::mem::take(&mut self.own).into_iter();
         let place = |(i, mut own): (usize, Own)| {
             let to = places.get(i).copied().flatten()?;
@@ -234,14 +254,14 @@ impl Lanes {
         i: usize,
         sight: &Sight,
         marked: Option<Range<u64>>,
-    ) -> (Option<Do>, bool) {
+    ) -> (Option<Do>, Option<Ask>, bool) {
         let lanes = self.shown(i);
         if lanes.is_empty() {
-            return (None, false);
+            return (None, None, false);
         }
         let size = vec2(sight.width, self.high(i));
         let (area, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-        let mut act = None;
+        let (mut act, mut ask) = (None, None);
         let mut top = area.top();
         for (n, lane) in lanes.iter().enumerate() {
             let row = Rect::from_min_size(pos2(area.left(), top), vec2(area.width(), lane.high));
@@ -250,15 +270,21 @@ impl Lanes {
                 continue;
             }
             let [head, body] = row.split_left_right_at_x(sight.left).into();
-            let trace = sight.riding.trace(sight.doc, i, lane.what, &self.sums);
+            let trace = sight.riding.trace(sight.drawn, i, lane.what, &self.sums);
             paint(ui, body, sight, i, trace.as_ref(), marked.as_ref());
+            if let Some(trace) = &trace {
+                let own = (i, lane.id, lane.what);
+                let hand = self.hand.as_ref();
+                let did = lane_edit::show(ui, body, sight, own, trace, marked.as_ref(), hand);
+                ask = did.or(ask);
+            }
             let own = ui.push_id(("lane", i, lane.id), |ui| {
                 controls(ui, head, sight, i, (lane, n, area.top()), &self.sums)
             });
             act = own.inner.or(act);
         }
         let at = ui.input(|i| i.pointer.latest_pos());
-        (act, at.is_some_and(|p| area.y_range().contains(p.y)))
+        (act, ask, at.is_some_and(|p| area.y_range().contains(p.y)))
     }
 }
 /// The name in a menu, orange if the control has automation.
@@ -439,7 +465,11 @@ fn paint(
     let white = Stroke::new(1_f32, C::WHITE);
     p.vline((sight.x)(sight.cursor), lane.y_range(), white);
 }
-fn height(lane: Rect, part: f32) -> f32 {
+/// The other way round.
+pub(super) fn part_at(lane: Rect, y: f32) -> f32 {
+    (lane.bottom() - RIM_ROOM - y) / (lane.height() - 2. * RIM_ROOM)
+}
+pub(super) fn height(lane: Rect, part: f32) -> f32 {
     lane.bottom() - RIM_ROOM - part * (lane.height() - 2. * RIM_ROOM)
 }
 /// The curve in a lane, and its points if they are far enough apart. The work
@@ -495,6 +525,33 @@ fn drawn(
     (line, dots)
 }
 impl Studio {
+    pub(super) fn answer_lane(&mut self, i: usize, ask: Ask) {
+        match ask {
+            Ask::Hold(hand) => self.auto_lanes.hand = Some(hand),
+            Ask::Done(hand) => {
+                self.auto_lanes.hand = None;
+                if let Err(e) = self.edit_lane(&hand) {
+                    self.status = format!("Error · {e}");
+                }
+            }
+            Ask::Select(at) => {
+                self.choose_lane(i);
+                self.span = Some(tools::Span::new(i, at));
+                self.drag = Some(tools::Drag::Select);
+            }
+            Ask::Say(why) => self.status = why.into(),
+            // The window does these, as on a track.
+            Ask::Seek(_) | Ask::Zoom(..) => {}
+        }
+    }
+    /// As a press on the track itself.
+    pub(super) fn choose_lane(&mut self, i: usize) {
+        self.paste_target = Some(i);
+        self.board.pick(i);
+        self.editors.edit.let_go();
+        self.selection = None;
+        self.span = None;
+    }
     pub(super) fn do_lanes(&mut self, i: usize, act: Do) {
         let drawn = self.span.as_ref().map(tools::Span::range);
         let drawn = drawn.filter(|r| !r.is_empty());
