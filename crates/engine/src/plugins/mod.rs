@@ -83,6 +83,18 @@ impl Insert {
     fn values(&self, spec: &Spec) -> Vec<f32> {
         spec.params.iter().map(|p| self.value(p)).collect()
     }
+    /// Whether one that was prepared as the other can be set to this by its
+    /// controls alone.
+    pub fn reaches(&self, other: &Self) -> bool {
+        // Effects on notes have no controls.
+        let live = spec(&self.plugin).filter(|s| s.role != Role::Notes);
+        let Some(spec) = live else {
+            return self == other;
+        };
+        let mut fixed = spec.params.iter().filter(|p| p.structural);
+        (&self.plugin, &self.key, &self.impulse) == (&other.plugin, &other.key, &other.impulse)
+            && fixed.all(|p| self.value(p) == other.value(p))
+    }
     pub fn new(plugin: &str) -> Self {
         Self {
             plugin: plugin.into(),
@@ -273,6 +285,10 @@ impl Live {
 /// Controls by track, then by insert. Unavailable inserts have none.
 pub type Controls = Arc<Vec<Vec<Option<Arc<Live>>>>>;
 
+/// A plug-in, whether it has a key input, and what only applies once it is
+/// prepared again.
+pub(super) type Kind = (&'static str, bool, Vec<u32>);
+
 /// What a rack needs, worked out before any of it exists.
 #[derive(Default)]
 pub(super) struct Plan {
@@ -345,6 +361,9 @@ impl Pad {
     }
     pub fn is_empty(&self) -> bool {
         self.data.is_empty()
+    }
+    pub fn len(&self) -> usize {
+        self.data.len()
     }
     #[inline]
     pub fn step(&mut self, x: Frame) -> Frame {
@@ -488,6 +507,33 @@ impl Rack {
             if let Some(feed) = &mut slot.feed {
                 feed.cues = cues.clone();
             }
+        }
+    }
+    /// Which plug-ins it is made of, and how they were prepared.
+    pub fn kinds(&self) -> Vec<Kind> {
+        let kind = |s: &Slot| {
+            let fixed = s.spec.params.iter().zip(&s.current);
+            let fixed = fixed.filter(|(p, _)| p.structural);
+            let fixed = fixed.map(|(_, x)| x.to_bits()).collect();
+            (s.spec.id, s.key.is_some(), fixed)
+        };
+        self.slots.iter().map(kind).collect()
+    }
+    /// Follows these controls from now on.
+    pub fn share(&mut self, controls: &[Option<Arc<Live>>]) {
+        for (slot, live) in self.slots.iter_mut().zip(controls.iter().flatten()) {
+            slot.live = live.clone();
+        }
+    }
+    /// Goes on with all that sounds in one of the same `kinds`, which gets what
+    /// is here. Each keeps its place in its graph.
+    pub fn trade(&mut self, other: &mut Self) {
+        for (a, b) in self.slots.iter_mut().zip(&mut other.slots) {
+            std::mem::swap(a, b);
+            std::mem::swap(&mut a.key, &mut b.key);
+            std::mem::swap(&mut a.feed, &mut b.feed);
+            std::mem::swap(&mut a.late, &mut b.late);
+            std::mem::swap(&mut a.until, &mut b.until);
         }
     }
     /// Something is played by hand, now.

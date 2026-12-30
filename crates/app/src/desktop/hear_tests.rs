@@ -122,6 +122,26 @@ impl Room {
     pub fn play_into_take(&self) {
         TAKEN.set(Some(self.block()));
     }
+    /// The next frame of the window is followed by so many at once, before it
+    /// has looked at anything but the cursor.
+    pub fn play_into_look(&mut self, blocks: u32) {
+        let each = Duration::from_secs_f64(BLOCK as f64 / f64::from(RATE));
+        let mut all = Vec::new();
+        for _ in 0..blocks {
+            all.push(self.block());
+            self.now += each;
+        }
+        let hardware = self.hardware.clone();
+        LOOKED.set(Some(Box::new(move || {
+            for block in all {
+                if let Some(input) = &mut *hardware.input.borrow_mut() {
+                    let data = [0.1f32, 0.2, 0.3, 0.4].repeat(BLOCK);
+                    input.push(&data, Instant::now(), Duration::ZERO);
+                }
+                block();
+            }
+        })));
+    }
     fn block(&self) -> Box<dyn FnOnce()> {
         let (hardware, callback) = (self.hardware.clone(), StreamInstant::ZERO + self.now);
         Box::new(move || {
@@ -290,7 +310,7 @@ fn a_pause_lets_armed_tracks_hear_again() -> Result<()> {
     room.press(1, arm::Press::Record);
     room.play()?;
     room.step(4);
-    room.studio.run(Action::Play)?;
+    room.studio.run(Action::Pause)?;
     assert!(room.studio.paused);
     assert!(every(&room.step(12), [0.1; 2]));
     room.studio.run(Action::Play)?;
@@ -350,6 +370,102 @@ fn another_input_or_device_opens_only_what_changed() -> Result<()> {
     room.studio.io.output = Some("other".into());
     assert!(every(&room.step(12), [0.4; 2]));
     assert_eq!(room.opened(), [2, 3]);
+    Ok(())
+}
+#[test]
+fn an_input_of_another_device_comes_in_from_silence() -> Result<()> {
+    let mut room = Room::new()?;
+    room.press(1, arm::Press::Record);
+    room.step(12);
+    room.studio.io.input = Some("other".into());
+    let out = (0..20).flat_map(|_| room.step(1)).collect::<Vec<_>>();
+    assert_eq!(room.opened(), [1, 2]);
+    let left = out.iter().step_by(2).copied().collect::<Vec<_>>();
+    assert_eq!(left.last(), Some(&0.1));
+    assert!(left.iter().any(|x| *x < 0.002));
+    assert!(left.windows(2).all(|w| w[1] - w[0] < 0.002));
+    Ok(())
+}
+#[test]
+fn an_input_behind_a_long_delay_comes_in_from_silence() -> Result<()> {
+    use brotools_engine::plugins::Insert;
+    for beside in [false, true] {
+        let mut room = Room::new()?;
+        room.press(2, arm::Press::Record);
+        room.step(12);
+        let doc = room.studio.doc.as_mut().unwrap();
+        // Together they take longer than any fade.
+        doc.tracks[1].inserts = vec![Insert::new("limiter"); 8];
+        room.studio.ears.stale();
+        room.press(1, arm::Press::Record);
+        if !beside {
+            room.press(2, arm::Press::Record);
+        }
+        let out = (0..60).flat_map(|_| room.step(1)).collect::<Vec<_>>();
+        let sound = room.studio.ears.sound.as_ref().unwrap();
+        assert_eq!(sound.kept.1.contains(&2), beside);
+        let left = out.iter().step_by(2).copied().collect::<Vec<_>>();
+        let wanted = if beside { 0.4 } else { 0.1 };
+        assert!((left.last().unwrap() - wanted).abs() < 1e-3);
+        assert!(left.iter().any(|x| *x < 0.002));
+        let steps = left.windows(2).map(|w| (w[1] - w[0]).abs());
+        // Its gate and the change may fade it at the same time.
+        assert!(steps.fold(0., f32::max) < 0.004, "{beside}");
+    }
+    Ok(())
+}
+#[test]
+fn a_mute_that_comes_with_other_changes_is_as_fast_as_ever() -> Result<()> {
+    use brotools_engine::plugins::Insert;
+    // Blocks until it is silent, with nothing else, with strips that are made
+    // for it, with some that cannot be made, with some that have to wait, and
+    // with others that were sent just before and are not heard yet.
+    let run = |how: usize| -> Result<usize> {
+        let mut room = Room::new()?;
+        room.press(1, arm::Press::Record);
+        room.step(12);
+        let doc = room.studio.doc.as_mut().unwrap();
+        if how == 3 {
+            for n in 1..3 {
+                let doc = room.studio.doc.as_mut().unwrap();
+                doc.tracks[1].inserts = vec![Insert::new("trim"); n];
+                room.studio.ears.stale();
+                room.studio.poll_playback(&room.ctx.clone());
+            }
+        } else if how == 1 || how == 2 {
+            let name = ["limiter", "gone"][how - 1];
+            doc.tracks[1].inserts = vec![Insert::new(name); 8];
+        }
+        if how == 4 {
+            let doc = room.studio.doc.as_mut().unwrap();
+            doc.tracks[1].inserts = vec![Insert::new("limiter"); 7];
+            room.studio.ears.stale();
+            room.studio.poll_playback(&room.ctx.clone());
+        }
+        let doc = room.studio.doc.as_mut().unwrap();
+        if how > 2 {
+            doc.tracks[1].inserts = vec![Insert::new("limiter"); 8];
+        }
+        doc.tracks[1].mute = true;
+        match how {
+            0 => room.studio.mix(),
+            _ => room.studio.ears.stale(),
+        }
+        room.studio.poll_playback(&room.ctx.clone());
+        assert_eq!(room.studio.ears.unmade.is_some(), how == 2);
+        assert_eq!(
+            room.studio.ears.sound.as_ref().unwrap().stale,
+            how == 2 || how == 3
+        );
+        let sounds = |r: &mut Room| r.stall(1).iter().any(|x| *x != 0.);
+        let blocks = (0..60).take_while(|_| sounds(&mut room)).count();
+        assert!((0..60).all(|_| !sounds(&mut room)), "{how}");
+        Ok(blocks)
+    };
+    let alone = run(0)?;
+    for how in 1..5 {
+        assert!(run(how)? <= alone, "{how}");
+    }
     Ok(())
 }
 #[test]
@@ -492,7 +608,7 @@ fn an_input_is_heard_through_the_inserts_and_sends_of_its_track() -> Result<()> 
     room.step(40);
     assert_ne!(made(&room), first);
     assert!(!every(&room.step(1), [0.3, 0.4]));
-    assert!(room.studio.ears.controls().is_some_and(|c| c[2].len() == 1));
+    assert!(room.studio.ears.controls(2).is_some_and(|c| c.len() == 1));
     assert_eq!(room.opened(), [1; 2]);
     Ok(())
 }
@@ -781,7 +897,7 @@ fn a_nudge_lets_the_session_play_on() -> Result<()> {
     assert!(room.studio.playback.is_some());
     assert!(room.studio.cursor >= before);
     // One that is paused stays where it is, and does not go on.
-    room.play()?;
+    room.studio.run(Action::Pause)?;
     assert!(room.studio.paused);
     room.studio.action(edits::Command::EditLock.into());
     nudge(&mut room, 100, true);
@@ -806,26 +922,29 @@ fn playback_stops_where_a_nudge_ends_the_session() -> Result<()> {
 }
 /// The window learns of the end only later.
 #[test]
-fn a_nudge_right_after_the_end_leaves_the_cursor_there() -> Result<()> {
-    let mut room = Room::new()?;
-    room.studio.pick_clip(0, 0);
-    room.studio.run(Action::Seek(46_000))?;
-    room.play()?;
-    let over = |s: &Studio| {
-        s.playback
-            .as_ref()
-            .is_none_or(|p| p.ctrl.done.load(Relaxed))
-    };
-    for _ in 0..200 {
-        if !over(&room.studio) {
-            room.step(1);
+fn a_nudge_right_after_the_end_leaves_the_cursor_to_the_setting() -> Result<()> {
+    for (follows, there) in [(false, 46_000), (true, 48_000)] {
+        let mut room = Room::new()?;
+        room.studio.preferences.follows = follows;
+        room.studio.pick_clip(0, 0);
+        room.studio.run(Action::Seek(46_000))?;
+        room.play()?;
+        let over = |s: &Studio| {
+            s.playback
+                .as_ref()
+                .is_none_or(|p| p.ctrl.done.load(Relaxed))
+        };
+        for _ in 0..200 {
+            if !over(&room.studio) {
+                room.step(1);
+            }
         }
+        assert!(room.studio.playback.is_some() && over(&room.studio));
+        nudge(&mut room, 100, true);
+        assert_eq!(room.studio.end, 48_100);
+        assert!(room.studio.playback.is_none());
+        assert_eq!(room.studio.cursor, there);
     }
-    assert!(room.studio.playback.is_some() && over(&room.studio));
-    nudge(&mut room, 100, true);
-    assert_eq!(room.studio.end, 48_100);
-    assert!(room.studio.playback.is_none());
-    assert_eq!(room.studio.cursor, 48_000);
     Ok(())
 }
 /// Selects this on Kick, with so much to play before and after.
@@ -1290,7 +1409,7 @@ fn goes_on(room: &mut Room, tries: [Tried; 2]) -> Result<()> {
         room.play()?;
         assert_eq!(at(room), 16_000);
         room.step(20);
-        room.studio.run(Action::Play)?;
+        room.studio.run(Action::Pause)?;
         assert!(room.studio.paused);
         let there = at(room);
         assert!(there > 16_000);
@@ -1312,6 +1431,1133 @@ fn goes_on(room: &mut Room, tries: [Tried; 2]) -> Result<()> {
     room.studio.run(Action::Seek(20_000))?;
     room.studio.run(Action::Play)?;
     assert_eq!(at(room), 16_000);
+    Ok(())
+}
+/// Plays from there for a while.
+fn begun(follows: bool, from: u64) -> Result<Room> {
+    let mut room = Room::new()?;
+    room.studio.preferences.follows = follows;
+    room.studio.run(Action::Seek(from))?;
+    room.play()?;
+    room.step(12);
+    Ok(room)
+}
+#[test]
+fn stop_goes_back_to_where_playback_began_unless_the_cursor_follows() -> Result<()> {
+    for follows in [false, true] {
+        for how in [Action::Play, Action::Stop, Action::Home] {
+            let home = matches!(how, Action::Home);
+            for paused in [false, true] {
+                // Play goes on from a pause, so that is no way to stop it.
+                if paused && matches!(how, Action::Play) {
+                    continue;
+                }
+                let mut room = begun(follows, 5000)?;
+                let there = room.studio.playback.as_ref().unwrap().ctrl.cursor();
+                assert!(there > 7000);
+                if paused {
+                    room.studio.run(Action::Pause)?;
+                }
+                room.studio.run(how.clone())?;
+                assert!(room.studio.playback.is_none() && !room.studio.paused);
+                let wanted = match (home, follows) {
+                    (true, _) => 0,
+                    (_, true) => there,
+                    _ => 5000,
+                };
+                assert_eq!(room.studio.cursor, wanted, "{follows} {paused}");
+                // Once it has stopped, that moves nothing.
+                room.studio.run(Action::Seek(9000))?;
+                room.studio.run(Action::Stop)?;
+                assert_eq!(room.studio.cursor, 9000);
+            }
+        }
+        // The end of the session is a stop as well.
+        let mut room = begun(follows, 46_000)?;
+        room.step(30);
+        assert!(room.studio.playback.is_none());
+        assert_eq!(room.studio.cursor, if follows { 48_000 } else { 46_000 });
+    }
+    Ok(())
+}
+#[test]
+fn a_pause_keeps_where_playback_began() -> Result<()> {
+    type Meddle = fn(&mut Room) -> Result<()>;
+    let all: [(&str, u64, Meddle); 5] = [
+        ("nothing", 5000, |_| Ok(())),
+        ("a preview", 5000, |r| {
+            r.studio.lend_output();
+            Ok(())
+        }),
+        ("an edit", 5000, |r| {
+            nudge(r, 100, true);
+            Ok(())
+        }),
+        ("another loop", 5000, |r| {
+            r.studio.cycle.recall(Some(0..40_000));
+            Ok(())
+        }),
+        ("a seek", 9000, |r| r.studio.run(Action::Seek(9000))),
+    ];
+    for (name, back, meddle) in all {
+        for goes_on in [true, false] {
+            let mut room = begun(false, 5000)?;
+            room.studio.run(Action::Pause)?;
+            assert_eq!(room.studio.transport_status, "Paused");
+            let there = room.studio.cursor;
+            assert!(there > 7000);
+            room.studio.pick_clip(0, 0);
+            meddle(&mut room)?;
+            if goes_on {
+                // Pause itself goes on too.
+                room.studio.run(Action::Pause)?;
+                assert!(!room.studio.paused && !room.studio.aside, "{name}");
+                let from = room.studio.playback.as_ref().unwrap().ctrl.cursor();
+                let from = from.abs_diff(if back == 9000 { 9000 } else { there });
+                assert!(from <= 256, "{name}");
+                room.step(4);
+            }
+            room.studio.run(Action::Stop)?;
+            assert_eq!(room.studio.cursor, back, "{name} {goes_on}");
+            assert!(!room.studio.aside);
+        }
+    }
+    Ok(())
+}
+#[test]
+fn a_pause_in_a_selection_still_ends_with_it() -> Result<()> {
+    for follows in [false, true] {
+        for lent in [false, true] {
+            let mut room = Room::new()?;
+            room.studio.preferences.follows = follows;
+            rolled(&mut room, 9000..14_000, [0, 1000]);
+            room.play()?;
+            room.step(5);
+            room.studio.run(Action::Pause)?;
+            assert!(room.studio.paused);
+            if lent {
+                room.studio.lend_output();
+            }
+            room.studio.run(Action::Play)?;
+            room.step(60);
+            assert!(room.studio.playback.is_none());
+            assert_eq!(room.studio.transport_status, "End of selection");
+            assert_eq!(room.studio.cursor, if follows { 15_000 } else { 9000 });
+        }
+    }
+    // Sent elsewhere in the pause, it goes on past the end.
+    let mut room = Room::new()?;
+    rolled(&mut room, 9000..10_000, [0; 2]);
+    room.play()?;
+    room.step(1);
+    room.studio.run(Action::Pause)?;
+    room.studio.run(Action::Seek(5000))?;
+    room.play()?;
+    room.step(40);
+    assert!(room.studio.playback.is_some() && room.studio.cursor > 11_000);
+    Ok(())
+}
+#[test]
+fn going_on_after_a_pause_never_records() -> Result<()> {
+    let ways: [fn(&mut Studio); 4] = [
+        |s| s.tape.ready = true,
+        |s| (s.tape.ready, s.tape.wait.on) = (true, true),
+        |s| s.tape.mode = live::Mode::Quick,
+        |s| (s.tape.ready, s.span) = (true, Some(tools::Span::over(1..=1, &(1000..9000)))),
+    ];
+    for (n, way) in ways.into_iter().enumerate() {
+        for lent in [false, true] {
+            let mut room = begun(false, 5000)?;
+            room.studio.arm(1, arm::Press::Record(arm::Reach::One));
+            room.studio.run(Action::Pause)?;
+            if lent {
+                room.studio.lend_output();
+            }
+            way(&mut room.studio);
+            room.studio.run(Action::Pause)?;
+            assert!(room.studio.playback.is_some() && !room.studio.paused, "{n}");
+            assert!(
+                room.studio.tape.live.is_none() && !room.studio.waiting(),
+                "{n}"
+            );
+            // Space stops it like Stop, so that the next one only plays.
+            room.studio.run(Action::Play)?;
+            assert!(room.studio.playback.is_none() && !room.studio.tape.ready);
+            if room.studio.tape.mode == live::Mode::Normal {
+                room.studio.run(Action::Play)?;
+                assert!(room.studio.playback.is_some() && room.studio.tape.live.is_none());
+            }
+        }
+    }
+    Ok(())
+}
+#[test]
+fn a_pause_outlives_an_output_that_does_not_open() -> Result<()> {
+    let mut room = Room::new()?;
+    rolled(&mut room, 9000..14_000, [0; 2]);
+    room.play()?;
+    room.step(5);
+    room.studio.run(Action::Pause)?;
+    let there = room.studio.cursor;
+    let own = room.studio.io.block;
+    // Another setup needs another stream, and there is no sound to play.
+    room.studio.io.block = Some(512);
+    let doc = room.studio.doc.clone();
+    let good = room.studio.ears.ports.take();
+    room.studio.ears.ports = Some(Ports {
+        output: Box::new(|_| Err("no such output".into())),
+        input: Box::new(|_, _, _| Err("no such input".into())),
+    });
+    room.studio.ears.shut();
+    for _ in 0..2 {
+        assert!(room.studio.run(Action::Pause).is_err());
+        assert!(room.studio.aside && room.studio.cursor == there);
+        assert_eq!(room.studio.part, Some(9000..14_000));
+    }
+    room.studio.ears.ports = good;
+    (room.studio.io.block, room.studio.doc) = (own, doc);
+    room.studio.run(Action::Pause)?;
+    room.step(60);
+    assert_eq!(room.studio.transport_status, "End of selection");
+    assert_eq!(room.studio.cursor, 9000);
+    Ok(())
+}
+#[test]
+fn a_pause_at_the_end_stays_there_if_the_output_does_not_open() -> Result<()> {
+    let mut room = Room::new()?;
+    room.studio.preferences.follows = true;
+    rolled(&mut room, 9000..14_000, [0; 2]);
+    room.play()?;
+    room.step(5);
+    room.studio.run(Action::Pause)?;
+    let end = room.studio.end;
+    room.studio.run(Action::Seek(end))?;
+    assert!(room.studio.playback.is_none() && room.studio.aside);
+    room.studio.ears.ports = Some(Ports {
+        output: Box::new(|_| Err("no such output".into())),
+        input: Box::new(|_, _, _| Err("no such input".into())),
+    });
+    room.studio.ears.shut();
+    assert!(room.studio.run(Action::Pause).is_err());
+    assert_eq!((room.studio.cursor, room.studio.aside), (end, true));
+    room.studio.run(Action::Stop)?;
+    assert_eq!(room.studio.cursor, end);
+    Ok(())
+}
+#[test]
+fn a_seek_out_of_a_loop_is_never_seen_outside() -> Result<()> {
+    for how in [Action::Stop, Action::Pause] {
+        let mut room = Room::new()?;
+        room.studio.preferences.follows = true;
+        room.studio.cycle.recall(Some(20_000..30_000));
+        room.studio.run(Action::Seek(22_000))?;
+        room.play()?;
+        room.step(4);
+        room.studio.run(Action::Seek(40_000))?;
+        // Before the next block.
+        room.studio.run(how)?;
+        assert_eq!(room.studio.cursor, 20_000);
+    }
+    // After a preview there is no stream that would fold it.
+    let mut room = Room::new()?;
+    room.studio.cycle.recall(Some(20_000..30_000));
+    room.studio.run(Action::Seek(22_000))?;
+    room.play()?;
+    room.step(4);
+    room.studio.run(Action::Pause)?;
+    room.studio.lend_output();
+    room.studio.run(Action::Seek(1000))?;
+    assert_eq!(room.studio.cursor, 1000);
+    room.play()?;
+    let from = room.studio.playback.as_ref().unwrap().ctrl.cursor();
+    assert_eq!(from, 20_000);
+    room.studio.run(Action::Stop)?;
+    assert_eq!(room.studio.cursor, 20_000);
+    Ok(())
+}
+/// Nothing opens until this is put back.
+fn refuse(room: &mut Room) -> Option<Ports> {
+    let bad = Ports {
+        output: Box::new(|_| Err("no such output".into())),
+        input: Box::new(|_, _, _| Err("no such input".into())),
+    };
+    room.studio.ears.shut();
+    room.studio.ears.ports.replace(bad)
+}
+#[test]
+fn a_moved_pause_stays_moved_through_what_fails() -> Result<()> {
+    for take in [false, true] {
+        for (looped, edit) in [(true, false), (false, true), (true, true)] {
+            for goes_on in [false, true] {
+                let mut room = Room::new()?;
+                if looped {
+                    room.studio.cycle.recall(Some(20_000..30_000));
+                    room.studio.run(Action::Seek(22_000))?;
+                } else {
+                    rolled(&mut room, 9000..14_000, [0; 2]);
+                }
+                room.play()?;
+                room.step(4);
+                room.studio.run(Action::Pause)?;
+                room.studio.lend_output();
+                let to = if looped { 1000 } else { 16_000 };
+                match edit {
+                    true => room.studio.cursor = to,
+                    false => room.studio.run(Action::Seek(to))?,
+                }
+                room.studio.span = None;
+                let good = refuse(&mut room);
+                if take {
+                    room.studio.arm(1, arm::Press::Record(arm::Reach::One));
+                    assert!(room.studio.record().is_err());
+                    room.studio.arm(1, arm::Press::Record(arm::Reach::One));
+                } else {
+                    assert!(room.studio.run(Action::Pause).is_err());
+                }
+                let name = format!("{take} {looped} {edit} {goes_on}");
+                assert!(room.studio.aside && room.studio.cursor == to, "{name}");
+                room.studio.ears.ports = good;
+                let mut back = to;
+                if goes_on {
+                    room.studio.run(Action::Pause)?;
+                    back = if looped { 20_000 } else { to };
+                    let from = room.studio.playback.as_ref().unwrap().ctrl.cursor();
+                    assert_eq!(from, back, "{name}");
+                    room.step(20);
+                    assert!(room.studio.playback.is_some(), "{name}");
+                }
+                room.studio.run(Action::Stop)?;
+                assert_eq!(room.studio.cursor, back, "{name}");
+            }
+        }
+    }
+    Ok(())
+}
+#[test]
+fn a_pause_outlives_a_session_without_anything_in_it() -> Result<()> {
+    let mut room = begun(false, 5000)?;
+    room.studio.run(Action::Pause)?;
+    let there = room.studio.cursor;
+    room.studio.lend_output();
+    let end = std::mem::take(&mut room.studio.end);
+    room.studio.run(Action::Pause)?;
+    assert!(room.studio.aside && room.studio.playback.is_none());
+    room.studio.end = end;
+    room.studio.run(Action::Pause)?;
+    let from = room.studio.playback.as_ref().unwrap().ctrl.cursor();
+    assert_eq!(from, there);
+    room.studio.run(Action::Stop)?;
+    assert_eq!(room.studio.cursor, 5000);
+    Ok(())
+}
+#[test]
+fn another_buffer_or_output_plays_no_pre_roll_again() -> Result<()> {
+    for fails in [false, true] {
+        for lost in [false, true] {
+            let mut room = Room::new()?;
+            rolled(&mut room, 9000..14_000, [4000, 0]);
+            room.play()?;
+            room.step(26);
+            room.studio.run(Action::Pause)?;
+            let there = room.studio.cursor;
+            assert!(there > 9500 && there < 13_000, "{there}");
+            if lost {
+                room.studio.ears.out.as_ref().unwrap().1.unplug();
+                room.step(1);
+                let told = &room.studio.transport_status;
+                assert_eq!(told, "Output stream error");
+                assert!(room.studio.playback.is_none() && room.studio.aside);
+            } else {
+                room.studio.io.block = Some(512);
+            }
+            if fails {
+                let good = refuse(&mut room);
+                assert!(room.studio.run(Action::Pause).is_err());
+                room.studio.ears.ports = good;
+            }
+            room.studio.run(Action::Pause)?;
+            let from = room.studio.playback.as_ref().unwrap().ctrl.cursor();
+            assert_eq!(from, there, "{fails} {lost}");
+            room.step(60);
+            assert_eq!(room.studio.transport_status, "End of selection");
+            assert_eq!(room.studio.cursor, 9000);
+        }
+    }
+    Ok(())
+}
+#[test]
+fn a_pause_after_a_seek_to_a_selection_has_no_end_of_its_own() -> Result<()> {
+    for lent in [false, true] {
+        let mut room = Room::new()?;
+        rolled(&mut room, 9000..14_000, [4000, 0]);
+        room.play()?;
+        room.step(20);
+        room.studio.run(Action::Seek(9000))?;
+        // Before the next block.
+        room.studio.run(Action::Pause)?;
+        assert!(room.studio.paused && room.studio.part.is_none());
+        if lent {
+            room.studio.lend_output();
+        } else {
+            room.studio.io.block = Some(512);
+        }
+        room.studio.run(Action::Pause)?;
+        let from = room.studio.playback.as_ref().unwrap().ctrl.cursor();
+        assert_eq!(from, 9000);
+        room.step(40);
+        assert!(room.studio.playback.is_some() && room.studio.cursor > 15_000);
+    }
+    Ok(())
+}
+#[test]
+fn a_pause_at_the_end_goes_on_from_the_start() -> Result<()> {
+    for lent in [false, true] {
+        let mut room = begun(false, 5000)?;
+        room.studio.run(Action::Pause)?;
+        if lent {
+            room.studio.lend_output();
+        }
+        let end = room.studio.end;
+        room.studio.run(Action::Seek(end))?;
+        room.studio.run(Action::Pause)?;
+        room.step(4);
+        assert!(room.studio.playback.is_some() && room.studio.cursor < 4000);
+        room.studio.run(Action::Stop)?;
+        assert_eq!(room.studio.cursor, 0, "{lent}");
+    }
+    Ok(())
+}
+#[test]
+fn a_pause_at_the_end_goes_past_a_selection_at_the_start() -> Result<()> {
+    for lent in [false, true] {
+        let mut room = begun(false, 20_000)?;
+        room.studio.span = Some(tools::Span::over(1..=1, &(0..9000)));
+        room.studio.run(Action::Pause)?;
+        if lent {
+            room.studio.lend_output();
+        }
+        room.studio.run(Action::Seek(room.studio.end))?;
+        room.studio.run(Action::Pause)?;
+        room.step(60);
+        assert!(room.studio.playback.is_some(), "{lent}");
+        assert!(room.studio.cursor > 9000);
+    }
+    Ok(())
+}
+#[test]
+fn a_selection_moved_in_a_pause_plays_alone() -> Result<()> {
+    for lent in [false, true] {
+        let mut room = begun(false, 20_000)?;
+        rolled(&mut room, 9000..14_000, [4000, 0]);
+        room.studio.run(Action::Pause)?;
+        if lent {
+            room.studio.lend_output();
+        }
+        // As a nudge does it: the cursor moves before the selection.
+        room.studio
+            .mark(tools::Span::over(1..=1, &(10_000..15_000)))?;
+        room.studio.run(Action::Pause)?;
+        let from = room.studio.playback.as_ref().unwrap().ctrl.cursor();
+        assert_eq!(from, 6000, "{lent}");
+        room.step(60);
+        assert_eq!(room.studio.transport_status, "End of selection");
+        assert_eq!(room.studio.cursor, 10_000);
+    }
+    Ok(())
+}
+#[test]
+fn an_end_between_two_looks_leaves_the_cursor_there() -> Result<()> {
+    let mut room = Room::new()?;
+    rolled(&mut room, 9000..14_000, [0; 2]);
+    room.studio.preferences.follows = true;
+    room.play()?;
+    room.step(2);
+    room.play_into_look(60);
+    for _ in 0..2 {
+        room.studio.poll_playback(&room.ctx);
+    }
+    assert_eq!(room.studio.transport_status, "End of selection");
+    assert_eq!(room.studio.cursor, 14_000);
+    Ok(())
+}
+#[test]
+fn a_loop_set_in_a_pause_at_the_very_start_keeps_the_place_to_go_back_to() -> Result<()> {
+    for lent in [false, true] {
+        let mut room = Room::new()?;
+        room.studio.run(Action::Seek(5000))?;
+        room.play()?;
+        // Nothing has played yet, as in a count-off.
+        room.studio.run(Action::Pause)?;
+        if lent {
+            room.studio.lend_output();
+        }
+        room.studio.cycle.recall(Some(20_000..30_000));
+        room.studio.run(Action::Pause)?;
+        room.step(4);
+        let at = room.studio.cursor;
+        assert!(at > 5000 && at < 20_000, "{at}");
+        room.studio.run(Action::Stop)?;
+        assert_eq!(room.studio.cursor, 5000, "{lent}");
+    }
+    Ok(())
+}
+#[test]
+fn an_output_lost_between_two_looks_leaves_the_cursor_there() -> Result<()> {
+    let mut room = begun(true, 5000)?;
+    let ctrl = room.studio.playback.as_ref().unwrap().ctrl.clone();
+    let unplug = room.studio.ears.out.as_ref().unwrap().1.plug();
+    room.play_into_look(8);
+    let blocks = LOOKED.take().unwrap();
+    LOOKED.set(Some(Box::new(move || {
+        blocks();
+        unplug();
+    })));
+    for _ in 0..2 {
+        room.studio.poll_playback(&room.ctx);
+    }
+    assert_eq!(room.studio.transport_status, "Output stream error");
+    assert_eq!(room.studio.cursor, ctrl.cursor());
+    Ok(())
+}
+#[test]
+fn a_take_over_between_two_looks_leaves_the_cursor_there() -> Result<()> {
+    let mut room = Room::new()?;
+    room.press(1, arm::Press::Record);
+    room.step(2);
+    rolled(&mut room, 9000..14_000, [0; 2]);
+    room.studio.preferences.follows = true;
+    room.studio.tape.ready = true;
+    room.play()?;
+    room.step(4);
+    assert!(room.studio.tape.live.is_some());
+    room.play_into_look(60);
+    let blocks = LOOKED.take().unwrap();
+    // The files are written by another thread.
+    LOOKED.set(Some(Box::new(move || {
+        blocks();
+        thread::sleep(Duration::from_millis(300));
+    })));
+    room.studio.poll_live(&room.ctx);
+    let since = Instant::now();
+    while room.studio.tape.live.is_some() && room.studio.transport_status != "Finishing the take" {
+        assert!(since.elapsed() < Duration::from_secs(20));
+        room.studio.poll_live(&room.ctx);
+    }
+    assert_eq!(room.studio.cursor, 14_000);
+    Ok(())
+}
+/// Lets the output hear of a stop, or not yet.
+fn ask(ctrl: &Control, on: bool) {
+    ctrl.retire.store(on, SeqCst);
+    ctrl.halt.store(on, SeqCst);
+}
+#[test]
+fn a_stop_ends_where_the_output_has_heard_of_it() -> Result<()> {
+    for how in [Action::Play, Action::Stop] {
+        // The block that plays meanwhile goes over the end of the loop.
+        let mut room = Room::new()?;
+        room.studio.preferences.follows = true;
+        room.studio.cycle.recall(Some(20_000..30_000));
+        room.studio.run(Action::Seek(20_000))?;
+        room.play()?;
+        while room.studio.cursor + (BLOCK as u64) < 30_000 {
+            room.step(1);
+            room.studio.poll_playback(&room.ctx);
+        }
+        let ctrl = room.studio.playback.as_ref().unwrap().ctrl.clone();
+        let seen = room.studio.cursor;
+        room.studio.run(how)?;
+        assert_eq!(room.studio.cursor, seen);
+        // As if one was on its way when it was asked to stop.
+        ask(&ctrl, false);
+        room.stall(1);
+        room.studio.poll_playback(&room.ctx);
+        assert_eq!(room.studio.cursor, seen);
+        ask(&ctrl, true);
+        room.step(2);
+        let at = room.studio.cursor;
+        assert!((20_000..20_000 + BLOCK as u64).contains(&at), "{at}");
+    }
+    Ok(())
+}
+#[test]
+fn a_stop_that_the_output_never_answers_ends_where_it_got() -> Result<()> {
+    for how in [Action::Play, Action::Stop] {
+        for late in [false, true] {
+            for lost in [false, true] {
+                let mut room = Room::new()?;
+                rolled(&mut room, 9000..14_000, [0; 2]);
+                room.studio.preferences.follows = true;
+                room.play()?;
+                room.step(4);
+                let ctrl = room.studio.playback.as_ref().unwrap().ctrl.clone();
+                let unplug = room.studio.ears.out.as_ref().unwrap().1.plug();
+                room.play_into_look(if lost { 3 } else { 60 });
+                let blocks = LOOKED.take().unwrap();
+                let end = move || {
+                    blocks();
+                    if lost {
+                        unplug();
+                    }
+                };
+                let seen = ctrl.cursor();
+                if late {
+                    // After it was asked to stop, but before it hears of that.
+                    room.studio.run(how.clone())?;
+                    ask(&ctrl, false);
+                    end();
+                } else {
+                    LOOKED.set(Some(Box::new(end)));
+                    room.studio.run(how.clone())?;
+                }
+                room.studio.poll_playback(&room.ctx);
+                let at = room.studio.cursor;
+                assert!(at > seen && at == ctrl.cursor(), "{late} {lost} {at}");
+                assert!(lost || at == 14_000);
+                assert!(room.studio.landing.is_none());
+            }
+        }
+    }
+    Ok(())
+}
+/// Paused before the end of a loop, with a block that has played past it since.
+/// No frame of the window has seen that yet.
+fn paused_late() -> Result<(Room, u64)> {
+    let mut room = Room::new()?;
+    room.press(1, arm::Press::Record);
+    room.step(2);
+    room.studio.cycle.recall(Some(20_000..30_000));
+    room.studio.span = Some(tools::Span::over(1..=1, &(20_000..20_000)));
+    room.studio.run(Action::Seek(20_000))?;
+    room.play()?;
+    while room.studio.cursor + (BLOCK as u64) < 30_000 {
+        room.step(1);
+        room.studio.poll_playback(&room.ctx);
+    }
+    let ctrl = room.studio.playback.as_ref().unwrap().ctrl.clone();
+    room.studio.run(Action::Pause)?;
+    // It hears of the pause one block later.
+    ctrl.command.store(0, SeqCst);
+    room.stall(1);
+    ctrl.command.store(PAUSE, SeqCst);
+    room.stall(2);
+    let at = ctrl.cursor();
+    assert!(room.studio.cursor > 29_000 && at < 21_000, "{at}");
+    Ok((room, at))
+}
+#[test]
+fn a_block_that_plays_into_a_pause_takes_the_insertion_point_along() -> Result<()> {
+    let (mut room, at) = paused_late()?;
+    room.studio.poll_playback(&room.ctx);
+    assert!(room.studio.paused && room.studio.cursor == at);
+    assert_eq!(room.studio.span.as_ref().unwrap().range(), at..at);
+    Ok(())
+}
+#[test]
+fn a_take_right_after_a_pause_begins_where_that_is() -> Result<()> {
+    let (mut room, at) = paused_late()?;
+    room.studio.tape.ready = true;
+    room.play()?;
+    assert!(room.studio.tape.live.is_some());
+    assert_eq!(room.studio.began, Some(at));
+    // A wait for a note.
+    let (mut room, at) = paused_late()?;
+    room.studio.tape.ready = true;
+    room.studio.tape.wait.on = true;
+    room.studio.inputs.pretend("Keys");
+    room.play()?;
+    assert!(room.studio.waiting());
+    assert_eq!(room.studio.place().0, at);
+    // The recorder of loop passes takes no action to begin.
+    let (mut room, at) = paused_late()?;
+    room.studio.or_pause(|s| {
+        assert_eq!(s.cursor, at);
+        Ok(())
+    })
+}
+#[test]
+fn a_block_that_plays_into_a_pause_without_a_stream_counts() -> Result<()> {
+    for records in [false, true] {
+        let mut room = Room::new()?;
+        room.press(1, arm::Press::Record);
+        room.step(2);
+        room.studio.cycle.recall(Some(20_000..30_000));
+        room.studio.span = Some(tools::Span::over(1..=1, &(20_000..20_000)));
+        room.studio.run(Action::Seek(20_000))?;
+        room.play()?;
+        while room.studio.cursor + (BLOCK as u64) < 30_000 {
+            room.step(1);
+            room.studio.poll_playback(&room.ctx);
+        }
+        let ctrl = room.studio.playback.as_ref().unwrap().ctrl.clone();
+        room.studio.run(Action::Pause)?;
+        room.studio.lend_output();
+        // It plays one more block before it hears of either.
+        ctrl.command.store(0, SeqCst);
+        ask(&ctrl, false);
+        room.stall(1);
+        ask(&ctrl, true);
+        room.stall(2);
+        let at = ctrl.reached();
+        assert!(room.studio.cursor > 29_000 && at < 21_000, "{at}");
+        room.studio.tape.ready = records;
+        room.play()?;
+        assert_eq!(room.studio.tape.live.is_some(), records);
+        if records {
+            assert_eq!(room.studio.began, Some(at));
+            continue;
+        }
+        let play = room.studio.playback.as_ref().unwrap();
+        assert_eq!(play.ctrl.cursor(), at);
+        // It has not been moved, so Stop still goes back to its beginning.
+        assert_eq!(room.studio.began, Some(20_000));
+    }
+    Ok(())
+}
+#[test]
+fn a_stop_of_a_pause_without_a_stream_waits_for_the_output_too() -> Result<()> {
+    for follows in [false, true] {
+        let mut room = begun(follows, 5000)?;
+        let ctrl = room.studio.playback.as_ref().unwrap().ctrl.clone();
+        room.studio.run(Action::Pause)?;
+        room.studio.lend_output();
+        // One more block before the output hears of any of this.
+        ctrl.command.store(0, SeqCst);
+        ask(&ctrl, false);
+        // Another stop changes nothing.
+        for _ in 0..2 {
+            room.studio.run(Action::Stop)?;
+        }
+        let seen = room.studio.cursor;
+        room.stall(1);
+        ask(&ctrl, true);
+        room.step(2);
+        let (at, played) = (room.studio.cursor, BLOCK as u64);
+        assert_eq!(at, if follows { seen + played } else { 5000 });
+        assert!(!room.studio.aside);
+    }
+    Ok(())
+}
+#[test]
+fn a_pass_without_a_punch_ends_where_the_output_got() -> Result<()> {
+    let mut room = Room::new()?;
+    room.press(1, arm::Press::Record);
+    room.studio.preferences.follows = true;
+    room.studio.tape.mode = live::Mode::Quick;
+    room.play()?;
+    room.step(12);
+    let ctrl = room.studio.playback.as_ref().unwrap().ctrl.clone();
+    room.studio.run(Action::Stop)?;
+    let command = ctrl.command.swap(0, SeqCst);
+    // The window looks before the output has heard of it.
+    room.studio.poll_live(&room.ctx);
+    room.stall(1);
+    ctrl.command.store(command, SeqCst);
+    let since = Instant::now();
+    while room.studio.tape.live.is_some() {
+        assert!(since.elapsed() < Duration::from_secs(20));
+        room.step(1);
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(room.studio.cursor, ctrl.reached());
+    Ok(())
+}
+#[test]
+fn a_step_right_after_a_pause_goes_from_where_that_is() -> Result<()> {
+    use brotools_surface::{Button, Event};
+    let (mut room, at) = paused_late()?;
+    // A bar would go past the end of this session.
+    room.studio.units = rulers::Units::Timecode;
+    let to = room.studio.nudged(at, true);
+    assert!(to < 25_000, "{to}");
+    let button = Button::Forward;
+    room.studio
+        .heed(0, Event::Button { button, down: true }, true);
+    assert_eq!(room.studio.cursor, to);
+    // The keys and the buttons of the window.
+    for keys in [true, false] {
+        let (mut room, at) = paused_late()?;
+        _ = room.ctx.clone().run(Default::default(), |ctx| {
+            if keys {
+                room.studio.shortcuts(ctx);
+            } else {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    room.studio
+                        .transport(ui, egui::Pos2::ZERO, toolbar::Form::Full);
+                });
+            }
+        });
+        assert_eq!(room.studio.cursor, at, "{keys}");
+    }
+    Ok(())
+}
+#[test]
+fn an_output_lost_in_a_pause_is_replaced_before_it_goes_on() -> Result<()> {
+    for how in [Action::Play, Action::Pause] {
+        for fails in [false, true] {
+            let mut room = Room::new()?;
+            rolled(&mut room, 9000..14_000, [0; 2]);
+            room.play()?;
+            room.step(6);
+            room.studio.run(Action::Pause)?;
+            room.stall(2);
+            let there = room.studio.playback.as_ref().unwrap().ctrl.cursor();
+            room.studio.ears.out.as_ref().unwrap().1.unplug();
+            // No frame of the window has seen that yet.
+            if fails {
+                let none = Ports {
+                    output: Box::new(|_| Err("no such output".into())),
+                    input: Box::new(|_, _, _| Err("no such input".into())),
+                };
+                let ports = room.studio.ears.ports.replace(none);
+                assert!(room.studio.run(how.clone()).is_err());
+                assert!(room.studio.aside && room.studio.cursor == there);
+                room.studio.ears.ports = ports;
+            }
+            room.studio.run(how.clone())?;
+            room.step(60);
+            assert_eq!(room.studio.transport_status, "End of selection");
+            assert_eq!(room.studio.cursor, 9000);
+        }
+    }
+    Ok(())
+}
+#[test]
+fn a_take_begun_while_playing_starts_where_that_got() -> Result<()> {
+    for waits in [false, true] {
+        let mut room = Room::new()?;
+        room.press(1, arm::Press::Record);
+        room.play()?;
+        room.step(6);
+        room.stall(8);
+        let at = room.studio.playback.as_ref().unwrap().ctrl.cursor();
+        assert!(at > room.studio.cursor);
+        room.studio.tape.wait.on = waits;
+        room.studio.inputs.pretend("Keys");
+        room.studio.record()?;
+        assert_eq!(room.studio.waiting(), waits);
+        assert_eq!(room.studio.tape.live.is_none(), waits);
+        assert_eq!(room.studio.place().0, at);
+    }
+    Ok(())
+}
+#[test]
+fn an_edit_that_stops_playback_leaves_the_cursor_where_that_got() -> Result<()> {
+    let ways: [fn(&mut Studio) -> Result<()>; 3] = [
+        |s| s.run(Action::SeparateRange),
+        |s| {
+            s.interrupt("Stopped to change the mix");
+            Ok(())
+        },
+        |s| {
+            s.lend_output();
+            Ok(())
+        },
+    ];
+    for way in ways {
+        let mut room = Room::new()?;
+        rolled(&mut room, 9000..20_000, [0; 2]);
+        room.studio.preferences.follows = true;
+        room.play()?;
+        room.step(6);
+        let ctrl = room.studio.playback.as_ref().unwrap().ctrl.clone();
+        // The window hangs meanwhile.
+        let seen = room.studio.cursor;
+        room.stall(8);
+        way(&mut room.studio)?;
+        assert!(room.studio.playback.is_none());
+        let at = room.studio.cursor;
+        assert!(at == ctrl.cursor() && at >= seen + 8 * BLOCK as u64, "{at}");
+        // One more block before the output hears of it.
+        ask(&ctrl, false);
+        room.stall(1);
+        ask(&ctrl, true);
+        room.step(2);
+        assert_eq!(room.studio.cursor, at + BLOCK as u64);
+    }
+    Ok(())
+}
+#[test]
+fn a_late_answer_to_a_stop_moves_nothing_done_since() -> Result<()> {
+    type Act = fn(&mut Studio) -> Result<()>;
+    let range = |s: &mut Studio| s.mark(tools::Span::over(1..=1, &(7000..9000)));
+    let after: [(Act, Option<u64>); 4] = [
+        (|s| s.run(Action::Seek(7000)), Some(7000)),
+        (|s| s.run(Action::Home), Some(0)),
+        (|s| s.run(Action::Seek(s.cursor)), None),
+        (range, Some(7000)),
+    ];
+    for (act, to) in after {
+        let mut room = begun(true, 5000)?;
+        let ctrl = room.studio.playback.as_ref().unwrap().ctrl.clone();
+        room.studio.run(Action::Stop)?;
+        let to = to.unwrap_or(room.studio.cursor);
+        ask(&ctrl, false);
+        room.stall(1);
+        ask(&ctrl, true);
+        act(&mut room.studio)?;
+        room.step(3);
+        assert_eq!(room.studio.cursor, to);
+    }
+    // Home stops as well, also where it goes.
+    let mut room = Room::new()?;
+    room.studio.preferences.follows = true;
+    room.play()?;
+    let ctrl = room.studio.playback.as_ref().unwrap().ctrl.clone();
+    room.studio.run(Action::Home)?;
+    ask(&ctrl, false);
+    room.stall(1);
+    ask(&ctrl, true);
+    room.step(3);
+    assert_eq!(room.studio.cursor, 0);
+    Ok(())
+}
+#[test]
+fn a_seek_to_the_end_out_of_a_selection_takes_the_insertion_point_along() -> Result<()> {
+    let mut room = Room::new()?;
+    rolled(&mut room, 9000..14_000, [0; 2]);
+    room.play()?;
+    room.step(4);
+    // As Zoom Toggle does, if it removes the range.
+    room.studio.span = Some(tools::Span::over(1..=1, &(9000..9000)));
+    let end = room.studio.end;
+    room.studio.run(Action::Seek(end))?;
+    assert!(room.studio.playback.is_none() && room.studio.cursor == end);
+    assert_eq!(room.studio.span.as_ref().unwrap().range(), end..end);
+    Ok(())
+}
+#[test]
+fn loop_passes_that_begin_end_the_pause() -> Result<()> {
+    for lent in [false, true] {
+        for fails in [false, true] {
+            let mut room = Room::new()?;
+            rolled(&mut room, 9000..14_000, [0; 2]);
+            room.play()?;
+            room.step(5);
+            room.studio.run(Action::Pause)?;
+            if lent {
+                room.studio.lend_output();
+            }
+            // They have a stream of their own, not one of the transport.
+            let done = room.studio.or_pause(|s| {
+                s.make_way();
+                if fails {
+                    Err("no input".into())
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(done.is_err(), fails);
+            let studio = &room.studio;
+            let left = [studio.aside, studio.began.is_some(), studio.part.is_some()];
+            assert_eq!(left, [fails; 3], "{lent}");
+        }
+    }
+    Ok(())
+}
+#[test]
+fn loop_passes_that_cannot_begin_leave_the_pause() -> Result<()> {
+    for lent in [false, true] {
+        let mut room = begun(false, 5000)?;
+        room.studio.run(Action::Pause)?;
+        let there = room.studio.cursor;
+        if lent {
+            room.studio.lend_output();
+        }
+        // Without a loop this fails before it asks for a device.
+        let path = room._dir.path().join("Pass.wav");
+        let passes = record::Passes {
+            frames: 48_000,
+            count: 2,
+        };
+        assert!(room.studio.record_into(path, Some(passes)).is_err());
+        assert!(room.studio.aside && room.studio.cursor == there);
+        room.studio.run(Action::Pause)?;
+        room.studio.run(Action::Stop)?;
+        assert_eq!(room.studio.cursor, 5000);
+    }
+    Ok(())
+}
+#[test]
+fn a_recorded_loop_pass_leaves_the_cursor_as_stop_does() -> Result<()> {
+    for follows in [false, true] {
+        for fails in [false, true] {
+            let mut room = Room::new()?;
+            room.studio.preferences.follows = follows;
+            room.studio.span = Some(tools::Span::over(1..=1, &(5000..5000)));
+            // The last frame of the window came before the last block.
+            room.studio.cursor = 8700;
+            let path = room._dir.path().join("Backing.wav");
+            let take = record::Take {
+                path,
+                start: 5000,
+                rate: RATE,
+                passes: None,
+                partial: fails,
+                cause: String::new(),
+                kept: 4000,
+                notices: String::new(),
+            };
+            let done = room.studio.conclude(5000, Ok(take));
+            assert_eq!(done.is_err(), fails);
+            let at = if follows { 9000 } else { 5000 };
+            assert_eq!(room.studio.cursor, at, "{follows} {fails}");
+            let point = room.studio.span.as_ref().map(tools::Span::range);
+            assert!(point.is_none_or(|r| r == (at..at)));
+        }
+    }
+    Ok(())
+}
+#[test]
+fn a_take_of_passes_ends_in_the_pass_it_has_reached() {
+    let end = |kept, passes| {
+        let take = record::Take {
+            path: PathBuf::new(),
+            start: 5000,
+            rate: RATE,
+            passes,
+            partial: false,
+            cause: String::new(),
+            kept,
+            notices: String::new(),
+        };
+        take.end()
+    };
+    let three = Some(record::Passes {
+        frames: 1000,
+        count: 3,
+    });
+    for (kept, at) in [(400, 5400), (1100, 5100), (2999, 5999), (3000, 6000)] {
+        assert_eq!(end(kept, three), at);
+    }
+    assert_eq!(end(4000, None), 9000);
+}
+#[test]
+fn a_seek_to_a_selection_in_a_pause_plays_it_alone() -> Result<()> {
+    for lent in [false, true] {
+        let mut room = begun(false, 20_000)?;
+        rolled(&mut room, 9000..14_000, [4000, 0]);
+        room.studio.run(Action::Pause)?;
+        if lent {
+            room.studio.lend_output();
+        }
+        room.studio.run(Action::Seek(9000))?;
+        room.studio.run(Action::Pause)?;
+        let from = room.studio.playback.as_ref().unwrap().ctrl.cursor();
+        assert_eq!(from, 5000, "{lent}");
+        room.step(60);
+        assert_eq!(room.studio.transport_status, "End of selection");
+        assert_eq!(room.studio.cursor, 9000);
+    }
+    Ok(())
+}
+#[test]
+fn a_location_keeps_a_pause() -> Result<()> {
+    let mut room = begun(false, 5000)?;
+    room.studio.run(Action::Pause)?;
+    let place = brotools_engine::Location {
+        number: 1,
+        comments: String::new(),
+        name: "Verse".into(),
+        start: 20_000,
+        end: Some(30_000),
+    };
+    room.studio.recall(&place);
+    assert!(room.studio.aside && room.studio.cursor == 20_000);
+    room.studio.run(Action::Pause)?;
+    room.step(4);
+    assert!(room.studio.playback.is_some());
+    room.studio.run(Action::Stop)?;
+    assert_eq!(room.studio.cursor, 20_000);
+    Ok(())
+}
+#[test]
+fn a_loop_keeps_the_place_to_go_back_to_inside() -> Result<()> {
+    for paused in [false, true] {
+        for (to, back) in [
+            (40_000, 20_000),
+            (30_000, 20_000),
+            (1000, 20_000),
+            (25_000, 25_000),
+        ] {
+            let mut room = Room::new()?;
+            room.studio.cycle.recall(Some(20_000..30_000));
+            assert!(room.studio.cycle.active().is_some());
+            room.studio.run(Action::Seek(22_000))?;
+            room.play()?;
+            room.step(4);
+            if paused {
+                room.studio.run(Action::Pause)?;
+            }
+            room.studio.run(Action::Seek(to))?;
+            if paused {
+                room.play()?;
+            }
+            room.step(4);
+            let at = room.studio.cursor;
+            assert!((back..back + 3000).contains(&at), "{to} {at}");
+            room.studio.run(Action::Stop)?;
+            assert_eq!(room.studio.cursor, back, "{to} {paused}");
+        }
+    }
+    // Begun outside, it plays from the start of the loop.
+    let mut room = Room::new()?;
+    room.studio.cycle.recall(Some(20_000..30_000));
+    room.studio.run(Action::Seek(40_000))?;
+    room.play()?;
+    room.step(4);
+    room.studio.run(Action::Stop)?;
+    assert_eq!(room.studio.cursor, 20_000);
+    Ok(())
+}
+#[test]
+fn an_edit_that_moves_the_cursor_in_a_pause_counts_as_a_seek() -> Result<()> {
+    for goes_on in [true, false] {
+        let mut room = Room::new()?;
+        rolled(&mut room, 9000..14_000, [0; 2]);
+        room.play()?;
+        room.step(5);
+        room.studio.run(Action::Pause)?;
+        room.studio.lend_output();
+        room.studio.cursor = 20_000;
+        if goes_on {
+            room.play()?;
+            room.step(20);
+            assert!(room.studio.playback.is_some() && room.studio.cursor > 22_000);
+        }
+        room.studio.run(Action::Stop)?;
+        assert_eq!(room.studio.cursor, 20_000);
+    }
+    Ok(())
+}
+#[test]
+fn another_session_has_no_pause_and_no_place_to_go_back_to() -> Result<()> {
+    let mut room = begun(false, 5000)?;
+    room.studio.run(Action::Pause)?;
+    room.studio.lend_output();
+    let path = room.studio.path.clone();
+    room.studio.run(Action::Open(path))?;
+    assert!(!room.studio.aside && room.studio.began.is_none());
+    assert_eq!(room.studio.cursor, 0);
+    room.studio.run(Action::Stop)?;
+    assert_eq!(room.studio.cursor, 0);
+    Ok(())
+}
+#[test]
+fn stop_on_a_control_surface_stops_and_ends_a_pause() -> Result<()> {
+    use brotools_surface::{Button, Event};
+    for paused in [false, true] {
+        let mut room = begun(false, 5000)?;
+        if paused {
+            room.studio.run(Action::Pause)?;
+        }
+        let button = Button::Stop;
+        for down in [true, false] {
+            room.studio.heed(0, Event::Button { button, down }, true);
+        }
+        assert!(room.studio.playback.is_none() && !room.studio.paused);
+        assert_eq!(room.studio.cursor, 5000);
+    }
     Ok(())
 }
 #[cfg(test)]

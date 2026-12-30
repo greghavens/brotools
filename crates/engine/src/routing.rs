@@ -190,7 +190,100 @@ struct Node {
     master: Option<Pad>,
     edges: Vec<Edge>,
 }
+/// Where an edge goes, whether to a key input, and how long it waits.
+#[derive(Clone, Copy, PartialEq)]
+struct Line {
+    target: usize,
+    key: bool,
+    wait: usize,
+}
+impl Line {
+    fn of(edge: &Edge) -> Self {
+        Self {
+            target: edge.target,
+            key: edge.key.is_some(),
+            wait: edge.pad.len(),
+        }
+    }
+    fn way(&self) -> (usize, bool) {
+        (self.target, self.key)
+    }
+}
+/// All that another strip must have in common to go on with what sounds here.
+pub(super) struct Shape {
+    kinds: Vec<plugins::Kind>,
+    entry: usize,
+    master: Option<usize>,
+    lines: Vec<Line>,
+    /// Something that is heard live gets there.
+    pub reached: bool,
+}
+impl Shape {
+    /// The key lines here and there that lead to the same plug-ins, which `stay`,
+    /// and wait as long. What plays into those goes on, whatever becomes of the
+    /// strip it comes from.
+    pub fn keys(&self, old: &Self, stay: impl Fn(usize) -> bool) -> Vec<(usize, usize)> {
+        let to = |shape: &Self| {
+            let all = shape.lines.iter().copied().enumerate();
+            all.filter(|(_, l)| l.key && stay(l.target))
+                .collect::<Vec<_>>()
+        };
+        let mut left = to(old);
+        let pair = |(n, line): (usize, Line)| {
+            let found = left.iter().position(|(_, l)| l.way() == line.way())?;
+            let (its, old) = left.remove(found);
+            (old == line).then_some((n, its))
+        };
+        to(self).into_iter().filter_map(pair).collect()
+    }
+    /// Whether the plug-ins can go on.
+    pub fn alike(&self, old: &Self) -> bool {
+        self.kinds == old.kinds
+    }
+    /// The lines here and there that belong together, if all delays are the
+    /// same. A line that only one of them has may lead to what is not `kept`, and
+    /// so has one to a number that was `moved` to another strip.
+    pub fn lines(
+        &self,
+        old: &Self,
+        kept: impl Fn(usize) -> bool,
+        moved: impl Fn(usize) -> bool,
+    ) -> Option<Vec<(usize, usize)>> {
+        let mut left = old.lines.iter().map(Some).collect::<Vec<_>>();
+        let mut pairs = vec![];
+        for (n, line) in self.lines.iter().enumerate() {
+            // Those that go the same way are in the same order in both.
+            let same = |l: &Option<&Line>| l.is_some_and(|l| l.way() == line.way());
+            let found = left.iter().position(same);
+            let Some(found) = found.filter(|_| !moved(line.target)) else {
+                if kept(line.target) {
+                    return None;
+                }
+                continue;
+            };
+            if left[found].take() != Some(line) {
+                return None;
+            }
+            pairs.push((n, found));
+        }
+        let lost = left.iter().flatten().any(|l| kept(l.target));
+        let same = (self.entry, self.master) == (old.entry, old.master);
+        (same && !lost).then_some(pairs)
+    }
+}
 impl Node {
+    /// Goes on with what is under way in the delays of another, given the pairs
+    /// of lines that belong together.
+    fn trade(&mut self, other: &mut Self, lines: &[(usize, usize)]) {
+        std::mem::swap(&mut self.entry, &mut other.entry);
+        std::mem::swap(&mut self.master, &mut other.master);
+        for &(own, its) in lines {
+            let (own, its) = (&mut self.edges[own], &mut other.edges[its]);
+            std::mem::swap(&mut own.pad, &mut its.pad);
+            std::mem::swap(&mut own.played, &mut its.played);
+            own.drawn = its.drawn;
+        }
+    }
     /// Point all automation at this frame of the session.
     fn seek(&mut self, frame: u64) {
         self.path.seek(frame);
@@ -771,6 +864,44 @@ impl Graph {
         for (rack, notes) in self.racks.iter_mut().zip(notes) {
             rack.attach(notes, beats);
         }
+    }
+    /// How each strip was prepared, and whether anything of these tracks gets
+    /// there.
+    pub fn shapes(&self, tracks: &[usize]) -> Vec<Shape> {
+        let shape = |(node, rack): (&Node, &plugins::Rack)| Shape {
+            kinds: rack.kinds(),
+            entry: node.entry.len(),
+            master: node.master.as_ref().map(Pad::len),
+            lines: node.edges.iter().map(Line::of).collect(),
+            reached: false,
+        };
+        let shapes = self.nodes.iter().zip(&self.racks).map(shape);
+        let mut shapes = shapes.collect::<Vec<_>>();
+        let mut next = tracks.to_vec();
+        while let Some(i) = next.pop() {
+            if !std::mem::replace(&mut shapes[i].reached, true) {
+                next.extend(shapes[i].lines.iter().map(|l| l.target));
+            }
+        }
+        shapes
+    }
+    /// See `Rack::share`.
+    pub fn share(&mut self, strip: usize, controls: &[Option<Arc<plugins::Live>>]) {
+        self.racks[strip].share(controls);
+    }
+    /// Goes on with what sounds on this strip of the other, and with what is
+    /// under way in its delays, if they were found to be the same.
+    pub fn trade(&mut self, other: &mut Self, strip: usize, lines: Option<&[(usize, usize)]>) {
+        self.racks[strip].trade(&mut other.racks[strip]);
+        if let Some(lines) = lines {
+            self.nodes[strip].trade(&mut other.nodes[strip], lines);
+        }
+    }
+    /// Goes on with what a player plays into one key input.
+    pub fn trade_key(&mut self, other: &mut Self, [own, its]: [(usize, usize); 2]) {
+        let own = &mut self.nodes[own.0].edges[own.1];
+        let its = &mut other.nodes[its.0].edges[its.1];
+        std::mem::swap(&mut own.played, &mut its.played);
     }
     /// Something is played by hand on this strip.
     pub fn cue(&mut self, strip: usize, act: plugins::Act) {

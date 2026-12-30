@@ -208,7 +208,8 @@ struct Voice {
     way: u64,
     /// See `Out::set`.
     set: u64,
-    /// Frames of a change to or from it, and how many are left.
+    /// Frames of a change to or from it, and how many are left. New ones stay
+    /// silent for as long as nothing can have come through them.
     fade: [usize; 2],
 }
 /// A track, and the input channels of its left and right side.
@@ -304,7 +305,7 @@ impl Voice {
             });
         let [length, left] = self.fade;
         let gain = |n: usize| {
-            let gone = left.saturating_sub(n + 1) as f32 / length as f32;
+            let gone = left.saturating_sub(n + 1).min(length) as f32 / length as f32;
             if into { 1. - gone } else { gone }
         };
         for (to, from) in [(&mut *mix, own), (buses, bus)] {
@@ -381,7 +382,8 @@ impl Stage {
             self.voices.give_back(old);
         }
         // One that still comes in is not told to leave.
-        let settled = self.voice.as_ref().is_none_or(|v| v.fade[1] == 0);
+        let settled = self.voice.as_ref();
+        let settled = settled.is_none_or(|v| v.fade[1] == 0 && v.strips.settled());
         if self.before.is_none() && settled && self.fresh.is_none() {
             self.fresh = self.voices.next();
         }
@@ -401,7 +403,23 @@ impl Stage {
             }
         }
         if let Some(mut new) = self.fresh.take() {
-            // The gates may have moved while it waited.
+            let old = self.voice.as_mut();
+            let last = old.filter(|old| new.strips.follows(old.set));
+            if let Some(old) = last {
+                if !old.strips.make_way(&new.strips) {
+                    self.fresh = Some(new);
+                    return;
+                }
+                // The gates may have moved while it waited.
+                new.start();
+                new.strips.take_over(&mut old.strips);
+                new.fade[1] = 0;
+                // Nothing is left there to be heard.
+                if let Some(old) = self.voice.replace(new) {
+                    self.voices.give_back(old);
+                }
+                return;
+            }
             new.start();
             self.before = self.voice.replace(new);
             if let Some(old) = &mut self.before {
@@ -781,6 +799,7 @@ impl Out {
         let of = |i| routes.iter().position(|r| r.0 == i);
         strips.lead(|i| of(i).is_some_and(|n| gates[n].load(Relaxed)));
         let fade = (strips.sample_rate() as usize / 200).max(1);
+        let late = strips.latency();
         self.voices.send(Box::new(Voice {
             routes_of: (0..strips.count()).map(of).collect(),
             strips,
@@ -788,7 +807,7 @@ impl Out {
             gates,
             way,
             set: self.set + 1,
-            fade: [fade; 2],
+            fade: [fade, fade + late],
         }))?;
         self.set += 1;
         Ok(())
@@ -826,7 +845,13 @@ impl Out {
     }
     #[cfg(test)]
     pub fn unplug(&self) {
-        self.line.report(cpal::ErrorKind::DeviceNotAvailable);
+        self.plug()();
+    }
+    /// Unplugs it once it is called.
+    #[cfg(test)]
+    pub fn plug(&self) -> impl FnOnce() + use<> {
+        let line = self.line.clone();
+        move || line.report(cpal::ErrorKind::DeviceNotAvailable)
     }
 }
 fn stream<T: SizedSample + FromSample<f32>>(
