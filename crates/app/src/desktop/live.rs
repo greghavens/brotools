@@ -770,6 +770,12 @@ impl Studio {
         self.tape.ready = false;
         Ok(())
     }
+    /// Where a take begins now, and the range it covers if one is selected.
+    pub(super) fn place(&self) -> (u64, Option<std::ops::Range<u64>>) {
+        let range = self.span.as_ref().map(tools::Span::range);
+        let range = range.filter(|r| !r.is_empty() && !self.tape.mode.punches());
+        (range.as_ref().map_or(self.cursor, |r| r.start), range)
+    }
     /// Starts a take. One for punches is recorded into the session `at_once`,
     /// or once the Record button is pressed.
     fn take(&mut self, at_once: bool) -> Result<()> {
@@ -784,10 +790,8 @@ impl Studio {
         }
         self.commit_pending_mix();
         let doc = self.doc.clone().ok_or("open a session")?;
-        let range = self.span.as_ref().map(tools::Span::range);
         let quick = self.tape.mode.punches();
-        let range = range.filter(|r| !r.is_empty() && !quick);
-        let mut start = range.as_ref().map_or(self.cursor, |r| r.start);
+        let (mut start, range) = self.place();
         let looped = self.tape.mode == Mode::Loop;
         let second = u64::from(doc.sample_rate);
         if looped && range.as_ref().is_none_or(|r| r.end - r.start < second) {
