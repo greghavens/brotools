@@ -76,6 +76,7 @@ impl Session {
         let mut plain = Track::auxiliary(bus);
         plain.routing.output = Some(behind);
         plain.routing.noted = Some(number);
+        plain.routing.stand_in = true;
         self.tracks.push(plain);
     }
 
