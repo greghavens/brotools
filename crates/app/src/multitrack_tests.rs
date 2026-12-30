@@ -2584,6 +2584,47 @@ fn a_failure_before_playback_answers_goes_by_what_was_asked_first() -> Result<()
 }
 
 #[test]
+fn a_take_without_its_beginning_is_not_whole() -> Result<()> {
+    // The input comes a block late, which a pre-roll makes up for.
+    let missed = 480 - 211;
+    for (count, before, missed) in [(1, 0, missed), (3, 0, missed), (1, 2400, 0)] {
+        let dir = tempfile::tempdir()?;
+        let (_, mut player) = backing(dir.path(), 48000, 96_000)?;
+        let mut rig = Rig::new(2, 48000, 480);
+        let armed = arm(dir.path(), &[Inputs::Mono(0)]);
+        let passes = Passes {
+            frames: 4800,
+            count,
+        };
+        if count > 1 {
+            player.set_loop(Some(9600..14_400))?;
+        }
+        let rolls = [before, 0];
+        let (take, mut capture, mut renderer) =
+            rolled(&armed, &rig, player, 9600, Some(passes), rolls, false)?;
+        rig.turn(
+            |out, time, now| renderer.render(out, [2, 0], time, now),
+            |_, _, _| (),
+        );
+        let since = Instant::now();
+        while !take.reached_out() {
+            assert!(since.elapsed() < Duration::from_secs(10));
+            rig.step(&mut capture, Some(&mut renderer));
+            // The writer sets the end.
+            thread::sleep(Duration::from_millis(1));
+        }
+        let take = takes(take.finish()).remove(0);
+        let cause = match missed {
+            0 => "",
+            _ => "the input began too late",
+        };
+        let told = (take.partial, &*take.cause, take.kept);
+        assert_eq!(told, (missed > 0, cause, passes.total() - missed));
+    }
+    Ok(())
+}
+
+#[test]
 fn an_input_lost_after_the_last_frame_is_no_trouble() -> Result<()> {
     let passes = Some(Passes {
         frames: 1000,
