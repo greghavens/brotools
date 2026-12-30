@@ -612,8 +612,10 @@ impl Studio {
         };
         for side in [PanSide::Left, PanSide::Right] {
             let what = riding::What::Pan(side);
-            if begins || self.riding.is_held(i, what) {
-                self.touch(i, what);
+            match begins || self.riding.is_held(i, what) {
+                true => self.touch(i, what),
+                // It may lead others without a hold of its own.
+                false => self.renew(what),
             }
         }
     }
@@ -634,7 +636,14 @@ impl Studio {
             let sides = now.and_then(|p| Some((p.right? - p.left) / 2.));
             sides.unwrap_or(0.)
         });
-        self.turn_knob(id, false, |t| place(t, at, apart));
+        // The sides would be rounded once more, which is no move.
+        let middle = now.map(|p| p.right.map_or(p.left, |r| (p.left + r) / 2.));
+        let still = middle.is_some_and(|m| (m - at).abs() < 1e-6);
+        self.turn_knob(id, false, |t| {
+            if !still {
+                place(t, at, apart);
+            }
+        });
         let wide = Wide {
             apart,
             left_at: pan(self),
