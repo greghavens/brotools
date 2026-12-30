@@ -1861,7 +1861,7 @@ fn a_cancelled_pass_keeps_no_punch() -> Result<()> {
 }
 #[test]
 fn a_cancelled_pass_returns_to_its_start_and_not_to_the_pre_roll() -> Result<()> {
-    for follows in [false, true] {
+    for (follows, punched) in [(false, true), (true, true), (false, false), (true, false)] {
         let mut desk = Desk::new()?;
         desk.arm(&[1]);
         desk.studio.preferences.follows = follows;
@@ -1870,11 +1870,13 @@ fn a_cancelled_pass_returns_to_its_start_and_not_to_the_pre_roll() -> Result<()>
         desk.studio.rolls.on = [true, false];
         quick(&mut desk)?;
         desk.step(30);
-        punch(&mut desk, 20)?;
+        if punched {
+            punch(&mut desk, 20)?;
+        }
         desk.studio.run(Action::Cancel)?;
         desk.land();
-        assert_eq!(desk.studio.status, "Recording canceled");
-        assert_eq!(desk.studio.cursor, 10_000, "{follows}");
+        assert_eq!(desk.studio.status == "Recording canceled", punched);
+        assert_eq!(desk.studio.cursor, 10_000, "{follows} {punched}");
     }
     Ok(())
 }
