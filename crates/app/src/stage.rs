@@ -471,7 +471,10 @@ impl Stage {
         let count = out.len() / self.channels;
         for p in [&mut self.now, &mut self.leaving].into_iter().flatten() {
             let line = &self.line;
-            p.begin_if(count, time, now, || seen.is_some_and(|s| line.settled(s)));
+            let settled = || seen.is_some_and(|s| line.settled(s));
+            let own = self.turning.as_mut();
+            let own = own.filter(|t| Arc::ptr_eq(&t.0, &p.ctrl)).map(|t| &mut t.1);
+            p.begin_if(count, time, now, settled, own);
         }
         if let Some(heard) = &mut self.heard {
             heard.begin(count);
