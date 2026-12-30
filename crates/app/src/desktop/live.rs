@@ -675,6 +675,10 @@ pub(super) fn record_key(i: &mut egui::InputState) -> bool {
 pub(super) fn play_key(i: &mut egui::InputState) -> bool {
     went_down(i, egui::Modifiers::NONE, egui::Key::Space)
 }
+/// Control and Space, which pauses on a Mac.
+pub(super) fn pause_key(i: &mut egui::InputState) -> bool {
+    went_down(i, egui::Modifiers::CTRL, egui::Key::Space)
+}
 /// Consumes the key. One that is held down repeats itself, and counts once.
 fn went_down(i: &mut egui::InputState, held: egui::Modifiers, own: egui::Key) -> bool {
     let mut down = false;
@@ -822,6 +826,11 @@ impl Studio {
     /// Starts a take. One for punches is recorded into the session `at_once`,
     /// or once the Record button is pressed.
     fn take(&mut self, at_once: bool) -> Result<()> {
+        let kept = self.standing();
+        let done = self.try_take(at_once);
+        self.stand_again(kept, done)
+    }
+    fn try_take(&mut self, at_once: bool) -> Result<()> {
         // Of this take alone, even if it cannot begin.
         let played = self.tape.wait.first.take();
         if self.recording.is_some() || self.tape.live.is_some() {
@@ -1206,7 +1215,9 @@ impl Studio {
                 live.trouble = why.clone().unwrap_or_default();
             }
             let home = live.as_ref().is_some_and(|l| l.home);
-            let cancelled = live.as_ref().and_then(|l| l.cancelled.then_some(l.start));
+            let cancelled = live
+                .as_ref()
+                .and_then(|l| l.cancelled.then_some(self.began.unwrap_or(l.start)));
             let unused = lapsed || live.as_ref().is_some_and(Live::unused);
             let ended = live.as_ref().map(|l| l.trouble.clone());
             let early = unused && live.as_ref().is_some_and(|l| l.button.is_none());

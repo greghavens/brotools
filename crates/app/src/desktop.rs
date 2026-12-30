@@ -215,6 +215,16 @@ fn ask_takes(why: &str, choices: &mut brotools_session_import::Choices) -> bool 
     true
 }
 
+/// Where a player with this loop goes for a frame.
+fn folded(looped: &Option<std::ops::Range<u64>>, frame: u64) -> u64 {
+    match looped {
+        Some(range) if !range.contains(&frame) => range.start,
+        _ => frame,
+    }
+}
+/// What a pause knows: the cursor, where playback first began, and the
+/// selection that plays by itself.
+type Standing = (u64, Option<u64>, Option<std::ops::Range<u64>>);
 /// Loop, device, buffer and channels.
 type Prepared = (
     Option<std::ops::Range<u64>>,
@@ -279,8 +289,8 @@ struct Studio {
     part: Option<std::ops::Range<u64>>,
     /// A preview took the output from a paused stream, which goes on later.
     aside: bool,
-    /// Where the cursor was then.
-    halt: u64,
+    /// Where the cursor was then. None once it was sent elsewhere.
+    halt: Option<u64>,
     /// Loop and device the open stream was prepared for.
     prepared: Prepared,
     ears: hear::Ears,
@@ -997,14 +1007,29 @@ impl Studio {
     }
     /// Play, go on after a pause, or stop.
     fn turn_playback(&mut self) -> Result<()> {
-        self.settle_pause();
-        let halted = self.aside || self.paused;
-        let part = self.part.clone();
-        let done = self.play_or_stop(halted);
-        if done.is_err() && halted && self.playback.is_none() {
-            // It can be tried again from here.
-            self.part = part;
+        if self.settle_pause() {
+            // A loop is played from its start then, without what led to it.
+            self.cursor = folded(&self.cycle.active(), self.cursor);
+            (self.began, self.halt) = (Some(self.cursor), Some(self.cursor));
+        }
+        let kept = self.standing();
+        let done = self.play_or_stop(kept.is_some());
+        self.stand_again(kept, done)
+    }
+    fn standing(&self) -> Option<Standing> {
+        let at = self.playback.as_ref().filter(|_| self.paused);
+        let at = at.map(|p| p.ctrl.cursor());
+        let at = at.or(self.aside.then_some(self.cursor))?;
+        Some((at, self.began, self.part.clone()))
+    }
+    /// Takes up a pause again if what was to follow it could not begin.
+    fn stand_again(&mut self, kept: Option<Standing>, done: Result<()>) -> Result<()> {
+        let gone = self.playback.is_none() && !self.aside;
+        if let Some(kept) = kept.filter(|_| done.is_err() && gone) {
+            (self.cursor, self.began, self.part) = kept;
             self.set_aside();
+            self.settle_point();
+            self.transport_status = "Paused".into();
         }
         done
     }
@@ -1090,14 +1115,17 @@ impl Studio {
     }
     /// A pause without a stream, which goes on from here.
     fn set_aside(&mut self) {
-        (self.aside, self.halt) = (true, self.cursor);
+        (self.aside, self.halt) = (true, Some(self.cursor));
     }
-    /// What moved the cursor in such a pause counts as a seek.
-    fn settle_pause(&mut self) {
-        if self.aside && self.halt != self.cursor {
+    /// What moved the cursor in such a pause counts as a seek. Returns whether
+    /// something has.
+    fn settle_pause(&mut self) -> bool {
+        let moved = self.aside && self.halt != Some(self.cursor);
+        if moved {
             (self.part, self.began) = (None, Some(self.cursor));
-            self.halt = self.cursor;
+            self.halt = Some(self.cursor);
         }
+        moved
     }
     fn run(&mut self, a: Action) -> Result<()> {
         if let Some(live) = &mut self.tape.live {
@@ -1427,8 +1455,6 @@ impl Studio {
             Action::Seek(frame) => {
                 self.cursor = frame.min(self.end);
                 let halted = self.paused || self.aside;
-                // The place to return to goes along.
-                self.began = self.began.map(|_| self.cursor);
                 let part = self.part.take().is_some() && self.playback.is_some();
                 if part && !self.paused {
                     // Its playback ends with the selection, but this goes on.
@@ -1441,20 +1467,17 @@ impl Studio {
                     // This stream still folds positions into its old loop.
                     self.release("Paused");
                 }
-                if halted && self.playback.is_none() {
-                    self.set_aside();
+                if self.playback.is_some() {
+                    // A loop does not let it out.
+                    self.cursor = folded(&self.prepared.0, self.cursor);
+                } else if halted {
+                    (self.aside, self.halt) = (true, None);
                 }
+                self.began = self.began.map(|_| self.cursor);
                 if let Some(p) = &self.playback {
                     // What is written there is heard from its first frame on.
                     let _together = self.ears.change();
                     p.ctrl.seek(self.cursor);
-                    if let Some(range) = &self.prepared.0
-                        && !range.contains(&self.cursor)
-                    {
-                        // A loop does not let it out.
-                        self.cursor = range.start;
-                        self.began = self.began.map(|_| self.cursor);
-                    }
                     self.inputs.thru.hush();
                     self.ready_writes();
                 }
@@ -3397,7 +3420,7 @@ impl eframe::App for Studio {
         if !self.confirm_close
             && (self.inspector.is_some() || self.gain_editor.is_some())
             && !ctx.wants_keyboard_input()
-            && ctx.input(|i| i.key_pressed(egui::Key::Space))
+            && ctx.input_mut(live::play_key)
         {
             self.action(Action::Play);
         }
