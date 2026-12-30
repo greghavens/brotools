@@ -1762,3 +1762,29 @@ fn a_wheel_follows_the_rules_in_every_part_of_a_pass() {
         }
     }
 }
+#[test]
+fn a_controller_after_a_note_stays_behind_it_where_a_part_begins_or_ends() {
+    // Both come at the first tick of the part, or at the first behind it.
+    for (at, there) in [(400, 100), (800, 60)] {
+        let mut doc = plain(&[(10, &[0xb0, 7, 100]), (500, &[0xb0, 7, 60])]);
+        let new = [
+            (at, [0x90, 60, 90]),
+            (at, [0xb0, 7, 0]),
+            (at + 50, [0x80, 60, 0]),
+        ];
+        let mut take = round(0, 1200, &new);
+        let part = (400 * T) as u64..(800 * T) as u64;
+        take.gone = vec![part];
+        doc.record_midi(0, &[take], NEXT).unwrap();
+        let events = &doc.tracks[0].midi.as_ref().unwrap().events;
+        let on = events
+            .iter()
+            .position(|e| e.status == 0x90 && e.data[1] != 0)
+            .unwrap();
+        let volume = |e: &&Event| e.status == 0xb0 && e.data[0] == 7;
+        let before = events[..on].iter().rfind(volume).unwrap();
+        assert_eq!(before.data[1], there);
+        assert_eq!(value(&doc, 0xb0, Some(7), at as u64), Some(0));
+        assert_eq!(value(&doc, 0xb0, Some(7), 1100), Some(0));
+    }
+}
