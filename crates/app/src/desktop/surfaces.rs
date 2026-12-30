@@ -398,7 +398,8 @@ impl Studio {
         }
         let stop = self.heed_all(heard, free);
         self.wind(ctx, free && !self.taken());
-        if !self.surfaces.holding() && tools::let_go(ctx) {
+        // A Send or plug-in window hears of its own button only.
+        if !self.holding() && tools::let_go(ctx) {
             self.rest_mix();
         }
         if let Some(turned) = self.surfaces.turned {
