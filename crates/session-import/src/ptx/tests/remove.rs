@@ -471,6 +471,8 @@ fn unknown_numbers_in_strips_keep_all_tracks() {
     longer.push(block(0x2580, 1, &good[9..23]));
     longer.push(block(0x2580, 1, &[0; 4]));
     longer.push(super::held(u16::MAX, 2));
+    // Rows that no track has.
+    longer.extend([6, 7, 1000, u16::MAX - 1].map(|row| super::held(row, 43)));
     for (n, odd) in longer.iter().enumerate() {
         let mut blocks = tables(&[]);
         into_strips(
@@ -506,6 +508,50 @@ fn unknown_numbers_in_strips_keep_all_tracks() {
         original.rewrite(&now).unwrap().missing,
         Vec::<String>::new()
     );
+}
+#[test]
+fn a_row_is_held_although_the_track_that_says_so_goes() {
+    // Room is the only one to name the row of Mono.
+    let mut blocks = tables(&[]);
+    into_strips(&mut blocks, |n| match n {
+        3 => super::held(1, 43),
+        _ => super::held(u16::MAX, u16::MAX),
+    });
+    let raw = document(&blocks, 0xc5);
+    let song = Song::new(&raw);
+    for (order, held) in [
+        (["Hall", "Wide", "Mono", "Keys", "Master Fader"], true),
+        (["Hall", "Mono", "Keys", "Wide", "Master Fader"], false),
+    ] {
+        let (mut now, original) = song.open();
+        delete(&mut now, &["Room"]);
+        put(&mut now, &order);
+        let out = original.rewrite(&now).unwrap();
+        let lost: &[&str] = if held { &["Track order", HELD] } else { &[] };
+        assert_eq!(out.missing, lost);
+        let again = Song::new(&out.bytes);
+        let (saved, _) = again.open();
+        let old = ["Hall", "Mono", "Wide", "Keys", "Master Fader"];
+        assert_eq!(names(&saved)[..5], if held { old } else { order });
+    }
+}
+#[test]
+fn a_kept_track_can_push_another_out_of_a_held_row() {
+    // Keys is all of a group, which keeps it. Since the save before it is behind the
+    // master, and follows that ahead of the row of Wide.
+    let mut blocks = tables(&[]);
+    *find(&mut blocks, 0x202b) = super::order::table(&[group("One", &[4])]);
+    into_strips(&mut blocks, |_| super::held(2, u16::MAX));
+    let raw = document(&blocks, 0xc5);
+    let song = Song::new(&raw);
+    let first = ["Hall", "Mono", "Wide", "Room", "Master Fader", "Keys"];
+    let change = |now: &mut Session| {
+        now.tracks.retain(|t| t.name != "Keys");
+        put(now, &["Master Fader", "Mono", "Wide", "Room", "Hall"]);
+    };
+    let left = over_both(&song, &raw, &first, |_| (), change);
+    assert_eq!(left[..6], first);
+    assert_eq!(left[6..], ["Track order", "Keys: removed track", HELD]);
 }
 #[test]
 fn a_held_row_is_no_reason_for_tracks_behind_it() {
