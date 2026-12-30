@@ -2620,6 +2620,22 @@ fn a_punch_in_the_count_off_begins_with_the_pass() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_silent_input_is_no_trouble_of_a_pass_without_a_punch() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.arm(&[1]);
+    count(&mut desk);
+    desk.studio.tape.mode = Mode::Quick;
+    desk.studio.run(Action::Play)?;
+    desk.step(20);
+    let intake = desk.ends.borrow_mut().1.take();
+    desk.step((BAR as usize + 12_000) / 256);
+    desk.studio.run(Action::Play)?;
+    desk.land();
+    drop(intake);
+    assert_eq!(desk.studio.status, "Stopped · nothing was punched in");
+    Ok(())
+}
+#[test]
 fn playback_is_counted_off_each_time_unless_only_recordings_are() -> Result<()> {
     let mut desk = Desk::new()?;
     count(&mut desk);
