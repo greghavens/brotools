@@ -353,6 +353,7 @@ pub(super) fn import(
         bar_offset: 0,
         container: Default::default(),
         outputs: vec![],
+        loose: vec![],
         version: 1,
         sample_rate: rate,
         locations: vec![],
