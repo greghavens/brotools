@@ -5352,3 +5352,112 @@ fn three_on_the_keypad_punches_in_and_out() -> Result<()> {
     assert_eq!(desk.studio.doc.as_ref().unwrap().tracks[1].clips.len(), 1);
     Ok(())
 }
+#[test]
+fn a_number_on_the_keypad_leaves_a_take_alone() -> Result<()> {
+    let modes = [Mode::Normal, Mode::Quick];
+    for (mode, dialog) in modes
+        .into_iter()
+        .zip([true, false])
+        .chain([(Mode::Quick, true)])
+    {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        desk.studio.tape.mode = mode;
+        desk.record()?;
+        desk.step(20);
+        let ctx = egui::Context::default();
+        let punched = |desk: &Desk| {
+            let live = desk.studio.tape.live.as_ref();
+            live.is_some_and(|l| l.stopping.is_none())
+        };
+        let told = desk.studio.tape.live.as_ref().unwrap().told();
+        let mut time = 1.;
+        // It holds the session, so that only what ends a take is free.
+        desk.studio.setup_open = dialog;
+        for name in ".3..0.".chars() {
+            time += 0.1;
+            let keys = vec![keypad::tests::key(name)];
+            keypad::tests::frame(&ctx, &mut desk.studio, time, keys);
+            assert!(punched(&desk) && desk.studio.asked() == dialog, "{name}");
+            let now = desk.studio.tape.live.as_ref().unwrap().told();
+            assert_eq!(now, told, "{name}");
+        }
+        assert_eq!(desk.studio.status, format!("Error · {BUSY}"));
+        desk.studio.tape.live.as_mut().unwrap().stop();
+        desk.land();
+    }
+    Ok(())
+}
+#[test]
+fn a_key_that_was_meant_for_a_take_begins_no_other() -> Result<()> {
+    for name in ['3', '0', 'E'] {
+        let mut desk = Desk::new()?;
+        desk.studio.keypad.choices.apart = name == 'E';
+        desk.arm(&[1]);
+        desk.record()?;
+        desk.step(20);
+        desk.studio.tape.live.as_mut().unwrap().stop();
+        // Its files are written, and the window has not seen it yet.
+        let since = Instant::now();
+        let ready = |desk: &Desk| {
+            let live = desk.studio.tape.live.as_ref();
+            let written = live.and_then(|l| l.written.as_ref());
+            written.is_some_and(|w| w.is_finished())
+        };
+        while !ready(&desk) {
+            assert!(since.elapsed() < Duration::from_secs(20));
+            desk.turn();
+            if desk.studio.tape.live.as_ref().unwrap().written.is_none() {
+                desk.poll();
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        desk.studio.tape.ready = true;
+        let ctx = egui::Context::default();
+        let keys = vec![keypad::tests::key(name)];
+        keypad::tests::frame(&ctx, &mut desk.studio, 1., keys);
+        assert!(desk.studio.tape.live.is_none(), "{name}");
+        assert!(desk.studio.playback.is_none() || desk.studio.paused);
+        assert_eq!(desk.clips(1).len(), 1, "{name}");
+    }
+    Ok(())
+}
+#[test]
+fn the_keypad_ends_a_take_beside_a_button_with_the_focus() -> Result<()> {
+    for name in ['3', '0'] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        desk.studio.floats.transport = true;
+        desk.record()?;
+        desk.step(20);
+        let ctx = egui::Context::default();
+        prepare(&ctx);
+        ctx.set_embed_viewports(false);
+        let mut time = 1.;
+        let mut frame = |desk: &mut Desk, events| {
+            time += 0.1;
+            keypad::tests::press_in_windows(events);
+            keypad::tests::frame(&ctx, &mut desk.studio, time, vec![]);
+        };
+        let tab = egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        frame(&mut desk, vec![]);
+        frame(&mut desk, vec![tab]);
+        frame(&mut desk, vec![]);
+        frame(&mut desk, vec![]);
+        let window = egui::ViewportId(egui::Id::new("Transport"));
+        assert!(keypad::tests::has_focus(&ctx, window));
+        assert!(desk.studio.tape.live.as_ref().unwrap().stopping.is_none());
+        frame(&mut desk, vec![keypad::tests::key(name)]);
+        keypad::tests::press_in_windows(vec![]);
+        let live = desk.studio.tape.live.as_ref();
+        assert!(live.is_none_or(|l| l.stopping.is_some()), "{name}");
+        desk.land();
+    }
+    Ok(())
+}
