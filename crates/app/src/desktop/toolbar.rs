@@ -596,14 +596,15 @@ impl Studio {
             true => "play-loop",
             false => "play",
         };
+        let lit = playing || self.waiting() && arm::blink(ui);
         let press = key(
             ui,
             place,
             Key::new("Play", "Play · Space")
-                .lit(playing, GREEN)
+                .lit(lit, GREEN)
                 .enabled(open),
         );
-        icons::mark(ui, place, art, if playing { C::WHITE } else { NUMBER });
+        icons::mark(ui, place, art, if lit { C::WHITE } else { NUMBER });
         // Play also ends a running take.
         if press.clicked() && (!playing || self.tape.live.is_some()) {
             act = Some(Action::Play);
