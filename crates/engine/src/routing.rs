@@ -239,6 +239,8 @@ pub(super) struct Graph {
     pub buffers: Vec<[Frame; TILE]>,
     /// The outputs beside the master, in the order of their strips.
     pub exits: Vec<crate::outputs::Exit>,
+    /// Of each strip.
+    addresses: Vec<Address>,
     /// Scratch for the longest tail reaching each strip, in seconds.
     reach: Vec<f64>,
 }
@@ -248,20 +250,32 @@ pub(super) struct Graph {
 pub struct Feed {
     /// Where the audio of each track lies, if it takes part.
     places: Vec<Option<usize>>,
+    /// The same of each output. Their strips stand behind the tracks, which can be
+    /// more or fewer in the mix that takes this over.
+    outs: Vec<Option<usize>>,
     /// Of a bus what the inputs send there, of others what they play ahead of
     /// the fader.
     audio: Vec<Frame>,
     most: usize,
 }
 impl Feed {
-    pub(super) fn new(count: usize, tracks: &BTreeSet<usize>, most: usize) -> Self {
-        let mut places = vec![None; count];
-        let there = tracks.iter().filter(|&&i| i < count);
+    /// For these of the tracks that a graph is made of.
+    pub(super) fn new(all: &[Track], tracks: &BTreeSet<usize>, most: usize) -> Self {
+        let mut places = vec![None; all.len()];
+        let mut outs = vec![None; crate::outputs::MOST_OUTPUTS];
+        let there = tracks.iter().filter(|&&i| i < all.len());
         for (n, &i) in there.enumerate() {
-            places[i] = Some(n);
+            let place = match all[i].routing.exit {
+                Some(output) => outs.get_mut(output),
+                None => places.get_mut(i),
+            };
+            if let Some(place) = place {
+                *place = Some(n);
+            }
         }
         Self {
             places,
+            outs,
             audio: vec![[0.; 2]; tracks.len() * most],
             most,
         }
@@ -269,13 +283,24 @@ impl Feed {
     pub(super) fn clear(&mut self) {
         self.audio.fill([0.; 2]);
     }
-    pub(super) fn part(&mut self, track: usize, from: usize, count: usize) -> Option<&mut [Frame]> {
-        let at = (*self.places.get(track)?)? * self.most;
+    fn place(&self, strip: Address) -> Option<usize> {
+        match strip {
+            Address::Track(i) => *self.places.get(i)?,
+            Address::Output(i) => *self.outs.get(i)?,
+        }
+    }
+    pub(super) fn part(
+        &mut self,
+        strip: Address,
+        from: usize,
+        count: usize,
+    ) -> Option<&mut [Frame]> {
+        let at = self.place(strip)? * self.most;
         let end = (from + count).min(self.most);
         self.audio.get_mut(at + from.min(end)..at + end)
     }
-    fn read(&self, track: usize, from: usize, count: usize) -> &[Frame] {
-        let Some(Some(n)) = self.places.get(track) else {
+    fn read(&self, strip: Address, from: usize, count: usize) -> &[Frame] {
+        let Some(n) = self.place(strip) else {
             return &[];
         };
         let end = (from + count).min(self.most);
@@ -293,6 +318,12 @@ impl Feed {
             }
         }
     }
+}
+/// Which strip this is, in any mix of the session.
+#[derive(Clone, Copy)]
+pub(super) enum Address {
+    Track(usize),
+    Output(usize),
 }
 /// How live inputs come into a graph that was silent. They enter each bus along
 /// with the first local audio, so all of them reach the output together.
@@ -508,8 +539,11 @@ impl Graph {
                 path: Path::from(lanes.pan(&t.pan_points, t.pan.map_or(0., |p| p.center))?),
                 master: t.routing.output.is_none().then(|| Pad::new(0)),
                 exit: t.routing.exit.map(|output| {
-                    let audio = vec![];
-                    exits.push(crate::outputs::Exit { output, audio });
+                    exits.push(crate::outputs::Exit {
+                        output,
+                        audio: vec![],
+                        filled: 0,
+                    });
                     exits.len() - 1
                 }),
                 edges,
@@ -652,6 +686,9 @@ impl Graph {
                 own: vec![[[0.; 2]; TILE]; key_count],
                 buffers: vec![[[0.; 2]; TILE]; tracks.len()],
                 exits,
+                addresses: (tracks.iter().enumerate())
+                    .map(|(i, t)| t.routing.exit.map_or(Address::Track(i), Address::Output))
+                    .collect(),
                 reach: vec![0.; tracks.len()],
             }),
             controls,
@@ -847,13 +884,15 @@ impl Graph {
     pub fn load(&mut self, strip: usize, files: impl Iterator<Item = Option<Arc<Vec<Frame>>>>) {
         self.racks[strip].load(files);
     }
-    /// Seconds of sound after the last source, limited for endless settings.
-    pub fn tail(&mut self) -> f64 {
+    /// Seconds of sound after the last source, limited for endless settings. What
+    /// only sounds in outputs beside the master counts with `beside`.
+    pub fn tail(&mut self, beside: bool) -> f64 {
         self.reach.fill(0.);
         let mut longest = 0f64;
         for &i in &self.order {
             let here = (self.reach[i] + self.racks[i].tail()).min(MAX_TAIL);
-            if self.nodes[i].master.is_some() {
+            let node = &self.nodes[i];
+            if node.master.is_some() && (beside || node.exit.is_none()) {
                 longest = longest.max(here);
             }
             for edge in &self.nodes[i].edges {
@@ -930,6 +969,7 @@ impl Graph {
     ) {
         let Self {
             exits,
+            addresses,
             nodes,
             order,
             racks,
@@ -943,7 +983,7 @@ impl Graph {
         if let Link::Take(feeds, from, gain) = &link {
             for (i, node) in nodes.iter().enumerate().filter(|(_, n)| n.auxiliary) {
                 for feed in feeds.iter() {
-                    let sent = feed.read(i, *from, out.len());
+                    let sent = feed.read(addresses[i], *from, out.len());
                     for (n, (x, own)) in buffers[i].iter_mut().zip(sent).enumerate() {
                         let g = gain.at(n + 1, node.arrive);
                         *x = [x[0] + own[0] * g, x[1] + own[1] * g];
@@ -977,8 +1017,10 @@ impl Graph {
                 monitor.map_or_else(|| mixer.read(i).map(Trim::fixed), |m| m[i]);
             // Faders, automation and pan of a resting strip are constant.
             let noted = match &mut link {
-                Link::Give(feed, from, ..) if !node.auxiliary => feed.part(i, *from, out.len()),
-                Link::Tap(feed, from) => feed.part(i, *from, out.len()),
+                Link::Give(feed, from, ..) if !node.auxiliary => {
+                    feed.part(addresses[i], *from, out.len())
+                }
+                Link::Tap(feed, from) => feed.part(addresses[i], *from, out.len()),
                 _ => None,
             };
             if let Some(to) = noted {
@@ -1046,7 +1088,7 @@ impl Graph {
                     lay(input, &mut output[..out.len()], spot, gain, drawn);
                     if let Link::Give(feed, from, ..) = &mut link
                         && !node.auxiliary
-                        && let Some(sent) = feed.part(edge.target, *from, out.len())
+                        && let Some(sent) = feed.part(addresses[edge.target], *from, out.len())
                     {
                         lay(input, sent, spot, gain, drawn);
                     }
@@ -1156,7 +1198,9 @@ impl Graph {
                     {
                         // What it plays live. A bus has that in it already.
                         let g = gain.at(n + 1, late[i]);
-                        let taps = feeds.iter().filter_map(|f| f.read(i, from + n, 1).first());
+                        let taps = feeds
+                            .iter()
+                            .filter_map(|f| f.read(addresses[i], from + n, 1).first());
                         for tap in taps {
                             signal = [signal[0] + tap[0] * g, signal[1] + tap[1] * g];
                         }
@@ -1164,7 +1208,7 @@ impl Graph {
                     let mut signal = edge.pad.step(signal);
                     if let Some(key) = edge.key {
                         if let Link::Give(_, from, _, played) = &link {
-                            let x = played.and_then(|p| p.read(i, from + n, 1).first());
+                            let x = played.and_then(|p| p.read(addresses[i], from + n, 1).first());
                             // It goes on moving while nothing plays.
                             let x = edge.played.step(x.copied().unwrap_or_default());
                             let both = [signal[0] + x[0], signal[1] + x[1]];
@@ -1185,7 +1229,7 @@ impl Graph {
                     to[1] += sent[1];
                     if let Link::Give(feed, from, ..) = &mut link
                         && !node.auxiliary
-                        && let Some([to]) = feed.part(edge.target, *from + n, 1)
+                        && let Some([to]) = feed.part(addresses[edge.target], *from + n, 1)
                     {
                         to[0] += sent[0];
                         to[1] += sent[1];
