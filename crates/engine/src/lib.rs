@@ -94,7 +94,10 @@ pub use wav::{
     Broadcast, Container, HEAD, WavBatch, WavInspection, WavTake, broadcast, day, holds_aiff,
     inspect as inspect_wav, open as open_audio, stamp, time_reference,
 };
-pub use writing::{Automated, AutomationMode, Ride, Still, Volume, level_at, write};
+pub use writing::{
+    Automated, AutomationMode, PanRide, Path as PanPath, Ride, Still, Volume, level_at, write,
+    write_pan,
+};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Frame = [f32; 2];
