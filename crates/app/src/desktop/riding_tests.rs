@@ -761,6 +761,87 @@ fn only_what_changed_in_a_send_is_set() -> Result<()> {
     Ok(())
 }
 #[test]
+fn sends_are_heard_as_they_are_turned() -> Result<()> {
+    for recording in [false, true] {
+        let mut room = Room::new()?;
+        change(&mut room, |doc| {
+            doc.tracks.push(Track::auxiliary("Verb".into()));
+            for (track, gain) in doc.tracks[..2].iter_mut().zip([0.5, 1e-3]) {
+                track.props.groups.insert(1);
+                track.routing.sends = vec![brotools_engine::Send {
+                    bus: "Verb".into(),
+                    gain,
+                    ..Default::default()
+                }];
+            }
+            let mut group = brotools_engine::Group::new(1, "Band");
+            group.attributes = Some(BTreeSet::from([Attribute::SendLevel(0)]));
+            doc.grouping.groups.push(group);
+        })?;
+        let levels = |room: &Room| {
+            let send = |t: &Track| t.routing.sends[0].gain;
+            [send(&doc(room).tracks[0]), send(&doc(room).tracks[1])]
+        };
+        if recording {
+            room.press(2, arm::Press::Record);
+            room.studio.record()?;
+        } else {
+            room.play()?;
+        }
+        room.step(4);
+        let before = doc(&room).clone();
+        let steps = room.studio.history.done();
+        let ctrl = room.studio.playback.as_ref().unwrap().ctrl.clone();
+        let turn = |room: &mut Room, gain: f32| {
+            let mut send = doc(room).tracks[0].routing.sends[0].clone();
+            send.gain = gain;
+            room.studio.answer(0, tracks::Ask::Send(0, send));
+        };
+        // Silence leaves nothing to tell how loud the other one was.
+        turn(&mut room, 0.);
+        turn(&mut room, 0.25);
+        assert_eq!(levels(&room)[0], 0.25);
+        assert_eq!(room.studio.history.done(), steps);
+        room.studio.answer(0, tracks::Ask::Unturn(0));
+        assert_eq!(*doc(&room), before);
+        room.studio.rest_mix();
+        assert_eq!(room.studio.history.done(), steps);
+        turn(&mut room, 0.25);
+        turn(&mut room, 0.1);
+        assert!(
+            (levels(&room)[1] - 2e-4).abs() < 1e-6,
+            "{:?}",
+            levels(&room)
+        );
+        room.step(4);
+        room.studio.rest_mix();
+        assert_eq!(room.studio.history.done(), steps + 1);
+        // The very same stream plays on, with the new levels.
+        let play = room.studio.playback.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&play.ctrl, &ctrl));
+        assert_eq!(room.studio.tape.live.is_some(), recording);
+        let heard = doc(&room).heard()?;
+        assert!(play.mixer.fits(0, &heard.tracks[0]));
+        // Other wiring needs another stream, which a take cannot have.
+        let mut send = doc(&room).tracks[0].routing.sends[0].clone();
+        send.pre_fader = true;
+        let kept = doc(&room).clone();
+        room.studio.answer(0, tracks::Ask::Send(0, send));
+        assert_eq!(*doc(&room) == kept, recording);
+        if recording {
+            room.studio.run(Action::Cancel)?;
+            for _ in 0..2_000 {
+                room.step(1);
+                if room.studio.tape.live.is_none() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+    Ok(())
+}
+#[test]
 fn a_take_writes_nothing_even_as_it_ends() -> Result<()> {
     for cancel in [false, true] {
         let mut room = Room::new()?;
