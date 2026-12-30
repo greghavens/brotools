@@ -248,7 +248,7 @@ impl Turning {
         let Some((send, was)) = send.zip(old.routing.sends.get(self.slot)) else {
             return;
         };
-        if send.bus != was.bus || !groups::put_back(control, was, send) {
+        if send.mark.id() != was.mark.id() || !groups::put_back(control, was, send) {
             return;
         }
         // All other offsets stay, and in their order, as this is no change then.
@@ -512,9 +512,12 @@ impl Studio {
         let before = self.doc.as_ref().ok_or("open a session")?;
         let own = before.tracks[i].routing.sends.get(n);
         let own = own.ok_or("this send is gone")?;
-        let wired = |s: &BusSend| (s.bus.clone(), s.pre_fader, s.pan.is_some());
+        let wired = |s: &BusSend| (s.bus.clone(), s.pre_fader);
         if wired(own) != wired(&send) {
-            return self.rewire(Wire::Change(i, n, send));
+            // The level and the pan are as they show, with their automation.
+            let mut next = groups::resting(own);
+            (next.bus, next.pre_fader) = (send.bus, send.pre_fader);
+            return self.rewire(Wire::Change(i, n, next));
         }
         let mut next = before.clone();
         groups::set_send(&mut next, i, n, send.clone())?;
@@ -571,8 +574,11 @@ impl Studio {
         let (Some(doc), Some(turning)) = (&mut self.doc, self.turning.take()) else {
             return;
         };
-        // An edit may have come between and made a step of the move so far.
-        self.mix_before.get_or_insert_with(|| doc.clone());
+        // A step that still goes on takes it in. Otherwise an edit may have come
+        // between and made a step of the move so far.
+        if !self.history.is_open() {
+            self.mix_before.get_or_insert_with(|| doc.clone());
+        }
         turning.undo(doc);
         self.recovery.changed();
         self.mix();
