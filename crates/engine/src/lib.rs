@@ -1002,6 +1002,7 @@ impl Player {
             own: late(self),
             keys: self.keys.as_ref().map(|k| late(k.player())),
             sides: self.graph.as_ref().map_or(vec![], |g| g.sides()),
+            counts: self.graph.as_ref().map_or(vec![], |g| g.counts()),
             sends: [Some(self), self.keys.as_ref().map(|k| k.player())].map(|p| {
                 p.and_then(|p| p.graph.as_ref())
                     .map_or(vec![], |g| g.tails())
