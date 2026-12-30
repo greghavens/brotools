@@ -73,6 +73,7 @@ struct Sound {
     /// The part of the session they stand for.
     made: Session,
     live: (Mixer, Controls),
+    cuts: brotools_engine::Cuts,
     stale: bool,
 }
 impl Sound {
@@ -443,6 +444,7 @@ impl Studio {
             set: 0,
             made,
             live: (strips.mixer(), strips.controls()),
+            cuts: strips.cuts(),
             stale: false,
         };
         // Solos are in place before the first block.
@@ -649,8 +651,8 @@ impl Studio {
         let sound = self.ears.sound.as_ref().filter(|s| out && !s.stale);
         let mut tracks = self.thru_tracks();
         tracks.retain(|t| sound.is_some_and(|s| s.tracks.contains(&t.0)));
-        let set = sound.map_or(0, |s| s.set);
-        self.inputs.thru.turn(set, tracks, self.cursor);
+        let strips = sound.map(|s| (s.set, s.cuts.clone()));
+        self.inputs.thru.turn(strips, tracks, self.cursor);
     }
     /// The tracks whose inputs are to be heard.
     fn heard_now(&self, list: &[Listen]) -> BTreeSet<usize> {
