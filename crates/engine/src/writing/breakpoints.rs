@@ -253,9 +253,13 @@ fn turn_pan(path: &Path, side: PanSide, place: &Place, turn: Turn) -> Result<Pat
     if let Place::Move(gone, _) | Place::Remove(gone) = *place
         && let Some(other) = &mut other
         && let Ok(n) = find(other, gone)
-        && is_spare(other, n)
     {
-        other.remove(n);
+        if is_spare(other, n) {
+            other.remove(n);
+        } else if let (Place::Move(..), [only], [new]) = (place, &mut other[..], &out[..]) {
+            // The only point is one for both sides.
+            only.0.0 = new.0.0;
+        }
     }
     let all = join(side, &out, other.as_deref());
     let first = all[0].at(own.center);
@@ -338,6 +342,7 @@ impl Session {
                 && own.has(frame)
             {
                 if along == Turn::Same {
+                    apart += 1;
                     continue;
                 }
                 return Err(THERE_TOO.into());
@@ -631,6 +636,32 @@ mod tests {
         assert_eq!(at(&new, 400), MAX_GAIN);
         for (range, by) in [(5..5, 1.), (5..9, f32::NAN), (5..9, -1.)] {
             assert!(edit_volume(&old, &trim(range, by, true)).is_err());
+        }
+        Ok(())
+    }
+    #[test]
+    fn the_only_point_of_a_pan_leaves_nothing_behind() -> Result<()> {
+        let own = Pan {
+            left: -1.,
+            right: Some(1.),
+            center: -3.,
+        };
+        let moved = |from, to, at| PointEdit::Move { from, to, at };
+        for (side, rest) in [
+            (PanSide::Left, PanSide::Right),
+            (PanSide::Right, PanSide::Left),
+        ] {
+            // Added and dragged on, then dragged back past where it began.
+            let mut path = edit_pan(&(own, Default::default()), side, &add(100, None))?;
+            for (from, to, at) in [(100, 200, 0.5), (200, 50, 0.25), (50, 50, 0.)] {
+                path = edit_pan(&path, side, &moved(from, to, at))?;
+                let all = path.1.iter().map(|p| p.frame).collect::<Vec<_>>();
+                assert_eq!(all, [to]);
+                for f in [0, 50, 100, 200, 900] {
+                    let now = pan_at(Some(path.0), &path.1, f).ok_or(GONE)?;
+                    assert_eq!((side.of(now), rest.of(now)), (Some(at), rest.of(own)));
+                }
+            }
         }
         Ok(())
     }
