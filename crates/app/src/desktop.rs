@@ -608,21 +608,26 @@ impl Studio {
     /// still become part of the edit.
     fn rest_mix(&mut self) {
         self.turning = None;
-        if !self.riding.is_early() {
+        if self.mix_before.is_some() || !self.riding.is_early() {
             self.settle_mix();
+        }
+        if let Some(doc) = &self.doc
+            && self.riding.is_done()
+        {
+            self.history.close(doc);
         }
     }
     fn settle_mix(&mut self) {
+        let early = self.riding.is_early();
         self.riding.settle();
-        // What the rest of its group writes goes on in the same step.
-        let joined = std::mem::take(&mut self.riding.joined) && self.riding.waits();
         if let Some(before) = self.mix_before.take()
             && Some(&before) != self.doc.as_ref()
         {
-            match joined {
-                true => self.history.open(|| before),
-                false => self.history.record(before),
-            }
+            self.history.record(before);
+        }
+        if early {
+            // What was simply set stays, whatever is written after it.
+            self.close_step();
         }
     }
     fn clip_draft_changed(&self) -> bool {
