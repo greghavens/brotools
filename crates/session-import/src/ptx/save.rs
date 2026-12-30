@@ -344,6 +344,8 @@ pub(super) fn rewrite(
     let changes = Changes::between(lanes, before, &tracks, locked);
     let units = changes.units();
     let mut new = changes.recordings(&units, before);
+    // The same for every attempt.
+    let taken = clips::Taken::of(&doc.clips);
     let attempt = |units: &[Unit], new: &BTreeMap<PathBuf, New>| -> Result<Round> {
         let mut trial = tree.clone();
         let room = trial.room().unwrap_or(0);
@@ -355,7 +357,7 @@ pub(super) fn rewrite(
         };
         let doc = longer.as_ref().unwrap_or(doc);
         let from = (lanes, before);
-        let files_of = (&added, &shelf.held);
+        let files_of = (&added, (&shelf.held, &taken));
         let mut written = clips::relay(&mut trial, doc, from, clock, &changes, units, files_of)?;
         written.short |= files.iter().any(|f| f.1 == recordings::LARGE);
         Ok(Round {
