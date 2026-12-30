@@ -15,6 +15,24 @@ pub struct Clip {
     pub offset: i64,
     pub length: i64,
     pub media: usize,
+    /// Places in the recording and decibels there, if it has clip gain.
+    pub gain: Vec<(i64, f64)>,
+}
+impl Clip {
+    /// The level the clip gain gives a place in the recording.
+    pub fn level(&self, at: i64) -> f64 {
+        let next = self.gain.partition_point(|p| p.0 <= at);
+        let db = match (
+            next.checked_sub(1).map(|n| self.gain[n]),
+            self.gain.get(next),
+        ) {
+            (Some(a), Some(b)) => a.1 + (b.1 - a.1) * (at - a.0) as f64 / (b.0 - a.0) as f64,
+            (Some(p), None) => p.1,
+            (None, Some(p)) => p.1,
+            (None, None) => 0.,
+        };
+        10f64.powf(db / 20.)
+    }
 }
 
 pub fn blocks(d: &[u8], (mut at, end): Span) -> Vec<(u16, Span)> {
@@ -113,6 +131,65 @@ impl Source {
             offset: self.little(at + 5, a),
             length: self.little(at + 5 + a, b),
             media: self.u32(core.1) as usize,
+            gain: vec![],
+        }
+    }
+    /// Every entry of the list of clip gain. Later places count from the first.
+    fn gains(&self) -> Vec<Vec<(i64, f64)>> {
+        let Some((a, z)) = self.top(0x2637) else {
+            return vec![];
+        };
+        let db = |at: usize| f64::from(f32::from_bits(self.u32(at)));
+        let mut at = a + 4;
+        let rows = 0..self.u32(a);
+        let rows = rows.map(|_| {
+            let first = self.u64(at + 18) as i64;
+            let mut row = vec![(first, db(at + 26))];
+            for n in 1..self.u32(at + 10) as usize {
+                let p = at + 22 + 8 * n;
+                row.push((first + i64::from(self.u32(p)), db(p + 4)));
+            }
+            at += 8 + self.u32(at + 4) as usize;
+            row
+        });
+        let rows = rows.collect();
+        assert_eq!(at, z);
+        rows
+    }
+    /// The number of a gain lies ahead of one byte, of two, or of an identity and
+    /// two, 29 bytes behind what is ahead of it.
+    fn gain(&self, core: Span) -> Vec<(i64, f64)> {
+        let gains = self.gains();
+        if gains.is_empty() {
+            return vec![];
+        }
+        let from = match self.kids(core, 0x2636).last() {
+            Some(inner) => inner.1,
+            None => {
+                let (_, at) = self.text(core.0);
+                let sizes = self.d[at + 1..at + 5].iter();
+                at + 9
+                    + sizes
+                        .map(|w| usize::from((w >> 4) + (w & 15)))
+                        .sum::<usize>()
+            }
+        };
+        // Some generated records end ahead of it. Real ones are checked by `read_back`.
+        if core.1 < from + 33 {
+            return vec![];
+        }
+        assert!([34, 35, 51].contains(&(core.1 - from)));
+        match self.u32(from + 29) {
+            u32::MAX => vec![],
+            // One that is not there is named, and plays as it is.
+            n => gains.get(n as usize).cloned().unwrap_or_default(),
+        }
+    }
+    /// A clip of audio. Those of notes have no gain, and another end.
+    pub fn sound(&self, span: Span) -> Clip {
+        Clip {
+            gain: self.gain(self.kids(span, 0x2628)[0]),
+            ..self.clip(span)
         }
     }
     /// Samples from the start of the session, before any rounding.
