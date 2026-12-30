@@ -321,7 +321,7 @@ struct Studio {
     mix_before: Option<Session>,
     /// The send that the mouse moves, until it lets go.
     turning: Option<mix::Turning>,
-    /// Whether the mouse held anything when the mix was last drawn, and whether
+    /// Whether the mouse dragged anything when the mix was last drawn, and whether
     /// other values took the place of what it moved since.
     held: bool,
     overtaken: bool,
