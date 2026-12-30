@@ -367,6 +367,34 @@ fn an_input_of_another_device_comes_in_from_silence() -> Result<()> {
     Ok(())
 }
 #[test]
+fn an_input_behind_a_long_delay_comes_in_from_silence() -> Result<()> {
+    use brotools_engine::plugins::Insert;
+    for beside in [false, true] {
+        let mut room = Room::new()?;
+        room.press(2, arm::Press::Record);
+        room.step(12);
+        let doc = room.studio.doc.as_mut().unwrap();
+        // Together they take longer than any fade.
+        doc.tracks[1].inserts = vec![Insert::new("limiter"); 8];
+        room.studio.ears.stale();
+        room.press(1, arm::Press::Record);
+        if !beside {
+            room.press(2, arm::Press::Record);
+        }
+        let out = (0..60).flat_map(|_| room.step(1)).collect::<Vec<_>>();
+        let sound = room.studio.ears.sound.as_ref().unwrap();
+        assert_eq!(sound.kept.1.contains(&2), beside);
+        let left = out.iter().step_by(2).copied().collect::<Vec<_>>();
+        let wanted = if beside { 0.4 } else { 0.1 };
+        assert!((left.last().unwrap() - wanted).abs() < 1e-3);
+        assert!(left.iter().any(|x| *x < 0.002));
+        let steps = left.windows(2).map(|w| (w[1] - w[0]).abs());
+        // Its gate and the change may fade it at the same time.
+        assert!(steps.fold(0., f32::max) < 0.004, "{beside}");
+    }
+    Ok(())
+}
+#[test]
 fn an_input_the_device_lacks_costs_no_other() -> Result<()> {
     let mut room = Room::new()?;
     room.studio.doc.as_mut().unwrap().tracks[2].input = Some(Input {
