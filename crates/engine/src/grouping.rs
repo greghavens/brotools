@@ -117,7 +117,8 @@ impl Track {
     /// Takes sends away. Those that stay move up, with their group offsets.
     pub fn keep_sends(&mut self, mut keep: impl FnMut(&Send) -> bool) {
         let mut slots = vec![];
-        let mut next = 0..;
+        // No control reaches a send beyond these.
+        let mut next = 0..=u8::MAX;
         self.routing.sends.retain(|send| {
             let kept = keep(send);
             slots.push(if kept { next.next() } else { None });
