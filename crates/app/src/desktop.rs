@@ -107,6 +107,7 @@ pub fn launch(path: Option<PathBuf>) -> Result<()> {
             style.visuals = egui::Visuals::dark();
             skin::dress(&mut style);
             cc.egui_ctx.set_style(style);
+            tools::menus_first(&cc.egui_ctx);
             let mut studio = Studio::default();
             studio.surfaces.load(&cc.egui_ctx);
             let surfaces = &studio.surfaces;
