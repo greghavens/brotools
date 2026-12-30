@@ -700,27 +700,59 @@ fn saved(state: &str, id: &str) -> Option<f64> {
         i32::from_be_bytes(state.get(at..at + 4)?.try_into().unwrap()).into()
     })
 }
+/// What the first chunk with a code holds, and nothing of the chunk behind it.
+fn within<'a>(state: &'a [u8], code: &[u8; 4]) -> Option<&'a [u8]> {
+    let mut at = 8;
+    loop {
+        let size = u32::from_be_bytes(state.get(at..at + 4)?.try_into().unwrap()) as usize;
+        if size < 56 {
+            return None;
+        }
+        let own = state.get(at..at.checked_add(size)?)?;
+        if own[20..24] == *code {
+            return Some(&own[56..]);
+        }
+        at += size;
+    }
+}
+#[test]
+fn a_short_chunk_describes_nothing() {
+    let chunk = |code: &[u8; 4], data: &[u8]| {
+        let size = (56 + data.len() as u32).to_be_bytes();
+        [&size[..], &[0; 16], code, &[0; 32], data].concat()
+    };
+    let state = |chunks: &[Vec<u8>]| {
+        let bytes = [&[0; 8][..], &chunks.concat(), &[0; 4]].concat();
+        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    };
+    let words = |len: usize| {
+        let mut data = vec![0; len];
+        data.extend(b"Grand Piano.\0");
+        data
+    };
+    assert_eq!(described(&state(&[chunk(b"Wzoo", &words(626))])), Some(6.));
+    // The name is where it would be if the first chunk went on into the second.
+    let next = chunk(b"midi", &words(626 - 500 - 56));
+    for behind in [vec![], next] {
+        let short = chunk(b"Wzoo", &[0; 500]);
+        assert_eq!(described(&state(&[short, behind])), None);
+    }
+}
 /// The sound that a saved description names, for the clear ones among them.
 fn described(state: &str) -> Option<f64> {
     let byte = |n: usize| u8::from_str_radix(&state[n..n + 2], 16).unwrap();
     let state = (0..state.len()).step_by(2).map(byte).collect::<Vec<_>>();
-    let after = |what: &[u8], end: u8| {
-        let at = state.windows(what.len()).position(|w| w == what)? + what.len();
-        let text = state[at..].iter().take_while(|b| **b != end);
-        Some(text.map(|b| char::from(*b)).collect::<String>())
+    let until = |text: &[u8], ends: &[u8]| {
+        let text = text.iter().take_while(|b| !ends.contains(b));
+        text.map(|b| char::from(*b)).collect::<String>()
     };
-    // The second code of these two is that of the chunk, 36 bytes ahead of its data.
-    let own = [&b"WSL1Wzoo"[..], b"monoWzoo"];
-    let own = own
-        .into_iter()
-        .find_map(|code| state.windows(8).position(|w| w == code));
-    let text = match own {
-        Some(at) => {
-            let text = &state[at + 8 + 32 + 626..];
-            let text = text.iter().take_while(|b| **b != 0 && **b != b'.');
-            text.map(|b| char::from(*b)).collect::<String>()
+    let text = match within(&state, b"Wzoo") {
+        Some(data) => until(data.get(626..)?, b"\0."),
+        None => {
+            let (data, what) = (within(&state, b"juce")?, b"\"blob\":\"");
+            let at = data.windows(what.len()).position(|w| w == what)? + what.len();
+            until(&data[at..], b"\"").replace("_part1.blob", "")
         }
-        None => after(b"\"blob\":\"", b'"')?.replace("_part1.blob", ""),
     };
     let sounds = [
         ("Piano", 6.),
