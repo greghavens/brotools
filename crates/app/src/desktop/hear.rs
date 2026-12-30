@@ -264,6 +264,10 @@ impl Ears {
     pub fn unplug(&self) {
         self.ear.as_ref().unwrap().1.unplug();
     }
+    #[cfg(test)]
+    pub fn unplug_output(&self) {
+        self.out.as_ref().unwrap().1.unplug();
+    }
     // No test may open a device.
     #[cfg(test)]
     fn output(&self, route: &Route) -> Result<Out> {

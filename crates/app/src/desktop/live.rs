@@ -147,7 +147,7 @@ pub(super) struct Live {
     /// What ended a pass that holds no punch.
     trouble: String,
     pass: u32,
-    written: Option<thread::JoinHandle<Written>>,
+    written: Option<thread::JoinHandle<(Written, Option<String>)>>,
 }
 impl Live {
     /// What the player of a take is to know of an insert that was changed.
@@ -162,6 +162,9 @@ impl Live {
     pub fn stop(&mut self) {
         if self.stopping.is_none() {
             self.stopping = Some(Instant::now());
+            if let Some(take) = &self.take {
+                take.leave();
+            }
             self.ctrl.command.store(PAUSE, SeqCst);
         }
     }
@@ -421,6 +424,29 @@ fn clips(take: &TrackTake, project: &Path) -> Result<Vec<Clip>> {
     };
     let doc = take.session(project)?;
     Ok(doc.tracks.into_iter().flat_map(|t| t.clips).collect())
+}
+/// Which tracks miss their end, how much they have, and why.
+fn cut_short<'a>(
+    doc: Option<&Session>,
+    takes: impl Iterator<Item = &'a TrackTake>,
+) -> Option<String> {
+    let mut takes = takes.filter(|t| t.partial).peekable();
+    // All tracks of a take end together.
+    let one = *takes.peek()?;
+    // Both sides of a pair go by the first, even if only the other is here.
+    let first = |t: &TrackTake| doc?.linked([t.track]).first().copied();
+    let tracks = takes.filter_map(first).collect::<BTreeSet<_>>();
+    let name = |t: usize| Some(doc?.tracks.get(t)?.name.as_str());
+    let names = tracks.into_iter().filter_map(name);
+    let names = names.collect::<Vec<_>>().join(", ");
+    let planned = one.passes.map(|p| clock(p.total(), one.rate));
+    let planned = planned.map_or(String::new(), |p| format!(" of {p}"));
+    let kept = clock(one.kept, one.rate);
+    let told = format!("{names} cut short, {kept}{planned} kept");
+    Some(match one.cause.as_str() {
+        "" => told,
+        cause => format!("{told}: {cause}"),
+    })
 }
 type New = [(usize, Vec<Clip>)];
 /// The punches of each track, in captured frames.
@@ -992,25 +1018,24 @@ impl Studio {
         let over = live
             .take
             .as_ref()
-            .is_some_and(|t| t.failed() || t.reached_out() || live.stopping.is_some_and(overdue));
+            .is_some_and(|t| t.broken() || t.reached_out() || live.stopping.is_some_and(overdue));
         let ending = over || live.stopping.is_some();
-        // A pass that was never punched leaves nothing.
         if over {
             // More may have come in since.
             live.follow();
         }
         let unused = live.unused();
-        // Of any other take the last audio may still be on its way in.
-        live.cancelled |= unused && (over || ending && live.button.is_some());
+        // A pass that was never punched leaves nothing.
+        live.cancelled |= ending && unused && live.button.is_some();
         let over = over || live.cancelled;
         if over && let Some(take) = live.take.take() {
             live.stop();
-            if unused && take.failed() {
-                live.trouble = take.notices();
-                if live.trouble.is_empty() {
-                    live.trouble = "the input stopped".into();
-                }
+            if live.cancelled && unused && take.broke() {
+                live.trouble = take.trouble();
             }
+            // Of any other take the last block may still bring the first
+            // audio, so that is only known when its files are finished.
+            take.lapse();
             self.transport_status = "Finishing the take".into();
             let project = self.path.clone();
             let cancelled = live.cancelled;
@@ -1021,22 +1046,36 @@ impl Studio {
             live.written = Some(thread::spawn(move || {
                 if cancelled {
                     let left = take.cancel().into_iter().map(|e| (0, e));
-                    return (vec![], left.collect());
+                    return ((vec![], left.collect()), None);
                 }
                 let done = take.finish_without(&idle);
                 let place = |take: TrackTake| {
                     let clips = clips(&take, &project).map_err(|e| e.to_string());
                     (take, clips)
                 };
-                (done.takes.into_iter().map(place).collect(), done.errors)
+                let takes = done.takes.into_iter().map(place).collect();
+                ((takes, done.errors), done.lapsed)
             }));
         }
         if live.written.as_ref().is_some_and(|w| w.is_finished()) {
-            let live = self.tape.live.take();
+            let mut live = self.tape.live.take();
+            let written = live.as_mut().and_then(|l| l.written.take());
+            let written = written.map(|w| w.join());
+            // It may have ended before its start even with a punch asked for.
+            let mut lapsed = false;
+            if let Some((live, Ok((_, why)))) = live.as_mut().zip(written.as_ref())
+                && !live.cancelled
+            {
+                lapsed = why.is_some();
+                // What the window saw last may be older than the last block.
+                (live.cancelled, live.early) = (lapsed, lapsed);
+                live.trouble = why.clone().unwrap_or_default();
+            }
             let cancelled = live.as_ref().and_then(|l| l.cancelled.then_some(l.start));
-            let unused = live.as_ref().is_some_and(Live::unused);
+            let unused = lapsed || live.as_ref().is_some_and(Live::unused);
             let ended = live.as_ref().map(|l| l.trouble.clone());
             let early = unused && live.as_ref().is_some_and(|l| l.button.is_none());
+            let early = early || lapsed;
             let to = cancelled.filter(|_| early);
             let cancelled = cancelled.filter(|_| !unused);
             let punches = live.as_ref().filter(|l| l.button.is_some());
@@ -1044,11 +1083,9 @@ impl Studio {
                 let lanes = l.lanes.iter();
                 lanes.map(|l| (l.track, l.punches.taken())).collect()
             });
-            if let Some(written) = live.and_then(|l| {
-                self.end = l.end;
-                l.written
-            }) {
-                self.status = match written.join() {
+            if let Some((live, written)) = live.zip(written) {
+                self.end = live.end;
+                self.status = match written.map(|w| w.0) {
                     Ok((_, left)) if cancelled.is_some() => match left.is_empty() {
                         true => "Recording canceled".into(),
                         false => {
@@ -1080,6 +1117,9 @@ impl Studio {
     /// Says what became of the take. No audio is given up here.
     fn place_live(&mut self, (takes, errors): Written, punches: Option<Cuts>) -> String {
         let mut trouble = errors.into_iter().map(|e| e.1).collect::<Vec<_>>();
+        // Told of every take, wherever it ends up.
+        let mut notes = Vec::from_iter(cut_short(self.doc.as_ref(), takes.iter().map(|t| &t.0)));
+        notes.extend(takes.iter().map(|t| t.0.notices.clone()));
         let mut kept = Vec::new();
         let mut new = Vec::new();
         let mut lost = Vec::new();
@@ -1166,13 +1206,6 @@ impl Studio {
                 format!("{e}. Audio kept at {}{at}", paths.join(" and "))
             }
         }));
-        let mut notes = Vec::new();
-        for take in &kept {
-            if take.partial {
-                notes.push("the take was cut short");
-            }
-            notes.push(&take.notices);
-        }
         notes.retain(|n| !n.is_empty());
         notes.dedup();
         let count = kept.len();
