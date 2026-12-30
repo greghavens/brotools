@@ -116,14 +116,21 @@ impl Room {
     }
     /// The next seek is followed by a block at once, whatever else belongs to it.
     pub fn play_into_seek(&self) {
+        SOUGHT.set(Some(self.block()));
+    }
+    /// The next take is followed by one before its levels are set.
+    pub fn play_into_take(&self) {
+        TAKEN.set(Some(self.block()));
+    }
+    fn block(&self) -> Box<dyn FnOnce()> {
         let (hardware, callback) = (self.hardware.clone(), StreamInstant::ZERO + self.now);
-        SOUGHT.set(Some(Box::new(move || {
+        Box::new(move || {
             let playback = callback + Duration::from_millis(5);
             let time = OutputStreamTimestamp { callback, playback };
             let mut output = hardware.output.borrow_mut();
             let output = output.as_mut().unwrap();
             output.render(&mut [0f32; 2 * BLOCK], time, Instant::now());
-        })));
+        })
     }
     pub fn press(&mut self, i: usize, how: fn(arm::Reach) -> arm::Press) {
         self.studio.arm(i, how(arm::Reach::One));

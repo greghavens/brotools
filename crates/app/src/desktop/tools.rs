@@ -326,6 +326,11 @@ pub(super) fn drag_events(ctx: &egui::Context) -> Vec<egui::Event> {
         None => ctx.input(|i| i.events.clone()),
     }
 }
+/// The mouse drags nothing any more. Any button drags, and the toolkit ends that
+/// when any is let go, even if others stay down.
+pub(super) fn let_go(ctx: &egui::Context) -> bool {
+    ctx.input(|i| !i.pointer.any_down() || i.pointer.any_released())
+}
 /// Whether Escape gives up what the mouse holds. Drags ask this and not for
 /// the key, which an open menu takes.
 pub(super) fn escaped(ctx: &egui::Context) -> bool {
@@ -562,6 +567,7 @@ pub(super) mod tests {
             };
             let studio = &mut self.studio;
             self.ctx.run(input, |ctx| {
+                studio.heed_escape(ctx);
                 // As the window does, with one dialog at a time.
                 if studio.dialog.is_some() {
                     studio.dialog_window(ctx);
@@ -580,7 +586,10 @@ pub(super) mod tests {
                 }
                 let frame = egui::Frame::NONE;
                 let panel = egui::CentralPanel::default().frame(frame);
-                panel.show(ctx, |ui| studio.timeline(ui));
+                panel.show(ctx, |ui| match studio.view {
+                    mix::View::Edit => studio.timeline(ui),
+                    mix::View::Mix => studio.mix_window(ui),
+                });
             })
         }
         /// Where a moment of a track is, `down` being a part of its height.
@@ -880,8 +889,12 @@ pub(super) mod tests {
             let to = from - vec2(25., 0.);
             window.frame(vec![egui::Event::PointerMoved(to)]);
             window.frame(vec![]);
+            // It is heard while the hand is still on it.
+            assert!(send(&window) > quiet);
+            assert_eq!(window.studio.history.done(), steps);
             if escapes {
                 window.frame(escape());
+                assert_eq!(send(&window), quiet);
             }
             window.button(to, false);
             window.frame(vec![]);
@@ -925,6 +938,414 @@ pub(super) mod tests {
             window.frame(vec![]);
             assert_eq!(pan(&window) != before, off);
         }
+        Ok(())
+    }
+    #[test]
+    fn escape_gives_up_only_the_last_drag_of_a_send() -> Result<()> {
+        let mut window = Window::new()?;
+        window.studio.rewire(mix::Wire::Bus(0))?;
+        let own = brotools_engine::Pan {
+            left: 0.,
+            right: None,
+            center: 0.,
+        };
+        window.studio.doc.as_mut().unwrap().tracks[0].routing.sends[0].pan = Some(own);
+        window.frame(vec![]);
+        // A hand rests on a fader of a control surface all the time.
+        let id = window.studio.surfaces.ids[0];
+        let on = brotools_surface::Target::Track(id);
+        let touch = brotools_surface::Event::Touch { on, held: true };
+        window.studio.heed(0, touch, true);
+        assert!(window.studio.surfaces.holding());
+        let pan = |w: &Window| {
+            let send = &w.studio.doc.as_ref().unwrap().tracks[0].routing.sends[0];
+            send.pan.unwrap().left
+        };
+        let cell = pos2(142. + 75. + 30., tracks::Show::default().rulers() + 10.);
+        window.hit(cell, egui::PointerButton::Primary);
+        let from = window.word("C").unwrap() + vec2(3., 6.);
+        let mut kept = 0.;
+        for escapes in [false, true] {
+            window.frame(vec![egui::Event::PointerMoved(from)]);
+            window.button(from, true);
+            for n in [10., 20., 30.] {
+                window.frame(vec![egui::Event::PointerMoved(from + vec2(n, 0.))]);
+            }
+            window.frame(vec![]);
+            assert!(pan(&window) > kept + 0.05, "{}", pan(&window));
+            if escapes {
+                window.frame(escape());
+                assert_eq!(pan(&window), kept);
+            }
+            window.button(from + vec2(30., 0.), false);
+            window.frame(vec![]);
+            assert_eq!(pan(&window) == kept, escapes);
+            kept = pan(&window);
+        }
+        Ok(())
+    }
+    #[test]
+    fn a_send_is_given_up_whatever_button_drags_it() -> Result<()> {
+        let mut window = Window::new()?;
+        window.studio.rewire(mix::Wire::Bus(0))?;
+        let own = brotools_engine::Pan {
+            left: 0.,
+            right: None,
+            center: 0.,
+        };
+        window.studio.doc.as_mut().unwrap().tracks[0].routing.sends[0].pan = Some(own);
+        window.frame(vec![]);
+        let steps = window.studio.history.done();
+        let pan = |w: &Window| {
+            let send = &w.studio.doc.as_ref().unwrap().tracks[0].routing.sends[0];
+            send.pan.unwrap().left
+        };
+        let cell = pos2(142. + 75. + 30., tracks::Show::default().rulers() + 10.);
+        let button = |from, pressed| egui::Event::PointerButton {
+            pos: from,
+            button: egui::PointerButton::Middle,
+            pressed,
+            modifiers: Default::default(),
+        };
+        for escapes in [true, false] {
+            if !window.menu() {
+                window.hit(cell, egui::PointerButton::Primary);
+            }
+            let from = window.word("C").unwrap() + vec2(3., 6.);
+            window.frame(vec![egui::Event::PointerMoved(from)]);
+            window.frame(vec![button(from, true)]);
+            for n in [10., 20., 30.] {
+                window.frame(vec![egui::Event::PointerMoved(from + vec2(n, 0.))]);
+                window.frame(vec![]);
+            }
+            assert!(pan(&window) > 0.05, "{}", pan(&window));
+            assert_eq!(window.studio.history.done(), steps);
+            if escapes {
+                window.frame(escape());
+                assert_eq!(pan(&window), 0.);
+            }
+            window.frame(vec![button(from, false)]);
+            window.frame(vec![]);
+        }
+        assert_eq!(window.studio.history.done(), steps + 1);
+        Ok(())
+    }
+    #[test]
+    fn a_drag_is_over_though_another_button_stays_down() -> Result<()> {
+        use egui::PointerButton::{Middle, Primary};
+        let mut window = Window::new()?;
+        window.studio.rewire(mix::Wire::Bus(0))?;
+        let own = brotools_engine::Pan {
+            left: 0.,
+            right: None,
+            center: 0.,
+        };
+        window.studio.doc.as_mut().unwrap().tracks[0].routing.sends[0].pan = Some(own);
+        window.frame(vec![]);
+        let steps = window.studio.history.done();
+        let pan = |w: &Window| {
+            let send = &w.studio.doc.as_ref().unwrap().tracks[0].routing.sends[0];
+            send.pan.unwrap().left
+        };
+        let cell = pos2(142. + 75. + 30., tracks::Show::default().rulers() + 10.);
+        window.hit(cell, Primary);
+        let from = window.word("C").unwrap() + vec2(3., 6.);
+        let press = |pos, button, pressed| {
+            vec![egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Default::default(),
+            }]
+        };
+        let to = from + vec2(30., 0.);
+        let mut places = vec![];
+        for step in 1..=2 {
+            window.frame(vec![egui::Event::PointerMoved(from)]);
+            window.frame(press(from, Primary, true));
+            for n in [10., 20., 30.] {
+                window.frame(vec![egui::Event::PointerMoved(from + vec2(n, 0.))]);
+            }
+            if step == 1 {
+                window.frame(press(to, Middle, true));
+            }
+            window.frame(press(to, Primary, false));
+            window.frame(vec![]);
+            assert_eq!(window.studio.history.done(), steps + step);
+            places.push(pan(&window));
+        }
+        assert!(
+            0.05 < places[0] && places[0] + 0.05 < places[1],
+            "{places:?}"
+        );
+        window.studio.run(Action::Undo(false))?;
+        assert_eq!(pan(&window), places[0]);
+        Ok(())
+    }
+    /// A window with a send on the first track, its menu open, and the place on
+    /// its level where this part of the way is.
+    fn send_menu() -> Result<(Window, impl Fn(f32) -> Pos2)> {
+        let mut window = Window::new()?;
+        window.studio.rewire(mix::Wire::Bus(0))?;
+        window.frame(vec![]);
+        let cell = pos2(142. + 75. + 30., tracks::Show::default().rulers() + 10.);
+        window.hit(cell, egui::PointerButton::Primary);
+        let gain = level(&window);
+        let written = format!("{} dB", mix::written(gain));
+        let right = window.word(&written).ok_or("no level")?;
+        let style = window.ctx.style();
+        let wide = style.spacing.slider_width;
+        let left = right.x - style.spacing.item_spacing.x - wide;
+        let y = right.y + 6.;
+        Ok((window, move |part| pos2(left + part * wide, y)))
+    }
+    fn level(window: &Window) -> f32 {
+        let doc = window.studio.doc.as_ref().unwrap();
+        doc.tracks[0].routing.sends[0].gain
+    }
+    fn primary(pos: Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        }
+    }
+    #[test]
+    fn a_drag_may_begin_in_the_frame_in_which_the_last_one_ends() -> Result<()> {
+        for escapes in [true, false] {
+            let (mut window, at) = send_menu()?;
+            let steps = window.studio.history.done();
+            let to = |part| egui::Event::PointerMoved(at(part));
+            window.frame(vec![to(0.3)]);
+            window.frame(vec![primary(at(0.3), true)]);
+            window.frame(vec![to(0.4)]);
+            let first = level(&window);
+            assert_eq!(window.studio.history.done(), steps);
+            window.frame(vec![
+                primary(at(0.4), false),
+                to(0.6),
+                primary(at(0.6), true),
+            ]);
+            // The toolkit moves nothing with the new press yet.
+            assert_eq!(level(&window), first);
+            assert_eq!(window.studio.history.done(), steps + 1);
+            window.frame(vec![to(0.8)]);
+            assert!(level(&window) > first);
+            assert_eq!(window.studio.history.done(), steps + 1);
+            if escapes {
+                window.frame(escape());
+                assert_eq!(level(&window), first);
+            }
+            window.frame(vec![primary(at(0.8), false)]);
+            window.frame(vec![]);
+            let more = usize::from(!escapes);
+            assert_eq!(window.studio.history.done(), steps + 1 + more);
+        }
+        Ok(())
+    }
+    #[test]
+    fn escape_after_a_drag_leaves_the_send() -> Result<()> {
+        let (mut window, at) = send_menu()?;
+        let steps = window.studio.history.done();
+        window.frame(vec![egui::Event::PointerMoved(at(0.3))]);
+        window.frame(vec![primary(at(0.3), true)]);
+        window.frame(vec![egui::Event::PointerMoved(at(0.4))]);
+        let moved = level(&window);
+        let mut both = vec![primary(at(0.4), false)];
+        both.extend(escape());
+        window.frame(both);
+        window.frame(vec![]);
+        assert_eq!(level(&window), moved);
+        assert_eq!(window.studio.history.done(), steps + 1);
+        Ok(())
+    }
+    #[test]
+    fn a_held_send_does_not_set_again_what_undo_took_back() -> Result<()> {
+        for key in [false, true] {
+            let (mut window, at) = send_menu()?;
+            let was = level(&window);
+            let to = |part| egui::Event::PointerMoved(at(part));
+            window.frame(vec![to(0.3)]);
+            window.frame(vec![primary(at(0.3), true)]);
+            window.frame(vec![to(0.4)]);
+            let moved = level(&window);
+            assert_ne!(moved, was);
+            if key {
+                window.frame(vec![egui::Event::Key {
+                    key: egui::Key::Z,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                }]);
+            } else {
+                window.studio.run(Action::Undo(false))?;
+            }
+            for part in [0.4, 0.5, 0.6] {
+                window.frame(vec![to(part)]);
+                assert_eq!(level(&window), was, "{key} {part}");
+            }
+            window.frame(escape());
+            window.frame(vec![primary(at(0.6), false)]);
+            window.frame(vec![]);
+            assert_eq!(level(&window), was);
+            window.studio.run(Action::Undo(true))?;
+            assert_eq!(level(&window), moved);
+        }
+        Ok(())
+    }
+    #[test]
+    fn undo_holds_back_only_what_the_mouse_drags() -> Result<()> {
+        let (mut window, at) = send_menu()?;
+        let to = |part| egui::Event::PointerMoved(at(part));
+        window.frame(vec![to(0.3)]);
+        window.frame(vec![primary(at(0.3), true)]);
+        window.frame(vec![to(0.4)]);
+        window.studio.run(Action::Undo(false))?;
+        // A control surface goes on in the same moment.
+        let mut other = window.studio.doc.as_ref().unwrap().tracks[1].clone();
+        other.mute = true;
+        window.studio.answer(1, tracks::Ask::Mix(Box::new(other)));
+        window.frame(vec![primary(at(0.4), false)]);
+        window.frame(vec![]);
+        assert!(window.studio.doc.as_ref().unwrap().tracks[1].mute);
+        // Without a drag, the mouse goes on at once too.
+        for part in [0.3, 0.5] {
+            window.frame(vec![to(part)]);
+            window.frame(vec![primary(at(part), true)]);
+            window.frame(vec![to(part + 0.1)]);
+            window.frame(vec![primary(at(part + 0.1), false)]);
+            window.frame(vec![]);
+        }
+        let unity = window.word("0 dB").ok_or("no button")? + vec2(4., 4.);
+        window.frame(vec![egui::Event::PointerMoved(unity)]);
+        window.studio.run(Action::Undo(false))?;
+        assert_ne!(level(&window), 1.);
+        window.frame(vec![primary(unity, true), primary(unity, false)]);
+        window.frame(vec![]);
+        assert_eq!(level(&window), 1.);
+        // Nor does it hold back a click that had begun.
+        window.frame(vec![primary(unity, true)]);
+        window.studio.run(Action::Undo(false))?;
+        assert_ne!(level(&window), 1.);
+        window.frame(vec![primary(unity, false)]);
+        window.frame(vec![]);
+        assert_eq!(level(&window), 1.);
+        Ok(())
+    }
+    #[test]
+    fn escape_gives_up_a_send_whose_menu_is_gone() -> Result<()> {
+        let (mut window, at) = send_menu()?;
+        let (steps, was) = (window.studio.history.done(), level(&window));
+        window.frame(vec![egui::Event::PointerMoved(at(0.3))]);
+        window.frame(vec![primary(at(0.3), true)]);
+        window.frame(vec![egui::Event::PointerMoved(at(0.4))]);
+        assert_ne!(level(&window), was);
+        window.studio.view = mix::View::Mix;
+        window.frame(vec![]);
+        window.frame(vec![]);
+        assert_ne!(level(&window), was);
+        assert_eq!(window.studio.history.done(), steps);
+        window.frame(escape());
+        assert_eq!(level(&window), was);
+        window.frame(vec![primary(at(0.4), false)]);
+        window.frame(vec![]);
+        assert_eq!((window.studio.history.done(), level(&window)), (steps, was));
+        Ok(())
+    }
+    #[test]
+    fn the_pan_of_a_send_is_turned_in_its_menu() -> Result<()> {
+        let mut window = Window::new()?;
+        window.studio.rewire(mix::Wire::Bus(0))?;
+        let own = brotools_engine::Pan {
+            left: 0.,
+            right: None,
+            center: 0.,
+        };
+        window.studio.doc.as_mut().unwrap().tracks[0].routing.sends[0].pan = Some(own);
+        window.frame(vec![]);
+        let steps = window.studio.history.done();
+        let pan = |w: &Window| {
+            let send = &w.studio.doc.as_ref().unwrap().tracks[0].routing.sends[0];
+            send.pan.unwrap().left
+        };
+        for escapes in [true, false] {
+            let cell = pos2(142. + 75. + 30., tracks::Show::default().rulers() + 10.);
+            window.hit(cell, egui::PointerButton::Primary);
+            assert!(window.menu());
+            let from = window.word("C").unwrap() + vec2(3., 6.);
+            window.frame(vec![egui::Event::PointerMoved(from)]);
+            window.button(from, true);
+            for n in [10., 20., 30.] {
+                window.frame(vec![egui::Event::PointerMoved(from + vec2(n, 0.))]);
+            }
+            window.frame(vec![]);
+            assert!(pan(&window) > 0.05, "{}", pan(&window));
+            assert_eq!(window.studio.history.done(), steps);
+            if escapes {
+                window.frame(escape());
+                assert_eq!(pan(&window), 0.);
+            }
+            window.button(from + vec2(30., 0.), false);
+            window.frame(vec![]);
+            assert_eq!(pan(&window) == 0., escapes);
+        }
+        assert_eq!(window.studio.history.done(), steps + 1);
+        // Its automation holds the dial, but not while that is off.
+        use brotools_engine::{AutomationMode, PanPoint, Send};
+        let point = |frame, left| PanPoint {
+            frame,
+            left,
+            right: None,
+            step: false,
+        };
+        let points = vec![point(0, 0.), point(40_000, 1.)];
+        let set = |w: &mut Window| -> Result<()> {
+            let mut doc = w.studio.doc.clone().unwrap();
+            let send = &mut doc.tracks[0].routing.sends[0];
+            (send.pan, send.pan_points) = (Some(own), points.clone().into());
+            w.studio
+                .refresh(doc, w.studio.path.clone(), w.studio.pool.clone())
+        };
+        set(&mut window)?;
+        let send = |w: &Window| -> Send {
+            w.studio.doc.as_ref().unwrap().tracks[0].routing.sends[0].clone()
+        };
+        for off in [false, true] {
+            let mode = match off {
+                true => AutomationMode::Off,
+                false => AutomationMode::Read,
+            };
+            window.studio.set_automation(0, mode)?;
+            for escapes in [true, false] {
+                let before = send(&window);
+                window.frame(escape());
+                let cell = pos2(142. + 75. + 30., tracks::Show::default().rulers() + 10.);
+                window.hit(cell, egui::PointerButton::Primary);
+                assert!(window.menu());
+                let from = window.word("C").unwrap() + vec2(3., 6.);
+                window.frame(vec![egui::Event::PointerMoved(from)]);
+                window.button(from, true);
+                for n in [10., 20., 30.] {
+                    window.frame(vec![egui::Event::PointerMoved(from + vec2(n, 0.))]);
+                }
+                window.frame(vec![]);
+                let now = send(&window);
+                let held = now.still.and_then(|s| s.pan).map(|p| p.left);
+                assert_eq!(held.is_some_and(|left| left > 0.05), off);
+                if escapes {
+                    window.frame(escape());
+                    assert_eq!(send(&window), before);
+                }
+                window.button(from + vec2(30., 0.), false);
+                window.frame(vec![]);
+                assert_eq!(send(&window) == before, escapes || !off);
+            }
+        }
+        window.studio.set_automation(0, AutomationMode::Read)?;
+        let now = send(&window);
+        assert!(now.still.is_none() && *now.pan_points == *points);
         Ok(())
     }
     #[test]

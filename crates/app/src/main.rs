@@ -181,6 +181,8 @@ fn devices() -> Result<()> {
 
 #[cfg(test)]
 thread_local! {
+    /// Runs once the callbacks have the player of the next take.
+    static TAKEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     /// Runs right after the next seek.
     static SOUGHT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }

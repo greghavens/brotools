@@ -58,9 +58,8 @@ impl Session {
                 strip.inserts.clear();
                 (strip.routing.output, strip.routing.sends) = (None, vec![]);
             }
-            // An input has no place on the timeline, so nothing can move there.
             for send in &mut strip.routing.sends {
-                (send.gain_points, send.pan_points) = Default::default();
+                *send = send.unmoved();
             }
             strip
         };
@@ -161,6 +160,7 @@ impl Strips {
             let closed = || self.tracks.contains(&i) && !open(i);
             *trims = levels(mixer, seen.as_deref(), i, closed).map(Trim::fixed);
         }
+        self.player.draw_sends(None);
     }
     /// `input` fills in one track from this frame of the block on. A track that
     /// is not open is processed too, but nothing of it gets out of its strip.
@@ -179,6 +179,8 @@ impl Strips {
         buses.fill([0.; 2]);
         self.feed.clear();
         let player = &mut self.player;
+        let glide = (player.rate / 200).max(1);
+        player.draw_sends(Some(glide));
         let (Some(graph), Some(trims)) = (&mut player.graph, &mut player.monitor) else {
             return;
         };
@@ -187,7 +189,7 @@ impl Strips {
             let closed = || self.tracks.contains(&i) && !open(i);
             let levels = levels(&player.mixer, player.seen.as_deref(), i, closed);
             for (t, level) in trim.iter_mut().zip(levels) {
-                t.retarget(level, (player.rate / 200).max(1));
+                t.retarget(level, glide);
             }
         }
         let tiles = out.chunks_mut(TILE).zip(buses.chunks_mut(TILE));
@@ -215,6 +217,7 @@ impl Strips {
             for trim in trims.iter_mut().flatten() {
                 trim.advance(count);
             }
+            graph.advance(count);
         }
     }
 }

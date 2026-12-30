@@ -1535,8 +1535,18 @@ fn strips_and_sends_place_each_side_on_their_own() -> Result<()> {
     let mut out = vec![[0.; 2]; 600];
     p.render(&mut out[..100]);
     let mut moved = doc.tracks[0].clone();
-    moved.routing.sends.clear();
     moved.pan = pan(1., None);
+    // Other sends than it was prepared with belong to another graph.
+    for change in [
+        |t: &mut Track| t.routing.sends.clear(),
+        |t: &mut Track| t.routing.sends.push(t.routing.sends[0].clone()),
+        |t: &mut Track| t.routing.sends[0].pan = t.pan,
+        |t: &mut Track| t.routing.sends[0].pre_fader ^= true,
+    ] {
+        let mut other = moved.clone();
+        change(&mut other);
+        assert!(!mixer.set(0, &other));
+    }
     mixer.set(0, &moved);
     p.render(&mut out[100..]);
     near(out[99], [0.75, 0.25]);
@@ -2694,5 +2704,82 @@ fn a_take_without_its_padding_is_a_failure_that_can_be_mended() -> Result<()> {
     let wav = dir.path().join("take.wav");
     fs::write(&wav, disk.borrow().get_ref())?;
     assert_eq!(brotools_engine::inspect_wav(&wav)?.1, 5);
+    Ok(())
+}
+
+#[test]
+fn sends_move_while_the_session_plays() -> Result<()> {
+    use brotools_engine::{Pan, Send, Track};
+    let dir = tempfile::tempdir()?;
+    let (path, mut doc) = steady(dir.path())?;
+    let place = |left| {
+        Some(Pan {
+            left,
+            right: None,
+            center: -3.,
+        })
+    };
+    for pre_fader in [false, true] {
+        for pan in [None, place(-1.)] {
+            for (blocks, looped) in [
+                (64, None),
+                (600, None),
+                (600, Some(0..7)),
+                (64, Some(3..90)),
+            ] {
+                doc.tracks.truncate(1);
+                doc.tracks.push(Track::auxiliary("Bus".into()));
+                doc.tracks.push(Track::auxiliary("None".into()));
+                doc.tracks[2].mute = true;
+                let own = &mut doc.tracks[0];
+                own.gain = 0.9;
+                own.routing.output = Some("None".into());
+                own.routing.sends = vec![Send {
+                    bus: "Bus".into(),
+                    gain: 0.2,
+                    pre_fader,
+                    pan,
+                    ..Default::default()
+                }];
+                let mut player = doc.prepare(&path)?;
+                player.enable_monitoring();
+                player.set_loop(looped.clone())?;
+                let mixer = player.mixer();
+                player.play();
+                let mut out = vec![[0.; 2]; 1_800];
+                let (before, after) = out.split_at_mut(600);
+                before.chunks_mut(blocks).for_each(|b| {
+                    player.render(b);
+                });
+                let mut moved = doc.tracks[0].clone();
+                moved.routing.sends[0].gain = 0.8;
+                moved.routing.sends[0].pan = pan.and(place(1.));
+                assert!(mixer.set(0, &moved));
+                after.chunks_mut(blocks).for_each(|b| {
+                    player.render(b);
+                });
+                // It ends where a session made that way begins.
+                doc.tracks[0] = moved;
+                let mut fresh = doc.prepare(&path)?;
+                fresh.enable_monitoring();
+                fresh.play();
+                let mut want = [[0.; 2]; 8];
+                fresh.render(&mut want);
+                let what = format!("{pre_fader} {pan:?} {blocks} {looped:?}");
+                assert!((out[1_799][0] - want[7][0]).abs() < 1e-5, "{what}");
+                assert!((out[1_799][1] - want[7][1]).abs() < 1e-5, "{what}");
+                assert!(want[7][1] > 0.1);
+                // On its way there it takes no jump.
+                let jumps = out.windows(2).skip(20).map(|w| (w[1][1] - w[0][1]).abs());
+                let most = jumps.fold(0., f32::max);
+                assert!(most < 0.02, "{what} {most}");
+                let half = out[600 + 120][1];
+                assert!(
+                    half > out[500][1] + 0.05 && half < want[7][1] - 0.05,
+                    "{what}"
+                );
+            }
+        }
+    }
     Ok(())
 }

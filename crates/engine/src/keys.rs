@@ -90,11 +90,17 @@ impl Session {
         let kept = doc.upstream(sources);
         let names = kept.iter().map(|&i| doc.tracks[i].name.clone());
         let names = names.collect::<BTreeSet<_>>();
+        let mut numbers = 0..;
+        let mut sends = vec![];
         for (i, t) in doc.tracks.iter_mut().enumerate() {
             if !kept.contains(&i) {
                 t.inserts.clear();
             }
-            t.routing.sends.retain(|s| names.contains(&s.bus));
+            t.routing.sends.retain(|s| {
+                let kept = names.contains(&s.bus);
+                sends.extend(numbers.next().filter(|_| kept));
+                kept
+            });
             t.routing.output.take_if(|name| !names.contains(name));
             // Mutes come from the mixer. A muted lane that is listened to has
             // its plug-ins.
@@ -109,6 +115,7 @@ impl Session {
         own.mixer = player.mixer.clone();
         let graph = own.graph.as_mut().ok_or("missing routing graph")?;
         graph.direct_capture = false;
+        graph.name_sends(&sends);
         let whole = player.latency();
         let late = |&i: &usize| (i, Pad::new(whole.saturating_sub(graph.late[i])));
         let pads = sources.iter().map(late).collect();

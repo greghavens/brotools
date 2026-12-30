@@ -488,6 +488,81 @@ fn a_fader_changes_over_from_one_curve_to_another_without_a_jump() -> Result<()>
     Ok(())
 }
 #[test]
+fn sends_wait_for_the_faders_they_were_set_with() -> Result<()> {
+    let (_dir, path, mut doc) = steady(1);
+    doc.tracks.push(Track::auxiliary("Bus".into()));
+    doc.tracks.push(Track::auxiliary("None".into()));
+    doc.tracks[2].gain = 0.;
+    doc.tracks[0].routing.output = Some("None".into());
+    doc.tracks[0].routing.sends = vec![Send {
+        bus: "Bus".into(),
+        gain: 1.,
+        ..Default::default()
+    }];
+    let mut player = doc.prepare(&path)?;
+    player.lead();
+    player.play();
+    let mut out = [[0.; 2]; 600];
+    player.render(&mut out);
+    let full = out[599][0];
+    assert!(full > 0.);
+    doc.tracks[0].routing.sends[0].gain = 0.5;
+    assert!(player.mixer().set(0, &doc.tracks[0]));
+    // Neither set nor read is enough.
+    player.render(&mut out);
+    assert_eq!(out[599][0], full);
+    player.look();
+    player.render(&mut out);
+    assert_eq!(out[599][0], full);
+    player.accept();
+    player.render(&mut out);
+    assert!((out[599][0] - full / 2.).abs() < 1e-6);
+    Ok(())
+}
+#[test]
+fn a_held_level_above_the_control_gives_way_to_a_new_one() -> Result<()> {
+    let (_dir, path, mut doc) = steady(1);
+    doc.tracks.push(Track::auxiliary("Bus".into()));
+    doc.tracks[0].gain = 0.;
+    doc.tracks[0].routing.sends = vec![Send {
+        bus: "Bus".into(),
+        gain: 1.,
+        pre_fader: true,
+        ..Default::default()
+    }];
+    let play = |player: &mut crate::Player| {
+        let mut out = [[0.; 2]; 600];
+        player.render(&mut out);
+        out[599][0]
+    };
+    let mut player = doc.prepare(&path)?;
+    player.enable_monitoring();
+    player.play();
+    let unity = play(&mut player);
+    let send = &mut doc.tracks[0].routing.sends[0];
+    send.gain = 3.;
+    send.gain_points = vec![GainPoint {
+        frame: 0,
+        gain: 2.,
+        step: false,
+    }]
+    .into();
+    doc.tracks[0].set_mode(AutomationMode::Off, 0);
+    let heard = doc.heard()?.into_owned();
+    let mut player = heard.prepare(&path)?;
+    player.enable_monitoring();
+    player.play();
+    assert!((play(&mut player) - 6. * unity).abs() < 1e-5);
+    let still = doc.tracks[0].routing.sends[0].still.as_mut().unwrap();
+    still.gain = 1.;
+    assert!(player.mixer().set(0, &doc.heard()?.tracks[0]));
+    assert!((play(&mut player) - unity).abs() < 1e-6);
+    // An input sounds the same.
+    let live = heard.stripped(&[0].into()).0;
+    assert!((live.tracks[0].routing.sends[0].level() - 6.).abs() < 1e-6);
+    Ok(())
+}
+#[test]
 fn no_strip_waits_for_the_fade_of_another() -> Result<()> {
     let (_dir, path, mut doc) = steady(3);
     // The first one looks ahead, the others do not.

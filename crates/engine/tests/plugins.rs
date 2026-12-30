@@ -1370,6 +1370,90 @@ fn a_bus_takes_live_and_recorded_audio_together() -> Result<()> {
     Ok(())
 }
 #[test]
+fn the_sends_of_an_input_follow_the_hand() -> Result<()> {
+    use brotools_engine::{MediaPool, Send};
+    let dir = tempfile::tempdir()?;
+    let (project, mut doc) = session(dir.path(), vec![("Voice", vec![0f32; 48000])])?;
+    doc.tracks[0].gain = 0.;
+    doc.tracks[0].routing.sends = vec![Send {
+        bus: "Verb".into(),
+        gain: 1.,
+        pre_fader: true,
+        pan: Some(brotools_engine::Pan {
+            left: -1.,
+            right: None,
+            center: 0.,
+        }),
+        ..Default::default()
+    }];
+    let bus = brotools_engine::Track::auxiliary("Verb".into());
+    doc.tracks.push(bus);
+    let heard = [0].into_iter().collect();
+    for led in [false, true] {
+        let mut pool = MediaPool::default();
+        let bare = doc.stripped(&heard).0;
+        let mut strips = bare.live_strips(&project, &mut pool, &heard, 500)?;
+        let mut rest = doc.clone();
+        rest.tracks[0].routing.sends.clear();
+        let mut player = rest.metered(&project, &mut pool)?;
+        player.enable_monitoring();
+        player.play();
+        // What the buses play by themselves, and what a player has of them.
+        let mut block = |strips: &mut brotools_engine::Strips| {
+            let (mut own, mut buses, mut out) = ([[0.; 2]; 500], [[0.; 2]; 500], [[0.; 2]; 500]);
+            let input = |_, _, x: &mut [Frame]| x.fill([0.5; 2]);
+            strips.render(&mut own, &mut buses, None, |_| true, input);
+            player.render_with(&mut out, &[&strips.feed]);
+            (buses, out)
+        };
+        let mixer = strips.mixer();
+        let mut track = bare.tracks[0].clone();
+        let mut turn = |gain, left| {
+            let send = &mut track.routing.sends[0];
+            send.gain = gain;
+            send.pan.as_mut().unwrap().left = left;
+            assert!(mixer.set(0, &track));
+        };
+        // Set before it starts, it is there from the first frame on.
+        turn(0.5, -1.);
+        if led {
+            strips.lead(|_| true);
+        }
+        strips.start(|_| true);
+        let (first, _) = block(&mut strips);
+        let full = first[499][0];
+        assert!(full > 0.1 && first[0][0] == full, "{led} {:?}", first[0]);
+        turn(0.25, -1.);
+        if led {
+            // Nothing is heard before it is accepted.
+            assert_eq!(block(&mut strips).0[499][0], full);
+            strips.look(|_| true);
+            strips.accept();
+        }
+        let (bus, out) = block(&mut strips);
+        assert!(bus[1][0] > full * 0.9, "no jump");
+        assert!(bus[120][0] < full * 0.9 && bus[120][0] > full * 0.6);
+        assert!((bus[499][0] - full / 2.).abs() < 1e-6);
+        assert!((out[499][0] - full / 2.).abs() < 1e-6, "{:?}", out[499]);
+        turn(0., 1.);
+        if led {
+            strips.look(|_| true);
+            strips.accept();
+        }
+        block(&mut strips);
+        let (bus, out) = block(&mut strips);
+        assert!(bus.iter().chain(&out).all(|x| *x == [0.; 2]));
+        turn(0.25, 1.);
+        if led {
+            strips.look(|_| true);
+            strips.accept();
+        }
+        let (bus, _) = block(&mut strips);
+        assert!((bus[499][1] - full / 2.).abs() < 1e-6 && bus[499][0].abs() < 1e-6);
+    }
+    Ok(())
+}
+#[test]
 fn a_closed_live_strip_lets_nothing_out() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let quiet = vec![0f32; 48000];
@@ -1460,11 +1544,15 @@ fn playback_drives_the_keys_of_a_live_track() -> Result<()> {
 }
 #[test]
 fn a_live_key_follows_whatever_playback_does() -> Result<()> {
-    follows(true)?;
-    follows(false)
+    for sends in [false, true] {
+        follows(true, sends)?;
+        follows(false, sends)?;
+    }
+    Ok(())
 }
-/// With plug-ins on the key track itself, or none.
-fn follows(processed: bool) -> Result<()> {
+/// With plug-ins on the key track itself, or none. The key is that track or a
+/// bus that it sends to.
+fn follows(processed: bool, sends: bool) -> Result<()> {
     use brotools_engine::MediaPool;
     let dir = tempfile::tempdir()?;
     let quiet = || vec![0f32; 48000];
@@ -1474,6 +1562,22 @@ fn follows(processed: bool) -> Result<()> {
     let mut comp = with("comp", &[("key_listen", 1.)]);
     comp.key = Some("Band".into());
     doc.tracks[0].inserts = vec![comp];
+    if sends {
+        doc.tracks[0].inserts[0].key = Some("Key".into());
+        doc.tracks[1].routing.output = Some("Dry".into());
+        doc.tracks[1].routing.sends = [("Dry", 0.9), ("Key", 0.7)]
+            .map(|(bus, gain)| brotools_engine::Send {
+                bus: bus.into(),
+                gain,
+                ..Default::default()
+            })
+            .into();
+        for (name, gain) in [("Dry", 0.), ("Key", 1.)] {
+            let mut bus = brotools_engine::Track::auxiliary(name.into());
+            bus.gain = gain;
+            doc.tracks.push(bus);
+        }
+    }
     // One plug-in that delays, and one to turn while it plays.
     let delay = with("limiter", &[]);
     if processed {
@@ -1488,7 +1592,7 @@ fn follows(processed: bool) -> Result<()> {
     strips.start(|_| true);
     let mut player = doc.metered(&project, &mut pool)?;
     let sources = doc.key_sources(&heard);
-    assert!(sources.iter().eq(&[1]));
+    assert!(sources.iter().eq(&[if sends { 4 } else { 1 }]));
     doc.add_keys(&mut player, &project, &mut pool, &sources, 1024)?;
     player.set_loop(Some(2000..2777))?;
     player.enable_monitoring();
@@ -1512,6 +1616,12 @@ fn follows(processed: bool) -> Result<()> {
             // Mutes, and comes back.
             130 | 140 => {
                 doc.tracks[1].mute ^= true;
+                assert!(mixer.set(1, &doc.tracks[1]));
+            }
+            20 | 160 | 170 if sends => {
+                let own = &mut doc.tracks[1].routing.sends;
+                own[0].gain -= 0.2;
+                own[1].gain += 0.1;
                 assert!(mixer.set(1, &doc.tracks[1]));
             }
             150 if processed => {

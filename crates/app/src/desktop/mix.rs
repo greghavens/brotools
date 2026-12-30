@@ -1,8 +1,9 @@
 //! The mixer. Strips show the same tracks as the timeline, from the inserts at
 //! the top to the fader and its meter at the bottom.
 use super::*;
-use brotools_engine::{Kind, Send as BusSend, Track, plugins::MAX_INSERTS};
+use brotools_engine::{Control as Knob, Kind, Send as BusSend, Track, plugins::MAX_INSERTS};
 use skin::*;
+use std::collections::BTreeSet;
 use tracks::Ask;
 
 const STRIP: f32 = 79.;
@@ -202,6 +203,71 @@ impl Wire {
     }
 }
 
+/// A send whose controls the mouse moves.
+pub(super) struct Turning {
+    track: usize,
+    slot: usize,
+    /// The controls that moved, on every track of the group by then, each with
+    /// the session just before its first move.
+    moved: Vec<(Session, BTreeSet<(usize, Knob)>)>,
+}
+impl Turning {
+    fn new(track: usize, slot: usize) -> Self {
+        let moved = vec![];
+        Self { track, slot, moved }
+    }
+    /// These controls move next, from where this session has them.
+    fn note(&mut self, before: &Session, turned: &BTreeSet<Knob>) {
+        let mut fresh = BTreeSet::new();
+        for &control in turned {
+            let all = before.followers(self.track, control.attribute());
+            fresh.extend(all.into_iter().map(|i| (i, control)));
+        }
+        for (old, known) in &self.moved {
+            let places = solo::Solo::places(old, before);
+            for &(i, control) in known {
+                if let Some(place) = places.get(i).copied().flatten() {
+                    fresh.remove(&(place, control));
+                }
+            }
+        }
+        if !fresh.is_empty() {
+            self.moved.push((before.clone(), fresh));
+        }
+    }
+    fn undo(&self, doc: &mut Session) {
+        for (before, moved) in &self.moved {
+            let places = solo::Solo::places(before, doc);
+            for &(i, control) in moved {
+                let place = places.get(i).copied().flatten();
+                if let Some(track) = place.and_then(|n| doc.tracks.get_mut(n)) {
+                    self.undo_one(control, &before.tracks[i], track);
+                }
+            }
+        }
+    }
+    fn undo_one(&self, control: Knob, old: &Track, track: &mut Track) {
+        let send = track.routing.sends.get_mut(self.slot);
+        let Some((send, was)) = send.zip(old.routing.sends.get(self.slot)) else {
+            return;
+        };
+        if send.bus != was.bus || !groups::put_back(control, was, send) {
+            return;
+        }
+        // All other offsets stay, and in their order, as this is no change then.
+        let mut now = std::mem::take(&mut track.props.over);
+        now.retain(|o| o.0 != control);
+        for own in &old.props.over {
+            if own.0 == control {
+                track.props.over.push(*own);
+            } else if let Some(at) = now.iter().position(|o| o.0 == own.0) {
+                track.props.over.push(now.remove(at));
+            }
+        }
+        track.props.over.append(&mut now);
+    }
+}
+
 impl Studio {
     pub(super) fn mix_window(&mut self, ui: &mut egui::Ui) {
         let Some(doc) = &self.doc else {
@@ -293,17 +359,53 @@ impl Studio {
             (meter.clipped, meter.peak) = (false, 0.);
         }
         if let Some((i, ask)) = asked {
-            self.answer(i, ask);
+            self.answer_mouse(i, ask);
         }
-        if !ui.input(|i| i.pointer.primary_down()) && !self.holding() {
+        if tools::let_go(ui.ctx()) && !self.holding() {
             self.rest_mix();
         }
         self.release_faders(ui.ctx());
     }
     /// The window holds on to faders while a button is down.
     pub(super) fn release_faders(&mut self, ctx: &egui::Context) {
-        if !ctx.input(|i| i.pointer.primary_down()) {
+        // A button that is only pressed is no drag, and its click still counts.
+        self.held = ctx.dragged_id().is_some();
+        if std::mem::take(&mut self.overtaken) {
+            ctx.stop_dragging();
+        }
+        // A hand on a control surface does not keep what the mouse has let go.
+        if tools::let_go(ctx) {
+            self.turning = None;
             self.let_go(|hand, _| hand == riding::Hand::Window);
+        }
+    }
+    /// What a drag moved so far is gone. The control under the mouse does not
+    /// set it again, and Escape does not bring back what was before it.
+    pub(super) fn overtake(&mut self) {
+        self.turning = None;
+        self.overtaken = self.held;
+    }
+    /// Escape gives up a send that is dragged, before any control hears of it.
+    /// The one under the mouse may not be drawn any more.
+    pub(super) fn heed_escape(&mut self, ctx: &egui::Context) {
+        for event in tools::drag_events(ctx) {
+            match event {
+                egui::Event::Key {
+                    key: egui::Key::Escape,
+                    pressed: true,
+                    ..
+                } => self.give_up_send(),
+                // The drag was over before that.
+                egui::Event::PointerButton { pressed: false, .. } => return,
+                _ => {}
+            }
+        }
+    }
+    /// Carries out what a control under the mouse asked for, unless its drag was
+    /// overtaken.
+    pub(super) fn answer_mouse(&mut self, i: usize, ask: Ask) {
+        if !self.overtaken || !matches!(ask, Ask::Mix(_) | Ask::Send(..)) {
+            self.answer(i, ask);
         }
     }
     /// Carries out what a track's controls asked for, in either window.
@@ -339,6 +441,11 @@ impl Studio {
                     self.update_inserts();
                 }
                 self.mix();
+            }
+            Ask::Send(n, send) => {
+                if let Err(e) = self.turn_send(i, n, send) {
+                    self.status = format!("Error · {e}");
+                }
             }
             Ask::Solo(how) => {
                 self.solo.press(doc, i, how);
@@ -377,6 +484,45 @@ impl Studio {
                 self.gain_editor = Some(automation::GainEditor::new(i, points));
             }
         }
+    }
+    /// Moves the controls of a send and its group, which is heard at once.
+    pub(super) fn turn_send(&mut self, i: usize, n: usize, send: BusSend) -> Result<()> {
+        let before = self.doc.as_ref().ok_or("open a session")?;
+        let own = before.tracks[i].routing.sends.get(n);
+        let own = own.ok_or("this send is gone")?;
+        let wired = |s: &BusSend| (s.bus.clone(), s.pre_fader, s.pan.is_some());
+        if wired(own) != wired(&send) {
+            return self.rewire(Wire::Change(i, n, send));
+        }
+        let turned = groups::turned(own, &send, u8::try_from(n)?);
+        let mut next = before.clone();
+        groups::set_send(&mut next, i, n, send)?;
+        before.check_frozen(&next)?;
+        if next != *before {
+            let before = self.doc.replace(next);
+            if let Some(before) = &before {
+                let same = self.turning.take().filter(|t| (t.track, t.slot) == (i, n));
+                let mut turning = same.unwrap_or_else(|| Turning::new(i, n));
+                turning.note(before, &turned);
+                self.turning = Some(turning);
+            }
+            self.mix_before = self.mix_before.take().or(before);
+            self.recovery.changed();
+            self.mix();
+        }
+        Ok(())
+    }
+    /// The controls that the mouse has moved on this send and its group go back
+    /// to before that. Whatever else was done meanwhile stays.
+    pub(super) fn give_up_send(&mut self) {
+        let (Some(doc), Some(turning)) = (&mut self.doc, self.turning.take()) else {
+            return;
+        };
+        // An edit may have come between and made a step of the move so far.
+        self.mix_before.get_or_insert_with(|| doc.clone());
+        turning.undo(doc);
+        self.recovery.changed();
+        self.mix();
     }
     /// Prepares the session with another wiring, as one undo step.
     pub(super) fn rewire(&mut self, wire: Wire) -> Result<()> {
@@ -1034,6 +1180,41 @@ pub(super) mod tests {
         let before = gain(&window);
         window.drag(pos2(13., slot + 100.), pos2(13., slot + 30.));
         assert_eq!(gain(&window), before);
+        Ok(())
+    }
+    #[test]
+    fn a_held_fader_does_not_set_again_what_undo_took_back() -> Result<()> {
+        let mut window = Window::new()?;
+        let show = &mut window.studio.mixer_show;
+        (show.narrow, show.inserts, show.sends, show.io) = (true, false, false, false);
+        window.frame(vec![]);
+        let from = pos2(13., COLOR + 215. + 17. + (1. - throw(1.)) * 212.);
+        let gain = |w: &Window| w.studio.doc.as_ref().unwrap().tracks[0].gain;
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let to = |down| egui::Event::PointerMoved(from + vec2(0., down));
+        window.frame(vec![to(0.)]);
+        window.frame(vec![button(from, true)]);
+        window.frame(vec![to(30.)]);
+        window.frame(vec![to(60.)]);
+        let moved = gain(&window);
+        assert!(moved < 0.8, "{moved}");
+        window.studio.run(Action::Undo(false))?;
+        for down in [60., 70., 80.] {
+            window.frame(vec![to(down)]);
+            assert_eq!(gain(&window), 1.);
+        }
+        window.frame(vec![button(from + vec2(0., 80.), false)]);
+        window.frame(vec![]);
+        window.studio.run(Action::Undo(true))?;
+        assert_eq!(gain(&window), moved);
+        // The next drag moves it as ever.
+        window.drag(from + vec2(0., 60.), from + vec2(0., 90.));
+        assert!(gain(&window) < moved);
         Ok(())
     }
     #[test]
