@@ -522,6 +522,14 @@ impl Studio {
                 self.status = format!("{} {how}", name.unwrap_or_default());
                 return;
             }
+            Event::Button { button, down: true } if !free => {
+                match button {
+                    Button::Record => _ = self.refuse_take(&Action::Record),
+                    Button::Play => _ = self.refuse_take(&Action::Play),
+                    _ => {}
+                }
+                return;
+            }
             _ if !free => return,
             _ => {}
         }

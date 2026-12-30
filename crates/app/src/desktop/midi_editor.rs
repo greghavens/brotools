@@ -470,6 +470,9 @@ impl Studio {
                 space |= self.window_key(action, free);
             }
         }
+        if space {
+            self.refuse_take(&Action::Play);
+        }
         space
     }
     fn midi_window(

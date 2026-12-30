@@ -108,6 +108,9 @@ impl Studio {
     /// A recording is wanted. Anything that hears a take begin has to start
     /// listening here, or it misses what is let go of before that.
     pub(super) fn begin_wait(&mut self, at_once: bool) -> Result<()> {
+        if self.dialog_open() {
+            return Err(live::DIALOG.into());
+        }
         let doc = self.doc.clone().ok_or("open a session")?;
         // Better told now than after the first note.
         self.armed(&doc)?;
@@ -151,7 +154,7 @@ impl Studio {
     }
     /// Comes first in a frame, as what has done its work closes right after.
     pub(super) fn mark_blocked(&mut self) {
-        self.tape.wait.blocked = self.blocked();
+        self.tape.wait.blocked = self.dialog_open();
     }
     /// Whether the app was not free to record at any time since this was last
     /// asked, and then whether something may still be open. The one place that
@@ -161,12 +164,8 @@ impl Studio {
         let began = std::mem::take(&mut self.tape.wait.blocked);
         // Each of them forgets what it tells.
         let [modal, system] = [window::modal_shown(ctx), picker::shown()];
-        let open = modal || self.blocked();
+        let open = modal || self.dialog_open();
         (began || system || open).then_some(open)
-    }
-    /// What the session itself knows to be open, also if it is not drawn yet.
-    pub(super) fn blocked(&self) -> bool {
-        self.asked() || self.editors.spot.is_some() || self.rack.asks() || self.setup.asks()
     }
     /// What was played since the last frame, for the wait and for the rest.
     /// What was played in a wait that is over is for neither.

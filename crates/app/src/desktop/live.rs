@@ -10,6 +10,7 @@ use std::{
 };
 
 pub(super) const BUSY: &str = "stop recording first";
+pub(super) const DIALOG: &str = "close the dialog that is open first";
 /// The picture of a running take holds this many columns a second.
 const COLUMNS: u32 = 20;
 const FULL: &str = "a pass holds 200 punches. Stop to go on";
@@ -672,6 +673,8 @@ impl Studio {
     pub(super) fn press_record(&mut self) -> Result<()> {
         if self.tape.live.is_some() {
             return self.press_live();
+        } else if !self.tape.ready && self.dialog_open() {
+            return Err(DIALOG.into());
         } else if self.doc.is_none() {
             return self.begin_take(None);
         } else if !self.tape.ready && self.playback.is_some() && !self.paused {
@@ -726,6 +729,25 @@ impl Studio {
             _ => false,
         }
     }
+    /// Whether this begins a take when nothing runs, or changes how one would.
+    fn records(&self, a: &Action) -> bool {
+        let idle = self.playback.is_none() || self.paused;
+        match a {
+            Action::Record | Action::Wait => true,
+            Action::Play => idle && (self.tape.ready || self.punches()),
+            _ => false,
+        }
+    }
+    /// Tells why nothing was recorded while a dialog holds the session, where
+    /// buttons and keys are otherwise ignored. Returns whether it is refused.
+    pub(super) fn refuse_take(&mut self, a: &Action) -> bool {
+        let runs = self.recording.is_some() || self.tape.live.is_some();
+        let refused = !runs && self.dialog_open() && self.records(a);
+        if refused {
+            self.status = format!("Error · {DIALOG}");
+        }
+        refused
+    }
     /// Plays from the cursor and records in the background, for punches.
     pub(super) fn begin_punches(&mut self) -> Result<()> {
         self.begin(self.tape.ready)
@@ -756,8 +778,9 @@ impl Studio {
         if self.recording.is_some() || self.tape.live.is_some() {
             return Err("a recording is already running".into());
         }
-        if self.drafting() {
-            return Err("close the open editor before recording".into());
+        // Every way to a take comes through here.
+        if self.dialog_open() {
+            return Err(DIALOG.into());
         }
         self.commit_pending_mix();
         let doc = self.doc.clone().ok_or("open a session")?;
@@ -994,6 +1017,9 @@ impl Studio {
         let Some(live) = &mut self.tape.live else {
             if self.waiting() && ctx.input_mut(cancel_key) {
                 self.give_up_wait();
+            }
+            if self.dialog_open() && ctx.input_mut(record_key) {
+                self.refuse_take(&Action::Record);
             }
             return;
         };
