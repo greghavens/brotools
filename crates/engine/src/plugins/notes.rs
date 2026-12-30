@@ -1,5 +1,5 @@
 //! Effects on notes, applied while a session is prepared for playback.
-use super::{Insert, Role, spec};
+use super::{Insert, Role, Spec, spec};
 use crate::{Result, midi::Note};
 
 /// Notes as the instrument of a track receives them. `scales` holds the scale
@@ -25,11 +25,8 @@ pub fn perform(
         let list = std::mem::take(&mut notes);
         let before = list.len();
         for (n, note) in list.into_iter().enumerate() {
-            match spec.id {
-                "notestack" => notes.extend(stack(&v, &note, |voice| chance(n, voice))),
-                "pitchcontrol" => notes.extend(pitch(&v, note, scales)),
-                _ => notes.push(velocity(&v, note, chance(n, 0))),
-            }
+            let odds = |voice| chance(n, voice);
+            apply(spec, &v, note, odds, scales, |n| notes.push(n));
             if notes.len() > before + *room {
                 return Err("note effects make too many notes".into());
             }
@@ -42,6 +39,70 @@ pub fn perform(
         return Err("note effects sound too many notes at once".into());
     }
     Ok(notes)
+}
+/// What one effect makes of a note.
+fn apply(
+    spec: &Spec,
+    v: &[f32],
+    note: Note,
+    chance: impl Fn(usize) -> f32,
+    scales: &[(u64, u16)],
+    to: impl FnMut(Note),
+) {
+    match spec.id {
+        "notestack" => stack(v, &note, chance).for_each(to),
+        "pitchcontrol" => pitch(v, note, scales).into_iter().for_each(to),
+        _ => Some(velocity(v, note, chance(0))).into_iter().for_each(to),
+    }
+}
+/// The same effects for notes that come one by one. Allocates only in `new`.
+pub struct Touch {
+    /// The place of each effect, and its settings.
+    steps: Vec<(usize, &'static Spec, Vec<f32>)>,
+    notes: Vec<Note>,
+    next: Vec<Note>,
+    count: usize,
+}
+impl Touch {
+    pub fn new(inserts: &[Insert]) -> Self {
+        let ahead = inserts.iter().take_while(|i| !i.plays()).enumerate();
+        let steps = ahead.filter(|(_, i)| !i.bypass).filter_map(|(place, i)| {
+            let spec = spec(&i.plugin).filter(|s| s.role == Role::Notes)?;
+            Some((place, spec, i.values(spec)))
+        });
+        Self {
+            steps: steps.collect(),
+            notes: Vec::with_capacity(TOGETHER),
+            next: Vec::with_capacity(TOGETHER),
+            count: 0,
+        }
+    }
+    #[cfg(test)]
+    pub fn size(&self) -> [usize; 2] {
+        let mut both = [self.notes.capacity(), self.next.capacity()];
+        both.sort_unstable();
+        both
+    }
+    /// What the instrument gets for a note. More than can sound are left out.
+    pub fn strike(&mut self, note: Note, scales: &[(u64, u16)]) -> &[Note] {
+        let n = self.count;
+        self.count = n.wrapping_add(1);
+        self.notes.clear();
+        self.notes.push(note);
+        for (place, spec, v) in &self.steps {
+            self.next.clear();
+            for note in self.notes.drain(..) {
+                let odds = |voice| chance(*place, n, voice);
+                apply(spec, v, note, odds, scales, |n| {
+                    if self.next.len() < TOGETHER {
+                        self.next.push(n);
+                    }
+                });
+            }
+            std::mem::swap(&mut self.notes, &mut self.next);
+        }
+        &self.notes
+    }
 }
 /// Most notes of one track that may sound together once effects or instruments
 /// work on them.
