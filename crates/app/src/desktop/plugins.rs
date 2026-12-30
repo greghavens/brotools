@@ -181,6 +181,18 @@ impl Rack {
     }
 }
 impl Racks {
+    #[cfg(test)]
+    pub fn pretend(&mut self) {
+        self.show(0, 0);
+        self.open[0].question = Some(Question::Name {
+            typed: String::new(),
+            error: String::new(),
+        });
+    }
+    /// Whether one of the windows asks for a name or an answer.
+    pub fn asks(&self) -> bool {
+        self.open.iter().any(|r| r.question.is_some())
+    }
     fn show(&mut self, track: usize, slot: usize) {
         let old = self.open.iter().position(|r| Some(r.id) == self.target);
         let id = match old {
