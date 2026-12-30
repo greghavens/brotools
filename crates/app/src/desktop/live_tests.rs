@@ -6,6 +6,8 @@ use multitrack::tests::{Rig, backing, signal, time};
 use stage::Stage;
 use std::{cell::RefCell, ops::Range, rc::Rc};
 
+#[path = "hosted_tests.rs"]
+mod hosted_tests;
 #[path = "keylive_tests.rs"]
 mod keys;
 
