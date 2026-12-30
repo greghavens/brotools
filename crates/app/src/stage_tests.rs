@@ -1117,6 +1117,53 @@ fn curves_wait_until_the_last_ones_have_faded() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_jump_takes_along_what_waits_for_a_fade() -> Result<()> {
+    let mut desk = Desk::new(4, 0, 64, &[listen(Inputs::Mono(3), 1.)])?;
+    desk.constant = Some(0.);
+    let (_, player) = backing(desk.dir.path(), 48000, 40000)?;
+    let playing = desk.out.play(player, None)?;
+    desk.steps(20);
+    let flat = |gain| {
+        let point = brotools_engine::GainPoint {
+            frame: 0,
+            gain,
+            step: false,
+        };
+        brotools_engine::Curves::new(vec![vec![point].into()])
+    };
+    // The second one comes while the first still fades in, but the jump leaves
+    // nothing of that. The last one waits for the third.
+    let jump = Some(30_000);
+    for (gain, mark, jump) in [
+        (0.2, 1, None),
+        (0.8, 2, jump),
+        (0.4, 3, None),
+        (0.6, 4, None),
+    ] {
+        let at = playing.ctrl.cursor();
+        {
+            let _together = desk.out.change();
+            desk.out.turn(&playing, flat(gain))?;
+            playing.mixer.mark(0, mark);
+            if let Some(to) = jump {
+                playing.ctrl.seek(to);
+            }
+        }
+        desk.step();
+        let first = [mark, jump.unwrap_or(at), 0];
+        assert_eq!(playing.mixer.taken(0) == first, mark < 4, "{mark}");
+    }
+    desk.steps(8);
+    let [mark, at, _] = playing.mixer.taken(0);
+    assert_eq!(mark, 4);
+    assert!(at > 30_128, "{at}");
+    // What is heard already is told of again wherever playback goes.
+    playing.ctrl.seek(10_000);
+    desk.step();
+    assert_eq!(playing.mixer.taken(0), [4, 10_000, 0]);
+    Ok(())
+}
+#[test]
 fn a_change_reaches_a_count_off_with_one_block() -> Result<()> {
     let mut desk = Desk::new(4, 0, 64, &[])?;
     let (_, sound) = backing(desk.dir.path(), 48000, 40_000)?;
