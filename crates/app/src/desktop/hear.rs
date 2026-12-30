@@ -750,6 +750,16 @@ impl Studio {
         });
         self.inputs.thru.turn(strips, tracks, self.cursor);
     }
+    /// Keyboards play on nothing until the next poll, and what they held ends.
+    /// A recording to a file of its own does not poll until it is over.
+    pub(super) fn end_thru(&self) {
+        self.inputs.thru.turn(None, vec![], self.cursor);
+    }
+    /// Keyboards go where they belong at once, not only with the next poll.
+    pub(super) fn turn_keys(&mut self) {
+        self.open_inputs();
+        self.turn_thru();
+    }
     /// The tracks whose inputs are to be heard.
     fn heard_now(&self, list: &[Listen]) -> BTreeSet<usize> {
         let (live, stopped) = (self.tape.live.as_ref(), self.stopped());
