@@ -2233,15 +2233,83 @@ fn a_writer_that_failed_once_writes_no_more() -> Result<()> {
     let take = |stuck| WavTake::new(Stuck(Default::default(), stuck), 1, 48000);
     let mut writers = [Some(take(&bad)?), Some(take(&good)?)];
     let mut faults = [None, None];
-    flush(&mut writers, &mut faults);
+    flush(&mut writers, &mut faults, || ());
     assert!(writers.iter().all(Option::is_some) && faults == [None, None]);
     bad.set(true);
-    flush(&mut writers, &mut faults);
+    flush(&mut writers, &mut faults, || ());
     // Gone before another sample can land in the header.
     assert!(writers[0].is_none() && writers[1].is_some());
     let told = faults[0].take().unwrap();
     assert!(told.contains("header was not updated"), "{told}");
     assert_eq!(faults[1], None);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_fails_halfway_ends_the_take_at_once() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let armed = arm(dir.path(), &[Inputs::Mono(0), Inputs::Mono(1)]);
+    let (mut capture, mut queue, shared, mut files) = queued(&armed, 45_000);
+    push(&mut capture, &block(4, 0..45_000));
+    // Whoever reads the second one goes away after its first bytes. The rest
+    // is more than a pipe holds.
+    let (mut reader, writer) = std::io::pipe()?;
+    let bad = files.pop().unwrap();
+    let file = std::fs::File::from(std::os::fd::OwnedFd::from(writer));
+    let temp = tempfile::NamedTempFile::from_parts(file, bad.temp.into_temp_path());
+    files.push(File { temp, ..bad });
+    let reads = thread::spawn(move || std::io::Read::read_exact(&mut reader, &mut [0; 64]));
+    assert!(!shared.failed());
+    let own = shared.clone();
+    let writes = thread::spawn(move || write(&mut queue, &own, files, 48000));
+    // Nobody has stopped the take.
+    let since = Instant::now();
+    while !shared.failed() {
+        assert!(since.elapsed() < Duration::from_secs(20) || shared.stop.swap(true, SeqCst));
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!shared.stop.swap(true, SeqCst));
+    let (frames, written) = writes.join().unwrap();
+    reads.join().unwrap()?;
+    assert_eq!(frames, 45_000);
+    assert!(written[0].is_ok() && written[1].is_err());
+    assert_eq!(shared.why(), WHY[Cause::File as usize]);
+    Ok(())
+}
+
+#[test]
+fn a_file_that_failed_is_the_reason_before_it_is_repaired() -> Result<()> {
+    /// Its first seek fails, and the input goes away during the second.
+    struct Torn(std::io::Cursor<Vec<u8>>, Arc<Line>, bool);
+    impl Write for Torn {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.write(data)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Seek for Torn {
+        fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+            if !std::mem::replace(&mut self.2, true) {
+                return Err(std::io::ErrorKind::Other.into());
+            }
+            self.1.report(cpal::ErrorKind::DeviceNotAvailable);
+            self.0.seek(to)
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let armed = arm(dir.path(), &[Inputs::Mono(0)]);
+    let shared = Shared::new(&armed, 48000, None, None);
+    let line = Arc::new(Line::default());
+    assert!(shared.input.set(line.clone()).is_ok());
+    let torn = Torn(Default::default(), line.clone(), false);
+    let mut writers = [Some(WavTake::new(torn, 1, 48000)?)];
+    let mut faults = [None];
+    flush(&mut writers, &mut faults, || shared.fail(Cause::File));
+    assert!(faults[0].is_some() && line.lost().is_some());
+    assert_eq!(shared.why(), WHY[Cause::File as usize]);
     Ok(())
 }
 
