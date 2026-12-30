@@ -1528,3 +1528,94 @@ fn a_muted_source_does_not_double_the_sends_of_its_commit() -> Result<()> {
     }
     Ok(())
 }
+/// The same with another take at half the level. Returns their places.
+fn two_takes() -> Result<(Bench, [usize; 2])> {
+    let (mut b, _) = phones()?;
+    b.doc.duplicate_take(0)?;
+    let lane = b.doc.tracks.iter().position(|t| t.mute).unwrap();
+    b.doc.tracks[lane].clips[0].gain = 0.5;
+    let main = b.doc.tracks.iter().position(|t| t.name == "A").unwrap();
+    Ok((b, [main, lane]))
+}
+#[test]
+fn a_frozen_bus_has_nothing_of_other_takes() -> Result<()> {
+    for (mute, chosen) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
+        let (mut b, takes) = two_takes()?;
+        b.doc.select_take(takes[chosen])?;
+        b.doc.set_mute(takes[chosen], mute)?;
+        let bus = b
+            .doc
+            .tracks
+            .iter()
+            .position(|t| t.name == "Phones")
+            .unwrap();
+        b.stays_the_same(&[(bus, None)], 1.)?;
+    }
+    Ok(())
+}
+#[test]
+fn commits_of_takes_leave_what_the_sends_play() -> Result<()> {
+    let (b, [main, lane]) = two_takes()?;
+    for (track, chosen) in [(main, main), (lane, main), (lane, lane), (main, lane)] {
+        for range in [None, Some(12_000..24_000)] {
+            let mut doc = b.doc.clone();
+            // Chosen by the mute buttons alone.
+            doc.set_mute(main + lane - chosen, true)?;
+            doc.set_mute(chosen, false)?;
+            let before = play(&doc, &b.project, 48_000)?;
+            let options = Commit {
+                range: range.clone(),
+                ..plain([track])
+            };
+            let watch = Watch::default();
+            let mut pool = MediaPool::default();
+            doc.commit_tracks(
+                &b.project,
+                &mut pool,
+                &options,
+                &Reserved::default(),
+                &watch,
+            )?;
+            let after = play(&doc, &b.project, 48_000)?;
+            let part = match (range, track == chosen) {
+                // The rest of a chosen take is muted, but for its sends.
+                (Some(range), true) => range.start as usize + 500..range.end as usize - 500,
+                _ => 0..48_000,
+            };
+            alike(&before[part.clone()], &after[part]);
+            if track == chosen {
+                let sends = after[30_000..].iter().flatten();
+                assert!(sends.fold(0f32, |m, x| m.max(x.abs())) > 0.05);
+            }
+        }
+    }
+    Ok(())
+}
+#[test]
+fn copies_of_a_take_group_keep_the_chosen_one() -> Result<()> {
+    let (mut b, [main, lane]) = two_takes()?;
+    b.doc.put_group(
+        Group::new(1, "G"),
+        &BTreeSet::from([main, lane]),
+        None,
+        false,
+    )?;
+    let count = b.doc.tracks.len();
+    let vca = b.doc.add_vca("V", count)?;
+    b.doc.assign_vca(vca, Some(1), false)?;
+    b.doc.set_mute(vca, true)?;
+    b.doc.set_mute(main, true)?;
+    b.doc.set_mute(lane, false)?;
+    let one = b.play(1.)?;
+    let what = Duplicate {
+        alternates: true,
+        sends: true,
+        groups: false,
+        ..Default::default()
+    };
+    b.doc
+        .duplicate_tracks(&BTreeSet::from([main, lane]), &what)?;
+    let twice = one.iter().map(|x| x.map(|x| x * 2.)).collect::<Vec<_>>();
+    alike(&twice, &b.play(1.)?);
+    Ok(())
+}
