@@ -1406,13 +1406,22 @@ fn both_sides_of_a_split_pair_get_the_same_punches() -> Result<()> {
 }
 #[test]
 fn an_input_lost_before_any_punch_is_told() -> Result<()> {
-    let mut desk = Desk::new()?;
-    desk.arm(&[1]);
-    quick(&mut desk)?;
-    desk.step(20);
-    desk.studio.ears.unplug();
-    desk.land();
-    assert_eq!(desk.studio.status, "Error · the input device stopped");
+    // Unless the pass was stopped before.
+    for (stopped, told) in [
+        (false, "Error · the input device stopped"),
+        (true, "Stopped · nothing was punched in"),
+    ] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        quick(&mut desk)?;
+        desk.step(20);
+        if stopped {
+            desk.studio.run(Action::Stop)?;
+        }
+        desk.studio.ears.unplug();
+        desk.land();
+        assert_eq!(desk.studio.status, told);
+    }
     Ok(())
 }
 #[test]
