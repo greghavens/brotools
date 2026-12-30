@@ -481,6 +481,21 @@ impl Path {
         let mix = |a: Frame, b: Frame| [0, 1].map(|ch| a[ch] * share + b[ch] * (1. - share));
         [mix(now[0], old[0]), mix(now[1], old[1])]
     }
+    /// The same for a level, which its points multiply. `live` is the level now,
+    /// and `was` holds the one that belongs to what it had before. Returns two
+    /// factors.
+    #[inline]
+    pub fn level(&mut self, live: f32, share: f32) -> [f32; 2] {
+        let now = self.now.sample().map_or(1., |l| l[0][0]);
+        let Some([[was, _], _]) = self.was else {
+            return [now, live];
+        };
+        let old = self.old.sample().map_or(1., |l| l[0][0]);
+        match share >= 1. {
+            true => [now, live],
+            false => [now * live * share + old * was * (1. - share), 1.],
+        }
+    }
 }
 
 /// How a strip sounds right now. In this order: the fader pair with balance,
