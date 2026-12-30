@@ -12,7 +12,7 @@ use super::{
 use brotools_engine::{Clip, GainPoint, Result, Session, Track};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet, hash_map::Entry},
     hash::{DefaultHasher, Hash, Hasher},
     path::PathBuf,
     sync::Arc,
@@ -276,8 +276,9 @@ pub(super) struct Entries<'a> {
     texts: Texts,
     /// Where an entry starts, and its sound.
     rows: HashMap<u32, (u64, Sound)>,
-    /// By recording and sound, with the start. The one that starts first is last.
-    same: HashMap<Key, Vec<(u64, u32)>>,
+    /// By recording and sound, with the start. The one that starts first is last,
+    /// and there is one for every key.
+    pub same: HashMap<Key, Vec<(u64, u32)>>,
     /// Added ones, behind those of the list.
     new: Vec<(Key, Vec<u8>)>,
     /// How many clips play each entry, with the tracks written so far.
@@ -338,8 +339,8 @@ impl<'a> Entries<'a> {
             return Some(NONE);
         }
         let key = (media, sound);
-        let all = self.same.entry(key).or_default();
-        if let Some(&(_, row)) = all.last().filter(|e| e.0 <= offset) {
+        let first = self.same.get(&key).and_then(|all| all.last());
+        if let Some(&(_, row)) = first.filter(|e| e.0 <= offset) {
             return Some(row);
         }
         if sound.1 != 0 {
@@ -348,7 +349,7 @@ impl<'a> Entries<'a> {
         let added = u32::try_from(self.new.len()).ok()?;
         let row = self.doc.levels.rows?.checked_add(added)?;
         let entry = levels::flat(offset, gain.0).filter(|_| row < NONE)?;
-        all.push((offset, row));
+        self.same.entry(key).or_default().push((offset, row));
         self.new.push((key, entry));
         Some(row)
     }
@@ -399,7 +400,12 @@ impl<'a> Entries<'a> {
     /// Forgets the ones added after this count.
     pub fn rewind(&mut self, count: usize) {
         for (key, _) in self.new.drain(count..).rev() {
-            self.same.get_mut(&key).and_then(Vec::pop);
+            if let Entry::Occupied(mut all) = self.same.entry(key) {
+                all.get_mut().pop();
+                if all.get().is_empty() {
+                    all.remove();
+                }
+            }
         }
     }
     /// Puts the added ones behind the others.
