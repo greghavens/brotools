@@ -587,3 +587,21 @@ fn a_new_destination_counts_at_once() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn a_wait_for_a_note_forgets_the_keys_that_are_down() -> Result<()> {
+    let mut w = window()?;
+    play(&mut w, &[&[0x90, 60, 90]]);
+    w.studio.doc.as_mut().unwrap().tracks[0].input = Some(brotools_engine::Input {
+        first: 0,
+        stereo: false,
+    });
+    w.studio.arm(0, arm::Press::Record(arm::Reach::One));
+    w.studio.inputs.pretend("Keys");
+    w.studio.begin_wait(true)?;
+    w.studio.run(Action::Stop)?;
+    assert!(!w.studio.waiting());
+    // Its end was heard by the wait alone.
+    strike(&mut w, 62);
+    assert_eq!(notes(&w, 2), [(0, 62, 100, 240)]);
+    Ok(())
+}
