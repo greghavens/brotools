@@ -316,6 +316,11 @@ impl Voice {
         }
         if left > 0 || !into {
             self.strips.feed.scale(gain);
+            for own in self.strips.placed_mut() {
+                for (n, x) in own.iter_mut().enumerate() {
+                    *x = x.map(|x| x * gain(n));
+                }
+            }
         }
         self.fade[1] = left.saturating_sub(mix.len());
     }
@@ -358,6 +363,8 @@ pub struct Stage {
     /// buses give the rest, as each bus should process all it gets at once.
     taken: [f32; CHUNK],
     scratch: Box<[[[f32; 2]; CHUNK]; 6]>,
+    /// A chunk of all channels, for outputs beside the master.
+    wide: Box<[f32]>,
     /// Runs in the middle of the next look.
     #[cfg(test)]
     meddle: Option<Box<dyn FnOnce() + Send>>,
@@ -594,8 +601,33 @@ impl Stage {
                 x[0] += live[0] + bus[0] * own;
                 x[1] += live[1] + bus[1] * own;
             }
+            let players = [&self.now, &self.leaving].into_iter().flatten();
+            let voices = [&self.voice, &self.before].into_iter().flatten();
             let fresh = audio_io::place(chunk, self.channels, self.first, frames);
             peak = [0, 1].map(|side| peak[side].max(fresh[side]));
+            let plain = players.clone().all(|p| p.placed().next().is_none());
+            if plain && voices.clone().all(|v| v.strips.placed().next().is_none()) {
+                continue;
+            }
+            let wide = &mut self.wide[..chunk.len()];
+            wide.fill(0.);
+            let main = audio_io::Pick {
+                first: self.first as u16,
+                stereo: self.channels > 1,
+            };
+            audio_io::add(wide, self.channels, main, frames.iter().copied());
+            let pick = |(first, stereo)| audio_io::Pick { first, stereo };
+            for (to, from, own) in players.flat_map(|p| p.placed()) {
+                let wide = &mut wide[from * self.channels..];
+                audio_io::add(wide, self.channels, pick(to), own.iter().copied());
+            }
+            // The players hold the rest, as with the buses.
+            for (to, own) in voices.flat_map(|v| v.strips.placed()) {
+                let own = own.iter().zip(taken.iter());
+                let own = own.map(|(x, taken)| x.map(|x| x * (1. - taken).clamp(0., 1.)));
+                audio_io::add(wide, self.channels, pick(to), own);
+            }
+            audio_io::send(chunk, wide);
         }
         for p in [&mut self.now, &mut self.leaving].into_iter().flatten() {
             p.end(count, time);
@@ -610,6 +642,8 @@ pub struct Out {
     /// None without a device, in tests.
     _stream: Option<cpal::Stream>,
     pub id: String,
+    /// How many channels it was opened with.
+    pub channels: usize,
     line: Arc<Line>,
     programs: Feed<Box<Renderer>>,
     curves: Feed<Turning>,
@@ -627,13 +661,15 @@ impl Out {
         rate: u32,
         block: Option<u32>,
         pick: Option<audio_io::Pick>,
+        reach: &std::collections::BTreeSet<u16>,
     ) -> Result<Self> {
         let device = audio_io::resolve(id, false)?;
-        let configs = device.supported_output_configs()?;
-        let config = audio_io::choose_output(configs, rate, block, pick).ok_or_else(|| {
-            let pair = pick.map_or(String::new(), |p| format!(" on outputs {p}"));
-            format!("device cannot play at the session rate and requested buffer size{pair}")
-        })?;
+        let configs = device.supported_output_configs()?.collect::<Vec<_>>();
+        let config =
+            audio_io::choose_wide(&configs, rate, block, pick, reach).ok_or_else(|| {
+                let pair = pick.map_or(String::new(), |p| format!(" on outputs {p}"));
+                format!("device cannot play at the session rate and requested buffer size{pair}")
+            })?;
         let first = pick.map_or(0, |p| usize::from(p.first));
         let format = config.sample_format();
         let config = audio_io::stream_config(config, block);
@@ -680,6 +716,7 @@ impl Out {
             first,
             taken: [0.; CHUNK],
             scratch: Box::new([[[0.; 2]; CHUNK]; 6]),
+            wide: vec![0.; channels * CHUNK].into(),
             #[cfg(test)]
             meddle: None,
             #[cfg(test)]
@@ -688,6 +725,7 @@ impl Out {
         let out = Self {
             _stream: None,
             id,
+            channels,
             line,
             programs,
             curves,
@@ -797,6 +835,7 @@ impl Out {
         way: u64,
     ) -> Result<()> {
         let of = |i| routes.iter().position(|r| r.0 == i);
+        strips.open_outputs(CHUNK);
         strips.lead(|i| of(i).is_some_and(|n| gates[n].load(Relaxed)));
         let fade = (strips.sample_rate() as usize / 200).max(1);
         let late = strips.latency();
