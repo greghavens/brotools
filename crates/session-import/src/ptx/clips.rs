@@ -63,12 +63,14 @@ impl Heard {
             gain: (clip.gain, line),
         })
     }
-    /// Whether both are the same once the gain went through decibels.
-    pub fn is_like(&self, other: &Self) -> bool {
-        let (mut a, mut b) = (self.clone(), other.clone());
-        let near = (a.gain.0 - b.gain.0).abs() <= a.gain.0 * 1e-6;
-        (a.gain.0, b.gain.0) = (1., 1.);
-        near && a == b
+    /// Whether a file that says `other` has this one in it. A gain goes through
+    /// decibels there. A clip with a line reads as 1, which no other gain becomes.
+    pub fn is_in(&self, other: &Self) -> bool {
+        let mut a = self.clone();
+        if a.gain.0 != other.gain.0 {
+            a.gain.0 = levels::kept(a.gain.0).unwrap_or(a.gain.0);
+        }
+        a == *other
     }
     fn end(&self) -> u64 {
         self.start + self.frames
