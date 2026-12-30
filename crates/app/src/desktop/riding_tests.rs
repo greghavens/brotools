@@ -902,17 +902,17 @@ fn a_track_that_starts_silent_keeps_the_sends_it_is_held_at() -> Result<()> {
             // that and the punch out.
             room.play_into_take();
             room.play()?;
-            assert!(room.studio.silent(1, &doc(&room).tracks[1]));
+            assert!(room.studio.replaced(1));
             room.studio.press_record()?;
         } else {
             solo(&mut room);
             room.play()?;
             room.step(6);
-            assert!(room.studio.silent(1, &doc(&room).tracks[1]));
+            assert!(room.studio.solo.hides(1, &doc(&room).tracks[1]));
             solo(&mut room);
         }
         assert_eq!(room.studio.tape.live.is_some(), punched);
-        assert!(!room.studio.silent(1, &doc(&room).tracks[1]));
+        assert!(!room.studio.replaced(1));
         // Nothing gets to the reverb, not even as the track is heard again.
         for _ in 0..4 {
             room.step(1);
@@ -2889,5 +2889,39 @@ fn a_fader_is_let_go_though_another_button_stays_down() -> Result<()> {
     press(&mut room, Primary, false);
     room.step(60);
     near(heard(&mut room, 0), 1.);
+    Ok(())
+}
+#[test]
+fn a_solo_leaves_early_sends_of_others_from_the_first_block_on() -> Result<()> {
+    let mut room = Room::new()?;
+    change(&mut room, |doc| {
+        doc.tracks.push(Track::auxiliary("Phones".into()));
+        doc.tracks[1].routing.sends = vec![brotools_engine::Send {
+            bus: "Phones".into(),
+            gain: 1.,
+            pre_fader: true,
+            ..Default::default()
+        }];
+    })?;
+    let solo = tracks::Ask::Solo(solo::Press::Toggle);
+    room.studio.answer(0, solo);
+    let safe = tracks::Ask::Solo(solo::Press::Safe);
+    room.studio.answer(3, safe);
+    room.play()?;
+    room.step(3);
+    let first = room.level(3);
+    assert!(first[0][0] > 0.01, "{first:?}");
+    // Its own fader is shut by the solo.
+    assert_eq!(room.level(1)[1], [0.; 2]);
+    // Setting the faders again changes nothing.
+    room.studio.mix();
+    room.step(3);
+    assert!(room.level(3)[0][0] > 0.01);
+    // With its input in place of the recording it is silent there too.
+    let levels = |room: &Room| room.studio.levels(doc(room));
+    assert_eq!(levels(&room)?[1].routing, doc(&room).tracks[1].routing);
+    room.press(1, arm::Press::Input);
+    assert!(room.studio.replaced(1));
+    assert_ne!(levels(&room)?[1].routing, doc(&room).tracks[1].routing);
     Ok(())
 }
