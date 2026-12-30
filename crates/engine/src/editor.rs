@@ -22,7 +22,7 @@ struct Strip {
     mark: AtomicU64,
     /// The mark that is heard, and the frame and turn of the loop since when.
     /// There are two, so that one of them is whole at any time.
-    taken: [[AtomicU64; 3]; 2],
+    taken: [[[AtomicU64; 3]; HEARD]; 2],
 }
 /// Outside the finite coefficient domain. A zero fader still feeds pre sends.
 const MUTED: u64 = u64::MAX;
@@ -88,16 +88,17 @@ impl Mixer {
     pub(super) fn marked(&self, i: usize) -> u64 {
         self.0[i].mark.load(Relaxed)
     }
-    /// The last mark that is heard, and the frame and the turn it began with.
-    /// See `Player::tell_taken`, which writes the three one by one.
-    pub fn taken(&self, i: usize, side: usize) -> [u64; 3] {
+    /// The last marks that were heard, the newest first, and the frame and the
+    /// turn that each began with. See `Player::tell_taken`, which writes them
+    /// one by one.
+    pub fn taken(&self, i: usize, side: usize) -> [[u64; 3]; HEARD] {
+        let read = |t: &[AtomicU64; 3]| t.each_ref().map(|n| n.load(Relaxed));
         let strip = self.0.get(i);
-        strip.map_or([0; 3], |s| {
-            s.taken[side].each_ref().map(|t| t.load(Relaxed))
-        })
+        strip.map_or_else(Default::default, |s| s.taken[side].each_ref().map(read))
     }
-    pub(super) fn take(&self, i: usize, side: usize, taken: [u64; 3]) {
-        for (to, from) in self.0[i].taken[side].iter().zip(taken) {
+    pub(super) fn take(&self, i: usize, side: usize, taken: [[u64; 3]; HEARD]) {
+        let all = self.0[i].taken[side].iter().flatten();
+        for (to, from) in all.zip(taken.into_iter().flatten()) {
             to.store(from, Relaxed);
         }
     }
