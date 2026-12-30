@@ -4,6 +4,7 @@
 use super::{
     Clock, Placed, TOUCH,
     document::{AudioClip, Document, Fade, FadeKind, Position},
+    gain::Levels,
     recordings::{Added, New},
     save::{Tracks, find},
     tree::{self, Node, Part},
@@ -82,6 +83,7 @@ type Span = (usize, u32, u64, u64);
 /// Records added so far, behind those the session came with.
 pub(super) struct Book<'a> {
     doc: &'a Document,
+    levels: Levels,
     clips: Vec<Node>,
     /// Media, channel, offset and length of every clip record.
     spans: Vec<Span>,
@@ -103,7 +105,13 @@ pub(super) struct Book<'a> {
 /// The numbers, identities and frames of a new row take less than this.
 const FIELDS: usize = 256;
 impl<'a> Book<'a> {
-    pub fn new(doc: &'a Document, clip_rows: Vec<Node>, fade_rows: usize, room: usize) -> Self {
+    pub fn new(
+        doc: &'a Document,
+        levels: Levels,
+        clip_rows: Vec<Node>,
+        fade_rows: usize,
+        room: usize,
+    ) -> Self {
         let mut first = BTreeMap::new();
         for (n, c) in doc.clips.iter().enumerate() {
             first.entry((c.media, c.channel)).or_insert(n);
@@ -111,6 +119,7 @@ impl<'a> Book<'a> {
         let span = |c: &AudioClip| (c.media, c.channel, c.offset, c.frames);
         Self {
             doc,
+            levels,
             clips: vec![],
             spans: doc.clips.iter().map(span).collect(),
             known: HashMap::new(),
@@ -568,6 +577,7 @@ impl Lane<'_> {
                 out.push(Event { at: end, row });
             }
             edges.push((start, end));
+            let base = book.levels.base(book.doc, base, offset, end - start)?;
             let record = book.clip(base, offset, end - start)?;
             let row = Row::Clip(record, look, clip.muted);
             out.push(Event { at: start, row });
@@ -736,7 +746,7 @@ pub(super) fn relay(
     }
     let fadeable = tree.tables.iter().any(|t| t.kind == 0x2630);
     let room = tree.room().unwrap_or(0);
-    let mut book = Book::new(doc, clip_rows, fade_rows, room);
+    let mut book = Book::new(doc, Levels::new(doc, lanes), clip_rows, fade_rows, room);
     let ticks = |list: usize| {
         let events = &doc.playlists[list].events;
         events.first().map(|e| matches!(e.at, Position::Ticks(_)))
