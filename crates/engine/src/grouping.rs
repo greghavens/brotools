@@ -373,6 +373,21 @@ impl Session {
         }
         out
     }
+    /// The tracks whose automation is edited with that of this one: shown members
+    /// of its edit groups, and the other side of a pair unless it is a pan.
+    pub fn point_followers(&self, track: usize, what: Attribute) -> BTreeSet<usize> {
+        let mut out = BTreeSet::from([track]);
+        if track < self.tracks.len() && !self.grouping.suspended {
+            let on = self.groups_of(track).filter(|g| g.edit_on);
+            let others = on.flat_map(|g| self.group_peers(&g, track));
+            out.extend(others.filter(|&n| self.is_shown(n)));
+        }
+        if !matches!(what, Attribute::Pan | Attribute::SendPan(_)) {
+            out.extend(self.linked(out.iter().copied()));
+        }
+        out.remove(&track);
+        out
+    }
     /// The tracks whose control moves with that of this one, itself included.
     /// Of several mix groups the largest decides.
     pub fn followers(&self, track: usize, what: Attribute) -> BTreeSet<usize> {
