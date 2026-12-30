@@ -1262,8 +1262,12 @@ impl Multitrack {
     }
     /// Playback came into the take, but nothing of that was captured.
     fn missed(&self) -> bool {
+        self.early() && self.entered()
+    }
+    /// Playback came into the take.
+    fn entered(&self) -> bool {
         let into = |c: &Arc<Clock>| self.shared.span().min(c.asked()) > self.shared.rolls()[0];
-        self.early() && self.shared.clock.as_ref().is_some_and(into)
+        self.shared.clock.as_ref().is_some_and(into)
     }
     /// Overload, disconnection or a write error stopped the take.
     pub fn failed(&self) -> bool {
@@ -1379,7 +1383,9 @@ impl Multitrack {
             return done;
         };
         if self.shared.cancelled.load(Acquire) {
-            done.lapsed = Some(match self.failed() {
+            let failed = self.failed();
+            // After a stop before the take, a failure took nothing from it.
+            done.lapsed = Some(match failed && (self.shared.broke() || self.entered()) {
                 true => self.trouble(),
                 false if self.missed() => "nothing was recorded, as the input never came in".into(),
                 false => String::new(),
@@ -1501,7 +1507,12 @@ impl Multitrack {
                     // a clock it is simply over.
                     clock.map(|_| "the last of the input never came in".into())
                 } else if open {
-                    None
+                    // It never told where it stopped. The output is always
+                    // asked for sound before that can be heard, so with more
+                    // than that captured it had fallen silent.
+                    let silent = held > i128::from(goal);
+                    let silent = clock.filter(|_| silent);
+                    silent.map(|_| "playback stopped before its end".into())
                 } else {
                     let given = clock.is_none_or(|c| c.given(take.span));
                     (!given).then(|| "playback stopped before its end".into())
