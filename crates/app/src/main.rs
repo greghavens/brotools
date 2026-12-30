@@ -768,7 +768,10 @@ impl Renderer {
             self.ctrl.publish_position(now.at, self.applied);
         } else {
             let turns = self.start.1.wrapping_sub(self.began.1);
-            let tell = |side| player.tell_taken(self.start.0, turns, side);
+            // At the end, or in a pause, nobody hears where the faders are.
+            let played = (player.position(), player.turns()) != self.start;
+            let from = played.then_some((self.start.0, turns));
+            let tell = |side| player.tell_taken(from, side);
             self.ctrl.publish(now, self.applied, tell);
         }
         // An overdub may run past the last clip, so only retiring ends it.
