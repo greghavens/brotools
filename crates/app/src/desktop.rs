@@ -1316,6 +1316,7 @@ impl Studio {
                 self.give_up_wait();
                 self.arm.end_monitor();
                 self.editing = Default::default();
+                self.forget_searches();
                 self.setup.forget();
                 self.unsaved = unsaved;
                 self.original = original;
