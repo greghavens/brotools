@@ -1,12 +1,12 @@
 use super::*;
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{BTreeSet, HashSet, VecDeque},
     sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
 };
 
 /// One publication per stereo pair, no lock or pointer exchange.
 #[derive(Clone)]
-pub struct Mixer(Arc<[Strip]>, Arc<[Tap]>);
+pub struct Mixer(Arc<[Arc<Strip>]>, Arc<[(usize, usize)]>);
 struct Strip {
     /// Prepared with a pan of its own. The graph is built for one or the other.
     placed: bool,
@@ -23,8 +23,7 @@ struct Strip {
     /// The mark that is heard, and the frame and turn of the loop since when.
     /// There are two, so that one of them is whole at any time.
     taken: [[[AtomicU64; 3]; HEARD]; 2],
-    /// Its first send among those of all strips, and how many it has.
-    sends: (usize, usize),
+    taps: Box<[Tap]>,
 }
 /// The level of a send and where it goes.
 struct Tap {
@@ -60,32 +59,29 @@ fn unpack(pair: u64) -> Frame {
 impl Mixer {
     pub(super) fn new(tracks: &[Track]) -> Self {
         let asleep = crate::takes::asleep(tracks);
-        let mut count = 0;
-        let mut sends = |t: &Track| {
-            let first = count;
-            count += t.routing.sends.len();
-            (first, t.routing.sends.len())
-        };
-        let strip = |(t, asleep): (&Track, bool)| Strip {
-            sends: sends(t),
-            placed: t.pan.is_some(),
-            asleep,
-            level: Default::default(),
-            places: Default::default(),
-            peaks: Default::default(),
-            mark: Default::default(),
-            taken: Default::default(),
-        };
-        let taps = tracks.iter().flat_map(|t| &t.routing.sends);
-        let taps = taps.map(|send| Tap {
+        let tap = |send: &Send| Tap {
             placed: send.pan.is_some(),
             pre: send.pre_fader,
             level: Default::default(),
             places: Default::default(),
-        });
+        };
+        let strip = |(t, asleep): (&Track, bool)| {
+            Arc::new(Strip {
+                taps: t.routing.sends.iter().map(tap).collect(),
+                placed: t.pan.is_some(),
+                asleep,
+                level: Default::default(),
+                places: Default::default(),
+                peaks: Default::default(),
+                mark: Default::default(),
+                taken: Default::default(),
+            })
+        };
+        let sends = tracks.iter().enumerate();
+        let sends = sends.flat_map(|(i, t)| (0..t.routing.sends.len()).map(move |n| (i, n)));
         let m = Self(
             tracks.iter().zip(asleep).map(strip).collect(),
-            taps.collect(),
+            sends.collect(),
         );
         for (i, t) in tracks.iter().enumerate() {
             m.set(i, t);
@@ -102,17 +98,28 @@ impl Mixer {
             let sends = &t.routing.sends;
             s.placed == t.pan.is_some()
                 && (t.mute || !s.asleep)
-                && (s.sends.1 == 0 || s.sends.1 == sends.len())
-                && self
-                    .taps(s)
-                    .iter()
-                    .zip(sends)
-                    .all(|(tap, send)| tap.fits(send))
+                && (s.taps.is_empty() || s.taps.len() == sends.len())
+                && s.taps.iter().zip(sends).all(|(tap, send)| tap.fits(send))
         })
     }
-    fn taps(&self, strip: &Strip) -> &[Tap] {
-        let (first, count) = strip.sends;
-        &self.1[first..first + count]
+    /// The same with these strips of the other in place of its own, as far as
+    /// they were prepared alike. Whoever sets one of those sets it for both.
+    pub(super) fn sharing(&self, other: &Self, strips: &BTreeSet<usize>) -> Self {
+        let kinds = |s: &Strip| {
+            let taps = s.taps.iter().map(|t| (t.placed, t.pre));
+            (s.placed, s.asleep, taps.collect::<Vec<_>>())
+        };
+        let pick = |(i, own): (usize, &Arc<Strip>)| {
+            let theirs = other.0.get(i).filter(|_| strips.contains(&i));
+            theirs
+                .filter(|t| kinds(t) == kinds(own))
+                .unwrap_or(own)
+                .clone()
+        };
+        Self(
+            self.0.iter().enumerate().map(pick).collect(),
+            self.1.clone(),
+        )
     }
     /// The sends of all strips, one after the other.
     pub(super) fn sends(&self) -> usize {
@@ -120,7 +127,8 @@ impl Mixer {
     }
     /// The level of a send, and the places of the left and the right input.
     pub(super) fn send(&self, n: usize) -> automation::Drawn {
-        let tap = &self.1[n];
+        let (strip, n) = self.1[n];
+        let tap = &self.0[strip].taps[n];
         let [left, right] = tap.places.each_ref().map(|p| unpack(p.load(Relaxed)));
         [unpack(tap.level.load(Relaxed)), left, right]
     }
@@ -141,7 +149,7 @@ impl Mixer {
             pack([t.gain, t.balance])
         };
         strip.level.store(level, Relaxed);
-        for (tap, send) in self.taps(strip).iter().zip(&t.routing.sends) {
+        for (tap, send) in strip.taps.iter().zip(&t.routing.sends) {
             tap.set(send);
         }
         true
