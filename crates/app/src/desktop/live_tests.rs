@@ -599,7 +599,7 @@ fn takes_that_go_to_recovery_are_told_as_fully() -> Result<()> {
     let mut takes = finished(&mut desk);
     takes.retain(|t| t.track == 2);
     let [take] = &mut takes[..] else { panic!() };
-    (take.partial, take.cause, take.kept) = (true, "the playback device failed", 24_000);
+    (take.partial, take.cause, take.kept) = (true, "the playback device failed".into(), 24_000);
     take.notices = "1 device change(s)".into();
     let takes = takes.into_iter().map(|t| (t, Err("unreadable".into())));
     let told = desk.studio.place_live((takes.collect(), vec![]), None);
@@ -1991,7 +1991,7 @@ fn punches_follow_the_corrected_recording() -> Result<()> {
         rate: RATE,
         passes: None,
         partial: false,
-        cause: "",
+        cause: String::new(),
         kept: 0,
         notices: String::new(),
     };
@@ -2451,7 +2451,7 @@ fn an_input_that_falls_silent_in_the_pre_roll_is_told() -> Result<()> {
 }
 #[test]
 fn a_take_that_ends_in_its_first_block_is_kept() -> Result<()> {
-    use crate::multitrack::tests::{await_that, break_off, midway, noted};
+    use crate::multitrack::tests::{await_that, break_off, hold, midway};
     let begin = || -> Result<Desk> {
         let mut desk = Desk::new()?;
         desk.arm(&[1]);
@@ -2486,31 +2486,22 @@ fn a_take_that_ends_in_its_first_block_is_kept() -> Result<()> {
         let (mut data, now, late) = block.unwrap();
         let last = data.len() - 4;
         data[last..].fill(f32::NAN);
-        let take = |desk: &mut Desk, act: &dyn Fn(&Multitrack)| {
-            act(desk
-                .studio
-                .tape
-                .live
-                .as_ref()
-                .unwrap()
-                .take
-                .as_ref()
-                .unwrap())
-        };
-        take(&mut desk, &|t| midway(t).store(true, SeqCst));
+        let live = desk.studio.tape.live.as_ref().unwrap();
+        let shared = live.take.as_ref().unwrap().shared();
+        hold(&shared, true);
         let adds = thread::spawn(move || {
             intake.push(&data, now, late);
             intake
         });
-        take(&mut desk, &|t| {
-            await_that(|| noted(t));
-            if beside {
-                break_off(t);
-            }
-        });
+        await_that(|| midway(&shared));
+        if beside {
+            break_off(&shared);
+        }
         desk.poll();
+        // However long the driver takes, within reason.
+        thread::sleep(Duration::from_millis(1100));
         desk.poll();
-        take(&mut desk, &|t| midway(t).store(false, SeqCst));
+        hold(&shared, false);
         let intake = adds.join().unwrap();
         desk.ends.borrow_mut().1 = Some(intake);
         desk.land();
