@@ -150,7 +150,7 @@ impl Hand {
                     true => frame,
                     false => {
                         let x = (sight.x)(frame) + at.x - self.from.x;
-                        (sight.snap)((sight.frame)(x))
+                        (sight.snap)((sight.frame)(x), held)
                     }
                 };
                 // What is not moved keeps its value to the last digit.
@@ -256,10 +256,8 @@ pub(super) fn show(
         }
         false => return None,
     };
-    let held = match clicked {
-        true => up.map_or(held, |u| u.1),
-        false => held,
-    };
+    // A quick drag can begin and end in one frame.
+    let held = up.map_or(held, |u| u.1);
     let frame = (sight.frame)(at.x);
     let zone = find(at, held);
     match zone {
@@ -267,8 +265,8 @@ pub(super) fn show(
             return Some(Ask::Zoom(frame, if held.alt { 0.5 } else { 2. }));
         }
         Zone::Zoom | Zone::Nothing => return None,
-        Zone::Select if clicked => return Some(Ask::Seek((sight.snap)(frame))),
-        Zone::Select => return Some(Ask::Select((sight.snap)(frame))),
+        Zone::Select if clicked => return Some(Ask::Seek((sight.snap)(frame, held))),
+        Zone::Select => return Some(Ask::Select((sight.snap)(frame, held))),
         Zone::Trim if clicked => return None,
         _ => {}
     }
@@ -305,13 +303,15 @@ pub(super) fn show(
             let value = |f| sight.riding.value(sight.doc, i, what, f);
             let level = beside.and_then(value);
             // The grid can be where a point is that the mouse is not near to.
-            let frame = (sight.snap)(frame);
+            let frame = (sight.snap)(frame, held);
             if sight.doc.has_point(i, what.knob(), frame) {
                 return Some(Ask::Say(THERE.into()));
             }
             let part = beside.map_or_else(|| trace.at(frame), |f| trace.at(f));
             let mut hand = start(Kind::Point { frame, part });
             hand.alone = held.ctrl && !held.command;
+            // From where the grid took it, it goes where the mouse goes.
+            hand.from.x = (sight.x)(frame);
             hand.edits = vec![PointEdit::Add { frame, at: level }];
             if (!clicked || level.is_some()) && hand.meets(sight.doc) {
                 return Some(Ask::Say(THERE_TOO.into()));
