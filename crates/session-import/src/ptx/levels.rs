@@ -47,6 +47,18 @@ pub(super) fn entry(r: &mut Cursor) -> Result<Level> {
     }
     Ok(Level(points))
 }
+/// An entry with one gain from a place on, in the form of the 23 real ones.
+/// None if the gain is outside of what can be read.
+pub(super) fn flat(from: u64, gain: f32) -> Option<Vec<u8>> {
+    let db = (20. * f64::from(gain).log10()) as f32;
+    if !(gain <= MAX_CLIP_GAIN && db >= -100.) {
+        return None;
+    }
+    let mut row = vec![1, 0x46, 1, 0, 22, 0, 0, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0];
+    row.extend(from.to_le_bytes());
+    row.extend(db.min(36.).to_le_bytes());
+    Some(row)
+}
 fn value(r: &mut Cursor) -> Result<f32> {
     let db = f32::from_bits(r.u32()?);
     // The lowest value that is surely one, not a mark for silence.
@@ -75,6 +87,9 @@ fn pieces(from: Knot, to: Knot) -> (u64, bool) {
     (pieces, to.1 != to.2 && last + 1 < to.0)
 }
 impl Level {
+    pub fn start(&self) -> u64 {
+        self.0[0].0
+    }
     /// Of more values at one place the first counts ahead of it, the last after.
     fn knots(&self) -> impl Iterator<Item = Knot> {
         let same = |a: &(u64, f32), b: &(u64, f32)| a.0 == b.0;
