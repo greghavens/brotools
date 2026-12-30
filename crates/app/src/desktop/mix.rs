@@ -368,7 +368,8 @@ impl Studio {
     }
     /// The window holds on to faders while a button is down.
     pub(super) fn release_faders(&mut self, ctx: &egui::Context) {
-        self.held = !tools::let_go(ctx);
+        // A button that is only pressed is no drag, and its click still counts.
+        self.held = ctx.dragged_id().is_some();
         if std::mem::take(&mut self.overtaken) {
             ctx.stop_dragging();
         }
