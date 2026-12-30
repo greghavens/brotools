@@ -1,0 +1,514 @@
+//! Automation lanes: the curves of a track in rows of their own below it.
+//! What a lane can show is listed in `riding::What`. Like track heights, the
+//! lanes belong to the window and not to the session.
+use super::*;
+use egui::Pos2;
+use riding::{Trace, What};
+use skin::*;
+use std::collections::BTreeMap;
+use std::ops::Range;
+
+/// The height of a new lane.
+const USUAL: f32 = tracks::HEIGHTS[1].1;
+/// Room above and below a curve.
+const RIM_ROOM: f32 = 4.;
+/// A curve is worked out in steps this wide. Of more points than this in one
+/// step only the ends and the lowest and highest are drawn.
+const STEP: f32 = 2.;
+const DENSE: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Lane {
+    /// Its menus stay with it when others come and go.
+    id: u64,
+    what: What,
+    high: f32,
+}
+#[derive(Clone, Debug, Default)]
+struct Own {
+    open: bool,
+    lanes: Vec<Lane>,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Do {
+    /// Opens the lanes, or closes them.
+    Toggle,
+    /// Closes those of every track.
+    HideAll,
+    Hide,
+    /// One more below this one.
+    Add(u64),
+    Remove(u64),
+    Turn(u64, What),
+    /// This one and no other.
+    Only(What),
+    All,
+    Automated,
+    /// Those with automation in the selection.
+    Within,
+    /// The height of one lane, or of all that the track has.
+    High(Option<u64>, f32),
+}
+/// What the timeline knows and every lane needs.
+pub(super) struct Sight<'a> {
+    pub doc: &'a Session,
+    pub riding: &'a riding::Riding,
+    pub cursor: u64,
+    /// Where the timeline begins.
+    pub left: f32,
+    pub width: f32,
+    pub x: &'a dyn Fn(u64) -> f32,
+    pub frame: &'a dyn Fn(f32) -> u64,
+    /// The bars and the grid.
+    pub lines: Vec<f32>,
+    pub divisions: &'a [f32],
+}
+#[derive(Default)]
+pub(super) struct Lanes {
+    own: BTreeMap<usize, Own>,
+    next: u64,
+    sums: riding::Sums,
+}
+impl Lanes {
+    /// The lanes that a track shows.
+    fn shown(&self, i: usize) -> &[Lane] {
+        let own = self.own.get(&i).filter(|own| own.open);
+        own.map_or(&[], |own| &own.lanes)
+    }
+    /// What they take below their track.
+    pub fn high(&self, i: usize) -> f32 {
+        self.shown(i).iter().map(|l| l.high).sum()
+    }
+    pub fn clear(&mut self) {
+        self.own.clear();
+    }
+    /// The tracks have moved to other places, or are gone, and so have sends.
+    pub fn follow(&mut self, old: &Session, new: &Session, places: &[Option<usize>]) {
+        let all = std::mem::take(&mut self.own).into_iter();
+        let place = |(i, mut own): (usize, Own)| {
+            let to = places.get(i).copied().flatten()?;
+            let (a, b) = (old.tracks.get(i)?, new.tracks.get(to)?);
+            own.lanes.retain_mut(|lane| {
+                let now = lane.what.after(a, b);
+                lane.what = now.unwrap_or(lane.what);
+                now.is_some_and(|what| what.is_there(b))
+            });
+            own.open &= !own.lanes.is_empty();
+            Some((to, own))
+        };
+        self.own = all.filter_map(place).collect();
+    }
+    fn lane(&mut self, what: What, high: f32) -> Lane {
+        self.next += 1;
+        let id = self.next;
+        Lane { id, what, high }
+    }
+    /// Shows these, each as high as it was, or as high as the others.
+    fn put(&mut self, i: usize, all: &[What]) {
+        let was = self.own.get(&i).map(|o| o.lanes.clone());
+        let was = was.unwrap_or_default();
+        let usual = was.first().map_or(USUAL, |l| l.high);
+        let mut lanes = Vec::new();
+        for &what in all {
+            lanes.push(match was.iter().find(|l| l.what == what) {
+                Some(lane) => *lane,
+                None => self.lane(what, usual),
+            });
+        }
+        self.own.insert(i, Own { open: true, lanes });
+    }
+    /// `within` is the selection. Says what could not be done.
+    fn act(
+        &mut self,
+        doc: &Session,
+        i: usize,
+        act: Do,
+        within: Option<Range<u64>>,
+    ) -> std::result::Result<(), &'static str> {
+        let Some(track) = doc.tracks.get(i) else {
+            return Ok(());
+        };
+        let can = What::lanes(track);
+        match act {
+            Do::Toggle => {
+                let own = self.own.entry(i).or_default();
+                own.open = !own.open;
+                if own.lanes.is_empty() {
+                    let first = can.first().copied();
+                    self.put(i, first.as_slice());
+                }
+            }
+            Do::HideAll => self.own.values_mut().for_each(|own| own.open = false),
+            Do::Hide => {
+                if let Some(own) = self.own.get_mut(&i) {
+                    own.open = false;
+                }
+            }
+            Do::Add(id) => {
+                let lanes = self.shown(i).to_vec();
+                let Some(at) = lanes.iter().position(|l| l.id == id) else {
+                    return Ok(());
+                };
+                // The next one that is not there yet, from this one on.
+                let from = can.iter().position(|w| *w == lanes[at].what);
+                let mut rest = can.iter().cycle().skip(from.unwrap_or(0)).take(can.len());
+                let what = rest.find(|w| lanes.iter().all(|l| l.what != **w));
+                let what = *what.ok_or("Every automation lane is shown already")?;
+                let lane = self.lane(what, lanes[at].high);
+                if let Some(own) = self.own.get_mut(&i) {
+                    own.lanes.insert(at + 1, lane);
+                }
+            }
+            Do::Remove(id) => {
+                if let Some(own) = self.own.get_mut(&i) {
+                    match own.lanes.len() {
+                        // The last one is there again when they open.
+                        0 | 1 => own.open = false,
+                        _ => own.lanes.retain(|l| l.id != id),
+                    }
+                }
+            }
+            Do::Turn(id, what) => {
+                let own = self.own.get_mut(&i);
+                let lane = own.and_then(|o| o.lanes.iter_mut().find(|l| l.id == id));
+                if let Some(lane) = lane {
+                    lane.what = what;
+                }
+            }
+            Do::Only(what) => self.put(i, &[what]),
+            Do::All => self.put(i, &can),
+            Do::Automated | Do::Within => {
+                let range = match act {
+                    Do::Within => Some(within.ok_or("Select a range first")?),
+                    _ => None,
+                };
+                let moves = |w: &What| w.is_automated(track, range.as_ref(), &self.sums);
+                let all = can.into_iter().filter(moves).collect::<Vec<_>>();
+                if all.is_empty() {
+                    return Err("There is no automation to show");
+                }
+                self.put(i, &all);
+            }
+            Do::High(id, high) => {
+                let own = self.own.get_mut(&i).into_iter();
+                let lanes = own.flat_map(|o| &mut o.lanes);
+                let lanes = lanes.filter(|l| id.is_none_or(|id| l.id == id));
+                lanes.for_each(|l| l.high = high);
+            }
+        }
+        Ok(())
+    }
+    /// The button in the controls of a track, on its strip of colour.
+    pub fn button(&self, ui: &mut egui::Ui, header: Rect, doc: &Session, i: usize) -> Option<Do> {
+        let track = &doc.tracks[i];
+        let can = What::lanes(track);
+        if can.is_empty() {
+            return None;
+        }
+        let (name, art) = match self.shown(i).is_empty() {
+            true => ("Show Automation Lanes", "disclose-closed"),
+            false => ("Hide Automation Lanes", "disclose-open"),
+        };
+        // Clear of the edge that changes the height.
+        let foot = header.left_bottom() - vec2(0., 17.);
+        let place = Rect::from_min_size(foot, vec2(13., 13.));
+        let press = key(ui, place, Key::new(name, name));
+        icons::mark(ui, place, art, LABEL);
+        let mut act = press.clicked().then_some(Do::Toggle);
+        egui::Popup::context_menu(&press).show(|ui| {
+            window::scrolled(ui, |ui| {
+                for what in can {
+                    if ui.button(named(what, track, &self.sums)).clicked() {
+                        act = Some(Do::Only(what));
+                    }
+                }
+            });
+        });
+        act
+    }
+    /// The lanes below a track. `marked` is what is selected on it.
+    /// Tells whether the pointer is on them.
+    pub fn show(
+        &self,
+        ui: &mut egui::Ui,
+        i: usize,
+        sight: &Sight,
+        marked: Option<Range<u64>>,
+    ) -> (Option<Do>, bool) {
+        let lanes = self.shown(i);
+        if lanes.is_empty() {
+            return (None, false);
+        }
+        let size = vec2(sight.width, self.high(i));
+        let (area, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        let mut act = None;
+        let mut top = area.top();
+        for (n, lane) in lanes.iter().enumerate() {
+            let row = Rect::from_min_size(pos2(area.left(), top), vec2(area.width(), lane.high));
+            top += lane.high;
+            if !ui.is_rect_visible(row) {
+                continue;
+            }
+            let [head, body] = row.split_left_right_at_x(sight.left).into();
+            let trace = sight.riding.trace(sight.doc, i, lane.what, &self.sums);
+            paint(ui, body, sight, i, trace.as_ref(), marked.as_ref());
+            let own = ui.push_id(("lane", i, lane.id), |ui| {
+                controls(ui, head, sight, i, (lane, n, area.top()), &self.sums)
+            });
+            act = own.inner.or(act);
+        }
+        let at = ui.input(|i| i.pointer.latest_pos());
+        (act, at.is_some_and(|p| area.y_range().contains(p.y)))
+    }
+}
+/// The name in a menu, orange if the control has automation.
+fn named(what: What, track: &brotools_engine::Track, sums: &riding::Sums) -> egui::RichText {
+    let name = egui::RichText::new(what.name(track));
+    match what.is_automated(track, None, sums) {
+        true => name.color(ORANGE),
+        false => name,
+    }
+}
+/// `nth` is the lane, how many of the track are above it, and where these begin.
+fn controls(
+    ui: &mut egui::Ui,
+    area: Rect,
+    sight: &Sight,
+    i: usize,
+    nth: (&Lane, usize, f32),
+    sums: &riding::Sums,
+) -> Option<Do> {
+    let (lane, above, top) = nth;
+    let track = &sight.doc.tracks[i];
+    let at = |top: f32, left: f32, h: f32, w: f32| {
+        Rect::from_min_size(area.min + vec2(left, top), vec2(w, h))
+    };
+    let back = ui.interact(area, ui.id().with("back"), egui::Sense::click());
+    let p = ui.painter();
+    p.rect_filled(area, 0., SHADE);
+    let strip = at(0., 0., lane.high, 13.);
+    p.rect_filled(strip, 0., tracks::color(sight.doc, i).gamma_multiply(0.45));
+    p.hline(area.x_range(), area.bottom() - 0.5, (1., RIM));
+    p.vline(area.right() - 1., area.y_range(), (1., EDGE));
+    let mut act = None;
+    let heights = |ui: &mut egui::Ui, act: &mut Option<Do>| {
+        for (name, high) in tracks::HEIGHTS {
+            if ui.selectable_label(lane.high == high, name).clicked() {
+                *act = Some(Do::High(alone(ui).then_some(lane.id), high));
+                ui.close();
+            }
+        }
+    };
+    egui::Popup::context_menu(&back).show(|ui| heights(ui, &mut act));
+
+    let place = at(3., 17., 15., 95.);
+    let name = lane.what.name(track);
+    let press = tracks::field(ui, place, "Automation Type", "", true);
+    let ink = match lane.what.is_automated(track, None, sums) {
+        true => ORANGE,
+        false => C::WHITE,
+    };
+    let room = Rect::from_min_max(place.min, place.max - vec2(12., 0.));
+    tracks::fitted(ui, room.shrink2(vec2(4., 0.)), 10., ink, &name);
+    let arrow = Rect::from_min_max(pos2(room.right(), place.top()), place.max);
+    icons::mark(ui, arrow, "dropdown-small", LABEL);
+    press.clone().on_hover_text(&name);
+    window::choices(&press, |ui| {
+        for what in What::lanes(track) {
+            let own = what == lane.what;
+            if ui.selectable_label(own, named(what, track, sums)).clicked() {
+                act = Some(Do::Turn(lane.id, what));
+            }
+        }
+        ui.separator();
+        for (name, choice) in [
+            ("All Automation Lanes", Do::All),
+            ("Lanes with Automation", Do::Automated),
+            ("Lanes with Automation within Selection", Do::Within),
+            ("Hide All Automation Lanes", Do::Hide),
+        ] {
+            if ui.button(name).clicked() {
+                act = Some(choice);
+            }
+        }
+        ui.separator();
+        ui.menu_button("Lane Height", |ui| heights(ui, &mut act));
+    });
+    let less = Key::new(
+        "Remove Lane",
+        "Remove this lane · Ctrl hides the lanes of this track, Alt those of all tracks",
+    );
+    if window::plate(ui, at(3., 114., 15., 12.), less, "−").clicked() {
+        let held = zooming::clicked_with(ui.ctx());
+        act = Some(match (held.alt, held.command) {
+            (true, _) => Do::HideAll,
+            (_, true) => Do::Hide,
+            _ => Do::Remove(lane.id),
+        });
+    }
+    let more = Key::new("Add Lane", "Add a lane");
+    if window::plate(ui, at(3., 128., 15., 12.), more, "+").clicked() {
+        act = Some(Do::Add(lane.id));
+    }
+    if lane.high >= USUAL
+        && let Some(value) = sight.riding.reads(sight.doc, i, lane.what, sight.cursor)
+    {
+        tracks::fitted(ui, at(21., 21., 15., 91.), 10., NUMBER, &value);
+    }
+    let edge = Rect::from_min_max(pos2(area.left(), area.bottom() - 3.), area.max);
+    let grip = ui.interact(edge, ui.id().with("edge"), egui::Sense::drag());
+    if grip.hovered() || grip.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    }
+    if grip.dragged()
+        && ui.input(|i| i.pointer.is_decidedly_dragging())
+        && let Some(at) = grip.interact_pointer_pos()
+    {
+        // The lanes above change as well, so what they have together counts.
+        let want = match alone(ui) {
+            true => at.y - area.top(),
+            false => (at.y - top) / (above + 1) as f32,
+        };
+        let off = |h: &(&str, f32)| (h.1 - want).abs();
+        let near = tracks::HEIGHTS.into_iter();
+        let near = near.min_by(|a, b| off(a).total_cmp(&off(b)));
+        act = near
+            .map(|n| Do::High(alone(ui).then_some(lane.id), n.1))
+            .or(act);
+    }
+    act
+}
+/// Control on a Mac means this lane alone. Elsewhere that is the Windows key,
+/// which the toolkit does not tell of.
+fn alone(ui: &egui::Ui) -> bool {
+    let held = ui.input(|i| i.modifiers);
+    held.ctrl && !held.command
+}
+fn paint(
+    ui: &egui::Ui,
+    lane: Rect,
+    sight: &Sight,
+    i: usize,
+    trace: Option<&Trace>,
+    marked: Option<&Range<u64>>,
+) {
+    let p = ui.painter_at(lane);
+    p.rect_filled(lane, 0., C::from_gray(19));
+    for &at in &sight.lines {
+        p.vline(at, lane.y_range(), Stroke::new(1_f32, C::from_gray(42)));
+    }
+    for &at in sight.divisions {
+        p.vline(at, lane.y_range(), Stroke::new(1_f32, C::from_gray(34)));
+    }
+    let foot = Stroke::new(1_f32, C::from_gray(60));
+    p.hline(lane.x_range(), lane.bottom() - 0.5, foot);
+    if let Some(trace) = trace {
+        let y = |part: f32| height(lane, part);
+        for (part, word) in trace.marks() {
+            p.hline(
+                lane.x_range(),
+                y(part),
+                Stroke::new(1_f32, C::from_gray(52)),
+            );
+            if lane.height() >= tracks::HEIGHTS[2].1 {
+                let align = match part {
+                    p if p >= 1. => Align2::LEFT_TOP,
+                    p if p <= 0. => Align2::LEFT_BOTTOM,
+                    _ => Align2::LEFT_CENTER,
+                };
+                let at = pos2(lane.left() + 3., y(part));
+                p.text(at, align, word, FontId::proportional(9.), DIM);
+            }
+        }
+        let still = sight.doc.tracks[i].is_automation_off() || !sight.doc.is_active(i);
+        let ink = match still {
+            true => C::from_gray(110),
+            false => tracks::color(sight.doc, i),
+        };
+        let (line, dots) = drawn(trace, lane, sight.x, sight.frame);
+        p.add(egui::Shape::line(line, Stroke::new(1.5_f32, ink)));
+        for dot in dots {
+            p.circle_filled(dot, 2.5, ink);
+        }
+    }
+    if let Some(range) = marked {
+        let part = (sight.x)(range.start)..=(sight.x)(range.end);
+        let shade = C::from_rgba_unmultiplied(238, 242, 246, 56);
+        p.rect_filled(Rect::from_x_y_ranges(part, lane.y_range()), 0., shade);
+    }
+    let white = Stroke::new(1_f32, C::WHITE);
+    p.vline((sight.x)(sight.cursor), lane.y_range(), white);
+}
+fn height(lane: Rect, part: f32) -> f32 {
+    lane.bottom() - RIM_ROOM - part * (lane.height() - 2. * RIM_ROOM)
+}
+/// The curve in a lane, and its points if they are far enough apart. The work
+/// is bounded by the width of the lane, however many points there are.
+fn drawn(
+    trace: &Trace,
+    lane: Rect,
+    x: &dyn Fn(u64) -> f32,
+    frame: &dyn Fn(f32) -> u64,
+) -> (Vec<Pos2>, Vec<Pos2>) {
+    let spot = |at: f32, part: f32| pos2(at, height(lane, part));
+    let mut line = Vec::new();
+    // Between two pixels can be less than a frame. Each frame is drawn where it
+    // is, and one more at both sides.
+    let mut first = frame(lane.left()).saturating_sub(1);
+    let last = frame(lane.right()).saturating_add(1);
+    let mut n = trace.before(first);
+    let all = trace.before(last) - n;
+    let few = all as f32 <= lane.width() / 8.;
+    let mut dots = Vec::new();
+    let mut from = lane.left();
+    while from < lane.right() {
+        let to = (from + STEP).min(lane.right());
+        let next = match to < lane.right() {
+            true => frame(to).max(first),
+            false => last,
+        };
+        let end = trace.before(next).max(n);
+        // A point that is right here is drawn below, with the jump to it.
+        if next > first && (end == n || trace.point(n).0 != first) {
+            line.push(spot(x(first), trace.at(first)));
+        }
+        let shown = match end - n > DENSE {
+            false => (n..end).collect(),
+            true => {
+                let [low, high] = trace.ends(n..end);
+                vec![n, low.min(high), low.max(high), end - 1]
+            }
+        };
+        for k in shown {
+            let (at, part) = trace.point(k);
+            if let Some(held) = trace.held(k) {
+                line.push(spot(x(at), held));
+            }
+            line.push(spot(x(at), part));
+            if few {
+                dots.push(spot(x(at), part));
+            }
+        }
+        (n, from, first) = (end, to, next);
+    }
+    line.push(spot(x(last), trace.at(last)));
+    (line, dots)
+}
+impl Studio {
+    pub(super) fn do_lanes(&mut self, i: usize, act: Do) {
+        let drawn = self.span.as_ref().map(tools::Span::range);
+        let drawn = drawn.filter(|r| !r.is_empty());
+        let within = match act {
+            Do::Within => drawn.or_else(|| Some(self.area().ok()?.span().range())),
+            _ => None,
+        };
+        let Some(doc) = &self.doc else { return };
+        if let Err(e) = self.auto_lanes.act(doc, i, act, within) {
+            self.status = e.into();
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "auto_lanes_tests.rs"]
+mod tests;

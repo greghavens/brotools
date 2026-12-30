@@ -795,7 +795,7 @@ pub(super) mod tests {
         }]
     }
     impl Window {
-        fn hit(&mut self, pos: Pos2, button: egui::PointerButton) {
+        pub fn hit(&mut self, pos: Pos2, button: egui::PointerButton) {
             self.frame(vec![egui::Event::PointerMoved(pos)]);
             for pressed in [true, false] {
                 self.frame(vec![egui::Event::PointerButton {
@@ -811,7 +811,7 @@ pub(super) mod tests {
             egui::Popup::is_any_open(&self.ctx)
         }
         /// Where the last such word is drawn.
-        fn word(&mut self, word: &str) -> Option<Pos2> {
+        pub fn word(&mut self, word: &str) -> Option<Pos2> {
             fn find(shape: &egui::Shape, word: &str) -> Option<Pos2> {
                 match shape {
                     egui::Shape::Text(t) if t.galley.text() == word => Some(t.pos),
