@@ -227,6 +227,27 @@ fn folders_keep_their_tracks() {
     }
 }
 
+#[test]
+fn a_held_row_is_no_reason_if_a_folder_is_one() {
+    // Hall holds Mono and Room, and stays in its row.
+    let mut blocks = tables(&[folder(1, &[2, 3, 4]), folder(4, &[5])]);
+    into_strips(&mut blocks, |_| super::held(0, u16::MAX));
+    let (song, raw) = song(&blocks);
+    for (first, why) in [("Hall", None), ("Master Fader", Some(HELD))] {
+        let (mut now, original) = song.open();
+        let order = match why {
+            None => ["Hall", "Mono", "Room", "Keys", "Master Fader", "Wide"],
+            Some(_) => ["Master Fader", "Hall", "Mono", "Wide", "Room", "Keys"],
+        };
+        assert_eq!(order[0], first);
+        put(&mut now, &order);
+        let out = original.rewrite(&now).unwrap();
+        let lost = [Some("Track order"), why];
+        assert_eq!(out.missing, lost.into_iter().flatten().collect::<Vec<_>>());
+        assert!(out.bytes == raw);
+    }
+}
+
 /// Leaves one marker, with less rows than there are tracks.
 fn fewer_in_a_marker(b: &mut Vec<u8>) {
     let kids = check::blocks(b, (9, b.len()));
@@ -377,23 +398,29 @@ pub(super) const PORTS: &str = "Tracks that a list of MIDI inputs or outputs nam
 pub(super) const MASTER: &str = "Tracks cannot be moved or removed in this Pro Tools file, because \
                                  its VCA master does not match its groups";
 /// A row with a MIDI input or output, as real sessions have it.
-pub(super) fn port(number: u32, id: &[u8; 16]) -> Vec<u8> {
-    ports(&[(
-        0x2097,
-        [&[1][..], &number.to_le_bytes(), &[0; 8], id].concat(),
-    )])
+pub(super) fn port(output: bool, number: u32, id: &[u8; 16]) -> Vec<u8> {
+    ports(
+        output,
+        &[(
+            0x2097,
+            [&[1][..], &number.to_le_bytes(), &[0; 8], id].concat(),
+        )],
+    )
 }
 /// A row with ports that have these blocks at their ends.
-fn ports(ends: &[(u16, Vec<u8>)]) -> Vec<u8> {
+fn ports(output: bool, ends: &[(u16, Vec<u8>)]) -> Vec<u8> {
+    // The name is at each level, with other bytes around it.
+    let (out, name) = (u8::from(output), text("Port 1"));
     let one = |(kind, body): &(u16, Vec<u8>)| {
-        let path = [0x208c, 0x2086, 0x2006].iter();
-        path.fold(block(*kind, 1, body), |mut body, kind| {
-            // Zeros are behind the outermost but one.
-            if *kind == 0x2006 {
-                body.extend([0; 4]);
-            }
-            block(*kind, 1, &body)
-        })
+        let end = block(*kind, 1, body);
+        let end = block(0x208c, 1, &[&[0; 2], &name[..], &[1], &end].concat());
+        let end = [&[0], &name[..], &[out, 0, 0, 0], &end].concat();
+        let end = block(0x2086, 1, &end);
+        block(
+            0x2006,
+            1,
+            &[&[0xff; 2], &name[..], &[0xff * out], &end, &[0; 4]].concat(),
+        )
     };
     let all = ends.iter().flat_map(one).collect::<Vec<_>>();
     let count = (ends.len() as u32).to_le_bytes();
@@ -428,12 +455,13 @@ pub(super) fn linked(table: u16) -> Vec<Vec<u8>> {
     let at = own.iter().rfind(|b| b.0 == 0x2611).unwrap().1.1 + 38;
     let id = [0xb5; 16];
     mixer[at..at + 16].copy_from_slice(&id);
+    let output = table == 0x2023;
     let rows = [
-        ports(&[(0x208e, vec![3; 8]), (0x208e, vec![4; 8])]),
-        port(7, &[0xa4; 16]),
-        port(9, &id),
+        ports(output, &[(0x208e, vec![3; 8]), (0x208e, vec![4; 8])]),
+        port(output, 7, &[0xa4; 16]),
+        port(output, 9, &id),
     ];
-    if table == 0x2023 {
+    if output {
         blocks.push(outputs(&rows));
         return blocks;
     }
@@ -499,8 +527,13 @@ fn lists_of_ports_stay_when_instruments_move() {
         assert!(indexed(&out.bytes) == out.bytes);
     }
     // They are sorted by number, and have no other rows and no other bytes.
-    let good = port(7, &[1; 16]);
-    let framed = outputs(&[good.clone(), port(8, &[2; 16]), port(9, &[3; 16])]);
+    let good = port(false, 7, &[1; 16]);
+    let out = port(true, 7, &[1; 16]);
+    let framed = outputs(&[
+        out.clone(),
+        port(true, 8, &[2; 16]),
+        port(true, 9, &[3; 16]),
+    ]);
     let body = &framed[9..];
     let mut swapped = body.to_vec();
     let at = |kind: u16| {
@@ -518,8 +551,10 @@ fn lists_of_ports_stay_when_instruments_move() {
         with(111 + 18 + 1 + 84),
         with(body.len()),
         swapped,
-        outputs(std::slice::from_ref(&good))[9..].to_vec(),
-        outputs(&[&good[..], &[0]].map(|b| b.to_vec()))[9..].to_vec(),
+        outputs(std::slice::from_ref(&out))[9..].to_vec(),
+        outputs(&[&out[..], &[0]].map(|b| b.to_vec()))[9..].to_vec(),
+        // One that has the form of an input.
+        outputs(&[out, port(false, 8, &[2; 16]), port(true, 9, &[3; 16])])[9..].to_vec(),
     ];
     let count = |n: u32, rows: &[&[u8]]| [&n.to_le_bytes()[..], &rows.concat()].concat();
     let row = |body: &[&[u8]]| count(1, &[&block(0x2005, 1, &body.concat())]);
@@ -537,7 +572,7 @@ fn lists_of_ports_stay_when_instruments_move() {
         count(1, &[]),
         count(2, &[&good]),
         count(0, &[&good]),
-        count(3, &[&good, &skipped, &port(9, &[3; 16])]),
+        count(3, &[&good, &skipped, &port(false, 9, &[3; 16])]),
         count(1, &[&good, &[0]]),
         // The same for the ports in a row, which has no name.
         row(&[&[0, 0, 0, 0, 1, 0, 0, 0]]),
@@ -553,18 +588,52 @@ fn lists_of_ports_stay_when_instruments_move() {
         row(&[&own[..8], &block(0x2006, 1, &own[17..own.len() - 4])]),
         row(&[&own[..8], &block(0x2006, 1, &[&own[17..], &[0]].concat())]),
     ];
+    // A block that cannot be read ahead of a good one, and other bytes around the name.
+    let spots = [0x2006, 0x2086, 0x208c].map(|kind: u16| {
+        let at = good.windows(2).position(|w| w == kind.to_le_bytes());
+        at.unwrap() + 2
+    });
+    let ahead = [0x2086, 0x208c, 0x2097].map(|kind: u16| {
+        let at = good.windows(2).position(|w| w == kind.to_le_bytes());
+        at.unwrap() - 7
+    });
+    let mut damaged = block(0x2097, 1, &[1; 29]);
+    damaged[0] = 0;
+    let mut levels = Vec::new();
+    for (level, (spot, ahead)) in spots.into_iter().zip(ahead).enumerate() {
+        let mut port = good.clone();
+        port.splice(ahead..ahead, damaged.iter().copied());
+        // The sizes of all blocks around it, the row included.
+        for at in [2].into_iter().chain(spots[..=level].iter().map(|s| s - 6)) {
+            let at = if at == 2 { 3 } else { at };
+            let size = u32::from_le_bytes(port[at..at + 4].try_into().unwrap());
+            let size = size + damaged.len() as u32;
+            port[at..at + 4].copy_from_slice(&size.to_le_bytes());
+        }
+        levels.push(count(1, &[&port]));
+        for at in [spot, ahead - 1] {
+            let mut port = good.clone();
+            port[at] ^= 1;
+            levels.push(count(1, &[&port]));
+        }
+    }
+    assert_eq!(levels.len(), 9);
+    let starts = starts.into_iter().chain(levels);
     let ends = ends.into_iter().map(|b| (0x2023, b));
     let starts = starts.into_iter().map(|b| (0x2004, b));
     let bad = [
-        (0x2004, vec![port(9, &[1; 16]), port(7, &[2; 16])]),
-        (0x2004, vec![good.clone(), port(7, &[2; 16])]),
+        (
+            0x2004,
+            vec![port(false, 9, &[1; 16]), port(false, 7, &[2; 16])],
+        ),
+        (0x2004, vec![good.clone(), port(false, 7, &[2; 16])]),
         (0x2004, vec![block(0x2005, 1, &[0; 9])]),
         (0x2004, vec![block(0x2005, 1, &[1; 8])]),
         (0x2004, vec![block(0x2006, 1, &[0; 8])]),
         (0x2004, vec![block(0x2005, 1, &block(0x2097, 1, &[1; 29]))]),
-        (0x2004, vec![ports(&[(0x2097, vec![1; 30])])]),
-        (0x2004, vec![ports(&[(0x208e, vec![1; 9])])]),
-        (0x2004, vec![ports(&[(0x208f, vec![1; 8])])]),
+        (0x2004, vec![ports(false, &[(0x2097, vec![1; 30])])]),
+        (0x2004, vec![ports(false, &[(0x208e, vec![1; 9])])]),
+        (0x2004, vec![ports(false, &[(0x208f, vec![1; 8])])]),
     ];
     let bad = bad.map(|(table, rows)| (table, super::list(table, &rows)[9..].to_vec()));
     for (n, (table, body)) in bad.into_iter().chain(starts).chain(ends).enumerate() {
