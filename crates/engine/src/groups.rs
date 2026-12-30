@@ -130,7 +130,7 @@ impl Clip {
         self.level(0)
     }
     /// The same, `depth` groups further in.
-    fn level(&self, depth: usize) -> Range<u64> {
+    pub(super) fn level(&self, depth: usize) -> Range<u64> {
         let Some(group) = self.props.groups.get(depth) else {
             return self.start..self.end();
         };
@@ -256,9 +256,10 @@ fn part(group: &mut ClipGroup, clip: &Clip, at: u64, numbers: &mut Numbers) -> R
     }
     group.set_root(clip, root)
 }
-/// The same as `part_groups` for many cuts, which the clips themselves have had
-/// already. Each clip only goes by the cuts next to it, so that the work does
-/// not grow with both.
+/// The same as `part_groups` for many cuts in a row, which the clips themselves
+/// have had already. What is behind each cut gets its number from all of those
+/// before it, so that tracks with other cuts do not share one. That is worked
+/// out once for each group, so the work does not grow with clips and cuts.
 pub(super) fn part_groups_at(
     clips: &mut [Clip],
     all: &BTreeSet<u64>,
@@ -276,6 +277,8 @@ pub(super) fn part_groups_at(
         let cut = groups.filter(|g| g.pass.is_some() && across(g, clip));
         open.extend(cut.map(|g| g.key(clip)));
     }
+    // Each cut inside a group, and what the rest behind it is then called.
+    let mut behind = BTreeMap::<Key, Vec<(u64, Key)>>::new();
     for clip in clips {
         let opens = |g: &ClipGroup| open.contains(&g.key(clip));
         let parts = |g: &ClipGroup| g.pass.is_none() && across(g, clip);
@@ -285,14 +288,31 @@ pub(super) fn part_groups_at(
         clip.editable()?;
         let mut groups = std::mem::take(&mut clip.props.groups);
         groups.retain(|g| !open.contains(&g.key(clip)));
-        let before = all.range(..=clip.start).next_back();
         let after = all.range(clip.end()..).next();
         for group in groups.iter_mut().filter(|g| g.pass.is_none()) {
-            for &at in before.into_iter().chain(after) {
-                let edge = i128::from(at);
-                if group.begin(clip) < edge && edge < group.stop(clip) {
-                    part(group, clip, at, numbers)?;
+            let old = group.key(clip);
+            let from = u64::try_from(old.1).map_or(0, |b| b.saturating_add(1));
+            if from <= clip.start {
+                let steps = behind.entry(old).or_default();
+                // The clips are in no order.
+                let next = steps.last().map_or(from, |(at, _)| at + 1);
+                if next <= clip.start {
+                    for &at in all.range(next..=clip.start) {
+                        let last = steps.last().map_or(old, |s: &(u64, Key)| s.1);
+                        let id = numbers.of(last, Some((at, true)))?;
+                        steps.push((at, (id, i128::from(at))));
+                    }
                 }
+                let count = steps.partition_point(|(at, _)| *at <= clip.start);
+                if let Some((_, (id, start))) = steps[..count].last() {
+                    let (root, end) = (group.root(clip), group.stop(clip));
+                    group.id = *id;
+                    group.place(clip, *start, end)?;
+                    group.set_root(clip, root)?;
+                }
+            }
+            if let Some(&at) = after.filter(|at| i128::from(**at) < group.stop(clip)) {
+                part(group, clip, at, numbers)?;
             }
         }
         clip.props.groups = groups;
