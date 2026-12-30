@@ -4,10 +4,11 @@
 //!
 //! The queue has a fixed size. If it is ever full, what did not fit is not
 //! merely left out, as it could be the end of a note: the callback is told by a
-//! counter, which cannot be full, and lets go of everything.
+//! counter, which cannot be full, and lets go of everything. Whatever else makes
+//! a track let go is counted as well, so it never waits for what is queued.
 use super::*;
 use brotools_engine::{
-    Strips,
+    Cuts, Strips,
     midi_heard::{Listen, Played},
 };
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -25,27 +26,20 @@ const BLOCK: usize = 512;
 const WORK: usize = 16;
 
 #[derive(Clone, Copy)]
-enum Act {
-    /// A message for one track.
-    Play(usize, [u8; 3]),
-    /// The keyboard lets go of all it holds.
-    Leave,
-    /// One track, or all of them, let go of everything.
-    Hush(Option<usize>),
-}
-#[derive(Clone, Copy)]
 struct Item {
     /// The strips that the track is one of. See `Out::set`.
     set: u64,
+    track: usize,
+    /// How often the track had let go of everything by then.
+    cut: u64,
     port: u16,
-    act: Act,
+    /// The message, or none if the keyboard lets go of all it holds.
+    bytes: Option<[u8; 3]>,
 }
 #[derive(Default)]
 struct Shared {
     /// Counts what did not fit.
     lost: AtomicU64,
-    /// Counts how often everything was let go, each time once that is queued.
-    hushes: AtomicU64,
     /// Where the timeline stands while nothing plays.
     at: AtomicU64,
 }
@@ -60,18 +54,30 @@ struct Desk {
     /// Every keyboard heard so far. Its place stands for it in the callback.
     ports: Vec<Arc<str>>,
     set: u64,
+    cuts: Cuts,
     tracks: Vec<(usize, Listen)>,
 }
 impl Desk {
-    fn send(&mut self, port: u16, act: Act) {
+    fn send(&mut self, track: usize, port: u16, bytes: Option<[u8; 3]>) {
         let Some(wire) = &mut self.wire else { return };
-        let set = self.set;
-        let told = match wire.queue.push(Item { set, port, act }) {
-            Err(_) => &wire.shared.lost,
-            Ok(()) if matches!(act, Act::Hush(None)) => &wire.shared.hushes,
-            Ok(()) => return,
+        let item = Item {
+            set: self.set,
+            track,
+            cut: self.cuts.get(track).map_or(0, |c| c.load(Relaxed)),
+            port,
+            bytes,
         };
-        told.fetch_add(1, Release);
+        if wire.queue.push(item).is_err() {
+            wire.shared.lost.fetch_add(1, Release);
+        }
+    }
+    /// The tracks that are not to go `on` let go of everything.
+    fn cut(&self, on: impl Fn(&(usize, Listen)) -> bool) {
+        for track in self.tracks.iter().filter(|t| !on(t)) {
+            if let Some(cut) = self.cuts.get(track.0) {
+                cut.fetch_add(1, Release);
+            }
+        }
     }
 }
 /// The end that keyboards and the window share. No callback of a device ever
@@ -95,7 +101,12 @@ impl Thru {
         });
         let n = n as u16;
         let Some(bytes) = bytes else {
-            return desk.send(n, Act::Leave);
+            // One for each track, as each can have many notes to end.
+            for i in 0..desk.tracks.len() {
+                let track = desk.tracks[i].0;
+                desk.send(track, n, None);
+            }
+            return;
         };
         // The same choice as a take makes.
         let played = Played {
@@ -106,8 +117,8 @@ impl Thru {
         for i in 0..desk.tracks.len() {
             let (track, listen) = &desk.tracks[i];
             if listen.takes(&played) {
-                let act = Act::Play(*track, bytes);
-                desk.send(n, act);
+                let track = *track;
+                desk.send(track, n, Some(bytes));
             }
         }
     }
@@ -115,34 +126,24 @@ impl Thru {
     pub fn connect(&self, wire: Option<Wire>) {
         let mut desk = self.desk();
         (desk.wire, desk.set) = (wire, 0);
+        desk.cuts = Default::default();
         desk.tracks.clear();
     }
     /// These tracks hear these keyboards from now on, through these strips. One
     /// that no longer does, or hears another, lets go of what it holds.
-    pub fn turn(&self, set: u64, tracks: Vec<(usize, Listen)>, at: u64) {
+    pub fn turn(&self, strips: Option<(u64, Cuts)>, tracks: Vec<(usize, Listen)>, at: u64) {
         let mut desk = self.desk();
         if let Some(wire) = &desk.wire {
             wire.shared.at.store(at, Relaxed);
         }
-        if desk.set == set && desk.tracks == tracks {
-            return;
-        }
+        let (set, cuts) = strips.unwrap_or_default();
         // Those before may go on for a while, and new ones begin with nothing.
-        if desk.set != set {
-            desk.send(0, Act::Hush(None));
-        } else {
-            for i in 0..desk.tracks.len() {
-                if !tracks.contains(&desk.tracks[i]) {
-                    let track = desk.tracks[i].0;
-                    desk.send(0, Act::Hush(Some(track)));
-                }
-            }
-        }
-        (desk.set, desk.tracks) = (set, tracks);
+        desk.cut(|t| desk.set == set && tracks.contains(t));
+        (desk.set, desk.cuts, desk.tracks) = (set, cuts, tracks);
     }
     /// Lets go of everything.
     pub fn hush(&self) {
-        self.desk().send(0, Act::Hush(None));
+        self.desk().cut(|_| false);
     }
 }
 /// The callback's end. It never waits, and takes and frees no memory.
@@ -150,7 +151,6 @@ pub struct Hands {
     queue: Consumer<Item>,
     shared: Arc<Shared>,
     lost: u64,
-    hushes: u64,
 }
 pub fn wire() -> (Wire, Hands) {
     let (to, from) = RingBuffer::new(ROOM);
@@ -159,60 +159,46 @@ pub fn wire() -> (Wire, Hands) {
         queue: from,
         shared: shared.clone(),
         lost: 0,
-        hushes: 0,
     };
     (Wire { queue: to, shared }, hands)
 }
 impl Hands {
-    fn pop(&mut self) -> Option<Item> {
-        let item = self.queue.pop().ok()?;
-        self.hushes += u64::from(matches!(item.act, Act::Hush(None)));
-        Some(item)
-    }
     /// Plays what has come for these strips, ahead of a block of so many
     /// frames. `at` is where playback stands.
     pub fn play(&mut self, set: u64, strips: &mut Strips, at: Option<u64>, frames: usize) {
         strips.now = at.unwrap_or_else(|| self.shared.at.load(Relaxed));
         let lost = self.shared.lost.load(Acquire);
+        strips.cut();
         if lost != self.lost {
             self.lost = lost;
             // All that came before the loss is among these.
             for _ in 0..ROOM {
-                if self.pop().is_none() {
+                if self.queue.pop().is_err() {
                     break;
                 }
             }
             return strips.hush(|_| false);
         }
-        let hushes = self.shared.hushes.load(Acquire);
         let (mut most, mut work) = (BLOCK, frames * WORK);
-        loop {
-            // Whatever is queued ahead of a hush need not be played any more,
-            // so that a stop never waits for it.
-            let over = self.hushes < hushes;
+        for _ in 0..ROOM {
+            // What is for later strips waits until they are here.
+            let Some(item) = self.queue.peek().ok().copied().filter(|i| i.set <= set) else {
+                break;
+            };
+            // Nothing else has to wait for what is over.
+            let over = item.set < set || !strips.reaches(item.track, item.cut);
             if !over && (most == 0 || work == 0) {
                 break;
             }
-            // What is for later strips waits until they are here.
-            if self.queue.peek().map_or(true, |i| i.set > set) {
-                break;
-            }
-            let Some(item) = self.pop() else { break };
-            if !over {
-                most -= 1;
-            }
-            if item.set < set {
+            _ = self.queue.pop();
+            if over {
                 continue;
             }
-            match item.act {
-                Act::Hush(None) => strips.hush(|_| false),
-                _ if over => {}
-                Act::Play(track, bytes) => {
-                    work = work.saturating_sub(strips.play(track, item.port, bytes));
-                }
-                Act::Leave => strips.leave(item.port),
-                Act::Hush(Some(track)) => strips.hush(|t| t != track),
-            }
+            most -= 1;
+            work = work.saturating_sub(match item.bytes {
+                Some(bytes) => strips.play(item.track, item.port, bytes),
+                None => strips.leave(item.track, item.port),
+            });
         }
     }
 }
@@ -226,7 +212,7 @@ mod tests {
     };
 
     /// An organ behind three effects that each make eight notes of one.
-    fn strips() -> Result<Strips> {
+    fn strips(count: usize) -> Result<Strips> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("mix.json");
         let mut stack = Insert::new("notestack");
@@ -243,21 +229,100 @@ mod tests {
         keys.midi = Some(midi::MidiTrack::empty(480, "Keys"));
         keys.inserts = vec![stack.clone(), stack.clone(), stack, Insert::new("organ")];
         let mut doc = desktop::blank();
-        doc.tracks.push(keys);
-        let heard = [0].into();
+        for n in 0..count {
+            keys.name = format!("Keys {n}");
+            doc.tracks.push(keys.clone());
+        }
+        let heard = (0..count).collect();
         let bare = doc.stripped(&heard).0;
         bare.live_strips(&path, &mut MediaPool::default(), &heard, 64)
     }
-    fn desk() -> (Thru, Hands, Arc<str>) {
+    fn desk(strips: &Strips) -> (Thru, Hands, Arc<str>) {
         let (wire, hands) = wire();
         let thru = Thru::default();
         thru.connect(Some(wire));
-        thru.turn(0, vec![(0, Listen::default())], 0);
+        let all = (0..strips.count()).map(|t| (t, Listen::default()));
+        thru.turn(Some((0, strips.cuts())), all.collect(), 0);
         (thru, hands, "Keys".into())
+    }
+    const DOWN: Option<[u8; 3]> = Some([0x90, 60, 100]);
+    #[test]
+    fn a_keyboard_that_goes_takes_no_more_work_than_there_is_time_for() -> Result<()> {
+        for hushed in [false, true] {
+            let mut strips = strips(32)?;
+            let (thru, mut hands, port) = desk(&strips);
+            thru.play(&port, DOWN);
+            while hands.queue.slots() > 0 {
+                hands.play(0, &mut strips, None, 64);
+            }
+            thru.play(&port, None);
+            // It is back at once, and this note is not part of what it left.
+            thru.play(&port, Some([0x90, 62, 100]));
+            hands.play(0, &mut strips, None, 64);
+            let left = hands.queue.slots();
+            assert!((62..64).contains(&left), "{left}");
+            if hushed {
+                thru.hush();
+                hands.play(0, &mut strips, None, 64);
+                assert_eq!(hands.queue.slots(), 0);
+            }
+            let mut blocks = 0;
+            while hands.queue.slots() > 0 {
+                let before = hands.queue.slots();
+                hands.play(0, &mut strips, None, 64);
+                assert!((1..=2).contains(&(before - hands.queue.slots())));
+                blocks += 1;
+            }
+            assert!(hushed || blocks >= 31);
+            for t in 0..32 {
+                assert_eq!(strips.play(t, 0, [0x80, 60, 0]), 0);
+                assert_eq!(strips.play(t, 0, [0x80, 62, 0]) > 0, !hushed);
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn a_track_that_hears_another_keyboard_does_not_wait_for_the_queue() -> Result<()> {
+        let mut strips = strips(2)?;
+        let (thru, mut hands, _) = desk(&strips);
+        let ports: [Arc<str>; 2] = ["Upper".into(), "Lower".into()];
+        let cuts = strips.cuts();
+        let turn = |first: usize| {
+            let listens = [first, 1].map(|n| Listen {
+                port: Some(ports[n].to_string()),
+                channel: None,
+            });
+            let tracks = listens.into_iter().enumerate().collect();
+            thru.turn(Some((0, cuts.clone())), tracks, 0);
+        };
+        turn(0);
+        thru.play(&ports[0], DOWN);
+        thru.play(&ports[1], DOWN);
+        for _ in 0..4 {
+            hands.play(0, &mut strips, None, 64);
+        }
+        assert_eq!(hands.queue.slots(), 0);
+        for _ in 0..500 {
+            thru.play(&ports[0], Some([0x90, 64, 100]));
+            thru.play(&ports[0], Some([0x80, 64, 0]));
+        }
+        turn(1);
+        // Both tracks hear this one now.
+        thru.play(&ports[1], Some([0x90, 62, 100]));
+        hands.play(0, &mut strips, None, 64);
+        assert_eq!(strips.play(0, 0, [0x80, 60, 0]), 0);
+        hands.play(0, &mut strips, None, 64);
+        assert_eq!(hands.queue.slots(), 0);
+        for (track, key, held) in [(0, 62, true), (1, 60, true), (0, 64, false)] {
+            let end = strips.play(track, 1, [0x80, key, 0]);
+            assert_eq!(end > 0, held, "{track} {key}");
+        }
+        Ok(())
     }
     #[test]
     fn a_block_takes_no_more_work_than_it_has_time_for() -> Result<()> {
-        let (mut strips, (thru, mut hands, port)) = (strips()?, desk());
+        let mut strips = strips(1)?;
+        let (thru, mut hands, port) = desk(&strips);
         assert!(strips.play(0, 0, [0x90, 60, 100]) >= 512);
         assert!(strips.play(0, 0, [0x80, 60, 0]) >= 512);
         for _ in 0..256 {
@@ -286,7 +351,8 @@ mod tests {
     #[test]
     fn a_stop_does_not_wait_for_what_is_queued() -> Result<()> {
         for lost in [false, true] {
-            let (mut strips, (thru, mut hands, port)) = (strips()?, desk());
+            let mut strips = strips(1)?;
+            let (thru, mut hands, port) = desk(&strips);
             for round in 0..3 {
                 for _ in 0..if lost { ROOM } else { 1000 } {
                     thru.play(&port, Some([0x90, 60, 100]));
@@ -303,6 +369,10 @@ mod tests {
                 let end = strips.play(0, 0, [0x80, 62, 0]);
                 assert_eq!(end > 0, !lost, "{lost} {round}");
             }
+            // A message can bring the news of a cut ahead of its counter.
+            assert!(strips.play(0, 0, [0x90, 64, 100]) > 0);
+            assert!(strips.reaches(0, 4) && !strips.reaches(0, 3));
+            assert_eq!(strips.play(0, 0, [0x80, 64, 0]), 0);
         }
         Ok(())
     }
