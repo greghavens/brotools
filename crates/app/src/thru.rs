@@ -175,8 +175,16 @@ pub fn wire() -> (Wire, Hands) {
 }
 impl Hands {
     /// Plays what has come for these strips, ahead of a block of so many
-    /// frames. `at` is where playback stands.
-    pub fn play(&mut self, set: u64, strips: &mut Strips, at: Option<u64>, frames: usize) {
+    /// frames. `at` is where playback stands. The `next` strips go on from these
+    /// as soon as they can.
+    pub fn play(
+        &mut self,
+        set: u64,
+        strips: &mut Strips,
+        next: Option<(u64, &Strips)>,
+        at: Option<u64>,
+        frames: usize,
+    ) {
         strips.now = at.unwrap_or_else(|| self.shared.at.load(Relaxed));
         let lost = self.shared.lost.load(Acquire);
         strips.cut();
@@ -192,15 +200,18 @@ impl Hands {
         }
         let (mut most, mut work) = (BLOCK, frames * WORK);
         for _ in 0..ROOM {
-            // What is for later strips waits until they are here.
-            let ready = self.queue.peek().is_ok_and(|i| i.set <= set);
+            // What is for later strips waits until they are here, unless it is
+            // heard through these in the same way.
+            let early = |i: &Item| next.is_some_and(|n| n.0 == i.set && n.1.goes_on(i.track));
+            let ready = self.queue.peek().is_ok_and(|i| i.set <= set || early(i));
             if !ready || most == 0 || work == 0 {
                 break;
             }
             let Ok(item) = self.queue.pop() else { break };
             // What is over costs nothing. A track that went on takes what was
             // for the strips before, as long as it was not cut since.
-            if item.set < strips.since.unwrap_or(set) || !strips.reaches(item.track, item.cut) {
+            let heeded = strips.heeds(item.track, item.set, set);
+            if !heeded || !strips.reaches(item.track, item.cut) {
                 continue;
             }
             most -= 1;
@@ -266,23 +277,23 @@ mod tests {
             let (thru, mut hands, port) = desk(&strips);
             thru.play(&port, DOWN);
             while hands.queue.slots() > 0 {
-                hands.play(0, &mut strips, None, 64);
+                hands.play(0, &mut strips, None, None, 64);
             }
             thru.play(&port, None);
             // It is back at once, and this note is not part of what it left.
             thru.play(&port, Some([0x90, 62, 100]));
-            hands.play(0, &mut strips, None, 64);
+            hands.play(0, &mut strips, None, None, 64);
             let left = hands.queue.slots();
             assert!((62..64).contains(&left), "{left}");
             if hushed {
                 thru.hush();
-                hands.play(0, &mut strips, None, 64);
+                hands.play(0, &mut strips, None, None, 64);
                 assert_eq!(hands.queue.slots(), 0);
             }
             let mut blocks = 0;
             while hands.queue.slots() > 0 {
                 let before = hands.queue.slots();
-                hands.play(0, &mut strips, None, 64);
+                hands.play(0, &mut strips, None, None, 64);
                 assert!((1..=2).contains(&(before - hands.queue.slots())));
                 blocks += 1;
             }
@@ -312,7 +323,7 @@ mod tests {
         thru.play(&ports[0], DOWN);
         thru.play(&ports[1], DOWN);
         for _ in 0..4 {
-            hands.play(0, &mut strips, None, 64);
+            hands.play(0, &mut strips, None, None, 64);
         }
         assert_eq!(hands.queue.slots(), 0);
         for _ in 0..500 {
@@ -322,13 +333,32 @@ mod tests {
         turn(1);
         // Both tracks hear this one now.
         thru.play(&ports[1], Some([0x90, 62, 100]));
-        hands.play(0, &mut strips, None, 64);
+        hands.play(0, &mut strips, None, None, 64);
         assert_eq!(strips.play(0, 0, [0x80, 60, 0]), 0);
-        hands.play(0, &mut strips, None, 64);
+        hands.play(0, &mut strips, None, None, 64);
         assert_eq!(hands.queue.slots(), 0);
         for (track, key, held) in [(0, 62, true), (1, 60, true), (0, 64, false)] {
             let end = strips.play(track, 1, [0x80, key, 0]);
             assert_eq!(end > 0, held, "{track} {key}");
+        }
+        Ok(())
+    }
+    #[test]
+    fn a_track_that_was_replaced_hears_nothing_from_before() -> Result<()> {
+        let old = strips(3)?;
+        let (thru, mut hands, port) = desk(&old);
+        // One goes on, and one goes on for the second time.
+        let mut next = strips(3)?;
+        assert_eq!(next.keep(&[0, 1].into(), &old.handle(), 0).len(), 2);
+        let mut last = strips(3)?;
+        assert_eq!(last.keep(&[0, 2].into(), &next.handle(), 1).len(), 2);
+        // The output has these by now, but the window has told nobody yet.
+        thru.play(&port, DOWN);
+        while hands.queue.slots() > 0 {
+            hands.play(2, &mut last, None, None, 64);
+        }
+        for (track, held) in [(0, true), (1, false), (2, false)] {
+            assert_eq!(last.play(track, 0, [0x80, 60, 0]) > 0, held, "{track}");
         }
         Ok(())
     }
@@ -346,7 +376,7 @@ mod tests {
         assert_eq!(left, 512);
         let mut blocks = 0;
         while left > 0 {
-            hands.play(0, &mut strips, None, 64);
+            hands.play(0, &mut strips, None, None, 64);
             let now = hands.queue.slots();
             // At least one, and at most two of 512 notes and more.
             assert!((1..=2).contains(&(left - now)), "{left} {now}");
@@ -357,7 +387,7 @@ mod tests {
         for n in 0..512u32 {
             thru.play(&port, Some([0xb0, 1, (n % 128) as u8]));
         }
-        hands.play(0, &mut strips, None, 64);
+        hands.play(0, &mut strips, None, None, 64);
         assert_eq!(hands.queue.slots(), 0);
         Ok(())
     }
@@ -375,7 +405,7 @@ mod tests {
                     // What comes behind it is played.
                     thru.play(&port, Some([0x90, 62, 100]));
                 }
-                hands.play(0, &mut strips, None, 64);
+                hands.play(0, &mut strips, None, None, 64);
                 assert_eq!(hands.queue.slots(), 0, "{lost} {round}");
                 // The note behind it has the only end there is.
                 assert_eq!(strips.play(0, 0, [0x80, 60, 0]), 0);
