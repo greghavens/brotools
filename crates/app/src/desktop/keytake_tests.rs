@@ -61,6 +61,7 @@ impl Room {
         };
         let way = Way {
             over: vec![(0, self.keys.how(false))],
+            release: self.keys.release,
             heard_only: false,
             first: first.map(|ms| self.at(ms)),
             quantize: self.quantize.map(|to| Ok((to, 1))),
@@ -298,6 +299,7 @@ fn a_loop_can_go_round_very_often() {
         });
         let way = Way {
             over: vec![(0, over)],
+            release: Merge::Latch,
             heard_only: false,
             first: None,
             quantize: None,
@@ -345,6 +347,7 @@ fn a_silent_lap_replaces_only_where_merge_was_off() {
     let off = [long + 24_000, long + 72_000];
     let way = Way {
         over: vec![(0, merge), (off[0], Overdub::Replace), (off[1], merge)],
+        release: Merge::Latch,
         heard_only: false,
         first: None,
         quantize: None,
