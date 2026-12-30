@@ -394,6 +394,56 @@ fn the_latest_text_counts_when_two_toolbars_write_one_value() {
     }
 }
 #[test]
+fn a_text_that_comes_with_enter_counts_as_well() {
+    // Both reach the field in one frame, so it has lost the keyboard by then.
+    let enter = |desk: &mut Desk, at, text: &str| {
+        desk.click(at);
+        desk.key(egui::Key::A, Modifiers::COMMAND);
+        let key = Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        desk.frame(vec![Event::Text(text.into()), key]);
+    };
+    let page = |desk: &mut Desk| {
+        desk.settings().strength = (true, 60);
+        desk.click(PAGE);
+        let shown = desk.frame(vec![]);
+        let value = shown.iter().find(|w| w.0 == "60%" && w.1.y > 100.);
+        value.unwrap().1
+    };
+    for text in ["100", "60"] {
+        // From one toolbar to the other, then from the page, then to it.
+        for (from, to) in [
+            ((false, false), (true, false)),
+            ((true, false), (false, false)),
+            ((false, true), (true, false)),
+            ((true, false), (false, true)),
+        ] {
+            let mut desk = Desk::new();
+            let field = page(&mut desk);
+            desk.both = true;
+            let at = |on_page| if on_page { field } else { STRONG };
+            desk.other = from.0;
+            desk.write(at(from.1), "soft");
+            desk.other = to.0;
+            enter(&mut desk, at(to.1), text);
+            for other in [true, false] {
+                desk.other = other;
+                let shown = desk.frame(vec![]);
+                let old = shown.iter().any(|w| w.0 == "soft");
+                assert!(!old, "{from:?} {to:?} {text} {shown:?}");
+            }
+            let number = text.parse().unwrap();
+            assert_eq!(desk.settings().strength, (true, number));
+            assert!(!desk.blocked(), "{from:?} {to:?} {text}");
+        }
+    }
+}
+#[test]
 fn apply_waits_for_what_is_being_written_in_a_toolbar() {
     for other in [false, true] {
         let mut desk = Desk::new();
