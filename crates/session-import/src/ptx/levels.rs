@@ -21,8 +21,9 @@ const MOST: usize = 100_000;
 /// A straight line in level stays within 0.02 dB of one in decibels over this.
 const PIECE: f64 = 1.;
 
-/// One entry of the list. Any form that was not seen is refused.
-pub(super) fn entry(r: &mut Cursor) -> Result<Level> {
+/// The number of points in an entry, if all ahead of them has the form of the real
+/// ones and the entry is as long as they need.
+pub(super) fn shape(r: &mut Cursor) -> Result<usize> {
     let odd = || "a clip gain has an unknown layout";
     if r.take(4)? != [1, 0x46, 1, 0] {
         return Err(odd().into());
@@ -35,6 +36,12 @@ pub(super) fn entry(r: &mut Cursor) -> Result<Level> {
     if !fits || (base, width) != (0, 4) || usize::from(more) != count - 1 {
         return Err(odd().into());
     }
+    Ok(count)
+}
+/// One entry of the list. Any form that was not seen is refused.
+pub(super) fn entry(r: &mut Cursor) -> Result<Level> {
+    let odd = || "a clip gain has an unknown layout";
+    let count = shape(r)?;
     let first = r.u64()?;
     let mut points = Vec::with_capacity(count);
     points.push((first, value(r)?));
