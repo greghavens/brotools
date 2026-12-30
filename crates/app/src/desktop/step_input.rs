@@ -81,6 +81,8 @@ pub(super) struct StepInput {
     seen: bool,
     /// The page was there in the last frame.
     shown: bool,
+    /// Whether it was on when the keyboards were last given out.
+    had: bool,
 }
 impl Default for StepInput {
     fn default() -> Self {
@@ -103,6 +105,7 @@ impl Default for StepInput {
             reached: None,
             seen: false,
             shown: false,
+            had: false,
         }
     }
 }
@@ -144,6 +147,10 @@ impl StepInput {
             self.cut = self.cut.max(over);
             self.let_go();
         }
+    }
+    #[cfg(test)]
+    pub fn pretend_on(&mut self, on: bool) {
+        self.on = on;
     }
     #[cfg(test)]
     pub fn pretend_shown(&mut self, shown: bool) {
@@ -376,7 +383,13 @@ impl Studio {
     /// Enters what came from the keyboards, the buttons and the keypad. The
     /// page shows a value that cannot be read if `wrong`.
     pub(super) fn step_input(&mut self, ctx: &egui::Context, press: Option<usize>, wrong: bool) {
-        self.editing.steps.seen = true;
+        let steps = &mut self.editing.steps;
+        steps.seen = true;
+        // It has the keyboard for itself from the moment it is there.
+        if !std::mem::replace(&mut steps.shown, true) || steps.on != steps.had {
+            steps.had = steps.on;
+            self.turn_keys();
+        }
         // The page may have chosen another destination just now.
         self.editing.steps.settle(self.cursor);
         // What is held then is not entered later either.
