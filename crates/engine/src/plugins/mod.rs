@@ -19,14 +19,15 @@ mod tools;
 mod vintage;
 use super::{Frame, Result, routing::TILE};
 pub use catalog::{CATALOG, Param, Role, Spec, for_identity, spec};
-use feed::Feed;
 pub(super) use feed::{Act, Cues, beats, cues};
+use feed::{Feed, NONE, Times};
 use moves::Lines;
 pub use moves::{BYPASS, Paths};
 pub(super) use notes::{ROOM, TOGETHER, Touch, perform};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
+    ops::RangeInclusive,
     sync::{
         Arc,
         atomic::{
@@ -163,7 +164,7 @@ impl Insert {
         if self.impulse.is_some() && !spec.impulse {
             return Err(format!("{} on {track} takes no sound file", spec.name).into());
         }
-        self.validate_moves(spec, track)?;
+        self.check_moves(track)?;
         for (id, value) in &self.params {
             let p = spec
                 .params
@@ -352,6 +353,9 @@ impl Plan {
                 plan.keys.push((name.clone(), *keys, plan.latency));
                 *keys += 1;
             }
+            if insert.is_ridden() {
+                plan.bytes += plan.latency as f64 * size_of::<u64>() as f64;
+            }
             let late = insert.latency(spec, rate);
             plan.latency += late;
             plan.active = true;
@@ -437,10 +441,15 @@ struct Slot {
     on: bool,
     /// What moves by itself instead.
     lines: Lines,
-    /// Where the session ends.
-    end: u64,
-    /// The next samples do not follow the last ones.
-    jumped: bool,
+    /// The session frames of its input, if anything moves.
+    times: Option<Box<Times>>,
+    last: u64,
+    /// How long it rings on behind the end with what moves in it, and whether
+    /// its key can be heard then.
+    rings: f64,
+    listens: bool,
+    /// Something was set by hand since that was worked out.
+    turned: bool,
     current: Vec<f32>,
     /// Index into the graph's key buffers.
     key: Option<usize>,
@@ -497,9 +506,12 @@ impl Rack {
                 live,
                 want: values.clone(),
                 on: !insert.bypass,
+                times: (insert.is_ridden()).then(|| Box::new(Times::new(late))),
                 lines: Lines::new(insert, spec),
-                end: u64::MAX,
-                jumped: insert.is_ridden(),
+                last: NONE,
+                rings: 0.,
+                listens: false,
+                turned: false,
                 current: values,
                 key,
                 feed: (spec.role != Role::Audio).then(|| Box::new(Feed::new(late))),
@@ -516,19 +528,21 @@ impl Rack {
         }
         (rack, controls)
     }
-    /// Read the controls, for all of the next block. What moves by itself
-    /// stands still from the end on, as plug-ins ring on for a set time.
-    pub fn aim(&mut self, end: u64) {
+    /// Read the controls, for all of the next block.
+    pub fn aim(&mut self) {
         for slot in &mut self.slots {
-            slot.end = end;
             let live = &slot.live;
             slot.lines.hold(|place| live.holds(place));
             if !slot.lines.has(None) {
-                slot.on = !slot.live.bypass.load(Relaxed);
+                let on = !slot.live.bypass.load(Relaxed);
+                slot.turned |= on != slot.on;
+                slot.on = on;
             }
             for (n, (want, live)) in slot.want.iter_mut().zip(&slot.live.values).enumerate() {
                 if !slot.lines.has(Some(n)) {
-                    *want = f32::from_bits(live.load(Relaxed));
+                    let now = f32::from_bits(live.load(Relaxed));
+                    slot.turned |= now != *want;
+                    *want = now;
                 }
             }
         }
@@ -538,7 +552,7 @@ impl Rack {
         for (slot, other) in self.slots.iter_mut().zip(&other.slots) {
             // What moves by itself does so in both.
             slot.lines.follow(&other.lines);
-            slot.end = other.end;
+            slot.turned = other.turned;
             if !slot.lines.has(None) {
                 slot.on = other.on;
             }
@@ -585,6 +599,8 @@ impl Rack {
             std::mem::swap(&mut a.key, &mut b.key);
             std::mem::swap(&mut a.feed, &mut b.feed);
             std::mem::swap(&mut a.lines, &mut b.lines);
+            std::mem::swap(&mut a.times, &mut b.times);
+            std::mem::swap(&mut a.last, &mut b.last);
             std::mem::swap(&mut a.late, &mut b.late);
             std::mem::swap(&mut a.until, &mut b.until);
         }
@@ -641,9 +657,17 @@ impl Rack {
             slot.run(audio, keys, own, from);
         }
     }
-    /// Return to a freshly prepared state at the settings last read.
-    pub fn reset(&mut self) {
+    /// Return to a freshly prepared state at the settings last read, and those
+    /// that what moves has at this frame.
+    pub fn reset(&mut self, frame: u64) {
         for slot in &mut self.slots {
+            if let Some(times) = &mut slot.times {
+                // First of all, as some start out from where they are set to.
+                times.reset();
+                slot.last = NONE;
+                slot.look(frame);
+                slot.steer(1.);
+            }
             slot.process.reset();
             slot.dry.reset();
             if let Some(feed) = &mut slot.feed {
@@ -652,29 +676,78 @@ impl Rack {
             slot.clock = 0;
             slot.steer(1.);
             slot.blend = slot.target();
-            slot.jumped = !slot.lines.is_empty();
         }
     }
-    /// Put what moves by itself where it will be at this frame, until the next
-    /// audio comes in.
-    pub fn stand(&mut self, frame: u64) {
-        for slot in self.slots.iter_mut().filter(|s| !s.lines.is_empty()) {
-            slot.look(frame + slot.late);
-            slot.steer(1.);
-            slot.jumped = true;
+    pub fn moves(&self) -> bool {
+        self.slots.iter().any(|s| !s.lines.is_empty())
+    }
+    /// Work out how long what moves rings on, if input reaches this rack for
+    /// `more` seconds behind the end. Not for the audio thread. The rack has to
+    /// be reset afterwards.
+    pub fn foresee(&mut self, end: u64, more: f64, rate: u32) -> f64 {
+        let mut more = more;
+        for slot in &mut self.slots {
+            if slot.lines.is_empty() {
+                more += if slot.sounds() {
+                    slot.process.tail()
+                } else {
+                    0.
+                };
+                continue;
+            }
+            let until = |rings: f64| {
+                let seconds = (more + rings).min(MAX_TAIL);
+                end.saturating_add((seconds * f64::from(rate)).ceil() as u64)
+            };
+            // What happens while it rings can have it ring on.
+            slot.rings = 0.;
+            for _ in 0..64 {
+                let rings = slot.longest(Self::near(end, rate)..=until(slot.rings));
+                if rings <= slot.rings {
+                    break;
+                }
+                slot.rings = rings;
+            }
+            more += slot.rings;
         }
+        more
+    }
+    /// Whether keys can be heard behind the end, for the same.
+    pub fn foresee_keys(&mut self, end: u64, rate: u32) {
+        for slot in self.slots.iter_mut().filter(|s| !s.lines.is_empty()) {
+            let span = Self::near(end, rate)..=u64::MAX;
+            let listen = slot.spec.params.iter().position(|p| p.id == "key_listen");
+            let on = |i: usize| match slot.lines.reach(Some(i), &span) {
+                Some([_, most]) => most > 0.5,
+                None => slot.want[i] > 0.5,
+            };
+            slot.listens = slot.opens(&span) && listen.is_some_and(on);
+        }
+    }
+    /// What was set from here on can still be under way at the end.
+    fn near(end: u64, rate: u32) -> u64 {
+        end.saturating_sub(u64::from(rate / 4))
     }
     pub fn tail(&self) -> f64 {
-        let active = self.slots.iter().filter(|s| s.sounds());
-        active.map(|s| s.process.tail()).sum()
+        let now = |s: &Slot| if s.sounds() { s.process.tail() } else { 0. };
+        let own = |s: &Slot| match (s.lines.is_empty(), s.turned) {
+            (true, _) => now(s),
+            (false, true) => s.rings.max(now(s)),
+            (false, false) => s.rings,
+        };
+        self.slots.iter().map(own).sum()
     }
     /// Whether the insert reading this key buffer passes it on as audio, or
-    /// will by the end of the block.
+    /// will by the end of the block. If that moves, at the end of the session.
     pub fn hears(&self, key: usize) -> bool {
-        self.slots.iter().any(|s| {
+        self.slots.iter().filter(|s| s.key == Some(key)).any(|s| {
             let listen = s.spec.params.iter().position(|p| p.id == "key_listen");
-            let on = |i: usize| s.current[i].max(s.want[i]) > 0.5 || s.lines.opens(i);
-            s.sounds() && s.key == Some(key) && listen.is_some_and(on)
+            let on = |i: usize| s.current[i].max(s.want[i]) > 0.5;
+            let now = || s.sounds() && listen.is_some_and(on);
+            match s.lines.is_empty() {
+                true => now(),
+                false => s.listens || s.turned && now(),
+            }
         })
     }
 }
@@ -689,16 +762,68 @@ fn bounded(x: f32) -> f32 {
 impl Slot {
     /// It is not bypassed all through this block.
     fn sounds(&self) -> bool {
-        self.on || self.blend > 0. || self.lines.has(None)
+        self.on || self.blend > 0.
     }
     fn target(&self) -> f32 {
         if self.on { 1. } else { 0. }
     }
-    /// Read what moves by itself, for the input at this frame.
+    /// Read what moves by itself, for input from this frame.
     fn look(&mut self, frame: u64) {
-        let at = frame.saturating_sub(self.late).min(self.end);
         let (want, on) = (&mut self.want, &mut self.on);
-        self.lines.read(at, self.spec.params, want, on);
+        self.lines.read(frame, self.spec.params, want, on);
+    }
+    /// Whether it is ever not bypassed there.
+    fn opens(&self, span: &RangeInclusive<u64>) -> bool {
+        match self.lines.reach(None, span) {
+            Some([least, _]) => least <= 0.5,
+            None => self.on,
+        }
+    }
+    /// The longest it can ring with what its controls are in this span. They
+    /// are tried one after the other, as each only ever makes it longer or
+    /// shorter on its way. Notes keep what they were struck with.
+    fn longest(&mut self, span: RangeInclusive<u64>) -> f64 {
+        if !self.opens(&span) {
+            return 0.;
+        }
+        let span = match self.spec.role {
+            Role::Instrument => 0..=*span.end(),
+            _ => span,
+        };
+        let mut set = self.current.clone();
+        let mut moving = Vec::new();
+        for (n, p) in self.spec.params.iter().enumerate() {
+            if let Some([least, most]) = self.lines.reach(Some(n), &span) {
+                let [low, high] = [p.at(least), p.at(most)];
+                let mut all = vec![low, high];
+                if !p.choices.is_empty() {
+                    all.extend((low as i32 + 1..high as i32).map(|x| x as f32));
+                }
+                set[n] = low;
+                moving.push((n, all));
+            }
+        }
+        let mut longest = 0f64;
+        for _ in 0..2 {
+            for (n, all) in &moving {
+                let mut best = (-1., set[*n]);
+                for &x in all {
+                    set[*n] = x;
+                    self.process.set(&set);
+                    let tail = self.process.tail();
+                    if tail > best.0 {
+                        best = (tail, x);
+                    }
+                }
+                set[*n] = best.1;
+                longest = longest.max(best.0);
+            }
+        }
+        if moving.is_empty() {
+            longest = self.process.tail();
+        }
+        self.process.set(&self.current);
+        longest
     }
     /// Move the controls part of the way to their live values.
     fn steer(&mut self, share: f32) {
@@ -734,21 +859,33 @@ impl Slot {
         frame: u64,
     ) {
         let mut from = 0;
-        if std::mem::take(&mut self.jumped) {
-            self.look(frame);
-            self.steer(1.);
-            self.blend = self.target();
+        if let Some(times) = &mut self.times {
+            times.enter(frame, audio.len());
         }
         if let Some(feed) = &mut self.feed {
             feed.enter(frame, audio.len());
         }
         while !audio.is_empty() {
+            let mut count = audio.len();
+            if let Some(times) = &self.times {
+                let now = &times.now[from..from + count];
+                let follows = |a: u64, b: u64| b == if a == NONE { NONE } else { a + 1 };
+                // What moves is read afresh where the audio jumps. Until any
+                // arrives, it stays where it will be then.
+                if !follows(self.last, now[0]) {
+                    self.clock = 0;
+                }
+                let jump = now.windows(2).position(|w| !follows(w[0], w[1]));
+                count = jump.map_or(count, |n| n + 1);
+                if self.clock == 0 && now[0] != NONE {
+                    self.look(now[0]);
+                }
+            }
             if self.clock == 0 {
-                self.look(frame + from as u64);
                 self.steer(0.2);
                 self.clock = TICK;
             }
-            let mut count = self.clock.min(audio.len());
+            count = count.min(self.clock);
             if let Some(feed) = &mut self.feed {
                 feed.play(from, &mut *self.process);
                 count = count.min(feed.quiet(from, count));
@@ -764,6 +901,9 @@ impl Slot {
             let place = self.key;
             let [key, own] = [keys, own].map(|all| Some(&all.get(place?)?[from..from + count]));
             self.part(part, key, own);
+            if let Some(times) = &self.times {
+                self.last = times.now[from + count - 1];
+            }
             self.clock -= count;
             from += count;
             audio = rest;
