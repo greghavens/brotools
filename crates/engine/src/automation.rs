@@ -289,14 +289,15 @@ impl<'a> Lanes<'a> {
         Ok(Lane::new(knots))
     }
 }
-/// Where a side is so many frames into a move.
+/// Where a side is so many frames into a move. In double precision to the end,
+/// so that rounding takes nothing hard over that does not go there.
 pub(super) fn along(from: f32, to: f32, part: (u64, u64)) -> f32 {
-    let part = (part.0 as f64 / part.1 as f64) as f32;
-    (from + (to - from) * part).clamp(-1., 1.)
+    let (a, b) = (f64::from(from), f64::from(to));
+    (a + (b - a) * (part.0 as f64 / part.1 as f64)) as f32
 }
 /// The first frames of such a move at which it has left hard left or right, and
 /// is there. Next to these the law may jump.
-pub(super) fn edges(from: f32, to: f32, span: u64) -> impl Iterator<Item = u64> {
+pub(super) fn edges(from: f32, to: f32, span: u64) -> [Option<u64>; 2] {
     let first = move |so: &dyn Fn(f32) -> bool| {
         let (mut no, mut yes) = (0, span);
         while no + 1 < yes {
@@ -311,7 +312,7 @@ pub(super) fn edges(from: f32, to: f32, span: u64) -> impl Iterator<Item = u64> 
     let moves = from != to;
     let left = (moves && from.abs() == 1.).then(|| first(&|x| x != from));
     let there = (moves && to.abs() == 1.).then(|| first(&|x| x == to));
-    left.into_iter().chain(there)
+    [left, there]
 }
 /// Frames after `from` at which a move to `to` is worked out, starting at zero.
 fn pieces(from: &PanPoint, to: &PanPoint, span: u64) -> Vec<u64> {
@@ -340,8 +341,17 @@ fn pieces(from: &PanPoint, to: &PanPoint, span: u64) -> Vec<u64> {
         out.extend(steps(span - last).map(|n| span - n));
     }
     // A very slow one stays there for longer.
-    let turns = moves.iter().flat_map(|m| edges(m.0, m.1, span));
-    out.extend(turns.flat_map(|n| [n - 1, n]).filter(|n| *n < span));
+    let turns = moves.iter().map(|m| edges(m.0, m.1, span));
+    let turns = turns.collect::<Vec<_>>();
+    let ends = turns.iter().flatten().flatten();
+    out.extend(ends.flat_map(|n| [n - 1, *n]).filter(|n| *n < span));
+    // Nothing changes while all that move are still there, or there already.
+    out.retain(|&n| {
+        let rests = |[left, there]: &[Option<u64>; 2]| {
+            left.is_some_and(|l| n + 1 < l) || there.is_some_and(|t| n > t)
+        };
+        n == 0 || turns.is_empty() || !turns.iter().all(rests)
+    });
     out.sort_unstable();
     out.dedup();
     out
