@@ -22,17 +22,15 @@ impl Session {
                 others.push(Take { side, ..take });
             }
         }
+        if others.is_empty() {
+            return out;
+        }
         // One look at all tracks, however many sides are missing.
         let key = |t: &Take| (t.group, t.lane, t.side);
         others.sort_unstable_by_key(key);
         others.dedup();
         let mut found = vec![false; others.len()];
-        for (i, track) in self
-            .tracks
-            .iter()
-            .enumerate()
-            .filter(|_| !others.is_empty())
-        {
+        for (i, track) in self.tracks.iter().enumerate() {
             let at = track
                 .take
                 .and_then(|t| others.binary_search_by_key(&key(&t), key).ok());
