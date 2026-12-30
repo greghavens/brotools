@@ -1621,7 +1621,8 @@ fn follows(processed: bool, sends: bool) -> Result<()> {
             95 => player.play(),
             120 => player.seek(30_000),
             // The pan moves by itself, and goes back to the hand.
-            30 | 50 | 124 | 134 if sends => {
+            // The second of two in a row begins as soon as the first is over.
+            30 | 38 | 39 | 50 | 124 | 134 if sends => {
                 let at = |frame, left| brotools_engine::PanPoint {
                     frame,
                     left,
@@ -1630,11 +1631,12 @@ fn follows(processed: bool, sends: bool) -> Result<()> {
                 };
                 let points = match n {
                     30 => vec![at(2000, -1.), at(2700, 1.)],
+                    38 => vec![at(2000, 1.)],
                     124 => vec![at(30_000, 1.), at(36_000, -1.)],
                     _ => vec![],
                 };
                 let own = &mut doc.tracks[1];
-                own.pan.as_mut().unwrap().left += 0.4;
+                own.pan.as_mut().unwrap().left += 0.2;
                 let gains = doc.tracks.iter().map(|t| t.gain_points.clone());
                 let new = brotools_engine::Curves::new(gains.collect());
                 let mut new = new.pans(&player.delays(), [(1, &*points, -3.)])?;

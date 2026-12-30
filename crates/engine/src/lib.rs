@@ -838,10 +838,18 @@ impl Player {
         self.fresh = true;
     }
     /// Makes room to change over to other curves, which `turn_over` needs. Call
-    /// on the control thread.
+    /// on the control thread, and before it plays if monitoring is not enabled:
+    /// nobody has noted what was heard until then.
     pub fn expect_curves(&mut self) -> Result<()> {
+        if self.monitor.is_none() && self.clock > 0 {
+            return Err("other curves have to be expected before playback".into());
+        }
         if let Some(keys) = &mut self.keys {
             keys.expect_curves()?;
+        }
+        // What was heard last is what a change fades from.
+        if self.monitor.is_none() {
+            self.enable_monitoring();
         }
         match self.graph.as_mut().filter(|g| g.processed) {
             Some(graph) => graph.expect_curves(),
@@ -917,14 +925,8 @@ impl Player {
             return true;
         }
         self.settle();
-        let changes = |i: usize| !Arc::ptr_eq(&self.curves[i], &new.own.curves[i]);
-        let mut strips = 0..self.curves.len();
-        if self.playing && strips.any(|i| self.fades[i].was.is_some() && changes(i)) {
-            return false;
-        }
-        let graph = self.graph.as_ref().filter(|_| self.playing);
-        let mut paths = new.own.paths.iter();
-        if graph.is_some_and(|g| paths.any(|&(i, _)| g.pans_over(i))) {
+        let keys = self.keys.as_ref().map(|k| k.player());
+        if self.is_busy(&new.own) || keys.is_some_and(|k| k.is_busy(&new.keys)) {
             return false;
         }
         for i in 0..self.curves.len() {
@@ -942,9 +944,23 @@ impl Player {
         }
         true
     }
+    /// A strip that this changes still fades from an older change. A pause holds
+    /// on to that, and what clears all sound ends it.
+    fn is_busy(&self, new: &automation::Turn) -> bool {
+        let mut curves = self.curves.iter().zip(&new.curves).zip(&self.fades);
+        let mut paths = new.paths.iter();
+        curves.any(|((old, new), fade)| fade.was.is_some() && !Arc::ptr_eq(old, new))
+            || self
+                .graph
+                .as_ref()
+                .is_some_and(|g| paths.any(|&(i, _)| g.pans_over(i)))
+    }
     fn stop_fades(&mut self) {
         self.fades.iter_mut().for_each(|f| f.was = None);
         self.graph.iter_mut().for_each(routing::Graph::rest_pans);
+        if let Some(keys) = &mut self.keys {
+            keys.player_mut().stop_fades();
+        }
     }
     /// The same as `change_curve` for pans.
     fn change_pans(&mut self, new: &mut [(usize, automation::Lane)]) {
@@ -966,6 +982,7 @@ impl Player {
         automation::Delays {
             own: late(self),
             keys: self.keys.as_ref().map(|k| late(k.player())),
+            sides: self.graph.as_ref().map_or(vec![], |g| g.sides()),
         }
     }
     /// Leaves in `new` what is needed no more.
@@ -1003,6 +1020,9 @@ impl Player {
         }
         if let Some(graph) = &mut self.graph {
             graph.settle(self.clock, length);
+        }
+        if let Some(keys) = &mut self.keys {
+            keys.player_mut().settle();
         }
     }
     /// How often the loop has come round since the player was made.
@@ -1397,6 +1417,10 @@ impl Player {
         }
         if self.drained >= total {
             self.pause();
+            if live.is_empty() {
+                // The clock stands still from here on.
+                self.stop_fades();
+            }
         }
     }
     /// `from` is the place of these frames in what the inputs send.

@@ -43,6 +43,7 @@ mod names;
 mod notes;
 mod nudge;
 mod palette;
+mod picker;
 mod plugins;
 mod preflight;
 mod presets;
@@ -71,6 +72,7 @@ mod tools;
 mod tracks;
 mod universe;
 mod usage;
+mod wait;
 mod waves;
 mod window;
 mod zoom_toggle;
@@ -78,7 +80,7 @@ mod zooming;
 use super::*;
 use brotools_engine::{Depth, History, MediaPool};
 use eframe::egui::{self, Align2, Color32 as C, FontId, Rect, RichText, Stroke, pos2, vec2};
-use rfd::FileDialog;
+use picker::FileDialog;
 
 const BG: C = skin::WINDOW;
 const PANEL: C = skin::BAR;
@@ -104,6 +106,7 @@ fn prepare(ctx: &egui::Context) {
     ctx.set_style(style);
     tools::menus_first(ctx);
     window::space_once(ctx);
+    window::note_modals(ctx);
 }
 pub fn launch(path: Option<PathBuf>) -> Result<()> {
     let options = eframe::NativeOptions {
@@ -180,30 +183,33 @@ fn open_foreign(path: &std::path::Path) -> Result<brotools_session_import::Opene
                 choices.audio = Some(folder);
             }
             Some(Trouble::Takes(why)) => {
-                let answer = rfd::MessageDialog::new()
-                    .set_title("Alternate takes unavailable")
-                    .set_description(format!(
-                        "{why}\n\nOpen the main playlists only? Choose No to pick another audio folder."
-                    ))
-                    .set_buttons(rfd::MessageButtons::YesNoCancel)
-                    .show();
-                match answer {
-                    rfd::MessageDialogResult::Yes => choices.main_only = true,
-                    rfd::MessageDialogResult::No => {
-                        let Some(folder) = FileDialog::new()
-                            .set_title("Where is the audio?")
-                            .pick_folder()
-                        else {
-                            return Err(error);
-                        };
-                        choices.audio = Some(folder);
-                    }
-                    _ => return Err(error),
+                if !ask_takes(why, &mut choices) {
+                    return Err(error);
                 }
             }
             _ => return Err(error),
         }
     }
+}
+
+/// Whether to try again, and with what.
+fn ask_takes(why: &str, choices: &mut brotools_session_import::Choices) -> bool {
+    let answer = picker::ask(
+        "Alternate takes unavailable",
+        format!("{why}\n\nOpen the main playlists only? Choose No to pick another audio folder."),
+    );
+    match answer {
+        rfd::MessageDialogResult::Yes => choices.main_only = true,
+        rfd::MessageDialogResult::No => {
+            let folder = FileDialog::new().set_title("Where is the audio?");
+            let Some(folder) = folder.pick_folder() else {
+                return false;
+            };
+            choices.audio = Some(folder);
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// Loop, device, buffer and channels.
@@ -496,6 +502,8 @@ enum Action {
     Stop,
     /// Record at once, or stop the running take.
     Record,
+    /// Turn Wait for Note on or off.
+    Wait,
     /// Give up the running take and its audio.
     Cancel,
     Undo(bool),
@@ -995,6 +1003,15 @@ impl Studio {
         }
         if matches!(a, Action::Cancel) {
             // The take is over already.
+            self.give_up_wait();
+            return Ok(());
+        }
+        if matches!(a, Action::Wait) {
+            self.turn_wait();
+            return Ok(());
+        }
+        if self.waiting() && matches!(a, Action::Play | Action::Stop | Action::Record) {
+            self.give_up_wait();
             return Ok(());
         }
         let idle = self.playback.is_none() || self.paused;
@@ -1093,6 +1110,7 @@ impl Studio {
                     self.editing.replaces = true;
                     self.take_up(doc, p.clone(), MediaPool::default())?;
                 }
+                self.give_up_wait();
                 self.editing = Default::default();
                 self.setup.forget();
                 self.unsaved = unsaved;
@@ -1852,10 +1870,16 @@ impl Studio {
                 return self.open();
             }
             if pressed(all, Key::Q) {
+                self.give_up_wait();
                 return ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             if ctx.input_mut(live::record_key) {
-                return self.action(Action::Record);
+                self.window_key(Action::Record, true);
+                return;
+            }
+            if ctx.input(|i| window::presses(i, Key::F11)) > 0 {
+                self.window_key(Action::Wait, true);
+                return;
             }
             for (held, key, action) in [
                 (all | Modifiers::ALT, Key::B, Action::Bounce),
@@ -1950,7 +1974,7 @@ impl Studio {
                 }
             });
             if let Some(a) = action {
-                self.action(a);
+                self.window_key(a, true);
             }
         }
     }
@@ -3161,10 +3185,12 @@ fn blank() -> Session {
 }
 impl eframe::App for Studio {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.mark_blocked();
         self.poll_collection(ctx);
         self.poll_scan(ctx);
         self.poll_audiosuite(ctx);
         let played = self.inputs.hear();
+        let [first, played] = self.part_played(played);
         self.editing.steps.hear(played);
         self.editors.sweep();
         if !self.editors.ringing.is_empty() {
@@ -3461,6 +3487,13 @@ impl eframe::App for Studio {
             } else if let Err(e) = self.finish_take() {
                 self.status = format!("Error · {e}");
             }
+        }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.give_up_wait();
+        }
+        if self.follow_wait(ctx, &first) {
+            // Nothing else may wake the window for it.
+            ctx.request_repaint();
         }
         self.closing(ctx);
     }

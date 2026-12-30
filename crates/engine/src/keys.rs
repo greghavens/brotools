@@ -155,6 +155,9 @@ impl Keys {
     pub fn player(&self) -> &Player {
         &self.player
     }
+    pub fn player_mut(&mut self) -> &mut Player {
+        &mut self.player
+    }
     pub fn change_pans(&mut self, new: &mut [(usize, Lane)]) {
         self.player.change_pans(new);
     }

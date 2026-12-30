@@ -467,7 +467,7 @@ impl Studio {
             }
             // Undo can move tracks, which only listed windows hear about.
             if let Some(action) = self.editors.pending.take() {
-                self.action(action);
+                space |= self.window_key(action, free);
             }
         }
         if space {
@@ -514,7 +514,10 @@ impl Studio {
                 .show(ctx, |ui| {
                     ui.add_enabled_ui(free, |ui| self.midi_editor(ui, ed));
                 });
-            if free {
+            let key = ctx.input_mut(window::tape_key);
+            if key.is_some() {
+                self.editors.pending = key;
+            } else if free {
                 self.midi_editor_keys(ctx, ed);
             } else {
                 *space |= ctx.input(|i| i.key_pressed(egui::Key::Space));

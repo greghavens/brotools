@@ -163,6 +163,8 @@ struct Node {
     auxiliary: bool,
     /// The strip places each side itself.
     placed: bool,
+    /// That pan has two sides.
+    wide: bool,
     /// Frames its input trails the timeline.
     arrive: usize,
     /// Holds local audio until the slowest input of the strip arrives.
@@ -461,6 +463,7 @@ impl Graph {
             nodes.push(Node {
                 auxiliary: t.routing.auxiliary && !t.routing.frozen,
                 placed: t.pan.is_some(),
+                wide: t.pan.is_some_and(|p| p.right.is_some()),
                 arrive: 0,
                 entry: Pad::new(0),
                 level: Pad::new(0),
@@ -655,6 +658,11 @@ impl Graph {
     /// Whether this strip still changes from one pan to another.
     pub fn pans_over(&self, strip: usize) -> bool {
         self.nodes.get(strip).is_some_and(|n| n.path.fades())
+    }
+    /// Whether each strip has a pan of its own, and that has two sides.
+    pub fn sides(&self) -> Vec<Option<bool>> {
+        let sides = |n: &Node| n.placed.then_some(n.wide);
+        self.nodes.iter().map(sides).collect()
     }
     /// See `Path::turn`.
     pub fn turn_pan(&mut self, strip: usize, new: &mut Lane, was: Option<[Frame; 2]>, start: u64) {

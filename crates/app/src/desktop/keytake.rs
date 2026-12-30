@@ -8,7 +8,10 @@ use brotools_engine::{
 };
 use brotools_surface::keys::Message;
 use skin::*;
-use std::{collections::BTreeMap, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 use toolbar::BLUE;
 
 #[derive(Default)]
@@ -27,9 +30,10 @@ pub(super) struct Way {
     pub release: Merge,
     /// A pass in which nothing was played leaves the ones before it alone.
     pub heard_only: bool,
-    /// What ended a wait: what came from then on, but before playback was
-    /// heard, begins with the take.
-    pub first: Option<Instant>,
+    /// From when on something could end a wait, and the tracks that have
+    /// recorded since. What came with that or later, but before playback was
+    /// heard, begins with the take there.
+    pub first: Option<(Instant, BTreeSet<usize>)>,
     /// Input Quantize with its seed, or why it cannot work.
     pub quantize: Option<Result<(Quantize, u64)>>,
 }
@@ -117,15 +121,22 @@ impl KeyTake {
             full,
             ..Default::default()
         };
-        let place = |at| match way.first.is_some_and(|first| at >= first) {
-            true => clock(at).max(0),
-            false => clock(at),
-        };
+        // Only now is everything here, in the order it was played.
+        let first = way.first.as_ref().and_then(|(from, _)| {
+            let mut could = take.iter().filter(|p| p.at >= *from);
+            could.find(|p| wait::begins(&p.bytes)).map(|p| p.at)
+        });
         let bar = Score::compile(doc)?.frame_at_tick(0)?;
         let how = Overdub::Merge(way.release);
         for (i, lane) in lanes {
             let Some(track) = doc.tracks.get(i) else {
                 continue;
+            };
+            let early = way.first.as_ref().is_some_and(|(_, all)| all.contains(&i));
+            let first = first.filter(|_| early);
+            let place = |at| match first.is_some_and(|first| at >= first) {
+                true => clock(at).max(0),
+                false => clock(at),
             };
             let (name, from) = (track.name.clone(), track.props.listen.clone());
             let mut next = doc.clone();
