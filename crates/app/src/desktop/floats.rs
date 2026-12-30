@@ -254,16 +254,15 @@ impl Studio {
         if press.clicked() && !self.refuse_take(&Action::Wait) {
             self.turn_wait();
         }
-        for (left, name, art, on) in [
-            (81., "MIDI Merge", "midi-merge", false),
-            // The session always follows its tempo map.
-            (116., "Tempo Ruler Enable", "conductor", true),
-        ] {
-            let place = at(o, top, left, 20., 31.);
-            key(ui, place, Key::new(name, name).lit(on, BLUE).enabled(false));
-            let ink = if on { C::WHITE } else { LABEL };
-            icons::mark(ui, place, art, ink.gamma_multiply(0.4));
-        }
+        // The session always follows its tempo map.
+        let (name, place) = ("Tempo Ruler Enable", at(o, top, 116., 20., 31.));
+        key(
+            ui,
+            place,
+            Key::new(name, name).lit(true, BLUE).enabled(false),
+        );
+        icons::mark(ui, place, "conductor", C::WHITE.gamma_multiply(0.4));
+        self.merge_key(ui, at(o, top, 81., 20., 31.));
     }
     fn output_meter(&mut self, ui: &mut egui::Ui, o: egui::Pos2, full: bool) {
         let (area, bars) = match full {

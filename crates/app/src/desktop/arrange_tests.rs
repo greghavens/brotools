@@ -193,7 +193,7 @@ fn nothing_has_moved_by_default() {
                 let mut layout = Arrangement::new(midi_editor::GROUPS);
                 (layout.shown[5], layout.shown[7]) = (quantize, selection);
                 let mut midi = vec![106., 46., tools, 117., 165.];
-                midi.extend(quantize.then_some(324.));
+                midi.extend(quantize.then_some(358.));
                 midi.push(156.);
                 midi.extend(selection.then_some(258.));
                 let new = midi_editor::places(&layout, wide as f32, expanded);

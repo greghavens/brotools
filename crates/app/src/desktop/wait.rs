@@ -103,15 +103,23 @@ impl Studio {
     }
     /// Record, pressed again, does not take up a wait that was given up.
     pub(super) fn drop_wait(&mut self) {
-        if self.tape.wait.end(Instant::now()).is_some() && self.transport_status == TOLD {
+        if self.tape.wait.end(Instant::now()).is_none() {
+            return;
+        }
+        self.inputs.take.give_up();
+        if self.transport_status == TOLD {
             self.transport_status = "Stopped".into();
         }
     }
-    /// A recording is wanted. Anything that hears a take begin has to start
-    /// listening here, or it misses what is let go of before that.
+    /// A recording is wanted. What is played is kept from here on, as the first
+    /// note can be over before the take has begun.
     pub(super) fn begin_wait(&mut self, at_once: bool) -> Result<()> {
         // Looking for free names can take a while on a slow disk.
         let since = Instant::now();
+        // It would lose what was played.
+        if self.recording.is_some() || self.tape.live.is_some() {
+            return Err(live::BUSY.into());
+        }
         if self.dialog_open() {
             return Err(live::DIALOG.into());
         }
@@ -124,6 +132,7 @@ impl Studio {
         self.quiet_auditions();
         self.end_playback("Stopped");
         self.tape.wait.end(since);
+        self.inputs.take.begin();
         // Step Input will not hear the keys go up that are down now.
         self.editing.steps.part(since);
         self.tape.wait.asked = Some(Asked {
@@ -230,6 +239,7 @@ impl Studio {
         }
         self.tape.wait.end(Instant::now());
         if let Err(e) = self.begin_recording(asked.at_once, first) {
+            self.inputs.take.give_up();
             self.tape.ready = false;
             self.transport_status = "Stopped".into();
             self.status = format!("Error · {e}");

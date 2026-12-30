@@ -1,0 +1,623 @@
+//! Keyboards that record with a take, on the simulated interface.
+use super::*;
+use brotools_engine::{midi::Score, midi_take::Merge};
+use brotools_surface::keys::Message;
+
+/// The track of notes behind those of the desk.
+const KEYS: usize = 4;
+/// Frames of one tick, which is as close as a note can be written.
+const TICK: u64 = 50;
+
+struct Room(Desk);
+impl Drop for Room {
+    fn drop(&mut self) {
+        keylive::NOW.set(None);
+    }
+}
+impl Room {
+    fn new() -> Result<Self> {
+        let mut desk = Desk::new()?;
+        desk.studio.add_midi(None)?;
+        assert!(desk.doc().tracks[KEYS].midi.is_some());
+        desk.studio.history = History::default();
+        desk.arm(&[KEYS]);
+        Ok(Self(desk))
+    }
+    /// The moment at which this frame of the output is heard.
+    fn at(&self, frame: u64) -> Instant {
+        let rig = &self.0.rig;
+        let frames = frame + rig.late[1] as u64;
+        rig.epoch + Duration::from_secs_f64(frames as f64 / f64::from(RATE))
+    }
+    fn play(&mut self, frame: u64, bytes: [u8; 3]) {
+        let one = Message::new("Keys", self.at(frame), &bytes).unwrap();
+        self.0.studio.inputs.take.hear(&[one]);
+    }
+    /// A key goes down and up at these frames of the output.
+    fn note(&mut self, key: u8, held: Range<u64>) {
+        self.play(held.start, [0x90, key, 90]);
+        self.play(held.end, [0x80, key, 0]);
+    }
+    fn step(&mut self, blocks: usize) {
+        for _ in 0..blocks {
+            let now = (self.0.rig.now + 256) as f64 / f64::from(RATE);
+            keylive::NOW.set(Some(self.0.rig.epoch + Duration::from_secs_f64(now)));
+            self.0.step(1);
+        }
+    }
+    fn land(&mut self) {
+        let since = Instant::now();
+        while self.0.studio.tape.live.is_some() {
+            assert!(since.elapsed() < Duration::from_secs(20));
+            self.step(1);
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    fn stop(&mut self) -> Result<()> {
+        self.0.studio.run(Action::Play)?;
+        self.land();
+        Ok(())
+    }
+    /// Key, start and length of each note, in frames.
+    fn notes(&self) -> Vec<(u8, u64, u64)> {
+        let doc = self.0.doc();
+        let score = Score::compile(doc).unwrap();
+        let all = score.notes[KEYS].iter();
+        let all = all.map(|n| (n.key, n.start, n.stop - n.start));
+        let mut all = all.collect::<Vec<_>>();
+        all.sort_by_key(|n| n.1);
+        all
+    }
+    fn wrote(&self, wanted: &[(u8, Range<u64>)]) {
+        let got = self.notes();
+        let near = |a: u64, b: u64| a.abs_diff(b) <= TICK;
+        let same = |(n, w): (&(u8, u64, u64), &(u8, Range<u64>))| {
+            n.0 == w.0 && near(n.1, w.1.start) && near(n.1 + n.2, w.1.end)
+        };
+        assert_eq!(got.len(), wanted.len(), "{got:?} {wanted:?}");
+        assert!(got.iter().zip(wanted).all(same), "{got:?} {wanted:?}");
+    }
+    fn files(&self) -> usize {
+        let folder = self.0.dir.path().join("Audio Files");
+        std::fs::read_dir(folder).map_or(0, |all| all.count())
+    }
+}
+impl Desk {
+    fn doc(&self) -> &Session {
+        self.studio.doc.as_ref().unwrap()
+    }
+}
+
+#[test]
+fn a_take_with_keyboards_only_needs_no_input() -> Result<()> {
+    let mut room = Room::new()?;
+    let before = room.0.studio.doc.clone();
+    room.0.studio.cursor = 5000;
+    room.0.record()?;
+    room.step(20);
+    assert!(room.0.ends.borrow().1.is_none(), "an input was opened");
+    let live = room.0.studio.tape.live.as_ref().unwrap();
+    assert!(live.records_now() && live.at > 5000);
+    room.note(60, 6000..12_000);
+    // This one is still down at the end.
+    room.play(13_000, [0x90, 64, 90]);
+    room.step(40);
+    room.stop()?;
+    assert_eq!(room.0.studio.status, "Recorded 1 track");
+    let notes = room.notes();
+    assert_eq!(notes.len(), 2);
+    assert!(notes[0].1.abs_diff(11_000) <= TICK && notes[0].2.abs_diff(6000) <= TICK);
+    assert!(notes[1].1.abs_diff(18_000) <= TICK && notes[1].2 > 0);
+    assert_eq!((room.files(), room.0.studio.history.done()), (0, 1));
+    room.0.studio.run(Action::Undo(false))?;
+    assert!(room.0.studio.doc == before);
+    Ok(())
+}
+#[test]
+fn audio_and_keyboards_go_back_in_one_step() -> Result<()> {
+    let mut room = Room::new()?;
+    room.0.arm(&[1]);
+    let before = room.0.studio.doc.clone();
+    room.0.studio.cursor = 5000;
+    room.0.record()?;
+    room.step(10);
+    room.note(60, 4000..9000);
+    room.step(50);
+    room.stop()?;
+    assert_eq!(room.0.studio.status, "Recorded 2 tracks");
+    room.wrote(&[(60, 9000..14_000)]);
+    let clip = room.0.clips(1)[0].clone();
+    assert_eq!(clip.start, 5000);
+    // The audio lies as exactly as it does without a keyboard.
+    let taken = room.0.audio(&clip);
+    let music = room.0.music[5000..].iter().map(|m| m[0]);
+    let mut both = taken.iter().zip(music).skip(500).take(9000);
+    assert!(both.all(|(a, b)| *a == b));
+    assert_eq!(room.0.studio.history.done(), 1);
+    room.0.studio.run(Action::Undo(false))?;
+    assert!(room.0.studio.doc == before);
+    Ok(())
+}
+#[test]
+fn the_last_pass_that_was_played_stays() -> Result<()> {
+    for audio in [false, true] {
+        let mut room = Room::new()?;
+        if audio {
+            room.0.arm(&[1]);
+        }
+        let second = u64::from(RATE);
+        room.0.studio.tape.mode = Mode::Loop;
+        room.0.studio.span = Some(tools::Span::over(1..=1, &(0..second)));
+        room.0.record()?;
+        room.step(4);
+        room.note(60, 10_000..15_000);
+        room.note(62, second + 20_000..second + 24_000);
+        // Nothing is played in the third pass.
+        room.step((2 * second as usize + 30_000) / 256);
+        room.stop()?;
+        room.wrote(&[(62, 20_000..24_000)]);
+        assert_eq!(room.0.studio.history.done(), 1);
+    }
+    Ok(())
+}
+#[test]
+fn a_punch_takes_only_what_was_played_inside_it() -> Result<()> {
+    for audio in [false, true] {
+        let mut room = Room::new()?;
+        if audio {
+            room.0.arm(&[1]);
+        }
+        room.0.studio.tape.mode = Mode::Quick;
+        room.0.rig = Rig::new(4, RATE, 256);
+        room.0.studio.run(Action::Play)?;
+        room.step(4);
+        room.note(60, 2000..4000);
+        room.step(36);
+        room.0.studio.press_record()?;
+        let from = room.0.studio.tape.live.as_ref().unwrap().at;
+        room.note(62, from + 3000..from + 5000);
+        room.step(40);
+        room.0.studio.press_record()?;
+        let to = room.0.studio.tape.live.as_ref().unwrap().at;
+        room.note(64, to + 2000..to + 4000);
+        room.step(40);
+        room.stop()?;
+        let status = &room.0.studio.status;
+        assert!(status.starts_with("Recorded"), "{audio} {status}");
+        room.wrote(&[(62, from + 3000..from + 5000)]);
+    }
+    Ok(())
+}
+#[test]
+fn a_count_off_is_no_part_of_the_take() -> Result<()> {
+    for audio in [false, true] {
+        let mut room = Room::new()?;
+        if audio {
+            room.0.arm(&[1]);
+        }
+        count(&mut room.0);
+        room.0.studio.cursor = 9000;
+        room.0.record()?;
+        room.step(4);
+        room.note(60, 20_000..30_000);
+        // Down before the take and held into it.
+        room.note(62, BAR - 5000..BAR + 6000);
+        room.note(64, BAR + 8000..BAR + 9000);
+        assert!(room.0.studio.tape.live.as_ref().unwrap().counting);
+        room.step((BAR as usize + 15_000) / 256);
+        assert!(!room.0.studio.tape.live.as_ref().unwrap().counting);
+        room.stop()?;
+        room.wrote(&[(62, 9000..15_000), (64, 17_000..18_000)]);
+    }
+    Ok(())
+}
+#[test]
+fn a_stop_ahead_of_the_take_writes_no_note() -> Result<()> {
+    for counted in [false, true] {
+        let mut room = Room::new()?;
+        if counted {
+            count(&mut room.0);
+        }
+        let before = room.0.studio.doc.clone();
+        rolled(&mut room.0, 20_000..30_000, [15_000, 0])?;
+        room.step(4);
+        room.note(60, 2000..4000);
+        room.step(20);
+        room.stop()?;
+        let status = &room.0.studio.status;
+        assert!(status.starts_with("Stopped before"), "{status}");
+        assert!(room.0.studio.doc == before);
+        assert_eq!((room.0.studio.history.done(), room.files()), (0, 0));
+        // Nothing of it turns up in the next one.
+        room.0.studio.rolls.on = [false; 2];
+        room.0.studio.count.on = false;
+        room.0.record()?;
+        room.step(30);
+        room.stop()?;
+        assert!(room.notes().is_empty());
+    }
+    Ok(())
+}
+#[test]
+fn a_lost_output_keeps_what_was_played() -> Result<()> {
+    for audio in [false, true] {
+        let mut room = Room::new()?;
+        if audio {
+            room.0.arm(&[1]);
+        }
+        room.0.studio.span = Some(tools::Span::over(1..=1, &(0..40_000)));
+        room.0.record()?;
+        room.step(4);
+        room.note(60, 3000..6000);
+        // Down when the output goes. What comes later was played to nothing.
+        room.note(62, 8000..14_000);
+        room.note(64, 12_000..13_000);
+        room.step(60);
+        let lost = room.at(10_000);
+        let clock = room.0.studio.playback.as_ref().unwrap().clock().unwrap();
+        clock.lose(lost);
+        room.0.studio.ears.unplug_output();
+        room.land();
+        let status = room.0.studio.status.clone();
+        let count = 1 + usize::from(audio);
+        assert!(
+            status.contains(&format!("Recorded {count} track")),
+            "{status}"
+        );
+        for told in [
+            "Instrument 5 cut short",
+            ".208 of",
+            "the playback device failed",
+        ] {
+            assert!(status.contains(told), "{told}: {status}");
+        }
+        room.wrote(&[(60, 3000..6000), (62, 8000..10_000)]);
+        assert_eq!(room.0.studio.history.done(), 1);
+    }
+    Ok(())
+}
+#[test]
+fn loop_playback_adds_each_round_to_the_ones_before() -> Result<()> {
+    let mut room = Room::new()?;
+    room.0.studio.inputs.take.merge = true;
+    let second = u64::from(RATE);
+    room.0.studio.span = Some(tools::Span::over(1..=1, &(0..second)));
+    room.0.studio.cycle.recall(Some(0..second));
+    room.0.record()?;
+    room.step(4);
+    room.note(60, 10_000..15_000);
+    room.note(62, second + 20_000..second + 24_000);
+    room.step((2 * second as usize + 5_000) / 256);
+    assert!(room.0.studio.tape.live.is_some(), "it does not go round");
+    room.stop()?;
+    room.wrote(&[(60, 10_000..15_000), (62, 20_000..24_000)]);
+    Ok(())
+}
+#[test]
+fn a_selection_ends_the_take_by_itself() -> Result<()> {
+    let mut room = Room::new()?;
+    rolled(&mut room.0, 9000..17_000, [4000, 6000])?;
+    room.step(4);
+    room.note(60, 1000..2000);
+    room.note(62, 5000..7000);
+    room.note(64, 11_000..13_000);
+    room.note(66, 14_000..15_000);
+    room.land();
+    assert_eq!(room.0.studio.status, "Recorded 1 track");
+    room.wrote(&[(62, 10_000..12_000), (64, 16_000..17_000)]);
+    Ok(())
+}
+#[test]
+fn a_track_armed_during_a_take_records_from_there() -> Result<()> {
+    let mut room = Room::new()?;
+    room.0.studio.add_midi(None)?;
+    room.0.record()?;
+    room.step(20);
+    room.0.arm(&[KEYS]);
+    let to = room.0.studio.tape.live.as_ref().unwrap().at;
+    room.note(60, 1000..2000);
+    room.note(62, to + 2000..to + 3000);
+    room.step(20);
+    room.0.arm(&[KEYS]);
+    let from = room.0.studio.tape.live.as_ref().unwrap().at;
+    room.note(64, from + 2000..from + 3000);
+    room.step(30);
+    room.stop()?;
+    room.wrote(&[(60, 1000..2000), (64, from + 2000..from + 3000)]);
+    Ok(())
+}
+#[test]
+fn a_punch_in_the_count_off_begins_with_the_take() -> Result<()> {
+    for audio in [false, true] {
+        let mut room = Room::new()?;
+        if audio {
+            room.0.arm(&[1]);
+        }
+        count(&mut room.0);
+        room.0.studio.tape.mode = Mode::Quick;
+        room.0.rig = Rig::new(4, RATE, 256);
+        room.0.studio.run(Action::Play)?;
+        room.step(4);
+        room.0.studio.press_record()?;
+        room.note(60, 20_000..30_000);
+        room.note(62, BAR + 4000..BAR + 7000);
+        room.step((BAR as usize + 12_000) / 256);
+        room.stop()?;
+        room.wrote(&[(62, 4000..7000)]);
+    }
+    Ok(())
+}
+#[test]
+fn what_a_take_replaces_is_not_heard_under_it() -> Result<()> {
+    let mut room = Room::new()?;
+    room.0.record()?;
+    room.step(4);
+    room.note(60, 2000..4000);
+    room.note(62, 10_000..12_000);
+    room.note(64, 18_000..20_000);
+    room.step(100);
+    room.stop()?;
+    let doc = room.0.studio.doc.as_mut().unwrap();
+    keylive::silence(doc, &BTreeSet::from([KEYS]), 8000..15_000)?;
+    room.wrote(&[(60, 2000..4000), (64, 18_000..20_000)]);
+    Ok(())
+}
+#[test]
+fn merge_counts_from_where_it_was_pressed() -> Result<()> {
+    for on in [true, false] {
+        let mut room = Room::new()?;
+        room.0.record()?;
+        room.step(4);
+        room.note(60, 2000..4000);
+        room.note(62, 20_000..22_000);
+        room.step(100);
+        room.stop()?;
+        room.0.studio.cursor = 0;
+        room.0.studio.inputs.take.merge = on;
+        room.0.record()?;
+        room.step(40);
+        // One is held across the change.
+        room.note(70, 6000..15_000);
+        room.0.studio.inputs.take.merge = !on;
+        room.0.studio.follow_merge();
+        room.step(70);
+        room.stop()?;
+        room.wrote(&match on {
+            true => [(60, 2000..4000), (70, 6000..15_000)],
+            false => [(70, 6000..15_000), (62, 20_000..22_000)],
+        });
+        // It is one step all the same.
+        assert_eq!(room.0.studio.history.done(), 2);
+    }
+    Ok(())
+}
+#[test]
+fn a_key_held_into_loop_record_counts_as_played() -> Result<()> {
+    let mut room = Room::new()?;
+    count(&mut room.0);
+    let second = u64::from(RATE);
+    room.0.studio.tape.mode = Mode::Loop;
+    room.0.studio.span = Some(tools::Span::over(1..=1, &(0..second)));
+    room.0.record()?;
+    room.step(4);
+    room.note(60, BAR - 5000..BAR + 24_000);
+    room.step((BAR + second * 2 + 9000) as usize / 256);
+    room.stop()?;
+    room.wrote(&[(60, 0..24_000)]);
+    Ok(())
+}
+#[test]
+fn an_output_lost_before_anything_was_heard_is_told() -> Result<()> {
+    let mut room = Room::new()?;
+    let before = room.0.studio.doc.clone();
+    room.0.record()?;
+    let clock = room.0.studio.playback.as_ref().unwrap().clock().unwrap();
+    clock.lose(Instant::now());
+    room.0.studio.ears.unplug_output();
+    room.0.wait();
+    let status = &room.0.studio.status;
+    assert_eq!(status, "Error · the playback device failed");
+    assert!(room.0.studio.doc == before);
+    assert_eq!(room.0.studio.history.done(), 0);
+    Ok(())
+}
+#[test]
+fn a_take_that_cannot_start_keeps_nothing_that_is_played() -> Result<()> {
+    for audio in [false, true] {
+        let mut room = Room::new()?;
+        if audio {
+            room.0.arm(&[1]);
+        }
+        let ports = room.0.studio.ears.ports.as_mut().unwrap();
+        ports.output = Box::new(|_| Err("no output there".into()));
+        room.0.studio.record().unwrap_err();
+        assert!(room.0.studio.tape.live.is_none());
+        room.note(60, 1000..2000);
+        assert_eq!(room.0.studio.inputs.take.kept(), 0);
+    }
+    Ok(())
+}
+#[test]
+fn a_very_short_loop_is_refused_before_it_starts() -> Result<()> {
+    let mut room = Room::new()?;
+    for (long, fits) in [(1, false), (4799, false), (4800, true)] {
+        room.0.studio.span = Some(tools::Span::over(1..=1, &(0..long)));
+        room.0.studio.cycle.recall(Some(0..long));
+        let told = room.0.record();
+        assert_eq!(told.is_ok(), fits, "{long}");
+        assert_eq!(room.0.studio.tape.live.is_some(), fits);
+    }
+    room.step(100);
+    room.stop()?;
+    Ok(())
+}
+#[test]
+fn the_release_chosen_last_counts_even_with_merge_off() -> Result<()> {
+    for last in [Merge::Latch, Merge::UntilNext] {
+        let mut room = Room::new()?;
+        // The track lifts its pedal at tick 400.
+        let track = &mut room.0.studio.doc.as_mut().unwrap().tracks[KEYS];
+        let events = std::sync::Arc::make_mut(&mut track.midi.as_mut().unwrap().events);
+        for (tick, value) in [(20, 127), (400, 0)] {
+            let data = vec![64, value];
+            let event = brotools_engine::midi::Event {
+                tick,
+                status: 0xb0,
+                meta: None,
+                data,
+                was: None,
+            };
+            events.insert(events.len() - 1, event);
+        }
+        events.last_mut().unwrap().tick = 400;
+        room.0.studio.inputs.take.merge = true;
+        room.0.studio.inputs.take.release = match last {
+            Merge::Latch => Merge::UntilNext,
+            Merge::UntilNext => Merge::Latch,
+        };
+        room.0.record()?;
+        room.step(4);
+        room.play(9000, [0xb0, 64, 100]);
+        room.step(110);
+        room.0.studio.inputs.take.merge = false;
+        room.0.studio.follow_merge();
+        room.0.studio.inputs.take.release = last;
+        room.0.studio.follow_merge();
+        room.step(10);
+        room.stop()?;
+        let track = &room.0.doc().tracks[KEYS];
+        let events = &track.midi.as_ref().unwrap().events;
+        let there = events.iter().any(|e| e.tick == 400 && e.data == [64, 0]);
+        assert_eq!(there, last == Merge::UntilNext);
+    }
+    Ok(())
+}
+/// The window hears this, and what it does with it at the end of the frame.
+fn heard(room: &mut Room, all: Vec<Message>) -> bool {
+    room.0.studio.inputs.fake = all;
+    let all = room.0.studio.inputs.hear();
+    let [first, _] = room.0.studio.part_played(all);
+    room.0.studio.follow_wait(&room.0.ctx, &first)
+}
+#[test]
+fn a_take_keeps_what_ended_the_wait_and_all_after_it() -> Result<()> {
+    for audio in [false, true] {
+        let mut room = Room::new()?;
+        if audio {
+            room.0.arm(&[1]);
+        }
+        room.0.studio.cursor = 9000;
+        waits(&mut room.0, Mode::Normal)?;
+        // Nobody was asked to play yet, or a dialog was open.
+        room.0.studio.inputs.fake = vec![played(&[0x90, 50, 90]), played(&[0x80, 50, 0])];
+        room.0.studio.inputs.hear();
+        assert!(room.0.studio.waiting());
+        // One is over before the take has begun, the other is held into it.
+        let all = [[0x90, 64, 90], [0x90, 60, 90], [0x80, 64, 0]];
+        let all = all.iter().map(|b| played(b)).collect();
+        thread::sleep(Duration::from_millis(20));
+        room.0.rig = Rig::new(4, RATE, 256);
+        assert!(heard(&mut room, all), "{audio}");
+        room.step(4);
+        room.play(5000, [0x80, 60, 0]);
+        room.note(62, 7000..9000);
+        room.step(60);
+        room.stop()?;
+        let mut notes = room.notes();
+        notes.sort();
+        let keys = notes.iter().map(|n| n.0).collect::<Vec<_>>();
+        assert_eq!(keys, [60, 62, 64], "{audio}");
+        assert_eq!((notes[0].1, notes[2].1), (9000, 9000));
+        assert!(notes[0].2.abs_diff(5000) <= TICK && notes[2].2 <= TICK);
+        assert!(notes[1].1.abs_diff(16_000) <= TICK);
+        assert_eq!(room.0.clips(1).len(), usize::from(audio));
+        assert_eq!(room.0.studio.history.done(), 1);
+        // The next take without a wait has nothing of it.
+        room.0.studio.run(Action::Wait)?;
+        room.0.studio.cursor = 60_000;
+        room.0.record()?;
+        room.step(4);
+        room.note(65, 2000..4000);
+        room.step(40);
+        room.stop()?;
+        assert_eq!(room.notes().len(), 4);
+    }
+    Ok(())
+}
+#[test]
+fn a_wait_that_leads_to_no_take_keeps_nothing() -> Result<()> {
+    let note = || vec![played(&[0x90, 60, 90]), played(&[0x80, 60, 0])];
+    let mut room = Room::new()?;
+    for ends in [Action::Stop, Action::Record, Action::Wait] {
+        waits(&mut room.0, Mode::Normal)?;
+        room.0.studio.inputs.fake = note();
+        room.0.studio.inputs.hear();
+        room.0.studio.run(ends)?;
+        assert!(!room.0.studio.waiting());
+        assert_eq!(room.0.studio.inputs.take.kept(), 0);
+        room.0.studio.tape.ready = false;
+    }
+    // It cannot begin without a selection to go round in.
+    waits(&mut room.0, Mode::Loop)?;
+    assert!(!heard(&mut room, note()));
+    assert!(room.0.studio.status.contains("at least one second"));
+    assert_eq!(room.0.studio.inputs.take.kept(), 0);
+    Ok(())
+}
+#[test]
+fn a_wait_cannot_begin_during_a_take() -> Result<()> {
+    let mut room = Room::new()?;
+    room.0.studio.inputs.pretend("Keys");
+    room.0.record()?;
+    room.step(4);
+    room.note(60, 2000..4000);
+    room.step(20);
+    assert!(room.0.studio.begin_wait(true).is_err());
+    assert!(!room.0.studio.waiting() && room.0.studio.tape.live.is_some());
+    room.step(20);
+    room.stop()?;
+    room.wrote(&[(60, 2000..4000)]);
+    Ok(())
+}
+#[test]
+fn a_wait_goes_round_with_loop_playback_only_for_keyboards() -> Result<()> {
+    for (audio, turned) in [(false, false), (true, false), (false, true)] {
+        let mut room = Room::new()?;
+        if audio {
+            room.0.arm(&[1]);
+        }
+        room.0.studio.cursor = 3000;
+        room.0.studio.cycle.recall(Some(10_000..20_000));
+        waits(&mut room.0, Mode::Normal)?;
+        if turned {
+            room.0.studio.cycle.enabled = false;
+        }
+        let begun = heard(&mut room, vec![played(&[0x90, 60, 90])]);
+        // Another place ends the wait.
+        assert_eq!(begun, !turned, "{audio}");
+        assert!(!room.0.studio.waiting());
+        if begun {
+            let start = room.0.studio.tape.live.as_ref().unwrap().start;
+            assert_eq!(start, if audio { 3000 } else { 10_000 });
+            room.0.studio.run(Action::Cancel)?;
+            room.land();
+        }
+    }
+    Ok(())
+}
+#[test]
+fn a_track_of_notes_can_join_during_the_wait() -> Result<()> {
+    for mode in [Mode::Normal, Mode::Track] {
+        let mut room = Room::new()?;
+        room.0.studio.add_midi(None)?;
+        waits(&mut room.0, mode)?;
+        room.0.arm(&[KEYS + 1]);
+        assert!(room.0.studio.waiting() && room.0.studio.arm.ready(KEYS + 1));
+        assert!(heard(&mut room, vec![played(&[0x90, 60, 90])]));
+        let live = room.0.studio.tape.live.as_ref().unwrap();
+        assert!(live.keys.open(KEYS) && live.keys.open(KEYS + 1));
+        room.0.studio.run(Action::Cancel)?;
+        room.land();
+    }
+    Ok(())
+}

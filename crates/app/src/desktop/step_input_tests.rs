@@ -864,24 +864,40 @@ fn a_trigger_from_before_the_wait_leaves_later_steps_alone() -> Result<()> {
 #[test]
 fn the_buttons_say_what_they_do_after_a_wait() -> Result<()> {
     let at = |bytes: &[u8]| Message::new("Keys", Instant::now(), bytes).unwrap();
-    let shows = |w: &mut Shown, name: &str| {
+    let shown = |w: &mut Shown, name: &str| {
         let all = w.shapes(vec![]);
-        let mut texts = all.iter().filter_map(|s| match s {
-            egui::Shape::Text(t) => Some(t.galley.text()),
+        all.iter().find_map(|s| match s {
+            egui::Shape::Text(t) if t.galley.text() == name => {
+                Some(t.visual_bounding_rect().center())
+            }
             _ => None,
-        });
-        texts.any(|t| t == name)
+        })
     };
-    let mut w = ready()?;
-    strike(&mut w, 60);
-    hears(&mut w, vec![at(&[0x90, 64, 90])]);
-    w.studio.step_press(Press::Next)?;
-    assert!(shows(&mut w, "Decrement") && !shows(&mut w, "Undo Step"));
-    w.studio.begin_wait(true)?;
-    w.studio.run(Action::Stop)?;
-    assert!(shows(&mut w, "Undo Step") && !shows(&mut w, "Decrement"));
-    assert!(shows(&mut w, "Next Step") && !shows(&mut w, "Increment"));
-    w.studio.step_input(&w.ctx.clone(), Some(0), false);
-    assert!(notes(&w, 2).is_empty());
+    for longer in [false, true] {
+        let mut w = ready()?;
+        strike(&mut w, 60);
+        hears(&mut w, vec![at(&[0x90, 64, 90])]);
+        if longer {
+            w.studio.step_press(Press::Next)?;
+        }
+        assert!(shown(&mut w, "Decrement").is_some());
+        assert!(shown(&mut w, "Undo Step").is_none());
+        w.studio.begin_wait(true)?;
+        w.studio.run(Action::Stop)?;
+        assert!(shown(&mut w, "Decrement").is_none());
+        assert!(shown(&mut w, "Increment").is_none());
+        assert!(shown(&mut w, "Next Step").is_some());
+        let undo = shown(&mut w, "Undo Step").unwrap();
+        w.frame(vec![egui::Event::PointerMoved(undo)]);
+        for pressed in [true, false] {
+            w.frame(vec![egui::Event::PointerButton {
+                pos: undo,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        assert!(notes(&w, 2).is_empty(), "{longer}");
+    }
     Ok(())
 }

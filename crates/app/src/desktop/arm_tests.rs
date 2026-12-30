@@ -468,12 +468,7 @@ fn the_menu_sets_what_the_key_turns() -> Result<()> {
 }
 #[test]
 fn only_an_unknown_device_is_looked_for() -> Result<()> {
-    let track = Window::new(mix::View::Edit)?
-        .studio
-        .doc
-        .unwrap()
-        .tracks
-        .remove(0);
+    let doc = Window::new(mix::View::Edit)?.studio.doc.unwrap();
     for (width, looks) in [(None, true), (Some(0), false), (Some(4), false)] {
         let ctx = egui::Context::default();
         let place = Rect::from_min_size(Pos2::ZERO, vec2(80., 20.));
@@ -495,7 +490,7 @@ fn only_an_unknown_device_is_looked_for() -> Result<()> {
             };
             let _ = ctx.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    asked = source(ui, place, &track, width).or(asked.take());
+                    asked = source(ui, place, &doc, 0, width).or(asked.take());
                 });
             });
         }
@@ -661,5 +656,188 @@ fn a_frozen_track_records_nothing() -> Result<()> {
     w.press(record, 1, Modifiers::NONE);
     w.press("Input Monitor", 1, Modifiers::NONE);
     assert!(!w.studio.arm.has(1) && !w.studio.arm.lamp(1, None).input);
+    Ok(())
+}
+
+/// The window with two tracks of notes behind the others.
+fn with_notes(view: mix::View) -> Result<Window> {
+    let mut w = Window::new(view)?;
+    let doc = w.studio.doc.as_mut().unwrap();
+    for name in ["Piano", "Bass"] {
+        let mut track = Track::auxiliary(name.into());
+        track.routing.auxiliary = false;
+        track.midi = Some(brotools_engine::midi::MidiTrack::empty(960, name));
+        doc.tracks.push(track);
+    }
+    // Room for all of them.
+    for i in 0..6 {
+        w.studio.heights.insert(i, 60.);
+    }
+    arm::show_boards(&w.ctx, &["Left".into(), "Right".into()]);
+    Ok(w)
+}
+fn listen(w: &Window, i: usize) -> &Listen {
+    &w.studio.doc.as_ref().unwrap().tracks[i].props.listen
+}
+#[test]
+fn tracks_of_notes_arm_beside_the_others() -> Result<()> {
+    for view in BOTH {
+        let mut w = with_notes(view)?;
+        let saved = serde_json::to_string(&w.studio.doc)?;
+        let record = "Record Enable";
+        w.press(record, 4, Modifiers::NONE);
+        // No audio recorder ever hears of them.
+        assert!(w.armed().is_empty());
+        assert_eq!(w.studio.arm.keys(), &[4].into());
+        assert!(w.studio.arm.lamp(4, None).on);
+        w.press(record, 4, Modifiers::NONE);
+        assert!(w.studio.arm.keys().is_empty());
+        w.press(record, 0, Modifiers::ALT);
+        assert_eq!(w.armed(), [0, 1, 2]);
+        assert_eq!(w.studio.arm.keys(), &[4, 5].into());
+        // A safe track is put out and stays so.
+        w.press(record, 5, SAFE);
+        assert_eq!(w.studio.arm.keys(), &[4].into());
+        w.press(record, 5, Modifiers::NONE);
+        assert_eq!(w.studio.arm.keys(), &[4].into());
+        w.press(record, 4, Modifiers::ALT);
+        assert!(w.armed().is_empty() && w.studio.arm.keys().is_empty());
+        // The picked one answers for a click on another.
+        w.studio.paste_target = Some(4);
+        w.press(record, 0, Modifiers::ALT | Modifiers::SHIFT);
+        assert_eq!(w.studio.arm.keys(), &[4].into());
+        assert!(w.armed().is_empty());
+        // They have no input to listen to.
+        w.press("Input Monitor", 4, Modifiers::NONE);
+        assert!(w.studio.arm.only().is_empty());
+        assert_eq!(serde_json::to_string(&w.studio.doc)?, saved);
+    }
+    Ok(())
+}
+#[test]
+fn only_tracks_of_notes_arm_during_playback() -> Result<()> {
+    let w = with_notes(mix::View::Edit)?;
+    let doc = w.studio.doc.as_ref().unwrap();
+    let mut arm = Arm::default();
+    let none = BTreeSet::new();
+    let one = Press::Record(Reach::One);
+    assert!(arm.press(doc, 0, &none, one, false).is_err());
+    arm.press(doc, 4, &none, one, false)?;
+    arm.press(doc, 4, &none, Press::Record(Reach::Every), false)?;
+    assert!(arm.keys().is_empty());
+    // Of all tracks, those that can join in do.
+    arm.press(doc, 4, &none, Press::Record(Reach::Every), false)?;
+    assert_eq!((arm.any()[0], arm.keys()), (false, &[4, 5].into()));
+    Ok(())
+}
+#[test]
+fn armed_tracks_of_notes_follow_their_places() -> Result<()> {
+    let w = with_notes(mix::View::Edit)?;
+    let mut doc = w.studio.doc.clone().unwrap();
+    let mut arm = Arm::default();
+    let all = Press::Record(Reach::Every);
+    arm.press(&doc, 0, &BTreeSet::new(), all, true)?;
+    // The first track goes; then the last one becomes inactive.
+    doc.tracks.remove(0);
+    let places = [None, Some(0), Some(1), Some(2), Some(3), Some(4)];
+    arm.follow(&places, &doc);
+    assert_eq!((&arm.on, arm.keys()), (&[0, 1].into(), &[3, 4].into()));
+    doc.tracks[4].props.inactive = true;
+    let places = (0..5).map(Some).collect::<Vec<_>>();
+    arm.follow(&places, &doc);
+    assert_eq!(arm.keys(), &[3].into());
+    // One that turned into an audio track has to be armed anew.
+    doc.tracks[3].midi = None;
+    arm.follow(&places, &doc);
+    assert!(arm.keys().is_empty() && !arm.has(3));
+    Ok(())
+}
+#[test]
+fn a_track_of_notes_chooses_its_keyboard_and_channel() -> Result<()> {
+    for view in BOTH {
+        let mut w = with_notes(view)?;
+        assert!(listen(&w, 4).is_all());
+        w.choose(4, "Right");
+        w.words();
+        let words = w.words();
+        let at = words.iter().rfind(|t| t.0 == "Channel 3").unwrap().1;
+        w.click(at, Modifiers::NONE);
+        let right = Listen {
+            port: Some("Right".into()),
+            channel: Some(2),
+        };
+        assert_eq!(listen(&w, 4), &right);
+        assert!(listen(&w, 5).is_all());
+        assert!(w.words().iter().any(|t| t.0.starts_with("Right")));
+        // It is part of the session.
+        let doc = w.studio.doc.as_ref().unwrap();
+        let text = serde_json::to_string(doc)?;
+        let read: Session = serde_json::from_str(&text)?;
+        assert_eq!(read.tracks[4].props.listen, right);
+        assert_eq!(text.matches("\"listen\"").count(), 1);
+        // And stays there while its keyboard is switched off.
+        arm::show_boards(&w.ctx, &["Left".into()]);
+        w.press("Input", 4, Modifiers::NONE);
+        w.words();
+        assert!(w.words().iter().any(|t| t.0 == "Right"));
+    }
+    Ok(())
+}
+#[test]
+fn keys_pass_the_arming_on_to_the_next_track_of_notes() -> Result<()> {
+    use egui::Key::{ArrowDown, ArrowUp};
+    let mut w = with_notes(mix::View::Edit)?;
+    let doc = w.studio.doc.as_mut().unwrap();
+    // 4 and 5 play, 6 is audio, 7 and 8 play.
+    for like in [0, 4, 4] {
+        let mut track = doc.tracks[like].clone();
+        track.name = format!("More {}", doc.tracks.len());
+        doc.tracks.push(track);
+    }
+    let keys = |w: &Window| w.studio.arm.keys().iter().copied().collect::<Vec<_>>();
+    // Without an armed track there is nothing to pass on.
+    w.studio.paste_target = Some(4);
+    w.key(Modifiers::COMMAND, ArrowDown);
+    assert!(keys(&w).is_empty());
+    w.studio.arm(4, Press::Record(Reach::One));
+    w.studio.arm(0, Press::Record(Reach::One));
+    // The selection stays, so the armed one is what goes on.
+    for to in [5, 7, 8, 8] {
+        w.key(Modifiers::COMMAND, ArrowDown);
+        assert_eq!(keys(&w), [to]);
+    }
+    assert_eq!((w.studio.paste_target, w.armed()), (Some(4), vec![0]));
+    // Past one that is safe and one that is hidden.
+    w.studio.arm(7, Press::Safe(Reach::One));
+    w.studio.doc.as_mut().unwrap().tracks[5].props.hidden = true;
+    w.key(Modifiers::COMMAND, ArrowUp);
+    assert_eq!(keys(&w), [4]);
+    w.key(Modifiers::COMMAND, ArrowUp);
+    assert_eq!(keys(&w), [4]);
+    // Of several, the one with the selection.
+    w.studio.arm(8, Press::Record(Reach::One));
+    w.studio.doc.as_mut().unwrap().tracks[5].props.hidden = false;
+    w.key(Modifiers::COMMAND, ArrowDown);
+    assert_eq!(keys(&w), [5, 8]);
+    w.key(Modifiers::COMMAND, ArrowDown);
+    assert_eq!(keys(&w), [5, 8]);
+    Ok(())
+}
+#[test]
+fn no_more_than_32_tracks_of_notes_arm() -> Result<()> {
+    let w = with_notes(mix::View::Edit)?;
+    let mut doc = w.studio.doc.clone().unwrap();
+    let mut arm = Arm::default();
+    let (none, all) = (BTreeSet::new(), Press::Record(Reach::Every));
+    while doc.tracks.len() < 36 {
+        doc.tracks.push(doc.tracks[4].clone());
+    }
+    arm.press(&doc, 0, &none, all, true)?;
+    assert_eq!((arm.keys().len(), arm.on.len()), (32, 3));
+    arm.press(&doc, 0, &none, all, true)?;
+    doc.tracks.push(doc.tracks[4].clone());
+    // Refused as a whole.
+    assert!(arm.press(&doc, 0, &none, all, true).is_err());
+    assert!(arm.keys().is_empty() && arm.on.is_empty());
     Ok(())
 }

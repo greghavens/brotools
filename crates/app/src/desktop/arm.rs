@@ -2,11 +2,13 @@
 //! saved or undone. The choice of input belongs to the track.
 use super::*;
 use audio_io::Pick;
-use brotools_engine::{Attribute, Input, Kind, Track};
+use brotools_engine::{Attribute, Input, Kind, Track, midi_heard::Listen};
 use skin::*;
 use std::collections::BTreeSet;
 
 pub(super) const GREEN: C = C::from_rgb(64, 190, 88);
+/// Tracks of notes that can be armed together.
+const MOST_KEYS: usize = 32;
 
 /// The tracks one click is for.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -35,7 +37,9 @@ pub(super) enum Press {
 }
 #[derive(Clone, Default)]
 pub(super) struct Arm {
-    on: BTreeSet<usize>,
+    pub on: BTreeSet<usize>,
+    /// The same for tracks that record keyboards.
+    keys: BTreeSet<usize>,
     safe: BTreeSet<usize>,
     /// Input Only. The others are in Auto Input.
     input: BTreeSet<usize>,
@@ -70,6 +74,14 @@ pub(super) fn able(doc: &Session, i: usize) -> bool {
     let free = |n| doc.is_active(n) && doc.tracks[n].frozen.is_none();
     doc.tracks.get(i).is_some_and(records) && sides.all(free)
 }
+fn plays(track: &Track) -> bool {
+    track.kind() == Kind::Instrument
+}
+/// Whether the track can record keyboards as things are.
+pub(super) fn playable(doc: &Session, i: usize) -> bool {
+    let track = doc.tracks.get(i);
+    track.is_some_and(|t| plays(t) && t.frozen.is_none()) && doc.is_active(i)
+}
 /// None where the track itself does not tell.
 fn stereo(track: &Track) -> Option<bool> {
     if track.take.is_some_and(|t| t.side != 0) {
@@ -93,6 +105,14 @@ impl Arm {
     pub fn has(&self, i: usize) -> bool {
         self.on.contains(&i)
     }
+    /// Whether it records its input or keyboards.
+    pub fn ready(&self, i: usize) -> bool {
+        self.has(i) || self.keys.contains(&i)
+    }
+    /// The tracks that record keyboards.
+    pub fn keys(&self) -> &BTreeSet<usize> {
+        &self.keys
+    }
     /// The tracks that hear their inputs and never their recordings.
     pub fn only(&self) -> &BTreeSet<usize> {
         &self.input
@@ -103,7 +123,7 @@ impl Arm {
     }
     pub fn lamp(&self, i: usize, width: Option<u16>) -> Lamp {
         Lamp {
-            on: self.has(i),
+            on: self.ready(i),
             safe: self.safe.contains(&i),
             input: self.input.contains(&i),
             width,
@@ -121,40 +141,56 @@ impl Arm {
     ) -> Result<()> {
         let (Press::Record(reach) | Press::Safe(reach) | Press::Input(reach) | Press::Punch(reach)) =
             how;
+        let both = matches!(how, Press::Record(_) | Press::Safe(_));
+        let able = |n| able(doc, n) || both && playable(doc, n);
         // The first picked track, not the clicked one, says which way they turn.
-        let mut first = picked.iter().copied().filter(|&n| able(doc, n));
+        let mut first = picked.iter().copied().filter(|&n| able(n));
         let i = match reach {
             Reach::Picked => match first.next() {
                 Some(i) => i,
                 None => return Ok(()),
             },
             // It has nothing to turn on, so it cannot say what its group does.
-            Reach::One if !able(doc, i) => return Ok(()),
+            Reach::One if !able(i) => return Ok(()),
             _ => i,
         };
         let tracks = match reach {
             Reach::Every => (0..doc.tracks.len()).collect(),
-            Reach::Picked => doc.linked(picked.iter().copied()),
+            Reach::Picked => &doc.linked(picked.iter().copied()) | picked,
             // Mix groups can share these buttons.
             Reach::One => match how {
                 Press::Record(_) => doc.followers(i, Attribute::Record),
                 Press::Input(_) => doc.followers(i, Attribute::Input),
-                Press::Safe(_) | Press::Punch(_) => doc.linked([i]),
+                Press::Safe(_) | Press::Punch(_) => &doc.linked([i]) | &[i].into(),
             },
         };
-        let tracks = tracks.into_iter().filter(|&n| able(doc, n));
-        let tracks = tracks.collect::<BTreeSet<_>>();
+        let tracks = tracks.into_iter().filter(|&n| able(n));
+        let mut tracks = tracks.collect::<BTreeSet<_>>();
         if tracks.is_empty() {
             return Ok(());
         }
         let (set, on) = match how {
             Press::Record(_) => {
-                let on = !self.has(i);
+                let on = !self.lamp(i, None).on;
+                let keys = tracks.iter().copied().filter(|&n| playable(doc, n));
+                let keys = keys.collect::<BTreeSet<_>>();
                 if on && !stopped {
-                    return Err("stop playback before enabling a track for recording".into());
+                    // Keyboards can join in at any time.
+                    tracks.retain(|n| keys.contains(n));
+                    if tracks.is_empty() {
+                        return Err("stop playback before enabling a track for recording".into());
+                    }
                 }
                 if on && reach != Reach::Every && self.safe.contains(&i) {
                     return Err("the track is record safe".into());
+                }
+                if on && self.keys.union(&keys).count() > MOST_KEYS {
+                    return Err(format!("up to {MOST_KEYS} MIDI tracks can record together").into());
+                }
+                tracks.retain(|n| !keys.contains(n));
+                match on {
+                    true => self.keys.extend(keys),
+                    false => self.keys.retain(|n| !keys.contains(n)),
                 }
                 (&mut self.on, on)
             }
@@ -179,6 +215,7 @@ impl Arm {
             false => set.retain(|n| !tracks.contains(n)),
         }
         self.on.retain(|n| !self.safe.contains(n));
+        self.keys.retain(|n| !self.safe.contains(n));
         self.punch.retain(|n| !self.safe.contains(n));
         Ok(())
     }
@@ -189,7 +226,7 @@ impl Arm {
             track,
             punch: track
                 && (self.punch.contains(&i) || tape.live.as_ref().is_some_and(|l| l.holds(i))),
-            now: tape.live.as_ref().is_some_and(|l| l.takes_over(i)),
+            now: (tape.live.as_ref()).is_some_and(|l| l.takes_over(i) || l.keys.open(i)),
             ..self.lamp(i, width)
         }
     }
@@ -198,6 +235,24 @@ impl Arm {
         let mut able = picked.iter().filter(|&&i| able(doc, i));
         let on = self.punch.contains(able.next()?);
         Some([on, able.any(|i| self.punch.contains(i) != on)])
+    }
+    /// Arm the next track of notes in place of this one, or of the only one
+    /// that is armed. Nothing happens if there is none.
+    pub fn pass_on(&mut self, doc: &Session, from: Option<usize>, back: bool) {
+        let only = self.keys.first().filter(|_| self.keys.len() == 1);
+        let armed = from.filter(|i| self.keys.contains(i));
+        let Some(from) = armed.or(only.copied()) else {
+            return;
+        };
+        let able = |i: &usize| playable(doc, *i) && doc.is_shown(*i) && !self.safe.contains(i);
+        let to = match back {
+            true => (0..from).rev().find(able),
+            false => (from + 1..doc.tracks.len()).find(able),
+        };
+        if let Some(to) = to {
+            self.keys.remove(&from);
+            self.keys.insert(to);
+        }
     }
     /// Between Auto Input and Input Only for every track that records.
     pub fn turn_input(&mut self) {
@@ -222,14 +277,20 @@ impl Arm {
     pub fn follow(&mut self, places: &[Option<usize>], after: &Session) {
         for set in [
             &mut self.on,
+            &mut self.keys,
             &mut self.safe,
             &mut self.input,
             &mut self.punch,
         ] {
             let moved = set.iter().filter_map(|&i| places.get(i).copied().flatten());
-            let fit = moved.filter(|&n| able(after, n));
+            let fit = moved.filter(|&n| able(after, n) || playable(after, n));
             *set = fit.collect();
         }
+        // A track can turn into one of the other kind.
+        for set in [&mut self.on, &mut self.input, &mut self.punch] {
+            set.retain(|&n| able(after, n));
+        }
+        self.keys.retain(|&n| playable(after, n));
     }
 }
 
@@ -266,7 +327,8 @@ pub(super) fn buttons(
     let help = format!(
         "Record Enable · {all}-click all, {picked}-click selected, {safely}-click record safe"
     );
-    let face = Key::new("Record Enable", if audio { &help } else { "" });
+    let takes = audio || plays(track);
+    let face = Key::new("Record Enable", if takes { &help } else { "" });
     let color = match (lamp.now, lamp.punch, lamp.on) {
         (true, ..) => RED,
         (_, true, true) => flash(ui, toolbar::BLUE),
@@ -274,8 +336,8 @@ pub(super) fn buttons(
         _ => flash(ui, DARK),
     };
     let lit = lamp.on || lamp.punch || lamp.now;
-    let press = key(ui, record, face.lit(lit, color).enabled(audio));
-    let ink = match (audio, lamp.safe) {
+    let press = key(ui, record, face.lit(lit, color).enabled(takes));
+    let ink = match (takes, lamp.safe) {
         (false, _) => RED.gamma_multiply(0.15),
         // Safe tracks wear a grey button.
         (_, true) => LABEL.gamma_multiply(0.4),
@@ -286,7 +348,7 @@ pub(super) fn buttons(
     let start = edit_menus::START.is_some_and(|start| keys.contains(start));
     let mut ask = press.clicked().then(|| match (keys.command, start) {
         (true, _) => Press::Safe(Reach::held(keys)),
-        (_, true) if lamp.track => Press::Punch(Reach::held(keys)),
+        (_, true) if audio && lamp.track => Press::Punch(Reach::held(keys)),
         _ => Press::Record(Reach::held(keys)),
     });
     if audio && lamp.track {
@@ -327,22 +389,81 @@ pub(super) fn buttons(
 
 pub(super) enum Choice {
     Input(Option<Input>),
+    /// The keyboard and channel of a MIDI track.
+    Listen(Listen),
     /// The device has yet to be seen.
     Scan,
 }
-/// The input of an audio track, chosen from the device's channels.
+fn heard(from: &Listen) -> String {
+    match (&from.port, from.channel) {
+        (None, None) => "All".into(),
+        (Some(port), None) => port.clone(),
+        (None, Some(channel)) => format!("All · {}", channel + 1),
+        (Some(port), Some(channel)) => format!("{port} · {}", channel + 1),
+    }
+}
+/// The keyboards that are switched on, for the menus of all tracks.
+fn boards() -> egui::Id {
+    egui::Id::new("keyboards")
+}
+pub(super) fn show_boards(ctx: &egui::Context, names: &[String]) {
+    ctx.data_mut(|d| d.insert_temp(boards(), Arc::<[String]>::from(names)));
+}
+/// A keyboard and channel, or all. Those that other tracks take are bold.
+fn board(ui: &mut egui::Ui, place: Rect, doc: &Session, i: usize) -> Option<Choice> {
+    let now = &doc.tracks[i].props.listen;
+    let press = tracks::field(ui, place, "Input", &heard(now), !now.is_all());
+    let mut ask = None;
+    egui::Popup::menu(&press).show(|ui| {
+        let others = doc.tracks.iter().enumerate();
+        let others = others.filter(|(n, t)| *n != i && plays(t));
+        let others = others.map(|(_, t)| &t.props.listen).collect::<Vec<_>>();
+        let mut row = |ui: &mut egui::Ui, name: String, to: Listen| {
+            let taken = !to.is_all() && others.contains(&&to);
+            let name = egui::RichText::new(name);
+            let name = if taken { name.strong() } else { name };
+            if ui.selectable_label(*now == to, name).clicked() {
+                ask = (*now != to).then_some(Choice::Listen(to));
+                ui.close();
+            }
+        };
+        row(ui, "All".into(), Listen::default());
+        let on = ui.data(|d| d.get_temp::<Arc<[String]>>(boards()));
+        let on = on.unwrap_or_default();
+        // The chosen one stays in the menu while it is switched off.
+        let away = now.port.iter().filter(|p| !on.contains(p));
+        for port in on.iter().chain(away) {
+            ui.menu_button(port, |ui| {
+                let to = |channel| Listen {
+                    port: Some(port.clone()),
+                    channel,
+                };
+                row(ui, "All Channels".into(), to(None));
+                for channel in 0..16 {
+                    row(ui, format!("Channel {}", channel + 1), to(Some(channel)));
+                }
+            });
+        }
+        if on.is_empty() {
+            ui.weak("Switch keyboards on in Setup > MIDI > Input Devices");
+        }
+    });
+    ask
+}
+/// The input of a track, chosen from the device's channels or the keyboards.
 pub(super) fn source(
     ui: &mut egui::Ui,
     place: Rect,
-    track: &Track,
+    doc: &Session,
+    i: usize,
     width: Option<u16>,
 ) -> Option<Choice> {
+    let track = &doc.tracks[i];
+    if plays(track) {
+        return board(ui, place, doc, i);
+    }
     if !records(track) {
-        let name = match track.midi {
-            Some(_) => "All",
-            None => track.name.as_str(),
-        };
-        tracks::field(ui, place, "Input", name, false);
+        tracks::field(ui, place, "Input", &track.name, false);
         return None;
     }
     let shown = track.input.map_or("no input".into(), written);
@@ -384,6 +505,9 @@ impl Studio {
         self.tape.live.is_none() && (self.playback.is_none() || self.paused)
     }
     pub(super) fn arm(&mut self, i: usize, how: Press) {
+        if self.arm_live(i, how) {
+            return;
+        }
         let (stopped, picked) = (self.stopped(), self.chosen());
         if matches!(how, Press::Record(_))
             && let Some(lanes) = self.tape.live.as_ref().and_then(live::Live::by_track)
@@ -441,15 +565,19 @@ impl Studio {
             // Looking for devices can disturb the one that records.
             Choice::Scan if self.tape.live.is_some() => {}
             Choice::Scan => self.io.scan(),
-            Choice::Input(_) if self.tape.live.is_some() => {
+            Choice::Input(_) | Choice::Listen(_) if self.tape.live.is_some() => {
                 self.status = format!("Error · {}", live::BUSY);
             }
-            Choice::Input(input) => {
+            Choice::Input(_) | Choice::Listen(_) => {
                 let Some(doc) = self.doc.as_mut().filter(|d| i < d.tracks.len()) else {
                     return;
                 };
                 self.mix_before.get_or_insert_with(|| doc.clone());
-                doc.tracks[i].input = input;
+                match choice {
+                    Choice::Listen(from) => doc.tracks[i].props.listen = from,
+                    Choice::Input(input) => doc.tracks[i].input = input,
+                    Choice::Scan => {}
+                }
                 self.recovery.changed();
             }
         }
@@ -477,6 +605,11 @@ impl Studio {
                     _ => live::Mode::Track,
                 };
             }
+            return true;
+        }
+        let back = pressed(Modifiers::COMMAND, Key::ArrowUp);
+        if back || pressed(Modifiers::COMMAND, Key::ArrowDown) {
+            self.pass_arming(back);
             return true;
         }
         let how = if pressed(Modifiers::SHIFT, Key::R) {
