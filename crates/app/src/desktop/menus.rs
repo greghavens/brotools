@@ -181,7 +181,11 @@ impl Studio {
                     item(ui, "Input Quantize…", "", Some(midi_ops::Page::Input));
                     item(ui, "Step Input…", "", Some(midi_ops::Page::Step));
                 });
-                later(ui, &["Beat Detective"]);
+                let beats = egui::Button::new("Beat Detective").shortcut_text("Ctrl+8");
+                if ui.add_enabled(open, beats).clicked() {
+                    ui.close();
+                    self.open_detective();
+                }
                 let identify = egui::Button::new("Identify Beat…").shortcut_text("Ctrl+I");
                 if ui.add_enabled(open, identify).clicked() {
                     ui.close();
