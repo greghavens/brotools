@@ -142,23 +142,6 @@ pub(super) fn read_back(raw: &[u8]) -> (Vec<Option<u32>>, Vec<Vec<u8>>) {
     assert_eq!(fits.len(), 1, "forms that fit {} clips", ends.len());
     (fits.remove(0), rows)
 }
-/// Whether no clip on the tracks that plays this recording has a gain.
-pub(super) fn is_clear(
-    raw: &[u8],
-    doc: &Document,
-    lanes: &[super::super::Placed],
-    like: usize,
-) -> bool {
-    let (names, _) = read_back(raw);
-    let mut clear = true;
-    for lane in lanes {
-        for &event in &lane.events {
-            let n = doc.playlists[lane.list].events[event].index;
-            clear &= doc.clips[n].media != doc.clips[like].media || names[n].is_none();
-        }
-    }
-    clear
-}
 /// The gain of each clip in a playlist, in order.
 fn heard(raw: &[u8], list: usize) -> Vec<Option<Vec<u8>>> {
     let (names, rows) = read_back(raw);
@@ -167,14 +150,23 @@ fn heard(raw: &[u8], list: usize) -> Vec<Option<Vec<u8>>> {
     let gain = |n: usize| names[n].map(|g| rows[g as usize].clone());
     clips.map(|e| gain(e.index)).collect()
 }
-/// Every clip of a playlist still has the gain it had, and so many copies of the
-/// first one on the track, at the end, have the gain of that one.
+/// A gain that the real sessions do not have.
+pub(super) const NEW: f32 = 0.7;
+/// Every clip of a playlist still has the gain it had, and a copy of the first one on
+/// the track, at the end, has the gain of that one. A second copy has the new one.
 pub(super) fn is_kept(raw: &[u8], saved: &[u8], list: usize, like: usize, copies: usize) {
     let (names, rows) = read_back(raw);
     let mut want = heard(raw, list);
     let gain = names[like].map(|g| rows[g as usize].clone());
-    want.extend(vec![gain; copies]);
-    assert!(heard(saved, list) == want, "gains of playlist {list}");
+    let mut has = heard(saved, list);
+    if copies == 2 {
+        let new = has.pop().unwrap().expect("a gain of its own");
+        let db = f32::from_le_bytes(*new.last_chunk().unwrap());
+        assert!((db + 3.098_04).abs() < 1e-4, "{db}");
+        assert!(!rows.contains(&new));
+    }
+    want.extend(vec![gain; copies.min(1)]);
+    assert!(has == want, "gains of playlist {list}");
 }
 /// The writer reads every clip of a real session, and as this reading does.
 pub(super) fn is_read(raw: &[u8]) {
@@ -199,20 +191,45 @@ pub(super) fn is_read(raw: &[u8]) {
 }
 
 #[test]
-fn a_recording_with_a_gain_keeps_its_clips() {
+fn edits_leave_each_clip_its_gain() {
     let one = [(0, (1_000, 9_000), 0), (100_000, (40_000, 9_000), NONE)];
     let two = [(0, (10_000, 5_000), NONE)];
-    type Edit = (&'static str, fn(&mut Song), &'static [&'static str]);
+    // What the clips on One and Two name afterwards. The tracks are refused if
+    // the gain cannot be read.
+    type Names = [&'static [u32]; 2];
+    type Edit = (&'static str, fn(&mut Song), &'static [&'static str], Names);
+    const SAME: Names = [&[0, NONE], &[NONE]];
     let edits: [Edit; 10] = [
-        ("moved", |s| s.track("One").clips[0].start += 1, &["One"]),
+        (
+            "moved",
+            |s| s.track("One").clips[0].start += 1,
+            &["One"],
+            SAME,
+        ),
         (
             "plain one",
             |s| s.track("Two").clips[0].start += 1,
             &["Two"],
+            SAME,
         ),
-        ("cut", |s| s.track("One").clips[0].frames -= 1, &["One"]),
-        ("grown", |s| s.track("One").clips[0].frames += 1, &["One"]),
-        ("gone", |s| s.track("Two").clips.clear(), &["Two"]),
+        (
+            "cut",
+            |s| s.track("One").clips[0].frames -= 1,
+            &["One"],
+            SAME,
+        ),
+        (
+            "grown",
+            |s| s.track("One").clips[0].frames += 1,
+            &["One"],
+            SAME,
+        ),
+        (
+            "gone",
+            |s| s.track("Two").clips.clear(),
+            &["Two"],
+            [&[0, NONE], &[]],
+        ),
         (
             "copied",
             |s| {
@@ -221,8 +238,9 @@ fn a_recording_with_a_gain_keeps_its_clips() {
                 s.track("Two").clips.push(c);
             },
             &["Two"],
+            [&[0, NONE], &[NONE, 0]],
         ),
-        // Nothing tells it from a copy.
+        // It has no gain, unlike a copy.
         (
             "imported again",
             |s| {
@@ -231,6 +249,7 @@ fn a_recording_with_a_gain_keeps_its_clips() {
                 s.track("Two").clips.push(c);
             },
             &["Two"],
+            [&[0, NONE], &[NONE, NONE]],
         ),
         (
             "swapped",
@@ -240,6 +259,7 @@ fn a_recording_with_a_gain_keeps_its_clips() {
                 s.track("One").clips.insert(0, c);
             },
             &["One", "Two"],
+            [&[NONE, NONE], &[0]],
         ),
         (
             "crossfaded",
@@ -253,6 +273,7 @@ fn a_recording_with_a_gain_keeps_its_clips() {
                 s.track("Two").clips.push(c);
             },
             &["Two"],
+            [&[0, NONE], &[NONE, 0]],
         ),
         // Consolidate and AudioSuite put a plain clip of a new file in its
         // place. The gain is not in there.
@@ -263,15 +284,20 @@ fn a_recording_with_a_gain_keeps_its_clips() {
                 s.track("One").clips[0] = piece("Vox_01.wav", 0, 0, 9_000);
             },
             &["One"],
+            [&[NONE, NONE], &[NONE]],
         ),
     ];
-    for (name, edit, tracks) in edits {
-        for gain in [0, NONE] {
+    for (name, edit, tracks, names) in edits {
+        for (gain, read) in [(0, true), (0, false), (NONE, true)] {
             let one = [(one[0].0, one[0].1, gain), one[1]];
-            let mut song = song(&[level(1_000, 3.)], [&one, &two], &[0; 2]);
+            let levels = [level(1_000, 3.)];
+            let mut song = song(if read { &levels } else { &[] }, [&one, &two], &[0; 2]);
             edit(&mut song);
             let (saved, mut lost) = song.save();
-            if gain == NONE {
+            if gain == 0 && read {
+                assert_eq!(lost, Vec::<String>::new(), "{name}");
+                assert_eq!([0, 1].map(|n| named(&saved, n)), names, "{name}");
+            } else if gain == NONE {
                 assert_eq!(lost, Vec::<String>::new(), "{name}");
                 let rows = [named(&saved, 0), named(&saved, 1)].concat();
                 assert!(rows.iter().all(|r| *r == NONE), "{name}: {rows:?}");
@@ -478,7 +504,7 @@ fn a_clip_is_named_after_the_one_it_shows_most_of() {
 }
 
 #[test]
-fn a_clip_that_only_sounds_the_same_without_its_gain_is_named() {
+fn a_part_brings_its_gain_over_one_that_sounds_the_same() {
     // A part of the clip on One goes over the one on Two that shows just that.
     let (long, part) = ((1_000, 9_000), (3_000, 5_000));
     for gains in [[NONE, 0], [0, NONE], [NONE, NONE]] {
@@ -490,24 +516,16 @@ fn a_clip_that_only_sounds_the_same_without_its_gain_is_named() {
         (part.start, part.offset, part.frames) = (2_000, 3_000, 5_000);
         song.track("Two").clips = vec![part];
         let (saved, lost) = song.save();
-        let clear = gains == [NONE; 2];
-        assert_eq!(
-            lost,
-            if clear { &[][..] } else { &["Two: clips"] },
-            "{gains:?}"
-        );
-        assert_eq!(named(&saved, 1), [gains[1]]);
-        // The name does not go away with another edit that is written.
+        assert_eq!(lost, Vec::<String>::new(), "{gains:?}");
+        assert_eq!(named(&saved, 1), [gains[0]]);
+        // The same beside another edit.
         take(&song.file("Vox_01.wav"), MONO, 48_000, 9_000);
         let new = piece("Vox_01.wav", 0x20_0000, 0, 9_000);
         song.track("One").clips.push(new);
         let (saved, lost) = song.save();
-        assert_eq!(
-            lost,
-            if clear { &[][..] } else { &["Two: clips"] },
-            "{gains:?}"
-        );
-        assert!(saved != song.raw);
+        assert_eq!(lost, Vec::<String>::new(), "{gains:?}");
+        assert_eq!(named(&saved, 0), [gains[0], NONE]);
+        assert_eq!(named(&saved, 1), [gains[0]]);
     }
 }
 
@@ -624,7 +642,7 @@ fn only_entries_that_clips_name_are_read() {
     let mut song = song(&levels, [&one, &[]], &[0; 2]);
     assert!((song.track("One").clips[0].gain - 1.995_262_3).abs() < 1e-6);
     let doc = Document::decode(&song.raw).unwrap();
-    assert_eq!(doc.levels.keys().collect::<Vec<_>>(), [&5_000]);
+    assert_eq!(doc.levels.heard.keys().collect::<Vec<_>>(), [&5_000]);
     assert!(told(&song)[0].ends_with("not applied: c1"));
 }
 
@@ -649,7 +667,7 @@ fn shared_entries_are_compared_once() {
     ];
     let one = [0, 1, 2, 3, 4].map(|n| (u64::from(n) * 100_000, PART, n));
     let mut song = song(&lists, [&one, &[]], &[0; 2]);
-    assert!(told(&song).iter().all(|l| !l.contains("not applied")));
+    assert_eq!(told(&song), Vec::<String>::new());
     assert_eq!(song.compared().1["clip gains"], 5);
     let clips = &song.track("One").clips;
     let first = |c: &Clip| c.gain * c.props.line.first().map_or(1., |p| p.gain);
@@ -713,7 +731,7 @@ fn clips_with_equal_lines_are_the_same() {
 
 /// The first thing that clips with a gain of their own have to do.
 #[test]
-fn a_clip_that_differs_only_in_its_gain_is_noticed() {
+fn a_clip_that_differs_only_in_its_gain_is_saved() {
     let levels = [level(1_000, 3.), level(1_000, -6.)];
     // One track, in both directions, and from one gain to another.
     for gains in [[0, NONE], [NONE, 0], [0, 1], [1, 1], [NONE, NONE]] {
@@ -721,14 +739,10 @@ fn a_clip_that_differs_only_in_its_gain_is_noticed() {
         let mut song = song(&levels, [&one, &two], &[0; 2]);
         let copy = song.track("One").clips[0].clone();
         song.track("Two").clips = vec![copy];
-        let same = gains[0] == gains[1];
         let (saved, lost) = song.save();
-        assert_eq!(
-            lost,
-            if same { &[][..] } else { &["Two: clips"] },
-            "{gains:?}"
-        );
-        assert!(saved == song.raw);
+        assert_eq!(lost, Vec::<String>::new(), "{gains:?}");
+        assert_eq!(named(&saved, 1), [gains[0]]);
+        assert_eq!(saved == song.raw, gains[0] == gains[1]);
     }
     // One range goes over two mono tracks. Only the second one shows another part.
     let far = (100_000, (40_000, 10_000), NONE);
@@ -739,10 +753,9 @@ fn a_clip_that_differs_only_in_its_gain_is_noticed() {
     from.gain = 1.;
     from.frames -= 5;
     song.track("One").clips[0] = from;
-    let (saved, mut lost) = song.save();
-    lost.sort();
-    assert_eq!(lost, ["One: clips", "Two: clips"]);
-    assert!(saved == song.raw);
+    let (saved, lost) = song.save();
+    assert_eq!(lost, Vec::<String>::new());
+    assert_eq!([0, 1].map(|n| named(&saved, n)), [[NONE, NONE], [0, NONE]]);
 }
 
 #[test]
@@ -791,28 +804,26 @@ fn a_marked_clip_can_have_had_another_gain() {
 }
 
 #[test]
-fn the_same_recording_put_in_again_is_named() {
+fn the_same_recording_put_in_again_has_no_gain() {
     // It comes without an identity, and to the very place of the clip.
-    for gain in [NONE, 0] {
+    for (gain, read) in [(NONE, true), (0, true), (0, false)] {
         let one = [(0, (0, 96_000), gain)];
         let two = [(0, PART, NONE)];
-        let mut song = song(&[level(0, 3.)], [&one, &two], &[0; 2]);
+        let levels = [level(0, 3.)];
+        let mut song = song(if read { &levels } else { &[] }, [&one, &two], &[0; 2]);
         let old = &song.track("One").clips[0];
         assert!(old.sha256.is_some());
         let new = Clip {
             sha256: None,
+            gain: 1.,
             ..old.clone()
         };
         song.track("One").clips = vec![new];
-        let want = if gain == NONE {
-            &[][..]
-        } else {
-            &["One: clips"]
-        };
+        let want = if read { &[][..] } else { &["One: clips"] };
         assert_eq!(song.save().1, want);
         // The clip that was refused does not count as saved.
         let there = &song.reopened().tracks[0].clips[0].sha256;
-        assert_eq!(there.is_some(), gain == 0);
+        assert_eq!(there.is_some(), !read);
         // Also beside an edit that is written, and after a save.
         take(&song.file("Vox_01.wav"), MONO, 48_000, 9_000);
         for (start, count) in [(0x20_0000, 2), (0x30_0000, 3)] {
@@ -820,7 +831,7 @@ fn the_same_recording_put_in_again_is_named() {
             song.track("Two").clips.push(new);
             let (saved, lost) = song.save();
             assert_eq!(lost, want);
-            assert_eq!(named(&saved, 0), [gain]);
+            assert_eq!(named(&saved, 0), [if read { NONE } else { gain }]);
             assert_eq!(named(&saved, 1).len(), count);
             song.replace();
         }
@@ -831,7 +842,7 @@ fn the_same_recording_put_in_again_is_named() {
 fn a_refused_clip_takes_back_nothing_that_was_saved() {
     // The new recording is made after a clip without a gain.
     let two = [(0, (40_000, 10_000), NONE)];
-    let mut song = song(&[level(0, 3.)], [&[(0, PART, 0)], &two], &[0; 2]);
+    let mut song = song(&[], [&[(0, PART, 0)], &two], &[0; 2]);
     take(&song.file("Vox_01.wav"), MONO, 48_000, 9_000);
     let new = piece("Vox_01.wav", 0x20_0000, 0, 9_000);
     song.track("One").clips.push(new);
@@ -913,7 +924,7 @@ fn a_track_that_shares_one_channel_is_not_the_same() {
             };
         }
         let want = sides.iter().map(|s| format!("{s}: clips"));
-        let want = want.filter(|_| gain != NONE).collect::<Vec<_>>();
+        let want = want.filter(|_| !read).collect::<Vec<_>>();
         let save = |song: &Song| {
             let (saved, mut lost) = song.save();
             lost.sort();
@@ -935,12 +946,12 @@ fn a_track_that_shares_one_channel_is_not_the_same() {
         for start in [50_000, 60_000] {
             song.track("Own").clips[0].start = start;
             let saved = save(&song);
-            assert_eq!(named(&saved, side), [NONE, gain]);
+            assert_eq!(named(&saved, side), [NONE, if read { NONE } else { gain }]);
             let doc = Document::decode(&saved).unwrap();
             for list in (0..width).filter(|l| *l != side) {
                 let last = doc.playlists[list].events.last().unwrap();
                 let file = doc.clips[last.index].media;
-                assert_eq!(file, if gain == NONE { 1 } else { 2 });
+                assert_eq!(file, if read { 1 } else { 2 });
             }
             assert_ne!(saved, last_saved);
             last_saved = saved;
@@ -1031,12 +1042,12 @@ fn told(song: &Song) -> Vec<String> {
 #[test]
 fn opening_names_the_clips_whose_gain_cannot_be_read() {
     const UNREAD: &str = "The clip gain of these clips could not be read and is not applied: ";
-    const HELD: &str = "Because of clip gain, changes to clips of these recordings cannot be saved in the Pro Tools session yet: Mono.wav";
+    const HELD: &str = "Because of unread clip gain, changes to clips of these recordings cannot be saved in the Pro Tools session yet: Mono.wav";
     let other = (40_000, 10_000);
     let one = [(0, PART, 0), (100_000, other, NONE), (200_000, other, 0)];
     let levels = [level(1_000, 3.)];
     let unread = |names: &str| vec![format!("{UNREAD}{names}"), HELD.into()];
-    assert_eq!(told(&song(&levels, [&one, &[]], &[0; 2])), [HELD]);
+    assert_eq!(told(&song(&levels, [&one, &[]], &[0; 2])), [""; 0]);
     // Nobody on a track has a gain, or there is no list.
     let none = [(0, PART, NONE), (100_000, PART, NONE)];
     for levels in [&levels[..], &[]] {
@@ -1119,56 +1130,28 @@ fn both_sides_of_a_stereo_clip_are_named_once() {
 }
 
 /// Opening a real session names the clips that have a gain and their recordings.
-/// Which ones these are comes from a separate reading of the whole way there.
+/// Every gain of the real sessions can be read, so nothing is said about any. How
+/// many clips on tracks have one comes from a separate reading of the whole way there.
 pub(super) fn is_told(song: &Path, audio: &Path, raw: &[u8]) {
     let (gains, _) = read_back(raw);
-    // Every one of them can be read, so only the recordings are named.
-    let (mut clips, mut files) = (BTreeSet::new(), BTreeSet::new());
-    for track in super::check::shown(raw) {
-        for (n, lane) in track.iter().enumerate() {
-            for (at, item, name, file) in lane {
-                if gains[*item].is_none() {
-                    continue;
-                }
-                files.insert(file.clone());
-                let ends = [[".L", ".R"], [".R", ".L"]][n % 2];
-                let both = |bare: &&str| {
-                    let twin = format!("{bare}{}", ends[1]);
-                    track.len() == 2 && track[1 - n].iter().any(|c| c.0 == *at && c.2 == twin)
-                };
-                let bare = name.strip_suffix(ends[0]).filter(both);
-                clips.insert(bare.unwrap_or(name).to_string());
-            }
-        }
-    }
-    println!(
-        "{} clips of {} recordings with gain",
-        clips.len(),
-        files.len()
-    );
-    let line = |head: &str, names: &BTreeSet<String>| {
-        let shown = names.iter().take(12).cloned().collect::<Vec<_>>();
-        let more = names.len().saturating_sub(12);
-        let more = (more > 0).then(|| format!(" and {more} more"));
-        format!("{head}: {}{}", shown.join(", "), more.unwrap_or_default())
-    };
-    let want = [line(
-        "Because of clip gain, changes to clips of these recordings cannot be saved in the Pro Tools session yet",
-        &files,
-    )];
+    let tracks = super::check::shown(raw);
+    let clips = tracks.iter().flatten().flatten();
+    let count = clips.filter(|c| gains[c.1].is_some()).count();
+    println!("{count} clips with gain");
     let project = song.with_extension("brotools");
     let mut lines = super::super::open(raw, audio, true, &project).unwrap().1;
     lines.retain(|l| l.contains("lip gain"));
-    assert_eq!(lines, want[..usize::from(!clips.is_empty())]);
+    assert_eq!(lines, Vec::<String>::new());
 }
 
 #[test]
-fn channels_that_differ_only_in_gain_are_noticed() {
+fn channels_that_differ_only_in_gain_are_saved() {
     // Two clips on Wide show the same parts of A and B, one with a gain. The sides
     // open as one track, or apart if one starts later in its recording.
     let files = [("A.wav", 90_000), ("B.wav", 80_000)];
     let late = (PART.0 + 1, PART.1);
-    for (part, whole) in [(PART, true), (late, false)] {
+    let ways = [(PART, true), (late, false)];
+    for ((part, whole), read) in ways.into_iter().flat_map(|w| [true, false].map(|r| (w, r))) {
         let mut all = sample();
         all[0] = media(&files.map(|(name, frames)| (name, 1, frames.into())));
         let rows = [(PART, 0, 0), (part, 1, 0), (PART, 0, NONE), (part, 1, NONE)];
@@ -1186,14 +1169,26 @@ fn channels_that_differ_only_in_gain_are_noticed() {
         });
         all[3] = list(0x1054, &lists);
         all[4] = list(0x1015, &[track("Wide", &[0, 1])]);
-        all.insert(1, list(0x2637, &[level(0, 3.)]));
+        let levels = [level(0, 3.)];
+        all.insert(1, list(0x2637, if read { &levels } else { &[] }));
+        // The first clip has the gain, on both sides.
+        let check = |song: &Song, gains: [[u32; 2]; 2]| {
+            let (saved, mut lost) = song.save();
+            lost.sort();
+            if read {
+                assert_eq!(lost, Vec::<String>::new());
+                assert_eq!([0, 1].map(|n| named(&saved, n)), gains);
+            } else {
+                assert_eq!(lost, ["Wide · L: clips", "Wide · R: clips"]);
+                assert!(saved == song.raw);
+            }
+        };
         let open = || Song::with(&all, &files.map(|(name, frames)| (name, 1, frames)));
         let names = if whole {
             &["Wide"][..]
         } else {
             &["Wide · L", "Wide · R"]
         };
-        let both = ["Wide · L: clips", "Wide · R: clips"];
         // Either clip takes the place of the other, on all channels.
         for (from, to) in [(0, 1), (1, 0)] {
             let mut song = open();
@@ -1205,10 +1200,16 @@ fn channels_that_differ_only_in_gain_are_noticed() {
                     ..clips[from].clone()
                 };
             }
-            let (saved, mut lost) = song.save();
-            lost.sort();
-            assert_eq!(lost, both);
-            assert!(saved == song.raw);
+            if read {
+                check(&song, [[[0; 2]; 2], [[NONE; 2]; 2]][from]);
+            } else {
+                // A known limit: unread gains leave the session as it was. Opening
+                // names such clips.
+                let (saved, lost) = song.save();
+                assert_eq!(lost, Vec::<String>::new());
+                assert!(saved == song.raw);
+                assert!(!told(&song).is_empty());
+            }
         }
         if whole {
             continue;
@@ -1221,11 +1222,273 @@ fn channels_that_differ_only_in_gain_are_noticed() {
                 start: 0,
                 ..clips[1].clone()
             };
-            song.track(names[other]).clips[1].start = 150_000;
-            let (saved, mut lost) = song.save();
-            lost.sort();
-            assert_eq!(lost, both);
-            assert!(saved == song.raw);
+            // The pair stays linked only with the same edges on both sides.
+            song.track(names[other]).clips[1].offset += 5;
+            let mut gains = [[0, NONE]; 2];
+            gains[side] = [NONE; 2];
+            check(&song, gains);
         }
     }
+}
+
+/// The entries of the list, each as the place it starts at and its decibels.
+fn entries(raw: &[u8]) -> Vec<(u64, f32)> {
+    let c = Container::parse(raw).unwrap();
+    let mut r = c.read(c.top(0x2637).unwrap().unwrap());
+    let count = r.u32().unwrap();
+    let all = (0..count).map(|_| {
+        let row = r.take(30).unwrap();
+        assert_eq!(row[..4], [1, 0x46, 1, 0]);
+        let from = u64::from_le_bytes(row[18..26].try_into().unwrap());
+        (from, f32::from_le_bytes(row[26..].try_into().unwrap()))
+    });
+    let all = all.collect();
+    assert!(r.rest().is_empty());
+    all
+}
+/// A gain that the list lacks gets an entry of its own, which clips share.
+#[test]
+fn a_new_gain_gets_an_entry() {
+    let one = [(0, PART, 0), (100_000, PART, NONE)];
+    let two = [(0, PART, NONE)];
+    let open = || song(&[level(0, 3.)], [&one, &two], &[0; 2]);
+    let three = open().track("One").clips[0].gain;
+    let mut song = open();
+    song.track("One").clips[1].gain = 0.5;
+    song.track("Two").clips[0].gain = 0.5;
+    let (saved, lost) = song.save();
+    assert_eq!(lost, Vec::<String>::new());
+    assert_eq!([0, 1].map(|n| named(&saved, n)), [vec![0, 1], vec![1]]);
+    let all = entries(&saved);
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0], (0, 3.));
+    assert_eq!(all[1].0, u64::from(PART.0));
+    assert!((all[1].1 + 6.020_6).abs() < 1e-4, "{all:?}");
+    // Back to one that is there, or to none at all.
+    let mut song = open();
+    song.track("One").clips[0].gain = 1.;
+    song.track("Two").clips[0].gain = three;
+    let (saved, lost) = song.save();
+    assert_eq!(lost, Vec::<String>::new());
+    assert_eq!([0, 1].map(|n| named(&saved, n)), [vec![NONE; 2], vec![0]]);
+    assert_eq!(entries(&saved), [(0, 3.)]);
+}
+/// No clip names an entry that starts behind its own beginning.
+#[test]
+fn a_clip_ahead_of_its_entry_gets_one_that_starts_there() {
+    let from = u64::from(PART.0);
+    let two = [(0, PART, NONE)];
+    let mut song = song(&[level(from, 3.)], [&[(0, PART, 0)], &two], &[0; 2]);
+    let clip = &mut song.track("One").clips[0];
+    clip.offset -= 100;
+    clip.frames += 100;
+    let (saved, lost) = song.save();
+    assert_eq!(lost, Vec::<String>::new());
+    assert_eq!(named(&saved, 0), [1]);
+    let all = entries(&saved);
+    assert_eq!((all.len(), all[0], all[1].0), (2, (from, 3.), from - 100));
+    assert!((all[1].1 - 3.).abs() < 1e-5, "{all:?}");
+}
+/// What has no entry and cannot get one is named, and leaves none behind.
+#[test]
+fn a_gain_that_cannot_be_written_is_named() {
+    let bend = |c: &mut Clip| {
+        let point = |frame, gain| GainPoint {
+            frame,
+            gain,
+            step: false,
+        };
+        c.props.line = vec![point(0, 1.), point(90_000, 0.5)].into();
+    };
+    type Edit<'a> = (&'a str, &'a dyn Fn(&mut Clip));
+    let edits: [Edit; 3] = [
+        ("silent", &|c| c.gain = 0.),
+        ("too quiet", &|c| c.gain = 1e-6),
+        ("line", &bend),
+    ];
+    for (name, edit) in edits {
+        let one = [0, 100_000, 200_000].map(|at| (at, PART, NONE));
+        let two = [(0, PART, NONE)];
+        let mut song = song(&[level(0, 3.)], [&one, &two], &[0; 2]);
+        // The first clips get new entries before the last is refused. Two needs
+        // one of them after that.
+        song.track("One").clips[0].gain = 0.25;
+        song.track("One").clips[1].gain = 0.5;
+        edit(&mut song.track("One").clips[2]);
+        song.track("Two").clips[0].gain = 0.5;
+        let (saved, lost) = song.save();
+        assert_eq!(lost, ["One: clips"], "{name}");
+        assert_eq!(named(&saved, 0), [NONE; 3], "{name}");
+        assert_eq!(named(&saved, 1), [1], "{name}");
+        let all = entries(&saved);
+        assert_eq!(all.len(), 2, "{name}");
+        assert!((all[1].1 + 6.020_6).abs() < 1e-4, "{name} {all:?}");
+    }
+    // Without a list there is no place for a gain.
+    let mut without = all(&[], [&[(0, PART, NONE)], &[]], &[0; 2]);
+    without.retain(|b| b != &list(0x2637, &[]));
+    let mut song = Song::new(&without);
+    song.track("One").clips[0].gain = 0.5;
+    let (saved, lost) = song.save();
+    assert_eq!(lost, ["One: clips"]);
+    assert!(saved == song.raw);
+}
+/// Of entries that sound the same a clip keeps its own, and another one gets that
+/// which starts first.
+#[test]
+fn equal_entries_are_told_apart() {
+    let levels = [2_000, 0, 500].map(|from| level(from, 3.));
+    let two = [(0, PART, NONE)];
+    let mut song = song(&levels, [&[(0, PART, 2)], &two], &[0; 2]);
+    let clip = &mut song.track("One").clips[0];
+    clip.start += 5;
+    let gain = clip.gain;
+    song.track("Two").clips[0].gain = gain;
+    let (saved, lost) = song.save();
+    assert_eq!(lost, Vec::<String>::new());
+    // No clip names the others, so they are not known.
+    assert_eq!([0, 1].map(|n| named(&saved, n)), [[2], [2]]);
+    let one = [
+        (0, PART, 2),
+        (50_000, PART, 1),
+        (100_000, (3_000, 9_000), 0),
+    ];
+    let mut song = super::gain::song(&levels, [&one, &two], &[0; 2]);
+    for clip in &mut song.track("One").clips {
+        clip.start += 5;
+    }
+    song.track("Two").clips[0].gain = gain;
+    let (saved, lost) = song.save();
+    assert_eq!(lost, Vec::<String>::new());
+    assert_eq!([0, 1].map(|n| named(&saved, n)), [vec![2, 1, 0], vec![1]]);
+    assert_eq!(entries(&saved).len(), 3);
+}
+#[test]
+fn several_new_gains_get_an_entry_each() {
+    let one = [(0, PART, NONE), (100_000, PART, NONE)];
+    let mut song = song(&[level(0, 3.)], [&one, &[(0, PART, NONE)]], &[0; 2]);
+    song.track("One").clips[0].gain = 0.5;
+    song.track("One").clips[1].gain = 0.25;
+    song.track("Two").clips[0].gain = 2.;
+    let (saved, lost) = song.save();
+    assert_eq!(lost, Vec::<String>::new());
+    assert_eq!([0, 1].map(|n| named(&saved, n)), [vec![1, 2], vec![3]]);
+    let want = [3., -6.020_6, -12.041_2, 6.020_6];
+    let all = entries(&saved);
+    assert_eq!(all.len(), 4);
+    assert!(
+        all.iter().zip(want).all(|(a, b)| (a.1 - b).abs() < 1e-4),
+        "{all:?}"
+    );
+}
+/// A clip with an unknown end may name the first entry, which must not come to be.
+#[test]
+fn an_empty_list_stays_empty_beside_an_unread_clip() {
+    let tracks = || -> [&[Placed]; 2] { [&[(0, PART, NONE)], &[(0, PART, 0)]] };
+    for odd in [false, true] {
+        let mut all = all(&[], tracks(), &[0; 2]);
+        let last: &[u8] = if odd { &[0; 3] } else { &[0; 2] };
+        let other = if odd { 0 } else { NONE };
+        let rows = [row("c0", PART, NONE, &[0; 2]), row("c1", PART, other, last)];
+        all[2] = list(0x262a, &rows);
+        let mut song = Song::new(&all);
+        song.track("One").clips[0].gain = 0.5;
+        let (saved, lost) = song.save();
+        if odd {
+            assert_eq!(lost, ["One: clips"]);
+            assert!(saved == song.raw);
+        } else {
+            assert_eq!(lost, Vec::<String>::new());
+            assert_eq!(entries(&saved).len(), 1);
+        }
+    }
+}
+/// A line goes along when its clip is moved, cut or copied. There is no place for
+/// another gain on top of it.
+#[test]
+fn a_line_stays_with_its_clip() {
+    let line = super::levels::raw(500, &[(0, 0.), (6_000, -12.), (8_000, -12.)]);
+    let open = || {
+        let one = [(0, PART, 1)];
+        song(
+            &[level(0, 3.), line.clone()],
+            [&one, &[(0, PART, 0)]],
+            &[0; 2],
+        )
+    };
+    let mut song = open();
+    let clip = &mut song.track("One").clips[0];
+    clip.start += 5;
+    let mut part = clip.clone();
+    (part.start, part.offset, part.frames) = (0, part.offset + 7_000, 900);
+    song.track("Two").clips = vec![part];
+    let (saved, lost) = song.save();
+    assert_eq!(lost, Vec::<String>::new());
+    assert_eq!([0, 1].map(|n| named(&saved, n)), [[1], [1]]);
+    for away in [0, 5] {
+        let mut song = open();
+        let clip = &mut song.track("One").clips[0];
+        (clip.gain, clip.start) = (0.5, away);
+        let (saved, lost) = song.save();
+        assert_eq!(lost, ["One: clips"]);
+        assert!(saved == song.raw);
+    }
+}
+/// Entries of one track stay when another track takes its own back.
+#[test]
+fn a_refused_track_takes_back_only_its_own_entries() {
+    let two = [(0, PART, NONE), (100_000, PART, NONE)];
+    let mut song = song(&[level(0, 3.)], [&[(0, PART, NONE)], &two], &[0; 2]);
+    song.track("One").clips[0].gain = 0.25;
+    song.track("Two").clips[0].gain = 0.5;
+    song.track("Two").clips[1].gain = 0.;
+    let (saved, lost) = song.save();
+    assert_eq!(lost, ["Two: clips"]);
+    assert_eq!([0, 1].map(|n| named(&saved, n)), [vec![1], vec![NONE; 2]]);
+    let all = entries(&saved);
+    assert!(
+        all.len() == 2 && (all[1].1 + 12.041_2).abs() < 1e-4,
+        "{all:?}"
+    );
+}
+/// An earlier build could move a clip whose gain cannot be read. Going back to that
+/// file must not write the clip anew, which would take its gain away.
+#[test]
+fn an_unread_gain_is_not_lost_to_an_earlier_save() {
+    let two = [(0, PART, NONE)];
+    let at = |start| song(&[], [&[(start, PART, 0)], &two], &[0; 2]);
+    let (disk, mut song) = (at(500).raw, at(0));
+    song.track("One").clips[0].start = 500;
+    let (saved, lost) = song.save_over(&disk);
+    assert!(lost[0].starts_with("One: clips"), "{lost:?}");
+    assert_eq!(named(&saved, 0), [0]);
+}
+/// The file has decibels, which few gains go through unchanged. What a user set is
+/// still what the session has after saving.
+#[test]
+fn a_gain_can_be_rounded_in_the_file() {
+    use super::super::{container::Cursor, levels};
+    let back = |gain: f32| {
+        let row = levels::flat(0, gain).unwrap();
+        levels::entry(&mut Cursor::new(&row)).unwrap().heard().0
+    };
+    let gains = (0..60_000).map(|n| 1.1e-5 * 1.000_25_f32.powi(n));
+    let gains = gains.filter(|g| *g < 60.).collect::<Vec<_>>();
+    assert!(*gains.last().unwrap() > 30.);
+    let far = |g: f32| (back(g) - g).abs() / g;
+    assert!(gains.iter().all(|&g| far(g) < 9e-7));
+    let most = gains
+        .iter()
+        .copied()
+        .max_by(|a, b| far(*a).total_cmp(&far(*b)));
+    let most = most.unwrap();
+    assert!(far(most) > 0.);
+    let two = [(0, PART, NONE)];
+    let mut song = song(&[level(0, 3.)], [&[(0, PART, NONE)], &two], &[0; 2]);
+    song.track("One").clips[0].gain = most;
+    let (_, lost) = song.save();
+    assert_eq!(lost, Vec::<String>::new());
+    let opened = song.reopened();
+    let one = opened.tracks.iter().find(|t| t.name == "One").unwrap();
+    assert_eq!(one.clips[0].gain, most);
 }
