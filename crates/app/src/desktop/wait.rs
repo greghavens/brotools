@@ -14,7 +14,8 @@ struct Asked {
     mode: live::Mode,
     /// What was played before belongs to something else.
     since: Instant,
-    /// Only what was played from here on can begin it. A dialog moves this on.
+    /// Only what was played from here on can begin it. Whatever blocks the app
+    /// moves this on.
     from: Instant,
 }
 /// How long after a wait something can still arrive that was played in it.
@@ -27,8 +28,8 @@ pub(super) struct Wait {
     pub first: Option<Instant>,
     /// Count Off has just turned it off.
     displaced: bool,
-    /// Whether a dialog was open as this frame began.
-    held: bool,
+    /// Whether the app was blocked as this frame began.
+    blocked: bool,
     /// From when to when others have lasted.
     past: Vec<(Instant, Instant)>,
 }
@@ -140,10 +141,22 @@ impl Studio {
         }
         self.tape.wait.asked
     }
-    /// Notes whether a dialog is open. Comes first in a frame, as one that has
-    /// done its work closes right after.
-    pub(super) fn mark_dialogs(&mut self) {
-        self.tape.wait.held = self.asked() || self.asks_elsewhere();
+    /// Comes first in a frame, as what has done its work closes right after.
+    pub(super) fn mark_blocked(&mut self) {
+        self.tape.wait.blocked = self.blocked();
+    }
+    /// Whether the app was not free to record at any time since this was last
+    /// asked. The one place that decides it. A dialog that egui or the system
+    /// shows counts without being named here.
+    fn was_blocked(&mut self, ctx: &egui::Context) -> bool {
+        let began = std::mem::take(&mut self.tape.wait.blocked);
+        // Each of them forgets what it tells.
+        let [modal, system] = [window::modal_shown(ctx), picker::shown()];
+        began || modal || system || self.blocked()
+    }
+    /// What the session itself knows to be open, also if it is not drawn yet.
+    fn blocked(&self) -> bool {
+        self.asked() || self.editors.spot.is_some() || self.rack.asks() || self.setup.asks()
     }
     /// What was played since the last frame, for the wait and for the rest.
     /// What was played in a wait that is over is for neither.
@@ -167,14 +180,15 @@ impl Studio {
     }
     /// Comes last in a frame, so that a Stop in it still counts. Returns
     /// whether a recording has begun.
-    pub(super) fn follow_wait(&mut self, played: &[Message]) -> bool {
-        let picked = picker::shown();
-        let held = std::mem::take(&mut self.tape.wait.held) || picked;
-        let held = held || self.asked() || self.asks_elsewhere();
+    pub(super) fn follow_wait(&mut self, ctx: &egui::Context, played: &[Message]) -> bool {
+        let blocked = self.was_blocked(ctx);
         let Some(asked) = self.check_wait() else {
             return false;
         };
-        if held {
+        if blocked {
+            // The next frame tells whether it is over, and must not wait for
+            // the first note.
+            ctx.request_repaint();
             // Even if it has just closed, this was played while it was open.
             if let Some(asked) = &mut self.tape.wait.asked {
                 asked.from = Instant::now();
@@ -193,9 +207,5 @@ impl Studio {
             self.status = format!("Error · {e}");
         }
         self.tape.live.is_some()
-    }
-    /// The questions that hold only a window of their own.
-    fn asks_elsewhere(&self) -> bool {
-        self.editors.spot.is_some() || self.rack.asks() || self.setup.asks()
     }
 }
