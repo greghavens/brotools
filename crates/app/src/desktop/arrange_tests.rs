@@ -44,6 +44,9 @@ impl Bar {
                 .show(ctx, |ui| {
                     if studio.view == mix::View::Edit {
                         studio.toolbar(ui);
+                    } else {
+                        // The Transport in its own window.
+                        studio.transport(ui, Pos2::ZERO, toolbar::Form::Full);
                     }
                 });
         });
@@ -653,4 +656,96 @@ fn hidden_groups_stay_where_they_are() {
     bar.drag(pos2(20., 78.), pos2(1800., 40.));
     let moved = ["zoom", "tools", "counters", "grid", "transport", "modes"];
     assert_eq!(bar.order(), moved);
+}
+
+#[test]
+fn every_click_with_ctrl_counts_within_one_frame() {
+    let forward = REWIND + vec2(35., 0.);
+    for (pos, back) in [(REWIND, true), (forward, false)] {
+        for mods in [Modifiers::COMMAND, Modifiers::NONE] {
+            let mut bar = Bar::new(1920.);
+            let step = bar.studio.nudged(480_000, true) - 480_000;
+            bar.mods = mods;
+            let one = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: mods,
+            };
+            let mut clicks = 0;
+            // The end of one click and all of the next, then two at once.
+            for frame in [
+                vec![Event::PointerMoved(pos)],
+                vec![one(true)],
+                vec![one(false), one(true), one(false)],
+                vec![],
+                vec![one(true), one(false), one(true), one(false)],
+                vec![],
+            ] {
+                clicks += frame.iter().filter(|e| **e == one(true)).count() as u64;
+                bar.frame(frame);
+            }
+            assert_eq!(clicks, 4);
+            let went = 480_000u64.abs_diff(bar.studio.cursor);
+            assert_eq!(went, clicks * step, "{back} {mods:?}");
+            assert_eq!(bar.studio.cursor < 480_000, back);
+            assert_eq!(bar.order(), PLAIN);
+        }
+    }
+}
+#[test]
+fn a_long_press_with_ctrl_counts_and_one_that_moves_does_not() {
+    let mut bar = Bar::new(1920.);
+    ctrl(&mut bar);
+    let to = bar.studio.nudged(480_000, false);
+    bar.frame(vec![Event::PointerMoved(REWIND)]);
+    bar.button(REWIND, PointerButton::Primary, true);
+    bar.time += 3.;
+    bar.frame(vec![]);
+    assert_eq!(bar.studio.cursor, 480_000);
+    bar.button(REWIND, PointerButton::Primary, false);
+    assert_eq!(bar.studio.cursor, to);
+    // Away and back again.
+    bar.pull(REWIND, REWIND + vec2(12., 0.));
+    bar.frame(vec![Event::PointerMoved(REWIND)]);
+    bar.button(REWIND, PointerButton::Primary, false);
+    bar.frame(vec![]);
+    assert_eq!(bar.studio.cursor, to);
+    // Let go in another window.
+    bar.time += 1.;
+    bar.button(REWIND, PointerButton::Primary, true);
+    bar.studio.view = mix::View::Mix;
+    bar.frame(vec![]);
+    bar.button(REWIND, PointerButton::Primary, false);
+    bar.studio.view = mix::View::Edit;
+    bar.frame(vec![]);
+    bar.mods = Modifiers::NONE;
+    bar.frame(vec![]);
+    assert_eq!(bar.studio.cursor, to);
+}
+#[test]
+fn a_move_left_behind_does_not_reach_the_transport_window() {
+    let (rewind, away) = (pos2(101., 26.), pos2(900., 40.));
+    for mods in [Modifiers::COMMAND, Modifiers::NONE] {
+        let mut bar = Bar::new(1920.);
+        ctrl(&mut bar);
+        bar.pull(pos2(20., 78.), away);
+        bar.studio.view = mix::View::Mix;
+        bar.frame(vec![]);
+        bar.button(away, PointerButton::Primary, false);
+        assert!(bar.studio.toolbars.grip.moves());
+        bar.mods = mods;
+        let to = bar.studio.nudged(480_000, false);
+        bar.click(rewind);
+        assert_eq!(bar.studio.cursor, to, "{mods:?}");
+        // Held it goes on.
+        bar.button(rewind, PointerButton::Primary, true);
+        let before = bar.studio.cursor;
+        (0..20).for_each(|_| _ = bar.frame(vec![]));
+        assert!(bar.studio.cursor < before, "{mods:?}");
+        bar.button(rewind, PointerButton::Primary, false);
+        bar.studio.view = mix::View::Edit;
+        bar.frame(vec![]);
+        assert_eq!(bar.order(), PLAIN);
+    }
 }
