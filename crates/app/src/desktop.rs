@@ -606,10 +606,15 @@ impl Studio {
     }
     fn settle_mix(&mut self) {
         self.riding.settle();
+        // What the rest of its group writes goes on in the same step.
+        let joined = std::mem::take(&mut self.riding.joined) && self.riding.waits();
         if let Some(before) = self.mix_before.take()
             && Some(&before) != self.doc.as_ref()
         {
-            self.history.record(before);
+            match joined {
+                true => self.history.open(|| before),
+                false => self.history.record(before),
+            }
         }
     }
     fn clip_draft_changed(&self) -> bool {
