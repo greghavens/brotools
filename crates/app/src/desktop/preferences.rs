@@ -133,7 +133,8 @@ impl Studio {
         if now.winding.latch != was.winding.latch {
             self.preferences.winding.latch = now.winding.latch;
             // Nor does a button that is down take over from the other way.
-            (self.latched, self.surfaces.winding) = (None, None);
+            self.end_winding();
+            self.surfaces.winding = None;
             let latch = now.winding.latch.into();
             self.keep_preference("operation", "latch_forward_rewind", latch);
         }
