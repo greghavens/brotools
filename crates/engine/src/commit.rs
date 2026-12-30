@@ -146,7 +146,7 @@ impl Session {
         }
     }
     /// The part of a selection that lies inside the session.
-    fn audible(&self, range: Option<&Range<u64>>) -> Result<Option<Range<u64>>> {
+    pub(super) fn audible(&self, range: Option<&Range<u64>>) -> Result<Option<Range<u64>>> {
         let Some(range) = range else {
             return Ok(None);
         };
@@ -250,11 +250,7 @@ impl Session {
         reserved: &Reserved,
         watch: &Watch,
     ) -> Result<Vec<NewFile>> {
-        let base = options.name.trim();
-        let odd = |c: char| c.is_control() || r#"\/:*?"<>|"#.contains(c);
-        if base.is_empty() || base.starts_with('.') || base.contains(odd) {
-            return Err("this name cannot be used for a file".into());
-        }
+        let base = render::base(&options.name)?;
         let range = self.audible(options.range.as_ref())?;
         let mut jobs = Vec::new();
         for (n, &i) in options.tracks.iter().enumerate() {
@@ -263,15 +259,7 @@ impl Session {
                 1 => base.to_owned(),
                 _ => format!("{base}_{}_{}", render::safe(&track.name), n + 1),
             };
-            let paths =
-                [".wav", ".L.wav", ".R.wav"].map(|end| options.folder.join(name.clone() + end));
-            if let Some(path) = paths.iter().find(|p| p.symlink_metadata().is_ok()) {
-                return Err(format!("{} already exists", path.display()).into());
-            }
-            let needed = |p: &&PathBuf| reserved.contains(&editor::whole(p));
-            if let Some(path) = paths.iter().find(needed) {
-                return Err(format!("{} is still needed by this session", path.display()).into());
-            }
+            let paths = render::claim(&options.folder, &name, reserved)?;
             let job = Job {
                 volume: options.volume,
                 masters: true,
@@ -310,21 +298,10 @@ impl Session {
                 let (rate, depth) = (self.sample_rate, options.depth);
                 let file = piece.copy(&options.folder, rate, mode, depth, watch)?;
                 file.as_file().sync_all()?;
-                ready.push((file, path));
+                ready.push((file, path.clone()));
             }
         }
         watch.reach(1.)?;
-        let mut files = Vec::new();
-        for (file, path) in ready {
-            let made = watch.go_on().and_then(|()| {
-                let made = NewFile::publish(file, path.clone());
-                Ok(made.map_err(|e| format!("{}: {}", path.display(), e.error))?)
-            });
-            match made {
-                Ok(made) => files.push(made),
-                Err(e) => return Err(render::discard(&files, e)),
-            }
-        }
-        Ok(files)
+        render::publish_all(ready, watch)
     }
 }
