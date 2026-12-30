@@ -1060,7 +1060,7 @@ impl<'a> Work<'a> {
         let rate = self.doc.sample_rate;
         let late = Plan::new(std::slice::from_ref(&insert), "AudioSuite", rate, &mut 0)?.latency;
         let (mut rack, _) = Rack::build(&[insert], rate, &mut 0, 0);
-        rack.reset();
+        rack.reset(0);
         let mut tile = [[0.; 2]; TILE];
         let mut keys = [[[0.; 2]; TILE]];
         let last = audio.len() + late;
