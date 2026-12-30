@@ -68,9 +68,15 @@ pub(super) struct StepInput {
     walk: Option<Walk>,
     /// What came since the last frame.
     played: Vec<Message>,
-    /// When waits for a note began amid that. Nobody hears the keys go up that
-    /// were down then.
+    /// When waits for a note began that nothing later has been heard of yet.
+    /// The keys that were down then can still turn out to have gone up before.
     parted: Vec<Instant>,
+    /// The last of them that something later was heard of. A key from before
+    /// it that comes even later is not entered.
+    cut: Option<Instant>,
+    /// When the last of what came since the last frame was played, also if the
+    /// wait has kept it.
+    reached: Option<Instant>,
     /// The page took part in this frame. Behind a dialog it does not.
     seen: bool,
 }
@@ -91,6 +97,8 @@ impl Default for StepInput {
             walk: None,
             played: vec![],
             parted: vec![],
+            cut: None,
+            reached: None,
             seen: false,
         }
     }
@@ -117,10 +125,22 @@ fn told(trigger: &[u8]) -> String {
     format!("{what}, ch {channel}")
 }
 impl StepInput {
-    /// Notes when waits began that split what is heard next.
-    pub fn part(&mut self, played: &[Message], mut begun: Vec<Instant>) {
-        begun.retain(|b| played.first().is_some_and(|m| m.at < *b));
-        self.parted = begun;
+    /// A wait for a note has begun, which keeps what is played from then on.
+    pub fn part(&mut self, begun: Instant) {
+        self.parted.push(begun);
+    }
+    pub fn reach(&mut self, latest: Option<Instant>) {
+        self.reached = self.reached.max(latest);
+    }
+    /// Lets go of the keys that were down as a wait began, now that something
+    /// from this time was heard.
+    fn cross(&mut self, at: Instant) {
+        let over = self.parted.iter().filter(|b| **b <= at).max().copied();
+        if over.is_some() {
+            self.parted.retain(|b| *b > at);
+            self.cut = self.cut.max(over);
+            self.let_go();
+        }
     }
     /// Takes what was played since the last frame.
     pub fn hear(&mut self, played: Vec<Message>) {
@@ -351,17 +371,16 @@ impl Studio {
         let mut presses = self.editing.steps.keys(ctx);
         presses.extend(press.map(|n| PRESSES[n]));
         let played = std::mem::take(&mut self.editing.steps.played);
-        let mut parted = std::mem::take(&mut self.editing.steps.parted);
+        if !presses.is_empty() {
+            self.editing.steps.cross(Instant::now());
+        }
         for press in presses {
             self.step_said(wrong, |s| s.step_press(press));
         }
         for message in played {
             let steps = &mut self.editing.steps;
-            let before = parted.len();
-            parted.retain(|b| *b > message.at);
-            if parted.len() < before {
-                steps.let_go();
-            }
+            steps.cross(message.at);
+            let late = steps.cut.is_some_and(|cut| message.at < cut);
             let bytes = message.bytes();
             let new = trigger(bytes);
             let (channel, status) = (bytes[0] & 15, bytes[0] >> 4);
@@ -369,7 +388,7 @@ impl Studio {
             if let (8 | 9, &[_, key, hard]) = (status, bytes)
                 && (status == 8 || hard == 0)
             {
-                if self.editing.steps.holds() {
+                if !late && self.editing.steps.holds() {
                     self.step_said(false, |s| s.step_walk(|w, _| w.release(channel, key)));
                 }
                 continue;
@@ -388,19 +407,21 @@ impl Studio {
                 self.step_said(wrong, |s| s.step_press(PRESSES[n]));
                 continue;
             }
-            if let (9, &[_, key, hard]) = (status, bytes) {
+            if let (9, &[_, key, hard]) = (status, bytes)
+                && !late
+            {
                 self.step_said(wrong, |s| s.step_key(channel, key, hard));
             }
         }
-        if !parted.is_empty() {
-            self.editing.steps.let_go();
+        if let Some(at) = self.editing.steps.reached.take() {
+            self.editing.steps.cross(at);
         }
     }
     /// The page is not shown, so nothing is entered.
     pub(super) fn step_rest(&mut self) {
         let steps = &mut self.editing.steps;
         steps.played.clear();
-        steps.parted.clear();
+        steps.cross(Instant::now());
         steps.learning = None;
         steps.let_go();
     }
