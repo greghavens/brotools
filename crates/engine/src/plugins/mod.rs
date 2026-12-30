@@ -9,6 +9,7 @@ mod harmonic;
 mod impulse;
 mod level;
 mod motion;
+mod moves;
 mod notes;
 mod pedals;
 mod room;
@@ -20,13 +21,18 @@ use super::{Frame, Result, routing::TILE};
 pub use catalog::{CATALOG, Param, Role, Spec, for_identity, spec};
 use feed::Feed;
 pub(super) use feed::{Act, Cues, beats, cues};
+use moves::Lines;
+pub use moves::{BYPASS, Paths};
 pub(super) use notes::{ROOM, TOGETHER, Touch, perform};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+        atomic::{
+            AtomicBool, AtomicU32,
+            Ordering::{Acquire, Relaxed, Release},
+        },
     },
 };
 
@@ -63,6 +69,9 @@ pub struct Insert {
     /// Only values that differ from the default.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, f32>,
+    /// Controls that move over time, by their ids.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub moves: Paths,
     /// Track whose signal drives the detector.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
@@ -93,6 +102,7 @@ impl Insert {
         };
         let mut fixed = spec.params.iter().filter(|p| p.structural);
         (&self.plugin, &self.key, &self.impulse) == (&other.plugin, &other.key, &other.impulse)
+            && self.moves == other.moves
             && fixed.all(|p| self.value(p) == other.value(p))
     }
     pub fn new(plugin: &str) -> Self {
@@ -153,6 +163,7 @@ impl Insert {
         if self.impulse.is_some() && !spec.impulse {
             return Err(format!("{} on {track} takes no sound file", spec.name).into());
         }
+        self.validate_moves(spec, track)?;
         for (id, value) in &self.params {
             let p = spec
                 .params
@@ -249,6 +260,8 @@ pub struct Live {
     bypass: AtomicBool,
     values: Box<[AtomicU32]>,
     reduction: AtomicU32,
+    /// Which controls go by their points if they have any, and the bypass last.
+    rides: Box<[AtomicBool]>,
 }
 impl Live {
     fn new(insert: &Insert, spec: &'static Spec) -> Self {
@@ -261,10 +274,21 @@ impl Live {
                 .map(|p| AtomicU32::new(insert.value(p).to_bits()))
                 .collect(),
             reduction: AtomicU32::new(0),
+            rides: Self::ridden(insert, spec).map(AtomicBool::new).collect(),
         }
+    }
+    fn ridden(insert: &Insert, spec: &'static Spec) -> impl Iterator<Item = bool> {
+        let ids = spec.params.iter().map(|p| p.id).chain([BYPASS]);
+        ids.map(|id| insert.moves.get(id).is_some_and(|p| !p.is_empty()))
+    }
+    /// Whether this control goes by its setting, or the bypass without one.
+    fn holds(&self, place: Option<usize>) -> bool {
+        let place = place.unwrap_or(self.spec.params.len());
+        !self.rides[place].load(Acquire)
     }
     /// Publish new settings. Another plug-in's settings are ignored, and
     /// controls that change latency wait until the session is prepared again.
+    /// So do new points. What has none here goes by its setting at once.
     pub fn update(&self, insert: &Insert) {
         if insert.plugin != self.spec.id {
             return;
@@ -275,6 +299,10 @@ impl Live {
                 continue;
             }
             slot.store(p.tidy(insert.value(p)).to_bits(), Relaxed);
+        }
+        // Behind the settings, so that none is read before it is there.
+        for (own, rides) in self.rides.iter().zip(Self::ridden(insert, self.spec)) {
+            own.store(rides, Release);
         }
     }
     /// Largest gain reduction in dB since the last call.
@@ -407,6 +435,10 @@ struct Slot {
     /// What the controls were at the start of the block.
     want: Vec<f32>,
     on: bool,
+    /// What moves by itself instead.
+    lines: Lines,
+    /// The next samples do not follow the last ones.
+    jumped: bool,
     current: Vec<f32>,
     /// Index into the graph's key buffers.
     key: Option<usize>,
@@ -463,6 +495,8 @@ impl Rack {
                 live,
                 want: values.clone(),
                 on: !insert.bypass,
+                lines: Lines::new(insert, spec),
+                jumped: insert.is_ridden(),
                 current: values,
                 key,
                 feed: (spec.role != Role::Audio).then(|| Box::new(Feed::new(late))),
@@ -482,18 +516,30 @@ impl Rack {
     /// Read the controls, for all of the next block.
     pub fn aim(&mut self) {
         for slot in &mut self.slots {
-            slot.on = !slot.live.bypass.load(Relaxed);
-            for (want, live) in slot.want.iter_mut().zip(&slot.live.values) {
-                *want = f32::from_bits(live.load(Relaxed));
+            let live = &slot.live;
+            slot.lines.hold(|place| live.holds(place));
+            if !slot.lines.has(None) {
+                slot.on = !slot.live.bypass.load(Relaxed);
+            }
+            for (n, (want, live)) in slot.want.iter_mut().zip(&slot.live.values).enumerate() {
+                if !slot.lines.has(Some(n)) {
+                    *want = f32::from_bits(live.load(Relaxed));
+                }
             }
         }
     }
     /// Take what the same inserts elsewhere have read.
     pub fn follow(&mut self, other: &Self) {
         for (slot, other) in self.slots.iter_mut().zip(&other.slots) {
-            slot.on = other.on;
-            for (want, other) in slot.want.iter_mut().zip(&other.want) {
-                *want = *other;
+            // What moves by itself does so in both.
+            slot.lines.follow(&other.lines);
+            if !slot.lines.has(None) {
+                slot.on = other.on;
+            }
+            for (n, (want, other)) in slot.want.iter_mut().zip(&other.want).enumerate() {
+                if !slot.lines.has(Some(n)) {
+                    *want = *other;
+                }
             }
         }
     }
@@ -532,6 +578,7 @@ impl Rack {
             std::mem::swap(a, b);
             std::mem::swap(&mut a.key, &mut b.key);
             std::mem::swap(&mut a.feed, &mut b.feed);
+            std::mem::swap(&mut a.lines, &mut b.lines);
             std::mem::swap(&mut a.late, &mut b.late);
             std::mem::swap(&mut a.until, &mut b.until);
         }
@@ -599,6 +646,16 @@ impl Rack {
             slot.clock = 0;
             slot.steer(1.);
             slot.blend = slot.target();
+            slot.jumped = !slot.lines.is_empty();
+        }
+    }
+    /// Put what moves by itself where it will be at this frame, until the next
+    /// audio comes in.
+    pub fn stand(&mut self, frame: u64) {
+        for slot in self.slots.iter_mut().filter(|s| !s.lines.is_empty()) {
+            slot.look(frame + slot.late);
+            slot.steer(1.);
+            slot.jumped = true;
         }
     }
     pub fn tail(&self) -> f64 {
@@ -610,7 +667,7 @@ impl Rack {
     pub fn hears(&self, key: usize) -> bool {
         self.slots.iter().any(|s| {
             let listen = s.spec.params.iter().position(|p| p.id == "key_listen");
-            let on = |i: usize| s.current[i].max(s.want[i]) > 0.5;
+            let on = |i: usize| s.current[i].max(s.want[i]) > 0.5 || s.lines.opens(i);
             s.sounds() && s.key == Some(key) && listen.is_some_and(on)
         })
     }
@@ -626,10 +683,16 @@ fn bounded(x: f32) -> f32 {
 impl Slot {
     /// It is not bypassed all through this block.
     fn sounds(&self) -> bool {
-        self.on || self.blend > 0.
+        self.on || self.blend > 0. || self.lines.has(None)
     }
     fn target(&self) -> f32 {
         if self.on { 1. } else { 0. }
+    }
+    /// Read what moves by itself, for the input at this frame.
+    fn look(&mut self, frame: u64) {
+        let at = frame.saturating_sub(self.late);
+        let (want, on) = (&mut self.want, &mut self.on);
+        self.lines.read(at, self.spec.params, want, on);
     }
     /// Move the controls part of the way to their live values.
     fn steer(&mut self, share: f32) {
@@ -665,11 +728,17 @@ impl Slot {
         frame: u64,
     ) {
         let mut from = 0;
+        if std::mem::take(&mut self.jumped) {
+            self.look(frame);
+            self.steer(1.);
+            self.blend = self.target();
+        }
         if let Some(feed) = &mut self.feed {
             feed.enter(frame, audio.len());
         }
         while !audio.is_empty() {
             if self.clock == 0 {
+                self.look(frame + from as u64);
                 self.steer(0.2);
                 self.clock = TICK;
             }
