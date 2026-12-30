@@ -437,6 +437,8 @@ struct Slot {
     on: bool,
     /// What moves by itself instead.
     lines: Lines,
+    /// Where the session ends.
+    end: u64,
     /// The next samples do not follow the last ones.
     jumped: bool,
     current: Vec<f32>,
@@ -496,6 +498,7 @@ impl Rack {
                 want: values.clone(),
                 on: !insert.bypass,
                 lines: Lines::new(insert, spec),
+                end: u64::MAX,
                 jumped: insert.is_ridden(),
                 current: values,
                 key,
@@ -513,9 +516,11 @@ impl Rack {
         }
         (rack, controls)
     }
-    /// Read the controls, for all of the next block.
-    pub fn aim(&mut self) {
+    /// Read the controls, for all of the next block. What moves by itself
+    /// stands still from the end on, as plug-ins ring on for a set time.
+    pub fn aim(&mut self, end: u64) {
         for slot in &mut self.slots {
+            slot.end = end;
             let live = &slot.live;
             slot.lines.hold(|place| live.holds(place));
             if !slot.lines.has(None) {
@@ -533,6 +538,7 @@ impl Rack {
         for (slot, other) in self.slots.iter_mut().zip(&other.slots) {
             // What moves by itself does so in both.
             slot.lines.follow(&other.lines);
+            slot.end = other.end;
             if !slot.lines.has(None) {
                 slot.on = other.on;
             }
@@ -690,7 +696,7 @@ impl Slot {
     }
     /// Read what moves by itself, for the input at this frame.
     fn look(&mut self, frame: u64) {
-        let at = frame.saturating_sub(self.late);
+        let at = frame.saturating_sub(self.late).min(self.end);
         let (want, on) = (&mut self.want, &mut self.on);
         self.lines.read(at, self.spec.params, want, on);
     }
