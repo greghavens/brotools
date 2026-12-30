@@ -541,6 +541,7 @@ impl Session {
             playing: false,
             rate: self.sample_rate,
             fed: false,
+            live: false,
             drained: 0,
             over: false,
             since: u64::MAX / 2,
@@ -775,6 +776,8 @@ pub struct Player {
     rate: u32,
     /// Audio has entered the plug-ins since they were last silenced.
     fed: bool,
+    /// Live inputs were played in the last block, be it after the end.
+    live: bool,
     /// Frames rendered past the end to let plug-ins finish.
     drained: u64,
     /// All of that has sounded. A pause before that holds on to the rest.
@@ -968,7 +971,7 @@ impl Player {
     }
     /// The same as `change_curve` for pans.
     fn change_pans(&mut self, new: &mut [(usize, automation::Lane)]) {
-        let heard = self.playing || self.fed;
+        let heard = self.is_heard();
         let Some(graph) = &mut self.graph else { return };
         let trims = self.monitor.as_ref().filter(|_| heard);
         for (i, lane) in new {
@@ -989,9 +992,13 @@ impl Player {
             sides: self.graph.as_ref().map_or(vec![], |g| g.sides()),
         }
     }
+    /// Whether a change could be heard as a jump.
+    fn is_heard(&self) -> bool {
+        self.playing || self.fed || self.live
+    }
     /// Leaves in `new` what is needed no more.
     fn change_curve(&mut self, i: usize, new: &mut Points) {
-        let heard = self.playing || self.fed;
+        let heard = self.is_heard();
         let fade = &mut self.fades[i];
         std::mem::swap(&mut self.curves[i], new);
         fade.fresh = true;
@@ -1061,7 +1068,7 @@ impl Player {
         self.pos == self.end && !self.playing
     }
     fn silence(&mut self) {
-        self.fed = false;
+        (self.fed, self.live) = (false, false);
         self.drained = 0;
         self.over = false;
         // Nothing is left that could fade.
@@ -1285,7 +1292,8 @@ impl Player {
     fn mix(&mut self, out: &mut [Frame], live: &[&Feed]) -> bool {
         out.fill([0.; 2]);
         let aimed = std::mem::take(&mut self.aimed);
-        if !self.playing && (live.is_empty() || !self.finished()) {
+        self.live = !live.is_empty() && (self.playing || self.finished());
+        if !self.playing && !self.live {
             if self.over {
                 // The clock stands still, also after live inputs have gone.
                 self.stop_fades();
