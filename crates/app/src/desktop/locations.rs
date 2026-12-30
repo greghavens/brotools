@@ -76,7 +76,8 @@ impl Studio {
                 .active()
                 .is_some_and(|r| !r.contains(&location.start))
         {
-            self.end_playback("Stopped");
+            // A pause goes on from the location.
+            self.lend_output();
             self.cycle
                 .recall(location.end.map(|end| location.start..end));
         }
