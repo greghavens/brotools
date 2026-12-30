@@ -1161,10 +1161,6 @@ impl Studio {
         if over {
             // More may have come in since.
             live.follow();
-            if live.button.is_some() {
-                // A pass ends where playback does, whatever its input did.
-                live.at = live.ctrl.reached();
-            }
             self.cursor = live.at;
         }
         let unused = live.unused();
@@ -1235,6 +1231,11 @@ impl Studio {
             let off = early || live.as_ref().is_some_and(|l| l.called_off);
             let back = cancelled.filter(|_| off && self.preferences.follows);
             let cancelled = cancelled.filter(|_| !unused);
+            // A pass ends where playback does, whatever its input did, and the
+            // output may not even have heard of that yet.
+            let pass = live.as_ref().filter(|l| l.button.is_some() && !home);
+            let pass = pass.filter(|_| back.is_none() && self.preferences.follows);
+            let pass = pass.map(|l| l.ctrl.clone());
             let punches = live.as_ref().filter(|l| l.button.is_some());
             let punches = punches.map(|l| {
                 let lanes = l.lanes.iter();
@@ -1273,6 +1274,10 @@ impl Studio {
             self.cursor = back.unwrap_or(self.cursor).min(self.end);
             if home {
                 self.cursor = 0;
+            }
+            if let Some(ctrl) = pass {
+                self.cursor = ctrl.reached().min(self.end);
+                self.landing = Some((ctrl, self.cursor));
             }
             self.settle_point();
         }
