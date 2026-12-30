@@ -1263,8 +1263,8 @@ impl Studio {
             self.cursor = back.unwrap_or(self.cursor).min(self.end);
             if home {
                 self.cursor = 0;
-                self.settle_point();
             }
+            self.settle_point();
         }
     }
     /// Says what became of the take. No audio is given up here.
