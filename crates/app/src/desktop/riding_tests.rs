@@ -2301,6 +2301,35 @@ fn what_the_last_stream_played_is_written_too() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_first_move_just_before_an_edit_leaves_all_before_it_alone() -> Result<()> {
+    // The last stream has ended by the next look, and so has the one after it.
+    for edits in [1, 2] {
+        for heard in [0, 1, 4] {
+            let (mut room, before) = ramps()?;
+            room.step(60);
+            let at = room.studio.cursor;
+            pull(&mut room, 0, 0.1);
+            room.stall(heard);
+            for n in 0..edits {
+                room.studio.editing.carry = true;
+                change(&mut room, |doc| doc.tracks[2].name = format!("Edit {n}"))?;
+            }
+            room.stall(24);
+            room.studio.follow_ride();
+            assert!(room.studio.playback.is_some());
+            room.studio.run(Action::Stop)?;
+            let track = &doc(&room).tracks[0];
+            for at in [0, at / 4, at / 2, at - 300] {
+                near(track.level_at(at), before.level_at(at));
+            }
+            for at in [at + 600, at + 3_000] {
+                near(track.level_at(at), 0.1);
+            }
+        }
+    }
+    Ok(())
+}
+#[test]
 fn a_level_that_waits_through_an_edit_of_the_curve_is_written() -> Result<()> {
     let mut room = Room::new()?;
     room.studio.doc.as_mut().unwrap().tracks[0].gain_points =
