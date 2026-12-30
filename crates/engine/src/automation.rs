@@ -381,6 +381,8 @@ impl Lane {
 pub(super) type Levels = [Frame; 4];
 /// The same on its way.
 pub(super) type Trims = [Trim; 4];
+/// The level of a send, and the places of the left and the right input.
+pub(super) type Drawn = [Frame; 3];
 
 /// The volume curves of all strips, for a player that has older ones. Made on
 /// the control thread, and freed there once `Player::turn_over` has taken all.

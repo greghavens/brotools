@@ -216,7 +216,7 @@ impl Editor {
                             send.pan_points = Default::default();
                         }
                         if let Some(pan) = next.pan.as_mut().filter(|_| send.pan.is_some()) {
-                            pan_dials(ui, pan, !send.pan_points.is_empty());
+                            pan_dials(ui, pan, groups::is_panned(send));
                         }
                         let moving = !send.gain_points.is_empty() || !send.pan_points.is_empty();
                         if moving

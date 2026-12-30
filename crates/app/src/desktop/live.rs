@@ -890,9 +890,7 @@ impl Studio {
         if quick {
             // Before the first block, as `mix` leaves them later.
             for &i in &open {
-                let mut muted = rest.tracks[i].clone();
-                muted.mute = true;
-                player.mixer().set(i, &muted);
+                player.mixer().mute(i);
             }
         }
         let cue = rolled.then(|| {

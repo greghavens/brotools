@@ -319,6 +319,12 @@ struct Studio {
     said: Option<(String, Instant)>,
     inspector: Option<ClipEdit>,
     mix_before: Option<Session>,
+    /// The send that the mouse moves, until it lets go.
+    turning: Option<mix::Turning>,
+    /// Whether the mouse dragged anything when the mix was last drawn, and whether
+    /// other values took the place of what it moved since.
+    held: bool,
+    overtaken: bool,
     rack: plugins::Racks,
     editing: edits::Editing,
     choices: choices::Choices,
@@ -556,16 +562,16 @@ fn pan_dials(ui: &mut egui::Ui, pan: &mut brotools_engine::Pan, moving: bool) {
                     _ => text.parse().ok(),
                 }
             };
-            ui.add(
+            let dial = ui.add(
                 egui::DragValue::new(&mut value)
                     .range(-100..=100)
                     .clamp_existing_to_range(false)
                     .custom_formatter(shown)
                     .custom_parser(read),
-            )
-            .on_hover_text(name)
-            .changed()
-            .then(|| *at = value as f32 / 100.);
+            );
+            if dial.on_hover_text(name).changed() {
+                *at = value as f32 / 100.;
+            }
         };
         dial(
             &mut pan.left,
@@ -593,6 +599,7 @@ impl Studio {
     /// No control is held any more. A move that waits for the first block may
     /// still become part of the edit.
     fn rest_mix(&mut self) {
+        self.turning = None;
         if !self.riding.is_early() {
             self.settle_mix();
         }
@@ -735,6 +742,7 @@ impl Studio {
             self.history.go(&mut doc, from);
             return Err(err);
         }
+        self.overtake();
         self.editing.lose();
         if self.history.done().abs_diff(from) > 1 {
             self.editing.steps.lose();
@@ -803,7 +811,10 @@ impl Studio {
         let carry = carry && !self.paused && self.playback.is_some();
         // Nothing can fail from here on.
         match replaces {
-            true => self.riding.forget(),
+            true => {
+                self.riding.forget();
+                self.overtake();
+            }
             false => self.carry_rides(&mut doc, carry),
         }
         let names = |d: &Session| d.tracks.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
@@ -998,7 +1009,10 @@ impl Studio {
             self.end_pass();
             // The stream is where the pass has ended until it hears of this.
             self.write_rides();
-            self.settle_mix();
+            // A send that is still held can be given up yet.
+            if self.turning.is_none() {
+                self.settle_mix();
+            }
         } else {
             self.commit_pending_mix();
         }
@@ -1652,9 +1666,7 @@ impl Studio {
         let m = player.mixer();
         for (i, t) in doc.tracks.iter().enumerate() {
             if self.silent(i, t) {
-                let mut muted = t.clone();
-                muted.mute = true;
-                m.set(i, &muted);
+                m.mute(i);
             }
         }
         Ok(player)
@@ -3015,9 +3027,9 @@ impl Studio {
             });
         }
         if let Some((i, ask)) = asked {
-            self.answer(i, ask);
+            self.answer_mouse(i, ask);
         }
-        if !ui.input(|i| i.pointer.primary_down()) && !self.holding() {
+        if tools::let_go(ui.ctx()) && !self.holding() {
             self.rest_mix();
         }
         self.release_faders(ui.ctx());
@@ -3234,6 +3246,7 @@ impl eframe::App for Studio {
             ctx.request_repaint_after(Duration::from_millis(25));
             return;
         }
+        self.heed_escape(ctx);
         // Taken in every state, or the key would enlarge the whole interface.
         let switch = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Equals);
         if ctx.input_mut(|i| i.consume_shortcut(&switch)) {
