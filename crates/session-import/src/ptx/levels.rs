@@ -21,6 +21,9 @@ const MOST: usize = 100_000;
 /// A straight line in level stays within 0.02 dB of one in decibels over this.
 const PIECE: f64 = 1.;
 
+/// The lowest decibels that are surely a value, not a mark for silence.
+const LOWEST: f32 = -100.;
+
 /// The number of points in an entry, if all ahead of them has the form of the real
 /// ones and the entry is as long as they need.
 pub(super) fn shape(r: &mut Cursor) -> Result<usize> {
@@ -55,9 +58,11 @@ pub(super) fn entry(r: &mut Cursor) -> Result<Level> {
     Ok(Level(points))
 }
 /// What the file holds for a gain. None if it is outside of what can be read.
-fn decibels(gain: f32) -> Option<f32> {
-    let db = (20. * f64::from(gain).log10()) as f32;
-    (gain <= MAX_CLIP_GAIN && db >= -100.).then_some(db.min(36.))
+fn decibels(value: f32) -> Option<f32> {
+    // Decibels are rounded, so they cannot tell what is just outside.
+    let db = (20. * f64::from(value).log10()) as f32;
+    let read = gain(LOWEST.into())..=MAX_CLIP_GAIN;
+    read.contains(&value).then_some(db.clamp(LOWEST, 36.))
 }
 /// The gain that a clip has once this one was written and read again.
 pub(super) fn kept(value: f32) -> Option<f32> {
@@ -74,8 +79,7 @@ pub(super) fn flat(from: u64, gain: f32) -> Option<Vec<u8>> {
 }
 fn value(r: &mut Cursor) -> Result<f32> {
     let db = f32::from_bits(r.u32()?);
-    // The lowest value that is surely one, not a mark for silence.
-    if !(-100.0..=36.).contains(&db) {
+    if !(LOWEST..=36.).contains(&db) {
         return Err("a clip gain has an unknown value".into());
     }
     Ok(db)
