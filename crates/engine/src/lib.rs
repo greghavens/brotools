@@ -83,6 +83,8 @@ pub use takes::Take;
 pub mod timecode;
 mod tracks;
 pub use tracks::{Duplicate, Folder, Kind, Mark, TrackProps, Vca};
+mod transients;
+pub use transients::{Recorded, Transient};
 mod trim;
 pub use trim::{Edge, Trim};
 mod wav;

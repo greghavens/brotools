@@ -1,0 +1,307 @@
+//! Where sounds begin. A recording is searched once as a whole, away from the
+//! audio thread, and every clip of it takes its part from what was found.
+use super::*;
+use clips::Layers;
+use std::ops::Range;
+
+/// Steps in a second. Each is measured as one.
+const STEPS: u32 = 750;
+/// Steps that a sound has to stand out from, 30 ms. That holds a whole wave of
+/// the lowest notes, whose level goes up and down within it.
+const BEFORE: usize = 23;
+/// Steps between two transients, 20 ms. What comes sooner belongs to the first.
+const APART: usize = 15;
+/// The energy rises at least this many times, which is 6 dB.
+const RISE: f32 = 4.;
+/// What lies this far below the loudest energy, or below this one, is noise.
+const FLOOR: f32 = 1e-5;
+const LEAST: f32 = 1e-7;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Transient {
+    /// The frame of the recording just ahead of the attack.
+    pub at: u64,
+    /// How much higher the samples go than right before, up to one.
+    pub strength: f32,
+}
+/// A recording to search, or one side of it.
+#[derive(Clone)]
+pub struct Recorded {
+    pub(super) audio: Arc<Vec<Frame>>,
+    pub(super) side: Option<usize>,
+}
+impl Recorded {
+    /// The audio itself, which tells recordings apart for as long as it is kept.
+    pub fn audio(&self) -> &Arc<Vec<Frame>> {
+        &self.audio
+    }
+    pub fn side(&self) -> Option<usize> {
+        self.side
+    }
+    /// All transients of the recording, in order. This goes through every
+    /// sample, so it is nothing for the audio thread or a window.
+    pub fn transients(&self, rate: u32) -> Vec<Transient> {
+        find(&self.audio, self.side, rate)
+    }
+}
+
+/// Mean energy of the samples and of the steps between them. A soft click on a
+/// loud low note only shows in the second.
+fn measure(audio: &[Frame], side: Option<usize>, hop: usize) -> Vec<[f32; 2]> {
+    let mut last = audio.first().copied().unwrap_or_default();
+    let step = |part: &[Frame]| {
+        let mut sums = [0.; 2];
+        for frame in part {
+            for c in side.map_or(0..2, |n| n..n + 1) {
+                sums[0] += frame[c] * frame[c];
+                sums[1] += (frame[c] - last[c]).powi(2);
+            }
+            last = *frame;
+        }
+        sums.map(|sum| sum / part.len() as f32)
+    };
+    audio.chunks(hop).map(step).collect()
+}
+fn find(audio: &[Frame], side: Option<usize>, rate: u32) -> Vec<Transient> {
+    let hop = (rate / STEPS).max(1) as usize;
+    let steps = measure(audio, side, hop);
+    let floor = [0, 1].map(|b| {
+        let most = steps.iter().fold(0_f32, |most, s| most.max(s[b]));
+        (most * FLOOR).max(LEAST)
+    });
+    let loud = |n: usize| match side {
+        Some(c) => audio[n][c].abs(),
+        None => audio[n][0].abs().max(audio[n][1].abs()),
+    };
+    let edge = |n: usize| {
+        let step = |c: usize| (audio[n][c] - audio[n.saturating_sub(1)][c]).abs();
+        side.map_or_else(|| step(0).max(step(1)), step)
+    };
+    let mut out = Vec::<Transient>::new();
+    let mut last = None;
+    for (n, now) in steps.iter().enumerate() {
+        // The step right before may hold the beginning already.
+        let before = &steps[n.saturating_sub(BEFORE)..n.saturating_sub(1)];
+        let rise = [0, 1].map(|b| {
+            let most = before.iter().fold(floor[b], |most, s| most.max(s[b]));
+            now[b] / most
+        });
+        if rise[0].max(rise[1]) < RISE || last.is_some_and(|l| n - l < APART) {
+            continue;
+        }
+        last = Some(n);
+        let sharp = rise[1] > rise[0];
+        let level = |n: usize| if sharp { edge(n) } else { loud(n) };
+        let highest =
+            |part: Range<usize>, of: &dyn Fn(usize) -> f32| part.map(of).fold(0_f32, f32::max);
+        let from = n.saturating_sub(1) * hop;
+        let to = ((n + 6) * hop).min(audio.len());
+        let quiet = highest(from.saturating_sub(8 * hop)..from, &level);
+        let top = highest(from..to, &level);
+        let over = quiet + (top - quiet).max(0.) * 0.1;
+        let found = (from..to).find(|&n| level(n) > over);
+        let mut at = found.unwrap_or(from);
+        // Back to where the wave that crossed it began, but not along the slope
+        // of an older sound.
+        let (least, steep) = (at.saturating_sub(hop), edge(at) * 0.1);
+        while at > least && loud(at - 1) < loud(at) && edge(at) >= steep {
+            at -= 1;
+        }
+        if out.last().is_some_and(|l| l.at >= at as u64) {
+            continue;
+        }
+        let after = highest(at..(at + 16 * hop).min(audio.len()), &loud);
+        let ahead = highest(at.saturating_sub(8 * hop)..at, &loud);
+        out.push(Transient {
+            at: at as u64,
+            strength: (after - ahead).clamp(0., 1.),
+        });
+    }
+    out
+}
+
+impl Track {
+    /// The transients that can be heard of its clips, on the timeline and in
+    /// order. `found` holds those of the recordings of each clip that sounds.
+    pub fn transients<T: AsRef<[Transient]>>(&self, found: &[Vec<T>]) -> Vec<Transient> {
+        let clips = self.sounding();
+        let layers = Layers::new(clips);
+        let mut out = Vec::new();
+        for (c, (clip, sides)) in clips.iter().zip(found).enumerate() {
+            for part in layers.audible(c) {
+                // Of the recording.
+                let place = |at: u64| (at - clip.start).saturating_add(clip.offset);
+                let (from, to) = (place(part.start), place(part.end));
+                for all in sides {
+                    let all = all.as_ref();
+                    let first = all.partition_point(|t| t.at < from);
+                    let all = all[first..].iter().take_while(|t| t.at < to);
+                    out.extend(all.map(|t| Transient {
+                        at: t.at - from + part.start,
+                        ..*t
+                    }));
+                }
+            }
+        }
+        out.sort_by_key(|t| t.at);
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const RATE: u32 = 48_000;
+
+    fn noise(seed: &mut u32) -> f32 {
+        *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (*seed >> 16) as f32 / 32_768. - 1.
+    }
+    /// A struck drum: a low tone or noise that dies away.
+    fn hit(audio: &mut [Frame], at: usize, level: f32, hz: Option<f32>, seconds: f32) {
+        let mut seed = 7;
+        for (n, frame) in audio[at..].iter_mut().enumerate() {
+            let time = n as f32 / RATE as f32;
+            let wave = match hz {
+                Some(hz) => (time * hz * std::f32::consts::TAU).cos(),
+                None => noise(&mut seed),
+            };
+            let x = wave * level * (-time / seconds * 5.).exp();
+            frame.iter_mut().for_each(|s| *s += x);
+        }
+    }
+    fn places(audio: &[Frame]) -> Vec<u64> {
+        find(audio, None, RATE).iter().map(|t| t.at).collect()
+    }
+    /// Each found just ahead of where it is, and nothing else.
+    fn same(found: &[u64], wanted: &[usize]) {
+        let near = |(f, w): (&u64, &usize)| {
+            let w = *w as u64;
+            *f <= w && w - f < 5
+        };
+        let all = found.len() == wanted.len() && found.iter().zip(wanted).all(near);
+        assert!(all, "{found:?} {wanted:?}");
+    }
+    #[test]
+    fn every_kind_of_drum_is_found_where_it_begins() {
+        for (hz, seconds) in [
+            (Some(50.), 0.4),
+            (Some(200.), 0.2),
+            (None, 0.15),
+            (None, 0.03),
+        ] {
+            let mut audio = vec![[0.; 2]; 3 * RATE as usize];
+            let at = [4_001, 28_013, 52_777, 76_500, 131_071];
+            for (n, at) in at.iter().enumerate() {
+                let level = [0.8, 0.1, 0.5, 0.05, 0.9][n];
+                hit(&mut audio, *at, level, hz, seconds);
+            }
+            same(&places(&audio), &at);
+        }
+    }
+    #[test]
+    fn a_click_on_a_loud_low_note_is_found() {
+        let mut audio = vec![[0.; 2]; 2 * RATE as usize];
+        for (n, frame) in audio.iter_mut().enumerate() {
+            let time = n as f32 / RATE as f32;
+            *frame = [(time * 45. * std::f32::consts::TAU).sin() * 0.7; 2];
+        }
+        hit(&mut audio, 50_000, 0.15, None, 0.02);
+        let found = places(&audio);
+        // The note itself begins at the start.
+        same(&found[1..], &[50_000]);
+        assert!(found[0] < 48, "{found:?}");
+    }
+    #[test]
+    fn what_goes_on_has_no_transients() {
+        let mut seed = 3;
+        let long = 4 * RATE as usize;
+        let tone = |hz: f32| {
+            (0..long).map(move |n| {
+                let turn = (n as f32 * hz / RATE as f32).fract();
+                (turn * std::f32::consts::TAU).sin() * 0.5
+            })
+        };
+        let hiss = (0..long)
+            .map(|_| noise(&mut seed) * 0.3)
+            .collect::<Vec<_>>();
+        // Louder and softer again within two seconds each.
+        let swell = tone(220.).enumerate().map(|(n, x)| {
+            let part = n as f32 / long as f32;
+            x * (part * std::f32::consts::PI).sin()
+        });
+        for (name, all) in [
+            ("hiss", hiss),
+            ("low", tone(30.).collect()),
+            ("high", tone(5_000.).collect()),
+            ("swell", swell.collect()),
+        ] {
+            let audio = all.iter().map(|x| [*x; 2]).collect::<Vec<_>>();
+            let found = places(&audio);
+            assert!(found.iter().all(|at| *at < 480), "{name} {found:?}");
+        }
+        assert!(places(&vec![[0.; 2]; long]).is_empty());
+        assert!(places(&vec![[1e-5; 2]; long]).is_empty());
+        assert!(places(&[]).is_empty());
+        assert_eq!(places(&[[0.5; 2]]).len(), 1);
+    }
+    #[test]
+    fn a_second_hit_right_behind_the_first_counts() {
+        for (gap, both) in [(1_920, true), (1_280, true), (1_100, true), (480, false)] {
+            let mut audio = vec![[0.; 2]; RATE as usize];
+            audio[6_400] = [0.2; 2];
+            audio[6_400 + gap] = [0.9; 2];
+            let wanted = [6_400, 6_400 + gap];
+            same(&places(&audio), if both { &wanted } else { &wanted[..1] });
+        }
+        // One that swells within 60 ms is one.
+        let mut audio = vec![[0.; 2]; RATE as usize];
+        for (n, frame) in audio[9_000..].iter_mut().enumerate() {
+            let level = (n as f32 / 2_880.).min(1.) * 0.5;
+            *frame = [(n as f32 * 0.03).sin() * level; 2];
+        }
+        assert_eq!(places(&audio).len(), 1);
+    }
+    #[test]
+    fn a_side_is_searched_by_itself() {
+        let mut audio = vec![[0.; 2]; RATE as usize];
+        hit(&mut audio, 30_000, 0.5, None, 0.1);
+        audio.iter_mut().for_each(|f| f[0] = 0.);
+        assert!(find(&audio, Some(0), RATE).is_empty());
+        assert_eq!(find(&audio, Some(1), RATE).len(), 1);
+        assert_eq!(find(&audio, None, RATE).len(), 1);
+        // Any rate works, and says how strong it is.
+        for rate in [1, 8_000, 44_100, 192_000] {
+            let found = find(&audio, Some(1), rate);
+            assert!(found.iter().all(|t| t.strength > 0.), "{rate} {found:?}");
+        }
+    }
+    #[test]
+    fn clips_show_the_transients_of_their_part() {
+        let found = [100, 200, 300, 400].map(|at| Transient { at, strength: 1. });
+        let clip = |start, offset, frames, layer| Clip {
+            start,
+            offset,
+            frames,
+            props: Box::new(ClipProps {
+                layer,
+                ..Default::default()
+            }),
+            ..test_clip()
+        };
+        let mut track = Track::auxiliary("Drums".into());
+        // The second lies on the first and hides its transient at 300.
+        track.clips = vec![clip(1_000, 150, 250, 0), clip(1_100, 395, 60, 1)];
+        let all = [vec![found.to_vec()], vec![found.to_vec()]];
+        let at = track
+            .transients(&all)
+            .iter()
+            .map(|t| t.at)
+            .collect::<Vec<_>>();
+        assert_eq!(at, [1_050, 1_105]);
+    }
+    fn test_clip() -> Clip {
+        serde_json::from_str(r#"{"media":"a.wav","start":0,"offset":0,"frames":1,"gain":1}"#)
+            .unwrap()
+    }
+}

@@ -5400,3 +5400,40 @@ fn a_take_goes_on_with_outputs_beside_the_master() -> Result<()> {
     assert_eq!(desk.clips(1).len(), 1);
     Ok(())
 }
+#[test]
+fn tab_moves_the_selection_and_not_a_running_take() -> Result<()> {
+    for on in [false, true] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        desk.studio.cursor = 5000;
+        desk.record()?;
+        desk.step(20);
+        desk.studio.tab_to_transients(on);
+        desk.studio.mark(tools::Span::over(0..=0, &(100..100)))?;
+        let at = desk.studio.cursor;
+        assert!(at > 5000);
+        let step = |back, extend| tabbing::Step { back, extend };
+        let end = desk.clips(0)[0].frames;
+        let mut to = |step| {
+            desk.studio.tab(&[step]);
+            let since = Instant::now();
+            // The take goes on while the recording is looked through.
+            while desk.studio.status.ends_with('…') {
+                assert!(since.elapsed() < Duration::from_secs(60));
+                desk.step(1);
+                desk.studio.poll_tabs(&desk.ctx.clone());
+            }
+            desk.studio.span.as_ref().unwrap().range()
+        };
+        let next = to(step(false, false));
+        assert!(next.is_empty() && next.start > 100 && next.start <= end);
+        // It goes back from there, not from what is heard.
+        assert_eq!(to(step(true, true)).end, next.start);
+        assert!(on || next.start == end);
+        assert!(desk.studio.cursor >= at && desk.studio.tape.live.is_some());
+        desk.studio.run(Action::Stop)?;
+        desk.land();
+        assert_eq!(desk.studio.status, "Recorded 1 track");
+    }
+    Ok(())
+}
