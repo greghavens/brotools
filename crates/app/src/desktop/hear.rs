@@ -84,6 +84,18 @@ impl Sound {
         self.stale = true;
         self.right.clear();
     }
+    /// Whether this track or bus is still heard as it should be.
+    fn holds(&self, i: usize) -> bool {
+        !self.stale || self.right.contains(&i)
+    }
+    /// This one is not heard as it should be, and no others can take its place
+    /// for now if they are `stale` already.
+    fn lose(&mut self, i: usize) {
+        match self.stale {
+            true => _ = self.right.remove(&i),
+            false => self.spoil(),
+        }
+    }
     /// What sounds in the same way through others, so it can go on there.
     fn same(
         &self,
@@ -104,7 +116,7 @@ impl Sound {
     /// Lets out the tracks in `on` that still come by these routes.
     fn open(&self, routes: &[Channels], on: &BTreeSet<usize>) {
         for (gate, route) in self.gates.iter().zip(&self.routes) {
-            let right = !self.stale && routes.contains(route) && on.contains(&route.0);
+            let right = self.holds(route.0) && routes.contains(route) && on.contains(&route.0);
             gate.store(right, Relaxed);
         }
     }
@@ -195,7 +207,8 @@ impl Ears {
         self.on.contains(&track)
     }
     pub fn controls(&self) -> Option<&Controls> {
-        let sound = self.sound.as_ref().filter(|s| !s.stale)?;
+        let sound = self.sound.as_ref();
+        let sound = sound.filter(|s| !s.stale || !s.right.is_empty())?;
         Some(&sound.live.controls)
     }
     /// The session changed, so its strips may have.
@@ -213,20 +226,20 @@ impl Ears {
     }
     /// Follows faders, pans, mutes and solos.
     pub fn level(&mut self, doc: &Session, solo: &solo::Solo) {
-        // Those of another session, or of other tracks, are replaced first.
-        let Some(sound) = self.sound.as_mut().filter(|s| !s.stale) else {
-            return;
-        };
+        let Some(sound) = &mut self.sound else { return };
         let mixer = sound.live.mixer.clone();
         // With the masters and folders above each track.
         let Ok(heard) = doc.heard() else { return };
-        for &i in &sound.reached {
+        // Those of another session, or of other tracks, are replaced first.
+        let mut all = sound.reached.clone();
+        all.retain(|i| sound.holds(*i));
+        for i in all {
             let (Some(t), Some(made)) = (heard.tracks.get(i), sound.made.tracks.get_mut(i)) else {
                 continue;
             };
             if !mixer.fits(i, t) {
-                (sound.stale, self.unmade) = (true, None);
-                sound.right.clear();
+                sound.lose(i);
+                self.unmade = None;
                 continue;
             }
             let mut level = t.clone();
@@ -245,15 +258,15 @@ impl Ears {
     /// The controls of these plug-ins were set as they are in the session.
     /// Effects on notes have none, so strips are made anew for them.
     pub fn rewired(&mut self, doc: &Session) {
-        let Some(sound) = self.sound.as_mut().filter(|s| !s.stale) else {
-            return;
-        };
-        for &i in &sound.reached {
+        let Some(sound) = &mut self.sound else { return };
+        let mut all = sound.reached.clone();
+        all.retain(|i| sound.holds(*i));
+        for i in all {
             if let (Some(t), Some(made)) = (doc.tracks.get(i), sound.made.tracks.get_mut(i)) {
                 if made.midi.is_some() && !on_notes(t).eq(on_notes(made)) {
-                    sound.spoil();
+                    sound.lose(i);
                     self.unmade = None;
-                    return;
+                    continue;
                 }
                 made.inserts.clone_from(&t.inserts);
             }
@@ -444,6 +457,8 @@ impl Studio {
         if !out.keeps_up()[1] {
             if let Some(old) = self.ears.sound.as_mut().filter(|s| s.stale) {
                 old.right = old.same((&made, &reached), (way, &routes));
+                old.open(&routes, on);
+                self.ears.level(&self.riding.staged(doc), &self.solo);
             }
             return Ok(());
         }
@@ -453,9 +468,10 @@ impl Studio {
             Err(e) => {
                 // Those in use go on for as much as they are still right for.
                 if let Some(old) = &mut self.ears.sound {
-                    old.right.clear();
+                    old.right = old.same((&made, &reached), (way, &routes));
                     old.open(&routes, on);
                 }
+                self.ears.level(&self.riding.staged(doc), &self.solo);
                 self.ears.unmade = Some(Unmade {
                     request: (way, ready, routes),
                     when: Instant::now(),
@@ -682,11 +698,11 @@ impl Studio {
         let out = self.ears.out.is_some();
         let sound = self.ears.sound.as_ref().filter(|_| out);
         let mut tracks = self.thru_tracks();
-        let right = |s: &Sound, i| s.tracks.contains(&i) && (!s.stale || s.right.contains(&i));
+        let right = |s: &Sound, i| s.tracks.contains(&i) && s.holds(i);
         tracks.retain(|t| sound.is_some_and(|s| right(s, t.0)));
         let strips = sound.map(|s| crate::thru::Through {
             set: s.set,
-            cuts: s.live.cuts.clone(),
+            live: s.live.clone(),
             kept: s.kept.clone(),
         });
         self.inputs.thru.turn(strips, tracks, self.cursor);
@@ -769,9 +785,9 @@ impl Studio {
         if !lacks.is_empty() {
             self.status = missing(doc, &lacks, &self.io);
         }
-        if let Some(sound) = self.ears.sound.as_ref().filter(|s| !s.stale) {
+        if let Some(sound) = &self.ears.sound {
             let mixer = &sound.live.mixer;
-            for &i in &sound.reached {
+            for &i in sound.reached.iter().filter(|i| sound.holds(**i)) {
                 let levels = mixer.take_peaks(i);
                 // A bus carries playback as well, and shows the louder one.
                 let bus = doc.tracks.get(i).is_some_and(|t| t.routing.auxiliary);
