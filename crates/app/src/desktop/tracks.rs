@@ -100,6 +100,12 @@ pub(super) enum Ask {
     Mix(Box<Track>),
     /// A send with other controls.
     Send(usize, brotools_engine::Send),
+    /// Mutes these sends, or has them back, here or on every track.
+    MuteSends {
+        slots: std::ops::Range<usize>,
+        every: bool,
+        on: bool,
+    },
     /// A hand is on the fader, which may not move yet.
     Touch(riding::What),
     Automation(AutomationMode),
@@ -145,9 +151,24 @@ pub(super) fn field(
     value: &str,
     lit: bool,
 ) -> egui::Response {
+    faced(ui, at, id, value, lit, None)
+}
+/// The same with a colour of its own.
+fn faced(
+    ui: &mut egui::Ui,
+    at: Rect,
+    id: &str,
+    value: &str,
+    lit: bool,
+    own: Option<C>,
+) -> egui::Response {
     let press = ui.interact(at, ui.id().with(id), egui::Sense::click());
     press.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, id));
-    let face = if press.hovered() { FACE_OVER } else { FACE };
+    let face = match own {
+        Some(own) => own,
+        None if press.hovered() => FACE_OVER,
+        None => FACE,
+    };
     let p = ui.painter();
     p.rect_filled(at, 2., face);
     p.rect_stroke(at, 2., Stroke::new(1_f32, EDGE), egui::StrokeKind::Outside);
@@ -564,8 +585,20 @@ pub(super) fn send(
     let now = track.routing.sends.get(n).map(groups::resting);
     let now = now.as_ref();
     let name = now.map_or("", |s| s.bus.as_str());
-    let press = field(ui, place, &id, name, now.is_some_and(|s| s.gain > 0.));
+    let muted = now.is_some_and(|s| s.mute);
+    let lit = muted || now.is_some_and(|s| s.gain > 0.);
+    let press = faced(ui, place, &id, name, lit, muted.then_some(BLUE));
     if let Some(now) = now {
+        // Control-click on a Mac. Elsewhere that is the Windows key, which the
+        // toolkit does not tell of.
+        let held = ui.input(|i| i.modifiers);
+        if press.clicked() && held.ctrl && !held.command {
+            return Some(Ask::MuteSends {
+                slots: n..usize::MAX,
+                every: held.alt,
+                on: !now.mute,
+            });
+        }
         return send_level(press, n, now);
     }
     egui::Popup::menu(&press).show(|ui| {
@@ -590,6 +623,11 @@ fn send_level(press: egui::Response, n: usize, now: &brotools_engine::Send) -> O
         .show(|ui| {
             let mut draft = now.clone();
             ui.strong(&now.bus);
+            let (place, _) = ui.allocate_exact_size(vec2(20., 16.), egui::Sense::hover());
+            let look = Key::new("Mute send", "Mute").lit(now.mute, ORANGE);
+            let mute = key(ui, place, look).clicked();
+            let ink = if now.mute { C::BLACK } else { LABEL };
+            text(ui, place.center(), Align2::CENTER_CENTER, 11., ink, "M");
             let mut at = mix::throw(draft.gain);
             let level = ui.horizontal(|ui| {
                 let slider = egui::Slider::new(&mut at, 0.0..=1.).show_value(false);
@@ -608,7 +646,11 @@ fn send_level(press: egui::Response, n: usize, now: &brotools_engine::Send) -> O
             let side = side.and_then(|pan| pan_dials(ui, pan, false));
             ui.checkbox(&mut draft.pre_fader, "Pre-fader");
             // The toolkit ends a drag on Escape as if the button had been let go.
-            if draft != *now && !tools::escaped(ui.ctx()) {
+            if mute {
+                let slots = n..n + 1;
+                let (every, on) = (false, !now.mute);
+                ask = Some(Ask::MuteSends { slots, every, on });
+            } else if draft != *now && !tools::escaped(ui.ctx()) {
                 ask = Some(Ask::Send(n, draft));
             } else if let Ok(slot) = u8::try_from(n) {
                 // Automation gives way to a hand that rests on it.
