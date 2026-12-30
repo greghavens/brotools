@@ -3,6 +3,7 @@
 //! something the format or this writer cannot say stays as it was.
 use super::{
     Clock, Placed, TOUCH,
+    container::MAX_NAME,
     document::{AudioClip, Document, Fade, FadeKind, Position},
     gain, levels,
     recordings::{Added, New},
@@ -108,6 +109,8 @@ pub(super) struct Book<'a> {
     names: BTreeSet<String>,
     /// How far the numbering of each name got.
     numbers: HashMap<String, u32>,
+    /// The names given to added records, with the one they come from and their number.
+    given: Vec<(String, String, u32)>,
     fades: Vec<Node>,
     fade_rows: usize,
     clip_rows: Vec<Node>,
@@ -116,8 +119,8 @@ pub(super) struct Book<'a> {
     /// Whether that was not enough at any time.
     short: bool,
 }
-/// How many clips, fades and gains were added, and the room there was.
-type Mark = (usize, usize, usize, usize);
+/// How many clips, fades, gains and names were added, and the room there was.
+type Mark = (usize, usize, usize, usize, usize);
 /// The numbers, identities and frames of a new row take less than this.
 const FIELDS: usize = 256;
 impl<'a> Book<'a> {
@@ -153,6 +156,7 @@ impl<'a> Book<'a> {
             gains: gain::Entries::of(doc),
             first,
             numbers: HashMap::new(),
+            given: vec![],
             names: doc.clips.iter().map(|c| c.name.clone()).collect(),
             fades: vec![],
             fade_rows,
@@ -203,12 +207,12 @@ impl<'a> Book<'a> {
             frames,
             (None, self.doc.field(base, entry)?),
         )?;
-        self.names.insert(name);
         self.clips.push(row);
         self.known.insert(wanted, self.spans.len());
         self.spans.push(wanted);
         Some(self.spans.len() - 1)
     }
+    /// A name that no clip has yet. None if it is too long to be read again.
     fn name(&mut self, base: usize) -> Option<String> {
         let old = &self.doc.clips.get(base)?.name;
         // Both sides of a stereo clip share a name up to the side.
@@ -218,9 +222,14 @@ impl<'a> Book<'a> {
         };
         let last = self.numbers.entry(old.clone()).or_default();
         loop {
-            *last = last.checked_add(1)?;
-            let name = format!("{stem}-{last:02}{side}");
-            if !self.names.contains(&name) {
+            let next = last.checked_add(1)?;
+            let name = format!("{stem}-{next:02}{side}");
+            if name.len() > MAX_NAME {
+                return None;
+            }
+            *last = next;
+            if self.names.insert(name.clone()) {
+                self.given.push((name.clone(), old.clone(), next));
                 return Some(name);
             }
         }
@@ -233,11 +242,17 @@ impl<'a> Book<'a> {
     }
     fn mark(&self) -> Mark {
         let gains = self.gains.added();
-        (self.clips.len(), self.fades.len(), gains, self.room)
+        let names = self.given.len();
+        (self.clips.len(), self.fades.len(), gains, names, self.room)
     }
-    /// Forgets the records added after these counts.
-    fn rewind(&mut self, (clips, fades, gains, room): Mark) {
+    /// Forgets the records added after these counts, and frees their names.
+    fn rewind(&mut self, (clips, fades, gains, names, room): Mark) {
         self.room = room;
+        // Numbers below the first one that is free again stay taken.
+        for (name, from, number) in self.given.drain(names..).rev() {
+            self.names.remove(&name);
+            self.numbers.insert(from, number - 1);
+        }
         self.gains.rewind(gains);
         self.clips.truncate(clips);
         self.fades.truncate(fades);
