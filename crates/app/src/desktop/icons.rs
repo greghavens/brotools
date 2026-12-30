@@ -4,7 +4,7 @@ use eframe::egui::{self, TextureHandle, load::SizedTexture};
 macro_rules! marks {
     ($($name:literal),* $(,)?) => {
         /// Toolbar symbols, drawn at four times their size.
-        const MARKS: &[(&str, &[u8])] = &[$(
+        pub(super) const MARKS: &[(&str, &[u8])] = &[$(
             ($name, include_bytes!(concat!("../../../../assets/toolbar/", $name, ".png"))),
         )*];
     };
@@ -39,10 +39,13 @@ marks![
     "note-duration-follows-clip",
     "note-eighth",
     "note-eighth-triplet",
+    "note-half",
     "note-pitch",
     "note-quarter",
     "note-sixteenth",
+    "note-sixtyfourth",
     "note-thirtysecond",
+    "note-whole",
     "online",
     "open-mix-window",
     "play",
