@@ -834,7 +834,14 @@ fn sends_are_heard_as_they_are_turned() -> Result<()> {
         room.studio.answer(2, tracks::Ask::Mix(Box::new(next)));
         let mut send = doc(&room).tracks[2].routing.sends[0].clone();
         send.gain = 0.3;
+        let strips = room.studio.ears.gates();
         room.studio.answer(2, tracks::Ask::Send(0, send));
+        // Its input is heard through the very same strips.
+        room.studio.ears.stale();
+        room.step(4);
+        let now = room.studio.ears.gates();
+        assert_eq!(now.is_some(), recording);
+        assert!(strips.zip(now).is_none_or(|(a, b)| Arc::ptr_eq(&a, &b)));
         assert_eq!(doc(&room).tracks[2].gain, 0.4);
         assert_eq!(doc(&room).tracks[2].routing.sends[0].gain, 0.3);
         // Whatever a take cannot do would take the mute back.
