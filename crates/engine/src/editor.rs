@@ -43,10 +43,7 @@ impl Tap {
         for (place, pair) in self.places.iter().zip(spread) {
             place.store(pack(pair), Relaxed);
         }
-        // Anything else is refused when a session is prepared.
-        let fine = (0.0..=automation::MAX_GAIN).contains(&send.gain);
-        let level = if fine { send.gain } else { 0. };
-        self.level.store(pack([level; 2]), Relaxed);
+        self.level.store(pack([send.level(); 2]), Relaxed);
     }
 }
 /// Outside the finite coefficient domain. A zero fader still feeds pre sends.
