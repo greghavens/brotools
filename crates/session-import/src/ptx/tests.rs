@@ -592,13 +592,9 @@ fn automation_survives_saving(song: &Path, audio: &Path, raw: &[u8]) {
     let (bytes, lost) = saved(raw, audio, &project, &now);
     let count = lost.len();
     println!("{drawn} lanes drawn, {changed} changed, {count} differences");
-    // The level behind a moving mute is not known, and the lane of a resting strip
-    // whose two volumes differ has no place for the difference. All else has to go in.
+    // The lane of a resting strip whose two volumes differ has no place for the
+    // difference. All else has to go in.
     let mixer = doc.mixer.as_ref().unwrap().as_ref().unwrap();
-    let hidden = |name: &str| {
-        let mut strips = mixer.strips.iter().filter(|s| s.name == name);
-        strips.any(|s| s.main.as_ref().is_some_and(|m| m.mutes.moves()))
-    };
     let apart = |s: &&super::mixer::Strip| {
         let main = s.main.as_ref();
         main.is_some_and(|m| !m.volumes.moves() && m.own != Some(m.volume))
@@ -608,8 +604,7 @@ fn automation_survives_saving(song: &Path, audio: &Path, raw: &[u8]) {
     println!("{} resting strips have two different volumes", apart.len());
     for line in &lost {
         let name = line.strip_suffix(": volume automation");
-        let known = |n: &str| hidden(n) || apart.contains(&n);
-        assert!(name.is_some_and(known), "{line}");
+        assert!(name.is_some_and(|n| apart.contains(&n)), "{line}");
     }
     for name in apart {
         let told = lost.contains(&format!("{name}: volume automation"));
