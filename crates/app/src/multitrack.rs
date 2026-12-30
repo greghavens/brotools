@@ -1246,6 +1246,11 @@ impl Multitrack {
         let before = self.shared.rolls()[0];
         before > 0 && heard.min(self.shared.span()) <= before
     }
+    /// Playback came into the take, but nothing of that was captured.
+    pub fn missed(&self) -> bool {
+        let into = |c: &Arc<Clock>| self.shared.span().min(c.asked()) > self.shared.rolls()[0];
+        self.early() && self.shared.clock.as_ref().is_some_and(into)
+    }
     /// Overload, disconnection or a write error stopped the take.
     pub fn failed(&self) -> bool {
         let gone = self.shared.input.get().is_some_and(|s| s.lost().is_some());
@@ -1450,7 +1455,9 @@ impl Multitrack {
                 let cut = clock.is_some_and(|c| c.cut(self.shared.planned()));
                 // The pause that follows a failure is no end that was wanted.
                 let planned = self.shared.planned();
-                let whole = held >= i128::from(planned) && take.span >= planned;
+                let whole = held >= i128::from(planned)
+                    && take.span >= planned
+                    && clock.is_none_or(|c| c.given(planned));
                 let broke = self.shared.broke() && !whole;
                 let cause = if self.failed() && (short || cut || broke) {
                     Some(self.shared.why())
