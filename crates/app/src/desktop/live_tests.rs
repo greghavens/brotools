@@ -3527,7 +3527,9 @@ fn a_take_begins_with_the_first_note() -> Result<()> {
     // The first of two begins it, whichever is read first.
     let (early, late) = (played(&[0x90, 60, 80]), played(&[0x90, 64, 80]));
     let both = [late, early.clone()];
-    assert_eq!(wait::first(&both), Some(early.at));
+    assert_eq!(wait::first(&both, early.at), Some(early.at));
+    // One that came too soon does not hide the next.
+    assert_eq!(wait::first(&both, both[0].at), Some(both[0].at));
     assert!(desk.studio.follow_wait(&both));
     assert!(!desk.studio.waiting() && !desk.studio.tape.ready);
     assert_eq!(desk.studio.tape.live.as_ref().unwrap().at, 9000);
@@ -3563,7 +3565,6 @@ fn anything_that_is_played_ends_the_wait() -> Result<()> {
 fn a_wait_can_be_given_up() -> Result<()> {
     let mut desk = Desk::new()?;
     desk.arm(&[1]);
-    let note = [played(&[0x90, 60, 80])];
     for give_up in [
         Action::Stop,
         Action::Play,
@@ -3574,9 +3575,13 @@ fn a_wait_can_be_given_up() -> Result<()> {
         waits(&mut desk, Mode::default())?;
         desk.studio.cursor = 9000;
         assert!(desk.studio.waiting());
+        let lost = played(&[0x90, 60, 80]);
         desk.studio.run(give_up)?;
         assert_eq!(desk.studio.cursor, 9000);
         assert!(!desk.studio.waiting());
+        // What was played in the wait can arrive after it.
+        assert_eq!(desk.studio.part_played(vec![lost]), [vec![], vec![]]);
+        let note = [played(&[0x90, 60, 80])];
         // The note is for Step Input again.
         let [first, rest] = desk.studio.part_played(note.to_vec());
         assert!(first.is_empty() && rest.len() == 1);
@@ -3591,7 +3596,7 @@ fn a_wait_can_be_given_up() -> Result<()> {
     desk.studio.press_record()?;
     assert!(!desk.studio.waiting());
     assert_eq!(desk.studio.transport_status, "Stopped");
-    assert!(!desk.studio.follow_wait(&note));
+    assert!(!desk.studio.follow_wait(&[played(&[0x90, 60, 80])]));
     assert!(desk.studio.tape.ready && desk.studio.tape.live.is_none());
     Ok(())
 }
@@ -3636,8 +3641,10 @@ fn a_dialog_holds_the_wait() -> Result<()> {
     desk.studio.rack.pretend();
     assert!(!desk.studio.follow_wait(&note));
     desk.studio.rack = Default::default();
+    // What was played before the last of them closed is not for the wait.
+    assert!(!desk.studio.follow_wait(&note));
     assert!(desk.studio.waiting() && desk.studio.tape.live.is_none());
-    desk.studio.follow_wait(&note);
+    desk.studio.follow_wait(&[played(&[0x90, 60, 80])]);
     assert!(desk.studio.tape.live.is_some());
     desk.studio.run(Action::Cancel)?;
     desk.land();
@@ -3717,13 +3724,126 @@ fn what_was_played_before_the_wait_is_not_for_it() -> Result<()> {
     let mut desk = Desk::new()?;
     desk.arm(&[1]);
     let old = played(&[0x90, 60, 80]);
+    let up = played(&[0x80, 60, 64]);
+    // This one is still down.
+    let down = played(&[0x90, 62, 80]);
     waits(&mut desk, Mode::default())?;
     assert!(!desk.studio.follow_wait(std::slice::from_ref(&old)));
     assert!(desk.studio.waiting());
     let new = played(&[0x90, 64, 80]);
-    let [first, rest] = desk.studio.part_played(vec![old.clone(), new.clone()]);
-    assert_eq!((first[0].at, rest[0].at), (new.at, old.at));
-    assert_eq!((first.len(), rest.len()), (1, 1));
+    let all = vec![old.clone(), up.clone(), down, new.clone()];
+    let parts = desk.studio.part_played(all);
+    assert_eq!(parts, [vec![new], vec![old.clone(), up.clone()]]);
+    // Another wait right after it, and one key that goes up in between.
+    let lost = played(&[0x80, 62, 64]);
+    desk.studio.run(Action::Stop)?;
+    let between = [played(&[0x90, 65, 80]), played(&[0x80, 65, 64])];
+    waits(&mut desk, Mode::default())?;
+    let new = played(&[0x90, 66, 80]);
+    let mut all = vec![old.clone(), up.clone(), lost];
+    all.extend(between.clone());
+    all.push(new.clone());
+    let [first, rest] = desk.studio.part_played(all);
+    assert_eq!(first, [new]);
+    assert_eq!(rest, [&[old, up][..], &between].concat());
+    desk.studio.run(Action::Stop)?;
+    // Whatever is struck after it is whole again, even if it is still down.
+    let after = played(&[0x90, 67, 80]);
+    let parts = desk.studio.part_played(vec![after.clone()]);
+    assert_eq!(parts, [vec![], vec![after]]);
+    Ok(())
+}
+/// One frame of the whole window, with a note that arrives as it begins.
+fn frame(desk: &mut Desk, keys: &[(egui::Modifiers, egui::Key)], close: bool) {
+    desk.studio.inputs.fake = vec![played(&[0x90, 60, 80])];
+    let mut input = egui::RawInput::default();
+    for (modifiers, key) in keys.iter().copied() {
+        input.modifiers = modifiers;
+        input.events.push(egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        });
+    }
+    if close {
+        let root = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+        root.events.push(egui::ViewportEvent::Close);
+    }
+    let mut frame = eframe::Frame::_new_kittest();
+    let ctx = desk.ctx.clone();
+    let _ = ctx.run(input, |ctx| {
+        eframe::App::update(&mut desk.studio, ctx, &mut frame)
+    });
+}
+#[test]
+fn a_note_behind_a_dialog_is_not_for_the_wait() -> Result<()> {
+    for picker in [false, true] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        waits(&mut desk, Mode::default())?;
+        if picker {
+            // The system's own dialog stops the window, so the note is heard
+            // in the frame after it.
+            picker::pretend();
+            let note = played(&[0x90, 60, 80]);
+            assert!(!desk.studio.follow_wait(&[]));
+            assert!(!desk.studio.follow_wait(&[note]));
+        } else {
+            desk.studio.open_count();
+            frame(&mut desk, &[(Default::default(), egui::Key::Escape)], false);
+            assert!(desk.studio.dialog.is_none());
+        }
+        assert!(desk.studio.waiting() && desk.studio.tape.live.is_none());
+        frame(&mut desk, &[], false);
+        assert!(desk.studio.tape.live.is_some());
+        desk.studio.run(Action::Cancel)?;
+        desk.land();
+    }
+    Ok(())
+}
+#[test]
+fn leaving_comes_before_the_note() -> Result<()> {
+    let all = egui::Modifiers::COMMAND;
+    let quit = (all, egui::Key::Q);
+    let cancel = (all, egui::Key::Period);
+    for (keys, close, dirty) in [
+        (&[][..], true, false),
+        (&[], true, true),
+        (&[quit], false, false),
+        (&[cancel], false, false),
+    ] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        if dirty {
+            desk.studio.selection = Some((0, 0));
+            desk.studio.run(Action::ToggleClipMute)?;
+        }
+        assert_eq!(desk.studio.dirty(), dirty);
+        waits(&mut desk, Mode::default())?;
+        frame(&mut desk, keys, close);
+        assert!(!desk.studio.waiting() && !desk.studio.tape.ready);
+        assert!(desk.studio.tape.live.is_none(), "{keys:?} {close}");
+        frame(&mut desk, &[], false);
+        assert!(desk.studio.tape.live.is_none(), "{keys:?} {close}");
+    }
+    Ok(())
+}
+#[test]
+fn the_options_of_count_off_do_not_turn_it_back_on() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.studio.count.on = true;
+    desk.studio.open_count();
+    if let Some(dialogs::Dialog::Count(count, _)) = &mut desk.studio.dialog {
+        count.bars = 5;
+    }
+    // The transport has a window of its own.
+    desk.studio.turn_wait();
+    frame(&mut desk, &[(Default::default(), egui::Key::Enter)], false);
+    assert!(desk.studio.dialog.is_none());
+    assert_eq!(desk.studio.count.bars, 5);
+    assert!(desk.studio.tape.wait.on && !desk.studio.count.on);
     Ok(())
 }
 #[test]
