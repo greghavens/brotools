@@ -138,8 +138,25 @@ impl Recorded {
         };
         let hidden = find(&part[..start.len()], self.side, rate, how, stop);
         let hidden = hidden.into_iter().rfind(|t| t.at < begin as u64);
+        // A stretch from its loudest point on in which it is all but silent. It
+        // is long enough that no low note is that quiet when it crosses zero.
+        let short = (hop / 4).max(1);
+        let gap = |t: &Transient| {
+            let one = |n: usize| level(n..n + 1);
+            let own = t.at as usize..begin;
+            let loudest = own.max_by(|a, b| one(*a).total_cmp(&one(*b)))?;
+            let least = one(loudest) / 50.;
+            let mut all = (loudest..(begin + hop).saturating_sub(short)).step_by(short.div_ceil(2));
+            let from = all.find(|n| level(*n..n + short) < least)?;
+            Some(from..from + short)
+        };
+        // Behind the attack itself, up to where the part begins.
+        let tail = |t: &Transient| (t.at as usize + hop < begin).then(|| begin - hop..begin);
         let rings = |t: &Transient| {
-            level(begin..begin + hop) * 8. >= level(t.at as usize..begin) && begin < part.len()
+            let least = level(t.at as usize..begin) / 8.;
+            let goes_on = |part: Range<usize>| level(part) >= least;
+            let own = tail(t).is_none_or(goes_on) && goes_on(begin..begin + hop);
+            begin < part.len() && own && gap(t).is_none()
         };
         let fresh = |t: &Transient| begin - t.at as usize <= rate as usize / 100;
         let mut all = Vec::new();
@@ -153,13 +170,22 @@ impl Recorded {
                 find(part, self.side, rate, how, stop)
             }
             // It is over. What comes next is not measured against it, but
-            // against what is heard first, there and back again.
+            // against the quietest there is around the edge, there and back
+            // again. A new sound can begin right behind it.
             Some(t) if begin < part.len() && !rings(&t) => {
                 let mut part = part.to_vec();
-                let own = hop.min(part.len() - begin);
+                let first = begin..begin + hop.min(part.len() - begin);
+                let all = [Some(first.clone()), tail(&t), gap(&t)]
+                    .into_iter()
+                    .flatten();
+                let all = all.map(|own| own.start..own.end.min(part.len()));
+                let own = all
+                    .filter(|own| !own.is_empty())
+                    .min_by(|a, b| level(a.clone()).total_cmp(&level(b.clone())));
+                let own = part[own.unwrap_or(first)].to_vec();
                 for n in 1..=begin {
-                    let to = (n - 1) % (2 * own);
-                    part[begin - n] = part[begin + to.min(2 * own - 1 - to)];
+                    let to = (n - 1) % (2 * own.len());
+                    part[begin - n] = own[to.min(2 * own.len() - 1 - to)];
                 }
                 find(&part, self.side, rate, how, stop)
             }
@@ -666,7 +692,8 @@ mod tests {
     fn a_hit_after_a_hidden_one_is_found_where_it_is() {
         // 5 ms ahead of what can be heard, and 8 ms after its start. Also one
         // that would come within 20 ms of a hidden hit further back.
-        for (hidden, next) in [(240, 384), (720, 100)] {
+        // Or right behind the edge.
+        for (hidden, next) in [(240, 384), (720, 100), (240, 32), (30, 32), (700, 8)] {
             let mut audio = vec![[0.; 2]; RATE as usize];
             let from = 20_000;
             audio[from - hidden] = [0.8; 2];
