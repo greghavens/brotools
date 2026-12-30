@@ -1030,7 +1030,7 @@ impl Studio {
         let over = over || live.cancelled;
         if over && let Some(take) = live.take.take() {
             live.stop();
-            if live.cancelled && unused && take.failed() {
+            if live.cancelled && unused && take.broke() {
                 live.trouble = take.trouble();
             }
             // Of any other take the last block may still bring the first
