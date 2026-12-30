@@ -72,7 +72,7 @@ impl Studio {
             return;
         }
         own.at = Some(to);
-        self.latched = Some(own).filter(|_| !over);
+        self.latched = (!over).then_some(own);
         ctx.request_repaint();
     }
 }
