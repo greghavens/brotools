@@ -239,7 +239,11 @@ impl Studio {
                 if ui.checkbox(&mut on, "Click").changed() {
                     self.turn_click();
                 }
-                later(ui, &["Link Timeline and Edit Selection", "MIDI Thru"]);
+                later(ui, &["Link Timeline and Edit Selection"]);
+                let mut on = !self.inputs.thru_off;
+                if ui.checkbox(&mut on, "MIDI Thru").changed() {
+                    self.inputs.thru_off = !on;
+                }
                 ui.menu_button("Edit Window Scrolling", |ui| {
                     for (mode, name) in scrolling::Mode::ALL {
                         ui.radio_value(&mut self.scrolling.mode, mode, name);
