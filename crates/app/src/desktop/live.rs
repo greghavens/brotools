@@ -830,6 +830,7 @@ impl Studio {
         let doc = self.doc.clone().ok_or("open a session")?;
         let quick = self.tape.mode.punches();
         let (mut start, range, looped) = self.place();
+        let began = start;
         let second = u64::from(doc.sample_rate);
         if self.tape.mode == Mode::Loop && range.as_ref().is_none_or(|r| r.end - r.start < second) {
             return Err("select at least one second to loop record".into());
@@ -882,7 +883,7 @@ impl Studio {
             rest.minimum_frames = Some(least.unwrap_or(0).max(far));
         }
         self.quiet_auditions();
-        self.end_playback("Stopped");
+        self.make_way();
         let mut player = match self.player(&rest) {
             // More beats than can be counted still leave a take.
             Err(_) if clicks && !looped => {
@@ -998,6 +999,7 @@ impl Studio {
         self.scrolling.watch(true);
         self.prepared = self.setup();
         self.cursor = first;
+        self.began = Some(began);
         self.playback_warning.clear();
         self.transport_status = self.tape.live.as_ref().map_or("", Live::told).into();
         self.mix();
@@ -1235,7 +1237,8 @@ impl Studio {
             self.inputs.take.give_up();
             self.end_playback("Stopped");
             self.ears.renew();
-            self.cursor = cancelled.or(to).unwrap_or(self.cursor).min(self.end);
+            let back = cancelled.or(to).filter(|_| self.preferences.follows);
+            self.cursor = back.unwrap_or(self.cursor).min(self.end);
         }
     }
     /// Says what became of the take. No audio is given up here.
