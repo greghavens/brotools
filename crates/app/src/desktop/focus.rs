@@ -16,7 +16,7 @@ pub(super) enum Focus {
 }
 
 /// The place of a clip on the tracks, or the file of one that is on none.
-type Listed = std::result::Result<(usize, usize), PathBuf>;
+type Listed = std::result::Result<(usize, usize), tracks::Row>;
 
 /// What a single key does.
 #[derive(Clone, Copy, Debug)]
@@ -268,13 +268,13 @@ impl Studio {
         for clip in &doc.loose {
             let name = tracks::title(clip).to_lowercase();
             if name.starts_with(&word) && found.as_ref().is_none_or(|f| name < f.0) {
-                found = Some((name, Err(clip.media.clone())));
+                found = Some((name, Err(tracks::row_of(clip))));
             }
         }
-        if let Some((_, Err(media))) = found {
+        if let Some((_, Err(row))) = found {
             self.picked();
             self.selection = None;
-            self.board.sought = Some((media, true));
+            self.board.sought = Some((row, true));
             self.status = tracks::LOOSE.into();
         } else if let Some((_, Ok((t, c)))) = found {
             let start = doc.tracks[t].clips[c].start;
