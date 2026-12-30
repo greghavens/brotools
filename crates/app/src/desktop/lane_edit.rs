@@ -236,7 +236,10 @@ pub(super) fn show(
     let clicked = touch.clicked();
     let at = match clicked {
         true => touch.interact_pointer_pos()?,
-        false if touch.drag_started() => ui.input(|i| i.pointer.press_origin())?,
+        // Any button drags, and only the first one edits.
+        false if touch.drag_started_by(egui::PointerButton::Primary) => {
+            ui.input(|i| i.pointer.press_origin())?
+        }
         false => return None,
     };
     let held = match clicked {
@@ -320,10 +323,13 @@ fn refusal(sight: &Sight, i: usize, what: What) -> Option<&'static str> {
     if sight.doc.tracks[i].frozen.is_some() {
         return Some("Unfreeze the track to edit its automation");
     }
-    let group = sight.doc.point_followers(i, what.attribute());
+    is_taken(sight.doc, sight.riding, i, what).then_some(TAKEN)
+}
+/// A fader or knob writes this control, here or on a track that goes along.
+fn is_taken(doc: &Session, riding: &riding::Riding, i: usize, what: What) -> bool {
+    let group = doc.point_followers(i, what.attribute());
     let mut all = group.into_iter().chain([i]);
-    all.any(|i| sight.riding.is_written_by_hand(i, what))
-        .then_some(TAKEN)
+    all.any(|i| riding.is_written_by_hand(i, what))
 }
 /// What the mouse holds, beside it.
 pub(super) fn tell(ui: &egui::Ui, reads: &str) {
@@ -345,6 +351,10 @@ impl Studio {
         self.advance();
         self.commit_pending_mix();
         let before = self.doc.clone().ok_or("open a session")?;
+        // A fader can have begun to write it while the mouse was down.
+        if is_taken(&before, &self.riding, hand.track, hand.what) {
+            return Err(TAKEN.into());
+        }
         let next = hand.applied(&before)?;
         if next == before {
             return Ok(());
