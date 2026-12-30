@@ -125,14 +125,22 @@ impl Room {
     /// The next frame of the window is followed by so many at once, before it
     /// has looked at anything but the cursor.
     pub fn play_into_look(&mut self, blocks: u32) {
-        let all: Vec<_> = (0..blocks)
-            .map(|_| {
-                let block = self.block();
-                self.now += Duration::from_secs_f64(BLOCK as f64 / f64::from(RATE));
-                block
-            })
-            .collect();
-        LOOKED.set(Some(Box::new(move || all.into_iter().for_each(|b| b()))));
+        let each = Duration::from_secs_f64(BLOCK as f64 / f64::from(RATE));
+        let mut all = Vec::new();
+        for _ in 0..blocks {
+            all.push(self.block());
+            self.now += each;
+        }
+        let hardware = self.hardware.clone();
+        LOOKED.set(Some(Box::new(move || {
+            for block in all {
+                if let Some(input) = &mut *hardware.input.borrow_mut() {
+                    let data = [0.1f32, 0.2, 0.3, 0.4].repeat(BLOCK);
+                    input.push(&data, Instant::now(), Duration::ZERO);
+                }
+                block();
+            }
+        })));
     }
     fn block(&self) -> Box<dyn FnOnce()> {
         let (hardware, callback) = (self.hardware.clone(), StreamInstant::ZERO + self.now);
@@ -1766,6 +1774,72 @@ fn an_end_between_two_looks_leaves_the_cursor_there() -> Result<()> {
         room.studio.poll_playback(&room.ctx);
     }
     assert_eq!(room.studio.transport_status, "End of selection");
+    assert_eq!(room.studio.cursor, 14_000);
+    Ok(())
+}
+#[test]
+fn a_loop_set_in_a_pause_at_the_very_start_keeps_the_place_to_go_back_to() -> Result<()> {
+    for lent in [false, true] {
+        let mut room = Room::new()?;
+        room.studio.run(Action::Seek(5000))?;
+        room.play()?;
+        // Nothing has played yet, as in a count-off.
+        room.studio.run(Action::Pause)?;
+        if lent {
+            room.studio.lend_output();
+        }
+        room.studio.cycle.recall(Some(20_000..30_000));
+        room.studio.run(Action::Pause)?;
+        room.step(4);
+        let at = room.studio.cursor;
+        assert!(at > 5000 && at < 20_000, "{at}");
+        room.studio.run(Action::Stop)?;
+        assert_eq!(room.studio.cursor, 5000, "{lent}");
+    }
+    Ok(())
+}
+#[test]
+fn an_output_lost_between_two_looks_leaves_the_cursor_there() -> Result<()> {
+    let mut room = begun(true, 5000)?;
+    let ctrl = room.studio.playback.as_ref().unwrap().ctrl.clone();
+    let unplug = room.studio.ears.out.as_ref().unwrap().1.plug();
+    room.play_into_look(8);
+    let blocks = LOOKED.take().unwrap();
+    LOOKED.set(Some(Box::new(move || {
+        blocks();
+        unplug();
+    })));
+    for _ in 0..2 {
+        room.studio.poll_playback(&room.ctx);
+    }
+    assert_eq!(room.studio.transport_status, "Output stream error");
+    assert_eq!(room.studio.cursor, ctrl.cursor());
+    Ok(())
+}
+#[test]
+fn a_take_over_between_two_looks_leaves_the_cursor_there() -> Result<()> {
+    let mut room = Room::new()?;
+    room.press(1, arm::Press::Record);
+    room.step(2);
+    rolled(&mut room, 9000..14_000, [0; 2]);
+    room.studio.preferences.follows = true;
+    room.studio.tape.ready = true;
+    room.play()?;
+    room.step(4);
+    assert!(room.studio.tape.live.is_some());
+    room.play_into_look(60);
+    let blocks = LOOKED.take().unwrap();
+    // The files are written by another thread.
+    LOOKED.set(Some(Box::new(move || {
+        blocks();
+        thread::sleep(Duration::from_millis(300));
+    })));
+    room.studio.poll_live(&room.ctx);
+    let since = Instant::now();
+    while room.studio.tape.live.is_some() && room.studio.transport_status != "Finishing the take" {
+        assert!(since.elapsed() < Duration::from_secs(20));
+        room.studio.poll_live(&room.ctx);
+    }
     assert_eq!(room.studio.cursor, 14_000);
     Ok(())
 }
