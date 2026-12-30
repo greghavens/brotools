@@ -735,7 +735,7 @@ impl Studio {
                 let import = self.freezer.import;
                 self.render("Bounce", move |doc, path, pool, reserved, watch| {
                     let files = doc.bounce_tracks(path, pool, &options, reserved, watch)?;
-                    let clips = listed(doc, path, &files, &options.range, options.format, import)?;
+                    let clips = listed(doc, path, &files, &options.range, import, watch)?;
                     Ok(Committed {
                         files,
                         clips,
@@ -751,7 +751,7 @@ impl Studio {
                 let import = self.freezer.import;
                 self.render("Bounce Mix", move |doc, path, pool, reserved, watch| {
                     let files = doc.bounce_mix(path, pool, &options, reserved, watch)?;
-                    let clips = listed(doc, path, &files, &options.range, options.format, import)?;
+                    let clips = listed(doc, path, &files, &options.range, import, watch)?;
                     Ok(Committed {
                         files,
                         clips,
@@ -981,15 +981,22 @@ fn listed(
     path: &std::path::Path,
     files: &[NewFile],
     range: &Option<std::ops::Range<u64>>,
-    format: Format,
     import: bool,
+    watch: &Watch,
 ) -> Result<Vec<Clip>> {
     if !import {
         return Ok(vec![]);
     }
     let at = range.as_ref().map_or(0, |r| r.start);
-    doc.clips_of(path, files, at, format == Format::MultipleMono)
-        .map_err(|e| discard(files, e))
+    doc.clips_of(path, files, at, watch).map_err(|e| {
+        if e.is::<Cancelled>() {
+            return discard(files, e);
+        }
+        // The files are good, whatever becomes of the list.
+        let first = files.first().map(|f| f.display().to_string());
+        let first = first.unwrap_or_default();
+        format!("bounced to {first}, but not into the Clip List ({e})").into()
+    })
 }
 /// What bounced files are like.
 fn file_rows(ui: &mut egui::Ui, format: &mut Format, depth: &mut Depth, rate: u32) {
