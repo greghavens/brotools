@@ -106,13 +106,31 @@ impl Passage {
     pub fn range(&self) -> &Range<u64> {
         &self.range
     }
-    /// The line that a frame falls on, in ticks, what it is, and how far off.
-    pub(super) fn line(&self, at: u64) -> (f64, Pulse, f64) {
+    /// What a frame stands for, exactly.
+    fn exact(&self, at: u64) -> f64 {
         let next = self.points.partition_point(|p| p.0 <= at);
         let next = next.clamp(1, self.points.len() - 1);
         let (from, to) = (self.points[next - 1], self.points[next]);
         let part = at.saturating_sub(from.0) as f64 / (to.0 - from.0) as f64;
-        let place = from.1 + part * (to.1 - from.1);
+        from.1 + part * (to.1 - from.1)
+    }
+    /// The line that a frame falls on, unless that lies on the other side of a
+    /// place that was set, or outside. Then it is what it stands for exactly.
+    pub(super) fn beside(&self, at: u64, line: f64, set: &[(u64, f64)]) -> f64 {
+        let n = set.partition_point(|s| s.0 < at);
+        let (last, next) = (n.checked_sub(1).map(|n| set[n].1), set.get(n).map(|s| s.1));
+        let ends = self.points[0].1..=self.points[self.points.len() - 1].1;
+        let fits = last.is_none_or(|l| l < line) && next.is_none_or(|n| line < n);
+        if fits && ends.contains(&line) {
+            return line;
+        }
+        let exact = self.exact(at).round();
+        let exact = last.map_or(exact, |l| exact.max(l + 1.));
+        next.map_or(exact, |n| exact.min(n - 1.))
+    }
+    /// The line that a frame falls on, in ticks, what it is, and how far off.
+    pub(super) fn line(&self, at: u64) -> (f64, Pulse, f64) {
+        let place = self.exact(at);
         let bar = (place / self.bar).floor() * self.bar;
         let into = place - bar;
         // Beats count as well where the smallest part is longer than they are.
