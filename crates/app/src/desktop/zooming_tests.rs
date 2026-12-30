@@ -325,6 +325,23 @@ fn a_held_preset_takes_the_entry_the_button_comes_up_on() -> Result<()> {
     part(&mut w, vec![up, Event::PointerMoved(at)]);
     near(w.studio.density(), own);
     near(w.studio.zooming.presets[3], own);
+    // Another press that comes up on an entry in the same frame is not the hold.
+    w.studio.look(Look::Closer(2.));
+    let away = FOURTH + vec2(300., 200.);
+    hold(&mut w, 1.);
+    let recall = entry(&mut w, "Recall Zoom Preset");
+    part(&mut w, vec![Event::PointerMoved(recall)]);
+    let events = vec![
+        button(recall, false, Modifiers::NONE),
+        Event::PointerMoved(away),
+        button(away, true, Modifiers::NONE),
+        Event::PointerMoved(at),
+        button(at, false, Modifiers::NONE),
+        Event::PointerMoved(away),
+    ];
+    part(&mut w, events);
+    near(w.studio.density(), own);
+    near(w.studio.zooming.presets[3], own);
     Ok(())
 }
 #[test]
