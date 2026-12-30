@@ -2519,6 +2519,9 @@ impl Studio {
         let mut action = None;
         // The toolkit ends a drag on Escape as if the button had been let go.
         if tools::escaped(ui.ctx()) {
+            if let Some(detective) = &mut self.editing.detective {
+                detective.let_go();
+            }
             match self.drag {
                 Some(tools::Drag::Move { .. } | tools::Drag::Edge { .. }) => self.drag = None,
                 Some(tools::Drag::Roll(_, was)) => {
@@ -2529,6 +2532,7 @@ impl Studio {
             }
         }
         let mut open_tempo = false;
+        let mut identify = None;
         let p = ui.painter();
         let mut divisions = Vec::new();
         if gridded && self.show.grid && scale > 0. {
@@ -3005,6 +3009,26 @@ impl Studio {
                         Some((j, Rect::from_x_y_ranges(part, row.y_range())))
                     })
                 };
+                if let Some(detective) = &mut self.editing.detective
+                    && self.drag.is_none()
+                {
+                    let tool = self.tool;
+                    let hand = detective::Hand {
+                        touch: &touch,
+                        grabs: &|at| {
+                            let zone = tools::zone(tool, find(at).map(|h| h.1), at);
+                            tool == tools::Tool::Grab || zone == tools::Zone::Grab
+                        },
+                        x: &x,
+                        frame: &frame,
+                        rate: sample_rate,
+                    };
+                    match detective.touch(i, &hand) {
+                        detective::Handled::No => {}
+                        detective::Handled::Yes => noted = true,
+                        detective::Handled::Ask(at) => (noted, identify) = (true, Some(at)),
+                    }
+                }
                 if let Some(at) = touch.hover_pos().filter(|_| !noted)
                     && self.drag.is_none()
                 {
@@ -3160,7 +3184,7 @@ impl Studio {
                     strip.show(&p, i, lane, x);
                 }
                 if let Some(detective) = &self.editing.detective {
-                    detective.show(&p, i, lane, x);
+                    detective.show(&p, i, lane, x, &bars);
                 }
                 let at = pointer.map_or(left, |p| p.x);
                 match self.drag {
@@ -3338,6 +3362,9 @@ impl Studio {
         }
         if open_tempo {
             self.open_tempo();
+        }
+        if let Some(at) = identify {
+            self.ask_trigger(at);
         }
         if let Some((center, factor)) = zoom_to {
             let was = self.sight();
