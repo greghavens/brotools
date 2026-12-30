@@ -45,6 +45,7 @@ mod plugins;
 mod preflight;
 mod presets;
 mod protools;
+mod quantize_bar;
 mod recovery;
 mod riding;
 mod roll;

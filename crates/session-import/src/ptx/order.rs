@@ -14,10 +14,11 @@ use super::{
     container::{Block, Container, Cursor, unmask},
     desk,
     document::Document,
-    index,
+    index, marks,
     mixer::{Id, Kind, Mixer, TAG},
     numbers::{Numbers, Of},
     save::Homes,
+    seen,
 };
 use brotools_engine::{Result, Session};
 use std::{
@@ -829,6 +830,7 @@ pub(super) fn arrange(
     let groups = linked_groups(&c, doc)?;
     // They stay as they are, but one that cannot be read could name any track.
     ports(&c)?;
+    marks::owners(&c)?;
     let mut held = held_rows(&c)?;
     if let Some(full) = full {
         // Tracks only go from behind these rows, so they are still the same.
@@ -836,6 +838,9 @@ pub(super) fn arrange(
     }
     if held.iter().any(|&n| order.get(n) != Some(&n)) {
         return Ok(Arranged::Held);
+    }
+    if seen::unseen(&c).is_some() {
+        return Err(unknown());
     }
     let numbers = Numbers::read(&c, doc)?;
     let mut out = Moves {
@@ -854,6 +859,13 @@ pub(super) fn arrange(
     }
     out.shuffle(&rows, &order, true)?;
     own_lists(&c, doc, &order, &mut out)?;
+    for at in marks::places(&c, ids.len())? {
+        let old = out.data[at..at + order.len()].to_vec();
+        order
+            .iter()
+            .enumerate()
+            .for_each(|(new, &n)| out.data[at + new] = old[n]);
+    }
     for (_, rows) in marks_and_layouts(&c, ids.len())? {
         out.shuffle(&rows, &order, false)?;
     }
