@@ -71,7 +71,11 @@ impl Session {
             let mut strip = Track {
                 routing: track.routing.clone(),
                 // Without the automation that heard() may have put into it.
-                gain: self.fader(i),
+                gain: if i < self.tracks.len() {
+                    self.fader(i)
+                } else {
+                    1.
+                },
                 balance: track.balance,
                 pan: track.pan,
                 mute: track.mute,
@@ -102,6 +106,7 @@ impl Session {
             split_stereo: false,
             bar_offset: 0,
             container: Default::default(),
+            outputs: self.outputs.clone(),
             tracks: all.tracks.iter().enumerate().map(strip).collect(),
         };
         (bare, reached)
@@ -152,6 +157,13 @@ impl Session {
 impl Strips {
     pub fn mixer(&self) -> Mixer {
         self.player.mixer()
+    }
+    /// See the same of `Player`.
+    pub fn open_outputs(&mut self, most: usize) {
+        self.player.open_outputs(most);
+    }
+    pub fn outputs(&self, count: usize) -> impl Iterator<Item = (usize, &[Frame])> {
+        self.player.outputs(count)
     }
     /// Tracks of the session, heard or not.
     pub fn count(&self) -> usize {
@@ -281,6 +293,7 @@ impl Strips {
         buses.fill([0.; 2]);
         self.feed.clear();
         let player = &mut self.player;
+        player.clear_outputs();
         let glide = (player.rate / 200).max(1);
         player.draw_sends(Some(glide));
         let (Some(graph), Some(trims)) = (&mut player.graph, &mut player.monitor) else {
@@ -306,7 +319,7 @@ impl Strips {
             }
             let next = self.at + count as u64;
             graph.sum(
-                tile,
+                (tile, n * TILE),
                 self.at..next,
                 0,
                 (&player.mixer, Some(trims)),
