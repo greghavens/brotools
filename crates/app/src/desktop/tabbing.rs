@@ -61,6 +61,12 @@ pub(super) struct Tabbing {
     /// Clips to separate once they are known.
     pub cut: Option<at_transients::Cut>,
 }
+#[cfg(test)]
+impl Tabbing {
+    pub fn searched(&self) -> bool {
+        self.work.as_ref().is_none_or(|w| w.is_finished())
+    }
+}
 fn key(of: &Recorded) -> Recording {
     (Arc::as_ptr(of.audio()) as usize, of.side())
 }
@@ -153,9 +159,19 @@ impl Studio {
         }
         let on = self.tabbing.on;
         self.tabbing.waiting.extend(steps.iter().map(|s| (*s, on)));
+        if self.tabbing.cut.is_some() {
+            // Cuts that were asked for before come first.
+            self.tabbing.from = Some(self.spot());
+            return;
+        }
         if same != Some(true) || self.tabbing.work.is_none() {
             self.run_tabs();
         }
+    }
+    /// Another session takes the place of this one.
+    pub(super) fn forget_searches(&mut self) {
+        self.tabbing.cut = None;
+        self.forget_tabs();
     }
     fn forget_tabs(&mut self) {
         self.tabbing.waiting.clear();
@@ -219,29 +235,39 @@ impl Studio {
             self.status = format!("Error · {e}");
         }
     }
+    /// Nothing is under way that goes by the clips or the selection as they are.
+    fn at_rest(&self, ctx: &egui::Context) -> bool {
+        !self.dialog_open()
+            && !egui::Popup::is_any_open(ctx)
+            && !ctx.wants_keyboard_input()
+            && !ctx.input(|i| i.pointer.any_down())
+    }
+    /// Carries out what waits for a search, once that has ended and nothing
+    /// else is under way.
     pub(super) fn poll_tabs(&mut self, ctx: &egui::Context) {
-        let Some(work) = &self.tabbing.work else {
-            return;
-        };
-        if !work.is_finished() {
+        if let Some(work) = self.tabbing.work.take_if(|w| w.is_finished()) {
+            let Ok(found) = work.join() else {
+                self.forget_searches();
+                self.status = "Error · the search for transients failed".into();
+                return;
+            };
+            let known = &mut self.tabbing.known;
+            known.retain(|_, (audio, _)| audio.strong_count() > 0);
+            for (of, all) in found {
+                known.insert(key(&of), (Arc::downgrade(of.audio()), all));
+            }
+        }
+        if self.tabbing.work.is_none() && self.at_rest(ctx) {
+            // Steps would move the selection that is to be separated. They
+            // also wait for the answer when a locked clip is in the way.
+            self.run_cut();
+            if self.tabbing.cut.is_none() && !self.dialog_open() {
+                self.run_tabs();
+            }
+        }
+        let waits = self.tabbing.cut.is_some() || !self.tabbing.waiting.is_empty();
+        if self.tabbing.work.is_some() || waits {
             ctx.request_repaint_after(Duration::from_millis(16));
-            return;
-        }
-        let Some(Ok(found)) = self.tabbing.work.take().map(thread::JoinHandle::join) else {
-            self.tabbing.cut = None;
-            self.forget_tabs();
-            self.status = "Error · the search for transients failed".into();
-            return;
-        };
-        let known = &mut self.tabbing.known;
-        known.retain(|_, (audio, _)| audio.strong_count() > 0);
-        for (of, all) in found {
-            known.insert(key(&of), (Arc::downgrade(of.audio()), all));
-        }
-        // Steps would move the selection that is to be separated.
-        self.run_cut();
-        if self.tabbing.cut.is_none() {
-            self.run_tabs();
         }
     }
     /// Begins to look through these recordings, if nothing is looked through yet.
