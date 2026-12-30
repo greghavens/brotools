@@ -269,6 +269,10 @@ impl Session {
                         ((start, start.checked_add(long).ok_or(far)?), true)
                     }
                     (None, Some((_, _, stop))) if to.keep && !to.starts => {
+                        // A note keeps its length and cannot begin ahead of all.
+                        if stop < long && note.start == 0 {
+                            held.insert(n);
+                        }
                         let stop = stop.max(long);
                         ((stop - long, stop), true)
                     }
