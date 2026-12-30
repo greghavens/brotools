@@ -1196,6 +1196,38 @@ pub(super) mod tests {
         Ok(())
     }
     #[test]
+    fn undo_holds_back_only_what_the_mouse_drags() -> Result<()> {
+        let (mut window, at) = send_menu()?;
+        let to = |part| egui::Event::PointerMoved(at(part));
+        window.frame(vec![to(0.3)]);
+        window.frame(vec![primary(at(0.3), true)]);
+        window.frame(vec![to(0.4)]);
+        window.studio.run(Action::Undo(false))?;
+        // A control surface goes on in the same moment.
+        let mut other = window.studio.doc.as_ref().unwrap().tracks[1].clone();
+        other.mute = true;
+        window.studio.answer(1, tracks::Ask::Mix(Box::new(other)));
+        window.frame(vec![primary(at(0.4), false)]);
+        window.frame(vec![]);
+        assert!(window.studio.doc.as_ref().unwrap().tracks[1].mute);
+        // Without a drag, the mouse goes on at once too.
+        for part in [0.3, 0.5] {
+            window.frame(vec![to(part)]);
+            window.frame(vec![primary(at(part), true)]);
+            window.frame(vec![to(part + 0.1)]);
+            window.frame(vec![primary(at(part + 0.1), false)]);
+            window.frame(vec![]);
+        }
+        let unity = window.word("0 dB").ok_or("no button")? + vec2(4., 4.);
+        window.frame(vec![egui::Event::PointerMoved(unity)]);
+        window.studio.run(Action::Undo(false))?;
+        assert_ne!(level(&window), 1.);
+        window.frame(vec![primary(unity, true), primary(unity, false)]);
+        window.frame(vec![]);
+        assert_eq!(level(&window), 1.);
+        Ok(())
+    }
+    #[test]
     fn escape_gives_up_a_send_whose_menu_is_gone() -> Result<()> {
         let (mut window, at) = send_menu()?;
         let (steps, was) = (window.studio.history.done(), level(&window));
