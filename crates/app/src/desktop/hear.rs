@@ -206,6 +206,10 @@ impl Ears {
             level.gain = doc.fader(i);
             (made.gain, made.balance, made.pan) = (level.gain, t.balance, t.pan);
             made.mute = t.mute;
+            // None are made for what is frozen.
+            for (made, send) in made.routing.sends.iter_mut().zip(&t.routing.sends) {
+                *made = send.unmoved();
+            }
             level.mute |= solo.hides(i, t);
             mixer.set(i, &level);
         }
@@ -220,6 +224,11 @@ impl Ears {
                 made.inserts.clone_from(&t.inserts);
             }
         }
+    }
+    /// Stays the same for as long as the strips do.
+    #[cfg(test)]
+    pub fn gates(&self) -> Option<Gates> {
+        self.sound.as_ref().map(|s| s.gates.clone())
     }
     #[cfg(test)]
     pub fn changes(&self) -> u64 {
