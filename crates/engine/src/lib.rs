@@ -962,9 +962,11 @@ impl Player {
         }
         self.change_pans(&mut new.own.paths, heard);
         self.change_sends(&mut new.own.sends, heard);
+        self.change_gates(&mut new.own.gates, heard);
         if let Some(keys) = &mut self.keys {
             keys.change_pans(&mut new.keys.paths, heard);
             keys.change_sends(&mut new.keys.sends, heard);
+            keys.change_gates(&mut new.keys.gates, heard);
         }
         true
     }
@@ -974,9 +976,12 @@ impl Player {
         let mut curves = self.curves.iter().zip(&new.curves).zip(&self.fades);
         let mut paths = new.paths.iter();
         let mut sends = new.sends.iter();
+        let mut gates = new.gates.iter();
         curves.any(|((old, new), fade)| fade.was.is_some() && !Arc::ptr_eq(old, new))
             || self.graph.as_ref().is_some_and(|g| {
-                paths.any(|&(i, _)| g.pans_over(i)) || sends.any(|s| g.send_turns(s.0))
+                paths.any(|&(i, _)| g.pans_over(i))
+                    || sends.any(|s| g.send_turns(s.0))
+                    || gates.any(|&(i, _)| g.gate_turns(i))
             })
     }
     fn stop_fades(&mut self) {
@@ -1006,6 +1011,15 @@ impl Player {
             for (at, lanes) in new {
                 graph.turn_send(*at, lanes, heard, self.clock);
             }
+        }
+    }
+    /// The same for the mutes that key inputs hear.
+    fn change_gates(&mut self, new: &mut [(usize, automation::Lane)], heard: bool) {
+        let Some(graph) = &mut self.graph else { return };
+        let trims = self.monitor.as_ref().filter(|_| heard);
+        for (i, lane) in new {
+            let was = trims.and_then(|t| t.get(*i)).map(|t| t[4].at(0)[0]);
+            graph.turn_gate(*i, lane, was, self.clock);
         }
     }
     /// What `Curves::pans` and `Curves::sends` have to know of this player.
