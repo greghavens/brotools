@@ -47,6 +47,14 @@ fn block(kind: u16, version: u8, body: &[u8]) -> Vec<u8> {
 fn text(s: &str) -> Vec<u8> {
     [&(s.len() as u32).to_le_bytes()[..], s.as_bytes()].concat()
 }
+/// A block of a strip with two numbers that may be rows of tracks.
+fn held(one: u16, two: u16) -> Vec<u8> {
+    let end = block(0x203b, 1, &[0; 4]);
+    let (one, two) = (one.to_le_bytes(), two.to_le_bytes());
+    let last = [0, 0, 0xff, 0xff, 0xff, 0xff];
+    let rows = [&one[..], &[0; 2], &two, &[0; 2], &last].concat();
+    block(0x2580, 1, &[&[0][..], &end, &rows, &end].concat())
+}
 fn list(kind: u16, items: &[Vec<u8>]) -> Vec<u8> {
     let mut body = (items.len() as u32).to_le_bytes().to_vec();
     body.extend(items.concat());

@@ -7,7 +7,7 @@ use super::{
     document, lanes, markers,
     mixer::{Feed, Mixer, Strip},
     names,
-    order::{self, Order},
+    order::{self, Arranged, Order},
     recordings::{self, New, Shelf},
     remove,
     tree::{Document, Node},
@@ -316,8 +316,8 @@ impl Main {
 /// The session with these edits in it. Whatever has no record yet stays as it
 /// was, so compare the result with `unwritten`. Moves that were not written
 /// although they changed come back by name. They can be too small to notice in
-/// a comparison that allows for rounding. The last value says that the tracks
-/// could not get their order, and have the one of the original.
+/// a comparison that allows for rounding. The last value says why the tracks
+/// could not get their order, if so. They have the one of the original then.
 pub(super) fn rewrite(
     raw: &[u8],
     doc: &document::Document,
@@ -326,7 +326,7 @@ pub(super) fn rewrite(
     before: &Session,
     (now, order): (&Session, &Order),
     shelf: &Shelf,
-) -> Result<(Vec<u8>, Vec<Lost>, bool)> {
+) -> Result<(Vec<u8>, Vec<Lost>, Option<Stuck>)> {
     let mut refused = Vec::new();
     let mut tree = Document::read(raw)?;
     tree.most = shelf.most;
@@ -385,19 +385,27 @@ pub(super) fn rewrite(
             .map(|(media, what)| Lost::file(media, what)),
     );
     markers::write(&mut tree, clock, before, now);
-    let mut bytes = tree.write()?;
-    let shorter = remove::tracks(&bytes, doc, homes, now)?;
-    let (doc, homes) = match &shorter {
-        Some((_, doc, homes)) => (doc, homes),
-        None => (doc, homes),
-    };
-    if let Some((shorter, _, _)) = &shorter {
-        bytes.clone_from(shorter);
-    }
+    let full = tree.write()?;
+    let shorter = remove::tracks(&full, doc, homes, now)?;
     // Tracks that cannot move stay, and the comparison afterwards says so.
-    let moved = order::arrange(&bytes, doc, homes, order);
-    let stuck = moved.is_err();
-    Ok((moved.ok().flatten().unwrap_or(bytes), refused, stuck))
+    let moved = match &shorter {
+        Some((bytes, doc, homes)) => order::arrange(bytes, Some(&full), doc, homes, order),
+        None => order::arrange(&full, None, doc, homes, order),
+    };
+    let bytes = shorter.map_or(full, |s| s.0);
+    Ok(match moved {
+        Ok(Arranged::New(bytes)) => (bytes, refused, None),
+        Ok(Arranged::Already) => (bytes, refused, None),
+        Ok(Arranged::Held) => (bytes, refused, Some(Stuck::Held)),
+        Err(_) => (bytes, refused, Some(Stuck::Other)),
+    })
+}
+/// Why tracks could not get their order.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Stuck {
+    /// A row that may be a name for its track.
+    Held,
+    Other,
 }
 /// The document after one attempt.
 struct Round {
@@ -996,6 +1004,7 @@ pub(super) fn why_tracks_stay(
     homes: &Homes,
     now: &Session,
     lost: &[Lost],
+    stuck: Option<Stuck>,
 ) -> Option<String> {
     let stay = |l: &Lost| l.what == "removed track" || *l == Lost::from("Track order");
     if !lost.iter().any(stay) {
@@ -1004,24 +1013,35 @@ pub(super) fn why_tracks_stay(
     if order::rows_stay() {
         return Some("Tracks cannot be moved or removed yet in a Pro Tools file".into());
     }
-    let Ok(Some(mixer)) = &doc.mixer else {
-        return None;
-    };
     let c = super::container::Container::parse(raw).ok()?;
-    // Unknown groups have been refused already, without a reason to give.
-    if order::has_master(&c, doc).unwrap_or(false) {
-        let why = "Tracks cannot be moved or removed yet in a Pro Tools file with a VCA master";
+    if !matches!(doc.mixer, Ok(Some(_))) {
+        return None;
+    }
+    let all = "Tracks cannot be moved or removed in this Pro Tools file, because";
+    match order::known_groups(&c, doc) {
+        Err(_) => return Some(format!("{all} its groups have an unknown layout")),
+        Ok(groups) if !order::masters_match(doc, &groups) => {
+            return Some(format!("{all} its VCA master does not match its groups"));
+        }
+        Ok(_) => {}
+    }
+    if order::ports(&c).is_err() {
+        let what = "its lists of MIDI inputs and outputs have an unknown layout";
+        return Some(format!("{all} {what}"));
+    }
+    let gone = super::remove::missing(doc, homes, now).ok()?;
+    let Ok(held) = order::held_rows(&c) else {
+        return Some(format!("{all} its tracks have an unknown layout"));
+    };
+    let last = held.last().copied();
+    let order = lost.contains(&Lost::from("Track order")) && stuck == Some(Stuck::Held);
+    if order || last.is_some_and(|last| gone.iter().any(|n| *n <= last)) {
+        let why = "Some tracks have to keep their place in this Pro Tools file, because it may \
+                   name them by their number";
         return Some(why.into());
     }
-    let instrument = |h: &&Home| {
-        let strip = mixer.strips.get(h.strip);
-        strip.is_some_and(|s| s.kind == super::mixer::Kind::Instrument)
-    };
-    let old = homes.iter().filter(instrument).map(|h| h.origin);
-    let old = old.collect::<Vec<_>>();
-    let new = now.tracks.iter().filter_map(|t| t.origin);
-    let same = new.filter(|o| old.contains(o)).eq(old.iter().copied());
-    let why = "Instrument tracks cannot be moved or removed yet in a Pro Tools file that links \
-               them to MIDI inputs";
-    (!same && order::has_inputs(&c).unwrap_or(false)).then(|| why.into())
+    let named = super::remove::with_ports(&c).ok()?;
+    let why = "Tracks that a list of MIDI inputs or outputs names cannot be removed yet in a \
+               Pro Tools file";
+    gone.iter().any(|n| named.contains(n)).then(|| why.into())
 }

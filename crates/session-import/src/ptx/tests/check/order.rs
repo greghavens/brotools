@@ -1,15 +1,19 @@
 //! What each track has in every list of the session, by its identifier. A new
 //! order may change where that is, and nothing else.
 use super::source::{Source, Span, blocks};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 type Id = [u8; 8];
 pub struct Tracks {
     pub order: Vec<Id>,
     pub parents: BTreeMap<Id, Id>,
     pub instruments: Vec<Id>,
-    /// Rows of MIDI inputs, and of the MIDI tracks they should belong to.
-    pub inputs: (usize, usize),
+    /// The lists of MIDI inputs and outputs, which name strips by an identifier.
+    pub ports: Vec<Vec<u8>>,
+    /// Strips that they name.
+    pub ported: Vec<Id>,
+    /// Rows that a block in a strip may name. Their tracks have to stay in them.
+    pub held: BTreeSet<usize>,
     /// The numbers next to the tracks.
     pub numbers: Vec<u32>,
     /// The numbers they have in window layouts.
@@ -122,6 +126,12 @@ fn add_audio(s: &Source, id: Id, (a, z): Span, add: &mut impl FnMut(&'static str
     }
 }
 
+/// Rows that something may name have the same track as before.
+fn stay_in_rows(old: &Tracks, new: &Tracks) {
+    for &row in &old.held {
+        assert_eq!(old.order[row], new.order[row], "row {row}");
+    }
+}
 pub fn tracks(raw: &[u8]) -> Tracks {
     let s = Source::new(raw);
     let d = &s.d;
@@ -193,18 +203,11 @@ pub fn tracks(raw: &[u8]) -> Tracks {
         }
         own.push(*id);
     }
-    // Rows that belong to nobody for certain are not held against a track.
-    let clear = s.top(0x2004).map_or(0, |t| s.kids(t, 0x2005).len())
-        == s.top(0x1058).map_or(0, |t| s.kids(t, 0x1057).len());
     for (what, kind, table, row) in [
         ("audio", 0x261c, 0x1015, 0x1014),
         ("midi", 0x2621, 0x1058, 0x1057),
-        ("midi input", 0x2621, 0x2004, 0x2005),
     ] {
         let rows = s.top(table).map_or(vec![], |t| s.kids(t, row));
-        if what == "midi input" && !clear {
-            continue;
-        }
         let ids = kinds.get(&kind).map_or(&[][..], Vec::as_slice);
         for (id, row) in ids.iter().zip(rows) {
             match what {
@@ -245,10 +248,17 @@ pub fn tracks(raw: &[u8]) -> Tracks {
         let of = (0..number(d, at, 4)).map(|i| number(d, at + 4 + 2 * i, 2));
         let of = of.collect::<Vec<_>>();
         assert!(of.is_sorted());
-        for track in of {
-            let own = [&[n as u8][..], &d[a + 4..a + 4 + name]].concat();
-            let own = ("group", own);
+        let own = [&[n as u8][..], &d[a + 4..a + 4 + name]].concat();
+        for &track in &of {
+            let own = ("group", own.clone());
             facts.get_mut(&order[track]).unwrap().push(own);
+        }
+        // The row of the VCA master in charge, which has to be one.
+        let master = number(d, at + 4 + 2 * of.len() + 10, 2);
+        if master != 0xffff {
+            let id = order[master];
+            assert!(kinds[&0x261f].contains(&id), "{master} is no VCA master");
+            facts.get_mut(&id).unwrap().push(("in charge", own));
         }
     }
     let mut parents = BTreeMap::new();
@@ -271,12 +281,36 @@ pub fn tracks(raw: &[u8]) -> Tracks {
         }
         assert_eq!(at, z);
     }
-    let rows = |table, row| s.top(table).map_or(0, |t| s.kids(t, row).len());
+    let lists = [0x2004, 0x2023].into_iter().filter_map(|kind| s.top(kind));
+    let lists = lists.collect::<Vec<_>>();
+    // Each identifier is the last thing in a block of its own.
+    let path = [0x2005, 0x2006, 0x2086, 0x208c, 0x2097];
+    let named = lists.iter().flat_map(|l| along(d, *l, &path));
+    let named = named.map(|(_, z)| &d[z - 16..z]).collect::<Vec<_>>();
+    let strips = blocks(d, s.top(0x2624).unwrap());
+    let ported = order.iter().zip(strips).filter(|(_, (_, (a, z)))| {
+        let bytes = &d[*a..*z];
+        named.iter().any(|n| bytes.windows(16).any(|w| w == *n))
+    });
+    let ported = ported.map(|s| *s.0).collect();
+    // The first number behind the first block in it.
+    let mut held = BTreeSet::new();
+    for (_, span) in blocks(d, s.top(0x2624).unwrap()) {
+        for (_, holder) in blocks(d, span) {
+            for own in along(d, holder, &[0x200a, 0x2015, 0x2580]) {
+                held.insert(number(d, blocks(d, own)[0].1.1, 2));
+            }
+        }
+    }
+    held.retain(|n| *n < order.len());
+    let ports = lists.iter().map(|&(a, z)| d[a..z].to_vec()).collect();
     Tracks {
         order,
         parents,
         instruments: kinds.remove(&0x2621).unwrap_or_default(),
-        inputs: (rows(0x2004, 0x2005), rows(0x1058, 0x1057)),
+        ports,
+        ported,
+        held,
         numbers,
         layouts,
         spots,
@@ -335,6 +369,9 @@ pub fn shortened(old: &[u8], new: &[u8]) -> Vec<String> {
     lists.iter_mut().for_each(|l| l.0.retain(there));
     assert!(lists == playlists(new), "other playlists");
     assert!(a.facts == b.facts, "a track lost something");
+    assert!(a.ports == b.ports, "a MIDI input or output changed");
+    stay_in_rows(&a, &b);
+    assert!(!gone.iter().any(|id| a.ported.contains(id)));
     assert_eq!(a.parents, b.parents);
     // They close ranks in window layouts.
     let mut layouts = windows(&a);
@@ -362,6 +399,8 @@ pub fn reordered(old: &[u8], new: &[u8]) -> usize {
     super::index::follow(&Source::new(new).d).unwrap();
     let (a, b) = (tracks(old), tracks(new));
     assert!(a.facts == b.facts, "a track has something of another one");
+    assert!(a.ports == b.ports, "a MIDI input or output changed");
+    stay_in_rows(&a, &b);
     assert_eq!(windows(&a), windows(&b));
     assert_eq!(a.parents, b.parents);
     // Those in sight count up, and the others stay out of sight.
