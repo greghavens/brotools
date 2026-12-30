@@ -6,8 +6,7 @@ use super::{
     mixer::Lane,
     tree::Node,
 };
-use brotools_engine::{GainPoint, MutePoint, PanPoint, Result, Session, Track};
-use std::collections::{BTreeMap, BTreeSet};
+use brotools_engine::{GainPoint, MutePoint, PanPoint, Result, Track};
 
 const LOWEST: i32 = -1440;
 const HIGHEST: i32 = 120;
@@ -261,97 +260,6 @@ pub(super) fn switches(track: &Track) -> (bool, Vec<MutePoint>) {
         [] => (track.mute, points),
         [one] => (one.mute, vec![]),
         [first, ..] => (first.mute, points),
-    }
-}
-/// How the importer showed a volume with a mute that moves before it kept them apart:
-/// as one curve on top of a gain of one.
-fn folded(gain: f32, points: &[GainPoint], mutes: &[MutePoint]) -> Vec<GainPoint> {
-    let point = |frame, gain, step| GainPoint { frame, gain, step };
-    let value = |at: u64| {
-        let after = points.partition_point(|p| p.frame <= at);
-        match (after.checked_sub(1).map(|n| points[n]), points.get(after)) {
-            (Some(a), Some(b)) => {
-                let part = (at - a.frame) as f32 / (b.frame - a.frame) as f32;
-                a.gain + (b.gain - a.gain) * part
-            }
-            (Some(a), None) => a.gain,
-            (None, Some(b)) => b.gain,
-            (None, None) => gain,
-        }
-    };
-    let mut out = Vec::new();
-    for (n, p) in mutes.iter().enumerate() {
-        let from = if n == 0 { 0 } else { p.frame };
-        let until = mutes.get(n + 1).map_or(u64::MAX, |p| p.frame);
-        if p.mute {
-            out.push(point(from, 0., true));
-            continue;
-        }
-        out.push(point(from, value(from), false));
-        let inside = points
-            .iter()
-            .skip(points.partition_point(|p| p.frame <= from));
-        out.extend(inside.take_while(|p| p.frame < until).copied());
-        if until != u64::MAX && out.last().is_some_and(|p| p.frame < until - 1) {
-            out.push(point(until - 1, value(until - 1), false));
-        }
-    }
-    out
-}
-type Level<'a> = (f32, &'a [GainPoint], bool, &'a [MutePoint]);
-/// The fader of `now` without that, if it still has all of the curve that a control
-/// of the document was shown with.
-fn unfolded((gain, points, mute, mutes): Level, now: Level) -> Option<f32> {
-    let still = [MutePoint { frame: 0, mute }];
-    let mutes = if mutes.is_empty() { &still } else { mutes };
-    if now.1.is_empty() || !now.3.is_empty() {
-        return None;
-    }
-    let old = folded(gain, points, mutes);
-    let same = |(a, b): (&GainPoint, &GainPoint)| {
-        (a.frame, a.step) == (b.frame, b.step) && (a.gain - b.gain).abs() <= 1e-6
-    };
-    (old.len() == now.1.len() && old.iter().zip(now.1).all(same)).then_some(now.0 * gain)
-}
-/// Whether a volume still has a mute of the document in it, in a session of an earlier
-/// version whose curve was changed since. Which part was which cannot be told.
-pub(super) fn is_mixed(before: &Track, now: &Track) -> bool {
-    let starts = before.mute_points.iter().filter(|p| p.mute);
-    let starts = starts.map(|p| p.frame).chain([0]).collect::<BTreeSet<_>>();
-    let shut = |p: &GainPoint| p.step && p.gain == 0. && starts.contains(&p.frame);
-    !before.mute_points.is_empty() && now.mute_points.is_empty() && now.gain_points.iter().any(shut)
-}
-/// Takes the mutes of a session of an earlier version, such as an autosave, out of
-/// its volumes again.
-pub(super) fn part_mutes(now: &mut Session, before: &Session) {
-    let known = before.tracks.iter().filter_map(|t| Some((t.origin?, t)));
-    let known = known.collect::<BTreeMap<_, _>>();
-    for t in &mut now.tracks {
-        let Some(old) = t.origin.and_then(|o| known.get(&o)) else {
-            continue;
-        };
-        let was = (old.gain, &*old.gain_points, old.mute, &*old.mute_points);
-        if let Some(gain) = unfolded(was, (t.gain, &t.gain_points, t.mute, &t.mute_points)) {
-            (t.gain, t.gain_points) = (gain, old.gain_points.clone());
-            // The button was open while a mute moved, so the user has muted it all.
-            if !t.mute {
-                (t.mute, t.mute_points) = (old.mute, old.mute_points.clone());
-            }
-        }
-        let mut seen = BTreeMap::<String, usize>::new();
-        for s in &mut t.routing.sends {
-            let nth = seen.entry(s.bus.clone()).or_default();
-            let mut same = old.routing.sends.iter().filter(|o| o.bus == s.bus);
-            let old = same.nth(std::mem::replace(nth, *nth + 1));
-            let Some(old) = old else { continue };
-            let was = (old.gain, &*old.gain_points, old.mute, &*old.mute_points);
-            if let Some(gain) = unfolded(was, (s.gain, &s.gain_points, s.mute, &s.mute_points)) {
-                (s.gain, s.gain_points) = (gain, old.gain_points.clone());
-                if !s.mute {
-                    (s.mute, s.mute_points) = (old.mute, old.mute_points.clone());
-                }
-            }
-        }
     }
 }
 /// The lane of the mute, for these `switches`.
