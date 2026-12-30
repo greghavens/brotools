@@ -47,6 +47,8 @@ impl Tap {
 }
 /// Outside the finite coefficient domain. A zero fader still feeds pre sends.
 const MUTED: u64 = u64::MAX;
+/// The fader of a track that is muted. Its sends ahead of the fader go on.
+const QUIET: f32 = -1.;
 fn pack(pair: Frame) -> u64 {
     (u64::from(pair[0].to_bits()) << 32) | u64::from(pair[1].to_bits())
 }
@@ -97,7 +99,7 @@ impl Mixer {
         strip.is_some_and(|s| {
             let sends = &t.routing.sends;
             s.placed == t.pan.is_some()
-                && (t.mute || !s.asleep)
+                && (t.routing.shut || !s.asleep)
                 && (s.taps.is_empty() || s.taps.len() == sends.len())
                 && s.taps.iter().zip(sends).all(|(tap, send)| tap.fits(send))
         })
@@ -142,9 +144,11 @@ impl Mixer {
         for (place, pair) in strip.places.iter().zip(spread) {
             place.store(pack(pair), Relaxed);
         }
-        let silent = t.mute || !t.gain.is_finite() || !(-1.0..=1.0).contains(&t.balance);
-        let level = if silent {
+        let fine = t.gain.is_finite() && t.gain >= 0. && (-1.0..=1.0).contains(&t.balance);
+        let level = if t.routing.shut || strip.asleep || !fine {
             MUTED
+        } else if t.mute {
+            pack([QUIET, 0.])
         } else {
             pack([t.gain, t.balance])
         };
@@ -154,11 +158,23 @@ impl Mixer {
         }
         true
     }
-    /// Silences a strip until it is set again. Its pan and sends stay as they
+    /// Lets nothing out of a strip until it is set again. Its pan and sends stay as they
     /// were prepared.
     pub fn mute(&self, i: usize) {
         if let Some(strip) = self.0.get(i) {
             strip.level.store(MUTED, Relaxed);
+        }
+    }
+    /// Silences a strip that does not fit this track any more as far as the track is
+    /// silent. With no more than a mute, its sends ahead of the fader go on.
+    pub fn hush(&self, i: usize, t: &Track) {
+        let strip = self.0.get(i).filter(|s| t.mute && !s.asleep);
+        if let Some(strip) = strip {
+            let level = match t.routing.shut {
+                true => MUTED,
+                false => pack([QUIET, 0.]),
+            };
+            strip.level.store(level, Relaxed);
         }
     }
     /// Set this with a strip to learn from `taken` when that is heard.
@@ -205,11 +221,14 @@ impl Mixer {
         let [left, right] = strip.places.each_ref().map(|p| unpack(p.load(Relaxed)));
         let level = strip.level.load(Relaxed);
         if level == MUTED {
-            return [[0.; 2], [0.; 2], left, right];
+            return [[0.; 2], [0.; 2], left, right, [0.; 2]];
         }
         let [gain, balance] = unpack(level);
+        if gain == QUIET {
+            return [[0.; 2], [1., 0.], left, right, [0.; 2]];
+        }
         let pair = [gain * (1. - balance.max(0.)), gain * (1. + balance.min(0.))];
-        [pair, [1., gain], left, right]
+        [pair, [1., gain], left, right, [1.; 2]]
     }
 }
 

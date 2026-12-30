@@ -1317,11 +1317,7 @@ impl Studio {
     }
     /// Each strip as the stream should play it.
     fn strips(&self, doc: &Session) -> Result<Vec<Track>> {
-        let mut levels = groups::levels(&self.riding.staged(doc), &self.solo)?;
-        for (i, level) in levels.iter_mut().enumerate() {
-            level.mute |= self.silent(i, &doc.tracks[i]);
-        }
-        Ok(levels)
+        self.levels(&self.riding.staged(doc))
     }
     /// What was written so far is one step.
     pub(super) fn end_step(&mut self) {

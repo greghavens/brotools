@@ -738,6 +738,18 @@ impl Studio {
             return;
         }
         let old = self.mix_before.as_ref();
+        // Which takes are chosen goes back with their mutes.
+        let groups = held.iter().filter_map(|&i| Some(doc.tracks[i].take?.group));
+        let groups = groups.collect::<std::collections::BTreeSet<_>>();
+        for (track, old) in doc
+            .tracks
+            .iter_mut()
+            .zip(old.iter().flat_map(|d| &d.tracks))
+        {
+            if track.take.is_some_and(|t| groups.contains(&t.group)) {
+                (track.mute, track.props.chosen) = (old.mute, old.props.chosen);
+            }
+        }
         for &i in &held {
             let track = &mut doc.tracks[i];
             match old.and_then(|d| d.tracks.get(i)) {
@@ -749,14 +761,6 @@ impl Studio {
                     }
                 }
                 None => track.mute = true,
-            }
-        }
-        if !misfits(doc).is_empty()
-            && let Some(old) = old
-        {
-            // The mute of a folder or VCA master is what woke them.
-            for (track, old) in doc.tracks.iter_mut().zip(&old.tracks) {
-                track.mute = old.mute;
             }
         }
         let names = held.iter().map(|&i| doc.tracks[i].name.as_str());
@@ -1823,10 +1827,21 @@ impl Studio {
             self.io.output_pick,
         )
     }
-    /// Whether a recording is kept from sounding by other than its own mute.
-    fn silent(&self, i: usize, t: &brotools_engine::Track) -> bool {
+    /// Whether the input of a track is heard in place of its recording.
+    fn replaced(&self, i: usize) -> bool {
         let live = self.tape.live.as_ref();
-        self.solo.hides(i, t) || self.arm.only().contains(&i) || live.is_some_and(|l| l.punched(i))
+        self.arm.only().contains(&i) || live.is_some_and(|l| l.punched(i))
+    }
+    /// The strips of a session as they are heard: under masters, folders, solos and
+    /// the input buttons.
+    fn levels(&self, doc: &Session) -> Result<Vec<brotools_engine::Track>> {
+        let mut levels = groups::levels(doc, &self.solo)?;
+        for (i, level) in levels.iter_mut().enumerate() {
+            if self.replaced(i) {
+                level.shut_off();
+            }
+        }
+        Ok(levels)
     }
     /// The session as the solo and input buttons leave it.
     fn player(&mut self, doc: &Session) -> Result<Player> {
@@ -1836,10 +1851,8 @@ impl Studio {
         self.riding.fresh(&*doc.heard()?, player.delays());
         self.meters.clear();
         let m = player.mixer();
-        for (i, t) in doc.tracks.iter().enumerate() {
-            if self.silent(i, t) {
-                m.mute(i);
-            }
+        for (i, level) in self.levels(doc)?.iter().enumerate() {
+            m.set(i, level);
         }
         Ok(player)
     }

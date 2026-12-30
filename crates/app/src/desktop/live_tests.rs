@@ -1192,7 +1192,38 @@ fn a_sleeping_take_lane_cannot_wake_during_a_take() -> Result<()> {
     Ok(())
 }
 #[test]
-fn a_folder_cannot_wake_a_take_lane_during_a_take() -> Result<()> {
+fn a_refused_take_lane_leaves_the_chosen_one_during_a_take() -> Result<()> {
+    let mut desk = Desk::new()?;
+    let doc = desk.studio.doc.as_mut().unwrap();
+    let take = |lane| {
+        let (group, side) = (1, 0);
+        Some(brotools_engine::Take { group, lane, side })
+    };
+    doc.tracks[0].take = take(0);
+    let mut lane = doc.tracks[0].clone();
+    (lane.name, lane.take) = ("Old take".into(), take(1));
+    doc.tracks.push(lane);
+    doc.tracks[0].inserts = vec![brotools_engine::plugins::Insert::new("eq7")];
+    doc.select_take(4)?;
+    doc.set_mute(4, true)?;
+    let before = doc.clone();
+    assert!(!before.chosen()[0] && before.chosen()[4]);
+    desk.arm(&[2]);
+    desk.record()?;
+    desk.step(10);
+    let mut next = before.tracks[0].clone();
+    next.mute = false;
+    desk.studio.answer(0, tracks::Ask::Mix(Box::new(next)));
+    assert!(desk.studio.status.contains("after the recording"));
+    let now = desk.studio.doc.as_ref().unwrap();
+    assert_eq!(now.chosen(), before.chosen());
+    assert!(now.tracks[0].mute && now.tracks[4].mute);
+    desk.studio.run(Action::Stop)?;
+    desk.land();
+    Ok(())
+}
+#[test]
+fn a_folder_opens_its_chosen_take_lane_during_a_take() -> Result<()> {
     let mut desk = Desk::new()?;
     let doc = desk.studio.doc.as_mut().unwrap();
     let take = |lane| {
@@ -1216,10 +1247,13 @@ fn a_folder_cannot_wake_a_take_lane_during_a_take() -> Result<()> {
     next.mute = false;
     desk.studio.answer(folder, tracks::Ask::Mix(Box::new(next)));
     let doc = desk.studio.doc.as_ref().unwrap();
-    // The folder stays as it was, and the lane is not muted in its place.
-    assert!(doc.tracks[folder].mute && !doc.tracks[4].mute);
-    let told = "Error · Old take can only be heard after the recording";
-    assert_eq!(desk.studio.status, told);
+    // The lane was only muted, so it is ready to be heard.
+    assert!(!doc.tracks[folder].mute && !doc.tracks[4].mute);
+    assert!(
+        !desk.studio.status.starts_with("Error"),
+        "{}",
+        desk.studio.status
+    );
     desk.studio.run(Action::Stop)?;
     desk.land();
     Ok(())
@@ -1271,14 +1305,14 @@ fn punches_are_cut_from_one_background_recording() -> Result<()> {
     quick(&mut desk)?;
     desk.step(20);
     let live = desk.studio.tape.live.as_ref().unwrap();
-    assert!(!live.records_now() && !desk.studio.silent(1, &Track::auxiliary("".into())));
+    assert!(!live.records_now() && !desk.studio.replaced(1));
     assert!(!desk.studio.ears.hears(1));
     let first = punch(&mut desk, 20)?;
     desk.step(20);
     desk.studio.press_record()?;
     desk.step(1);
     // While punched, the input is heard and the recording is not.
-    assert!(desk.studio.ears.hears(1) && desk.studio.silent(1, &Track::auxiliary("".into())));
+    assert!(desk.studio.ears.hears(1) && desk.studio.replaced(1));
     desk.step(15);
     desk.studio.press_record()?;
     desk.step(1);
@@ -1488,8 +1522,8 @@ fn each_track_is_punched_by_its_own_button() -> Result<()> {
     desk.step(20);
     // It is recorded, and the others play on.
     assert_eq!(heard(&desk), [true, false, false]);
-    assert!(desk.studio.silent(1, &Track::auxiliary("".into())));
-    assert!(!desk.studio.silent(2, &Track::auxiliary("".into())));
+    assert!(desk.studio.replaced(1));
+    assert!(!desk.studio.replaced(2));
     desk.arm(&[2]);
     let second = at(&desk);
     desk.step(20);
@@ -1746,7 +1780,7 @@ fn a_punch_trades_the_recording_for_the_input_before_the_next_frame() -> Result<
             desk.arm(&[1]);
             for &i in &own {
                 assert_eq!(desk.studio.ears.open(i), on);
-                assert_eq!(desk.studio.silent(i, &Track::auxiliary("".into())), on);
+                assert_eq!(desk.studio.replaced(i), on);
             }
             desk.step(5);
         }
@@ -5290,5 +5324,40 @@ fn home_ends_a_take_and_a_wait() -> Result<()> {
     desk.studio.run(Action::Home)?;
     desk.land();
     assert_eq!(desk.studio.cursor, 0);
+    Ok(())
+}
+#[test]
+fn a_chosen_take_lane_can_be_muted_during_a_take() -> Result<()> {
+    let mut desk = Desk::new()?;
+    let doc = desk.studio.doc.as_mut().unwrap();
+    let take = |lane| {
+        let (group, side) = (1, 0);
+        Some(brotools_engine::Take { group, lane, side })
+    };
+    doc.tracks[0].take = take(0);
+    doc.tracks[0].inserts = vec![brotools_engine::plugins::Insert::new("eq7")];
+    let mut lane = doc.tracks[0].clone();
+    (lane.name, lane.take) = ("Chosen".into(), take(1));
+    // Its main lane is not prepared then, and need not be to stay silent.
+    doc.tracks[0].mute = true;
+    doc.tracks.push(lane);
+    desk.arm(&[2]);
+    desk.record()?;
+    desk.step(10);
+    for mute in [true, false] {
+        let mut next = desk.studio.doc.as_ref().unwrap().tracks[4].clone();
+        next.mute = mute;
+        desk.studio.answer(4, tracks::Ask::Mix(Box::new(next)));
+        let doc = desk.studio.doc.as_ref().unwrap();
+        assert_eq!((doc.tracks[4].mute, doc.tracks[0].mute), (mute, true));
+        assert!(
+            !desk.studio.status.starts_with("Error"),
+            "{}",
+            desk.studio.status
+        );
+        assert!(desk.studio.tape.live.is_some() && desk.studio.playback.is_some());
+    }
+    desk.studio.run(Action::Stop)?;
+    desk.land();
     Ok(())
 }
