@@ -305,13 +305,29 @@ impl Session {
     fn alone(&self, job: &Job) -> Result<Self> {
         let mut doc = self.heard()?.into_owned();
         let own = &self.tracks[job.track];
-        let track = &mut doc.tracks[job.track];
-        track.mute = own.mute;
+        // The strip as it is rendered, with its fader and its mute or without.
+        let mut line = own.clone();
+        line.rest();
+        line.routing.sends.clear();
+        line.mute = line.stays_mute();
+        let mut made = automation::Products::default();
         if job.masters {
-            track.mute |= self.is_led_mute(job.track);
-        } else {
-            (track.gain, track.gain_points) = (own.gain, own.gain_points.clone());
+            self.apply(&mut line, &self.masters(job.track), &mut made)?;
+            line.take_mutes(self.led_mutes(job.track))?;
+            if self.is_led_mute(job.track) {
+                line.silence();
+            }
         }
+        if !job.volume {
+            (line.gain, line.gain_points) = (1., Default::default());
+        }
+        if !job.mute {
+            (line.mute, line.mute_points) = (false, Default::default());
+        }
+        line.fold_mutes(self.sample_rate, &mut made)?;
+        let track = &mut doc.tracks[job.track];
+        track.mute = line.mute;
+        (track.gain, track.gain_points) = (line.gain, line.gain_points);
         // Folders, groups and masters have done their part.
         *doc.grouping = Grouping::default();
         for (i, t) in doc.tracks.iter_mut().enumerate() {
@@ -358,10 +374,6 @@ impl Session {
                 t.inserts.truncate(job.inserts);
                 t.routing.output = None;
                 t.routing.sends.clear();
-                t.mute &= job.mute;
-                if !job.volume {
-                    (t.gain, t.gain_points) = (1., Default::default());
-                }
                 if !job.pan {
                     (t.balance, t.pan, t.pan_points) = (0., None, Default::default());
                 }
@@ -414,7 +426,7 @@ impl Session {
         let ahead = |t: &Track| t.routing.sends.iter().any(|s| s.pre_fader);
         let heard = sources.filter(|&i| {
             let track = &self.tracks[i];
-            i == job.track || !track.mute || !shut[i] && ahead(track)
+            i == job.track || !shut[i] && (!track.stays_mute() || ahead(track))
         });
         let spans = heard.flat_map(|i| self.clip_spans(i, &score, job.whole));
         let spans = spans.collect();
