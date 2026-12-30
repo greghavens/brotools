@@ -163,6 +163,9 @@ pub struct Shared {
     /// It does so now.
     #[cfg(test)]
     waits: AtomicBool,
+    /// The callback waits before its block can be seen.
+    #[cfg(test)]
+    midway: AtomicBool,
     /// The lead and drift that set the end. Estimates go on moving, but the
     /// take is placed by these, as it holds no more. The callback never looks.
     ended: Mutex<Option<Fit>>,
@@ -178,6 +181,12 @@ pub struct Shared {
 impl Shared {
     /// Ends the take. Callbacks may call it.
     fn fail(&self, cause: Cause) {
+        self.note(cause);
+        self.failed.store(true, SeqCst);
+    }
+    /// Keeps the first reason to end the take, which goes on until `failed`.
+    /// Returns what is kept if it is this one.
+    fn note(&self, cause: Cause) -> Option<u32> {
         let lost = |line: &Arc<Line>| line.failed.load(Acquire);
         let gone =
             self.output.get().is_some_and(lost) || self.clock.as_ref().is_some_and(|c| c.lost());
@@ -186,8 +195,17 @@ impl Shared {
         let beside = [(gone, GONE), (dry, DRY), (!left, EARLY)];
         let beside = beside.iter().filter(|b| b.0).fold(0, |all, b| all | b.1);
         let cause = cause as u32 | beside;
-        let _ = self.cause.compare_exchange(0, cause, Relaxed, Relaxed);
-        self.failed.store(true, Release);
+        let kept = self.cause.compare_exchange(0, cause, Relaxed, Relaxed);
+        kept.is_ok().then_some(cause)
+    }
+    /// The same, or something else ended the take before `noted` would have.
+    fn renote(&self, noted: Option<u32>, cause: Cause) {
+        let Some(old) = noted else {
+            self.note(cause);
+            return;
+        };
+        let new = cause as u32 | old & BESIDE;
+        let _ = self.cause.compare_exchange(old, new, Relaxed, Relaxed);
     }
     /// Why the take ended early. Never for a callback.
     fn why(&self) -> &'static str {
@@ -262,6 +280,8 @@ impl Shared {
             held: AtomicBool::new(false),
             #[cfg(test)]
             waits: AtomicBool::new(false),
+            #[cfg(test)]
+            midway: AtomicBool::new(false),
         }
     }
     /// Captured frames that end the take.
@@ -479,7 +499,8 @@ impl Capture {
         f32: FromSample<T>,
     {
         let shared = &*self.shared;
-        if shared.failed.load(Relaxed) {
+        // Whoever sees this and then no `busy` has seen the last block.
+        if shared.failed.load(SeqCst) {
             return;
         }
         let frames = data.chunks_exact(self.channels);
@@ -491,10 +512,13 @@ impl Capture {
             .min(usize::try_from(room).unwrap_or(usize::MAX));
         // Filling the file is no planned end.
         let full = frames.len() as u64 >= room && shared.open.load(Acquire);
-        let mut fault = full.then_some(Cause::Full);
+        let mut ends = full;
+        // Reasons are noted at once, so that nothing later takes their place.
+        // The take only ends when all that is still added can be seen.
+        let noted = full.then(|| shared.note(Cause::Full)).flatten();
         if count == 0 {
-            if let Some(cause) = fault {
-                shared.fail(cause);
+            if ends {
+                shared.failed.store(true, SeqCst);
             }
             return;
         }
@@ -506,7 +530,8 @@ impl Capture {
             .fetch_max((used + count * width) as u64, Relaxed);
         // All tracks lose the same block, so they stay aligned.
         if count * width > free {
-            shared.fail(Cause::Disk);
+            shared.renote(noted, Cause::Disk);
+            shared.failed.store(true, SeqCst);
             return;
         }
         self.peaks.fill(0.);
@@ -518,15 +543,11 @@ impl Capture {
                 *peak = peak.max(x);
             }
             if bad {
-                fault = Some(Cause::Sample);
+                shared.renote(noted, Cause::Sample);
+                ends = true;
                 count = n;
                 break;
             }
-        }
-        // Told before anyone can act on what it still adds. `busy` has the
-        // writer wait for that.
-        if let Some(cause) = fault {
-            shared.fail(cause);
         }
         let lanes = &self.lanes;
         let samples = frames
@@ -539,7 +560,14 @@ impl Capture {
             // Nonnegative floats order like their bits.
             shared.peaks[*meter].fetch_max(peak.to_bits(), Relaxed);
         }
+        #[cfg(test)]
+        while shared.midway.load(Acquire) {
+            thread::sleep(Duration::from_millis(1));
+        }
         shared.frames.fetch_add(count as u64, Release);
+        if ends {
+            shared.failed.store(true, SeqCst);
+        }
     }
 }
 
@@ -1269,7 +1297,7 @@ impl Multitrack {
         if !self.shared.failed.load(Acquire) && self.shared.cut() {
             self.shared.fail(Cause::Output);
         }
-        self.shared.failed.load(Acquire)
+        self.shared.failed.load(SeqCst)
     }
     pub fn notices(&self) -> String {
         let mut parts = vec![self.shared.notices.summary()];
@@ -1286,6 +1314,10 @@ impl Multitrack {
     pub fn broken(&self) -> bool {
         let clock = self.shared.clock.as_ref();
         self.failed() && (self.shared.broke() || clock.is_none_or(|c| c.left() || c.lost()))
+    }
+    /// A block is being added. After a failure none follows it.
+    pub fn adding(&self) -> bool {
+        self.shared.busy.load(SeqCst)
     }
     /// The take is stopped on purpose. Tell it before the transport.
     pub fn leave(&self) {
