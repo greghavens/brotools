@@ -246,7 +246,7 @@ impl Editor {
                     }
                 }
                 if let Some(index) = drop_send {
-                    t.routing.sends.remove(index);
+                    t.remove_send(index);
                 }
                 ui.separator();
             });
