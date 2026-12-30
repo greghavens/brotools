@@ -60,14 +60,14 @@ impl Triggers {
     pub fn remove(&mut self, at: u64) {
         self.all.retain(|t| t.at != at);
     }
-    /// Where it was put it stays, also away from the beats that show.
-    pub fn shift(&mut self, from: u64, to: u64) {
-        let Some(own) = self.get(from).copied() else {
-            return;
-        };
-        self.all.retain(|t| t.at != from && t.at != to);
-        let n = self.all.partition_point(|t| t.at < to);
-        self.all.insert(
+    /// Where it was put it stays, also away from the beats that show. One with a
+    /// bar and beat of its own can only go where that still comes in order.
+    pub fn shift(&mut self, from: u64, to: u64, passage: &Passage) -> Result<()> {
+        let mut new = self.clone();
+        let own = *new.get(from).ok_or("this beat is no longer there")?;
+        new.all.retain(|t| t.at != from && t.at != to);
+        let n = new.all.partition_point(|t| t.at < to);
+        new.all.insert(
             n,
             Trigger {
                 at: to,
@@ -75,6 +75,10 @@ impl Triggers {
                 ..own
             },
         );
+        let fits = new.pinned(passage);
+        fits.map_err(|_| "the bar and beat of this line do not fit there")?;
+        *self = new;
+        Ok(())
     }
     /// Keep it when the sensitivity goes down.
     pub fn keep(&mut self, at: u64) {
@@ -99,6 +103,8 @@ impl Triggers {
     /// at zero, and at 100 all of them.
     pub fn lines(&self, passage: &Passage, sensitivity: u8, down_to: Pulse) -> Result<Vec<Line>> {
         let passage = self.pinned(passage)?;
+        let set = self.all.iter().filter_map(|t| Some((t.at, t.set?)));
+        let set = set.collect::<Vec<_>>();
         if sensitivity == 0 {
             return Ok(vec![]);
         }
@@ -133,7 +139,7 @@ impl Triggers {
         let line = |(t, tick, pulse, _): (&Trigger, f64, Pulse, f64)| Line {
             at: t.at,
             pulse,
-            place: passage.place(t.set.unwrap_or(tick)),
+            place: passage.place(t.set.unwrap_or_else(|| passage.beside(t.at, tick, &set))),
         };
         Ok(out.into_iter().map(line).collect())
     }
@@ -205,7 +211,7 @@ mod tests {
         let same = two.clone();
         two.keep(7);
         two.remove(7);
-        two.shift(7, 9);
+        assert!(two.shift(7, 9, &passage()).is_err());
         assert!(two == same);
     }
     #[test]
@@ -214,16 +220,17 @@ mod tests {
         // A weak one next to it that does not show gives way.
         all.insert(49_000, 960);
         assert_eq!(at(&all, 100, Pulse::SubBeat), [1_000, 25_000, 49_000]);
-        all.shift(25_000, 60_000);
+        let mut shift = |all: &mut Triggers, from, to| all.shift(from, to, &passage()).unwrap();
+        shift(&mut all, 25_000, 60_000);
         assert_eq!(at(&all, 100, Pulse::SubBeat), [1_000, 49_000, 60_000]);
-        all.shift(60_000, 49_000);
+        shift(&mut all, 60_000, 49_000);
         assert_eq!(at(&all, 100, Pulse::SubBeat), [1_000, 49_000]);
         // What was moved shows wherever it is, like one that was inserted.
-        all.shift(49_000, 56_000);
+        shift(&mut all, 49_000, 56_000);
         for down_to in [Pulse::Bar, Pulse::Beat, Pulse::SubBeat] {
             assert_eq!(at(&all, 1, down_to), [1_000, 56_000]);
         }
-        all.shift(56_000, 49_000);
+        shift(&mut all, 56_000, 49_000);
         all.remove(1_000);
         all.remove(49_000);
         assert!(all.is_empty());
@@ -246,7 +253,7 @@ mod tests {
         // From there to the end is a bar still, and so is what lies before.
         assert_eq!(places(&all), [(1, 1), (1, 3), (2, 1), (2, 3)][..]);
         // It takes its place along, and has it typed exactly.
-        all.shift(84_000, 85_500);
+        all.shift(84_000, 85_500, &quarters).unwrap();
         let exact = Place {
             tick: 7,
             ..place(2, 1)
@@ -271,5 +278,54 @@ mod tests {
         // The first beat can be another than the selection says.
         all.set(1_000, place(1, 2), &quarters).unwrap();
         assert_eq!(places(&all)[0], (1, 2));
+    }
+    #[test]
+    fn a_beat_with_a_bar_of_its_own_only_goes_where_that_fits() {
+        // Right at the start, where it says the same as the selection.
+        let mut all = found(&[(1_000, 1.), (49_000, 1.)]);
+        all.set(1_000, place(1, 1), &passage()).unwrap();
+        let was = all.clone();
+        assert!(all.shift(1_000, 1_900, &passage()).is_err());
+        assert!(all == was && at(&all, 100, Pulse::SubBeat).len() == 2);
+        // As any other it can.
+        all.set(
+            1_000,
+            Place {
+                tick: 30,
+                ..place(1, 1)
+            },
+            &passage(),
+        )
+        .unwrap();
+        all.shift(1_000, 1_900, &passage()).unwrap();
+        assert_eq!(at(&all, 100, Pulse::SubBeat), [1_900, 49_000]);
+    }
+    #[test]
+    fn places_come_in_the_order_of_the_beats() {
+        // Around one that stands ten ticks behind its beat, and at an end in the
+        // middle of a beat.
+        let ends = [
+            place(1, 1),
+            Place {
+                tick: 700,
+                ..place(2, 4)
+            },
+        ];
+        let meter = Meter { beats: 4, unit: 4 };
+        let quarters = Passage::new(1_000..185_500, ends, meter, 4, false).unwrap();
+        let mut all = found(&[(24_800, 1.), (25_300, 1.), (25_500, 1.), (185_000, 1.)]);
+        let to = Place {
+            tick: 10,
+            ..place(1, 2)
+        };
+        all.set(25_300, to, &quarters).unwrap();
+        let lines = all.lines(&quarters, 100, Pulse::SubBeat).unwrap();
+        let all = lines
+            .iter()
+            .map(|l| (l.place.bar, l.place.beat, l.place.tick));
+        let all = all.collect::<Vec<_>>();
+        assert!(all.len() == 4 && all.is_sorted_by(|a, b| a < b), "{all:?}");
+        assert!(all[3] < (2, 4, 700), "{all:?}");
+        assert_eq!(all[1], (1, 2, 10));
     }
 }
