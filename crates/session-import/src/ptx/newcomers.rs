@@ -1,0 +1,430 @@
+//! Tracks that the opened file does not have. A save first gives them empty places
+//! behind all others, and then writes them like tracks that were always there.
+//!
+//! Every save starts from the file as it was opened, so it makes the places again.
+//! A number tells which track is which until the file is opened again.
+use super::{
+    Assembled, Before, Document, Earlier, Place, add, assemble,
+    clips::uncolored,
+    links::STRAY,
+    mixer::{Kind, Strip},
+    numbers,
+    original::Rewritten,
+    save::{self, Origin, origin},
+    settle_paths, write_edits,
+};
+use brotools_engine::{Result, Session, Track, sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+
+/// Numbers of such tracks lie beyond all places in a file, and clear of the mark for
+/// tracks that a file does not have.
+const NEW: u64 = 1 << 62;
+/// The track, and the sides of a stereo one.
+const PARTS: u64 = 4;
+/// Each one takes a copy of a track and several readings of the whole file.
+const MOST: usize = 64;
+/// Tracks with the right width that are tried in turn.
+const MODELS: usize = 3;
+/// Attempts with fewer and fewer of the tracks. Then only those stay that an earlier
+/// save wrote.
+const ROUNDS: usize = 4;
+
+fn number(of: u64, part: u64) -> u64 {
+    NEW | (of * PARTS + part)
+}
+/// Which new track this is, if a save gave it a number.
+fn known(origin: Option<u64>) -> Option<(u64, u64)> {
+    let origin = origin.filter(|o| o & (NEW | STRAY) == NEW)? & !NEW;
+    Some((origin / PARTS, origin % PARTS))
+}
+/// The identifier of the track in the file. The opened file and the number make it,
+/// so it stays the same when other new tracks go.
+fn seed(raw: &str, of: u64) -> String {
+    sha256(format!("{raw} track {of}").as_bytes())
+}
+/// The first number that is free. `next` is what is known from earlier saves.
+fn free(next: u64, sessions: &[&Session]) -> u64 {
+    let tracks = sessions.iter().flat_map(|s| &s.tracks);
+    let used = tracks.filter_map(|t| known(t.origin)).map(|k| k.0 + 1);
+    used.max().unwrap_or(0).max(next)
+}
+/// An audio track that has no place in the opened file.
+fn comes(track: &Track) -> bool {
+    let props = &track.props;
+    let sounds = !track.routing.auxiliary && track.midi.is_none();
+    let audio = sounds && props.vca.is_none() && props.folder.is_none();
+    audio && track.origin.is_none_or(|o| o & (NEW | STRAY) != 0)
+}
+
+const WIDTH: &str = "it does not say whether it is mono or stereo";
+const TAKE: &str = "it is linked with other tracks as a side or a playlist";
+const MODEL: &str = "no track in the file with the same width and output can be its model";
+const OTHERS: &str = "the file has alternate playlists";
+const WRONG: &str = "the track numbers in the mixer strips of the file look wrong";
+const CONTENTS: &str = "its name or its clips cannot be written";
+const FULL: &str = "one save cannot add more than 64 tracks";
+const LAYOUT: &str = "the file has an unknown layout";
+
+struct Want {
+    /// Its place in the session.
+    at: usize,
+    of: u64,
+    /// An earlier save put it into the file.
+    saved: bool,
+}
+/// A place that was made for one.
+struct Made {
+    at: usize,
+    of: u64,
+    saved: bool,
+    /// What the track is in the longer file, and its sides if it is stereo.
+    main: u64,
+    sides: Option<[u64; 2]>,
+}
+impl Made {
+    /// Origins in the longer file with the numbers that stand for them.
+    fn pairs(&self) -> Vec<(u64, u64)> {
+        let sides = self.sides.into_iter().flatten().zip(1..);
+        let all = [(self.main, 0)].into_iter().chain(sides);
+        all.map(|(o, part)| (o, number(self.of, part))).collect()
+    }
+}
+
+fn width(track: &Track) -> std::result::Result<usize, &'static str> {
+    if track.take.is_some() {
+        return Err(TAKE);
+    }
+    let both = track.clips.iter().any(|c| c.right.is_some());
+    match track.pan.map(|p| p.right.is_some()) {
+        Some(false) if both => Err(WIDTH),
+        Some(stereo) => Ok(1 + usize::from(stereo)),
+        None if both => Ok(2),
+        None => Err(WIDTH),
+    }
+}
+/// The strips that a new track can start from. They have no part that would have to be
+/// taken out without knowing how.
+fn models(doc: &Document, before: &Assembled, now: &Session, new: &Track) -> Vec<usize> {
+    let Ok(Some(mixer)) = &doc.mixer else {
+        return vec![];
+    };
+    let Ok(width) = width(new) else {
+        return vec![];
+    };
+    // The track it plays into can have another name by now.
+    let leads = |to: &String| {
+        let there = now.tracks.iter().find(|t| t.name == *to);
+        let old = there.and_then(|t| save::find(&before.session.tracks, t.origin?));
+        old.map_or_else(|| to.clone(), |t| t.name.clone())
+    };
+    let output = new.routing.output.as_ref().map(leads);
+    let still = |strip: &Strip| {
+        strip.main.as_ref().is_some_and(|m| {
+            let lanes = [&m.volumes, &m.mutes, &m.lefts, &m.rights];
+            m.own.is_some() && !lanes.iter().any(|l| l.moves())
+        })
+    };
+    let audio = mixer.strips.iter().enumerate();
+    let audio = audio
+        .filter(|(_, s)| s.kind == Kind::Audio)
+        .zip(&doc.tracks);
+    let fits = audio.filter(|((n, strip), row)| {
+        let home = before.homes.iter().find(|h| h.strip == *n);
+        let old = home.and_then(|h| save::find(&before.session.tracks, h.origin));
+        let plain = old.is_some_and(|t| {
+            let sides = t.pan.map(|p| 1 + usize::from(p.right.is_some()));
+            sides == Some(width)
+                && t.routing.output == output
+                && t.routing.sends.is_empty()
+                && *t.props == Default::default()
+        });
+        plain
+            && home.is_some_and(|h| h.pans)
+            && row.channels.len() == width
+            && strip.active
+            && strip.input.is_none()
+            && strip.sends.is_empty()
+            && still(strip)
+    });
+    fits.map(|((n, _), _)| n).take(MODELS).collect()
+}
+
+/// The file with places for these tracks, and why some have none.
+struct Longer {
+    bytes: Vec<u8>,
+    made: Vec<Made>,
+    /// By place in the session.
+    refused: BTreeMap<usize, &'static str>,
+}
+fn longer(
+    raw: &[u8],
+    before: &Assembled,
+    doc: &Document,
+    now: &Session,
+    wants: &[Want],
+) -> Result<Longer> {
+    let mut out = Longer {
+        bytes: raw.to_vec(),
+        made: vec![],
+        refused: BTreeMap::new(),
+    };
+    if wants.is_empty() {
+        return Ok(out);
+    }
+    let strips = match &doc.mixer {
+        Ok(Some(mixer)) => &mixer.strips[..],
+        _ => &[],
+    };
+    let audio = strips.iter().filter(|s| s.kind == Kind::Audio).count();
+    let bar = match numbers::state(raw, doc) {
+        _ if strips.is_empty() => Some(LAYOUT),
+        _ if audio != doc.tracks.len() => Some(OTHERS),
+        numbers::State::Fine => None,
+        _ => Some(WRONG),
+    };
+    let opened = sha256(raw);
+    for want in wants {
+        let track = &now.tracks[want.at];
+        let full = (out.made.len() >= MOST).then_some(FULL);
+        let wide = match (width(track), bar.or(full)) {
+            (_, Some(why)) | (Err(why), None) => {
+                out.refused.insert(want.at, why);
+                continue;
+            }
+            (Ok(wide), None) => wide,
+        };
+        let here = Document::decode(&out.bytes)?;
+        let mut why = MODEL;
+        for model in models(doc, before, now, track) {
+            let own = seed(&opened, want.of);
+            match add::placed(&out.bytes, &here, model, &own, now) {
+                Ok(bytes) => {
+                    let strip = here.mixer.iter().flatten().map(|m| m.strips.len()).sum();
+                    let first = here.tracks.iter().map(|t| t.channels.len()).sum::<usize>();
+                    let sides = [first, first + 1].map(|n| origin(Origin::Audio, n));
+                    let stereo = wide == 2;
+                    out.made.push(Made {
+                        at: want.at,
+                        of: want.of,
+                        saved: want.saved,
+                        main: match stereo {
+                            true => origin(Origin::Strip, strip),
+                            false => sides[0],
+                        },
+                        sides: stereo.then_some(sides),
+                    });
+                    out.bytes = bytes;
+                    why = "";
+                    break;
+                }
+                Err(e) if e.to_string() == add::MARKER => {
+                    why = add::MARKER;
+                    break;
+                }
+                Err(_) => why = LAYOUT,
+            }
+        }
+        if !why.is_empty() {
+            out.refused.insert(want.at, why);
+        }
+    }
+    Ok(out)
+}
+/// The session with these new tracks at their places, and what they have that a first
+/// save leaves out. The others have no place.
+fn at_places(now: &Session, made: &[Made]) -> (Session, Vec<String>) {
+    let mut user = now.clone();
+    let mut left = Vec::new();
+    user.tracks
+        .iter_mut()
+        .filter(|t| comes(t))
+        .for_each(|t| t.origin = None);
+    for one in made {
+        let track = &mut user.tracks[one.at];
+        track.origin = Some(one.main);
+        for (what, has) in [
+            ("volume automation", !track.gain_points.is_empty()),
+            ("pan automation", !track.pan_points.is_empty()),
+            ("plug-ins", !track.inserts.is_empty()),
+            ("sends", !track.routing.sends.is_empty()),
+        ] {
+            if has {
+                left.push(format!("{}: {what}", track.name));
+            }
+        }
+        track.gain_points = Default::default();
+        track.pan_points = Default::default();
+        track.inserts.clear();
+        track.routing.sends.clear();
+    }
+    (user, left)
+}
+/// What an earlier save wrote, with the places that its new tracks have this time.
+/// Those that are gone since are in no list any more.
+fn last_at_places(last: &Session, made: &[Made]) -> Session {
+    let places = made.iter().flat_map(Made::pairs).map(|(o, n)| (n, o));
+    let places = places.collect::<BTreeMap<_, _>>();
+    let groups = made.iter().filter_map(|m| Some((m.of, m.sides?[0])));
+    let groups = groups.collect::<BTreeMap<_, _>>();
+    let mut last = last.clone();
+    last.tracks.retain_mut(|track| {
+        let Some((of, _)) = known(track.origin) else {
+            return true;
+        };
+        // The sides are numbered by the place of the left one.
+        if let (Some(take), Some(left)) = (&mut track.take, groups.get(&of)) {
+            take.group = (left / PARTS) as u32 + 1;
+        }
+        track.origin = track.origin.and_then(|o| places.get(&o).copied());
+        track.origin.is_some()
+    });
+    last
+}
+
+/// The document `raw` with the edits in `now`, and any it could not take.
+pub(crate) fn save_all(
+    raw: &[u8],
+    folder: &Path,
+    chosen: bool,
+    project: &Path,
+    now: &Session,
+    earlier: Earlier,
+) -> Result<Rewritten> {
+    let before_it = match earlier.last {
+        Before::Known(last) => vec![now, last],
+        _ => vec![now],
+    };
+    let old = before_it.iter().flat_map(|s| &s.tracks);
+    if !old.into_iter().any(|t| known(t.origin).is_some()) && !now.tracks.iter().any(comes) {
+        return write_edits(raw, folder, chosen, project, now, earlier);
+    }
+    let doc = Document::decode(raw)?;
+    let before = assemble(&doc, folder, chosen, Place::Keep(project))?;
+    // Tracks that an earlier save wrote are in the file it left.
+    let ids = match earlier.last {
+        Before::File(disk) => match Document::decode(disk)?.mixer {
+            Ok(Some(mixer)) => mixer.strips.iter().map(|s| s.id).collect(),
+            _ => BTreeSet::new(),
+        },
+        _ => BTreeSet::new(),
+    };
+    let opened = sha256(raw);
+    let there = |of: u64| match earlier.last {
+        Before::Known(last) => last.tracks.iter().any(|t| known(t.origin) == Some((of, 0))),
+        Before::File(_) => ids.contains(&add::identifier(&seed(&opened, of))),
+        Before::Nothing => false,
+    };
+    let mut next = free(earlier.next, &before_it);
+    let mut used = BTreeSet::new();
+    let mut wants = Vec::new();
+    for (at, track) in now.tracks.iter().enumerate().filter(|(_, t)| comes(t)) {
+        let own = known(track.origin).filter(|k| k.1 == 0).map(|k| k.0);
+        let of = own.filter(|of| used.insert(*of)).unwrap_or_else(|| {
+            next += 1;
+            next - 1
+        });
+        let saved = there(of);
+        wants.push(Want { at, of, saved });
+    }
+    // Those that are in the file already come first if there is a limit.
+    wants.sort_by_key(|w| !w.saved);
+    let mut refused = BTreeMap::new();
+    let mut user = now.clone();
+    settle_paths(&mut user, project);
+    for round in 1.. {
+        wants.retain(|w| !refused.contains_key(&w.at));
+        let long = longer(raw, &before, &doc, now, &wants)?;
+        refused.extend(long.refused);
+        let made = long.made;
+        let new = made.iter().filter(|m| !m.saved).map(|m| m.at);
+        let new = new.collect::<Vec<_>>();
+        let (session, left) = at_places(now, &made);
+        let last = match earlier.last {
+            Before::Known(last) => Some(last_at_places(last, &made)),
+            _ => None,
+        };
+        let same = Earlier {
+            last: last.as_ref().map_or(earlier.last, Before::Known),
+            ..earlier
+        };
+        let mut out = match write_edits(&long.bytes, folder, chosen, project, &session, same) {
+            Ok(out) => out,
+            // Something the new tracks need can be the reason.
+            Err(_) if !new.is_empty() => {
+                refused.extend(new.into_iter().map(|at| (at, CONTENTS)));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        // A track without its own clips is not the user's.
+        let right = |one: &Made| {
+            let own = &user.tracks[one.at];
+            save::find(&out.reopened.tracks, one.main).is_some_and(|t| {
+                t.name == own.name && save::same_clips(&uncolored(&own.clips), &uncolored(&t.clips))
+            })
+        };
+        let bad = made.iter().filter(|m| !m.saved && !right(m));
+        let bad = bad.map(|m| m.at).collect::<Vec<_>>();
+        if !bad.is_empty() {
+            let bad = if round < ROUNDS { bad } else { new };
+            refused.extend(bad.into_iter().map(|at| (at, CONTENTS)));
+            continue;
+        }
+        let numbers = made
+            .iter()
+            .flat_map(Made::pairs)
+            .collect::<BTreeMap<_, _>>();
+        for session in [&mut out.reopened, &mut out.parted] {
+            for own in session.tracks.iter_mut().filter_map(|t| t.origin.as_mut()) {
+                *own = numbers.get(own).copied().unwrap_or(*own);
+            }
+        }
+        out.numbers = made.iter().map(|m| (m.at, number(m.of, 0))).collect();
+        out.next = next;
+        let reasons = out.missing.split_off(out.edits);
+        out.missing.extend(left);
+        out.edits = out.missing.len();
+        out.missing.extend(reasons);
+        for (at, why) in &refused {
+            let name = &now.tracks[*at].name;
+            out.missing
+                .push(format!("{name} is not added, because {why}"));
+        }
+        return Ok(out);
+    }
+    Err("the new tracks need too many attempts".into())
+}
+
+/// Where numbered tracks are in the file that a save of `raw` left. Opened again, that
+/// file has them like all others.
+pub(super) fn places(raw: &[u8], session: &Session, file: &Document) -> BTreeMap<u64, u64> {
+    let mut out = BTreeMap::new();
+    let Ok(Some(mixer)) = &file.mixer else {
+        return out;
+    };
+    let opened = sha256(raw);
+    let tracks = session.tracks.iter().filter_map(|t| t.origin);
+    for (own, (of, part)) in tracks.filter_map(|o| Some((o, known(Some(o))?))) {
+        let id = add::identifier(&seed(&opened, of));
+        let Some(strip) = mixer.strips.iter().position(|s| s.id == id) else {
+            continue;
+        };
+        let ahead = mixer.strips[..strip].iter();
+        let row = ahead.filter(|s| s.kind == Kind::Audio).count();
+        let Some(track) = file.tracks.get(row) else {
+            continue;
+        };
+        let first = file.tracks[..row].iter().map(|t| t.channels.len());
+        let first = first.sum::<usize>();
+        let place = match (part, track.channels.len()) {
+            (0, 1) => origin(Origin::Audio, first),
+            (0, _) => origin(Origin::Strip, strip),
+            (side, _) => origin(Origin::Audio, first + side as usize - 1),
+        };
+        out.insert(own, place);
+    }
+    out
+}
