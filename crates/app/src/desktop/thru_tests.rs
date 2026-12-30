@@ -3,7 +3,7 @@ use super::*;
 use brotools_engine::midi_heard::Listen;
 
 /// Blocks in which any note has faded, once it was let go.
-const FADED: usize = 400;
+const FADED: usize = 100;
 
 struct Keys {
     room: Room,
@@ -166,6 +166,9 @@ fn whatever_happens_no_note_and_no_pedal_is_left() -> Result<()> {
         assert!(keys.sounds(), "{name}");
         end(&mut keys).map_err(|e| format!("{name}: {e}"))?;
         assert!(keys.silent(), "{name}: a note is left");
+        // The end of playback would have done it as well.
+        let plays = keys.room.studio.playback.is_some();
+        assert_eq!(plays, matches!(name, "seek" | "pause"), "{name}");
         // It can be played again, and the pedal does not hold it.
         keys.play([0x90, 67, 100]);
         assert!(keys.sounds(), "{name}: {}", keys.room.studio.status);
