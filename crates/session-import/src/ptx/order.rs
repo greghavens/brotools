@@ -370,12 +370,12 @@ fn own_lists(c: &Container, doc: &Document, order: &[usize], out: &mut Moves) ->
     Ok(())
 }
 /// Lists that can have one block for each track, by the blocks around them.
-const LISTS: [&[u16]; 3] = [
+pub(super) const LISTS: [&[u16]; 3] = [
     &[0x2030, 0x2077, 0x2506],
     &[0x271a, 0x2030, 0x2077, 0x2506],
     &[0x2587, 0x2551, 0x258b, 0x258a, LAYOUT],
 ];
-fn along<'a>(blocks: &'a [Block], path: &[u16], out: &mut Vec<&'a Block>) {
+pub(super) fn along<'a>(blocks: &'a [Block], path: &[u16], out: &mut Vec<&'a Block>) {
     for block in blocks.iter().filter(|b| b.kind == path[0]) {
         match &path[1..] {
             [_] => out.push(block),
