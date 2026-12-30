@@ -8,6 +8,7 @@ mod overdub;
 mod record;
 mod retime;
 mod stage;
+mod thru;
 use brotools_engine::{Mixer, Player, Result, Session};
 use cpal::{
     FromSample, SampleFormat, SizedSample,

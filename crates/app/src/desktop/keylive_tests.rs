@@ -710,3 +710,180 @@ fn a_wait_ends_when_a_selection_would_be_gone_over_in_another_way() -> Result<()
     }
     Ok(())
 }
+#[test]
+fn a_take_of_keyboards_waits_for_a_dialog_to_close() -> Result<()> {
+    let mut room = Room::new()?;
+    let before = room.0.studio.doc.clone();
+    room.0.studio.setup.pretend(true);
+    room.0.studio.setup.open = true;
+    assert!(room.0.studio.dialog_open());
+    let told = room.0.record().unwrap_err().to_string();
+    assert!(told.contains("close the dialog"), "{told}");
+    assert!(room.0.studio.tape.live.is_none() && room.0.studio.playback.is_none());
+    assert!(room.0.studio.doc == before);
+    room.0.studio.setup.pretend(false);
+    room.0.studio.setup.open = false;
+    room.0.record()?;
+    assert!(room.0.studio.tape.live.is_some());
+    room.step(100);
+    room.stop()
+}
+impl Room {
+    /// The key goes down or up right now, for the ears and for the take.
+    fn touch(&mut self, bytes: [u8; 3]) {
+        let frame = self.0.rig.now as u64;
+        self.play(frame, bytes);
+        let port = "Keys".into();
+        self.0.studio.inputs.thru.play(&port, Some(bytes));
+    }
+    /// The loudest this track gets in so many blocks.
+    fn loud(&mut self, blocks: usize) -> f32 {
+        let mut most = 0f32;
+        for _ in 0..blocks {
+            self.0.studio.meters = Default::default();
+            self.step(1);
+            let strip = self.0.studio.meters.strips.get(KEYS);
+            let level = strip.map_or(0., |s| s.level[0][0].max(s.level[0][1]));
+            most = most.max(level);
+        }
+        most
+    }
+}
+#[test]
+fn what_is_played_is_heard_once_while_the_loop_goes_round() -> Result<()> {
+    for merge in [false, true] {
+        let mut room = Room::new()?;
+        room.0.studio.inputs.take.merge = merge;
+        let second = u64::from(RATE);
+        room.0.studio.tape.mode = Mode::Loop;
+        room.0.studio.span = Some(tools::Span::over(1..=1, &(0..second)));
+        room.0.record()?;
+        room.step(30);
+        assert_eq!(room.loud(4), 0.);
+        room.touch([0x90, 60, 90]);
+        let live = room.loud(20);
+        assert!(live > 0.);
+        room.touch([0x80, 60, 0]);
+        // From here on nobody plays, and the loop comes round twice.
+        room.step(60);
+        assert_eq!(room.loud(2 * second as usize / 256), 0., "{merge}");
+        room.stop()?;
+        assert_eq!(room.notes().len(), 1);
+        // Now the timeline has it, and plays it once and as loud.
+        room.0.studio.tape.mode = Mode::Normal;
+        room.0.studio.span = None;
+        room.0.studio.selection = None;
+        room.0.studio.cursor = 0;
+        room.0.rig = Rig::new(4, RATE, 256);
+        room.0.studio.run(Action::Play)?;
+        let again = room.loud(80);
+        assert!((again - live).abs() < 0.02 * live, "{merge} {live} {again}");
+    }
+    Ok(())
+}
+#[test]
+fn a_note_is_heard_as_played_and_written_on_the_grid() -> Result<()> {
+    let mut room = Room::new()?;
+    room.0.studio.editing.midi_ops.quantize_input();
+    room.0.record()?;
+    room.step(30);
+    assert_eq!(room.loud(2), 0.);
+    let played = room.0.rig.now as u64;
+    room.touch([0x90, 60, 90]);
+    assert!(room.loud(1) > 0.);
+    room.step(30);
+    room.touch([0x80, 60, 0]);
+    room.step(20);
+    room.stop()?;
+    let start = room.notes()[0].1;
+    // A sixteenth is 6000 frames long.
+    assert_eq!(start % 6000, 0);
+    assert!(start.abs_diff(played) > 2 * TICK, "{played}");
+    Ok(())
+}
+#[test]
+fn a_take_that_stops_lets_go_of_the_keys_before_its_files_are_written() -> Result<()> {
+    type End = fn(&mut Room) -> Result<()>;
+    let ends: [(&str, End); 5] = [
+        ("stop", |r| r.0.studio.run(Action::Stop)),
+        ("space", |r| r.0.studio.run(Action::Play)),
+        ("cancel", |r| r.0.studio.run(Action::Cancel)),
+        ("record", |r| r.0.studio.press_live()),
+        ("by itself", |r| {
+            while r.0.studio.tape.live.as_ref().unwrap().stopping.is_none() {
+                r.step(1);
+            }
+            Ok(())
+        }),
+    ];
+    for (name, end) in ends {
+        for audio in [false, true] {
+            let mut room = Room::new()?;
+            if audio {
+                room.0.arm(&[1]);
+            }
+            if name == "by itself" {
+                room.0.studio.span = Some(tools::Span::over(1..=1, &(0..20_000)));
+            }
+            room.0.record()?;
+            room.step(30);
+            room.touch([0xb0, 64, 127]);
+            room.touch([0x90, 60, 90]);
+            room.touch([0x80, 60, 0]);
+            room.step(8);
+            assert!(room.0.turn() > 0., "{name} {audio}");
+            end(&mut room).map_err(|e| format!("{name}: {e}"))?;
+            // The window does nothing more, as if a disk had stalled.
+            (0..200).for_each(|_| _ = room.0.turn());
+            assert_eq!(room.0.turn(), 0., "{name} {audio}");
+            assert!(room.0.studio.tape.live.is_some());
+            // A key struck by now has nothing to do with the take.
+            room.touch([0x90, 62, 90]);
+            room.land();
+            room.step(8);
+            assert!(room.0.turn() > 0., "{name} {audio}");
+            room.touch([0x80, 62, 0]);
+            room.step(200);
+            assert_eq!(room.0.turn(), 0., "{name} {audio}");
+        }
+    }
+    Ok(())
+}
+#[test]
+fn the_first_note_is_heard_at_once_and_recorded_once() -> Result<()> {
+    for audio in [false, true] {
+        let mut room = Room::new()?;
+        if audio {
+            room.0.arm(&[1]);
+        }
+        room.0.studio.cursor = 9000;
+        waits(&mut room.0, Mode::Normal)?;
+        room.step(20);
+        assert_eq!(room.loud(4), 0.);
+        let port = "Keys".into();
+        let down = [0x90, 60, 90];
+        room.0.studio.inputs.thru.play(&port, Some(down));
+        // The wait has not even noticed it.
+        let live = room.loud(8);
+        assert!(live > 0. && room.0.studio.waiting(), "{audio}");
+        room.0.rig = Rig::new(4, RATE, 256);
+        assert!(heard(&mut room, vec![played(&down)]), "{audio}");
+        for _ in 0..30 {
+            assert!(room.loud(1) > 0., "{audio}: it stopped");
+        }
+        room.touch([0x80, 60, 0]);
+        room.step(100);
+        assert_eq!(room.loud(4), 0., "{audio}");
+        room.stop()?;
+        let notes = room.notes();
+        assert_eq!(notes.len(), 1, "{audio}");
+        assert_eq!((notes[0].0, notes[0].1), (60, 9000), "{audio}");
+        room.0.studio.run(Action::Wait)?;
+        room.0.studio.cursor = 0;
+        room.0.rig = Rig::new(4, RATE, 256);
+        room.0.studio.run(Action::Play)?;
+        let again = room.loud(80);
+        assert!((again - live).abs() < 0.02 * live, "{audio} {live} {again}");
+    }
+    Ok(())
+}
