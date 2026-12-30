@@ -136,6 +136,10 @@
 <p>Choose <strong>Setup → MIDI → Input Devices…</strong> and tick the keyboards you want to play. Several can be on at once, and Bro Tools remembers them. A keyboard that you unplug lets go of its notes, and it is found again when you plug it back in. If a cable is out for less than a quarter of a second, that can go unnoticed. If a note still sounds then, untick the keyboard, click <strong>OK</strong>, and tick it again.</p>
 <p>Two keyboards of the same model are called, for example, Keys and Keys #2. If you unplug one of them, Bro Tools may not be able to tell which one comes back. It does not guess. The window asks you to choose the keyboard again. Untick it, click <strong>OK</strong>, open the window again and tick it. If you unplugged both, do this with both. This also applies if the second one was only connected and never ticked.</p>
 <p>A MIDI port serves either a keyboard or a control surface. One that is set up in <strong>Setup → Peripherals…</strong> cannot be ticked here.</p>
+<h2 id="midi-thru">Hear what you play</h2>
+<p>An instrument track with <strong>Record Enable</strong> on plays what comes in on the keyboard and channel chosen in its <strong>I/O</strong> section, through its own instrument, effects and fader. You hear it at any time: stopped, during playback and while you record. If two armed tracks listen to the same keyboard, you hear both.</p>
+<p>Turn <strong>Options → MIDI Thru</strong> off if your keyboard makes its own sound and you do not want to hear both.</p>
+<p>Stopping, pausing or moving the cursor during playback ends all notes and pedals, even if you still hold them. So does disarming the track or changing its plug-ins. Play the key again to hear it. <a href="midi.html#input-quantize">Input Quantize</a> changes what is recorded, not what you hear while you play.</p>
 <h2 id="record-midi">Record MIDI</h2>
 <ol>
   <li><p>Switch your keyboard on in <strong>Setup → MIDI → Input Devices…</strong>.</p></li>
