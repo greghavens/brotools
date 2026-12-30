@@ -62,7 +62,7 @@ fn switch<T: egui::emath::Numeric>(
         egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, lit, &full)
     });
     let ink = if lit { C::WHITE } else { LABEL };
-    let words = format!("{words}:");
+    let (short, words) = (words, format!("{words}:"));
     text(
         ui,
         name.left_center(),
@@ -79,9 +79,8 @@ fn switch<T: egui::emath::Numeric>(
         if !lit {
             ui.visuals_mut().override_text_color = Some(NUMBER_DIM);
         }
-        let value = egui::DragValue::new(value).range(range).suffix("%");
-        let value = ui.put(field, value.custom_parser(midi_ops::read_percent));
-        if value.changed() {
+        let (value, new) = midi_ops::typed_in_bar(ui, field, short, value, range);
+        if new {
             (*on, changed) = (true, true);
         }
         value.on_hover_text(full);
@@ -96,14 +95,16 @@ fn values(ui: &mut egui::Ui, at: &Spots, to: &mut Settings) -> bool {
         egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, enabled, "Quantize Grid")
     });
     let art = at.grid.with_max_x(at.grid.left() + 14.);
-    icons::mark(ui, art, to.grid_art(), NUMBER);
+    if let Some(name) = to.grid_art() {
+        icons::mark(ui, art, name, NUMBER);
+    }
     let end = at.grid.right_center() - vec2(11., 0.);
     text(ui, end, Align2::RIGHT_CENTER, 11., NUMBER, &words);
     let arrow = at.grid.with_min_x(at.grid.right() - 8.);
     icons::mark(ui, arrow, "dropdown-small", LABEL);
     let press = press.on_hover_text("Quantize Grid");
     let mut changed = false;
-    egui::Popup::menu(&press).show(|ui| changed = to.grids(ui));
+    window::choices(&press, |ui| changed = to.grids(ui));
     changed |= switch(ui, at.strength, &mut to.strength, "Strength", 0..=100);
     changed | switch(ui, at.swing, &mut to.swing, "Swing", 0..=300)
 }
