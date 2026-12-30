@@ -490,12 +490,85 @@ fn the_keyboard_finds_a_clip_without_a_track() -> Result<()> {
     w.studio.board.focus = focus::Focus::Clips;
     w.frame(vec![Event::Text("zeb".into())]);
     let sought = w.studio.board.sought.clone().ok_or("not found")?;
-    assert_eq!(sought.0, doc(&w).loose[0].media);
+    assert_eq!(sought.0.1, doc(&w).loose[0].media);
     assert_eq!(w.studio.selection, None);
     // Shown once, the list can be scrolled again.
     w.frame(vec![]);
     assert!(w.studio.board.sought.as_ref().is_some_and(|s| !s.1));
     w.studio.picked();
     assert!(w.studio.board.sought.is_none());
+    Ok(())
+}
+#[test]
+fn a_clip_lands_where_the_button_came_up() -> Result<()> {
+    let mut w = with_loose()?;
+    let before = doc(&w).clone();
+    let row = w.word("Zebra").ok_or("not in the list")? + vec2(3., 5.);
+    let to = w.at(0.5, 1, 0.7);
+    w.frame(vec![Event::PointerMoved(row)]);
+    w.frame(button(row, true));
+    w.frame(vec![Event::PointerMoved(row.lerp(to, 0.5))]);
+    assert!(w.studio.held_clip.is_some());
+    // Let go outside, and over the track before the next picture.
+    let mut events = button(row, false);
+    events.push(Event::PointerMoved(to));
+    w.frame(events);
+    w.frame(vec![]);
+    assert!(w.studio.held_clip.is_none());
+    assert_eq!(doc(&w), &before);
+    Ok(())
+}
+#[test]
+fn a_side_on_its_own_stays_one_side() -> Result<()> {
+    let w = with_loose()?;
+    let mut doc = doc(&w).clone();
+    let side = |channel| {
+        let mut clip = doc.loose[0].clone();
+        clip.props.channel = Some(channel);
+        clip
+    };
+    let clips = [side(0), side(1)];
+    for (track, clip) in doc.tracks.iter_mut().zip(clips) {
+        track.clips = vec![clip];
+    }
+    let row = |doc: &Session| tracks::whole(doc, Some((0, 0)), &doc.tracks[0].clips[0]);
+    assert_eq!(doc.linked([0]).len(), 1);
+    assert_eq!(row(&doc).props.channel, Some(0));
+    // Linked sides are one sound.
+    for (i, track) in doc.tracks[..2].iter_mut().enumerate() {
+        track.take = Some(brotools_engine::Take {
+            group: 900,
+            lane: 0,
+            side: 1 + i as u8,
+        });
+    }
+    assert_eq!(doc.linked([0]).len(), 2);
+    assert_eq!(row(&doc).props.channel, None);
+    Ok(())
+}
+#[test]
+fn a_far_row_is_scrolled_to_and_told_from_its_twin() -> Result<()> {
+    let mut w = with_loose()?;
+    w.studio.arrange("", |d| {
+        // The same recording under a name that comes first.
+        let mut twin = d.loose[0].clone();
+        twin.props.name = Some("Alpha".into());
+        twin.start = 1 << 24;
+        d.tracks[0].clips.push(twin);
+        for n in 0..150 {
+            let mut clip = d.loose[0].clone();
+            clip.props.name = Some(format!("Middle {n:03}"));
+            d.loose.push(clip);
+        }
+        Ok(())
+    })?;
+    w.studio.board.focus = focus::Focus::Clips;
+    for (typed, name) in [("zeb", "Zebra"), ("middle 100", "Middle 100")] {
+        w.studio.board.typed = Default::default();
+        w.frame(vec![Event::Text(typed.into())]);
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert!(w.word(name).is_some(), "{name} is out of sight");
+    }
     Ok(())
 }
