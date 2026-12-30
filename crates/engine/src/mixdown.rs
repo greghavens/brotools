@@ -205,11 +205,13 @@ impl Session {
                 Format::Mono => vec![(Mode::Sum, whole)],
                 Format::MultipleMono => vec![(Mode::Left, left), (Mode::Right, right)],
             };
-            for (mode, path) in wanted {
+            let sides = wanted.len();
+            for (n, (mode, path)) in wanted.into_iter().enumerate() {
+                let halved = sides == 2 && n == 0;
                 let (rate, depth) = (self.sample_rate, options.depth);
                 let file = piece.copy(&options.folder, rate, mode, depth, watch)?;
                 file.as_file().sync_all()?;
-                ready.push((file, path));
+                ready.push((file, path, halved));
             }
         }
         watch.reach(1.)?;
