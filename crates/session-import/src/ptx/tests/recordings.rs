@@ -428,6 +428,9 @@ impl Song {
             original: opened.original.unwrap(),
         }
     }
+    pub(super) fn dir(&self) -> &Path {
+        self.dir.path()
+    }
     pub(super) fn file(&self, name: &str) -> std::path::PathBuf {
         self.dir.path().join("Song/Audio Files").join(name)
     }
@@ -441,12 +444,17 @@ impl Song {
     }
     /// The same with this file in its place, which an earlier save left there.
     pub(super) fn save_over(&self, disk: &[u8]) -> (Vec<u8>, Vec<String>) {
+        let out = self.after(super::super::Before::File(disk)).unwrap();
+        (out.bytes, out.missing)
+    }
+    /// A save after what is known of an earlier one.
+    pub(super) fn after(
+        &self,
+        last: super::super::Before,
+    ) -> brotools_engine::Result<crate::Rewritten> {
         let folder = self.dir.path().join("Song");
         let project = folder.join("Song.brotools");
-        let last = super::super::Before::File(disk).into();
-        let out = super::super::save(&self.raw, &folder, false, &project, &self.now, last);
-        let out = out.unwrap();
-        (out.bytes, out.missing)
+        super::super::save(&self.raw, &folder, false, &project, &self.now, last.into())
     }
     /// What the app takes for saved from then on.
     pub(super) fn reopened(&self) -> Session {
