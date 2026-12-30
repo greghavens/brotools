@@ -1,6 +1,7 @@
 //! Native editing surface. All document and filesystem work stays off the audio callback.
 mod arm;
 mod arrange;
+mod at_transients;
 mod audiosuite;
 mod automation;
 mod beats;
