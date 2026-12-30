@@ -222,6 +222,8 @@ fn describe_mixer(v: &Value) -> Option<String> {
         format!("{track}: {n} inactive inserts opened bypassed")
     } else if let Some(n) = count("plugin_automation") {
         format!("{track}: automation of {n} plug-in controls not applied")
+    } else if v.get("mute_automation_runs_backwards").is_some() {
+        format!("{track}: points of its mute automation run backwards, so some were left out")
     } else if let Some(bus) = v["feedback_send"].as_str() {
         format!("{track}: the send to {bus} made a feedback loop and was left out")
     } else if let Some(key) = v["feedback_key"].as_str() {
@@ -1081,6 +1083,7 @@ pub(super) fn save(
     let whole = user.whole_tracks(&before.session);
     let mut now = user.part_sides(&before.session);
     save::follow(&mut now, &before.session);
+    lanes::part_mutes(&mut now, &before.session);
     // The document cannot take another depth. Its pans go by their positions.
     let depth = now.pan_depth;
     now.set_pan_depth(before.session.pan_depth);
@@ -1143,6 +1146,9 @@ pub(super) fn save(
         }
     };
     if let Some(last) = last {
+        let mut apart = last.clone();
+        lanes::part_mutes(&mut apart, &before.session);
+        let last = &apart;
         let held = save::fall_back(now, last, &lost, &before.homes);
         let order = save::Lost::from("Track order");
         // An order that cannot be written must not undo the one before it. With
