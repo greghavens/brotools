@@ -305,6 +305,7 @@ fn an_input_is_tried_again_once_it_is_wanted_again() -> Result<()> {
 #[test]
 fn the_output_closes_without_anyone_touching_the_window() -> Result<()> {
     let mut keys = Keys::new()?;
+    assert_eq!(keys.room.open(), [true, false]);
     keys.room.press(keys.synth, arm::Press::Record);
     // The last frames follow each other at once, as many as fit in.
     let began = Instant::now();
