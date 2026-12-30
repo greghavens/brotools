@@ -161,6 +161,9 @@ impl Keys {
     pub fn change_pans(&mut self, new: &mut [(usize, Lane)], heard: bool) {
         self.player.change_pans(new, heard);
     }
+    pub fn change_sends(&mut self, new: &mut [([usize; 2], [Lane; 2])], heard: bool) {
+        self.player.change_sends(new, heard);
+    }
     pub fn change_curve(&mut self, i: usize, new: &mut Points, heard: bool) {
         self.player.change_curve(i, new, heard);
     }
