@@ -1690,6 +1690,7 @@ fn pans_and_sends_move_over_time() -> Result<()> {
     doc.tracks[0].routing.sends = vec![Send {
         bus: "Bus".into(),
         gain: 0.5,
+        mute: false,
         pre_fader: true,
         pan: Some(pan(0., Some(0.))),
         gain_points: vec![gain(10_000, 1., false), gain(20_000, 0., true)].into(),
