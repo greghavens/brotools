@@ -1061,17 +1061,21 @@ impl Studio {
             let mut live = self.tape.live.take();
             let written = live.as_mut().and_then(|l| l.written.take());
             let written = written.map(|w| w.join());
-            if let Some((live, Ok((_, lapsed)))) = live.as_mut().zip(written.as_ref())
-                && live.button.is_none()
+            // It may have ended before its start even with a punch asked for.
+            let mut lapsed = false;
+            if let Some((live, Ok((_, why)))) = live.as_mut().zip(written.as_ref())
                 && !live.cancelled
             {
-                (live.cancelled, live.early) = (lapsed.is_some(), lapsed.is_some());
-                live.trouble = lapsed.clone().unwrap_or_default();
+                lapsed = why.is_some();
+                // What the window saw last may be older than the last block.
+                (live.cancelled, live.early) = (lapsed, lapsed);
+                live.trouble = why.clone().unwrap_or_default();
             }
             let cancelled = live.as_ref().and_then(|l| l.cancelled.then_some(l.start));
-            let unused = live.as_ref().is_some_and(Live::unused);
+            let unused = lapsed || live.as_ref().is_some_and(Live::unused);
             let ended = live.as_ref().map(|l| l.trouble.clone());
             let early = unused && live.as_ref().is_some_and(|l| l.button.is_none());
+            let early = early || lapsed;
             let to = cancelled.filter(|_| early);
             let cancelled = cancelled.filter(|_| !unused);
             let punches = live.as_ref().filter(|l| l.button.is_some());
