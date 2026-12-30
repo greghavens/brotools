@@ -2835,6 +2835,7 @@ impl Studio {
         };
         let folders = board::Folders::new(doc);
         let mut rows = Vec::new();
+        let mut drops = Vec::new();
         let mut ghosts = Vec::new();
         let mut under = None;
         let mut asked = None;
@@ -2894,6 +2895,12 @@ impl Studio {
                     let top = std::mem::take(&mut self.zooming.toggle.top);
                     let full = top || high >= self.zooming.deep - 1.;
                     ui.scroll_to_rect(row, full.then_some(egui::Align::Min));
+                }
+                // The lanes of a track belong to it, also when only they are in sight.
+                let mut whole = row;
+                whole.max.y += self.auto_lanes.high(i);
+                if ui.is_rect_visible(whole) {
+                    drops.push((i, whole));
                 }
                 if !ui.is_rect_visible(row) {
                     continue;
@@ -3346,11 +3353,7 @@ impl Studio {
             }
         }
         let names = Rect::from_min_max(r.left_bottom(), pos2(left, r.bottom() + below));
-        // The lanes of a track belong to it.
-        for (i, row) in &mut rows {
-            row.max.y += self.auto_lanes.high(*i);
-        }
-        self.drop_tracks(ui, names, &rows, false);
+        self.drop_tracks(ui, names, &drops, false);
         if !ui.input(|i| i.pointer.primary_down()) {
             // It was let go where no track can land.
             self.board.drag = None;
