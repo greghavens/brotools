@@ -68,6 +68,8 @@ pub(super) struct Shelf<'a> {
     pub held: BTreeSet<PathBuf>,
     /// What was found out about files. All attempts of a save share it.
     pub known: Known,
+    /// Whether any attempt of this save met a limit that all tracks share.
+    pub limited: std::cell::Cell<bool>,
 }
 impl Shelf<'_> {
     fn named(&self, name: &str) -> &[PathBuf] {
