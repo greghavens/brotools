@@ -58,6 +58,7 @@ impl Bar {
                         });
                     }
                 });
+            studio.wind_on(ctx, true);
         });
         let texts = out.shapes.iter().filter_map(|s| match &s.shape {
             egui::Shape::Text(t) => Some((
@@ -1261,6 +1262,153 @@ fn winding_stops_at_both_ends() {
             assert_eq!(bar.wait(2), to);
         }
     }
+}
+/// Winding at the end of a long session, in one of the two places.
+fn latched(view: mix::View, speed: u32) -> Bar {
+    let mut bar = Bar::new(1920.);
+    bar.studio.view = view;
+    bar.studio.end = 6000 * 48_000;
+    bar.studio.cursor = 3000 * 48_000;
+    bar.studio.preferences.winding = winding::Choices { latch: true, speed };
+    bar
+}
+#[test]
+fn a_latched_wind_goes_on_until_something_else_is_asked_for() {
+    let rate = 48_000;
+    for (name, view, places) in WINDS {
+        for (forward, at) in [false, true].into_iter().zip(places) {
+            for speed in [100, 1000, 3200] {
+                let mut bar = latched(view, speed);
+                // A click is enough.
+                bar.click(at);
+                assert!(bar.studio.latched(forward), "{name} {forward}");
+                let last = bar.wait(2);
+                let now = bar.wait(20);
+                let gone = now.abs_diff(last) as f64 / rate as f64;
+                let wanted = f64::from(speed) / 100.;
+                assert!((gone / wanted - 1.).abs() < 0.01, "{name} {speed} {gone}");
+                assert_eq!(now > last, forward);
+                // What playback adds between two frames makes no difference.
+                bar.studio.cursor += rate;
+                assert!(bar.wait(1).abs_diff(now) < 2 * rate);
+                // The other button turns it round, and the same one does nothing.
+                bar.click(at);
+                assert!(bar.studio.latched(forward));
+                bar.click(places[usize::from(!forward)]);
+                assert!(bar.studio.latched(!forward) && !bar.studio.latched(forward));
+                let now = bar.studio.cursor;
+                assert_eq!(bar.wait(5) < now, forward);
+            }
+            // Held, it goes on after the button is let go.
+            let mut bar = latched(view, 1000);
+            bar.frame(vec![Event::PointerMoved(at)]);
+            bar.button(at, PointerButton::Primary, true);
+            bar.wait(20);
+            // Stop counts although the button is still down.
+            bar.studio.button(brotools_surface::Button::Stop);
+            let last = bar.studio.cursor;
+            assert_eq!(bar.wait(20), last, "{name} {forward}");
+            bar.button(at, PointerButton::Primary, false);
+            assert_eq!(bar.wait(20), last);
+            bar.button(at, PointerButton::Primary, true);
+            bar.wait(20);
+            bar.button(at, PointerButton::Primary, false);
+            let last = bar.studio.cursor;
+            assert_ne!(bar.wait(5), last);
+        }
+    }
+}
+#[test]
+fn what_ends_a_latched_wind() -> Result<()> {
+    let stays = |bar: &mut Bar, what: &str| {
+        assert!(bar.studio.latched.is_none(), "{what}");
+        let last = bar.studio.cursor;
+        assert_eq!(bar.wait(10), last, "{what}");
+    };
+    // Return to Zero, Go to End and Stop beside the two.
+    for (x, to) in [(-35., Some(0)), (70., Some(6000 * 48_000)), (111., None)] {
+        let mut bar = latched(mix::View::Edit, 1000);
+        bar.click(REWIND);
+        let last = bar.wait(5);
+        bar.click(REWIND + vec2(x, 0.));
+        let to = to.map_or(last..=last, |to| to..=to);
+        let near = to.start().saturating_sub(48_000 * 3)..=*to.end();
+        assert!(near.contains(&bar.studio.cursor), "{x}");
+        stays(&mut bar, &x.to_string());
+    }
+    // Either end.
+    for (n, end) in [0, 6000 * 48_000].into_iter().enumerate() {
+        let mut bar = latched(mix::View::Edit, 3200);
+        bar.studio.cursor = end.max(48_000) - 48_000 * n as u64 + 24_000 * (1 - n as u64);
+        bar.click(REWIND + vec2(35. * n as f32, 0.));
+        assert_eq!(bar.wait(40), end);
+        stays(&mut bar, "end");
+    }
+    // Whatever goes through the session, also if it fails, but not saving.
+    let all = [
+        Action::Play,
+        Action::Pause,
+        Action::Stop,
+        Action::Home,
+        Action::Seek(5),
+        Action::Cancel,
+        Action::Undo(false),
+        Action::Delete,
+    ];
+    for a in all {
+        let mut bar = latched(mix::View::Edit, 1000);
+        bar.click(REWIND);
+        _ = bar.studio.run(a);
+        assert!(bar.studio.latched.is_none());
+    }
+    let mut bar = latched(mix::View::Edit, 1000);
+    bar.click(REWIND);
+    _ = bar.studio.run(Action::RecoveryCopy);
+    assert!(bar.studio.latched(false));
+    // A dialog, another session, and none.
+    let changes: [fn(&mut Bar); 4] = [
+        |bar| bar.studio.confirm_close = true,
+        |bar| bar.studio.path = "other".into(),
+        |bar| bar.studio.doc = None,
+        |bar| {
+            let ctx = bar.ctx.clone();
+            _ = ctx.run(Default::default(), |ctx| {
+                bar.studio.surfaces(ctx, false);
+            });
+        },
+    ];
+    for change in changes {
+        let mut bar = latched(mix::View::Edit, 1000);
+        bar.click(REWIND);
+        assert!(bar.studio.latched(false));
+        change(&mut bar);
+        bar.wait(1);
+        stays(&mut bar, "change");
+    }
+    Ok(())
+}
+#[test]
+fn a_latched_wind_and_playback() -> Result<()> {
+    let mut room = hear::tests::Room::new()?;
+    let mut bar = Bar::new(1920.);
+    bar.studio = std::mem::take(&mut room.studio);
+    bar.studio.preferences.winding.latch = true;
+    bar.frame(vec![]);
+    let [forward, stop, play] = [35., 111., 146.].map(|x| pos2(REWIND.x + x, REWIND.y));
+    bar.studio.end = 600 * 48_000;
+    bar.studio.run(Action::Play)?;
+    // Play ends the wind and not playback.
+    bar.click(forward);
+    let last = bar.studio.cursor;
+    assert!(bar.wait(3) > last && bar.studio.playback.is_some());
+    bar.click(play);
+    assert!(bar.studio.latched.is_none() && bar.studio.playback.is_some());
+    // Stop ends both.
+    bar.click(forward);
+    assert!(bar.studio.latched(true));
+    bar.click(stop);
+    assert!(bar.studio.latched.is_none() && bar.studio.playback.is_none());
+    Ok(())
 }
 #[test]
 fn alt_and_a_click_on_play_pauses_and_stop_ends_a_pause() -> Result<()> {

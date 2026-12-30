@@ -51,6 +51,7 @@ pub(super) enum Page {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Draft {
     pub follows: bool,
+    pub winding: winding::Choices,
     pub zoom: Choices,
 }
 #[derive(Default)]
@@ -58,6 +59,7 @@ pub(super) struct Preferences {
     /// The cursor stays where playback stops, rather than going back to where
     /// it began.
     pub follows: bool,
+    pub winding: winding::Choices,
     pub page: Page,
     /// What the window opened with, and what it shows now.
     pub open: Option<(Draft, Draft)>,
@@ -73,6 +75,13 @@ impl Preferences {
         let saved = known(std::str::from_utf8(&bytes).unwrap_or_default(), 3);
         let follows = &saved["operation"]["insertion_follows_playback"];
         self.follows = follows.as_bool().unwrap_or(self.follows);
+        let latch = &saved["operation"]["latch_forward_rewind"];
+        self.winding.latch = latch.as_bool().unwrap_or(self.winding.latch);
+        let speed = &saved["operation"]["forward_rewind_percent"];
+        let speed = speed.as_u64().and_then(|s| u32::try_from(s).ok());
+        if let Some(speed) = speed.filter(|s| winding::SPEEDS.contains(s)) {
+            self.winding.speed = speed;
+        }
         *thru_off = !saved["midi"]["thru"].as_bool().unwrap_or(!*thru_off);
         zoom.read(&saved["editing"]["zoom_toggle"]);
     }
@@ -111,6 +120,7 @@ impl Studio {
     pub(super) fn open_preferences(&mut self) {
         let now = Draft {
             follows: self.preferences.follows,
+            winding: self.preferences.winding,
             zoom: self.zooming.toggle.choices,
         };
         self.preferences.open = Some((now, now));
@@ -119,6 +129,18 @@ impl Studio {
         // What was not touched here may have changed elsewhere since.
         if now.follows != was.follows {
             self.follow_playback(now.follows);
+        }
+        if now.winding.latch != was.winding.latch {
+            self.preferences.winding.latch = now.winding.latch;
+            // Nor does a button that is down take over from the other way.
+            (self.latched, self.surfaces.winding) = (None, None);
+            let latch = now.winding.latch.into();
+            self.keep_preference("operation", "latch_forward_rewind", latch);
+        }
+        if now.winding.speed != was.winding.speed {
+            self.preferences.winding.speed = now.winding.speed;
+            let speed = now.winding.speed.into();
+            self.keep_preference("operation", "forward_rewind_percent", speed);
         }
         if now.zoom != was.zoom {
             self.zooming.toggle.choices = now.zoom;
@@ -187,6 +209,21 @@ pub(super) fn face(ui: &mut egui::Ui, page: &mut Page, draft: &mut Draft) -> Opt
             let place = at(64., 14., 20., 530.);
             let name = "Timeline Insertion/Play Start Marker Follows Playback";
             check(ui, place, &mut draft.follows, name);
+            let place = at(88., 14., 20., 530.);
+            check(ui, place, &mut draft.winding.latch, "Latch Forward/Rewind");
+            let place = at(112., 14., 20., 130.);
+            let name = "Custom FF/REW Speed";
+            text(
+                ui,
+                place.left_center(),
+                Align2::LEFT_CENTER,
+                11.,
+                HEAD,
+                name,
+            );
+            let speed = egui::DragValue::new(&mut draft.winding.speed);
+            let speed = speed.range(winding::SPEEDS).speed(10.).suffix(" %");
+            ui.put(at(112., 144., 20., 70.), speed);
         }
         Page::Editing => zoom_toggle::page(ui, all, &mut draft.zoom),
     }
