@@ -384,12 +384,12 @@ pub(super) fn odd_layouts() -> [Edit; 33] {
             });
         }),
         (
-            "a number above zero near the end of a marker",
+            "a number near the end of a marker that a track has",
             0x2030,
             |b| {
                 in_a_marker(b, |row, at| {
                     let second = at + 4 + 6 + super::index::to_second(row[at + 4 + 6]);
-                    row[second - 1] = 0;
+                    row[second - 2..second].copy_from_slice(&[5, 0]);
                 });
             },
         ),
@@ -1125,6 +1125,7 @@ pub(super) fn survives_saving(song: &Path, audio: &Path, raw: &[u8]) {
     }
 }
 fn written(audio: &Path, raw: &[u8], bytes: &[u8]) {
+    super::stale::is_told_only_if_it_is_there(bytes);
     let moved = check::order::reordered(raw, bytes);
     numbers::comes_right(audio, raw, bytes);
     println!("{moved} tracks moved");

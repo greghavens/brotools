@@ -19,6 +19,7 @@ mod recordings;
 mod remove;
 mod save;
 mod seen;
+mod stale;
 
 thread_local! {
     /// Rows can move in most tests, unlike in a build.
@@ -401,6 +402,7 @@ fn listed_sessions_match_a_separate_reading() {
         drop(dir);
         assert!(rewritten(&raw) == raw, "{song} changed");
         index::is_rebuilt(&raw);
+        stale::is_told_only_if_it_is_there(&raw);
         stereo_tracks_join(Path::new(song), Path::new(audio), &raw);
         faders_survive_saving(Path::new(song), Path::new(audio), &raw);
         markers_survive_saving(Path::new(song), Path::new(audio), &raw);

@@ -94,14 +94,10 @@ fn marked(own: &[u8], count: usize, seed: u8) -> Vec<u8> {
         &[]
     };
     let first = [if long { 9 } else { 1 }];
-    let fixed = [
-        &[0xff; 4][..],
-        &[0; 12],
-        &[0xff; 4],
-        &[0; 12],
-        &[0xfe, 0xff],
-    ]
-    .concat();
+    // Real ones have a number below zero or past the last track there.
+    let signed = if long { -2 } else { 19.max(count as i16) };
+    let signed = signed.to_le_bytes();
+    let fixed = [&[0xff; 4][..], &[0; 12], &[0xff; 4], &[0; 12], &signed].concat();
     [
         &ahead[..],
         &number,

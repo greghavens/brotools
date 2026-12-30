@@ -7,6 +7,7 @@ mod index;
 mod lanes;
 mod links;
 mod markers;
+mod marks;
 mod mixer;
 mod names;
 mod numbers;
@@ -18,6 +19,9 @@ mod save;
 pub(crate) mod seconds;
 mod seen;
 mod settings;
+pub(crate) mod stale;
+#[cfg(test)]
+use stale::Stale;
 #[cfg(test)]
 mod tests;
 mod tree;
@@ -1157,6 +1161,7 @@ pub(super) fn save(
         edits,
         strips,
         seconds: Default::default(),
+        stale: Default::default(),
         reopened,
         parted,
     })

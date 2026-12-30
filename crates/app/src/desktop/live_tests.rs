@@ -120,6 +120,15 @@ impl Desk {
             thread::sleep(Duration::from_millis(1));
         }
     }
+    /// The same, without any callback.
+    fn wait(&mut self) {
+        let since = Instant::now();
+        while self.studio.tape.live.is_some() {
+            assert!(since.elapsed() < Duration::from_secs(20));
+            self.poll();
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
     fn clips(&self, track: usize) -> &[Clip] {
         &self.studio.doc.as_ref().unwrap().tracks[track].clips
     }
@@ -401,18 +410,220 @@ fn a_lost_device_keeps_what_was_recorded() -> Result<()> {
     desk.step(50);
     // The driver goes away with both of its callbacks.
     desk.studio.ears.unplug();
-    let since = Instant::now();
-    while desk.studio.tape.live.is_some() {
-        assert!(since.elapsed() < Duration::from_secs(20));
-        desk.poll();
-        thread::sleep(Duration::from_millis(1));
-    }
+    desk.wait();
     let status = &desk.studio.status;
     assert!(
-        status.starts_with("Recorded 2 tracks · the take was cut short"),
+        status.starts_with("Recorded 2 tracks · Kick, Keys: L/R cut short, 00:00:00.")
+            && status.ends_with(" kept: the input device stopped"),
         "{status}"
     );
     assert!(desk.clips(1)[0].frames > 5000 && desk.clips(3).len() == 1);
+    Ok(())
+}
+#[test]
+fn a_disk_that_cannot_keep_up_is_told_with_tracks_and_length() -> Result<()> {
+    // One track, several, and a planned range of twenty seconds.
+    for (tracks, names, planned) in [
+        (vec![2], "Snare", false),
+        (vec![1, 2, 3], "Kick, Snare, Keys: L/R", false),
+        (vec![2], "Snare", true),
+    ] {
+        let mut desk = Desk::new()?;
+        desk.arm(&tracks);
+        if planned {
+            let mut span = tools::Span::new(1, 0);
+            span.extend(1, 960_000);
+            desk.studio.span = Some(span);
+        }
+        desk.record()?;
+        desk.step(20);
+        let live = desk.studio.tape.live.as_ref().unwrap();
+        let shared = live.take.as_ref().unwrap().shared();
+        shared.hold(true);
+        let since = Instant::now();
+        while desk.studio.tape.live.is_some() {
+            assert!(since.elapsed() < Duration::from_secs(60));
+            desk.step(1);
+        }
+        let count = tracks.len();
+        let what = format!(
+            "Recorded {count} track{}",
+            if count == 1 { "" } else { "s" }
+        );
+        let frames = desk.clips(tracks[0])[0].frames;
+        assert!(tracks.iter().all(|t| desk.clips(*t)[0].frames == frames));
+        let kept = clock(frames, RATE);
+        let of = if planned { " of 00:00:20.000" } else { "" };
+        assert_eq!(
+            desk.studio.status,
+            format!(
+                "{what} · {names} cut short, {kept}{of} kept: the disk was too slow to keep up"
+            )
+        );
+        assert!(frames > 470_000);
+    }
+    Ok(())
+}
+#[test]
+fn an_input_that_falls_silent_during_a_stop_is_told() -> Result<()> {
+    // The output may stop answering as well, so that it never says where.
+    for (silent, both) in [(false, false), (true, false), (true, true)] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[2]);
+        desk.record()?;
+        desk.step(40);
+        // No error, but no block either.
+        let intake = match silent {
+            true => desk.ends.borrow_mut().1.take(),
+            false => None,
+        };
+        desk.step(40);
+        let stage = match both {
+            true => desk.ends.borrow_mut().0.take(),
+            false => None,
+        };
+        desk.studio.run(Action::Stop)?;
+        desk.land();
+        drop((intake, stage));
+        let status = &desk.studio.status;
+        let kept = clock(desk.clips(2)[0].frames, RATE);
+        let told = format!(
+            "Recorded 1 track · Snare cut short, {kept} kept: the last of the input never came in"
+        );
+        assert_eq!(status, if silent { &told } else { "Recorded 1 track" });
+    }
+    Ok(())
+}
+#[test]
+fn trouble_counts_unless_stop_was_pressed_before() -> Result<()> {
+    for (pressed, planned) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[2]);
+        if planned {
+            let mut span = tools::Span::new(1, 0);
+            span.extend(1, 960_000);
+            desk.studio.span = Some(span);
+        }
+        desk.record()?;
+        // Everything that was asked for has come in.
+        desk.rig.late = [0, 0];
+        desk.step(40);
+        if pressed {
+            desk.studio.run(Action::Stop)?;
+        }
+        // Half a frame, before playback hears of the stop.
+        let ends = desk.ends.clone();
+        let half = [0.; 3];
+        let now = Instant::now();
+        let mut ends = ends.borrow_mut();
+        ends.1.as_mut().unwrap().push(&half, now, Duration::ZERO);
+        drop(ends);
+        // The window is quicker than the next block.
+        desk.poll();
+        let waits = desk
+            .studio
+            .tape
+            .live
+            .as_ref()
+            .is_some_and(|l| l.take.is_some());
+        assert_eq!(waits, pressed);
+        desk.land();
+        let kept = clock(desk.clips(2)[0].frames, RATE);
+        let of = if planned { " of 00:00:20.000" } else { "" };
+        let told = format!(
+            "Recorded 1 track · Snare cut short, {kept}{of} kept: the input sent an incomplete block"
+        );
+        let whole = "Recorded 1 track";
+        assert_eq!(desk.studio.status, if pressed { whole } else { &told });
+    }
+    Ok(())
+}
+#[test]
+fn an_input_lost_right_before_stop_is_told() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.arm(&[2]);
+    desk.record()?;
+    desk.rig.late = [0, 0];
+    desk.step(40);
+    desk.studio.ears.unplug();
+    // Before the window has looked again.
+    desk.studio.run(Action::Stop)?;
+    desk.land();
+    let status = &desk.studio.status;
+    assert!(
+        status.starts_with("Recorded 1 track · Snare cut short, ")
+            && status.ends_with(" kept: the input device stopped"),
+        "{status}"
+    );
+    Ok(())
+}
+#[test]
+fn playback_that_falls_silent_is_not_blamed_on_the_input() -> Result<()> {
+    for (planned, looped) in [(false, false), (true, false), (true, true)] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[2]);
+        if looped {
+            desk.studio.tape.mode = Mode::Loop;
+        }
+        if planned {
+            let mut span = tools::Span::new(1, 0);
+            span.extend(1, 960_000);
+            desk.studio.span = Some(span);
+        }
+        desk.record()?;
+        desk.step(40);
+        // Only the input goes on.
+        let stage = desk.ends.borrow_mut().0.take();
+        desk.step(40);
+        desk.studio.run(Action::Stop)?;
+        desk.land();
+        drop(stage);
+        let status = &desk.studio.status;
+        assert!(
+            status.starts_with("Recorded 1 track · Snare cut short"),
+            "{status}"
+        );
+        assert!(
+            status.ends_with("kept: playback stopped before its end"),
+            "{status}"
+        );
+    }
+    Ok(())
+}
+#[test]
+fn takes_that_go_to_recovery_are_told_as_fully() -> Result<()> {
+    let mut desk = Desk::new()?;
+    split_pair(&mut desk)?;
+    desk.arm(&[1]);
+    desk.record()?;
+    let name = desk.studio.doc.as_ref().unwrap().tracks[1].name.clone();
+    // The first side has no file at all.
+    let mut takes = finished(&mut desk);
+    takes.retain(|t| t.track == 2);
+    let [take] = &mut takes[..] else { panic!() };
+    (take.partial, take.cause, take.kept) = (true, "the playback device failed".into(), 24_000);
+    take.notices = "1 device change(s)".into();
+    let takes = takes.into_iter().map(|t| (t, Err("unreadable".into())));
+    let told = desk.studio.place_live((takes.collect(), vec![]), None);
+    let wanted = format!(
+        "Error · Recorded 0 tracks · {name} cut short, 00:00:00.500 kept: the playback device failed · 1 device change(s) · "
+    );
+    assert!(told.starts_with(&wanted), "{told}");
+    Ok(())
+}
+#[test]
+fn a_split_pair_cut_short_is_named_once() -> Result<()> {
+    let mut desk = Desk::new()?;
+    split_pair(&mut desk)?;
+    desk.arm(&[1]);
+    desk.record()?;
+    desk.step(20);
+    desk.studio.ears.unplug();
+    desk.wait();
+    let name = desk.studio.doc.as_ref().unwrap().tracks[1].name.clone();
+    let status = &desk.studio.status;
+    let told = format!("Recorded 2 tracks · {name} cut short, 00:00:00.");
+    assert!(status.starts_with(&told), "{status}");
     Ok(())
 }
 #[test]
@@ -1195,13 +1406,41 @@ fn both_sides_of_a_split_pair_get_the_same_punches() -> Result<()> {
 }
 #[test]
 fn an_input_lost_before_any_punch_is_told() -> Result<()> {
-    let mut desk = Desk::new()?;
-    desk.arm(&[1]);
-    quick(&mut desk)?;
-    desk.step(20);
-    desk.studio.ears.unplug();
-    desk.land();
-    assert!(desk.studio.status.starts_with("Error · "));
+    // Unless the pass was stopped before.
+    for (stopped, told) in [
+        (false, "Error · the input device stopped"),
+        (true, "Stopped · nothing was punched in"),
+    ] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        quick(&mut desk)?;
+        desk.step(20);
+        if stopped {
+            desk.studio.run(Action::Stop)?;
+        }
+        desk.studio.ears.unplug();
+        desk.land();
+        assert_eq!(desk.studio.status, told);
+    }
+    Ok(())
+}
+#[test]
+fn an_output_lost_before_any_punch_is_told_without_the_writer() -> Result<()> {
+    for slow in [false, true] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        quick(&mut desk)?;
+        desk.step(20);
+        let live = desk.studio.tape.live.as_ref().unwrap();
+        live.take.as_ref().unwrap().shared().hold(slow);
+        desk.studio.ears.unplug_output();
+        desk.wait();
+        let status = &desk.studio.status;
+        assert!(
+            status.starts_with("Error · the playback device failed"),
+            "{slow}: {status}"
+        );
+    }
     Ok(())
 }
 /// A TrackPunch pass that records these tracks and has punched none.
@@ -1763,6 +2002,8 @@ fn punches_follow_the_corrected_recording() -> Result<()> {
         rate: RATE,
         passes: None,
         partial: false,
+        cause: String::new(),
+        kept: 0,
         notices: String::new(),
     };
     // Ten minutes and a minute more, on an input off by 100 ppm.
@@ -2095,19 +2336,33 @@ fn a_take_with_pre_and_post_roll_fills_the_selection_only() -> Result<()> {
 }
 #[test]
 fn a_stop_in_the_pre_roll_leaves_everything_as_it_was() -> Result<()> {
-    let mut desk = Desk::new()?;
-    desk.arm(&[1]);
-    let before = desk.studio.doc.clone();
-    rolled(&mut desk, 20_000..30_000, [15_000, 0])?;
-    desk.step(20);
-    let at = desk.studio.tape.live.as_ref().unwrap().at;
-    assert!((5000..20_000).contains(&at), "{at}");
-    desk.studio.run(Action::Play)?;
-    desk.land();
-    assert_eq!(desk.studio.status, "Stopped before the take began");
-    assert!(desk.studio.doc == before && desk.studio.cursor == 20_000);
-    let folder = desk.dir.path().join("Audio Files");
-    assert_eq!(std::fs::read_dir(folder)?.count(), 0);
+    // An input that goes after that took nothing. One that went before did.
+    for (lost, told) in [
+        (None, "Stopped before the take began"),
+        (Some(false), "Stopped before the take began"),
+        (Some(true), "Error · the input device stopped"),
+    ] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        let before = desk.studio.doc.clone();
+        rolled(&mut desk, 20_000..30_000, [15_000, 0])?;
+        desk.step(20);
+        let at = desk.studio.tape.live.as_ref().unwrap().at;
+        assert!((5000..20_000).contains(&at), "{at}");
+        if lost == Some(true) {
+            desk.studio.ears.unplug();
+        }
+        desk.studio.run(Action::Play)?;
+        if lost == Some(false) {
+            desk.studio.ears.unplug();
+        }
+        desk.land();
+        let status = &desk.studio.status;
+        assert!(status.starts_with(told), "{lost:?} {status}");
+        assert!(desk.studio.doc == before && desk.studio.cursor == 20_000);
+        let folder = desk.dir.path().join("Audio Files");
+        assert_eq!(std::fs::read_dir(folder)?.count(), 0);
+    }
     Ok(())
 }
 #[test]
@@ -2192,6 +2447,97 @@ fn a_stop_waits_for_audio_that_is_still_on_its_way() -> Result<()> {
         panic!("{}", desk.studio.status);
     };
     assert_eq!((clip.start, clip.frames), (10_240, 256));
+    Ok(())
+}
+#[test]
+fn an_input_that_falls_silent_in_the_pre_roll_is_told() -> Result<()> {
+    // Playback comes a block into the take, or stops right at its start.
+    // Whoever cancels wants nothing of it.
+    let told = "Error · nothing was recorded, as the input never came in";
+    let before = "Stopped before the take began";
+    for (blocks, end, status) in [
+        (2, Action::Stop, told),
+        (1, Action::Stop, before),
+        (2, Action::Cancel, before),
+    ] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        rolled(&mut desk, 10_240..20_480, [1024, 0])?;
+        desk.step(3);
+        let intake = desk.ends.borrow_mut().1.take();
+        desk.step(blocks);
+        desk.studio.run(end)?;
+        desk.land();
+        drop(intake);
+        assert_eq!(desk.studio.status, status);
+        assert!(desk.clips(1).is_empty());
+    }
+    Ok(())
+}
+#[test]
+fn a_take_that_ends_in_its_first_block_is_kept() -> Result<()> {
+    use crate::multitrack::tests::{await_that, break_off, hold, midway};
+    let begin = || -> Result<Desk> {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        rolled(&mut desk, 10_240..20_480, [1024, 0])?;
+        Ok(desk)
+    };
+    let early = |desk: &Desk| desk.studio.tape.live.as_ref().unwrap().early;
+    let mut desk = begin()?;
+    let mut ahead = 0;
+    while early(&desk) {
+        desk.step(1);
+        ahead += 1;
+    }
+    desk.studio.run(Action::Cancel)?;
+    desk.land();
+    // Something else may fail too while that block is being added.
+    for beside in [false, true] {
+        let mut desk = begin()?;
+        desk.step(ahead - 1);
+        assert!(early(&desk));
+        let mut intake = desk.ends.borrow_mut().1.take().unwrap();
+        let mut block = None;
+        let ends = desk.ends.clone();
+        desk.rig.turn(
+            |out, time, now| {
+                if let Some(stage) = &mut ends.borrow_mut().0 {
+                    stage.render(out, time, now);
+                }
+            },
+            |data, now, late| block = Some((data.to_vec(), now, late)),
+        );
+        let (mut data, now, late) = block.unwrap();
+        let last = data.len() - 4;
+        data[last..].fill(f32::NAN);
+        let live = desk.studio.tape.live.as_ref().unwrap();
+        let shared = live.take.as_ref().unwrap().shared();
+        hold(&shared, true);
+        let adds = thread::spawn(move || {
+            intake.push(&data, now, late);
+            intake
+        });
+        await_that(|| midway(&shared));
+        if beside {
+            break_off(&shared);
+        }
+        desk.poll();
+        // However long the driver takes, within reason.
+        thread::sleep(Duration::from_millis(1100));
+        desk.poll();
+        hold(&shared, false);
+        let intake = adds.join().unwrap();
+        desk.ends.borrow_mut().1 = Some(intake);
+        desk.land();
+        assert!(
+            desk.studio.status.contains("no sound"),
+            "{}",
+            desk.studio.status
+        );
+        let clips = desk.clips(1);
+        assert!(clips.len() == 1 && clips[0].start == 10_240 && clips[0].frames < 256);
+    }
     Ok(())
 }
 #[test]
@@ -2362,6 +2708,54 @@ fn a_punch_in_the_count_off_begins_with_the_pass() -> Result<()> {
     let taken = desk.audio(&clip);
     let own = taken.iter().zip(&desk.music[6000..]);
     assert!(own.filter(|(x, m)| (*x - m[0]).abs() > 1e-4).count() < 8);
+    Ok(())
+}
+#[test]
+fn a_punch_that_never_began_is_told_with_its_reason() -> Result<()> {
+    for (lost, told) in [
+        (false, "Stopped before the take began"),
+        (true, "Error · the input device stopped"),
+    ] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        count(&mut desk);
+        desk.studio.tape.mode = Mode::Quick;
+        desk.studio.cursor = 6000;
+        let before = desk.studio.doc.clone();
+        desk.studio.run(Action::Play)?;
+        desk.step(20);
+        desk.studio.run(Action::Record)?;
+        desk.step(4);
+        match lost {
+            true => desk.studio.ears.unplug(),
+            false => desk.studio.run(Action::Play)?,
+        }
+        desk.land();
+        assert!(
+            desk.studio.status.starts_with(told),
+            "{}",
+            desk.studio.status
+        );
+        assert!(desk.studio.doc == before && desk.studio.cursor == 6000);
+        let folder = desk.dir.path().join("Audio Files");
+        assert_eq!(std::fs::read_dir(folder)?.count(), 0);
+    }
+    Ok(())
+}
+#[test]
+fn a_silent_input_is_no_trouble_of_a_pass_without_a_punch() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.arm(&[1]);
+    count(&mut desk);
+    desk.studio.tape.mode = Mode::Quick;
+    desk.studio.run(Action::Play)?;
+    desk.step(20);
+    let intake = desk.ends.borrow_mut().1.take();
+    desk.step((BAR as usize + 12_000) / 256);
+    desk.studio.run(Action::Play)?;
+    desk.land();
+    drop(intake);
+    assert_eq!(desk.studio.status, "Stopped · nothing was punched in");
     Ok(())
 }
 #[test]

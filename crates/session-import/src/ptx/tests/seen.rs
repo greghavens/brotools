@@ -47,7 +47,7 @@ pub(super) fn bare(raw: &[u8]) -> Vec<u8> {
 const UNKNOWN_PATHS: &str = "Tracks cannot be moved or removed in this Pro Tools file, because \
                              its paths have an unknown layout";
 /// Paths that belong to the track with this identifier.
-fn paths(id: &[u8], change: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+pub(super) fn paths(id: &[u8], change: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
     let mut owner = [&[0, 0, 0, 0, 0x2a, 0, 0, 0][..], id, &[4, 0, 0, 0], b"Many"].concat();
     change(&mut owner);
     let path = [&[0; 7][..], &block(0x1059, 1, &owner)].concat();

@@ -4,7 +4,7 @@ use super::{
     Clock, Placed, Position,
     clips::{self, Changes, Heard, Unit, Written},
     desk::level,
-    document, lanes, markers,
+    document, lanes, markers, marks,
     mixer::{Feed, Mixer, Strip},
     names,
     order::{self, Arranged, Order},
@@ -1028,7 +1028,7 @@ pub(super) fn why_tracks_stay(
         let what = "its lists of MIDI inputs and outputs have an unknown layout";
         return Some(format!("{all} {what}"));
     }
-    if order::owners(&c).is_err() {
+    if marks::owners(&c).is_err() {
         return Some(format!("{all} its paths have an unknown layout"));
     }
     let gone = super::remove::missing(doc, homes, now).ok()?;

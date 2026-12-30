@@ -14,7 +14,7 @@ use super::{
     container::{Block, Container, unmask},
     desk,
     document::Document,
-    index,
+    index, marks,
     mixer::{Id, Kind, TAG},
     numbers::{Numbers, Of},
     order::{self, unknown, whole},
@@ -303,7 +303,7 @@ pub(super) fn with_ports(c: &Container) -> Result<BTreeSet<usize>> {
 }
 /// Strips that own paths of the session. Those would be left without their track.
 pub(super) fn with_paths(c: &Container, doc: &Document) -> Result<BTreeSet<usize>> {
-    let owners = order::owners(c)?;
+    let owners = marks::owners(c)?;
     let mixer = doc.mixer.as_ref().ok().and_then(|m| m.as_ref());
     let strips = mixer.ok_or_else(unknown)?.strips.iter().enumerate();
     Ok(strips
@@ -509,7 +509,7 @@ fn without(c: &Container, doc: &Document, gone: &BTreeSet<usize>) -> Result<Vec<
     for (at, bytes) in numbers.renewed(left)? {
         cuts.put(at, &bytes);
     }
-    for at in order::marked(c, ids.len())? {
+    for at in marks::places(c, ids.len())? {
         let left = stay.iter().filter(|s| **s).count();
         cuts.count(at - 4, stay.len(), left)?;
         for (n, _) in stay.iter().enumerate().filter(|(_, stay)| !**stay) {
