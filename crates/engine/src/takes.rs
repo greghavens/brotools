@@ -89,8 +89,12 @@ fn note(tracks: &mut [Track], chosen: &[bool]) {
 }
 /// Set mutes as their buttons do, which also choose between lanes: a lane that is
 /// opened joins the open ones, or takes the place of a choice that is all muted. One
-/// that is muted next to an open one is no longer chosen.
-pub(super) fn press(tracks: &mut [Track], mutes: &[(usize, bool)]) {
+/// that is muted next to an open one is no longer chosen. Only the takes of the
+/// tracks that were `pressed` are chosen from. Others that follow in a mix group
+/// keep their choice.
+pub(super) fn press(tracks: &mut [Track], mutes: &[(usize, bool)], pressed: &[usize]) {
+    let own = pressed.iter().filter_map(|&i| Some(tracks[i].take?.group));
+    let own = own.collect::<HashSet<_>>();
     let mut chosen = shut(tracks).into_iter().map(|s| !s).collect::<Vec<_>>();
     let open = |tracks: &[Track]| {
         let all = tracks.iter().filter(|t| !t.mute).filter_map(|t| t.take);
@@ -105,7 +109,9 @@ pub(super) fn press(tracks: &mut [Track], mutes: &[(usize, bool)]) {
     let now = open(tracks);
     let mut replaced = HashSet::new();
     for &(i, on) in &turned {
-        let Some(lane) = tracks[i].take else { continue };
+        let Some(lane) = tracks[i].take.filter(|l| own.contains(&l.group)) else {
+            continue;
+        };
         if on {
             chosen[i] = !now.contains(&lane.group);
         } else if !chosen[i] && !before.contains(&lane.group) {
