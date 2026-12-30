@@ -1622,7 +1622,8 @@ fn follows(processed: bool, sends: bool) -> Result<()> {
             120 => player.seek(30_000),
             // The pan moves by itself, and goes back to the hand.
             // The second of two in a row begins as soon as the first is over.
-            30 | 38 | 39 | 50 | 124 | 134 if sends => {
+            // One changes while playback is paused, and fades once it goes on.
+            30 | 38 | 39 | 50 | 92 | 124 | 134 if sends => {
                 let at = |frame, left| brotools_engine::PanPoint {
                     frame,
                     left,
@@ -1642,6 +1643,22 @@ fn follows(processed: bool, sends: bool) -> Result<()> {
                 let mut new = new.pans(&player.delays(), [(1, &*points, -3.)])?;
                 assert!(player.turn_over(&mut new), "{n}");
                 assert!(mixer.set(1, &doc.tracks[1]));
+            }
+            // The level does the same.
+            70 | 93 if sends => {
+                let at = |frame, gain| brotools_engine::GainPoint {
+                    frame,
+                    gain,
+                    step: false,
+                };
+                let points = match n {
+                    70 => vec![at(0, 0.4), at(1, 0.4)],
+                    _ => vec![],
+                };
+                doc.tracks[1].gain_points = points.into();
+                let gains = doc.tracks.iter().map(|t| t.gain_points.clone());
+                let mut new = brotools_engine::Curves::new(gains.collect());
+                assert!(player.turn_over(&mut new), "{n}");
             }
             // Mutes, and comes back.
             130 | 140 => {
