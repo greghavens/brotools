@@ -331,7 +331,7 @@ type Field<T> = fn(&mut egui::Ui, &mut T) -> bool;
 
 /// The settings of the Quantize page. Those with a switch count while it is on.
 #[derive(Clone, Debug)]
-struct Settings {
+pub(super) struct Settings {
     starts: bool,
     ends: bool,
     keep: bool,
@@ -340,10 +340,10 @@ struct Settings {
     note: Option<(u8, Shape)>,
     tuplet: (bool, (u8, u8)),
     offset: (bool, i16),
-    swing: (bool, u16),
+    pub swing: (bool, u16),
     include: (bool, u8),
     exclude: (bool, u8),
-    strength: (bool, u8),
+    pub strength: (bool, u8),
     random: (bool, u8),
 }
 impl Default for Settings {
@@ -391,6 +391,40 @@ pub(super) fn upto(ui: &mut egui::Ui, value: &mut u8, range: RangeInclusive<u8>)
     typed(ui, value, range, 1., |v| format!("{v}%"), read_percent)
 }
 impl Settings {
+    /// Whether an option is on that the toolbars do not show.
+    pub fn has_more(&self) -> bool {
+        let fields = [self.include, self.exclude, self.random];
+        self.tuplet.0 || self.offset.0 || fields.iter().any(|f| f.0)
+    }
+    pub fn grid_name(&self) -> String {
+        match self.note {
+            None => "Follow Grid".into(),
+            Some((_, Shape::Straight)) => note_name(self.note) + " note",
+            _ => note_name(self.note),
+        }
+    }
+    pub fn grid_art(&self) -> &'static str {
+        match self.note {
+            None => "timebase-ticks",
+            Some((1..=4, _)) => "note-quarter",
+            Some((8, Shape::Triplet)) => "note-eighth-triplet",
+            Some((8, _)) => "note-eighth",
+            Some((16, _)) => "note-sixteenth",
+            Some(_) => "note-thirtysecond",
+        }
+    }
+    /// The entries of the Quantize Grid menu. True if another one was chosen.
+    pub fn grids(&mut self, ui: &mut egui::Ui) -> bool {
+        let old = self.note;
+        for note in [1, 2, 4, 8, 16, 32, 64] {
+            for shape in [Shape::Straight, Shape::Dotted, Shape::Triplet] {
+                let note = Some((note, shape));
+                ui.selectable_value(&mut self.note, note, note_name(note));
+            }
+        }
+        ui.selectable_value(&mut self.note, None, FOLLOW);
+        self.note != old
+    }
     fn how(&self, seed: u64, grid: Grid) -> Result<Quantizing> {
         let (note, kind) = match (self.note, grid) {
             (Some(note), _) => note,
@@ -443,15 +477,7 @@ impl Settings {
         egui::ComboBox::from_id_salt("quantize grid")
             .width(170.)
             .selected_text(note_name(self.note))
-            .show_ui(ui, |ui| {
-                for note in [1, 2, 4, 8, 16, 32, 64] {
-                    for shape in [Shape::Straight, Shape::Dotted, Shape::Triplet] {
-                        let note = Some((note, shape));
-                        ui.selectable_value(&mut self.note, note, note_name(note));
-                    }
-                }
-                ui.selectable_value(&mut self.note, None, FOLLOW);
-            });
+            .show_ui(ui, |ui| self.grids(ui));
         ui.end_row();
         switched(ui, &mut self.tuplet, "Tuplet:", |ui, (notes, of)| {
             let one = typed(ui, notes, 1..=99, 0.1, |v| v.to_string(), whole);
@@ -519,7 +545,7 @@ fn number(ui: &mut egui::Ui, value: &mut i16, range: RangeInclusive<i16>, unit: 
     let read = |text: &str| whole(text.trim_end_matches(unit));
     typed(ui, value, range, 0.1, |v| format!("{v}{unit}"), read)
 }
-fn read_percent(text: &str) -> Option<f64> {
+pub(super) fn read_percent(text: &str) -> Option<f64> {
     whole(text.trim_end_matches('%'))
 }
 pub(super) fn whole(text: &str) -> Option<f64> {
@@ -675,7 +701,7 @@ pub(super) struct Window {
     from_to: (u8, u8),
     to: u8,
     steps: i16,
-    settings: Settings,
+    pub settings: Settings,
     performed: Performed,
     picking: Picking,
     /// Quantize once with the settings as they are.
