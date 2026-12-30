@@ -1307,3 +1307,6 @@ fn goes_on(room: &mut Room, tries: [Tried; 2]) -> Result<()> {
     assert_eq!(at(room), 16_000);
     Ok(())
 }
+#[cfg(test)]
+#[path = "thru_tests.rs"]
+mod thru_tests;
