@@ -442,12 +442,14 @@ dependencies = [
  "cpal",
  "eframe",
  "hound",
+ "log",
  "rfd",
  "rtrb",
  "serde_json",
  "sysinfo",
  "tempfile",
  "winapi-util",
+ "winit",
 ]
 
 [[package]]
