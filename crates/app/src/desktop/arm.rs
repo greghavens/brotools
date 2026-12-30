@@ -238,11 +238,12 @@ impl Arm {
 pub(super) const DARK: C = C::from_rgb(128, 30, 30);
 /// Red by turns with another face.
 pub(super) fn flash(ui: &egui::Ui, other: C) -> C {
+    if blink(ui) { RED } else { other }
+}
+/// Every other half second.
+pub(super) fn blink(ui: &egui::Ui) -> bool {
     ui.ctx().request_repaint_after(Duration::from_millis(250));
-    match ui.input(|i| i.time).rem_euclid(1.) < 0.5 {
-        true => RED,
-        false => other,
-    }
+    ui.input(|i| i.time).rem_euclid(1.) < 0.5
 }
 /// The buttons left of solo and mute.
 pub(super) fn buttons(
