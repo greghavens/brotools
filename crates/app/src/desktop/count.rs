@@ -90,6 +90,7 @@ impl Studio {
             self.turn_count();
         }
         if press.double_clicked() {
+            self.keep_wait();
             self.open_count();
         }
         press.on_hover_text("Count Off · click to turn on or off, double-click for its options");
