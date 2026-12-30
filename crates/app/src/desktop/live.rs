@@ -17,6 +17,7 @@ const COLUMNS: u32 = 20;
 pub(super) const FULL: &str = "a pass holds 200 punches. Stop to go on";
 /// Milliseconds of the crossfade beside each end of a punch.
 const FADE: u64 = 10;
+pub(super) type Place = (u64, Option<Range<u64>>, bool);
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(super) enum Mode {
@@ -105,6 +106,7 @@ pub(super) struct Tape {
     /// The next Play records.
     pub ready: bool,
     pub live: Option<Live>,
+    pub wait: wait::Wait,
 }
 struct Lane {
     track: usize,
@@ -703,6 +705,7 @@ impl Studio {
             return Err("stop playback before recording".into());
         } else {
             self.tape.ready ^= true;
+            self.drop_wait();
         }
         Ok(())
     }
@@ -751,39 +754,74 @@ impl Studio {
             _ => false,
         }
     }
-    /// Whether this begins a take when nothing runs.
+    /// Whether this begins a take when nothing runs, or changes how one would.
     fn records(&self, a: &Action) -> bool {
         let idle = self.playback.is_none() || self.paused;
         match a {
-            Action::Record => true,
+            Action::Record | Action::Wait => true,
             Action::Play => idle && (self.tape.ready || self.punches()),
             _ => false,
         }
     }
     /// Tells why nothing was recorded while a dialog holds the session, where
-    /// buttons and keys are otherwise ignored.
-    pub(super) fn refuse_take(&mut self, a: &Action) {
+    /// buttons and keys are otherwise ignored. Returns whether it is refused.
+    pub(super) fn refuse_take(&mut self, a: &Action) -> bool {
         let runs = self.recording.is_some() || self.tape.live.is_some();
-        if !runs && self.dialog_open() && self.records(a) {
+        let refused = !runs && self.dialog_open() && self.records(a);
+        if refused {
             self.status = format!("Error · {DIALOG}");
         }
+        refused
     }
     /// Plays from the cursor and records in the background, for punches.
     pub(super) fn begin_punches(&mut self) -> Result<()> {
-        self.take(self.tape.ready)?;
-        self.tape.ready = false;
-        Ok(())
+        self.begin(self.tape.ready)
     }
     /// Record now, at the selection or from the cursor on.
     pub(super) fn record(&mut self) -> Result<()> {
-        self.take(true)?;
+        self.begin(true)
+    }
+    fn begin(&mut self, at_once: bool) -> Result<()> {
+        match self.tape.wait.on {
+            true => self.begin_wait(at_once),
+            false => self.begin_recording(at_once, None),
+        }
+    }
+    /// What was played from `first` on began it.
+    pub(super) fn begin_recording(&mut self, at_once: bool, first: Option<Instant>) -> Result<()> {
+        self.tape.wait.first = first;
+        self.take(at_once)?;
         // Until then another try still records.
         self.tape.ready = false;
         Ok(())
     }
+    /// What Loop Playback goes over again and again. It does so for keyboards,
+    /// but not for audio.
+    fn goes_round(&self) -> Option<Range<u64>> {
+        let keys = self.arm.keys();
+        let alone = !keys.is_empty() && self.armed_lanes().is_subset(keys);
+        let round = alone && self.tape.mode == Mode::Normal;
+        self.cycle.active().filter(|_| round)
+    }
+    /// Where a take begins now, the range it covers if one is selected, and
+    /// whether it goes over that again and again.
+    pub(super) fn place(&self) -> Place {
+        let range = self.span.as_ref().map(tools::Span::range);
+        let range = range.filter(|r| !r.is_empty() && !self.tape.mode.punches());
+        let round = self.goes_round();
+        let looped = self.tape.mode == Mode::Loop || round.is_some();
+        let range = range.or(round);
+        (
+            range.as_ref().map_or(self.cursor, |r| r.start),
+            range,
+            looped,
+        )
+    }
     /// Starts a take. One for punches is recorded into the session `at_once`,
     /// or once the Record button is pressed.
     fn take(&mut self, at_once: bool) -> Result<()> {
+        // Of this take alone, even if it cannot begin.
+        let played = self.tape.wait.first.take();
         if self.recording.is_some() || self.tape.live.is_some() {
             return Err("a recording is already running".into());
         }
@@ -793,28 +831,22 @@ impl Studio {
         }
         self.commit_pending_mix();
         let doc = self.doc.clone().ok_or("open a session")?;
-        let range = self.span.as_ref().map(tools::Span::range);
         let quick = self.tape.mode.punches();
-        let mut range = range.filter(|r| !r.is_empty() && !quick);
+        let (mut start, range, looped) = self.place();
         let second = u64::from(doc.sample_rate);
         if self.tape.mode == Mode::Loop && range.as_ref().is_none_or(|r| r.end - r.start < second) {
             return Err("select at least one second to loop record".into());
         }
         let armed = self.armed(&doc)?;
-        // Loop Playback goes round for keyboards, but not for audio.
-        let cycle = armed.is_empty() && self.tape.mode == Mode::Normal;
-        let cycle = self.cycle.active().filter(|_| cycle);
-        if cycle.is_some() && range.is_none() {
-            range = cycle.clone();
-        }
+        let cycle = looped && self.tape.mode != Mode::Loop;
         let short = |r: &Range<u64>| r.end - r.start < second / 10;
-        if cycle.is_some() && range.as_ref().is_some_and(short) {
+        if cycle && range.as_ref().is_some_and(short) {
             return Err("a loop to record in lasts at least a tenth of a second".into());
         }
-        let mut start = range.as_ref().map_or(self.cursor, |r| r.start);
-        let looped = self.tape.mode == Mode::Loop || cycle.is_some();
         let [before, after] = self.rolls.active();
-        let before = before.min(start);
+        // Whoever has begun to play is not kept waiting.
+        let waited = played.is_some();
+        let before = if waited { 0 } else { before.min(start) };
         let length = range.as_ref().map(|r| r.end - r.start);
         // The new take is heard in place of what the tracks hold there.
         let tracks = armed.iter().map(|a| a.track).collect::<BTreeSet<_>>();
@@ -918,12 +950,15 @@ impl Studio {
             looped,
         };
         // Nothing can fail from here on, so the end of the take lets go of it.
-        self.inputs.take.begin();
+        if !waited {
+            self.inputs.take.begin();
+        }
         let release = self.inputs.take.release;
-        let keys = match at_once || !quick {
+        let mut keys = match at_once || !quick {
             true => KeyLanes::new(plan, self.arm.keys(), how, release),
             false => KeyLanes::new(plan, &BTreeSet::new(), how, release),
         };
+        keys.first = played;
         let lanes = armed.iter().map(|a| Lane {
             track: a.track,
             stereo: matches!(a.inputs, Inputs::Stereo(..)),
@@ -973,7 +1008,7 @@ impl Studio {
         Ok(())
     }
     /// The armed tracks with a new file for each, beside the session.
-    fn armed(&self, doc: &Session) -> Result<Vec<Armed>> {
+    pub(super) fn armed(&self, doc: &Session) -> Result<Vec<Armed>> {
         let tracks = match self.tape.mode {
             Mode::Track => doc.linked(self.arm.punchable()),
             _ => &self.armed_lanes() - self.arm.keys(),
@@ -1056,6 +1091,9 @@ impl Studio {
     /// The keys that end a take work ahead of any dialog.
     pub(super) fn stop_keys(&mut self, ctx: &egui::Context) {
         let Some(live) = &mut self.tape.live else {
+            if self.waiting() && ctx.input_mut(cancel_key) {
+                self.give_up_wait();
+            }
             if self.dialog_open() && ctx.input_mut(record_key) {
                 self.refuse_take(&Action::Record);
             }

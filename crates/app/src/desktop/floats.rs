@@ -9,7 +9,7 @@ use toolbar::{BLUE, Form, at};
 /// What the Transport window shows beside the buttons.
 pub(super) struct Parts {
     counters: bool,
-    midi: bool,
+    pub(super) midi: bool,
     meters: bool,
     expanded: bool,
     /// One of the window's menus is open.
@@ -136,26 +136,11 @@ impl Studio {
             self.floats.steps.clear();
         }
         let mut key = keys.into_iter().flatten().next();
-        if matches!(key, Some(Action::Cancel))
-            && let Some(action) = key.take()
-        {
-            // Even while a dialog holds the session.
-            self.action(action);
+        if let Some(cancel) = key.take_if(|k| matches!(k, Action::Cancel)) {
+            self.window_key(cancel, free);
         }
-        if !free {
-            if matches!(key, Some(Action::Record)) && self.tape.live.is_some() {
-                self.action(Action::Record);
-                return false;
-            }
-            if let Some(key) = &key {
-                self.refuse_take(key);
-            }
-            return matches!(key, Some(Action::Play | Action::Record));
-        }
-        if let Some(action) = act.or(paint).or(clock).or(key) {
-            self.action(action);
-        }
-        false
+        let act = act.or(paint).or(clock).filter(|_| free);
+        act.or(key).is_some_and(|act| self.window_key(act, free))
     }
     fn transport_face(&mut self, ui: &mut egui::Ui, open: bool) {
         let size = self.floats.parts.window();
@@ -216,7 +201,7 @@ impl Studio {
             Self::unit_menu(ui, place, name, units);
         }
     }
-    fn midi_controls(&mut self, ui: &mut egui::Ui, o: egui::Pos2, full: bool) {
+    pub(super) fn midi_controls(&mut self, ui: &mut egui::Ui, o: egui::Pos2, full: bool) {
         use egui::Align2;
         if full {
             well(ui, at(o, 11., 8., 48., 145.));
@@ -255,16 +240,28 @@ impl Studio {
         } else if press.clicked() {
             self.turn_click();
         }
-        for (left, name, art, on) in [
-            (11., "Wait for Note", "wait-for-note", false),
-            // The session always follows its tempo map.
-            (116., "Tempo Ruler Enable", "conductor", true),
-        ] {
-            let place = at(o, top, left, 20., 31.);
-            key(ui, place, Key::new(name, name).lit(on, BLUE).enabled(false));
-            let ink = if on { C::WHITE } else { LABEL };
-            icons::mark(ui, place, art, ink.gamma_multiply(0.4));
+        let place = at(o, top, 11., 20., 31.);
+        let on = self.tape.wait.on;
+        let lit = on && (!self.waiting() || arm::blink(ui));
+        let help = "Wait for Note · recording starts with the first note · F11";
+        let press = key(ui, place, Key::new(wait::NAME, help).lit(lit, BLUE));
+        icons::mark(
+            ui,
+            place,
+            "wait-for-note",
+            if lit { C::WHITE } else { LABEL },
+        );
+        if press.clicked() && !self.refuse_take(&Action::Wait) {
+            self.turn_wait();
         }
+        // The session always follows its tempo map.
+        let (name, place) = ("Tempo Ruler Enable", at(o, top, 116., 20., 31.));
+        key(
+            ui,
+            place,
+            Key::new(name, name).lit(true, BLUE).enabled(false),
+        );
+        icons::mark(ui, place, "conductor", C::WHITE.gamma_multiply(0.4));
         self.merge_key(ui, at(o, top, 81., 20., 31.));
     }
     fn output_meter(&mut self, ui: &mut egui::Ui, o: egui::Pos2, full: bool) {

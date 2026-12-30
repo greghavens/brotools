@@ -63,7 +63,7 @@ impl Room {
             over: vec![(0, self.keys.how(false))],
             release: self.keys.release,
             heard_only: false,
-            first: first.map(|ms| self.at(ms)),
+            first: first.map(|ms| (self.at(ms), tracks.iter().copied().collect())),
             quantize: self.quantize.map(|to| Ok((to, 1))),
         };
         self.keys.write(doc, lanes, &way, clock).unwrap()

@@ -77,6 +77,7 @@ impl Studio {
                     .add(egui::Button::new("Exit").shortcut_text("Ctrl+Q"))
                     .clicked()
                 {
+                    self.give_up_wait();
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });

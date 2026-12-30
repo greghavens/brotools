@@ -248,6 +248,7 @@ impl Studio {
         Ok(())
     }
     pub(super) fn revert(&mut self) -> Result<()> {
+        self.give_up_wait();
         self.commit_pending_mix();
         let known = if self.original.is_some() {
             self.reopen_pro_tools()?
@@ -507,6 +508,8 @@ impl Studio {
                 Ok(())
             }
             Dialog::Count(count, click) => {
+                // The transport may have turned it on or off meanwhile.
+                count.on = self.count.on;
                 self.count = count.clone();
                 self.click.when = click.when;
                 self.update_inserts();
