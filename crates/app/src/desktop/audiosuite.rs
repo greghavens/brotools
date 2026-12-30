@@ -527,6 +527,7 @@ impl Studio {
                 .show(ctx, |ui| {
                     ui.add_enabled_ui(free, |ui| self.audiosuite(ui, own));
                 });
+            keypad::claim(ctx);
             *act = ctx.input_mut(window::tape_key);
             if act.is_none() && !ctx.wants_keyboard_input() {
                 *act = ctx.input(|i| {
