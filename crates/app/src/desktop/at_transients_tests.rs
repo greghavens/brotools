@@ -206,9 +206,83 @@ fn cuts_and_steps_wait_until_nothing_else_is_under_way() -> Result<()> {
         let _ = ctx.run(button(true), |ctx| w.studio.poll_tabs(ctx));
         assert!(starts(&w, 0) == [0] && w.studio.span == before);
         let _ = ctx.run(button(false), |ctx| w.studio.poll_tabs(ctx));
+        assert!(starts(&w, 0) == [0] && w.studio.span == before);
+        let _ = ctx.run(Default::default(), |ctx| w.studio.poll_tabs(ctx));
         assert_eq!(starts(&w, 0).len(), if cut { 3 } else { 1 });
         assert_eq!(w.studio.span == before, cut);
     }
+    Ok(())
+}
+/// Drags in the first clip while cuts of it wait, and returns that clip.
+fn dragged(from: (f32, f32), to: f32) -> Result<(u64, u64, u64)> {
+    let mut w = window()?;
+    w.studio.span = None;
+    w.studio.selection = Some((0, 0));
+    w.studio.separate_at_transients(0);
+    searched(&w);
+    let (from, to) = (w.at(from.0, 0, from.1), w.at(to, 0, from.1));
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let ctx = w.ctx.clone();
+    for (n, event) in [
+        egui::Event::PointerMoved(from),
+        button(from, true),
+        egui::Event::PointerMoved(from.lerp(to, 0.5)),
+        egui::Event::PointerMoved(to),
+        button(to, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // The pointer only goes over the clip before that. Then the search is
+        // looked at first in each frame, as the window does.
+        w.time += 0.4;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(Window::WIDTH, 600.),
+            )),
+            time: Some(w.time),
+            events: vec![event],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            if n > 0 {
+                w.studio.poll_tabs(ctx);
+            }
+            let panel = egui::CentralPanel::default().frame(egui::Frame::NONE);
+            panel.show(ctx, |ui| w.studio.timeline(ui));
+        });
+    }
+    let after = w.clips(0);
+    assert_eq!(after.len(), 1, "{after:?}");
+    // The clip is another now, so it is not cut any more.
+    settle(&mut w);
+    w.frame(vec![]);
+    w.studio.poll_tabs(&ctx);
+    assert_eq!((&w.clips(0), w.studio.status.as_str()), (&after, CHANGED));
+    Ok(after[0])
+}
+#[test]
+fn a_clip_trimmed_while_cuts_wait_stays_trimmed() -> Result<()> {
+    let (start, _, frames) = dragged((0.998, 0.7), 0.75)?;
+    assert!(
+        start == 0 && frames.abs_diff(36_000) < 150,
+        "{start} {frames}"
+    );
+    Ok(())
+}
+#[test]
+fn a_clip_moved_while_cuts_wait_stays_moved() -> Result<()> {
+    let (start, _, frames) = dragged((0.5, 0.7), 0.75)?;
+    assert!(
+        start.abs_diff(12_000) < 150 && frames == 48_000,
+        "{start} {frames}"
+    );
     Ok(())
 }
 #[test]
