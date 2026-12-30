@@ -464,11 +464,12 @@ impl Clock {
     pub fn stalled(&self) -> bool {
         self.view(|v| {
             let own = v.own(self.planned.load(Relaxed).min(v.span()));
-            let inside = |r: &Run| {
-                let at = r.began.saturating_sub(self.delay);
-                own.start < at && at < own.end
-            };
-            v.output.iter().skip(1).any(inside)
+            // Several gaps in one reach from the first to the last.
+            v.output.windows(2).any(|runs| {
+                let last = runs[1].began;
+                let first = runs[0].gap.min(last).saturating_sub(self.delay);
+                first < own.end && own.start < last.saturating_sub(self.delay)
+            })
         })
     }
     /// The output has been given the first `span` timeline frames. Until then
@@ -1642,6 +1643,10 @@ mod tests {
         }
         let all = (380_000..410_000).step_by(10).map(|n| place(at(n)));
         assert!(all.collect::<Vec<_>>().is_sorted());
+        // The second lies right at the end, but the first is within the take.
+        assert!(clock.stalled());
+        clock.plan(384_000);
+        assert!(!clock.stalled());
     }
     #[test]
     fn a_short_take_places_notes_by_its_first_estimates() {
