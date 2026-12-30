@@ -3668,6 +3668,11 @@ fn a_held_enter_goes_on_in_a_field_with_lines() {
     assert_eq!([(); 2].map(|_| frame(held())), [4, 4]);
     frame(vec![key(Enter, false)]);
     assert_eq!([(); 3].map(|_| frame(held())), [5, 6, 7]);
+    // The end of one hold and the start of the next in the same frame.
+    frame(vec![key(Tab, true)]);
+    let both = vec![key(Enter, true), key(Enter, false), key(Enter, true)];
+    assert_eq!(frame(both), 8);
+    assert_eq!(frame(held()), 9);
 }
 #[test]
 fn a_held_enter_presses_no_button_that_the_focus_moves_to() {
