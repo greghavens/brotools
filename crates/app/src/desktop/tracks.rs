@@ -100,8 +100,6 @@ pub(super) enum Ask {
     Mix(Box<Track>),
     /// A send with other controls.
     Send(usize, brotools_engine::Send),
-    /// Nothing of what was moved on these sends counts.
-    Unturn(usize),
     /// A hand is on the fader, which may not move yet.
     Touch,
     Automation(AutomationMode),
@@ -568,7 +566,7 @@ pub(super) fn send(
     let name = now.map_or("", |s| s.bus.as_str());
     let press = field(ui, place, &id, name, now.is_some_and(|s| s.gain > 0.));
     if let Some(now) = now {
-        return send_level(ui, press, n, now);
+        return send_level(press, n, now);
     }
     egui::Popup::menu(&press).show(|ui| {
         for bus in buses.iter().filter(|b| **b != track.name) {
@@ -584,14 +582,8 @@ pub(super) fn send(
 }
 /// The level and the pan are heard while they are moved. Escape has them back
 /// where they were.
-fn send_level(
-    ui: &egui::Ui,
-    press: egui::Response,
-    n: usize,
-    now: &brotools_engine::Send,
-) -> Option<Ask> {
+fn send_level(press: egui::Response, n: usize, now: &brotools_engine::Send) -> Option<Ask> {
     let mut ask = None;
-    let moving = ui.id().with(("send moves", n));
     let press = press.on_hover_text(format!("{} · {} dB", now.bus, mix::written(now.gain)));
     egui::Popup::menu(&press)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -612,23 +604,14 @@ fn send_level(
             if ui.button("0 dB").clicked() {
                 draft.gain = 1.;
             }
-            let mut held = level.dragged() || level.is_pointer_button_down_on();
             if let Some(pan) = &mut draft.pan {
-                held |= pan_dials(ui, pan, groups::is_panned(now));
+                pan_dials(ui, pan, groups::is_panned(now));
             }
             ui.checkbox(&mut draft.pre_fader, "Pre-fader");
             // The toolkit ends a drag on Escape as if the button had been let go.
-            let moved = ui.data(|d| d.get_temp::<bool>(moving)).is_some();
-            let escaped = tools::escaped(ui.ctx());
-            if escaped {
-                ask = moved.then_some(Ask::Unturn(n));
-            } else if draft != *now {
+            if draft != *now && !tools::escaped(ui.ctx()) {
                 ask = Some(Ask::Send(n, draft));
             }
-            ui.data_mut(|d| match held && !escaped {
-                true => d.insert_temp(moving, true),
-                false => d.remove::<bool>(moving),
-            });
             if ui.button("More…").clicked() {
                 ask = Some(Ask::Routes);
                 ui.close();
