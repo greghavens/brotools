@@ -75,7 +75,13 @@ impl Track {
                 still.gain = 1.;
             }
         }
-        track.keep_sends(|send| options.takes_along(self, send));
+        let mono = self.pan.is_some_and(|p| p.right.is_none());
+        track.keep_sends(|send| {
+            // Their place ahead of the fader, or beside the pan, is gone.
+            let moved =
+                options.volume && send.pre_fader || options.pan && mono && send.pan.is_some();
+            options.sends && !moved
+        });
         if options.pan {
             (track.balance, track.pan_points) = (0., Default::default());
             track.pan = self.pan.map(|p| Pan {
@@ -88,16 +94,6 @@ impl Track {
             }
         }
         track
-    }
-}
-
-impl Commit {
-    /// The new track gets this send of its source.
-    fn takes_along(&self, source: &Track, send: &Send) -> bool {
-        let mono = source.pan.is_some_and(|p| p.right.is_none());
-        // Their place ahead of the fader, or beside the pan, is gone.
-        let moved = self.volume && send.pre_fader || self.pan && mono && send.pan.is_some();
-        self.sends && !moved
     }
 }
 
@@ -171,6 +167,7 @@ impl Session {
         let count = self.tracks.len();
         let mut names = self.names();
         let mut lanes = automation::Products::default();
+        let shut = takes::shut(&self.tracks);
         let mut anchors = Vec::new();
         for (job, clips) in jobs.iter().zip(clips) {
             let i = job.track;
@@ -182,6 +179,15 @@ impl Session {
             let name = tries.find(|n| !names.contains(n)).ok_or("no name left")?;
             names.insert(name.clone());
             let mut new = source.committed(name, options, job.inserts, clips);
+            if shut[i] {
+                // A lane that is not chosen is silent, and stays so without the
+                // others. A mute alone would let its sends sound.
+                new.props.inactive |= new.mute;
+            } else if options.source == Source::Mute {
+                // The source goes on with these, all along the timeline.
+                new.keep_sends(|s| !s.pre_fader);
+            }
+            new.props.chosen = false;
             if !options.groups {
                 if !options.volume {
                     self.apply(&mut new, &self.masters(i), &mut lanes)?;
@@ -204,13 +210,8 @@ impl Session {
             }
             Source::Inactive => doc.set_active(old, false)?,
             Source::Mute => {
-                for &i in old {
-                    doc.tracks[i].mute = true;
-                    // A mute leaves sends ahead of the fader open. Those that the
-                    // new track has would sound twice.
-                    let goes = |s: &Send| options.takes_along(&self.tracks[i], s);
-                    doc.tracks[i].keep_sends(|s| !(s.pre_fader && goes(s)));
-                }
+                takes::remember(&mut doc.tracks);
+                old.iter().for_each(|&i| doc.tracks[i].mute = true);
             }
             Source::Delete => {
                 // Finds them again wherever they end up.
