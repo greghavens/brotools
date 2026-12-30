@@ -505,6 +505,9 @@ fn stranded(before: &Session, now: &Session, reached: &BTreeSet<u64>) -> Vec<Los
     out
 }
 
+/// The mark shows that a clip can have come from elsewhere, though not which gain
+/// it had there. The rest of the track is written, so this is not about its clips.
+const REPLACED: &str = "clip gain of colored or quantized clips";
 /// Recordings that clips with a gain show. See `gain::held`.
 type Held = BTreeSet<PathBuf>;
 /// Clips by what they sound like, in the order they play.
@@ -625,7 +628,13 @@ pub(super) fn unite(lost: Vec<Lost>, whole: &[(&Track, [Option<u64>; 2])]) -> Ve
     let states = states(&plain, &plain).map(|s| s.0);
     let mut out = Vec::<Lost>::new();
     for mut one in lost {
-        let whole_track = ["clip colors", "input", "name", "performance to restore"];
+        let whole_track = [
+            "clip colors",
+            REPLACED,
+            "input",
+            "name",
+            "performance to restore",
+        ];
         if (whole_track.contains(&one.what) || states.contains(&one.what))
             && let Some((Some(origin), _)) = one.track
             && let Some((track, _)) = whole.iter().find(|w| w.1.contains(&Some(origin)))
@@ -979,6 +988,8 @@ fn differences(a: &Track, b: &Track, (was, held): (Option<&Track>, &Held), out: 
     } = a;
     // The format has no place for them.
     let painted = a.clips.iter().any(|c| c.props.color.is_some());
+    let marked = |c: &Clip| c.props.color.is_some() || c.props.moved != 0;
+    let replaced = a.clips.iter().any(|c| held.contains(&c.media) && marked(c));
     let changed = |m: &MidiTrack| m.events.iter().any(|e| e.was.is_some());
     let changed =
         a.midi.as_ref().is_some_and(changed) || a.clips.iter().any(|c| c.props.moved != 0);
@@ -1001,6 +1012,7 @@ fn differences(a: &Track, b: &Track, (was, held): (Option<&Track>, &Held), out: 
         ("volume automation", a.gain_points == b.gain_points),
         ("pan automation", a.pan_points == b.pan_points),
         ("clips", (&a.clips, a.take) == (&b.clips, b.take)),
+        (REPLACED, !replaced),
         ("notes", a.midi == b.midi),
         ("frozen audio", a.frozen == b.frozen),
         ("input", a.input == b.input),
