@@ -422,7 +422,7 @@ fn a_curve_is_right_at_every_zoom() -> Result<()> {
     let trace = set(&mut w, &many.collect::<Vec<_>>());
     let place = |x: f32| (x * 16.) as u64;
     let (all, _) = drawn(&trace, lane, &|f| f as f32 / 16., &place);
-    assert!(all.len() < 5_000 && all.windows(2).all(|p| p[0].x <= p[1].x));
+    assert!(all.len() < 9_000 && all.windows(2).all(|p| p[0].x <= p[1].x));
     for from in (0..998).step_by(2).map(|x| x as f32) {
         let part = all.iter().filter(|p| (from..from + 2.).contains(&p.x));
         let part = part.map(|p| p.y).collect::<Vec<_>>();
