@@ -2,38 +2,49 @@
 use super::{
     Result,
     far::{Back, Far, ROOM},
-    wire::{Answer, Ask, BLOCK, Block, Knob, STATE, Saved, TEXT, VERSION, greeted},
+    helper::LAST,
+    link::{self, Stream},
+    settings::{FAREWELL, Requests, Settings, lock, note},
+    wire::{Answer, Ask, BLOCK, Block, Inbox, Knob, Saved, VERSION, greeted},
 };
-use brotools_engine::plugins::{Foreign, Host, Hosted, Insert, Outside, State as PluginState};
+use brotools_engine::plugins::{
+    Foreign, Host, Hosted, Insert, Outside, State as PluginState, Values,
+};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::{
     collections::{BTreeMap, VecDeque},
     ffi::OsString,
+    fs::File,
     path::PathBuf,
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed},
-        mpsc::{SyncSender, sync_channel},
+        mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync_channel},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
-/// How long a helper may take to be ready.
+/// How long a helper may take to be ready, with all that is written to it and read.
 const READY: Duration = Duration::from_secs(10);
-/// How long one may owe any block before it counts as hung.
+/// How long one may owe a block, or leave a message lie, before it counts as hung.
 const HUNG: Duration = Duration::from_secs(2);
-/// How long the threads of one that has ended may still take.
-/// How long the next to play waits for the state of the last.
-const HAND: Duration = Duration::from_millis(400);
+/// How long the system may take to let go of one that was killed.
 const LEAVE: Duration = Duration::from_secs(2);
+/// How long the next to play waits for the state of the last. It plays meanwhile.
+const HAND: Duration = Duration::from_secs(3);
 /// One that fails more often than this within that time stays off.
 const TRIES: usize = 3;
 const WITHIN: Duration = Duration::from_secs(60);
 /// How often the threads look for work. They are not woken, as the callback
 /// would have to call the system for that.
 const LOOK: Duration = Duration::from_micros(500);
+const TICK: Duration = Duration::from_millis(2);
+/// The most edits that go ahead of one block.
+const EDITS: usize = 1024;
+/// One that waits is replaced once the controls rest for this long.
+const REST: Duration = Duration::from_millis(300);
 /// Blocks a plug-in has to be back in, one of which it takes to fill it.
 pub const LEAD: usize = 12;
 
@@ -43,6 +54,10 @@ pub struct Helper {
     pub program: PathBuf,
     pub args: Vec<OsString>,
     pub env: Vec<(OsString, OsString)>,
+    /// Where all goes that is printed in there. Else nobody hears it.
+    pub log: Option<PathBuf>,
+    /// It calls back over the network of this computer, as it has to on Windows.
+    pub net: bool,
 }
 impl Helper {
     pub fn new(program: impl Into<PathBuf>) -> Self {
@@ -50,19 +65,25 @@ impl Helper {
             program: program.into(),
             args: vec![],
             env: vec![],
+            log: None,
+            net: cfg!(not(unix)),
         }
     }
-    /// It has no console of its own, and nobody hears what it prints.
-    pub(crate) fn command(&self) -> Command {
+    /// Without a way to it yet. It has no console of its own.
+    pub(crate) fn command(&self) -> Result<Command> {
         let mut command = Command::new(&self.program);
         command.args(&self.args).envs(self.env.iter().cloned());
-        command.stdout(Stdio::piped()).stderr(Stdio::null());
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+        if let Some(log) = &self.log {
+            let log = File::options().append(true).create(true).open(log)?;
+            command.stdout(log.try_clone()?).stderr(log);
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x0800_0000);
         }
-        command
+        Ok(command)
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,10 +96,10 @@ pub enum State {
     Hung,
     /// It failed too often, or cannot be started. It stays off until asked for.
     Off,
-    /// It wants another delay, for which playback has to be prepared again.
+    /// It wants another delay, for which it has to be opened again.
     Changed,
 }
-/// What a plug-in is up to. Anyone may read it at any time.
+/// What a plug-in is up to in one place that plays it. Anyone may read it at any time.
 #[derive(Debug, Default)]
 pub struct Status {
     state: AtomicU8,
@@ -88,11 +109,11 @@ pub struct Status {
     pub(crate) now: AtomicU64,
     /// Nobody plays it any more.
     pub(crate) gone: AtomicBool,
-    /// Its helper has said all that it will.
-    ended: AtomicBool,
     again: AtomicBool,
-    /// The last time that the state of the plug-in was asked for.
-    wanted: AtomicU64,
+    /// See `Settings::join`.
+    place: u64,
+    pub(crate) requests: Requests,
+    why: Mutex<Option<String>>,
 }
 impl Status {
     pub fn state(&self) -> State {
@@ -114,6 +135,9 @@ impl Status {
     pub fn retry(&self) {
         self.again.store(true, Relaxed);
     }
+    fn fail(&self, why: impl ToString) {
+        *lock(&self.why) = Some(why.to_string());
+    }
     /// What is wrong, or was.
     pub fn told(&self) -> Option<String> {
         let missed = self.missed();
@@ -123,97 +147,15 @@ impl Status {
             State::Crashed => "The plug-in crashed and is started again",
             State::Hung => "The plug-in did not answer and is started again",
             State::Off => "The plug-in is off, as it failed too often",
-            State::Changed => "The plug-in changed its delay. Start playback again to hear it",
+            State::Changed => "The plug-in changed its delay and is opened again",
         };
         let frames = missed.saturating_mul(BLOCK as u64);
-        Some(format!("{why} · {frames} frames were heard without it"))
-    }
-}
-
-/// The state that a plug-in has said last.
-#[derive(Default)]
-struct Kept {
-    state: Option<Arc<[u8]>>,
-    /// Counts the states.
-    version: u64,
-    /// The last request that was answered, and why the plug-in could not.
-    answered: u64,
-    failed: Option<String>,
-}
-/// Where the controls of a plug-in stand that were set, and its state. Every
-/// helper gets them all, so one that is started again goes on as it was. What was
-/// set counts more than what the state says of it.
-#[derive(Default)]
-pub(crate) struct Settings {
-    kept: Mutex<Kept>,
-    said: Condvar,
-    /// Counts the requests for a state.
-    asks: AtomicU64,
-    /// Each with the change that it came with.
-    values: Mutex<BTreeMap<u32, (f64, u64)>>,
-    /// Counts the changes.
-    changes: AtomicU64,
-}
-impl Settings {
-    pub(crate) fn of(kept: &Foreign) -> Arc<Self> {
-        let own = Self::default();
-        own.kept().state = kept.state.as_ref().map(|s| s.0.clone());
-        kept.values
-            .iter()
-            .for_each(|(id, value)| own.set(*id, *value));
-        Arc::new(own)
-    }
-    fn kept(&self) -> MutexGuard<'_, Kept> {
-        self.kept.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-    /// The state and its version.
-    pub(crate) fn state(&self) -> (Option<Arc<[u8]>>, u64) {
-        let kept = self.kept();
-        (kept.state.clone(), kept.version)
-    }
-    /// Takes what a plug-in says. One that cannot say it leaves what was there.
-    fn keep(&self, number: u64, saved: Saved) {
-        let mut kept = self.kept();
-        kept.failed = match saved {
-            Saved::Nothing => None,
-            Saved::State(state) => {
-                if kept.state.as_ref() != Some(&state) {
-                    kept.state = Some(state);
-                    kept.version += 1;
-                }
-                None
-            }
-            Saved::Failed(why) => Some(why),
-        };
-        kept.answered = kept.answered.max(number);
-        self.said.notify_all();
-    }
-    /// Waits for the answer to this request.
-    fn wait(&self, number: u64, wait: Duration) -> Result<()> {
-        let waits = |kept: &mut Kept| kept.answered < number;
-        let done = self.said.wait_timeout_while(self.kept(), wait, waits);
-        let (kept, time) = done.unwrap_or_else(PoisonError::into_inner);
-        match &kept.failed {
-            _ if time.timed_out() => Err("the plug-in does not say its state in time".into()),
-            Some(why) => Err(why.clone().into()),
-            None => Ok(()),
-        }
-    }
-    fn all(&self) -> MutexGuard<'_, BTreeMap<u32, (f64, u64)>> {
-        self.values.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-    fn set(&self, id: u32, value: f64) {
-        let mut all = self.all();
-        let change = self.changes.load(Relaxed) + 1;
-        all.insert(id, (value, change));
-        self.changes.store(change, Relaxed);
-    }
-    /// What was set behind this change, and the last change by now.
-    fn since(&self, change: u64) -> (Vec<(u32, f64)>, u64) {
-        let all = self.all();
-        let new = all.iter().filter(|(_, v)| v.1 > change);
-        let new = new.map(|(&id, v)| (id, v.0)).collect();
-        (new, self.changes.load(Relaxed))
+        let last = lock(&self.why).clone();
+        let last = last.filter(|_| self.state() != State::Running);
+        let last = last.map_or(String::new(), |why| format!(" ({why})"));
+        Some(format!(
+            "{why}{last} · {frames} frames were heard without it"
+        ))
     }
 }
 
@@ -240,16 +182,17 @@ struct Sent {
     from: u64,
     at: Instant,
 }
-/// What a helper has not answered yet, in order. The callback never sees it.
+/// What a helper has not answered yet, in order, and what is being written to it. The
+/// callback never sees it.
 #[derive(Default)]
-pub(crate) struct Owed(Mutex<VecDeque<Sent>>);
+pub(crate) struct Owed {
+    blocks: Mutex<VecDeque<Sent>>,
+    writing: Mutex<Option<Instant>>,
+}
 impl Owed {
-    fn all(&self) -> MutexGuard<'_, VecDeque<Sent>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
     /// Notes one that is sent next, unless too many are on their way.
     fn add(&self, sent: Sent) -> bool {
-        let mut all = self.all();
+        let mut all = lock(&self.blocks);
         let room = all.len() < ROOM;
         if room {
             all.push_back(sent);
@@ -258,104 +201,141 @@ impl Owed {
     }
     /// The next answer, if it is to what was asked first.
     fn settle(&self, block: Block) -> Option<Back> {
-        let sent = self.all().pop_front()?;
+        let sent = lock(&self.blocks).pop_front()?;
         let fits = (sent.number, sent.turn) == (block.number, block.turn);
         fits.then_some(Back {
             block,
             from: sent.from,
         })
     }
+    /// Whatever is written goes through here, so that somebody sees if it is stuck.
+    fn write(&self, ask: &Ask, to: &mut Stream) -> Result<()> {
+        *lock(&self.writing) = Some(Instant::now());
+        let done = ask.write(to);
+        *lock(&self.writing) = None;
+        done
+    }
+    fn is_empty(&self) -> bool {
+        lock(&self.blocks).is_empty()
+    }
     /// How long the oldest has been waited for.
     fn age(&self) -> Duration {
-        let all = self.all();
-        all.front().map_or(Duration::ZERO, |s| s.at.elapsed())
+        let block = lock(&self.blocks).front().map(|s| s.at);
+        let write = *lock(&self.writing);
+        let ages = [block, write].into_iter().flatten();
+        ages.map(|t| t.elapsed()).max().unwrap_or_default()
+    }
+}
+/// A helper process and the way to it. Nothing that reads or writes there outlives it.
+pub(crate) struct Line {
+    child: Mutex<Child>,
+    stream: Stream,
+}
+impl Line {
+    pub fn new(child: Child, stream: Stream) -> Arc<Self> {
+        Arc::new(Self {
+            child: Mutex::new(child),
+            stream,
+        })
+    }
+    pub fn stream(&self) -> Result<Stream> {
+        self.stream.try_clone()
+    }
+    fn runs(&self) -> bool {
+        matches!(lock(&self.child).try_wait(), Ok(None))
+    }
+    /// Ends it at once, with all that waits for it.
+    pub fn cut(&self) {
+        self.stream.cut();
+        let _ = lock(&self.child).kill();
+    }
+}
+impl Drop for Line {
+    fn drop(&mut self) {
+        // It ends by itself once nobody asks any more, but not if it hangs.
+        self.stream.cut();
+        let child = lock(&self.child);
+        let mut child = child;
+        let since = Instant::now();
+        while since.elapsed() < Duration::from_millis(300) {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return;
+            }
+            thread::sleep(TICK);
+        }
+        link::end(&mut child, LEAVE);
     }
 }
 type Reader = JoinHandle<Option<Producer<Back>>>;
 /// Who hears the answers of a helper.
 pub(crate) enum Ear {
     /// The callback, by way of its ring.
-    Ring(Producer<Back>, Arc<Owed>, Arc<AtomicBool>),
+    Ring(Producer<Back>, Arc<Heard>),
     /// Somebody who waits for each. It ends with the helper.
     Straight(SyncSender<Answer>),
 }
+/// What the reader of a helper has for others.
+pub(crate) struct Heard {
+    owed: Owed,
+    settings: Arc<Settings>,
+    status: Arc<Status>,
+    /// Another delay was told.
+    changed: AtomicBool,
+    /// It has said all that it will.
+    done: AtomicBool,
+    /// It began with the state that counts, so what it says of that does as well.
+    counts: AtomicBool,
+}
 /// A helper that is ready.
 pub(crate) struct Ready {
-    child: Child,
-    pub(crate) ask: Option<ChildStdin>,
+    pub(crate) line: Arc<Line>,
     pub(crate) latency: u32,
     pub(crate) tail: u32,
-    knobs: Vec<Knob>,
-    /// The last change of the settings that it has, and the version of its state.
-    change: u64,
+    pub(crate) omitted: u32,
+    pub(crate) knobs: Vec<Knob>,
+    /// Its first state, if that was asked for.
+    pub(crate) saved: Option<Saved>,
+    /// The last edit and the version of the state that it has.
+    edit: u64,
     version: u64,
     /// Lets the reader go on to the audio.
     pub(crate) play: SyncSender<Ear>,
     reader: Option<Reader>,
 }
-impl Drop for Ready {
-    fn drop(&mut self) {
-        // It ends by itself once nobody asks any more, but not if it hangs.
-        self.ask = None;
-        let since = Instant::now();
-        while since.elapsed() < Duration::from_millis(300) {
-            if !matches!(self.child.try_wait(), Ok(None)) {
-                return;
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-/// `first` asks for its state too, as nobody knows it yet.
+/// Starts a helper with what the settings have. `first` asks for its state too, as
+/// nobody knows it yet. All of it has one deadline, and `stop` can end it earlier.
 pub(crate) fn start(
     helper: &Helper,
     id: &str,
     rate: u32,
-    settings: &Arc<Settings>,
+    settings: &Settings,
     first: bool,
+    stop: &dyn Fn() -> Result<()>,
 ) -> Result<Ready> {
-    let ((state, version), (values, change)) = (settings.state(), settings.since(0));
-    // Neither would arrive whole.
-    if id.len() > TEXT {
-        return Err("the name of the plug-in and its file is too long".into());
-    }
-    if state.as_ref().is_some_and(|s| s.len() > STATE) {
-        return Err("the state of the plug-in is too large".into());
-    }
-    let mut child = helper
-        .command()
-        .stdin(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("cannot start {}: {e}", helper.program.display()))?;
-    let (ask, answer) = (child.stdin.take(), child.stdout.take());
-    let (say, ready) = sync_channel(2);
-    let (play, begin) = sync_channel(1);
-    let mut started = Ready {
-        child,
-        ask: None,
-        latency: 0,
-        tail: 0,
-        knobs: vec![],
-        change,
-        version,
-        play,
-        reader: None,
+    let until = Instant::now() + READY;
+    let own = settings.start();
+    Ask::check(id, own.state.as_deref(), own.values.len())?;
+    let late = || match Instant::now() < until {
+        true => stop(),
+        false => Err("the plug-in does not open in time".into()),
     };
-    let mut answer = answer.ok_or("no pipe from the helper")?;
-    let own = settings.clone();
+    let (child, stream) = link::begin(helper, &[], &late)?;
+    let line = Line::new(child, stream);
+    let (say, said) = sync_channel(2);
+    let (play, begin) = sync_channel(1);
+    let mut answer = line.stream.try_clone()?;
     let read = move || {
-        let said = greeted(&mut answer).and_then(|()| Answer::read(&mut answer));
-        let more = first && matches!(said, Ok(Answer::Ready { .. }));
-        say.send(said).ok()?;
+        let mut inbox = Inbox::default();
+        let ready = greeted(&mut answer).and_then(|()| inbox.read(&mut answer));
+        let more = first && matches!(ready, Ok(Answer::Ready { .. }));
+        say.send(ready).ok()?;
         if more {
-            say.send(Answer::read(&mut answer)).ok()?;
+            say.send(inbox.read(&mut answer)).ok()?;
         }
         match begin.recv().ok()? {
-            Ear::Ring(from, owed, changed) => Some(hear(&mut answer, from, &owed, &changed, &own)),
+            Ear::Ring(from, heard) => Some(hear(&mut answer, &mut inbox, from, &heard)),
             Ear::Straight(to) => {
-                while let Ok(next) = Answer::read(&mut answer) {
+                while let Ok(next) = inbox.read(&mut answer) {
                     if to.send(next).is_err() {
                         break;
                     }
@@ -365,79 +345,87 @@ pub(crate) fn start(
         }
     };
     let reader = thread::Builder::new().name("plug-in answers".into());
-    started.reader = Some(reader.spawn(read)?);
+    let reader = reader.spawn(read)?;
     let open = Ask::Open {
         version: VERSION,
         rate,
         id: id.into(),
-        state,
-        values,
+        state: own.state,
+        values: own.values,
     };
-    // It can be more than a pipe holds, and a helper may never read it.
-    let mut ask = ask.ok_or("no pipe to the helper")?;
+    // It can be more than the way holds, and a helper may never read it. What is cut
+    // ends this thread too.
+    let mut ask = line.stream.try_clone()?;
     let asker = thread::Builder::new().name("plug-in opens".into());
-    let asker = asker.spawn(move || {
-        let asked = open.write(&mut ask);
-        let asked = asked.and_then(|()| match first {
-            true => Ask::Save(0).write(&mut ask),
-            false => Ok(()),
-        });
-        (ask, asked)
+    asker.spawn(move || {
+        let _ = open.write(&mut ask);
+        if first {
+            let _ = Ask::Save(1).write(&mut ask);
+        }
     })?;
-    // One that has ended already says why, if it could.
-    match ready.recv_timeout(READY) {
-        Ok(Ok(Answer::Ready {
-            version,
+    let next = || -> Result<Answer> {
+        loop {
+            match said.recv_timeout(Duration::from_millis(20)) {
+                Ok(answer) => return answer.map_err(|e| format!("the plug-in failed: {e}").into()),
+                Err(RecvTimeoutError::Disconnected) => return Err("the plug-in failed".into()),
+                Err(RecvTimeoutError::Timeout) => late()?,
+            }
+        }
+    };
+    let made = (|| {
+        let (latency, tail, omitted, knobs) = match next()? {
+            Answer::Ready {
+                version,
+                latency,
+                tail,
+                omitted,
+                knobs,
+            } if version == VERSION => (latency, tail, omitted, knobs),
+            Answer::Ready { version, .. } => {
+                return Err(format!("the helper speaks version {version}, not {VERSION}").into());
+            }
+            Answer::Refused(why) => return Err(why.into()),
+            _ => return Err("the helper answers what nobody asked".into()),
+        };
+        let saved = match first.then(next).transpose()? {
+            None => None,
+            Some(Answer::Saved(_, saved)) => Some(saved),
+            Some(_) => return Err("the helper answers what nobody asked".into()),
+        };
+        Ok(Ready {
+            line: line.clone(),
             latency,
             tail,
+            omitted,
             knobs,
-        })) if version == VERSION => {
-            let (ask, asked) = join(asker).ok_or("the helper does not listen")?;
-            started.ask = Some(ask);
-            asked?;
-            (started.latency, started.tail, started.knobs) = (latency, tail, knobs);
-        }
-        Ok(Ok(Answer::Ready { version, .. })) => {
-            return Err(format!("the helper speaks version {version}, not {VERSION}").into());
-        }
-        Ok(Ok(Answer::Refused(why))) => return Err(why.into()),
-        Ok(Ok(_)) => return Err("the helper answers what nobody asked".into()),
-        Ok(Err(e)) => return Err(format!("the plug-in failed as it was opened: {e}").into()),
-        Err(_) => {
-            // It is of no use to ask it to leave.
-            let _ = started.child.kill();
-            return Err("the plug-in does not open in time".into());
-        }
+            saved,
+            edit: own.edit,
+            version: own.version,
+            play,
+            reader: Some(reader),
+        })
+    })();
+    if made.is_err() {
+        // It is of no use to ask it to leave.
+        line.cut();
     }
-    if first {
-        match ready.recv_timeout(READY) {
-            Ok(Ok(Answer::Saved(_, saved))) => {
-                settings.keep(0, saved);
-                // It is its own.
-                started.version = settings.state().1;
-            }
-            Ok(Ok(_)) => return Err("the helper answers what nobody asked".into()),
-            Ok(Err(e)) => return Err(format!("the plug-in failed to say its state: {e}").into()),
-            Err(_) => {
-                let _ = started.child.kill();
-                return Err("the plug-in does not say its state in time".into());
-            }
-        }
-    }
-    Ok(started)
+    made
 }
 /// Passes on what comes back, until nothing does or it makes no sense.
 fn hear(
     answer: &mut impl std::io::Read,
+    inbox: &mut Inbox,
     mut from: Producer<Back>,
-    owed: &Owed,
-    changed: &AtomicBool,
-    settings: &Settings,
+    heard: &Heard,
 ) -> Producer<Back> {
+    let status = &heard.status;
     loop {
-        match Answer::read(answer) {
+        match inbox.read(answer) {
             Ok(Answer::Audio(block)) => {
-                let Some(back) = owed.settle(block) else {
+                // Behind another delay it would be in another place than was
+                // prepared for.
+                let back = heard.owed.settle(block);
+                let Some(back) = back.filter(|_| !heard.changed.load(Relaxed)) else {
                     return from;
                 };
                 // One with a sample that is no number counts as missing. Without
@@ -446,54 +434,72 @@ fn hear(
                     let _ = from.push(back);
                 }
             }
-            Ok(Answer::Saved(number, saved)) => settings.keep(number, saved),
-            Ok(Answer::Latency(_)) => {
-                changed.store(true, Relaxed);
-                // Audio from here on would be in another place than was prepared
-                // for. The keeper ends the helper, and with it this.
-                while Answer::read(answer).is_ok() {}
+            Ok(Answer::Saved(number, saved)) => {
+                let wrong = match &saved {
+                    Saved::Failed(why) => Some(why.clone()),
+                    _ => None,
+                };
+                if heard.counts.load(Relaxed) {
+                    heard.settings.keep(status.place, saved);
+                }
+                // Behind the state, which whoever has asked reads next.
+                status.requests.answer(number, wrong);
+            }
+            Ok(Answer::Latency(_)) => heard.changed.store(true, Relaxed),
+            Ok(Answer::Moved(id, value)) => {
+                if heard.counts.load(Relaxed) {
+                    heard.settings.moved(status.place, id, value);
+                }
+            }
+            Ok(Answer::Knobs(knobs)) => {
+                heard.settings.renew(knobs);
+            }
+            // Only matters where a file waits for it.
+            Ok(Answer::Tail(_)) => {}
+            Ok(Answer::Refused(why)) => {
+                status.fail(why);
+                return from;
+            }
+            Ok(Answer::Done) => {
+                heard.done.store(true, Relaxed);
                 return from;
             }
             _ => return from,
         }
     }
 }
-/// Passes on what the callback has, and what is set behind the change and the
-/// version that the helper has, until told to stop.
-fn say(
-    mut ask: ChildStdin,
-    mut to: Consumer<Block>,
-    owed: &Owed,
-    stop: &AtomicBool,
-    settings: &Settings,
-    status: &Status,
-    (mut change, version): (u64, u64),
-) -> Consumer<Block> {
-    // One that waited has a state from before. The new one says of the controls
-    // what it likes, so they follow all.
-    let (state, last) = settings.state();
-    if let Some(state) = state.filter(|_| last != version) {
-        if Ask::Load(state).write(&mut ask).is_err() {
-            return to;
-        }
-        change = 0;
+/// An error once nobody does.
+fn plays(status: &Status) -> Result<()> {
+    match status.gone.load(Relaxed) {
+        true => Err("nobody plays it any more".into()),
+        false => Ok(()),
     }
-    let mut wanted = 0;
+}
+/// How the audio to a helper ends.
+const PLAYS: u8 = 0;
+/// It is to say its state and end.
+const PARTS: u8 = 1;
+/// Another goes on in its place.
+const RESTS: u8 = 2;
+/// Passes on what the callback has, and ahead of it what was edited since the helper
+/// began, until told to stop.
+fn say(
+    mut ask: Stream,
+    mut to: Consumer<Block>,
+    heard: &Heard,
+    stop: &AtomicU8,
+    edit: u64,
+) -> Consumer<Block> {
+    let (settings, status, owed) = (&heard.settings, &heard.status, &heard.owed);
+    let (mut edit, mut wanted) = (edit, 0);
     // The first without a gap, and the one that would go on from there.
     let mut run = None;
-    while !stop.load(Relaxed) {
-        if settings.changes.load(Relaxed) != change {
-            let (new, last) = settings.since(change);
-            let mut new = new.into_iter().map(|(id, value)| Ask::Set(id, value));
-            if new.any(|a| a.write(&mut ask).is_err()) {
-                break;
+    while stop.load(Relaxed) == PLAYS {
+        if let Some(number) = status.requests.open().filter(|n| *n > wanted) {
+            wanted = number;
+            if owed.write(&Ask::Save(number), &mut ask).is_err() {
+                return to;
             }
-            change = last;
-        }
-        let last = status.wanted.load(Relaxed);
-        if last != std::mem::replace(&mut wanted, last) && Ask::Save(last).write(&mut ask).is_err()
-        {
-            break;
         }
         let Ok(block) = to.pop() else {
             thread::sleep(LOOK);
@@ -515,13 +521,26 @@ fn say(
             continue;
         }
         run = Some((from, (number.wrapping_add(1), turn)));
-        if Ask::Audio(block).write(&mut ask).is_err() {
-            break;
+        // They wait here and not in the helper, so none is there without a block
+        // that takes it.
+        if settings.edits() != edit {
+            let (new, last) = settings.since(edit, EDITS);
+            let mut new = new.into_iter().map(|(id, value)| Ask::Set(id, value));
+            if new.any(|a| owed.write(&a, &mut ask).is_err()) {
+                return to;
+            }
+            edit = last;
         }
+        if owed.write(&Ask::Audio(block), &mut ask).is_err() {
+            return to;
+        }
+    }
+    if stop.load(Relaxed) == PARTS {
+        let _ = owed.write(&Ask::End, &mut ask);
     }
     to
 }
-/// Waits a while for a thread, and leaves it alone if it does not end.
+/// Waits a while for a thread. Whatever it reads or writes is cut by then.
 fn join<T>(thread: JoinHandle<T>) -> Option<T> {
     let since = Instant::now();
     while !thread.is_finished() {
@@ -532,64 +551,25 @@ fn join<T>(thread: JoinHandle<T>) -> Option<T> {
     }
     thread.join().ok()
 }
-/// Serves one helper until it fails or is no longer wanted. The rings come back
-/// unless a thread is stuck with them.
-fn serve(
-    mut ready: Ready,
-    ends: Ends,
-    status: &Arc<Status>,
-    settings: &Arc<Settings>,
-) -> (State, Option<Ends>) {
-    let owed = Arc::<Owed>::default();
-    let (stop, changed) = (Arc::<AtomicBool>::default(), Arc::<AtomicBool>::default());
-    let (Some(ask), Some(reader)) = (ready.ask.take(), ready.reader.take()) else {
-        return (State::Off, None);
-    };
-    let Ends { to, from } = ends;
-    if ready
-        .play
-        .send(Ear::Ring(from, owed.clone(), changed.clone()))
-        .is_err()
-    {
-        return (State::Off, None);
-    }
-    let writer = {
-        let (owed, stop) = (owed.clone(), stop.clone());
-        let writer = thread::Builder::new().name("plug-in asks".into());
-        let (settings, status) = (settings.clone(), status.clone());
-        let has = (ready.change, ready.version);
-        writer.spawn(move || say(ask, to, &owed, &stop, &settings, &status, has))
-    };
-    let Ok(writer) = writer else {
-        return (State::Off, None);
-    };
-    let end = loop {
-        thread::sleep(Duration::from_millis(2));
-        if status.gone.load(Relaxed) {
-            break State::Running;
-        }
-        if changed.load(Relaxed) {
-            break State::Changed;
-        }
-        let ended = !matches!(ready.child.try_wait(), Ok(None));
-        if ended || reader.is_finished() || writer.is_finished() {
-            break State::Crashed;
-        }
-        if owed.age() > HUNG {
-            break State::Hung;
-        }
-    };
-    status.set(end);
-    stop.store(true, Relaxed);
-    // Both threads can be at a pipe that only its end lets go of.
-    if end != State::Running {
-        let _ = ready.child.kill();
-    }
-    let to = join(writer);
-    drop(ready);
-    let from = join(reader).flatten();
-    let ends = to.zip(from).map(|(to, from)| Ends { to, from });
-    (end, ends)
+enum End {
+    As(State),
+    /// This one goes on in its place.
+    Next(Box<Ready>),
+}
+/// The place before, whose state is still to come.
+struct Before {
+    status: Arc<Status>,
+    asked: Option<u64>,
+    until: Instant,
+}
+/// Whether what plays is what was last known. It plays from the start in any case.
+enum Hand {
+    /// The place before has not said its last yet.
+    Waits(Before),
+    Look,
+    /// One that has all of it is prepared, and goes on in its place.
+    Comes(Receiver<Result<Ready>>),
+    Done,
 }
 struct Keeper {
     helper: Helper,
@@ -598,59 +578,214 @@ struct Keeper {
     latency: u32,
     settings: Arc<Settings>,
     status: Arc<Status>,
-    /// The place that began to play it before this one.
-    before: Option<Arc<Status>>,
+    hand: Hand,
 }
 impl Drop for Keeper {
     fn drop(&mut self) {
-        self.status.ended.store(true, Relaxed);
+        if self.status.state() == State::Changed {
+            self.settings.outdated.store(true, Relaxed);
+        }
+        // Else a place that failed would count for ever.
+        self.settings.leave(self.status.place, None);
+        self.status.requests.close();
     }
 }
 impl Keeper {
-    /// This one goes on where that has got to, as far as it says so in time.
-    fn take_over(&mut self) {
-        let Some(before) = self.before.take() else {
-            return;
+    /// Whether this helper has what was known last. If not, another is prepared beside
+    /// the audio, which goes on in its place. Until then it says nothing that counts.
+    fn hand_over(&mut self, ready: &Ready, spare: bool, heard: &Heard) -> Option<Ready> {
+        let place = self.status.place;
+        match &mut self.hand {
+            Hand::Waits(before) => {
+                let requests = &before.status.requests;
+                let mut done = self.settings.owner() == place || Instant::now() >= before.until;
+                // One that ends says its state by itself, and leaves then.
+                if !done && !before.status.gone.load(Relaxed) {
+                    let number = *before.asked.get_or_insert_with(|| requests.ask());
+                    done = before.status.state() != State::Running;
+                    done |= requests.result(number).is_some();
+                }
+                if done {
+                    self.settings.take(place);
+                    self.hand = Hand::Look;
+                }
+            }
+            Hand::Look => {
+                // One that waited has edits only as they are made while it plays.
+                // Some of them matter as it starts, as for its delay.
+                let edits = spare && self.settings.edits() != ready.edit;
+                if self.settings.state().1 == ready.version && !edits {
+                    self.hand = Hand::Done;
+                    heard.counts.store(true, Relaxed);
+                    return None;
+                }
+                let (helper, id, rate) = (self.helper.clone(), self.id.clone(), self.rate);
+                let (settings, status) = (self.settings.clone(), self.status.clone());
+                let (say, next) = sync_channel(1);
+                let thread = thread::Builder::new().name("plug-in renewal".into());
+                let begun = thread.spawn(move || {
+                    let _ = say.send(start(&helper, &id, rate, &settings, false, &|| {
+                        plays(&status)
+                    }));
+                });
+                self.hand = match begun {
+                    Ok(_) => Hand::Comes(next),
+                    Err(_) => Hand::Done,
+                };
+            }
+            Hand::Comes(next) => match next.try_recv() {
+                Ok(Ok(next)) => {
+                    self.hand = Hand::Done;
+                    return Some(next);
+                }
+                Err(TryRecvError::Empty) => {}
+                Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
+                    // Then this is what there is.
+                    self.hand = Hand::Done;
+                    heard.counts.store(true, Relaxed);
+                    self.status.requests.ask();
+                }
+            },
+            Hand::Done => heard.counts.store(true, Relaxed),
+        }
+        None
+    }
+    /// Serves one helper until it fails, is no longer wanted, or another takes its
+    /// place. The rings come back unless a thread is stuck with them.
+    fn serve(&mut self, mut ready: Ready, ends: Ends, spare: bool) -> (End, Option<Ends>) {
+        let line = ready.line.clone();
+        let status = self.status.clone();
+        let heard = Arc::new(Heard {
+            owed: Owed::default(),
+            settings: self.settings.clone(),
+            status: status.clone(),
+            changed: AtomicBool::new(false),
+            done: AtomicBool::new(false),
+            counts: AtomicBool::new(matches!(self.hand, Hand::Done)),
+        });
+        let stop = Arc::new(AtomicU8::new(PLAYS));
+        let off = |why: &str| {
+            status.fail(why);
+            (End::As(State::Off), None)
         };
-        if self.settings.state().0.is_none() || before.state() != State::Running {
-            return;
+        let Ends { to, from } = ends;
+        let (Some(reader), Ok(ask)) = (ready.reader.take(), line.stream.try_clone()) else {
+            return off("there is no way to the helper");
+        };
+        if ready.play.send(Ear::Ring(from, heard.clone())).is_err() {
+            return off("nobody hears the helper");
         }
-        if !before.gone.load(Relaxed) {
-            let number = self.settings.asks.fetch_add(1, Relaxed) + 1;
-            before.wanted.store(number, Relaxed);
-            // Without an answer the last one counts.
-            let _ = self.settings.wait(number, HAND);
-            return;
+        let writer = {
+            let (heard, stop, edit) = (heard.clone(), stop.clone(), ready.edit);
+            let writer = thread::Builder::new().name("plug-in asks".into());
+            writer.spawn(move || say(ask, to, &heard, &stop, edit))
+        };
+        let Ok(writer) = writer else {
+            return off("the system starts no thread");
+        };
+        let mut end = loop {
+            thread::sleep(TICK);
+            if status.gone.load(Relaxed) {
+                break End::As(State::Running);
+            }
+            if heard.changed.load(Relaxed) {
+                break End::As(State::Changed);
+            }
+            if !line.runs() || reader.is_finished() || writer.is_finished() {
+                break End::As(State::Crashed);
+            }
+            if heard.owed.age() > HUNG {
+                break End::As(State::Hung);
+            }
+            if let Some(next) = self.hand_over(&ready, spare, &heard) {
+                match next.latency == self.latency {
+                    true => break End::Next(Box::new(next)),
+                    false => break End::As(State::Changed),
+                }
+            }
+        };
+        // The last answers are on their way.
+        let wait = |long: Duration, done: &dyn Fn() -> bool| {
+            let until = Instant::now() + long;
+            while !done() && Instant::now() < until && line.runs() {
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        match &end {
+            End::As(State::Running | State::Changed) => {
+                if let End::As(state) = end {
+                    status.set(state);
+                }
+                stop.store(PARTS, Relaxed);
+                wait(LAST.max(FAREWELL), &|| reader.is_finished());
+                if !heard.done.load(Relaxed) && heard.counts.load(Relaxed) {
+                    let why = "the plug-in did not say its state before it ended";
+                    self.settings.leave(status.place, Some(why.into()));
+                }
+            }
+            End::Next(_) => {
+                stop.store(RESTS, Relaxed);
+                wait(Duration::from_millis(200), &|| {
+                    writer.is_finished() && heard.owed.is_empty()
+                });
+            }
+            End::As(state) => {
+                status.set(*state);
+                // Why is on its way as well.
+                wait(Duration::from_millis(50), &|| reader.is_finished());
+                stop.store(RESTS, Relaxed);
+            }
         }
-        let since = Instant::now();
-        while !before.ended.load(Relaxed) && since.elapsed() < HAND {
-            thread::sleep(Duration::from_millis(1));
+        line.cut();
+        let (to, from) = (join(writer), join(reader).flatten());
+        if let (End::As(State::Crashed), true) = (&end, heard.changed.load(Relaxed)) {
+            end = End::As(State::Changed);
         }
+        drop(ready);
+        (end, to.zip(from).map(|(to, from)| Ends { to, from }))
     }
     /// Keeps a helper running for as long as somebody plays it.
     fn run(mut self, mut ready: Option<Ready>, mut ends: Ends) {
-        self.take_over();
-        let status = &self.status;
+        let status = self.status.clone();
         let mut failed: Vec<Instant> = vec![];
+        let mut spare = true;
         loop {
             let next = match ready.take() {
                 Some(ready) => Ok(ready),
-                None => start(&self.helper, &self.id, self.rate, &self.settings, false),
+                None => {
+                    // Whatever was on its way for the one before is not needed.
+                    if !matches!(self.hand, Hand::Waits(_)) {
+                        self.hand = Hand::Look;
+                    }
+                    spare = false;
+                    let settings = self.settings.clone();
+                    let stop = || plays(&status);
+                    start(&self.helper, &self.id, self.rate, &settings, false, &stop)
+                }
             };
-            if let Ok(next) = next {
-                if next.latency != self.latency {
-                    return status.set(State::Changed);
+            match next {
+                Ok(next) if next.latency != self.latency => return status.set(State::Changed),
+                Ok(next) => {
+                    ends.catch_up(status.now.load(Relaxed));
+                    status.set(State::Running);
+                    let (end, back) = self.serve(next, ends, spare);
+                    if let End::As(State::Changed) = end {
+                        return status.set(State::Changed);
+                    }
+                    let Some(back) = back else {
+                        return status.set(State::Off);
+                    };
+                    ends = back;
+                    match end {
+                        End::As(State::Running) => return,
+                        End::Next(next) => {
+                            (ready, spare) = (Some(*next), false);
+                            continue;
+                        }
+                        End::As(_) => {}
+                    }
                 }
-                ends.catch_up(status.now.load(Relaxed));
-                status.set(State::Running);
-                let (end, back) = serve(next, ends, status, &self.settings);
-                let Some(back) = back else {
-                    return status.set(State::Off);
-                };
-                ends = back;
-                if matches!(end, State::Changed | State::Running) {
-                    return;
-                }
+                Err(e) => status.fail(e),
             }
             failed.retain(|t| t.elapsed() < WITHIN);
             failed.push(Instant::now());
@@ -680,26 +815,21 @@ pub(crate) fn seconds(tail: u32, rate: u32) -> f64 {
     }
 }
 /// One that waits, so that playback can begin at once.
-struct Spare<T> {
-    ready: Option<T>,
+#[derive(Default)]
+struct Spare {
+    ready: Option<Ready>,
     /// The next is being started.
     coming: bool,
+    /// How many edits there were when somebody looked last, and since when.
+    rests: (u64, Option<Instant>),
 }
-impl<T> Spare<T> {
-    /// The one that waits, and whether another has to be started.
-    fn take(&mut self) -> (Option<T>, bool) {
-        (
-            self.ready.take(),
-            !std::mem::replace(&mut self.coming, true),
-        )
-    }
-    fn came(&mut self, ready: Option<T>) {
-        (self.ready, self.coming) = (ready, false);
-    }
-}
-fn came<T>(spare: &Mutex<Spare<T>>, ready: Option<T>) {
-    let mut spare = spare.lock().unwrap_or_else(PoisonError::into_inner);
-    spare.came(ready);
+/// A request for the state, and where the answer comes from.
+pub(crate) enum Asked {
+    /// It plays nowhere, so nothing can have changed.
+    Nothing,
+    Place(Arc<Status>, u64),
+    /// It is about to end, and says it by itself.
+    Last(Arc<Status>),
 }
 /// A plug-in that was opened, with the delay it said it has. Each place that
 /// plays it gets a helper of its own.
@@ -709,10 +839,10 @@ pub struct Hosting {
     rate: u32,
     latency: u32,
     tail: f64,
-    knobs: Vec<Knob>,
+    /// Controls that it left out, and settings that it has no place for.
+    left: [usize; 2],
     settings: Arc<Settings>,
-    last: Mutex<Option<Arc<Status>>>,
-    spare: Arc<Mutex<Spare<Ready>>>,
+    spare: Arc<Mutex<Spare>>,
     all: Mutex<Vec<Arc<Status>>>,
 }
 impl Hosting {
@@ -727,42 +857,48 @@ impl Hosting {
         rate: u32,
         values: &[(u32, f64)],
     ) -> Result<Arc<Self>> {
-        Self::open_with(helper, id, rate, values, None)
+        Self::open_with(helper, id, rate, Settings::of(values, None))
     }
     /// One that a session has kept, with its controls and its state. If it cannot
     /// take them back it does not open, and what the session has stays as it is.
     pub fn open_kept(helper: Helper, id: &str, rate: u32, kept: &Foreign) -> Result<Arc<Self>> {
-        let values = kept.values.iter().map(|(id, value)| (*id, *value));
-        let state = kept.state.as_ref().map(|s| s.0.clone());
-        Self::open_with(helper, id, rate, &values.collect::<Vec<_>>(), state)
+        Self::open_again(helper, id, rate, kept, BTreeMap::new())
     }
-    fn open_with(
+    /// The same for one that was open, with where its controls stood before anybody
+    /// set them.
+    pub(crate) fn open_again(
         helper: Helper,
         id: &str,
         rate: u32,
-        values: &[(u32, f64)],
-        state: Option<Arc<[u8]>>,
+        kept: &Foreign,
+        before: BTreeMap<u32, f64>,
     ) -> Result<Arc<Self>> {
-        let settings = Arc::<Settings>::default();
-        let first = state.is_none();
-        settings.kept().state = state;
-        let sound = values.iter().filter(|v| v.1.is_finite());
-        sound.for_each(|&(id, value)| settings.set(id, value));
-        let mut ready = start(&helper, id, rate, &settings, first)?;
+        let settings = Settings::of_kept(kept);
+        settings.set_before(before);
+        Self::open_with(helper, id, rate, settings)
+    }
+    fn open_with(helper: Helper, id: &str, rate: u32, settings: Settings) -> Result<Arc<Self>> {
+        let first = settings.state().0.is_none();
+        let mut ready = start(&helper, id, rate, &settings, first, &|| Ok(()))?;
+        let lost = settings.renew(std::mem::take(&mut ready.knobs));
+        if let Some(saved) = ready.saved.take() {
+            settings.begin(saved);
+            // It is its own.
+            ready.version = settings.state().1;
+        }
         Ok(Arc::new(Self {
             helper,
             id: id.into(),
             rate,
             latency: ready.latency,
             tail: seconds(ready.tail, rate),
-            knobs: std::mem::take(&mut ready.knobs),
-            settings,
+            left: [ready.omitted as usize, lost],
+            settings: Arc::new(settings),
             spare: Arc::new(Mutex::new(Spare {
                 ready: Some(ready),
-                coming: false,
+                ..Spare::default()
             })),
             all: Mutex::default(),
-            last: Mutex::default(),
         }))
     }
     /// The insert that plays it.
@@ -772,100 +908,176 @@ impl Hosting {
             ..Insert::new("outside")
         }
     }
-    /// All its controls, as it told of them when it was opened.
-    pub fn knobs(&self) -> &[Knob] {
-        &self.knobs
+    /// All its controls, as it told of them last.
+    pub fn knobs(&self) -> Arc<Vec<Knob>> {
+        self.settings.knobs()
+    }
+    /// What the user should know of how it was opened.
+    pub fn left_out(&self) -> Option<String> {
+        let [omitted, lost] = self.left;
+        let omitted = (omitted > 0).then(|| format!("{omitted} controls make no sense"));
+        let lost = (lost > 0)
+            .then(|| format!("{lost} settings of the session have no control in this version"));
+        let all = omitted.into_iter().chain(lost).collect::<Vec<_>>();
+        (!all.is_empty()).then(|| all.join(", "))
     }
     /// Sets one, wherever it plays, and returns the value that it can have. What
     /// it changes is heard within a few blocks.
     pub fn set(&self, id: u32, value: f64) -> Result<f64> {
-        let knob = self.knobs.iter().find(|k| k.id == id);
-        let knob = knob.ok_or("the plug-in has no such control")?;
-        if knob.kind.shows {
-            return Err(format!("{} only shows something", knob.name).into());
-        }
-        let value = knob.fits(value);
-        self.settings.set(id, value);
-        Ok(value)
+        self.settings.set(id, value)
     }
-    /// All that were set, by their numbers. The others stand where they start.
+    /// All that were set, the last at the end. The others stand where they start.
     pub fn values(&self) -> Vec<(u32, f64)> {
-        self.settings.since(0).0
+        self.settings.values().all().to_vec()
     }
     /// Asks the plug-in for its state where it plays, and waits for it this long at
     /// most. If that fails, `keep_in` still has the one from before. Not for the
     /// thread of the audio.
     pub fn fetch(&self, wait: Duration) -> Result<()> {
-        match self.ask()? {
-            Some(number) => self.settings.wait(number, wait),
+        let until = Instant::now() + wait;
+        self.wait(self.ask()?, until)
+    }
+    /// Only asks the place that counts.
+    pub(crate) fn ask(&self) -> Result<Asked> {
+        let owner = self.settings.owner();
+        let mut all = lock(&self.all);
+        all.retain(|s| !s.requests.end(Instant::now()));
+        let Some(status) = all.iter().find(|s| s.place == owner) else {
+            return Ok(Asked::Nothing);
+        };
+        if status.gone.load(Relaxed) || status.state() == State::Changed {
+            return Ok(Asked::Last(status.clone()));
+        }
+        if status.state() == State::Off {
+            return Err("the plug-in does not run".into());
+        }
+        Ok(Asked::Place(status.clone(), status.requests.ask()))
+    }
+    pub(crate) fn wait(&self, asked: Asked, until: Instant) -> Result<()> {
+        match asked {
+            Asked::Nothing => {}
+            Asked::Place(status, number) => match status.requests.wait(number, until)? {
+                Some(None) => return Ok(()),
+                Some(Some(why)) => return Err(why.into()),
+                // It has ended meanwhile, with a last word of its own.
+                None => {}
+            },
+            Asked::Last(status) => {
+                if !status.requests.end(until) {
+                    return Err("the plug-in does not say its state in time".into());
+                }
+            }
+        }
+        match self.settings.trouble() {
+            Some(why) => Err(why.into()),
             None => Ok(()),
         }
     }
-    /// Only asks. None where it does not play, since nothing can have changed.
-    pub(crate) fn ask(&self) -> Result<Option<u64>> {
-        let Some(status) = self.statuses().pop() else {
-            return Ok(None);
-        };
-        if matches!(status.state(), State::Off | State::Changed) {
-            return Err("the plug-in does not run".into());
-        }
-        let number = self.settings.asks.fetch_add(1, Relaxed) + 1;
-        status.wanted.store(number, Relaxed);
-        Ok(Some(number))
-    }
-    pub(crate) fn wait(&self, number: u64, wait: Duration) -> Result<()> {
-        self.settings.wait(number, wait)
+    /// Whether it may have more to say of its state than is known.
+    pub(crate) fn may_say_more(&self) -> bool {
+        let mut all = lock(&self.all);
+        all.retain(|s| !s.requests.end(Instant::now()));
+        !all.is_empty() || self.settings.trouble().is_some()
     }
     /// What it has said last of its state.
     pub fn state(&self) -> Option<PluginState> {
         self.settings.state().0.map(PluginState)
     }
-    /// Where a control stands, as far as anybody here has moved it.
+    /// Where a control stands, as far as anybody here knows.
     pub fn value(&self, knob: &Knob) -> f64 {
-        let set = self.settings.all().get(&knob.id).map(|v| v.0);
-        set.unwrap_or(knob.now)
+        self.settings.value(knob.id).unwrap_or(knob.now)
     }
     /// Sets the controls to these values. Those that were set but are not among
-    /// them go back to where they stood at first.
-    pub fn follow(&self, values: &BTreeMap<u32, f64>) {
-        for knob in self.knobs.iter().filter(|k| !k.kind.shows) {
-            let now = self.value(knob);
-            let want = values.get(&knob.id).map_or(knob.now, |v| knob.fits(*v));
-            if now != want {
-                self.settings.set(knob.id, want);
-            }
-        }
+    /// them go back to where they stood before.
+    pub fn follow(&self, values: &Values) {
+        self.settings.follow(values);
+    }
+    /// Whether it has to be opened again, as it has another delay by now. Whatever
+    /// played it has said its last then.
+    pub fn is_outdated(&self) -> bool {
+        self.settings.outdated.load(Relaxed)
+    }
+    pub(crate) fn absent(&self, values: &Values) -> Vec<(u32, f64)> {
+        self.settings.absent(values)
+    }
+    pub(crate) fn before(&self) -> BTreeMap<u32, f64> {
+        self.settings.before()
     }
     /// Notes in what a session keeps where the controls stand and what the plug-in
     /// has said last of its state.
     pub fn keep_in(&self, kept: &mut Foreign) {
-        kept.values = self.values().into_iter().collect();
-        if let (Some(state), _) = self.settings.state() {
-            kept.state = Some(PluginState(state));
-        }
+        kept.values = self.settings.values();
+        note(&self.settings, kept);
+    }
+    /// The same for the state and what the plug-in has moved by itself. Returns
+    /// whether that changed anything.
+    pub(crate) fn note(&self, kept: &mut Foreign) -> bool {
+        note(&self.settings, kept)
     }
     /// One for each place where it plays now, the oldest first.
     pub fn statuses(&self) -> Vec<Arc<Status>> {
-        let mut all = self.all.lock().unwrap_or_else(PoisonError::into_inner);
-        all.retain(|s| !s.gone.load(Relaxed));
-        all.clone()
+        let all = lock(&self.all);
+        let plays = all.iter().filter(|s| !s.gone.load(Relaxed));
+        plays.cloned().collect()
     }
-}
-impl Hosting {
+    /// Has one wait that has the last settings. To be called now and then, while
+    /// nothing plays. The one that is there stays until the new one is ready.
+    pub fn tend(&self) {
+        if !self.statuses().is_empty() {
+            return;
+        }
+        let mut spare = lock(&self.spare);
+        let edits = self.settings.edits();
+        if spare.rests.0 != edits || spare.rests.1.is_none() {
+            spare.rests = (edits, Some(Instant::now()));
+        }
+        let rested = spare.rests.1.is_some_and(|t| t.elapsed() >= REST);
+        let has = |r: &Ready| (r.edit, r.version) == (edits, self.settings.state().1);
+        if !spare.ready.as_ref().is_some_and(has) && !spare.coming && rested {
+            spare.coming = true;
+            spare.rests.1 = None;
+            drop(spare);
+            self.refill();
+        }
+    }
     /// Starts the next one that waits. Without it the next to play starts late.
     fn refill(&self) {
         let (helper, id, rate) = (self.helper.clone(), self.id.clone(), self.rate);
-        let settings = self.settings.clone();
+        let (settings, latency) = (self.settings.clone(), self.latency);
         let spare = Arc::downgrade(&self.spare);
         let thread = thread::Builder::new().name("plug-in spare".into());
         let begun = thread.spawn(move || {
-            let ready = start(&helper, &id, rate, &settings, false).ok();
+            let wanted = || match spare.strong_count() {
+                0 => Err("nobody wants it any more".into()),
+                _ => Ok(()),
+            };
+            let ready = start(&helper, &id, rate, &settings, false, &wanted).ok();
+            if ready.as_ref().is_some_and(|r| r.latency != latency) {
+                settings.outdated.store(true, Relaxed);
+            }
             if let Some(spare) = spare.upgrade() {
-                came(&spare, ready);
+                let mut spare = lock(&spare);
+                spare.coming = false;
+                let old = match ready {
+                    Some(ready) => spare.ready.replace(ready),
+                    None => None,
+                };
+                drop(spare);
+                // Its end takes a moment.
+                drop(old);
             }
         });
         if begun.is_err() {
-            came(&self.spare, None);
+            lock(&self.spare).coming = false;
+        }
+    }
+}
+impl Drop for Hosting {
+    fn drop(&mut self) {
+        // Its end is waited for, and this may be the thread of the window.
+        if let Some(ready) = lock(&self.spare).ready.take() {
+            let end = thread::Builder::new().name("plug-in end".into());
+            let _ = end.spawn(move || drop(ready));
         }
     }
 }
@@ -879,25 +1091,33 @@ impl Host for Hosting {
     fn start(&self, rate: u32) -> Box<dyn Outside> {
         let (to, asks) = RingBuffer::new(ROOM);
         let (answers, from) = RingBuffer::new(ROOM);
-        let status = Arc::<Status>::default();
-        let mut all = self.all.lock().unwrap_or_else(PoisonError::into_inner);
-        all.retain(|s| !s.gone.load(Relaxed));
-        all.push(status.clone());
-        drop(all);
-        let last = self.last.lock();
-        let before = last
-            .unwrap_or_else(PoisonError::into_inner)
-            .replace(status.clone());
+        let status = Arc::new(Status {
+            place: self.settings.join(),
+            ..Status::default()
+        });
+        let before = {
+            let mut all = lock(&self.all);
+            all.retain(|s| !s.requests.end(Instant::now()));
+            let before = all.last().cloned();
+            all.push(status.clone());
+            before.map_or(Hand::Look, |status| {
+                Hand::Waits(Before {
+                    status,
+                    asked: None,
+                    until: Instant::now() + HAND,
+                })
+            })
+        };
         let far = Far::new(to, from, status.clone(), LEAD, self.latency());
         // One for another rate is of no use here.
-        let (ready, refill) = if rate == self.rate {
-            let spare = self.spare.lock();
-            spare.unwrap_or_else(PoisonError::into_inner).take()
-        } else {
-            (None, false)
-        };
-        if refill {
-            self.refill();
+        let mut ready = None;
+        if rate == self.rate {
+            let mut spare = lock(&self.spare);
+            ready = spare.ready.take();
+            if !std::mem::replace(&mut spare.coming, true) {
+                drop(spare);
+                self.refill();
+            }
         }
         let keeper = Keeper {
             helper: self.helper.clone(),
@@ -906,7 +1126,7 @@ impl Host for Hosting {
             latency: self.latency,
             settings: self.settings.clone(),
             status: status.clone(),
-            before,
+            hand: before,
         };
         let ends = Ends {
             to: asks,
@@ -914,6 +1134,7 @@ impl Host for Hosting {
         };
         let thread = thread::Builder::new().name("plug-in keeper".into());
         if thread.spawn(move || keeper.run(ready, ends)).is_err() {
+            status.fail("the system starts no thread");
             status.set(State::Off);
         }
         Box::new(far)
@@ -931,27 +1152,35 @@ mod tests {
             ..Block::default()
         }
     }
+    fn sent(number: u64, at: Instant) -> Sent {
+        Sent {
+            number,
+            turn: 0,
+            from: 0,
+            at,
+        }
+    }
     /// How many of these answers are passed on, to blocks 0 to 3 of turn 0, and
     /// whether another delay was told.
     fn passed(answers: &[Answer]) -> (usize, bool) {
-        let owed = Owed::default();
+        let heard = Heard {
+            owed: Owed::default(),
+            settings: Arc::default(),
+            status: Arc::default(),
+            changed: AtomicBool::new(false),
+            done: AtomicBool::new(false),
+            counts: AtomicBool::new(true),
+        };
         for number in 0..4 {
-            let at = Instant::now();
-            assert!(owed.add(Sent {
-                number,
-                turn: 0,
-                from: 0,
-                at
-            }));
+            assert!(heard.owed.add(sent(number, Instant::now())));
         }
         let mut all = vec![];
         for answer in answers {
             answer.write(&mut all).unwrap();
         }
         let (from, back) = RingBuffer::new(ROOM);
-        let changed = AtomicBool::default();
-        hear(&mut &all[..], from, &owed, &changed, &Settings::default());
-        (back.slots(), changed.load(Relaxed))
+        hear(&mut &all[..], &mut Inbox::default(), from, &heard);
+        (back.slots(), heard.changed.load(Relaxed))
     }
     fn heard(blocks: &[Block]) -> usize {
         let all = blocks.iter().map(|b| Answer::Audio(*b));
@@ -975,42 +1204,22 @@ mod tests {
         assert_eq!(heard(&[0, 1, 2, 3, 4, 5].map(|n| block(n, 0))), 4);
     }
     #[test]
-    fn a_state_that_cannot_be_said_leaves_the_last() {
-        let settings = Settings::default();
-        let state = |n: u8| Saved::State([n].into());
-        settings.keep(0, state(1));
-        assert_eq!(settings.state(), (Some([1].into()), 1));
-        settings.keep(1, state(1));
-        assert_eq!(settings.state().1, 1, "it is the same");
-        settings.keep(2, Saved::Failed("full".into()));
-        settings.keep(3, Saved::Nothing);
-        assert_eq!(settings.state(), (Some([1].into()), 1));
-        settings.keep(4, Saved::Failed("full".into()));
-        let short = Duration::from_millis(1);
-        assert_eq!(settings.wait(4, short).unwrap_err().to_string(), "full");
-        settings.keep(0, state(2));
-        assert_eq!(settings.state(), (Some([2].into()), 2));
-        assert!(settings.wait(4, short).is_ok());
-        let late = settings.wait(5, short).unwrap_err().to_string();
-        assert!(late.contains("in time"));
-    }
-    #[test]
     fn the_oldest_says_how_long_it_is_owed() {
         let (owed, now) = (Owed::default(), Instant::now());
         assert_eq!(owed.age(), Duration::ZERO);
         for (number, ago) in [(0, 9), (1, 5), (2, 0)] {
-            assert!(owed.add(Sent {
-                number,
-                turn: 0,
-                from: 0,
-                at: now.checked_sub(Duration::from_secs(ago)).unwrap(),
-            }));
+            let at = now.checked_sub(Duration::from_secs(ago)).unwrap();
+            assert!(owed.add(sent(number, at)));
         }
         assert!(owed.age() >= Duration::from_secs(9));
         // An answer to the first leaves the second, which waits long enough too.
         assert!(owed.settle(block(0, 0)).is_some());
         let age = owed.age();
         assert!(age > HUNG && age < Duration::from_secs(8), "{age:?}");
+        // So does what cannot be written, even if no block is owed.
+        let owed = Owed::default();
+        *lock(&owed.writing) = now.checked_sub(Duration::from_secs(4));
+        assert!(owed.age() > HUNG);
     }
     #[test]
     fn only_what_is_too_late_is_dropped_at_a_start() {
@@ -1023,20 +1232,5 @@ mod tests {
             ends.catch_up(now);
             assert_eq!(ends.to.pop().unwrap().number, first, "{now}");
         }
-    }
-    #[test]
-    fn only_one_spare_is_started_at_a_time() {
-        let mut spare = Spare {
-            ready: Some(1),
-            coming: false,
-        };
-        assert_eq!(spare.take(), (Some(1), true));
-        assert_eq!(spare.take(), (None, false));
-        assert_eq!(spare.take(), (None, false));
-        // After one that could not be started, the next is tried again.
-        spare.came(None);
-        assert_eq!(spare.take(), (None, true));
-        spare.came(Some(2));
-        assert_eq!(spare.take(), (Some(2), true));
     }
 }
