@@ -41,6 +41,8 @@ struct Snapshot {
     digest: String,
     /// What a Pro Tools session needs to find back to its file.
     beside: Vec<(PathBuf, String)>,
+    /// The plug-ins that did not say their state for it.
+    silent: Vec<String>,
 }
 impl Snapshot {
     fn write(dir: &Path, doc: &Session, from: &Path, file: Option<&Original>) -> Result<Self> {
@@ -65,6 +67,7 @@ impl Snapshot {
             path,
             digest,
             beside,
+            silent: vec![],
         })
     }
     fn retire(&self) -> Result<()> {
@@ -94,7 +97,15 @@ pub(super) struct Recovery {
 impl Recovery {
     pub(super) fn changed(&mut self) {
         // Do not postpone indefinitely during continuous edits.
-        self.due.get_or_insert_with(|| Instant::now() + DELAY);
+        self.within(DELAY);
+    }
+    /// A plug-in has another state, which it can have again and again.
+    pub(super) fn changed_by_itself(&mut self) {
+        self.within(DELAY * 10);
+    }
+    fn within(&mut self, time: Duration) {
+        let due = Instant::now() + time;
+        self.due = Some(self.due.map_or(due, |old| old.min(due)));
     }
     fn finish(&mut self) -> Result<()> {
         if let Some(job) = self.job.take() {
@@ -133,13 +144,24 @@ impl Recovery {
         }
         self.retry_cleanup();
     }
-    fn start(&mut self, doc: Session, from: PathBuf, file: Option<Original>) -> Result<()> {
+    fn start(
+        &mut self,
+        mut doc: Session,
+        from: PathBuf,
+        file: Option<Original>,
+        plugs: Option<brotools_hosting::Plugs>,
+    ) -> Result<()> {
         let dir = root()?;
         self.job = Some(
             thread::Builder::new()
                 .name("session-autosave".into())
                 .spawn(move || {
-                    Snapshot::write(&dir, &doc, &from, file.as_ref()).map_err(|e| e.to_string())
+                    let plugs = plugs.filter(|p| p.plays(&doc));
+                    let silent = plugs.map(|p| p.fetch(&mut doc, hosts::WAIT));
+                    let made = Snapshot::write(&dir, &doc, &from, file.as_ref());
+                    let mut made = made.map_err(|e| e.to_string())?;
+                    made.silent = silent.unwrap_or_default();
+                    Ok(made)
                 })?,
         );
         self.due = None;
@@ -185,6 +207,11 @@ impl Studio {
                 self.recovery.error = Some(format!("Autosave failed · {e}"));
                 self.recovery.due = Some(Instant::now() + Duration::from_secs(15));
             }
+            let last = self.recovery.last.as_mut();
+            let silent = last.map(|l| std::mem::take(&mut l.silent));
+            if let Some(words) = silent.and_then(|s| hosts::silent(&s)) {
+                self.status = format!("Autosaved · {words}");
+            }
             self.recovery.retry_cleanup();
             ctx.request_repaint();
         }
@@ -198,7 +225,12 @@ impl Studio {
             self.recovery.clean();
         } else if let Some(doc) = &self.doc {
             let file = self.original.clone();
-            if let Err(e) = self.recovery.start(doc.clone(), self.path.clone(), file) {
+            if let Err(e) = self.recovery.start(
+                doc.clone(),
+                self.path.clone(),
+                file,
+                self.hosts.plugs().cloned(),
+            ) {
                 self.recovery.error = Some(format!("Autosave unavailable · {e}"));
                 self.recovery.due = Some(Instant::now() + Duration::from_secs(15));
             }
@@ -221,6 +253,7 @@ mod tests {
                 digest: file_sha256(&path)?,
                 path: path.clone(),
                 beside: vec![],
+                silent: vec![],
             }],
             ..Default::default()
         };
