@@ -1,7 +1,7 @@
 //! Plug-ins that run elsewhere, as in a process of their own. The engine only
 //! knows how late they are and hands them audio.
 use super::{Foreign, Frame, PLAIN, Process, Spec};
-use crate::{MediaPool, Result, Session};
+use crate::{MediaPool, Result, Session, Watch};
 use std::{borrow::Cow, fmt, sync::Arc};
 
 /// Audio-thread side. No allocation, locks, I/O or waiting.
@@ -14,6 +14,10 @@ pub trait Outside: Send {
     /// waits for the audio.
     fn failed(&self) -> Option<String> {
         None
+    }
+    /// Whether it rings on for longer by now than `Host::tail` said as it began.
+    fn rings_longer(&self) -> bool {
+        false
     }
 }
 /// Prepares them, on any thread but that of the audio.
@@ -37,11 +41,19 @@ pub enum Use {
     /// It goes into a file. That waits for it, and fails with it.
     Print,
 }
+/// Where a plug-in is to play.
+pub struct Place<'a> {
+    pub track: &'a str,
+    pub rate: u32,
+    pub how: Use,
+    /// Whoever waits for the file can give up on it.
+    pub watch: Option<&'a Arc<Watch>>,
+}
 /// Where the plug-ins come from that a session keeps in `Insert::foreign`.
 pub trait Hosts: Send + Sync {
     /// The one that plays this on this track. Does not wait. One that is not there
     /// is `Absent`.
-    fn host(&self, kept: &Foreign, track: &str, rate: u32, how: Use) -> Hosted;
+    fn host(&self, kept: &Foreign, place: &Place) -> Hosted;
 }
 /// Stands for a plug-in that cannot play. Audio passes, but into no file.
 pub struct Absent(pub String);
@@ -69,11 +81,12 @@ impl Session {
     /// The session with the plug-ins of others in place, which every way of playing
     /// it begins with.
     pub(crate) fn hosted(&self, pool: &MediaPool, how: Use) -> Cow<'_, Self> {
-        let open = |t: &crate::Track| {
-            let mut all = t.inserts.iter();
-            all.any(|i| i.foreign.is_some() && i.outside.is_none())
+        // An inactive track has none that plays, and keeps it as it is.
+        let open = |i: usize| {
+            let mut all = self.tracks[i].inserts.iter();
+            self.is_active(i) && all.any(|i| i.foreign.is_some() && i.outside.is_none())
         };
-        if !self.tracks.iter().any(open) {
+        if !(0..self.tracks.len()).any(open) {
             return Cow::Borrowed(self);
         }
         let mut doc = self.clone();
@@ -90,7 +103,15 @@ impl Session {
                         how => how,
                     };
                     insert.outside = Some(match &pool.hosts {
-                        Some(hosts) => hosts.host(kept, &track.name, self.sample_rate, how),
+                        Some(hosts) => hosts.host(
+                            kept,
+                            &Place {
+                                track: &track.name,
+                                rate: self.sample_rate,
+                                how,
+                                watch: pool.watch.as_ref(),
+                            },
+                        ),
                         None => Absent::hosted(format!(
                             "{} on {} is not available here",
                             kept.name, track.name
@@ -104,6 +125,24 @@ impl Session {
     /// A player for files. It waits for every plug-in, and writing fails with it.
     pub fn printer(&self, path: &std::path::Path, pool: &mut MediaPool) -> Result<crate::Player> {
         self.hosted(pool, Use::Print).compile(path, pool)
+    }
+    /// The stereo master in a new file, all of it or exactly these frames.
+    pub fn bounce_file(
+        &self,
+        path: &std::path::Path,
+        pool: &mut MediaPool,
+        out: &std::path::Path,
+        range: Option<std::ops::Range<u64>>,
+    ) -> Result<()> {
+        let own = self.hosted(pool, Use::Print);
+        let watch = pool.watch.clone();
+        crate::render::whole(watch.as_deref(), || {
+            let player = own.compile(path, pool)?;
+            match range.clone() {
+                Some(range) => player.bounce_range(out, range),
+                None => player.bounce(out),
+            }
+        })
     }
 }
 /// What an insert is played by. It is not part of a session.
@@ -155,5 +194,8 @@ impl Process for Far {
     }
     fn failed(&self) -> Option<String> {
         self.own.failed()
+    }
+    fn rings_longer(&self) -> bool {
+        self.own.rings_longer()
     }
 }
