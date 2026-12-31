@@ -120,6 +120,10 @@ fn keep_marks(read: &mut Session, known: &Session) {
     /// one session never get the same role.
     fn role(doc: &Session, i: usize) -> Option<(&str, Option<u64>)> {
         let track = doc.tracks.get(i).filter(|t| t.origin.is_none())?;
+        if doc.is_aside(i) {
+            // It is in no file, whatever it is called.
+            return None;
+        }
         let output = track.routing.output.as_ref();
         let Some(to) = output.and_then(|o| doc.tracks.iter().find(|t| t.name == *o)) else {
             return Some((&track.name, None));
@@ -1040,6 +1044,20 @@ mod tests {
         assert!(studio.dirty() && studio.status.contains("without 2 edits"));
         assert_eq!(studio.doc.as_ref().unwrap().tracks[0].name, "Other");
         Ok(())
+    }
+
+    #[test]
+    fn a_playlist_aside_is_not_taken_for_a_bus_of_its_name() {
+        let mut known = blank();
+        known.tracks = vec![Track::auxiliary("Band".into()); 2];
+        known.tracks[1].routing.auxiliary = false;
+        known.tracks[1].props.aside = true;
+        known.mark_tracks();
+        let mut read = blank();
+        read.tracks = vec![Track::auxiliary("Band".into())];
+        keep_marks(&mut read, &known);
+        let marks = [&read, &known].map(|d| d.tracks[0].props.mark.id());
+        assert!(marks[0].is_some() && marks[0] == marks[1]);
     }
 
     #[test]
