@@ -78,6 +78,8 @@ impl Drop for Job {
 enum Mode {
     #[default]
     Separate,
+    /// The session's bars and tempos go by the beats.
+    Mark,
     Conform,
     Smooth,
 }
@@ -213,6 +215,7 @@ enum Press {
     Capture,
     Analyze,
     Separate,
+    Generate,
     Conform,
     Smooth,
     /// Put the beats that were found into the collection, all or only new ones.
@@ -415,7 +418,7 @@ impl Studio {
             _ => None,
         };
         if let (Some(from), Some(doc), Some(area)) = (from, doc, area)
-            && d.mode == Mode::Separate
+            && matches!(d.mode, Mode::Separate | Mode::Mark)
             && from == (&self.path, &area.range)
         {
             match self.passage(d, area.range) {
@@ -569,6 +572,27 @@ impl Studio {
         d.draw();
         Ok(())
     }
+    /// Has the bars of the session go by the beats that show. Where there are notes,
+    /// it asks first what becomes of them.
+    fn beat_marks(&mut self, d: &Detective) -> Result<Option<Action>> {
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let (Some((passage, ..)), Some(all)) = (&d.made, d.beats_shown()) else {
+            return Err(CHANGED.into());
+        };
+        let marks = all.marks(passage, &d.shown)?;
+        let meter = Meter {
+            beats: d.beats,
+            unit: d.unit,
+        };
+        if doc.tracks.iter().any(|t| t.midi.is_some()) {
+            let ask = edit_dialogs::Dialog::Realign(marks, meter, true);
+            self.editing.dialog = Some(ask);
+            return Ok(None);
+        }
+        Ok(Some(Action::Command(Command::MarkBeats(
+            marks, meter, true,
+        ))))
+    }
     /// Opens the question which bar and beat a line stands for.
     pub(super) fn ask_trigger(&mut self, at: u64) {
         let (Some(doc), Some(d)) = (&self.doc, &self.editing.detective) else {
@@ -646,6 +670,13 @@ impl Studio {
                 let fade = d.fade.map(|ms| self.frames_of(ms));
                 Some(Action::Command(Command::Smooth(fade)))
             }
+            Some(Press::Generate) => match self.beat_marks(&d) {
+                Ok(act) => act,
+                Err(e) => {
+                    d.message = e.to_string();
+                    None
+                }
+            },
             Some(Press::Conform) => match self.conform(&d) {
                 Ok(moves) => Some(Action::Command(Command::Conform(moves))),
                 Err(e) => {
@@ -709,7 +740,7 @@ impl Detective {
     /// Where the operation that is chosen puts its words.
     fn told(&mut self) -> &mut String {
         match self.mode {
-            Mode::Separate => &mut self.message,
+            Mode::Separate | Mode::Mark => &mut self.message,
             Mode::Conform => &mut self.notes[0],
             Mode::Smooth => &mut self.notes[1],
         }
@@ -918,6 +949,13 @@ impl Detective {
     }
     /// Cuts at the beats that show. A setting can have changed in this very
     /// frame.
+    /// What the lines that show belong to.
+    fn beats_shown(&self) -> Option<&Triggers> {
+        match self.collects {
+            true => self.collected.as_ref().map(|c| &c.beats),
+            false => self.found.as_ref().map(|f| &f.all),
+        }
+    }
     fn cuts(&self, studio: &Studio) -> Option<Action> {
         // Only for the selection as it is now.
         self.made.as_ref()?;
@@ -949,7 +987,7 @@ impl Detective {
                 ui.separator();
                 ui.vertical(|ui| {
                     let new = match self.mode {
-                        Mode::Separate => self.detection(ui),
+                        Mode::Separate | Mode::Mark => self.detection(ui),
                         Mode::Conform => self.conforming(ui),
                         Mode::Smooth => self.smoothing(ui),
                     };
@@ -984,6 +1022,7 @@ impl Detective {
             });
         for mode in MODES {
             let own = match mode {
+                "Bar|Beat Marker Generation" => Some(Mode::Mark),
                 "Clip Separation" => Some(Mode::Separate),
                 "Clip Conform" => Some(Mode::Conform),
                 "Edit Smoothing" => Some(Mode::Smooth),
@@ -1163,7 +1202,13 @@ impl Detective {
     /// What both kinds of detection end with.
     fn cutting(&mut self, ui: &mut egui::Ui) -> Option<Press> {
         let mut press = None;
+        let ready = self.job.is_none() && !self.shown.is_empty();
         ui.horizontal(|ui| {
+            if self.mode == Mode::Mark {
+                let button = ui.add_enabled(ready, egui::Button::new("Generate"));
+                press = button.clicked().then_some(Press::Generate);
+                return;
+            }
             let label = ui.label("Trigger Pad");
             ui.add(
                 egui::DragValue::new(&mut self.pad)
@@ -1171,7 +1216,6 @@ impl Detective {
                     .suffix(" ms"),
             )
             .labelled_by(label.id);
-            let ready = self.job.is_none() && !self.shown.is_empty();
             if ui
                 .add_enabled(ready, egui::Button::new("Separate"))
                 .clicked()

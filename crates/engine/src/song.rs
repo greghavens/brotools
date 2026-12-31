@@ -316,6 +316,47 @@ impl Session {
     /// meters stay on their ticks as well, so the numbers of later bars change
     /// if the new meter is longer or shorter.
     pub fn identify_beat(&mut self, range: Range<u64>, from: Beat, to: Beat) -> Result<()> {
+        self.identify(range, from, to, &[])
+    }
+    /// The same for beats in order, each at its frame, of which the first and
+    /// the last are the ends. The bars have this meter up to the last beat, where
+    /// one that began there before still does. With `stay` notes are heard where
+    /// they were, to the closest tick, and get other bars and beats.
+    pub fn mark_beats(&mut self, marks: &[(u64, Place)], meter: Meter, stay: bool) -> Result<()> {
+        let [first, between @ .., last] = marks else {
+            return Err("there are too few beats for a tempo".into());
+        };
+        let beat = |(_, place): &(u64, Place), meter| Beat {
+            place: *place,
+            meter,
+        };
+        self.staged(|doc| {
+            let song = doc.gathered();
+            doc.put_song(song.clone())?;
+            let old = Score::compile(doc)?;
+            let heard = doc.lasting(&(0..0))?;
+            let mut after = meter;
+            for (tick, own) in meters(&song) {
+                if old.frame_at_tick(tick)? == last.0 {
+                    after = own;
+                }
+            }
+            let ends = (beat(first, meter), beat(last, after));
+            doc.identify(first.0..last.0, ends.0, ends.1, between)?;
+            if stay {
+                let new = Score::compile(doc)?;
+                doc.slide_ticks(0..0, held(&old, &new)?, true, false)?;
+            }
+            doc.sounds(&heard)
+        })
+    }
+    fn identify(
+        &mut self,
+        range: Range<u64>,
+        from: Beat,
+        to: Beat,
+        between: &[(u64, Place)],
+    ) -> Result<()> {
         let one = range.start == range.end;
         if range.start > range.end {
             return Err("select a range first".into());
@@ -393,6 +434,9 @@ impl Session {
             }
             let mut new = vec![(first, range.start), (last, range.end)];
             new.dedup();
+            for (frame, place) in between {
+                new.push((tick_of(&kept, ppq, *place)?, *frame));
+            }
             let base = None;
             spots.extend(
                 new.into_iter()
@@ -438,6 +482,40 @@ impl Session {
             Err("the other tempo changes cannot keep their places".into())
         })
     }
+}
+/// Where ticks of the old bars go in the new ones to be heard at the same time.
+/// Halfway between two ticks it is the later one, unless a note that begins
+/// there would then have no length.
+fn held<'a>(old: &'a Score, new: &'a Score) -> Result<impl Fn(u64) -> Result<u64> + 'a> {
+    let start = new.frame_at_tick(0)?;
+    let near = move |frame: u64| match frame <= start {
+        true => Ok(0),
+        false => new.tick_at_frame(frame),
+    };
+    let mut early = BTreeSet::new();
+    let notes = old.notes.iter().flatten().filter(|n| n.start < n.stop);
+    let mut notes = notes.map(|n| (n.start, n.stop)).collect::<Vec<_>>();
+    // From the last one on, so that what begins at a release is settled by then.
+    notes.sort_unstable_by(|a, b| b.cmp(a));
+    for (from, to) in notes {
+        if from < start {
+            return Err("notes would lie ahead of the first bar".into());
+        }
+        let tick = near(from)?;
+        let release = near(to)? - u64::from(early.contains(&to));
+        // Nothing that is heard before goes to the later tick, so all stay in order.
+        if tick == 0 || release > tick || near(from - 1)? == tick {
+            continue;
+        }
+        let (last, next) = (new.frame_at_tick(tick - 1)?, new.frame_at_tick(tick)?);
+        if from.abs_diff(last) == from.abs_diff(next) {
+            early.insert(from);
+        }
+    }
+    Ok(move |tick| {
+        let frame = old.frame_at_tick(tick)?;
+        Ok(near(frame)? - u64::from(early.contains(&frame)))
+    })
 }
 fn is_sign(e: &Event) -> bool {
     e.status == 0xff && matches!(e.meta, Some(TEMPO | METER))
