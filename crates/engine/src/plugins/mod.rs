@@ -463,6 +463,8 @@ pub(super) struct Pad {
     valid: usize,
     /// What the others count as.
     rest: Frame,
+    /// Nothing says yet what they count as.
+    fresh: bool,
 }
 impl Pad {
     pub fn new(frames: usize) -> Self {
@@ -471,6 +473,7 @@ impl Pad {
             at: 0,
             valid: 0,
             rest: [0.; 2],
+            fresh: true,
         }
     }
     pub fn is_empty(&self) -> bool {
@@ -497,10 +500,19 @@ impl Pad {
     }
     pub fn reset(&mut self) {
         self.fill([0.; 2]);
+        self.fresh = true;
+    }
+    /// The same for automation, whose first value also holds for what comes ahead.
+    #[inline]
+    pub fn hold(&mut self, x: Frame) -> Frame {
+        if std::mem::take(&mut self.fresh) {
+            self.rest = x;
+        }
+        self.step(x)
     }
     /// As if it had held this all the time.
     pub fn fill(&mut self, x: Frame) {
-        (self.valid, self.rest) = (0, x);
+        (self.valid, self.rest, self.fresh) = (0, x, false);
     }
 }
 
