@@ -1086,7 +1086,10 @@ pub(super) fn save(
         let list = listed::List::of((&written, &media), (&doc, &before.media));
         Ok((session, list))
     };
-    let mut user = now.clone();
+    // A track of the document has only the playlist that shows. The others are
+    // named, and stay open.
+    let (now, aside) = now.without_playlists()?;
+    let mut user = now.into_owned();
     settle_paths(&mut user, project);
     // The document keeps the sides of a stereo track apart.
     let whole = user.whole_tracks(&before.session);
@@ -1211,6 +1214,8 @@ pub(super) fn save(
     }
     let why = save::why_tracks_stay(raw, &doc, &before.homes, now, &lost, why);
     let mut missing = save::lines(&save::unite(lost, &whole), &undone);
+    let aside = aside.iter();
+    missing.extend(aside.map(|[track, name]| format!("{track}: alternate playlist {name}")));
     let edits = missing.len();
     missing.extend(why);
     let mut reopened = parted.clone();

@@ -263,14 +263,26 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
         12.,
     );
     if audio {
-        let press = field(ui, place, "Playlists", "", false);
+        // Blue once there are several.
+        let several = look.doc.playlists(look.track).len() > 1;
+        let face = several.then_some(PICKED);
+        let press = faced(ui, place, "Playlists", "", several, face);
         icons::mark(ui, place, "dropdown-small", LABEL);
-        egui::Popup::menu(&press).show(|ui| {
+        super::window::choices(&press, |ui| {
+            if let Some(what) = playlists::menu(ui, look.doc, look.track) {
+                ask = Some(Ask::Track(what));
+            }
+            let lanes = look.doc.playlists(look.track);
+            if !lanes.is_empty() {
+                ui.separator();
+            }
             if ui.button("Duplicate as muted take").clicked() {
                 ask = Some(Ask::Take(Action::DuplicateTake));
             }
             if let Some(take) = track.take {
-                if ui.button("Play this take only").clicked() {
+                let mut others = lanes.iter().filter(|l| l.lane != look.track);
+                let several = take.lane != 0 || others.any(|l| !l.aside);
+                if several && ui.button("Play this take only").clicked() {
                     ask = Some(Ask::Take(Action::ChooseTake));
                 }
                 let copy = egui::Button::new("Copy loop to main");
@@ -760,7 +772,8 @@ impl Studio {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.;
-                for (i, t) in doc.tracks.iter().enumerate() {
+                for i in doc.rows() {
+                    let t = &doc.tracks[i];
                     if doc.is_folded(i) {
                         continue;
                     }
@@ -885,6 +898,7 @@ pub(super) fn color(doc: &Session, i: usize) -> C {
         Some("track-instrument") => C::from_rgb(168, 112, 190),
         Some("track-folder" | "track-routing-folder") => C::from_rgb(184, 156, 92),
         Some("track-vca") => C::from_rgb(196, 104, 104),
-        _ => AUDIO[i % AUDIO.len()],
+        // Playlists that are not showing change no colour of the tracks below.
+        _ => AUDIO[doc.rows().take_while(|&n| n < i).count() % AUDIO.len()],
     }
 }

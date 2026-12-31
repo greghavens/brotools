@@ -155,7 +155,10 @@ impl Studio {
                         true => held | Modifiers::SHIFT,
                         false => held,
                     };
-                    let what = press(*key, shift).filter(|_| modifiers.matches_exact(with))?;
+                    // With Start it makes a playlist.
+                    let taken = *key == Key::Backslash && !held.is_none();
+                    let what = press(*key, shift).filter(|_| !taken)?;
+                    let what = modifiers.matches_exact(with).then_some(what)?;
                     Some((what, *repeat))
                 }
                 _ => None,

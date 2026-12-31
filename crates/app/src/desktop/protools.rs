@@ -120,6 +120,10 @@ fn keep_marks(read: &mut Session, known: &Session) {
     /// one session never get the same role.
     fn role(doc: &Session, i: usize) -> Option<(&str, Option<u64>)> {
         let track = doc.tracks.get(i).filter(|t| t.origin.is_none())?;
+        if doc.is_aside(i) {
+            // It is in no file, whatever it is called.
+            return None;
+        }
         let output = track.routing.output.as_ref();
         let Some(to) = output.and_then(|o| doc.tracks.iter().find(|t| t.name == *o)) else {
             return Some((&track.name, None));
@@ -1086,6 +1090,70 @@ mod tests {
         // What is missing stays open and marked.
         assert!(studio.dirty() && studio.status.contains("without 2 edits"));
         assert_eq!(studio.doc.as_ref().unwrap().tracks[0].name, "Other");
+        Ok(())
+    }
+
+    #[test]
+    fn a_playlist_aside_is_not_taken_for_a_bus_of_its_name() {
+        use brotools_engine::Track;
+        let mut known = blank();
+        known.tracks = vec![Track::auxiliary("Band".into()); 2];
+        known.tracks[1].routing.auxiliary = false;
+        known.tracks[1].props.aside = true;
+        known.mark_tracks();
+        let mut read = blank();
+        read.tracks = vec![Track::auxiliary("Band".into())];
+        keep_marks(&mut read, &known);
+        let marks = [&read, &known].map(|d| d.tracks[0].props.mark.id());
+        assert!(marks[0].is_some() && marks[0] == marks[1]);
+    }
+
+    #[test]
+    fn playlists_that_are_not_showing_are_named_and_stay_open() -> Result<()> {
+        let Song {
+            dir,
+            path,
+            raw,
+            mut studio,
+        } = song()?;
+        let copy = playlists::Act::Fresh {
+            copy: true,
+            every: false,
+        };
+        studio.track_do_on(0, board::Do::Playlist(copy));
+        // The file has the name of the track in no strip, so that stays as well.
+        studio.doc.as_mut().unwrap().tracks[0].name = "Tone".into();
+        studio.doc.as_mut().unwrap().tracks[1].name = "First".into();
+        studio.run(Action::Move(0, 0, 3000))?;
+        studio.run(Action::Save(false))?;
+        let asked = studio.unwritten.as_ref().unwrap();
+        assert_eq!(asked.out.missing, ["Tone: alternate playlist First"]);
+        assert!(std::fs::read(&path)? == raw);
+        studio.save_without()?;
+        assert!(stored(&path)? == 3000 && studio.dirty());
+        assert!(studio.status.contains("without 1 edit"));
+        let lists = |s: &Studio| s.doc.as_ref().unwrap().playlists(0);
+        assert_eq!(lists(&studio).len(), 2);
+        // Another folder has the recordings of both, and they are named again.
+        let away = dir.path().join("Away");
+        std::fs::create_dir(&away)?;
+        studio.write_pro_tools(Some(away.join("Copy.ptx")))?;
+        assert!(studio.unwritten.is_some());
+        studio.save_without()?;
+        assert_eq!(lists(&studio).len(), 2);
+        let doc = studio.doc.clone().unwrap();
+        for lane in lists(&studio) {
+            let media = &doc.tracks[lane.lane].clips[0].media;
+            assert!(away.join(media).is_file(), "{media:?}");
+        }
+        // The other one can be shown and saved in its place.
+        let lane = lists(&studio)[0].lane;
+        studio.track_do_on(0, board::Do::Playlist(playlists::Act::Show(lane)));
+        assert_eq!(at(&studio), 2000);
+        // A Bro Tools session holds all of them.
+        let own = away.join("Own.brotools");
+        studio.save_pro_tools_as(own.clone())?;
+        assert_eq!(Session::load(&own)?.playlists(0).len(), 2);
         Ok(())
     }
 

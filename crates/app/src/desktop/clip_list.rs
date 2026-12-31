@@ -37,6 +37,8 @@ struct Shown {
     label: String,
     /// Where it is on tracks.
     spots: Vec<(usize, usize)>,
+    /// A track has it, be it on a playlist that does not show.
+    used: bool,
     /// The time of the first of them, or the last one it had.
     start: u64,
     /// It plays a recording from one end to the other.
@@ -235,6 +237,7 @@ impl Bin {
             let full = |f: (u64, u16)| row.offset == 0 && row.frames == f.0;
             rows.push(Shown {
                 label: row.name.clone(),
+                used: listed.is_used(),
                 spots: listed.spots,
                 start: listed.clip.start,
                 whole: both.is_some_and(full) && right.flatten().is_none_or(full),
@@ -690,7 +693,9 @@ impl Studio {
             return;
         };
         self.picked();
-        match shown.spots.first() {
+        // A place that can be seen comes before one that is hidden.
+        let seen = |s: &&(usize, usize)| self.doc.as_ref().is_some_and(|d| board::seen(d, s.0));
+        match shown.spots.iter().find(seen).or(shown.spots.first()) {
             Some(&(i, j)) => {
                 if self.doc.as_ref().is_some_and(|d| board::seen(d, i)) {
                     self.pick_clip(i, j);
@@ -771,8 +776,8 @@ impl Studio {
             }
             Do::All | Do::Unused | Do::UnusedParts | Do::Offline => {
                 let rows = bin.rows.iter().filter(|s| match what {
-                    Do::Unused => s.spots.is_empty(),
-                    Do::UnusedParts => s.spots.is_empty() && !s.whole,
+                    Do::Unused => !s.used,
+                    Do::UnusedParts => !s.used && !s.whole,
                     Do::Offline => s.channels.is_none(),
                     _ => true,
                 });
@@ -798,7 +803,7 @@ impl Studio {
             false => rows,
         };
         let used = rows.iter().filter_map(|r| list.get(r));
-        let used = used.filter(|l| !l.spots.is_empty()).count();
+        let used = used.filter(|l| l.is_used()).count();
         let gone = rows.len() - used;
         let mut done = match gone {
             1 => "Removed 1 clip from the list".into(),

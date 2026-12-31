@@ -662,6 +662,9 @@ fn states(a: &TrackProps, b: &TrackProps) -> [(&'static str, bool); 11] {
         automation,
         // Takes and their mutes are told apart from this.
         chosen: _,
+        // Other playlists are taken out ahead of a save, and named.
+        aside: _,
+        playlist: _,
         mark: _,
     } = a;
     [

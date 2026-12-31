@@ -21,8 +21,20 @@ pub struct Listed<'a> {
     pub clip: Cow<'a, Clip>,
     /// Where it is on tracks, each side of a pair for itself.
     pub spots: Vec<(usize, usize)>,
+    /// The same on playlists that do not show. They use it, but nobody can go
+    /// there.
+    pub aside: Vec<(usize, usize)>,
     /// Its places among the clips without a track.
     pub loose: Vec<usize>,
+}
+impl Listed<'_> {
+    /// Everywhere on tracks, also where it does not show.
+    fn places(&self) -> impl Iterator<Item = &(usize, usize)> {
+        self.spots.iter().chain(&self.aside)
+    }
+    pub fn is_used(&self) -> bool {
+        self.places().next().is_some()
+    }
 }
 /// How clips from the list are put down.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -149,8 +161,10 @@ impl Session {
                 }
             }
         }
-        for (i, t) in self.tracks.iter().enumerate() {
-            for (j, clip) in t.clips.iter().enumerate() {
+        // One that shows somewhere is found there.
+        let aside = (0..self.tracks.len()).filter(|&i| self.is_aside(i));
+        for i in self.rows().chain(aside) {
+            for (j, clip) in self.tracks[i].clips.iter().enumerate() {
                 let (clip, other) = match joined.remove(&(i, j)) {
                     None => (Cow::Borrowed(clip), None),
                     Some(Some((r, whole))) => (Cow::Owned(whole), Some((r, j))),
@@ -160,16 +174,22 @@ impl Session {
                 let at = out.entry(clip.row()).or_insert_with(|| Listed {
                     clip,
                     spots: vec![],
+                    aside: vec![],
                     loose: vec![],
                 });
-                at.spots.push((i, j));
-                at.spots.extend(other);
+                let places = match self.is_aside(i) {
+                    true => &mut at.aside,
+                    false => &mut at.spots,
+                };
+                places.push((i, j));
+                places.extend(other);
             }
         }
         for (n, clip) in self.loose.iter().enumerate() {
             let at = out.entry(clip.row()).or_insert_with(|| Listed {
                 clip: Cow::Borrowed(clip),
                 spots: vec![],
+                aside: vec![],
                 loose: vec![],
             });
             at.loose.push(n);
@@ -188,7 +208,7 @@ impl Session {
         }
         let now = self.clip_list();
         let gone = before.clip_list().into_iter();
-        let gone = gone.filter(|(row, had)| !had.spots.is_empty() && !now.contains_key(row));
+        let gone = gone.filter(|(row, had)| had.is_used() && !now.contains_key(row));
         let gone = gone.collect::<Vec<_>>();
         if gone.is_empty() {
             return;
@@ -209,7 +229,7 @@ impl Session {
             })
         };
         let gone = gone.into_iter().map(|(_, had)| had);
-        let gone = gone.filter(|had| !had.spots.iter().all(there));
+        let gone = gone.filter(|had| !had.places().all(there));
         let gone = gone.map(|had| had.clip.off_track()).collect::<Vec<_>>();
         self.loose.extend(gone);
     }
@@ -218,7 +238,7 @@ impl Session {
     pub fn rename_listed(&mut self, named: &BTreeMap<Row, String>) -> Result<BTreeSet<Row>> {
         /// The clips of a row, wherever they are.
         type Place = (Vec<(usize, usize)>, Vec<usize>);
-        let place = |l: &Listed| -> Place { (l.spots.clone(), l.loose.clone()) };
+        let place = |l: &Listed| -> Place { (l.places().copied().collect(), l.loose.clone()) };
         let list = self.clip_list();
         let mut next = self.clone();
         let mut wanted = Vec::new();
@@ -232,7 +252,7 @@ impl Session {
             if name == row.name {
                 continue;
             }
-            for &(i, j) in &listed.spots {
+            for &(i, j) in listed.places() {
                 self.tracks[i].thawed()?;
                 self.tracks[i].clips[j].editable()?;
                 next.tracks[i].clips[j].props.name = Some(name.into());
@@ -256,7 +276,7 @@ impl Session {
     /// clips on tracks where they are. Returns how many rows went.
     pub fn remove_listed(&mut self, rows: &BTreeSet<Row>) -> usize {
         let list = self.clip_list().into_iter();
-        let gone = list.filter(|(row, had)| rows.contains(row) && had.spots.is_empty());
+        let gone = list.filter(|(row, had)| rows.contains(row) && !had.is_used());
         let gone = gone.map(|(_, had)| had.loose).collect::<Vec<_>>();
         let count = gone.len();
         let gone = gone.into_iter().flatten().collect::<BTreeSet<_>>();

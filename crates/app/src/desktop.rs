@@ -49,6 +49,7 @@ mod nudge;
 mod palette;
 mod paths;
 mod picker;
+mod playlists;
 mod plugins;
 mod preferences;
 mod preflight;
@@ -959,6 +960,7 @@ impl Studio {
                     }
                 }
                 self.editors.follow(&places);
+                self.suites.follow_keys(old, &doc, &places);
             }
             _ => {
                 self.solo.reset();
