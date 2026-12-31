@@ -882,7 +882,7 @@ fn a_late_press_that_was_seen_is_played_from_there_in_the_next_turn() -> Result<
 #[test]
 fn a_take_that_is_chosen_in_a_pause_keeps_its_mutes_in_a_new_stream() -> Result<()> {
     let old = switches(&[(0, false), (6_000, true), (9_000, false)]);
-    for lent in [false, true] {
+    for (lent, key) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut room = takes([true, false], [false, true])?;
         change(&mut room, |doc| doc.tracks[0].mute_points = old.clone())?;
         room.play()?;
@@ -894,14 +894,17 @@ fn a_take_that_is_chosen_in_a_pause_keeps_its_mutes_in_a_new_stream() -> Result<
             room.studio.lend_output();
             assert!(room.studio.playback.is_none() && room.studio.aside);
         }
-        press(&mut room, 0);
+        match key {
+            true => room.studio.run(Action::ChooseTake(0))?,
+            false => press(&mut room, 0),
+        }
         assert!(doc(&room).chosen()[0]);
         room.studio.run(Action::Pause)?;
         while room.studio.cursor < 12_000 {
             room.step(1);
         }
         room.studio.run(Action::Stop)?;
-        assert_eq!(doc(&room).tracks[0].mute_points, old, "{lent}");
+        assert_eq!(doc(&room).tracks[0].mute_points, old, "{lent} {key}");
         // Playback that starts anew writes it as any other.
         mode(&mut room, 0, AutomationMode::Write);
         room.studio.run(Action::Seek(0))?;
@@ -910,7 +913,7 @@ fn a_take_that_is_chosen_in_a_pause_keeps_its_mutes_in_a_new_stream() -> Result<
             room.step(1);
         }
         room.studio.run(Action::Stop)?;
-        assert_ne!(doc(&room).tracks[0].mute_points, old, "{lent}");
+        assert_ne!(doc(&room).tracks[0].mute_points, old, "{lent} {key}");
     }
     Ok(())
 }
