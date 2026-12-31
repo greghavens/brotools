@@ -261,3 +261,206 @@ fn the_lane_in_use_outlasts_an_edit_during_playback() -> Result<()> {
     assert_eq!(room.studio.paste_target, Some(0));
     Ok(())
 }
+/// With a clip picked on the second track, and points in the lane of the first.
+fn picked_elsewhere(tool: Tool) -> Result<Window> {
+    let mut w = window(tool)?;
+    curve(&mut w, 0, &[(0, 1.), (24_000, 0.5), (40_000, 1.)]);
+    w.studio.pick_clip(1, 0);
+    w.frame(vec![]);
+    assert!(w.studio.selection == Some((1, 0)) && !w.studio.in_lane());
+    Ok(w)
+}
+#[test]
+fn a_press_anywhere_in_a_lane_puts_it_in_use() -> Result<()> {
+    type Press = fn(&mut Window);
+    let presses: [(&str, Tool, Press); 10] = [
+        ("drag beside the line", Tool::Grab, |w| {
+            let (a, b) = (at(w, 0.7, 0.02), at(w, 0.8, 0.02));
+            drag(w, a, b, Modifiers::NONE);
+        }),
+        ("point", Tool::Smart, |w| {
+            let there = at(w, 0.5, part(0.5));
+            click(w, there, Modifiers::NONE);
+        }),
+        ("point with the Grabber", Tool::Grab, |w| {
+            let there = at(w, 0.5, part(0.5));
+            click(w, there, Modifiers::NONE);
+        }),
+        ("new point", Tool::Grab, |w| {
+            let there = at(w, 0., 1.);
+            let (x, y) = (at(w, 0.9, 0.).x, at(w, 0., part(1.)).y);
+            assert!(there.x < x);
+            click(w, pos2(x, y), Modifiers::NONE);
+            assert_eq!(frames(w, 0).len(), 4);
+        }),
+        ("point taken away", Tool::Pencil, |w| {
+            let there = at(w, 0.5, part(0.5));
+            click(w, there, Modifiers::ALT);
+            assert_eq!(frames(w, 0).len(), 2);
+        }),
+        ("dragged point", Tool::Grab, |w| {
+            let (a, b) = (at(w, 0.5, part(0.5)), at(w, 0.5, part(0.8)));
+            drag(w, a, b, Modifiers::NONE);
+            near(level(w, 0, 24_000), 0.8);
+        }),
+        ("held point", Tool::Grab, |w| {
+            let (a, b) = (at(w, 0.5, part(0.5)), at(w, 0.5, part(0.8)));
+            pull(w, a, b, Modifiers::NONE);
+            assert!(w.studio.in_lane());
+            w.run(vec![button(b, false, Modifiers::NONE)], Modifiers::NONE);
+        }),
+        ("trim", Tool::Trim, |w| {
+            let (a, b) = (at(w, 0.3, 0.9), at(w, 0.3, 0.8));
+            drag(w, a, b, Modifiers::NONE);
+        }),
+        ("trim without a move", Tool::Trim, |w| {
+            let there = at(w, 0.3, 0.9);
+            click(w, there, Modifiers::NONE);
+        }),
+        ("beside the line", Tool::Grab, |w| {
+            let there = at(w, 0.7, 0.02);
+            click(w, there, Modifiers::NONE);
+        }),
+    ];
+    for (what, tool, press) in presses {
+        let mut w = picked_elsewhere(tool)?;
+        let (was, cursor) = (clips(&w), w.studio.cursor);
+        press(&mut w);
+        w.frame(vec![]);
+        assert_eq!(w.studio.chosen_lane().map(|l| l.0), Some(0), "{what}");
+        assert!(w.studio.selection.is_none(), "{what}");
+        // The session does not play from elsewhere by that.
+        assert_eq!(w.studio.cursor, cursor, "{what}");
+        for a in [Action::Delete, Action::Copy(true), Action::Split] {
+            w.studio.action(a);
+            assert_eq!(clips(&w), was, "{what}");
+        }
+        only_points(&mut w, what);
+    }
+    Ok(())
+}
+#[test]
+fn a_trim_keeps_its_range_and_takes_it_into_the_lane() -> Result<()> {
+    let mut w = window(Tool::Trim)?;
+    curve(&mut w, 0, &[(0, 1.), (24_000, 0.5), (40_000, 1.)]);
+    for in_lane in [false, true] {
+        w.studio.mark(choice(&w, in_lane))?;
+        w.frame(vec![]);
+        for _ in 0..2 {
+            let (a, b) = (at(&w, 0.5, 0.6), at(&w, 0.5, 0.5));
+            drag(&mut w, a, b, Modifiers::NONE);
+            assert!(w.studio.in_lane());
+            let range = w.studio.span.as_ref().unwrap().range();
+            assert_eq!(range, 12_000..36_000);
+        }
+    }
+    Ok(())
+}
+#[test]
+fn a_lane_that_cannot_be_seen_does_not_come_back() -> Result<()> {
+    type Hide = fn(&mut Studio) -> Result<()>;
+    let ways: [(&str, Hide); 2] = [
+        ("hidden", |s| s.hide(|d| d.set_hidden(&[1].into(), true))),
+        ("folded", |s| {
+            s.arrange("", |d| d.open_folders(&[0].into(), false))
+        }),
+    ];
+    for (what, hide) in ways {
+        let mut w = window(Tool::Select)?;
+        curve(&mut w, 0, &[(0, 1.), (24_000, 0.5), (40_000, 1.)]);
+        w.studio.rework("", |d, _, _| {
+            let at = d.move_to_new_folder(&[0].into(), "F", false, false)?;
+            Ok([at].into())
+        })?;
+        assert_eq!(w.studio.auto_lanes.what(1, 1), Some(What::Volume));
+        w.studio.zooming.toggle.choices.collapse = true;
+        for zoomed in [false, true] {
+            let span = tools::Span::over(1..=1, &(12_000..36_000)).in_lane(Some(1));
+            w.studio.mark(span.clone())?;
+            w.frame(vec![]);
+            if zoomed {
+                w.studio.toggle_zoom();
+            }
+            hide(&mut w.studio)?;
+            w.frame(vec![]);
+            assert!(!w.studio.in_lane() && w.studio.lost_lane(), "{what}");
+            let was = doc(&w).clone();
+            if zoomed {
+                w.studio.toggle_zoom();
+            } else {
+                assert!(w.studio.reselect(edits::Select::Restore).is_err());
+            }
+            assert!(!w.studio.ranged(), "{what} {zoomed}");
+            // Not even if something puts it there.
+            w.studio.span = Some(span);
+            assert!(w.studio.run(Action::Delete).is_err());
+            assert!(w.studio.span.is_none() && doc(&w) == &was, "{what}");
+            // With its track it comes back by undo, and is lost again by redo.
+            w.studio.action(Action::Undo(false));
+            assert!(w.studio.in_lane(), "{what} {zoomed}");
+            w.studio.action(Action::Undo(true));
+            assert!(!w.studio.in_lane() && w.studio.lost_lane(), "{what}");
+            w.studio.action(Action::Undo(false));
+        }
+    }
+    Ok(())
+}
+#[test]
+fn redo_knows_that_the_lane_was_lost() -> Result<()> {
+    let mut w = clicked()?;
+    // Another step first, to go through several at once.
+    w.studio.rewire(Wire::Insert(1, "trim"))?;
+    w.frame(vec![]);
+    w.studio.rework("Deleted", |d, _, _| {
+        d.delete_tracks(&[0].into(), false)?;
+        Ok(Default::default())
+    })?;
+    w.frame(vec![]);
+    let gone = |w: &mut Window| {
+        assert!(w.studio.lost_lane());
+        let was = doc(w).clone();
+        key(w, egui::Key::A, COMMAND);
+        key(w, egui::Key::Delete, Modifiers::NONE);
+        assert_eq!(doc(w), &was);
+    };
+    gone(&mut w);
+    for steps in [1, 2] {
+        for _ in 0..steps {
+            w.studio.action(Action::Undo(false));
+            w.frame(vec![]);
+        }
+        let there = pos2(at(&w, 0.4, 0.).x, w.at(0.4, 1, 0.5).y);
+        click(&mut w, there, Modifiers::NONE);
+        w.studio.pick(1);
+        w.frame(vec![]);
+        assert!(!w.studio.lost_lane() && !w.studio.in_lane());
+        match steps {
+            1 => w.studio.action(Action::Undo(true)),
+            _ => w.studio.action(Action::Recall(2)),
+        }
+        w.frame(vec![]);
+        assert_eq!(doc(&w).tracks.len(), 1, "{}", w.studio.status);
+        gone(&mut w);
+    }
+    // A choice that comes back ends it.
+    w.studio.action(Action::Undo(false));
+    w.studio.pick(1);
+    w.frame(vec![]);
+    w.studio.select_all();
+    assert!(w.studio.ranged());
+    Ok(())
+}
+#[test]
+fn another_session_from_the_same_file_starts_afresh() -> Result<()> {
+    let mut w = clicked()?;
+    w.studio.hide(|d| d.set_hidden(&[0].into(), true))?;
+    w.frame(vec![]);
+    assert!(w.studio.lost_lane());
+    w.studio.run(Action::Save(false))?;
+    w.studio.run(Action::Open(w.studio.path.clone()))?;
+    w.frame(vec![]);
+    assert!(!w.studio.lost_lane());
+    w.studio.select_all();
+    assert!(w.studio.ranged(), "{}", w.studio.status);
+    Ok(())
+}
