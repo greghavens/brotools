@@ -13,7 +13,11 @@ fn helper() {
             thread::sleep(Duration::from_secs(1));
             std::process::exit(0)
         };
-        let done = brotools_hosting::helper::run(std::io::stdin(), std::io::stdout(), gone);
+        let run = || {
+            let to = brotools_hosting::link::join()?;
+            brotools_hosting::helper::run(to.try_clone()?, to, gone)
+        };
+        let done = run();
         std::process::exit(i32::from(done.is_err()));
     }
 }
@@ -334,7 +338,7 @@ fn a_control_moves_with_its_group_and_undo_moves_it_back() -> Result<()> {
         }
     }
     assert!(seen.contains("Echo") && seen.contains("Level"), "{seen}");
-    let moved = insert.foreign.as_ref().unwrap().values[&LEVEL];
+    let moved = insert.foreign.as_ref().unwrap().values.get(LEVEL).unwrap();
     assert!(moved < 0.2, "{moved}");
     desk.studio.edit_insert(0, 0, insert);
     assert_eq!(hosting.values(), [(LEVEL, moved)]);
@@ -380,7 +384,9 @@ fn found_effects_are_offered_and_a_search_holds_nothing_up() -> Result<()> {
         )
     };
     let entry = |file: &str, outcome: String| {
-        format!(r#"{{"file":"{file}","size":1,"sha256":"","here":true,"outcome":{outcome}}}"#)
+        format!(
+            r#"{{"place":"{file}","file":"{file}","size":1,"sha256":"","here":true,"outcome":{outcome}}}"#
+        )
     };
     let found = format!(
         r#"{{"found":[{},{}]}}"#,
@@ -392,7 +398,7 @@ fn found_effects_are_offered_and_a_search_holds_nothing_up() -> Result<()> {
         entry("/b.clap", r#""crashed""#.into()),
     ];
     let list = format!(
-        r#"{{"version":1,"entries":[{}],"cut":false}}"#,
+        r#"{{"version":2,"entries":[{}],"cut":false}}"#,
         all.join(",")
     );
     std::fs::write(&store, list)?;
@@ -460,5 +466,217 @@ fn found_effects_are_offered_and_a_search_holds_nothing_up() -> Result<()> {
     let since = Instant::now();
     desk.look();
     assert!(since.elapsed() < Duration::from_secs(1));
+    Ok(())
+}
+#[test]
+fn an_input_is_heard_through_a_plug_in_that_opens_late() -> Result<()> {
+    let (mut desk, plugs) = Desk::hosting(&["test/half", "test/half", "test/half"])?;
+    desk.studio.arm(2, arm::Press::Record(arm::Reach::One));
+    let hear = |desk: &mut Desk| {
+        let studio = &mut desk.studio;
+        let _ = desk.ctx.run(Default::default(), |ctx| {
+            studio.poll_hosts(ctx);
+            studio.poll_playback(ctx);
+        });
+    };
+    hear(&mut desk);
+    let hosting = desk.opened(&plugs, 2);
+    let since = Instant::now();
+    while hosting.statuses().is_empty() {
+        assert!(since.elapsed() < LIMIT, "{}", desk.studio.status);
+        hear(&mut desk);
+        desk.turn();
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+#[test]
+fn a_pause_does_not_keep_a_plug_in_out() -> Result<()> {
+    let (mut desk, plugs) = Desk::hosting(&["test/half"])?;
+    desk.studio.run(Action::Play)?;
+    for _ in 0..4 {
+        desk.turn();
+    }
+    desk.studio.run(Action::Pause)?;
+    let hosting = desk.opened(&plugs, 0);
+    desk.look();
+    assert!(desk.studio.paused);
+    desk.studio.run(Action::Play)?;
+    desk.until("plays", |_| !hosting.statuses().is_empty());
+    let at = desk.studio.cursor;
+    desk.until("goes on", |s| s.cursor > at + 5_000);
+    // One that waits is as good as before if nothing has changed.
+    desk.studio.run(Action::Pause)?;
+    desk.look();
+    let before = hosting.statuses().len();
+    desk.studio.run(Action::Play)?;
+    assert_eq!(hosting.statuses().len(), before);
+    Ok(())
+}
+#[test]
+fn another_file_with_the_same_numbers_keeps_its_own_state() -> Result<()> {
+    let (mut desk, plugs) = Desk::hosting(&["test/learn/1000000"])?;
+    let hosting = desk.opened(&plugs, 0);
+    desk.studio.run(Action::Save(false))?;
+    desk.until("saved", |s| !s.dirty());
+    let path = desk.studio.path.clone();
+    let copy = path.with_file_name("Copy.brotools");
+    std::fs::copy(&path, &copy)?;
+    // This one goes on, and the other does not hear of it.
+    desk.studio.run(Action::Play)?;
+    let mut insert = desk.studio.doc.as_ref().unwrap().tracks[0].inserts[0].clone();
+    insert.foreign.as_mut().unwrap().values.insert(LEVEL, 0.75);
+    desk.studio.edit_insert(0, 0, insert);
+    desk.until("plays", |s| s.cursor > 10_000);
+    desk.studio.run(Action::Save(false))?;
+    desk.until("saved", |s| !s.dirty());
+    assert_eq!(desk.kept(0).state, level(0.75));
+    desk.studio.run(Action::Open(copy.clone()))?;
+    assert_eq!(desk.kept(0).state, level(0.5));
+    assert!(desk.kept(0).values.is_empty() && !desk.studio.dirty());
+    let plugs = desk.studio.hosts.plugs().unwrap().clone();
+    let other = desk.opened(&plugs, 0);
+    assert!(!Arc::ptr_eq(&hosting, &other));
+    assert_eq!(desk.kept(0).state, level(0.5));
+    // One that cannot be opened leaves the plug-ins of this one alone.
+    std::fs::write(&path, "nothing")?;
+    assert!(desk.studio.run(Action::Open(path)).is_err());
+    assert!(plugs.hosting(desk.kept(0).instance).is_some());
+    Ok(())
+}
+#[test]
+fn a_session_without_numbers_is_saved_in_its_place() -> Result<()> {
+    let mut desk = Desk::new()?;
+    let path = desk.studio.path.clone();
+    let mut doc = Session::load(&path)?;
+    doc.tracks[0].inserts = vec![echo("test/half"), echo("test/half")];
+    std::fs::write(&path, serde_json::to_vec(&doc)?)?;
+    desk.studio.hosts.for_tests(Plugs::for_tests(program()?));
+    desk.studio.run(Action::Open(path.clone()))?;
+    assert_ne!(desk.kept(0).instance, 0);
+    assert!(!desk.studio.dirty());
+    desk.studio.run(Action::Save(false))?;
+    assert!(desk.studio.status.starts_with("Saved · "));
+    assert_eq!(Session::load(&path)?, *desk.studio.doc.as_ref().unwrap());
+    // From here on another writer is still noticed.
+    std::fs::write(&path, serde_json::to_vec(&doc)?)?;
+    let told = desk.studio.run(Action::Save(false)).unwrap_err();
+    assert!(told.to_string().contains("changed on disk"));
+    Ok(())
+}
+#[test]
+fn undo_goes_back_to_where_a_control_really_stood() -> Result<()> {
+    let (mut desk, plugs) = Desk::hosting(&["test/learn/1000000"])?;
+    let track = |desk: &mut Desk, change: fn(&mut Foreign)| -> Result<()> {
+        let mut doc = desk.studio.doc.clone().unwrap();
+        change(doc.tracks[0].inserts[0].foreign.as_mut().unwrap());
+        let (path, pool) = (desk.studio.path.clone(), desk.studio.pool.clone());
+        desk.studio.refresh(doc, path, pool)
+    };
+    desk.opened(&plugs, 0);
+    // Its state says a quarter, and no control was ever set.
+    track(&mut desk, |k| {
+        k.instance = 77;
+        k.state = Some(Kept(0.25f64.to_le_bytes().into()));
+    })?;
+    let first = desk.opened(&plugs, 0);
+    assert!(desk.kept(0).values.is_empty());
+    let mut insert = desk.studio.doc.as_ref().unwrap().tracks[0].inserts[0].clone();
+    insert.foreign.as_mut().unwrap().values.insert(LEVEL, 0.75);
+    desk.studio.edit_insert(0, 0, insert);
+    desk.studio.commit_pending_mix();
+    // It says a state with that in it, and is opened again from there.
+    desk.studio.run(Action::Play)?;
+    desk.until("plays", |s| s.cursor > 5_000);
+    assert!(first.fetch(LIMIT).is_ok());
+    desk.look();
+    assert_eq!(desk.kept(0).state, level(0.75));
+    desk.studio.run(Action::Stop)?;
+    plugs.retry();
+    desk.studio.run(Action::Undo(false))?;
+    assert_eq!(desk.kept(0).values, [(LEVEL, 0.25)].into());
+    assert_eq!(first.values(), [(LEVEL, 0.25)]);
+    desk.studio.run(Action::Undo(true))?;
+    assert_eq!(first.values(), [(LEVEL, 0.75)]);
+    Ok(())
+}
+#[test]
+fn a_render_with_old_settings_has_to_be_wanted() -> Result<()> {
+    let (mut desk, plugs) = Desk::hosting(&["test/crash/3"])?;
+    let hosting = desk.opened(&plugs, 0);
+    desk.studio.run(Action::Play)?;
+    desk.until("is off", |_| {
+        hosting
+            .statuses()
+            .last()
+            .is_some_and(|s| s.state() == State::Off)
+    });
+    let render = |desk: &mut Desk| {
+        desk.studio.press_render(0, freeze::Press::Toggle);
+        let since = Instant::now();
+        while desk.studio.rendering() {
+            assert!(since.elapsed() < LIMIT);
+            let studio = &mut desk.studio;
+            let _ = desk
+                .ctx
+                .run(Default::default(), |ctx| studio.freezer_window(ctx));
+            thread::sleep(Duration::from_millis(5));
+        }
+        desk.studio.status.clone()
+    };
+    let told = render(&mut desk);
+    assert!(told.contains("Echo on Backing did not answer"), "{told}");
+    assert!(told.contains("once more"), "{told}");
+    // Then it is tried, and this one crashes in there as well.
+    let told = render(&mut desk);
+    assert!(told.contains("Echo on Backing crashed"), "{told}");
+    Ok(())
+}
+#[test]
+fn a_save_behind_the_end_of_playback_and_edits_has_all_of_it() -> Result<()> {
+    let (mut desk, plugs) = Desk::hosting(&["test/learn/40"])?;
+    desk.opened(&plugs, 0);
+    desk.studio.run(Action::Play)?;
+    desk.until("has learnt", |s| s.cursor > 42 * 128);
+    desk.studio.run(Action::Stop)?;
+    desk.studio.run(Action::Save(false))?;
+    // It waits, takes no other session in its place, and goes on being edited.
+    if desk.studio.hosts.is_asking() {
+        let other = desk.studio.path.with_file_name("Other.brotools");
+        std::fs::copy(&desk.studio.path, &other)?;
+        assert!(desk.studio.run(Action::Open(other)).is_err());
+        desk.studio.doc.as_mut().unwrap().tracks[1].name = "Edited".into();
+    }
+    desk.until("saved", |s| !s.dirty() && !s.hosts.is_asking());
+    let saved = Session::load(&desk.studio.path)?;
+    assert_eq!(&saved, desk.studio.doc.as_ref().unwrap());
+    let kept = saved.tracks[0].inserts[0].foreign.as_ref().unwrap();
+    assert_eq!(kept.state, level(0.25));
+    Ok(())
+}
+#[test]
+fn copies_that_are_written_elsewhere_have_the_state_as_well() -> Result<()> {
+    let (mut desk, plugs) = Desk::hosting(&["test/learn/40"])?;
+    desk.opened(&plugs, 0);
+    desk.studio.run(Action::Play)?;
+    let mut doc = desk.studio.doc.clone().unwrap();
+    desk.until("has learnt", |s| s.cursor > 42 * 128);
+    let capture = desk.studio.hosts.capture();
+    capture.note(&mut doc, "Collected");
+    let kept = doc.tracks[0].inserts[0].foreign.as_ref().unwrap();
+    assert_eq!(kept.state, level(0.25));
+    capture.insist(&mut doc)
+}
+#[test]
+fn a_track_can_rest_with_its_plug_in() -> Result<()> {
+    let (mut desk, plugs) = Desk::hosting(&["test/half"])?;
+    desk.opened(&plugs, 0);
+    let mut doc = desk.studio.doc.clone().unwrap();
+    doc.set_active(&[0].into(), false)?;
+    let (path, pool) = (desk.studio.path.clone(), desk.studio.pool.clone());
+    desk.studio.refresh(doc, path, pool)?;
+    desk.look();
+    desk.studio.run(Action::Save(false))?;
+    desk.until("saved", |s| !s.dirty());
     Ok(())
 }
