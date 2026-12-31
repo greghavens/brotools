@@ -1,0 +1,265 @@
+//! Destructive recording. The take goes into the recording that a clip plays,
+//! in a new file, so that Undo can take it back. No file is ever changed.
+use super::*;
+use crate::{multitrack::TrackTake, record};
+use brotools_engine::{Clip, Container, Depth, Reserved, WavTake};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The clip that each track played there, and the one that plays it with the
+/// take in it, or why there is none.
+pub(super) type Woven = BTreeMap<usize, (Clip, std::result::Result<Clip, String>)>;
+
+fn end(c: &Clip) -> u64 {
+    c.start.saturating_add(c.frames)
+}
+/// The clips that takes from `at` on go into. The sides of a pair go together.
+pub(super) fn under(doc: &Session, tracks: &BTreeSet<usize>, at: u64) -> BTreeMap<usize, Clip> {
+    let one = |t: usize| {
+        let clips = doc.tracks[t].clips.iter();
+        let here = clips.filter(|c| c.start <= at && at < end(c));
+        let top = here.max_by_key(|c| (c.props.layer, c.start))?;
+        let plain = !top.muted && !top.props.lock.edit && top.props.groups.is_empty();
+        plain.then(|| top.clone())
+    };
+    let place = |c: &Clip| (c.start, c.frames, c.offset);
+    let mut found = BTreeMap::new();
+    for &t in tracks {
+        let sides = doc.linked([t]).into_iter().map(one);
+        let Some(sides) = sides.collect::<Option<Vec<_>>>() else {
+            continue;
+        };
+        if let Some(own) = one(t).filter(|own| sides.iter().all(|s| place(s) == place(own))) {
+            found.insert(t, own);
+        }
+    }
+    found
+}
+/// One file, frame by frame.
+struct Source {
+    samples: Box<dyn Iterator<Item = hound::Result<f32>>>,
+    channels: usize,
+    only: Option<u8>,
+    depth: Depth,
+    rate: u32,
+    frames: u64,
+}
+impl Source {
+    fn open(path: &Path, only: Option<u8>) -> Result<Self> {
+        let wav = brotools_engine::open_audio(path)?;
+        let (spec, frames) = (wav.spec(), u64::from(wav.duration()));
+        let scale = 2f32.powi(1 - i32::from(spec.bits_per_sample));
+        let whole = spec.sample_format == hound::SampleFormat::Int;
+        let channels = usize::from(spec.channels);
+        if channels > 2 && only.is_none() || only.is_some_and(|n| usize::from(n) >= channels) {
+            return Err("its channels cannot be recorded over".into());
+        }
+        Ok(Self {
+            samples: match whole {
+                true => Box::new(
+                    wav.into_samples::<i32>()
+                        .map(move |x| Ok(x? as f32 * scale)),
+                ),
+                false => Box::new(wav.into_samples::<f32>()),
+            },
+            channels,
+            only,
+            depth: match spec.bits_per_sample {
+                16 if whole => Depth::Int16,
+                24 if whole => Depth::Int24,
+                _ => Depth::Float,
+            },
+            rate: spec.sample_rate,
+            frames,
+        })
+    }
+    /// Nothing sounds behind its end.
+    fn next(&mut self) -> Result<[f32; 2]> {
+        let mut out = [0.; 2];
+        for n in 0..self.channels {
+            let x = self.samples.next().transpose()?.unwrap_or(0.);
+            match self.only {
+                Some(only) if usize::from(only) == n => out = [x; 2],
+                Some(_) => {}
+                None if n == 0 => out = [x; 2],
+                None => out[1] = x,
+            }
+        }
+        Ok(out)
+    }
+}
+/// Both sides of what a clip plays.
+struct Sides(Source, Option<Source>);
+impl Sides {
+    fn open(root: &Path, clip: &Clip) -> Result<Self> {
+        let only = clip.props.channel;
+        let right = clip.right.as_ref();
+        let right = right.map(|r| Source::open(&root.join(&r.media), only));
+        Ok(Self(
+            Source::open(&root.join(&clip.media), only)?,
+            right.transpose()?,
+        ))
+    }
+    fn next(&mut self) -> Result<[f32; 2]> {
+        let left = self.0.next()?;
+        Ok(match &mut self.1 {
+            Some(right) => [left[0], right.next()?[0]],
+            None => left,
+        })
+    }
+    fn wide(&self) -> bool {
+        self.1.is_some() || self.0.channels > 1 && self.0.only.is_none()
+    }
+}
+/// Writes the recording of `old` with what `new` plays of the take in its
+/// place, and returns `old` playing that. It reaches as far as the take does.
+pub(super) fn weave(
+    old: &Clip,
+    new: &Clip,
+    take: &TrackTake,
+    project: &Path,
+    reserved: &Reserved,
+) -> Result<Clip> {
+    if new.start < old.start || new.start >= end(old) {
+        return Err("it began beside the clip".into());
+    }
+    let root = project.parent().unwrap_or(Path::new(""));
+    let (mut before, mut fresh) = (Sides::open(root, old)?, Sides::open(root, new)?);
+    if before.0.rate != take.rate {
+        return Err("the sample rates differ".into());
+    }
+    let split = new.right.is_some();
+    let channels = if !split && (before.wide() || fresh.wide()) {
+        2
+    } else {
+        1
+    };
+    let from = old.offset + (new.start - old.start);
+    let own = from..from + new.frames;
+    let length = before.0.frames.max(own.end);
+    if length > record::riff_limit(channels) {
+        return Err("both exceed one file".into());
+    }
+    let depth = match before.0.depth.bytes() > fresh.0.depth.bytes() {
+        true => before.0.depth,
+        false => fresh.0.depth,
+    };
+    let paths = std::iter::once(&take.path).chain(take.right.iter().filter(|_| split));
+    let paths = paths.cloned().collect::<Vec<_>>();
+    let temp = |path: &PathBuf| {
+        let folder = path.parent().ok_or("no take directory")?;
+        let ending = Container::of(path).unwrap_or_default().ending();
+        Ok(tempfile::Builder::new()
+            .prefix(".brotools-over-")
+            .suffix(&format!(".{ending}"))
+            .tempfile_in(folder)?)
+    };
+    let temps = paths.iter().map(temp).collect::<Result<Vec<_>>>()?;
+    let mut out = Vec::new();
+    for (path, temp) in paths.iter().zip(&temps) {
+        let container = Container::of(path).unwrap_or_default();
+        let file = temp.as_file();
+        out.push(WavTake::within(
+            container, file, channels, take.rate, depth,
+        )?);
+    }
+    for _ in 0..new.offset {
+        fresh.next()?;
+    }
+    for frame in 0..length {
+        let mut x = before.next()?;
+        if own.contains(&frame) {
+            x = fresh.next()?;
+        }
+        match &mut out[..] {
+            [left, right] => {
+                left.write_sample(x[0])?;
+                right.write_sample(x[1])?;
+            }
+            all => {
+                for x in &x[..usize::from(channels)] {
+                    all[0].write_sample(*x)?;
+                }
+            }
+        }
+    }
+    for file in &mut out {
+        file.finalize()?;
+    }
+    drop(out);
+    // It begins when the old recording did.
+    let time = brotools_engine::time_reference(&root.join(&old.media));
+    let mut names = Vec::new();
+    for (path, temp) in paths.iter().zip(temps) {
+        if let Ok(Some(time)) = time {
+            brotools_engine::stamp(temp.as_file(), time)?;
+        }
+        temp.as_file().sync_all()?;
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let ending = path.extension().unwrap_or_default().to_string_lossy();
+        let name = path.with_file_name(format!("{stem} combined.{ending}"));
+        names.push(multitrack::settle(temp, &name, reserved).0);
+    }
+    let mut names = names.into_iter();
+    let whole = TrackTake {
+        path: names.next().ok_or("no recording")?,
+        right: names.next(),
+        start: 0,
+        lead: 0,
+        span: u64::MAX,
+        passes: None,
+        ..take.clone()
+    };
+    let mut doc = whole.session(project)?;
+    let file = doc.tracks.remove(0).clips.remove(0);
+    let mut clip = Clip {
+        media: file.media,
+        sha256: file.sha256,
+        right: file.right,
+        frames: old.frames.max(end(new) - old.start),
+        ..old.clone()
+    };
+    clip.props.channel = None;
+    // The take is heard as it was played, without the ramps that lay there.
+    if let Some(fades) = &mut clip.fades {
+        let (start, stop) = (new.start - old.start, end(new) - old.start);
+        if start < fades.first + fades.fade_in {
+            fades.fade_in = 0;
+        }
+        if stop > fades.end - fades.fade_out {
+            fades.fade_out = 0;
+        }
+        if fades.fade_in == 0 && fades.fade_out == 0 {
+            clip.fades = None;
+        }
+    }
+    Ok(clip)
+}
+/// Has the clips play the new files, and clears what else the takes cover.
+/// Returns why it cannot be done, with the session as it was.
+pub(super) fn put(
+    doc: &mut Session,
+    tracks: &BTreeSet<usize>,
+    woven: &Woven,
+    new: &[(usize, Vec<Clip>)],
+) -> Result<()> {
+    let mut next = doc.clone();
+    let mut clips = Vec::new();
+    for t in tracks {
+        let (old, clip) = woven.get(t).ok_or("there is no clip")?;
+        let place = next.tracks[*t].clips.iter().position(|c| c == old);
+        next.tracks[*t]
+            .clips
+            .remove(place.ok_or("the clip is gone")?);
+        clips.push((*t, clip.clone()?));
+    }
+    for (t, takes) in new.iter().filter(|(t, _)| tracks.contains(t)) {
+        for take in takes {
+            next.clear_range(&BTreeSet::from([*t]), take.start..end(take), false)?;
+        }
+    }
+    for (t, clip) in clips {
+        next.tracks[t].clips.push(clip);
+    }
+    *doc = next;
+    Ok(())
+}
