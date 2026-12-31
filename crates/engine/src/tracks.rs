@@ -612,7 +612,9 @@ impl Session {
         }
         Ok(out)
     }
-    pub(super) fn sides(&self, i: usize) -> BTreeSet<usize> {
+    /// The track and the other side of its pair, also of a playlist that is not
+    /// showing.
+    pub fn sides(&self, i: usize) -> BTreeSet<usize> {
         let mut out = self.paired([i]);
         out.insert(i);
         out
@@ -709,6 +711,8 @@ impl Session {
             doc.keep_conductor(&gone)?;
             // One of them may hold the only identity of a file that stays.
             let known = assets::listed(doc)?;
+            let takes = gone.iter().filter_map(|&i| Some(doc.tracks[i].take?.group));
+            let takes = takes.collect::<BTreeSet<_>>();
             let mut n = 0;
             doc.tracks.retain(|_| {
                 n += 1;
@@ -717,6 +721,7 @@ impl Session {
             for (media, sha256) in assets::references(doc) {
                 sha256.clone_from(&known[media]);
             }
+            doc.settle_takes(&takes);
             doc.arrange();
             doc.check_less(&before)
         })
@@ -725,7 +730,8 @@ impl Session {
     fn free_of(&self, gone: &BTreeSet<usize>) -> Result<()> {
         // Only auxiliaries are buses. Keys listen to any track.
         let gone_tracks = || gone.iter().map(|&i| &self.tracks[i]);
-        let names = gone_tracks().map(|t| &t.name).collect::<BTreeSet<_>>();
+        let rows = gone_tracks().filter(|t| !t.props.aside);
+        let names = rows.map(|t| &t.name).collect::<BTreeSet<_>>();
         let buses = gone_tracks().filter(|t| t.routing.auxiliary);
         let buses = buses.map(|t| &t.name).collect::<BTreeSet<_>>();
         for (i, t) in self.tracks.iter().enumerate() {
@@ -936,7 +942,9 @@ impl Session {
             t.origin = None;
             t.props.mark = Mark::default();
             t.name = copy_name(&t.name, names);
-            renamed.insert(self.tracks[i].name.clone(), t.name.clone());
+            if !t.props.aside {
+                renamed.insert(self.tracks[i].name.clone(), t.name.clone());
+            }
             if t.routing.auxiliary {
                 buses.insert(self.tracks[i].name.clone(), t.name.clone());
             }

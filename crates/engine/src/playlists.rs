@@ -33,6 +33,33 @@ fn numbered(base: &str, number: u32) -> String {
         n => format!("{base}.{n:02}"),
     }
 }
+/// The names that a lane with this title and so many sides takes: the title and
+/// that of each side.
+fn claims(sides: usize, title: &str) -> Vec<String> {
+    let mut out = sided(sides, title);
+    out.push(title.to_owned());
+    out.dedup();
+    out
+}
+/// The names of the sides of a lane with this title.
+fn sided(sides: usize, title: &str) -> Vec<String> {
+    match sides {
+        2 => SIDES.iter().map(|s| format!("{title}{s}")).collect(),
+        _ => vec![title.to_owned()],
+    }
+}
+/// The first of these titles that is free with all its sides. It is taken then.
+/// Every title that is made up goes through here.
+fn free_title(
+    sides: usize,
+    mut titles: impl Iterator<Item = String>,
+    taken: &mut BTreeSet<String>,
+) -> String {
+    let free = titles.find(|t| !claims(sides, t).iter().any(|n| taken.contains(n)));
+    let free = free.unwrap_or_default();
+    taken.extend(claims(sides, &free));
+    free
+}
 /// What the names of two sides share, if nothing but the side differs.
 fn shared<'a>(left: &'a str, right: &str) -> Option<&'a str> {
     let stem = left.strip_suffix(SIDES[0])?;
@@ -40,6 +67,12 @@ fn shared<'a>(left: &'a str, right: &str) -> Option<&'a str> {
 }
 
 impl Track {
+    /// Whether a key input with this name listens to the track. Outputs and sends
+    /// find only auxiliaries, which are never playlists. A playlist that is not
+    /// showing can be called like a track, and is heard nowhere.
+    pub(super) fn answers_to(&self, name: &str) -> bool {
+        !self.props.aside && self.name == name
+    }
     /// Whether this has nothing but what a playlist aside may have: its name and
     /// clips, its place, and how the rows of its track look. Whatever else it had
     /// would neither be heard nor come along when it is shown.
@@ -109,6 +142,15 @@ pub(super) fn validate(tracks: &[Track]) -> Result<()> {
             let sides = lane.iter().filter_map(|t| t.take.map(|t| t.side));
             sides.collect::<BTreeSet<_>>()
         };
+        let legal = |lane: &Lane| {
+            let mask = lane.iter().filter_map(|t| t.take.map(|t| t.side));
+            let mut mask = mask.collect::<Vec<_>>();
+            mask.sort_unstable();
+            matches!(mask[..], [0] | [1, 2]) && lane.iter().all(|t| t.kind() == Kind::Audio)
+        };
+        if !lanes.values().all(legal) {
+            return refuse("are not whole audio tracks");
+        }
         let Some(main) = lanes.get(&0) else {
             return refuse("have no track");
         };
@@ -119,20 +161,21 @@ pub(super) fn validate(tracks: &[Track]) -> Result<()> {
             if lane.iter().any(|t| own(t) != (props.aside, props.playlist)) {
                 return refuse("disagree between left and right");
             }
-            if lane.len() != sides(lane).len() {
-                return refuse("have a side twice");
-            }
             if props.playlist.is_some_and(|n| !numbers.insert(n)) {
                 return refuse("share a number");
             }
             if *n == 0 && (props.aside || props.playlist.is_none()) {
                 return refuse("have none that shows");
             }
+            // Takes without a number yet cannot be shown on the track.
+            if props.playlist.is_some() && sides(lane) != sides(main) {
+                return refuse("do not fit the track");
+            }
             if !props.aside {
                 continue;
             }
-            if props.playlist.is_none() || sides(lane) != sides(main) {
-                return refuse("do not fit the track");
+            if props.playlist.is_none() {
+                return refuse("have one without a number");
             }
             let place = main[0].props.within;
             if lane
@@ -201,14 +244,15 @@ impl Session {
             }
         }
         lanes.sort_unstable();
-        let mut count = BTreeMap::<&str, usize>::new();
-        for &(_, n) in &lanes {
-            *count.entry(self.title(n)).or_default() += 1;
-        }
-        let list = lanes.iter().enumerate().map(|(place, &(_, lane))| {
-            let name = match self.title(lane) {
-                name if count[name] > 1 => format!("{name} ({})", place + 1),
-                name => name.to_owned(),
+        let lanes = lanes.into_iter().map(|l| l.1).collect::<Vec<_>>();
+        let titles = lanes.iter().map(|&n| self.title(n));
+        let titles = titles.collect::<Vec<_>>();
+        // No made-up label may be the real name of another one.
+        let mut used = titles.iter().map(|t| t.to_string()).collect();
+        let list = lanes.iter().zip(&titles).map(|(&lane, title)| {
+            let name = match titles.iter().filter(|t| *t == title).count() {
+                1 => title.to_string(),
+                _ => free_title(1, (1..).map(|n| format!("{title} ({n})")), &mut used),
             };
             let aside = self.is_aside(lane);
             Playlist { lane, name, aside }
@@ -297,13 +341,6 @@ impl Session {
         }
         Ok(take)
     }
-    /// The names of the sides of a lane with this title.
-    fn sided(sides: usize, title: &str) -> Vec<String> {
-        match sides {
-            2 => SIDES.iter().map(|s| format!("{title}{s}")).collect(),
-            _ => vec![title.to_owned()],
-        }
-    }
     /// Every title that a new playlist cannot have.
     fn titles(&self) -> BTreeSet<String> {
         let mut out = self.names();
@@ -314,7 +351,9 @@ impl Session {
     /// to a track goes on doing so.
     fn give_names(&mut self, names: BTreeMap<usize, String>) {
         let old = |i: &usize| self.tracks[*i].name.clone();
-        let keys = names.iter().map(|(i, name)| (old(i), name.clone()));
+        // Nothing listens to a playlist aside.
+        let rows = names.iter().filter(|(i, _)| !self.is_aside(**i));
+        let keys = rows.map(|(i, name)| (old(i), name.clone()));
         let keys = keys.collect::<BTreeMap<_, _>>();
         let inserts = self.tracks.iter_mut().flat_map(|t| &mut t.inserts);
         for key in inserts.filter_map(|i| i.key.as_mut()) {
@@ -409,14 +448,33 @@ impl Session {
         let mut number = last.flatten().unwrap_or_default();
         loop {
             number = number.checked_add(1).ok_or("playlist number limit")?;
+            let made = |i: usize| (self.sides(i).len(), self.made_title(i, number));
+            let free = |&i: &usize| {
+                let (sides, name) = made(i);
+                !claims(sides, &name).iter().any(|n| taken.contains(n))
+            };
+            if !tracks.iter().all(free) {
+                continue;
+            }
+            // Two tracks can still make up the same name.
+            let mut taken = taken;
             let names = tracks
                 .iter()
-                .map(|&i| numbered(parts(self.title(i)).0, number));
-            let names = names.collect::<Vec<_>>();
-            if !names.iter().any(|n| taken.contains(n)) {
-                return Ok((number, names));
-            }
+                .map(|&i| self.free_title(i, number, &mut taken));
+            return Ok((number, names.collect()));
         }
+    }
+    /// What a playlist of this track with this number is called.
+    fn made_title(&self, i: usize, number: u32) -> String {
+        numbered(parts(self.title(i)).0, number)
+    }
+    /// The same, or one close to it that is free.
+    fn free_title(&self, i: usize, number: u32, taken: &mut BTreeSet<String>) -> String {
+        let name = self.made_title(i, number);
+        let whole = numbered(self.title(i), number.max(1));
+        let more = (2..).map(|n| format!("{name} {n}"));
+        let all = [name.clone(), whole].into_iter().chain(more);
+        free_title(self.sides(i).len(), all, taken)
     }
     /// Show a new playlist on each of these tracks and on what is in an edit group
     /// with one of them, empty or as a copy of what shows now. `name` is for the
@@ -452,10 +510,7 @@ impl Session {
                 // stay in use, by what goes aside.
                 let mut taken = doc.titles();
                 for (&i, name) in peers.iter().zip(&names) {
-                    let sides = doc.sides(i).len();
-                    let mut own = Self::sided(sides, name);
-                    own.push(name.clone());
-                    own.dedup();
+                    let own = claims(doc.sides(i).len(), name);
                     if name.is_empty() {
                         return Err("type a name for the playlist".into());
                     }
@@ -484,7 +539,7 @@ impl Session {
         let old = main.iter().map(|&n| self.tracks[n].name.clone());
         let old = old.collect::<Vec<_>>();
         let was = self.tracks[i].props.playlist.unwrap_or(0);
-        let names = Self::sided(main.len(), name);
+        let names = sided(main.len(), name);
         self.give_names(main.iter().copied().zip(names).collect());
         let lane = self.add_aside(take, &old, was, added)?;
         for (&to, &from) in self.lane_sides(take.group, lane).iter().zip(&main) {
@@ -568,9 +623,8 @@ impl Session {
                 match same.next().and_then(|n| self.tracks[n].take) {
                     Some(take) => take.lane,
                     None => {
-                        let name = numbered(parts(self.title(i)).0, number);
-                        let name = tracks::free_name(&name, &mut self.titles());
-                        let names = Self::sided(self.sides(i).len(), &name);
+                        let name = self.free_title(i, number, &mut self.titles());
+                        let names = sided(self.sides(i).len(), &name);
                         self.add_aside(take, &names, number, added)?
                     }
                 }
@@ -644,9 +698,13 @@ impl Session {
         for (media, sha256) in assets::references(self) {
             sha256.clone_from(&known[media]);
         }
-        // A track that has only one playlist left is one like all others, whose
-        // name alone says how others are numbered.
-        for group in left {
+        self.settle_takes(&left);
+        Ok(())
+    }
+    /// Lanes of these take groups are gone. A track with only one playlist left is
+    /// one like all others, whose name alone says how others are numbered.
+    pub(super) fn settle_takes(&mut self, groups: &BTreeSet<u32>) {
+        for &group in groups {
             let own = |t: &&mut Track| t.take.is_some_and(|t| t.group == group);
             let mut lanes = self.tracks.iter_mut().filter(own).collect::<Vec<_>>();
             if lanes.iter().any(|t| t.take.is_some_and(|t| t.lane != 0)) {
@@ -657,7 +715,6 @@ impl Session {
                 track.take = track.take.filter(|t| t.side != 0);
             }
         }
-        Ok(())
     }
     /// The session with only the playlists that show, and what is missing then: the
     /// name of each track with that of the playlist.
@@ -677,6 +734,10 @@ impl Session {
                 let own = self.playlists(i).into_iter().filter(|l| l.aside);
                 names.extend(own.map(|l| [self.title(i).to_owned(), l.name]));
             }
+        }
+        let sides = gone.iter().filter(|&&i| self.head(i) == i).count();
+        if names.len() != sides {
+            return Err("some playlists belong to no track".into());
         }
         let mut out = self.clone();
         out.drop_lanes(&gone)?;
