@@ -1049,6 +1049,7 @@ impl Studio {
                 self.riding.forget();
                 self.overtake();
                 // Also if it is read from the same place again.
+                self.shared.renew();
                 self.event_list.renew();
                 self.editors.mark = None;
                 self.clip_list.forget();
