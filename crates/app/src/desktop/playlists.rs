@@ -1,6 +1,5 @@
 //! The Playlist selector of a track, its two dialogs and its keys.
 use super::*;
-use brotools_engine::Track;
 use egui::{Key, Modifiers, TextEdit};
 use std::collections::BTreeSet;
 
@@ -12,6 +11,8 @@ pub(super) enum Act {
     Name { copy: bool },
     /// New playlists on the chosen tracks, or on every track.
     Fresh { copy: bool, every: bool },
+    /// Ask for another name of the track, and so of the playlist that shows.
+    Rename,
     /// Show the playlist in this lane.
     Show(usize),
     /// Show the next one, or the one before.
@@ -19,10 +20,14 @@ pub(super) enum Act {
     /// Ask which ones to delete.
     Unused,
 }
+/// The track a dialog belongs to, whatever is selected or moved while it is open.
+struct Owner {
+    mark: Option<u64>,
+    title: String,
+}
 /// The name of a new playlist as it is typed.
 pub(super) struct Naming {
-    /// The mark of its track.
-    track: Option<u64>,
+    track: Owner,
     copy: bool,
     name: String,
     fresh: bool,
@@ -38,7 +43,7 @@ impl Naming {
             true => "Duplicate Playlist",
             false => "New Playlist",
         });
-        ui.label("Name the playlist:");
+        ui.label(format!("Name the playlist of {}:", self.track.title));
         let edit = TextEdit::singleline(&mut self.name).id_salt("playlist name");
         let edit = ui.add(edit.desired_width(f32::INFINITY));
         if std::mem::take(&mut self.fresh) {
@@ -49,7 +54,8 @@ impl Naming {
 }
 /// The playlists of a track that can be deleted, and those that will be.
 pub(super) struct Unused {
-    track: Option<u64>,
+    track: Owner,
+    /// The mark of each lane, and its name in the list.
     rows: Vec<(Option<u64>, String)>,
     picked: BTreeSet<usize>,
     /// Where a range starts.
@@ -72,7 +78,10 @@ impl Unused {
     pub fn show(&mut self, ui: &mut egui::Ui, ok: &mut bool, done: &mut bool) {
         ui.set_width(300.);
         ui.heading("Delete Unused Playlists");
-        ui.label("Select the playlists to delete:");
+        ui.label(format!(
+            "Select the playlists of {} to delete:",
+            self.track.title
+        ));
         let mut click = None;
         let rows = self.rows.iter().enumerate();
         egui::ScrollArea::vertical()
@@ -120,21 +129,20 @@ pub(super) fn menu(ui: &mut egui::Ui, doc: &Session, track: usize) -> Option<boa
             what = Some(act);
         }
     }
-    let mut what = what.map(board::Do::Playlist);
     if ui.button("Rename…").clicked() {
-        what = Some(board::Do::Rename);
+        what = Some(Act::Rename);
     }
     let unused = egui::Button::new("Delete Unused…");
     if ui
         .add_enabled(lanes.iter().any(|l| l.aside), unused)
         .clicked()
     {
-        what = Some(board::Do::Playlist(Act::Unused));
+        what = Some(Act::Unused);
     }
     if what.is_some() {
         ui.close();
     }
-    what
+    what.map(board::Do::Playlist)
 }
 /// The keys of the official list. Those with Start exist where it is reported.
 pub(super) fn keys() -> Vec<(Modifiers, Key, board::Do)> {
@@ -160,60 +168,68 @@ pub(super) fn keys() -> Vec<(Modifiers, Key, board::Do)> {
 }
 
 impl Studio {
-    /// The first side of a track that has playlists.
-    fn playlist_track(&self) -> Result<usize> {
-        let doc = self.doc.as_ref().ok_or("open a session")?;
-        let mut chosen = self.chosen().into_iter();
-        let own = chosen.find(|&i| !doc.playlists(i).is_empty());
-        Ok(own.ok_or("select an audio track first")?)
-    }
-    pub(super) fn playlist_act(&mut self, act: Act) -> Result<()> {
+    /// The commands of the selector on the track `at`, or of the keys, which go to
+    /// the first of the chosen tracks that can have playlists.
+    pub(super) fn playlist_act(&mut self, act: Act, at: Option<usize>) -> Result<()> {
         if self.tape.live.is_some() {
             return Err(live::BUSY.into());
         }
         let doc = self.doc.as_ref().ok_or("open a session")?;
-        let mark = |t: &Track| t.props.mark.id();
+        let has = |i: &usize| !doc.playlists(*i).is_empty();
+        let own = at.or_else(|| self.chosen().into_iter().find(has));
+        let own = || own.filter(has).ok_or("select an audio track first");
+        let owner = |i: usize| Owner {
+            mark: doc.tracks[i].props.mark.id(),
+            title: doc.title(i).to_owned(),
+        };
         match act {
             Act::Name { copy } => {
-                let own = self.playlist_track()?;
-                self.board.dialog = Some(board::Dialog::Playlist(Naming {
-                    track: mark(&doc.tracks[own]),
+                let own = own()?;
+                let naming = Naming {
+                    track: owner(own),
                     copy,
                     name: doc.playlist_name(own)?,
                     fresh: true,
-                }));
+                };
+                self.board.dialog = Some(board::Dialog::Playlist(naming));
+                Ok(())
+            }
+            Act::Rename => {
+                let naming = names::Naming::new(doc, own()?);
+                self.board.dialog = Some(board::Dialog::Name(naming));
                 Ok(())
             }
             Act::Unused => {
-                let own = self.playlist_track()?;
-                let lanes = doc.playlists(own).into_iter().filter(|l| l.aside);
-                let rows = lanes.map(|l| (mark(&doc.tracks[l.lane]), l.name));
-                let rows = rows.collect::<Vec<_>>();
+                let own = own()?;
+                let rows = unused(doc, own);
                 if rows.is_empty() {
                     return Err("this track has no unused playlists".into());
                 }
-                self.board.dialog = Some(board::Dialog::Unused(Unused {
-                    track: mark(&doc.tracks[own]),
+                let unused = Unused {
+                    track: owner(own),
                     rows,
                     picked: BTreeSet::new(),
                     from: 0,
-                }));
+                };
+                self.board.dialog = Some(board::Dialog::Unused(unused));
                 Ok(())
             }
             Act::Fresh { copy, every } => {
-                let mut tracks = match every {
-                    true => (0..doc.tracks.len()).collect(),
-                    false => self.chosen(),
+                let mut tracks = match (every, at) {
+                    (true, _) => doc.rows().collect(),
+                    (_, Some(own)) => BTreeSet::from([own]),
+                    _ => self.chosen(),
                 };
-                tracks.retain(|&i| !doc.playlists(i).is_empty() && doc.is_shown(i));
+                tracks.retain(|i| has(i) && doc.is_shown(*i));
                 self.new_playlists(&tracks, None, copy)
             }
             Act::Show(lane) => {
-                let own = self.playlist_track()?;
+                let own = own()?;
                 self.playlists("Changed the playlist", |d| d.choose_playlist(own, lane))
             }
             Act::Step(later) => {
-                let tracks = self.chosen();
+                let mut tracks = at.map_or_else(|| self.chosen(), |own| BTreeSet::from([own]));
+                tracks.retain(has);
                 self.playlists("Changed the playlist", |d| d.step_playlists(&tracks, later))
             }
         }
@@ -230,28 +246,39 @@ impl Studio {
         };
         self.playlists(done, |d| d.new_playlists(tracks, name, copy))
     }
-    fn marked(&self, mark: Option<u64>) -> Result<usize> {
+    /// Where the track of a dialog is now.
+    fn marked(&self, Owner { mark, .. }: &Owner) -> Result<usize> {
         let mut all = self.doc.iter().flat_map(|d| &d.tracks);
-        let own = all.position(|t| mark.is_some() && t.props.mark.id() == mark);
+        let own = all.position(|t| mark.is_some() && t.props.mark.id() == *mark);
         Ok(own.ok_or("this track is gone")?)
     }
     pub(super) fn put_playlist(&mut self, naming: &Naming) -> Result<()> {
-        let own = self.marked(naming.track)?;
+        let own = self.marked(&naming.track)?;
         self.new_playlists(&BTreeSet::from([own]), Some(&naming.name), naming.copy)
     }
-    /// The one edit of playlists that is no step to undo.
-    pub(super) fn delete_unused(&mut self, unused: &Unused) -> Result<()> {
-        self.marked(unused.track)?;
-        let rows = unused.picked.iter().filter_map(|&n| unused.rows.get(n));
-        // One can be showing by now, which the session refuses.
-        let lanes = rows.map(|(mark, _)| self.marked(*mark));
-        let lanes = lanes.collect::<Result<BTreeSet<_>>>()?;
-        self.playlists("Deleted unused playlists", |d| d.delete_playlists(&lanes))?;
+    /// The one edit of playlists that is no step to undo. So the track has to have
+    /// the very lanes that were shown, under the names they were shown with.
+    pub(super) fn delete_unused(&mut self, asked: &Unused) -> Result<()> {
+        let own = self.marked(&asked.track)?;
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        if doc.title(own) != asked.track.title || unused(doc, own) != asked.rows {
+            return Err("the playlists have changed. Open Delete Unused again.".into());
+        }
+        let lanes = asked.picked.iter().map(|&n| {
+            let (mark, _) = asked.rows.get(n)?;
+            let mut all = doc.playlists(own).into_iter().map(|l| l.lane);
+            all.find(|&i| mark.is_some() && doc.tracks[i].props.mark.id() == *mark)
+        });
+        let lanes = lanes.collect::<Option<BTreeSet<_>>>();
+        let lanes = lanes.ok_or("this playlist is gone")?;
+        let done = "Deleted unused playlists";
+        self.playlists(done, |d| d.delete_playlists(own, &lanes))?;
         // An older state would still have them.
         self.history.clear();
         Ok(())
     }
-    /// Playback goes on, and what is selected stays so as time on the same tracks.
+    /// Playback goes on. What is selected stays selected, on the same tracks and
+    /// with the same end to move. Of a clip that is gone its time stays.
     fn playlists(
         &mut self,
         done: &str,
@@ -265,31 +292,41 @@ impl Studio {
             self.status = "Nothing to change".into();
             return Ok(());
         }
-        let selected = self.ranged() || self.selection.is_some();
-        let range = self.area().ok().filter(|_| selected);
-        let range = range.map(|a| a.span().range());
-        let target = self.paste_target.or(self.selection.map(|s| s.0));
         let places = next.places_since(&before);
         let place = |i: usize| match &places {
             Some(all) => all.get(i).copied().flatten(),
             None => Some(i),
         };
-        let chosen = self.chosen().into_iter().filter_map(place);
-        let (chosen, target) = (chosen.collect::<BTreeSet<_>>(), target.and_then(place));
+        let clip = self.selection.and_then(|(t, c)| {
+            let to = place(t)?;
+            (before.tracks[t].clips == next.tracks[to].clips).then_some((to, c))
+        });
+        let area = || Some(self.area().ok()?.span());
+        let span = match (&self.span, clip) {
+            (Some(span), _) => Some(span.clone()),
+            (None, Some(_)) => None,
+            _ => self.selection.and_then(|_| area()),
+        };
+        let span = span.and_then(|s| s.moved(place, |i| board::seen(&before, i)));
+        let target = self.paste_target.or(self.selection.map(|s| s.0));
+        let target = target.and_then(place);
+        let chosen = self.board.chosen.iter().filter_map(|&i| place(i)).collect();
         self.editing.carry = true;
         let taken = self.refresh(next, self.path.clone(), self.pool.clone());
         self.editing.carry = false;
         taken?;
         self.history.record(before);
-        let ends = chosen.first().copied().zip(chosen.last().copied());
         self.choose(chosen);
-        self.paste_target = target.or(self.paste_target);
-        if let Some(((first, last), range)) = ends.zip(range) {
-            self.span = Some(tools::Span::over(first..=last, &range));
-        }
+        (self.span, self.selection, self.paste_target) = (span, clip, target);
         self.status = done.into();
         Ok(())
     }
+}
+/// The mark and name of every playlist of a track that is not showing.
+fn unused(doc: &Session, track: usize) -> Vec<(Option<u64>, String)> {
+    let lanes = doc.playlists(track).into_iter().filter(|l| l.aside);
+    let mark = |i: usize| doc.tracks[i].props.mark.id();
+    lanes.map(|l| (mark(l.lane), l.name)).collect()
 }
 
 #[cfg(test)]
