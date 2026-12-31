@@ -1378,7 +1378,7 @@ impl Studio {
                 }
                 "Copied the selection to the main playlist".into()
             }
-            Command::Special(how) => self.special(doc, *how)?.into(),
+            Command::Special(how) => self.special(doc, *how)?.as_str().into(),
             Command::Strip(found, how, naming) => {
                 doc.strip_silence(found, *how, naming.as_ref())?;
                 self.kept(match how {
