@@ -85,6 +85,16 @@
 <li><kbd>Ctrl</kbd>+<kbd>Alt</kbd>: change the nudge value. <kbd>+</kbd> picks the one above it in the menu, <kbd>-</kbd> the one below.</li>
 </ul>
 <p>On a Mac use <kbd>Option</kbd> for Alt and <kbd>Command</kbd> for Ctrl.</p>
+<h2 id="video">Work to picture</h2>
+<p>Choose <strong>File → Import → Video…</strong> (<kbd>Ctrl+Alt+Shift+I</kbd>, <kbd>Command+Option+Shift+I</kbd> on a Mac) and pick a MOV, MP4 or AVI file. It goes on the video track above all others, at the session start or the insertion, with its sound on a track of its own if you want that. The movie stays where it is and is never changed.</p>
+<ul>
+  <li>The <strong>Video</strong> window (<kbd>Ctrl+9</kbd>) shows the picture at the insertion, during playback and while you scrub. It follows the sound. If this computer is too slow, it leaves pictures out.</li>
+  <li>Drag a video clip to move it and its ends to trim it. Right-click it to separate, mute or clear it. Right-click the head of the track for <strong>Frames View</strong>, to take it offline or to remove it.</li>
+  <li><strong>Move Selected Clip to This Frame</strong>, on a right-click in the Video window, puts the selected audio clip where the picture begins.</li>
+  <li>If the video runs at another rate than the timecode in <strong>Setup → Session</strong>, the track and the window say so.</li>
+  <li>Bro Tools reads uncompressed video, Motion JPEG and PNG by itself. All others, such as H.264, HEVC and ProRes, need the free <code>ffmpeg</code> program on your computer. Without it the window says so.</li>
+  <li>A Pro Tools session cannot keep a video track here. Save it as a Bro Tools session first.</li>
+</ul>
 <h2 id="scrubber">Scrubber</h2>
 <p>Choose the Scrubber or press <kbd>F9</kbd>, and drag over an audio track to hear it under the mouse, forwards and backwards, up to the speed of the recording. Press near the edge between two tracks to hear both, or inside a selection to hear its first two.</p>
 <ul>
