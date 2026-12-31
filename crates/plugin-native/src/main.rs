@@ -1,9 +1,14 @@
-//! The helper process, which loads one CLAP, VST3 or LV2 plug-in. Bro Tools starts it and speaks with
+//! The helper process, which loads one CLAP, VST3 or LV2 plug-in, or
+//! on a Mac an Audio Unit. Bro Tools starts it and speaks with
 //! it, see `link`. With `--list FILE` it tells instead what plug-ins a file has, or why
 //! it cannot be opened.
 //!
 //! A plug-in is made, asked and ended on the main thread, which `Main::serve` keeps. Its
 //! audio runs on the thread that speaks with Bro Tools.
+#[cfg(target_os = "macos")]
+mod au;
+#[cfg(target_os = "macos")]
+mod auc;
 mod audio;
 mod com;
 mod host;
@@ -12,6 +17,8 @@ mod lv2;
 mod lv2c;
 mod vst3;
 
+#[cfg(target_os = "macos")]
+use brotools_hosting::clap::AU;
 use brotools_hosting::{
     Result, Unit,
     clap::{LV2, VST3, format, parts_of},
@@ -49,6 +56,8 @@ fn run() -> Result<()> {
         return helper::tell(to, || match format(&file) {
             VST3 => vst3::list(&file),
             LV2 => lv2::list(&file),
+            #[cfg(target_os = "macos")]
+            AU => au::list(&file),
             _ => load::list(&file),
         });
     }
@@ -68,6 +77,10 @@ fn run() -> Result<()> {
             }
             if is(LV2) {
                 return lv2::open(&how, door.0.clone());
+            }
+            #[cfg(target_os = "macos")]
+            if is(AU) {
+                return au::open(&how, door.0.clone());
             }
             Ok(Box::new(door.open(how)?))
         };
