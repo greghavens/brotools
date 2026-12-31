@@ -36,29 +36,33 @@ pub struct Shot {
     pub muted: bool,
 }
 impl Shot {
-    /// The first sample of a picture, counted from the first one of all.
+    /// The first sample of a picture of the movie, counted from its first one.
     fn sample(&self, picture: u64, hz: u32) -> u64 {
         let [up, down] = self.pace.map(u128::from);
         let own = (u128::from(picture) * u128::from(hz) * down).div_ceil(up.max(1));
         u64::try_from(own).unwrap_or(u64::MAX)
     }
-    /// The picture at a sample, counted in the same way.
+    /// The picture of the movie at a sample, counted in the same way.
     fn picture(&self, sample: u64, hz: u32) -> u64 {
         let [up, down] = self.pace.map(u128::from);
         let own = u128::from(sample) * up / (u128::from(hz) * down).max(1);
         u64::try_from(own).unwrap_or(u64::MAX)
     }
-    pub fn length(&self, hz: u32) -> u64 {
-        self.sample(self.count, hz)
+    /// Where a picture of the movie begins on the timeline. A cut moves none that stay.
+    pub fn since(&self, picture: u64, hz: u32) -> u64 {
+        let own = self
+            .sample(picture, hz)
+            .saturating_sub(self.sample(self.first, hz));
+        self.start.saturating_add(own)
     }
     pub fn end(&self, hz: u32) -> u64 {
-        self.start.saturating_add(self.length(hz))
+        self.since(self.first.saturating_add(self.count), hz)
     }
     /// Which picture of the movie shows here, and since which sample. None beside it.
     pub fn at(&self, sample: u64, hz: u32) -> Option<(u64, u64)> {
         let inside = sample.checked_sub(self.start)?;
-        let own = self.picture(inside, hz);
-        (own < self.count).then(|| (self.first + own, self.start + self.sample(own, hz)))
+        let own = self.picture(self.sample(self.first, hz).checked_add(inside)?, hz);
+        (own < self.first + self.count).then(|| (own, self.since(own, hz)))
     }
     fn is_sound(&self) -> bool {
         let last = self.first.checked_add(self.count);
@@ -130,27 +134,19 @@ impl Session {
                 let own = video.clips.get_mut(n).ok_or(none)?;
                 if end {
                     let most = own.whole - own.first;
-                    let count = own.picture(to.saturating_sub(own.start), hz);
-                    own.count = count.clamp(1, most);
+                    let from = own.sample(own.first, hz);
+                    let last = own.picture(from + to.saturating_sub(own.start), hz);
+                    own.count = last.saturating_sub(own.first).clamp(1, most);
                 } else {
                     // In whole pictures, so that those that stay keep their place.
-                    let (by, back) = match to.checked_sub(own.start) {
-                        Some(on) => (own.picture(on, hz).min(own.count - 1), false),
-                        None => {
-                            let back = own.picture(own.start - to, hz);
-                            (back.min(own.first), true)
-                        }
-                    };
-                    let room = own.sample(by, hz);
-                    if back {
-                        let by = if room > own.start { 0 } else { by };
-                        let room = own.sample(by, hz);
-                        (own.first, own.count) = (own.first - by, own.count + by);
-                        own.start -= room;
-                    } else {
-                        (own.first, own.count) = (own.first + by, own.count - by);
-                        own.start += room;
-                    }
+                    let from = own.sample(own.first, hz);
+                    let last = own.first + own.count;
+                    let to = from.saturating_add(to).saturating_sub(own.start);
+                    let near = own.picture(to, hz);
+                    let near = near + u64::from(to < from && own.sample(near, hz) < to);
+                    let first = near.min(last - 1);
+                    own.start = own.start + own.sample(first, hz) - from;
+                    (own.first, own.count) = (first, last - first);
                 }
                 "Trimmed the video clip"
             }
