@@ -1129,3 +1129,36 @@ fn a_track_is_plain_again_whatever_took_its_last_take() -> Result<()> {
     b.render()?;
     Ok(())
 }
+/// The Clip List goes by what the user has, and loses nothing with a playlist.
+#[test]
+fn the_clip_list_knows_playlists_aside() -> Result<()> {
+    let b = bench()?;
+    let kick = |doc: &Session| {
+        let list = doc.clip_list().into_iter();
+        let mut own = list.filter(|(row, _)| row.name == "K" && row.frames == 600);
+        let (row, listed) = own.next().expect("the clip is in the list");
+        assert!(own.next().is_none());
+        (row, listed.spots.len(), listed.is_used())
+    };
+    let before = b.doc.clone();
+    assert_eq!((kick(&before).1, kick(&before).2), (1, true));
+    // It goes aside with its playlist, and is used by that alone.
+    let mut doc = before.clone();
+    doc.new_playlists(&BTreeSet::from([0]), None, false)?;
+    doc.keep_listed(&before);
+    let (row, spots, used) = kick(&doc);
+    assert!(spots == 0 && used && doc.loose.is_empty());
+    assert_eq!(doc.remove_listed(&BTreeSet::from([row.clone()])), 0);
+    // Another name reaches it there.
+    let mut named = doc.clone();
+    let rows = named.rename_listed(&[(row, "Boom".into())].into())?;
+    assert!(rows.len() == 1 && rows.iter().all(|r| r.name == "Boom"));
+    // It stays in the list when its playlist is deleted.
+    let had = doc.clone();
+    let lane = doc.playlists(0).iter().find(|p| p.aside).unwrap().lane;
+    doc.delete_playlists(0, &BTreeSet::from([lane]))?;
+    doc.keep_listed(&had);
+    let (_, spots, used) = kick(&doc);
+    assert!(spots == 0 && !used && doc.loose.len() == 1);
+    Ok(())
+}

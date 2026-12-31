@@ -282,7 +282,7 @@ impl Studio {
             Some(_) => Default::default(),
             None => self.meters.output,
         };
-        if mix::show_meter(ui, bars, level, clipped) {
+        if mix::show_meter(ui, bars, level, clipped).is_some() {
             self.meters.output.1 = [false; 2];
         }
     }

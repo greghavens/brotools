@@ -62,7 +62,7 @@ impl PartialEq for Mark {
     }
 }
 impl Mark {
-    fn fresh() -> Self {
+    pub(super) fn fresh() -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self(std::num::NonZeroU64::new(next))
@@ -311,6 +311,17 @@ impl Session {
                 if send.mark.id().is_none_or(|id| !own.insert(id)) {
                     send.mark = Mark::fresh();
                 }
+            }
+        }
+    }
+    /// Mark the clips on tracks that are new. An edit hands the mark of a clip on
+    /// to all that it makes of it, by moving, trimming, cutting or naming. Only
+    /// the first of those keeps it here, so the next edit can tell them apart.
+    pub fn mark_clips(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        for clip in self.tracks.iter_mut().flat_map(|t| &mut t.clips) {
+            if clip.props.mark.id().is_none_or(|id| !seen.insert(id)) {
+                clip.props.mark = crate::clips::ClipMark::fresh();
             }
         }
     }

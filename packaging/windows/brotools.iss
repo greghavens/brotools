@@ -29,6 +29,7 @@ SignTool=sign
 [Files]
 Source: "Bro Tools.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "brotools.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "brotools-plugin-helper.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "License.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "Third-party licenses.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "Rust library licenses.html"; DestDir: "{app}"; Flags: ignoreversion

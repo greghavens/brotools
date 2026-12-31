@@ -114,7 +114,7 @@ impl Far {
             (block.number == number && block.turn == self.fill.turn && whole).then_some(block)
         });
         if due.is_some() && self.heard.is_none() {
-            self.status.missed.fetch_add(1, Relaxed);
+            self.status.miss();
         }
         // The very first follows silence, which it does not have to come out of.
         let follows = due.is_some_and(|n| n > self.first);
@@ -151,6 +151,13 @@ impl Outside for Far {
                 self.fill.number += 1;
             }
         }
+    }
+    fn ready(&self) -> bool {
+        self.status.is_ready()
+    }
+    fn failed(&self) -> Option<String> {
+        // It leaves out what is late, which no file may.
+        Some("a plug-in was prepared to be heard, not to be written".into())
     }
     fn reset(&mut self) {
         // What was begun is not sent, and what is on its way not heard.

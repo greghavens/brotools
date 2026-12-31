@@ -75,7 +75,7 @@ pub(super) struct Window {
 struct Seen {
     range: std::ops::Range<u64>,
     bars: (u64, u64),
-    song: Option<Box<brotools_engine::Song>>,
+    song: Option<Arc<brotools_engine::Song>>,
     first: i64,
 }
 impl Seen {
@@ -726,7 +726,7 @@ mod tests {
     fn bars_cannot_take_time_from_ahead_of_the_first() -> Result<()> {
         let mut w = Shown::new()?;
         let doc = w.studio.doc.as_mut().unwrap();
-        doc.song = Some(Box::new(brotools_engine::Song {
+        doc.song = Some(std::sync::Arc::new(brotools_engine::Song {
             ppq: 480,
             start: 144_000,
             events: vec![],

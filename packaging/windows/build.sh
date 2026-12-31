@@ -12,14 +12,17 @@ stage=target/dist/windows
 # Build the C runtime in, so nobody needs the Visual C++ redistributable.
 RUSTFLAGS="-C target-feature=+crt-static" \
   cargo build --release --locked -p brotools --bins --target "$target" --features "${FEATURES:-}"
+RUSTFLAGS="-C target-feature=+crt-static" \
+  cargo build --release --locked -p brotools-plugin-native --bin brotools-plugin-helper --target "$target"
 mkdir -p "$stage"
 cp "target/$target/release/brotools.exe" "$stage/brotools.exe"
 cp "target/$target/release/studio.exe" "$stage/Bro Tools.exe"
+cp "target/$target/release/brotools-plugin-helper.exe" "$stage/brotools-plugin-helper.exe"
 cp LICENSE "$stage/License.txt"
 scripts/notices.sh "$stage" "$target"
 options=("/DVersion=$version" "/DNumeric=${version%%[-+]*}")
 if [ "$signed" = yes ]; then
-  for file in "$stage/brotools.exe" "$stage/Bro Tools.exe"; do
+  for file in "$stage/brotools.exe" "$stage/brotools-plugin-helper.exe" "$stage/Bro Tools.exe"; do
     pwsh -NoProfile -File packaging/windows/sign.ps1 "$file"
   done
   # Inno Setup signs the installer and the uninstaller through this command.

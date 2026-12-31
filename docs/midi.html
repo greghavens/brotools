@@ -77,6 +77,16 @@
 <pre tabindex="0"><code>brotools import-midi Song.brotools Song.mid 96000
 brotools export-midi Song.brotools Revised.mid</code></pre>
 <p>Opening a .mid file on its own creates a 48 kHz project. Use import-midi to choose a sample rate. Both routes embed events in the project.</p>
+<h2 id="midi-event-list">Notes as a list</h2>
+<p>Choose <strong>Window → MIDI Event List</strong>, press <kbd>Alt</kbd>+<kbd>=</kbd>, or right-click the name of a MIDI or instrument track and choose <strong>Open in MIDI Event List</strong>. The window lists every event of one track with its start, its values and its length, on the time scale of the main counter. Choose another track at the top left.</p>
+<ul>
+<li><strong>Select:</strong> click a line, drag over several, or click with <kbd>Shift</kbd> for a range and with <kbd>Ctrl</kbd> for single lines. <kbd>↑</kbd> <kbd>↓</kbd> and <kbd>Tab</kbd> go from line to line. Notes selected here are selected in the Edit window too, and the other way round. While the target button at the top is lit, the list scrolls to what you select in the Edit window.</li>
+<li><strong>Edit:</strong> double-click a value and type a new one, or press <kbd>Ctrl</kbd>+<kbd>Enter</kbd>. <kbd>Enter</kbd> enters it and <kbd>Esc</kbd> leaves it as it was. The arrow keys enter it and go on to the next value or line. <kbd>Alt</kbd>+<kbd>↑</kbd> and <kbd>Alt</kbd>+<kbd>↓</kbd> change it step by step. Notes, controllers, pitch bend and mono aftertouch can be typed. Other events are listed so that you can see them.</li>
+<li><strong>Delete:</strong> press <kbd>Delete</kbd> for the selected lines, or click a line with <kbd>Alt</kbd>.</li>
+<li><strong>Insert a note:</strong> press <kbd>Ctrl</kbd>+<kbd>N</kbd>, fill in the fields above the list and press <kbd>Enter</kbd>. The note starts at the cursor unless you type another place or click a line. <kbd>Ctrl</kbd>+<kbd>M</kbd> starts another one with the same values.</li>
+<li><strong>Find:</strong> <kbd>Ctrl</kbd>+<kbd>G</kbd> goes to a place. <kbd>Ctrl</kbd>+<kbd>F</kbd> opens the View Filter, which shows or hides kinds of events. Hidden events still play and are never deleted from the list.</li>
+</ul>
+<p>The menu at the top right shows note ends instead of lengths, adds the time scale of the sub counter, and turns scrolling on and off.</p>
 <h2 id="midi-operations">Changing many notes</h2>
 <p>Select a range on one or more MIDI tracks and choose an operation under <strong>Event → MIDI Operations</strong>. It changes the notes that begin in the range. Notes selected in the MIDI Editor or on a track in the Edit window work too: the selection you made last counts, and the notes stay selected. The window stays open and follows the selection. <strong>Apply</strong> changes the notes in one undo step, and <kbd>Enter</kbd> in a field also closes the window.</p>
 <ul>
@@ -119,6 +129,7 @@ brotools export-midi Song.brotools Revised.mid</code></pre>
     <nav class="toc" aria-label="On this page">
       <p>On this page</p>
       <a href="#midi-sequence-editing">MIDI sequence editing</a>
+      <a href="#midi-event-list">Notes as a list</a>
       <a href="#midi-operations">Changing many notes</a>
       <a href="#step-input">Entering notes step by step</a>
       <a href="#tempo-changes">Tempo changes</a>

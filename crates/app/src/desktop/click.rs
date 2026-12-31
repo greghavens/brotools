@@ -129,7 +129,7 @@ fn counting(doc: &Session, bars: &Bars, at: u64, frames: u64) -> Option<Session>
         all.iter_mut().for_each(|insert| insert.settle(at));
     }
     let mut own = live.stripped(&tracks).0;
-    own.song = Some(Box::new(Song {
+    own.song = Some(std::sync::Arc::new(Song {
         start: 0,
         // Beats of any meter are whole ticks, so the last bar is no shorter.
         ppq: 1 << 14,
@@ -222,7 +222,7 @@ impl Studio {
         stage::Count { frames, player }
     }
     fn clicker(&mut self, doc: &Session, own: Session) -> Result<Player> {
-        let player = own.metered(&self.path, &mut self.pool)?;
+        let player = self.sounding(|s| own.metered(&s.path, &mut s.pool))?;
         let levels = self.levels(doc)?;
         let clicks = clicking(doc);
         let strips = own.tracks.into_iter().zip(&doc.tracks).enumerate();

@@ -9,6 +9,8 @@ use zoom_toggle::{Choices, SIZE};
 
 const FILE: &str = "preferences.json";
 pub(super) const FOLLOWS: &str = "Insertion Follows Playback";
+pub(super) const SEND_METERS: &str = "Show Send Assignment Level Meter";
+const SENDS: &str = "show_send_assignment_level_meter";
 const KEYPAD: &str = "numeric_keypad_mode";
 const APART: &str = "separate_play_and_stop_keys";
 const POINTS: &str = "double_click_selects_automation_breakpoints";
@@ -50,6 +52,7 @@ pub(super) enum Page {
     Operation,
     #[default]
     Editing,
+    Metering,
     Midi,
 }
 /// The settings as they are being changed.
@@ -58,6 +61,7 @@ pub(super) struct Draft {
     pub follows: bool,
     pub keypad: keypad::Choices,
     pub monitor: bool,
+    pub send_meters: bool,
     /// Double-Click Selects Automation Breakpoints.
     pub points: bool,
     pub zoom: Choices,
@@ -69,6 +73,8 @@ pub(super) struct Preferences {
     pub follows: bool,
     /// MIDI Input Monitoring Follows Selected Track.
     pub monitor: bool,
+    /// Without Show Send Assignment Level Meter.
+    pub bare_sends: bool,
     /// A double-click in a lane selects a clip, and not between two points.
     pub whole_clips: bool,
     pub page: Page,
@@ -94,6 +100,8 @@ impl Preferences {
         keypad.apart = apart.as_bool().unwrap_or(keypad.apart);
         let monitor = &saved["midi"][MONITOR];
         self.monitor = monitor.as_bool().unwrap_or(self.monitor);
+        let meters = &saved["metering"][SENDS];
+        self.bare_sends = !meters.as_bool().unwrap_or(!self.bare_sends);
         *thru_off = !saved["midi"]["thru"].as_bool().unwrap_or(!*thru_off);
         let points = &saved["editing"][POINTS];
         self.whole_clips = !points.as_bool().unwrap_or(!self.whole_clips);
@@ -136,11 +144,17 @@ impl Studio {
         self.preferences.monitor = on;
         self.keep_preference("midi", MONITOR, on.into());
     }
+    /// Whether the buttons of sends show levels.
+    pub(super) fn meter_sends(&mut self, on: bool) {
+        self.preferences.bare_sends = !on;
+        self.keep_preference("metering", SENDS, on.into());
+    }
     pub(super) fn open_preferences(&mut self) {
         let now = Draft {
             follows: self.preferences.follows,
             keypad: self.keypad.choices,
             monitor: self.preferences.monitor,
+            send_meters: !self.preferences.bare_sends,
             points: !self.preferences.whole_clips,
             zoom: self.zooming.toggle.choices,
         };
@@ -162,6 +176,9 @@ impl Studio {
         }
         if now.monitor != was.monitor {
             self.follow_selected(now.monitor);
+        }
+        if now.send_meters != was.send_meters {
+            self.meter_sends(now.send_meters);
         }
         if now.points != was.points {
             self.preferences.whole_clips = !now.points;
@@ -212,7 +229,7 @@ pub(super) fn face(ui: &mut egui::Ui, page: &mut Page, draft: &mut Draft) -> Opt
         ("Operation", Some(Page::Operation)),
         ("Editing", Some(Page::Editing)),
         ("Mixing", None),
-        ("Metering", None),
+        ("Metering", Some(Page::Metering)),
         ("Processing", None),
         ("MIDI", Some(Page::Midi)),
     ]
@@ -242,6 +259,12 @@ pub(super) fn face(ui: &mut egui::Ui, page: &mut Page, draft: &mut Draft) -> Opt
             text(ui, head, Align2::LEFT_CENTER, 11., HEAD, "Automation");
             let name = "Double-Click Selects Automation Breakpoints";
             check(ui, at(252., 152., 20., 380.), &mut draft.points, name);
+        }
+        Page::Metering => {
+            let head = at(40., 14., 16., 200.).left_center();
+            text(ui, head, Align2::LEFT_CENTER, 11., HEAD, "Display");
+            let place = at(64., 14., 20., 420.);
+            check(ui, place, &mut draft.send_meters, SEND_METERS);
         }
         Page::Midi => {
             let name = "MIDI Input Monitoring Follows Selected Track";

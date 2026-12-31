@@ -371,21 +371,59 @@ pub(super) fn drag_events(ctx: &egui::Context) -> Vec<egui::Event> {
         None => ctx.input(|i| i.events.clone()),
     }
 }
-/// Whether Escape came while the mouse still held what it drags.
-pub(super) fn gives_up(ctx: &egui::Context) -> bool {
-    for event in drag_events(ctx) {
+/// What Escape gave up in this pass, gone through in the order it came in.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct GivenUp {
+    /// The drag that was there before this pass.
+    pub old: bool,
+    /// One that began in it, after the last one had ended. Its button may still be
+    /// down.
+    pub new: bool,
+}
+pub(super) fn gives_up(ctx: &egui::Context) -> GivenUp {
+    use egui::PointerButton as Button;
+    let events = drag_events(ctx);
+    // Whether a button was down before all of that.
+    let was_down = |button: Button| {
+        let first = events.iter().find_map(|event| match event {
+            egui::Event::PointerButton {
+                button: own,
+                pressed,
+                ..
+            } if *own == button => Some(!pressed),
+            _ => None,
+        });
+        first.unwrap_or_else(|| ctx.input(|i| i.pointer.button_down(button)))
+    };
+    let mut drags = [
+        Button::Primary,
+        Button::Secondary,
+        Button::Middle,
+        Button::Extra1,
+        Button::Extra2,
+    ]
+    .into_iter()
+    .any(was_down);
+    let (mut given, mut first) = (GivenUp::default(), drags);
+    for event in &events {
         match event {
+            egui::Event::PointerButton { pressed: true, .. } => drags = true,
+            // Any release ends the drag, whatever else is down.
+            egui::Event::PointerButton { pressed: false, .. } => {
+                (drags, first, given.new) = (false, false, false);
+            }
             egui::Event::Key {
                 key: egui::Key::Escape,
                 pressed: true,
                 ..
-            } => return true,
-            // The drag was over before that.
-            egui::Event::PointerButton { pressed: false, .. } => return false,
+            } if drags => match first {
+                true => given.old = true,
+                false => given.new = true,
+            },
             _ => {}
         }
     }
-    false
+    given
 }
 /// The mouse drags nothing any more. Any button drags, and the toolkit ends that
 /// when any is let go, even if others stay down.
@@ -641,6 +679,8 @@ pub(super) mod tests {
                     studio.track_dialog(ctx);
                 } else if studio.editing.dialog.is_some() {
                     studio.edit_dialog(ctx);
+                } else if studio.clip_list.dialog.is_some() {
+                    studio.clip_list_dialog(ctx);
                 } else {
                     studio.times_window(ctx);
                     studio.midi_ops_window(ctx);
@@ -925,6 +965,38 @@ pub(super) mod tests {
                 pressed,
                 modifiers: Default::default(),
             }]);
+        }
+    }
+    /// Each Escape goes to the drag that was under way when it came.
+    #[test]
+    fn escape_is_taken_in_its_order() {
+        let (up, down) = (|| primary(Pos2::ZERO, false), || primary(Pos2::ZERO, true));
+        let esc = || escape().remove(0);
+        for (held, events, old, new) in [
+            (true, vec![esc()], true, false),
+            (true, vec![up(), esc()], false, false),
+            (true, vec![esc(), up()], true, false),
+            (true, vec![up(), down(), esc()], false, true),
+            (true, vec![esc(), up(), down()], true, false),
+            (true, vec![up(), esc(), down()], false, false),
+            (true, vec![esc(), up(), down(), esc()], true, true),
+            (true, vec![up(), down(), esc(), up()], false, false),
+            (true, vec![up(), down(), esc(), up(), down()], false, false),
+            (false, vec![esc()], false, false),
+            (false, vec![down(), esc()], false, true),
+            (false, vec![esc(), down()], false, false),
+        ] {
+            let ctx = egui::Context::default();
+            let mut given = GivenUp::default();
+            let first = if held { vec![down()] } else { vec![] };
+            for events in [first, events.clone()] {
+                let input = egui::RawInput {
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| given = gives_up(ctx));
+            }
+            assert_eq!(given, GivenUp { old, new }, "{held} {events:?}");
         }
     }
     #[test]
@@ -1300,8 +1372,13 @@ pub(super) mod tests {
         window.frame(vec![egui::Event::PointerMoved(unity)]);
         window.studio.run(Action::Undo(false))?;
         assert_ne!(level(&window), 1.);
-        let both = vec![primary(unity, true), primary(unity, false)];
-        alt(&mut window, both);
+        let both = [true, false].map(|pressed| egui::Event::PointerButton {
+            pos: unity,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::ALT,
+        });
+        alt(&mut window, both.into());
         window.frame(vec![]);
         assert_eq!(level(&window), 1.);
         Ok(())

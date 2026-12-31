@@ -197,8 +197,7 @@ impl Studio {
                 Did::Seek(tick) => {
                     let Some(doc) = &self.doc else { continue };
                     let frame = Bars::new(doc, &self.score).frame(tick);
-                    self.action(Action::Seek(frame));
-                    self.editors.mark = Some((tick, self.cursor));
+                    self.seek_exactly(tick, frame);
                 }
                 Did::Sound(track, key, velocity) | Did::Preview(track, key, velocity) => {
                     self.sound_note(track, key, velocity)
@@ -239,6 +238,15 @@ impl Studio {
             }
         }
         left
+    }
+    /// Send the cursor to a tick, whose frame this is. New notes go to that very
+    /// tick for as long as the cursor stays there.
+    pub(super) fn seek_exactly(&mut self, tick: u64, frame: u64) {
+        self.action(Action::Seek(frame));
+        // A recording or a loop does not let it go anywhere.
+        if self.cursor == frame.min(self.end) {
+            self.editors.mark = Some((tick, self.cursor));
+        }
     }
     /// Returns whether the command was carried out.
     pub(super) fn note_command(&mut self, hand: &mut Hand, reach: &Reach, act: Do) -> bool {
@@ -609,7 +617,7 @@ impl Studio {
             length: (u64::from(old.ppq) * 3 / 5).max(1),
         };
         small.edit_note(0, None, Some(note))?;
-        let player = small.audition(&self.path, &mut self.pool)?;
+        let player = self.sounding(|s| small.audition(&s.path, &mut s.pool))?;
         self.editors.heard += 1;
         self.quiet_auditions();
         if self.deaf() {

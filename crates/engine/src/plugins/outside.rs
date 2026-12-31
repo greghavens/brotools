@@ -1,7 +1,8 @@
 //! Plug-ins that run elsewhere, as in a process of their own. The engine only
 //! knows how late they are and hands them audio.
-use super::{Frame, PLAIN, Process, Spec};
-use std::{fmt, sync::Arc};
+use super::{Foreign, Frame, PLAIN, Process, Spec};
+use crate::{MediaPool, Result, Session, Watch};
+use std::{borrow::Cow, fmt, sync::Arc};
 
 /// Audio-thread side. No allocation, locks, I/O or waiting.
 pub trait Outside: Send {
@@ -9,12 +10,149 @@ pub trait Outside: Send {
     fn run(&mut self, audio: &mut [Frame]);
     /// Playback jumped, and nothing from before may be heard.
     fn reset(&mut self);
+    /// Why what it returned cannot go into a file, if so. Only asked where nobody
+    /// waits for the audio.
+    fn failed(&self) -> Option<String> {
+        None
+    }
+    /// Whether what it makes can be heard by now. If not, whatever was heard before should
+    /// go on for a moment.
+    fn ready(&self) -> bool {
+        true
+    }
+    /// Whether it rings on for longer by now than `Host::tail` said as it began.
+    fn rings_longer(&self) -> bool {
+        false
+    }
 }
 /// Prepares them, on any thread but that of the audio.
 pub trait Host: Send + Sync {
     /// Frames of delay. It never changes, so another one takes another host.
     fn latency(&self) -> usize;
     fn start(&self, rate: u32) -> Box<dyn Outside>;
+    /// Seconds of sound after the input stops. May be infinite.
+    fn tail(&self) -> f64 {
+        0.
+    }
+}
+/// What a plug-in is prepared for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Use {
+    /// Only its delay counts, and nothing plays.
+    #[default]
+    Look,
+    /// It is heard, and does not hold up the audio.
+    Play,
+    /// It goes into a file. That waits for it, and fails with it.
+    Print,
+}
+/// Where a plug-in is to play.
+pub struct Place<'a> {
+    pub track: &'a str,
+    pub rate: u32,
+    pub how: Use,
+    /// Whoever waits for the file can give up on it.
+    pub watch: Option<&'a Arc<Watch>>,
+}
+/// Where the plug-ins come from that a session keeps in `Insert::foreign`.
+pub trait Hosts: Send + Sync {
+    /// The one that plays this on this track. Does not wait. One that is not there
+    /// is `Absent`.
+    fn host(&self, kept: &Foreign, place: &Place) -> Hosted;
+    /// Changes with everything that a player would have to be made anew for.
+    fn stamp(&self) -> u64 {
+        0
+    }
+}
+/// Stands for a plug-in that cannot play. Audio passes, but into no file.
+pub struct Absent(pub String);
+impl Absent {
+    pub fn hosted(why: String) -> Hosted {
+        Hosted(Arc::new(Self(why)))
+    }
+}
+impl Host for Absent {
+    fn latency(&self) -> usize {
+        0
+    }
+    fn start(&self, _: u32) -> Box<dyn Outside> {
+        Box::new(Self(self.0.clone()))
+    }
+}
+impl Outside for Absent {
+    fn run(&mut self, _: &mut [Frame]) {}
+    fn reset(&mut self) {}
+    fn failed(&self) -> Option<String> {
+        Some(self.0.clone())
+    }
+}
+impl Session {
+    /// The session with the plug-ins of others in place, which every way of playing
+    /// it begins with.
+    pub(crate) fn hosted(&self, pool: &MediaPool, how: Use) -> Cow<'_, Self> {
+        // An inactive track has none that plays, and keeps it as it is.
+        let open = |i: usize| {
+            let mut all = self.tracks[i].inserts.iter();
+            self.is_active(i) && all.any(|i| i.foreign.is_some() && i.outside.is_none())
+        };
+        if !(0..self.tracks.len()).any(open) {
+            return Cow::Borrowed(self);
+        }
+        let mut doc = self.clone();
+        for (i, track) in doc.tracks.iter_mut().enumerate() {
+            if !self.is_active(i) {
+                continue;
+            }
+            // Of what is frozen only the delay matters.
+            let frozen = track.frozen.as_ref().map_or(0, |f| f.inserts);
+            for (n, insert) in track.inserts.iter_mut().enumerate() {
+                if let (Some(kept), None) = (&insert.foreign, &insert.outside) {
+                    let how = match how {
+                        Use::Play if n < frozen => Use::Look,
+                        how => how,
+                    };
+                    insert.outside = Some(match &pool.hosts {
+                        Some(hosts) => hosts.host(
+                            kept,
+                            &Place {
+                                track: &track.name,
+                                rate: self.sample_rate,
+                                how,
+                                watch: pool.watch.as_ref(),
+                            },
+                        ),
+                        None => Absent::hosted(format!(
+                            "{} on {} is not available here",
+                            kept.name, track.name
+                        )),
+                    });
+                }
+            }
+        }
+        Cow::Owned(doc)
+    }
+    /// A player for files. It waits for every plug-in, and writing fails with it.
+    pub fn printer(&self, path: &std::path::Path, pool: &mut MediaPool) -> Result<crate::Player> {
+        self.hosted(pool, Use::Print).compile(path, pool)
+    }
+    /// The stereo master in a new file, all of it or exactly these frames.
+    pub fn bounce_file(
+        &self,
+        path: &std::path::Path,
+        pool: &mut MediaPool,
+        out: &std::path::Path,
+        range: Option<std::ops::Range<u64>>,
+    ) -> Result<()> {
+        let own = self.hosted(pool, Use::Print);
+        let watch = pool.watch.clone();
+        crate::render::whole(watch.as_deref(), || {
+            let player = own.compile(path, pool)?;
+            match range.clone() {
+                Some(range) => player.bounce_range(out, range),
+                None => player.bounce(out),
+            }
+        })
+    }
 }
 /// What an insert is played by. It is not part of a session.
 #[derive(Clone)]
@@ -30,7 +168,10 @@ impl fmt::Debug for Hosted {
     }
 }
 /// Every way to write a session ends here.
-pub(super) fn refuse<S: serde::Serializer>(_: &Option<Hosted>, _: S) -> Result<S::Ok, S::Error> {
+pub(super) fn refuse<S: serde::Serializer>(
+    _: &Option<Hosted>,
+    _: S,
+) -> std::result::Result<S::Ok, S::Error> {
     let why = "a session with a hosted plug-in cannot be saved yet";
     Err(serde::ser::Error::custom(why))
 }
@@ -43,6 +184,7 @@ pub(super) static OUTSIDE: Spec = Spec {
 pub(super) struct Far {
     pub own: Box<dyn Outside>,
     pub late: usize,
+    pub tail: f64,
 }
 impl Process for Far {
     fn set(&mut self, _: &[f32]) {}
@@ -55,5 +197,17 @@ impl Process for Far {
     }
     fn latency(&self) -> usize {
         self.late
+    }
+    fn tail(&self) -> f64 {
+        self.tail
+    }
+    fn failed(&self) -> Option<String> {
+        self.own.failed()
+    }
+    fn rings_longer(&self) -> bool {
+        self.own.rings_longer()
+    }
+    fn ready(&self) -> bool {
+        self.own.ready()
     }
 }

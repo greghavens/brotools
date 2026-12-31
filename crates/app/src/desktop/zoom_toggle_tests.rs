@@ -175,6 +175,7 @@ fn preferences_take_effect_with_ok_only() {
         follows: false,
         keypad: Default::default(),
         monitor: false,
+        send_meters: true,
         points: true,
         zoom: Choices::default(),
     };

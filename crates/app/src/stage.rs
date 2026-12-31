@@ -25,6 +25,8 @@ const HELD: usize = 3;
 /// Sets of curves that may be on their way. Only the last one counts, and more
 /// than this are never made while a device answers.
 const CURVES: usize = 32;
+/// How many seconds what is heard goes on while plug-ins of what is next start.
+const PATIENCE: u64 = 3;
 /// Players that may be on an output or on their way to it.
 const PLAYERS: usize = 5;
 pub fn slot<T>() -> (Feed<T>, Slot<T>) {
@@ -354,6 +356,10 @@ pub struct Stage {
     before: Option<Box<Voice>>,
     /// Starts like `coming`.
     fresh: Option<Box<Voice>>,
+    /// For how many frames `coming` and `fresh` have waited for their plug-ins, and how
+    /// long this block is.
+    held: [u64; 2],
+    block: u64,
     hands: thru::Hands,
     line: Arc<Line>,
     channels: usize,
@@ -384,6 +390,21 @@ impl Stage {
         let room = self.leaving.as_ref().is_none_or(|p| p.faded());
         if room && self.coming.is_none() {
             self.coming = self.programs.next();
+            self.held[0] = 0;
+        } else if self.held[0] > 0
+            && let Some(mut newer) = self.programs.next()
+        {
+            // Nobody has heard the one that waits, so this goes on from where that would
+            // have.
+            if let Some(mut old) = self.coming.take() {
+                let own = newer.follows.as_ref();
+                if own.is_some_and(|f| Arc::ptr_eq(f, &old.ctrl)) {
+                    std::mem::swap(&mut newer.follows, &mut old.follows);
+                }
+                old.ctrl.done.store(true, Relaxed);
+                self.programs.give_back(old);
+            }
+            self.coming = Some(newer);
         }
         if let Some(old) = self.before.take_if(|v| v.fade[1] == 0) {
             self.voices.give_back(old);
@@ -395,9 +416,47 @@ impl Stage {
             self.fresh = self.voices.next();
         }
     }
+    /// Whether what plays goes on for now, as plug-ins of the next player cannot be heard
+    /// yet. Not for ever, and not once anybody wants something of that one.
+    fn holds(&mut self) -> bool {
+        let plays = self.now.as_ref().is_some_and(|p| !p.retiring);
+        let Some(new) = self
+            .coming
+            .as_ref()
+            .filter(|p| plays && p.follows.is_some())
+        else {
+            return false;
+        };
+        let ctrl = &new.ctrl;
+        let asked = ctrl.command.load(Relaxed) != 0 || ctrl.pending_seek() != Ok(None);
+        let ends = ctrl.retire.load(Relaxed) || ctrl.halt.load(Relaxed);
+        if asked || ends || new.player.ready() {
+            return false;
+        }
+        // It is well, and only waits. Until then it is where the other one has got to.
+        ctrl.heartbeat.fetch_add(1, Relaxed);
+        if let Some(old) = &new.follows {
+            ctrl.publish_position(old.reached(), None);
+        }
+        self.held[0] += self.block;
+        self.held[0] < PATIENCE * u64::from(new.player.sample_rate())
+    }
+    /// The same for the strips that inputs are heard through.
+    fn holds_voice(&mut self) -> bool {
+        let new = self.fresh.as_ref().filter(|_| self.voice.is_some());
+        let Some(new) = new.filter(|v| !v.strips.ready()) else {
+            self.held[1] = 0;
+            return false;
+        };
+        self.held[1] += self.block;
+        self.held[1] < PATIENCE * u64::from(new.strips.sample_rate())
+    }
     /// Changes over to what is new.
     fn start(&mut self) {
-        if let Some(mut new) = self.coming.take() {
+        if !self.holds()
+            && let Some(mut new) = self.coming.take()
+        {
+            self.held[0] = 0;
             new.catch_up();
             if let Some(old) = self.leaving.take() {
                 old.ctrl.done.store(true, Relaxed);
@@ -409,7 +468,9 @@ impl Stage {
                 old.ctrl.retire.store(true, Relaxed);
             }
         }
-        if let Some(mut new) = self.fresh.take() {
+        if !self.holds_voice()
+            && let Some(mut new) = self.fresh.take()
+        {
             let old = self.voice.as_mut();
             let last = old.filter(|old| new.strips.follows(old.set));
             if let Some(old) = last {
@@ -507,6 +568,7 @@ impl Stage {
                 p.trouble(kind, count);
             }
         });
+        self.block = (out.len() / self.channels) as u64;
         self.turn();
         if let Some(new) = self.inputs.next()
             && let Some(old) = self.heard.replace(new)
@@ -564,6 +626,14 @@ impl Stage {
             let [held, fading] = taken;
             held.fill(0.);
             fading.fill(0.);
+            if let Some(p) = &mut self.now {
+                p.take(held);
+            }
+            if let Some(p) = &mut self.leaving {
+                p.take(fading);
+            }
+            // What the players leave to the buses of the inputs.
+            let own = |n: usize| (1. - held[n] - fading[n]).clamp(0., 1.);
             let (live, buses) = (&mut live[..count], &mut buses[..count]);
             live.fill([0.; 2]);
             buses.fill([0.; 2]);
@@ -580,6 +650,9 @@ impl Stage {
             for ((voice, into), feed) in voices.into_iter().zip(&mut feeds) {
                 if let Some(voice) = voice {
                     let spare = [&mut one[..count], &mut two[..count]];
+                    voice
+                        .strips
+                        .share_buses(|n| if n < count { own(n) } else { 1. });
                     voice.add([live, buses], spare, heard, keys, cue, into);
                     *feed = Some(&voice.strips.feed);
                 }
@@ -590,12 +663,12 @@ impl Stage {
                 _ => &[],
             };
             match &mut self.now {
-                Some(p) => p.fill(frames, feeds, held),
+                Some(p) => p.fill(frames, feeds),
                 None => frames.fill([0.; 2]),
             }
             if let Some(p) = &mut self.leaving {
                 let old = &mut other[..count];
-                p.fill(old, &[], fading);
+                p.fill(old, &[]);
                 for (x, old) in frames.iter_mut().flatten().zip(old.iter().flatten()) {
                     *x += old;
                 }
@@ -724,6 +797,8 @@ impl Out {
             voice: None,
             before: None,
             fresh: None,
+            held: [0; 2],
+            block: 0,
             hands,
             line: line.clone(),
             channels,
@@ -820,6 +895,7 @@ impl Out {
             mixer: player.mixer(),
             inserts: player.controls(),
             line: self.line.clone(),
+            stamp: player.stamp(),
             clock: clock.clone(),
             count: count.player.as_ref().map(|p| (p.mixer(), p.controls())),
             followed: false,
@@ -941,6 +1017,8 @@ pub struct Playback {
     pub mixer: Mixer,
     pub inserts: brotools_engine::plugins::Controls,
     line: Arc<Line>,
+    /// See `Player::stamp`.
+    pub stamp: u64,
     clock: Option<Arc<Clock>>,
     /// Faders and plug-ins of what is heard in the count-off.
     pub count: Option<(Mixer, brotools_engine::plugins::Controls)>,

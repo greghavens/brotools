@@ -22,7 +22,7 @@ pub(super) struct Board {
     pub typed: (String, f64),
     /// The clip without a track that was chosen in the Clip List, and whether
     /// the list still has to show it.
-    pub sought: Option<(super::tracks::Row, bool)>,
+    pub sought: Option<(brotools_engine::Row, bool)>,
     /// A track name that is being dragged.
     pub drag: Option<usize>,
 }
@@ -90,6 +90,8 @@ pub(super) enum Do {
     Render(freeze::Press),
     Restore,
     Scroll,
+    /// Show the events of a MIDI track as a list.
+    Events,
     NewFolder,
     /// Into the folder with this number, or out of all of them.
     Into(Option<u32>),
@@ -102,6 +104,7 @@ pub(super) enum Do {
     Coalesce,
     /// Mute these sends, or have all of them back.
     MuteSends(Bank),
+    ClearClips,
     Playlist(playlists::Act),
 }
 /// Which sends of a track, by their columns.
@@ -251,6 +254,9 @@ pub(super) fn menu(ui: &mut egui::Ui, track: &Track, folders: &Folders) -> Optio
     };
     p.item(ui, true, active, "", Do::Active(props.inactive));
     p.item(ui, true, "Scroll Into View", "", Do::Scroll);
+    if track.midi.is_some() {
+        p.item(ui, true, "Open in MIDI Event List", "Alt+=", Do::Events);
+    }
     ui.menu_button("Move To", |ui| {
         p.item(ui, true, "New Folder…", "", Do::NewFolder);
         let inside = props.within.is_some();
@@ -458,6 +464,9 @@ impl Studio {
     }
     /// The same on a track that may not be among the chosen ones.
     pub(super) fn track_do_on(&mut self, i: usize, what: Do) {
+        if what == Do::Events {
+            return self.open_event_list(Some(i));
+        }
         if let Do::Playlist(act) = what {
             // For this track alone, whatever is selected, and that stays selected.
             if let Err(e) = self.playlist_act(act, Some(i)) {
@@ -559,6 +568,7 @@ impl Studio {
                 }
                 self.mute_sends(&tracks, slots, mutes.contains(&false))?;
             }
+            Do::ClearClips => self.meters.darken(),
             Do::Playlist(act) => self.playlist_act(act, None)?,
             Do::Render(press) => {
                 let first = some()?.first().copied();
@@ -619,6 +629,7 @@ impl Studio {
                 })?;
             }
             Do::Scroll => self.reveal = some()?.first().copied(),
+            Do::Events => self.open_event_list(None),
             Do::NewFolder => {
                 some()?;
                 let output = |n: &String| doc.outputs.iter().any(|o| o.name == *n);
@@ -742,7 +753,9 @@ impl Studio {
             return Ok(());
         }
         self.solo.update(&next);
+        next.mark_clips();
         self.doc = Some(next);
+        self.edits += 1;
         self.history.record(before);
         self.recovery.changed();
         self.mix();
@@ -1043,6 +1056,8 @@ impl Studio {
         ui.separator();
         self.render_menu(ui);
         p.item(ui, open, "Create Click Track", "", Do::Click);
+        let name = "Clear All Clip Indicators";
+        p.item(ui, open, name, "Alt+C", Do::ClearClips);
         let vca = all(Kind::Vca);
         p.item(ui, vca, "Coalesce VCA Master Automation", "", Do::Coalesce);
         for (name, only) in [("Input Only", true), ("Auto Input", false)] {
@@ -1120,6 +1135,7 @@ impl Studio {
             (shift, Key::Q, Do::MuteSends(Bank::All)),
             (shift, Key::Num4, Do::MuteSends(Bank::First)),
             (shift, Key::Num5, Do::MuteSends(Bank::Second)),
+            (alt, Key::C, Do::ClearClips),
         ]);
         let hit = ctx.input_mut(|i| {
             let at = i.events.iter().position(|e| {

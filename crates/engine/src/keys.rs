@@ -79,8 +79,10 @@ impl Session {
         if sources.iter().any(|&i| i >= self.tracks.len()) {
             return Err("unknown key track".into());
         }
-        let files = assets::listed(self)?;
-        let mut doc = self.heard()?.played()?.into_owned();
+        let stamp = pool.stamp();
+        let own = self.hosted(pool, pool.how);
+        let files = assets::listed(&own)?;
+        let mut doc = own.heard()?.played()?.into_owned();
         // Lanes that nobody hears have no plug-ins in the player either.
         let asleep = takes::asleep(&doc.tracks);
         for (t, asleep) in std::iter::zip(&mut doc.tracks, asleep) {
@@ -108,6 +110,7 @@ impl Session {
             t.mute = false;
         }
         let mut own = doc.plan_heard(path, pool, true, &files, player.end)?;
+        own.stamp = stamp;
         if own.graph.is_none() {
             own.graph = routing::Graph::compile(&doc.tracks, true, own.rate)?.0;
         }
@@ -121,6 +124,10 @@ impl Session {
         let late = |&i: &usize| (i, Pad::new(whole.saturating_sub(graph.late[i])));
         let pads = sources.iter().map(late).collect();
         own.tap = Some(Feed::new(&doc.tracks, sources, most));
+        // Of two the older one counts, or nobody would look again.
+        if own.stamp != player.stamp && pool.stamp() == player.stamp {
+            player.stamp = own.stamp;
+        }
         player.keys = Some(Box::new(Keys {
             player: own,
             pads,

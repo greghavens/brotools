@@ -196,7 +196,7 @@ impl Studio {
         }
         self.commit_pending_mix();
         let doc = self.doc.as_ref().ok_or("open a session")?;
-        let doc = match saving.media {
+        let mut doc = match saving.media {
             true => doc.clone(),
             false => emptied(doc),
         };
@@ -210,7 +210,9 @@ impl Studio {
             (to, false)
         };
         let (from, pool) = (self.path.clone(), self.pool.clone());
+        let capture = self.hosts.capture(&doc);
         let job = move || {
+            capture.note(&mut doc, "Template");
             let made = save(&doc, &from, &to, Some(&pool));
             if made.is_err()
                 && fresh

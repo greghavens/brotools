@@ -95,6 +95,33 @@ pub(super) fn set_insert(doc: &mut Session, track: usize, slot: usize, next: Ins
             }
         }
     }
+    if let (Some(from), Some(to)) = (&old.foreign, &next.foreign) {
+        let moved = to.values.all().iter();
+        let moved = moved.filter(|v| from.values.get(v.0) != Some(v.1));
+        let gone = from.values.all().iter().map(|v| v.0);
+        let gone = gone.filter(|id| to.values.get(*id).is_none());
+        let changed = moved.map(|v| v.0).chain(gone).collect::<Vec<_>>();
+        if changed.is_empty() || from.id != to.id {
+            return;
+        }
+        for i in doc.followers(track, Attribute::Plugin(n)) {
+            if i == track || doc.tracks[i].holds_insert(slot) {
+                continue;
+            }
+            let insert = doc.tracks[i].inserts.get_mut(slot);
+            let kept = insert.and_then(|i| i.foreign.as_mut());
+            let Some(kept) = kept.filter(|k| (&k.format, &k.id) == (&to.format, &to.id)) else {
+                continue;
+            };
+            for &id in &changed {
+                match to.values.get(id) {
+                    Some(value) => kept.values.insert(id, value),
+                    None => kept.values.remove(id),
+                }
+            }
+        }
+        return;
+    }
     let known = old.params.keys().chain(next.params.keys());
     let changed = known.filter(|k| old.params.get(*k) != next.params.get(*k));
     let changed = changed.collect::<BTreeSet<_>>();

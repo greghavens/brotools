@@ -1,0 +1,459 @@
+//! What plug-ins may ask of Bro Tools, and the main thread that makes them.
+use super::{audio::Clap, load::load};
+use brotools_hosting::{
+    Result,
+    clap::parts,
+    helper::Opening,
+    wire::{BLOCK, KNOBS, Kind, Knob, LATEST, STATE, Saved, accepted},
+};
+use clack_extensions::{
+    audio_ports::{
+        AudioPortFlags, AudioPortInfoBuffer, AudioPortRescanFlags, HostAudioPorts,
+        HostAudioPortsImpl, PluginAudioPorts,
+    },
+    latency::{HostLatency, HostLatencyImpl, PluginLatency},
+    log::{HostLog, HostLogImpl, LogSeverity},
+    params::{
+        HostParams, HostParamsImplMainThread, HostParamsImplShared, ParamClearFlags,
+        ParamInfoBuffer, ParamInfoFlags, ParamRescanFlags, PluginParams,
+    },
+    state::{HostState, HostStateImpl, PluginState},
+    thread_check::{HostThreadCheck, HostThreadCheckImpl},
+};
+use clack_host::{
+    events::{Pckn, event_types::ParamValueEvent, io::EventBuffer},
+    prelude::*,
+    process::StoppedPluginAudioProcessor,
+    utils::ClapId,
+};
+use std::{
+    collections::BTreeSet,
+    ffi::CString,
+    io::Write,
+    path::Path,
+    sync::{
+        Arc, Mutex, OnceLock, PoisonError,
+        atomic::{AtomicBool, Ordering::Relaxed},
+        mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel},
+    },
+    thread::{self, ThreadId},
+    time::Duration,
+};
+
+/// How often the main thread looks for what a plug-in asked of it.
+const LOOK: Duration = Duration::from_millis(5);
+/// More ports than this, or channels in one, make no sense here.
+const PORTS: u32 = 32;
+const CHANNELS: u32 = 64;
+
+pub(super) const ENDED: &str = "the main thread of the helper has ended";
+
+/// What a plug-in has asked for, from any thread.
+#[derive(Default)]
+pub(super) struct Wishes {
+    /// To be called on the main thread.
+    call: AtomicBool,
+    /// To be stopped and started again, as something about it changes.
+    pub restart: AtomicBool,
+    /// Its state is another one than it has said.
+    pub changed: AtomicBool,
+    /// Its controls are others, or stand elsewhere.
+    scan: AtomicBool,
+    knobs: Mutex<Option<(Vec<Knob>, u32)>>,
+    main: OnceLock<ThreadId>,
+    pub audio: OnceLock<ThreadId>,
+}
+impl Wishes {
+    /// The controls, if they were read again.
+    pub fn take_knobs(&self) -> Option<(Vec<Knob>, u32)> {
+        let knobs = self.knobs.lock();
+        knobs.unwrap_or_else(PoisonError::into_inner).take()
+    }
+}
+pub(super) struct Shared(Arc<Wishes>);
+impl SharedHandler<'_> for Shared {
+    fn request_restart(&self) {
+        self.0.restart.store(true, Relaxed);
+    }
+    // Its audio is always processed.
+    fn request_process(&self) {}
+    fn request_callback(&self) {
+        self.0.call.store(true, Relaxed);
+    }
+}
+impl HostLogImpl for Shared {
+    fn log(&self, severity: LogSeverity, message: &str) {
+        eprintln!(
+            "{severity}: {}",
+            message.chars().take(1000).collect::<String>()
+        );
+    }
+}
+impl HostThreadCheckImpl for Shared {
+    fn is_main_thread(&self) -> bool {
+        self.0.main.get() == Some(&thread::current().id())
+    }
+    fn is_audio_thread(&self) -> bool {
+        self.0.audio.get() == Some(&thread::current().id())
+    }
+}
+pub(super) struct Own<'a>(&'a Shared);
+impl<'a> MainThreadHandler<'a> for Own<'a> {}
+impl HostLatencyImpl for Own<'_> {
+    // It may only change while the plug-in is stopped, and is read again then.
+    fn changed(&self) {}
+}
+impl HostStateImpl for Own<'_> {
+    fn mark_dirty(&self) {
+        self.0.0.changed.store(true, Relaxed);
+    }
+}
+impl HostAudioPortsImpl for Own<'_> {
+    fn is_rescan_flag_supported(&self, flag: AudioPortRescanFlags) -> bool {
+        flag == AudioPortRescanFlags::NAMES
+    }
+    fn rescan(&self, flags: AudioPortRescanFlags) {
+        // Other channels take other buffers, which come with a new start.
+        if flags != AudioPortRescanFlags::NAMES {
+            self.0.request_restart();
+        }
+    }
+}
+impl HostParamsImplShared for Shared {
+    // Every block has its events, so there is no need for one without audio.
+    fn request_flush(&self) {}
+}
+impl HostParamsImplMainThread for Own<'_> {
+    fn rescan(&self, _: ParamRescanFlags) {
+        self.0.0.scan.store(true, Relaxed);
+    }
+    fn clear(&self, _: ClapId, _: ParamClearFlags) {}
+}
+pub(super) struct Tools;
+impl HostHandlers for Tools {
+    type Shared<'a> = Shared;
+    type MainThread<'a> = Own<'a>;
+    type AudioProcessor<'a> = ();
+    fn declare_extensions(all: &mut HostExtensions<Self>, _: &Self::Shared<'_>) {
+        all.register::<HostLog>()
+            .register::<HostThreadCheck>()
+            .register::<HostLatency>()
+            .register::<HostAudioPorts>()
+            .register::<HostParams>()
+            .register::<HostState>();
+    }
+}
+pub(super) type Stopped = StoppedPluginAudioProcessor<Tools>;
+
+/// The channels of every port, and which port is the main one.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Ports {
+    pub channels: Vec<usize>,
+    pub main: usize,
+}
+/// A plug-in that is ready to play.
+pub(super) struct Ready {
+    pub audio: Stopped,
+    pub latency: u32,
+    pub ports: [Ports; 2],
+    pub knobs: Vec<Knob>,
+    /// Controls that make no sense.
+    pub omitted: u32,
+}
+/// Sets a control, from the first frame of the next block on.
+pub(super) fn turn(id: u32, value: f64) -> Option<ParamValueEvent> {
+    Some(ParamValueEvent::new(
+        0,
+        ClapId::from_raw(id)?,
+        Pckn::match_all(),
+        value,
+    ))
+}
+/// How to open one, for another thread.
+pub(super) struct Whole {
+    name: String,
+    rate: u32,
+    state: Option<Vec<u8>>,
+    values: Vec<(u32, f64)>,
+}
+/// Takes what a plug-in writes, up to the most that a state may have.
+#[derive(Default)]
+struct Limited {
+    all: Vec<u8>,
+    full: bool,
+}
+impl Write for Limited {
+    fn write(&mut self, part: &[u8]) -> std::io::Result<usize> {
+        self.full |= part.len() > STATE - self.all.len();
+        if self.full {
+            return Err(std::io::ErrorKind::StorageFull.into());
+        }
+        self.all.extend(part);
+        Ok(part.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+/// What the audio thread asks of the main one.
+pub(super) enum Word {
+    Open(Whole, SyncSender<Result<(Ready, Arc<Wishes>)>>),
+    Save(SyncSender<Saved>),
+    /// Stop it here, start it again and give it back.
+    Again(Stopped, SyncSender<Result<Ready>>),
+    Close(Stopped),
+}
+/// Where the audio thread asks for plug-ins.
+#[derive(Clone)]
+pub(super) struct Door(pub(super) Sender<Word>);
+impl Door {
+    pub fn open(&self, how: Opening) -> Result<Clap> {
+        let (answer, answered) = sync_channel(1);
+        let whole = Whole {
+            name: how.name.into(),
+            rate: how.rate,
+            state: how.state.map(Into::into),
+            values: how.values.into(),
+        };
+        self.0.send(Word::Open(whole, answer)).map_err(|_| ENDED)?;
+        let (ready, wishes) = answered.recv().map_err(|_| ENDED)??;
+        Clap::new(ready, wishes, self.0.clone())
+    }
+}
+/// The main thread of the helper.
+pub(super) struct Main(Receiver<Word>);
+struct One {
+    instance: PluginInstance<Tools>,
+    wishes: Arc<Wishes>,
+    rate: u32,
+}
+impl Main {
+    pub fn new() -> (Self, Door) {
+        let (ask, asked) = channel();
+        (Self(asked), Door(ask))
+    }
+    /// Serves one plug-in after the other until every door is gone.
+    pub fn serve(self) {
+        let mut own: Option<One> = None;
+        loop {
+            match self.0.recv_timeout(LOOK) {
+                Ok(Word::Open(whole, answer)) => {
+                    let made = One::open(&whole).map(|(one, ready)| {
+                        let wishes = one.wishes.clone();
+                        own = Some(one);
+                        (ready, wishes)
+                    });
+                    let _ = answer.send(made);
+                }
+                Ok(Word::Again(audio, answer)) => {
+                    let one = own.as_mut().ok_or("there is no plug-in".into());
+                    let _ = answer.send(one.and_then(|one| {
+                        one.instance.deactivate(audio);
+                        one.ready()
+                    }));
+                }
+                Ok(Word::Save(answer)) => {
+                    let saved = own.as_mut().map_or(Saved::Nothing, One::save);
+                    let _ = answer.send(saved);
+                }
+                Ok(Word::Close(audio)) => {
+                    if let Some(mut one) = own.take() {
+                        one.instance.deactivate(audio);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            if let Some(one) = &mut own
+                && one.wishes.call.swap(false, Relaxed)
+            {
+                one.instance.call_on_main_thread_callback();
+            }
+            if let Some(one) = &mut own
+                && one.wishes.scan.swap(false, Relaxed)
+            {
+                let knobs = one.knobs();
+                let fresh = one.wishes.knobs.lock();
+                *fresh.unwrap_or_else(PoisonError::into_inner) = Some(knobs);
+            }
+        }
+    }
+}
+impl One {
+    fn open(how: &Whole) -> Result<(Self, Ready)> {
+        let (id, file) = parts(&how.name).ok_or("this names no plug-in")?;
+        let entry = load(Path::new(file))?;
+        let id = CString::new(id)?;
+        let version = env!("CARGO_PKG_VERSION");
+        let site = "https://greghavens.github.io/brotools/";
+        let host = HostInfo::new("Bro Tools", "Bro Tools", site, version)?;
+        let wishes = Arc::new(Wishes::default());
+        let _ = wishes.main.set(thread::current().id());
+        let shared = Shared(wishes.clone());
+        let made = PluginInstance::<Tools>::new(|_| shared, |s| Own(s), &entry, &id, &host);
+        let instance = made.map_err(|e| format!("{}: {e}", id.to_string_lossy()))?;
+        let mut own = Self {
+            instance,
+            wishes,
+            rate: how.rate,
+        };
+        if let Some(state) = &how.state {
+            own.load(state)?;
+        }
+        own.set(&how.values);
+        let ready = own.ready()?;
+        Ok((own, ready))
+    }
+    fn save(&mut self) -> Saved {
+        let plugin = self.instance.plugin_handle();
+        let Some(state) = plugin.get_extension::<PluginState>() else {
+            return Saved::Nothing;
+        };
+        let mut all = Limited::default();
+        match state.save(&plugin, &mut all) {
+            // Whatever the plug-in makes of it, a part is of no use.
+            _ if all.full => Saved::Failed("the state is too large".into()),
+            Ok(()) => Saved::State(all.all.into()),
+            Err(e) => Saved::Failed(e.to_string()),
+        }
+    }
+    /// If it cannot take back its state, going on would soon replace it by another.
+    fn load(&mut self, mut state: &[u8]) -> Result<()> {
+        let plugin = self.instance.plugin_handle();
+        let own = plugin.get_extension::<PluginState>();
+        let own = own.ok_or("the plug-in takes back no state")?;
+        Ok(own.load(&plugin, &mut state)?)
+    }
+    /// Sets controls before it starts, as its delay can depend on them.
+    /// They keep to the same rule as those that a hand moves.
+    fn set(&mut self, values: &[(u32, f64)]) {
+        let values = accepted(&self.knobs().0, values);
+        let mut events = EventBuffer::new();
+        for event in values.iter().filter_map(|&(id, value)| turn(id, value)) {
+            events.push(&event);
+        }
+        let Some(mut plugin) = self.instance.inactive_plugin_handle() else {
+            return;
+        };
+        let Some(all) = plugin.get_extension::<PluginParams>() else {
+            return;
+        };
+        let mut said = EventBuffer::new();
+        all.flush(
+            &mut plugin,
+            &InputEvents::from_buffer(&events),
+            &mut OutputEvents::from_buffer(&mut said),
+        );
+    }
+    /// Its controls, and how many are left out, as their numbers make no sense or
+    /// another has the same.
+    fn knobs(&mut self) -> (Vec<Knob>, u32) {
+        let plugin = self.instance.plugin_handle();
+        let Some(all) = plugin.get_extension::<PluginParams>() else {
+            return (vec![], 0);
+        };
+        let text = |s: &[u8]| -> String {
+            let s = String::from_utf8_lossy(s);
+            s.chars().filter(|c| !c.is_control()).collect()
+        };
+        let count = all.count(&plugin);
+        let knob = |n| {
+            let mut room = ParamInfoBuffer::new();
+            let own = all.get_info(&plugin, n, &mut room)?;
+            let is = |flag| own.flags.contains(flag);
+            let mut knob = Knob {
+                id: own.id.get(),
+                name: text(own.name),
+                group: text(own.module),
+                least: own.min_value,
+                most: own.max_value,
+                start: own.default_value,
+                now: own.default_value,
+                kind: Kind {
+                    steps: is(ParamInfoFlags::IS_STEPPED),
+                    automated: is(ParamInfoFlags::IS_AUTOMATABLE),
+                    hidden: is(ParamInfoFlags::IS_HIDDEN),
+                    shows: is(ParamInfoFlags::IS_READONLY),
+                },
+            };
+            // Where it stands can lie a little beside what it can be.
+            let now = all.get_value(&plugin, own.id).filter(|x| x.is_finite());
+            if let Some(now) = now.filter(|_| knob.is_sound()) {
+                knob.now = knob.fits(now);
+            }
+            knob.is_sound().then_some(knob)
+        };
+        let mut seen = BTreeSet::new();
+        let knobs = (0..count.min(KNOBS as u32)).filter_map(knob);
+        let knobs = knobs.filter(|k| seen.insert(k.id)).collect::<Vec<_>>();
+        let omitted = count - knobs.len() as u32;
+        (knobs, omitted)
+    }
+    /// Starts it, and reads all that may only change while it is stopped.
+    fn ready(&mut self) -> Result<Ready> {
+        self.wishes.restart.store(false, Relaxed);
+        let ports = [self.ports(true)?, self.ports(false)?];
+        let block = BLOCK as u32;
+        let how = PluginAudioConfiguration {
+            sample_rate: f64::from(self.rate),
+            min_frames_count: block,
+            max_frames_count: block,
+        };
+        let (knobs, omitted) = self.knobs();
+        self.wishes.scan.store(false, Relaxed);
+        let audio = self.instance.activate(|_, _| (), how)?;
+        let plugin = self.instance.plugin_handle();
+        let late = plugin.get_extension::<PluginLatency>();
+        let latency = late.map_or(0, |l| l.get(&plugin));
+        if latency > LATEST {
+            self.instance.deactivate(audio);
+            return Err(format!("a delay of {latency} frames is too long").into());
+        }
+        Ok(Ready {
+            audio,
+            latency,
+            ports,
+            knobs,
+            omitted,
+        })
+    }
+    /// Its ports, one of which is the main one. Which that is has to be clear, or the
+    /// track would go through a side chain.
+    fn ports(&mut self, input: bool) -> Result<Ports> {
+        let plugin = self.instance.plugin_handle();
+        let way = if input { "input" } else { "output" };
+        let all = plugin.get_extension::<PluginAudioPorts>();
+        let all = all.ok_or("it processes no audio")?;
+        let count = all.count(&plugin, input);
+        if count == 0 || count > PORTS {
+            return Err(format!("it has {count} audio {way}s").into());
+        }
+        let mut ports = Ports::default();
+        let mut main = vec![];
+        for n in 0..count {
+            let mut room = AudioPortInfoBuffer::new();
+            let port = all.get(&plugin, n, input, &mut room);
+            let port = port.ok_or("it does not tell its audio ports")?;
+            if port.channel_count > CHANNELS {
+                return Err(format!("an audio {way} has {} channels", port.channel_count).into());
+            }
+            if port.flags.contains(AudioPortFlags::IS_MAIN) {
+                main.push(n as usize);
+            }
+            ports.channels.push(port.channel_count as usize);
+        }
+        ports.main = match (&main[..], count) {
+            ([one], _) => *one,
+            // There is no other.
+            ([], 1) => 0,
+            (all, _) => {
+                let many = all.len();
+                return Err(format!("{many} of its {count} audio {way}s are the main one").into());
+            }
+        };
+        match ports.channels[ports.main] {
+            1 | 2 => Ok(ports),
+            n => Err(format!("its main {way} has {n} channels, not one or two").into()),
+        }
+    }
+}

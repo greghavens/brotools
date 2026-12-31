@@ -1174,6 +1174,7 @@ fn commands_refuse_what_a_session_cannot_hold() -> Result<()> {
             compatibility: None,
             original_state: None,
             safe: false,
+            foreign: None,
             impulse: None,
             outside: None,
         });
@@ -1332,6 +1333,7 @@ fn copies_keep_the_sound_files_of_their_plug_ins() -> Result<()> {
             compatibility: None,
             original_state: None,
             safe: false,
+            foreign: None,
             impulse: Some(brotools_engine::plugins::Impulse {
                 media: "S.wav".into(),
                 sha256: Some(hash),
@@ -1365,6 +1367,7 @@ fn insert(plugin: &str) -> brotools_engine::plugins::Insert {
         compatibility: None,
         original_state: None,
         safe: false,
+        foreign: None,
         impulse: None,
         outside: None,
     }

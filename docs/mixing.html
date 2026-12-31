@@ -80,6 +80,18 @@
 </ul>
 <p>Turn knobs while the song plays. The checkbox bypasses a plug-in without a click or a timing shift.</p>
 <p>Adding, removing or reordering plug-ins stops playback. Delays caused by look-ahead are lined up across the whole mix. Full bounces and stems keep going for up to 30 seconds while echoes and reverb fade. A bounce of the loop ends exactly at its out point.</p>
+<h3 id="clap-plug-ins">Plug-ins of other makers</h3>
+<p>Bro Tools finds the CLAP effects on your computer when it starts, and lists them by maker below its own in the insert menu. Choose <strong>Look for Plug-Ins</strong> there after you install a new one.</p>
+<ul>
+  <li>Click the insert to open its controls as sliders. They move with their group, and undo takes them back.</li>
+  <li>Each plug-in runs in a process of its own. If one crashes, playback and recording go on with the unprocessed sound, and the plug-in starts again with its settings.</li>
+  <li>What cannot be heard is named with its track at the bottom of the window, also while you record. A take keeps to the plug-ins that were open when it began.</li>
+  <li>A save asks the plug-ins for their settings and writes the session as it was when you saved. What you edit meanwhile stays open and unsaved.</li>
+  <li>A file that crashed or hung during the search is left alone until it changes. <strong>Try Failed Again</strong> in the same menu looks into it once more.</li>
+  <li>Bounces, commits, freezes and stems wait for every plug-in. If one fails or is missing, no file is written, and the message names the plug-in and its track. Bypass it to go on without it. If a plug-in does not answer when its settings are asked for, the first try tells you so, and a second one goes on with the settings that are known.</li>
+  <li>A session keeps the settings of a plug-in that is not on this computer.</li>
+</ul>
+<p>Bro Tools looks in <code>~/.clap</code> and <code>/usr/lib/clap</code> on Linux, <code>Common Files\CLAP</code> on Windows, <code>Library/Audio/Plug-Ins/CLAP</code> on a Mac, and the folders in <code>CLAP_PATH</code>.</p>
 <h2 id="fit-more-strips">Fit more strips on the screen</h2>
 <p>Choose <strong>View → Narrow Mix</strong> or press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>M</kbd> for slim strips. <strong>View → Mix Window Views</strong> shows or hides inserts, sends, I/O, and the meters and faders.</p>
 <h2 id="route-a-mix">Route a mix</h2>
@@ -96,6 +108,20 @@
   <li>On a stereo send, the chain links both pan knobs. The button beside it makes them move as mirror images.</li>
   <li>Double-click the fader for 0 dB. Hold <kbd>Ctrl</kbd> or <kbd>Cmd</kbd> while dragging for fine moves, and press <kbd>Esc</kbd> to give up a move.</li>
   <li>Right-click a send to choose another path or remove it.</li>
+</ul>
+<h3 id="expanded-sends">Expanded sends</h3>
+<p>Choose <strong>View → Expanded Sends → Send A</strong> to see the fader, meter, pan, mute and pre button of that send on every track at once, in the Mix and Edit windows. Open as many from A to J as you like, or choose <strong>All</strong> or <strong>None</strong>.</p>
+<ul>
+  <li><kbd>Ctrl</kbd>-click (<kbd>Cmd</kbd>-click on a Mac) the arrow at the left of a send to open or close it on every track. Add <kbd>Alt</kbd> (<kbd>Option</kbd>) for all five of its group.</li>
+  <li>The controls work as in the Send window. <kbd>Alt</kbd>-click the fader for 0 dB or a pan knob for the center.</li>
+  <li>In the Edit window, make a track taller to see more open sends on it.</li>
+  <li>Click the arrow alone to choose a path. It is blue for a pre-fader send.</li>
+</ul>
+<h3 id="send-meters">Send meters</h3>
+<p>The button of each send has a small meter that shows what leaves behind its fader. The name turns red once the send has clipped.</p>
+<ul>
+  <li>Right-click the meter of a track and choose <strong>Show Send Assignment Level Meter</strong> to hide or show them, or open the <strong>Metering</strong> page of <strong>Setup → Preferences…</strong></li>
+  <li>Click the red light of an open send to put it out. <kbd>Alt</kbd>-click it, or press <kbd>Alt</kbd>+<kbd>C</kbd>, to put out all lights of the session.</li>
 </ul>
 <h3 id="mute-sends">Mute sends</h3>
 <p>Click a send and press <strong>M</strong> in its window to mute it. It keeps its level, and its button turns blue.</p>
