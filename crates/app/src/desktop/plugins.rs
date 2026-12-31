@@ -499,6 +499,10 @@ impl Studio {
             );
             return;
         }
+        // The step to undo has to know where each control stood.
+        if let Some(plugs) = self.hosts.plugs() {
+            hosts::explain(plugs, doc, track, slot, &next);
+        }
         if step && self.mix_before.is_none() {
             self.mix_before = Some(doc.clone());
         }
