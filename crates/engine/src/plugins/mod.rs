@@ -296,6 +296,10 @@ pub(super) trait Process: Send {
     fn rings_longer(&self) -> bool {
         false
     }
+    /// Whether it can be heard by now.
+    fn ready(&self) -> bool {
+        true
+    }
 }
 
 /// Leaves audio alone.
@@ -749,6 +753,10 @@ impl Rack {
     pub fn failed(&self) -> Option<String> {
         let mut heard = self.slots.iter().filter(|s| s.sounds());
         heard.find_map(|s| s.process.failed())
+    }
+    /// Whether all of it can be heard by now.
+    pub fn ready(&self) -> bool {
+        self.slots.iter().all(|s| s.process.ready())
     }
     /// Whether any rings on for longer by now than was reckoned with.
     pub fn rings_longer(&self) -> bool {
