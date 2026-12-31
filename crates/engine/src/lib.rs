@@ -895,6 +895,7 @@ impl Player {
         if self.monitor.is_none() {
             self.enable_monitoring();
         }
+        self.aim_solo();
         let now = (0..self.curves.len()).map(|i| self.mixer.read(i));
         let now = now.collect::<Vec<_>>();
         let next = now.clone();
@@ -943,6 +944,20 @@ impl Player {
                 *next = self.mixer.send(n);
             }
         }
+        self.look_solo();
+    }
+    fn look_solo(&mut self) {
+        let path = self.graph.as_mut().and_then(|g| g.listen.as_mut());
+        if let Some(path) = path {
+            path.look(&self.mixer);
+        }
+    }
+    /// For whoever has no `look`: what the mixer says now counts for a block.
+    fn aim_solo(&mut self) {
+        if self.seen.is_none() {
+            self.look_solo();
+            self.accept();
+        }
     }
     /// What was read last counts from the next block on. Without this, all
     /// stays as it was.
@@ -958,6 +973,9 @@ impl Player {
             now.copy_from_slice(next);
             sends.copy_from_slice(new);
             marks.iter_mut().for_each(|m| m[0] = m[1]);
+        }
+        if let Some(path) = self.graph.as_mut().and_then(|g| g.listen.as_mut()) {
+            path.accept();
         }
     }
     /// What `accept` took on since the last call is heard from this frame on, in
@@ -1244,6 +1262,7 @@ impl Player {
         if self.tap.is_some() {
             return;
         }
+        self.aim_solo();
         let fresh = std::mem::take(&mut self.fresh);
         if let Some(trims) = &mut self.monitor {
             for (i, trim) in trims.iter_mut().enumerate() {
