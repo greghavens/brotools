@@ -161,6 +161,8 @@ pub(super) struct Properties {
     /// of the first clip, and nothing else until they are changed.
     was: (i32, f64),
     now: (i32, f64),
+    /// The length was edited.
+    long: bool,
     /// The pitch follows the length.
     tape: bool,
 }
@@ -184,8 +186,10 @@ impl Properties {
             self.now.0 = (whole * 100 + cents).clamp(-most, most);
             let label = ui.label("TCE Factor");
             let edit = egui::DragValue::new(&mut self.now.1).range(12.5..=800.);
+            // One that is there already can be further than what is offered.
+            let edit = edit.clamp_existing_to_range(false);
             let edit = edit.speed(0.1).max_decimals(2).suffix(" %");
-            ui.add(edit).labelled_by(label.id);
+            self.long |= ui.add(edit).labelled_by(label.id).changed();
             ui.end_row();
         });
     }
@@ -294,6 +298,7 @@ impl Studio {
                 clips,
                 was,
                 now: was,
+                long: false,
                 tape,
             })
         };
@@ -308,10 +313,11 @@ impl Studio {
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let edit = |own: (usize, usize)| {
             let clip = &doc.tracks[own.0].clips[own.1];
-            let cents = clip.cents() + i32::from(by) * 100;
-            (own, WarpEdit::Tune(cents, clip.frames))
+            let cents = clip.cents().checked_add(i32::from(by) * 100)?;
+            Some((own, WarpEdit::Tune(cents, clip.frames)))
         };
-        let edits = clips.into_iter().map(edit).collect::<Vec<_>>();
+        let edits = clips.into_iter().map(edit).collect::<Option<Vec<_>>>();
+        let edits = edits.ok_or("this pitch is out of all bounds")?;
         match edits.is_empty() || by == 0 {
             true => Err("select notes or audio clips first".into()),
             false => self.warp(edits),
@@ -328,9 +334,9 @@ impl Studio {
                 true => clip.cents(),
                 false => own.now.0,
             };
-            let frames = match own.now.1 == own.was.1 {
-                true => clip.frames,
-                false => (clip.recorded() * own.now.1 / 100.).round().max(1.) as u64,
+            let frames = match own.long {
+                false => clip.frames,
+                true => (clip.recorded() * own.now.1 / 100.).round().max(1.) as u64,
             };
             if (cents, frames) != (clip.cents(), clip.frames) {
                 edits.push(((t, c), WarpEdit::Tune(cents, frames)));
