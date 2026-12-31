@@ -27,6 +27,15 @@ impl Lights {
         }
     }
 }
+/// What the recordings that are held can take together.
+const CACHES: [(u64, &str); 6] = [
+    (0, "None"),
+    (256, "256 MB"),
+    (1024, "1 GB"),
+    (4096, "4 GB"),
+    (16_384, "16 GB"),
+    (65_536, "64 GB"),
+];
 const SHAPES: [(FadeShape, &str); 2] = [
     (FadeShape::Linear, "Linear"),
     (FadeShape::EqualPower, "Equal Power"),
@@ -47,6 +56,8 @@ pub(super) struct Usual {
     pub follow_pan: bool,
     pub lights: Lights,
     pub f11: bool,
+    /// Megabytes for recordings that are held in memory.
+    pub cache: u64,
 }
 impl Default for Usual {
     fn default() -> Self {
@@ -60,6 +71,7 @@ impl Default for Usual {
             follow_pan: true,
             lights: Lights::default(),
             f11: true,
+            cache: 1024,
         }
     }
 }
@@ -68,7 +80,7 @@ fn named<T: Copy + PartialEq>(all: &[(T, &'static str)], own: T) -> &'static str
 }
 impl Usual {
     /// The page and the name of each setting in the file.
-    pub fn written(&self) -> [(&'static str, &'static str, Value); 11] {
+    pub fn written(&self) -> [(&'static str, &'static str, Value); 12] {
         let shape = |n: usize| named(&SHAPES, self.fades[n]).into();
         let lights = named(&Lights::ALL, self.lights).into();
         [
@@ -91,6 +103,7 @@ impl Usual {
             ),
             ("metering", "clip_indication", lights),
             ("midi", "f11_for_wait_for_note", self.f11.into()),
+            ("operation", "disk_cache_mb", self.cache.into()),
         ]
     }
     /// What cannot be read stays as it is.
@@ -107,6 +120,7 @@ impl Usual {
             pan,
             lights,
             f11,
+            cache,
         ] = self.written().map(|(page, name, _)| &saved[page][name]);
         for (own, value) in [
             (&mut self.tips, tips),
@@ -117,6 +131,8 @@ impl Usual {
         ] {
             *own = value.as_bool().unwrap_or(*own);
         }
+        let known = CACHES.iter().find(|c| *cache == c.0);
+        self.cache = known.map_or(self.cache, |c| c.0);
         let number = |value: &Value| value.as_u64().and_then(|n| u8::try_from(n).ok());
         self.undo = number(undo).map_or(self.undo, |n| n.clamp(1, 128));
         self.punch = number(punch).map_or(self.punch, |n| n.min(50));
@@ -181,6 +197,18 @@ impl Usual {
                 head(ui, 170., "Record");
                 let word = "Latch Record Enable Buttons";
                 check(ui, at(194., 14., 20., 420.), &mut self.latch, word);
+                head(ui, 264., "Playback");
+                name(ui, 288., "Disk Cache:");
+                let (place, now) = (at(288., 262., 18., 100.), named(&CACHES, self.cache));
+                let press = tracks::field(ui, place, "Disk Cache", now, true);
+                window::choices(&press, |ui| {
+                    for (size, word) in CACHES {
+                        ui.selectable_value(&mut self.cache, size, word);
+                    }
+                });
+                let word = "Recordings longer than a sixteenth of it play from the disk. Counts when a session opens.";
+                let place = at(312., 14., 18., 530.).left_center();
+                text(ui, place, Align2::LEFT_CENTER, 10., LABEL, word);
             }
             Page::Editing => {
                 head(ui, 284., "Default Fade Settings");
