@@ -40,6 +40,8 @@ pub(super) struct Numbers {
     all: Vec<Number>,
     /// Strips with other playlists than their own.
     pub several: BTreeSet<usize>,
+    /// The rows of those, by strip.
+    others: BTreeMap<usize, Vec<usize>>,
     /// Every playlist belongs to a track.
     owned: bool,
     /// Some number points behind the last row.
@@ -286,6 +288,10 @@ impl Numbers {
             false => Err(unknown()),
         }
     }
+    /// Rows of the playlists that this strip has beside the one that shows.
+    pub fn others(&self, strip: usize) -> Vec<usize> {
+        self.others.get(&strip).cloned().unwrap_or_default()
+    }
     fn right(&self) -> bool {
         self.all.iter().all(|n| n.found == n.old)
     }
@@ -314,6 +320,7 @@ impl Numbers {
         let mut out = Self {
             all: vec![],
             several: BTreeSet::new(),
+            others: BTreeMap::new(),
             owned: true,
             beyond: false,
             tracks: false,
@@ -336,6 +343,7 @@ impl Numbers {
             )?;
             out.all.push(number(&mut r, end, Of::Tracks, n)?);
             done(&r)?;
+            let ahead = out.all.len();
             let more = match own.kind {
                 Kind::Audio => {
                     let more = audio(c, strip, &mut sound, &mut out.all)?;
@@ -351,6 +359,12 @@ impl Numbers {
             };
             if more {
                 out.several.insert(n);
+                // The row of the track is there on its own ahead of the list.
+                let row = |r: &Number| (r.of != Of::Tracks).then_some(r.found);
+                let rows = out.all[ahead..].iter().filter_map(row).collect::<Vec<_>>();
+                let own = rows.first().copied();
+                let others = rows.into_iter().filter(|r| Some(*r) != own);
+                out.others.insert(n, others.collect());
             }
         }
         let places = out.all.iter().filter(|n| n.of == Of::Tracks);

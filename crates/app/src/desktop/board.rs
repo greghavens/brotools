@@ -1058,6 +1058,7 @@ impl Studio {
         p.item(ui, open, "Create Click Track", "", Do::Click);
         let name = "Clear All Clip Indicators";
         p.item(ui, open, name, "Alt+C", Do::ClearClips);
+        later(ui, &["Coalesce Trim Automation"]);
         let vca = all(Kind::Vca);
         p.item(ui, vca, "Coalesce VCA Master Automation", "", Do::Coalesce);
         for (name, only) in [("Input Only", true), ("Auto Input", false)] {

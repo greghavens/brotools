@@ -8,9 +8,9 @@
 //! a dialog or a render has the session to itself.
 use super::*;
 use brotools_engine::{
-    Attribute, AutomationMode, Control as Knob, Kind, MuteRide, Mutes, Pan, PanPath, PanPoint,
-    PanRide, PanSide, Points, Ride, Send as BusSend, Track, Volume, level_at, muted_at, pan_at,
-    write, write_mutes, write_pan,
+    Attribute, AutomationMode, Control as Knob, GainPoint, Kind, MuteRide, Mutes, Pan, PanPath,
+    PanPoint, PanRide, PanSide, Points, Ride, Send as BusSend, Track, Volume, level_at, muted_at,
+    pan_at, trim, write, write_mutes, write_pan,
 };
 use std::{
     borrow::Cow,
@@ -226,6 +226,16 @@ impl What {
             Self::Pan(side) | Self::SendPan(_, side) => Some(side),
         }
     }
+    /// The mode of its track, but in trim mode write is for levels alone. All others
+    /// are in touch then.
+    fn mode(self, track: &Track) -> AutomationMode {
+        let own = &track.props.automation;
+        let level = matches!(self, Self::Volume | Self::Send(_));
+        match own.mode {
+            AutomationMode::Write if own.trim && !level => AutomationMode::Touch,
+            mode => mode,
+        }
+    }
     /// The control moves by itself.
     fn moves(self, track: &Track) -> bool {
         if self.is_plugin() {
@@ -293,7 +303,7 @@ impl What {
             return self.plug_set(track, spot);
         }
         owner!(self, track, get_mut, own => match to {
-            At::Level(level) => own.set_level(level),
+            At::Level(level) | At::Trim(level) => own.set_level(level),
             At::Mute(on) => own.mute = on,
             At::Spot(_) => {}
             At::Pan(side, at) => {
@@ -311,7 +321,7 @@ impl What {
             return self.plug_give(track, Default::default());
         }
         owner!(self, track, get_mut, own => match to {
-            At::Level(level) => own.stand(level),
+            At::Level(level) | At::Trim(level) => own.stand(level),
             At::Mute(on) => own.stand_mute(on),
             At::Spot(_) => {}
             At::Pan(side, at) => own.stand_side(side, at),
@@ -352,6 +362,8 @@ enum At {
     Mute(bool),
     /// A control of a plug-in, on its way from zero to one.
     Spot(f32),
+    /// By how much a level is changed in trim mode.
+    Trim(f32),
 }
 impl At {
     fn side(side: PanSide, pan: Pan) -> Option<Self> {
@@ -379,6 +391,7 @@ impl Line {
     /// Puts the moves into it. What does not belong to it is as in `now`.
     fn write(&self, now: &Self, moves: &Moves, back: u64) -> Result<Self> {
         match (self, now, moves) {
+            (Self::Volume(own), _, Moves::Trim(ride)) => trim(own, ride, back).map(Self::Volume),
             (Self::Volume(own), _, Moves::Level(ride)) => write(own, ride, back).map(Self::Volume),
             (&Self::Pan(side, ref own), Self::Pan(_, now), Moves::Pan(ride)) => {
                 let done = write_pan(own, now, side, ride, back)?;
@@ -591,7 +604,7 @@ pub(super) struct Trace(Line, Rc<Sum>);
 impl Trace {
     fn part(at: At) -> f32 {
         match at {
-            At::Level(level) => mix::throw(level),
+            At::Level(level) | At::Trim(level) => mix::throw(level),
             // Left is up.
             At::Pan(_, at) => (1. - at) / 2.,
             // Muted is down.
@@ -636,6 +649,7 @@ impl Trace {
 #[derive(Clone, Debug)]
 enum Moves {
     Level(Ride),
+    Trim(Ride),
     Pan(PanRide),
     Mute(MuteRide),
 }
@@ -647,6 +661,11 @@ impl Moves {
                 ride.note(frame, level);
                 Self::Level(ride)
             }
+            At::Trim(level) => {
+                let mut ride = Ride::default();
+                ride.note(frame, level);
+                Self::Trim(ride)
+            }
             At::Pan(_, at) => Self::Pan(PanRide::new(frame, at)),
             At::Mute(on) => Self::Mute(MuteRide::new(frame, on)),
         }
@@ -654,6 +673,7 @@ impl Moves {
     fn note(&mut self, frame: u64, to: At) {
         match (self, to) {
             (Self::Level(ride), At::Level(level) | At::Spot(level)) => ride.note(frame, level),
+            (Self::Trim(ride), At::Trim(level)) => ride.note(frame, level),
             (Self::Pan(ride), At::Pan(_, at)) => ride.note(frame, at),
             (Self::Mute(ride), At::Mute(on)) => ride.note(frame, on),
             _ => {}
@@ -661,14 +681,14 @@ impl Moves {
     }
     fn last(&self) -> Option<u64> {
         match self {
-            Self::Level(ride) => ride.last().map(|l| l.0),
+            Self::Level(ride) | Self::Trim(ride) => ride.last().map(|l| l.0),
             Self::Pan(ride) => ride.last(),
             Self::Mute(ride) => Some(ride.last()),
         }
     }
     fn restart(&mut self) {
         match self {
-            Self::Level(ride) => ride.restart(),
+            Self::Level(ride) | Self::Trim(ride) => ride.restart(),
             Self::Pan(ride) => ride.restart(),
             Self::Mute(ride) => ride.restart(),
         }
@@ -1023,6 +1043,12 @@ impl Riding {
             false => doc.tracks[i].props.automation.mode,
         }
     }
+    fn mode_of(&self, doc: &Session, i: usize, what: What) -> AutomationMode {
+        match self.punched.contains(&i) {
+            true => AutomationMode::Touch,
+            false => what.mode(&doc.tracks[i]),
+        }
+    }
     /// Begins to hold a control, once that is heard.
     fn hold(&mut self, track: usize, what: What, level: At, at: u64) {
         self.marks += 1;
@@ -1075,7 +1101,7 @@ impl Riding {
     /// The value that its automation has here, also while that is off.
     pub fn value(&self, doc: &Session, i: usize, what: What, at: u64) -> Option<f32> {
         self.line(doc, i, what)?.at(at).map(|at| match at {
-            At::Level(v) | At::Pan(_, v) | At::Spot(v) => v,
+            At::Level(v) | At::Pan(_, v) | At::Spot(v) | At::Trim(v) => v,
             At::Mute(on) => f32::from(u8::from(!on)),
         })
     }
@@ -1086,7 +1112,7 @@ impl Riding {
     /// Where it stands, in words.
     pub fn reads(&self, doc: &Session, i: usize, what: What, at: u64) -> Option<String> {
         Some(match self.own(doc, i, what, at)? {
-            At::Level(level) => format!("{} dB", mix::written(level)),
+            At::Level(level) | At::Trim(level) => format!("{} dB", mix::written(level)),
             At::Pan(_, at) => tracks::pan_text(at),
             At::Mute(true) => "muted".into(),
             At::Mute(false) => "not muted".into(),
@@ -1096,6 +1122,9 @@ impl Riding {
     fn own(&self, doc: &Session, i: usize, what: What, at: u64) -> Option<At> {
         if let Some(hold) = self.open(i, what) {
             return Some(hold.level);
+        }
+        if self.trims(doc, i, what) {
+            return Some(At::Trim(1.));
         }
         if !self.holds.iter().any(|h| h.is(i, what)) {
             return what.at(&doc.tracks[i], at);
@@ -1114,8 +1143,17 @@ impl Riding {
     /// Where a fader stands at this moment, moved by its automation, by a hand
     /// and by the VCA masters above it.
     pub fn fader(&self, doc: &Session, i: usize, at: u64) -> f32 {
+        // It shows by how much it changes what is there.
+        if self.trims(doc, i, What::Volume) {
+            let level = self.open(i, What::Volume).map(|h| h.level);
+            return match level {
+                Some(At::Trim(level)) => level,
+                _ => 1.,
+            };
+        }
         doc.fader_with(i, |n| match self.own(doc, n, What::Volume, at) {
             Some(At::Level(level)) => level,
+            Some(At::Trim(level)) => level * doc.tracks[n].level_at(at),
             _ => doc.tracks[n].level_at(at),
         })
     }
@@ -1153,7 +1191,7 @@ impl Riding {
             let what = What::Send(n);
             if let Some(to) = self
                 .own(doc, i, what, at)
-                .filter(|to| *to != At::Level(send.level()))
+                .filter(|to| *to != At::Level(send.level()) || self.trims(doc, i, what))
             {
                 what.set(track.to_mut(), to);
             }
@@ -1183,6 +1221,20 @@ impl Riding {
             points.iter().copied().filter(|p| p.frame < END).collect(),
         ))
     }
+    /// Whether what is written of this control changes what is there.
+    pub fn trims(&self, doc: &Session, i: usize, what: What) -> bool {
+        let track = &doc.tracks[i];
+        let own = track.props.automation.trim && !track.is_automation_off();
+        own && matches!(what, What::Volume | What::Send(_))
+    }
+    /// The curve below one that is trimmed.
+    fn below(&self, doc: &Session, hold: &Hold) -> Option<Line> {
+        let now = self.line(doc, hold.track, hold.what)?;
+        Some(match &hold.wrote {
+            Some((base, done)) if *done == now => base.clone(),
+            _ => now,
+        })
+    }
     /// What was there, and all presses since, with one that nobody has heard yet.
     fn pressed(&self, doc: &Session, hold: &Hold) -> Option<(Mutes, MuteRide)> {
         let (Moves::Mute(ride), Moves::Mute(rest), At::Mute(on)) =
@@ -1211,7 +1263,7 @@ impl Riding {
     }
     /// Where a mute that is held gives way to the next one that was there.
     fn meeting(&self, doc: &Session, hold: &Hold) -> Option<u64> {
-        if self.mode(doc, hold.track) != AutomationMode::Touch {
+        if self.mode_of(doc, hold.track, hold.what) != AutomationMode::Touch {
             return None;
         }
         let ((_, points), ride) = self.pressed(doc, hold)?;
@@ -1232,6 +1284,13 @@ impl Riding {
         for (i, what) in held.collect::<BTreeSet<_>>() {
             let track = &mut out.tracks[i];
             match self.open(i, what) {
+                Some(hold) if matches!(hold.level, At::Trim(_)) => {
+                    if let (At::Trim(by), Some(Line::Volume((gain, points)))) =
+                        (hold.level, self.below(doc, hold))
+                    {
+                        what.give(track, Line::Volume(trimmed((gain, points), by)));
+                    }
+                }
                 Some(hold) if what.is_mute() => {
                     if let Some(line) = self.sound(doc, hold) {
                         what.give(track, Line::Mute(line));
@@ -1386,7 +1445,7 @@ impl Studio {
         let Some(doc) = &self.doc else { return false };
         let writes = self.rides() && self.riding.may_write(doc, i, what);
         let held = self.riding.open(i, what).is_some() && !self.riding.leaves(doc, i, what);
-        writes || held || !what.moves(&doc.tracks[i])
+        writes || held || !what.moves(&doc.tracks[i]) && !self.riding.trims(doc, i, what)
     }
     /// A hand is on this control, which moves its group too.
     pub(super) fn touch(&mut self, i: usize, what: What) {
@@ -1451,9 +1510,10 @@ impl Studio {
         let punched = self.riding.punched.clone();
         for hold in self.riding.holds.iter_mut().filter(|h| h.open) {
             hold.hands.retain(|&hand, &mut until| !who(hand, until));
+            let own = What::mode(hold.what, &doc.tracks[hold.track]);
             let mode = match punched.contains(&hold.track) {
                 true => AutomationMode::Touch,
-                false => doc.tracks[hold.track].props.automation.mode,
+                false => own,
             };
             // Before anything was played, no mode has latched.
             let early = hold.fresh && !begun && mode != AutomationMode::Write;
@@ -1530,9 +1590,37 @@ impl Studio {
             }
         } else {
             let knob = what.knob().ok_or("a button cannot be turned")?;
+            if what == What::Volume && self.riding.trims(doc, i, what) {
+                // The masters have no part in the change that the fader shows.
+                let above = RefCell::new(BTreeSet::new());
+                moved.fader_with(i, |n| {
+                    above.borrow_mut().insert(n);
+                    1.
+                });
+                let above = above.into_inner().into_iter();
+                for n in above.filter(|n| !group.contains(n)) {
+                    moved.tracks[n].stand(1.);
+                }
+            }
             moved.turn(i, knob, goal, false)?;
         }
         let writes = group.iter().any(|&n| self.riding.open(n, what).is_some());
+        let trimmed = group.iter().copied();
+        let trimmed = trimmed.filter(|&n| self.riding.trims(doc, n, what));
+        let trimmed = trimmed.collect::<BTreeSet<_>>();
+        for &n in &trimmed {
+            // Others of the group take no part in it.
+            let hold = self.riding.open(n, what);
+            let hold = hold.filter(|_| !self.riding.leaves(doc, n, what));
+            let below = hold.and_then(|h| self.riding.below(doc, h));
+            if let (Some(Line::Volume(line)), Some(At::Level(by))) =
+                (below, what.rest(&moved.tracks[n]))
+                && peak(&line) * by > MOST * MOST
+            {
+                let name = &doc.tracks[n].name;
+                return Err(format!("{name} cannot be that loud with its automation").into());
+            }
+        }
         for &n in &group {
             // It is still played, but takes no more moves.
             if self.riding.leaves(doc, n, what) {
@@ -1548,6 +1636,11 @@ impl Studio {
                 track.props.over.clone_from(&moved.tracks[n].props.over);
                 continue;
             };
+            let trims = trimmed.contains(&n);
+            let level = match level {
+                At::Level(level) if trims => At::Trim(level),
+                level => level,
+            };
             let mut open = self.riding.holds.iter_mut().filter(|h| h.open);
             if let Some(hold) = open.find(|h| h.is(n, what)) {
                 if hold.level != level {
@@ -1557,10 +1650,13 @@ impl Studio {
                 hold.level = level;
                 let early = !begun || hold.stood.is_some();
                 hold.moved = hold.fresh && !early;
-                if hold.fresh && early && !what.moves(track) {
+                if hold.fresh && early && !trims && !what.moves(track) {
                     hold.stood = hold.stood.or(what.rest(track));
                     what.set(track, level);
                 }
+            } else if trims {
+                kept = kept.or((level != At::Trim(1.)).then_some(n));
+                continue;
             } else if what.moves(track) {
                 kept = kept.or((what.at(track, at) != Some(level)).then_some(n));
                 continue;
@@ -1849,6 +1945,36 @@ impl Studio {
                 self.meet_mutes(end);
                 let hands = self.close_all(end);
                 self.end_step();
+                // What was trimmed is in the curve now, and is not trimmed again.
+                let (trims, hands): (Vec<_>, _) = hands
+                    .into_iter()
+                    .partition(|h| matches!(h.level, At::Trim(_)));
+                // A move that nobody has heard yet begins another change there, unless
+                // that is too loud over what was just written.
+                let (goes_on, over): (Vec<_>, _) = trims.into_iter().partition(|h| {
+                    let doc = self.doc.as_ref();
+                    let line = doc.and_then(|d| self.riding.line(d, h.track, h.what));
+                    let Some(Line::Volume(line)) = line else {
+                        return false;
+                    };
+                    let mut all = h.waits.iter().map(|w| w.1).chain([h.level]);
+                    let fits = |at| matches!(at, At::Trim(by) if peak(&line) * by <= MOST * MOST);
+                    !h.waits.is_empty() && all.all(fits)
+                });
+                if !over.is_empty() {
+                    self.overtake();
+                }
+                for held in goes_on {
+                    let still = new(held.track, held.what, At::Trim(1.), range.start);
+                    self.riding.holds.push(Hold {
+                        level: held.level,
+                        waits: held.waits,
+                        hands: held.hands,
+                        fresh: true,
+                        moved: true,
+                        ..still
+                    });
+                }
                 for held in hands {
                     let mut hold = new(held.track, held.what, held.heard, range.start);
                     // What nobody has heard begins with the turn that has it.
@@ -1883,7 +2009,8 @@ impl Studio {
         let near = near(doc);
         let mut met = vec![];
         for (n, hold) in self.riding.holds.iter().enumerate() {
-            if hold.what.is_mute() && self.riding.mode(doc, hold.track) == AutomationMode::Touch {
+            let mode = self.riding.mode_of(doc, hold.track, hold.what);
+            if hold.what.is_mute() && mode == AutomationMode::Touch {
                 let now = hold.what.line(&doc.tracks[hold.track]);
                 met.extend(hold.meets(now, at).map(|frame| (n, frame)));
             }
@@ -2064,10 +2191,10 @@ impl Studio {
         let mut began = false;
         let chosen = doc.chosen();
         for (i, track) in doc.tracks.iter().enumerate() {
-            let writes = self.riding.mode(doc, i) == AutomationMode::Write;
-            let writes = writes && !self.riding.leaving.contains(&i) && fits(track);
+            let writes = !self.riding.leaving.contains(&i) && fits(track);
             for what in What::all(track).into_iter().filter(|_| writes) {
-                if self.riding.bar(doc, i, what).is_some() || what.is_frozen(track) {
+                let writes = self.riding.mode_of(doc, i, what) == AutomationMode::Write;
+                if !writes || self.riding.bar(doc, i, what).is_some() || what.is_frozen(track) {
                     continue;
                 }
                 // The button of a take that is not chosen is no mute, and neither is
@@ -2207,11 +2334,12 @@ impl Studio {
     /// written since goes into both, so that it is no part of the edit. The
     /// pass ends here unless it `goes_on` in another stream.
     pub(super) fn carry_rides(&mut self, next: &mut Session, goes_on: bool) {
-        let Some(from) = self.doc.clone() else { return };
         if self.ridden().is_none() && !self.riding.waits() {
             return;
         }
+        let Some(from) = self.doc.clone() else { return };
         self.riding.tails = Some(vec![]);
+        self.fold_trims();
         match goes_on {
             true => self.follow_ride(),
             false => {
@@ -2436,6 +2564,52 @@ impl Studio {
         }
         fits
     }
+    /// Ends the changes that are being written in trim mode. The curve has them.
+    fn fold_trims(&mut self) {
+        let trims = |h: &Hold| h.open && matches!(h.level, At::Trim(_));
+        if self.riding.holds.iter().any(trims) {
+            self.hold_back(|riding, doc, i, what| riding.trims(doc, i, what));
+            if self.riding.letting {
+                // The next stream begins without them.
+                self.riding.letting = false;
+                self.riding
+                    .holds
+                    .iter_mut()
+                    .filter(|h| trims(h))
+                    .for_each(|h| h.open = false);
+                self.drop_fresh(|h| !h.open);
+                self.write_rides();
+            }
+            self.overtake();
+        }
+    }
+    /// Turns trim mode of a track and its group on or off.
+    pub(super) fn set_trim(&mut self, i: usize, on: bool) -> Result<()> {
+        if self.tape.live.is_some() {
+            return Err(live::BUSY.into());
+        }
+        self.advance();
+        self.commit_pending_mix();
+        let before = self.doc.clone().ok_or("open a session")?;
+        let own = before.followers(i, Attribute::AutomationMode);
+        if self.riding.holds.iter().any(|h| own.contains(&h.track)) {
+            return Err("stop writing automation before you enter or leave trim mode".into());
+        }
+        let mut next = before.clone();
+        for &n in &own {
+            next.tracks[n].props.automation.trim = on;
+        }
+        if next == before {
+            return Ok(());
+        }
+        self.doc = Some(next);
+        self.recovery.changed();
+        self.mix();
+        self.ready_writes();
+        self.history.record(before);
+        self.status = format!("Trim mode · {}", if on { "on" } else { "off" });
+        Ok(())
+    }
     /// Choose what the automation of a track and its group does.
     pub(super) fn set_automation(&mut self, i: usize, mode: AutomationMode) -> Result<()> {
         // Some modes need the session prepared again, which a take rules out. So
@@ -2495,6 +2669,36 @@ impl Studio {
         self.status = format!("Automation · {}", mode.name());
         Ok(())
     }
+}
+/// The most that a fader takes, and each of its points.
+const MOST: f32 = 4.;
+/// How loud a volume gets.
+fn peak((gain, points): &Volume) -> f32 {
+    let most = points.iter().map(|p| p.gain).reduce(f32::max);
+    gain * most.unwrap_or(1.)
+}
+/// A volume that is this many times as loud. Its points take what is too much for the
+/// fader.
+fn trimmed((gain, points): Volume, by: f32) -> Volume {
+    let own = gain * by;
+    if own <= MOST {
+        return (own, points);
+    }
+    let still = [GainPoint {
+        frame: 0,
+        gain: 1.,
+        step: true,
+    }];
+    let all = if points.is_empty() {
+        &still[..]
+    } else {
+        &points
+    };
+    let scaled = all.iter().map(|p| GainPoint {
+        gain: (p.gain * own / MOST).min(MOST),
+        ..*p
+    });
+    (MOST, scaled.collect())
 }
 fn new(track: usize, what: What, level: At, at: u64) -> Hold {
     let ride = Moves::new(at, level);

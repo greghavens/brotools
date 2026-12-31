@@ -75,6 +75,13 @@ impl Studio {
                     }
                     later(ui, &["Video…"]);
                 });
+                ui.menu_button("Export", |ui| {
+                    let export = egui::Button::new("Pro Tools Session…");
+                    if ui.add_enabled(open, export).clicked() {
+                        ui.close();
+                        self.ask_export();
+                    }
+                });
                 self.midi_menu(ui);
                 self.media_menu(ui);
                 ui.separator();

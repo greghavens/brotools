@@ -539,6 +539,11 @@ impl Studio {
                     self.status = format!("Error · {e}");
                 }
             }
+            Ask::Trim(on) => {
+                if let Err(e) = self.set_trim(i, on) {
+                    self.status = format!("Error · {e}");
+                }
+            }
             Ask::Safe(part, on) => {
                 if let Err(e) = self.set_safe(i, part, on) {
                     self.status = format!("Error · {e}");
@@ -971,7 +976,12 @@ fn strip(
     if look.show.faders {
         let (cap, meter) = if narrow { (20., 19.) } else { (30., 40.) };
         if !folder {
-            let held = fader(ui, at(y + 215., 3., 246., cap), &mut gain);
+            let held = fader(
+                ui,
+                at(y + 215., 3., 246., cap),
+                &mut gain,
+                track.props.automation.trim,
+            );
             ask = held.then_some(Ask::Touch(riding::What::Volume)).or(ask);
         }
         let bars = look.meter.level[usize::from(!look.ahead)];
@@ -1125,7 +1135,8 @@ pub(super) fn dial(ui: &mut egui::Ui, at: Rect, name: &str, value: &mut f32) -> 
 }
 /// The slot, its scale and the cap. Marks sit where the cap's line meets them.
 /// Returns whether the pointer holds it.
-pub(super) fn fader(ui: &mut egui::Ui, area: Rect, gain: &mut f32) -> bool {
+/// In trim mode it is yellow.
+pub(super) fn fader(ui: &mut egui::Ui, area: Rect, gain: &mut f32, trims: bool) -> bool {
     let touch = ui.interact(area, ui.id().with("fader"), egui::Sense::click_and_drag());
     let level = f64::from(decibels(*gain).max(-144.));
     touch.widget_info(|| egui::WidgetInfo::slider(true, level, "Volume"));
@@ -1188,7 +1199,16 @@ pub(super) fn fader(ui: &mut egui::Ui, area: Rect, gain: &mut f32) -> bool {
     p.rect_filled(upper.shrink2(vec2(1., 3.)), 1., shade(146));
     p.rect_filled(lower.shrink2(vec2(1., 3.)), 1., shade(96));
     p.rect_stroke(cap, 3., Stroke::new(1_f32, EDGE), egui::StrokeKind::Outside);
-    p.hline(cap.x_range(), cap.center().y, Stroke::new(2_f32, C::WHITE));
+    let ink = if trims { YELLOW } else { C::WHITE };
+    p.hline(cap.x_range(), cap.center().y, Stroke::new(2_f32, ink));
+    if trims {
+        p.rect_stroke(
+            cap,
+            3.,
+            Stroke::new(1_f32, YELLOW),
+            egui::StrokeKind::Inside,
+        );
+    }
     holds
 }
 /// If this was clicked to put out a light, whether with Alt for all of them.

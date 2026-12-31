@@ -5,7 +5,7 @@ mod arrange;
 pub use arrange::{ClipMoves, Snap};
 mod assets;
 pub mod audiosuite;
-pub use assets::{file_sha256, sha256};
+pub use assets::{file_sha256, publish_folder, sha256};
 mod automation;
 pub use automation::{Curves, Delays, GainPoint, MutePoint, PanPoint, Points};
 mod clips;
@@ -131,7 +131,7 @@ pub use writing::{
     Volume,
     breakpoints::pieces::{CurveOf, Piece},
     breakpoints::{PointEdit, edit_pan, edit_spots, edit_volume},
-    level_at, muted_at, pan_at, write, write_mutes, write_pan,
+    level_at, muted_at, pan_at, trim, write, write_mutes, write_pan,
 };
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;

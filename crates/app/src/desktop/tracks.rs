@@ -109,6 +109,8 @@ pub(super) enum Ask {
     /// A hand is on the fader, which may not move yet.
     Touch(riding::What),
     Automation(AutomationMode),
+    /// Trim mode beside the automation mode.
+    Trim(bool),
     /// Whether the modes leave the output or a send alone.
     Safe(Part, bool),
     Solo(solo::Press),
@@ -510,6 +512,11 @@ pub(super) fn automated(
         room.max.x = arrow.left();
     }
     fitted(ui, room, 10., ink, &value);
+    if track.props.automation.trim {
+        let line = Stroke::new(1.5_f32, YELLOW);
+        let inside = egui::StrokeKind::Inside;
+        ui.painter().rect_stroke(place, 2., line, inside);
+    }
     let mut ask = None;
     window::choices(&press, |ui| {
         for (choice, name) in AutomationMode::ALL {
@@ -518,7 +525,12 @@ pub(super) fn automated(
             }
         }
         ui.separator();
-        ui.add_enabled(false, egui::Button::new("trim"));
+        let trim = track.props.automation.trim;
+        let help = "Moves of the volume and of send levels change what is written already";
+        let press = ui.selectable_label(trim, "trim").on_hover_text(help);
+        if press.clicked() {
+            ask = Some(Ask::Trim(!trim));
+        }
         if let Some(part) = safe {
             let on = track.is_safe(part);
             let press = ui.selectable_label(on, "Automation Safe");

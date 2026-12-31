@@ -78,7 +78,8 @@ impl Track {
     /// would neither be heard nor come along when it is shown.
     pub(super) fn is_clips_only(&self) -> bool {
         let Self {
-            origin,
+            // The row that a Pro Tools file has for the lane, whatever is in it.
+            origin: _,
             take: _,
             routing,
             gain_points,
@@ -113,7 +114,7 @@ impl Track {
             && mute_points.is_empty()
             && pan_points.is_empty()
             && inserts.is_empty()
-            && (origin.is_none() && midi.is_none() && pan.is_none())
+            && (midi.is_none() && pan.is_none())
             && (input.is_none() && frozen.is_none())
     }
 }

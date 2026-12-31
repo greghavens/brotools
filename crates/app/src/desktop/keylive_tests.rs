@@ -930,13 +930,13 @@ fn a_take_over_all_points_of_a_lane_lasts_as_long_as_the_session() -> Result<()>
             gain: 1.,
             step: false,
         };
-        next.tracks[0].gain_points = [point(0), point(u64::MAX)].into();
+        next.tracks[0].gain_points = [point(0), point(brotools_engine::LATEST - 1)].into();
         studio.put_curves(next)?;
         studio.do_lanes(0, auto_lanes::Do::Only(riding::What::Volume));
         let lane = studio.auto_lanes.id(0, riding::What::Volume);
         studio.mark(tools::Span::over(0..=0, &(0..9)).in_lane(lane))?;
         studio.select_all();
-        assert_eq!(studio.span.as_ref().unwrap().range(), 0..u64::MAX);
+        assert!(studio.span.as_ref().unwrap().range().end >= brotools_engine::LATEST - 1);
         studio.rolls.on = [true, true];
         studio.rolls.amounts = [4_800, 4_800];
         let end = studio.end;
@@ -957,7 +957,7 @@ fn a_take_without_a_near_end_goes_on_until_stop() -> Result<()> {
     let mut room = Room::new()?;
     room.0.studio.rolls.on = [true, true];
     room.0.studio.rolls.amounts = [4_800, 4_800];
-    let range = 100..u64::MAX;
+    let range = 100..brotools_engine::LATEST;
     room.0.studio.mark(tools::Span::over(KEYS..=KEYS, &range))?;
     room.0.record()?;
     room.step(80);

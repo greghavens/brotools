@@ -367,6 +367,31 @@ impl Facts {
     }
 }
 
+/// Why the list of a session cannot have this recording, whatever else is in it.
+pub(super) fn refusal(media: &Path, home: &Path, rate: u32) -> Result<Option<&'static str>> {
+    let shelf = Shelf {
+        folded: false,
+        home,
+        local: super::local_audio(home)?,
+        times: BTreeMap::new(),
+        most: 0,
+        held: BTreeSet::new(),
+        known: Known::default(),
+        limited: Default::default(),
+    };
+    let new = New {
+        sha256: None,
+        start: 0,
+    };
+    Ok(match Facts::of(media, &new, &shelf, rate) {
+        Err(why) => Some(why),
+        Ok(f) if ![1, 2].contains(&f.channels) => Some("more than two channels"),
+        Ok(f) => match (f.bits, f.format) {
+            (16 | 24, SampleFormat::Int) | (32, SampleFormat::Float) => None,
+            _ => Some("neither 16 or 24 bits nor 32 bit float"),
+        },
+    })
+}
 /// Adds the names behind the other files. Folders are named by the row they are
 /// in, so those behind the new ones move on.
 fn enlist(table: &mut Node, names: &[&str]) -> Option<()> {
