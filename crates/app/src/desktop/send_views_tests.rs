@@ -1023,7 +1023,7 @@ fn an_input_that_is_not_heard_leaves_no_level_behind() -> Result<()> {
 }
 #[test]
 fn a_shared_bus_tells_only_of_what_is_heard() -> Result<()> {
-    for same in [false, true] {
+    for (same, late) in [(false, false), (true, false), (false, true)] {
         let mut room = Room::new()?;
         // The same as the inputs, or the opposite.
         let wav = room.studio.path.with_file_name("Steady.wav");
@@ -1052,6 +1052,17 @@ fn a_shared_bus_tells_only_of_what_is_heard() -> Result<()> {
             for i in [0, 2] {
                 doc.tracks[i].routing.output = Some("Group".into());
             }
+            // These let everything through, much later.
+            for n in 0..if late { 4 } else { 0 } {
+                let mut gate = brotools_engine::plugins::Insert::new("gate");
+                let set = [("look_ahead".into(), 1.), ("range".into(), 0.)];
+                gate.params.extend(set);
+                let mut wait = Track::auxiliary(format!("Late {n}"));
+                wait.inserts = vec![gate; 10];
+                wait.routing.output = doc.tracks[0].routing.output.take();
+                doc.tracks[0].routing.output = Some(wait.name.clone());
+                doc.tracks.push(wait);
+            }
         })?;
         room.press(2, super::super::super::arm::Press::Input);
         room.step(12);
@@ -1059,8 +1070,22 @@ fn a_shared_bus_tells_only_of_what_is_heard() -> Result<()> {
         let meter = |room: &Room| room.studio.meters.sends[3][0];
         assert!(meter(&room).clipped);
         room.play()?;
+        let doc = room.studio.doc.clone().unwrap();
+        let delay = doc.metered(&room.studio.path, &mut Default::default())?;
+        let delay = delay.latency();
+        assert_eq!(delay > 3_500, late, "{delay}");
         room.step(4);
         room.studio.meters.darken();
+        if late {
+            // Until playback comes out of them, the input has the bus for itself.
+            for _ in 0..8 {
+                room.step(1);
+                assert!((meter(&room).level[1] - 0.4 * 2.8).abs() < 0.01);
+            }
+            assert!(meter(&room).clipped);
+            room.step(delay / 256);
+            room.studio.meters.darken();
+        }
         room.step(80);
         let now = meter(&room);
         let strip = room.level(3)[1];
@@ -1160,4 +1185,228 @@ fn a_drag_begins_in_the_frame_that_ends_one_that_was_undone() -> Result<()> {
         assert!(desk.send(0).gain < 0.2, "{apart} {}", desk.send(0).gain);
     }
     Ok(())
+}
+/// Release, press and Escape come in one frame. Each counts for its own drag.
+#[test]
+fn escape_gives_up_the_drag_that_began_in_its_own_frame() -> Result<()> {
+    for apart in [false, true] {
+        let mut desk = Desk::new(apart)?;
+        change(&mut desk.room.studio, |doc| {
+            let point = |frame| brotools_engine::GainPoint {
+                frame,
+                gain: 0.5,
+                step: false,
+            };
+            let send = &mut doc.tracks[0].routing.sends[0];
+            (send.gain, send.gain_points) = (1., [0, 47_000].map(point).into());
+            doc.tracks[0].props.automation.mode = AutomationMode::Touch;
+        })?;
+        desk.room.play()?;
+        desk.play(4);
+        let (from, to) = (desk.fader(0.5), desk.fader(0.2));
+        desk.pull(from, to);
+        let written = desk.room.studio.cursor;
+        desk.frame(vec![
+            button(to, false, Modifiers::NONE),
+            Event::PointerMoved(from),
+            button(from, true, Modifiers::NONE),
+            escape(),
+        ]);
+        let gone = desk.room.studio.cursor;
+        for n in 0..60 {
+            desk.frame(vec![Event::PointerMoved(from.lerp(to, n as f32 / 60.))]);
+            desk.room.step(1);
+        }
+        // What the first one wrote stays, and nothing holds the send after it.
+        let send = desk.send(0);
+        assert!(send.level_at(written) < 0.1, "{apart}");
+        let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+        for later in [13_000, 14_000, 15_000] {
+            assert!(near(send.level_at(gone + later), 0.5), "{apart} {later}");
+        }
+        // The button that is still down does nothing until it is up.
+        desk.frame(vec![button(to, false, Modifiers::NONE)]);
+        let again = desk.room.studio.cursor;
+        desk.pull(from, to);
+        desk.frame(vec![button(to, false, Modifiers::NONE)]);
+        desk.play(2);
+        let end = desk.room.studio.cursor;
+        assert!(desk.send(0).level_at((again + end) / 2) < 0.4, "{apart}");
+        desk.room.studio.run(Action::Stop)?;
+        // Without playback, the first drag is one step and the second is none.
+        let mut desk = Desk::new(apart)?;
+        let steps = desk.room.studio.history.done();
+        let (from, to) = (desk.fader(0.5), desk.fader(0.3));
+        desk.pull(from, to);
+        let moved = desk.send(0).gain;
+        desk.frame(vec![
+            button(to, false, Modifiers::NONE),
+            button(to, true, Modifiers::NONE),
+            escape(),
+        ]);
+        for part in [0.5, 0.8] {
+            desk.frame(vec![Event::PointerMoved(desk.fader(part))]);
+        }
+        desk.frame(vec![button(to, false, Modifiers::NONE)]);
+        desk.frame(vec![]);
+        assert!(moved < 0.5 && desk.send(0).gain == moved, "{apart}");
+        assert_eq!(desk.room.studio.history.done(), steps + 1, "{apart}");
+    }
+    Ok(())
+}
+#[test]
+fn a_level_belongs_to_what_was_heard_when_it_was_made() -> Result<()> {
+    use super::super::super::arm::Press;
+    let clipped = |room: &Room| room.studio.meters.sends[2][0].clipped;
+    // Keyboards and punches do not wait for the next look.
+    for at_once in [false, true] {
+        let switch = |room: &mut Room| {
+            room.press(2, Press::Input);
+            if at_once {
+                room.studio.open_inputs();
+            }
+        };
+        // The input is switched off right after it was loud.
+        let mut room = keys(0.)?;
+        switch(&mut room);
+        room.play()?;
+        room.step(12);
+        assert!(!clipped(&room));
+        turn(&mut room, 4.);
+        room.stall(2);
+        switch(&mut room);
+        turn(&mut room, 0.);
+        room.step(1);
+        assert!(clipped(&room), "{at_once}");
+        // What was not heard does not show once it is switched on.
+        let mut room = keys(0.)?;
+        room.play()?;
+        room.step(80);
+        assert_eq!(room.level(2), [[0.; 2]; 2]);
+        room.stall(2);
+        switch(&mut room);
+        room.step(1);
+        assert_eq!(room.level(2), [[0.; 2]; 2], "{at_once}");
+        room.step(2);
+        assert!(room.level(2)[0][0] > 0.2);
+    }
+    // An edit comes between, which leaves the strip as it is, or takes it to
+    // another place.
+    for ahead in [false, true] {
+        let mut room = keys(0.)?;
+        turn(&mut room, 4.);
+        room.stall(2);
+        turn(&mut room, 0.);
+        change(&mut room.studio, |doc| {
+            let at = if ahead { 0 } else { doc.tracks.len() };
+            doc.tracks.insert(at, Track::auxiliary("Other".into()));
+            let sends = &mut doc.tracks[2 + usize::from(ahead)].routing.sends;
+            let first = BusSend {
+                bus: "Verb".into(),
+                ..Default::default()
+            };
+            sends.insert(0, first);
+        })?;
+        room.step(1);
+        let own = &room.studio.meters.sends[2 + usize::from(ahead)];
+        let lights = own.iter().map(|s| s.clipped).collect::<Vec<_>>();
+        assert_eq!(lights, [false, true], "{ahead}");
+    }
+    Ok(())
+}
+/// Something that is only tried plays into the master, and takes no output of the
+/// session.
+#[test]
+fn a_bus_with_an_output_of_its_own_is_metered_during_a_preview() -> Result<()> {
+    for out in [true, false] {
+        let mut room = Room::new()?;
+        change(&mut room.studio, |doc| {
+            doc.outputs = vec![brotools_engine::HardwareOutput {
+                name: "Phones".into(),
+                first: 0,
+                stereo: true,
+            }];
+            let mut group = Track::auxiliary("Group".into());
+            group.routing.output = out.then(|| "Phones".into());
+            group.routing.sends = vec![BusSend {
+                bus: "Verb".into(),
+                gain: 0.5,
+                ..Default::default()
+            }];
+            let mut verb = Track::auxiliary("Verb".into());
+            verb.gain = 0.;
+            doc.tracks.extend([group, verb]);
+            doc.tracks[2].routing.output = Some("Group".into());
+        })?;
+        room.press(2, super::super::super::arm::Press::Record);
+        room.step(20);
+        let path = room.studio.path.clone();
+        let wav = path.with_file_name("Backing.wav");
+        let mut tried = Session::stems(&path, &[wav])?;
+        tried.tracks[0].gain = 0.;
+        tried.tracks[0].routing.output = Some("AudioSuite".into());
+        tried.tracks.push(Track::auxiliary("AudioSuite".into()));
+        let mut player = tried.metered(&path, &mut Default::default())?;
+        player.set_loop(Some(0..player.end()))?;
+        let _play = room.studio.start_audition(player)?;
+        let sound = room.step(200);
+        let [_, strip] = room.level(3);
+        let send = room.studio.meters.sends[3][0].level;
+        // Only that output goes on beside the preview.
+        let wanted = if out { [0.3, 0.4] } else { [0.; 2] };
+        for side in 0..2 {
+            let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+            assert!(near(sound[side], wanted[side]), "{out} {:?}", &sound[..2]);
+            assert!(near(strip[side], wanted[side]), "{out} {strip:?}");
+            assert!(near(send[side], wanted[side] / 2.), "{out} {send:?}");
+        }
+    }
+    Ok(())
+}
+/// The mouse let go of something else in the same frame, with other keys.
+#[test]
+fn a_click_by_the_keyboard_goes_by_the_keys_of_the_frame() {
+    use super::super::super::arm;
+    let track = Track::auxiliary("Verb".into());
+    let ctx = egui::Context::default();
+    let mut asked = vec![];
+    let away = pos2(200., 200.);
+    let enter = Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    for (n, events) in [
+        vec![Event::PointerMoved(away)],
+        vec![button(away, true, Modifiers::ALT)],
+        vec![button(away, false, Modifiers::ALT), enter],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(300., 300.))),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let place = |n: f32| Rect::from_min_size(pos2(10. + 30. * n, 10.), vec2(20., 20.));
+                let places = [Rect::NOTHING, Rect::NOTHING, place(0.), place(1.)];
+                let lamp = arm::Lamp::default();
+                if n == 1 {
+                    ctx.memory_mut(|m| m.request_focus(ui.id().with("Mute")));
+                }
+                let away = Rect::from_center_size(away, vec2(20., 20.));
+                ui.interact(away, ui.id().with("away"), egui::Sense::click());
+                asked.extend(tracks::switches(ui, places, &track, (false, false), lamp));
+            });
+        });
+    }
+    let [Ask::Mix(next)] = &asked[..] else {
+        panic!("{} answers, or every track is muted", asked.len())
+    };
+    assert!(next.mute);
 }
