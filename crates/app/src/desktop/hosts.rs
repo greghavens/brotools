@@ -7,7 +7,10 @@ use brotools_hosting::{
     clap::CLAP,
     scan::{self, List, Outcome, Scan, Which},
 };
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize};
+use std::sync::{
+    Mutex, MutexGuard, PoisonError,
+    atomic::{AtomicBool, AtomicU8, AtomicUsize},
+};
 
 /// How long the plug-ins may take to say their states before the session is saved.
 pub(super) const WAIT: Duration = Duration::from_secs(2);
@@ -29,13 +32,75 @@ struct Search {
     /// The program ends.
     stop: Arc<AtomicBool>,
 }
+/// Saves that wait for the plug-ins. Each is done once, in the order in which it was
+/// asked for.
 struct Asking {
     worker: thread::JoinHandle<Vec<String>>,
-    then: Action,
+    /// The session as it was then, with what the plug-ins had said so far.
+    doc: Session,
+    then: Vec<Action>,
+    /// How often they were asked, as the session can change meanwhile.
+    tries: u32,
+}
+/// How often a save asks again, if somebody goes on editing. Then what is known counts.
+const TRIES: u32 = 3;
+/// How long the user may take to do something again that has failed.
+const AGAIN: Duration = Duration::from_secs(120);
+/// How long something is told that is over.
+const TELLS: Duration = Duration::from_secs(20);
+
+/// The plug-ins that did not answer, and when.
+type Silent = (Vec<String>, Instant);
+/// Gets the states of all plug-ins into a copy of the session, on the thread that
+/// writes it. Everything that writes the open session goes through this.
+#[derive(Clone, Default)]
+pub(super) struct Capture {
+    plugs: Option<Plugs>,
+    /// Which did not answer the last time, and when that was told.
+    known: Arc<Mutex<Option<Silent>>>,
+    /// What the window is to tell.
+    notes: Arc<Mutex<Vec<String>>>,
+}
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+impl Capture {
+    fn fetch(&self, doc: &mut Session) -> Vec<String> {
+        let plugs = self.plugs.as_ref().filter(|p| p.may_say_more(doc));
+        plugs.map_or(vec![], |p| p.fetch(doc, WAIT))
+    }
+    /// For a document. One that does not answer is in it with its last known state,
+    /// and the window says so.
+    pub fn note(&self, doc: &mut Session, what: &str) {
+        let silent = self.fetch(doc);
+        if let Some(words) = silent_words(&silent) {
+            lock(&self.notes).push(format!("{what} · {words}"));
+        }
+    }
+    /// For audio, which would sound as it did before. The user has to want that.
+    pub fn insist(&self, doc: &mut Session) -> Result<()> {
+        let silent = self.fetch(doc);
+        let mut known = lock(&self.known);
+        let old = known.take();
+        if silent.is_empty() || old.is_some_and(|(all, t)| all == silent && t.elapsed() < AGAIN) {
+            return Ok(());
+        }
+        let all = silent.join(", ");
+        *known = Some((silent, Instant::now()));
+        Err(format!(
+            "{all} did not answer, so its settings may be older than what was heard. Do this \
+             once more to go on with them"
+        )
+        .into())
+    }
 }
 #[derive(Default)]
 pub(super) struct Hosts {
+    /// Those of the open session.
     plugs: Option<Plugs>,
+    capture: Capture,
+    /// What is over, and is still told for a while.
+    notes: Vec<(String, Instant)>,
     helper: Option<Helper>,
     folders: Vec<PathBuf>,
     store: PathBuf,
@@ -99,7 +164,7 @@ impl Hosts {
     /// The same with a helper that has plug-ins of its own, and without any folder.
     #[cfg(test)]
     pub fn for_tests(&mut self, plugs: Plugs) {
-        self.plugs = Some(plugs);
+        self.install(Some(plugs));
     }
     pub(super) fn set(&mut self, helper: Helper, folders: Vec<PathBuf>, store: PathBuf) {
         let plugs = Plugs::new(helper.clone(), List::load(&store));
@@ -107,7 +172,8 @@ impl Hosts {
             list: plugs.list(),
             ..Offer::default()
         });
-        (self.plugs, self.helper) = (Some(plugs), Some(helper));
+        self.helper = Some(helper);
+        self.install(Some(plugs));
         (self.folders, self.store) = (folders, store);
     }
     pub(super) fn search(&mut self, which: Which) -> Result<()> {
@@ -140,21 +206,38 @@ impl Hosts {
         self.search = Some(Search { worker, seen, stop });
         Ok(())
     }
-    /// Players that are prepared with this pool find their plug-ins.
-    pub fn equip(&self, pool: &mut MediaPool) {
-        pool.hosts = self.plugs.clone().map(|p| Arc::new(p) as _);
+    /// Players that are prepared with this pool find these plug-ins.
+    pub fn equip(plugs: Option<&Plugs>, pool: &mut MediaPool) {
+        pool.hosts = plugs.cloned().map(|p| Arc::new(p) as _);
+    }
+    /// The plug-ins for the session that is taken up. Another one gets its own, which
+    /// `install` puts in place once nothing can fail any more.
+    pub fn next(&self, another: bool) -> Option<Plugs> {
+        let plugs = self.plugs.as_ref()?;
+        Some(if another {
+            plugs.fresh()
+        } else {
+            plugs.clone()
+        })
+    }
+    pub fn install(&mut self, plugs: Option<Plugs>) {
+        self.capture.plugs.clone_from(&plugs);
+        self.plugs = plugs;
+    }
+    /// What players were made with. Another one means that they are to be made anew.
+    pub fn stamp(&self) -> u64 {
+        self.plugs.as_ref().map_or(0, Plugs::stamp)
+    }
+    pub fn capture(&self) -> Capture {
+        self.capture.clone()
     }
     /// What is wrong with some of them.
     pub fn words(&self) -> impl Iterator<Item = &String> {
-        self.failed.iter().chain(&self.now)
+        let notes = self.notes.iter().map(|n| &n.0);
+        self.failed.iter().chain(&self.now).chain(notes)
     }
     pub fn plugs(&self) -> Option<&Plugs> {
         self.plugs.as_ref()
-    }
-    pub fn settle(&self, doc: &mut Session) {
-        if let Some(plugs) = &self.plugs {
-            plugs.settle(doc);
-        }
     }
     pub fn follow(&self, doc: Option<&Session>) {
         if let (Some(plugs), Some(doc)) = (&self.plugs, doc) {
@@ -165,35 +248,85 @@ impl Hosts {
     pub fn is_asking(&self) -> bool {
         self.asking.is_some()
     }
-    /// Asks the plug-ins that play for their states, before this is done. Returns
-    /// whether it has to wait for that.
+    /// Asks the plug-ins for their states before this is done. Returns whether it has
+    /// to wait for that.
     pub fn ask(&mut self, doc: &Session, then: &Action) -> Result<bool> {
-        if std::mem::take(&mut self.asked) {
+        if self.asked {
             return Ok(false);
         }
-        if self.asking.is_some() {
+        if let Some(asking) = &mut self.asking {
+            // The same once more would only write the same.
+            let same = |a: &Action| match (a, then) {
+                (Action::Save(a), Action::Save(b)) => a == b,
+                (Action::RecoveryCopy, Action::RecoveryCopy) => true,
+                _ => false,
+            };
+            if !asking.then.iter().any(same) {
+                asking.then.push(then.clone());
+            }
             return Ok(true);
         }
-        let Some(plugs) = self.plugs.clone().filter(|p| p.plays(doc)) else {
+        self.send(doc, vec![then.clone()], 1)
+    }
+    fn send(&mut self, doc: &Session, then: Vec<Action>, tries: u32) -> Result<bool> {
+        if !self.plugs.as_ref().is_some_and(|p| p.may_say_more(doc)) {
             return Ok(false);
-        };
-        let mut doc = doc.clone();
+        }
+        let (capture, mut copy) = (self.capture.clone(), doc.clone());
         let worker = thread::Builder::new().name("plug-in states".into());
         self.asking = Some(Asking {
-            worker: worker.spawn(move || plugs.fetch(&mut doc, WAIT))?,
-            then: then.clone(),
+            worker: worker.spawn(move || capture.fetch(&mut copy))?,
+            doc: doc.clone(),
+            then,
+            tries,
         });
         Ok(true)
     }
 }
 /// What the user is told if some did not say their state.
-pub(super) fn silent(all: &[String]) -> Option<String> {
+pub(super) fn silent_words(all: &[String]) -> Option<String> {
     (!all.is_empty()).then(|| {
         format!(
             "{} did not answer, so the last known state was saved",
             all.join(", ")
         )
     })
+}
+/// Notes in the session where the controls stand that this edit moves, on every track
+/// of the group. A plug-in alone knows that as long as nobody has set them.
+pub(super) fn explain(plugs: &Plugs, doc: &mut Session, track: usize, slot: usize, next: &Insert) {
+    let old = doc.tracks[track].inserts.get(slot);
+    let old = old.and_then(|i| i.foreign.as_ref());
+    let (Some(old), Some(next)) = (old, &next.foreign) else {
+        return;
+    };
+    let moved = next
+        .values
+        .all()
+        .iter()
+        .filter(|v| old.values.get(v.0) != Some(v.1));
+    let moved = moved.map(|v| v.0).collect::<Vec<_>>();
+    let own = (old.format.clone(), old.id.clone());
+    let mut all = match u8::try_from(slot) {
+        Ok(n) => doc.followers(track, brotools_engine::Attribute::Plugin(n)),
+        Err(_) => Default::default(),
+    };
+    all.insert(track);
+    for i in all {
+        if doc.tracks[i].holds_insert(slot) {
+            continue;
+        }
+        let insert = doc.tracks[i].inserts.get_mut(slot);
+        let kept = insert.and_then(|i| i.foreign.as_mut());
+        let Some(kept) = kept.filter(|k| (&k.format, &k.id) == (&own.0, &own.1)) else {
+            continue;
+        };
+        for &id in &moved {
+            if let Some(value) = plugs.value(kept, id) {
+                kept.values.found(id, value);
+            }
+        }
+    }
 }
 /// An insert for one that was found.
 fn fresh(found: &scan::Found) -> Insert {
@@ -288,7 +421,8 @@ pub(super) fn sliders(ui: &mut egui::Ui, insert: &mut Insert, plugs: Option<&Plu
             return;
         };
         let mut group = "";
-        for knob in hosting.knobs().iter().filter(|k| !k.kind.hidden) {
+        let knobs = hosting.knobs();
+        for knob in knobs.iter().filter(|k| !k.kind.hidden) {
             if knob.group != group {
                 group = &knob.group;
                 ui.label(RichText::new(group).color(DIM));
@@ -299,7 +433,7 @@ pub(super) fn sliders(ui: &mut egui::Ui, insert: &mut Insert, plugs: Option<&Plu
             if !ui.is_rect_visible(place) {
                 continue;
             }
-            let own = kept.values.get(&knob.id).copied();
+            let own = kept.values.get(knob.id);
             let mut value = own.unwrap_or_else(|| hosting.value(knob));
             let before = value;
             let mut row = ui.new_child(
@@ -347,6 +481,10 @@ impl Studio {
         };
         let Some(doc) = &mut self.doc else { return };
         let told = plugs.poll(doc);
+        for note in std::mem::take(&mut *lock(&self.hosts.capture.notes)) {
+            self.hosts.notes.push((note, Instant::now()));
+        }
+        self.hosts.notes.retain(|n| n.1.elapsed() < TELLS);
         // A step to undo that is open compares the session with how it was.
         if self.mix_before.is_none() && plugs.note(doc) {
             self.recovery.changed_by_itself();
@@ -446,18 +584,31 @@ impl Studio {
             ctx.request_repaint_after(Duration::from_millis(100));
             return;
         }
-        let Some(asking) = self.hosts.asking.take() else {
+        let Some(mut asking) = self.hosts.asking.take() else {
             return;
         };
         let all = asking.worker.join().unwrap_or_default();
         if let (Some(plugs), Some(doc)) = (&self.hosts.plugs, &mut self.doc) {
             plugs.note(doc);
+            plugs.note(&mut asking.doc);
+            // Whatever was edited meanwhile is saved as well, so what the plug-ins have
+            // said has to be from after that.
+            if *doc != asking.doc && asking.tries < TRIES {
+                let doc = doc.clone();
+                let sent = self.hosts.send(&doc, asking.then.clone(), asking.tries + 1);
+                if sent.unwrap_or(false) {
+                    ctx.request_repaint();
+                    return;
+                }
+            }
         }
         self.status.clear();
-        self.hosts.asked = true;
-        self.action(asking.then);
-        self.hosts.asked = false;
-        if let Some(words) = silent(&all) {
+        for then in asking.then {
+            self.hosts.asked = true;
+            self.action(then);
+            self.hosts.asked = false;
+        }
+        if let Some(words) = silent_words(&all) {
             self.status = format!("{} · {words}", self.status);
         }
     }
