@@ -174,6 +174,7 @@ fn preferences_take_effect_with_ok_only() {
     let mut draft = preferences::Draft {
         follows: false,
         monitor: false,
+        send_meters: true,
         zoom: Choices::default(),
     };
     let mut page = preferences::Page::Editing;
