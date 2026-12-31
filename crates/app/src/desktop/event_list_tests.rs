@@ -272,14 +272,11 @@ fn a_wrong_value_stays_to_be_corrected() {
         assert!(rig.studio.event_list.typing.is_none());
     }
     assert_eq!(rig.studio.history.done(), 0);
-    // A click beside a good value enters it, and does nothing else.
+    // A click beside a good value enters it, and then does what it always does.
     rig.double(rig.at(0, Field::Key));
     rig.write("65");
     rig.click(rig.at(1, Field::Key), Modifiers::ALT);
-    assert_eq!(
-        rig.notes().iter().map(|n| n.0).collect::<Vec<_>>(),
-        [65, 62]
-    );
+    assert_eq!(rig.keys(), [65]);
 }
 #[test]
 fn keys_go_from_value_to_value() {
@@ -1047,23 +1044,13 @@ fn keys_for_the_session_keep_their_place_among_others() {
     let mut rig = Rig::new(&[note(60, 0, 100), note(62, 200, 100)]);
     rig.click(rig.at(0, Field::Key), Modifiers::NONE);
     let steps = rig.studio.history.done();
-    // The shell of the window hears Undo after the first Delete, and nothing
-    // was done yet that came after it.
-    let all = vec![
+    // Undo comes between the two, so the first note is back for the step.
+    rig.at_once(vec![
         down(K::Delete),
         ctrl(K::Z),
         down(K::ArrowDown),
         down(K::Delete),
-    ];
-    rig.frame(all, Modifiers::NONE);
-    assert_eq!(rig.keys(), [62]);
-    assert_eq!(rig.studio.event_list.later.len(), 2);
-    let left = rig.ctx.input(|i| window::struck(i, K::Z));
-    assert!(left.is_some_and(|m| m.command));
-    assert!(!rig.ctx.wants_keyboard_input());
-    rig.studio.action(Action::Undo(false));
-    rig.shown();
-    // The note that came back was selected, so the step went on from there.
+    ]);
     assert_eq!(
         (rig.keys(), rig.studio.history.done()),
         (vec![60], steps + 1)
@@ -1392,4 +1379,472 @@ fn a_note_without_a_length_is_given_one_first() {
         rig.click(rig.at(0, Field::Key), Modifiers::ALT);
         assert!(rig.notes().is_empty());
     }
+}
+
+/// A press or a release at a place.
+fn button(pos: Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }
+}
+fn click(pos: Pos2) -> [egui::Event; 2] {
+    [button(pos, true), button(pos, false)]
+}
+fn three() -> Rig {
+    let mut rig = Rig::new(&[note(60, 0, 100), note(62, 200, 100), note(64, 400, 100)]);
+    rig.click(rig.at(0, Field::Key), Modifiers::NONE);
+    rig.time += 1.;
+    rig
+}
+#[test]
+fn keys_and_presses_of_one_frame_keep_their_order() {
+    let [f1, delete] = [K::F1, K::Delete].map(down);
+    // A key of nobody's, then Delete, then a click on another note.
+    let mut rig = three();
+    let [press, up] = click(rig.at(1, Field::Key));
+    rig.at_once(vec![f1.clone(), delete.clone(), press, up]);
+    assert_eq!(rig.keys(), [62, 64]);
+    assert_eq!(rig.chosen(), [200]);
+    // The click first, whatever is struck around it.
+    let mut rig = three();
+    let [press, up] = click(rig.at(1, Field::Key));
+    rig.at_once(vec![f1.clone(), press, up, f1, delete.clone()]);
+    assert_eq!(rig.keys(), [60, 64]);
+    // Several of each. The places are those of the lines on the screen.
+    let mut rig = three();
+    let [a, b] = [0, 2].map(|row| click(rig.at(row, Field::Key)));
+    let mut all = b.to_vec();
+    all.push(delete.clone());
+    all.extend(a);
+    all.push(delete.clone());
+    rig.at_once(all);
+    assert_eq!((rig.keys(), rig.studio.history.done()), (vec![62], 2));
+    // Undo between two clicks changes what is there in a way nobody can follow.
+    let mut rig = three();
+    let [a, b] = [0, 2].map(|row| click(rig.at(row, Field::Key)));
+    let mut all = b.to_vec();
+    all.extend([delete.clone(), ctrl(K::Z)]);
+    all.extend(a);
+    all.push(delete);
+    rig.at_once(all);
+    assert_eq!(rig.keys(), [60, 62, 64]);
+}
+#[test]
+fn a_click_that_enters_a_value_still_selects_its_line() {
+    // Each value moves the events around in another way.
+    for (field, words, left) in [
+        (Field::Attack, "5", vec![60, 64]),
+        (Field::Start, "9|1|0", vec![64, 60]),
+        (Field::Start, "1|1|0", vec![60, 64]),
+    ] {
+        let mut rig = three();
+        rig.double(rig.at(0, field));
+        rig.time += 1.;
+        let to = rig.at(1, Field::Key);
+        let mut all = vec![Rig::text(words)];
+        all.extend(click(to));
+        all.push(down(K::Delete));
+        rig.at_once(all);
+        assert_eq!(rig.keys(), left, "{field:?} {words}");
+        assert!(!rig.studio.event_list.unsure);
+    }
+    // The same with a controller, over a note and its end.
+    let mut rig = mixed();
+    rig.double(rig.at(0, Field::Start));
+    rig.time += 1.;
+    let table = rig.studio.event_table(0).unwrap();
+    let row = table.rows.iter().rposition(|r| r.note.is_some()).unwrap();
+    let mut all = vec![Rig::text("9|1|0")];
+    all.extend(click(rig.at(row, Field::Key)));
+    all.push(down(K::Delete));
+    rig.at_once(all);
+    assert_eq!(rig.keys(), [60]);
+    let midi = rig.doc().tracks[0].midi.as_ref().unwrap();
+    assert_eq!(midi.values(Controller::Number(1), 0).len(), 2);
+}
+#[test]
+fn nothing_is_deleted_after_a_click_that_nobody_can_place() {
+    // The track changed between the picture and the click.
+    let mut rig = three();
+    let to = rig.at(1, Field::Key);
+    let new = vec![(0, (None, Some(note(50, 100, 10))))];
+    rig.studio.edit_midi(|d| midi_edit::write(d, new)).unwrap();
+    let doc = rig.studio.doc.clone().unwrap();
+    let on = rig.studio.score.notes[0][0].on;
+    rig.studio
+        .editors
+        .edit
+        .choose(&doc, BTreeSet::from([(0, on)]));
+    let mut all = click(to).to_vec();
+    all.push(down(K::Delete));
+    rig.at_once(all);
+    rig.plain(K::Delete);
+    rig.key(K::Enter, Modifiers::COMMAND);
+    assert_eq!(rig.keys().len(), 4);
+    assert!(rig.studio.event_list.typing.is_none());
+    // Another choice, here or in the Edit window, and it works again.
+    rig.click(rig.at(1, Field::Key), Modifiers::NONE);
+    rig.plain(K::Delete);
+    assert_eq!(rig.keys(), [60, 62, 64]);
+    // A value that is refused keeps the click and all behind it from anything.
+    let mut rig = three();
+    rig.double(rig.at(0, Field::Key));
+    let mut all = vec![Rig::text("Z")];
+    all.extend(click(rig.at(1, Field::Key)));
+    all.extend([
+        down(K::Delete),
+        Rig::text("9"),
+        down(K::Escape),
+        down(K::Delete),
+    ]);
+    rig.at_once(all);
+    let typing = rig.studio.event_list.typing.as_ref().unwrap();
+    assert!(typing.wrong && typing.typed.text == "Z" && rig.keys().len() == 3);
+}
+#[test]
+fn what_follows_a_press_on_a_button_waits_as_a_whole() {
+    let mut rig = three();
+    let target = pos2(WIDE - 32., 12.);
+    rig.frame(vec![egui::Event::PointerMoved(target)], Modifiers::NONE);
+    let mut all = click(target).to_vec();
+    all.push(down(K::Delete));
+    all.extend(click(rig.at(1, Field::Key)));
+    all.push(down(K::Delete));
+    rig.frame(all, Modifiers::NONE);
+    assert_eq!(
+        (rig.keys().len(), rig.studio.event_list.later.len()),
+        (3, 5)
+    );
+    for _ in 0..6 {
+        rig.shown();
+    }
+    // The first note was selected, and the second was clicked after that.
+    assert_eq!(rig.keys(), [64]);
+    assert!(rig.studio.event_list.later.is_empty());
+}
+#[test]
+fn go_to_leaves_the_keys_of_the_session_alone() {
+    let keys = [down(K::F12), ctrl(K::Space)];
+    for key in keys {
+        for fresh in [true, false] {
+            let mut rig = three();
+            rig.studio.status.clear();
+            let mut all = vec![ctrl(K::G), Rig::text("2|1|0")];
+            if !fresh {
+                rig.at_once(std::mem::take(&mut all));
+            }
+            all.push(key.clone());
+            rig.at_once(all);
+            // The recording was asked for, and says what it needs.
+            assert!(
+                rig.studio.status.contains("record-enable"),
+                "{}",
+                rig.studio.status
+            );
+            let Some(Dialog::Go(go)) = &rig.studio.event_list.dialog else {
+                panic!("it was closed");
+            };
+            assert_eq!(go.typed.text, "2|1|0");
+            // Undo is for the words while they are typed.
+            let steps = rig.studio.history.done();
+            rig.at_once(vec![ctrl(K::Z), down(K::Escape)]);
+            assert_eq!(rig.studio.history.done(), steps);
+            assert!(rig.studio.event_list.dialog.is_none());
+        }
+    }
+}
+#[test]
+fn a_draft_does_not_survive_its_session_at_the_same_place() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let [path, other] = ["One", "Two"].map(|n| dir.path().join(format!("{n}.brotools")));
+    let first = Rig::new(&[note(60, 0, 100)]);
+    first.doc().save_new(&path)?;
+    // Tracks of the same names, with something else on them.
+    Rig::new(&[note(40, 0, 100)]).doc().save_new(&other)?;
+    let ways: [fn(&mut Studio, PathBuf) -> Result<()>; 2] =
+        [|s, path| s.run(Action::Open(path)), |s, _| s.revert()];
+    for again in ways {
+        for typing in [false, true] {
+            let mut studio = Studio::default();
+            studio.run(Action::Open(path.clone()))?;
+            let mut rig = Rig::over(studio);
+            let own = std::fs::read(&path)?;
+            match typing {
+                true => rig.double(rig.at(0, Field::Attack)),
+                false => rig.key(K::N, Modifiers::COMMAND),
+            }
+            rig.write("7");
+            std::fs::write(&path, std::fs::read(&other)?)?;
+            again(&mut rig.studio, path.clone())?;
+            std::fs::write(&path, own)?;
+            let before = rig.doc().clone();
+            assert_eq!(rig.keys(), [40]);
+            // Even if the keys come before anything is drawn.
+            rig.at_once(vec![down(K::Enter)]);
+            assert!(*rig.doc() == before && !rig.studio.event_list.busy());
+        }
+        // A session that was read again is not the one of the old draft, even
+        // if somebody still holds that.
+        let mut studio = Studio::default();
+        studio.run(Action::Open(path.clone()))?;
+        let mut rig = Rig::over(studio);
+        rig.key(K::N, Modifiers::COMMAND);
+        let entry = rig.studio.event_list.entry.take();
+        again(&mut rig.studio, path.clone())?;
+        rig.shown();
+        let before = rig.doc().clone();
+        rig.studio.event_list.entry = entry;
+        rig.studio.finish_entry(0);
+        assert!(*rig.doc() == before && rig.studio.status.contains("the track changed"));
+    }
+    Ok(())
+}
+#[test]
+fn a_step_on_a_scale_wider_than_any_search_stops_at_the_next_words() {
+    let tempo = Event {
+        tick: 0,
+        status: 0xff,
+        meta: Some(0x51),
+        data: vec![0x00, 0xea, 0x60],
+        was: None,
+    };
+    // A thousand beats a minute in very fine ticks: a frame of timecode is
+    // more than ten thousand of them.
+    let mut rig = Rig::remake(16_000, &[note(60, 16_000, 16_000)]);
+    let mut doc = rig.doc().clone();
+    let midi = doc.tracks[0].midi.as_mut().unwrap();
+    Arc::make_mut(&mut midi.events).insert(0, tempo);
+    doc.timecode.rate = brotools_engine::timecode::Rate::ALL
+        .iter()
+        .find(|r| r.1.starts_with("24"))
+        .unwrap()
+        .0;
+    let (path, pool) = (rig.studio.path.clone(), rig.studio.pool.clone());
+    rig.studio.refresh(doc, path, pool).unwrap();
+    rig.studio.units = Units::Timecode;
+    rig.shown();
+    let words = |rig: &Rig, tick| {
+        let bars = Bars::new(rig.doc(), &rig.studio.score);
+        event_rows::show_place(Units::Timecode, tick, &bars)
+    };
+    for (key, by) in [(K::ArrowDown, -1), (K::ArrowUp, 1)] {
+        let from = rig.notes()[0].1;
+        let old = words(&rig, from);
+        rig.double(rig.at(0, Field::Start));
+        rig.key(key, Modifiers::ALT);
+        rig.plain(K::Enter);
+        let to = rig.notes()[0].1;
+        // The very next tick with other words, and no further.
+        assert_ne!(words(&rig, to), old);
+        assert_eq!(words(&rig, to.checked_add_signed(-by).unwrap()), old);
+        rig.studio.action(Action::Undo(false));
+        rig.shown();
+        // The length goes the same way.
+        rig.double(rig.at(0, Field::Long));
+        let text = |rig: &Rig| {
+            let typing = rig.studio.event_list.typing.as_ref().unwrap();
+            typing.typed.text.clone()
+        };
+        let old = text(&rig);
+        rig.key(key, Modifiers::ALT);
+        assert_ne!(text(&rig), old);
+        rig.plain(K::Enter);
+        assert!(rig.notes()[0].2.abs_diff(16_000) < 14_000);
+        rig.studio.action(Action::Undo(false));
+        rig.shown();
+    }
+}
+#[test]
+fn places_beyond_all_bounds_are_refused_before_they_are_shown() {
+    let mut rig = Rig::remake(1, &[]);
+    let mut doc = rig.doc().clone();
+    let signature = Event {
+        tick: 0,
+        status: 0xff,
+        meta: Some(0x58),
+        data: vec![1, 2, 24, 8],
+        was: None,
+    };
+    let midi = doc.tracks[0].midi.as_mut().unwrap();
+    Arc::make_mut(&mut midi.events).insert(0, signature);
+    let (path, pool) = (rig.studio.path.clone(), rig.studio.pool.clone());
+    rig.studio.refresh(doc, path, pool).unwrap();
+    let most = u64::MAX;
+    let before = rig.doc().clone();
+    for ends in [false, true] {
+        for units in Units::ALL {
+            (rig.studio.units, rig.studio.event_list.ends) = (units.0, ends);
+            for words in [
+                format!("1|{most}|000"),
+                format!("{}|1|0", i64::MAX),
+                format!("1|1|{most}"),
+                format!("{most}"),
+                format!("{}:00", u32::MAX),
+                "281474976710657".into(),
+            ] {
+                for field in [0, 4] {
+                    rig.key(K::N, Modifiers::COMMAND);
+                    for _ in 0..field {
+                        rig.plain(K::Tab);
+                    }
+                    rig.frame(vec![egui::Event::Paste(words.clone())], Modifiers::NONE);
+                    rig.shown();
+                    rig.key(K::ArrowUp, Modifiers::NONE);
+                    rig.plain(K::Enter);
+                    assert!(rig.studio.event_list.entry.is_some(), "{words} {field}");
+                    rig.plain(K::Escape);
+                }
+                rig.key(K::G, Modifiers::COMMAND);
+                rig.frame(vec![egui::Event::Paste(words.clone())], Modifiers::NONE);
+                rig.plain(K::Enter);
+                // As a number of samples the last one is far, but a place.
+                let there = words.starts_with("2814") && units.0 == Units::Samples;
+                assert_eq!(rig.studio.event_list.dialog.is_none(), there, "{words}");
+                rig.plain(K::Escape);
+            }
+        }
+    }
+    assert!(*rig.doc() == before);
+}
+#[test]
+fn undo_keeps_the_list_where_the_selection_is() {
+    // A note of the first track, and a controller of the second.
+    let mut rig = mixed();
+    let mut doc = rig.doc().clone();
+    let midi = doc.tracks[0].midi.clone();
+    doc.tracks[1].midi = midi;
+    let (path, pool) = (rig.studio.path.clone(), rig.studio.pool.clone());
+    rig.studio.refresh(doc, path, pool).unwrap();
+    rig.studio.history = History::default();
+    rig.shown();
+    let row = {
+        let table = rig.studio.event_table(0).unwrap();
+        table.rows.iter().position(|r| r.note.is_some()).unwrap()
+    };
+    rig.click(rig.at(row, Field::Key), Modifiers::NONE);
+    rig.studio.open_event_list(Some(1));
+    rig.shown();
+    rig.click(rig.at(0, Field::Start), Modifiers::COMMAND);
+    assert_eq!(rig.studio.event_list.others.len(), 1);
+    assert_eq!(rig.studio.editors.edit.chosen.len(), 1);
+    rig.plain(K::Delete);
+    rig.studio.action(Action::Undo(false));
+    for _ in 0..3 {
+        rig.shown();
+        assert_eq!(rig.studio.event_track(), Some(1));
+        assert_eq!(rig.studio.event_list.others.len(), 1);
+    }
+    // The next choice in the Edit window is followed as ever.
+    let doc = rig.studio.doc.clone().unwrap();
+    let on = rig.studio.score.notes[0][0].on;
+    rig.studio
+        .editors
+        .edit
+        .choose(&doc, BTreeSet::from([(0, on)]));
+    rig.shown();
+    assert_eq!(rig.studio.event_track(), Some(0));
+}
+#[test]
+fn a_selection_comes_back_with_its_deleted_track() {
+    let mut rig = mixed();
+    rig.studio.history = History::default();
+    // An edit of a controller, and then the whole track.
+    rig.typed(0, Field::Value, "42");
+    let own = rig.marked();
+    let others = rig.studio.event_list.others.clone();
+    assert_eq!((own.len(), others.len()), (1, 1));
+    let before = rig.studio.doc.clone().unwrap();
+    let mut doc = before.clone();
+    doc.delete_tracks(&BTreeSet::from([0]), false).unwrap();
+    let (path, pool) = (rig.studio.path.clone(), rig.studio.pool.clone());
+    rig.studio.refresh(doc, path, pool).unwrap();
+    rig.studio.history.record(before);
+    rig.shown();
+    assert!(rig.shows("0 Events") && rig.studio.event_list.others.is_empty());
+    rig.studio.action(Action::Undo(false));
+    rig.shown();
+    assert_eq!(rig.studio.event_track(), Some(0));
+    assert_eq!(
+        (rig.marked(), &rig.studio.event_list.others),
+        (own, &others)
+    );
+    // The step before that, of the track that is there again.
+    rig.studio.action(Action::Undo(false));
+    rig.shown();
+    assert_eq!(rig.studio.event_list.others, others);
+}
+#[test]
+fn an_exact_place_is_lost_with_the_cursor_and_the_tempo() {
+    let start = || Rig::new(&[note(60, 4_000, 100)]);
+    // Beyond the end of the session, where the cursor cannot go.
+    let mut rig = start();
+    let far = 900_000;
+    rig.studio.insert_at(far);
+    let end = rig.studio.cursor;
+    assert_eq!(rig.studio.end, end);
+    let exact = |rig: &Rig| {
+        let bars = Bars::new(rig.doc(), &rig.studio.score);
+        rig.studio.event_insertion(&bars)
+    };
+    rig.shown();
+    assert_eq!(exact(&rig), Some(far));
+    // Away and back, and straight to the same place.
+    let bars_end = |rig: &Rig| Bars::new(rig.doc(), &rig.studio.score).tick(end);
+    rig.studio.action(Action::Seek(0));
+    rig.studio.action(Action::Seek(end));
+    assert_eq!(exact(&rig), Some(bars_end(&rig)));
+    rig.studio.insert_at(far);
+    rig.studio.action(Action::Seek(end));
+    assert_eq!(exact(&rig), Some(bars_end(&rig)));
+    // By something that sets it without a word.
+    rig.studio.insert_at(far);
+    rig.studio.cursor = 0;
+    rig.shown();
+    rig.studio.cursor = end;
+    assert_eq!(exact(&rig), Some(bars_end(&rig)));
+    // Another first bar, or another tempo.
+    let song = |start, tempo: &[u8]| {
+        Some(Box::new(brotools_engine::Song {
+            ppq: start_ppq(),
+            start,
+            events: vec![Event {
+                tick: 0,
+                status: 0xff,
+                meta: Some(0x51),
+                data: tempo.to_vec(),
+                was: None,
+            }],
+            spread: vec![],
+        }))
+    };
+    let usual = [0x07, 0xa1, 0x20];
+    for new in [song(7_000, &usual), song(0, &[0x06, 0xa1, 0x20])] {
+        let mut rig = start();
+        rig.studio.insert_at(0);
+        rig.studio.insert_at(4_000);
+        let at = rig.studio.cursor;
+        let mut doc = rig.doc().clone();
+        doc.song = new;
+        let (path, pool) = (rig.studio.path.clone(), rig.studio.pool.clone());
+        rig.studio.refresh(doc, path, pool).unwrap();
+        rig.studio.cursor = at;
+        assert!(rig.studio.editors.mark.is_none());
+    }
+    // Tick zero with the first bar moved behind the cursor.
+    let mut rig = start();
+    rig.studio.insert_at(0);
+    let mut doc = rig.doc().clone();
+    doc.song = song(7_000, &usual);
+    let (path, pool) = (rig.studio.path.clone(), rig.studio.pool.clone());
+    rig.studio.refresh(doc, path, pool).unwrap();
+    let before = rig.doc().clone();
+    rig.key(K::N, Modifiers::COMMAND);
+    rig.plain(K::Enter);
+    assert!(*rig.doc() == before && rig.studio.event_list.entry.is_some());
+}
+fn start_ppq() -> u16 {
+    Rig::new(&[]).ppq() as u16
 }
