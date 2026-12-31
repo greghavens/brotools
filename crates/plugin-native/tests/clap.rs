@@ -1,9 +1,11 @@
 //! Real plug-ins in a real helper process. Both are built from this repository.
+use brotools_engine::plugins::{Foreign, State};
 use brotools_hosting::{
     Helper, Hosting, Result,
-    wire::{Answer, Ask, BLOCK, Block, Kind, Knob, VERSION, greeted},
+    clap::{Found, Told, name},
+    scan::{List, Outcome, Scan, Which},
+    wire::{Answer, Ask, BLOCK, Block, Kind, Knob, Saved, VERSION, greeted},
 };
-use brotools_plugin_native::{Found, name};
 use std::{
     io::Read,
     path::{Path, PathBuf},
@@ -63,6 +65,14 @@ impl Talk {
         name: &str,
         values: &[(u32, f64)],
     ) -> (Self, std::result::Result<(u32, Vec<Knob>), String>) {
+        Self::open_with(what, name, values, None)
+    }
+    fn open_with(
+        what: &str,
+        name: &str,
+        values: &[(u32, f64)],
+        state: Option<&[u8]>,
+    ) -> (Self, std::result::Result<(u32, Vec<Knob>), String>) {
         let mut child = Command::new(HELPER)
             .env(ASKED, what)
             .stdin(Stdio::piped())
@@ -79,6 +89,7 @@ impl Talk {
             version: VERSION,
             rate: 48_000,
             id: name.into(),
+            state: state.map(Into::into),
             values: values.into(),
         };
         open.write(talk.to.as_mut().unwrap()).unwrap();
@@ -134,7 +145,7 @@ fn audio(answer: Answer) -> [[f32; 2]; BLOCK] {
 fn a_file_tells_what_it_has() -> Result<()> {
     let out = Command::new(HELPER).arg("--list").arg(plugin()).output()?;
     assert!(out.status.success());
-    let all = serde_json::from_slice::<Vec<Found>>(&out.stdout)?;
+    let all = serde_json::from_slice::<Told>(&out.stdout)?;
     let gain = Found {
         id: ID.into(),
         name: "Test Gain".into(),
@@ -142,13 +153,15 @@ fn a_file_tells_what_it_has() -> Result<()> {
         version: "1.2".into(),
         instrument: false,
     };
-    assert_eq!(all, [gain]);
+    assert_eq!(all, Told::Found(vec![gain]));
     let dir = tempfile::tempdir()?;
     let other = dir.path().join("other.clap");
     std::fs::write(&other, "no plug-in")?;
     for wrong in [&other, &dir.path().join("none.clap"), &dir.path().into()] {
         let out = Command::new(HELPER).arg("--list").arg(wrong).output()?;
-        assert!(!out.status.success() && out.stdout.is_empty());
+        assert_eq!(out.status.code(), Some(1));
+        let told = serde_json::from_slice::<Told>(&out.stdout)?;
+        assert!(matches!(told, Told::Refused(why) if !why.is_empty()));
         assert!(!out.stderr.is_empty());
     }
     Ok(())
@@ -292,5 +305,130 @@ fn bro_tools_opens_it_as_any_other() -> Result<()> {
     assert_eq!(hosting.values(), [(7, 1.), (9, 20.)]);
     let e = Hosting::open(Helper::new(HELPER), "clap\nx\n/none.clap", 48_000);
     assert!(e.err().unwrap().to_string().contains("none.clap"));
+    Ok(())
+}
+/// A state of the plug-in for tests: how loud, of 65,536, and what it has learnt.
+fn state(level: u32, learnt: u32) -> Vec<u8> {
+    [&b"gain"[..], &level.to_le_bytes(), &learnt.to_le_bytes()].concat()
+}
+impl Talk {
+    /// Asks for its state, and passes over the audio meanwhile.
+    fn save(&mut self, number: u64) -> Result<Saved> {
+        Ask::Save(number).write(self.to.as_mut().unwrap())?;
+        loop {
+            match Answer::read(&mut self.from)? {
+                Answer::Saved(n, saved) if n == number => return Ok(saved),
+                Answer::Saved(0, _) | Answer::Audio(_) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+}
+#[test]
+fn a_state_goes_to_another_helper_as_it_was() -> Result<()> {
+    let own = name(ID, plugin())?;
+    let (mut talk, _) = Talk::gain("");
+    assert_eq!(talk.save(1)?, Saved::State(state(32_768, 0).into()));
+    Ask::Set(7, 0.25).write(talk.to.as_mut().unwrap())?;
+    talk.run(0)?;
+    let saved = Saved::State(state(16_384, 0).into());
+    assert_eq!(talk.save(2)?, saved);
+    talk.end();
+    // What is set counts more than the state, whatever the state says of it.
+    let kept = state(8_192, 77);
+    for (values, level) in [(&[][..], 8_192), (&[(7, 1.)], 65_536)] {
+        let (mut talk, ready) = Talk::open_with("", &own, values, Some(&kept));
+        ready?;
+        let part = level as f32 / 65_536.;
+        let got = audio(talk.run(0)?);
+        assert_eq!(got[9], sample(0, 9).map(|x| x * part));
+        assert_eq!(talk.save(1)?, Saved::State(state(level, 77).into()));
+        // While it plays it takes another one too.
+        Ask::Load(state(4_096, 5).into()).write(talk.to.as_mut().unwrap())?;
+        let got = audio(talk.run(1)?);
+        assert_eq!(got[9], sample(1, 9).map(|x| x / 16.));
+        assert_eq!(talk.save(2)?, Saved::State(state(4_096, 5).into()));
+        talk.end();
+    }
+    // It refuses what is not its own, instead of starting without it.
+    for wrong in [&b""[..], b"pain1234", &[7; 100_000]] {
+        let (talk, ready) = Talk::open_with("", &own, &[], Some(wrong));
+        assert!(ready.unwrap_err().contains("load plugin state"));
+        talk.end();
+    }
+    let (talk, ready) = Talk::open_with("forgets", &own, &[], Some(&kept));
+    assert!(ready.unwrap_err().contains("takes back no state"));
+    talk.end();
+    Ok(())
+}
+#[test]
+fn a_state_that_cannot_be_said_is_told() -> Result<()> {
+    let (mut talk, _) = Talk::gain("forgets");
+    assert_eq!(talk.save(1)?, Saved::Nothing);
+    talk.end();
+    // The second never stops, and says that all is well when nobody takes more.
+    for (what, wanted) in [("full", "save plugin state"), ("huge", "too large")] {
+        let (mut talk, _) = Talk::gain(what);
+        match talk.save(1)? {
+            Saved::Failed(why) => assert!(why.contains(wanted), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        audio(talk.run(0)?);
+        talk.end();
+    }
+    Ok(())
+}
+#[test]
+fn what_it_learns_is_said_by_itself() -> Result<()> {
+    let (mut talk, _) = Talk::gain("learn");
+    talk.run(0)?;
+    // It is called on the main thread, changes there, and says so.
+    let told = Answer::Saved(0, Saved::State(state(32_768, 3).into()));
+    assert_eq!(Answer::read(&mut talk.from)?, told);
+    talk.end();
+    Ok(())
+}
+#[test]
+fn a_scan_outlives_what_it_finds() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let folder = dir.path().join("plug-ins");
+    std::fs::create_dir(&folder)?;
+    for file in ["a.clap", "crash.clap", "hang.clap", "z.clap"] {
+        std::fs::copy(plugin(), folder.join(file))?;
+    }
+    let store = dir.path().join("list.json");
+    let helper = Helper::new(HELPER);
+    let scan = Scan {
+        helper: &helper,
+        folders: std::slice::from_ref(&folder),
+        store: &store,
+        limit: Duration::from_secs(5),
+    };
+    let list = scan.run(Which::New, |_, _, _| true)?;
+    let outcomes = list.entries.iter().map(|e| &e.outcome).collect::<Vec<_>>();
+    let [
+        Outcome::Found(a),
+        Outcome::Crashed,
+        Outcome::Hung,
+        Outcome::Found(z),
+    ] = outcomes[..]
+    else {
+        panic!("{outcomes:?}");
+    };
+    assert!(a == z && a[0].id == ID);
+    assert_eq!(List::load(&store), list);
+    // What a session keeps leads to it.
+    let mut kept = Foreign {
+        format: "clap".into(),
+        id: ID.into(),
+        state: Some(State(state(16_384, 9).into())),
+        ..Foreign::default()
+    };
+    let place = list.place(&kept).unwrap();
+    assert_eq!(place, name(ID, &folder.join("a.clap"))?);
+    let hosting = Hosting::open_kept(helper.clone(), &place, 48_000, &kept)?;
+    let before = kept.clone();
+    hosting.keep_in(&mut kept);
+    assert_eq!(kept, before);
     Ok(())
 }
