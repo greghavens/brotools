@@ -5477,12 +5477,9 @@ fn clips_wait_in_the_list_while_a_take_runs() -> Result<()> {
     let row = before.clip_list().into_keys().next().unwrap();
     let clip = before.tracks[0].clips[0].clone();
     let studio = &mut desk.studio;
-    for onto in [Some(vec![0]), None] {
-        assert!(
-            studio
-                .put_listed(std::slice::from_ref(&clip), onto, 0)
-                .is_err()
-        );
+    let held = studio.grip(vec![clip])?;
+    for onto in [Some(0), None] {
+        assert!(studio.put_listed(&held, onto, 0).is_err());
     }
     assert!(studio.rename_listed(vec![(row, "New".into())]).is_err());
     assert!(studio.clear_listed(true).is_err());
@@ -5508,7 +5505,8 @@ fn playback_goes_on_when_a_clip_is_placed() -> Result<()> {
     let clip = desk.studio.doc.as_ref().unwrap().tracks[0].clips[0].clone();
     desk.studio.mode = tools::Mode::Slip;
     let at = u64::from(RATE) / 2;
-    desk.studio.put_listed(&[clip], Some(vec![0]), at)?;
+    let held = desk.studio.grip(vec![clip])?;
+    desk.studio.put_listed(&held, Some(0), at)?;
     assert!(desk.studio.playback.is_some(), "{}", desk.studio.status);
     assert!(desk.clips(0).iter().any(|c| c.start == at));
     desk.step(20);
