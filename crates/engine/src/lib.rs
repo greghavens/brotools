@@ -128,7 +128,7 @@ use std::{
 mod writing;
 pub use wav::{
     Broadcast, Container, HEAD, WavBatch, WavInspection, WavTake, broadcast, day, holds_aiff,
-    inspect as inspect_wav, open as open_audio, stamp, time_reference,
+    inspect as inspect_wav, open as open_audio, outline, stamp, time_reference,
 };
 pub use writing::{
     Automated, AutomationMode, MuteRide, Mutes, PanRide, PanSide, Path as PanPath, Ride, Still,
