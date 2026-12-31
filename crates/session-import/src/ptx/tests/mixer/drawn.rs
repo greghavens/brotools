@@ -121,6 +121,54 @@ fn moves_drawn_on_resting_controls_are_saved() {
     assert_eq!(keys(&raw), keys(&desk.raw));
 }
 
+/// As the commands in an automation lane do it.
+#[test]
+fn stretches_that_were_cut_pasted_and_deleted_are_saved() {
+    use brotools_engine::{Control, PanSide, Playlist};
+    let volumes: &[(u64, i32)] = &[(0, 0), (20_000, -200), (40_000, -20), (70_000, -100)];
+    let mut desk = Desk::new(&sources(
+        vec![Feed {
+            volumes,
+            pans: &[0],
+            drift: &[(0, -100), (40_000, 50), (60_000, 7)],
+            ..PLAIN_FEED
+        }],
+        vec![PLAIN_FEED],
+    ));
+    desk.track("Mono").mute_points = [off(0, false), off(5_000, true), off(9_000, false)].into();
+    let place = |doc: &Session, name: &str| doc.tracks.iter().position(|t| t.name == name);
+    let mono = place(&desk.now, "Mono").unwrap();
+    let wide = place(&desk.now, "Wide").unwrap();
+    let one = [mono].into();
+    let (volume, left) = (Control::Volume.into(), Control::Left.into());
+    let doc = &mut desk.now;
+    let range = 10_000..30_000;
+    let level = doc.copy_curve(mono, volume, &range).unwrap().unwrap();
+    let mute = doc.copy_curve(mono, Playlist::Mute, &(3_000..7_000));
+    let mute = mute.unwrap().unwrap();
+    doc.clear_curve(&one, volume, &range, true).unwrap();
+    doc.clear_curve(&one, left, &(30_000..50_000), false)
+        .unwrap();
+    let rows = [(mono, volume, &level), (wide, volume, &level)];
+    doc.paste_curves(&rows, &(80_000..120_000)).unwrap();
+    doc.paste_curves(&[(mono, Playlist::Mute, &mute)], &(20_000..24_000))
+        .unwrap();
+    let (_, again) = desk.kept();
+    for name in ["Mono", "Wide"] {
+        let (a, b) = (find(&desk.now, name), find(&again, name));
+        let edges = [9_999, 10_000, 29_999, 30_000, 79_999, 80_000, 99_999];
+        let edges = edges.into_iter().chain([100_000, 119_999, 120_000]);
+        for at in (0..130_000).step_by(37).chain(edges) {
+            let (x, y) = (heard(a, at), heard(b, at));
+            assert!((x - y).abs() <= 0.012 * x.max(y) + 1.5e-4, "{at}: {x} {y}");
+            assert_eq!(a.mute_at(at), b.mute_at(at), "{name} {at}");
+            let side = |t: &Track| t.place_at(at).and_then(|p| PanSide::Left.of(p));
+            let (x, y) = (side(a).unwrap_or(0.), side(b).unwrap_or(0.));
+            assert!((x - y).abs() <= 0.011, "{name} {at}: {x} {y}");
+        }
+    }
+}
+
 #[test]
 fn only_the_part_that_changed_is_drawn_again() {
     let volumes: &[(u64, i32)] = &[
