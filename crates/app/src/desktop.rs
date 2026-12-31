@@ -3182,7 +3182,8 @@ impl Studio {
                 );
                 let track = &doc.tracks[i];
                 // The curve that the track shows has the mouse.
-                let mut noted = self.auto_lanes.view(i).is_some();
+                let covered = self.auto_lanes.view(i).is_some();
+                let mut noted = covered;
                 if track.midi.is_some() {
                     let quiet = silent || self.solo.hides(i, track);
                     let strip = midi_track::Strip {
@@ -3191,6 +3192,7 @@ impl Studio {
                         bars: &bars,
                         track: i,
                         lane,
+                        covered,
                         color: if quiet { C::from_gray(119) } else { color },
                         tool: self.tool,
                         shape: self.editors.shape,
@@ -3233,6 +3235,7 @@ impl Studio {
                 };
                 if let Some(detective) = &mut self.editing.detective
                     && self.drag.is_none()
+                    && !covered
                 {
                     let tool = self.tool;
                     let hand = detective::Hand {
