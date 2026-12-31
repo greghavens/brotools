@@ -15,7 +15,7 @@ const RATE: u32 = 48_000;
 const PART: usize = 256;
 
 fn helper() -> Helper {
-    Helper::new(env!("CARGO_BIN_EXE_brotools-plugin-helper"))
+    Helper::new(env!("CARGO_BIN_EXE_brotools-test-helper"))
 }
 /// One at a time plays, or they make the helpers of each other late.
 static ALONE: Mutex<()> = Mutex::new(());
