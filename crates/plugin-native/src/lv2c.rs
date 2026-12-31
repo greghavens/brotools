@@ -300,12 +300,19 @@ pub fn check((key, kind, flags, bytes): &Property) -> Result<()> {
                 && s.chars()
                     .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
         };
-        // What RFC 3986 allows, but for the brackets of numeric hosts.
+        // What RFC 3986 allows. Brackets stand only around a numeric host.
         let fits = |c: char| c.is_ascii_alphanumeric() || "-._~:/?#@!$&'()*+,;=%".contains(c);
         let hex = |s: &str| {
             let two = s.as_bytes().get(..2);
             two.is_some_and(|t| t.iter().all(u8::is_ascii_hexdigit))
         };
+        let host = s.split_once("://[").and_then(|(a, rest)| {
+            let (host, rest) = rest.split_once(']')?;
+            host.parse::<std::net::Ipv6Addr>().ok()?;
+            let ends = rest.is_empty() || rest.starts_with([':', '/', '?', '#']);
+            (ends && scheme(a)).then(|| format!("{a}://{rest}"))
+        });
+        let s = host.as_deref().unwrap_or(s);
         let parts = s.split_once(':');
         parts.is_some_and(|(a, b)| scheme(a) && !b.is_empty())
             && s.chars().all(fits)
