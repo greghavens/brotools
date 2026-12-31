@@ -3716,17 +3716,19 @@ impl Studio {
                 }
                 // Names and gain stand above the fades. From the top layer down, each clip
                 // shows them where nothing covers it yet.
-                let mut covered = Vec::new();
+                let (mut covered, mut free) = (Vec::new(), Vec::new());
                 for &j in order.iter().rev() {
                     let whole = place(&shown[j]).intersect(lane);
                     if !whole.is_positive() {
                         continue;
                     }
-                    for free in clip_view::cover(&mut covered, whole.x_range()) {
-                        let free = Rect::from_x_y_ranges(free, whole.y_range());
-                        let p = p.with_clip_rect(free.intersect(whole.shrink(1.)));
-                        look.labels(&p, &shown[j], whole, self.peaks[i][j].len());
-                    }
+                    free.clear();
+                    clip_view::cover(&mut covered, whole.x_range(), |part| {
+                        if whole.width() > 14. {
+                            free.push(part);
+                        }
+                    });
+                    look.labels(&p, &shown[j], whole, self.peaks[i][j].len(), &free);
                 }
                 clip_view::groups(&p, shown, self.clip_show.name, lane, x);
                 if self.auto_lanes.view(i).is_some() {
