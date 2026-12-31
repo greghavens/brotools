@@ -174,7 +174,7 @@ impl Core {
             }
         }
         // The controller has to know where the component stands.
-        if let (Some(state), Some(other)) = (own.component.save(STATE)?, &own.controller) {
+        if let (Some(state), Some(other)) = (own.component.save(STATE)?.0, &own.controller) {
             other.hear(&Stream::of(&state, STATE));
         }
         Ok(own)
@@ -201,9 +201,14 @@ impl Core {
     }
     fn save(&self) -> Saved {
         let both = || -> Result<_> {
-            let own = self.component.save(STATE)?;
+            let (own, failed) = self.component.save(STATE)?;
             let other = self.controller.as_ref();
-            Ok((own, other.map_or(Ok(None), |c| c.save(STATE))?))
+            let more = other.map_or(Ok(None), |c| c.save(STATE))?;
+            // Half of a state would take the place of a whole one.
+            if failed && more.as_ref().is_some_and(|m| !m.is_empty()) {
+                return Err("it does not say its state".into());
+            }
+            Ok((own, more))
         };
         let (own, more) = match both() {
             Ok((None, None)) => return Saved::Nothing,
@@ -288,9 +293,9 @@ impl Core {
         }
         for (way, side) in ways.into_iter().zip(&sides) {
             for n in 0..side.channels.len() {
-                // Another one that stays open gets silence, and nobody hears it.
-                if !self.component.open_bus(way, n as i32, n == side.main) && n == side.main {
-                    return Err("it does not open its main bus".into());
+                // Nobody can ask how a bus stands, so all has to be as it was wanted.
+                if !self.component.open_bus(way, n as i32, n == side.main) {
+                    return Err("it does not open and close its buses".into());
                 }
             }
         }
@@ -447,7 +452,8 @@ impl Audio {
         }
         // It was made a moment ago, so a new start is all that it can want.
         let again = core.handler.again.fetch_and(!RELOAD, Relaxed);
-        if again & (RELOAD | BUS | LATE) != 0 || core.processor.latency() != self.latency {
+        let latency = there(&self.main, move || core.processor.latency())?;
+        if again & (RELOAD | BUS | LATE) != 0 || latency != self.latency {
             self.restart()?;
         }
         Ok(())
