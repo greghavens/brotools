@@ -1,6 +1,6 @@
 //! What Bro Tools has to know of CLAP plug-ins without loading one: how they are
 //! named, what they tell, and which files can be some for this system.
-use super::Result;
+use super::{Result, plist};
 use serde::{Deserialize, Serialize};
 use std::{
     io::{Read, Seek, SeekFrom},
@@ -149,14 +149,10 @@ pub(crate) fn fits(
 }
 /// The program of a bundle, which its Info.plist names, or else its own name.
 pub(crate) fn program(bundle: &Path) -> Result<PathBuf> {
-    let about = std::fs::read(bundle.join("Contents/Info.plist")).unwrap_or_default();
-    let about = String::from_utf8_lossy(&about);
-    let named = about.split_once("<key>CFBundleExecutable</key>");
-    let named = named.and_then(|(_, rest)| rest.trim_start().strip_prefix("<string>"));
-    let named = named.and_then(|rest| Some(rest.split_once("</string>")?.0.trim()));
-    let own = bundle.file_stem().map(|s| s.to_string_lossy());
-    let name = named.map(str::to_owned).or(own.map(Into::into));
-    let name = name.filter(|n| !n.is_empty() && !n.contains(['/', '&']));
+    let named = plist::program(&bundle.join("Contents/Info.plist"))?;
+    let own = || Some(bundle.file_stem()?.to_string_lossy().into_owned());
+    let name = named.map(|n| n.trim().to_owned()).or_else(own);
+    let name = name.filter(|n| !matches!(&**n, "" | "." | "..") && !n.contains(['/', '\0']));
     let program = bundle
         .join("Contents/MacOS")
         .join(name.ok_or("the bundle names no program")?);
