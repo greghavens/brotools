@@ -64,6 +64,7 @@ pub(super) struct Floats {
     pub parts: Parts,
     pub counter: bool,
     pub undo: bool,
+    pub automation: bool,
     /// Show when each operation was made.
     times: bool,
     steps: Vec<brotools_engine::Step>,
@@ -94,7 +95,7 @@ impl Studio {
     pub(super) fn floats(&mut self, ctx: &egui::Context, free: bool) -> bool {
         self.fit_grid();
         let mut act = None;
-        let mut keys = [const { None }; 10];
+        let mut keys = [const { None }; 11];
         // It also stops a take on armed tracks.
         let open = free && !self.asked();
         if self.floats.transport {
@@ -136,6 +137,7 @@ impl Studio {
         let beats;
         (keys[8], beats) = self.detective_window(ctx, free);
         keys[9] = self.send_windows(ctx, mixes);
+        keys[10] = self.automation_window(ctx, mixes);
         if !self.floats.undo {
             self.floats.seen = None;
             self.floats.steps.clear();
