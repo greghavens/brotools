@@ -231,15 +231,17 @@ impl Guards {
         }
     }
 }
-/// Takes these keys out of this pass, with the text that follows them, and brings
-/// them again in the next one. To be asked while `is_unsure`.
+/// Takes these keys and those of the keypad out of this pass, with the text that
+/// follows them, and brings them again in the next one. All of them at once, as
+/// they keep their order. To be asked while `is_unsure`.
 pub(super) fn wait(ctx: &egui::Context, own: impl Fn(&egui::Event) -> bool) {
     let mut guards = Guards::new(ctx);
     let mut events = vec![];
     ctx.input_mut(|i| {
         let mut after = false;
         i.events.retain(|e| {
-            let key = own(e);
+            // Enter presses a button, or ends what is typed.
+            let key = own(e) || pad(e).is_some_and(|p| p.0 != Pad::Enter);
             let taken = key || after && matches!(e, egui::Event::Text(_));
             after = key;
             if taken {
@@ -262,8 +264,7 @@ fn take(ctx: &egui::Context, enter: bool) {
     }
     let [before, now] = focus(ctx);
     if is_unsure(ctx) {
-        // Enter presses a button, or ends what is typed.
-        wait(ctx, |e| pad(e).is_some_and(|p| p.0 != Pad::Enter));
+        wait(ctx, |_| false);
         return;
     }
     // A button that has the focus is pressed with it.
