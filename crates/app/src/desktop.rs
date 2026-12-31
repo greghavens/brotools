@@ -1489,10 +1489,12 @@ impl Studio {
             }
             Action::Save(copy) => self.save(copy, captured)?,
             Action::RecoveryCopy => {
-                let Some(mut doc) = captured.map(|c| c.doc).or_else(|| self.doc.clone()) else {
-                    return Ok(());
-                };
-                self.hosts.note(&mut doc);
+                let captured = captured.map(|c| c.doc).or_else(|| {
+                    let mut doc = self.doc.clone()?;
+                    self.hosts.note(&mut doc);
+                    Some(doc)
+                });
+                let Some(doc) = captured else { return Ok(()) };
                 if let Some(mut path) = FileDialog::new()
                     .set_title("Save edits without verifying or copying audio")
                     .add_filter("Bro Tools session", &["brotools"])
