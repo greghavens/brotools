@@ -136,14 +136,23 @@ impl Usual {
             ..Default::default()
         }
     }
-    /// Gives a fade its usual shape where the clip had none before.
+    /// Gives a new fade its usual shape. One that was not heard in the clip, as it
+    /// lay behind a cut, was none.
     pub fn shape(&self, old: &brotools_engine::Clip, new: &mut brotools_engine::Clip) {
-        let had = old.fades.map_or([0; 2], |f| [f.fade_in, f.fade_out]);
+        let ramps = |f: &brotools_engine::Fades| {
+            let last = f.end.saturating_sub(f.fade_out);
+            [f.first..f.first + f.fade_in, last..f.end]
+        };
+        let was = old.fades.as_ref().map_or([0..0, 0..0], ramps);
+        let own = old.offset..old.offset + old.frames;
+        let heard = |r: &std::ops::Range<u64>| r.start.max(own.start) < r.end.min(own.end);
         if let Some(fades) = &mut new.fades {
-            if had[0] == 0 && fades.fade_in > 0 {
+            let now = ramps(fades);
+            let fresh = |n: usize| now[n] != was[n] && !now[n].is_empty() && !heard(&was[n]);
+            if fresh(0) {
                 fades.in_shape = self.fades[0];
             }
-            if had[1] == 0 && fades.fade_out > 0 {
+            if fresh(1) {
                 fades.out_shape = self.fades[1];
             }
         }
