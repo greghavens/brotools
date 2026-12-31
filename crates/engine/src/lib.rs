@@ -131,7 +131,7 @@ pub use writing::{
     Volume,
     breakpoints::pieces::{CurveOf, Piece},
     breakpoints::{PointEdit, edit_pan, edit_spots, edit_volume},
-    level_at, muted_at, pan_at, write, write_mutes, write_pan,
+    level_at, muted_at, pan_at, trim, write, write_mutes, write_pan,
 };
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;

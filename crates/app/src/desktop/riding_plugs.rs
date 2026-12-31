@@ -3,7 +3,7 @@
 //! points it was made with, so what was written since goes along by hand.
 use super::*;
 use brotools_engine::{
-    GainPoint, PointEdit, edit_spots,
+    PointEdit, edit_spots,
     plugins::{BYPASS, Insert, Param, Paths, Role, spec},
 };
 

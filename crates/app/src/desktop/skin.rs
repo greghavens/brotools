@@ -19,6 +19,8 @@ pub(super) const LIST: C = C::from_rgb(57, 57, 57);
 /// A bypassed effect.
 pub(super) const ORANGE: C = C::from_rgb(206, 116, 32);
 pub(super) const RED: C = C::from_rgb(254, 51, 51);
+/// Trim mode.
+pub(super) const YELLOW: C = C::from_rgb(232, 196, 60);
 /// A send that is muted.
 pub(super) const BLUE: C = C::from_rgb(38, 92, 158);
 

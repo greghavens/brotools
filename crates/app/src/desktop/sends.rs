@@ -461,7 +461,12 @@ impl Controls<'_> {
                 .level
                 .map(|at| ui.put(at, mix::decibel_field(&mut next.gain)));
             let typed = typed.is_some_and(|t| t.is_pointer_button_down_on());
-            let held = mix::fader(ui, places.fader, &mut next.gain);
+            let held = mix::fader(
+                ui,
+                places.fader,
+                &mut next.gain,
+                self.track.props.automation.trim,
+            );
             if (held || typed)
                 && let Ok(slot) = u8::try_from(slot)
             {
