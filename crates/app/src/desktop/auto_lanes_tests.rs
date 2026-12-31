@@ -114,7 +114,7 @@ fn the_buttons_of_a_lane_add_and_remove() -> Result<()> {
 fn a_track_offers_what_it_has() -> Result<()> {
     let mut track = Track::auxiliary("Bus".into());
     track.pan = None;
-    assert_eq!(What::lanes(&track), [What::Volume]);
+    assert_eq!(What::lanes(&track), [What::Volume, What::Mute]);
     let one = Pan {
         left: 0.,
         right: None,
@@ -122,13 +122,13 @@ fn a_track_offers_what_it_has() -> Result<()> {
     };
     track.pan = Some(one);
     let (left, right) = (What::Pan(PanSide::Left), What::Pan(PanSide::Right));
-    assert_eq!(What::lanes(&track), [What::Volume, left]);
+    assert_eq!(What::lanes(&track), [What::Volume, What::Mute, left]);
     assert_eq!(left.name(&track), "pan");
     track.pan = Some(Pan {
         right: Some(1.),
         ..one
     });
-    assert_eq!(What::lanes(&track), [What::Volume, left, right]);
+    assert_eq!(What::lanes(&track), [What::Volume, What::Mute, left, right]);
     assert_eq!(
         (left.name(&track), right.name(&track)),
         ("pan left".into(), "pan right".into())
@@ -140,13 +140,17 @@ fn a_track_offers_what_it_has() -> Result<()> {
         ..Default::default()
     }];
     let (level, pan) = (What::Send(0), What::SendPan(0, PanSide::Left));
-    assert_eq!(What::lanes(&track), [What::Volume, left, right, level, pan]);
+    let own = [What::Volume, What::Mute, left, right];
+    let sent = [level, What::SendMute(0), pan];
+    assert_eq!(What::lanes(&track), [&own[..], &sent].concat());
+    assert_eq!(What::Mute.name(&track), "mute");
+    assert_eq!(What::SendMute(0).name(&track), "A Verb mute");
     assert_eq!(
         (level.name(&track), pan.name(&track)),
         ("A Verb level".into(), "A Verb pan".into())
     );
     track.props.vca = Some(brotools_engine::Vca { group: None });
-    assert_eq!(What::lanes(&track), [What::Volume]);
+    assert_eq!(What::lanes(&track), [What::Volume, What::Mute]);
     Ok(())
 }
 #[test]
