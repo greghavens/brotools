@@ -137,7 +137,7 @@ pub(super) struct Detective {
     collected: Option<Collection>,
     /// Clips go to the beats of a template, or with none to the bars and beats.
     grooves: bool,
-    groove: Option<grooves::Chosen>,
+    pub groove: Option<grooves::Chosen>,
     timing: Option<u16>,
     /// To the bars and beats first.
     pre: bool,
@@ -529,7 +529,7 @@ impl Studio {
         let frame = |p: brotools_engine::Place| bars.at([p.bar, p.beat.into(), p.tick.into()]);
         let to = |clips: &brotools_engine::Clips, passage: &Passage| match &d.groove {
             Some(own) if d.grooves => {
-                let groove = (&*own.groove, d.timing.unwrap_or(0));
+                let groove = (&*own.groove, d.timing);
                 doc.groove_moves(clips, passage, d.pre.then_some(&how), groove, frame)
             }
             _ if d.grooves => Err("choose a groove template".into()),
@@ -645,6 +645,9 @@ impl Studio {
         if let Err(e) = done.and_then(|groove| self.keep_groove(groove, name.as_deref())) {
             asked.error = e.to_string();
             d.extract = Some(asked);
+        } else if name.is_none() {
+            // The window is not among what is being edited while it answers.
+            grooves::replaced(&mut d.groove);
         }
     }
     /// Opens the question which bar and beat a line stands for.
