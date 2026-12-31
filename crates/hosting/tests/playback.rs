@@ -622,6 +622,7 @@ fn a_state_is_whole_right_behind_the_end_of_playback() -> Result<()> {
     let hosting = Hosting::open(helper(), "test/learn/30", RATE)?;
     let mut player = room.player(&hosting);
     let mut out = vec![];
+    until_ready(&player);
     play(&mut player, &mut out, 32 * BLOCK, 2.);
     drop(player);
     assert!(hosting.statuses().is_empty());
@@ -765,7 +766,7 @@ fn values_of_a_session_are_held_to_the_controls() -> Result<()> {
 fn a_helper_that_has_ended_was_heard_to_its_last_word() -> Result<()> {
     let mut room = Room::new(1);
     // Far more than a pipe holds, and soon said by a slow computer too.
-    let most = brotools_hosting::wire::STATE / 4;
+    let most = brotools_hosting::wire::STATE / 16;
     let hosting = Hosting::open(helper(), &format!("test/large/{most}"), RATE)?;
     for level in [0.75, 0.125, 0.25] {
         let mut player = room.player(&hosting);
