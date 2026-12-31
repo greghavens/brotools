@@ -1110,6 +1110,10 @@ impl Studio {
         self.ears.stale();
         self.recovery.changed();
         self.cursor = self.cursor.min(end);
+        self.dynamic.at = self.dynamic.at.min(end);
+        if replaces {
+            self.dynamic.reset(self.cursor);
+        }
         self.selection = None;
         self.board.drag = None;
         self.use_again(stays.unwrap_or_default());
@@ -1121,7 +1125,9 @@ impl Studio {
             && let Some(mut old) = self.playback.take()
         {
             // Bars that still pass are heard on.
-            match next.and_then(|p| self.roll(p, Some(&mut old), Default::default())) {
+            match next
+                .and_then(|(p, looped)| self.roll(p, Some(&mut old), Default::default(), looped))
+            {
                 // It fades as soon as the new one plays.
                 Ok(()) => {
                     self.retiring = Some((old, Instant::now()));
@@ -1149,31 +1155,35 @@ impl Studio {
         Ok(())
     }
     /// A player for the edited session that ends where the current one does.
-    fn successor(&mut self, doc: &Session) -> Result<Player> {
+    /// Comes with its loop.
+    fn successor(&mut self, doc: &Session) -> Result<(Player, Option<std::ops::Range<u64>>)> {
         let mut p = self.player(doc)?;
-        p.set_loop(self.looped(self.cursor))?;
+        let looped = self.looped(self.cursor);
+        p.set_loop(looped.clone())?;
         if let Some(part) = &self.part {
             p.end_at(part.end);
         }
         p.go_on(self.cursor);
-        Ok(p)
+        Ok((p, looped))
     }
     /// Play this after a count-off, or have it go on from the last one. It
-    /// neither records nor punches.
+    /// neither records nor punches. `looped` is what the player was given.
     fn roll(
         &mut self,
         mut p: Player,
         last: Option<&mut Playback>,
         count: stage::Count,
+        looped: Option<std::ops::Range<u64>>,
     ) -> Result<()> {
         let goes_on = last.is_some();
-        let looped = self.looped(p.position());
+        let old = self.prepared.0.clone();
         let playback = self
             .arm_rides(&mut p, goes_on)
             .and_then(|()| self.start_after(p, last, count));
         let playback = playback.inspect_err(|_| self.disarm_rides())?;
         let counting = playback.ctrl.waits.load(Relaxed) > 0;
         self.riding.begin(&playback, goes_on);
+        let ctrl = playback.ctrl.clone();
         let stamp = playback.stamp;
         self.playback = Some(playback);
         self.paused = false;
@@ -1181,8 +1191,13 @@ impl Studio {
         self.prepared = self.setup();
         // Another plug-in can be open by now, which this one is without.
         self.prepared.4 = stamp;
-        // Without the one that the marker is behind.
-        self.prepared.0 = looped;
+        if self.dynamic.on {
+            // Without the one that the marker is behind.
+            self.prepared.0 = looped;
+        }
+        if goes_on && old != self.prepared.0 {
+            self.riding.loops.push((ctrl, old));
+        }
         let told = if counting { count::TOLD } else { "Playing" };
         self.transport_status = told.into();
         self.playback_warning.clear();
@@ -1192,17 +1207,19 @@ impl Studio {
     fn turn_playback(&mut self) -> Result<()> {
         // As it is now, before anything of it is settled.
         let kept = self.standing();
+        let sought = std::mem::take(&mut self.dynamic.sought);
+        if self.dynamic.on && (kept.is_none() && self.playback.is_none() || sought) {
+            let done = self.play_marker(true);
+            self.dynamic.sought = sought && done.is_err();
+            return self.stand_again(kept, done);
+        }
         let moved = self.settle_pause();
         if moved {
             // A loop is played from its start then, without what led to it.
-            self.cursor = folded(&self.cycle.active(), self.cursor);
+            self.cursor = folded(&self.looped(self.cursor), self.cursor);
             (self.began, self.halt) = (Some(self.cursor), Some(self.cursor));
         }
-        let rest = self.cursor;
         let done = self.play_or_stop(kept.is_some(), moved);
-        if done.is_err() && self.dynamic.on && self.playback.is_none() {
-            self.cursor = rest;
-        }
         self.stand_again(kept, done)
     }
     fn standing(&self) -> Option<Standing> {
@@ -1262,11 +1279,6 @@ impl Studio {
         if self.end == 0 {
             return Ok(());
         }
-        let rest = self.cursor;
-        let apart = self.dynamic.on && !halted;
-        if apart {
-            self.cursor = self.dynamic.at;
-        }
         if !halted {
             self.riding.start_over();
         }
@@ -1287,7 +1299,7 @@ impl Studio {
         let fresh = !halted || moved && !over;
         let part = self
             .loopable()
-            .filter(|_| looped.is_none() && fresh && !apart);
+            .filter(|_| looped.is_none() && fresh && !self.dynamic.on);
         let part = part.filter(|r| r.start == self.cursor);
         let part = part.map(|r| r.start..r.end.saturating_add(after));
         // What was paused goes on from there, only counted off again,
@@ -1308,22 +1320,17 @@ impl Studio {
             }
         }
         let before = if resumed { 0 } else { before };
-        match looped {
+        match looped.clone() {
             Some(range) if range.start < self.cursor && self.cursor < range.end => {
                 p.seek(self.cursor);
             }
-            Some(range) if resumed || apart => p.approach(range.start.min(self.cursor)),
+            Some(range) if resumed => p.approach(range.start.min(self.cursor)),
             Some(range) => p.approach(range.start.saturating_sub(before)),
             None => p.seek(self.cursor.saturating_sub(before)),
         }
         self.quiet_auditions();
-        let count = match self.dynamic.moves {
-            true => Default::default(),
-            false => self.count_in(&doc, p.position()),
-        };
-        self.roll(p, None, count)?;
-        // The insertion stays where it is, and playback goes back to it.
-        let began = if apart { rest } else { began };
+        let count = self.count_in(&doc, p.position());
+        self.roll(p, None, count, looped)?;
         (self.part, self.began) = (part, Some(began));
         // It can be over before the next frame.
         self.scrolling.watch(true);
@@ -1379,7 +1386,7 @@ impl Studio {
                 return Ok(());
             }
             Action::Place(at) => Action::Seek(at),
-            Action::Seek(at) if self.dynamic.on && self.move_marker(at)? => return Ok(()),
+            Action::Seek(at) if self.dynamic.on && self.move_marker(at) => return Ok(()),
             a => a,
         };
         if matches!(a, Action::Cancel) {
@@ -1545,6 +1552,7 @@ impl Studio {
                 }
                 self.history = History::default();
                 self.cursor = 0;
+                self.dynamic.reset(0);
                 self.zoom = 1.;
                 self.scroll = 0.;
                 self.forget_zoom();
@@ -1666,15 +1674,16 @@ impl Studio {
                 self.quiet_auditions();
                 self.stop_playback();
                 if matches!(a, Action::Home) {
-                    self.landing = None;
-                    (self.cursor, self.dynamic.at) = (0, 0);
-                    self.settle_point();
+                    self.go_to_zero();
                 }
                 self.transport_status = "Stopped".into();
             }
             Action::Seek(frame) => {
                 // Whoever knows the exact tick says so afterwards.
                 self.editors.mark = None;
+                if self.dynamic.on && self.relocate(frame)? {
+                    return Ok(());
+                }
                 self.cursor = frame.min(self.end);
                 let halted = self.paused || self.aside;
                 let part = self.part.take().is_some() && self.playback.is_some();
@@ -2047,7 +2056,7 @@ impl Studio {
         self.riding.start_over();
         let mut player = self.player(&doc)?;
         player.seek(self.cursor);
-        self.roll(player, None, Default::default())?;
+        self.roll(player, None, Default::default(), None)?;
         self.began = Some(self.cursor);
         self.scrolling.watch(true);
         Ok(())
@@ -2060,12 +2069,16 @@ impl Studio {
         self.settle_pause();
         let held = self.finish_pass();
         self.part = None;
-        if let Some(began) = self.began.take().filter(|_| !self.preferences.follows) {
-            self.cursor = began.min(self.end);
-            self.settle_point();
-        } else if self.preferences.follows {
-            self.dynamic.at = self.cursor;
+        match self.began.take() {
+            // The marker goes along with the insertion.
+            Some(_) if self.preferences.follows => self.dynamic.at = self.cursor,
+            Some(began) => {
+                self.cursor = began.min(self.end);
+                self.settle_point();
+            }
+            None => {}
         }
+        self.dynamic.sought = false;
         self.release(reason);
         if held {
             // Inputs go back to their own levels.
@@ -2126,13 +2139,21 @@ impl Studio {
             && self.cursor == was
         {
             self.cursor = at.min(self.end);
-            self.dynamic.at = self.cursor;
+            if self.dynamic.at == was {
+                self.dynamic.at = self.cursor;
+            }
             if self.halt == Some(was) {
                 // A pause that nothing has moved goes on from there.
                 self.halt = Some(self.cursor);
             }
             self.settle_point();
         }
+    }
+    /// The insertion and the marker.
+    fn go_to_zero(&mut self) {
+        self.landing = None;
+        (self.cursor, self.dynamic.at) = (0, 0);
+        self.settle_point();
     }
     /// End playback for a take, which begins where the cursor is now.
     fn make_way(&mut self) {
