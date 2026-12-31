@@ -6,6 +6,8 @@ use crate::wire::Kind;
 /// A program that moves the level, and the level.
 const PROGRAM: u32 = 20;
 const LEVEL: u32 = 7;
+/// It only shows something.
+const METER: u32 = 30;
 
 fn knob(id: u32) -> Knob {
     Knob {
@@ -20,7 +22,13 @@ fn knob(id: u32) -> Knob {
     }
 }
 fn knobs() -> Vec<Knob> {
-    vec![knob(LEVEL), knob(PROGRAM)]
+    let mut meter = knob(METER);
+    meter.kind.shows = true;
+    vec![knob(LEVEL), knob(PROGRAM), meter]
+}
+/// What was said to a request, if anything was.
+fn told(slot: &Slot) -> Option<Option<String>> {
+    slot.answer().map(|a| a.wrong.clone())
 }
 fn state(n: u8) -> Saved {
     Saved::State([n].into())
@@ -36,7 +44,7 @@ fn opened() -> Ledger {
 /// The next one that owns it, without anything in between.
 fn next(own: &mut Ledger) -> u64 {
     let base = own.reserve(None);
-    assert_eq!(own.heard(&base, knobs(), false), Heard::Owner);
+    assert_eq!(own.heard(&base, knobs()), Heard::Owner);
     base.generation
 }
 
@@ -51,8 +59,8 @@ fn whoever_was_replaced_says_nothing_any_more() {
     own.rescanned(old, vec![]);
     own.crash(old, "late");
     assert_eq!((has(&own), own.trouble()), (Some(1), None));
-    assert_eq!((own.knobs.len(), own.value(LEVEL)), (2, Some(4.)));
-    assert_eq!(own.heard(&base, knobs(), false), Heard::Owner);
+    assert_eq!((own.knobs.len(), own.value(LEVEL)), (3, Some(4.)));
+    assert_eq!(own.heard(&base, knobs()), Heard::Owner);
     // Its successor ends, and it still plays. Nobody owns the insert then.
     let mut own = opened();
     let old = next(&mut own);
@@ -73,54 +81,110 @@ fn a_helper_is_only_heard_with_the_truth() {
     let base = own.reserve(None);
     own.edit(LEVEL, 1.).unwrap();
     assert!(!own.fits(&spare));
-    assert_eq!(own.heard(&base, knobs(), false), Heard::Stale);
+    assert_eq!(own.heard(&base, knobs()), Heard::Stale);
     assert_eq!(own.owner(), None);
     let base = own.reserve(None);
     assert_eq!(base.values, [(LEVEL, 1.)]);
-    assert_eq!(own.heard(&base, knobs(), false), Heard::Owner);
+    assert_eq!(own.heard(&base, knobs()), Heard::Owner);
     // One that was overtaken is heard, and that is all.
     let first = own.reserve(None);
     let second = own.reserve(None);
-    assert_eq!(own.heard(&first, vec![], false), Heard::Beside);
-    assert_eq!((own.owner(), own.knobs.len()), (None, 2));
-    assert_eq!(own.heard(&second, knobs(), false), Heard::Owner);
+    assert_eq!(own.heard(&first, vec![]), Heard::Beside);
+    assert_eq!((own.owner(), own.knobs.len()), (None, 3));
+    assert_eq!(own.heard(&second, knobs()), Heard::Owner);
+}
+#[test]
+fn nothing_is_heard_that_does_not_fit_whoever_it_is() {
+    let mut own = opened();
+    let first = own.reserve(None);
+    let second = own.reserve(None);
+    // However often it was prepared, and also if it was overtaken.
+    for n in 1..9 {
+        let value = f64::from(n % 5);
+        own.edit(LEVEL, value).unwrap();
+        for base in [&first, &second] {
+            assert_eq!(own.heard(base, knobs()), Heard::Stale);
+        }
+        assert_eq!((own.owner(), own.plays.len()), (None, 0));
+    }
+    // The one that was overtaken is prepared again, and replaces nobody with that.
+    let again = own.again(first.generation);
+    assert_eq!(again.generation, first.generation);
+    assert_eq!(own.heard(&again, knobs()), Heard::Beside);
+    let last = own.again(second.generation);
+    assert!(last.generation > second.generation);
+    assert_eq!(own.heard(&last, knobs()), Heard::Owner);
+    // Neither does one fit that was prepared before the plug-in has moved a control.
+    let spare = own.base();
+    own.moved(last.generation, LEVEL, 7., u64::MAX);
+    assert!(!own.fits(&spare));
 }
 #[test]
 fn a_request_is_answered_by_the_owner_or_by_name() {
     let mut own = opened();
     let first = next(&mut own);
     let (a, b) = (own.ask(), own.ask());
-    assert_eq!(own.next_for(first), Some(b));
+    assert_eq!(own.next_for(first), Some(b.number));
     assert_eq!(own.next_for(first), None, "it is asked once");
     let late = own.ask();
     // What it says by itself answers nobody, and none that it was not asked.
     own.saved(first, 0, state(2));
-    assert_eq!(own.outcome(a), None);
+    assert_eq!(told(&a), None);
     own.saved(first, u64::MAX, Saved::Failed("full".into()));
-    let full = Some("full".to_owned());
-    assert_eq!(
-        [a, b].map(|n| own.outcome(n).cloned()),
-        [Some(full.clone()), Some(full)]
-    );
-    assert_eq!(own.outcome(late), None);
+    let full = Some(Some("full".to_owned()));
+    assert_eq!([&a, &b].map(|n| told(n)), [full.clone(), full.clone()]);
+    assert_eq!(told(&late), None);
     // However much is asked later, it stays until somebody lets go of it.
     for _ in 0..500 {
         let n = own.ask();
         own.next_for(first);
-        own.saved(first, n, state(3));
-        own.release(n);
+        own.saved(first, n.number, state(3));
+        assert_eq!(told(&n), Some(None));
     }
-    assert_eq!(own.outcome(a).unwrap().as_deref(), Some("full"));
-    own.release(a);
-    assert_eq!((own.outcome(a), own.requests.len()), (None, 2));
-    // One that is replaced leaves its requests to the next, and says no more to them.
-    let open = own.ask();
+    assert_eq!(told(&a), full);
+    // One that nobody waits for is not asked, and does not stay.
+    drop(own.ask());
+    assert_eq!(own.next_for(first), None);
+    own.ask();
+    assert!(own.requests.len() < 3);
+}
+#[test]
+fn a_request_waits_for_the_state_of_the_successor() {
+    let mut own = opened();
+    let first = next(&mut own);
+    let before = own.ask();
     own.next_for(first);
     let base = own.reserve(None);
-    own.saved(first, open, state(9));
-    assert_eq!((own.outcome(open), has(&own)), (None, Some(3)));
-    own.heard(&base, knobs(), false);
-    assert_eq!(own.outcome(open), Some(&None));
+    let between = own.ask();
+    // The first one says no more, and the second has not said anything yet.
+    own.saved(first, before.number, state(9));
+    assert_eq!([&before, &between].map(|n| told(n)), [None, None]);
+    assert_eq!(own.heard(&base, knobs()), Heard::Owner);
+    assert_eq!([&before, &between].map(|n| told(n)), [None, None]);
+    let new = base.generation;
+    let asked = own.next_for(new).unwrap();
+    assert_eq!(asked, between.number);
+    own.saved(new, asked, state(4));
+    for n in [&before, &between] {
+        assert_eq!(told(n), Some(None));
+        assert_eq!(n.answer().unwrap().state.as_ref().unwrap()[..], [4]);
+    }
+    // What comes later changes no answer.
+    own.saved(new, 0, state(5));
+    assert_eq!(before.answer().unwrap().state.as_ref().unwrap()[..], [4]);
+    // If the successor never comes, that is said, and stays so.
+    own.reserve(None);
+    let open = own.ask();
+    own.abandon(own.top);
+    let why = told(&open).unwrap().unwrap();
+    assert!(why.contains("not started again"), "{why}");
+    assert_eq!(told(&own.ask()), Some(Some(why)));
+    // Before anybody has played there is nothing to hand over.
+    let mut own = opened();
+    own.reserve(None);
+    let open = own.ask();
+    own.abandon(own.top);
+    assert_eq!(told(&open), Some(None));
 }
 #[test]
 fn an_end_without_a_last_answer_stays_named() {
@@ -132,23 +196,55 @@ fn an_end_without_a_last_answer_stays_named() {
     own.tries(1);
     own.crash(first, "it crashed");
     // It is started again, so this is not the answer yet.
-    assert_eq!(own.outcome(open), None);
+    assert_eq!(told(&open), None);
     own.rests(1);
     let crashed = Some("it crashed".to_owned());
-    assert_eq!(own.outcome(open), Some(&crashed));
+    assert_eq!(told(&open), Some(crashed.clone()));
     for _ in 0..3 {
-        let n = own.ask();
-        assert_eq!(own.outcome(n), Some(&crashed));
+        assert_eq!(told(&own.ask()), Some(crashed.clone()));
     }
-    // Nobody hears of it by accident, but the next one has what there is.
-    next(&mut own);
-    assert_eq!(own.trouble(), None);
+    // The next one goes on with what there is, which is told once. It has not said
+    // anything yet, so nothing is over.
+    for _ in 0..2 {
+        next(&mut own);
+        assert_eq!(own.trouble(), crashed.as_ref());
+    }
     assert_eq!(own.take_regrets(), ["it crashed"]);
     let last = own.owner().unwrap();
+    let open = own.ask();
+    assert_eq!(told(&open), None);
+    let asked = own.next_for(last).unwrap();
+    own.saved(last, asked, Saved::Failed("full".into()));
+    assert_eq!(own.trouble().unwrap(), "full");
+    own.saved(last, 0, state(2));
+    assert_eq!(own.trouble(), None);
     own.gone(last, Last::Silent("no answer".into()));
     own.accept();
-    let n = own.ask();
-    assert_eq!(own.outcome(n), Some(&None));
+    assert_eq!(told(&own.ask()), Some(None));
+}
+#[test]
+fn what_only_shows_something_is_no_setting() {
+    let mut own = opened();
+    own.edit(LEVEL, 1.).unwrap();
+    let first = next(&mut own);
+    let mut session = Foreign::default();
+    session.values.insert(LEVEL, 1.);
+    own.note(&mut session);
+    let before = (session.clone(), own.base().values, own.version);
+    for n in 1..5 {
+        own.moved(first, METER, f64::from(n), u64::MAX);
+        assert_eq!(own.value(METER), Some(f64::from(n)));
+        assert!(!own.note(&mut session), "it is no news");
+    }
+    assert_eq!((session, own.base().values, own.version), before);
+    // One that was moved, and only shows something from then on, is none any more.
+    own.moved(first, PROGRAM, 2., u64::MAX);
+    let mut all = knobs();
+    all[1].kind.shows = true;
+    own.rescanned(first, all);
+    let mut session = before.0;
+    own.note(&mut session);
+    assert_eq!(session.values.all(), [(LEVEL, 1.)]);
 }
 #[test]
 fn everybody_who_reads_gets_what_the_plug_in_has_moved() {
@@ -222,20 +318,29 @@ fn what_was_there_from_the_start_cannot_be_taken_back_with_edits() {
 }
 #[test]
 fn waiting_has_an_end_whoever_has_the_lock() {
-    let own = Arc::new(Settings::of(&[], None));
+    let own = Settings::of(&[], None);
     let base = own.with(|l| l.reserve(None));
-    own.with(|l| l.heard(&base, vec![], false));
+    own.with(|l| l.heard(&base, vec![]));
     let request = own.ask(Instant::now()).unwrap();
+    let other = own.ask(Instant::now()).unwrap();
     let held = lock(&own.ledger);
     let since = Instant::now();
     let until = since + Duration::from_millis(50);
-    assert!(own.ask(until).is_none());
-    assert!(request.wait(until, &|| Ok(())).is_err());
+    assert!(own.ask(until).is_none() && own.answer(until).is_none());
+    assert!(request.wait(until, &|| Ok(())).is_none());
+    // Neither does it take the lock to look, to stop, or to let go of it.
+    let far = since + Duration::from_secs(60);
+    assert!(other.wait(far, &|| Err("stop".into())).is_none());
+    assert!(other.answer().is_none());
+    drop(other);
     assert!(since.elapsed() < Duration::from_millis(500));
     drop(held);
-    let stop = || Err("stop".into());
-    let told = request.wait(since + Duration::from_secs(60), &stop);
-    assert_eq!(told.unwrap_err().to_string(), "stop");
+    own.saved(base.generation, 0, Saved::Nothing);
+    assert_eq!(own.with(|l| l.next_for(base.generation)), Some(1));
+    own.saved(base.generation, 1, Saved::Nothing);
+    // An answer that is there is had, however late it is and whoever has the lock.
+    let _held = lock(&own.ledger);
+    assert!(request.wait(since, &|| Ok(())).is_some());
 }
 
 // The model.
@@ -296,6 +401,13 @@ impl Dice {
         (self.0 >> 33) % sides
     }
 }
+/// A request, and what was seen of it.
+struct Asked {
+    slot: Arc<Slot>,
+    seen: Option<Option<String>>,
+    /// It has waited while nobody owned the insert.
+    waited: bool,
+}
 /// What the rules say must be so, in the simplest words, and nothing of how.
 struct Rules {
     /// Whoever has ever been replaced.
@@ -305,6 +417,9 @@ struct Rules {
     /// Somebody ended without a last word, and nothing has happened since that ends
     /// the trouble.
     broken: bool,
+    /// Somebody who played was replaced or has crashed, and nobody was heard in the
+    /// place of that since.
+    open: bool,
 }
 #[test]
 fn whatever_happens_in_whatever_order_the_rules_hold() {
@@ -318,6 +433,9 @@ fn whatever_happens_in_whatever_order_the_rules_hold() {
         "sounds",
         "beside",
         "stale",
+        "again",
+        "never came",
+        "waited",
         "spare",
         "late reply",
         "crash",
@@ -327,6 +445,7 @@ fn whatever_happens_in_whatever_order_the_rules_hold() {
         "failed by name",
         "off",
         "moved",
+        "meter",
         "undo",
         "capture",
         "orphan",
@@ -350,10 +469,11 @@ fn play(seed: u64, counts: &mut BTreeMap<&'static str, u32>) {
         replaced: BTreeSet::new(),
         truth: first.bytes(),
         broken: false,
+        open: false,
     };
     let mut helpers = BTreeMap::<u64, Helper>::new();
     let mut spare: Option<Base> = Some(own.base());
-    let mut requests = BTreeMap::<u64, Option<Option<String>>>::new();
+    let mut requests = BTreeMap::<u64, Asked>::new();
     // The open session, steps to undo, and copies that others write.
     let mut session = Foreign::default();
     own.note(&mut session);
@@ -372,6 +492,8 @@ fn play(seed: u64, counts: &mut BTreeMap<&'static str, u32>) {
         let (owner, top) = (own.owner(), own.top);
         // Who speaks in this step, if somebody does.
         let mut speaker = None;
+        // The owner has said its state in this step, or that it cannot.
+        let mut took = false;
         let pick = |dice: &mut Dice, all: &BTreeMap<u64, Helper>| {
             let n = dice.throw(all.len().max(1) as u64) as usize;
             all.keys().nth(n).copied()
@@ -384,10 +506,18 @@ fn play(seed: u64, counts: &mut BTreeMap<&'static str, u32>) {
                 rules.replaced.extend(owner);
                 rules.replaced.extend(helpers.keys());
                 rules.broken |= silent;
-                let ready = spare.take().filter(|s| own.fits(s));
-                if ready.is_some() {
-                    count("spare");
-                }
+                rules.open |= owner.is_some() || helpers.values().any(|h| h.heard.is_some());
+                // One that waits was prepared long ago, and has only what was so then.
+                let base = match spare.take().filter(|s| own.fits(s)) {
+                    None => base,
+                    Some(ready) => {
+                        count("spare");
+                        Base {
+                            generation: base.generation,
+                            ..ready
+                        }
+                    }
+                };
                 let sound = Sound::opened(base.state.as_ref().unwrap(), &base.values);
                 let edit = base.edit;
                 helpers.insert(
@@ -411,29 +541,40 @@ fn play(seed: u64, counts: &mut BTreeMap<&'static str, u32>) {
                 }
                 let n = waits[dice.throw(waits.len() as u64) as usize];
                 let helper = &helpers[&n];
-                let fits = own.fits(&helper.base);
-                let heard = own.heard(&helper.base, knobs(), false);
+                let fits = helper.base.state.as_deref() == Some(&*rules.truth)
+                    && helper.base.values == own.set.all()
+                    && helper.base.edit == own.last_edit();
+                let base = helper.base.clone();
+                let heard = own.heard(&base, knobs());
                 let late = rules.replaced.contains(&n);
                 match heard {
-                    Heard::Owner => {
-                        count("owner");
-                        assert!(fits && !late);
-                        rules.broken = false;
+                    Heard::Owner | Heard::Beside => {
+                        // Whoever it is, it has all that is known.
+                        assert!(fits, "{seed} {step}");
+                        assert_eq!(heard == Heard::Beside, late);
+                        count(if late { "beside" } else { "owner" });
+                        rules.open &= late;
+                        helpers.get_mut(&n).unwrap().heard = Some(heard);
                     }
-                    Heard::Beside => {
-                        count("beside");
-                        assert!(late);
-                    }
-                    Heard::Stale => {
+                    Heard::Stale if dice.throw(3) == 0 => {
                         count("stale");
-                        assert!(!fits && !late);
                         own.abandon(n);
                         helpers.remove(&n);
                         rules.replaced.insert(n);
                     }
-                }
-                if let Some(helper) = helpers.get_mut(&n) {
-                    helper.heard = Some(heard);
+                    Heard::Stale => {
+                        count("again");
+                        let base = own.again(n);
+                        let mut helper = helpers.remove(&n).unwrap();
+                        assert_eq!(base.generation == n, late, "{seed} {step}");
+                        if !late {
+                            rules.replaced.insert(n);
+                            rules.open |= helpers.values().any(|h| h.heard.is_some());
+                        }
+                        helper.sound = Sound::opened(base.state.as_ref().unwrap(), &base.values);
+                        (helper.edit, helper.base) = (base.edit, base);
+                        helpers.insert(helper.base.generation, helper);
+                    }
                 }
             }
             // The plug-in changes by itself, and says so now or later.
@@ -446,6 +587,13 @@ fn play(seed: u64, counts: &mut BTreeMap<&'static str, u32>) {
                     continue;
                 }
                 let value = dice.throw(17) as f64 / 2.;
+                if dice.throw(4) == 0 {
+                    count("meter");
+                    own.moved(n, METER, value, helper.edit);
+                    let mut noted = session.clone();
+                    assert!(!own.note(&mut noted) || step == 0, "{seed} {step}");
+                    continue;
+                }
                 helper.sound.level = value;
                 helper.unsaid |= own.set.is_empty();
                 speaker = Some(n);
@@ -470,6 +618,7 @@ fn play(seed: u64, counts: &mut BTreeMap<&'static str, u32>) {
                 };
                 let counts_now = own.owner() == Some(n);
                 let (taken, _) = own.saved(n, number, saved);
+                took = taken;
                 assert_eq!(taken, counts_now);
                 if !taken {
                     count("late reply");
@@ -491,6 +640,7 @@ fn play(seed: u64, counts: &mut BTreeMap<&'static str, u32>) {
                         count("crash");
                         own.crash(n, "crash");
                         rules.broken |= owner == Some(n);
+                        rules.open |= owner == Some(n);
                         // Its place tries again, or gives it up.
                         tries = dice.throw(2) == 0;
                         match tries {
@@ -506,7 +656,8 @@ fn play(seed: u64, counts: &mut BTreeMap<&'static str, u32>) {
                         if said {
                             count("last word");
                             speaker = Some(n);
-                            if own.saved(n, own.sent, Saved::State(helper.sound.bytes())).0 {
+                            took = own.saved(n, own.sent, Saved::State(helper.sound.bytes())).0;
+                            if took {
                                 (rules.truth, rules.broken) = (helper.sound.bytes(), false);
                             }
                             own.gone(n, Last::Said);
@@ -514,6 +665,7 @@ fn play(seed: u64, counts: &mut BTreeMap<&'static str, u32>) {
                             count("silent end");
                             own.gone(n, Last::Silent("silent".into()));
                             rules.broken |= owner == Some(n);
+                            rules.open |= owner == Some(n);
                         }
                     }
                 }
@@ -529,13 +681,13 @@ fn play(seed: u64, counts: &mut BTreeMap<&'static str, u32>) {
                 }
             }
             13 | 14 => {
-                let n = own.ask();
-                requests.insert(n, None);
-                if let Some(owner) = own.owner()
-                    && let Some(number) = own.next_for(owner)
-                {
-                    helpers.get_mut(&owner).unwrap().owes = Some(number);
-                }
+                let slot = own.ask();
+                let asked = Asked {
+                    slot: slot.clone(),
+                    seen: None,
+                    waited: false,
+                };
+                requests.insert(slot.number, asked);
             }
             // An edit, and undo or redo to any step there ever was.
             15 | 16 => {
@@ -584,6 +736,11 @@ fn play(seed: u64, counts: &mut BTreeMap<&'static str, u32>) {
                 helper.edit = end;
             }
         }
+        // Nobody came in the place of one that played, and nobody will.
+        if own.is_idle() && std::mem::take(&mut rules.open) && !rules.broken {
+            count("never came");
+            rules.broken = true;
+        }
         // 1. Numbers only go up, and who was replaced owns nothing and says nothing.
         assert!(own.top >= top, "{seed} {step}");
         if let Some(now) = own.owner() {
@@ -606,26 +763,41 @@ fn play(seed: u64, counts: &mut BTreeMap<&'static str, u32>) {
         // 4. Trouble is there exactly as long as somebody's last word is missing.
         assert_eq!(own.trouble().is_some(), rules.broken, "{seed} {step}");
         // 2. Results stay, and none stays open once nobody can answer.
-        for (n, seen) in &mut requests {
-            let now = own.outcome(*n).cloned();
-            if seen.is_some() {
-                assert_eq!(*seen, now, "{seed} {step}");
-            } else if let Some(now) = &now {
-                count(if now.is_none() {
+        for asked in requests.values_mut() {
+            let now = told(&asked.slot);
+            if asked.seen.is_some() {
+                assert_eq!(asked.seen, now, "{seed} {step}");
+            } else if let Some(wrong) = &now {
+                count(if wrong.is_none() {
                     "answered"
                 } else {
                     "failed by name"
                 });
-                // Whatever it says is so at this moment.
-                assert_eq!(now.is_some(), own.trouble().is_some(), "{seed} {step}");
+                // Whatever it says is so at this moment, and is all that there is.
+                assert_eq!(wrong.is_some(), own.trouble().is_some(), "{seed} {step}");
+                let mut copy = session.clone();
+                asked.slot.answer().unwrap().note(&mut copy);
+                assert_eq!(copy.state.unwrap().0, rules.truth, "{seed} {step}");
+                // It is there because an owner has just said its state, or because nobody
+                // is left who could, and for nothing else.
+                assert!(took || own.is_idle(), "{seed} {step}");
+                if asked.waited && took {
+                    count("waited");
+                }
             }
+            asked.waited |= now.is_none() && own.owner().is_none();
             assert!(now.is_some() || !own.is_idle(), "{seed} {step}");
-            *seen = now;
+            asked.seen = now;
         }
-        if dice.throw(4) == 0
-            && let Some((n, _)) = requests.pop_first()
+        // The owner is asked what is open, also what another was asked before.
+        if let Some(n) = own.owner()
+            && dice.throw(3) == 0
+            && let Some(number) = own.next_for(n)
         {
-            own.release(n);
+            helpers.get_mut(&n).unwrap().owes = Some(number);
+        }
+        if dice.throw(4) == 0 {
+            requests.pop_first();
         }
         // 3. Everybody who reads has all of it, and reading takes nothing away.
         own.note(&mut session);
@@ -639,6 +811,7 @@ fn play(seed: u64, counts: &mut BTreeMap<&'static str, u32>) {
         }
         copies.truncate(3);
         assert_eq!(session.values, own.set, "{seed} {step}");
+        assert!(session.values.get(METER).is_none());
         // 5 and 6. A helper that has all edits and has not changed by itself sounds as
         // one that is opened from the file would.
         let file = Sound::opened(own.state.as_ref().unwrap(), session.values.all());
