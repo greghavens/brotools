@@ -375,6 +375,39 @@ impl MediaPool {
         self.files.retain(|(path, _), _| keep.contains(path));
     }
 
+    /// Takes in one file ahead of a player for it, which then reads it no more. It can
+    /// have so many frames, and `stop` ends this. Tells its rate, its frames and its
+    /// identity.
+    pub fn read(
+        &mut self,
+        path: &Path,
+        most: u64,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(u32, u64, String)> {
+        let path = path.canonicalize()?;
+        let stamp = Stamp::read(&path)?;
+        let short = |frames: u32| match u64::from(frames) <= most {
+            true => Ok(()),
+            false => Err("this file is too long to be played here"),
+        };
+        short(wav::open(&path)?.duration())?;
+        let (digest, file) = assets::Verified::new(File::open(&path)?, &path, stop)?;
+        let reader = wav::stream(file)?;
+        short(reader.duration())?;
+        let rate = reader.spec().sample_rate;
+        let (audio, wide) = samples(reader, rate, stop)?;
+        let frames = audio.len() as u64;
+        let new = Cached {
+            digest: Some(digest.clone()),
+            tiles: HashMap::new(),
+            stamp,
+            wide,
+            audio: Arc::new(audio),
+            summary: Default::default(),
+        };
+        self.files.insert((path, rate), new);
+        Ok((rate, frames, digest))
+    }
     pub(super) fn resolve(
         &mut self,
         path: PathBuf,
