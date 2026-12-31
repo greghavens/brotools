@@ -76,6 +76,14 @@ pub(super) struct Lamp {
 pub(super) fn records(track: &Track) -> bool {
     track.kind() == Kind::Audio
 }
+/// Whether the same tracks are in Input Only, which comparing sessions leaves out.
+pub(super) fn alike(a: &Session, b: &Session) -> bool {
+    let only = |doc: &Session| {
+        let tracks = doc.tracks.iter();
+        tracks.map(|t| t.props.input_only.0).collect::<Vec<_>>()
+    };
+    only(a) == only(b)
+}
 /// Whether the track can take a recording as things are, and with it the other
 /// side of its pair.
 pub(super) fn able(doc: &Session, i: usize) -> bool {
