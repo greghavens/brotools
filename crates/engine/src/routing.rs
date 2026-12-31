@@ -338,12 +338,22 @@ impl Node {
         }
     }
 }
+/// What is heard of a graph for live inputs, for its peaks.
+pub(super) struct Shown {
+    /// Strips that are open.
+    pub strips: Vec<bool>,
+    /// How much of the buses in each frame of a tile. A player has the rest on its
+    /// own.
+    pub buses: [f32; TILE],
+}
 pub(super) struct Graph {
     pub direct_capture: bool,
     /// Plug-ins are present, so output depends on earlier audio.
     pub processed: bool,
     /// Strips report their peaks to the mixer.
     pub metered: bool,
+    /// If not all of what it renders is heard, how much of it is.
+    pub shown: Option<Shown>,
     /// Bytes of all delay lines.
     pub storage: f64,
     /// There is room in that for other pans.
@@ -823,6 +833,7 @@ impl Graph {
                 direct_capture: capture && direct,
                 processed,
                 metered: false,
+                shown: None,
                 storage,
                 roomy: false,
                 latency,
@@ -1172,6 +1183,7 @@ impl Graph {
             own: heard,
             buffers,
             metered,
+            shown,
             late,
             gates,
             ..
@@ -1213,9 +1225,16 @@ impl Graph {
             racks[i].run(&mut buffers[i][..out.len()], detectors, own, timeline.start);
             let node = &mut nodes[i];
             let [mut before, mut after] = [[0.; 2]; 2];
+            // Peaks tell only of what is heard.
+            let (shown, auxiliary) = (shown.as_ref(), node.auxiliary);
+            let told = |n: usize| match shown {
+                None => 1.,
+                Some(shown) if auxiliary => shown.buses[n],
+                Some(shown) => f32::from(u8::from(shown.strips[i])),
+            };
             if *metered {
-                let strip = &buffers[i][..out.len()];
-                strip.iter().for_each(|x| louder(&mut before, *x));
+                let strip = buffers[i][..out.len()].iter().enumerate();
+                strip.for_each(|(n, x)| louder(&mut before, x.map(|x| x * told(n))));
             }
             // `open` holds the gate of sends ahead of the fader, and the fader
             // without the balance. Keys have a gate of their own.
@@ -1271,9 +1290,10 @@ impl Graph {
                 let spot = node.placed.then(|| [left.at(0), right.at(0)]);
                 if *metered {
                     let gain = post.at(0);
-                    for x in &buffers[i][..out.len()] {
+                    for (n, x) in buffers[i][..out.len()].iter().enumerate() {
                         let x = spot.map_or(*x, |spot| place(*x, spot));
-                        louder(&mut after, [x[0] * gain[0], x[1] * gain[1]]);
+                        let shown = told(n);
+                        louder(&mut after, [0, 1].map(|ch| x[ch] * gain[ch] * shown));
                     }
                     mixer.meter(i, [before, after]);
                 }
@@ -1308,9 +1328,11 @@ impl Graph {
                     let drawn = edge.drawn[0].at(0)[0];
                     if *metered && let Some(send) = edge.send {
                         let mut peak = [0.; 2];
-                        for x in &input[..out.len()] {
+                        for (n, x) in input[..out.len()].iter().enumerate() {
                             let x = spot.map_or(*x, |spot| place(*x, spot));
-                            louder(&mut peak, [0, 1].map(|ch| x[ch] * gain[ch] * drawn));
+                            let shown = told(n);
+                            let sent = [0, 1].map(|ch| x[ch] * gain[ch] * drawn * shown);
+                            louder(&mut peak, sent);
                         }
                         mixer.meter_send(send, peak);
                     }
@@ -1384,7 +1406,8 @@ impl Graph {
                 };
                 let whole = past.map_or([gain, [0., open.at(at)[1]]], |p| p.1);
                 let mixed = [0, 1].map(|ch| set[ch] * over(gain[ch], whole[0][ch]));
-                louder(&mut after, mixed);
+                let shown = told(n);
+                louder(&mut after, mixed.map(|x| x * shown));
                 if let Some(pad) = &mut node.master {
                     let mixed = pad.step(mixed);
                     let dst = match &mut link {
@@ -1459,7 +1482,7 @@ impl Graph {
                     let level = edge.level.level(gain, share);
                     let sent = signal.map(|x| x * level[0] * level[1]);
                     if *metered {
-                        louder(&mut edge.peak, sent);
+                        louder(&mut edge.peak, sent.map(|x| x * shown));
                     }
                     to[0] += sent[0];
                     to[1] += sent[1];
