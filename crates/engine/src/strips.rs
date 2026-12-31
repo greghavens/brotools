@@ -618,6 +618,7 @@ impl Strips {
                 crate::automation::Moving {
                     curves: &player.curves,
                     fades: &player.fades,
+                    places: None,
                     now: player.clock,
                     length: 1,
                 },

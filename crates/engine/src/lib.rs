@@ -48,7 +48,9 @@ pub use loose::{LATEST, Laying, Listed, Plan, Row, Seat};
 pub mod midi;
 pub mod midi_heard;
 pub mod midi_take;
+mod note_clips;
 mod notes;
+pub use note_clips::NoteClip;
 pub use notes::{Controller, NoteChange, NoteWrite, Past, Release};
 mod naming;
 mod outputs;
@@ -79,6 +81,7 @@ pub use restore::Performed;
 mod safe;
 pub use safe::Part;
 mod schedule;
+mod scrub;
 mod silence;
 pub use silence::{Naming, Quiet, Silence, Strip};
 mod smooth;
@@ -112,6 +115,7 @@ mod thru;
 pub use takes::Take;
 pub mod timecode;
 mod tracks;
+pub use scrub::{Aim, MOST as MOST_SHUTTLE};
 pub use tracks::{Duplicate, Folder, InputOnly, Kind, Mark, TrackProps, Vca};
 mod transients;
 pub use transients::{Emphasis, Recorded, Transient, apart};
@@ -474,7 +478,11 @@ impl Session {
         // What is inactive still takes its time.
         let end = self.end()?;
         let heard = self.heard()?;
-        let player = heard.plan_heard(path, pool, audition, &files, end)?;
+        let mut player = heard.plan_heard(path, pool, audition, &files, end)?;
+        if let std::borrow::Cow::Owned(_) = self.hushed()? {
+            // Notes in muted clips are still there to be seen.
+            player.score = midi::Score::compile(self)?;
+        }
         // Inactive clips are still drawn, as far as their files can be found.
         for (i, track) in self.tracks.iter().enumerate() {
             if !self.is_active(i) {
@@ -559,7 +567,8 @@ impl Session {
                 });
             }
             let layers = clips::Layers::new(&t.clips);
-            for (n, c) in t.clips.iter().enumerate() {
+            let sounds = t.clips.iter().enumerate();
+            for (n, c) in sounds.filter(|(_, c)| !c.holds_notes()) {
                 let audio = open(&c.media)?;
                 let right = c.right.as_ref().map(|r| open(&r.media)).transpose()?;
                 let length = right
@@ -634,6 +643,8 @@ impl Session {
             until: None,
             whole: false,
             stamp: pool.stamp(),
+            reader: None,
+            reach: 0,
         };
         player.foresee();
         Ok(player)
@@ -905,6 +916,9 @@ pub struct Player {
     whole: bool,
     /// What the plug-ins of others were when it was made, see `plugins::Hosts::stamp`.
     stamp: u64,
+    /// A hand moves it, no further than to here.
+    reader: Option<Box<scrub::Reader>>,
+    reach: u64,
 }
 /// So many marks of a strip are remembered. Whoever sets a new one looks first,
 /// so no more than two are ever new.
@@ -1473,6 +1487,11 @@ impl Player {
     }
     /// The same with live inputs on its buses. Those go on after the end.
     pub fn render_with(&mut self, out: &mut [Frame], live: &[&Feed]) {
+        if let Some(reader) = &self.reader {
+            // It never comes to the end, wherever the hand is.
+            let last = self.end.saturating_sub(out.len() as u64 + 1);
+            self.pos = reader.at().min(last);
+        }
         // Delays stand still while it is paused.
         if self.mix(out, live) {
             self.since = self.since.saturating_add(out.len() as u64);
@@ -1577,6 +1596,7 @@ impl Player {
                             automation::Moving {
                                 curves: &self.curves,
                                 fades: &self.fades,
+                                places: None,
                                 now: self.clock + advanced as u64,
                                 length,
                             },
@@ -1661,7 +1681,16 @@ impl Player {
         }
         let out = &mut *master;
         let next = self.pos + out.len() as u64;
-        for r in self.schedule.candidates(&self.regions, self.pos, next) {
+        let mut heard = self.pos..next;
+        if let (Some(reader), Some(graph)) = (&mut self.reader, &mut self.graph) {
+            let how = (&self.regions[..], &self.schedule);
+            reader.fill(how, &mut graph.buffers, out.len(), (self.rate, self.reach));
+            heard = 0..0;
+        }
+        for r in self
+            .schedule
+            .candidates(&self.regions, heard.start, heard.end)
+        {
             let first = r.start.max(self.pos);
             let last = r.stop.min(next);
             if first >= last {
@@ -1751,6 +1780,7 @@ impl Player {
         }
         let entry = self.entry();
         let length = self.fade_length();
+        let tile = master.len();
         if let Some(graph) = &mut self.graph
             && !graph.direct_capture
         {
@@ -1762,6 +1792,7 @@ impl Player {
                 automation::Moving {
                     curves: &self.curves,
                     fades: &self.fades,
+                    places: self.reader.as_ref().map(|r| r.frames(tile)),
                     now: self.clock + tile_offset as u64,
                     length,
                 },

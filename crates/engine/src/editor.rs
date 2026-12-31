@@ -503,6 +503,9 @@ impl MediaPool {
             let summary = || Arc::new(sound::Summary::new(&from.audio));
             Sound::new(&from.audio, from.summary.get_or_init(summary), clip, side)
         };
+        if clip.holds_notes() {
+            return Ok(vec![]);
+        }
         let left = entry(&clip.media)?;
         match &clip.right {
             Some(right) => Ok(vec![of(left, Some(0))?, of(entry(&right.media)?, Some(1))?]),
@@ -611,6 +614,9 @@ impl MediaPool {
     }
     /// Length of the recording behind a clip, once it is loaded.
     pub fn length(&self, project: &Path, hz: u32, clip: &Clip) -> Option<u64> {
+        if clip.holds_notes() {
+            return Some(Clip::OPEN);
+        }
         let length = |media| {
             let full = parent(project).join(media).canonicalize().ok()?;
             Some(self.files.get(&(full, hz))?.audio.len() as u64)

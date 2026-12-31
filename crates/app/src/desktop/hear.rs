@@ -926,11 +926,19 @@ impl Studio {
             false
         }
     }
+    /// Whether the output that this plays on is still the one that is open.
+    pub(super) fn carries(&self, play: &Playback) -> bool {
+        let out = self.ears.out.as_ref();
+        out.is_some_and(|o| o.1.carries(play)) && !play.failed()
+    }
     /// Whether anything still needs the output: the transport, a player that
     /// fades out, a note that is tried or a preview.
     pub(super) fn sounds(&self) -> bool {
         let transport = self.playback.is_some() || self.retiring.is_some();
-        transport || !self.editors.ringing.is_empty() || self.suites.previews()
+        transport
+            || !self.editors.ringing.is_empty()
+            || self.suites.previews()
+            || self.scrub.is_some()
     }
     /// The tracks that are heard while keyboards play on them, each once, and
     /// which keyboards. That is so at any time, as nothing else plays those notes.

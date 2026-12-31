@@ -233,7 +233,11 @@ impl Bin {
         }
         let mut rows = Vec::new();
         for (row, listed) in doc.clip_list() {
-            let left = self.facts(project, &row.media);
+            let mut left = self.facts(project, &row.media);
+            if listed.clip.holds_notes() {
+                // It has no file that could be missing.
+                left = Some((u64::MAX, 1));
+            }
             let right = row.right.as_ref().map(|r| self.facts(project, r));
             let both = left.filter(|_| right != Some(None));
             let full = |f: (u64, u16)| row.offset == 0 && row.frames == f.0;
@@ -1213,6 +1217,7 @@ impl Studio {
     /// A clip from the Clip List is let go wherever the button comes up, also
     /// where no track could take it.
     pub(super) fn settle_drag(&mut self, ctx: &egui::Context) {
+        self.poll_scrub(ctx);
         let held = ctx.input(|i| i.pointer.primary_down() && zooming::released(i).is_none());
         if !held || self.view != mix::View::Edit {
             self.held_clips.clear();

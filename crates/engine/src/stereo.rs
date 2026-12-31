@@ -19,7 +19,8 @@ impl Clip {
     /// Every recording this clip plays, with its identity.
     pub fn files(&self) -> impl Iterator<Item = (&Path, Option<&str>)> {
         let right = self.right.iter();
-        std::iter::once((self.media.as_path(), self.sha256.as_deref()))
+        let own = std::iter::once((self.media.as_path(), self.sha256.as_deref()));
+        own.filter(|_| !self.holds_notes())
             .chain(right.map(|r| (r.media.as_path(), r.sha256.as_deref())))
     }
     /// Those, and what a stretched clip was made from.
@@ -38,7 +39,9 @@ impl Clip {
     }
     pub fn files_mut(&mut self) -> impl Iterator<Item = (&mut PathBuf, &mut Option<String>)> {
         let right = self.right.iter_mut();
-        std::iter::once((&mut self.media, &mut self.sha256))
+        let notes = self.props.notes.is_some();
+        let own = std::iter::once((&mut self.media, &mut self.sha256));
+        own.filter(move |_| !notes)
             .chain(right.map(|r| (&mut r.media, &mut r.sha256)))
     }
     /// One clip for both sides, if they differ in nothing but the recording.

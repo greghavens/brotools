@@ -24,7 +24,7 @@ impl Session {
             let Some(track) = self.tracks.get(i) else {
                 continue;
             };
-            if track.kind() != Kind::Audio {
+            if track.kind() != Kind::Audio && !track.shows_note_clips() {
                 continue;
             }
             out.insert(i);

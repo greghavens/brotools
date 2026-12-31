@@ -606,6 +606,7 @@ impl Studio {
             self.editors.pending = action;
             return;
         }
+        let smart = tools::smart(ctx);
         ctx.input(|i| {
             if i.modifiers.command {
                 for (key, by) in [(Key::OpenBracket, 0.5), (Key::CloseBracket, 2.)] {
@@ -619,7 +620,6 @@ impl Studio {
                 (Kit::Trim, Key::F6),
                 (Kit::Select, Key::F7),
                 (Kit::Grab, Key::F8),
-                (Kit::Smart, Key::F9),
                 (Kit::Pencil, Key::F10),
             ] {
                 // The same key goes through the shapes.
@@ -629,6 +629,9 @@ impl Studio {
                     }
                     ed.kit = kit;
                 }
+            }
+            if smart {
+                ed.kit = Kit::Smart;
             }
             if !i.modifiers.is_none() {
                 return;
@@ -1753,7 +1756,7 @@ impl Studio {
         if ed.expanded {
             let smart = ed.kit == Kit::Smart;
             let frame = at(o, 4., 36., 31., 110.);
-            let help = "F9 · Moves, trims and selects by where you point";
+            let help = "F6+F7 · Moves, trims and selects by where you point";
             if key(ui, frame, Key::new("Smart Tool", help).lit(smart, BLUE)).clicked() {
                 ed.kit = Kit::Smart;
             }

@@ -82,6 +82,7 @@ mod rolls;
 mod routes;
 mod rulers;
 mod scrolling;
+mod scrub;
 mod sends;
 mod session_setup;
 mod skin;
@@ -291,6 +292,7 @@ struct Studio {
     delays: delay_view::Delays,
     mode: tools::Mode,
     tool: tools::Tool,
+    scrub: Option<scrub::Scrub>,
     span: Option<tools::Span>,
     clipboard: Option<clipboard::Audio>,
     paste_target: Option<usize>,
@@ -930,7 +932,10 @@ impl Studio {
                 self.editing.steady = Default::default();
                 return Err(e);
             }
+            doc.settle_note_clips(Some(old))?;
             doc.keep_listed(old);
+        } else {
+            doc.settle_note_clips(None)?;
         }
         self.take_in(doc, path, pool, bound)
     }
@@ -1146,6 +1151,7 @@ impl Studio {
         self.selection = None;
         self.board.drag = None;
         self.use_again(stays.unwrap_or_default());
+        self.hush_scrub();
         self.drag = None;
         self.inspector = None;
         self.mix_before = None;
@@ -2346,6 +2352,7 @@ impl Studio {
             }
             // A 1 of the keypad is no 1 for what follows.
             keypad::claim(ctx);
+            self.shuttle_keys(ctx);
             if self.dynamic_keys(ctx)
                 || self.render_keys(ctx)
                 || self.tab_keys(ctx)
@@ -2460,6 +2467,7 @@ impl Studio {
                 }
             }
             for (tool, _, _, key) in tools::Tool::ALL {
+                let Some(key) = key else { continue };
                 // The same key goes through the kinds of a tool.
                 for _ in 0..ctx.input(|i| window::presses(i, key)) {
                     if tool == tools::Tool::Pencil && self.tool == tool {
@@ -2467,6 +2475,9 @@ impl Studio {
                     }
                     self.tool = tool;
                 }
+            }
+            if tools::smart(ctx) {
+                self.tool = tools::Tool::Smart;
             }
             // Only a range that is being drawn goes with its drag.
             let other = !matches!(self.drag, Some(tools::Drag::Select)) && ctx.input(tools::held);
@@ -2811,6 +2822,7 @@ impl Studio {
         let snap = |sample| snap_with(sample, now);
         let pointer_frame = |at| snap(frame(at));
         let mut action = None;
+        let mut scrub_from = None;
         if let Some(detective) = &mut self.editing.detective {
             detective.missed(ui.ctx());
         }
@@ -3354,7 +3366,8 @@ impl Studio {
                         bars: &bars,
                         track: i,
                         lane,
-                        covered,
+                        covered: covered || track.shows_note_clips(),
+                        clips: track.shows_note_clips(),
                         color: if quiet { C::from_gray(119) } else { color },
                         tool: self.tool,
                         shape: self.editors.shape,
@@ -3382,7 +3395,7 @@ impl Studio {
                 let order = clip_view::order(shown);
                 let find = |at: egui::Pos2| {
                     // What plays is not what could be edited.
-                    if frozen {
+                    if frozen || track.midi.is_some() && !track.shows_note_clips() {
                         return None;
                     }
                     let clips = order.iter().rev().map(|&j| (j, place(&track.clips[j])));
@@ -3446,8 +3459,14 @@ impl Studio {
                     && let Some(from) = pressed
                 {
                     let hit = find(from);
-                    let zone = tools::zone(self.tool, hit.map(|h| h.1), from);
-                    if !matches!(zone, tools::Zone::Zoom | tools::Zone::Nothing) {
+                    // The Selector is the Scrubber while the Start key is held.
+                    let start = edit_menus::START.is_some_and(|start| now.contains(start));
+                    let zone = match self.tool {
+                        tools::Tool::Select if start => tools::Zone::Scrub,
+                        tool => tools::zone(tool, hit.map(|h| h.1), from),
+                    };
+                    let keeps = [tools::Zone::Zoom, tools::Zone::Scrub, tools::Zone::Nothing];
+                    if !keeps.contains(&zone) {
                         self.paste_target = Some(i);
                         self.board.pick(i);
                         self.editors.edit.let_go();
@@ -3456,6 +3475,10 @@ impl Studio {
                     }
                     self.drag = match (zone, hit) {
                         (tools::Zone::Zoom | tools::Zone::Nothing, _) => None,
+                        (tools::Zone::Scrub, _) => {
+                            scrub_from = Some((i, from));
+                            None
+                        }
                         (tools::Zone::Grab, Some((j, _))) => Some(tools::Drag::Move {
                             track: i,
                             clip: j,
@@ -3499,7 +3522,10 @@ impl Studio {
                         }
                     }
                 }
-                let chooses = !matches!(self.tool, tools::Tool::Zoom | tools::Tool::Pencil);
+                let chooses = !matches!(
+                    self.tool,
+                    tools::Tool::Zoom | tools::Tool::Pencil | tools::Tool::Scrub
+                );
                 if touch.double_clicked() && !noted && chooses {
                     spot = touch
                         .interact_pointer_pos()
@@ -3546,7 +3572,7 @@ impl Studio {
                         _ => color,
                     };
                     // Over notes the waveform stands on its own.
-                    let bare = frozen && track.midi.is_some();
+                    let bare = track.midi.is_some() && !track.shows_note_clips();
                     let ink = match bare {
                         true => C::from_white_alpha(110),
                         false => ink,
@@ -3571,7 +3597,11 @@ impl Studio {
                             wave(k, ink.gamma_multiply(0.6)).paint(&p, both, self.waves, &drawing);
                         }
                     }
-                    if own.sides.is_empty() {
+                    if clip.holds_notes() {
+                        if track.shows_note_clips() {
+                            clip_view::sketch(&cp, clip, whole, ink);
+                        }
+                    } else if own.sides.is_empty() {
                         let place = rect.shrink2(vec2(4., 0.));
                         tracks::fitted(ui, place, 10., ink, "Offline");
                     }
@@ -3777,6 +3807,24 @@ impl Studio {
             let to = pointer_frame(at.x);
             let lanes = Rect::from_min_max(pos2(left, r.bottom()), pos2(r.right(), names.bottom()));
             self.drop_clip(ui, lanes, (&rows, bottom), at, (x(to), to, scale));
+        }
+        if let Some((i, from)) = scrub_from {
+            let at = frame(from.x).min(self.end);
+            let own = scrub::under(&rows, i, from, self.span.as_ref(), Some(at));
+            match self.begin_scrub(own, from.x, at) {
+                Ok(()) => self.drag = Some(tools::Drag::Scrub),
+                Err(e) => self.status = format!("Error · {e}"),
+            }
+        }
+        if let Some(at) = pointer {
+            self.move_scrub(at.x, 1. / scale, now);
+        }
+        if let Some(own) = &self.scrub {
+            let at = x(own.heard()).round() + 0.5;
+            if (left..=r.right()).contains(&at) {
+                let ink = Stroke::new(1_f32, C::from_rgb(254, 60, 60));
+                floor.vline(at, r.bottom()..=bottom, ink);
+            }
         }
         self.drop_tracks(ui, names, &drops, false);
         if !ui.input(|i| i.pointer.primary_down()) {
@@ -4096,6 +4144,7 @@ impl eframe::App for Studio {
         let [first, played] = self.part_played(played);
         self.editing.steps.hear(played);
         self.editors.sweep();
+        self.poll_scrub(ctx);
         if !self.editors.ringing.is_empty() {
             // Nothing else wakes an idle window to close the output.
             ctx.request_repaint_after(Duration::from_millis(100));

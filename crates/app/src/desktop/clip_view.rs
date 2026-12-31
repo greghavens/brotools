@@ -372,6 +372,23 @@ pub(super) fn shadows(p: &egui::Painter, above: impl Iterator<Item = Rect>, on: 
     }
 }
 
+/// The notes in a clip, as lines on the heights of their keys.
+pub(super) fn sketch(p: &egui::Painter, clip: &Clip, place: Rect, ink: C) {
+    let notes = clip.sketch();
+    let low = notes.iter().map(|n| n.1).min().unwrap_or(0);
+    let high = notes.iter().map(|n| n.1).max().unwrap_or(0);
+    let tall = (place.height() - 4.) / f32::from(high - low + 1).max(12.);
+    let middle = f32::from(low) + f32::from(high - low) / 2.;
+    for ([from, to], key) in notes {
+        let x = |part: f32| place.left() + part * place.width();
+        let y = place.center().y + (middle - f32::from(key)) * tall;
+        let line = Rect::from_x_y_ranges(
+            x(from)..=x(to).max(x(from) + 1.),
+            y - tall / 2.5..=y + tall / 2.5,
+        );
+        p.rect_filled(line, 0., ink);
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::super::tools::tests::Window;
@@ -694,3 +711,7 @@ mod tests {
         assert_eq!(texts(&shapes), ["A name that takes all the room"]);
     }
 }
+
+#[cfg(test)]
+#[path = "note_clips_tests.rs"]
+mod note_clips;

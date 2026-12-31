@@ -90,6 +90,8 @@ pub(super) enum Do {
     Render(freeze::Press),
     Restore,
     Scroll,
+    /// Show the clips of MIDI tracks, or their notes.
+    NoteClips(bool),
     /// Show the events of a MIDI track as a list.
     Events,
     NewFolder,
@@ -256,6 +258,12 @@ pub(super) fn menu(ui: &mut egui::Ui, track: &Track, folders: &Folders) -> Optio
     p.item(ui, true, "Scroll Into View", "", Do::Scroll);
     if track.midi.is_some() {
         p.item(ui, true, "Open in MIDI Event List", "Alt+=", Do::Events);
+        let name = match props.note_clips {
+            true => "Show Notes",
+            false => "Show MIDI Clips",
+        };
+        let thawed = track.frozen.is_none();
+        p.item(ui, thawed, name, "", Do::NoteClips(!props.note_clips));
     }
     ui.menu_button("Move To", |ui| {
         p.item(ui, true, "New Folder…", "", Do::NewFolder);
@@ -579,6 +587,22 @@ impl Studio {
                 let done = if on { "Made active" } else { "Made inactive" };
                 self.rework(done, |d, _, _| {
                     d.set_active(&tracks, on)?;
+                    Ok(tracks)
+                })?;
+            }
+            Do::NoteClips(on) => {
+                let mut tracks = some()?;
+                tracks.retain(|&i| doc.tracks[i].midi.is_some());
+                let done = if on {
+                    "Showing MIDI clips"
+                } else {
+                    "Showing notes"
+                };
+                self.editors.edit.let_go();
+                self.rework(done, |d, _, _| {
+                    for &i in &tracks {
+                        d.show_note_clips(i, on)?;
+                    }
                     Ok(tracks)
                 })?;
             }

@@ -12,6 +12,8 @@ pub(super) struct Strip<'a> {
     pub track: usize,
     /// The curve over it has the mouse.
     pub covered: bool,
+    /// Its clips show in place of the notes.
+    pub clips: bool,
     pub lane: Rect,
     pub color: C,
     pub tool: tools::Tool,
@@ -51,6 +53,8 @@ impl Strip<'_> {
             tracks: &[self.track],
             pencil: &[self.track],
             kit: match self.tool {
+                // There is nothing to scrub here, so it only looks.
+                tools::Tool::Scrub => Kit::Zoom,
                 tools::Tool::Smart => Kit::Smart,
                 tools::Tool::Zoom => Kit::Zoom,
                 tools::Tool::Trim => Kit::Trim,
@@ -65,6 +69,10 @@ impl Strip<'_> {
             velocity: self.entry.velocity,
         };
         let p = ui.painter_at(self.lane);
+        if self.clips {
+            // The clips draw what they hold.
+            return false;
+        }
         if notes.is_empty() {
             let at = self.lane.left_center() + vec2(10., 0.);
             let words = "No notes yet";
@@ -256,7 +264,7 @@ impl Studio {
         if self.doc.is_none() || self.ranged() || self.selection.is_some() {
             return false;
         }
-        let every = self.instruments();
+        let every = self.note_lanes();
         let Some(doc) = &self.doc else { return false };
         let hand = &mut self.editors.edit;
         hand.watch(doc);
@@ -298,7 +306,7 @@ impl Studio {
     /// The tracks of the Edit window that notes or time are chosen on.
     fn note_tracks(&self) -> Vec<usize> {
         let hand = &self.editors.edit;
-        let every = self.instruments();
+        let every = self.note_lanes();
         if hand.span.is_some() {
             return hand.covered(&every);
         }
@@ -312,7 +320,7 @@ impl Studio {
             return None;
         }
         let first = self.note_tracks().first().copied();
-        let picked = self.paste_target.filter(|t| self.instruments().contains(t));
+        let picked = self.paste_target.filter(|t| self.note_lanes().contains(t));
         first.or(picked)
     }
     pub(super) fn pastes_notes(&self) -> bool {
@@ -322,7 +330,7 @@ impl Studio {
         let lane = self
             .note_target()
             .ok_or("click an instrument track first")?;
-        let every = self.instruments();
+        let every = self.note_lanes();
         let keys: Vec<u8> = (0..128).rev().collect();
         let reach = Reach {
             tracks: &every,
@@ -342,6 +350,13 @@ impl Studio {
         let tracks = self.doc.iter().flat_map(|d| d.tracks.iter().enumerate());
         let own = tracks.filter(|(_, t)| t.midi.is_some());
         own.map(|(i, _)| i).collect()
+    }
+    /// Those whose lanes show the notes, and not the clips they lie in.
+    fn note_lanes(&self) -> Vec<usize> {
+        let mut all = self.instruments();
+        let tracks = self.doc.as_ref().map_or(&[][..], |d| &d.tracks);
+        all.retain(|&i| !tracks[i].shows_note_clips());
+        all
     }
 }
 #[cfg(test)]

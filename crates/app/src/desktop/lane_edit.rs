@@ -118,6 +118,7 @@ fn zone(
     let line = || is_on_line(trace, lane, sight, at).then_some(Zone::Line);
     match tool {
         Tool::Zoom => Zone::Zoom,
+        Tool::Scrub => Zone::Nothing,
         Tool::Select => Zone::Select,
         Tool::Trim => Zone::Trim,
         Tool::Grab | Tool::Pencil => point().or_else(line).unwrap_or(Zone::Nothing),

@@ -122,6 +122,16 @@ impl From<Command> for Action {
     }
 }
 impl Command {
+    /// Whether it needs recordings, which clips of notes have none of.
+    fn takes_audio(&self) -> bool {
+        match self {
+            Self::Consolidate | Self::Smooth(_) | Self::Fade(_) | Self::Crossfade => true,
+            Self::ClearGain | Self::Gain(_) | Self::Strip(..) | Self::Conform(_) => true,
+            Self::ToMain => true,
+            Self::Loop(_, fade) => fade.is_some(),
+            _ => false,
+        }
+    }
     /// Whether it adds, removes and reorders no clip.
     fn steady(&self, old: &Session, new: &Session) -> bool {
         match self {
@@ -265,6 +275,13 @@ fn hidden(doc: &Session, clips: &Clips) -> Result<bool> {
 }
 pub(super) const HIDDEN: &str = "these clips go on in hidden tracks. Show those first.";
 impl Area {
+    /// Whether a clip of notes is meant.
+    fn holds_notes(&self, doc: &Session) -> bool {
+        let clip = |&(t, c): &(usize, usize)| doc.tracks.get(t).and_then(|t| t.clips.get(c));
+        let touched = self.touched(doc);
+        let mut all = self.clips.iter().chain(&touched).filter_map(clip);
+        all.any(Clip::holds_notes)
+    }
     /// Clips with any part in the range.
     fn touched(&self, doc: &Session) -> Clips {
         let mut clips = Clips::new();
@@ -845,6 +862,9 @@ impl Studio {
     fn apply(&self, doc: &mut Session, pool: &mut MediaPool, command: &Command) -> Result<Done> {
         let shuffle = self.mode == tools::Mode::Shuffle;
         let follow = !self.editing.apart;
+        if command.takes_audio() && self.area().is_ok_and(|a| a.holds_notes(doc)) {
+            return Err("this works on audio clips. Leave out the MIDI clips.".into());
+        }
         Ok(match command {
             Command::Meter(bar, meter, reach, realign) => {
                 doc.change_meter(*bar, *meter, *reach, *realign)?;

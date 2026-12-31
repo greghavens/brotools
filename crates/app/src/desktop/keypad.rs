@@ -104,6 +104,97 @@ fn pad(event: &egui::Event) -> Option<(Pad, bool)> {
 fn pressed_id() -> egui::Id {
     egui::Id::new("keys of the keypad")
 }
+/// What a key says to Shuttle Lock.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Stroke {
+    /// Whether it came with the Start key, and can begin one.
+    Digit(u8, bool),
+    Forward,
+    Back,
+    End,
+    /// A key that is held down says nothing new.
+    Again,
+}
+fn lock_id() -> egui::Id {
+    egui::Id::new("shuttle lock")
+}
+fn strokes_id() -> egui::Id {
+    egui::Id::new("keys of the shuttle lock")
+}
+/// What this key says to a lock, or to begin one.
+fn stroke(event: &egui::Event, locked: bool) -> Option<Stroke> {
+    let egui::Event::Key {
+        key,
+        physical_key,
+        pressed: true,
+        repeat,
+        modifiers,
+    } = event
+    else {
+        return None;
+    };
+    let pad = PADS.iter().find(|p| Some(p.0) == *physical_key);
+    let start = edit_menus::START.is_some_and(|s| modifiers.matches_exact(s));
+    let plain = locked && modifiers.is_none();
+    let own = match (pad.map(|p| p.1), key) {
+        (Some(Pad::Digit(n)), _) if start || plain => Stroke::Digit(n, start),
+        (None, Key::Plus) if plain => Stroke::Forward,
+        (None, Key::Minus) if plain => Stroke::Back,
+        (None, Key::Space | Key::Escape) if plain => Stroke::End,
+        _ => return None,
+    };
+    Some(if *repeat { Stroke::Again } else { own })
+}
+/// Takes them out of this window in the order in which they came. No other key of the
+/// session has been looked at by then, and whatever is taken here goes nowhere else. Whether
+/// a lock really begins shows in this frame, so the keys behind that come again in the next.
+fn take_strokes(ctx: &egui::Context) {
+    let mut locked = ctx.data(|d| d.get_temp(lock_id())).unwrap_or(false);
+    let (mut new, mut later) = (vec![], vec![]);
+    let (mut begins, mut guards) = (false, Guards::new(ctx));
+    ctx.input_mut(|i| {
+        i.events.retain(|e| {
+            if begins {
+                let key = matches!(e, egui::Event::Key { .. } | egui::Event::Text(_));
+                if key {
+                    later.push((e.clone(), guards.of(e)));
+                }
+                return !key;
+            }
+            let own = stroke(e, locked);
+            match own {
+                Some(Stroke::Digit(..)) => begins = !locked,
+                Some(Stroke::End) => locked = false,
+                _ => {}
+            }
+            new.extend(own);
+            own.is_none()
+        });
+    });
+    if !new.is_empty() {
+        ctx.data_mut(|d| {
+            d.insert_temp(lock_id(), locked);
+            d.get_temp_mut_or_default::<Vec<Stroke>>(strokes_id())
+                .extend(new);
+        });
+    }
+    if !later.is_empty() {
+        let place = unsure_id(ctx);
+        ctx.data_mut(|d| {
+            d.get_temp_mut_or_default::<Unsure>(place).extend(later);
+        });
+        ctx.request_repaint();
+    }
+}
+/// Whether there is a lock, for the windows that look for its keys after this.
+pub(super) fn tell_lock(ctx: &egui::Context, locked: bool) {
+    ctx.data_mut(|d| d.insert_temp(lock_id(), locked));
+}
+/// Those of all windows since the last time.
+pub(super) fn strokes(ctx: &egui::Context) -> Vec<Stroke> {
+    let all = ctx.data_mut(|d| d.remove_temp(strokes_id()));
+    all.unwrap_or_default()
+}
 /// What held the session as a key went down.
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 struct Held {
@@ -294,6 +385,8 @@ fn take(ctx: &egui::Context, enter: bool) {
     if is_typed_in(ctx) {
         return;
     }
+    // They do not wait, or a later key could end the lock ahead of them.
+    take_strokes(ctx);
     let [before, now] = focus(ctx);
     if is_unsure(ctx) {
         wait(ctx, |_| false);
@@ -333,6 +426,7 @@ impl Studio {
             took: self.tape.live.is_some(),
         };
         ctx.data_mut(|d| d.insert_temp(held_id(), self.keypad.held));
+        tell_lock(ctx, self.locked().is_some());
     }
     fn records_now(&self) -> bool {
         self.recording.is_some() || self.tape.live.is_some()
@@ -341,6 +435,7 @@ impl Studio {
     /// false while a dialog or a recording holds the session. Returns whether
     /// one of them stops a recording then.
     pub(super) fn run_pads(&mut self, ctx: &egui::Context, free: bool) -> bool {
+        self.shuttle_keys(ctx);
         let all = ctx.data_mut(|d| d.remove_temp::<Vec<(Pad, Held)>>(pressed_id()));
         if ctx
             .data_mut(|d| d.remove_temp::<bool>(automation_id()))

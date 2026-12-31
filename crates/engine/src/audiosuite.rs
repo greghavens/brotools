@@ -485,6 +485,7 @@ fn lone(name: String) -> Track {
 fn heard(track: &Track, range: &Range<u64>, only: Option<usize>) -> Result<Vec<Clip>> {
     let mut out = Vec::new();
     let clips = track.clips.iter().enumerate();
+    let clips = clips.filter(|(_, c)| !c.holds_notes());
     for (_, clip) in clips.filter(|(n, _)| only.is_none_or(|o| o == *n)) {
         if let Some(mut part) = takes::portion(clip, range.clone())? {
             part.start -= range.start;
@@ -1089,7 +1090,7 @@ impl<'a> Work<'a> {
                 tile[n] = audio.get(at + n).copied().unwrap_or_default();
                 keys[0][n] = key.and_then(|k| k.get(at + n)).copied().unwrap_or_default();
             }
-            rack.run(&mut tile[..count], &keys, &[], at as u64);
+            rack.run(&mut tile[..count], &keys, &[], (at as u64, None));
             // The output trails what was read, so nothing is overwritten early.
             for (n, x) in tile[..count].iter().enumerate() {
                 if let Some(to) = (at + n).checked_sub(late) {
