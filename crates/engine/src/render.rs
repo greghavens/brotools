@@ -836,32 +836,33 @@ struct Id {
 /// What tells a file from others while nobody has it open: when it was made, and
 /// where the disk has it, if the system says so.
 type Mark = (Option<SystemTime>, Option<(u64, u64)>);
-fn mark(now: &std::fs::Metadata, file: &File) -> Mark {
+fn mark(now: &std::fs::Metadata, path: &Path) -> Mark {
     #[cfg(unix)]
     let place = Some({
         use std::os::unix::fs::MetadataExt;
         (now.dev(), now.ino())
     });
     #[cfg(windows)]
-    let place = winapi_util::file::information(file)
+    let place = File::open(path)
+        .and_then(winapi_util::file::information)
         .ok()
         .map(|i| (i.volume_serial_number(), i.file_index()));
     #[cfg(not(windows))]
-    let _ = file;
+    let _ = path;
     (now.created().ok(), place)
 }
 impl Id {
-    fn closed(now: &std::fs::Metadata, file: &File) -> Result<Self> {
+    fn closed(now: &std::fs::Metadata, path: &Path) -> Result<Self> {
         Ok(Self {
             handle: None,
-            mark: mark(now, file),
+            mark: mark(now, path),
             length: now.len(),
             changed: now.modified()?,
         })
     }
-    fn of(file: File) -> Result<Self> {
+    fn of(file: File, path: &Path) -> Result<Self> {
         let now = file.metadata()?;
-        let own = Self::closed(&now, &file)?;
+        let own = Self::closed(&now, path)?;
         Ok(Self {
             handle: Some(same_file::Handle::from_file(file)?),
             ..own
@@ -870,10 +871,12 @@ impl Id {
     /// The same file, and nobody has written to it.
     fn is(&self, path: &Path) -> Result<bool> {
         let now = path.symlink_metadata()?;
-        let own = mark(&now, &File::open(path)?);
+        if !now.is_file() {
+            return Ok(false);
+        }
+        let own = mark(&now, path);
         // Without a place on the disk it could be any other.
-        let same = now.is_file()
-            && own.1.is_some()
+        let same = own.1.is_some()
             && (now.len(), now.modified()?) == (self.length, self.changed)
             && own == self.mark;
         Ok(same
@@ -902,7 +905,7 @@ impl PartialEq<PathBuf> for NewFile {
 impl NewFile {
     /// A file that was just made there, still open.
     pub fn made(path: PathBuf, file: Option<File>) -> Self {
-        let id = file.and_then(|f| Id::of(f).ok()).map(Arc::new);
+        let id = file.and_then(|f| Id::of(f, &path).ok()).map(Arc::new);
         Self {
             path,
             id,
@@ -915,7 +918,7 @@ impl NewFile {
         path: PathBuf,
     ) -> std::result::Result<Self, tempfile::PersistError> {
         let file = file.persist_noclobber(&path)?;
-        let id = Id::of(file).ok().map(Arc::new);
+        let id = Id::of(file, &path).ok().map(Arc::new);
         Ok(Self {
             path,
             id,
@@ -928,8 +931,8 @@ impl NewFile {
         path: PathBuf,
     ) -> std::result::Result<Self, tempfile::PathPersistError> {
         // Moving changes none of it.
-        let own = File::open(&file).ok();
-        let id = own.and_then(|own| Id::closed(&own.metadata().ok()?, &own).ok());
+        let now = file.metadata().ok();
+        let id = now.and_then(|now| Id::closed(&now, &file).ok());
         let id = id.map(Arc::new);
         file.persist_noclobber(&path)?;
         Ok(Self {
