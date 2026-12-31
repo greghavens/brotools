@@ -142,8 +142,14 @@ impl Thru {
         desk.tracks.clear();
     }
     /// These tracks hear these keyboards from now on, through these strips. One
-    /// that no longer does, or hears another, lets go of what it holds.
-    pub fn turn(&self, strips: Option<Through>, tracks: Vec<(usize, Listen)>, at: u64) {
+    /// that no longer does, or hears another, lets go of what it holds. Returns what
+    /// those heard until now, and when that was over.
+    pub fn turn(
+        &self,
+        strips: Option<Through>,
+        tracks: Vec<(usize, Listen)>,
+        at: u64,
+    ) -> (Instant, Vec<Listen>) {
         let mut desk = self.desk();
         if let Some(wire) = &desk.wire {
             wire.shared.at.store(at, Relaxed);
@@ -156,7 +162,10 @@ impl Thru {
         // unless they went on with what was held.
         let same = |t: usize| desk.set == set || desk.set == last && kept.contains(&t);
         desk.cut(|t| same(t.0) && tracks.contains(t));
+        let mut gone = std::mem::take(&mut desk.tracks);
+        gone.retain(|t| !tracks.contains(t));
         (desk.set, desk.live, desk.tracks) = (set, live, tracks);
+        (Instant::now(), gone.into_iter().map(|t| t.1).collect())
     }
     /// Lets go of everything.
     pub fn hush(&self) {
