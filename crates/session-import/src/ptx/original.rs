@@ -165,6 +165,8 @@ pub struct Original {
     /// The number for the next track that `raw` does not have. None is used twice, also
     /// if its track is gone.
     next: u64,
+    /// The document is made here, and all of it is known.
+    ours: bool,
 }
 /// Where a recovered session belongs.
 #[derive(Serialize, Deserialize)]
@@ -293,6 +295,14 @@ impl Original {
             answers: Answers::new(),
             folded: false,
             next: 0,
+            ours: false,
+        }
+    }
+    /// For a document that an export begins with.
+    pub(super) fn blank(path: &Path, raw: Vec<u8>, project: &Path) -> Self {
+        Self {
+            ours: true,
+            ..Self::new(path, raw, None, project)
         }
     }
     pub fn path(&self) -> &Path {
@@ -360,6 +370,7 @@ impl Original {
             repair,
             folded: self.folded,
             next: self.next,
+            ours: self.ours,
             ..last.into()
         };
         let mut out = super::save(&self.raw, audio, picked, &self.project, session, earlier)?;
@@ -472,6 +483,7 @@ impl Original {
             answers,
             folded: self.folded,
             next,
+            ours: self.ours,
         };
         Ok(Moved {
             original,
@@ -609,6 +621,7 @@ impl Original {
             answers: Answers::new(),
             folded: !about.mutes_apart,
             next: about.next,
+            ours: false,
         }))
     }
 }
