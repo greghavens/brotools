@@ -328,6 +328,12 @@ fn is_spare(last: Option<Held>, own: Held, next: Option<Held>) -> bool {
     if less.is_empty() {
         return false;
     }
+    // Where a side leaves the edge or gets there can count to the frame, however
+    // close the two lines are.
+    let edge = with.iter().any(|h| h.0.1[0].abs() >= END);
+    if edge && with.iter().any(|h| h.0.1[0] != own.0.1[0]) {
+        return false;
+    }
     let at = own.0.0;
     let to = next.map_or(at.saturating_add(1), |p| p.0.0 - 1);
     // All the way to a side is something else than nearly there.
