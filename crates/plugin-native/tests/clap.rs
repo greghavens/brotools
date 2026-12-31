@@ -431,7 +431,7 @@ fn bro_tools_opens_it_as_any_other() -> Result<()> {
         assert_eq!((hosting.set(7, 9.)?, hosting.set(9, 20.4)?), (1., 20.));
         assert!(hosting.set(11, 1.).is_err() && hosting.set(1, 1.).is_err());
         assert_eq!(hosting.values(), [(7, 1.), (9, 20.)]);
-        assert!(hosting.left_out().unwrap().starts_with("2 controls"));
+        assert!(hosting.left_out().unwrap().starts_with("2 of its controls"));
     }
     let dir = tempfile::tempdir()?;
     let none = name("x", &dir.path().join("none.clap"))?;

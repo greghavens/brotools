@@ -916,7 +916,9 @@ impl Hosting {
     /// What the user should know of how it was opened.
     pub fn left_out(&self) -> Option<String> {
         let [omitted, lost] = self.left;
-        let omitted = (omitted > 0).then(|| format!("{omitted} controls make no sense"));
+        let omitted = (omitted > 0).then(|| {
+            format!("{omitted} of its controls are left out, as their ranges are not valid")
+        });
         let lost = (lost > 0)
             .then(|| format!("{lost} settings of the session have no control in this version"));
         let all = omitted.into_iter().chain(lost).collect::<Vec<_>>();
