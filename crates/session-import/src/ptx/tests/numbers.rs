@@ -463,7 +463,27 @@ fn clips_without_a_track_are_named() {
         .into_iter()
         .collect();
     assert_eq!(now.loose.len(), 1);
+    // The file has this one in its list, on a track or not.
+    assert!(original.rewrite(&now).unwrap().missing.is_empty());
+    now.loose[0].frames -= 1;
     let out = original.rewrite(&now).unwrap();
     assert_eq!(out.missing, ["Clips without a track"]);
     assert!(out.bytes == original.rewrite(&first).unwrap().bytes);
+}
+
+#[test]
+fn a_clip_taken_off_its_track_stays_in_the_list_of_the_file() {
+    let song = Song::new(&document(&tables(&[]), 0xc5));
+    let (first, original) = song.open();
+    let mut now = first.clone();
+    let track = now.tracks.iter_mut().find(|t| !t.clips.is_empty()).unwrap();
+    track.clips.clear();
+    now.keep_listed(&first);
+    assert!(!now.loose.is_empty());
+    let out = original.rewrite(&now).unwrap();
+    assert!(out.missing.is_empty(), "{:?}", out.missing);
+    let count = |bytes: &[u8]| Document::decode(bytes).unwrap().clips.len();
+    assert!(count(&out.bytes) >= count(&document(&tables(&[]), 0xc5)));
+    let again = Document::decode(&out.bytes).unwrap();
+    assert!(again.playlists.iter().any(|p| p.events.is_empty()));
 }
