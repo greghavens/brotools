@@ -227,6 +227,8 @@ struct Control {
     begun: AtomicBool,
     /// The turns that it goes on counting from.
     inherited: AtomicU64,
+    /// Reads what its player needs from a frame on.
+    seeker: Option<Box<dyn Fn(u64) + Send + Sync>>,
 }
 /// Where a stream is, and how it got there.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -238,6 +240,13 @@ struct Moment {
     turns: u64,
 }
 impl Control {
+    /// Has everything there that sounds after a jump to this frame. Call it ahead of
+    /// that, and never in the callback.
+    fn prepare(&self, frame: u64) {
+        if let Some(seeker) = &self.seeker {
+            seeker(frame);
+        }
+    }
     /// None while a seek is on its way. Until it goes on from another one, that
     /// of the other.
     fn moment(&self) -> Option<Moment> {
@@ -851,15 +860,13 @@ impl Renderer {
         }
     }
 }
-fn play(mut player: Player, id: Option<&String>) -> Result<()> {
+fn play(player: Player, id: Option<&String>) -> Result<()> {
     let reach = player
         .placed()
         .map(|(_, (first, stereo), _)| first.saturating_add(stereo.into()));
     let reach = reach.collect();
     let id = id.map(String::as_str);
     let mut out = Out::open(id, player.sample_rate(), None, None, &reach)?;
-    player.stream()?;
-    let prepare = player.seeker();
     let playback = out.play(player, None)?;
     let ctrl = &playback.ctrl;
     println!("Commands are pause, play, seek FRAME, stop (rewind), quit");
@@ -873,7 +880,11 @@ fn play(mut player: Player, id: Option<&String>) -> Result<()> {
             let cmd = match line.trim() {
                 "pause" => PAUSE,
                 "play" => PLAY,
-                "stop" => STOP,
+                "stop" => {
+                    // It goes back to the start.
+                    input.prepare(0);
+                    STOP
+                }
                 "quit" => {
                     input.done.store(true, Relaxed);
                     break;
@@ -884,7 +895,7 @@ fn play(mut player: Player, id: Option<&String>) -> Result<()> {
                     .filter(|n| *n < STOP - 1)
                 {
                     Some(n) => {
-                        prepare(n);
+                        input.prepare(n);
                         n + 1
                     }
                     None => {
