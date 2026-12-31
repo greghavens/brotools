@@ -14,6 +14,8 @@ pub struct Row {
     pub channel: Option<u8>,
     pub offset: u64,
     pub frames: u64,
+    /// Tells clips of other notes apart, as those have no recording.
+    pub notes: Option<u64>,
 }
 /// One row of the Clip List.
 pub struct Listed<'a> {
@@ -96,6 +98,7 @@ impl Clip {
             channel: self.props.channel,
             offset: self.offset,
             frames: self.frames,
+            notes: self.props.notes.as_ref().map(|n| n.identity()),
         }
     }
     /// The clip as the list keeps it, without what it had from its track.
