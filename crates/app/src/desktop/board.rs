@@ -102,7 +102,6 @@ pub(super) enum Do {
     Eye(usize),
     Convert,
     Coalesce,
-    CoalesceTrim,
     /// Mute these sends, or have all of them back.
     MuteSends(Bank),
     ClearClips,
@@ -114,10 +113,6 @@ pub(super) enum Bank {
     All,
     First,
     Second,
-}
-fn chosen_trims(doc: &Session, chosen: &BTreeSet<usize>) -> bool {
-    let mut all = chosen.iter().filter_map(|&i| doc.tracks.get(i));
-    all.any(brotools_engine::Track::has_trims)
 }
 impl Bank {
     fn slots(self) -> std::ops::Range<usize> {
@@ -283,9 +278,6 @@ pub(super) fn menu(ui: &mut egui::Ui, track: &Track, folders: &Folders) -> Optio
     }
     ui.separator();
     p.0 = freeze::track_menu(ui, track).or(p.0);
-    let trims = track.has_trims();
-    let name = "Coalesce Trim Automation";
-    p.item(ui, trims, name, "", Do::CoalesceTrim);
     if kind == Kind::Vca {
         let name = "Coalesce VCA Master Automation";
         p.item(ui, true, name, "", Do::Coalesce);
@@ -700,13 +692,6 @@ impl Studio {
                     Ok(tracks)
                 })?;
             }
-            Do::CoalesceTrim => {
-                let tracks = some()?;
-                self.rework("Coalesced trim automation", |d, _, _| {
-                    d.coalesce_trims(&tracks)?;
-                    Ok(tracks)
-                })?;
-            }
             Do::Coalesce => {
                 let tracks = some()?;
                 self.rework("Coalesced the VCA master", |d, _, _| {
@@ -1073,10 +1058,7 @@ impl Studio {
         p.item(ui, open, "Create Click Track", "", Do::Click);
         let name = "Clear All Clip Indicators";
         p.item(ui, open, name, "Alt+C", Do::ClearClips);
-        let trims = |doc: &Session| chosen_trims(doc, &self.chosen());
-        let trims = self.doc.as_ref().is_some_and(trims);
-        let name = "Coalesce Trim Automation";
-        p.item(ui, trims, name, "", Do::CoalesceTrim);
+        later(ui, &["Coalesce Trim Automation"]);
         let vca = all(Kind::Vca);
         p.item(ui, vca, "Coalesce VCA Master Automation", "", Do::Coalesce);
         for (name, only) in [("Input Only", true), ("Auto Input", false)] {
