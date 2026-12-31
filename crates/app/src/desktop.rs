@@ -2087,9 +2087,20 @@ impl Studio {
             false => Action::Split,
         }
     }
+    /// The selection as a stretch of time, for all that play, record, render, show
+    /// or measure it. In a lane it can go on behind the end of the session, up to
+    /// the last point, but that is no time of the session.
+    fn time_range(&self) -> Option<std::ops::Range<u64>> {
+        let span = self.span.as_ref()?;
+        let mut range = span.range();
+        if span.lane().is_some() {
+            range.end = range.end.min(self.end);
+        }
+        (!range.is_empty()).then_some(range)
+    }
     /// The part of the selection that lies inside the session.
     fn loopable(&self) -> Option<std::ops::Range<u64>> {
-        let range = self.span.as_ref()?.range();
+        let range = self.time_range()?;
         let range = range.start..range.end.min(self.end);
         (!range.is_empty()).then_some(range)
     }
@@ -2481,6 +2492,7 @@ impl Studio {
         let rolled = self.rolled();
         let still = !rolled.is_empty() || self.stopped();
         let follows = self.follows();
+        let timed = self.time_range();
         let Some(doc) = &mut self.doc else {
             ui.add_space(ui.available_height() * 0.3);
             ui.vertical_centered(|ui| {
@@ -2528,9 +2540,8 @@ impl Studio {
             visible,
             hidden,
             cursor: self.cursor,
-            chosen: (self.selection, self.span.as_ref().map(tools::Span::range)),
+            chosen: (self.selection, timed.clone()),
         };
-        sight.chosen.1 = sight.chosen.1.filter(|c| !c.is_empty());
         sight.scroll = self.scrolling.follow(&sight);
         self.scroll = sight.scroll;
         let start = hidden * self.scroll;
@@ -2789,9 +2800,7 @@ impl Studio {
             }
         }
         let band = Rect::from_min_max(pos2(left, r.top()), r.max);
-        if let Some(range) = self.span.as_ref().map(tools::Span::range)
-            && !range.is_empty()
-        {
+        if let Some(range) = &timed {
             let (from, to) = (x(range.start).max(left), x(range.end).min(r.right()));
             if from < to {
                 let place = Rect::from_x_y_ranges(from..=to, r.y_range());
@@ -3502,7 +3511,8 @@ impl Studio {
                     self.span = Some(point.in_lane(Some(lane)));
                     action = Some(Action::Seek(at));
                 }
-                lane_edit::Ask::Zoom(at, by) => {
+                lane_edit::Ask::Zoom(lane, at, by) => {
+                    self.look_in_lane(i, lane);
                     let was = self.sight();
                     self.magnify(at, by);
                     self.keep_view(was);
