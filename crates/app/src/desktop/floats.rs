@@ -95,7 +95,7 @@ impl Studio {
     pub(super) fn floats(&mut self, ctx: &egui::Context, free: bool) -> bool {
         self.fit_grid();
         let mut act = None;
-        let mut keys = [const { None }; 12];
+        let mut keys = [const { None }; 13];
         // It also stops a take on armed tracks.
         let open = free && !self.asked();
         if self.floats.transport {
@@ -135,6 +135,7 @@ impl Studio {
         (keys[6], clock) = self.setup_window(ctx, free);
         keys[7] = self.preferences_window(ctx);
         keys[11] = self.hardware_window(ctx, free);
+        keys[12] = self.surround_window(ctx, free);
         let beats;
         (keys[8], beats) = self.detective_window(ctx, free);
         keys[9] = self.send_windows(ctx, mixes);
