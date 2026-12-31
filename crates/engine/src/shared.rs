@@ -150,6 +150,8 @@ pub struct Standing {
     /// Who would like to own it.
     pub asked: Vec<String>,
     pub latest: Option<PostId>,
+    /// All that were the latest in their turn. One that still waits is in neither list.
+    pub won: BTreeSet<PostId>,
     /// Posts that came to nothing, as another one was first. They are all still there.
     pub lost: Vec<PostId>,
     /// Recordings of the latest one that are not here yet.
@@ -254,10 +256,6 @@ impl What {
 impl Post {
     /// The hash in the first line tells whether all of it has arrived.
     fn read(path: &Path, id: &PostId) -> Result<Self> {
-        #[derive(Deserialize)]
-        struct Head {
-            format: u32,
-        }
         const FIRST: u64 = 65;
         let long = size(path)?;
         if !(FIRST..=LONGEST + FIRST).contains(&long) {
@@ -269,6 +267,17 @@ impl Post {
         if hash[64] != b'\n' || sha256(own).as_bytes() != &hash[..64] {
             return Err("it is not whole".into());
         }
+        Self::parse(own, id)
+    }
+    /// The one check of what is read, and of what is about to be written.
+    fn parse(own: &[u8], id: &PostId) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct Head {
+            format: u32,
+        }
+        if own.len() as u64 > LONGEST {
+            return Err("it holds too much".into());
+        }
         // Another version of the program can say more, but that it is one stays.
         if serde_json::from_slice::<Head>(own)?.format != FORMAT {
             return Err("it was made by another version of Bro Tools".into());
@@ -276,7 +285,7 @@ impl Post {
         let post: Self = serde_json::from_slice(own)?;
         match post.id == *id && post.clock < LATEST && post.valid() {
             true => Ok(post),
-            false => Err("it is damaged".into()),
+            false => Err("it holds what no post can, as a name that is too long".into()),
         }
     }
     /// What the engine itself does not check later on.
@@ -399,12 +408,10 @@ impl Member {
                 what: what.clone(),
             };
             let text = serde_json::to_vec(&post)?;
-            if text.len() as u64 > LONGEST {
-                return Err("this track holds too much to be posted".into());
-            }
+            Post::parse(&text, &id).map_err(|e| format!("this cannot be posted: {e}"))?;
             // With room for what others post at the same time.
             let all = reader.sizes.values().sum::<u64>() + text.len() as u64;
-            if all > ALL - 4 * LONGEST || post.clock >= LATEST {
+            if all > ALL - 4 * LONGEST {
                 return Err("this folder is full. Share the session anew".into());
             }
             let hash = sha256(&text);
@@ -563,6 +570,7 @@ impl Reader {
                     }
                     if mine && version.base == own.latest {
                         own.latest = Some(id.clone());
+                        own.won.insert(id.clone());
                         own.name = plain(&version.name, NAME);
                     } else {
                         own.lost.push(id.clone());
@@ -821,7 +829,9 @@ impl Session {
                     break;
                 }
                 Err(e) if all.len() == 1 => {
-                    out.push((all.remove(0).id, Refused::Never(e.to_string())));
+                    let one = all.remove(0);
+                    let why = self.whose_fault(&one, &e.to_string());
+                    out.push((one.id, why));
                 }
                 // One of them spoils it for the others.
                 Err(_) => {
@@ -832,6 +842,26 @@ impl Session {
             }
         }
         out
+    }
+    /// Whether a post is broken in itself, or only does not fit this session as it is
+    /// now. The first cannot even stand alone, with a bus for each that it names.
+    fn whose_fault(&self, one: &Arrived, why: &str) -> Refused {
+        let mut lone = blank(self.sample_rate);
+        let alone = lone.place_unit(&[], one).and_then(|()| {
+            let mut names = BTreeSet::new();
+            for t in &lone.tracks {
+                names.extend(t.routing.output.clone());
+                names.extend(t.routing.sends.iter().map(|s| s.bus.clone()));
+                names.extend(t.inserts.iter().filter_map(|i| i.key.clone()));
+            }
+            names.retain(|n| lone.tracks.iter().all(|t| !t.answers_to(n)));
+            lone.tracks.extend(names.into_iter().map(Track::auxiliary));
+            lone.check_mix()
+        });
+        match alone {
+            Ok(()) => Refused::Later(why.to_owned()),
+            Err(e) => Refused::Never(e.to_string()),
+        }
     }
     /// The first of these that lacks a bus or a key input here, or that takes one from a
     /// track that has it now.
@@ -880,7 +910,7 @@ impl Session {
     }
     /// One of them in the place of what was there `before`, without a look at the whole.
     fn replace_unit(&mut self, before: &Self, one: &Arrived) -> std::result::Result<(), Refused> {
-        let (version, never) = (&one.version, |e: &str| Refused::Never(e.to_owned()));
+        let version = &one.version;
         let find = |doc: &Self| doc.shared_tracks().remove(&version.track);
         let old = find(self).filter(|_| !one.apart).unwrap_or_default();
         if let Some(unit) = find(before).filter(|_| !one.apart) {
@@ -892,17 +922,16 @@ impl Session {
             }
         } else if one.from.is_some() && !one.apart {
             let why = format!("{} was taken out here meanwhile", version.name);
-            return Err(Refused::Never(why));
+            return Err(Refused::Later(why));
         }
         let ppq = self.ppq();
         let odd = |t: &Track| ppq.zip(t.midi.as_ref()).is_some_and(|(p, m)| p != m.ppq);
         if one.tracks.iter().any(odd) {
-            return Err(never(
-                "it counts its ticks in another way than this session",
-            ));
+            let why = "it counts its ticks in another way than this session";
+            return Err(Refused::Later(why.into()));
         }
         self.place_unit(&old, one)
-            .map_err(|e| Refused::Never(e.to_string()))
+            .map_err(|e| self.whose_fault(one, &e.to_string()))
     }
     fn place_unit(&mut self, old: &[usize], one: &Arrived) -> Result<()> {
         // A mono track without playlists is the main lane of one that has some.
