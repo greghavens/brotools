@@ -2084,9 +2084,12 @@ impl Studio {
     }
     /// The session as the solo and input buttons leave it.
     fn player(&mut self, doc: &Session) -> Result<Player> {
+        // On all of its channels or on two, by what the device has at this rate.
+        let wide = doc.outputs.iter().any(|o| o.wide.is_some());
+        let there = wide.then(|| self.open_out(doc.sample_rate));
+        let there = there.and_then(|out| u16::try_from(out.ok()?.channels).ok());
         let player = self.sounding(|own| -> Result<Player> {
-            // On all of its channels, or on two.
-            let shown = doc.for_width(own.io.width(false));
+            let shown = doc.for_width(there);
             let mut player = shown.metered(&own.path, &mut own.pool)?;
             own.surround.strips = doc.channel_strips()?;
             own.add_keys(doc, &mut player);
