@@ -553,8 +553,12 @@ fn drawn(
 impl Studio {
     pub(super) fn answer_lane(&mut self, i: usize, ask: Ask) {
         match ask {
-            Ask::Hold(hand) => self.auto_lanes.hand = Some(hand),
+            Ask::Hold(hand) => {
+                self.work_in_lane(i, hand.lane, hand.trims());
+                self.auto_lanes.hand = Some(hand);
+            }
             Ask::Done(hand) => {
+                self.work_in_lane(i, hand.lane, hand.trims());
                 self.auto_lanes.hand = None;
                 if let Err(e) = self.edit_lane(&hand) {
                     self.status = format!("Error · {e}");
@@ -573,7 +577,12 @@ impl Studio {
                     self.status = format!("Error · {e}");
                 }
             }
-            Ask::Say(why) => self.status = why,
+            Ask::Touch(lane, why) => {
+                self.work_in_lane(i, lane, None);
+                if let Some(why) = why {
+                    self.status = why;
+                }
+            }
             // The window does these, as on a track.
             Ask::Seek(..) | Ask::Zoom(..) => {}
         }
@@ -627,12 +636,11 @@ impl Studio {
             self.zooming.toggle.move_lane(turned);
         }
     }
-    /// Whether the lane that this was made in is there, if it was made in one.
+    /// Whether the lane that this was made in can be seen, if it was made in one.
     pub(super) fn lane_shown(&self, span: Option<&tools::Span>) -> bool {
-        span.is_none_or(|span| {
-            let what = |lane| self.auto_lanes.what(*span.tracks().start(), lane);
-            span.lane().is_none_or(|lane| what(lane).is_some())
-        })
+        let own = span.and_then(|s| Some((*s.tracks().start(), s.lane()?)));
+        let there = |(i, lane)| self.lane_at(self.doc.as_ref()?, i, lane);
+        own.is_none_or(|own| there(own).is_some())
     }
 }
 
