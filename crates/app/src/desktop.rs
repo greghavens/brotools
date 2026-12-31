@@ -104,6 +104,7 @@ mod usual;
 mod wait;
 mod waves;
 mod window;
+mod workspace;
 mod zoom_toggle;
 mod zooming;
 use super::*;
@@ -362,6 +363,7 @@ struct Studio {
     hardware: hardware::Hardware,
     scrolling: scrolling::Scrolling,
     usage: usage::Usage,
+    workspace: workspace::Workspace,
     universe: universe::Universe,
     dialog: Option<dialogs::Dialog>,
     session_data: Option<Box<import_data::Window>>,
@@ -1018,6 +1020,7 @@ impl Studio {
                 self.event_list.renew();
                 self.editors.mark = None;
                 self.clip_list.forget();
+                self.hush_file();
                 self.held_clips.clear();
                 self.board.sought = None;
             }
@@ -1520,7 +1523,7 @@ impl Studio {
                 }
                 // What the window has not seen yet counts too.
                 self.follow_ride();
-                if self.dirty() {
+                if self.dirty() && !self.workspace.discard {
                     return Err("save changes before opening another project".into());
                 }
                 if templates::is_template(&p) {
@@ -2395,6 +2398,9 @@ impl Studio {
             if pressed(Modifiers::ALT, Key::Num7) {
                 self.universe.open ^= true;
                 return;
+            }
+            if pressed(Modifiers::ALT, Key::Semicolon) {
+                return self.turn_workspace();
             }
             if pressed(Modifiers::ALT, Key::Equals) {
                 self.turn_event_list();
@@ -4194,6 +4200,8 @@ impl eframe::App for Studio {
                     }
                 });
             });
+        } else if self.workspace.asks() {
+            self.leave_window(ctx);
         } else if self.scan.as_ref().is_some_and(|scan| !scan.dismissed) {
             self.scan_window(ctx);
         } else if self.unwritten.is_some() {
@@ -4349,6 +4357,7 @@ impl eframe::App for Studio {
                 mix::View::Mix => self.mix_window(ui),
             });
         self.settle_drag(ctx);
+        self.workspace_window(ctx, free && !self.taken());
         self.poll_recovery(ctx);
         // A take or a dialog can have begun since, and holds the session. The
         // faders of a surface go on working through a take on armed tracks.
@@ -4402,6 +4411,7 @@ impl Studio {
             || self.board.dialog.is_some()
             || self.editing.dialog.is_some()
             || self.clip_list.dialog.is_some()
+            || self.workspace.asks()
             || self.editing.strip.as_ref().is_some_and(strip::Window::asks)
             || self.locations.is_some()
             || self.routes.is_some()
