@@ -576,6 +576,12 @@ impl Studio {
                     self.status = format!("Error · {e}");
                 }
             }
+            Ask::Elastic(how) => {
+                if let Err(e) = self.choose_elastic(i, how) {
+                    self.status = format!("Error · {e}");
+                }
+            }
+            Ask::Warps(on) => self.view_warps(i, on),
             Ask::View(what) => self.do_lanes(i, auto_lanes::Do::View(what)),
             Ask::Safe(part, on) => {
                 if let Err(e) = self.set_safe(i, part, on) {
