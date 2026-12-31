@@ -1,6 +1,8 @@
 //! Single points of a curve: added, moved, taken away, or trimmed together.
+pub(crate) mod pieces;
 use super::*;
-use crate::Control;
+use crate::{Control, stretch};
+use pieces::Playlist;
 use std::ops::Range;
 
 /// One change to the points of a volume or of one side of a pan. Levels are
@@ -61,6 +63,13 @@ enum Place {
     Remove(u64),
     Trim(Range<u64>, bool),
     Nudge(u64, u64, i64),
+    /// Those from the first to the last of these frames go. The curve then goes
+    /// straight between the ones that stay.
+    Delete(u64, u64),
+    /// Those in this range go, with new ones at its ends that keep the rest.
+    Cut(Range<u64>),
+    /// These come in place of what is in this range.
+    Lay(Range<u64>, Vec<Held>),
 }
 /// What becomes of the values of these points.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -180,6 +189,17 @@ fn edited(line: &[Held], still: f32, place: &Place, new: &dyn Fn(f32) -> f32) ->
                 return Err(MEETS.into());
             }
         }
+        Place::Delete(from, to) => {
+            out.retain(|p| !(from..=to).contains(&p.0.0));
+            if out.len() == line.len() {
+                return Err(NONE.into());
+            }
+        }
+        Place::Cut(ref range) => out = stretch::cleared(&out, range),
+        Place::Lay(ref range, ref new) => {
+            let rest = ((0, [still; 2]), false);
+            out = stretch::woven(&out, &[(range.clone(), new.clone())], rest);
+        }
     }
     Ok(out)
 }
@@ -248,6 +268,20 @@ fn turn_volume((own, old): &Volume, place: &Place, turn: Turn) -> Result<Volume>
         step,
     };
     Ok((own * share, out.iter().map(point).collect()))
+}
+fn turn_mutes((button, old): &Mutes, place: &Place) -> Result<Mutes> {
+    let on = |mute| f32::from(u8::from(mute));
+    let line = old.iter().map(|p| ((p.frame, [on(p.mute); 2]), true));
+    let line = line.collect::<Vec<_>>();
+    let out = edited(&line, on(*button), place, &|at| at)?;
+    let Some(first) = old.first().filter(|_| out.is_empty()) else {
+        let point = |&((frame, [at, _]), _): &Held| MutePoint {
+            frame,
+            mute: at > 0.5,
+        };
+        return Ok((*button, out.iter().map(point).collect()));
+    };
+    Ok((first.mute, Default::default()))
 }
 /// Changes the points of one side of a pan. The other side stays where it is.
 pub fn edit_pan(path: &Path, side: PanSide, edit: &PointEdit) -> Result<Path> {
@@ -359,12 +393,12 @@ impl Session {
         edit: &PointEdit,
     ) -> Result<usize> {
         let lead = self.tracks.get(track).ok_or("unknown track")?;
-        let old = Own::of(lead, control).ok_or("this track has no such control")?;
+        let old = Own::of(lead, control.into()).ok_or("this track has no such control")?;
         let (mut place, turn) = edit.parts();
         let mut apart = 0;
         let mut group = Vec::new();
         for &i in others.iter().filter(|&&i| i != track) {
-            let own = self.tracks.get(i).and_then(|t| Own::of(t, control));
+            let own = self.tracks.get(i).and_then(|t| Own::of(t, control.into()));
             match own.filter(|own| match place {
                 Place::Move(from, _) | Place::Remove(from) => own.has(from),
                 Place::Nudge(from, to, _) => own.has_any(from, to),
@@ -392,6 +426,8 @@ impl Session {
                         return Err(NO_SHARE.into());
                     }
                     Own::Level(_) => Turn::By(goal / was),
+                    // A switch is not one of these controls.
+                    Own::Switch(_) => return Err(WRONG.into()),
                 }
             }
             _ => turn,
@@ -410,13 +446,16 @@ impl Session {
             done.push((i, own.turned(&place, along)?));
         }
         for (i, own) in done {
-            own.put(&mut self.tracks[i], control);
+            own.put(&mut self.tracks[i], control.into());
         }
         Ok(apart)
     }
     /// Whether this control has a point at exactly this frame.
     pub fn has_point(&self, track: usize, control: Control, frame: u64) -> bool {
-        let own = self.tracks.get(track).and_then(|t| Own::of(t, control));
+        let own = self
+            .tracks
+            .get(track)
+            .and_then(|t| Own::of(t, control.into()));
         own.is_some_and(|own| own.has(frame))
     }
 }
@@ -424,13 +463,19 @@ impl Session {
 enum Own {
     Level(Volume),
     Side(PanSide, Path),
+    Switch(Mutes),
 }
 impl Own {
-    fn of(track: &Track, control: Control) -> Option<Self> {
+    fn of(track: &Track, curve: Playlist) -> Option<Self> {
         let send = |n: u8| track.routing.sends.get(usize::from(n));
         let side = |path: Option<Path>, side: PanSide| {
             let path = path.filter(|p| side.of(p.0).is_some())?;
             Some(Self::Side(side, path))
+        };
+        let control = match curve {
+            Playlist::Mute => return Some(Self::Switch(track.mutes())),
+            Playlist::SendMute(n) => return Some(Self::Switch(send(n)?.mutes())),
+            Playlist::Control(control) => control,
         };
         match control {
             Control::Volume => Some(Self::Level(track.volume())),
@@ -445,6 +490,7 @@ impl Own {
         Ok(match self {
             Self::Level(own) => Self::Level(turn_volume(own, place, turn)?),
             Self::Side(side, own) => Self::Side(*side, turn_pan(own, *side, place, turn)?),
+            Self::Switch(own) => Self::Switch(turn_mutes(own, place)?),
         })
     }
     fn at(&self, frame: u64) -> f32 {
@@ -454,12 +500,14 @@ impl Own {
                 let pan = pan_at(Some(*own), points, frame);
                 pan.and_then(|p| side.of(p)).unwrap_or(0.)
             }
+            Self::Switch((on, points)) => f32::from(u8::from(muted_at((*on, points), frame))),
         }
     }
     fn frames(&self) -> Vec<u64> {
         match self {
             Self::Level((_, p)) => p.iter().map(|p| p.frame).collect(),
             Self::Side(_, (_, p)) => p.iter().map(|p| p.frame).collect(),
+            Self::Switch((_, p)) => p.iter().map(|p| p.frame).collect(),
         }
     }
     fn has(&self, frame: u64) -> bool {
@@ -475,13 +523,8 @@ impl Own {
         let frames = self.frames();
         Some(room(&frames, frames.binary_search(&frame).ok()?))
     }
-    fn put(self, track: &mut Track, control: Control) {
-        let send = match control {
-            Control::SendLevel(n) | Control::SendLeft(n) | Control::SendRight(n) => {
-                track.routing.sends.get_mut(usize::from(n))
-            }
-            _ => None,
-        };
+    fn put(self, track: &mut Track, curve: Playlist) {
+        let send = curve.slot().and_then(|n| track.routing.sends.get_mut(n));
         match (self, send) {
             (Self::Level(own), None) => (track.gain, track.gain_points) = own,
             (Self::Level(own), Some(send)) => (send.gain, send.gain_points) = own,
@@ -491,6 +534,8 @@ impl Own {
             (Self::Side(_, (pan, points)), Some(send)) => {
                 (send.pan, send.pan_points) = (Some(pan), points);
             }
+            (Self::Switch(own), None) => (track.mute, track.mute_points) = own,
+            (Self::Switch(own), Some(send)) => (send.mute, send.mute_points) = own,
         }
     }
 }
