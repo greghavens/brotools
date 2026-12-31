@@ -1180,6 +1180,10 @@ impl Studio {
         self.selection = None;
         self.board.drag = None;
         self.use_again(stays.unwrap_or_default());
+        if replaces {
+            self.videos.reset();
+        }
+        self.videos.let_go();
         self.hush_scrub();
         self.drag = None;
         self.inspector = None;
