@@ -1,6 +1,6 @@
 //! A plug-in for the tests: half the level, and whatever `BROTOOLS_TEST_PLUGIN`
 //! asks for. It checks that it is called as CLAP demands.
-use clack_extensions::{audio_ports::*, latency::*, params::*, state::*, thread_check::*};
+use clack_extensions::{audio_ports::*, latency::*, params::*, state::*, tail::*, thread_check::*};
 use clack_plugin::{
     events::event_types::ParamValueEvent,
     prelude::*,
@@ -22,6 +22,8 @@ const LEVEL: u32 = 7;
 const LATE: u32 = 9;
 const SHOWS: u32 = 11;
 const WRONG: u32 = 13;
+/// Choosing one sets the level.
+const PROGRAM: u32 = 20;
 
 struct Gain;
 struct Shared<'a> {
@@ -32,6 +34,9 @@ struct Shared<'a> {
     called: AtomicBool,
     /// What it has learnt by itself. No control shows it.
     learnt: AtomicU32,
+    /// Its level only goes half as far.
+    half: AtomicBool,
+    tail: AtomicU32,
 }
 impl Shared<'_> {
     /// Whether this is the main thread, or else the audio thread.
@@ -55,6 +60,7 @@ impl Shared<'_> {
                 Some(LEVEL) => self
                     .level
                     .store((event.value() * 65_536.).round() as u32, Relaxed),
+                Some(PROGRAM) => self.level.store((event.value() * 4096.) as u32, Relaxed),
                 Some(LATE) => self.late.store(event.value() as u32, Relaxed),
                 _ => {}
             }
@@ -63,14 +69,18 @@ impl Shared<'_> {
 }
 impl PluginMainThreadParams for Main<'_> {
     fn count(&self) -> u32 {
-        4
+        6
     }
     fn get_info(&self, index: u32, writer: &mut ParamInfoWriter) {
         let auto = ParamInfoFlags::IS_AUTOMATABLE;
         let (id, name, most, start, flags) = match index {
+            0 if self.0.half.load(Relaxed) => (LEVEL, "Level", 0.5, 0.5, auto),
             0 => (LEVEL, "Level", 1., 0.5, auto),
             1 => (LATE, "Late", 100., 0., ParamInfoFlags::IS_STEPPED),
             2 => (SHOWS, "Shows", 1., 0., ParamInfoFlags::IS_READONLY),
+            3 => (PROGRAM, "Program", 16., 0., ParamInfoFlags::IS_STEPPED),
+            // The same number once more.
+            4 => (LATE, "Late", 1., 0., auto),
             _ => (WRONG, "Wrong", -1., 0., auto),
         };
         writer.set(&ParamInfo {
@@ -115,6 +125,11 @@ struct Main<'a>(&'a Shared<'a>, HostMainThreadHandle<'a>);
 impl<'a> PluginMainThread<'a, Shared<'a>> for Main<'a> {
     fn on_main_thread(&self) {
         self.0.called.store(self.0.is_on(true), Relaxed);
+        if asked("rescan") && !self.0.half.swap(true, Relaxed) {
+            self.0.level.store(16_384, Relaxed);
+            let own = self.1.get_extension::<HostParams>().unwrap();
+            own.rescan(&self.1, ParamRescanFlags::INFO | ParamRescanFlags::VALUES);
+        }
         if asked("learn") && self.0.learnt.swap(3, Relaxed) != 3 {
             let own = self.1.get_extension::<HostState>().unwrap();
             own.mark_dirty(&self.1);
@@ -166,13 +181,13 @@ impl PluginAudioPortsImpl for Main<'_> {
     }
     fn get(&self, index: u32, input: bool, writer: &mut AudioPortInfoWriter) {
         // The main one is not always the first.
-        let main = index == 1;
+        let main = index == 1 || asked("two");
         let channels = match (main, asked("mono")) {
             (true, true) => 1,
             (true, false) => 2,
             _ => 3,
         };
-        let flags = if main {
+        let flags = if main && !asked("none") {
             AudioPortFlags::IS_MAIN
         } else {
             AudioPortFlags::empty()
@@ -194,7 +209,8 @@ impl Plugin for Gain {
     fn declare_extensions(all: &mut PluginExtensions<Self>, _: Option<&Shared>) {
         all.register::<PluginLatency>()
             .register::<PluginAudioPorts>()
-            .register::<PluginParams>();
+            .register::<PluginParams>()
+            .register::<PluginTail>();
         if !asked("forgets") {
             all.register::<PluginState>();
         }
@@ -227,6 +243,8 @@ impl DefaultPluginFactory for Gain {
             level: AtomicU32::new(32_768),
             called: AtomicBool::new(false),
             learnt: AtomicU32::new(0),
+            half: AtomicBool::new(false),
+            tail: AtomicU32::new(100),
         })
     }
     fn new_main_thread<'a>(
@@ -239,6 +257,8 @@ impl DefaultPluginFactory for Gain {
 struct Audible<'a> {
     shared: &'a Shared<'a>,
     count: u64,
+    /// The time of the block before.
+    time: Option<u64>,
     line: VecDeque<[f32; 2]>,
 }
 impl<'a> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Audible<'a> {
@@ -251,6 +271,10 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Audible<'a> {
         if how.sample_rate != 48_000. || !shared.is_on(true) {
             return Err(PluginError::Message("started in a wrong way"));
         }
+        // One that cannot start a second time.
+        if shared.called.load(Relaxed) && asked("stuck") {
+            return Err(PluginError::Message("it is stuck"));
+        }
         // The second start is as it has asked for.
         if shared.called.load(Relaxed) && asked("restart") {
             shared.late.store(32, Relaxed);
@@ -259,6 +283,7 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Audible<'a> {
         Ok(Self {
             shared,
             count: 0,
+            time: None,
             line: vec![[0.; 2]; late].into(),
         })
     }
@@ -270,6 +295,15 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Audible<'a> {
     ) -> Result<ProcessStatus, PluginError> {
         if !self.shared.is_on(false) || process.steady_time.is_none() {
             return Err(PluginError::Message("called in a wrong way"));
+        }
+        // Each block is later than the one before, also behind one that has failed.
+        let time = process.steady_time;
+        if self
+            .time
+            .replace(time.unwrap_or(0))
+            .is_some_and(|t| time != Some(t + 128))
+        {
+            return Err(PluginError::Message("time stands still"));
         }
         if self.count == 0 {
             println!("first block");
@@ -283,6 +317,20 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Audible<'a> {
         }
         if self.count == 60 && asked("crash") {
             std::process::abort();
+        }
+        if self.count >= 60 && asked("ever") {
+            return Err(PluginError::Message("it fails for ever"));
+        }
+        if self.count == 5 && asked("moves") {
+            self.shared.level.store(8_192, Relaxed);
+            self.shared.tail.store(4_800, Relaxed);
+            let moved = ParamValueEvent::new(
+                0,
+                ClapId::new(LEVEL),
+                clack_plugin::events::Pckn::match_all(),
+                0.125,
+            );
+            let _ = events.output.try_push(moved);
         }
         if self.count == 60 && asked("fail") {
             return Err(PluginError::Message("it has failed"));
@@ -326,6 +374,11 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Audible<'a> {
     }
     fn reset(&mut self) {
         self.line.iter_mut().for_each(|f| *f = [0.; 2]);
+    }
+}
+impl PluginTailImpl for Audible<'_> {
+    fn get(&self) -> TailLength {
+        TailLength::Finite(self.shared.tail.load(Relaxed))
     }
 }
 fn process_frames(all: &[ChannelPair<f32>]) -> usize {
