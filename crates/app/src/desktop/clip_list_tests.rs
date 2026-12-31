@@ -931,7 +931,7 @@ fn the_outline_is_where_the_clips_go() -> Result<()> {
     for mode in [tools::Mode::Slip, tools::Mode::Shuffle] {
         w.studio.mode = mode;
         take(&mut w, "Bert", to)?;
-        let outline = w.studio.clip_list.outline.clone().ok_or("no outline")?.1?;
+        let outline = w.studio.held_clips.outline.clone().ok_or("no outline")?.1?;
         let seats = outline
             .iter()
             .flat_map(|s| s.parts.iter().map(|p| (p.0, s.at, s.frames)));
@@ -946,7 +946,7 @@ fn the_outline_is_where_the_clips_go() -> Result<()> {
     // Where nothing can go, that shows before the button comes up.
     let to = at(&w, 0.3, 2);
     take(&mut w, "Bert", to)?;
-    let outline = &w.studio.clip_list.outline.as_ref().ok_or("no outline")?.1;
+    let outline = &w.studio.held_clips.outline.as_ref().ok_or("no outline")?.1;
     assert!(outline.as_ref().is_err_and(|e| e.ends_with("mono track")));
     w.frame(key(Key::Escape));
     assert!(w.studio.held_clips.is_empty());
@@ -1043,6 +1043,7 @@ fn a_long_list_is_not_made_anew_for_every_picture() -> Result<()> {
         assert_eq!(d.clip_list().len(), MANY as usize);
         let whole = since.elapsed();
         w.studio.doc = Some(d);
+        w.studio.edits += 1;
         w.studio.sync_list();
         let rows = w.studio.clip_list.rows.clone();
         let since = Instant::now();
@@ -1055,5 +1056,276 @@ fn a_long_list_is_not_made_anew_for_every_picture() -> Result<()> {
         // Comparing each side with all others would take 100 million steps.
         assert!(whole.as_secs() < 5, "{whole:?}");
     }
+    Ok(())
+}
+
+#[test]
+fn a_deleted_name_is_kept_when_another_takes_its_place() -> Result<()> {
+    let mut w = Window::new()?;
+    // Two copies of one part, one behind the other.
+    w.studio.arrange("", |d| {
+        let mut guide = d.tracks[0].clips[0].clone();
+        guide.start = 48_000;
+        guide.props.name = Some("Guide".into());
+        d.tracks[0].clips[0].props.name = Some("Vocal".into());
+        d.tracks[0].clips.push(guide);
+        d.tracks[1].clips.clear();
+        Ok(())
+    })?;
+    let two = doc(&w).clone();
+    w.studio.mode = tools::Mode::Shuffle;
+    w.studio.selection = Some((0, 0));
+    w.studio.run(Action::Delete)?;
+    assert_eq!(w.clips(0), [(0, 0, 48_000)]);
+    assert_eq!(names(&w), ["Guide", "Vocal"]);
+    w.studio.run(Action::Undo(false))?;
+    assert_eq!(doc(&w), &two);
+    // The rest of a clip that lost its beginning has moved, and is still there.
+    w.studio.span = Some(tools::Span::over(0..=0, &(0..12_000)));
+    w.studio.run(Action::ClearRange)?;
+    assert_eq!(w.clips(0)[0], (0, 12_000, 36_000));
+    assert!(doc(&w).loose.is_empty(), "{:?}", names(&w));
+    w.studio.run(Action::Undo(false))?;
+    // A copy that was made before says nothing about the clip that it covers.
+    w.studio.mode = tools::Mode::Slip;
+    let first = Some(tools::Span::over(0..=0, &(0..48_000)));
+    w.studio.span = first.clone();
+    w.studio.run(Action::Copy(false))?;
+    let named = vec![((0, 0), "Later".to_owned())];
+    w.studio
+        .run(Action::Command(edits::Command::Rename(named)))?;
+    assert_eq!(names(&w), ["Guide", "Later"]);
+    w.studio.span = first;
+    w.studio.run(Action::Paste)?;
+    assert_eq!(
+        names(&w),
+        ["Guide", "Later", "Vocal"],
+        "{}",
+        w.studio.status
+    );
+    // Where nothing tells what became of a clip, it is kept.
+    let mut next = two.clone();
+    next.tracks[0].clips[0].frames -= 1;
+    next.tracks[0].clips[0].props.mark = Default::default();
+    next.keep_listed(&two);
+    assert_eq!(next.loose.len(), 1);
+    Ok(())
+}
+#[test]
+fn a_lone_pair_of_different_sounds_stays_apart() -> Result<()> {
+    let w = Window::new()?;
+    let mut d = doc(&w).clone();
+    for (n, t) in d.tracks.iter_mut().enumerate() {
+        t.take = Some(Take {
+            group: 9,
+            lane: 0,
+            side: 1 + n as u8,
+        });
+    }
+    for (left, right, rows) in [
+        ("A.L.wav", "A.R.wav", 1),
+        ("A.wav", "B.wav", 1),
+        ("A.L.wav", "B.R.wav", 2),
+        ("A.R.wav", "A.L.wav", 2),
+        ("A.L.wav", "A.wav", 2),
+        ("one/A.L.wav", "two/A.R.wav", 2),
+    ] {
+        d.tracks[0].clips[0].media = left.into();
+        d.tracks[1].clips[0].media = right.into();
+        assert_eq!(d.clip_list().len(), rows, "{left} {right}");
+    }
+    Ok(())
+}
+#[test]
+fn a_drop_does_not_outlive_any_edit() -> Result<()> {
+    let mut w = listed()?;
+    let ride = |w: &mut Window| {
+        w.studio.arrange("", |d| {
+            let point = |frame, gain| brotools_engine::GainPoint {
+                frame,
+                gain,
+                step: false,
+            };
+            d.tracks[0].gain_points = [point(0, 1.), point(40_000, 0.5)].into();
+            Ok(())
+        })
+    };
+    ride(&mut w)?;
+    w.studio.mode = tools::Mode::Shuffle;
+    let to = at(&w, 0.1, 0);
+    take(&mut w, "Anna", to)?;
+    // Shuffle would move automation that was not there before.
+    w.studio.run(Action::Undo(false))?;
+    let before = doc(&w).clone();
+    w.frame(button(to, false, Modifiers::NONE));
+    w.frame(vec![]);
+    assert_eq!(doc(&w), &before);
+    assert!(w.studio.status.contains(CHANGED), "{}", w.studio.status);
+    // The same while Spot asks.
+    w.studio.mode = tools::Mode::Spot;
+    drag(&mut w, "Anna", to)?;
+    ride(&mut w)?;
+    let ridden = doc(&w).clone();
+    w.frame(key(Key::Enter));
+    assert_eq!(doc(&w), &ridden);
+    Ok(())
+}
+#[test]
+fn a_mute_on_one_side_takes_a_pair_apart() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.rework("", |d, _, _| {
+        for (n, t) in d.tracks.iter_mut().enumerate() {
+            t.take = Some(Take {
+                group: 9,
+                lane: 0,
+                side: 1 + n as u8,
+            });
+        }
+        Ok([0].into())
+    })?;
+    let rows = |w: &mut Window| {
+        w.studio.sync_list();
+        w.studio.clip_list.rows.len()
+    };
+    assert_eq!(rows(&mut w), 1);
+    w.studio.arrange("", |d| {
+        d.tracks[0].clips[0].muted = true;
+        Ok(())
+    })?;
+    assert_eq!(rows(&mut w), 2);
+    Ok(())
+}
+#[test]
+fn a_name_that_would_join_two_sides_is_refused() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.rework("", |d, _, _| {
+        for (n, (t, name)) in d.tracks.iter_mut().zip(["Left", "Right"]).enumerate() {
+            t.clips[0].props.name = Some(name.into());
+            t.take = Some(Take {
+                group: 9,
+                lane: 0,
+                side: 1 + n as u8,
+            });
+        }
+        Ok([0].into())
+    })?;
+    assert_eq!(names(&w), ["Left", "Right"]);
+    let before = doc(&w).clone();
+    let left = before.tracks[0].clips[0].row();
+    let named = |name: &str| vec![(left.clone(), name.into())];
+    assert!(w.studio.rename_listed(named("Right")).is_err());
+    assert_eq!(doc(&w), &before);
+    w.studio.rename_listed(named("Other"))?;
+    assert_eq!((chosen(&w), names(&w).len()), (vec!["Other"], 2));
+    Ok(())
+}
+#[test]
+fn letters_find_only_rows_that_show() -> Result<()> {
+    let mut w = listed()?;
+    let to = at(&w, 0.2, 0);
+    drag(&mut w, "Anna", to)?;
+    w.studio.clip_list_do(Do::ClearFind);
+    w.studio.clip_list.find = "e".into();
+    w.studio.picked();
+    w.studio.selection = None;
+    w.studio.cursor = 7;
+    w.studio.board.focus = focus::Focus::Clips;
+    // Anna is on a track, and out of sight in the list.
+    w.frame(vec![Event::Text("a".into())]);
+    assert!(chosen(&w).is_empty());
+    assert_eq!((w.studio.selection, w.studio.cursor), (None, 7));
+    w.studio.clip_list.find.clear();
+    w.studio.board.typed = Default::default();
+    w.frame(vec![Event::Text("a".into())]);
+    assert_eq!(chosen(&w), ["Anna"]);
+    assert_eq!(w.studio.selection, Some((0, 0)));
+    assert_eq!(w.studio.listed_rows().len(), 1);
+    Ok(())
+}
+#[test]
+fn an_outline_ends_with_its_drag() -> Result<()> {
+    let mut w = listed()?;
+    w.studio.mode = tools::Mode::Grid;
+    w.studio.grid = brotools_engine::midi::Grid::Quarter;
+    let to = at(&w, 0.53, 0);
+    for name in ["Anna", "Cleo"] {
+        // Straight there, with no other place on the way.
+        let from = spot(&mut w, name)?;
+        w.frame(vec![Event::PointerMoved(from)]);
+        w.frame(button(from, true, Modifiers::NONE));
+        w.frame(vec![Event::PointerMoved(to)]);
+        w.frame(vec![]);
+        let frames = w.studio.held_clips.clips[0].0.frames;
+        let outline = w.studio.held_clips.outline.clone().ok_or("no outline")?.1?;
+        assert_eq!(outline[0].frames, frames, "{name}");
+        w.frame(key(Key::Escape));
+        w.frame(button(to, false, Modifiers::NONE));
+        assert!(w.studio.held_clips.outline.is_none());
+    }
+    Ok(())
+}
+#[test]
+fn an_outline_costs_no_copy_of_the_session() -> Result<()> {
+    let mut w = listed()?;
+    more(&mut w, 1)?;
+    let clip = doc(&w).loose[0].clone();
+    let mut d = doc(&w).clone();
+    let part = |k: u64| Clip {
+        start: k * 30_000,
+        ..clip.clone()
+    };
+    d.tracks[2].clips = (0..20_000).map(part).collect();
+    let held = w.studio.grip(vec![clip.clone()])?;
+    let time = |work: &mut dyn FnMut(u64)| {
+        let since = Instant::now();
+        (0..40).for_each(work);
+        since.elapsed()
+    };
+    let how = Laying::default();
+    let copies = time(&mut |_| drop(std::hint::black_box(d.clone())));
+    let outlines = time(&mut |n| {
+        outline(&d, &held.clips, (Some(0), n * 100, how)).unwrap();
+    });
+    println!("40 outlines take {outlines:?}, and 40 copies {copies:?}");
+    assert!(outlines < copies / 4, "{outlines:?} {copies:?}");
+    // It is still what would really happen.
+    for (onto, at) in [(Some(0), 500), (Some(2), 1_000), (None, 500), (Some(1), 0)] {
+        for shuffle in [false, true] {
+            let goal = (onto, at, Laying { shuffle, ..how });
+            let real = drop_on(&mut d.clone(), &held.clips, goal);
+            let shown = outline(&d, &held.clips, goal);
+            let text = |e: Box<dyn std::error::Error>| e.to_string();
+            let seats = |s: Vec<Seat>| {
+                let parts = |s: &Seat| (s.at, s.frames, s.parts[0].0);
+                s.iter().map(parts).collect::<Vec<_>>()
+            };
+            assert_eq!(
+                shown.map(seats).map_err(text),
+                real.map(seats).map_err(text)
+            );
+        }
+    }
+    Ok(())
+}
+#[test]
+fn files_are_looked_at_again_by_themselves() -> Result<()> {
+    let mut w = listed()?;
+    w.frame(vec![]);
+    let file = w.studio.path.with_file_name("both.wav");
+    let offline = |w: &Window| {
+        let rows = w.studio.clip_list.rows.iter();
+        rows.filter(|s| s.channels.is_none()).count()
+    };
+    assert_eq!(offline(&w), 0);
+    w.studio.clip_list_do(Do::All);
+    std::fs::rename(&file, file.with_extension("away"))?;
+    let since = Instant::now();
+    while offline(&w) == 0 {
+        assert!(since.elapsed().as_secs() < 15, "nobody looked");
+        thread::sleep(Duration::from_millis(100));
+        w.frame(vec![]);
+    }
+    // What was chosen stays, as it still shows.
+    assert_eq!(chosen(&w).len(), 3);
     Ok(())
 }
