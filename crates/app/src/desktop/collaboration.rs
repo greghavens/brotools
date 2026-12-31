@@ -4,7 +4,7 @@
 use super::*;
 use brotools_engine::{
     Track,
-    shared::{self, Board, Member, PostId, Reader, Stake, Standing, Version, What},
+    shared::{self, Arrived, Board, Member, PostId, Reader, Refused, Stake, Standing, What},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -15,23 +15,31 @@ use std::{
 const TURN: Duration = Duration::from_secs(3);
 const REST: Duration = Duration::from_secs(10);
 
+/// How long something that could not be loaded rests at first, and at most.
+const PAUSE: Duration = Duration::from_secs(5);
+const PAUSES: u32 = 6;
+
+/// Counts every change of the session, those of the mixer and of plug-ins too.
+type Revision = (u64, u64);
+/// The session to look at next, as it was at that count.
+type Look = Arc<Mutex<Option<(Revision, Session)>>>;
+
 /// What the watching thread has to say.
 enum Seen {
     Board(std::result::Result<Box<Board>, String>),
     /// The shared tracks with changes that are not posted, at that count of edits.
-    Unposted(u64, BTreeSet<String>),
+    Unposted(Revision, BTreeSet<String>),
 }
 struct Watcher {
     folder: PathBuf,
-    /// The session to look at next.
-    look: Arc<Mutex<Option<(u64, Session)>>>,
+    look: Look,
     stop: Arc<AtomicBool>,
     seen: mpsc::Receiver<Seen>,
 }
 impl Watcher {
     fn new(folder: PathBuf, ctx: egui::Context) -> Result<Self> {
         let (send, seen) = mpsc::channel();
-        let look = Arc::<Mutex<Option<(u64, Session)>>>::default();
+        let look = Look::default();
         let stop = Arc::new(AtomicBool::new(false));
         let (own, halt, from) = (look.clone(), stop.clone(), folder.clone());
         let watch = move || {
@@ -74,13 +82,22 @@ impl Drop for Watcher {
         self.stop.store(true, Relaxed);
     }
 }
-/// Something to be done in the folder.
+/// A track of this session, as it was when something was asked for.
+#[derive(Clone, PartialEq)]
+struct Asked {
+    mark: u64,
+    /// What it is to the others, and the post that it was like last.
+    track: Option<String>,
+    base: Option<PostId>,
+}
+/// Something to be done in the folder. It waits for its turn, so each says what it is
+/// about, and is looked at again before it is carried out.
 enum Order {
     Say(What),
-    /// These tracks of the session, over these posts.
-    Post(Vec<(Vec<usize>, Option<PostId>)>),
-    /// These posts, each as the track itself or as one apart.
-    Load(Vec<(PostId, Version, bool)>),
+    /// These tracks, each over this post.
+    Post(Vec<(Asked, Option<PostId>)>),
+    /// These posts, each over what the track was like here, or as one apart.
+    Load(Vec<(PostId, Option<PostId>, bool)>),
 }
 enum Made {
     Said,
@@ -89,52 +106,82 @@ enum Made {
         track: String,
         id: PostId,
     },
-    Fetched(Fetched),
-}
-struct Fetched {
-    id: PostId,
-    version: Version,
-    tracks: Vec<Track>,
-    apart: bool,
+    Fetched(Arrived),
+    Refused(PostId, Refused),
+    Wrong(String),
 }
 /// The session as it was then, the reader back, and what became of each.
-type Worked = (Session, Reader, Vec<Result<Made, String>>);
+type Worked = (Session, Reader, Vec<Made>);
 struct Job {
     title: &'static str,
-    path: PathBuf,
+    /// Of the session it is for.
+    turn: u64,
     worker: thread::JoinHandle<Worked>,
 }
-type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
+/// A post that could not be loaded.
+struct Rest {
+    until: Instant,
+    times: u32,
+}
 
 #[derive(Default)]
 pub(super) struct Collaboration {
     pub open: bool,
     name: String,
     text: String,
+    /// Counts the sessions that were opened, the same one again too.
+    turn: u64,
+    begun: bool,
     watcher: Option<Watcher>,
-    board: Option<Result<Box<Board>, String>>,
-    unposted: BTreeSet<String>,
-    /// The edits that this is about, and since when there are no others.
-    looked: (u64, Option<Instant>),
+    board: Option<Box<Board>>,
+    /// Why the folder could not be read the last time.
+    trouble: Option<String>,
+    /// At which count of changes these tracks had some that are not posted.
+    unposted: Option<(Revision, BTreeSet<String>)>,
+    /// The count that was looked at last, and since when it has not moved.
+    looked: Option<(Revision, Instant)>,
     reader: Option<Reader>,
     orders: Vec<Order>,
     job: Option<Job>,
-    fetched: Vec<Fetched>,
+    fetched: Vec<Arrived>,
     /// What this session is to the others is no part of undo: it stays what it is,
     /// whatever state of the session comes back. By the marks of the tracks.
-    path: PathBuf,
     member: Option<Member>,
     stakes: BTreeMap<u64, Box<Stake>>,
-    /// Shared tracks that were taken out here, and posts that could not be loaded. They
-    /// do not come back by themselves.
+    /// Shared tracks that were taken out here. They do not come back by themselves.
     gone: BTreeSet<String>,
-    failed: BTreeSet<PostId>,
+    /// What rests before it is tried again, and what is not tried again.
+    rests: BTreeMap<PostId, Rest>,
+    failed: BTreeMap<PostId, String>,
     loads: bool,
     posts: bool,
 }
 impl Collaboration {
-    fn known(&self) -> Option<&Board> {
-        self.board.as_ref()?.as_ref().ok().map(|b| &**b)
+    /// Another session, or the same one opened again. Nothing that was asked for in the
+    /// last one goes on in this one.
+    pub fn renew(&mut self) {
+        *self = Self {
+            open: self.open,
+            name: std::mem::take(&mut self.name),
+            turn: self.turn + 1,
+            ..Self::default()
+        };
+    }
+    /// The tracks with changes, if that is known of the session as it is now.
+    fn changes(&self, now: Revision) -> Option<&BTreeSet<String>> {
+        let known = self.unposted.as_ref().filter(|(at, _)| *at == now);
+        known.map(|(_, all)| all)
+    }
+    fn refuse(&mut self, id: PostId, why: Refused) {
+        match why {
+            Refused::Never(why) => _ = self.failed.insert(id, why),
+            Refused::Later(_) => {
+                let times = self.rests.get(&id).map_or(0, |r| r.times);
+                let until = Instant::now() + PAUSE * (1 << times.min(PAUSES));
+                let times = times + 1;
+                self.rests.insert(id, Rest { until, times });
+            }
+        }
     }
 }
 
@@ -154,29 +201,24 @@ impl Studio {
         self.begin_order(ctx);
         self.collaboration_window(ctx, free);
     }
+    fn changed_at(&self) -> Revision {
+        (self.edits, self.recovery.revision)
+    }
     /// An undo or a copy of a track says nothing about what the others have.
     fn keep_stakes(&mut self) {
+        let mut now = self.changed_at();
         let shared = &mut self.shared;
         let Some(doc) = &mut self.doc else {
-            shared.member = None;
             return;
         };
-        if shared.path != self.path {
-            let name = std::mem::take(&mut shared.name);
-            let (open, orders) = (shared.open, std::mem::take(&mut shared.orders));
-            *shared = Collaboration {
-                path: self.path.clone(),
-                member: doc.member().cloned(),
-                name,
-                open,
-                orders,
-                ..Default::default()
-            };
+        if !shared.begun {
+            shared.begun = true;
+            shared.member = doc.member().cloned();
             for t in &doc.tracks {
                 let stake = t.props.mark.id().zip(t.props.shared.clone());
                 shared.stakes.extend(stake);
             }
-        } else if shared.looked.0 != self.edits {
+        } else if shared.looked.is_none_or(|l| l.0 != now) {
             let mut there = BTreeSet::new();
             let mut changed = doc.member() != shared.member.as_ref();
             doc.set_member(shared.member.clone());
@@ -191,19 +233,27 @@ impl Studio {
             shared.gone = known.filter(|t| !there.contains(t)).collect();
             if changed {
                 self.recovery.changed();
+                now.1 = self.recovery.revision;
             }
         } else {
             return;
         }
-        shared.looked = (self.edits, Some(Instant::now()));
-        if shared.member.is_some()
-            && let Some(watcher) = &shared.watcher
-            && let Ok(mut look) = watcher.look.lock()
-        {
-            *look = Some((self.edits, doc.clone()));
+        shared.looked = Some((now, Instant::now()));
+        self.look_again();
+    }
+    /// Has the watching thread compare the tracks with what was posted.
+    fn look_again(&self) {
+        let (Some(doc), Some(watcher)) = (&self.doc, &self.shared.watcher) else {
+            return;
+        };
+        let mut doc = doc.clone();
+        // As a post has it, with what the plug-ins have said of themselves.
+        self.hosts.note(&mut doc);
+        if let Ok(mut look) = watcher.look.lock() {
+            *look = Some((self.changed_at(), doc));
         }
     }
-    /// The tracks of this mark are what their stake says now.
+    /// This track is what its stake says now.
     fn note_stakes(&mut self, track: &str) {
         let Some(doc) = &self.doc else { return };
         for t in &doc.tracks {
@@ -212,33 +262,35 @@ impl Studio {
                 self.shared.stakes.insert(mark, stake.clone());
             }
         }
-        // Looked at again.
-        self.shared.looked.0 = u64::MAX;
+        (self.shared.looked, self.shared.unposted) = (None, None);
     }
     fn watch_folder(&mut self, ctx: &egui::Context) {
         let shared = &mut self.shared;
         let folder = shared.member.as_ref().map(|m| &m.folder);
         if shared.watcher.as_ref().map(|w| &w.folder) != folder {
-            shared.board = None;
-            shared.watcher = None;
+            (shared.board, shared.trouble, shared.watcher) = (None, None, None);
             if let Some(folder) = folder {
                 match Watcher::new(folder.clone(), ctx.clone()) {
-                    Ok(watcher) => {
-                        if let (Some(doc), Ok(mut look)) = (&self.doc, watcher.look.lock()) {
-                            *look = Some((self.edits, doc.clone()));
-                        }
-                        shared.watcher = Some(watcher);
-                    }
-                    Err(e) => shared.board = Some(Err(e.to_string())),
+                    Ok(watcher) => shared.watcher = Some(watcher),
+                    Err(e) => shared.trouble = Some(e.to_string()),
                 }
             }
+            self.look_again();
         }
+        let shared = &mut self.shared;
         let seen = shared.watcher.iter().flat_map(|w| w.seen.try_iter());
         for seen in seen.collect::<Vec<_>>() {
             match seen {
-                Seen::Board(board) => shared.board = Some(board),
-                Seen::Unposted(edits, all) if edits == self.edits => shared.unposted = all,
-                Seen::Unposted(..) => {}
+                Seen::Board(Ok(board)) => {
+                    (shared.board, shared.trouble) = (Some(board), None);
+                    // What was missing can have come.
+                    for rest in shared.rests.values_mut() {
+                        rest.until = rest.until.min(Instant::now() + PAUSE);
+                    }
+                }
+                // What was read before is still what the others have posted.
+                Seen::Board(Err(e)) => shared.trouble = Some(e),
+                Seen::Unposted(at, all) => shared.unposted = Some((at, all)),
             }
         }
     }
@@ -246,7 +298,11 @@ impl Studio {
     fn go_along(&mut self) {
         let shared = &self.shared;
         let busy = shared.job.is_some() || !shared.orders.is_empty() || !shared.fetched.is_empty();
-        let (Some(board), Some(doc), Some(member)) = (shared.known(), &self.doc, &shared.member)
+        let known = shared
+            .board
+            .as_deref()
+            .zip(shared.changes(self.changed_at()));
+        let (Some((board, changed)), Some(doc), Some(member)) = (known, &self.doc, &shared.member)
         else {
             return;
         };
@@ -254,101 +310,162 @@ impl Studio {
             return;
         }
         let here = doc.shared_tracks();
-        if shared.loads {
-            let news = board.tracks.iter().filter(|(track, own)| {
-                let gone = shared.gone.contains(*track) || shared.unposted.contains(*track);
-                !gone && own.missing == 0 && self.is_new(own, here.get(*track), member)
-            });
-            let news = news.filter_map(|(_, own)| own.latest.clone());
-            let news = news.filter(|id| !shared.failed.contains(id));
-            let news = news.filter_map(|id| Some((id.clone(), board.version(&id)?.clone(), false)));
-            let news = news.collect::<Vec<_>>();
-            if !news.is_empty() {
-                return self.shared.orders.push(Order::Load(news));
-            }
-        }
-        let rested = shared.looked.1.is_some_and(|at| at.elapsed() >= REST);
+        let rested = shared.looked.is_some_and(|l| l.1.elapsed() >= REST);
         if shared.posts && rested {
-            let mine = shared.unposted.iter().filter_map(|track| {
+            let mine = changed.iter().filter_map(|track| {
                 let own = board.tracks.get(track)?;
-                let unit = here.get(track)?;
-                let base = doc.stake(unit)?.base.clone();
+                let asked = self.asked_of(here.get(track)?)?;
                 let free = own.owner.as_ref().is_none_or(|o| *o == member.id);
-                (free && base == own.latest).then(|| (unit.clone(), base))
+                let base = asked.base.clone();
+                (free && base == own.latest).then_some((asked, base))
             });
             let mine = mine.collect::<Vec<_>>();
             if !mine.is_empty() {
-                self.shared.orders.push(Order::Post(mine));
+                return self.shared.orders.push(Order::Post(mine));
+            }
+        }
+        if shared.loads {
+            let rests = |id: &PostId| {
+                let rest = shared.rests.get(id);
+                shared.failed.contains_key(id) || rest.is_some_and(|r| r.until > Instant::now())
+            };
+            let news = board.tracks.iter().filter_map(|(track, own)| {
+                let gone = shared.gone.contains(track) || changed.contains(track);
+                let base = here.get(track).and_then(|u| doc.stake(u)?.base.clone());
+                let new = !gone && own.missing == 0 && is_new(board, own, base.as_ref(), member);
+                let id = own.latest.clone().filter(|id| new && !rests(id))?;
+                Some((id, base, false))
+            });
+            let news = news.collect::<Vec<_>>();
+            if !news.is_empty() {
+                self.shared.orders.push(Order::Load(news));
             }
         }
     }
-    /// Whether another one has posted what is not here.
-    fn is_new(&self, own: &Standing, unit: Option<&Vec<usize>>, member: &Member) -> bool {
-        let by = |id: &PostId| id.author != member.id;
-        let base = unit.and_then(|u| self.doc.as_ref()?.stake(u)?.base.clone());
-        let lost = base.as_ref().is_some_and(|b| own.lost.contains(b));
-        own.latest.as_ref().is_some_and(by) && base != own.latest && !lost
+    /// What a track of these lanes is to the others now.
+    fn asked_of(&self, unit: &[usize]) -> Option<Asked> {
+        let doc = self.doc.as_ref()?;
+        let main = |i: &&usize| doc.tracks[**i].take.is_none_or(|t| t.lane == 0);
+        let main = *unit.iter().find(main)?;
+        let stake = doc.stake(unit);
+        Some(Asked {
+            mark: doc.tracks[main].props.mark.id()?,
+            track: stake.map(|s| s.track.clone()),
+            base: stake.and_then(|s| s.base.clone()),
+        })
+    }
+    /// The lanes of a track that was asked about, if nothing has become of it since.
+    fn still(&self, asked: &Asked) -> Option<Vec<usize>> {
+        let doc = self.doc.as_ref()?;
+        let mut all = doc.tracks.iter();
+        let i = all.position(|t| t.props.mark.id() == Some(asked.mark))?;
+        let unit = doc.shared_unit(i);
+        (self.asked_of(&unit).as_ref() == Some(asked)).then_some(unit)
     }
     fn begin_order(&mut self, ctx: &egui::Context) {
         if self.shared.job.is_some() || self.shared.orders.is_empty() {
             return;
         }
+        // It is about the session as others will hear it.
+        self.commit_pending_mix();
         let (Some(mut doc), Some(member)) = (self.doc.clone(), self.shared.member.clone()) else {
-            return;
+            return self.shared.orders.clear();
         };
         let order = self.shared.orders.remove(0);
         let mut reader = self.shared.reader.take().unwrap_or_default();
-        let path = self.path.clone();
+        let project = self.path.clone();
         let title = match &order {
             Order::Say(_) => "Posting",
             Order::Post(_) => "Posting tracks",
             Order::Load(_) => "Loading tracks",
         };
-        if matches!(order, Order::Post(_)) {
-            self.commit_pending_mix();
-            doc = self.doc.clone().unwrap_or(doc);
-        }
-        let capture = self.hosts.capture(&doc);
-        let (ctx, project) = (ctx.clone(), path.clone());
-        let work = move || {
-            let mut made = Vec::new();
-            match order {
-                Order::Say(what) => made.push(member.send(&mut reader, what).map(|_| Made::Said)),
-                Order::Post(all) => {
-                    // As it sounds now, with what its plug-ins say of themselves.
-                    let said = capture.insist(&mut doc, None);
-                    for (unit, base) in all.into_iter().filter(|_| said.is_ok()) {
-                        let done = doc.post_track(&project, &unit, base, &mut reader);
-                        made.push(done.map(|(track, id)| Made::Posted { unit, track, id }));
-                    }
-                    made.extend(said.err().map(Err));
-                }
-                Order::Load(all) => {
-                    for (id, version, apart) in all {
-                        let done = doc.fetch_track(&project, &version);
-                        made.push(done.map(|tracks| {
-                            Made::Fetched(Fetched {
-                                id,
-                                version,
-                                tracks,
-                                apart,
-                            })
-                        }));
+        let board = self.shared.board.as_deref();
+        let latest = |track: &str| board?.tracks.get(track)?.latest.clone();
+        let (mut posts, mut loads, mut stale) = (Vec::new(), Vec::new(), 0);
+        let mut said = None;
+        match order {
+            Order::Say(what) => said = Some(what),
+            Order::Post(all) => {
+                for (asked, over) in all {
+                    let there = asked.track.as_deref().map(latest);
+                    match self
+                        .still(&asked)
+                        .filter(|_| there.is_none_or(|t| t == over))
+                    {
+                        Some(unit) => posts.push((unit, over)),
+                        None => stale += 1,
                     }
                 }
             }
+            Order::Load(all) => {
+                let here = doc.shared_tracks();
+                for (id, from, apart) in all {
+                    let version = board.and_then(|b| b.version(&id));
+                    let version = version.filter(|v| {
+                        let unit = here.get(&v.track);
+                        let base = unit.and_then(|u| doc.stake(u)?.base.clone());
+                        apart || base == from && latest(&v.track).as_ref() == Some(&id)
+                    });
+                    match version.cloned() {
+                        Some(version) => loads.push((id, version, from, apart)),
+                        None => stale += 1,
+                    }
+                }
+            }
+        }
+        if stale > 0 {
+            self.status = "Error · a track has changed since this was asked for, so look at it \
+                           again"
+                .into();
+        }
+        if said.is_none() && posts.is_empty() && loads.is_empty() {
+            self.shared.reader = Some(reader);
+            return;
+        }
+        let capture = self.hosts.capture(&doc);
+        let ctx = ctx.clone();
+        let work = move || {
+            let mut made = Vec::new();
+            if let Some(what) = said {
+                made.push(match member.send(&mut reader, what) {
+                    Ok(_) => Made::Said,
+                    Err(e) => Made::Wrong(e.to_string()),
+                });
+            }
+            if !posts.is_empty() {
+                // As it sounds now, with what its plug-ins say of themselves.
+                let known = capture.insist(&mut doc, None);
+                for (unit, over) in posts.into_iter().filter(|_| known.is_ok()) {
+                    let done = doc.post_track(&project, &unit, over, &mut reader);
+                    made.push(match done {
+                        Ok((track, id)) => Made::Posted { unit, track, id },
+                        Err(e) => Made::Wrong(e.to_string()),
+                    });
+                }
+                made.extend(known.err().map(|e| Made::Wrong(e.to_string())));
+            }
+            for (id, version, from, apart) in loads {
+                made.push(match doc.fetch_track(&project, &version) {
+                    Ok(tracks) => Made::Fetched(Arrived {
+                        id,
+                        version,
+                        tracks,
+                        from,
+                        apart,
+                    }),
+                    Err(why) => Made::Refused(id, why),
+                });
+            }
             ctx.request_repaint();
-            let made = made.into_iter().map(|m| m.map_err(|e| e.to_string()));
-            (doc, reader, made.collect())
+            (doc, reader, made)
         };
-        match thread::Builder::new()
-            .name("shared session".into())
-            .spawn(work)
-        {
+        let worker = thread::Builder::new().name("shared session".into());
+        let turn = self.shared.turn;
+        match worker.spawn(work) {
             Ok(worker) => {
                 self.shared.job = Some(Job {
                     title,
-                    path,
+                    turn,
                     worker,
                 });
             }
@@ -363,15 +480,15 @@ impl Studio {
             self.status = "Error · the shared folder could not be used".into();
             return;
         };
-        self.shared.reader = Some(reader);
-        if job.path != self.path {
+        if job.turn != self.shared.turn {
             return;
         }
+        self.shared.reader = Some(reader);
         let (mut posted, mut wrong) = (0, Vec::new());
         for made in all {
             match made {
-                Ok(Made::Said) => {}
-                Ok(Made::Posted { unit, track, id }) => {
+                Made::Said => {}
+                Made::Posted { unit, track, id } => {
                     let Some(doc) = &mut self.doc else { return };
                     self.hosts.note(doc);
                     if let Err(e) = doc.note_posted(&then, &unit, &track, &id) {
@@ -381,8 +498,12 @@ impl Studio {
                     self.recovery.changed();
                     self.note_stakes(&track);
                 }
-                Ok(Made::Fetched(own)) => self.shared.fetched.push(own),
-                Err(e) => wrong.push(e),
+                Made::Fetched(own) => self.shared.fetched.push(own),
+                Made::Refused(id, why) => {
+                    wrong.push(why.why().to_owned());
+                    self.shared.refuse(id, why);
+                }
+                Made::Wrong(e) => wrong.push(e),
             }
         }
         if !wrong.is_empty() {
@@ -395,68 +516,57 @@ impl Studio {
     /// All that has come is one step to undo.
     fn put_fetched(&mut self) {
         self.commit_pending_mix();
-        let mut left = std::mem::take(&mut self.shared.fetched);
-        // In the order in which they were posted.
-        left.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut all = std::mem::take(&mut self.shared.fetched);
         let Some(before) = self.doc.clone() else {
             return;
         };
-        let (mut next, mut done) = (before.clone(), Vec::new());
-        let mut wrong = Vec::new();
-        // A track can need a bus that comes with it.
-        while !left.is_empty() {
-            let count = left.len();
-            wrong.clear();
-            left.retain(|own| {
-                let tracks = own.tracks.clone();
-                match next.put_track(&own.id, &own.version, tracks, own.apart) {
-                    Ok(()) => done.push((own.id.clone(), own.version.track.clone())),
-                    Err(e) => {
-                        wrong.push(e.to_string());
-                        return true;
-                    }
-                }
-                false
-            });
-            if left.len() == count {
-                break;
-            }
+        // In the order in which they were posted.
+        all.sort_by(|a, b| a.id.cmp(&b.id));
+        let ids = all.iter().map(|one| one.id.clone()).collect::<Vec<_>>();
+        let mut next = before.clone();
+        self.hosts.note(&mut next);
+        let refused = next.load_tracks(all);
+        let mut wrong = refused
+            .iter()
+            .map(|r| r.1.why().to_owned())
+            .collect::<Vec<_>>();
+        let done = ids
+            .into_iter()
+            .filter(|id| refused.iter().all(|r| r.0 != *id));
+        let done = done.collect::<Vec<_>>();
+        for (id, why) in refused {
+            self.shared.refuse(id, why);
         }
-        self.shared
-            .failed
-            .extend(left.into_iter().map(|own| own.id));
         if !done.is_empty() {
             let count = done.len();
             let plural = if count == 1 { "" } else { "s" };
             let told = format!("Loaded {count} track{plural} from others");
-            // The marks of new tracks tell what they are as soon as they are here.
-            next.mark_tracks();
-            for t in &next.tracks {
-                let own = t.props.shared.as_ref();
-                let own = own.filter(|s| done.iter().any(|d| d.1 == s.track));
-                self.shared
-                    .stakes
-                    .extend(t.props.mark.id().zip(own.cloned()));
-            }
-            let chosen = self.chosen();
+            let own = |t: &Track| t.props.mark.id().zip(t.props.shared.clone());
             let kept = self.shared.stakes.clone();
-            if let Err(e) = self.adopt(before, next, self.pool.clone(), chosen, &told) {
-                self.shared.failed.extend(done.into_iter().map(|d| d.0));
-                self.shared.stakes = kept;
-                self.keep_known_stakes();
-                wrong.push(e.to_string());
+            self.shared
+                .stakes
+                .extend(next.tracks.iter().filter_map(own));
+            let chosen = self.chosen();
+            match self.adopt(before, next, self.pool.clone(), chosen, &told) {
+                Ok(()) => {
+                    for id in done {
+                        self.shared.rests.remove(&id);
+                        self.shared.failed.remove(&id);
+                    }
+                    self.shared.looked = None;
+                }
+                Err(e) => {
+                    self.shared.stakes = kept;
+                    for id in done {
+                        self.shared.refuse(id, Refused::Later(e.to_string()));
+                    }
+                    wrong.push(e.to_string());
+                }
             }
         }
         if !wrong.is_empty() {
             self.status = format!("Error · {}", wrong.join(" · "));
         }
-    }
-    /// Nothing was loaded, so what is here says what its tracks are.
-    fn keep_known_stakes(&mut self) {
-        let Some(doc) = &self.doc else { return };
-        let all = doc.tracks.iter();
-        let all = all.filter_map(|t| t.props.mark.id().zip(t.props.shared.clone()));
-        self.shared.stakes = all.collect();
     }
     /// Makes a folder for this session inside of one that others have too, and posts all.
     fn share_session(&mut self) -> Result<()> {
@@ -481,17 +591,23 @@ impl Studio {
                 units.insert(doc.shared_unit(i));
             }
         }
-        let units = units.into_iter().map(|u| (u, None)).collect();
+        let units = units.iter().filter_map(|u| self.asked_of(u));
+        // Whatever they were in another folder, they are new in this one.
+        let units = units.map(|a| Asked {
+            track: None,
+            base: None,
+            ..a
+        });
+        let units = units.map(|a| (a, None)).collect();
+        self.shared.stakes.clear();
         self.join(Member { folder, ..member });
         self.shared.orders.push(Order::Post(units));
         Ok(())
     }
     fn join(&mut self, member: Member) {
-        self.shared.member = Some(member.clone());
-        if let Some(doc) = &mut self.doc {
-            doc.set_member(Some(member));
-            self.recovery.changed();
-        }
+        self.shared.member = Some(member);
+        self.shared.looked = None;
+        self.keep_stakes();
         self.shared.orders.push(Order::Say(What::Join));
     }
     /// Begins a session here that gets the tracks of a shared one.
@@ -566,12 +682,11 @@ impl Studio {
             ui.label(format!("You are {}", member.name));
             ui.weak(member.folder.display().to_string());
         });
+        if let Some(e) = &self.shared.trouble {
+            ui.colored_label(skin::RED, e);
+        }
         let board = match &self.shared.board {
-            Some(Ok(board)) => board.clone(),
-            Some(Err(e)) => {
-                ui.colored_label(skin::RED, e);
-                return None;
-            }
+            Some(board) => board.clone(),
             None => {
                 ui.label("Reading the shared folder…");
                 return None;
@@ -579,8 +694,10 @@ impl Studio {
         };
         let doc = self.doc.as_ref()?;
         let here = doc.shared_tracks();
+        let known = self.shared.changes(self.changed_at());
         let (mut post, mut load) = (Vec::new(), Vec::new());
         let chosen = self.chosen().into_iter().next();
+        let (mut posts, mut loads) = (self.shared.posts, self.shared.loads);
         let rows = egui::ScrollArea::vertical().max_height(220.);
         rows.show(ui, |ui| {
             egui::Grid::new("shared tracks")
@@ -591,12 +708,14 @@ impl Studio {
                         ui.label(&own.name);
                         act = owner(ui, &board, own, &member, track).or(act.take());
                         let base = unit.and_then(|u| doc.stake(u)?.base.clone());
-                        let changed = unit.is_some() && self.shared.unposted.contains(track);
-                        let newer = base != own.latest;
+                        let changed = unit.is_some() && known.is_some_and(|k| k.contains(track));
+                        let asked = unit.and_then(|u| self.asked_of(u));
+                        // One of its own that is on its way is not older than what is there.
+                        let settled = base.as_ref().is_none_or(|b| board.posts.contains_key(b));
+                        let newer = settled && base != own.latest;
                         let mine = own.owner.as_ref().is_none_or(|o| *o == member.id);
-                        let version = |id: &PostId| Some((id.clone(), board.version(id)?.clone()));
-                        let latest = own.latest.as_ref().and_then(version);
                         ui.label(match (unit.is_some(), changed, newer) {
+                            _ if !settled => "On its way",
                             _ if own.missing > 0 => "Waits for recordings",
                             (false, ..) => "Not loaded",
                             (_, true, true) => "Changed here and by others",
@@ -604,31 +723,31 @@ impl Studio {
                             (_, false, true) => "Newer from others",
                             _ => "Up to date",
                         });
-                        if changed && mine && !newer {
-                            post.extend(unit.map(|u| (u.clone(), base.clone())));
+                        if changed && mine && settled && !newer {
+                            post.extend(asked.clone().map(|a| (a, base.clone())));
                         }
                         let name = if newer { "Post Over Theirs" } else { "Post" };
-                        let may = changed && mine;
+                        let may = changed && mine && settled;
                         if ui.add_enabled(may, egui::Button::new(name)).clicked()
-                            && let Some(unit) = unit
+                            && let Some(asked) = asked
                         {
-                            let one = (unit.clone(), own.latest.clone());
+                            let one = (asked, own.latest.clone());
                             act = Some(Act::Order(Order::Post(vec![one])));
                         }
                         let apart = changed;
                         let name = if apart { "Load as New Track" } else { "Load" };
-                        let may = newer && own.missing == 0;
+                        let may = newer && own.missing == 0 && known.is_some();
                         if may && !apart {
-                            load.extend(latest.clone().map(|(id, v)| (id, v, false)));
+                            load.extend(own.latest.clone().map(|id| (id, base.clone(), false)));
                         }
                         if ui.add_enabled(may, egui::Button::new(name)).clicked()
-                            && let Some((id, version)) = latest
+                            && let Some(id) = own.latest.clone()
                         {
-                            act = Some(Act::Order(Order::Load(vec![(id, version, apart)])));
+                            act = Some(Act::Order(Order::Load(vec![(id, base, apart)])));
                         }
                         ui.end_row();
                         // They came to nothing, and are all still there.
-                        for (id, lost) in own.lost.iter().rev().take(5).filter_map(version) {
+                        for id in own.lost.iter().rev().take(5) {
                             ui.label("");
                             ui.weak(format!(
                                 "{} posted at the same time",
@@ -637,7 +756,7 @@ impl Studio {
                             ui.label("");
                             ui.label("");
                             if ui.button("Load as New Track").clicked() {
-                                act = Some(Act::Order(Order::Load(vec![(id, lost, true)])));
+                                act = Some(Act::Order(Order::Load(vec![(id.clone(), None, true)])));
                             }
                             ui.end_row();
                         }
@@ -654,22 +773,25 @@ impl Studio {
             if ui.add_enabled(idle && !load.is_empty(), all).clicked() {
                 act = Some(Act::Order(Order::Load(std::mem::take(&mut load))));
             }
-            ui.checkbox(&mut self.shared.posts, "Post by Itself");
-            ui.checkbox(&mut self.shared.loads, "Load by Itself");
+            ui.checkbox(&mut posts, "Post by Itself");
+            ui.checkbox(&mut loads, "Load by Itself");
             let track = chosen;
             let track = track.filter(|&i| doc.tracks[i].props.shared.is_none());
             let new = ui.add_enabled(track.is_some(), egui::Button::new("Share Selected Track"));
             if let Some(track) = track.filter(|_| new.clicked()) {
-                act = Some(Act::Order(Order::Post(vec![(
-                    doc.shared_unit(track),
-                    None,
-                )])));
+                let asked = self.asked_of(&doc.shared_unit(track));
+                let one = asked.map(|a| Order::Post(vec![(a, None)]));
+                act = one.map(Act::Order).or(act.take());
             }
             if let Some(job) = &self.shared.job {
                 ui.spinner();
                 ui.label(job.title);
             }
         });
+        (self.shared.posts, self.shared.loads) = (posts, loads);
+        for why in self.shared.failed.values().take(3) {
+            ui.weak(format!("Not loaded: {why}"));
+        }
         let names = board.people.values().map(String::as_str);
         ui.label(format!("With: {}", names.collect::<Vec<_>>().join(", ")));
         for (id, track) in board.refused.iter().rev().take(3) {
@@ -718,6 +840,13 @@ impl Studio {
         });
         act
     }
+}
+/// Whether another one has posted what is not here. Only once the post that the track is
+/// like has settled can another one be newer.
+fn is_new(board: &Board, own: &Standing, base: Option<&PostId>, member: &Member) -> bool {
+    let by = |id: &PostId| id.author != member.id;
+    let settled = base.is_none_or(|b| board.posts.contains_key(b) && !own.lost.contains(b));
+    settled && own.latest.as_ref().is_some_and(by) && base != own.latest.as_ref()
 }
 enum Act {
     Share,
