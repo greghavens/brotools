@@ -145,7 +145,7 @@ impl Session {
                 let span = (from - first) as usize..(to - first) as usize;
                 for (at, frame) in (from..).zip(&graph.buffers[index][span]) {
                     // The first value also holds for what an advance brought ahead.
-                    if at < late {
+                    if at <= late {
                         curve = automation::Curve::new(&player.curves[index], 0);
                         path.seek(0);
                     }
