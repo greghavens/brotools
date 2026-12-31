@@ -265,8 +265,10 @@ impl Main {
         }
         let resting = !feed.mutes.moves() && !feed.mutes.odd && is.1.is_empty();
         // The button of a mute that moves only counts for live inputs.
-        let button = if is.1.is_empty() { is.0 } else { now.mute };
-        let pressed = !mixed && twice && strip.active && was == is && !is.1.is_empty();
+        // Some moves are all at one place, and their lane stays as it is.
+        let still = is.1.is_empty() && (switched.is_some() || !feed.mutes.moves());
+        let button = if still { is.0 } else { now.mute };
+        let pressed = !mixed && twice && strip.active && was == is && !still;
         let main = Self {
             volume,
             button: (switched.is_some() || pressed && button != before.mute).then_some(button),

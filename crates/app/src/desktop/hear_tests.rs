@@ -932,11 +932,10 @@ fn an_input_is_keyed_where_the_mute_of_the_music_is_open() -> Result<()> {
     room.step(12);
     room.play()?;
     assert!(every(&room.step(40), [0.3, 0.4]));
-    // What keys hear cannot change over while it plays, so this stops it.
+    // What keys hear changes over while it plays.
     room.studio.doc.as_mut().unwrap().tracks[0].mute_points = Default::default();
     room.studio.mix();
-    assert!(room.studio.playback.is_none());
-    room.play()?;
+    assert!(room.studio.playback.is_some());
     let ducked = room.step(40);
     let left = ducked.iter().step_by(2).fold(0., |a: f32, x| a.max(*x));
     assert!(left > 0. && left < 0.25, "{left}");

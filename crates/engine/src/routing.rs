@@ -224,7 +224,7 @@ struct Node {
     /// Automation of the placement, in place of the live pan.
     path: Path,
     /// The mute that key inputs hear, late like the audio.
-    gate: Lane,
+    gate: Path,
     master: Option<Pad>,
     /// It plays into this one of the exits in place of the master.
     exit: Option<usize>,
@@ -666,7 +666,7 @@ impl Graph {
                 entry: Pad::new(0),
                 level: Pad::new(0),
                 path: Path::from(lanes.pan(&t.pan_points, t.pan.map_or(0., |p| p.center))?),
-                gate: lanes.gain(&t.routing.gate)?,
+                gate: Path::from(lanes.gain(&t.routing.gate)?),
                 master: t.routing.output.is_none().then(|| Pad::new(0)),
                 exit: t.routing.exit.map(&mut leave),
                 noted: t.routing.noted.map(|n| (leave(n), Pad::new(0))),
@@ -766,7 +766,7 @@ impl Graph {
             }
             let lanes = node.edges.iter().map(|e| e.path.lane());
             let lanes = lanes
-                .chain([node.path.lane(), &node.gate])
+                .chain([node.path.lane(), node.gate.lane()])
                 .filter(|l| !l.is_empty());
             frames += (lanes.count() * 2 * late[i]) as f64;
             let levels = node.edges.iter().filter(|e| !e.level.is_empty());
@@ -903,6 +903,17 @@ impl Graph {
             node.path.turn(new, was, start);
         }
     }
+    /// Whether key inputs still hear this strip change from one mute to another.
+    pub fn gate_turns(&self, strip: usize) -> bool {
+        self.nodes.get(strip).is_some_and(|n| n.gate.fades())
+    }
+    /// The same as `turn_pan` for the mute that key inputs hear. `was` is what
+    /// the button let through.
+    pub fn turn_gate(&mut self, strip: usize, new: &mut Lane, was: Option<f32>, start: u64) {
+        if let Some(node) = self.nodes.get_mut(strip) {
+            node.gate.turn(new, was.map(|on| [[on; 2]; 2]), start);
+        }
+    }
     /// How many sends each strip has, with those to frozen buses.
     pub fn counts(&self) -> Vec<usize> {
         self.nodes.iter().map(|n| n.sends.len()).collect()
@@ -956,7 +967,8 @@ impl Graph {
         for (node, &late) in self.nodes.iter_mut().zip(&self.late) {
             let edges = node.edges.iter_mut();
             let sends = edges.flat_map(|e| [(&mut e.level, e.due), (&mut e.path, late)]);
-            for (path, late) in sends.chain([(&mut node.path, late)]) {
+            let own = [(&mut node.path, late), (&mut node.gate, late)];
+            for (path, late) in sends.chain(own) {
                 if clock - path.start >= (late + length) as u64 {
                     path.settle();
                 }
@@ -968,7 +980,8 @@ impl Graph {
         for node in &mut self.nodes {
             let edges = node.edges.iter_mut();
             let sends = edges.flat_map(|e| [&mut e.level, &mut e.path]);
-            sends.chain([&mut node.path]).for_each(Path::settle);
+            let own = [&mut node.path, &mut node.gate];
+            sends.chain(own).for_each(Path::settle);
         }
     }
     pub fn advance(&mut self, frames: usize) {
@@ -1040,6 +1053,10 @@ impl Graph {
             more += placed
                 .map(|(n, late)| usize::from(n.placed) * 4 * late)
                 .sum::<usize>();
+            // The same for the mutes that key inputs hear.
+            let keyed = self.nodes.iter().zip(&self.late);
+            let keyed = keyed.filter(|(n, _)| n.edges.iter().any(|e| e.key.is_some()));
+            more += keyed.map(|(_, late)| 4 * late).sum::<usize>();
             // The same for the level and the pan of each send.
             let tails = self.tails();
             let each = |t: &Tail| 4 * (t.late[0] + t.wide.map_or(0, |_| t.late[1]));
@@ -1220,13 +1237,21 @@ impl Graph {
                 monitor.map_or_else(|| mixer.read(i).map(Trim::fixed), |m| m[i]);
             // One reading for all that listen to it, on either way.
             let gated = !node.gate.is_empty();
+            let come = Entry {
+                since: moving.now.saturating_sub(node.gate.start),
+                length: moving.length,
+            };
             if gated {
                 let round = (timeline.end - timeline.start) as usize;
                 for (n, gate) in gates[..out.len()].iter_mut().enumerate() {
                     if n.is_multiple_of(round) {
                         node.gate.seek(timeline.start);
                     }
-                    *gate = node.gate.sample().map_or(1., |spot| spot[0][0]);
+                    let share = match node.gate.fades() {
+                        true => come.at(n + 1, late[i]),
+                        false => 1.,
+                    };
+                    *gate = node.gate.gate(keyed.at(offset + n + 1)[0], share);
                 }
             }
             // Faders, automation and pan of a resting strip are constant.
@@ -1238,6 +1263,8 @@ impl Graph {
                 _ => None,
             };
             if let Some(to) = noted {
+                // The button is in the gate already.
+                let keyed = if gated { Trim::fixed([1.; 2]) } else { keyed };
                 keys::tap(to, &buffers[i], keyed, offset);
                 if gated {
                     let all = to.iter_mut().zip(&gates[..]);
@@ -1404,7 +1431,7 @@ impl Graph {
                     let own = spot.map(|spot| place(src, spot));
                     let [gate, fader] = open.at(at);
                     let gate = match edge.key {
-                        Some(_) if gated => keyed.at(at)[0] * gates[n],
+                        Some(_) if gated => gates[n],
                         Some(_) => keyed.at(at)[0],
                         None => gate,
                     };
