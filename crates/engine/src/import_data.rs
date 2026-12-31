@@ -91,7 +91,7 @@ pub struct SessionRow {
     pub width: Width,
     /// What is heard, the left side first.
     pub tracks: Vec<usize>,
-    /// The other takes.
+    /// The other takes and playlists.
     pub lanes: Vec<usize>,
     /// Those of the main lane.
     names: Vec<String>,
@@ -129,6 +129,13 @@ pub struct Imported {
     pub tracks: BTreeSet<usize>,
     /// What is different from the source, or could not come along.
     pub notes: Vec<String>,
+}
+
+impl SessionData {
+    /// Whether the other takes and playlists of each track come along.
+    fn alternates(&self) -> bool {
+        self.main != MainPlaylist::Leave && self.data.contains(&TrackData::Alternates)
+    }
 }
 
 impl Session {
@@ -202,7 +209,7 @@ impl Session {
         out
     }
     fn chosen_tracks(&self, what: &SessionData) -> BTreeSet<usize> {
-        let lanes = what.data.contains(&TrackData::Alternates);
+        let lanes = what.alternates();
         let rows = self.session_rows().into_iter().zip(&what.to);
         let rows = rows.filter(|(_, to)| **to != Destination::None);
         rows.flat_map(|(row, _)| row.all(lanes).collect::<Vec<_>>())
@@ -640,7 +647,7 @@ impl<'a> Import<'a> {
     }
     /// Put the tracks where they go. Returns the places of new ones.
     fn place(&mut self) -> Result<BTreeSet<usize>> {
-        let lanes = self.has(TrackData::Alternates);
+        let lanes = self.what.alternates();
         let mut used = self.doc.names();
         let takes = self.doc.tracks.iter().filter_map(|t| t.take);
         let mut group = takes.map(|t| t.group).max().unwrap_or(0);
@@ -689,12 +696,13 @@ impl<'a> Import<'a> {
             };
             if let Some((_, first)) = new.first() {
                 // A take that stays behind is stood in for by the one that comes.
-                for i in row.all(true) {
+                for i in row.all(true).filter(|&i| !self.src.is_aside(i)) {
                     let old = &self.src.tracks[i].name;
                     self.names.insert(old.clone(), first.clone());
                 }
             }
-            for (i, name) in &new {
+            // Nothing listens to a playlist that is not showing.
+            for (i, name) in new.iter().filter(|(i, _)| !self.src.is_aside(*i)) {
                 let old = &self.src.tracks[*i].name;
                 self.names.insert(old.clone(), name.clone());
             }
@@ -747,8 +755,11 @@ impl<'a> Import<'a> {
                             ..t
                         });
                         new.props.chosen = whole && old.props.chosen;
+                        if !whole {
+                            new.props.playlist = None;
+                        }
                         // Only this says which take is heard.
-                        if whole && shut[i] {
+                        if whole && shut[i] && !old.props.aside {
                             new.mute = true;
                         }
                         new.props.within = self.around(i);
@@ -764,17 +775,14 @@ impl<'a> Import<'a> {
                     if !lanes || row.lanes.is_empty() {
                         continue;
                     }
-                    let first = &mut self.doc.tracks[to[0]];
-                    if first.take.is_none() {
-                        group = group.checked_add(1).ok_or("take group limit")?;
-                        first.take = Some(Take {
-                            group,
-                            lane: 0,
-                            side: 0,
-                        });
-                    }
-                    let within = first.props.within;
-                    let home = first.take.map_or(0, |t| t.group);
+                    // The others belong to the main lane, which need not be heard.
+                    let own = self.doc.tracks[to[0]].take;
+                    let main = own.and_then(|t| self.doc.lane_sides(t.group, 0).first().copied());
+                    let main = main.unwrap_or(to[0]);
+                    let home = self.doc.enroll(main)?.group;
+                    group = group.max(home);
+                    let within = self.doc.tracks[main].props.within;
+                    let mut last = self.doc.last_playlist(main).unwrap_or(0);
                     let all = self.doc.tracks.iter().filter_map(|t| t.take);
                     let top = all.filter(|t| t.group == home).map(|t| t.lane).max();
                     let mut numbers = BTreeMap::new();
@@ -786,13 +794,18 @@ impl<'a> Import<'a> {
                             .unwrap_or(0)
                             .checked_add(1 + u32::try_from(numbers.len())?);
                         let next = next.ok_or("take number limit")?;
+                        if new.props.aside && !numbers.contains_key(&old.lane) {
+                            last = last.checked_add(1).ok_or("playlist number limit")?;
+                        }
                         new.take = Some(Take {
                             group: home,
                             lane: *numbers.entry(old.lane).or_insert(next),
                             side: old.side,
                         });
-                        new.mute = true;
+                        new.mute = !new.props.aside;
                         new.props.chosen = false;
+                        // Takes get theirs with the first edit of playlists.
+                        new.props.playlist = new.props.aside.then_some(last);
                         new.props.within = within;
                         made.push(new);
                         anchors.push(*to.last().ok_or("a track is missing")?);
@@ -826,6 +839,13 @@ impl<'a> Import<'a> {
             || self.doc.outputs.iter().any(|o| o.name == name);
         here.then(|| name.to_owned())
     }
+    /// The files of a track that cannot be played.
+    fn unusable<'t>(&'t self, t: &'t Track) -> impl Iterator<Item = &'t Path> {
+        let clips = t.clips.iter().flat_map(|c| c.files().map(|(m, _)| m));
+        let sounds = t.inserts.iter().filter_map(|i| i.impulse.as_ref());
+        let files = clips.chain(sounds.map(|s| s.media.as_path()));
+        files.filter(|m| self.what.missing.contains(*m))
+    }
     /// A track of the source as a new one, with only what was asked for.
     fn dressed(&mut self, i: usize, name: &str) -> Result<Track> {
         let from = &self.src.tracks[i];
@@ -839,6 +859,16 @@ impl<'a> Import<'a> {
             for clip in &mut t.clips {
                 (clip.gain, clip.props.line) = (1., Default::default());
             }
+        }
+        if t.props.aside {
+            // It has nothing else.
+            (t.props.color, t.props.inactive) = Default::default();
+            if self.unusable(&t).next().is_some() {
+                self.notes.push(format!(
+                    "{label}: recordings of this playlist cannot be used"
+                ));
+            }
+            return Ok(t);
         }
         if !self.has(TrackData::Volume) {
             (t.gain, t.gain_points) = (1., Default::default());
@@ -924,7 +954,7 @@ impl<'a> Import<'a> {
             let Some(key) = insert.key.take().filter(|_| self.has(TrackData::SideChain)) else {
                 continue;
             };
-            let here = || self.doc.tracks.iter().any(|t| t.name == key);
+            let here = || self.doc.tracks.iter().any(|t| t.answers_to(&key));
             insert.key = self.names.get(&key).cloned();
             if insert.key.is_none() && here() {
                 insert.key = Some(key);
@@ -984,11 +1014,7 @@ impl<'a> Import<'a> {
             }
         }
 
-        let clips = t.clips.iter().flat_map(|c| c.files().map(|(m, _)| m));
-        let sounds = t.inserts.iter().filter_map(|i| i.impulse.as_ref());
-        let files = clips.chain(sounds.map(|s| s.media.as_path()));
-        let gone = files.filter(|m| self.what.missing.contains(*m));
-        let gone = gone.collect::<BTreeSet<&Path>>();
+        let gone = self.unusable(&t).collect::<BTreeSet<_>>();
         if let Some(first) = gone.first() {
             let name = first.file_name().unwrap_or_default().to_string_lossy();
             let more = match gone.len() {
@@ -1010,15 +1036,7 @@ impl<'a> Import<'a> {
         let silent = self.notes.len();
         let was = self.doc.tracks[target].props.inactive;
         let new = self.dressed(i, &self.doc.tracks[target].name.clone())?;
-        let gone = new
-            .clips
-            .iter()
-            .flat_map(|c| c.files().map(|(m, _)| m.to_owned()));
-        let sounds = new
-            .inserts
-            .iter()
-            .filter_map(|i| Some(i.impulse.as_ref()?.media.clone()));
-        let unusable = gone.chain(sounds).any(|m| self.what.missing.contains(&m));
+        let unusable = self.unusable(&new).next().is_some();
         let from = &self.src.tracks[i];
         let mut t = self.doc.tracks[target].clone();
         let (mode, still) = (t.props.automation.mode, t.props.automation.still);

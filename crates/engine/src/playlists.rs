@@ -281,7 +281,7 @@ impl Session {
         self.sides(i).first().copied().unwrap_or(i)
     }
     /// The lane of a take group with this number, as its sides in order.
-    fn lane_sides(&self, group: u32, lane: u32) -> Vec<usize> {
+    pub(super) fn lane_sides(&self, group: u32, lane: u32) -> Vec<usize> {
         let all = self.tracks.iter().enumerate();
         let own = all.filter_map(|(n, t)| {
             let take = t.take.filter(|t| (t.group, t.lane) == (group, lane))?;
@@ -292,7 +292,7 @@ impl Session {
         own.into_iter().map(|s| s.1).collect()
     }
     /// The highest number of the playlists of a track.
-    fn last_playlist(&self, i: usize) -> Option<u32> {
+    pub(super) fn last_playlist(&self, i: usize) -> Option<u32> {
         let lanes = self.playlists(i).into_iter();
         let numbers = lanes.map(|l| self.tracks[l.lane].props.playlist);
         numbers.max().flatten()
@@ -304,7 +304,7 @@ impl Session {
     }
     /// Makes a track the main lane of a group, if it is none yet, and gives every
     /// lane that has none its number.
-    fn enroll(&mut self, i: usize) -> Result<Take> {
+    pub(super) fn enroll(&mut self, i: usize) -> Result<Take> {
         let track = self.tracks.get(i).ok_or("unknown track")?;
         if track.kind() != Kind::Audio || track.props.aside {
             return Err(format!("{} is not an audio track", track.name).into());
