@@ -2,10 +2,13 @@
 //! length of what follows, and that. A length that does not fit the kind ends
 //! the talk before anything is read or reserved for it.
 use super::{Frame, Result};
-use std::io::{Read, Write};
+use std::{
+    io::{Read, Write},
+    sync::Arc,
+};
 
 /// Both sides have to speak the same.
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 /// Frames in each block of audio.
 pub const BLOCK: usize = 128;
 /// The helper says this first. Whatever comes ahead of it is passed over, as a
@@ -26,6 +29,8 @@ pub const NAME: usize = 256;
 const SET: usize = 12;
 /// The most that all controls take, with their names.
 const LIST: usize = KNOBS * (29 + 2 * (2 + NAME));
+/// The most that a plug-in may want to be given back, in bytes.
+pub const STATE: usize = 16 << 20;
 
 /// A control of a plug-in, as it tells of it.
 #[derive(Clone, Debug, PartialEq)]
@@ -112,6 +117,8 @@ pub enum Ask {
         version: u16,
         rate: u32,
         id: String,
+        /// What it said earlier that it wants to be given back.
+        state: Option<Arc<[u8]>>,
         /// Where its controls stand from the start, but for those that stand where
         /// the plug-in has them.
         values: Vec<(u32, f64)>,
@@ -119,6 +126,19 @@ pub enum Ask {
     Audio(Block),
     /// Counts from the next block on.
     Set(u32, f64),
+    /// What the plug-in wants to be given back is asked for, with this number.
+    Save(u64),
+    /// Gives it back to one that is open. Its controls are to be set anew then.
+    Load(Arc<[u8]>),
+}
+/// What a plug-in wants to be given back when it is opened again.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Saved {
+    /// It has no more than its controls.
+    Nothing,
+    State(Arc<[u8]>),
+    /// It could not say, and this is why.
+    Failed(String),
 }
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
@@ -132,6 +152,9 @@ pub enum Answer {
     Audio(Block),
     /// The plug-in wants another delay, which takes a new start.
     Latency(u32),
+    /// Answers `Save` with its number, and all with a lower one. It is zero if the
+    /// plug-in changed by itself.
+    Saved(u64, Saved),
 }
 
 /// Writes a message at once, through a buffer that is used again.
@@ -207,6 +230,21 @@ impl Body {
         let text = std::str::from_utf8(text.ok_or("a name is cut short")?)?;
         Ok((text.into(), to))
     }
+    /// A state, if there is one, and where it ends.
+    fn state(&self, at: usize) -> Result<(Option<Arc<[u8]>>, usize)> {
+        match self.part(at)? {
+            [0] => Ok((None, at + 1)),
+            [1] => {
+                let long = usize::try_from(u32::from_le_bytes(self.part(at + 1)?))?;
+                let from = at + 5;
+                let to = from.checked_add(long).filter(|_| long <= STATE);
+                let state = to.and_then(|to| self.0.get(from..to));
+                let state = state.ok_or("a state is cut short")?;
+                Ok((Some(state.into()), from + long))
+            }
+            _ => Err("a message makes no sense".into()),
+        }
+    }
     fn value(&self, at: usize) -> Result<(u32, f64)> {
         let id = u32::from_le_bytes(self.part(at)?);
         let value = f64::from_le_bytes(self.part(at + 4)?);
@@ -256,28 +294,39 @@ impl Ask {
                 version,
                 rate,
                 id,
+                state,
                 values,
             } => send(to, 1, |all| {
                 all.extend(version.to_le_bytes());
                 all.extend(rate.to_le_bytes());
                 put_name(all, id, TEXT);
+                all.push(state.is_some().into());
+                if let Some(state) = state {
+                    all.extend((state.len() as u32).to_le_bytes());
+                    all.extend(&**state);
+                }
                 values.iter().take(KNOBS).for_each(|v| put_value(all, *v));
             }),
             Self::Set(id, value) => send(to, 3, |all| put_value(all, (*id, *value))),
             Self::Audio(block) => send(to, 2, |all| put_audio(all, block)),
+            Self::Save(number) => send(to, 4, |all| all.extend(number.to_le_bytes())),
+            Self::Load(state) => send(to, 5, |all| all.extend(&**state)),
         }
     }
     pub fn read(from: &mut impl Read) -> Result<Self> {
         let fits = |kind, length| match kind {
-            1 => (8..=8 + TEXT + KNOBS * SET).contains(&length),
+            1 => (9..=13 + TEXT + STATE + KNOBS * SET).contains(&length),
             2 => length == AUDIO,
             3 => length == SET,
+            4 => length == 8,
+            5 => length <= STATE,
             _ => false,
         };
         let (kind, body) = Body::read(from, fits)?;
         Ok(match kind {
             1 => {
                 let (id, end) = body.name(6, TEXT)?;
+                let (state, end) = body.state(end)?;
                 if (body.0.len() - end) % SET != 0 {
                     return Err("a message is cut short".into());
                 }
@@ -286,10 +335,13 @@ impl Ask {
                     version: u16::from_le_bytes(body.part(0)?),
                     rate: u32::from_le_bytes(body.part(2)?),
                     id,
+                    state,
                     values: values.map(|at| body.value(at)).collect::<Result<_>>()?,
                 }
             }
             2 => Self::Audio(body.audio()?),
+            4 => Self::Save(u64::from_le_bytes(body.part(0)?)),
+            5 => Self::Load(body.0.into()),
             _ => {
                 let (id, value) = body.value(0)?;
                 Self::Set(id, value)
@@ -319,6 +371,20 @@ impl Answer {
             Self::Refused(why) => send(to, 2, |all| put_text(all, why)),
             Self::Audio(block) => send(to, 3, |all| put_audio(all, block)),
             Self::Latency(late) => send(to, 4, |all| all.extend(late.to_le_bytes())),
+            Self::Saved(number, saved) => send(to, 5, |all| {
+                all.extend(number.to_le_bytes());
+                match saved {
+                    Saved::Nothing => all.push(0),
+                    Saved::State(state) => {
+                        all.push(1);
+                        all.extend(&**state);
+                    }
+                    Saved::Failed(why) => {
+                        all.push(2);
+                        put_text(all, why);
+                    }
+                }
+            }),
         }
     }
     pub fn read(from: &mut impl Read) -> Result<Self> {
@@ -327,6 +393,7 @@ impl Answer {
             2 => length <= TEXT,
             3 => length == AUDIO,
             4 => length == 4,
+            5 => (9..=9 + STATE).contains(&length),
             _ => false,
         };
         let (kind, body) = Body::read(from, fits)?;
@@ -338,6 +405,15 @@ impl Answer {
             },
             2 => Self::Refused(body.text(0)?),
             3 => Self::Audio(body.audio()?),
+            5 => {
+                let saved = match (body.part(8)?, body.0.len() - 9) {
+                    ([0], 0) => Saved::Nothing,
+                    ([1], _) => Saved::State(body.0[9..].into()),
+                    ([2], ..=TEXT) => Saved::Failed(body.text(9)?),
+                    _ => return Err("a state makes no sense".into()),
+                };
+                Self::Saved(u64::from_le_bytes(body.part(0)?), saved)
+            }
             _ => Self::Latency(body.latency(0)?),
         })
     }
@@ -420,8 +496,26 @@ mod tests {
                 version: VERSION,
                 rate: 48_000,
                 id: "test/half".into(),
+                state: None,
                 values: vec![(7, -0.25), (u32::MAX, 1e300)],
             },
+            Ask::Open {
+                version: VERSION,
+                rate: 1,
+                id: String::new(),
+                state: Some([1, 2, 3].into()),
+                values: vec![(7, -0.25)],
+            },
+            Ask::Open {
+                version: VERSION,
+                rate: 1,
+                id: "a".into(),
+                state: Some([].into()),
+                values: vec![],
+            },
+            Ask::Save(u64::MAX),
+            Ask::Load([].into()),
+            Ask::Load(vec![7; STATE].into()),
             Ask::Audio(block()),
             Ask::Set(3, 0.5),
         ];
@@ -434,6 +528,10 @@ mod tests {
             Answer::Refused("no".into()),
             Answer::Audio(block()),
             Answer::Latency(3),
+            Answer::Saved(0, Saved::Nothing),
+            Answer::Saved(1, Saved::State([].into())),
+            Answer::Saved(u64::MAX, Saved::State(vec![9; STATE].into())),
+            Answer::Saved(2, Saved::Failed("full".into())),
         ];
         let mut all = vec![];
         asks.iter().try_for_each(|a| a.write(&mut all))?;
@@ -465,6 +563,38 @@ mod tests {
             let e = Answer::read(&mut &head[..]).unwrap_err().to_string();
             assert!(e.contains("no sense"), "{kind} {e}");
         }
+        // A state that is longer than its message, or too long.
+        for long in [4, STATE as u32 + 1, u32::MAX] {
+            let mut all = vec![];
+            let open = Ask::Open {
+                version: VERSION,
+                rate: 1,
+                id: String::new(),
+                state: Some([1, 2, 3].into()),
+                values: vec![],
+            };
+            open.write(&mut all).unwrap();
+            all[14..18].copy_from_slice(&long.to_le_bytes());
+            assert!(Ask::read(&mut &all[..]).is_err(), "{long}");
+        }
+        for message in [
+            Ask::Load(vec![0; STATE + 1].into()),
+            Ask::Open {
+                version: VERSION,
+                rate: 1,
+                id: String::new(),
+                state: Some(vec![0; STATE + 1].into()),
+                values: vec![],
+            },
+        ] {
+            let mut all = vec![];
+            message.write(&mut all).unwrap();
+            assert!(Ask::read(&mut &all[..]).is_err());
+        }
+        let mut all = vec![];
+        let big = Saved::State(vec![0; STATE + 1].into());
+        Answer::Saved(1, big).write(&mut all).unwrap();
+        assert!(Answer::read(&mut &all[..]).is_err());
         // Every message, cut short anywhere or with a byte changed.
         let mut all = vec![];
         Answer::Audio(block()).write(&mut all).unwrap();
@@ -479,6 +609,8 @@ mod tests {
             },
             Answer::Latency(1),
             Answer::Refused("ab".into()),
+            Answer::Saved(1, Saved::Nothing),
+            Answer::Saved(1, Saved::Failed("ä".into())),
         ] {
             let mut all = vec![];
             message.write(&mut all).unwrap();
