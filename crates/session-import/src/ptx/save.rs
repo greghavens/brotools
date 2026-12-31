@@ -10,7 +10,7 @@ use super::{
     mixer::{Feed, Mixer, Strip},
     names,
     order::{self, Arranged, Order},
-    recordings::{self, New, Shelf},
+    recordings::{self, Limits, New, Shelf},
     remove,
     seen::{self, Unseen},
     tree::{Document, Node},
@@ -382,7 +382,6 @@ pub(super) fn rewrite(
     let units = changes.units();
     let mut new = changes.recordings(&units, before);
     let attempt = |units: &[Unit], new: &BTreeMap<PathBuf, New>| -> Result<Round> {
-        shelf.limits.tried();
         let mut trial = tree.clone();
         let room = trial.room().unwrap_or(0);
         let (added, files) = recordings::add(&mut trial, doc, new, shelf, room);
@@ -409,8 +408,13 @@ pub(super) fn rewrite(
     // A recording has no place in the list if its track cannot be written. Only
     // the last round counts, as one that goes can make way for another of the
     // same name.
-    let mut left = shelf.limits.attempts();
+    let mut left = shelf.limits.most();
     let last = loop {
+        if !shelf.limits.take() {
+            // The document without any of these edits needs no search.
+            shelf.limits.met.set(true);
+            break attempt(&[], &BTreeMap::new())?;
+        }
         left -= 1;
         if left == 0 {
             // Tracks with new recordings stay as they are then.
@@ -419,7 +423,7 @@ pub(super) fn rewrite(
         }
         let round = attempt(&units, &new)?;
         if round.written.short {
-            break fit(units, shelf.limits.attempts(), |units| {
+            break fit(units, &shelf.limits, |units| {
                 attempt(units, &changes.recordings(units, before))
             })?;
         }
@@ -469,15 +473,22 @@ struct Round {
 /// it is written next to those that are in already, and is split otherwise. So
 /// only tracks stay out that cannot be written next to those, or that are not
 /// reached within the limit. The comparison afterwards names them all.
-fn fit(units: Vec<Unit>, most: usize, attempt: impl Fn(&[Unit]) -> Result<Round>) -> Result<Round> {
+fn fit(
+    units: Vec<Unit>,
+    limits: &Limits,
+    attempt: impl Fn(&[Unit]) -> Result<Round>,
+) -> Result<Round> {
     let mut taken = Vec::new();
     let mut best = attempt(&taken)?;
     let mut files = Vec::new();
     let mut groups = vec![units];
-    for _ in 1..most {
+    for _ in 1..limits.most() {
         let Some(mut group) = groups.pop() else {
             break;
         };
+        if !limits.take() {
+            break;
+        }
         let all = [&taken[..], &group].concat();
         let round = attempt(&all)?;
         if all.iter().all(|unit| round.written.units.contains(unit)) {
@@ -835,32 +846,39 @@ pub(super) fn only_saved(now: &Session, last: &Session, opened: &Session) -> BTr
         .collect()
 }
 /// The same with no clips but those of the last save, or as they were opened if it
-/// has none of the track. So no new edit takes the place of a saved one. A track stays
-/// as it is if recordings of its last save can be `gone`.
-pub(super) fn without_new_clips(
-    now: &Session,
-    last: &Session,
-    opened: &Session,
-    gone: &BTreeSet<PathBuf>,
-) -> Session {
+/// has none of the track. So no new edit takes the place of a saved one.
+pub(super) fn without_new_clips(now: &Session, last: &Session, opened: &Session) -> Session {
     let mut out = now.clone();
     for track in &mut out.tracks {
         let Some(origin) = track.origin else { continue };
         let old = find(&last.tracks, origin).or_else(|| find(&opened.tracks, origin));
-        let mut files = old.iter().flat_map(|t| &t.clips).flat_map(|c| c.files());
-        if files.any(|f| gone.contains(f.0)) {
-            continue;
-        }
         if let Some(old) = old {
             track.clips.clone_from(&old.clips);
         }
     }
     out
 }
-/// The tracks whose saved clips go back to how they were opened.
-pub(super) fn clips_undone(lost: &[Lost], undone: &[Lost]) -> usize {
+/// The same without the clips of these recordings.
+pub(super) fn without_files(mut now: Session, files: &BTreeSet<PathBuf>) -> Session {
+    let gone = |c: &Clip| c.files().any(|f| files.contains(f.0));
+    let tracks = now.tracks.iter_mut();
+    tracks.for_each(|t| t.clips.retain(|c| !gone(c)));
+    now
+}
+/// Whether this is about a track that the session does not have any more.
+pub(super) fn is_removed(lost: &Lost) -> bool {
+    lost.what == "removed track"
+}
+/// How many tracks lose edits of clips and do not even have the `saved` ones in the file.
+pub(super) fn clips_undone(lost: &[Lost], file: &Session, saved: &Session) -> usize {
     let clips = lost.iter().filter(|l| l.what == "clips");
-    let gone = clips.filter(|l| undone.iter().any(|u| u.meets(l)));
+    let origins = clips.filter_map(|l| l.track.as_ref()?.0);
+    let gone = origins.filter(|&o| {
+        let both = find(&file.tracks, o).zip(find(&saved.tracks, o));
+        both.is_some_and(|(a, b)| {
+            !same_clips(&clips::uncolored(&b.clips), &clips::uncolored(&a.clips))
+        })
+    });
     gone.count()
 }
 /// Tracks that got their saved name back have it alone. One that wanted the same
