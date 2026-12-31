@@ -117,6 +117,12 @@ impl Sound {
             side: self.side,
         }
     }
+    /// Drawing goes on without what cannot be read.
+    fn shown(&self, part: Range<usize>) -> std::borrow::Cow<'_, [Frame]> {
+        let count = part.len();
+        let own = self.audio.part(part);
+        own.unwrap_or_else(|_| vec![[0.; 2]; count].into())
+    }
     /// With the number of frames there are.
     fn measure(&self, frames: Range<usize>) -> (Measure, usize) {
         let at = |n: usize| self.part.start.saturating_add(n).min(self.part.end);
@@ -124,15 +130,15 @@ impl Sound {
         let count = part.len();
         let blocks = part.start.div_ceil(BLOCK)..part.end / BLOCK;
         if blocks.is_empty() {
-            return (Measure::of(&self.audio.part(part)), count);
+            return (Measure::of(&self.shown(part)), count);
         }
         if !self.audio.is_held() {
             // A few frames at the edges are not worth going to the disk for each point.
             return (self.summary.blocks(0, blocks.clone()), blocks.len() * BLOCK);
         }
-        let all = Measure::of(&self.audio.part(part.start..blocks.start * BLOCK))
+        let all = Measure::of(&self.shown(part.start..blocks.start * BLOCK))
             .and(&self.summary.blocks(0, blocks.clone()))
-            .and(&Measure::of(&self.audio.part(blocks.end * BLOCK..part.end)));
+            .and(&Measure::of(&self.shown(blocks.end * BLOCK..part.end)));
         (all, count)
     }
     /// The lowest and highest value between two frames of the clip.
