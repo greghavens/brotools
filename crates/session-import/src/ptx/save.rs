@@ -4,7 +4,9 @@ use super::{
     Clock, Placed, Position,
     clips::{self, Changes, Heard, Unit, Written},
     desk::level,
-    document, lanes, markers, marks,
+    document, lanes,
+    listed::List,
+    markers, marks,
     mixer::{Feed, Mixer, Strip},
     names,
     order::{self, Arranged, Order},
@@ -943,19 +945,8 @@ pub(super) fn with_refused(mut lost: Vec<Lost>, refused: &[Lost]) -> Vec<Lost> {
     lost
 }
 
-/// The file goes on listing every clip it had when it was opened, also those that
-/// were taken off their tracks since, and those that are on its tracks now.
-fn still_listed(opened: &Session, clip: &Clip) -> bool {
-    clip.files().all(|(media, _)| {
-        let mut clips = opened.tracks.iter().flat_map(|t| &t.clips);
-        clips.any(|c| {
-            (c.files().any(|f| f.0 == media), &c.props.name) == (true, &clip.props.name)
-                && (c.offset, c.frames, c.gain) == (clip.offset, clip.frames, clip.gain)
-        })
-    })
-}
 /// Edits that a reopened session does not show.
-pub(super) fn unwritten(now: &Session, reopened: &Session, was: Was) -> Vec<Lost> {
+pub(super) fn unwritten(now: &Session, (reopened, list): (&Session, &List), was: Was) -> Vec<Lost> {
     let before = was.opened;
     let kept = kept_links(now, reopened, was);
     let mut out = Vec::new();
@@ -1000,8 +991,7 @@ pub(super) fn unwritten(now: &Session, reopened: &Session, was: Was) -> Vec<Lost
     if now.outputs != reopened.outputs {
         out.push("Outputs".into());
     }
-    let listed = |c| still_listed(before, c) || still_listed(reopened, c);
-    if !now.loose.iter().all(listed) {
+    if !now.loose.iter().all(|c| list.holds(c)) {
         out.push("Clips without a track".into());
     }
     let mut left = (0..reopened.tracks.len()).collect::<BTreeSet<_>>();
