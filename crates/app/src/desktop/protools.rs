@@ -350,6 +350,9 @@ impl Studio {
         if asked.lines.is_empty() && asked.wrong().is_empty() && !numbers && !seconds {
             return self.finish_pro_tools(asked);
         }
+        if self.scripts.quiet {
+            return Err(asked.says().into());
+        }
         let file = name(asked.to.as_ref().map_or(original.path(), |t| &t.path));
         let reasons = asked.out.missing.len() - asked.out.edits;
         self.status = match asked.lines.len() - reasons {
