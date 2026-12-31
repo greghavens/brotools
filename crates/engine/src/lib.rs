@@ -132,7 +132,7 @@ use std::{
 mod writing;
 pub use wav::{
     Broadcast, Container, HEAD, WavBatch, WavInspection, WavTake, broadcast, day, holds_aiff,
-    inspect as inspect_wav, open as open_audio, stamp, time_reference,
+    inspect as inspect_wav, open as open_audio, outline, stamp, time_reference,
 };
 pub use writing::{
     Automated, AutomationMode, MuteRide, Mutes, PanRide, PanSide, Path as PanPath, Ride, Still,
@@ -774,7 +774,7 @@ fn decode_staging(
     staged: u64,
 ) -> Result<(Vec<Frame>, bool)> {
     let Some(expected) = identity else {
-        return samples(wav::open(path)?, hz);
+        return samples(wav::open(path)?, hz, &|| false);
     };
     let verify = |actual: String| match actual == expected {
         true => Ok(()),
@@ -789,20 +789,27 @@ fn decode_staging(
     if file.metadata()?.len() <= staged {
         let mut bytes = Vec::new();
         verify(assets::drain(&file, path, &mut bytes)?)?;
-        return samples(wav::stream(std::io::Cursor::new(bytes))?, hz);
+        return samples(wav::stream(std::io::Cursor::new(bytes))?, hz, &|| false);
     }
     // A large one is read from the open file, each block verified again.
-    let (hash, verified) = assets::Verified::new(file, path)?;
+    let (hash, verified) = assets::Verified::new(file, path, &|| false)?;
     verify(hash)?;
-    samples(wav::stream(verified)?, hz)
+    samples(wav::stream(verified)?, hz, &|| false)
 }
-fn samples<R: std::io::Read>(mut r: hound::WavReader<R>, hz: u32) -> Result<(Vec<Frame>, bool)> {
+fn samples<R: std::io::Read>(
+    mut r: hound::WavReader<R>,
+    hz: u32,
+    stop: &dyn Fn() -> bool,
+) -> Result<(Vec<Frame>, bool)> {
     let s = r.spec();
     if s.sample_rate != hz || !(1..=2).contains(&s.channels) {
         return Err("expected mono or stereo audio at the rate of the session".into());
     }
     let mut frames = Vec::new();
     let mut push = |i: usize, x: f32| -> Result<()> {
+        if i.is_multiple_of(1 << 16) && stop() {
+            return Err("no longer wanted".into());
+        }
         if !x.is_finite() {
             return Err("non-finite WAV sample".into());
         }
@@ -1965,20 +1972,20 @@ mod tests {
         drop(wav);
         let original = std::fs::read(&long)?;
         // It ends where the hashed bytes end, whatever is added to the file.
-        let (_, mut verified) = assets::Verified::new(File::open(&long)?, &long)?;
+        let (_, mut verified) = assets::Verified::new(File::open(&long)?, &long, &|| false)?;
         std::fs::write(&long, [&original[..], &[0; 9]].concat())?;
         let end = std::io::Seek::seek(&mut verified, std::io::SeekFrom::End(0))?;
         assert_eq!(end, original.len() as u64);
         for at in [None, Some(1000), Some(2_000_000), Some(original.len() - 1)] {
             std::fs::write(&long, &original)?;
-            let (hash, verified) = assets::Verified::new(File::open(&long)?, &long)?;
+            let (hash, verified) = assets::Verified::new(File::open(&long)?, &long, &|| false)?;
             assert_eq!(hash, file_sha256(&long)?);
             if let Some(at) = at {
                 let mut changed = original.clone();
                 changed[at] ^= 1;
                 std::fs::write(&long, changed)?;
             }
-            let read = wav::stream(verified).and_then(|r| samples(r, 48_000));
+            let read = wav::stream(verified).and_then(|r| samples(r, 48_000, &|| false));
             assert_eq!(read.is_ok(), at.is_none(), "{at:?}");
             if let Ok((frames, _)) = read {
                 assert!(frames == decode(&long, 48_000, Some(&hash))?.0);
