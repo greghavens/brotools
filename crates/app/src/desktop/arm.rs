@@ -50,6 +50,8 @@ pub(super) struct Arm {
     /// Tracks of notes that play what keyboards do, armed or not. They go on
     /// playing their recordings, unlike those in `input`.
     monitor: BTreeSet<usize>,
+    /// Arming a track takes it from the others.
+    pub single: bool,
 }
 /// What the buttons of one track show.
 #[derive(Clone, Copy, Default)]
@@ -195,13 +197,20 @@ impl Arm {
                 if on && reach != Reach::Every && self.safe.contains(&i) {
                     return Err("the track is record safe".into());
                 }
-                if on && self.keys.union(&keys).count() > MOST_KEYS {
+                let alone = on && stopped && self.single && reach == Reach::One;
+                let mut new = match (alone, on) {
+                    (true, _) => keys.clone(),
+                    (_, true) => &self.keys | &keys,
+                    _ => &self.keys - &keys,
+                };
+                new.retain(|n| !self.safe.contains(n));
+                if on && new.len() > MOST_KEYS {
                     return Err(format!("up to {MOST_KEYS} MIDI tracks can record together").into());
                 }
                 tracks.retain(|n| !keys.contains(n));
-                match on {
-                    true => self.keys.extend(keys),
-                    false => self.keys.retain(|n| !keys.contains(n)),
+                self.keys = new;
+                if alone {
+                    self.on.clear();
                 }
                 (&mut self.on, on)
             }
@@ -563,10 +572,20 @@ impl Studio {
             self.status = format!("Error · {}", live::BUSY);
             return;
         }
+        self.arm.single = !self.preferences.usual.latch && self.tape.live.is_none();
         let before = self.arm.clone();
-        if let Err(e) = self.arm.press(doc, i, &picked, how, stopped) {
+        let mut new = before.clone();
+        if let Err(e) = new.press(doc, i, &picked, how, stopped) {
             self.status = format!("Error · {e}");
+            return;
         }
+        let late = &(&new.on | &new.punch) - &before.punchable();
+        if new.single && self.waiting() && self.tape.mode == live::Mode::Track && !late.is_empty() {
+            // The others stay armed for the pass.
+            self.status = format!("Error · {LATE}");
+            return;
+        }
+        self.arm = new;
         if self.tape.mode == live::Mode::Track {
             let new = &self.arm.on - &before.on;
             self.arm.punch.extend(new);
@@ -592,6 +611,7 @@ impl Studio {
         if one && arm::able(doc, i) && !lanes.contains(&i) {
             return Err(LATE.into());
         }
+        self.arm.single = false;
         let before = self.arm.clone();
         self.arm.press(doc, i, picked, how, true)?;
         self.arm.on.retain(|n| lanes.contains(n));

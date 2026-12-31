@@ -117,12 +117,21 @@ pub(super) struct Meter {
     pub clipped: bool,
     /// The loudest moment behind the fader since the lights were put out.
     peak: f32,
+    /// When it clipped last.
+    lit: Option<Instant>,
 }
 /// What leaves through a send.
 #[derive(Clone, Copy, Default)]
 pub(super) struct SendMeter {
     pub level: [f32; 2],
     pub clipped: bool,
+    pub lit: Option<Instant>,
+}
+/// Turns a light on for this peak.
+fn light(on: &mut bool, lit: &mut Option<Instant>, peak: f32) {
+    if peak >= 1. {
+        (*on, *lit) = (true, Some(Instant::now()));
+    }
 }
 impl SendMeter {
     fn hear(&mut self, fresh: [f32; 2], fall: f32) {
@@ -131,7 +140,7 @@ impl SendMeter {
             if *bar < 1e-4 {
                 *bar = 0.;
             }
-            self.clipped |= peak >= 1.;
+            light(&mut self.clipped, &mut self.lit, peak);
         }
     }
 }
@@ -144,8 +153,24 @@ pub(super) struct Meters {
     pub ahead: bool,
     /// What is sent to the device, and which sides clipped there.
     pub output: ([f32; 2], [bool; 2]),
+    lit: [Option<Instant>; 2],
 }
 impl Meters {
+    /// Puts out the lights that were on for so long, or none. Returns whether any
+    /// has yet to go out.
+    pub fn put_out(&mut self, after: Option<Duration>) -> bool {
+        let Some(after) = after else { return false };
+        let strips = self.strips.iter_mut().map(|m| (&mut m.clipped, m.lit));
+        let sends = self.sends.iter_mut().flatten();
+        let sends = sends.map(|m| (&mut m.clipped, m.lit));
+        let output = self.output.1.iter_mut().zip(self.lit);
+        let mut waits = false;
+        for (on, lit) in strips.chain(sends).chain(output) {
+            *on &= lit.is_some_and(|lit| lit.elapsed() < after);
+            waits |= *on;
+        }
+        waits
+    }
     /// The playback of the tracks in `other` is silent and not shown.
     pub fn listen(
         &mut self,
@@ -165,7 +190,7 @@ impl Meters {
                 if *bar < 1e-4 {
                     *bar = 0.;
                 }
-                meter.clipped |= peak >= 1.;
+                light(&mut meter.clipped, &mut meter.lit, peak);
             }
             meter.peak = fresh[1].into_iter().fold(meter.peak, f32::max);
         }
@@ -228,13 +253,13 @@ impl Meters {
     /// The loudest samples sent to the device, or none without an open one.
     pub fn hear(&mut self, fresh: Option<[f32; 2]>) {
         let (level, clipped) = &mut self.output;
-        let sides = level.iter_mut().zip(clipped);
-        for ((bar, clipped), peak) in sides.zip(fresh.unwrap_or_default()) {
+        let sides = level.iter_mut().zip(clipped).zip(&mut self.lit);
+        for (((bar, clipped), lit), peak) in sides.zip(fresh.unwrap_or_default()) {
             *bar = (*bar * 0.9).max(peak);
             if *bar < 1e-4 || fresh.is_none() {
                 *bar = 0.;
             }
-            *clipped |= peak >= 1.;
+            light(clipped, lit, peak);
         }
     }
     /// The input of a track that records takes the place of its playback.
@@ -245,7 +270,7 @@ impl Meters {
         let bars = meter.level.iter_mut().flatten();
         for (bar, peak) in bars.zip(levels.into_iter().flatten()) {
             *bar = bar.max(peak);
-            meter.clipped |= peak >= 1.;
+            light(&mut meter.clipped, &mut meter.lit, peak);
         }
         meter.peak = levels[1].into_iter().fold(meter.peak, f32::max);
     }
@@ -761,6 +786,7 @@ impl Studio {
         self.commit_pending_mix();
         let before = self.doc.clone().ok_or("open a session")?;
         let mut next = before.clone();
+        let usual = self.preferences.usual;
         // The slot that is filled, which is the next free one.
         let filled = match &wire {
             Wire::Insert(i, _) | Wire::Found(i, _) => Some((true, next.tracks[*i].inserts.len())),
@@ -773,10 +799,10 @@ impl Studio {
             }
             Wire::Found(i, new) => next.tracks[i].inserts.push(*new),
             Wire::Output(i, bus) => next.tracks[i].routing.output = bus,
-            Wire::Send(i, bus) => next.tracks[i].routing.sends.push(BusSend {
-                bus,
-                ..Default::default()
-            }),
+            Wire::Send(i, bus) => {
+                let send = usual.send(&next.tracks[i], next.pan_depth, bus);
+                next.tracks[i].routing.sends.push(send);
+            }
             Wire::Bus(i) => {
                 let taken = |name: &String| {
                     let mut outputs = next.outputs.iter();
@@ -785,10 +811,8 @@ impl Studio {
                 let mut names = (1..).map(|n| format!("Aux {n}"));
                 let bus = names.find(|n| !taken(n)).ok_or("no name left")?;
                 next.tracks.push(Track::auxiliary(bus.clone()));
-                next.tracks[i].routing.sends.push(BusSend {
-                    bus,
-                    ..Default::default()
-                });
+                let send = usual.send(&next.tracks[i], next.pan_depth, bus);
+                next.tracks[i].routing.sends.push(send);
             }
             Wire::Change(i, n, send) => groups::set_send(&mut next, i, n, send)?,
             Wire::Unsend(i, n) => {

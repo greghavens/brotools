@@ -12,6 +12,7 @@ fn draft(follows: bool) -> Draft {
         points: true,
         delay_ms: false,
         zoom: Choices::default(),
+        usual: Default::default(),
     }
 }
 #[test]
@@ -66,6 +67,54 @@ fn what_is_chosen_comes_back_and_leaves_the_rest_alone() -> Result<()> {
         studio.follow_playback(true);
         assert!(load().0.follows, "{text} {}", studio.status);
     }
+    Ok(())
+}
+#[test]
+fn single_choices_are_kept_and_count_at_once() -> Result<()> {
+    use brotools_engine::FadeShape::{EqualPower, Linear};
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join(FILE);
+    let mut studio = Studio::default();
+    studio.preferences.file = Some(file.clone());
+    studio.open_preferences();
+    let (was, mut now) = studio.preferences.open.ok_or("not open")?;
+    now.usual = Usual {
+        tips: false,
+        latch: false,
+        undo: 2,
+        fades: [EqualPower, EqualPower, Linear],
+        punch: 0,
+        quiet_sends: false,
+        follow_pan: false,
+        lights: usual::Lights::Never,
+        f11: false,
+    };
+    studio.take_preferences(was, now);
+    assert_eq!(studio.preferences.usual, now.usual);
+    let mut read = Preferences {
+        file: Some(file),
+        ..Default::default()
+    };
+    read.load(&mut Default::default(), &mut false, &mut Default::default());
+    assert_eq!(read.usual, now.usual);
+    // A light goes out, and only the last steps can be undone.
+    let mut desk = Window::new()?;
+    desk.studio.preferences.usual = now.usual;
+    let doc = desk.studio.doc.clone().unwrap();
+    (0..4).for_each(|_| desk.studio.history.record(doc.clone()));
+    desk.studio.meters.hear(Some([1.; 2]));
+    assert_eq!(desk.studio.meters.output.1, [true; 2]);
+    desk.studio.poll_playback(&egui::Context::default());
+    assert_eq!(desk.studio.history.done(), 2);
+    assert_eq!(desk.studio.meters.output.1, [false; 2]);
+    // Arming one track takes it from the other, and a send is heard at once.
+    for i in 0..2 {
+        desk.studio.arm(i, arm::Press::Record(arm::Reach::One));
+    }
+    assert!(!desk.studio.arm.has(0) && desk.studio.arm.has(1));
+    desk.studio.rewire(mix::Wire::Bus(0))?;
+    let send = desk.studio.doc.as_ref().unwrap().tracks[0].routing.sends[0].clone();
+    assert!(send.gain == 1. && send.pan.is_some());
     Ok(())
 }
 #[test]

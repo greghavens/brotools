@@ -80,6 +80,10 @@ impl Studio {
     /// Does what a key asks for. `free` is false while a dialog or a recording
     /// holds the session. Returns whether the key stops a recording then.
     pub(super) fn window_key(&mut self, key: Action, free: bool) -> bool {
+        // Only F11 asks for that here.
+        if matches!(key, Action::Wait) && !self.preferences.usual.f11 {
+            return false;
+        }
         if self.refuse_take(&key) {
             return false;
         }

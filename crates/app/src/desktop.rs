@@ -37,6 +37,7 @@ mod follow;
 mod freeze;
 mod gain_commands;
 mod groups;
+mod hardware;
 mod hear;
 mod host_presets;
 mod hosts;
@@ -98,6 +99,7 @@ mod tools;
 mod tracks;
 mod universe;
 mod usage;
+mod usual;
 mod wait;
 mod waves;
 mod window;
@@ -115,6 +117,8 @@ const ACCENT: C = skin::NUMBER;
 const DIM: C = skin::LABEL;
 /// Room for the vertical scroll bar, and the height of the horizontal one.
 const GUTTER: f32 = 14.;
+/// Seconds until help shows beside the mouse.
+const TIPS: f32 = 0.5;
 const BOTTOM: f32 = 14.;
 const PALETTE: [C; 6] = [
     ACCENT,
@@ -354,6 +358,7 @@ struct Studio {
     began: Option<u64>,
     palette: palette::Palette,
     setup: session_setup::Setup,
+    hardware: hardware::Hardware,
     scrolling: scrolling::Scrolling,
     usage: usage::Usage,
     universe: universe::Universe,
@@ -889,6 +894,8 @@ impl Studio {
         self.know_origins();
         let back = self.history.done() < from;
         self.status = if back { "Undone" } else { "Redone" }.into();
+        // Only now, as the steps are counted on the way.
+        self.limit_undo();
         Ok(())
     }
     /// Take over an edited session, unless the edit reached a frozen track or went
@@ -1765,8 +1772,9 @@ impl Studio {
                 let before = self.doc.clone().ok_or("open a session")?;
                 let mut next = before.clone();
                 let files = (&self.pool, self.path.as_path());
-                for ((t, c), new) in edits::edges(&before, files, (track, clip), zone, to)? {
+                for ((t, c), mut new) in edits::edges(&before, files, (track, clip), zone, to)? {
                     let old = &mut next.tracks[t].clips[c];
+                    self.preferences.usual.shape(old, &mut new);
                     edits::may_change(old, &new, self.allowed())?;
                     *old = new;
                 }
@@ -2246,6 +2254,16 @@ impl Studio {
         self.poll_ears(ctx);
         let fresh = self.ears.peak();
         self.meters.hear(fresh);
+        let usual = self.preferences.usual;
+        if self.meters.put_out(usual.lights.time()) {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        self.limit_undo();
+        // One that nobody waits for never shows.
+        let delay = if usual.tips { TIPS } else { 1e6 };
+        if ctx.style().interaction.tooltip_delay != delay {
+            ctx.all_styles_mut(|s| s.interaction.tooltip_delay = delay);
+        }
         self.peak = 0.;
     }
     /// A selected range comes first, then the selected clip.
@@ -3562,8 +3580,12 @@ impl Studio {
                         let files = (&self.pool, self.path.as_path());
                         // A drop tells what stands in the way.
                         let made = edits::edges(doc, files, (i, j), zone, to);
+                        let usual = self.preferences.usual;
                         let made = made.unwrap_or_default().into_iter();
-                        ghosts.extend(made.map(|((t, _), clip)| (t, clip)));
+                        ghosts.extend(made.map(|((t, c), mut clip)| {
+                            usual.shape(&doc.tracks[t].clips[c], &mut clip);
+                            (t, clip)
+                        }));
                         if touch.drag_stopped() {
                             action = Some(Action::Edge(i, j, zone, to));
                         }

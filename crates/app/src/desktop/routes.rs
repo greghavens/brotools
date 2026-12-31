@@ -19,6 +19,8 @@ pub(super) struct Editor {
     pub page: Page,
     name: String,
     pub error: String,
+    /// What new sends are like.
+    usual: usual::Usual,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Page {
@@ -29,7 +31,9 @@ pub(super) enum Page {
 impl Studio {
     pub(super) fn open_routes(&mut self, page: Page) {
         if let Some(doc) = &self.doc {
-            self.routes = Some(Editor::new(doc.clone(), page));
+            let mut editor = Editor::new(doc.clone(), page);
+            editor.usual = self.preferences.usual;
+            self.routes = Some(editor);
             // A scan may open devices, which no recording should notice.
             let quiet = self.tape.live.is_none();
             if page == Page::Output && quiet && self.io.width(false).is_none() {
@@ -136,6 +140,7 @@ impl Editor {
             page,
             name: String::new(),
             error: String::new(),
+            usual: Default::default(),
         }
     }
     /// Where soloed tracks go in the modes AFL and PFL.
@@ -255,10 +260,8 @@ impl Editor {
                     if let Some(name) = possible().next()
                         && ui.button("+ Send").clicked()
                     {
-                        t.routing.sends.push(BusSend {
-                            bus: name.clone(),
-                            ..Default::default()
-                        });
+                        let send = self.usual.send(t, depth, name.clone());
+                        t.routing.sends.push(send);
                     }
                     if t.routing.auxiliary && ui.button("Remove").clicked() {
                         remove = Some(i);

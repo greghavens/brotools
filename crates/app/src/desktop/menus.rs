@@ -281,7 +281,10 @@ impl Studio {
                 }
             });
             ui.menu_button("Setup", |ui| {
-                later(ui, &["Hardware…"]);
+                if ui.button("Hardware…").clicked() {
+                    ui.close();
+                    self.open_hardware();
+                }
                 if ui.button("Playback Engine…").clicked() {
                     ui.close();
                     self.setup_open = true;

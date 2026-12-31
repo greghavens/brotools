@@ -180,6 +180,7 @@ fn preferences_take_effect_with_ok_only() {
         points: true,
         delay_ms: false,
         zoom: Choices::default(),
+        usual: Default::default(),
     };
     let mut page = preferences::Page::Editing;
     let mut answers = Vec::new();

@@ -5,6 +5,7 @@ use serde_json::{Value, value::RawValue};
 use skin::*;
 use std::collections::BTreeMap;
 use std::path::Path;
+use usual::Usual;
 use zoom_toggle::{Choices, SIZE};
 
 const FILE: &str = "preferences.json";
@@ -51,6 +52,7 @@ fn put(text: &str, path: &[&str], value: &Value) -> Result<String> {
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) enum Page {
+    Display,
     Operation,
     #[default]
     Editing,
@@ -72,6 +74,7 @@ pub(super) struct Draft {
     /// Delays are shown in milliseconds, not samples.
     pub delay_ms: bool,
     pub zoom: Choices,
+    pub usual: Usual,
 }
 #[derive(Default)]
 pub(super) struct Preferences {
@@ -88,6 +91,7 @@ pub(super) struct Preferences {
     pub whole_clips: bool,
     /// Delays are shown in milliseconds, not samples.
     pub delay_ms: bool,
+    pub usual: Usual,
     pub page: Page,
     /// What the window opened with, and what it shows now.
     pub open: Option<(Draft, Draft)>,
@@ -123,6 +127,7 @@ impl Preferences {
             Some("samples") => self.delay_ms = false,
             _ => {}
         }
+        self.usual.read(&saved);
         zoom.read(&saved["editing"]["zoom_toggle"]);
     }
     /// Writes one setting, or those named of a group. The others stay as another running Bro Tools may
@@ -177,6 +182,7 @@ impl Studio {
             points: !self.preferences.whole_clips,
             delay_ms: self.preferences.delay_ms,
             zoom: self.zooming.toggle.choices,
+            usual: self.preferences.usual,
         };
         self.preferences.open = Some((now, now));
     }
@@ -215,6 +221,14 @@ impl Studio {
                 false => "samples",
             };
             self.keep_preference("mixing", DELAY_MODE, unit.into());
+        }
+        for ((page, name, new), old) in now.usual.written().into_iter().zip(was.usual.written()) {
+            if new != old.2 {
+                let mut one = Value::default();
+                one[page][name] = new.clone();
+                self.preferences.usual.read(&one);
+                self.keep_preference(page, name, new);
+            }
         }
         if now.zoom != was.zoom {
             self.zooming.toggle.choices = now.zoom;
@@ -257,7 +271,7 @@ pub(super) fn face(ui: &mut egui::Ui, page: &mut Page, draft: &mut Draft) -> Opt
     ui.painter().rect_filled(all, 0., FACE);
     ui.painter().rect_filled(at(0., 0., 28., SIZE.x), 0., BAR);
     for (n, (name, own)) in [
-        ("Display", None),
+        ("Display", Some(Page::Display)),
         ("Operation", Some(Page::Operation)),
         ("Editing", Some(Page::Editing)),
         ("Mixing", Some(Page::Mixing)),
@@ -276,7 +290,9 @@ pub(super) fn face(ui: &mut egui::Ui, page: &mut Page, draft: &mut Draft) -> Opt
             *page = own;
         }
     }
+    draft.usual.page(ui, all, *page);
     match page {
+        Page::Display => {}
         Page::Operation => {
             let head = at(40., 14., 16., 200.).left_center();
             text(ui, head, Align2::LEFT_CENTER, 11., HEAD, "Transport");
