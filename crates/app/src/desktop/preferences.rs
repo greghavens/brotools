@@ -14,6 +14,7 @@ const SENDS: &str = "show_send_assignment_level_meter";
 const KEYPAD: &str = "numeric_keypad_mode";
 const APART: &str = "separate_play_and_stop_keys";
 const POINTS: &str = "double_click_selects_automation_breakpoints";
+const TRIMS: &str = "coalesce_trim_automation";
 const MONITOR: &str = "input_monitoring_follows_selected_track";
 
 /// An object with its values as they are written, which may be more than can be
@@ -47,11 +48,31 @@ fn put(text: &str, path: &[&str], value: &Value) -> Result<String> {
     all.insert((*name).to_owned(), RawValue::from_string(new)?);
     Ok(serde_json::to_string_pretty(&all)?)
 }
+/// When levels take over what was written of them in trim mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) enum Coalesce {
+    #[default]
+    EveryPass,
+    Leaving,
+    Manually,
+}
+impl Coalesce {
+    const ALL: [(Self, &str, &str); 3] = [
+        (Self::EveryPass, "after_every_pass", "After Every Pass"),
+        (
+            Self::Leaving,
+            "on_exiting_trim_mode",
+            "On Exiting Trim Mode",
+        ),
+        (Self::Manually, "manually", "Manually"),
+    ];
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) enum Page {
     Operation,
     #[default]
     Editing,
+    Mixing,
     Metering,
     Midi,
 }
@@ -64,6 +85,7 @@ pub(super) struct Draft {
     pub send_meters: bool,
     /// Double-Click Selects Automation Breakpoints.
     pub points: bool,
+    pub trims: Coalesce,
     pub zoom: Choices,
 }
 #[derive(Default)]
@@ -77,6 +99,8 @@ pub(super) struct Preferences {
     pub bare_sends: bool,
     /// A double-click in a lane selects a clip, and not between two points.
     pub whole_clips: bool,
+    /// Coalesce Trim Automation.
+    pub trims: Coalesce,
     pub page: Page,
     /// What the window opened with, and what it shows now.
     pub open: Option<(Draft, Draft)>,
@@ -105,6 +129,10 @@ impl Preferences {
         *thru_off = !saved["midi"]["thru"].as_bool().unwrap_or(!*thru_off);
         let points = &saved["editing"][POINTS];
         self.whole_clips = !points.as_bool().unwrap_or(!self.whole_clips);
+        let named = |c: &&(Coalesce, &str, &str)| saved["mixing"][TRIMS] == c.1;
+        if let Some(choice) = Coalesce::ALL.iter().find(named) {
+            self.trims = choice.0;
+        }
         zoom.read(&saved["editing"]["zoom_toggle"]);
     }
     /// Writes one setting, or those named of a group. The others stay as another running Bro Tools may
@@ -156,6 +184,7 @@ impl Studio {
             monitor: self.preferences.monitor,
             send_meters: !self.preferences.bare_sends,
             points: !self.preferences.whole_clips,
+            trims: self.preferences.trims,
             zoom: self.zooming.toggle.choices,
         };
         self.preferences.open = Some((now, now));
@@ -183,6 +212,11 @@ impl Studio {
         if now.points != was.points {
             self.preferences.whole_clips = !now.points;
             self.keep_preference("editing", POINTS, now.points.into());
+        }
+        if now.trims != was.trims {
+            self.preferences.trims = now.trims;
+            let own = Coalesce::ALL.iter().find(|c| c.0 == now.trims);
+            self.keep_preference("mixing", TRIMS, own.map(|c| c.1).into());
         }
         if now.zoom != was.zoom {
             self.zooming.toggle.choices = now.zoom;
@@ -228,7 +262,7 @@ pub(super) fn face(ui: &mut egui::Ui, page: &mut Page, draft: &mut Draft) -> Opt
         ("Display", None),
         ("Operation", Some(Page::Operation)),
         ("Editing", Some(Page::Editing)),
-        ("Mixing", None),
+        ("Mixing", Some(Page::Mixing)),
         ("Metering", Some(Page::Metering)),
         ("Processing", None),
         ("MIDI", Some(Page::Midi)),
@@ -259,6 +293,18 @@ pub(super) fn face(ui: &mut egui::Ui, page: &mut Page, draft: &mut Draft) -> Opt
             text(ui, head, Align2::LEFT_CENTER, 11., HEAD, "Automation");
             let name = "Double-Click Selects Automation Breakpoints";
             check(ui, at(252., 152., 20., 380.), &mut draft.points, name);
+        }
+        Page::Mixing => {
+            let head = at(40., 14., 16., 300.).left_center();
+            let name = "Coalesce Trim Automation";
+            text(ui, head, Align2::LEFT_CENTER, 11., HEAD, name);
+            for (n, (choice, _, name)) in Coalesce::ALL.into_iter().enumerate() {
+                let place = at(64. + 22. * n as f32, 14., 20., 300.);
+                let press = egui::RadioButton::new(draft.trims == choice, name);
+                if ui.put(place, press).clicked() {
+                    draft.trims = choice;
+                }
+            }
         }
         Page::Metering => {
             let head = at(40., 14., 16., 200.).left_center();
