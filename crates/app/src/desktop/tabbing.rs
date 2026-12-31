@@ -36,7 +36,7 @@ enum Press {
 }
 /// A recording by its place in memory, and which side of it.
 type Recording = (usize, Option<usize>);
-type Alive = Weak<Vec<[f32; 2]>>;
+type Alive = Weak<()>;
 type Found = Vec<(Recorded, Arc<Vec<Transient>>)>;
 /// Where the cursor and the selection were.
 #[derive(Clone, PartialEq)]
