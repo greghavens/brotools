@@ -198,19 +198,16 @@ fn put(kept: &mut Foreign, moves: &[(u32, Move)], set: &Values, state: Option<&A
     }
     any
 }
-/// The last owner, which was replaced while no successor is heard yet, and what it has said
-/// since then.
-#[derive(Debug, Default)]
+/// The last owner, which was replaced while no successor is heard yet.
+#[derive(Debug)]
 struct Parted {
     own: u64,
     /// It was told to end.
     closing: bool,
     /// It has said its last.
     ended: bool,
-    knobs: Option<Vec<Knob>>,
-    /// The last of each control, with the edit it had seen.
-    moved: Vec<(u32, f64, u64)>,
-    saved: Option<Saved>,
+    /// The truth as if it still owned the insert, with all edits since then.
+    kept: Box<Ledger>,
 }
 #[derive(Debug, Default)]
 pub(crate) struct Ledger {
@@ -238,6 +235,8 @@ pub(crate) struct Ledger {
     /// Nobody could say what has changed since then.
     handing: bool,
     parted: Option<Parted>,
+    /// What is of no use any more. It can be large, so it goes once the lock is free.
+    waste: Vec<Ledger>,
     /// The last generation that was reserved.
     top: u64,
     owner: Option<u64>,
@@ -276,6 +275,12 @@ impl Ledger {
     fn give(&mut self) {
         for (_, own) in &mut self.moves {
             own.given.insert(own.to.to_bits());
+        }
+        if let Some(parted) = &mut self.parted {
+            for (id, own) in &mut parted.kept.moves {
+                let told = self.moves.iter().find(|m| m.0 == *id);
+                own.given.extend(told.map(|m| m.1.to.to_bits()));
+            }
         }
     }
     /// Says that to every open request up to this one.
@@ -369,23 +374,27 @@ impl Ledger {
         if self.owner.is_some() || self.coming.is_some() {
             return;
         }
-        let Some(parted) = self.parted.take_if(|p| p.closing) else {
+        let Some(mut parted) = self.parted.take_if(|p| p.closing) else {
             return;
         };
-        let own = parted.own;
-        (self.owner, self.closing, self.handing) = (Some(own), true, false);
-        if let Some(knobs) = parted.knobs {
-            self.rescanned(own, knobs);
-        }
-        for (id, value, seen) in parted.moved {
-            self.moved(own, id, value, seen);
-        }
-        if let Some(saved) = parted.saved {
-            self.saved(own, 0, saved);
-        }
-        if parted.ended {
-            self.owner = None;
-        }
+        self.owner = Some(parted.own).filter(|_| !parted.ended);
+        (self.closing, self.handing) = (true, false);
+        let kept = &mut *parted.kept;
+        std::mem::swap(&mut self.state, &mut kept.state);
+        std::mem::swap(&mut self.set, &mut kept.set);
+        std::mem::swap(&mut self.before, &mut kept.before);
+        std::mem::swap(&mut self.shown, &mut kept.shown);
+        std::mem::swap(&mut self.moves, &mut kept.moves);
+        std::mem::swap(&mut self.knobs, &mut kept.knobs);
+        std::mem::swap(&mut self.trouble, &mut kept.trouble);
+        std::mem::swap(&mut self.regretted, &mut kept.regretted);
+        self.version = kept.version;
+        self.waste.push(*parted.kept);
+    }
+    /// Nothing that it said is needed any more.
+    fn part(&mut self) {
+        let parted = self.parted.take();
+        self.waste.extend(parted.map(|p| *p.kept));
     }
     pub fn is_closing(&self) -> bool {
         self.closing && self.owner.is_some()
@@ -408,10 +417,26 @@ impl Ledger {
     pub fn reserve(&mut self, silent: Option<String>) -> Base {
         self.handing |= !self.plays.is_empty();
         if let Some(own) = self.owner.take() {
+            let kept = Self {
+                state: self.state.clone(),
+                version: self.version,
+                set: self.set.clone(),
+                log: self.log.clone(),
+                first: self.first,
+                before: self.before.clone(),
+                shown: self.shown.clone(),
+                moves: self.moves.clone(),
+                knobs: self.knobs.clone(),
+                trouble: self.trouble.clone(),
+                regretted: self.regretted.clone(),
+                owner: Some(own),
+                ..Self::default()
+            };
             self.parted = Some(Parted {
                 own,
                 closing: self.closing,
-                ..Parted::default()
+                ended: false,
+                kept: Box::new(kept),
             });
             if silent.is_some() {
                 self.trouble = silent;
@@ -447,7 +472,8 @@ impl Ledger {
         }
         // It is asked all that is still open, whoever was asked before.
         (self.owner, self.coming, self.sent) = (Some(own), None, 0);
-        (self.handing, self.closing, self.parted) = (false, false, None);
+        (self.handing, self.closing) = (false, false);
+        self.part();
         self.renew(knobs);
         if self.trouble.is_some() && self.trouble != self.regretted {
             self.regretted.clone_from(&self.trouble);
@@ -476,7 +502,7 @@ impl Ledger {
         if let Some(parted) = self.parted(own) {
             match last {
                 Last::Said => parted.ended = true,
-                Last::Silent(_) => self.parted = None,
+                Last::Silent(_) => self.part(),
             }
         }
         if self.owner.take_if(|o| *o == own).is_some()
@@ -494,6 +520,9 @@ impl Ledger {
     /// The user knows, and goes on with what there is.
     pub fn accept(&mut self) {
         (self.trouble, self.regretted) = (None, None);
+        if let Some(parted) = &mut self.parted {
+            parted.kept.accept();
+        }
     }
     #[cfg(test)]
     pub fn trouble(&self) -> Option<&String> {
@@ -509,10 +538,9 @@ impl Ledger {
     /// was there before, which can be large, and whether anybody listened.
     pub fn saved(&mut self, own: u64, number: u64, saved: Saved) -> (bool, Option<Arc<[u8]>>) {
         if self.owner != Some(own) {
-            if let Some(parted) = self.parted(own) {
-                parted.saved = Some(saved);
-            }
-            return (false, None);
+            let parted = self.parted(own);
+            let old = parted.and_then(|p| p.kept.saved(own, number, saved).1);
+            return (false, old);
         }
         let mut old = None;
         self.trouble = match saved {
@@ -538,15 +566,14 @@ impl Ledger {
         if self.owner == Some(own) {
             self.renew(knobs);
         } else if let Some(parted) = self.parted(own) {
-            parted.knobs = Some(knobs);
+            parted.kept.renew(knobs);
         }
     }
     /// The plug-in has moved a control. It had all edits up to `seen` by then, and those
     /// behind that are still on their way to it.
     pub fn moved(&mut self, own: u64, id: u32, value: f64, seen: u64) {
         if let Some(parted) = self.parted(own) {
-            parted.moved.retain(|m| m.0 != id);
-            parted.moved.push((id, value, seen));
+            parted.kept.moved(own, id, value, seen);
         }
         let Some(knob) = self.knob(id).filter(|_| self.owner == Some(own)) else {
             return;
@@ -649,6 +676,14 @@ impl Ledger {
             self.log.pop_front();
             self.first += 1;
         }
+        if let Some(parted) = &mut self.parted {
+            let kept = &mut parted.kept;
+            kept.know(id);
+            kept.write(id, value);
+            for (id, value) in accepted(&kept.knobs, &[(id, value)]) {
+                kept.set.insert(id, value);
+            }
+        }
     }
     /// Sets one, and returns the value that it can have.
     pub fn edit(&mut self, id: u32, value: f64) -> Result<f64> {
@@ -748,6 +783,9 @@ impl Settings {
         self.edits.store(ledger.last_edit(), Relaxed);
         let quiet = ledger.is_idle() && ledger.trouble.is_none();
         self.quiet.store(quiet, Relaxed);
+        let waste = std::mem::take(&mut ledger.waste);
+        drop(ledger);
+        drop(waste);
         made
     }
     pub fn edits(&self) -> u64 {
