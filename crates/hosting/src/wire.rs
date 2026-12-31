@@ -8,7 +8,7 @@ use std::{
 };
 
 /// Both sides have to speak the same.
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
 /// Frames in each block of audio.
 pub const BLOCK: usize = 128;
 /// The helper says this first. Whatever comes ahead of it is passed over, as a
@@ -28,7 +28,7 @@ pub const NAME: usize = 256;
 /// A control that is set: its number and its value.
 const SET: usize = 12;
 /// The most that all controls take, with their names.
-const LIST: usize = KNOBS * (29 + 2 * (2 + NAME));
+const LIST: usize = KNOBS * (37 + 2 * (2 + NAME));
 /// The most that a plug-in may want to be given back, in bytes.
 pub const STATE: usize = 16 << 20;
 
@@ -44,6 +44,8 @@ pub struct Knob {
     pub most: f64,
     /// Where it stands at first.
     pub start: f64,
+    /// Where it stood when the plug-in had been opened.
+    pub now: f64,
     pub kind: Kind,
 }
 /// What can be done with a control.
@@ -85,10 +87,12 @@ impl Knob {
     }
     /// Whether its numbers make sense.
     pub fn is_sound(&self) -> bool {
-        let all = [self.least, self.most, self.start];
+        let all = [self.least, self.most, self.start, self.now];
+        let range = self.least..=self.most;
         all.iter().all(|x| x.is_finite())
             && self.least <= self.most
-            && (self.least..=self.most).contains(&self.start)
+            && range.contains(&self.start)
+            && range.contains(&self.now)
     }
 }
 
@@ -146,6 +150,8 @@ pub enum Answer {
     Ready {
         version: u16,
         latency: u32,
+        /// Frames of sound after the input stops. The largest number is forever.
+        tail: u32,
         knobs: Vec<Knob>,
     },
     Refused(String),
@@ -260,7 +266,7 @@ impl Body {
                 return Err("a plug-in has too many controls".into());
             }
             let number = |n: usize| self.part(at + 5 + 8 * n).map(f64::from_le_bytes);
-            let (name, next) = self.name(at + 29, NAME)?;
+            let (name, next) = self.name(at + 37, NAME)?;
             let (group, next) = self.name(next, NAME)?;
             let knob = Knob {
                 id: u32::from_le_bytes(self.part(at)?),
@@ -269,6 +275,7 @@ impl Body {
                 least: number(0)?,
                 most: number(1)?,
                 start: number(2)?,
+                now: number(3)?,
                 kind: Kind::of(self.part::<1>(at + 4)?[0]),
             };
             if !knob.is_sound() {
@@ -355,14 +362,16 @@ impl Answer {
             Self::Ready {
                 version,
                 latency,
+                tail,
                 knobs,
             } => send(to, 1, |all| {
                 all.extend(version.to_le_bytes());
                 all.extend(latency.to_le_bytes());
+                all.extend(tail.to_le_bytes());
                 for knob in knobs.iter().take(KNOBS) {
                     all.extend(knob.id.to_le_bytes());
                     all.push(knob.kind.bits());
-                    let numbers = [knob.least, knob.most, knob.start];
+                    let numbers = [knob.least, knob.most, knob.start, knob.now];
                     all.extend(numbers.iter().flat_map(|x| x.to_le_bytes()));
                     put_name(all, &knob.name, NAME);
                     put_name(all, &knob.group, NAME);
@@ -389,7 +398,7 @@ impl Answer {
     }
     pub fn read(from: &mut impl Read) -> Result<Self> {
         let fits = |kind, length| match kind {
-            1 => (6..=6 + LIST).contains(&length),
+            1 => (10..=10 + LIST).contains(&length),
             2 => length <= TEXT,
             3 => length == AUDIO,
             4 => length == 4,
@@ -401,7 +410,8 @@ impl Answer {
             1 => Self::Ready {
                 version: u16::from_le_bytes(body.part(0)?),
                 latency: body.latency(2)?,
-                knobs: body.knobs(6)?,
+                tail: u32::from_le_bytes(body.part(6)?),
+                knobs: body.knobs(10)?,
             },
             2 => Self::Refused(body.text(0)?),
             3 => Self::Audio(body.audio()?),
@@ -454,6 +464,7 @@ mod tests {
             least: -1.,
             most: 4.,
             start: 0.5,
+            now: 0.75,
             kind: Kind {
                 automated: true,
                 shows: true,
@@ -473,12 +484,14 @@ mod tests {
                 least,
                 most,
                 start,
+                now: start,
                 ..knob.clone()
             };
             let mut all = vec![];
             let ready = Answer::Ready {
                 version: VERSION,
                 latency: 0,
+                tail: 0,
                 knobs: vec![wrong],
             };
             ready.write(&mut all).unwrap();
@@ -523,6 +536,7 @@ mod tests {
             Answer::Ready {
                 version: 9,
                 latency: LATEST,
+                tail: u32::MAX,
                 knobs: vec![knob(), knob()],
             },
             Answer::Refused("no".into()),
@@ -605,6 +619,7 @@ mod tests {
             Answer::Ready {
                 version: 1,
                 latency: 0,
+                tail: 0,
                 knobs: vec![knob()],
             },
             Answer::Latency(1),
