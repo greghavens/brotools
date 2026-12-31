@@ -340,7 +340,7 @@ struct Studio {
     allow_close: bool,
     drag: Option<tools::Drag>,
     /// Clips on their way from the Clip List to a track.
-    held_clips: Vec<brotools_engine::Clip>,
+    held_clips: clip_list::Held,
     clip_list: clip_list::Bin,
     show: tracks::Show,
     mixer_show: mix::Show,
@@ -892,6 +892,9 @@ impl Studio {
             true => {
                 self.riding.forget();
                 self.overtake();
+                self.clip_list.forget();
+                self.held_clips.clear();
+                self.board.sought = None;
             }
             false => self.carry_rides(&mut doc, carry),
         }
@@ -2885,6 +2888,8 @@ impl Studio {
         if let Some(top) = self.universe.jump() {
             pane = pane.vertical_scroll_offset(top);
         }
+        // Where the tracks end, in sight or not.
+        let mut bottom = r.bottom();
         let pane = pane.show(ui, |ui| {
             ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
             for i in (0..doc.tracks.len()).filter(|&i| board::seen(doc, i)) {
@@ -2910,6 +2915,7 @@ impl Studio {
                 // The lanes of a track belong to it, also when only they are in sight.
                 let mut whole = row;
                 whole.max.y += self.auto_lanes.high(i);
+                bottom = whole.max.y;
                 if ui.is_rect_visible(whole) {
                     drops.push((i, whole));
                 }
@@ -3393,7 +3399,7 @@ impl Studio {
         if let Some(at) = let_go.or(pointer).filter(|_| !self.held_clips.is_empty()) {
             let to = pointer_frame(at.x);
             let lanes = Rect::from_min_max(pos2(left, r.bottom()), pos2(r.right(), names.bottom()));
-            self.drop_clip(ui, lanes, &rows, at, (x(to), to, scale));
+            self.drop_clip(ui, lanes, (&rows, bottom), at, (x(to), to, scale));
         }
         self.drop_tracks(ui, names, &drops, false);
         if !ui.input(|i| i.pointer.primary_down()) {
