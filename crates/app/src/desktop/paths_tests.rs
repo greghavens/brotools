@@ -8,6 +8,7 @@ fn out(name: &str, first: u16, stereo: bool) -> HardwareOutput {
         name: name.into(),
         first,
         stereo,
+        ..Default::default()
     }
 }
 fn doc(w: &Window) -> &Session {
