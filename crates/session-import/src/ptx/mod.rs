@@ -200,7 +200,7 @@ fn describe_mixer(v: &Value) -> Option<String> {
     } else if let Some(names) = list("outputs_in_stereo") {
         format!("These outputs play through the stereo master: {names}")
     } else if let Some(names) = list("inactive_tracks") {
-        format!("Inactive tracks opened muted: {names}")
+        format!("Inactive tracks stay inactive: {names}")
     } else if let Some(names) = list("inputs_from_plugins") {
         format!("Fed by extra outputs of an instrument plug-in, so silent for now: {names}")
     } else if let Some(names) = list("vca_automation") {
@@ -222,11 +222,8 @@ fn describe_mixer(v: &Value) -> Option<String> {
         format!("{track}: {n} inactive inserts opened bypassed")
     } else if let Some(n) = count("plugin_automation") {
         format!("{track}: automation of {n} plug-in controls not applied")
-    } else if let Some(n) = v["muted_send"].as_i64() {
-        format!(
-            "{track}: a muted send at {:.1} dB opened at zero",
-            n as f64 / 10.
-        )
+    } else if v.get("mute_automation_runs_backwards").is_some() {
+        format!("{track}: points of its mute automation run backwards, so some were left out")
     } else if let Some(bus) = v["feedback_send"].as_str() {
         format!("{track}: the send to {bus} made a feedback loop and was left out")
     } else if let Some(key) = v["feedback_key"].as_str() {
@@ -799,6 +796,7 @@ fn track(name: String, balance: f32, clips: Vec<Clip>) -> Track {
         take: None,
         routing: Default::default(),
         gain_points: Default::default(),
+        mute_points: Default::default(),
         input: None,
         origin: None,
         pan_points: Default::default(),
@@ -1027,6 +1025,8 @@ pub(super) struct Earlier<'a> {
     pub most: usize,
     /// Puts wrong track numbers in strips right. Only the user can decide that.
     pub repair: bool,
+    /// The volumes of these sessions can have mutes that move in them.
+    pub folded: bool,
 }
 impl<'a> From<Before<'a>> for Earlier<'a> {
     fn from(last: Before<'a>) -> Self {
@@ -1035,6 +1035,7 @@ impl<'a> From<Before<'a>> for Earlier<'a> {
             disk: None,
             most: container::MAX_BYTES as usize,
             repair: false,
+            folded: false,
         }
     }
 }
@@ -1052,6 +1053,7 @@ pub(super) fn save(
         disk,
         most,
         repair,
+        folded,
     } = earlier;
     let doc = Document::decode(raw)?;
     let shown = |doc: &Document| assemble(doc, folder, chosen, Place::Keep(project));
@@ -1093,12 +1095,14 @@ pub(super) fn save(
     let clock = Clock::new(doc.rate, &doc.tempos);
     let from = (&before.homes, before.lanes.as_slice());
     let shelf = recordings::Shelf {
+        folded,
         home: project.parent().unwrap_or(Path::new("")),
         local: local_audio(folder)?,
         times: disk.map_or(Ok(Default::default()), recordings::times)?,
         most,
         held: gain::held(&doc, &before.lanes, &before.session),
         known: Default::default(),
+        limited: Default::default(),
     };
     type Written = (Vec<u8>, Session, Vec<save::Lost>, Option<save::Stuck>);
     // What the user did to clips that can have a gain shows only before anything
@@ -1111,6 +1115,13 @@ pub(super) fn save(
         &shelf.held,
     );
     let none = BTreeSet::new();
+    let was = save::Was {
+        opened: &before.session,
+        last: match last {
+            Before::Known(last) => Some(last),
+            _ => None,
+        },
+    };
     let write = |now: &Session, order: &Order, first: bool| -> Result<Written> {
         // Later the tracks in question have their last saved clips.
         let (locked, doubtful) = match first {
@@ -1129,11 +1140,11 @@ pub(super) fn save(
         refused.extend_from_slice(doubtful);
         let mut reopened = again(&bytes)?;
         unnamed(&mut refused, &reopened);
-        save::settle(&mut reopened, now, &before.session, &refused);
+        save::settle(&mut reopened, now, was, &refused);
         Ok((bytes, reopened, refused, stuck))
     };
     let (mut bytes, mut parted, mut refused, mut why) = write(now, &Order::of(now), true)?;
-    let mut lost = save::with_refused(save::unwritten(now, &parted, &before.session), &refused);
+    let mut lost = save::with_refused(save::unwritten(now, &parted, was), &refused);
     let mut undone = vec![];
     let held;
     let last = match last {
@@ -1167,12 +1178,28 @@ pub(super) fn save(
             .filter(|l| l.file.is_some() && !refused.contains(l));
         refused.extend(files.cloned().collect::<Vec<_>>());
         unnamed(&mut refused, &parted);
-        lost = save::with_refused(save::unwritten(now, &parted, &before.session), &refused);
-        undone = save::with_refused(save::unwritten(last, &parted, &before.session), &again);
+        lost = save::with_refused(save::unwritten(now, &parted, was), &refused);
+        let known = save::Was {
+            last: Some(last),
+            ..was
+        };
+        undone = save::with_refused(save::unwritten(last, &parted, known), &again);
         // Not even the last order can be written any more. The tracks that are
         // left need not show that.
         if stuck.is_some() && undone.contains(&order) && !lost.contains(&order) {
             lost.push(order);
+        }
+        // All tracks share some limits, so a new edit can take the place of a saved
+        // one, in any attempt. Then the file is left alone if it has any.
+        let saved = save::recut(now, last, &before.session);
+        if shelf.limited.get() && !saved.is_empty() {
+            return Err(format!(
+                "nothing was saved. The new edits need more than one save can hold, and clip \
+                 edits that are in the file could be lost on: {}. Undo some of the new ones \
+                 and save again",
+                saved.join(", ")
+            )
+            .into());
         }
     }
     let why = save::why_tracks_stay(raw, &doc, &before.homes, now, &lost, why);
@@ -1376,6 +1403,8 @@ fn assemble(doc: &Document, folder: &Path, chosen: bool, place: Place) -> Result
         split_stereo: false,
         bar_offset: 0,
         container: Default::default(),
+        outputs: vec![],
+        loose: vec![],
         version: 1,
         locations: locations(doc, &clock, &mut warnings),
         minimum_frames: None,

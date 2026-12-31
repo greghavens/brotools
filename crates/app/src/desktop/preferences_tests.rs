@@ -7,6 +7,7 @@ fn draft(follows: bool) -> Draft {
         follows,
         keypad: Default::default(),
         monitor: false,
+        points: true,
         zoom: Choices::default(),
     }
 }

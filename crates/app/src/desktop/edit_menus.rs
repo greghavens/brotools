@@ -187,7 +187,8 @@ impl Studio {
         ui.menu_button("Separate Clip", |ui| {
             p.item(ui, open, "At Selection", "Ctrl+E", self.separation());
             p.item(ui, ranged, "On Grid…", "", Do::Ask(Self::ask_grid));
-            later(ui, &["At Transients…"]);
+            let ask = Do::Ask(Self::ask_transients);
+            p.item(ui, any, "At Transients…", "", ask);
         });
         p.item(ui, ranged, "Heal Separation", "Ctrl+H", Command::Heal);
         let whole = Command::Consolidate;
@@ -306,6 +307,7 @@ impl Studio {
             (all, Key::K, ask(|s| s.rolls.switch())),
             (all, Key::U, ask(Self::open_strip)),
             (all, Key::Num0, Command::Quantize.into()),
+            (all, Key::Num8, ask(Self::open_detective)),
             (all | alt, Key::Num0, ask(Self::quantize_now)),
             (
                 alt,

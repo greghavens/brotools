@@ -11,6 +11,7 @@ const FILE: &str = "preferences.json";
 pub(super) const FOLLOWS: &str = "Insertion Follows Playback";
 const KEYPAD: &str = "numeric_keypad_mode";
 const APART: &str = "separate_play_and_stop_keys";
+const POINTS: &str = "double_click_selects_automation_breakpoints";
 const MONITOR: &str = "input_monitoring_follows_selected_track";
 
 /// An object with its values as they are written, which may be more than can be
@@ -57,6 +58,8 @@ pub(super) struct Draft {
     pub follows: bool,
     pub keypad: keypad::Choices,
     pub monitor: bool,
+    /// Double-Click Selects Automation Breakpoints.
+    pub points: bool,
     pub zoom: Choices,
 }
 #[derive(Default)]
@@ -66,6 +69,8 @@ pub(super) struct Preferences {
     pub follows: bool,
     /// MIDI Input Monitoring Follows Selected Track.
     pub monitor: bool,
+    /// A double-click in a lane selects a clip, and not between two points.
+    pub whole_clips: bool,
     pub page: Page,
     /// What the window opened with, and what it shows now.
     pub open: Option<(Draft, Draft)>,
@@ -90,6 +95,8 @@ impl Preferences {
         let monitor = &saved["midi"][MONITOR];
         self.monitor = monitor.as_bool().unwrap_or(self.monitor);
         *thru_off = !saved["midi"]["thru"].as_bool().unwrap_or(!*thru_off);
+        let points = &saved["editing"][POINTS];
+        self.whole_clips = !points.as_bool().unwrap_or(!self.whole_clips);
         zoom.read(&saved["editing"]["zoom_toggle"]);
     }
     /// Writes one setting, or those named of a group. The others stay as another running Bro Tools may
@@ -134,6 +141,7 @@ impl Studio {
             follows: self.preferences.follows,
             keypad: self.keypad.choices,
             monitor: self.preferences.monitor,
+            points: !self.preferences.whole_clips,
             zoom: self.zooming.toggle.choices,
         };
         self.preferences.open = Some((now, now));
@@ -154,6 +162,10 @@ impl Studio {
         }
         if now.monitor != was.monitor {
             self.follow_selected(now.monitor);
+        }
+        if now.points != was.points {
+            self.preferences.whole_clips = !now.points;
+            self.keep_preference("editing", POINTS, now.points.into());
         }
         if now.zoom != was.zoom {
             self.zooming.toggle.choices = now.zoom;
@@ -224,7 +236,13 @@ pub(super) fn face(ui: &mut egui::Ui, page: &mut Page, draft: &mut Draft) -> Opt
             check(ui, place, &mut draft.follows, name);
             keypad::page(ui, all, &mut draft.keypad);
         }
-        Page::Editing => zoom_toggle::page(ui, all, &mut draft.zoom),
+        Page::Editing => {
+            zoom_toggle::page(ui, all, &mut draft.zoom);
+            let head = at(254., 14., 16., 200.).left_center();
+            text(ui, head, Align2::LEFT_CENTER, 11., HEAD, "Automation");
+            let name = "Double-Click Selects Automation Breakpoints";
+            check(ui, at(252., 152., 20., 380.), &mut draft.points, name);
+        }
         Page::Midi => {
             let name = "MIDI Input Monitoring Follows Selected Track";
             check(ui, at(44., 14., 20., 420.), &mut draft.monitor, name);

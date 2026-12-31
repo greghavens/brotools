@@ -49,6 +49,8 @@ fn session(inserts: Vec<Insert>, events: &[(u64, &[u8])]) -> Session {
         pan_depth: Default::default(),
         bit_depth: Default::default(),
         container: Default::default(),
+        outputs: vec![],
+        loose: vec![],
         song: None,
         split_stereo: false,
         bar_offset: 0,

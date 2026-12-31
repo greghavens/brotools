@@ -74,12 +74,12 @@
   <p>To leave the cursor where playback stops, turn on <strong>Options → Insertion Follows Playback</strong>, or its button in the Edit window. It is also in <strong>Setup → Preferences…</strong> on the <strong>Operation</strong> page, and on <kbd>N</kbd> while <a href="editing.html#keyboard-focus">Keyboard Focus</a> has the commands. Bro Tools remembers it. The cursor never stays beyond the end of the session, even if playback for a punch-in went on past it.</p>
 <p>Drag clips to move them. Press <kbd>B</kbd> inside a selected clip to split, <kbd>Delete</kbd> to remove, or double-click for precise placement, offset, length, gain and fades.</p></li>
   <li><p>Mix with track gain, balance, mute and monitor solo. Solo affects monitoring only.</p>
-<p>Bounce exports the full unmuted mix. Reduce monitor volume before auditioning overlapping unity-gain tracks.</p></li>
+<p><a href="mixing.html#deliver-mixes-and-stems">Bounce Mix</a> writes everything that is not muted to a file. Reduce monitor volume before auditioning overlapping unity-gain tracks.</p></li>
   <li><p>Save with <kbd>Ctrl/Cmd+S</kbd>. Add <kbd>Shift</kbd> for Save As. <kbd>Ctrl/Cmd+Z</kbd> undoes and <kbd>Ctrl/Cmd+Shift+Z</kbd> redoes.</p>
 <p>Save As resets edit history. A saved revision keeps the previous JSON in the same directory.</p></li>
   <li><p>Open trusted media only. Keep source files unchanged while the project is open.</p>
 <p>Detected changes can block playback and saves. Use <strong>Recovery copy</strong> before reopening if audio goes offline or changes. This writes your edits to a new .brotools file without copying or validating audio. It leaves the open session and its unsaved status intact. Restore and verify the original media before playback.</p>
-<p>Full files are decoded to memory. Import, waveform preparation, saves and bounce currently run on the control thread and can stall interaction.</p></li>
+<p>Full files are decoded to memory. Import, waveform preparation and saves currently run on the control thread and can stall interaction.</p></li>
 </ul>
 <h2 id="numeric-keypad">Numeric keypad</h2>
 <p>Choose what the numeric keypad does in <strong>Setup → Preferences…</strong> on the <strong>Operation</strong> page. Bro Tools remembers it. <strong>Transport</strong> is on at first:</p>

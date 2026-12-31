@@ -131,6 +131,77 @@ fn bounce_writes_files_and_changes_nothing() -> Result<()> {
     Ok(())
 }
 #[test]
+fn the_mix_is_bounced_from_the_sources_in_the_dialog() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.rework("", |d, _, _| {
+        d.tracks.push(Track::auxiliary("Room".into()));
+        d.tracks[0].routing.sends.push(brotools_engine::Send {
+            bus: "Room".into(),
+            gain: 1.,
+            ..Default::default()
+        });
+        Ok(set([0]))
+    })?;
+    let before = doc(&w).clone();
+    let done = w.studio.history.revision();
+    let open = key(Button::B, Modifiers::COMMAND | Modifiers::ALT);
+    w.frame(open.clone());
+    assert!(w.studio.freezer.open == Some(Dialog::Mix));
+    let named = |w: &Window| {
+        let all = w.studio.freezer.sources.iter();
+        all.map(|s| s.1.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(named(&w), ["Master"]);
+    // The dialog needs some frames to find its size.
+    w.frame(vec![]);
+    w.frame(vec![]);
+    // Texts behind the dialog are drawn before it.
+    let all = w.shapes(vec![]);
+    let plus = all.iter().rev().find_map(|s| match s {
+        egui::Shape::Text(t) if t.galley.text() == "+" => Some(t.pos + vec2(3., 5.)),
+        _ => None,
+    });
+    w.click(plus.ok_or("no button for another source")?);
+    assert_eq!(named(&w), ["Master", "Room"]);
+    w.studio.freezer.mix.name = "Song".into();
+    w.frame(key(Button::Enter, Modifiers::NONE));
+    let status = wait(&mut w);
+    assert!(status.starts_with("Bounced 2 files"), "{status}");
+    let folder = w.studio.path.parent().unwrap().join("Bounced Files");
+    for name in ["Song_Master_1.wav", "Song_Room_2.wav"] {
+        assert!(folder.join(name).is_file(), "{name}");
+    }
+    assert_eq!((doc(&w), w.studio.history.revision()), (&before, done));
+    // The bus is found again in another place, and left out once it is gone.
+    w.studio.rework("", |d, _, _| {
+        d.tracks.swap(1, 2);
+        Ok(set([0]))
+    })?;
+    w.frame(open.clone());
+    assert!(w.studio.freezer.sources[1].0 == MixSource::Bus(1));
+    w.frame(key(Button::Escape, Modifiers::NONE));
+    assert!(!w.studio.freezer.busy());
+    // The name lets go of the keyboard.
+    w.frame(vec![]);
+    w.studio.rework("", |d, _, _| {
+        d.tracks[0].routing.sends.clear();
+        d.tracks.remove(1);
+        Ok(set([0]))
+    })?;
+    w.frame(open.clone());
+    assert!(w.studio.freezer.open == Some(Dialog::Mix));
+    assert_eq!(named(&w), ["Master"]);
+    assert_eq!(w.studio.freezer.mix.name, "Song");
+    // Another session begins with its own name.
+    w.frame(key(Button::Escape, Modifiers::NONE));
+    w.frame(vec![]);
+    w.studio.freezer.sources.clear();
+    w.studio.path.set_file_name("Other.brotools");
+    w.frame(open);
+    assert_eq!(w.studio.freezer.mix.name, "Other");
+    Ok(())
+}
+#[test]
 fn a_cancelled_render_leaves_no_file_behind() -> Result<()> {
     let mut w = Window::new()?;
     let before = doc(&w).clone();
@@ -230,6 +301,23 @@ fn all_tracks_means_the_takes_that_play() -> Result<()> {
     w.studio.press_render(1, Press::Every);
     assert_eq!(wait(&mut w), "Frozen");
     assert_eq!(frozen(&w), plays);
+    // A mute of the whole track changes nothing about that.
+    let every = w.studio.every_track(Kinds::ALL, true);
+    w.studio.rework("", |d, _, _| {
+        d.set_mute(
+            d.tracks
+                .iter()
+                .position(|t| t.take.is_some() && !t.mute)
+                .unwrap(),
+            true,
+        )?;
+        Ok(set([0]))
+    })?;
+    assert_eq!(w.studio.every_track(Kinds::ALL, true), every);
+    w.studio.rework("", |d, _, _| {
+        d.set_mutes(false);
+        Ok(set([0]))
+    })?;
     // One that no longer plays keeps the light on, and is reached by it.
     w.studio.rework("", |d, _, _| {
         d.select_take(0)?;
@@ -250,5 +338,272 @@ fn cancel_comes_before_a_result_of_the_same_frame() -> Result<()> {
     assert_eq!(w.studio.status, "Freeze cancelled");
     assert_eq!(doc(&w), &before);
     assert!(files.iter().all(|f| !f.exists()));
+    Ok(())
+}
+
+#[test]
+fn a_bounce_goes_to_the_clip_list_and_from_there_to_a_track() -> Result<()> {
+    let mut w = Window::new()?;
+    let before = doc(&w).clone();
+    let open = key(Button::B, Modifiers::COMMAND | Modifiers::ALT);
+    w.frame(open);
+    w.frame(vec![]);
+    w.frame(vec![]);
+    let inside = vec2(3., 5.);
+    let option = w.word("Import After Bounce").ok_or("no option")? + inside;
+    w.hit(option, egui::PointerButton::Primary);
+    assert!(w.studio.freezer.import);
+    w.studio.freezer.mix.name = "Whole".into();
+    w.frame(key(Button::Enter, Modifiers::NONE));
+    let status = wait(&mut w);
+    assert!(status.ends_with("in the Clip List"), "{status}");
+    assert_eq!(doc(&w).loose.len(), 1);
+    assert_eq!(doc(&w).tracks, before.tracks);
+    // The row leads nowhere yet, but can be dragged onto a track.
+    w.list = true;
+    w.frame(vec![]);
+    w.frame(vec![]);
+    let row = w.word("Whole").ok_or("not in the list")? + inside;
+    w.hit(row, egui::PointerButton::Primary);
+    assert_eq!(w.studio.selection, None);
+    let count = doc(&w).tracks[1].clips.len();
+    let to = w.at(0.5, 1, 0.7);
+    let button = |pos, pressed| {
+        vec![Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }]
+    };
+    w.frame(vec![Event::PointerMoved(row)]);
+    w.frame(button(row, true));
+    for n in 1..=4 {
+        let at = row + (to - row) * (n as f32 / 4.);
+        w.frame(vec![Event::PointerMoved(at)]);
+    }
+    assert!(w.studio.held_clip.is_some());
+    assert_eq!(doc(&w).tracks, before.tracks);
+    w.frame(button(to, false));
+    w.frame(vec![]);
+    assert!(w.studio.held_clip.is_none());
+    let own = |t: &Track| {
+        let mut own = t.clips.iter();
+        own.any(|c| c.media.ends_with("Whole.wav"))
+    };
+    assert!(own(&doc(&w).tracks[1]), "{}", w.studio.status);
+    assert!(doc(&w).tracks[1].clips.len() >= count);
+    // It stays in the list, and each step can be taken back.
+    assert_eq!(doc(&w).loose.len(), 1);
+    w.studio.action(Action::Undo(false));
+    assert!(!own(&doc(&w).tracks[1]) && doc(&w).loose.len() == 1);
+    w.studio.action(Action::Undo(false));
+    assert_eq!(doc(&w), &before);
+    // Let go elsewhere, it goes nowhere.
+    w.studio.held_clip = Some(before.tracks[0].clips[0].clone());
+    let away = pos2(2., 2.);
+    w.frame(vec![Event::PointerMoved(away)]);
+    w.frame(button(away, false));
+    w.frame(vec![]);
+    assert!(w.studio.held_clip.is_none());
+    assert_eq!(doc(&w), &before);
+    Ok(())
+}
+
+/// A window with a finished sound of its own in the Clip List.
+fn with_loose() -> Result<Window> {
+    let mut w = Window::new()?;
+    let mut clip = doc(&w).tracks[0].clips[0].clone();
+    clip.props.name = Some("Zebra".into());
+    w.studio.arrange("", |d| {
+        d.loose.push(clip);
+        Ok(())
+    })?;
+    w.list = true;
+    w.frame(vec![]);
+    w.frame(vec![]);
+    Ok(w)
+}
+fn button(pos: egui::Pos2, pressed: bool) -> Vec<Event> {
+    vec![Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }]
+}
+#[test]
+fn a_clip_let_go_outside_the_edit_window_goes_nowhere() -> Result<()> {
+    let mut w = with_loose()?;
+    let before = doc(&w).clone();
+    let row = w.word("Zebra").ok_or("not in the list")? + vec2(3., 5.);
+    let to = w.at(0.5, 1, 0.7);
+    w.frame(vec![Event::PointerMoved(row)]);
+    w.frame(button(row, true));
+    w.frame(vec![Event::PointerMoved(row.lerp(to, 0.5))]);
+    w.frame(vec![Event::PointerMoved(to)]);
+    assert!(w.studio.held_clip.is_some());
+    // The Mix window takes over while the button is down.
+    w.studio.view = mix::View::Mix;
+    w.frame(vec![]);
+    w.frame(button(to, false));
+    w.studio.view = mix::View::Edit;
+    w.frame(vec![Event::PointerMoved(to)]);
+    assert!(w.studio.held_clip.is_none());
+    assert_eq!(doc(&w), &before);
+    // The mouse can also be gone when the button comes up.
+    w.studio.held_clip = Some(before.loose[0].clone());
+    w.frame(vec![Event::PointerGone]);
+    w.frame(vec![Event::PointerMoved(to)]);
+    assert!(w.studio.held_clip.is_none());
+    assert_eq!(doc(&w), &before);
+    Ok(())
+}
+#[test]
+fn a_row_of_the_list_stands_for_the_whole_recording() -> Result<()> {
+    let mut w = with_loose()?;
+    let row = w.word("Zebra").ok_or("not in the list")? + vec2(3., 5.);
+    // A trimmed copy on a track has the same name.
+    let mut short = doc(&w).loose[0].clone();
+    short.frames /= 2;
+    w.studio.arrange("", |d| {
+        short.start = d.tracks[0]
+            .clips
+            .iter()
+            .map(|c| c.start + c.frames)
+            .max()
+            .unwrap_or(0);
+        d.tracks[0].clips.push(short);
+        Ok(())
+    })?;
+    w.frame(vec![]);
+    w.frame(vec![Event::PointerMoved(row)]);
+    w.frame(button(row, true));
+    w.frame(vec![Event::PointerMoved(row - vec2(0., 40.))]);
+    let held = w.studio.held_clip.clone().ok_or("nothing held")?;
+    assert_eq!(held, doc(&w).loose[0]);
+    Ok(())
+}
+#[test]
+fn the_keyboard_finds_a_clip_without_a_track() -> Result<()> {
+    let mut w = with_loose()?;
+    w.studio.board.focus = focus::Focus::Clips;
+    w.frame(vec![Event::Text("zeb".into())]);
+    let sought = w.studio.board.sought.clone().ok_or("not found")?;
+    assert_eq!(sought.0.1, doc(&w).loose[0].media);
+    assert_eq!(w.studio.selection, None);
+    // Shown once, the list can be scrolled again.
+    w.frame(vec![]);
+    assert!(w.studio.board.sought.as_ref().is_some_and(|s| !s.1));
+    w.studio.picked();
+    assert!(w.studio.board.sought.is_none());
+    Ok(())
+}
+#[test]
+fn a_clip_lands_where_the_button_came_up() -> Result<()> {
+    let mut w = with_loose()?;
+    let before = doc(&w).clone();
+    let row = w.word("Zebra").ok_or("not in the list")? + vec2(3., 5.);
+    let to = w.at(0.5, 1, 0.7);
+    w.frame(vec![Event::PointerMoved(row)]);
+    w.frame(button(row, true));
+    w.frame(vec![Event::PointerMoved(row.lerp(to, 0.5))]);
+    assert!(w.studio.held_clip.is_some());
+    // Let go outside, and over the track before the next picture.
+    let mut events = button(row, false);
+    events.push(Event::PointerMoved(to));
+    w.frame(events);
+    w.frame(vec![]);
+    assert!(w.studio.held_clip.is_none());
+    assert_eq!(doc(&w), &before);
+    Ok(())
+}
+#[test]
+fn a_clip_is_placed_on_a_track_and_not_on_its_lanes() -> Result<()> {
+    let mut w = with_loose()?;
+    w.studio.do_lanes(0, auto_lanes::Do::Toggle);
+    w.frame(vec![]);
+    let before = doc(&w).clone();
+    let high = w.studio.auto_lanes.high(0);
+    assert!(high > 0.);
+    // The middle of the lane of the first track, then the second track below it.
+    let lane = w.at(0.5, 0, 1.) + vec2(0., high / 2.);
+    let track = w.at(0.5, 1, 0.7) + vec2(0., high);
+    for (to, placed) in [(lane, 0), (track, 1)] {
+        let row = w.word("Zebra").ok_or("not in the list")? + vec2(3., 5.);
+        w.frame(vec![Event::PointerMoved(row)]);
+        w.frame(button(row, true));
+        w.frame(vec![Event::PointerMoved(row.lerp(to, 0.5))]);
+        assert!(w.studio.held_clip.is_some());
+        w.frame(vec![Event::PointerMoved(to)]);
+        w.frame(button(to, false));
+        w.frame(vec![]);
+        assert!(w.studio.held_clip.is_none());
+        let media = &before.loose[0].media;
+        let on = |i: usize| {
+            let own = doc(&w).tracks[i].clips.iter();
+            own.filter(|c| c.media == *media).count()
+        };
+        let was = |i: usize| {
+            let own = before.tracks[i].clips.iter();
+            own.filter(|c| c.media == *media).count()
+        };
+        assert_eq!(on(0), was(0));
+        assert_eq!(on(1), was(1) + placed);
+    }
+    Ok(())
+}
+#[test]
+fn a_side_on_its_own_stays_one_side() -> Result<()> {
+    let w = with_loose()?;
+    let mut doc = doc(&w).clone();
+    let side = |channel| {
+        let mut clip = doc.loose[0].clone();
+        clip.props.channel = Some(channel);
+        clip
+    };
+    let clips = [side(0), side(1)];
+    for (track, clip) in doc.tracks.iter_mut().zip(clips) {
+        track.clips = vec![clip];
+    }
+    let row = |doc: &Session| tracks::whole(doc, Some((0, 0)), &doc.tracks[0].clips[0]);
+    assert_eq!(doc.linked([0]).len(), 1);
+    assert_eq!(row(&doc).props.channel, Some(0));
+    // Linked sides are one sound.
+    for (i, track) in doc.tracks[..2].iter_mut().enumerate() {
+        track.take = Some(brotools_engine::Take {
+            group: 900,
+            lane: 0,
+            side: 1 + i as u8,
+        });
+    }
+    assert_eq!(doc.linked([0]).len(), 2);
+    assert_eq!(row(&doc).props.channel, None);
+    Ok(())
+}
+#[test]
+fn a_far_row_is_scrolled_to_and_told_from_its_twin() -> Result<()> {
+    let mut w = with_loose()?;
+    w.studio.arrange("", |d| {
+        // The same recording under a name that comes first.
+        let mut twin = d.loose[0].clone();
+        twin.props.name = Some("Alpha".into());
+        twin.start = 1 << 24;
+        d.tracks[0].clips.push(twin);
+        for n in 0..150 {
+            let mut clip = d.loose[0].clone();
+            clip.props.name = Some(format!("Middle {n:03}"));
+            d.loose.push(clip);
+        }
+        Ok(())
+    })?;
+    w.studio.board.focus = focus::Focus::Clips;
+    for (typed, name) in [("zeb", "Zebra"), ("middle 100", "Middle 100")] {
+        w.studio.board.typed = Default::default();
+        w.frame(vec![Event::Text(typed.into())]);
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert!(w.word(name).is_some(), "{name} is out of sight");
+    }
     Ok(())
 }

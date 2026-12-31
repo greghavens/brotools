@@ -1,0 +1,15 @@
+//! Plug-ins of others, each in a helper process of its own. Whatever happens in
+//! there, the session and its recordings go on.
+//!
+//! The audio callback exchanges blocks with threads over rings and never waits.
+//! The threads speak with the helper over pipes, see `wire`. No code of a
+//! plug-in is loaded into Bro Tools itself.
+mod far;
+pub mod helper;
+mod keep;
+mod units;
+pub mod wire;
+pub use keep::{Helper, Hosting, LEAD, State, Status};
+/// The left and the right sample.
+pub type Frame = [f32; 2];
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;

@@ -279,6 +279,18 @@ impl Studio {
         if press.clicked() {
             self.follow_playback(!on);
         }
+        let place = at(o, 55., 186., 20., 31.);
+        let on = self.tabbing.on;
+        let help = match cfg!(target_os = "macos") {
+            true => "Tab goes to the next sound or note · Command+Option+Tab",
+            false => "Tab goes to the next sound or note · Ctrl+Alt+T",
+        };
+        let press = key(ui, place, Key::new(tabbing::NAME, help).lit(on, BLUE));
+        let ink = if on { C::WHITE } else { LABEL };
+        icons::mark(ui, place, "tab-to-transient", ink);
+        if press.clicked() {
+            self.tab_to_transients(!on);
+        }
     }
     pub(super) fn unit_menu(ui: &mut egui::Ui, place: Rect, name: &str, units: &mut Units) {
         let press = ui.interact(place, ui.id().with(name), egui::Sense::click());
@@ -370,7 +382,7 @@ impl Studio {
         let muted = self
             .doc
             .as_ref()
-            .is_some_and(|d| d.tracks.iter().any(|t| t.mute));
+            .is_some_and(|d| (0..d.tracks.len()).any(|i| self.riding.mute(d, i, self.cursor)));
         for (left, art, on, color) in [
             (282., "status-solo", self.solo.any(), AMBER),
             (300., "status-mute", muted, AMBER),

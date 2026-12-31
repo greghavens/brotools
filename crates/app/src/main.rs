@@ -136,7 +136,8 @@ fn main() -> Result<()> {
             if matches!(command.as_str(), "play" | "check" | "render" | "waveform") =>
         {
             let path = Path::new(file);
-            let player = Session::load(path)?.prepare(path)?;
+            let doc = Session::load(path)?;
+            let player = doc.prepare(path)?;
             match (command.as_str(), rest) {
                 ("render", [out, start, end]) => {
                     player.bounce_range(Path::new(out), start.parse()?..end.parse()?)
@@ -145,7 +146,10 @@ fn main() -> Result<()> {
                 ("waveform", [out]) => player.waveform(Path::new(out)),
                 ("check", []) => {
                     println!("{} frames at {} Hz", player.end(), player.sample_rate());
-                    Ok(())
+                    match doc.check_loose(path) {
+                        bad if bad.is_empty() => Ok(()),
+                        bad => Err(format!("Clip List: {}", bad.join(", ")).into()),
+                    }
                 }
                 ("play", [] | [_]) => play(player, rest.first()),
                 _ => Err(USAGE.into()),
@@ -213,6 +217,8 @@ struct Control {
     moment: AtomicU64,
     /// What it told last and the time before, each as in `Moment`.
     moments: [[AtomicU64; 3]; 2],
+    /// The number of the last curves that its player took.
+    turned: AtomicU64,
     /// What it goes on from, and whether it has done so.
     prior: Option<std::sync::Weak<Self>>,
     begun: AtomicBool,
@@ -462,13 +468,19 @@ struct Clicks {
     /// Stopped, and never heard again but for a fade.
     over: bool,
     fade: monitor::Transition,
+    beside: monitor::Beside,
+    /// Where its outputs begin in the last chunk.
+    from: usize,
     spare: [[f32; 2]; overdub::CHUNK],
 }
 impl Clicks {
     fn new(mut player: Player, late: u64) -> Self {
+        let beside = monitor::Beside::new(&mut player, overdub::CHUNK);
         player.play();
         Self {
             player,
+            beside,
+            from: 0,
             late,
             over: false,
             fade: monitor::Transition::default(),
@@ -480,21 +492,27 @@ impl Clicks {
         if !self.over {
             self.over = true;
             self.fade.restart(self.player.sample_rate());
+            self.beside.restart(self.player.sample_rate());
         }
     }
     fn add(&mut self, frames: &mut [[f32; 2]]) {
+        self.from = 0;
         if self.over && self.fade.finished() {
+            self.player.rest_outputs(0);
             return;
         }
         let own = &mut self.spare[..frames.len()];
         own.fill([0.; 2]);
+        self.player.rest_outputs(own.len());
         if !self.over {
             let from = self.late.min(own.len() as u64) as usize;
             self.late -= from as u64;
+            self.from = from;
             self.player.render(&mut own[from..]);
             self.over = self.player.finished();
         }
         self.fade.apply(own);
+        self.beside.apply(&mut self.player);
         for (x, own) in frames.iter_mut().flatten().zip(own.iter().flatten()) {
             *x += own;
         }
@@ -510,6 +528,7 @@ struct Renderer {
     follows: Option<Arc<Control>>,
     drain_until: Option<cpal::StreamInstant>,
     transition: monitor::Transition,
+    beside: monitor::Beside,
     retiring: bool,
     /// Its frames are not those of the session.
     aside: bool,
@@ -534,6 +553,7 @@ struct Renderer {
 impl Renderer {
     fn new(mut player: Player, ctrl: Arc<Control>, clock: Option<Arc<overdub::Clock>>) -> Self {
         player.enable_monitoring();
+        let beside = monitor::Beside::new(&mut player, overdub::CHUNK);
         player.play();
         let began = (player.position(), player.turns());
         ctrl.publish(
@@ -552,6 +572,7 @@ impl Renderer {
             follows: None,
             drain_until: None,
             transition: monitor::Transition::default(),
+            beside,
             retiring: false,
             aside: false,
             playing: true,
@@ -712,6 +733,7 @@ impl Renderer {
     }
     fn change(&mut self) {
         self.transition.restart(self.player.sample_rate());
+        self.beside.restart(self.player.sample_rate());
         self.share[1] = self.share[0];
     }
     /// What the next `count` frames hold for the key inputs of live strips, and
@@ -735,6 +757,8 @@ impl Renderer {
             let count = frames.len() as u64;
             frames.fill([0.; 2]);
             self.transition.apply(frames);
+            self.player.rest_outputs(frames.len());
+            self.beside.apply(&mut self.player);
             self.click(frames);
             if let Some(cue) = &mut self.cue {
                 cue.gone += count;
@@ -760,7 +784,19 @@ impl Renderer {
             *taken += self.share[0];
         }
         self.transition.apply(frames);
+        self.beside.apply(&mut self.player);
         self.click(frames);
+    }
+    /// What it plays into outputs beside the master, and from which frame on.
+    fn placed(&self) -> impl Iterator<Item = ((u16, bool), usize, &[[f32; 2]])> {
+        let clicks = self.clicks.iter();
+        let clicks = clicks.flat_map(|c| c.player.placed().map(|(_, to, x)| (to, c.from, x)));
+        let own = self.player.placed().map(|(_, to, x)| (to, 0, x));
+        own.chain(clicks)
+    }
+    /// Whether live inputs that go to this output of the session can go through it.
+    fn reaches(&self, output: usize) -> bool {
+        self.player.placed().any(|(own, ..)| own == output)
     }
     /// They fade by themselves, as another player may go on with them.
     fn click(&mut self, frames: &mut [[f32; 2]]) {
@@ -799,7 +835,12 @@ impl Renderer {
     }
 }
 fn play(player: Player, id: Option<&String>) -> Result<()> {
-    let mut out = Out::open(id.map(String::as_str), player.sample_rate(), None, None)?;
+    let reach = player
+        .placed()
+        .map(|(_, (first, stereo), _)| first.saturating_add(stereo.into()));
+    let reach = reach.collect();
+    let id = id.map(String::as_str);
+    let mut out = Out::open(id, player.sample_rate(), None, None, &reach)?;
     let playback = out.play(player, None)?;
     let ctrl = &playback.ctrl;
     println!("Commands are pause, play, seek FRAME, stop (rewind), quit");
@@ -893,6 +934,8 @@ mod tests {
             split_stereo: false,
             bar_offset: 0,
             container: Default::default(),
+            outputs: vec![],
+            loose: vec![],
             sample_rate: 48000,
             version: 1,
             tracks: vec![],
@@ -1020,6 +1063,8 @@ mod tests {
             split_stereo: false,
             bar_offset: 0,
             container: Default::default(),
+            outputs: vec![],
+            loose: vec![],
             sample_rate: 48000,
             version: 1,
             tracks: vec![],

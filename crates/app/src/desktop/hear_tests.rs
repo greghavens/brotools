@@ -468,6 +468,54 @@ fn a_mute_that_comes_with_other_changes_is_as_fast_as_ever() -> Result<()> {
     }
     Ok(())
 }
+/// The strip of a bus does not fit any more and a new one cannot be made, so the
+/// old one has to do.
+#[test]
+fn a_bus_that_is_muted_with_other_changes_leaves_the_headphones_alone() -> Result<()> {
+    use brotools_engine::{Pan, plugins::Insert};
+    // Its sends go on, unless they are taken away too, go elsewhere or
+    // leave behind the fader.
+    for (how, left) in [0.1, 0., 0., 0., 0.].into_iter().enumerate() {
+        let mut room = Room::new()?;
+        let doc = room.studio.doc.as_mut().unwrap();
+        doc.tracks[1].routing.output = Some("Group".into());
+        let mut group = Track::auxiliary("Group".into());
+        group.routing.sends = vec![brotools_engine::Send {
+            bus: "Phones".into(),
+            gain: 1.,
+            pre_fader: true,
+            ..Default::default()
+        }];
+        doc.tracks.push(group);
+        doc.tracks.push(Track::auxiliary("Phones".into()));
+        doc.tracks.push(Track::auxiliary("Other".into()));
+        room.press(1, arm::Press::Record);
+        assert!(every(&room.step(12), [0.2; 2]));
+        let group = &mut room.studio.doc.as_mut().unwrap().tracks[3];
+        assert_eq!(group.name, "Group");
+        group.pan = Some(Pan {
+            left: -1.,
+            right: Some(1.),
+            center: 0.,
+        });
+        group.inserts = vec![Insert::new("gone")];
+        group.mute = true;
+        match how {
+            0 => {}
+            1 => group.props.inactive = true,
+            2 => group.routing.sends.clear(),
+            3 => group.routing.sends[0].bus = "Other".into(),
+            _ => group.routing.sends[0].pre_fader = false,
+        }
+        room.studio.ears.stale();
+        let heard = room.step(12);
+        // What is inactive has no plug-ins that could be missing.
+        assert_eq!(room.studio.ears.unmade.is_some(), how != 1);
+        assert!(every(&heard, [left; 2]), "{how}: {:?}", &heard[..2]);
+        assert!(every(&room.step(60), [left; 2]), "{how}");
+    }
+    Ok(())
+}
 #[test]
 fn an_input_the_device_lacks_costs_no_other() -> Result<()> {
     let mut room = Room::new()?;
@@ -488,6 +536,29 @@ fn an_input_the_device_lacks_costs_no_other() -> Result<()> {
     );
     // Said once.
     room.step(5);
+    assert!(room.studio.status.is_empty());
+    Ok(())
+}
+#[test]
+fn an_input_and_an_output_that_are_missing_are_both_named() -> Result<()> {
+    let mut room = Room::new()?;
+    let doc = room.studio.doc.as_mut().unwrap();
+    doc.tracks[2].input = Some(Input {
+        first: 8,
+        stereo: false,
+    });
+    doc.outputs = vec![output_at("Phones", 2)];
+    room.press(2, arm::Press::Input);
+    room.step(10);
+    room.studio.tell_silent_outputs();
+    let status = std::mem::take(&mut room.studio.status);
+    for part in ["Keys is not heard", "Phones is not heard"] {
+        assert!(status.contains(part), "{status}");
+    }
+    // Said once.
+    room.step(5);
+    room.studio.open_out(RATE)?;
+    room.studio.tell_silent_outputs();
     assert!(room.studio.status.is_empty());
     Ok(())
 }
@@ -838,6 +909,58 @@ fn a_track_that_plays_drives_the_plug_ins_of_an_input() -> Result<()> {
     let ducked = room.step(40);
     let left = ducked.iter().step_by(2).fold(0., |a: f32, x| a.max(*x));
     assert!(left > 0. && left < 0.25, "{left}");
+    Ok(())
+}
+#[test]
+fn an_input_is_keyed_where_the_mute_of_the_music_is_open() -> Result<()> {
+    use brotools_engine::MutePoint;
+    let mut room = Room::new()?;
+    let doc = room.studio.doc.as_mut().unwrap();
+    let mut comp = brotools_engine::plugins::Insert::new("comp");
+    let spec = brotools_engine::plugins::spec("comp").unwrap();
+    for (id, value) in [("threshold", -60.), ("ratio", 10.)] {
+        let param = spec.params.iter().find(|p| p.id == id).unwrap();
+        comp.set(param, value);
+    }
+    comp.key = Some("Backing".into());
+    doc.tracks[2].inserts = vec![comp];
+    doc.tracks[0].gain = 0.;
+    doc.tracks[1].mute = true;
+    let point = |frame, mute| MutePoint { frame, mute };
+    doc.tracks[0].mute_points = vec![point(0, true)].into();
+    room.press(2, arm::Press::Input);
+    room.step(12);
+    room.play()?;
+    assert!(every(&room.step(40), [0.3, 0.4]));
+    // What keys hear changes over while it plays.
+    room.studio.doc.as_mut().unwrap().tracks[0].mute_points = Default::default();
+    room.studio.mix();
+    assert!(room.studio.playback.is_some());
+    let ducked = room.step(40);
+    let left = ducked.iter().step_by(2).fold(0., |a: f32, x| a.max(*x));
+    assert!(left > 0. && left < 0.25, "{left}");
+    // Any other change of the mix lets it go on.
+    room.studio.doc.as_mut().unwrap().tracks[2].gain = 0.5;
+    room.studio.mix();
+    assert!(room.studio.playback.is_some());
+    Ok(())
+}
+#[test]
+fn an_input_follows_the_mute_button_and_not_its_moves() -> Result<()> {
+    use brotools_engine::MutePoint;
+    for button in [false, true] {
+        let mut room = Room::new()?;
+        let doc = room.studio.doc.as_mut().unwrap();
+        doc.tracks[2].mute = button;
+        let point = |frame, mute| MutePoint { frame, mute };
+        doc.tracks[2].mute_points = vec![point(0, !button), point(1_000, button)].into();
+        let wanted = if button { [0.; 2] } else { [0.3, 0.4] };
+        room.press(2, arm::Press::Input);
+        assert!(every(&room.step(12), wanted), "{button}");
+        // The levels that are set later are the same ones.
+        room.studio.mix();
+        assert!(every(&room.step(12), wanted), "{button}");
+    }
     Ok(())
 }
 fn nudge(room: &mut Room, by: u32, later: bool) {
@@ -2563,3 +2686,40 @@ fn stop_on_a_control_surface_stops_and_ends_a_pause() -> Result<()> {
 #[cfg(test)]
 #[path = "thru_tests.rs"]
 mod thru_tests;
+
+/// An output of the session at this channel.
+fn output_at(name: &str, first: u16) -> brotools_engine::HardwareOutput {
+    let name = name.into();
+    brotools_engine::HardwareOutput {
+        name,
+        first,
+        stereo: true,
+    }
+}
+#[test]
+fn a_device_opens_again_only_for_channels_it_was_not_asked_for() -> Result<()> {
+    let mut room = Room::new()?;
+    let mut opened = |outputs: &[(&str, u16)]| -> Result<(usize, String)> {
+        let all = outputs.iter().map(|(name, first)| output_at(name, *first));
+        room.studio.doc.as_mut().unwrap().outputs = all.collect();
+        room.studio.status.clear();
+        room.studio.open_out(RATE)?;
+        room.studio.tell_silent_outputs();
+        Ok((room.opened()[0], room.studio.status.clone()))
+    };
+    assert_eq!(opened(&[])?, (1, String::new()));
+    assert_eq!(opened(&[])?, (1, String::new()));
+    // The simulated device has two channels.
+    let (count, told) = opened(&[("Cans", 2), ("Desk", 0)])?;
+    assert_eq!(count, 2);
+    assert!(told.contains("Cans is not heard") && told.contains("no output 3–4"));
+    assert!(!told.contains("Desk"));
+    // Asked for already, or fewer. Another name is still told, but only once.
+    let (count, told) = opened(&[("Phones", 2)])?;
+    assert_eq!(count, 2);
+    assert!(told.contains("Phones is not heard") && !told.contains("Cans"));
+    assert_eq!(opened(&[("Phones", 2)])?, (2, String::new()));
+    assert_eq!(opened(&[])?.0, 2);
+    assert_eq!(opened(&[("Cans", 4)])?.0, 3);
+    Ok(())
+}

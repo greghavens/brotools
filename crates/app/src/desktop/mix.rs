@@ -227,8 +227,8 @@ impl Turning {
                 let what = place.and_then(|n| {
                     riding::What::of(control).after(&old.tracks[i], &before.tracks[n])
                 });
-                if let Some((place, what)) = place.zip(what) {
-                    fresh.remove(&(place, what.knob()));
+                if let Some((place, knob)) = place.zip(what.and_then(riding::What::knob)) {
+                    fresh.remove(&(place, knob));
                 }
             }
         }
@@ -261,7 +261,7 @@ impl Turning {
         {
             return;
         }
-        let to = to.knob();
+        let Some(to) = to.knob() else { return };
         // All other offsets stay, and in their order, as this is no change then.
         let mut now = std::mem::take(&mut track.props.over);
         now.retain(|o| o.0 != to);
@@ -293,12 +293,7 @@ impl Studio {
         let inserts = Show::banks(show.inserts, show.more_inserts, inserts);
         let sends = banks(|t| t.routing.sends.len(), usize::MAX);
         let sends = Show::banks(show.sends, show.more_sends, sends);
-        let buses = doc
-            .tracks
-            .iter()
-            .filter(|t| t.routing.auxiliary)
-            .map(|t| t.name.clone())
-            .collect::<Vec<_>>();
+        let paths = paths::Names::of(doc);
         let high = COLOR
             + (inserts.len() + sends.len()) as f32 * RACK
             + if show.io { PATHS } else { 0. }
@@ -348,7 +343,7 @@ impl Studio {
                         show,
                         inserts: inserts.clone(),
                         sends: sends.clone(),
-                        buses: &buses,
+                        paths: &paths,
                     };
                     let (ask, clear) = ui
                         .push_id(("strip", i), |ui| strip(ui, place, track, &look))
@@ -385,7 +380,10 @@ impl Studio {
         }
         // A hand on a control surface does not keep what the mouse has let go.
         if tools::let_go(ctx) {
-            self.turning = None;
+            // A send may be held in a window of its own.
+            if !self.sends.holding() {
+                self.turning = None;
+            }
             self.let_go(|hand, _| hand == riding::Hand::Window);
         }
     }
@@ -394,21 +392,13 @@ impl Studio {
     pub(super) fn overtake(&mut self) {
         self.turning = None;
         self.overtaken = self.held;
+        self.sends.overtake();
     }
     /// Escape gives up a send that is dragged, before any control hears of it.
     /// The one under the mouse may not be drawn any more.
     pub(super) fn heed_escape(&mut self, ctx: &egui::Context) {
-        for event in tools::drag_events(ctx) {
-            match event {
-                egui::Event::Key {
-                    key: egui::Key::Escape,
-                    pressed: true,
-                    ..
-                } => self.give_up_send(),
-                // The drag was over before that.
-                egui::Event::PointerButton { pressed: false, .. } => return,
-                _ => {}
-            }
+        if tools::gives_up(ctx) {
+            self.give_up_send();
         }
     }
     /// Carries out what a control under the mouse asked for, unless its drag was
@@ -454,11 +444,18 @@ impl Studio {
                 {
                     self.status = format!("Error · {e}");
                 }
+                let Some(doc) = &self.doc else { return };
+                let on = next.mute;
+                if on != self.riding.mute(doc, i, self.cursor)
+                    && let Err(e) = self.press_mutes(on, |d| d.set_mute(i, on))
+                {
+                    self.status = format!("Error · {e}");
+                }
                 let Some(doc) = &mut self.doc else { return };
                 // These are where they belong already, and have their step.
                 let before = doc.clone();
                 let now = groups::shown(doc, i);
-                next.gain = now.gain;
+                (next.gain, next.mute) = (now.gain, now.mute);
                 if bare {
                     next.balance = now.balance;
                 }
@@ -482,6 +479,15 @@ impl Studio {
                     self.status = format!("Error · {e}");
                 }
             }
+            Ask::MuteSends { slots, every, on } => {
+                let tracks = match every {
+                    true => (0..doc.tracks.len()).collect(),
+                    false => BTreeSet::from([i]),
+                };
+                if let Err(e) = self.mute_sends(&tracks, slots, on) {
+                    self.status = format!("Error · {e}");
+                }
+            }
             Ask::Solo(how) => {
                 self.solo.press(doc, i, how);
                 self.mix();
@@ -489,10 +495,13 @@ impl Studio {
             Ask::Arm(how) => self.arm(i, how),
             Ask::Source(choice) => self.choose_source(i, choice),
             Ask::MuteAll(mute) => {
-                self.mix_before.get_or_insert_with(|| doc.clone());
-                doc.tracks.iter_mut().for_each(|t| t.mute = mute);
-                self.recovery.changed();
-                self.mix();
+                let all = |d: &mut Session| {
+                    d.set_mutes(mute);
+                    Ok(())
+                };
+                if let Err(e) = self.press_mutes(mute, all) {
+                    self.status = format!("Error · {e}");
+                }
             }
             Ask::High(size) => {
                 self.heights.insert(i, size);
@@ -507,7 +516,9 @@ impl Studio {
             Ask::Take(kind) => self.action(kind(i)),
             Ask::Rack(slot) => self.open_rack_at(i, slot),
             Ask::Another(slot) => self.rack.beside(i, slot),
-            Ask::Routes => self.open_routes(),
+            Ask::SendWindow(slot) => self.sends.show(i, slot),
+            Ask::AnotherSend(slot) => self.sends.beside(i, slot),
+            Ask::Routes => self.open_routes(routes::Page::Bus),
             Ask::Wire(wire) => {
                 if let Err(e) = self.rewire(wire.on(i)) {
                     self.status = format!("Error · {e}");
@@ -587,6 +598,7 @@ impl Studio {
         let (Some(doc), Some(turning)) = (&mut self.doc, self.turning.take()) else {
             return;
         };
+        self.sends.overtake();
         // A step that still goes on takes it in. Otherwise an edit may have come
         // between and made a step of the move so far.
         if !self.history.is_open() {
@@ -617,7 +629,10 @@ impl Studio {
                 ..Default::default()
             }),
             Wire::Bus(i) => {
-                let taken = |name: &String| next.tracks.iter().any(|t| t.name == *name);
+                let taken = |name: &String| {
+                    let mut outputs = next.outputs.iter();
+                    next.tracks.iter().any(|t| t.name == *name) || outputs.any(|o| o.name == *name)
+                };
                 let mut names = (1..).map(|n| format!("Aux {n}"));
                 let bus = names.find(|n| !taken(n)).ok_or("no name left")?;
                 next.tracks.push(Track::auxiliary(bus.clone()));
@@ -690,7 +705,7 @@ struct Strip<'a> {
     show: &'a Show,
     inserts: std::ops::Range<usize>,
     sends: std::ops::Range<usize>,
-    buses: &'a [String],
+    paths: &'a paths::Names,
 }
 /// One channel from top to bottom. Also tells whether to put out the light.
 fn strip(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Strip) -> (Option<Ask>, bool) {
@@ -753,7 +768,7 @@ fn strip(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Strip) -> (Option<
         for n in 0..BANK {
             let place = at(y + 16. + 18. * n as f32, 5., 17., slot);
             if sounds {
-                ask = tracks::send(ui, place, track, bank * BANK + n, look.buses).or(ask);
+                ask = tracks::send(ui, place, track, bank * BANK + n, look.paths).or(ask);
             }
         }
         y += RACK;
@@ -766,7 +781,7 @@ fn strip(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Strip) -> (Option<
             let place = at(y + 14., 5., 17., slot);
             let choice = arm::source(ui, place, look.doc, look.track, look.arm.width);
             ask = choice.map(Ask::Source).or(ask);
-            ask = tracks::output(ui, at(y + 32., 5., 17., slot), track, look.buses).or(ask);
+            ask = tracks::output(ui, at(y + 32., 5., 17., slot), track, look.paths).or(ask);
         }
         if vca {
             let place = at(y + 14., 5., 17., slot);
@@ -929,7 +944,7 @@ fn pans(ui: &mut egui::Ui, area: Rect, track: &Track) -> Option<Ask> {
     held.map(|side| Ask::Touch(riding::What::Pan(side)))
 }
 /// Returns whether a button is down on it.
-fn dial(ui: &mut egui::Ui, at: Rect, name: &str, value: &mut f32) -> bool {
+pub(super) fn dial(ui: &mut egui::Ui, at: Rect, name: &str, value: &mut f32) -> bool {
     let touch = ui.interact(at, ui.id().with(name), egui::Sense::click_and_drag());
     let on = ui.is_enabled();
     touch.widget_info(|| egui::WidgetInfo::slider(on, f64::from(*value), name));
@@ -973,7 +988,7 @@ fn dial(ui: &mut egui::Ui, at: Rect, name: &str, value: &mut f32) -> bool {
 }
 /// The slot, its scale and the cap. Marks sit where the cap's line meets them.
 /// Returns whether the pointer holds it.
-fn fader(ui: &mut egui::Ui, area: Rect, gain: &mut f32) -> bool {
+pub(super) fn fader(ui: &mut egui::Ui, area: Rect, gain: &mut f32) -> bool {
     let touch = ui.interact(area, ui.id().with("fader"), egui::Sense::click_and_drag());
     let level = f64::from(decibels(*gain).max(-144.));
     touch.widget_info(|| egui::WidgetInfo::slider(true, level, "Volume"));

@@ -22,6 +22,8 @@ fn session(rate: u32) -> Session {
         split_stereo: false,
         bar_offset: 0,
         container: Default::default(),
+        outputs: vec![],
+        loose: vec![],
     }
 }
 fn bar(bar: u64) -> Beat {

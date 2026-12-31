@@ -316,6 +316,11 @@ impl Voice {
         }
         if left > 0 || !into {
             self.strips.feed.scale(gain);
+            for own in self.strips.placed_mut() {
+                for (n, x) in own.iter_mut().enumerate() {
+                    *x = x.map(|x| x * gain(n));
+                }
+            }
         }
         self.fade[1] = left.saturating_sub(mix.len());
     }
@@ -323,8 +328,8 @@ impl Voice {
 /// What has arrived of all channels, how many there are, and by which way.
 type Heard<'a> = Option<(&'a [f32], usize, u64)>;
 
-/// Volume curves for the player with this control.
-type Turning = (Arc<Control>, brotools_engine::Curves);
+/// Volume curves for the player with this control, and their number.
+type Turning = (Arc<Control>, brotools_engine::Curves, u64);
 fn owns(curves: &Turning, ctrl: &Arc<Control>) -> bool {
     Arc::ptr_eq(&curves.0, ctrl)
 }
@@ -356,8 +361,10 @@ pub struct Stage {
     first: usize,
     /// How much of the live inputs the players hold in each frame. Their own
     /// buses give the rest, as each bus should process all it gets at once.
-    taken: [f32; CHUNK],
+    taken: [[f32; CHUNK]; 2],
     scratch: Box<[[[f32; 2]; CHUNK]; 6]>,
+    /// A chunk of all channels, for outputs beside the master.
+    wide: Box<[f32]>,
     /// Runs in the middle of the next look.
     #[cfg(test)]
     meddle: Option<Box<dyn FnOnce() + Send>>,
@@ -465,10 +472,11 @@ impl Stage {
                 let own = all.find(|t| t.as_ref().is_some_and(|t| owns(t, &p.ctrl)));
                 let mut done = true;
                 if let Some(place) = own
-                    && let Some((_, curves)) = place
+                    && let Some((_, curves, _)) = place
                 {
                     done = p.player.turn_over(curves);
                     if let Some(old) = place.take_if(|_| done) {
+                        p.ctrl.turned.store(old.2, Release);
                         self.curves.give_back(old);
                     }
                 }
@@ -521,6 +529,7 @@ impl Stage {
                     let curves = place.as_mut().map(|t| &mut t.1);
                     let used = p.begin_if(count, time, now, settled, curves);
                     if let Some(old) = place.take_if(|_| used) {
+                        p.ctrl.turned.store(old.2, Release);
                         self.curves.give_back(old);
                     }
                 }
@@ -550,8 +559,11 @@ impl Stage {
             rest = others;
             let count = chunk.len() / self.channels;
             let frames = &mut mix[..count];
-            let taken = &mut self.taken[..count];
-            taken.fill(0.);
+            // Of the player that is there now, and of the one that leaves.
+            let taken = self.taken.each_mut().map(|t| &mut t[..count]);
+            let [held, fading] = taken;
+            held.fill(0.);
+            fading.fill(0.);
             let (live, buses) = (&mut live[..count], &mut buses[..count]);
             live.fill([0.; 2]);
             buses.fill([0.; 2]);
@@ -578,24 +590,56 @@ impl Stage {
                 _ => &[],
             };
             match &mut self.now {
-                Some(p) => p.fill(frames, feeds, taken),
+                Some(p) => p.fill(frames, feeds, held),
                 None => frames.fill([0.; 2]),
             }
             if let Some(p) = &mut self.leaving {
                 let old = &mut other[..count];
-                p.fill(old, &[], taken);
+                p.fill(old, &[], fading);
                 for (x, old) in frames.iter_mut().flatten().zip(old.iter().flatten()) {
                     *x += old;
                 }
             }
-            let both = live.iter().zip(buses.iter()).zip(taken.iter());
-            for (x, ((live, bus), taken)) in frames.iter_mut().zip(both) {
-                let own = (1. - taken).clamp(0., 1.);
+            let taken = held.iter().zip(fading.iter());
+            let both = live.iter().zip(buses.iter()).zip(taken.clone());
+            for (x, ((live, bus), (held, fading))) in frames.iter_mut().zip(both) {
+                let own = (1. - held - fading).clamp(0., 1.);
                 x[0] += live[0] + bus[0] * own;
                 x[1] += live[1] + bus[1] * own;
             }
+            let players = [&self.now, &self.leaving].into_iter().flatten();
+            let voices = [&self.voice, &self.before].into_iter().flatten();
             let fresh = audio_io::place(chunk, self.channels, self.first, frames);
             peak = [0, 1].map(|side| peak[side].max(fresh[side]));
+            let plain = players.clone().all(|p| p.placed().next().is_none());
+            if plain && voices.clone().all(|v| v.strips.placed().next().is_none()) {
+                continue;
+            }
+            let wide = &mut self.wide[..chunk.len()];
+            wide.fill(0.);
+            let main = audio_io::Pick {
+                first: self.first as u16,
+                stereo: self.channels > 1,
+            };
+            audio_io::add(wide, self.channels, main, frames.iter().copied());
+            let pick = |(first, stereo)| audio_io::Pick { first, stereo };
+            for (to, from, own) in players.flat_map(|p| p.placed()) {
+                let wide = &mut wide[from * self.channels..];
+                audio_io::add(wide, self.channels, pick(to), own.iter().copied());
+            }
+            // The players hold the rest, as with the buses, but only of outputs that
+            // they have. In a take nothing else may lead to one.
+            for (output, to, own) in voices.flat_map(|v| v.strips.placed()) {
+                let has = [&self.now, &self.leaving].map(|p| p.as_ref().map(|p| p.reaches(output)));
+                let [now, before] = has.map(|has| f32::from(has.unwrap_or(false)));
+                let own = own.iter().zip(taken.clone());
+                let own = own.map(|(x, (held, fading))| {
+                    let rest = 1. - held * now - fading * before;
+                    x.map(|x| x * rest.clamp(0., 1.))
+                });
+                audio_io::add(wide, self.channels, pick(to), own);
+            }
+            audio_io::send(chunk, wide);
         }
         for p in [&mut self.now, &mut self.leaving].into_iter().flatten() {
             p.end(count, time);
@@ -610,9 +654,13 @@ pub struct Out {
     /// None without a device, in tests.
     _stream: Option<cpal::Stream>,
     pub id: String,
+    /// How many channels it was opened with.
+    pub channels: usize,
     line: Arc<Line>,
     programs: Feed<Box<Renderer>>,
     curves: Feed<Turning>,
+    /// How many of them were sent.
+    numbers: u64,
     inputs: Feed<MonitorOut>,
     voices: Feed<Box<Voice>>,
     /// How many strips were sent. The last ones go by this number.
@@ -627,13 +675,15 @@ impl Out {
         rate: u32,
         block: Option<u32>,
         pick: Option<audio_io::Pick>,
+        reach: &std::collections::BTreeSet<u16>,
     ) -> Result<Self> {
         let device = audio_io::resolve(id, false)?;
-        let configs = device.supported_output_configs()?;
-        let config = audio_io::choose_output(configs, rate, block, pick).ok_or_else(|| {
-            let pair = pick.map_or(String::new(), |p| format!(" on outputs {p}"));
-            format!("device cannot play at the session rate and requested buffer size{pair}")
-        })?;
+        let configs = device.supported_output_configs()?.collect::<Vec<_>>();
+        let config =
+            audio_io::choose_wide(&configs, rate, block, pick, reach).ok_or_else(|| {
+                let pair = pick.map_or(String::new(), |p| format!(" on outputs {p}"));
+                format!("device cannot play at the session rate and requested buffer size{pair}")
+            })?;
         let first = pick.map_or(0, |p| usize::from(p.first));
         let format = config.sample_format();
         let config = audio_io::stream_config(config, block);
@@ -678,8 +728,9 @@ impl Out {
             line: line.clone(),
             channels,
             first,
-            taken: [0.; CHUNK],
+            taken: [[0.; CHUNK]; 2],
             scratch: Box::new([[[0.; 2]; CHUNK]; 6]),
+            wide: vec![0.; channels * CHUNK].into(),
             #[cfg(test)]
             meddle: None,
             #[cfg(test)]
@@ -688,9 +739,11 @@ impl Out {
         let out = Self {
             _stream: None,
             id,
+            channels,
             line,
             programs,
             curves,
+            numbers: 0,
             inputs,
             voices,
             set: 0,
@@ -722,9 +775,14 @@ impl Out {
     pub fn turns(&self) -> usize {
         self.curves.fresh.slots()
     }
-    /// Volume curves for this player, in one change with its faders.
-    pub fn turn(&mut self, play: &Playback, curves: brotools_engine::Curves) -> Result<()> {
-        self.curves.send((play.ctrl.clone(), curves))
+    /// Volume curves for this player, in one change with its faders. Others that
+    /// come before it took these replace them. Returns their number, which the
+    /// control tells once it has.
+    pub fn turn(&mut self, play: &Playback, curves: brotools_engine::Curves) -> Result<u64> {
+        let number = self.numbers + 1;
+        self.curves.send((play.ctrl.clone(), curves, number))?;
+        self.numbers = number;
+        Ok(number)
     }
     /// The same, from exactly where the last one is by then. That one plays
     /// until the new one starts, even if it is dropped before.
@@ -797,6 +855,7 @@ impl Out {
         way: u64,
     ) -> Result<()> {
         let of = |i| routes.iter().position(|r| r.0 == i);
+        strips.open_outputs(CHUNK);
         strips.lead(|i| of(i).is_some_and(|n| gates[n].load(Relaxed)));
         let fade = (strips.sample_rate() as usize / 200).max(1);
         let late = strips.latency();

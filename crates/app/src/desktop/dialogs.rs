@@ -236,6 +236,8 @@ impl Studio {
             split_stereo: !fresh.interleaved,
             bar_offset: 0,
             container: fresh.container,
+            outputs: vec![],
+            loose: vec![],
             version: 1,
             locations: vec![],
             minimum_frames: None,
@@ -271,6 +273,7 @@ impl Studio {
         self.history = History::default();
         self.clipboard = None;
         self.editing = Default::default();
+        self.forget_searches();
         self.recovery.clean();
         self.status = "Reverted to the saved session".into();
         Ok(())

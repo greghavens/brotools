@@ -6,6 +6,8 @@ use multitrack::tests::{Rig, backing, signal, time};
 use stage::Stage;
 use std::{cell::RefCell, ops::Range, rc::Rc};
 
+#[path = "hosted_tests.rs"]
+mod hosted_tests;
 #[path = "keylive_tests.rs"]
 mod keys;
 
@@ -413,6 +415,31 @@ fn a_fader_moves_during_a_take_and_undoes_after_it() -> Result<()> {
     assert_eq!(desk.studio.doc.as_ref().unwrap().tracks[2].gain, 1.);
     Ok(())
 }
+/// Whatever is automated, a take leaves the modes alone.
+#[test]
+fn no_automation_mode_changes_during_a_take() -> Result<()> {
+    use brotools_engine::AutomationMode::{Off, Read, Write};
+    let mut desk = Desk::new()?;
+    desk.arm(&[2]);
+    desk.record()?;
+    desk.step(20);
+    let (doc, steps) = (desk.studio.doc.clone(), desk.studio.history.done());
+    for mode in [Write, Off] {
+        desk.studio.answer(2, tracks::Ask::Automation(mode));
+        assert_eq!(desk.studio.status, format!("Error · {BUSY}"));
+        assert!(desk.studio.doc == doc && desk.studio.history.done() == steps);
+    }
+    desk.studio.run(Action::Play)?;
+    desk.land();
+    let mode = |desk: &Desk| {
+        let doc = desk.studio.doc.as_ref().unwrap();
+        doc.tracks[2].props.automation.mode
+    };
+    assert_eq!(mode(&desk), Read);
+    desk.studio.answer(2, tracks::Ask::Automation(Write));
+    assert_eq!(mode(&desk), Write);
+    Ok(())
+}
 #[test]
 fn a_lost_device_keeps_what_was_recorded() -> Result<()> {
     let mut desk = Desk::new()?;
@@ -732,21 +759,21 @@ fn a_take_with_no_layer_left_is_recovered() -> Result<()> {
 #[test]
 fn an_editor_opened_during_a_take_cannot_undo_it() -> Result<()> {
     let mut desk = Desk::new()?;
-    desk.studio.open_routes();
+    desk.studio.open_routes(routes::Page::Bus);
     desk.arm(&[1]);
     assert!(desk.record().is_err() && desk.studio.tape.live.is_none());
     desk.studio.routes = None;
     desk.record()?;
     desk.step(20);
     desk.studio.run(Action::Stop)?;
-    desk.studio.open_routes();
+    desk.studio.open_routes(routes::Page::Bus);
     // Even if the take lands in the very next frame.
     let since = Instant::now();
     while desk.studio.tape.live.is_some() {
         assert!(since.elapsed() < Duration::from_secs(20));
         desk.step(1);
         assert!(desk.studio.routes.is_none());
-        desk.studio.open_routes();
+        desk.studio.open_routes(routes::Page::Bus);
         thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(desk.clips(1).len(), 1);
@@ -1190,7 +1217,38 @@ fn a_sleeping_take_lane_cannot_wake_during_a_take() -> Result<()> {
     Ok(())
 }
 #[test]
-fn a_folder_cannot_wake_a_take_lane_during_a_take() -> Result<()> {
+fn a_refused_take_lane_leaves_the_chosen_one_during_a_take() -> Result<()> {
+    let mut desk = Desk::new()?;
+    let doc = desk.studio.doc.as_mut().unwrap();
+    let take = |lane| {
+        let (group, side) = (1, 0);
+        Some(brotools_engine::Take { group, lane, side })
+    };
+    doc.tracks[0].take = take(0);
+    let mut lane = doc.tracks[0].clone();
+    (lane.name, lane.take) = ("Old take".into(), take(1));
+    doc.tracks.push(lane);
+    doc.tracks[0].inserts = vec![brotools_engine::plugins::Insert::new("eq7")];
+    doc.select_take(4)?;
+    doc.set_mute(4, true)?;
+    let before = doc.clone();
+    assert!(!before.chosen()[0] && before.chosen()[4]);
+    desk.arm(&[2]);
+    desk.record()?;
+    desk.step(10);
+    let mut next = before.tracks[0].clone();
+    next.mute = false;
+    desk.studio.answer(0, tracks::Ask::Mix(Box::new(next)));
+    assert!(desk.studio.status.contains("after the recording"));
+    let now = desk.studio.doc.as_ref().unwrap();
+    assert_eq!(now.chosen(), before.chosen());
+    assert!(now.tracks[0].mute && now.tracks[4].mute);
+    desk.studio.run(Action::Stop)?;
+    desk.land();
+    Ok(())
+}
+#[test]
+fn a_folder_opens_its_chosen_take_lane_during_a_take() -> Result<()> {
     let mut desk = Desk::new()?;
     let doc = desk.studio.doc.as_mut().unwrap();
     let take = |lane| {
@@ -1214,10 +1272,13 @@ fn a_folder_cannot_wake_a_take_lane_during_a_take() -> Result<()> {
     next.mute = false;
     desk.studio.answer(folder, tracks::Ask::Mix(Box::new(next)));
     let doc = desk.studio.doc.as_ref().unwrap();
-    // The folder stays as it was, and the lane is not muted in its place.
-    assert!(doc.tracks[folder].mute && !doc.tracks[4].mute);
-    let told = "Error · Old take can only be heard after the recording";
-    assert_eq!(desk.studio.status, told);
+    // The lane was only muted, so it is ready to be heard.
+    assert!(!doc.tracks[folder].mute && !doc.tracks[4].mute);
+    assert!(
+        !desk.studio.status.starts_with("Error"),
+        "{}",
+        desk.studio.status
+    );
     desk.studio.run(Action::Stop)?;
     desk.land();
     Ok(())
@@ -1269,14 +1330,14 @@ fn punches_are_cut_from_one_background_recording() -> Result<()> {
     quick(&mut desk)?;
     desk.step(20);
     let live = desk.studio.tape.live.as_ref().unwrap();
-    assert!(!live.records_now() && !desk.studio.silent(1, &Track::auxiliary("".into())));
+    assert!(!live.records_now() && !desk.studio.replaced(1));
     assert!(!desk.studio.ears.hears(1));
     let first = punch(&mut desk, 20)?;
     desk.step(20);
     desk.studio.press_record()?;
     desk.step(1);
     // While punched, the input is heard and the recording is not.
-    assert!(desk.studio.ears.hears(1) && desk.studio.silent(1, &Track::auxiliary("".into())));
+    assert!(desk.studio.ears.hears(1) && desk.studio.replaced(1));
     desk.step(15);
     desk.studio.press_record()?;
     desk.step(1);
@@ -1486,8 +1547,8 @@ fn each_track_is_punched_by_its_own_button() -> Result<()> {
     desk.step(20);
     // It is recorded, and the others play on.
     assert_eq!(heard(&desk), [true, false, false]);
-    assert!(desk.studio.silent(1, &Track::auxiliary("".into())));
-    assert!(!desk.studio.silent(2, &Track::auxiliary("".into())));
+    assert!(desk.studio.replaced(1));
+    assert!(!desk.studio.replaced(2));
     desk.arm(&[2]);
     let second = at(&desk);
     desk.step(20);
@@ -1744,7 +1805,7 @@ fn a_punch_trades_the_recording_for_the_input_before_the_next_frame() -> Result<
             desk.arm(&[1]);
             for &i in &own {
                 assert_eq!(desk.studio.ears.open(i), on);
-                assert_eq!(desk.studio.silent(i, &Track::auxiliary("".into())), on);
+                assert_eq!(desk.studio.replaced(i), on);
             }
             desk.step(5);
         }
@@ -5458,6 +5519,117 @@ fn the_keypad_ends_a_take_beside_a_button_with_the_focus() -> Result<()> {
         let live = desk.studio.tape.live.as_ref();
         assert!(live.is_none_or(|l| l.stopping.is_some()), "{name}");
         desk.land();
+    }
+    Ok(())
+}
+#[test]
+fn a_chosen_take_lane_can_be_muted_during_a_take() -> Result<()> {
+    let mut desk = Desk::new()?;
+    let doc = desk.studio.doc.as_mut().unwrap();
+    let take = |lane| {
+        let (group, side) = (1, 0);
+        Some(brotools_engine::Take { group, lane, side })
+    };
+    doc.tracks[0].take = take(0);
+    doc.tracks[0].inserts = vec![brotools_engine::plugins::Insert::new("eq7")];
+    let mut lane = doc.tracks[0].clone();
+    (lane.name, lane.take) = ("Chosen".into(), take(1));
+    // Its main lane is not prepared then, and need not be to stay silent.
+    doc.tracks[0].mute = true;
+    doc.tracks.push(lane);
+    desk.arm(&[2]);
+    desk.record()?;
+    desk.step(10);
+    for mute in [true, false] {
+        let mut next = desk.studio.doc.as_ref().unwrap().tracks[4].clone();
+        next.mute = mute;
+        desk.studio.answer(4, tracks::Ask::Mix(Box::new(next)));
+        let doc = desk.studio.doc.as_ref().unwrap();
+        assert_eq!((doc.tracks[4].mute, doc.tracks[0].mute), (mute, true));
+        assert!(
+            !desk.studio.status.starts_with("Error"),
+            "{}",
+            desk.studio.status
+        );
+        assert!(desk.studio.tape.live.is_some() && desk.studio.playback.is_some());
+    }
+    desk.studio.run(Action::Stop)?;
+    desk.land();
+    Ok(())
+}
+#[test]
+fn a_take_goes_on_with_outputs_beside_the_master() -> Result<()> {
+    let mut desk = Desk::new()?;
+    let doc = desk.studio.doc.as_mut().unwrap();
+    doc.outputs = vec![brotools_engine::HardwareOutput {
+        name: "Cans".into(),
+        first: 2,
+        stereo: true,
+    }];
+    for i in [0, 1] {
+        doc.tracks[i].routing.sends = vec![brotools_engine::Send {
+            bus: "Cans".into(),
+            gain: 1.,
+            pre_fader: true,
+            ..Default::default()
+        }];
+    }
+    desk.arm(&[1]);
+    desk.record()?;
+    desk.step(10);
+    for i in [0, 1] {
+        let mut next = desk.studio.doc.as_ref().unwrap().tracks[i].clone();
+        (next.gain, next.mute) = (0.5, true);
+        desk.studio.answer(i, tracks::Ask::Mix(Box::new(next)));
+        desk.studio
+            .answer(i, tracks::Ask::Solo(solo::Press::Toggle));
+        desk.step(5);
+        assert!(desk.studio.tape.live.is_some(), "{}", desk.studio.status);
+        assert!(
+            !desk.studio.status.starts_with("Error"),
+            "{}",
+            desk.studio.status
+        );
+    }
+    desk.studio.run(Action::Stop)?;
+    desk.land();
+    assert_eq!(desk.clips(1).len(), 1);
+    Ok(())
+}
+#[test]
+fn tab_moves_the_selection_and_not_a_running_take() -> Result<()> {
+    for on in [false, true] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        desk.studio.cursor = 5000;
+        desk.record()?;
+        desk.step(20);
+        desk.studio.tab_to_transients(on);
+        desk.studio.mark(tools::Span::over(0..=0, &(100..100)))?;
+        let at = desk.studio.cursor;
+        assert!(at > 5000);
+        let step = |back, extend| tabbing::Step { back, extend };
+        let end = desk.clips(0)[0].frames;
+        let mut to = |step| {
+            desk.studio.tab(&[step]);
+            let since = Instant::now();
+            // The take goes on while the recording is looked through.
+            while desk.studio.status.ends_with('…') {
+                assert!(since.elapsed() < Duration::from_secs(60));
+                desk.step(1);
+                desk.studio.poll_tabs(&desk.ctx.clone());
+            }
+            desk.studio.span.as_ref().unwrap().range()
+        };
+        let next = to(step(false, false));
+        assert!(next.is_empty() && next.start > 100 && next.start <= end);
+        // It goes back from there, not from what is heard.
+        assert_eq!(to(step(true, true)).end, next.start);
+        assert!(on || next.start == end);
+        assert!(desk.studio.cursor >= at && desk.studio.tape.live.is_some());
+        desk.studio.run(Action::Stop)?;
+        desk.land();
+        assert_eq!(desk.studio.status, "Recorded 1 track");
     }
     Ok(())
 }

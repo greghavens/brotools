@@ -1,9 +1,9 @@
-//! Freeze, Commit and Bounce of tracks: what the buttons and menus ask for,
-//! the two dialogs, and the render that runs beside the window.
+//! Freeze, Commit and Bounce of tracks and of the mix: what the buttons and
+//! menus ask for, the dialogs, and the render that runs beside the window.
 use super::*;
 use brotools_engine::{
-    Bounce, Cancelled, Commit, CommitSource, Committed, Depth, Format, Kind, NewFile, Reserved,
-    Track, Watch, discard,
+    Bounce, Cancelled, Clip, Commit, CommitSource, Committed, Depth, Format, Kind, MOST_SOURCES,
+    MixSource, Mixdown, NewFile, Reserved, Track, Watch, discard,
 };
 use egui::{Key as Button, Modifiers};
 use skin::*;
@@ -63,9 +63,17 @@ pub(super) struct Freezer {
     /// The choices of the last dialogs.
     commit: Commit,
     bounce: Bounce,
+    mix: Mixdown,
+    /// What the mix is made of, and all there is to choose from.
+    sources: Vec<Source>,
+    offered: Vec<Source>,
+    /// The session they and the name are for.
+    mixed: PathBuf,
     /// Commit the selected time instead of whole tracks.
     edit: bool,
     place: Place,
+    /// Put bounced files in the Clip List.
+    import: bool,
     /// Folder beside the session, and the one chosen last.
     inside: String,
     folder: PathBuf,
@@ -98,8 +106,20 @@ impl Default for Freezer {
                 format: Format::Interleaved,
                 depth: Depth::Int24,
             },
+            mix: Mixdown {
+                sources: vec![],
+                range: None,
+                name: String::new(),
+                folder: PathBuf::new(),
+                format: Format::Interleaved,
+                depth: Depth::Int24,
+            },
+            sources: vec![],
+            offered: vec![],
+            mixed: PathBuf::new(),
             edit: false,
             place: Place::Session,
+            import: false,
             inside: "Bounced Files".into(),
             folder: std::env::home_dir().unwrap_or_default(),
         }
@@ -115,7 +135,10 @@ impl Freezer {
 enum Dialog {
     Commit,
     Bounce,
+    Mix,
 }
+/// One of the mix sources with the name it is shown under.
+type Source = (MixSource, String);
 
 struct Rendered {
     /// The session with the new audio, unless only files were asked for.
@@ -125,6 +148,8 @@ struct Rendered {
     files: Vec<NewFile>,
     /// New tracks.
     tracks: BTreeSet<usize>,
+    /// For the Clip List.
+    clips: Vec<Clip>,
 }
 type Work = std::result::Result<Rendered, String>;
 struct Job {
@@ -272,16 +297,9 @@ impl Studio {
         let Some(doc) = &self.doc else {
             return BTreeSet::new();
         };
-        // The main one also stands for a group that is muted as a whole.
-        let open = doc.tracks.iter().filter(|t| !t.mute);
-        let open = open.filter_map(|t| Some(t.take?.group));
-        let open = open.collect::<BTreeSet<_>>();
-        let plays = |t: &Track| {
-            t.take
-                .is_none_or(|take| !t.mute || take.lane == 0 && !open.contains(&take.group))
-        };
+        let chosen = doc.chosen();
         let all = doc.tracks.iter().enumerate();
-        let all = all.filter(|(i, t)| kinds.has(t) && (!freeze || plays(t)) && able(doc, *i));
+        let all = all.filter(|(i, t)| kinds.has(t) && (!freeze || chosen[*i]) && able(doc, *i));
         all.map(|(i, _)| i).collect()
     }
     fn any_loose(&self, tracks: &BTreeSet<usize>) -> bool {
@@ -429,6 +447,7 @@ impl Studio {
                     pool,
                     files: made.files,
                     tracks: made.tracks,
+                    clips: made.clips,
                 })
             })?;
         self.freezer.job = Some(Job {
@@ -475,6 +494,19 @@ impl Studio {
                 1 => format!("Bounced · {first}"),
                 n => format!("Bounced {n} files · {first}"),
             };
+            if !made.clips.is_empty() {
+                let done = format!("{} · in the Clip List", self.status);
+                // The files are good, whatever becomes of the list.
+                if self.doc.as_ref() != Some(&job.before) {
+                    return Err(
+                        format!("{}, but the session changed meanwhile", self.status).into(),
+                    );
+                }
+                return self.arrange(&done, |doc| {
+                    doc.loose.extend(made.clips);
+                    Ok(())
+                });
+            }
             return Ok(());
         };
         // What was written meanwhile comes on top of the result.
@@ -528,6 +560,34 @@ impl Studio {
         };
         (self.freezer.bounce.tracks, self.freezer.bounce.name) = (tracks, name);
         self.freezer.open = Some(Dialog::Bounce);
+    }
+    /// Bounce Mix. It begins with the sources of the last time that are still there.
+    pub(super) fn ask_mix(&mut self) {
+        // Dialogs and what is under way go first.
+        if self.freezer.busy() {
+            return;
+        }
+        let Some(doc) = &self.doc else { return };
+        let offered = doc.mix_sources();
+        let mut old = std::mem::take(&mut self.freezer.sources);
+        if self.freezer.mixed != self.path {
+            self.freezer.mixed.clone_from(&self.path);
+            self.freezer.mix.name.clear();
+            old.clear();
+        }
+        let kind = |s: &Source| (std::mem::discriminant(&s.0), s.1.clone());
+        // Their places can have moved since.
+        let now = |s: &Source| offered.iter().find(|o| kind(o) == kind(s)).cloned();
+        let mut sources = old.iter().filter_map(now).collect::<Vec<_>>();
+        if sources.is_empty() {
+            sources.extend(offered.first().cloned());
+        }
+        if self.freezer.mix.name.is_empty() {
+            let name = self.path.file_stem().unwrap_or_default();
+            self.freezer.mix.name = name.to_string_lossy().into_owned();
+        }
+        (self.freezer.sources, self.freezer.offered) = (sources, offered);
+        self.freezer.open = Some(Dialog::Mix);
     }
     /// The entries of the Track menu.
     pub(super) fn render_menu(&mut self, ui: &mut egui::Ui) {
@@ -641,6 +701,7 @@ impl Studio {
                 .freezer
                 .commit_form(ui, range.is_some(), &mut ok, &mut cancel),
             Dialog::Bounce => self.freezer.bounce_form(ui, rate, &mut ok, &mut cancel),
+            Dialog::Mix => self.freezer.mix_form(ui, rate, &mut ok, &mut cancel),
         });
         if cancel {
             self.freezer.open = None;
@@ -649,6 +710,17 @@ impl Studio {
         if !ok {
             return;
         }
+        let folder = match dialog {
+            Dialog::Commit => PathBuf::new(),
+            _ => match self.destination() {
+                Ok(Some(folder)) => folder,
+                Ok(None) => return,
+                Err(e) => {
+                    self.status = format!("Error · {e}");
+                    return;
+                }
+            },
+        };
         let done = match dialog {
             Dialog::Commit => {
                 let mut options = self.freezer.commit.clone();
@@ -659,19 +731,30 @@ impl Studio {
             }
             Dialog::Bounce => {
                 let mut options = self.freezer.bounce.clone();
-                options.range = range;
-                match self.destination() {
-                    Ok(Some(folder)) => options.folder = folder,
-                    Ok(None) => return,
-                    Err(e) => {
-                        self.status = format!("Error · {e}");
-                        return;
-                    }
-                }
+                (options.range, options.folder) = (range, folder);
+                let import = self.freezer.import;
                 self.render("Bounce", move |doc, path, pool, reserved, watch| {
                     let files = doc.bounce_tracks(path, pool, &options, reserved, watch)?;
+                    let clips = listed(doc, path, &files, &options.range, import, watch)?;
                     Ok(Committed {
                         files,
+                        clips,
+                        ..Default::default()
+                    })
+                })
+            }
+            Dialog::Mix => {
+                let mut options = self.freezer.mix.clone();
+                (options.range, options.folder) = (range, folder);
+                let sources = self.freezer.sources.iter();
+                options.sources = sources.map(|s| s.0.clone()).collect();
+                let import = self.freezer.import;
+                self.render("Bounce Mix", move |doc, path, pool, reserved, watch| {
+                    let files = doc.bounce_mix(path, pool, &options, reserved, watch)?;
+                    let clips = listed(doc, path, &files, &options.range, import, watch)?;
+                    Ok(Committed {
+                        files,
+                        clips,
                         ..Default::default()
                     })
                 })
@@ -834,23 +917,41 @@ impl Freezer {
                     edit.request_focus();
                 }
                 ui.end_row();
-                ui.label("File Type:");
-                choice(ui, "file type", &mut (), &[((), "WAV")]);
-                ui.end_row();
-                ui.label("File Format:");
-                choice(ui, "file format", &mut options.format, &FORMATS);
-                ui.end_row();
-                ui.label("Bit Depth:");
-                choice(ui, "bit depth", &mut options.depth, &DEPTHS);
-                ui.end_row();
-                ui.label("Sample Rate:");
-                ui.label(format!("{} kHz", f64::from(rate) / 1000.));
-                ui.end_row();
+                file_rows(ui, &mut options.format, &mut options.depth, rate);
             });
         group(ui, "Render Automation", |ui| {
             ui.checkbox(&mut options.volume, "Volume");
             ui.checkbox(&mut options.pan, "Pan");
         });
+        self.location(ui);
+        ui.add_space(4.);
+        ui.checkbox(&mut self.import, "Import After Bounce");
+        offline(ui);
+        finish(ui, "Bounce", ok, cancel);
+    }
+    fn mix_form(&mut self, ui: &mut egui::Ui, rate: u32, ok: &mut bool, cancel: &mut bool) {
+        ui.set_width(400.);
+        ui.heading("Bounce Mix");
+        egui::Grid::new("bounce mix").num_columns(2).show(ui, |ui| {
+            let options = &mut self.mix;
+            ui.label("File Name:");
+            let edit = egui::TextEdit::singleline(&mut options.name).desired_width(270.);
+            let edit = ui.add(edit);
+            if ui.memory(|m| m.focused().is_none()) && !*ok {
+                edit.request_focus();
+            }
+            ui.end_row();
+            source_rows(ui, &mut self.sources, &self.offered);
+            file_rows(ui, &mut options.format, &mut options.depth, rate);
+        });
+        self.location(ui);
+        ui.add_space(4.);
+        ui.checkbox(&mut self.import, "Import After Bounce");
+        offline(ui);
+        finish(ui, "Bounce", ok, cancel);
+    }
+    /// Where the files go.
+    fn location(&mut self, ui: &mut egui::Ui) {
         group(ui, "Location", |ui| {
             ui.horizontal(|ui| {
                 ui.radio_value(&mut self.place, Place::Session, "Session Folder:");
@@ -872,9 +973,91 @@ impl Freezer {
                 }
             });
         });
-        ui.add_space(4.);
-        offline(ui);
-        finish(ui, "Bounce", ok, cancel);
+    }
+}
+/// Clips of the finished files, if they are wanted.
+fn listed(
+    doc: &Session,
+    path: &std::path::Path,
+    files: &[NewFile],
+    range: &Option<std::ops::Range<u64>>,
+    import: bool,
+    watch: &Watch,
+) -> Result<Vec<Clip>> {
+    if !import {
+        return Ok(vec![]);
+    }
+    let at = range.as_ref().map_or(0, |r| r.start);
+    doc.clips_of(path, files, at, watch).map_err(|e| {
+        if e.is::<Cancelled>() {
+            return discard(files, e);
+        }
+        // The files are good, whatever becomes of the list.
+        let first = files.first().map(|f| f.display().to_string());
+        let first = first.unwrap_or_default();
+        format!("bounced to {first}, but not into the Clip List ({e})").into()
+    })
+}
+/// What bounced files are like.
+fn file_rows(ui: &mut egui::Ui, format: &mut Format, depth: &mut Depth, rate: u32) {
+    ui.label("File Type:");
+    choice(ui, "file type", &mut (), &[((), "WAV")]);
+    ui.end_row();
+    ui.label("File Format:");
+    choice(ui, "file format", format, &FORMATS);
+    ui.end_row();
+    ui.label("Bit Depth:");
+    choice(ui, "bit depth", depth, &DEPTHS);
+    ui.end_row();
+    ui.label("Sample Rate:");
+    ui.label(format!("{} kHz", f64::from(rate) / 1000.));
+    ui.end_row();
+}
+/// A row for each source, every one with what no other row has.
+fn source_rows(ui: &mut egui::Ui, sources: &mut Vec<Source>, offered: &[Source]) {
+    let rest = offered.iter().filter(|o| !sources.contains(o));
+    let rest = rest.cloned().collect::<Vec<_>>();
+    let (mut add, mut remove) = (false, None);
+    let count = sources.len();
+    for (n, own) in sources.iter_mut().enumerate() {
+        ui.label(if n == 0 { "Mix Source:" } else { "" });
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt(("mix source", n))
+                .width(170.)
+                .selected_text(&own.1)
+                .show_ui(ui, |ui| {
+                    for (bus, title) in [(false, "Output"), (true, "Bus")] {
+                        let is = |s: &Source| matches!(s.0, MixSource::Bus(_)) == bus;
+                        let all = offered.iter().filter(|o| is(o));
+                        let mut all = all.filter(|o| *o == own || rest.contains(o)).peekable();
+                        if all.peek().is_some() {
+                            ui.label(RichText::new(title).color(HEAD).strong());
+                        }
+                        for one in all.cloned().collect::<Vec<_>>() {
+                            let name = one.1.clone();
+                            ui.selectable_value(own, one, name);
+                        }
+                    }
+                });
+            let small = |text| egui::Button::new(text).min_size(vec2(18., 17.));
+            if count > 1 {
+                let less = ui.add(small("−")).on_hover_text("Remove this source");
+                remove = less.clicked().then_some(n).or(remove);
+            }
+            if n + 1 == count {
+                let room = count < MOST_SOURCES && !rest.is_empty();
+                let more = ui.add_enabled(room, small("+"));
+                add = more
+                    .on_hover_text("Bounce another source as well")
+                    .clicked();
+            }
+        });
+        ui.end_row();
+    }
+    if let Some(n) = remove {
+        sources.remove(n);
+    } else if add {
+        sources.extend(rest.into_iter().next());
     }
 }
 

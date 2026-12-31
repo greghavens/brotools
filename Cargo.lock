@@ -436,6 +436,7 @@ name = "brotools"
 version = "0.1.0"
 dependencies = [
  "brotools-engine",
+ "brotools-hosting",
  "brotools-session-import",
  "brotools-surface",
  "chrono",
@@ -463,6 +464,16 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
+]
+
+[[package]]
+name = "brotools-hosting"
+version = "0.1.0"
+dependencies = [
+ "brotools-engine",
+ "hound",
+ "rtrb",
  "tempfile",
 ]
 

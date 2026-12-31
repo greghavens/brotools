@@ -20,6 +20,9 @@ pub(super) struct Board {
     pub focus: focus::Focus,
     /// The start of a name or of a group's letters as typed, and when.
     pub typed: (String, f64),
+    /// The clip without a track that was chosen in the Clip List, and whether
+    /// the list still has to show it.
+    pub sought: Option<(super::tracks::Row, bool)>,
     /// A track name that is being dragged.
     pub drag: Option<usize>,
 }
@@ -90,6 +93,24 @@ pub(super) enum Do {
     Eye(usize),
     Convert,
     Coalesce,
+    /// Mute these sends, or have all of them back.
+    MuteSends(Bank),
+}
+/// Which sends of a track, by their columns.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Bank {
+    All,
+    First,
+    Second,
+}
+impl Bank {
+    fn slots(self) -> std::ops::Range<usize> {
+        match self {
+            Self::All => 0..usize::MAX,
+            Self::First => 0..5,
+            Self::Second => 5..10,
+        }
+    }
 }
 pub(super) enum Dialog {
     Duplicate(Duplicate),
@@ -377,6 +398,15 @@ impl Studio {
             self.status = format!("Error · {e}");
         }
     }
+    /// Heard at once, also while it plays or records.
+    pub(super) fn mute_sends(
+        &mut self,
+        tracks: &BTreeSet<usize>,
+        slots: std::ops::Range<usize>,
+        on: bool,
+    ) -> Result<()> {
+        self.press_mutes(on, |d| d.mute_sends(tracks, slots.clone(), on))
+    }
     /// Nothing came of a command that chose its track first.
     pub(super) fn choose_again(&mut self) {
         if let Some(old) = self.board.before.take() {
@@ -416,6 +446,22 @@ impl Studio {
                 self.rework("Split into mono tracks", |d, path, pool| {
                     d.split_to_mono(path, pool, &tracks)
                 })?;
+            }
+            Do::MuteSends(bank) => {
+                let slots = bank.slots();
+                let tracks = some()?;
+                // As they are heard, which automation may have changed.
+                let mutes = tracks.iter().flat_map(|&i| {
+                    let track = self.riding.shown(doc, i, self.cursor);
+                    let own = track.routing.sends.iter();
+                    let own = own.take(slots.end).skip(slots.start);
+                    own.map(|s| s.mute).collect::<Vec<_>>()
+                });
+                let mutes = mutes.collect::<Vec<_>>();
+                if mutes.is_empty() {
+                    return Err("there is no send here".into());
+                }
+                self.mute_sends(&tracks, slots, mutes.contains(&false))?;
             }
             Do::Render(press) => {
                 let first = some()?.first().copied();
@@ -479,7 +525,8 @@ impl Studio {
             Do::Scroll => self.reveal = some()?.first().copied(),
             Do::NewFolder => {
                 some()?;
-                let taken = |n: &String| doc.tracks.iter().any(|t| t.name == *n);
+                let output = |n: &String| doc.outputs.iter().any(|o| o.name == *n);
+                let taken = |n: &String| output(n) || doc.tracks.iter().any(|t| t.name == *n);
                 let mut names = (1..).map(|n| format!("Folder {n}"));
                 self.board.dialog = Some(Dialog::Folder {
                     name: names.find(|n| !taken(n)).unwrap_or_default(),
@@ -860,6 +907,17 @@ impl Studio {
         let name = if off { "Make Active" } else { "Make Inactive" };
         p.item(ui, any, name, "", Do::Active(off));
         p.item(ui, any, "Delete…", "", Do::Delete);
+        ui.add_enabled_ui(any, |ui| {
+            ui.menu_button("Mute Sends", |ui| {
+                for (name, keys, bank) in [
+                    ("All", "Shift+Q", Bank::All),
+                    ("A–E", "Shift+4", Bank::First),
+                    ("F–J", "Shift+5", Bank::Second),
+                ] {
+                    p.item(ui, any, name, keys, Do::MuteSends(bank));
+                }
+            });
+        });
         ui.separator();
         let keys = "Ctrl+Alt+Shift+N";
         p.item(ui, any, "Move to New Folder…", keys, Do::NewFolder);
@@ -942,6 +1000,9 @@ impl Studio {
             (alt | shift, Key::D, Do::Duplicate),
             (alt | shift, Key::R, Do::Batch),
             (shift, Key::F, Do::Fold),
+            (shift, Key::Q, Do::MuteSends(Bank::All)),
+            (shift, Key::Num4, Do::MuteSends(Bank::First)),
+            (shift, Key::Num5, Do::MuteSends(Bank::Second)),
         ];
         let hit = ctx.input_mut(|i| {
             let at = i.events.iter().position(|e| {
@@ -958,14 +1019,23 @@ impl Studio {
                     .any(|k| k.1 == *key && modifiers.matches_exact(k.0))
             })?;
             match i.events.remove(at) {
-                egui::Event::Key { key, modifiers, .. } => keys
+                egui::Event::Key {
+                    key,
+                    modifiers,
+                    repeat,
+                    ..
+                } => keys
                     .iter()
-                    .find(|k| k.1 == key && modifiers.matches_exact(k.0)),
+                    .find(|k| k.1 == key && modifiers.matches_exact(k.0))
+                    .map(|k| (k.2, repeat)),
                 _ => None,
             }
         });
-        if let Some((_, _, what)) = hit {
-            self.track_do(*what);
+        // A key that is held down would mute and open them in turn.
+        if let Some((what, repeat)) = hit
+            && !(repeat && matches!(what, Do::MuteSends(_)))
+        {
+            self.track_do(what);
         }
         hit.is_some()
     }

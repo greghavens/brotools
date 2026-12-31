@@ -140,7 +140,9 @@ impl Feed<'_> {
             // Behind the block's own nine bytes and the size of the lane.
             volumes[17] = u8::from(self.base == Base::Musical);
             body.extend(volumes);
-            body.extend(lane(0x260a, self.mutes, false));
+            let mut mutes = lane(0x260a, self.mutes, false);
+            mutes[17] = u8::from(self.base == Base::Musical);
+            body.extend(mutes);
         }
         for n in 0..2 {
             let at = self.pans.get(n).map(|p| match self.drift {
@@ -527,8 +529,8 @@ fn strips_take_their_faders_pans_buses_and_sends() {
     };
     near(at(0), 1.);
     near(at(48_000), 0.5012);
-    near(at(95_999), 0.5012);
-    near(at(96_000), 0.);
+    let mutes = wide.mute_points.iter().map(|p| (p.frame, p.mute));
+    assert_eq!(mutes.collect::<Vec<_>>(), [(0, false), (96_000, true)]);
     for (side, balance) in [("Wide · L", -1.), ("Wide · R", 1.)] {
         let lane = find(&doc, side);
         assert_eq!(lane.routing.output.as_deref(), Some("Wide"));
@@ -606,7 +608,8 @@ fn masters_keys_and_several_listeners_keep_the_signal_flow() {
         [("Third", 1.)],
         "inactive strips hear nothing"
     );
-    assert!(find(&doc, "Second").mute);
+    let second = find(&doc, "Second");
+    assert!(second.props.inactive && !second.mute);
     assert!(warnings.iter().any(|w| w["inactive_tracks"][0] == "Second"));
     // The trigger is only heard by the compressor.
     assert_eq!(
@@ -638,6 +641,90 @@ fn feedback_opens_at_a_send_and_is_listed() {
     let (doc, warnings) = opened(&[&tracks[..], &[echo]].concat());
     assert!(find(&doc, "Echo").routing.sends.is_empty());
     assert!(warnings.iter().any(|w| w["feedback_send"] == "Echo"));
+}
+#[test]
+fn a_loop_stays_silent_while_its_mute_moves() {
+    let mut a = strip(
+        0x261e,
+        "A",
+        vec![Feed {
+            to: ("To B", 104),
+            mutes: &[(0, 0), (48_000, 1), (50_000, 0)],
+            ..PLAIN_FEED
+        }],
+    );
+    a.input = Some(("To A", 103));
+    let mut b = strip(
+        0x261e,
+        "B",
+        vec![Feed {
+            to: ("To A", 103),
+            ..PLAIN_FEED
+        }],
+    );
+    b.input = Some(("To B", 104));
+    let feed = Feed {
+        to: ("To A", 103),
+        ..PLAIN_FEED
+    };
+    let tracks = sources(vec![feed], vec![PLAIN_FEED]);
+    // The separate reading takes no loops.
+    let tables = tables(&[&tracks[..], &[a, b]].concat());
+    let (doc, warnings) = read_back(converted(tables, |_, _, _| Default::default()).1);
+    let cut = warnings.iter().find(|w| w.get("feedback_output").is_some());
+    let cut = find(&doc, cut.unwrap()["track"].as_str().unwrap());
+    let end = find(&doc, cut.routing.output.as_deref().unwrap());
+    assert!(end.mute && end.mute_points.is_empty() && end.routing.sends.is_empty());
+}
+#[test]
+fn mutes_that_run_backwards_are_named() {
+    let odd = || Feed {
+        mutes: &[(0, 0), (48_000, 1), (24_000, 0)],
+        ..PLAIN_FEED
+    };
+    // The separate reading does not take such a lane.
+    let strips = sources(
+        vec![
+            odd(),
+            Feed {
+                to: ("Hall", 103),
+                ..odd()
+            },
+        ],
+        vec![PLAIN_FEED],
+    );
+    let (_, warnings) = read_back(converted(tables(&strips), |_, _, _| Default::default()).1);
+    let named = warnings
+        .iter()
+        .filter(|w| w.get("mute_automation_runs_backwards").is_some());
+    assert_eq!(named.count(), 2);
+    // Two musical places can be the same frame. They count from far below zero.
+    const FIRST: u64 = 1_000_000_000_000;
+    let near = Feed {
+        mutes: &[(FIRST, 0), (FIRST + 960_001, 0), (FIRST + 960_000, 1)],
+        base: Base::Musical,
+        ..PLAIN_FEED
+    };
+    let strips = sources(vec![near], vec![PLAIN_FEED]);
+    let (_, warnings) = read_back(converted(tables(&strips), |_, _, _| Default::default()).1);
+    let mut all = warnings.iter();
+    assert!(all.any(|w| w.get("mute_automation_runs_backwards").is_some()));
+}
+#[test]
+fn a_mute_that_jumps_at_its_first_point_keeps_the_time_ahead_of_it() {
+    let late = Feed {
+        mutes: &[(48_000, 0), (48_000, 1), (96_000, 0)],
+        ..PLAIN_FEED
+    };
+    let (doc, _) = opened(&sources(vec![late], vec![PLAIN_FEED]));
+    let points = find(&doc, "Mono")
+        .mute_points
+        .iter()
+        .map(|p| (p.frame, p.mute));
+    assert_eq!(
+        points.collect::<Vec<_>>(),
+        [(0, false), (48_000, true), (96_000, false)]
+    );
 }
 #[test]
 fn playlists_without_a_strip_open_muted() {
@@ -699,7 +786,7 @@ fn moving_pans_and_sends_follow_the_source() {
     let altered = [
         ("/tracks/0/pan_points/1/left", json!(0.3)),
         ("/tracks/0/routing/sends/0/gain_points/0/gain", json!(1.)),
-        ("/tracks/0/routing/sends/1/gain_points", json!([])),
+        ("/tracks/0/routing/sends/1/mute_points", json!([])),
         ("/tracks/0/routing/sends/1/pan_points", json!([])),
         ("/tracks/1/pan_points/1/right", json!(-1.)),
     ];
@@ -1055,14 +1142,83 @@ fn moving_mutes_keep_a_fader_that_never_moved() {
     let feed = Feed {
         volume: -60,
         volumes: &[],
-        mutes: &[(0, 0), (48_000, 1)],
+        // The last one of several at one place counts.
+        mutes: &[(0, 0), (5_000, 1), (5_000, 0), (48_000, 1)],
         ..PLAIN_FEED
     };
     let [mono, wide, keys] = sources(vec![feed], vec![PLAIN_FEED]);
     let (doc, _) = opened(&[mono, wide, keys]);
     let mono = find(&doc, "Mono");
-    near(mono.gain * mono.gain_points[0].gain, 0.5012);
-    near(mono.gain_points.last().unwrap().gain, 0.);
+    near(mono.gain, 0.5012);
+    assert!(mono.gain_points.is_empty() && !mono.mute);
+    let points = mono.mute_points.iter().map(|p| (p.frame, p.mute));
+    assert_eq!(points.collect::<Vec<_>>(), [(0, false), (48_000, true)]);
+}
+#[test]
+fn inserts_of_a_master_stay_behind_a_mute_that_moves() {
+    let feed = Feed {
+        volume: 0,
+        volumes: &[],
+        mutes: &[(0, 0), (48_000, 1)],
+        pans: &[],
+        ..PLAIN_FEED
+    };
+    let mut top = strip(0x261d, "Top", vec![feed]);
+    top.inserts = vec![insert(1, None, &[])];
+    let [mono, wide, keys] = sources(vec![PLAIN_FEED], vec![PLAIN_FEED]);
+    let (doc, _) = opened(&[mono, wide, keys, top]);
+    let top = find(&doc, "Top");
+    assert!(top.gain == 1. && !top.mute_points.is_empty() && top.inserts.is_empty());
+    assert_eq!(find(&doc, "Top inserts").inserts.len(), 1);
+}
+#[test]
+fn muted_sends_open_muted_with_their_level_and_moves() {
+    let send = |to| Feed {
+        to,
+        mute: true,
+        volume: -60,
+        ..PLAIN_FEED
+    };
+    let still = send(("Hall", 103));
+    let moving = Feed {
+        volumes: &[(0, 0), (48_000, -60)],
+        ..send(("Echo", 104))
+    };
+    // What its mute does over time counts, and the button only for live inputs.
+    let switched = Feed {
+        mutes: &[(0, 1), (48_000, 0)],
+        ..send(("Room", 105))
+    };
+    let [mono, wide, keys] = sources(vec![PLAIN_FEED, still, moving, switched], vec![PLAIN_FEED]);
+    let returns = [("Hall", 103), ("Echo", 104), ("Room", 105)].map(|input| {
+        let mut strip = strip(0x261e, input.0, vec![PLAIN_FEED]);
+        strip.input = Some(input);
+        strip
+    });
+    let [hall, echo, room] = returns;
+    let strips = [mono, wide, keys, hall, echo, room];
+    let (doc, warnings) = opened(&strips);
+    let [still, moving, switched] = &find(&doc, "Mono").routing.sends[..] else {
+        panic!("three sends")
+    };
+    assert!(still.mute && moving.mute && switched.mute);
+    near(still.gain, 0.5012);
+    near(moving.gain * moving.gain_points[0].gain, 1.);
+    near(
+        moving.gain * moving.gain_points.last().unwrap().gain,
+        0.5012,
+    );
+    near(switched.gain, 0.5012);
+    let points = switched.mute_points.iter().map(|p| (p.frame, p.mute));
+    assert_eq!(points.collect::<Vec<_>>(), [(0, true), (48_000, false)]);
+    assert!(warnings.iter().all(|w| w.get("muted_send").is_none()));
+    let (raw, dir) = converted(tables(&strips), check::matches);
+    let altered = [
+        ("/tracks/0/routing/sends/0/mute", json!(false)),
+        ("/tracks/0/routing/sends/1/mute", json!(false)),
+        ("/tracks/0/routing/sends/2/mute_points/1/mute", json!(true)),
+    ];
+    all_noticed(&raw, dir.path(), &altered);
 }
 #[test]
 fn a_damaged_plugin_table_still_opens_the_edits() {

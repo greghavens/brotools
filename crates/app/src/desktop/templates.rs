@@ -62,6 +62,7 @@ pub(super) fn file_name(name: &str) -> Result<&str> {
 fn emptied(doc: &Session) -> Session {
     let mut doc = doc.clone();
     doc.minimum_frames = None;
+    doc.loose.clear();
     for track in &mut doc.tracks {
         track.clips.clear();
         track.frozen = None;
@@ -285,6 +286,7 @@ mod tests {
         midi.events = Arc::new(events);
         keys.midi = Some(midi);
         doc.tracks.push(keys);
+        doc.loose = doc.tracks[0].clips.clone();
         doc.save_new(&path)?;
         let mut studio = Studio::default();
         let root = dir.path().join("Settings");
@@ -342,6 +344,7 @@ mod tests {
         };
         assert_eq!((empty.tracks[0].clips.len(), notes(empty)), (0, 0));
         assert_eq!((full.tracks[0].clips.len(), notes(full)), (1, 2));
+        assert_eq!((empty.loose.len(), full.loose.len()), (0, 1));
         // The recording was copied, so the session owns it.
         let audio = dir.path().join("Full").join(&full.tracks[0].clips[0].media);
         assert!(audio.is_file() && full.tracks[0].clips[0].media.is_relative());

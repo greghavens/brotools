@@ -22,6 +22,17 @@ pub(super) struct Route {
     pub block: Option<u32>,
     pub pick: Option<audio_io::Pick>,
     pub rate: u32,
+    /// The channels of outputs beside the master.
+    pub reach: BTreeSet<u16>,
+}
+impl Route {
+    /// Whether an output that was opened for this will do for the other. More
+    /// channels than it needs do no harm.
+    fn serves(&self, other: &Self) -> bool {
+        let mut own = self.clone();
+        own.reach.clone_from(&other.reach);
+        own == *other && other.reach.is_subset(&self.reach)
+    }
 }
 /// What the input was opened for.
 #[derive(Clone, PartialEq)]
@@ -132,16 +143,28 @@ impl Sound {
                 None => own.next(),
             };
             let Some((n, t)) = own else { continue };
+            if n >= doc.tracks.len() {
+                // An output has no fader.
+                continue;
+            }
+            // An input does not follow automation, nor what that did to its controls.
+            let live = doc.live(n, t);
+            let t = &live;
             let mut level = t.clone();
-            // An input does not follow automation, nor what that did to the fader.
-            level.gain = doc.fader(n);
             level.mute |= solo.hides(n, t);
             let holds = used && self.holds(i);
             let mut both = t.routing.sends.iter().zip(&made.routing.sends);
             let sends = both.all(|(a, b)| a.bus == b.bus);
             if !mixer.fits(i, t) || !holds && !sends {
-                if level.mute {
-                    mixer.mute(i);
+                // Those ahead of the fader go on with a mute, if they are the same
+                // and still leave there.
+                let (new, old) = (&t.routing.sends, &made.routing.sends);
+                let mut both = new.iter().zip(old);
+                let ahead = both.all(|(a, b)| a.pre_fader == b.pre_fader);
+                match sends && ahead && new.len() == old.len() {
+                    true => mixer.hush(i, &level),
+                    false if level.mute => mixer.mute(i),
+                    false => {}
                 }
                 if holds {
                     self.lose(i);
@@ -197,6 +220,10 @@ pub(super) struct Ears {
     refused: Option<Tried>,
     /// Tracks already said to have an input the device lacks.
     told: BTreeSet<usize>,
+    /// The last session and what was said about outputs that its device lacks.
+    silent: Option<(std::path::PathBuf, String)>,
+    /// That, until the window shows it.
+    untold: String,
     /// Tracks whose recordings are silent for their inputs.
     only: BTreeSet<usize>,
     #[cfg(test)]
@@ -211,6 +238,8 @@ impl Ears {
     fn shut(&mut self) {
         self.close();
         (self.out, self.sound, self.unmade) = (None, None, None);
+        self.silent = None;
+        self.untold.clear();
         self.past.clear();
     }
     /// Whether the input and then the output has failed.
@@ -318,10 +347,10 @@ impl Ears {
     pub fn changes(&self) -> u64 {
         self.out.as_ref().unwrap().1.changes()
     }
-    /// Whether the output has taken these curves for the player.
-    pub fn turn(&mut self, play: &Playback, curves: brotools_engine::Curves) -> bool {
+    /// The number of these curves for the player, if the output has room for them.
+    pub fn turn(&mut self, play: &Playback, curves: brotools_engine::Curves) -> Option<u64> {
         let out = self.out.as_mut().map(|o| &mut o.1);
-        out.is_some_and(|o| o.turns() > 0 && o.turn(play, curves).is_ok())
+        out.filter(|o| o.turns() > 0)?.turn(play, curves).ok()
     }
     /// Whether `turn` would be taken this many times from now on.
     pub fn room_for(&self, turns: usize) -> bool {
@@ -341,7 +370,13 @@ impl Ears {
     }
     #[cfg(not(test))]
     fn output(&self, route: &Route) -> Result<Out> {
-        Out::open(route.device.as_deref(), route.rate, route.block, route.pick)
+        Out::open(
+            route.device.as_deref(),
+            route.rate,
+            route.block,
+            route.pick,
+            &route.reach,
+        )
     }
     #[cfg(not(test))]
     fn input(&self, want: &Want, list: &[Inputs], out: &mut Out) -> Result<Ear> {
@@ -413,6 +448,13 @@ fn missing(doc: &Session, tracks: &[usize], io: &audio_io::Setup) -> String {
 fn unmixed(e: &dyn std::error::Error) -> String {
     format!("Error · inputs are not heard as they are mixed: {e}")
 }
+/// The channels that it plays on.
+fn spot(o: &brotools_engine::HardwareOutput) -> audio_io::Pick {
+    audio_io::Pick {
+        first: o.first,
+        stereo: o.stereo,
+    }
+}
 impl Studio {
     fn route(&self, rate: u32) -> Route {
         Route {
@@ -420,6 +462,12 @@ impl Studio {
             block: self.io.block,
             pick: self.io.output_pick,
             rate,
+            reach: self
+                .doc
+                .iter()
+                .flat_map(|d| &d.outputs)
+                .map(|o| spot(o).last())
+                .collect(),
         }
     }
     fn want(&self, rate: u32) -> Want {
@@ -567,7 +615,7 @@ impl Studio {
     /// The output as now set up. One that is open already stays as it is.
     pub(super) fn open_out(&mut self, rate: u32) -> Result<&mut Out> {
         let route = self.route(rate);
-        let fits = |o: &(Route, Out)| o.0 == route && !o.1.failed();
+        let fits = |o: &(Route, Out)| o.0.serves(&route) && !o.1.failed();
         if !self.ears.out.as_ref().is_some_and(fits) {
             // A device may allow one output stream only.
             self.retiring = None;
@@ -577,7 +625,41 @@ impl Studio {
             self.inputs.thru.connect(out.wire.take());
             self.ears.out = Some((route, out));
         }
+        self.name_silent_outputs();
         Ok(&mut self.ears.out.as_mut().ok_or("no output")?.1)
+    }
+    /// Names the outputs of the session that the open device has no channels for,
+    /// once for as long as nothing changes about that.
+    fn name_silent_outputs(&mut self) {
+        let Some((_, out)) = &self.ears.out else {
+            return;
+        };
+        let lost =
+            |o: &&brotools_engine::HardwareOutput| usize::from(spot(o).last()) >= out.channels;
+        let lost = self.doc.iter().flat_map(|d| &d.outputs).filter(lost);
+        let device = self.io.called(false);
+        let lost = lost.map(|o| {
+            let (name, at) = (&o.name, spot(o));
+            format!("{name} is not heard: {device} has no output {at}")
+        });
+        let lost = lost.collect::<Vec<_>>().join(" · ");
+        let told = (self.path.clone(), lost);
+        if self.ears.silent.as_ref() != Some(&told) {
+            self.ears.untold.clone_from(&told.1);
+            self.ears.silent = Some(told);
+        }
+    }
+    /// Shows that beside an error of the same moment. Call right before the window
+    /// is drawn, so that nothing takes its place unseen.
+    pub(super) fn tell_silent_outputs(&mut self) {
+        let new = std::mem::take(&mut self.ears.untold);
+        if new.is_empty() {
+            return;
+        }
+        self.status = match self.status.starts_with("Error") {
+            true => format!("{} · {new}", self.status),
+            false => format!("Error · {new}"),
+        };
     }
     /// Whether the open input can go on for these tracks. It need not open anew
     /// for tracks that came or moved, only for channels it could reach.
@@ -878,7 +960,7 @@ impl Studio {
             let (name, chosen) = match (lost[1], &self.ears.out, &self.ears.ear) {
                 (true, Some((route, _)), _) => {
                     let name = self.io.label(route.device.as_deref(), false);
-                    (name, *route == now.route)
+                    (name, route.serves(&now.route))
                 }
                 (_, _, Some((want, _))) => {
                     let name = self.io.label(want.device.as_deref(), true);
@@ -894,7 +976,11 @@ impl Studio {
             return false;
         }
         let plays = self.playback.is_some();
-        let moved = self.ears.out.as_ref().is_some_and(|o| o.0 != now.route);
+        let moved = self
+            .ears
+            .out
+            .as_ref()
+            .is_some_and(|o| !o.0.serves(&now.route));
         if moved && !plays {
             if self.retiring.is_some() {
                 return false;

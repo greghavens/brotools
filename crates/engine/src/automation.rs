@@ -21,6 +21,90 @@ pub(super) fn valid(points: &[GainPoint], most: f32) -> bool {
         && points.windows(2).all(|w| w[0].frame < w[1].frame)
 }
 
+/// Mutes or opens a track or a send from this frame on.
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MutePoint {
+    pub frame: u64,
+    pub mute: bool,
+}
+pub(super) fn valid_mutes(points: &[MutePoint]) -> bool {
+    points.windows(2).all(|w| w[0].frame < w[1].frame)
+}
+/// What it is at this frame. The first point also covers everything ahead of it.
+pub(super) fn mute_at(points: &[MutePoint], frame: u64) -> bool {
+    let next = points.partition_point(|p| p.frame <= frame);
+    points.get(next.saturating_sub(1)).is_some_and(|p| p.mute)
+}
+/// Silent wherever any of these is.
+pub(super) fn any_mute(all: &[&[MutePoint]]) -> Arc<[MutePoint]> {
+    if let [one] = all {
+        return (*one).into();
+    }
+    let mut events = Vec::new();
+    for (n, points) in all.iter().enumerate() {
+        events.extend(points.iter().map(|p| (p.frame, n, p.mute)));
+    }
+    events.sort_unstable();
+    let mut now = all
+        .iter()
+        .map(|points| points.first().is_some_and(|p| p.mute))
+        .collect::<Vec<_>>();
+    let mut count = now.iter().filter(|m| **m).count();
+    let mut out = Vec::<MutePoint>::new();
+    if let Some(first) = events.first() {
+        out.push(MutePoint {
+            frame: first.0,
+            mute: count > 0,
+        });
+    }
+    for (n, &(frame, lane, mute)) in events.iter().enumerate() {
+        match (std::mem::replace(&mut now[lane], mute), mute) {
+            (false, true) => count += 1,
+            (true, false) => count -= 1,
+            _ => {}
+        }
+        // Several lanes can change at once.
+        let last = events.get(n + 1).is_none_or(|e| e.0 != frame);
+        if last && out.last().is_some_and(|p| p.mute != (count > 0)) {
+            let mute = count > 0;
+            match out.last_mut().filter(|p| p.frame == frame) {
+                Some(p) => p.mute = mute,
+                None => out.push(MutePoint { frame, mute }),
+            }
+        }
+    }
+    out.into()
+}
+/// The same as a level. It opens and closes over `glide` frames, which does not
+/// click, or in fewer where the next change is closer.
+pub(super) fn gate(points: &[MutePoint], glide: u64) -> Result<Points> {
+    if !valid_mutes(points) {
+        return Err("mute automation is out of order".into());
+    }
+    let point = |frame, mute| GainPoint {
+        frame,
+        gain: if mute { 0. } else { 1. },
+        step: false,
+    };
+    let mut changes = points.to_vec();
+    changes.dedup_by_key(|p| p.mute);
+    let mut out = vec![];
+    let Some(first) = changes.first() else {
+        return Ok(out.into());
+    };
+    out.push(point(0, first.mute));
+    for (n, p) in changes.iter().enumerate().skip(1) {
+        let room = changes.get(n + 1).map_or(u64::MAX, |o| o.frame - p.frame);
+        // It may set out where the last one arrived.
+        if out.last().is_none_or(|o| o.frame < p.frame) {
+            out.push(point(p.frame, !p.mute));
+        }
+        out.push(point(p.frame.saturating_add(glide.min(room)), p.mute));
+    }
+    Ok(out.into())
+}
+
 pub type Points = Arc<[GainPoint]>;
 /// Multiplies the lanes of one edit or one mix, equal ones once. The limit
 /// counts what lanes hold, so it is the same after a session was reopened.
@@ -462,6 +546,16 @@ impl Path {
         std::mem::swap(&mut self.old, new);
         (self.was, self.start) = (was, start);
     }
+    /// The same for a mute that opens and closes what its button lets through,
+    /// which is `live`.
+    pub fn gate(&mut self, live: f32, share: f32) -> f32 {
+        let now = self.now.sample().map_or(live, |s| s[0][0] * live);
+        let Some([[was, _], _]) = self.was else {
+            return now;
+        };
+        let old = self.old.sample().map_or(was, |s| s[0][0] * was);
+        old + (now - old) * share
+    }
     /// `live` is where the strip sits without points, and `share` how much of
     /// a change has come through.
     #[inline]
@@ -493,11 +587,11 @@ impl Path {
 }
 
 /// How a strip sounds right now. In this order: the fader pair with balance,
-/// the mute gate next to the plain fader, then the places of the left and the
-/// right input.
-pub(super) type Levels = [Frame; 4];
+/// what lets sends ahead of the fader through next to the plain fader, the places
+/// of the left and the right input, and the mute, which key inputs follow.
+pub(super) type Levels = [Frame; 5];
 /// The same on its way.
-pub(super) type Trims = [Trim; 4];
+pub(super) type Trims = [Trim; 5];
 /// The level of a send, and the places of the left and the right input.
 pub(super) type Drawn = [Frame; 3];
 
@@ -516,6 +610,8 @@ pub(super) struct Turn {
     pub paths: Vec<(usize, Lane)>,
     /// The levels and the pans of the sends at these places of these strips.
     pub sends: Vec<([usize; 2], [Lane; 2])>,
+    /// The mutes that key inputs hear of these strips.
+    pub gates: Vec<(usize, Lane)>,
 }
 /// By how many frames each strip of a player trails the timeline, and each strip
 /// of what plays into its key inputs.
@@ -551,6 +647,7 @@ impl Curves {
             curves,
             paths: vec![],
             sends: vec![],
+            gates: vec![],
         };
         Self {
             own: turn(all.clone()),
@@ -591,6 +688,34 @@ impl Curves {
             self.own.paths.push(delayed(&delays.own));
             if let Some(late) = &delays.keys {
                 self.keys.paths.push(delayed(late));
+            }
+        }
+        Ok(self)
+    }
+    /// Has key inputs hear these strips by other mutes too, which are those of
+    /// `Track::key_gate`. Without points only the button counts.
+    pub fn gates<'a>(
+        mut self,
+        delays: &Delays,
+        all: impl IntoIterator<Item = (usize, &'a [GainPoint])>,
+    ) -> Result<Self> {
+        let mut lanes = Lanes::default();
+        for (i, points) in all {
+            if self.own.gates.iter().any(|g| g.0 == i) {
+                return Err("a mute changes twice at once".into());
+            }
+            if !valid(points, 1.) {
+                return Err("this mute automation does not fit its track".into());
+            }
+            let made = lanes.gain(points)?;
+            let delayed = |late: &[usize]| {
+                let mut lane = Lane::new(made.knots.clone());
+                lane.delay(late.get(i).copied().unwrap_or(0));
+                (i, lane)
+            };
+            self.own.gates.push(delayed(&delays.own));
+            if let Some(late) = &delays.keys {
+                self.keys.gates.push(delayed(late));
             }
         }
         Ok(self)

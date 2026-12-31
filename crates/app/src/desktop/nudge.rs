@@ -248,6 +248,17 @@ impl Studio {
         if self.doc.is_none() {
             return;
         }
+        if what == What::Clips {
+            // What was selected in a lane is its points.
+            match self.nudge_points(later, by) {
+                Ok(false) => {}
+                Ok(true) => return,
+                Err(e) => {
+                    self.status = format!("Error · {e}");
+                    return;
+                }
+            }
+        }
         let command = match what {
             What::Clips => {
                 let clips = self.area().is_ok_and(|a| !a.clips.is_empty());
@@ -308,7 +319,8 @@ impl Studio {
         if to.start > to.end {
             return Err("the selection ends there".into());
         }
-        self.mark(tools::Span::over(tracks, &to))?;
+        let lane = self.span.as_ref().and_then(tools::Span::lane);
+        self.mark(tools::Span::over(tracks, &to).in_lane(lane))?;
         self.picked();
         Ok(())
     }

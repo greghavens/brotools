@@ -43,13 +43,102 @@ pub(super) fn validate(tracks: &[Track]) -> Result<()> {
     Ok(())
 }
 
-/// Muted lanes, whose inserts are not built until the lane is chosen. A key
-/// input may still listen to one.
+/// Lanes that are not chosen. Nothing of them is heard, while a chosen one that is
+/// muted still feeds its sends ahead of the fader. An open lane is always chosen.
+/// Without a note of the choice it is what is open, or else the main lane.
+pub(super) fn shut(tracks: &[Track]) -> Vec<bool> {
+    let groups = |of: fn(&Track) -> bool| {
+        let all = tracks.iter().filter(|t| of(t)).filter_map(|t| t.take);
+        all.map(|t| t.group).collect::<HashSet<_>>()
+    };
+    let (open, noted) = (groups(|t| !t.mute), groups(|t| t.props.chosen));
+    // Opened by other than a mute button or a choice, which note it.
+    let stale = groups(|t| !t.mute && !t.props.chosen);
+    let shut = |t: &Track| {
+        let lane = t.take.filter(|_| t.mute);
+        lane.is_some_and(|l| {
+            if noted.contains(&l.group) && !stale.contains(&l.group) {
+                !t.props.chosen
+            } else {
+                l.lane != 0 || open.contains(&l.group)
+            }
+        })
+    };
+    tracks.iter().map(shut).collect()
+}
+impl Session {
+    /// Which tracks are heard but for mutes: all except take lanes that are not
+    /// chosen.
+    pub fn chosen(&self) -> Vec<bool> {
+        shut(&self.tracks).into_iter().map(|s| !s).collect()
+    }
+    /// Have just these be chosen, whatever their buttons say. An open lane is
+    /// always chosen.
+    pub fn choose(&mut self, chosen: &[bool]) {
+        note(&mut self.tracks, chosen);
+    }
+    /// Note them, so that a mute that is only held or written does not choose.
+    pub fn note_chosen(&mut self) {
+        remember(&mut self.tracks);
+    }
+}
+/// Note which lanes are chosen, so that mutes written into them do not change it.
+pub(super) fn remember(tracks: &mut [Track]) {
+    let chosen = shut(tracks).into_iter().map(|s| !s).collect::<Vec<_>>();
+    note(tracks, &chosen);
+}
+/// A choice of just the main lane needs no note.
+fn note(tracks: &mut [Track], chosen: &[bool]) {
+    let all = tracks.iter().zip(chosen);
+    let other = all.filter_map(|(t, &on)| t.take.filter(|l| on != (l.lane == 0)));
+    let other = other.map(|l| l.group).collect::<HashSet<_>>();
+    for (t, &on) in tracks.iter_mut().zip(chosen) {
+        t.props.chosen = on && t.take.is_some_and(|l| other.contains(&l.group));
+    }
+}
+/// Set mutes as their buttons do, which also choose between lanes: a lane that is
+/// opened joins the open ones, or takes the place of a choice that is all muted. One
+/// that is muted next to an open one is no longer chosen. Only the takes of the
+/// tracks that were `pressed` are chosen from. Others that follow in a mix group
+/// keep their choice.
+pub(super) fn press(tracks: &mut [Track], mutes: &[(usize, bool)], pressed: &[usize]) {
+    let own = pressed.iter().filter_map(|&i| Some(tracks[i].take?.group));
+    let own = own.collect::<HashSet<_>>();
+    let mut chosen = shut(tracks).into_iter().map(|s| !s).collect::<Vec<_>>();
+    let open = |tracks: &[Track]| {
+        let all = tracks.iter().filter(|t| !t.mute).filter_map(|t| t.take);
+        all.map(|l| l.group).collect::<HashSet<_>>()
+    };
+    let before = open(tracks);
+    let turned = mutes.iter().filter(|&&(i, on)| tracks[i].mute != on);
+    let turned = turned.copied().collect::<Vec<_>>();
+    for &(i, on) in &turned {
+        tracks[i].mute = on;
+    }
+    let now = open(tracks);
+    let mut replaced = HashSet::new();
+    for &(i, on) in &turned {
+        let Some(lane) = tracks[i].take.filter(|l| own.contains(&l.group)) else {
+            continue;
+        };
+        if on {
+            chosen[i] = !now.contains(&lane.group);
+        } else if !chosen[i] && !before.contains(&lane.group) {
+            replaced.insert(lane.group);
+        }
+    }
+    for (t, chosen) in tracks.iter().zip(&mut chosen) {
+        let gone = t.mute && t.take.is_some_and(|l| replaced.contains(&l.group));
+        *chosen = !t.mute || *chosen && !gone;
+    }
+    note(tracks, &chosen);
+}
+/// Those lanes, if they have inserts, which are not built until the lane is
+/// chosen. A key input may still listen to one.
 pub(super) fn asleep(tracks: &[Track]) -> Vec<bool> {
     let keys = tracks.iter().flat_map(|t| &t.inserts);
     let keys = keys.filter_map(|i| i.key.as_ref()).collect::<HashSet<_>>();
-    let asleep =
-        |t: &Track| t.take.is_some() && t.mute && !t.inserts.is_empty() && !keys.contains(&t.name);
+    let asleep = |t: &Track| t.routing.shut && !t.inserts.is_empty() && !keys.contains(&t.name);
     tracks.iter().map(asleep).collect()
 }
 
@@ -119,7 +208,7 @@ impl Branches {
                 let name = name.ok_or("track name limit")?;
                 self.names.insert(name.clone());
                 let mut props = track.props.clone();
-                props.mark = Default::default();
+                (props.mark, props.chosen) = Default::default();
                 let mut copy = Track {
                     name,
                     props,
@@ -157,8 +246,10 @@ impl Session {
                 && take.group == chosen.group
             {
                 track.mute = take.lane != chosen.lane;
+                track.props.chosen = !track.mute;
             }
         }
+        remember(&mut self.tracks);
         Ok(())
     }
 

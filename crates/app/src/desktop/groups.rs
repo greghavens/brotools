@@ -23,8 +23,9 @@ pub(super) fn shown(doc: &Session, i: usize) -> Cow<'_, Track> {
 /// The strips as they play: under their VCA masters, folders and solos.
 pub(super) fn levels(doc: &Session, solo: &solo::Solo) -> Result<Vec<Track>> {
     let mut heard = doc.heard()?.into_owned().tracks;
-    for (i, track) in heard.iter_mut().enumerate() {
-        track.mute |= solo.hides(i, &doc.tracks[i]);
+    // Behind them come outputs, which no solo hides.
+    for (i, (track, own)) in heard.iter_mut().zip(&doc.tracks).enumerate() {
+        track.mute |= solo.hides(i, own);
     }
     Ok(heard)
 }
@@ -492,6 +493,7 @@ fn matrix(ui: &mut egui::Ui, own: &mut BTreeSet<Attribute>, led: bool) {
                 "Insert Bypass",
                 "Send Level",
                 "Send Pan",
+                "Send Mute",
             ] {
                 ui.label(name);
             }
@@ -502,6 +504,7 @@ fn matrix(ui: &mut egui::Ui, own: &mut BTreeSet<Attribute>, led: bool) {
                 ui.push_id(n, |ui| tick(ui, Bypass(n), ""));
                 ui.push_id(n, |ui| tick(ui, SendLevel(n), ""));
                 ui.push_id(n, |ui| tick(ui, SendPan(n), ""));
+                ui.push_id(n, |ui| tick(ui, SendMute(n), ""));
                 ui.end_row();
             }
         });
@@ -520,6 +523,7 @@ fn attribute(what: Attribute) -> String {
         Attribute::Bypass(n) => slot("Bypass, Insert", n),
         Attribute::SendLevel(n) => slot("Level, Send", n),
         Attribute::SendPan(n) => slot("Pan, Send", n),
+        Attribute::SendMute(n) => slot("Mute, Send", n),
     }
 }
 

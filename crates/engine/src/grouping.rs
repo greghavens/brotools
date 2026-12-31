@@ -1,7 +1,7 @@
 //! Edit and mix groups, and the VCA masters that control mix groups. Tracks
 //! carry the numbers of their groups, so copies and moves need no upkeep.
 use super::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What the tracks of a mix group share. Inserts and sends count from zero.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -18,6 +18,7 @@ pub enum Attribute {
     Bypass(u8),
     SendLevel(u8),
     SendPan(u8),
+    SendMute(u8),
 }
 impl Attribute {
     /// VCA masters look after these.
@@ -372,12 +373,29 @@ impl Session {
         }
         out
     }
+    /// The tracks whose automation is edited with that of this one: shown members
+    /// of its edit groups unless it goes `alone`, and the other side of a pair
+    /// unless it is a pan.
+    pub fn point_followers(&self, track: usize, what: Attribute, alone: bool) -> BTreeSet<usize> {
+        let mut out = BTreeSet::from([track]);
+        if track < self.tracks.len() && !self.grouping.suspended && !alone {
+            let on = self.groups_of(track).filter(|g| g.edit_on);
+            let others = on.flat_map(|g| self.group_peers(&g, track));
+            out.extend(others.filter(|&n| self.is_shown(n)));
+        }
+        if !matches!(what, Attribute::Pan | Attribute::SendPan(_)) {
+            out.extend(self.linked(out.iter().copied()));
+        }
+        out.remove(&track);
+        out
+    }
     /// The tracks whose control moves with that of this one, itself included.
     /// Of several mix groups the largest decides.
     pub fn followers(&self, track: usize, what: Attribute) -> BTreeSet<usize> {
-        if track >= self.tracks.len() {
-            return BTreeSet::new();
-        }
+        self.all_followers(&BTreeSet::from([track]), what)
+    }
+    /// The same for each of these tracks, all together. Looks a group up once.
+    fn all_followers(&self, tracks: &BTreeSet<usize>, what: Attribute) -> BTreeSet<usize> {
         let led = |id: u8| {
             let mut all = self.tracks.iter().filter_map(|t| t.props.vca);
             all.any(|v| v.group == Some(id))
@@ -387,21 +405,46 @@ impl Session {
             let free = self.grouping.led_follow || !what.is_led() || !led(g.id);
             g.mix_on && own.contains(&what) && free
         };
-        let groups = self.groups_of(track).filter(shares);
-        let groups = groups.map(|g| self.group_peers(&g, track));
-        let mut out = match groups.max_by_key(BTreeSet::len) {
-            Some(all) if !self.grouping.suspended => all,
-            _ => BTreeSet::new(),
-        };
+        // The members of a group, or none if it does not share this. All has
+        // others for each kind of track.
+        let mut known = BTreeMap::<(u8, u8), Option<BTreeSet<usize>>>::new();
+        let mut used = BTreeSet::new();
+        let tracks = tracks.iter().filter(|&&i| i < self.tracks.len());
+        let tracks = tracks.copied().collect::<BTreeSet<_>>();
+        for &i in tracks.iter().filter(|_| !self.grouping.suspended) {
+            let mut largest = None::<(usize, (u8, u8))>;
+            for id in self.tracks[i].props.groups.iter().copied().chain([0]) {
+                let kind = if id == 0 {
+                    self.tracks[i].kind() as u8
+                } else {
+                    0
+                };
+                let members = known.entry((id, kind)).or_insert_with(|| {
+                    let group = self.group(id).filter(shares)?;
+                    Some(self.group_peers(&group, i))
+                });
+                let Some(count) = members.as_ref().map(BTreeSet::len) else {
+                    continue;
+                };
+                // Of equal ones the last.
+                if largest.is_none_or(|l| l.0 <= count) {
+                    largest = Some((count, (id, kind)));
+                }
+            }
+            used.extend(largest.map(|l| l.1));
+        }
+        let mut out = BTreeSet::new();
+        for members in used.iter().filter_map(|key| known.remove(key).flatten()) {
+            out.extend(members);
+        }
         if what == Attribute::Record {
             out.retain(|&i| self.is_shown(i));
         }
-        out.insert(track);
+        out.extend(tracks);
         // The two sides of a pair have knobs of their own.
         if !matches!(what, Attribute::Pan | Attribute::SendPan(_)) {
-            for i in out.clone() {
-                out.extend(self.sides(i));
-            }
+            let pairs = self.linked(out.iter().copied());
+            out.extend(pairs);
         }
         out
     }
@@ -495,22 +538,51 @@ impl Session {
         }
         Ok(())
     }
-    /// Mute a track with its group. Of several takes the main one returns.
+    /// Mute a track with its group. Of several takes the chosen ones return.
     pub fn set_mute(&mut self, track: usize, on: bool) -> Result<()> {
         self.tracks.get(track).ok_or("unknown track")?;
         let own = self.sides(track);
-        for i in self.followers(track, Attribute::Mute) {
-            let take = self.tracks[i].take;
-            let other = take.is_some_and(|mine| {
-                let mut lanes = self.tracks.iter().filter(|t| !t.mute);
-                mine.lane != 0
-                    || lanes.any(|t| {
-                        t.take
-                            .is_some_and(|t| t.group == mine.group && t.lane != mine.lane)
-                    })
-            });
-            if on || own.contains(&i) || !other {
-                self.tracks[i].mute = on;
+        let shut = takes::shut(&self.tracks);
+        let all = self.followers(track, Attribute::Mute).into_iter();
+        let all = all.filter(|i| on || own.contains(i) || !shut[*i]);
+        let mutes = all.map(|i| (i, on)).collect::<Vec<_>>();
+        let own = own.into_iter().collect::<Vec<_>>();
+        takes::press(&mut self.tracks, &mutes, &own);
+        Ok(())
+    }
+    /// Mute every track, or open them with the take that each had.
+    pub fn set_mutes(&mut self, on: bool) {
+        takes::remember(&mut self.tracks);
+        let shut = takes::shut(&self.tracks);
+        for (track, shut) in self.tracks.iter_mut().zip(shut) {
+            track.mute = on || shut;
+        }
+    }
+    /// Mute these sends of these tracks, and what their groups have in the same
+    /// slots. Slots without a send stay empty.
+    pub fn mute_sends(
+        &mut self,
+        tracks: &BTreeSet<usize>,
+        slots: std::ops::Range<usize>,
+        on: bool,
+    ) -> Result<()> {
+        if tracks.iter().any(|&i| i >= self.tracks.len()) {
+            return Err("unknown track".into());
+        }
+        let count = |i: &usize| self.tracks[*i].routing.sends.len();
+        let most = tracks.iter().map(count).max().unwrap_or(0);
+        for slot in slots.start..slots.end.min(most) {
+            let own = tracks.iter().copied();
+            let own = own.filter(|&i| self.tracks[i].routing.sends.len() > slot);
+            let own = own.collect::<BTreeSet<_>>();
+            let reached = match u8::try_from(slot) {
+                Ok(n) => self.all_followers(&own, Attribute::SendMute(n)),
+                Err(_) => own,
+            };
+            for i in reached {
+                if let Some(send) = self.tracks[i].routing.sends.get_mut(slot) {
+                    send.mute = on;
+                }
             }
         }
         Ok(())
@@ -632,7 +704,7 @@ impl Session {
             let track = &mut doc.tracks[vca];
             track.gain = 1.;
             track.stand(1.);
-            track.mute = false;
+            (track.mute, track.mute_points) = (false, Default::default());
             doc.bake(&before, lost, &BTreeSet::from([vca]))?;
             doc.check_less(&before)
         })
@@ -683,6 +755,9 @@ impl Session {
                 .into());
             }
         }
+        // Mutes that come from there are written into the tracks below.
+        takes::remember(&mut self.tracks);
+        let shut = takes::shut(&self.tracks);
         let mut made = automation::Products::default();
         for (track, own) in self.tracks.iter_mut().zip(&own) {
             before.apply(track, own, &mut made)?;
@@ -696,12 +771,34 @@ impl Session {
             !own.is_subset(&passed.copied().collect())
         });
         let own = own.map(|(i, _)| i).collect::<Vec<_>>();
+        // Those that move are found while nothing is written yet.
+        let moved = |i| &before.switchers(i) - &self.switchers(i);
+        let mut moved = (0..lost.len()).map(moved).collect::<Vec<_>>();
+        skip.iter().for_each(|&i| moved[i].clear());
         for i in own {
-            self.tracks[i].mute = true;
+            self.tracks[i].silence()?;
         }
         // Masters and folders around each other pass everything in a ring.
         for (i, quiet) in quiet.iter().enumerate() {
-            self.tracks[i].mute |= !quiet.is_empty() && !self.is_muted(i);
+            if !quiet.is_empty() && !self.is_muted(i) {
+                self.tracks[i].silence()?;
+            }
+        }
+        let mut given = vec![BTreeSet::new(); moved.len()];
+        for (i, own) in moved.iter().enumerate() {
+            let passed = self.mutes(i).into_iter().flat_map(|n| &moved[n]);
+            if !own.is_subset(&passed.copied().collect()) {
+                given[i] = own.clone();
+            }
+        }
+        for (i, own) in moved.into_iter().enumerate() {
+            let passed = self.reaching(i).into_iter().flat_map(|n| &given[n]);
+            if !own.is_subset(&passed.copied().collect()) {
+                given[i] = own;
+            }
+        }
+        for (i, own) in given.iter().enumerate() {
+            self.tracks[i].take_mutes(before.joined_mutes(own), shut[i])?;
         }
         Ok(())
     }

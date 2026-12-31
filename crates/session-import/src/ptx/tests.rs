@@ -21,6 +21,7 @@ mod recordings;
 mod remove;
 mod save;
 mod seen;
+mod sides;
 mod stale;
 
 thread_local! {
@@ -561,6 +562,7 @@ fn automation_survives_saving(song: &Path, audio: &Path, raw: &[u8]) {
     let mut now = opened.session;
     now.bind_media(&project).unwrap();
     let (mut drawn, mut changed) = (0, 0);
+    let mut lowered = Vec::new();
     let homes = opened.homes.iter().map(|h| h.origin).collect::<Vec<_>>();
     let tracks = now.tracks.iter_mut();
     let tracks = tracks.filter(|t| t.origin.is_some_and(|o| homes.contains(&o)));
@@ -576,7 +578,10 @@ fn automation_survives_saving(song: &Path, audio: &Path, raw: &[u8]) {
                 point(at + 200_001, 0.7, false),
                 point(at + 300_000, 0., false),
             ];
-            t.gain = t.gain.min(1.);
+            if t.gain > 1. {
+                t.gain = 1.;
+                lowered.push(format!("{}: fader", t.name));
+            }
             drawn += 1;
         } else {
             let middle = points.len() / 2;
@@ -592,13 +597,9 @@ fn automation_survives_saving(song: &Path, audio: &Path, raw: &[u8]) {
     let (bytes, lost) = saved(raw, audio, &project, &now);
     let count = lost.len();
     println!("{drawn} lanes drawn, {changed} changed, {count} differences");
-    // The level behind a moving mute is not known, and the lane of a resting strip
-    // whose two volumes differ has no place for the difference. All else has to go in.
+    // The lane of a resting strip whose two volumes differ has no place for the
+    // difference. All else has to go in.
     let mixer = doc.mixer.as_ref().unwrap().as_ref().unwrap();
-    let hidden = |name: &str| {
-        let mut strips = mixer.strips.iter().filter(|s| s.name == name);
-        strips.any(|s| s.main.as_ref().is_some_and(|m| m.mutes.moves()))
-    };
     let apart = |s: &&super::mixer::Strip| {
         let main = s.main.as_ref();
         main.is_some_and(|m| !m.volumes.moves() && m.own != Some(m.volume))
@@ -607,9 +608,11 @@ fn automation_survives_saving(song: &Path, audio: &Path, raw: &[u8]) {
     let apart = apart.collect::<Vec<_>>();
     println!("{} resting strips have two different volumes", apart.len());
     for line in &lost {
-        let name = line.strip_suffix(": volume automation");
-        let known = |n: &str| hidden(n) || apart.contains(&n);
-        assert!(name.is_some_and(known), "{line}");
+        // A level that was lowered for the drawing stays out along with it.
+        let level = line.strip_suffix(": fader");
+        let level = level.filter(|_| lowered.contains(line));
+        let name = level.or(line.strip_suffix(": volume automation"));
+        assert!(name.is_some_and(|n| apart.contains(&n)), "{line}");
     }
     for name in apart {
         let told = lost.contains(&format!("{name}: volume automation"));

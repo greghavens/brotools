@@ -83,12 +83,38 @@
 <h2 id="fit-more-strips">Fit more strips on the screen</h2>
 <p>Choose <strong>View → Narrow Mix</strong> or press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>M</kbd> for slim strips. <strong>View → Mix Window Views</strong> shows or hides inserts, sends, I/O, and the meters and faders.</p>
 <h2 id="route-a-mix">Route a mix</h2>
-<p>Open a project and press <kbd>R</kbd> or choose <strong>Routing</strong>.</p>
+<p>Open a project and press <kbd>R</kbd>, or choose <strong>Setup → I/O</strong> and its <strong>Bus</strong> page.</p>
 <figure class="shot"><img src="img/routing-1800.webp" srcset="img/routing-900.webp 900w, img/routing-1800.webp 1800w" sizes="(max-width: 860px) 92vw, 720px" width="1942" height="1574" alt="The routing window with vocal sends to reverb and echo, and the drums feeding a drum bus." loading="lazy"></figure>
 <p>Name a bus and choose <strong>+ Auxiliary</strong>. Use each strip's Output to feed the bus or Master. Use <strong>+ Send</strong> for a parallel path.</p>
-<p>Set its linear gain above zero to hear it. Pre sends bypass the source fader, balance and automation. Mute silences the output and sends.</p>
+<p>Set its linear gain above zero to hear it. Pre sends bypass the source fader, balance and automation. Mute silences the output and the post sends. Pre sends go on when their track is muted or another one is soloed, so a headphone mix keeps playing.</p>
+<h3 id="send-window">The Send window</h3>
+<p>Click a send to open its window, with a fader, pan, mute and automation mode of its own. It stays open beside your mix while you work and play.</p>
+<ul>
+  <li>The next send you click opens in the same window. <kbd>Shift</kbd>-click a send for another window, or switch off the target at the top right to keep this one.</li>
+  <li>Choose another track, send or path from the fields at the top.</li>
+  <li><strong>Pre</strong> sends ahead of the track's fader and mute. <strong>FMP</strong> (Follow Main Pan) uses the pan of the track, and removes the pan automation of the send.</li>
+  <li>On a stereo send, the chain links both pan knobs. The button beside it makes them move as mirror images.</li>
+  <li>Double-click the fader for 0 dB. Hold <kbd>Ctrl</kbd> or <kbd>Cmd</kbd> while dragging for fine moves, and press <kbd>Esc</kbd> to give up a move.</li>
+  <li>Right-click a send to choose another path or remove it.</li>
+</ul>
+<h3 id="mute-sends">Mute sends</h3>
+<p>Click a send and press <strong>M</strong> in its window to mute it. It keeps its level, and its button turns blue.</p>
+<ul>
+  <li><strong>Track → Mute Sends</strong> mutes the sends of the selected tracks, and brings them back when all are muted. Press <kbd>Shift</kbd>+<kbd>Q</kbd> for all sends, <kbd>Shift</kbd>+<kbd>4</kbd> for A–E or <kbd>Shift</kbd>+<kbd>5</kbd> for F–J.</li>
+  <li>On a Mac, <kbd>Control</kbd>-click a send to mute it and all sends below it. Add <kbd>Option</kbd> for every track.</li>
+  <li>Tick <strong>Send Mute</strong> in the attributes of a group to mute the same send on all its tracks.</li>
+</ul>
 <p>Apply to stop playback and commit the graph as one undo step. Control the auxiliary level, pan and automation in its timeline lane.</p>
 <p>Source solo preserves the auxiliary path. Solo is monitor-only. Disconnect a bus before removing it.</p>
+<h2 id="headphone-mixes">Give musicians their own headphone mix</h2>
+<p>An interface with more than two outputs can play a separate mix on each pair, such as one for every musician's headphones.</p>
+<ol>
+  <li>Choose <strong>Setup → I/O</strong>. On the <strong>Output</strong> page, click <strong>New Path</strong> and type a name, such as the singer's.</li>
+  <li>Click the grid at the channel its left side goes to. Choose <strong>Mono</strong> for a path with one channel.</li>
+  <li>Click <strong>Apply</strong>. Then choose the path under <strong>output</strong> in a send of each track, and click the send again. Press <strong>Pre</strong> so that your own mix leaves the headphones alone, and raise its fader. A double-click sets it to 0 dB. A new send is silent until you do.</li>
+</ol>
+<p>A track can play into such an output directly too: click its Output and choose the path. <strong>Default</strong> makes a stereo path for every other pair of the interface. <strong>Delete Path</strong> removes the path you touched last. Sends to it go with it, and tracks that played into it go to Master.</p>
+<p>The channels of Master are chosen in <strong>Setup → Playback Engine</strong>.</p>
 <h2 id="freeze-commit-and-bounce">Freeze, commit and bounce tracks</h2>
 <p>Click the snowflake on a track to <strong>freeze</strong> it. Its clips, notes and plug-ins are rendered into a new file that plays in their place, so the plug-ins take no more processing power. The fader, pan, mute, sends and automation stay live. Click again to bring everything back as it was.</p>
 <ul>
@@ -119,7 +145,33 @@
   <li><strong>read</strong> plays what was written, and the faders, pans and sends move with it.</li>
   <li><strong>off</strong> keeps the automation but leaves the fader, the pan and the sends to you.</li>
 </ul>
+<p>The <strong>M</strong> buttons of tracks and sends are written too. In touch, a mute goes on until the next mute that was already there, or until you stop. In latch and write, it goes on until you stop. Each press is one undo step. Before the first sound, a press only sets the button. A mute that has automation follows it, so its button only works in a mode that writes, or with automation <strong>off</strong>.</p>
 <p>A mix group is written together, a VCA master takes its tracks along, and faders and pan knobs on a control surface write too. Each pass is one step to undo, and a loop plays back what you just wrote.</p>
+<h2 id="automation-lanes">See automation in lanes</h2>
+<p>Click the small triangle at the lower left of a track in the Edit window to open its automation lanes. They lie below the track, so clips and curves are in view together. Click it again to close them.</p>
+<ul>
+  <li>Click the name of a lane to choose what it shows: volume, mute, pan, or the level, mute and pan of a send. The two sides of a stereo pan have a lane each. Names in orange have automation.</li>
+  <li>The same menu opens <strong>All Automation Lanes</strong>, only the <strong>Lanes with Automation</strong>, or only those with automation within the selection, and hides them all.</li>
+  <li><strong>+</strong> adds a lane and <strong>&minus;</strong> removes it. <kbd>Ctrl</kbd>-click <strong>&minus;</strong> (<kbd>Command</kbd> on a Mac) to hide the lanes of this track, or <kbd>Alt</kbd>-click it to hide those of every track.</li>
+  <li>Right-click the triangle to show a single lane in place of the others.</li>
+  <li>Drag the lower edge of a lane&rsquo;s controls to make all lanes of the track higher or lower, or right-click there and choose a height.</li>
+</ul>
+<p>Moves appear in a lane as you write them. A gray curve belongs to a track that is inactive or has its automation <strong>off</strong>. Which lanes are open is not saved with the session.</p>
+<h2 id="edit-automation-in-lanes">Edit automation in lanes</h2>
+<ul>
+  <li>Click the line with the <strong>Grab</strong> tool or the <strong>Pencil</strong> to add a point, and drag a point to move it. It stays between the points beside it. <kbd>Alt</kbd>-click a point to remove it.</li>
+  <li>Hold <kbd>Ctrl</kbd>+<kbd>Shift</kbd> (<kbd>Command</kbd>+<kbd>Shift</kbd> on a Mac) while you drag to move a point only up or down, in fine steps.</li>
+  <li><kbd>Alt</kbd>+<kbd>Shift</kbd>-click the line to give a new point the value of the next one, or <kbd>Ctrl</kbd>+<kbd>Alt</kbd>-click it (<kbd>Command</kbd>+<kbd>Option</kbd> on a Mac) for the value of the one before.</li>
+  <li>Select a range and drag in it with the <strong>Trim</strong> tool to raise or lower all of its automation. Points at both ends keep the rest as it was. Hold <kbd>Alt</kbd> to leave them out. Without a selection it trims the clip under the mouse.</li>
+  <li>Select a range in a lane and press <kbd>+</kbd> or <kbd>-</kbd> on the number pad to move its points later or earlier by the <a href="editing.html#nudge">Nudge</a> value. Points at both ends of the selection go along, and a slope that the selection cuts keeps its shape inside it. When another point is in the way, nothing moves: we chose that a nudge never replaces a point you did not select. Nor does anything move past the end of the session. The clips stay where they are; to nudge those, make the selection on the track itself.</li>
+  <li>Cut, Copy, Paste, Clear, Duplicate and the other commands for clips are not available in lanes yet. While a range is selected in a lane, they change nothing and say so. Select on the track itself to use them on its clips.</li>
+  <li>Double-click in a lane with the <strong>Selector</strong>, or below the top quarter with the <strong>Smart Tool</strong>, to select from one point to the next. To select the clip there instead, turn off <strong>Double-Click Selects Automation Breakpoints</strong> in <strong>Setup &gt; Preferences</strong> on the <strong>Editing</strong> page. Bro Tools remembers it.</li>
+  <li>Mutes are shown but not edited here. Press <strong>M</strong> in touch, latch or write mode while playing to change them.</li>
+  <li>The <strong>Smart Tool</strong> trims in the top quarter of a lane, selects below that, and moves a point when you are near one. Hold <kbd>Ctrl</kbd> (<kbd>Command</kbd> on a Mac) and click the line to add a point.</li>
+</ul>
+<p>In Grid mode points move to the grid, unless you hold <kbd>Shift</kbd>. A new point never replaces one that is there already. <kbd>Esc</kbd> gives up what you are dragging.</p>
+<p>The other tracks of an edit group follow: a level by the same share, a pan by the same distance. For a send, the send in the same slot of the other tracks follows, wherever it leads. Tracks that are frozen or have no send in that slot stay as they are, and so do those without a point at the same place when you move or remove one. On a Mac, hold <kbd>Control</kbd> to edit one track alone.</p>
+<p>To raise a point while its fader is all the way down, raise the fader first. The curve is kept until then. You can edit while the session plays, but not during a recording, on a frozen track, or while a fader writes the same automation.</p>
 <h2 id="automation-and-loop-playback">Automation and loop playback</h2>
 <p>To draw a curve, choose <strong>Volume automation</strong> from the view selector of a track in the Edit window. Click the graph to add or select points, set the sample position and linear multiplier, and use <strong>Hold to next</strong> for a step. <strong>Apply curve</strong> records one undoable change.</p>
 <figure class="shot"><img src="img/automation-1800.webp" srcset="img/automation-900.webp 900w, img/automation-1800.webp 1800w" sizes="(max-width: 860px) 92vw, 720px" width="1942" height="692" alt="The automation window with a volume curve drawn over a lead vocal." loading="lazy"></figure>
@@ -128,9 +180,18 @@
 <p>The ruler highlights the range. A seek outside this range restarts at its beginning. The temporary loop defines selection exports, comp edits and explicit pass recording.</p>
 <p>Regular recording and full-mix exports ignore it.</p>
 <h2 id="deliver-mixes-and-stems">Deliver mixes and stems</h2>
+<p>Choose <strong>File → Bounce Mix…</strong> or press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>B</kbd> to write the mix to a file.</p>
+<ul>
+  <li><strong>Mix Source</strong> is what the file is made of: Master, an output such as a headphone mix, or a bus. Click <strong>+</strong> to bounce up to 16 of them at once, each to files of its own.</li>
+  <li>A bus is written as it arrives, ahead of the plug-ins and the fader of its auxiliary track.</li>
+  <li><strong>File Format</strong> is one stereo file, a file for each side, or both sides summed to mono. An output with one channel always gives one mono file.</li>
+  <li>With a time range selected, exactly that range is bounced. Otherwise it is the whole session, until its last echo has faded.</li>
+  <li>With <strong>Import After Bounce</strong> on, the finished files also appear in the Clip List. Drag one from there onto an audio track. <a href="#freeze-commit-and-bounce">Track Bounce</a> has the same option.</li>
+</ul>
+<p>The files go to <strong>Bounced Files</strong> beside your session unless you choose another place. A file that is already there is never replaced.</p>
 <p>Use <strong>Media → Print master stems</strong> to write a stereo float WAV per direct input to Master, including auxiliary returns. The new folder contains Audio, Stems.json with original sample bounds and source track indices, and Stems.brotools with the printed tracks aligned at frame zero.</p>
 <p>Upstream tracks are heard through their buses. Mute, automation, pan and gain are printed. Monitor solo is excluded. Keep the editable source session.</p>
-<p>Enable Loop to use <strong>Print stems in loop</strong> or <strong>Bounce WAV in loop</strong>. The main Bounce WAV button still prints the whole timeline. CLI ranges use zero-based sample frames and an exclusive end.</p>
+<p>Enable Loop to use <strong>Print stems in loop</strong> or <strong>Bounce WAV in loop</strong>. CLI ranges use zero-based sample frames and an exclusive end.</p>
 <pre tabindex="0"><code>brotools render Song.brotools excerpt.wav 48000 144000
 brotools print-stems Song.brotools Prints
 brotools print-stems Song.brotools Selection 48000 144000</code></pre>
@@ -147,6 +208,7 @@ brotools print-stems Song.brotools Selection 48000 144000</code></pre>
       <a href="#freeze-commit-and-bounce">Freeze, commit and bounce</a>
       <a href="#audiosuite">AudioSuite</a>
       <a href="#write-volume-moves">Write volume, pan and send moves</a>
+      <a href="#automation-lanes">See automation in lanes</a>
       <a href="#automation-and-loop-playback">Automation and loop playback</a>
       <a href="#deliver-mixes-and-stems">Deliver mixes and stems</a>
     </nav>

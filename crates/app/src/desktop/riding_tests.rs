@@ -400,7 +400,7 @@ fn a_dialog_ends_the_ride_and_finds_all_of_it() -> Result<()> {
         pull(&mut room, 0, 0.5);
         release(&mut room);
         room.step(10);
-        room.studio.open_routes();
+        room.studio.open_routes(routes::Page::Bus);
         let draft = doc(&room).clone();
         let to = room.studio.cursor;
         room.step(20);
@@ -902,17 +902,17 @@ fn a_track_that_starts_silent_keeps_the_sends_it_is_held_at() -> Result<()> {
             // that and the punch out.
             room.play_into_take();
             room.play()?;
-            assert!(room.studio.silent(1, &doc(&room).tracks[1]));
+            assert!(room.studio.replaced(1));
             room.studio.press_record()?;
         } else {
             solo(&mut room);
             room.play()?;
             room.step(6);
-            assert!(room.studio.silent(1, &doc(&room).tracks[1]));
+            assert!(room.studio.solo.hides(1, &doc(&room).tracks[1]));
             solo(&mut room);
         }
         assert_eq!(room.studio.tape.live.is_some(), punched);
-        assert!(!room.studio.silent(1, &doc(&room).tracks[1]));
+        assert!(!room.studio.replaced(1));
         // Nothing gets to the reverb, not even as the track is heard again.
         for _ in 0..4 {
             room.step(1);
@@ -1349,7 +1349,7 @@ fn a_turn_behind_a_dialog_ends_no_later_ride() -> Result<()> {
     room.studio.cursor = range.start;
     room.play()?;
     room.step(4);
-    room.studio.open_routes();
+    room.studio.open_routes(routes::Page::Bus);
     // Once round, and a little further.
     room.step(130);
     room.studio.routes = None;
@@ -2009,7 +2009,7 @@ fn a_dialog_before_anything_plays_keeps_the_early_move() -> Result<()> {
     nudge(&mut room, 0, 0.5);
     let found = doc(&room).clone();
     assert_eq!([0, 1].map(|i| found.tracks[i].gain), [0.5; 2]);
-    room.studio.open_routes();
+    room.studio.open_routes(routes::Page::Bus);
     room.step(10);
     // It has the session as it was when it came up.
     assert_eq!(doc(&room), &found);
@@ -2889,5 +2889,168 @@ fn a_fader_is_let_go_though_another_button_stays_down() -> Result<()> {
     press(&mut room, Primary, false);
     room.step(60);
     near(heard(&mut room, 0), 1.);
+    Ok(())
+}
+#[test]
+fn a_solo_leaves_early_sends_of_others_from_the_first_block_on() -> Result<()> {
+    let mut room = Room::new()?;
+    change(&mut room, |doc| {
+        doc.tracks.push(Track::auxiliary("Phones".into()));
+        doc.tracks[1].routing.sends = vec![brotools_engine::Send {
+            bus: "Phones".into(),
+            gain: 1.,
+            pre_fader: true,
+            ..Default::default()
+        }];
+    })?;
+    let solo = tracks::Ask::Solo(solo::Press::Toggle);
+    room.studio.answer(0, solo);
+    let safe = tracks::Ask::Solo(solo::Press::Safe);
+    room.studio.answer(3, safe);
+    room.play()?;
+    room.step(3);
+    let first = room.level(3);
+    assert!(first[0][0] > 0.01, "{first:?}");
+    // Its own fader is shut by the solo.
+    assert_eq!(room.level(1)[1], [0.; 2]);
+    // Setting the faders again changes nothing.
+    room.studio.mix();
+    room.step(3);
+    assert!(room.level(3)[0][0] > 0.01);
+    // With its input in place of the recording it is silent there too.
+    let levels = |room: &Room| room.studio.levels(doc(room));
+    assert_eq!(levels(&room)?[1].routing, doc(&room).tracks[1].routing);
+    room.press(1, arm::Press::Input);
+    assert!(room.studio.replaced(1));
+    assert_ne!(levels(&room)?[1].routing, doc(&room).tracks[1].routing);
+    Ok(())
+}
+#[test]
+fn a_lane_shows_moves_as_they_are_written() -> Result<()> {
+    let mut room = Room::new()?;
+    mode(&mut room, 0, AutomationMode::Latch);
+    room.play()?;
+    room.step(10);
+    let from = room.studio.cursor;
+    pull(&mut room, 0, 0.25);
+    room.step(20);
+    let trace = |room: &Room| {
+        let doc = room.studio.doc.as_ref().unwrap();
+        room.studio
+            .riding
+            .trace(doc, 0, What::Volume, &Sums::default())
+            .unwrap()
+    };
+    let part = trace(&room).at(from + 2_000);
+    assert!((part - mix::throw(0.25)).abs() < 0.01, "{part}");
+    let doc = room.studio.doc.as_ref().unwrap();
+    let words = room
+        .studio
+        .riding
+        .reads(doc, 0, What::Volume, room.studio.cursor);
+    assert_eq!(words.as_deref(), Some("-12.0 dB"));
+    Ok(())
+}
+#[test]
+fn outputs_beside_the_master_take_part_in_playback() -> Result<()> {
+    let mut room = Room::new()?;
+    change(&mut room, |doc| {
+        let output = |name: &str, first| brotools_engine::HardwareOutput {
+            name: name.into(),
+            first,
+            stereo: true,
+        };
+        doc.outputs = vec![output("Cans", 2), output("Desk", 4)];
+        doc.tracks[0].routing.output = Some("Desk".into());
+        doc.tracks[1].routing.sends = vec![brotools_engine::Send {
+            bus: "Cans".into(),
+            gain: 1.,
+            pre_fader: true,
+            ..Default::default()
+        }];
+    })?;
+    let count = doc(&room).tracks.len();
+    for press in [solo::Press::Toggle, solo::Press::Safe] {
+        room.studio.answer(1, tracks::Ask::Solo(press));
+        room.play()?;
+        room.step(3);
+        let levels = room.studio.levels(doc(&room))?;
+        assert_eq!(levels.len(), count + 2);
+        assert!(levels[count..].iter().all(|t| !t.mute && t.gain == 1.));
+        // Faders and mutes are followed without a stop.
+        let mut next = doc(&room).tracks[1].clone();
+        (next.gain, next.mute) = (0.5, !next.mute);
+        room.studio.answer(1, tracks::Ask::Mix(Box::new(next)));
+        room.step(3);
+        assert!(room.studio.playback.is_some(), "{}", room.studio.status);
+        room.studio.run(Action::Stop)?;
+        room.step(2);
+    }
+    Ok(())
+}
+#[test]
+fn the_ends_of_a_curve_are_found_without_a_look_at_all_of_it() -> Result<()> {
+    let mut seed = 7_u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 16) as f32 / 65_536.
+    };
+    let point = |frame| PanPoint {
+        frame,
+        left: next() * 2. - 1.,
+        right: Some(1.),
+        step: false,
+    };
+    let points = (0..9_000).map(point).collect::<Arc<[_]>>();
+    let pan = Pan {
+        left: 0.,
+        right: Some(1.),
+        center: -3.,
+    };
+    let line = |side| Line::Pan(side, (pan, points.clone()));
+    let left = line(PanSide::Left);
+    let sums = Sums::default();
+    let sum = sums.of(&left);
+    for (a, b) in [
+        (0, 9_000),
+        (0, 1),
+        (15, 17),
+        (16, 32),
+        (255, 4_097),
+        (1_000, 8_999),
+        (8_990, 9_000),
+    ] {
+        let all = points[a..b].iter().map(|p| p.left);
+        let ends = [all.clone().fold(2., f32::min), all.fold(-2., f32::max)];
+        let found = sum.over(&left, PanSide::Left, a..b);
+        assert!(found.iter().all(|n| (a..b).contains(n)));
+        assert_eq!(found.map(|n| points[n].left), ends, "{a}..{b}");
+    }
+    // Both sides have the same one, for as long as the points are the same.
+    let right = line(PanSide::Right);
+    assert!(Rc::ptr_eq(&sum, &sums.of(&right)));
+    assert!(left.moves(&sum, None) && !right.moves(&sum, None));
+    let other = Line::Volume((
+        1.,
+        vec![brotools_engine::GainPoint {
+            frame: 0,
+            gain: 1.,
+            step: false,
+        }]
+        .into(),
+    ));
+    assert!(!Rc::ptr_eq(&sum, &sums.of(&other)));
+    // It keeps no points that everything else has let go of.
+    drop((left, right, points));
+    sums.of(&Line::Volume((
+        1.,
+        vec![brotools_engine::GainPoint {
+            frame: 0,
+            gain: 1.,
+            step: false,
+        }]
+        .into(),
+    )));
+    assert_eq!(sums.0.borrow().len(), 2);
     Ok(())
 }

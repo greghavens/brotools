@@ -36,6 +36,8 @@ pub struct Commit {
 pub struct Committed {
     pub tracks: BTreeSet<usize>,
     pub files: Vec<NewFile>,
+    /// Those files for the Clip List.
+    pub clips: Vec<Clip>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -70,7 +72,8 @@ impl Track {
         track.props.mark = Mark::default();
         track.props.folder = None;
         if options.volume {
-            (track.gain, track.gain_points, track.mute) = (1., Default::default(), false);
+            (track.gain, track.gain_points) = (1., Default::default());
+            (track.mute, track.mute_points) = (false, Default::default());
             if let Some(still) = &mut track.props.automation.still {
                 still.gain = 1.;
             }
@@ -140,13 +143,14 @@ impl Session {
                 Ok(Committed {
                     tracks,
                     files: made.files,
+                    clips: vec![],
                 })
             }
             Err(e) => Err(render::discard(&made.files, e)),
         }
     }
     /// The part of a selection that lies inside the session.
-    fn audible(&self, range: Option<&Range<u64>>) -> Result<Option<Range<u64>>> {
+    pub(super) fn audible(&self, range: Option<&Range<u64>>) -> Result<Option<Range<u64>>> {
         let Some(range) = range else {
             return Ok(None);
         };
@@ -167,6 +171,7 @@ impl Session {
         let count = self.tracks.len();
         let mut names = self.names();
         let mut lanes = automation::Products::default();
+        let shut = takes::shut(&self.tracks);
         let mut anchors = Vec::new();
         for (job, clips) in jobs.iter().zip(clips) {
             let i = job.track;
@@ -178,10 +183,22 @@ impl Session {
             let name = tries.find(|n| !names.contains(n)).ok_or("no name left")?;
             names.insert(name.clone());
             let mut new = source.committed(name, options, job.inserts, clips);
+            if shut[i] {
+                // A lane that is not chosen is silent, and stays so without the
+                // others. A mute alone would let its sends sound.
+                new.props.inactive |= new.mute || source.is_switched();
+            } else if options.source == Source::Mute {
+                // The source goes on with these, all along the timeline.
+                new.keep_sends(|s| !s.pre_fader);
+            }
+            new.props.chosen = false;
             if !options.groups {
                 if !options.volume {
                     self.apply(&mut new, &self.masters(i), &mut lanes)?;
-                    new.mute |= self.is_led_mute(i);
+                    new.take_mutes(self.led_mutes(i), shut[i])?;
+                    if self.is_led_mute(i) {
+                        new.silence()?;
+                    }
                 }
                 new.props.groups.clear();
             }
@@ -199,7 +216,12 @@ impl Session {
                 doc.set_hidden(old, true)?;
             }
             Source::Inactive => doc.set_active(old, false)?,
-            Source::Mute => old.iter().for_each(|&i| doc.tracks[i].mute = true),
+            Source::Mute => {
+                takes::remember(&mut doc.tracks);
+                for &i in old {
+                    doc.tracks[i].set_aside(shut[i])?;
+                }
+            }
             Source::Delete => {
                 // Finds them again wherever they end up.
                 doc.mark_tracks();
@@ -237,11 +259,7 @@ impl Session {
         reserved: &Reserved,
         watch: &Watch,
     ) -> Result<Vec<NewFile>> {
-        let base = options.name.trim();
-        let odd = |c: char| c.is_control() || r#"\/:*?"<>|"#.contains(c);
-        if base.is_empty() || base.starts_with('.') || base.contains(odd) {
-            return Err("this name cannot be used for a file".into());
-        }
+        let base = render::base(&options.name)?;
         let range = self.audible(options.range.as_ref())?;
         let mut jobs = Vec::new();
         for (n, &i) in options.tracks.iter().enumerate() {
@@ -250,17 +268,11 @@ impl Session {
                 1 => base.to_owned(),
                 _ => format!("{base}_{}_{}", render::safe(&track.name), n + 1),
             };
-            let paths =
-                [".wav", ".L.wav", ".R.wav"].map(|end| options.folder.join(name.clone() + end));
-            if let Some(path) = paths.iter().find(|p| p.symlink_metadata().is_ok()) {
-                return Err(format!("{} already exists", path.display()).into());
-            }
-            let needed = |p: &&PathBuf| reserved.contains(&editor::whole(p));
-            if let Some(path) = paths.iter().find(needed) {
-                return Err(format!("{} is still needed by this session", path.display()).into());
-            }
+            let paths = render::claim(&options.folder, &name, reserved)?;
             let job = Job {
                 volume: options.volume,
+                // A mute button does not empty the file, but moves belong to the mix.
+                switched: options.volume,
                 masters: true,
                 pan: options.pan,
                 range: range.clone(),
@@ -293,25 +305,16 @@ impl Session {
                 Format::Mono => vec![(Mode::Sum, whole)],
                 Format::MultipleMono => both.to_vec(),
             };
-            for (mode, path) in wanted {
+            let sides = wanted.len();
+            for (n, (mode, path)) in wanted.into_iter().enumerate() {
+                let halved = sides == 2 && n == 0;
                 let (rate, depth) = (self.sample_rate, options.depth);
                 let file = piece.copy(&options.folder, rate, mode, depth, watch)?;
                 file.as_file().sync_all()?;
-                ready.push((file, path));
+                ready.push((file, path.clone(), halved));
             }
         }
         watch.reach(1.)?;
-        let mut files = Vec::new();
-        for (file, path) in ready {
-            let made = watch.go_on().and_then(|()| {
-                let made = NewFile::publish(file, path.clone());
-                Ok(made.map_err(|e| format!("{}: {}", path.display(), e.error))?)
-            });
-            match made {
-                Ok(made) => files.push(made),
-                Err(e) => return Err(render::discard(&files, e)),
-            }
-        }
-        Ok(files)
+        render::publish_all(ready, watch)
     }
 }

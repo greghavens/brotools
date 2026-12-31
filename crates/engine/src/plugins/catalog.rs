@@ -65,7 +65,7 @@ pub struct Spec {
     pub(super) make: fn(f64, &[f32]) -> Box<dyn Process>,
 }
 /// The usual answers, for entries to build on.
-const PLAIN: Spec = Spec {
+pub(super) const PLAIN: Spec = Spec {
     id: "",
     name: "",
     family: "utility",
