@@ -764,6 +764,7 @@ fn validate_region(t: &Track, c: &Clip, len: u64) -> Result<u64> {
         || !automation::valid(&c.props.line, MAX_CLIP_GAIN * 1.0001)
         || c.props.channel.is_some_and(|n| n > 1 || c.right.is_some())
         || c.offset.checked_add(c.frames).is_none_or(|n| n > len)
+        || !elastic::is_shift(c.cents())
     {
         return Err(format!("invalid clip in {}", t.name).into());
     }
