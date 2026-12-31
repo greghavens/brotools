@@ -4,7 +4,11 @@ use crate::{
     Result, Session,
     midi::{Event, MidiTrack, NoteEdit, Played, Score, first},
 };
-use std::{collections::BTreeMap, ops::Range, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+    sync::Arc,
+};
 
 /// The note to replace, if any, and what takes its place, if anything.
 pub type NoteChange = (Option<usize>, Option<NoteEdit>);
@@ -150,8 +154,8 @@ impl Session {
         let mut end = events[last].clone();
         let mut expected: BTreeMap<_, _> = notes.iter().map(|n| (n.on, n.off)).collect();
         // Every event has a number, so that notes can be told apart afterwards.
-        let mut touched = std::collections::BTreeSet::new();
-        let mut used = std::collections::BTreeSet::new();
+        let mut touched = BTreeSet::new();
+        let mut used = BTreeSet::new();
         let mut fresh = Vec::new();
         let mut written = Vec::new();
         for (n, &((old, new), ends, ref past)) in changes.iter().enumerate() {
@@ -316,6 +320,24 @@ impl Session {
         self.replace_events(track, own, |_| ())
     }
 
+    /// Remove these pressures, controllers, programs and bends together. They
+    /// are given by their places among the events of the track.
+    pub fn remove_events(&mut self, track: usize, which: &BTreeSet<usize>) -> Result<()> {
+        let midi = self.tracks.get(track).and_then(|t| t.midi.as_ref());
+        let events = &midi.ok_or("not a MIDI track")?.events;
+        let own = |at: &usize| {
+            let event = events.get(*at);
+            event.is_some_and(|e| (0xa0..0xf0).contains(&e.status))
+        };
+        if !which.iter().all(own) {
+            return Err("choose controller events to remove".into());
+        }
+        // They are gone through once and in order.
+        let next = std::cell::Cell::new(0);
+        let leaves = |_: &Event| which.contains(&next.replace(next.get() + 1));
+        self.replace_events(track, leaves, |_| ())
+    }
+
     /// Pressure, controllers, programs and bends in a range, for `add_events`.
     pub fn copy_events(&self, track: usize, range: Range<u64>) -> Vec<Event> {
         let midi = self.tracks.get(track).and_then(|t| t.midi.as_ref());
@@ -377,7 +399,7 @@ fn merge(events: &mut Vec<Event>, made: Vec<Event>) {
 
 /// Where notes of one pitch meet, release the first before the next begins.
 /// Only events that were edited move.
-fn retrigger(group: &mut [(usize, Event)], touched: &std::collections::BTreeSet<usize>) {
+fn retrigger(group: &mut [(usize, Event)], touched: &BTreeSet<usize>) {
     if group.len() < 2 {
         return;
     }
@@ -545,6 +567,33 @@ mod tests {
         let before = doc.clone();
         assert!(doc.change_point(0, first, Some((0, 128))).is_err());
         assert!(doc.change_point(0, 999, None).is_err());
+        assert_eq!(doc, before);
+    }
+    #[test]
+    fn events_are_removed_by_their_places() {
+        let mut doc = session();
+        let wheel = Controller::Number(1);
+        doc.set_controller(0, wheel, 0, 0..500, &[(100, 1), (100, 2), (300, 3)])
+            .unwrap();
+        doc.edit_notes(0, &[(None, Some(note(60, 100, 100)))])
+            .unwrap();
+        let points = |d: &Session| d.tracks[0].midi.as_ref().unwrap().points(wheel, 0);
+        let all = points(&doc);
+        doc.remove_events(0, &BTreeSet::from([all[0].0, all[2].0]))
+            .unwrap();
+        assert_eq!(
+            doc.tracks[0].midi.as_ref().unwrap().values(wheel, 0),
+            [(100, 2)]
+        );
+        assert_eq!(read(&doc), [(60, 100, 100)]);
+        // Notes, the end of the track and what is not there are refused.
+        let before = doc.clone();
+        let count = doc.tracks[0].midi.as_ref().unwrap().events.len();
+        for at in 0..count + 1 {
+            let own = points(&doc).iter().any(|p| p.0 == at);
+            assert!(own || doc.remove_events(0, &BTreeSet::from([at])).is_err());
+        }
+        assert!(doc.remove_events(9, &BTreeSet::new()).is_err());
         assert_eq!(doc, before);
     }
     #[test]
