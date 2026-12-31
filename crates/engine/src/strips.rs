@@ -152,7 +152,10 @@ impl Session {
             sample_rate: self.sample_rate,
             minimum_frames: None,
             locations: vec![],
-            grouping: Default::default(),
+            grouping: Box::new(super::Grouping {
+                listen: self.grouping.listen.clone(),
+                ..Default::default()
+            }),
             timecode: Default::default(),
             pan_depth: Default::default(),
             bit_depth: Default::default(),
