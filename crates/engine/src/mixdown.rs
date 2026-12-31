@@ -34,7 +34,7 @@ pub struct Mixdown {
     pub stems: bool,
 }
 struct Reel {
-    file: tempfile::NamedTempFile,
+    file: tempfile::TempPath,
     writer: hound::WavWriter<BufWriter<File>>,
 }
 
@@ -111,7 +111,8 @@ impl Session {
             if first + out.len() >= MOST_OUTPUTS + MOST_STEMS {
                 return Err(format!("choose sources with up to {MOST_STEMS} stems in all").into());
             }
-            let own = self.unused(&track.name);
+            // The name of a track need not be one for a strip.
+            let own = self.unused("Stem");
             let routing = &mut self.tracks[i].routing;
             if plays {
                 routing.output = Some(own.clone());
@@ -174,7 +175,7 @@ impl Session {
                 let mono = matches!(*source, MixSource::Output(i) if !self.outputs[i].stereo);
                 for (from, track) in doc.part_out(self, source, MOST_OUTPUTS + jobs.len())? {
                     let (path, track) = (render::safe(title), render::safe(&track));
-                    let name = format!("{base}_{path}_{track}_{}", jobs.len() + 1);
+                    let name = render::labeled(base, [&path, &track], jobs.len() + 1)?;
                     let paths = render::claim(&options.folder, &name, reserved)?;
                     jobs.push((Some(from), mono, paths));
                 }
@@ -190,7 +191,7 @@ impl Session {
             };
             let name = match count {
                 1 => base.to_owned(),
-                _ => format!("{base}_{}_{}", render::safe(title), n + 1),
+                _ => render::labeled(base, [&render::safe(title), ""], n + 1)?,
             };
             let [whole, left, right] = render::claim(&options.folder, &name, reserved)?;
             jobs.push((from, mono, [whole, left, right]));
@@ -214,9 +215,10 @@ impl Session {
         }
         // Nothing shows in the folder before all of it is there.
         let reel = |_| -> Result<Reel> {
-            let file = tempfile::NamedTempFile::new_in(&options.folder)?;
+            // All of them are open at once, each only here.
+            let (open, file) = tempfile::NamedTempFile::new_in(&options.folder)?.into_parts();
             let spec = float(2, self.sample_rate);
-            let writer = hound::WavWriter::new(BufWriter::new(file.reopen()?), spec)?;
+            let writer = hound::WavWriter::new(BufWriter::new(open), spec)?;
             Ok(Reel { file, writer })
         };
         let mut reels = jobs.iter().map(reel).collect::<Result<Vec<_>>>()?;
@@ -270,7 +272,7 @@ impl Session {
             watch.reach(0.5 + n as f32 / count as f32 / 2.)?;
             reel.writer.finalize()?;
             let piece = Piece {
-                file: reel.file,
+                file: tempfile::NamedTempFile::from_parts(File::open(&reel.file)?, reel.file),
                 start: range.start,
                 parts: vec![],
                 wide: true,
@@ -288,7 +290,7 @@ impl Session {
                 let (rate, depth) = (self.sample_rate, options.depth);
                 let file = piece.copy(&options.folder, rate, mode, depth, watch)?;
                 file.as_file().sync_all()?;
-                ready.push((file, path, halved));
+                ready.push((file.into_temp_path(), path, halved));
             }
         }
         watch.reach(1.)?;
