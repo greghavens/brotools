@@ -383,6 +383,20 @@ impl Studio {
             self.finish_audiosuite();
         }
     }
+    /// A render that has ended, and that nobody has looked at.
+    #[cfg(test)]
+    pub(super) fn pretend_render_ends(&mut self) {
+        let thread = thread::spawn(|| Err("nothing to render".into()));
+        while !thread.is_finished() {
+            thread::yield_now();
+        }
+        self.suites.work = Some(Work {
+            thread,
+            progress: Default::default(),
+            before: self.doc.clone().unwrap(),
+            path: self.path.clone(),
+        });
+    }
     fn finish_audiosuite(&mut self) {
         let Some(work) = self.suites.work.take() else {
             return;
