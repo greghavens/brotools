@@ -832,6 +832,16 @@ impl Riding {
             });
         }
     }
+    /// An edit may have chosen takes. In a pause the same pass goes on after it, and
+    /// leaves their mutes alone as if they had been chosen by a press.
+    pub fn note_choices(&mut self, old: &Session, new: &Session, places: &[Option<usize>]) {
+        let now = new.chosen();
+        for (i, (was, place)) in old.chosen().into_iter().zip(places).enumerate() {
+            if !was && place.and_then(|n| now.get(n).copied()).unwrap_or(false) {
+                self.picked.insert(i);
+            }
+        }
+    }
     /// An edit may have taken a send away or put another one in its slot. Nobody
     /// holds that one. `places` has the new place of each track.
     pub fn check_sends(&mut self, old: &Session, new: &Session, places: &[Option<usize>]) {
