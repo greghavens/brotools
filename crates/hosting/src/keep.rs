@@ -4,7 +4,7 @@ use super::{
     far::{Back, Far, ROOM},
     wire::{Answer, Ask, BLOCK, Block, Knob, STATE, Saved, TEXT, VERSION, greeted},
 };
-use brotools_engine::plugins::{Foreign, Host, Hosted, Insert, Outside};
+use brotools_engine::plugins::{Foreign, Host, Hosted, Insert, Outside, State as PluginState};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -25,6 +25,8 @@ const READY: Duration = Duration::from_secs(10);
 /// How long one may owe any block before it counts as hung.
 const HUNG: Duration = Duration::from_secs(2);
 /// How long the threads of one that has ended may still take.
+/// How long the next to play waits for the state of the last.
+const HAND: Duration = Duration::from_millis(400);
 const LEAVE: Duration = Duration::from_secs(2);
 /// One that fails more often than this within that time stays off.
 const TRIES: usize = 3;
@@ -86,6 +88,8 @@ pub struct Status {
     pub(crate) now: AtomicU64,
     /// Nobody plays it any more.
     pub(crate) gone: AtomicBool,
+    /// Its helper has said all that it will.
+    ended: AtomicBool,
     again: AtomicBool,
     /// The last time that the state of the plug-in was asked for.
     wanted: AtomicU64,
@@ -140,7 +144,7 @@ struct Kept {
 /// helper gets them all, so one that is started again goes on as it was. What was
 /// set counts more than what the state says of it.
 #[derive(Default)]
-struct Settings {
+pub(crate) struct Settings {
     kept: Mutex<Kept>,
     said: Condvar,
     /// Counts the requests for a state.
@@ -151,11 +155,19 @@ struct Settings {
     changes: AtomicU64,
 }
 impl Settings {
+    pub(crate) fn of(kept: &Foreign) -> Arc<Self> {
+        let own = Self::default();
+        own.kept().state = kept.state.as_ref().map(|s| s.0.clone());
+        kept.values
+            .iter()
+            .for_each(|(id, value)| own.set(*id, *value));
+        Arc::new(own)
+    }
     fn kept(&self) -> MutexGuard<'_, Kept> {
         self.kept.lock().unwrap_or_else(PoisonError::into_inner)
     }
     /// The state and its version.
-    fn state(&self) -> (Option<Arc<[u8]>>, u64) {
+    pub(crate) fn state(&self) -> (Option<Arc<[u8]>>, u64) {
         let kept = self.kept();
         (kept.state.clone(), kept.version)
     }
@@ -230,7 +242,7 @@ struct Sent {
 }
 /// What a helper has not answered yet, in order. The callback never sees it.
 #[derive(Default)]
-struct Owed(Mutex<VecDeque<Sent>>);
+pub(crate) struct Owed(Mutex<VecDeque<Sent>>);
 impl Owed {
     fn all(&self) -> MutexGuard<'_, VecDeque<Sent>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
@@ -260,17 +272,25 @@ impl Owed {
     }
 }
 type Reader = JoinHandle<Option<Producer<Back>>>;
+/// Who hears the answers of a helper.
+pub(crate) enum Ear {
+    /// The callback, by way of its ring.
+    Ring(Producer<Back>, Arc<Owed>, Arc<AtomicBool>),
+    /// Somebody who waits for each. It ends with the helper.
+    Straight(SyncSender<Answer>),
+}
 /// A helper that is ready.
-struct Ready {
+pub(crate) struct Ready {
     child: Child,
-    ask: Option<ChildStdin>,
-    latency: u32,
+    pub(crate) ask: Option<ChildStdin>,
+    pub(crate) latency: u32,
+    pub(crate) tail: u32,
     knobs: Vec<Knob>,
     /// The last change of the settings that it has, and the version of its state.
     change: u64,
     version: u64,
     /// Lets the reader go on to the audio.
-    play: SyncSender<(Producer<Back>, Arc<Owed>, Arc<AtomicBool>)>,
+    pub(crate) play: SyncSender<Ear>,
     reader: Option<Reader>,
 }
 impl Drop for Ready {
@@ -289,7 +309,7 @@ impl Drop for Ready {
     }
 }
 /// `first` asks for its state too, as nobody knows it yet.
-fn start(
+pub(crate) fn start(
     helper: &Helper,
     id: &str,
     rate: u32,
@@ -316,6 +336,7 @@ fn start(
         child,
         ask: None,
         latency: 0,
+        tail: 0,
         knobs: vec![],
         change,
         version,
@@ -331,8 +352,17 @@ fn start(
         if more {
             say.send(Answer::read(&mut answer)).ok()?;
         }
-        let (from, owed, changed) = begin.recv().ok()?;
-        Some(hear(&mut answer, from, &owed, &changed, &own))
+        match begin.recv().ok()? {
+            Ear::Ring(from, owed, changed) => Some(hear(&mut answer, from, &owed, &changed, &own)),
+            Ear::Straight(to) => {
+                while let Ok(next) = Answer::read(&mut answer) {
+                    if to.send(next).is_err() {
+                        break;
+                    }
+                }
+                None
+            }
+        }
     };
     let reader = thread::Builder::new().name("plug-in answers".into());
     started.reader = Some(reader.spawn(read)?);
@@ -359,12 +389,13 @@ fn start(
         Ok(Ok(Answer::Ready {
             version,
             latency,
+            tail,
             knobs,
         })) if version == VERSION => {
             let (ask, asked) = join(asker).ok_or("the helper does not listen")?;
             started.ask = Some(ask);
             asked?;
-            (started.latency, started.knobs) = (latency, knobs);
+            (started.latency, started.tail, started.knobs) = (latency, tail, knobs);
         }
         Ok(Ok(Answer::Ready { version, .. })) => {
             return Err(format!("the helper speaks version {version}, not {VERSION}").into());
@@ -517,7 +548,7 @@ fn serve(
     let Ends { to, from } = ends;
     if ready
         .play
-        .send((from, owed.clone(), changed.clone()))
+        .send(Ear::Ring(from, owed.clone(), changed.clone()))
         .is_err()
     {
         return (State::Off, None);
@@ -567,10 +598,38 @@ struct Keeper {
     latency: u32,
     settings: Arc<Settings>,
     status: Arc<Status>,
+    /// The place that began to play it before this one.
+    before: Option<Arc<Status>>,
+}
+impl Drop for Keeper {
+    fn drop(&mut self) {
+        self.status.ended.store(true, Relaxed);
+    }
 }
 impl Keeper {
+    /// This one goes on where that has got to, as far as it says so in time.
+    fn take_over(&mut self) {
+        let Some(before) = self.before.take() else {
+            return;
+        };
+        if self.settings.state().0.is_none() || before.state() != State::Running {
+            return;
+        }
+        if !before.gone.load(Relaxed) {
+            let number = self.settings.asks.fetch_add(1, Relaxed) + 1;
+            before.wanted.store(number, Relaxed);
+            // Without an answer the last one counts.
+            let _ = self.settings.wait(number, HAND);
+            return;
+        }
+        let since = Instant::now();
+        while !before.ended.load(Relaxed) && since.elapsed() < HAND {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
     /// Keeps a helper running for as long as somebody plays it.
-    fn run(self, mut ready: Option<Ready>, mut ends: Ends) {
+    fn run(mut self, mut ready: Option<Ready>, mut ends: Ends) {
+        self.take_over();
         let status = &self.status;
         let mut failed: Vec<Instant> = vec![];
         loop {
@@ -613,6 +672,13 @@ impl Keeper {
     }
 }
 
+/// Of a tail in frames.
+pub(crate) fn seconds(tail: u32, rate: u32) -> f64 {
+    match tail {
+        u32::MAX => f64::INFINITY,
+        n => f64::from(n) / f64::from(rate),
+    }
+}
 /// One that waits, so that playback can begin at once.
 struct Spare<T> {
     ready: Option<T>,
@@ -642,8 +708,10 @@ pub struct Hosting {
     id: String,
     rate: u32,
     latency: u32,
+    tail: f64,
     knobs: Vec<Knob>,
     settings: Arc<Settings>,
+    last: Mutex<Option<Arc<Status>>>,
     spare: Arc<Mutex<Spare<Ready>>>,
     all: Mutex<Vec<Arc<Status>>>,
 }
@@ -686,6 +754,7 @@ impl Hosting {
             id: id.into(),
             rate,
             latency: ready.latency,
+            tail: seconds(ready.tail, rate),
             knobs: std::mem::take(&mut ready.knobs),
             settings,
             spare: Arc::new(Mutex::new(Spare {
@@ -693,6 +762,7 @@ impl Hosting {
                 coming: false,
             })),
             all: Mutex::default(),
+            last: Mutex::default(),
         }))
     }
     /// The insert that plays it.
@@ -726,23 +796,52 @@ impl Hosting {
     /// most. If that fails, `keep_in` still has the one from before. Not for the
     /// thread of the audio.
     pub fn fetch(&self, wait: Duration) -> Result<()> {
-        // Where it does not play nothing can have changed since.
+        match self.ask()? {
+            Some(number) => self.settings.wait(number, wait),
+            None => Ok(()),
+        }
+    }
+    /// Only asks. None where it does not play, since nothing can have changed.
+    pub(crate) fn ask(&self) -> Result<Option<u64>> {
         let Some(status) = self.statuses().pop() else {
-            return Ok(());
+            return Ok(None);
         };
         if matches!(status.state(), State::Off | State::Changed) {
             return Err("the plug-in does not run".into());
         }
         let number = self.settings.asks.fetch_add(1, Relaxed) + 1;
         status.wanted.store(number, Relaxed);
+        Ok(Some(number))
+    }
+    pub(crate) fn wait(&self, number: u64, wait: Duration) -> Result<()> {
         self.settings.wait(number, wait)
+    }
+    /// What it has said last of its state.
+    pub fn state(&self) -> Option<PluginState> {
+        self.settings.state().0.map(PluginState)
+    }
+    /// Where a control stands, as far as anybody here has moved it.
+    pub fn value(&self, knob: &Knob) -> f64 {
+        let set = self.settings.all().get(&knob.id).map(|v| v.0);
+        set.unwrap_or(knob.now)
+    }
+    /// Sets the controls to these values. Those that were set but are not among
+    /// them go back to where they stood at first.
+    pub fn follow(&self, values: &BTreeMap<u32, f64>) {
+        for knob in self.knobs.iter().filter(|k| !k.kind.shows) {
+            let now = self.value(knob);
+            let want = values.get(&knob.id).map_or(knob.now, |v| knob.fits(*v));
+            if now != want {
+                self.settings.set(knob.id, want);
+            }
+        }
     }
     /// Notes in what a session keeps where the controls stand and what the plug-in
     /// has said last of its state.
     pub fn keep_in(&self, kept: &mut Foreign) {
         kept.values = self.values().into_iter().collect();
         if let (Some(state), _) = self.settings.state() {
-            kept.state = Some(brotools_engine::plugins::State(state));
+            kept.state = Some(PluginState(state));
         }
     }
     /// One for each place where it plays now, the oldest first.
@@ -774,6 +873,9 @@ impl Host for Hosting {
     fn latency(&self) -> usize {
         LEAD * BLOCK + self.latency as usize
     }
+    fn tail(&self) -> f64 {
+        self.tail
+    }
     fn start(&self, rate: u32) -> Box<dyn Outside> {
         let (to, asks) = RingBuffer::new(ROOM);
         let (answers, from) = RingBuffer::new(ROOM);
@@ -782,6 +884,10 @@ impl Host for Hosting {
         all.retain(|s| !s.gone.load(Relaxed));
         all.push(status.clone());
         drop(all);
+        let last = self.last.lock();
+        let before = last
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(status.clone());
         let far = Far::new(to, from, status.clone(), LEAD, self.latency());
         // One for another rate is of no use here.
         let (ready, refill) = if rate == self.rate {
@@ -800,6 +906,7 @@ impl Host for Hosting {
             latency: self.latency,
             settings: self.settings.clone(),
             status: status.clone(),
+            before,
         };
         let ends = Ends {
             to: asks,
