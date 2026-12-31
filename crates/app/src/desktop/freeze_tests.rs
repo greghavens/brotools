@@ -400,7 +400,7 @@ fn a_bounce_goes_to_the_clip_list_and_from_there_to_a_track() -> Result<()> {
     w.studio.action(Action::Undo(false));
     assert_eq!(doc(&w), &before);
     // Let go elsewhere, it goes nowhere.
-    w.studio.held_clips = vec![before.tracks[0].clips[0].clone()];
+    w.studio.held_clips = w.studio.grip(vec![before.tracks[0].clips[0].clone()])?;
     let away = pos2(2., 2.);
     w.frame(vec![Event::PointerMoved(away)]);
     w.frame(button(away, false));
@@ -452,7 +452,7 @@ fn a_clip_let_go_outside_the_edit_window_goes_nowhere() -> Result<()> {
     assert!(w.studio.held_clips.is_empty());
     assert_eq!(doc(&w), &before);
     // The mouse can also be gone when the button comes up.
-    w.studio.held_clips = vec![before.loose[0].clone()];
+    w.studio.held_clips = w.studio.grip(vec![before.loose[0].clone()])?;
     w.frame(vec![Event::PointerGone]);
     w.frame(vec![Event::PointerMoved(to)]);
     assert!(w.studio.held_clips.is_empty());
@@ -480,7 +480,10 @@ fn a_row_of_the_list_stands_for_the_whole_recording() -> Result<()> {
     w.frame(vec![Event::PointerMoved(row)]);
     w.frame(button(row, true));
     w.frame(vec![Event::PointerMoved(row - vec2(0., 40.))]);
-    assert_eq!(w.studio.held_clips, doc(&w).loose);
+    let [(held, false)] = &w.studio.held_clips.clips[..] else {
+        panic!("not one mono clip")
+    };
+    assert_eq!(*held, doc(&w).loose[0]);
     Ok(())
 }
 #[test]
@@ -489,7 +492,7 @@ fn the_keyboard_finds_a_clip_without_a_track() -> Result<()> {
     w.studio.board.focus = focus::Focus::Clips;
     w.frame(vec![Event::Text("zeb".into())]);
     let sought = w.studio.board.sought.clone().ok_or("not found")?;
-    assert_eq!(sought.0.1, doc(&w).loose[0].media);
+    assert_eq!(sought.0.media, doc(&w).loose[0].media);
     assert_eq!(w.studio.selection, None);
     // Shown once, the list can be scrolled again.
     w.frame(vec![]);
