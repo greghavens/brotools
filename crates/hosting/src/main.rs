@@ -1,4 +1,5 @@
-//! The helper process. Bro Tools starts it and speaks with it over its pipes.
+//! A helper process for tests, with plug-ins of its own. The real one is in the
+//! crate `plugin-native`.
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -7,7 +8,7 @@ fn main() -> ExitCode {
     match brotools_hosting::helper::run(std::io::stdin(), std::io::stdout(), gone) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("brotools-plugin-helper: {e}");
+            eprintln!("brotools-test-helper: {e}");
             ExitCode::FAILURE
         }
     }
