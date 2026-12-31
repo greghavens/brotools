@@ -602,6 +602,27 @@ impl Studio {
         (self.freezer.sources, self.freezer.offered) = (sources, offered);
         self.freezer.open = Some(Dialog::Mix);
     }
+    /// The whole mix as one file, for a script.
+    pub(super) fn bounce_to(&mut self, name: String, folder: PathBuf) -> Result<()> {
+        let options = Mixdown {
+            sources: vec![MixSource::Master],
+            name,
+            folder,
+            range: None,
+            stems: false,
+            ..self.freezer.mix.clone()
+        };
+        let options = Mixdown {
+            format: Default::default(),
+            ..options
+        };
+        self.render("Bounce Mix", move |doc, path, pool, reserved, watch| {
+            Ok(Committed {
+                files: doc.bounce_mix(path, pool, &options, reserved, watch)?,
+                ..Default::default()
+            })
+        })
+    }
     /// The entries of the Track menu.
     pub(super) fn render_menu(&mut self, ui: &mut egui::Ui) {
         let all = self.chosen_tracks();
