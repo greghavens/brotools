@@ -474,7 +474,11 @@ impl Session {
         // What is inactive still takes its time.
         let end = self.end()?;
         let heard = self.heard()?;
-        let player = heard.plan_heard(path, pool, audition, &files, end)?;
+        let mut player = heard.plan_heard(path, pool, audition, &files, end)?;
+        if let std::borrow::Cow::Owned(_) = self.hushed()? {
+            // Notes in muted clips are still there to be seen.
+            player.score = midi::Score::compile(self)?;
+        }
         // Inactive clips are still drawn, as far as their files can be found.
         for (i, track) in self.tracks.iter().enumerate() {
             if !self.is_active(i) {
@@ -707,9 +711,7 @@ impl Session {
             return Ok(Default::default());
         }
         let inserts = &self.tracks[track].inserts;
-        let heard = self.hush_clips(track, &score.notes[track]);
-        let heard = heard.as_ref().unwrap_or(&score.notes[track]);
-        let notes = plugins::perform(inserts, heard, scales, room)?;
+        let notes = plugins::perform(inserts, &score.notes[track], scales, room)?;
         let notes = plugins::sequenced(inserts, notes, score, room)?;
         if inserts.iter().any(plugins::Insert::plays) {
             return Ok((vec![], plugins::cues(self, track, &notes, score)?));
