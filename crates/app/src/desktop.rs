@@ -2929,9 +2929,20 @@ impl Studio {
         let dynamic = self.dynamic.on;
         let mut strip = None;
         let mut n = 0;
+        // Without a selection they stand at the cursor, unless that moves.
+        let row = lane(0);
+        let flags = self.rolls.flags(&rolled).map(x);
+        let flags = [(flags[0], -7.), (flags[1], 7.)].map(|(at, wide): (f32, f32)| {
+            let view = left - 0.5..=r.right() + 0.5;
+            // At the edge of the view a flag turns inwards.
+            let turned = view.contains(&at) && !view.contains(&(at + wide));
+            let tip = if turned { at - wide } else { at + wide };
+            let place = Rect::from_two_pos(pos2(at, row.top() + 1.), pos2(tip, row.top() + 9.));
+            (at, tip, place)
+        });
         // Names, colours and marks of one ruler.
         let mut ruler = |name: &str, back: C, ink: C, marks: &[(u64, String)]| {
-            let row = lane(n);
+            let (row, first) = (lane(n), n == 0);
             n += 1;
             p.rect_filled(row, 0., back);
             let label = Rect::from_min_max(row.min, pos2(left, row.bottom()));
@@ -2950,9 +2961,18 @@ impl Studio {
             );
             let p = p.with_clip_rect(Rect::from_min_max(pos2(left, row.top()), row.max));
             for (at, text) in marks {
-                p.vline(x(*at), row.y_range(), Stroke::new(1_f32, ink));
+                let at = x(*at);
+                p.vline(at, row.y_range(), Stroke::new(1_f32, ink));
+                // What began ahead of the view would only show its last digit.
+                if at < left - 0.5 {
+                    continue;
+                }
+                // A flag that stands on it moves the text aside.
+                let near = |f: &&Rect| f.left() < at + 9. && f.right() > at + 3.;
+                let flags = flags.iter().map(|f| &f.2).filter(|_| first && still);
+                let beside = flags.filter(near).map(|f| f.right() + 2.);
                 p.text(
-                    pos2(x(*at) + 3., row.center().y),
+                    pos2(beside.fold(at + 3., f32::max), row.center().y),
                     Align2::LEFT_CENTER,
                     text,
                     FontId::proportional(10.),
@@ -3068,17 +3088,7 @@ impl Studio {
                 }
             }
         }
-        // Without a selection they stand at the cursor, unless that moves.
         let row = lane(0);
-        let flags = self.rolls.flags(&rolled).map(x);
-        let flags = [(flags[0], -7.), (flags[1], 7.)].map(|(at, wide): (f32, f32)| {
-            let view = left - 0.5..=r.right() + 0.5;
-            // At the edge of the view a flag turns inwards.
-            let turned = view.contains(&at) && !view.contains(&(at + wide));
-            let tip = if turned { at - wide } else { at + wide };
-            let place = Rect::from_two_pos(pos2(at, row.top() + 1.), pos2(tip, row.top() + 9.));
-            (at, tip, place)
-        });
         for (n, &(pole, tip, flag)) in flags.iter().enumerate().filter(|_| still) {
             let ink = match self.rolls.on[n] {
                 true => arm::GREEN,
@@ -3579,10 +3589,11 @@ impl Studio {
                         .and_then(find)
                         .map(|h| (i, h.0));
                 }
-                let pairs = match self.waves.overlapped || self.clip_show.shadows {
-                    true => waves::overlaps(shown, &order, drawing.frames(lane)),
-                    false => Vec::new(),
-                };
+                let pairs = waves::overlaps(shown, &order, drawing.frames(lane));
+                let mut hidden = std::collections::HashMap::<_, Vec<_>>::new();
+                for &(above, below) in &pairs {
+                    hidden.entry(below).or_default().push(above);
+                }
                 let crossings = match self.waves.overlapped {
                     true => waves::crossings(shown, &pairs),
                     false => Default::default(),
@@ -3652,13 +3663,66 @@ impl Studio {
                         let place = rect.shrink2(vec2(4., 0.));
                         tracks::fitted(ui, place, 10., ink, "Offline");
                     }
-                    look.paint(ui, &cp, clip, rect, (ink, face), own.sides.len());
+                    look.paint(&cp, clip, rect, (ink, face), own.sides.len());
                     // Clips above this one cover the rest of the shadow.
                     if let Some(above) = shadows.get(&j) {
                         clip_view::shadows(&cp, above.iter().map(|&k| place(&shown[k])), rect);
                     }
                     let edge = if selected { C::WHITE } else { C::BLACK };
                     p.rect_stroke(rect, 1., Stroke::new(1_f32, edge), egui::StrokeKind::Inside);
+                }
+                // Draw both sides above overlapping waveforms, including
+                // source-anchored ramps inherited by a later split.
+                for clip in shown {
+                    if let Some(fades) = clip.fades {
+                        let end = clip.offset + clip.frames;
+                        let mut previous = None;
+                        for span in [
+                            fades.first..fades.first + fades.fade_in,
+                            fades.end - fades.fade_out..fades.end,
+                        ] {
+                            let first = span.start.max(clip.offset).max(previous.unwrap_or(0));
+                            let stop = span.end.min(end);
+                            if stop <= first {
+                                continue;
+                            }
+                            previous = Some(stop);
+                            let at = |src: u64| x(clip.start + (src - clip.offset));
+                            if at(stop) < lane.left() || at(first) > lane.right() {
+                                continue;
+                            }
+                            let left = at(first).max(lane.left());
+                            let right = at(stop - 1).min(lane.right());
+                            if right < left {
+                                continue;
+                            }
+                            let steps = ((right - left).ceil() as usize).clamp(1, 96);
+                            let point = |step: usize| {
+                                let px = left + (right - left) * (step as f32 / steps as f32);
+                                let pos = clip.offset
+                                    + frame(px).saturating_sub(clip.start).min(clip.frames - 1);
+                                let level = fades.level(pos.clamp(first, stop - 1));
+                                pos2(px, row.bottom() - 2. - level * (row.height() - 4.))
+                            };
+                            let mut from = point(0);
+                            for n in 1..=steps {
+                                let to = point(n);
+                                p.line_segment([from, to], Stroke::new(1_f32, C::WHITE));
+                                from = to;
+                            }
+                        }
+                    }
+                }
+                // Names and gain stand above the fades, but not above a clip that covers them.
+                for &j in &order {
+                    let whole = place(&shown[j]).intersect(lane);
+                    let above = hidden.get(&j).into_iter().flatten();
+                    let above = above.map(|&k| place(&shown[k]).x_range());
+                    for part in clip_view::uncovered(whole.x_range(), above) {
+                        let part = Rect::from_x_y_ranges(part, whole.y_range());
+                        let p = p.with_clip_rect(part.intersect(whole.shrink(1.)));
+                        look.labels(ui, &p, &shown[j], whole, self.peaks[i][j].len());
+                    }
                 }
                 clip_view::groups(&p, shown, self.clip_show.name, lane, x);
                 if self.auto_lanes.view(i).is_some() {
@@ -3731,48 +3795,6 @@ impl Studio {
                         }
                     }
                     _ => {}
-                }
-                // Draw both sides above overlapping waveforms, including
-                // source-anchored ramps inherited by a later split.
-                for clip in shown {
-                    if let Some(fades) = clip.fades {
-                        let end = clip.offset + clip.frames;
-                        let mut previous = None;
-                        for span in [
-                            fades.first..fades.first + fades.fade_in,
-                            fades.end - fades.fade_out..fades.end,
-                        ] {
-                            let first = span.start.max(clip.offset).max(previous.unwrap_or(0));
-                            let stop = span.end.min(end);
-                            if stop <= first {
-                                continue;
-                            }
-                            previous = Some(stop);
-                            let at = |src: u64| x(clip.start + (src - clip.offset));
-                            if at(stop) < lane.left() || at(first) > lane.right() {
-                                continue;
-                            }
-                            let left = at(first).max(lane.left());
-                            let right = at(stop - 1).min(lane.right());
-                            if right < left {
-                                continue;
-                            }
-                            let steps = ((right - left).ceil() as usize).clamp(1, 96);
-                            let point = |step: usize| {
-                                let px = left + (right - left) * (step as f32 / steps as f32);
-                                let pos = clip.offset
-                                    + frame(px).saturating_sub(clip.start).min(clip.frames - 1);
-                                let level = fades.level(pos.clamp(first, stop - 1));
-                                pos2(px, row.bottom() - 2. - level * (row.height() - 4.))
-                            };
-                            let mut from = point(0);
-                            for n in 1..=steps {
-                                let to = point(n);
-                                p.line_segment([from, to], Stroke::new(1_f32, C::WHITE));
-                                from = to;
-                            }
-                        }
-                    }
                 }
                 if let Some(live) = &self.tape.live {
                     live.draw(&p, i, lane, x);
