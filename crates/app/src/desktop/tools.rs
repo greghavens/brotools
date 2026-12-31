@@ -269,6 +269,7 @@ impl Span {
         Some(Self {
             anchor: fit(self.anchor),
             head: fit(self.head),
+            lane: self.lane,
         })
     }
     /// The same selection once tracks have other places, or none. Which end moves
@@ -282,6 +283,7 @@ impl Span {
         Some(Self {
             anchor: (place(own.anchor.0)?, own.anchor.1),
             head: (place(own.head.0)?, own.head.1),
+            lane: own.lane,
         })
     }
 }
