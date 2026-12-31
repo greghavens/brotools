@@ -611,3 +611,63 @@ fn two_mono_clips_of_the_file_are_no_stereo_clip() {
         assert_eq!(!missing.is_empty(), told, "{left} {right} {missing:?}");
     }
 }
+
+#[test]
+fn two_takes_of_one_name_are_told_even_if_a_side_of_each_would_fit() {
+    use brotools_engine::Side;
+    let files = [
+        "A.L.wav",
+        "A.R.wav",
+        "B.L.wav",
+        "B.R.wav",
+        "Left.wav",
+        "Right.wav",
+    ];
+    let mut parts = sample();
+    let mut all = vec![("Mono.wav", 1, 96_000), ("Wide.wav", 2, 48_000)];
+    all.extend(files.iter().map(|n| (*n, 1, 9_000)));
+    parts[0] = media(&all);
+    let mut clips = vec![
+        clip("a", 1000, 24_000, 0, 0),
+        clip("b", 40_000, 10_000, 0, 0),
+        clip("w.L", 0, 48_000, 1, 0),
+        clip("w.R", 0, 48_000, 1, 1),
+    ];
+    // Both takes and the last pair are called the same, but only the last is long.
+    for (n, name) in ["Room.L", "Room.R", "Room.L", "Room.R"].iter().enumerate() {
+        clips.push(clip(name, 0, 8_000, n as u32 + 2, 0));
+    }
+    clips.push(clip("Room.L", 0, 9_000, 6, 0));
+    clips.push(clip("Room.R", 0, 9_000, 7, 0));
+    parts[1] = list(0x262a, &clips);
+    let lane = |clip| playlist(0x1052, 0x1050, "Mono", &[At(clip, 24_000, PLAIN)]);
+    parts[3] = list(0x1054, &(4..10).map(lane).collect::<Vec<_>>());
+    let rows = (0..6).map(|n| track(&format!("T{n}"), &[n]));
+    parts[4] = list(0x1015, &rows.collect::<Vec<_>>());
+    let song = Song::new_with(&document(&parts, 0xc5), |audio| {
+        for name in files {
+            wav(&audio.join(name), 1, 9_000);
+        }
+    });
+    let (first, original) = song.open();
+    let find = |file: &str| {
+        let mut clips = first.tracks.iter().flat_map(|t| &t.clips);
+        clips.find(|c| c.media.ends_with(file)).unwrap().off_track()
+    };
+    for (left, right, told) in [
+        // Nothing in the file says which two of the four belong together.
+        ("A.L.wav", "B.R.wav", true),
+        ("A.L.wav", "A.R.wav", true),
+        ("Left.wav", "Right.wav", false),
+    ] {
+        let (mut clip, other) = (find(left), find(right));
+        clip.right = Some(Side {
+            media: other.media,
+            sha256: other.sha256,
+        });
+        let mut now = first.clone();
+        now.loose = vec![clip];
+        let missing = original.rewrite(&now).unwrap().missing;
+        assert_eq!(!missing.is_empty(), told, "{left} {right} {missing:?}");
+    }
+}
