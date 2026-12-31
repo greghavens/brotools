@@ -30,8 +30,8 @@ impl Studio {
     fn export_to(&mut self, to: PathBuf) -> Result<()> {
         self.commit_pending_mix();
         let doc = self.doc.clone().ok_or("open a session")?;
-        let project = self.path.clone();
-        let job = move || export_pro_tools(&doc, &project, &to).map_err(|e| e.to_string());
+        let (project, pool) = (self.path.clone(), self.pool.clone());
+        let job = move || export_pro_tools(&doc, (&project, &pool), &to).map_err(|e| e.to_string());
         let worker = thread::Builder::new().name("pro-tools-export".into());
         self.exporting = Some(Exporting::Writing(worker.spawn(job)?));
         Ok(())
