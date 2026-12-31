@@ -779,6 +779,8 @@ pub(super) struct Riding {
     /// Tracks in write mode that had a control written until it was barred. They
     /// go on in touch mode once the pass is over.
     passed: BTreeSet<usize>,
+    /// The strips that are let go right now, and the mark that tells of it.
+    release: Option<(BTreeSet<usize>, u64)>,
     /// These are taken out of write mode, so nothing begins there.
     leaving: BTreeSet<usize>,
     /// What was written while an edit was prepared, and whether that goes on.
@@ -955,6 +957,9 @@ impl Riding {
     /// tracks that they lead.
     fn marked(&self, doc: &Session) -> BTreeMap<usize, u64> {
         let mut marks = BTreeMap::new();
+        if let Some((strips, mark)) = &self.release {
+            marks.extend(strips.iter().map(|&i| (i, *mark)));
+        }
         for hold in self.holds.iter().filter(|h| h.open) {
             let Some(&(last, _)) = hold.waits.last() else {
                 continue;
@@ -1562,7 +1567,9 @@ impl Studio {
         let mut taken = vec![Heard::new(); tracks];
         let mut add = |heard: Vec<Heard>| {
             // One that is told of by now may be further on than this look.
-            let by_now = |t: &[u64; 3]| (t[2], t[1]) <= (now.turns, now.at);
+            // What is let go tells of no move.
+            let release = self.riding.release.as_ref().map_or(u64::MAX, |r| r.1);
+            let by_now = |t: &[u64; 3]| (t[2], t[1]) <= (now.turns, now.at) && t[0] < release;
             for (all, new) in taken.iter_mut().zip(heard) {
                 all.extend(new.into_iter().filter(by_now));
             }
@@ -2028,23 +2035,36 @@ impl Studio {
         }
         held
     }
-    /// Ends what may not be written any more, as if it were let go here.
-    pub(super) fn hold_back(&mut self) {
+    /// Ends what is `barred` from now on, as if it were let go here. The stream is
+    /// told first and looked at then, so that no move it has played is missed.
+    pub(super) fn hold_back(&mut self, barred: impl Fn(&Riding, &Session, usize, What) -> bool) {
+        self.advance();
         let Some(doc) = &self.doc else { return };
-        let mut over = false;
+        let over = |r: &Riding, h: &Hold| h.open && barred(r, doc, h.track, h.what);
+        let holds = std::mem::take(&mut self.riding.holds).into_iter();
+        let (out, stay) = holds.partition::<Vec<_>, _>(|h| over(&self.riding, h));
+        self.riding.holds = stay;
+        if out.is_empty() {
+            return;
+        }
+        let strips = out.iter().flat_map(|h| h.led(doc)).collect();
+        self.riding.marks += 1;
+        self.riding.release = Some((strips, self.riding.marks));
+        self.mix();
+        self.riding.holds.extend(out);
+        self.advance();
+        self.riding.release = None;
+        let Some(doc) = &self.doc else { return };
         for n in 0..self.riding.holds.len() {
             let hold = &self.riding.holds[n];
-            if hold.open && self.riding.bar(doc, hold.track, hold.what).is_some() {
+            if hold.open && barred(&self.riding, doc, hold.track, hold.what) {
                 self.riding.note_passed(doc, n);
                 self.riding.holds[n].open = false;
-                over = true;
             }
         }
-        if over {
-            self.drop_fresh(|h| !h.open);
-            self.write_rides();
-            self.mix();
-        }
+        self.drop_fresh(|h| !h.open);
+        self.write_rides();
+        self.mix();
     }
     /// Ends what is being written, as an undo comes next. What is played after
     /// that belongs to another state, so no track goes on by itself.
