@@ -9,7 +9,9 @@ pub(super) const NAME: &str = "Elastic Audio";
 const NEAR: f32 = 5.;
 
 /// Where a sound begins, by the sessions' tracks, and the state that it is for.
-type Events = (Option<u64>, BTreeMap<usize, Vec<u64>>);
+type Events = (Option<Sight>, BTreeMap<usize, Vec<u64>>);
+/// The edits of the session, and the tracks that show them.
+type Sight = (u64, BTreeSet<usize>);
 /// A line that is being dragged: its clip, from where, and to where.
 type Drag = ((usize, usize), u64, u64);
 /// What it comes to, for a clip.
@@ -102,7 +104,7 @@ impl Warps {
         }
         let alt = zooming::clicked_with(&touch.ctx).alt;
         let edit = match mark {
-            Some(mark) if touch.clicked() && alt => Some(WarpEdit::Remove(mark)),
+            Some(mark) if touch.clicked() && alt && inside(&mark) => Some(WarpEdit::Remove(mark)),
             None if touch.double_clicked() => {
                 let to = event.unwrap_or((hand.frame)(at.x));
                 inside(&to).then_some(WarpEdit::Add(to))
@@ -188,23 +190,26 @@ impl Studio {
     /// Looks for where sounds begin on the tracks that show it.
     pub(super) fn follow_warps(&mut self, ctx: &egui::Context) {
         let Some(doc) = &self.doc else { return };
-        if self.warps.events.0 == Some(self.edits) {
+        let rows = (0..doc.tracks.len()).filter(|&t| self.warps.shows(doc, t));
+        let sight = (self.edits, rows.collect::<BTreeSet<_>>());
+        if self.warps.events.0.as_ref() == Some(&sight) {
             return;
         }
-        let rows = (0..doc.tracks.len()).filter(|&t| self.warps.shows(doc, t));
-        let rows = rows.collect::<BTreeSet<_>>();
+        // Those of another state would stand in wrong places.
+        self.warps.events = Default::default();
+        let rows = &sight.1;
         let drawn = |t: &usize| self.peaks.get(*t).map(Vec::len);
         let ready = |t: &usize| drawn(t).is_some_and(|n| n >= doc.tracks[*t].clips.len());
         if rows.is_empty() || !rows.iter().all(ready) {
             return;
         }
-        match self.hits(&rows) {
+        match self.hits(rows) {
             Ok(hits) => {
                 let own = |(t, own): (&usize, &Vec<Vec<tabbing::Known>>)| {
                     let all = doc.tracks[*t].transients(own);
                     (*t, all.into_iter().map(|e| e.at).collect())
                 };
-                self.warps.events = (Some(self.edits), hits.iter().map(own).collect());
+                self.warps.events = (Some(sight), hits.iter().map(own).collect());
             }
             Err(missing) => {
                 if let Err(e) = self.look_through(missing) {
