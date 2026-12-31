@@ -210,7 +210,7 @@ impl Studio {
             (to, false)
         };
         let (from, pool) = (self.path.clone(), self.pool.clone());
-        let capture = self.hosts.capture();
+        let capture = self.hosts.capture(&doc);
         let job = move || {
             capture.note(&mut doc, "Template");
             let made = save(&doc, &from, &to, Some(&pool));
