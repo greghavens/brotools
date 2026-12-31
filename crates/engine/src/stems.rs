@@ -103,19 +103,13 @@ impl Session {
                 .map(|&i| (graph.late[i] as u64, graph.offsets[i]))
                 .collect::<Vec<_>>()
         };
-        // One that is put earlier or later leaves that much sooner or later.
-        let shift =
-            |at: u64, (late, offset): (u64, i64)| (at + late).saturating_add_signed(-offset);
-        let last = late
-            .iter()
-            .map(|&l| shift(range.end, l))
-            .max()
-            .unwrap_or(range.end);
-        for (writer, &(_, offset)) in writers.iter_mut().zip(&late) {
-            // Nothing has come through yet.
-            let still = u64::try_from(offset)
-                .unwrap_or(0)
-                .saturating_sub(range.start);
+        // One that is put earlier or later leaves that much sooner or later. What is
+        // ahead of the first frame is silent.
+        let leaves = |at: u64, (late, offset): (u64, i64)| (at + late) as i64 - offset;
+        let ends = late.iter().map(|&l| leaves(range.end, l)).max();
+        let last = u64::try_from(ends.unwrap_or(0)).unwrap_or(0);
+        for (writer, &late) in writers.iter_mut().zip(&late) {
+            let still = u64::try_from(-leaves(range.start, late)).unwrap_or(0);
             for _ in 0..2 * still.min(range.end - range.start) {
                 writer.write_sample(0f32)?;
             }
@@ -136,19 +130,25 @@ impl Session {
             let graph = player.graph.as_ref().ok_or("missing stem graph")?;
             let feeds = writers.iter_mut().zip(&inputs).zip(&late);
             for (slot, ((writer, &index), &late)) in feeds.enumerate() {
-                let from = shift(range.start, late).max(late.0).max(first);
-                let to = shift(range.end, late).min(first + count as u64);
+                let from = leaves(range.start, late).max(first as i64) as u64;
+                let to = leaves(range.end, late).clamp(0, (first + count as u64) as i64) as u64;
                 let late = late.0;
                 if from >= to {
                     continue;
                 }
                 let [gain, _, left, right, ..] = player.mixer.read(index);
                 let placed = doc.tracks[index].pan.is_some();
-                let mut curve = automation::Curve::new(&player.curves[index], from - late);
+                let mut curve =
+                    automation::Curve::new(&player.curves[index], from.saturating_sub(late));
                 let path = &mut paths[slot];
-                path.seek(from - late);
+                path.seek(from.saturating_sub(late));
                 let span = (from - first) as usize..(to - first) as usize;
-                for frame in &graph.buffers[index][span] {
+                for (at, frame) in (from..).zip(&graph.buffers[index][span]) {
+                    // The first value also holds for what an advance brought ahead.
+                    if at < late {
+                        curve = automation::Curve::new(&player.curves[index], 0);
+                        path.seek(0);
+                    }
                     let scale = curve.sample();
                     let spot = match path.sample() {
                         Some(spot) => pan::place(*frame, spot),
