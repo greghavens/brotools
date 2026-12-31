@@ -738,7 +738,10 @@ impl Renderer {
     /// fade from its buses.
     fn holds_live(&self, count: usize) -> bool {
         let soon = self.wait > 0 && self.wait < count as u64;
-        soon || self.carries || self.share[0] > 0.
+        // Its plug-ins delay them, and until then the buses of the inputs sound.
+        let last = count.saturating_sub(1);
+        let comes = || self.player.takes_live() && self.player.live_level()(last) > 0.;
+        self.share[0] > 0. || (soon || self.carries) && comes()
     }
     /// What the next `count` frames hold for the key inputs of live strips, and
     /// when those strips hear their inputs.
