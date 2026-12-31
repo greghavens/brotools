@@ -124,14 +124,20 @@ impl Lanes {
         self.own.clear();
     }
     /// The tracks have moved to other places, or are gone, and so have sends.
-    pub fn follow(&mut self, old: &Session, new: &Session, places: &[Option<usize>]) {
+    pub fn follow(
+        &mut self,
+        old: &Session,
+        new: &Session,
+        places: &[Option<usize>],
+        trail: Option<&plugins::Trail>,
+    ) {
         self.hand = None;
         let all = std::mem::take(&mut self.own).into_iter();
         let place = |(i, mut own): (usize, Own)| {
             let to = places.get(i).copied().flatten()?;
             let (a, b) = (old.tracks.get(i)?, new.tracks.get(to)?);
             own.lanes.retain_mut(|lane| {
-                let now = lane.what.after(a, b);
+                let now = lane.what.moved(trail, i, a, b);
                 lane.what = now.unwrap_or(lane.what);
                 now.is_some_and(|what| what.is_there(b))
             });

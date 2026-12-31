@@ -147,6 +147,9 @@ impl Ride {
             self.note(frame, level);
         }
     }
+    pub fn first(&self) -> Option<(u64, f32)> {
+        self.corners.first().copied().or(self.now.last)
+    }
     pub fn last(&self) -> Option<(u64, f32)> {
         self.now.last
     }

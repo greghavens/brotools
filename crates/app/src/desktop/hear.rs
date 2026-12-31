@@ -385,14 +385,19 @@ impl Ears {
         }
     }
     /// Has plug-ins that move by themselves go along with the cursor.
-    fn ride(&mut self, doc: &Session, frame: u64) {
-        let moves = |i: &usize| doc.tracks.get(*i).is_some_and(|t| t.has_moving_plugins());
+    /// `staged` has them where hands hold them.
+    fn ride(&mut self, doc: &Session, staged: &Session, held: bool, frame: u64) {
+        let moves = |i: &usize| {
+            doc.tracks
+                .get(*i)
+                .is_some_and(|t| held || t.has_moving_plugins())
+        };
         if self
             .sound
             .as_ref()
             .is_some_and(|s| s.reached.iter().any(moves))
         {
-            self.rewire(doc, frame);
+            self.rewire(staged, frame);
         }
     }
     /// Stays the same for as long as the strips do.
@@ -650,7 +655,7 @@ impl Studio {
                 old.right = old.same((&made, &reached), (way, &routes), stamp);
                 old.open(&routes, on);
                 self.ears.level(&self.riding.staged(doc), &self.solo);
-                self.ears.rewire(doc, self.cursor);
+                self.ears.rewire(&self.riding.staged(doc), self.cursor);
             }
             return Ok(());
         }
@@ -667,7 +672,7 @@ impl Studio {
                     old.open(&routes, on);
                 }
                 self.ears.level(&self.riding.staged(doc), &self.solo);
-                self.ears.rewire(doc, self.cursor);
+                self.ears.rewire(&self.riding.staged(doc), self.cursor);
                 self.ears.unmade = Some(Unmade {
                     request: (way, ready, routes),
                     when: Instant::now(),
@@ -704,7 +709,7 @@ impl Studio {
         // Solos are in place before the first block.
         let last = self.ears.sound.replace(sound);
         self.ears.level(&self.riding.staged(doc), &self.solo);
-        self.ears.rewire(doc, self.cursor);
+        self.ears.rewire(&self.riding.staged(doc), self.cursor);
         let (_, out) = self.ears.out.as_mut().ok_or("no output")?;
         let sent = out.tune(strips, routes, gates, way);
         let set = out.set;
@@ -887,7 +892,9 @@ impl Studio {
         }
         self.listen(ctx);
         if let Some(doc) = &self.doc {
-            self.ears.ride(doc, self.cursor);
+            let held = self.riding.holds_plugins();
+            let staged = self.riding.staged(doc);
+            self.ears.ride(doc, &staged, held, self.cursor);
         }
         let quiet = self.ears.quiet.is_none_or(|q| q.elapsed() > REST);
         let idle = self.ears.ear.is_none() && !self.sounds() && self.thru_tracks().is_empty();
