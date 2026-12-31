@@ -10,6 +10,33 @@ pub(super) struct Shell<'a> {
     pub least: egui::Vec2,
 }
 
+/// Draws a window of its own, or tells whether it stays open without being drawn. It does
+/// not if it is gone: destroyed from outside, which winit answers with a panic whenever it is
+/// asked for its place or size. That may happen in this very moment, or to another window
+/// that eframe looks at after this one is drawn.
+pub(super) fn viewport<T>(
+    ctx: &egui::Context,
+    id: egui::ViewportId,
+    builder: egui::ViewportBuilder,
+    mut add: impl FnMut(&egui::Context, egui::ViewportClass) -> T,
+) -> std::result::Result<T, bool> {
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    if start::any_lost(ctx) {
+        // The others stay away for this frame too, and come back with the next. eframe
+        // cannot turn from one to another while it lets go of one that is gone.
+        ctx.request_repaint();
+        let own = |i: &egui::InputState| i.raw.viewports.get(&id).cloned();
+        return Err(!ctx.input(own).is_some_and(|own| own.close_requested()));
+    }
+    let mut out = None;
+    let show = || {
+        ctx.show_viewport_immediate(id, builder, |ctx, class| out = Some(add(ctx, class)));
+    };
+    match catch_unwind(AssertUnwindSafe(show)) {
+        Err(why) if !start::was_lost(&*why) => resume_unwind(why),
+        _ => out.ok_or(false),
+    }
+}
 /// Show a window of its own, or one inside the main window where the system
 /// has no others. Returns whether it stays open and a key meant for the session.
 pub(super) fn show(
@@ -24,7 +51,7 @@ pub(super) fn show(
         .with_min_inner_size(shell.least)
         .with_always_on_top();
     let id = egui::ViewportId(shell.id);
-    ctx.show_viewport_immediate(id, builder, |ctx, class| {
+    let shown = viewport(ctx, id, builder, |ctx, class| {
         if class == egui::ViewportClass::Embedded {
             let mut open = true;
             egui::Window::new(shell.title)
@@ -44,7 +71,8 @@ pub(super) fn show(
             let key = session_key(i, typing);
             (!i.viewport().close_requested(), key)
         })
-    })
+    });
+    shown.unwrap_or_else(|open| (open, None))
 }
 /// The keys that every such window has for the session. Letters typed into a
 /// field are not commands.
