@@ -217,6 +217,8 @@ struct Control {
     moment: AtomicU64,
     /// What it told last and the time before, each as in `Moment`.
     moments: [[AtomicU64; 3]; 2],
+    /// The number of the last curves that its player took.
+    turned: AtomicU64,
     /// What it goes on from, and whether it has done so.
     prior: Option<std::sync::Weak<Self>>,
     begun: AtomicBool,

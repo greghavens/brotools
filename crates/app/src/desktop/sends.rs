@@ -226,11 +226,13 @@ impl Look<'_> {
         let mut wish = None;
         let press = tracks::field(ui, at(7., 6., 130., 17.), "Track", &self.track.name, true);
         window::choices(&press, |ui| {
-            for (n, t) in self.doc.tracks.iter().enumerate() {
-                if matches!(
+            for n in self.doc.rows() {
+                let t = &self.doc.tracks[n];
+                let silent = matches!(
                     t.kind(),
                     brotools_engine::Kind::Folder | brotools_engine::Kind::Vca
-                ) {
+                );
+                if silent {
                     continue;
                 }
                 if ui.selectable_label(n == self.view.track, &t.name).clicked() {

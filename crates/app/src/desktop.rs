@@ -9,6 +9,7 @@ mod beats;
 mod board;
 mod choices;
 mod click;
+mod clip_list;
 mod clip_view;
 mod clipboard;
 mod count;
@@ -48,6 +49,7 @@ mod nudge;
 mod palette;
 mod paths;
 mod picker;
+mod playlists;
 mod plugins;
 mod preferences;
 mod preflight;
@@ -338,8 +340,11 @@ struct Studio {
     close_cleanup_failed: bool,
     allow_close: bool,
     drag: Option<tools::Drag>,
-    /// A clip on its way from the Clip List to a track.
-    held_clip: Option<brotools_engine::Clip>,
+    /// Clips on their way from the Clip List to a track.
+    held_clips: clip_list::Held,
+    clip_list: clip_list::Bin,
+    /// How often the session was replaced or edited.
+    edits: u64,
     show: tracks::Show,
     mixer_show: mix::Show,
     units: rulers::Units,
@@ -832,12 +837,13 @@ impl Studio {
         Ok(())
     }
     /// Take over an edited session, unless the edit reached a frozen track.
-    fn refresh(&mut self, doc: Session, path: PathBuf, pool: MediaPool) -> Result<()> {
-        if let Some(old) = self.doc.as_ref().filter(|_| self.path == path)
-            && let Err(e) = old.check_frozen(&doc)
-        {
-            self.editing.steady = Default::default();
-            return Err(e);
+    fn refresh(&mut self, mut doc: Session, path: PathBuf, pool: MediaPool) -> Result<()> {
+        if let Some(old) = self.doc.as_ref().filter(|_| self.path == path) {
+            if let Err(e) = old.check_frozen(&doc) {
+                self.editing.steady = Default::default();
+                return Err(e);
+            }
+            doc.keep_listed(old);
         }
         self.take_up(doc, path, pool)
     }
@@ -845,6 +851,7 @@ impl Studio {
         if self.tape.live.is_some() {
             return Err(live::BUSY.into());
         }
+        doc.mark_clips();
         let steady = std::mem::take(&mut self.editing.steady);
         let carry = std::mem::take(&mut self.editing.carry);
         let replaces = std::mem::take(&mut self.editing.replaces) || self.path != path;
@@ -877,6 +884,7 @@ impl Studio {
                 self.rack.follow(&solo::Solo::places(old, &doc), old, &doc);
             }
             self.doc = Some(doc);
+            self.edits += 1;
             self.recovery.changed();
             return Ok(());
         }
@@ -890,6 +898,9 @@ impl Studio {
             true => {
                 self.riding.forget();
                 self.overtake();
+                self.clip_list.forget();
+                self.held_clips.clear();
+                self.board.sought = None;
             }
             false => self.carry_rides(&mut doc, carry),
         }
@@ -940,6 +951,7 @@ impl Studio {
                 self.arm.follow(&places, &doc);
                 self.surfaces.follow(&places, doc.tracks.len());
                 self.riding.check_sends(old, &doc, &places);
+                self.riding.note_choices(old, &doc, &places);
                 self.riding.follow(&places);
                 self.counted.follow(&self.rack.follow(&places, old, &doc));
                 self.sends.follow(&places, old, &doc);
@@ -951,6 +963,7 @@ impl Studio {
                     }
                 }
                 self.editors.follow(&places);
+                self.suites.follow_keys(old, &doc, &places);
             }
             _ => {
                 self.solo.reset();
@@ -972,6 +985,7 @@ impl Studio {
         self.end = end;
         self.cycle.resize(end);
         self.doc = Some(doc.clone());
+        self.edits += 1;
         // The old one plays on meanwhile.
         let next = carry.then(|| self.successor(&doc));
         // Once it is over it moves no more, so where it got to is read after.
@@ -1124,6 +1138,9 @@ impl Studio {
         };
         if self.end == 0 {
             return Ok(());
+        }
+        if !halted {
+            self.riding.start_over();
         }
         let over = self.cursor >= self.end;
         if over {
@@ -1877,6 +1894,7 @@ impl Studio {
             return Ok(());
         };
         self.click.records = false;
+        self.riding.start_over();
         let mut player = self.player(&doc)?;
         player.seek(self.cursor);
         self.roll(player, None, Default::default())?;
@@ -2885,6 +2903,8 @@ impl Studio {
         if let Some(top) = self.universe.jump() {
             pane = pane.vertical_scroll_offset(top);
         }
+        // Where the tracks end, in sight or not.
+        let mut bottom = r.bottom();
         let pane = pane.show(ui, |ui| {
             ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
             for i in (0..doc.tracks.len()).filter(|&i| board::seen(doc, i)) {
@@ -2910,6 +2930,7 @@ impl Studio {
                 // The lanes of a track belong to it, also when only they are in sight.
                 let mut whole = row;
                 whole.max.y += self.auto_lanes.high(i);
+                bottom = whole.max.y;
                 if ui.is_rect_visible(whole) {
                     drops.push((i, whole));
                 }
@@ -3396,10 +3417,10 @@ impl Studio {
         // It is let go where the button came up, wherever the mouse is by now. The
         // lanes below a track take no clips.
         let let_go = ui.input(|i| zooming::released(i).map(|r| r.0));
-        if let Some(at) = let_go.or(pointer).filter(|_| self.held_clip.is_some()) {
+        if let Some(at) = let_go.or(pointer).filter(|_| !self.held_clips.is_empty()) {
             let to = pointer_frame(at.x);
             let lanes = Rect::from_min_max(pos2(left, r.bottom()), pos2(r.right(), names.bottom()));
-            self.drop_clip(ui, lanes, &rows, at, (x(to), to, scale));
+            self.drop_clip(ui, lanes, (&rows, bottom), at, (x(to), to, scale));
         }
         self.drop_tracks(ui, names, &drops, false);
         if !ui.input(|i| i.pointer.primary_down()) {
@@ -3501,6 +3522,7 @@ impl Studio {
         self.clipboard = None;
         self.path = path;
         self.doc = Some(next);
+        self.edits += 1;
         self.history = History::default();
         self.status = "Saved new project · Undo history reset for new media paths".into();
         self.tell_loose();
@@ -3751,6 +3773,8 @@ impl eframe::App for Studio {
             self.track_dialog(ctx);
         } else if self.editing.dialog.is_some() {
             self.edit_dialog(ctx);
+        } else if self.clip_list.dialog.is_some() {
+            self.clip_list_dialog(ctx);
         } else if self.locations.is_some() {
             self.location_editor(ctx);
         } else if self.routes.is_some() {
@@ -3921,6 +3945,7 @@ impl Studio {
             || self.freezer.busy()
             || self.board.dialog.is_some()
             || self.editing.dialog.is_some()
+            || self.clip_list.dialog.is_some()
             || self.editing.strip.as_ref().is_some_and(strip::Window::asks)
             || self.locations.is_some()
             || self.routes.is_some()
@@ -4093,6 +4118,9 @@ mod tests {
         studio.run(Action::Copy(true))?;
         assert!(studio.doc.as_ref().unwrap().tracks[0].clips.is_empty());
         studio.run(Action::Paste)?;
+        // The Clip List kept it meanwhile.
+        doc.loose.clone_from(&studio.doc.as_ref().unwrap().loose);
+        assert_eq!(doc.loose.len(), 1);
         assert_eq!(studio.doc.as_ref(), Some(&doc));
         studio.run(Action::Duplicate)?;
         let mut after = doc.tracks[0].clips[0].clone();

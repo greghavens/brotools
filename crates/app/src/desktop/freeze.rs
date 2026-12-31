@@ -126,6 +126,10 @@ impl Default for Freezer {
     }
 }
 impl Freezer {
+    #[cfg(test)]
+    pub fn source(&mut self, source: CommitSource) {
+        self.commit.source = source;
+    }
     /// A dialog or a render holds the session.
     pub fn busy(&self) -> bool {
         self.open.is_some() || self.job.is_some()
@@ -694,10 +698,13 @@ impl Studio {
         let range = self.span.as_ref().map(tools::Span::range);
         let range = range.filter(|r| !r.is_empty());
         let rate = self.doc.as_ref().map_or(0, |d| d.sample_rate);
+        let doc = self.doc.as_ref();
+        let aside = doc.is_some_and(|d| d.have_aside(&self.freezer.commit.tracks, false));
         egui::Modal::new("track render".into()).show(ctx, |ui| match dialog {
-            Dialog::Commit => self
-                .freezer
-                .commit_form(ui, range.is_some(), &mut ok, &mut cancel),
+            Dialog::Commit => {
+                self.freezer
+                    .commit_form(ui, (range.is_some(), aside), &mut ok, &mut cancel)
+            }
             Dialog::Bounce => self.freezer.bounce_form(ui, rate, &mut ok, &mut cancel),
             Dialog::Mix => self.freezer.mix_form(ui, rate, &mut ok, &mut cancel),
         });
@@ -859,7 +866,14 @@ fn finish(ui: &mut egui::Ui, name: &str, ok: &mut bool, cancel: &mut bool) {
     });
 }
 impl Freezer {
-    fn commit_form(&mut self, ui: &mut egui::Ui, ranged: bool, ok: &mut bool, cancel: &mut bool) {
+    /// `aside` is whether the tracks have playlists that are not showing.
+    fn commit_form(
+        &mut self,
+        ui: &mut egui::Ui,
+        (ranged, aside): (bool, bool),
+        ok: &mut bool,
+        cancel: &mut bool,
+    ) {
         const WHAT: [(bool, &str); 2] = [(false, "Selected Tracks"), (true, "Edit Selection")];
         let options = &mut self.commit;
         let hit = |key| ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, key));
@@ -898,6 +912,9 @@ impl Freezer {
             ui.label("Source Tracks:");
             choice(ui, "source tracks", &mut options.source, &SOURCES);
         });
+        if aside && options.source == CommitSource::Delete {
+            ui.label("The alternate playlists of the source tracks are deleted with them.");
+        }
         offline(ui);
         finish(ui, "OK", ok, cancel);
     }

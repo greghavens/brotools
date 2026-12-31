@@ -381,10 +381,10 @@ impl Ears {
     pub fn changes(&self) -> u64 {
         self.out.as_ref().unwrap().1.changes()
     }
-    /// Whether the output has taken these curves for the player.
-    pub fn turn(&mut self, play: &Playback, curves: brotools_engine::Curves) -> bool {
+    /// The number of these curves for the player, if the output has room for them.
+    pub fn turn(&mut self, play: &Playback, curves: brotools_engine::Curves) -> Option<u64> {
         let out = self.out.as_mut().map(|o| &mut o.1);
-        out.is_some_and(|o| o.turns() > 0 && o.turn(play, curves).is_ok())
+        out.filter(|o| o.turns() > 0)?.turn(play, curves).ok()
     }
     /// Whether `turn` would be taken this many times from now on.
     pub fn room_for(&self, turns: usize) -> bool {

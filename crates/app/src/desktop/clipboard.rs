@@ -637,6 +637,8 @@ impl Audio {
         for (&i, clips) in targets.iter().zip(copies) {
             for mut new in clips {
                 new.start += at;
+                // A copy is not the clip that it was made of.
+                new.props.mark = Default::default();
                 doc.tracks[i].clips.push(new);
                 made.insert((i, doc.tracks[i].clips.len() - 1));
             }
@@ -697,6 +699,7 @@ impl Audio {
             at.checked_add(clip.frames)
                 .ok_or("paste exceeds timeline")?;
             clip.start = at;
+            clip.props.mark = Default::default();
             made.insert((i, doc.tracks[i].clips.len()));
             doc.tracks[i].clips.push(clip);
         }

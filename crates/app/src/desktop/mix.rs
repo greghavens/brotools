@@ -302,8 +302,8 @@ impl Turning {
                 let what = place.and_then(|n| {
                     riding::What::of(control).after(&old.tracks[i], &before.tracks[n])
                 });
-                if let Some((place, what)) = place.zip(what) {
-                    fresh.remove(&(place, what.knob()));
+                if let Some((place, knob)) = place.zip(what.and_then(riding::What::knob)) {
+                    fresh.remove(&(place, knob));
                 }
             }
         }
@@ -336,7 +336,7 @@ impl Turning {
         {
             return;
         }
-        let to = to.knob();
+        let Some(to) = to.knob() else { return };
         // All other offsets stay, and in their order, as this is no change then.
         let mut now = std::mem::take(&mut track.props.over);
         now.retain(|o| o.0 != to);
@@ -562,11 +562,18 @@ impl Studio {
                 {
                     self.status = format!("Error · {e}");
                 }
+                let Some(doc) = &self.doc else { return };
+                let on = next.mute;
+                if on != self.riding.mute(doc, i, self.cursor)
+                    && let Err(e) = self.press_mutes(on, |d| d.set_mute(i, on))
+                {
+                    self.status = format!("Error · {e}");
+                }
                 let Some(doc) = &mut self.doc else { return };
                 // These are where they belong already, and have their step.
                 let before = doc.clone();
                 let now = groups::shown(doc, i);
-                next.gain = now.gain;
+                (next.gain, next.mute) = (now.gain, now.mute);
                 if bare {
                     next.balance = now.balance;
                 }
@@ -592,7 +599,7 @@ impl Studio {
             }
             Ask::MuteSends { slots, every, on } => {
                 let tracks = match every {
-                    true => (0..doc.tracks.len()).collect(),
+                    true => doc.rows().collect(),
                     false => BTreeSet::from([i]),
                 };
                 if let Err(e) = self.mute_sends(&tracks, slots, on) {
@@ -606,16 +613,19 @@ impl Studio {
             Ask::Arm(how) => self.arm(i, how),
             Ask::Source(choice) => self.choose_source(i, choice),
             Ask::MuteAll(mute) => {
-                self.mix_before.get_or_insert_with(|| doc.clone());
-                doc.set_mutes(mute);
-                self.recovery.changed();
-                self.mix();
+                let all = |d: &mut Session| {
+                    d.set_mutes(mute);
+                    Ok(())
+                };
+                if let Err(e) = self.press_mutes(mute, all) {
+                    self.status = format!("Error · {e}");
+                }
             }
             Ask::High(size) => {
                 self.heights.insert(i, size);
             }
             Ask::Every(size) => {
-                self.heights = (0..doc.tracks.len()).map(|n| (n, size)).collect();
+                self.heights = doc.rows().map(|n| (n, size)).collect();
             }
             Ask::Pick(held) => self.click_name(i, held),
             Ask::Drag => self.board.drag = Some(i),
