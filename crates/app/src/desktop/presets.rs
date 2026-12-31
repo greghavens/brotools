@@ -23,7 +23,7 @@ const OWN: &str = "<session settings>";
 /// Nothing this large is one of our files.
 const LARGEST: u64 = 1 << 20;
 /// The state of a plug-in of somebody else can hold whole sounds.
-pub(super) const LARGE: u64 = 1 << 28;
+pub(super) const LARGE: u64 = 1 << 26;
 /// Entries looked at for one plug-in, and how deep the folders go.
 const MOST: usize = 4000;
 const DEEPEST: usize = 4;
