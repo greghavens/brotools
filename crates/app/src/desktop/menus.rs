@@ -225,9 +225,9 @@ impl Studio {
                     self.solo.choices(ui);
                     later(ui, &["Momentary"]);
                 });
-                later(ui, &["Destructive Record"]);
                 let still = self.tape.live.is_none();
                 for (mode, name) in [
+                    (live::Mode::Destructive, "Destructive Record"),
                     (live::Mode::Loop, "Loop Record"),
                     (live::Mode::Quick, "QuickPunch"),
                     (live::Mode::Track, "TrackPunch"),
