@@ -67,11 +67,14 @@ pub(crate) fn name(before: &Session, after: &Session) -> String {
         None => {}
     }
     type Differs = fn(&Track, &Track) -> bool;
-    let fields: [(&str, Differs); 18] = [
+    let fields: [(&str, Differs); 19] = [
         ("Rename Track", |a, b| a.name != b.name),
         ("Volume", |a, b| a.gain != b.gain),
         ("Pan", |a, b| a.balance != b.balance || a.pan != b.pan),
         ("Mute", |a, b| a.mute != b.mute),
+        ("Trim Mode", |a, b| {
+            a.props.automation.trim != b.props.automation.trim
+        }),
         ("Volume Automation", |a, b| a.gain_points != b.gain_points),
         ("Mute Automation", |a, b| a.mute_points != b.mute_points),
         ("Pan Automation", |a, b| a.pan_points != b.pan_points),
