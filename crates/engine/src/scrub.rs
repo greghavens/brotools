@@ -1,0 +1,162 @@
+//! Plays the recordings of one or two tracks under a hand, forwards and backwards and as
+//! fast as it moves. They go through their strips as they do in playback.
+use super::*;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// The fastest that a shuttle plays.
+pub const MOST: f64 = 8.;
+
+/// Where the hand is, or how fast it goes. Whoever plays only ever looks at this.
+#[derive(Debug)]
+pub struct Aim {
+    /// All of them numbers with a point, as their bits.
+    place: AtomicU64,
+    /// None is no number, and then the place counts.
+    speed: AtomicU64,
+    heard: AtomicU64,
+}
+impl Aim {
+    pub fn new(at: u64) -> Self {
+        let place = (at as f64).to_bits();
+        Self {
+            place: AtomicU64::new(place),
+            speed: AtomicU64::new(f64::NAN.to_bits()),
+            heard: AtomicU64::new(place),
+        }
+    }
+    /// Goes to this frame, no faster than it was recorded.
+    pub fn follow(&self, place: f64) {
+        self.place.store(place.to_bits(), Relaxed);
+        self.speed.store(f64::NAN.to_bits(), Relaxed);
+    }
+    /// Plays so many times as fast as it was recorded, backwards below zero.
+    pub fn run(&self, speed: f64) {
+        self.speed
+            .store(speed.clamp(-MOST, MOST).to_bits(), Relaxed);
+    }
+    /// The frame that was heard last.
+    pub fn heard(&self) -> u64 {
+        f64::from_bits(self.heard.load(Relaxed)) as u64
+    }
+}
+/// Reads the recordings where the hand is.
+pub(super) struct Reader {
+    aim: Arc<Aim>,
+    at: f64,
+    speed: f64,
+    /// Of the next frames, with how loud they are.
+    places: [(f64, f32); routing::TILE],
+}
+impl Reader {
+    pub fn at(&self) -> u64 {
+        self.at as u64
+    }
+    /// Moves on by one tile at most.
+    fn step(&mut self, count: usize, rate: u32, end: u64) {
+        let speed = f64::from_bits(self.aim.speed.load(Relaxed));
+        let place = f64::from_bits(self.aim.place.load(Relaxed));
+        // It comes to a rest softly, and never jumps.
+        let (near, soft) = (0.04 * f64::from(rate), 1. / (0.005 * f64::from(rate)));
+        for own in &mut self.places[..count] {
+            let wanted = match speed.is_nan() {
+                true => ((place - self.at) / near).clamp(-1., 1.),
+                false => speed,
+            };
+            self.speed += (wanted - self.speed) * soft.min(1.);
+            let to = self.at + self.speed;
+            self.at = to.clamp(0., end as f64);
+            if self.at != to {
+                self.speed = 0.;
+            }
+            // What stands still is silent.
+            *own = (self.at, (self.speed.abs() * 50.).min(1.) as f32);
+        }
+        self.aim.heard.store(self.at.to_bits(), Relaxed);
+    }
+    /// Adds the next frames of every track to its buffer.
+    pub fn fill(
+        &mut self,
+        (regions, schedule): (&[Region], &schedule::Schedule),
+        buffers: &mut [[Frame; routing::TILE]],
+        count: usize,
+        (rate, end): (u32, u64),
+    ) {
+        self.step(count, rate, end);
+        let places = &self.places[..count];
+        let ends = places
+            .iter()
+            .fold((f64::MAX, 0f64), |(a, b), p| (a.min(p.0), b.max(p.0)));
+        for r in schedule.candidates(regions, ends.0 as u64, ends.1 as u64 + 1) {
+            let Source::Audio(left, right) = &r.source else {
+                continue;
+            };
+            let right = right.as_ref().unwrap_or(left);
+            let sides = r.channel.map_or([0, 1], |ch| [ch; 2]);
+            for (out, &(place, level)) in buffers[r.track].iter_mut().zip(places) {
+                let whole = place as u64;
+                if !(r.start..r.stop).contains(&whole) {
+                    continue;
+                }
+                let from = r.offset + (whole - r.start);
+                let level = level * r.gain * r.fades.map_or(1., |f| f.level(from));
+                let level = match r.line.is_empty() {
+                    true => level,
+                    false => level * automation::Curve::new(&r.line, from).sample(),
+                };
+                let part = place.fract() as f32;
+                for (n, audio) in [left, right].into_iter().enumerate() {
+                    out[n] += level * between(audio, sides[n], from as usize, part);
+                }
+            }
+        }
+    }
+}
+/// A smooth line through the four frames around this place.
+fn between(audio: &[Frame], side: usize, from: usize, part: f32) -> f32 {
+    let last = audio.len().saturating_sub(1);
+    let one = |n: usize| audio.get(n.min(last)).map_or(0., |f| f[side]);
+    let [a, b, c, d] = [from.saturating_sub(1), from, from + 1, from + 2].map(one);
+    let (first, second) = ((c - a) / 2., (d - b) / 2.);
+    let bend = 3. * (c - b) - 2. * first - second;
+    b + part * (first + part * (bend + part * (2. * (b - c) + first + second)))
+}
+
+impl Session {
+    /// A player for these tracks alone, which goes where `aim` says until it is ended.
+    pub fn scrub(
+        &self,
+        path: &Path,
+        pool: &mut MediaPool,
+        tracks: &[usize],
+        aim: &Arc<Aim>,
+    ) -> Result<Player> {
+        let own = self.linked(tracks.iter().copied());
+        let end = self.end()?;
+        let mut doc = self.clone();
+        // It never comes to the end of this one.
+        doc.minimum_frames = Some(end + u64::from(self.sample_rate));
+        for (i, track) in doc.tracks.iter_mut().enumerate() {
+            let beats = Some(plugins::Role::Beats);
+            track.inserts.retain(|i| i.role() != beats);
+            if !own.contains(&i) {
+                // Those that the sound goes through stay as they are.
+                track.clips.clear();
+                track.frozen = None;
+                if track.kind() == Kind::Audio || track.midi.is_some() {
+                    track.inserts.clear();
+                }
+            }
+        }
+        let mut player = doc.metered(path, pool)?;
+        let at = aim.heard();
+        player.seek(at);
+        player.reader = Some(Box::new(Reader {
+            aim: aim.clone(),
+            at: at.min(end) as f64,
+            speed: 0.,
+            places: [(0., 0.); routing::TILE],
+        }));
+        player.reach = end;
+        Ok(player)
+    }
+}
