@@ -121,7 +121,7 @@ fn moved(old: &[Insert], new: &[Insert]) -> Chain {
     for rule in rules {
         for (i, to) in map.iter_mut().enumerate().filter(|m| m.1.is_none()) {
             if let Some(n) = (0..new.len()).find(|&n| free[n] && rule(i, n)) {
-                *to = Some((n, old[i] == new[n]));
+                *to = Some((n, old[i].is_alike(&new[n])));
                 free[n] = false;
             }
         }
