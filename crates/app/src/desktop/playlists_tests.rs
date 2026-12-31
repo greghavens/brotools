@@ -427,6 +427,7 @@ fn moved_and_copied_tracks_are_chosen_without_their_playlists() -> Result<()> {
     let copy = track(&w.studio, "one.01.dup1");
     assert_eq!(w.studio.chosen(), BTreeSet::from([copy]));
     assert_eq!(w.studio.reveal, Some(copy));
+    assert_eq!(w.studio.board.chosen, BTreeSet::from([copy]));
     // The next command finds only what it can work on.
     w.frame(key(Key::ArrowDown, Modifiers::SHIFT));
     assert_eq!(w.studio.status, "Changed the playlist");
