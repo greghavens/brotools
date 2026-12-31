@@ -3,7 +3,7 @@
 //! The picture follows what is heard, by the clock of the audio device. One that comes too
 //! late is left out, and no audio ever waits for it.
 use super::*;
-use crate::movie::{self, Movie, Picture, Reader};
+use crate::movie::{self, Movie, Picture, Reader, Stop};
 use brotools_engine::video::{Cut, Shot, movie_file};
 use egui::Pos2;
 use std::{
@@ -18,6 +18,8 @@ pub(super) const HIGH: f32 = 44.;
 /// Pictures that are made ready ahead, and how many bytes they may take together.
 const AHEAD: u64 = 8;
 const ROOM: usize = 128 << 20;
+/// As many pictures as can pass between two looks without being another place.
+const NEAR: u64 = 48;
 /// Small pictures on the timeline: how wide a place each has, and how many are kept.
 const SMALL: f32 = 64.;
 const KEPT: usize = 256;
@@ -27,56 +29,105 @@ fn lock<T>(own: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 /// A picture of a movie.
 type Which = (PathBuf, u64);
+/// What the window needs.
+#[derive(Clone, PartialEq)]
+struct Want {
+    /// Another place, clip or session has another number, and takes nothing of the last one.
+    turn: u64,
+    which: Which,
+    /// The last picture that belongs to it, and whether those after this one follow.
+    last: u64,
+    runs: bool,
+}
 #[derive(Default)]
 struct Board {
-    /// The one that shows now, and whether those after it follow.
-    want: Option<(Which, bool)>,
+    want: Option<Want>,
     /// Small ones, when nothing else is to be done.
     small: VecDeque<Which>,
     ready: VecDeque<(Which, Arc<Picture>)>,
     made: Vec<(Which, Option<Picture>)>,
-    /// Which movie cannot be shown, and why.
-    trouble: Option<(PathBuf, String)>,
+    /// Pictures of this turn that cannot be shown, and why.
+    bad: Vec<(Which, String)>,
     over: bool,
 }
+impl Board {
+    /// What is to be shown from now on, or nothing. Whatever was made for another turn is
+    /// given up.
+    fn ask(&mut self, want: Option<Want>) {
+        let turn = |w: &Option<Want>| w.as_ref().map(|w| w.turn);
+        if turn(&self.want) != turn(&want) {
+            let which = want.as_ref().map(|w| &w.which);
+            self.ready.retain(|p| Some(&p.0) == which);
+            self.bad.clear();
+        }
+        self.want = want;
+    }
+}
 /// Reads pictures on a thread of its own, which ends with this.
-struct Viewer(Arc<(Mutex<Board>, Condvar)>);
+struct Viewer {
+    shared: Arc<(Mutex<Board>, Condvar)>,
+    /// The programs that it reads the pictures and the small ones from.
+    stops: [Arc<Stop>; 2],
+}
 impl Viewer {
     fn new(ctx: &egui::Context) -> Result<Self> {
-        let board = Arc::new((Mutex::new(Board::default()), Condvar::new()));
-        let (theirs, ctx) = (board.clone(), ctx.clone());
+        let shared = Arc::new((Mutex::new(Board::default()), Condvar::new()));
+        let stops: [Arc<Stop>; 2] = Default::default();
+        let (theirs, programs, ctx) = (shared.clone(), stops.clone(), ctx.clone());
         let thread = std::thread::Builder::new().name("video".into());
-        thread.spawn(move || show(&theirs, &ctx))?;
-        Ok(Self(board))
+        thread.spawn(move || show(&theirs, &programs, &ctx))?;
+        Ok(Self { shared, stops })
     }
     fn board(&self) -> MutexGuard<'_, Board> {
-        lock(&self.0.0)
+        lock(&self.shared.0)
+    }
+    fn ask(&self, want: Option<Want>) {
+        let mut board = self.board();
+        if board.want == want {
+            return;
+        }
+        let other = board.want.as_ref().map(|w| w.turn) != want.as_ref().map(|w| w.turn);
+        board.ask(want);
+        drop(board);
+        if other {
+            // Nobody waits any longer for what was asked for before.
+            let soon = Duration::from_millis(500);
+            self.stops.iter().for_each(|s| s.hurry(soon));
+        }
+        self.shared.1.notify_all();
     }
 }
 impl Drop for Viewer {
     fn drop(&mut self) {
         self.board().over = true;
-        self.0.1.notify_all();
+        self.shared.1.notify_all();
+        self.stops.iter().for_each(|s| s.end());
     }
 }
 enum Job {
-    Show(Which),
+    Show(u64, Which),
     Small(Which),
 }
 /// What is to be done next, if anything.
 fn next(board: &mut Board) -> Option<Job> {
-    if let Some(((path, n), runs)) = &board.want {
+    if let Some(want) = &board.want {
+        let (path, n) = &want.which;
         let bytes = board.ready.iter().map(|p| p.1.pixels.len()).sum::<usize>();
-        let there = |at: u64| board.ready.iter().any(|p| p.0.0 == *path && p.0.1 == at);
-        let failed = board.trouble.as_ref().is_some_and(|t| t.0 == *path);
-        let last = if *runs && bytes < ROOM { n + AHEAD } else { *n };
-        if let Some(at) = (*n..=last).find(|at| !there(*at)).filter(|_| !failed) {
-            return Some(Job::Show((path.clone(), at)));
+        let known = |at: u64| {
+            let is = |w: &Which| w.0 == *path && w.1 == at;
+            board.ready.iter().any(|p| is(&p.0)) || board.bad.iter().any(|b| is(&b.0))
+        };
+        let last = match want.runs && bytes < ROOM {
+            true => n.saturating_add(AHEAD).min(want.last),
+            false => *n,
+        };
+        if let Some(at) = (*n..=last).find(|at| !known(*at)) {
+            return Some(Job::Show(want.turn, (path.clone(), at)));
         }
     }
     board.small.pop_front().map(Job::Small)
 }
-fn show((board, call): &(Mutex<Board>, Condvar), ctx: &egui::Context) {
+fn show((board, call): &(Mutex<Board>, Condvar), stops: &[Arc<Stop>; 2], ctx: &egui::Context) {
     // The movie that was read last stays open, and another one for the small pictures.
     let mut open: [Option<Reader>; 2] = [None, None];
     loop {
@@ -89,34 +140,44 @@ fn show((board, call): &(Mutex<Board>, Condvar), ctx: &egui::Context) {
                 if let Some(job) = next(&mut own) {
                     break job;
                 }
+                // Nothing stays open that nobody asks for.
+                open[1] = None;
+                if own.want.is_none() {
+                    open[0] = None;
+                }
                 own = call.wait(own).unwrap_or_else(PoisonError::into_inner);
             }
         };
         let (at, (path, n)) = match &job {
-            Job::Show(which) => (0, which),
+            Job::Show(_, which) => (0, which),
             Job::Small(which) => (1, which),
         };
         let made = (|| {
             if open[at].as_ref().is_none_or(|r| r.movie.path != *path) {
                 open[at] = None;
-                open[at] = Some(Reader::new(movie::open(path)?)?);
+                open[at] = Some(Reader::new(movie::open(path)?, stops[at].clone())?);
             }
             open[at].as_mut().ok_or("no movie")?.picture(*n)
         })();
         let mut own = lock(board);
         match job {
-            Job::Show(which) => match made {
-                Ok(picture) => {
-                    // Those that have passed make room. This one shows even if it is late,
-                    // and the next is that which belongs here by then.
-                    if let Some(((path, now), _)) = own.want.clone() {
+            Job::Show(turn, which) => {
+                let Some(want) = own.want.clone().filter(|w| w.turn == turn) else {
+                    continue;
+                };
+                match made {
+                    Ok(picture) => {
+                        // Those that have passed make room. This one shows even if it is
+                        // late, and the next is that which belongs here by then.
+                        let now = want.which.1;
+                        let near = now..=now.saturating_add(AHEAD);
                         own.ready
-                            .retain(|p| p.0.0 == path && (now..=now + AHEAD).contains(&p.0.1));
+                            .retain(|p| p.0.0 == which.0 && near.contains(&p.0.1));
+                        own.ready.push_back((which, Arc::new(picture)));
                     }
-                    own.ready.push_back((which, Arc::new(picture)));
+                    Err(e) => own.bad.push((which, e.to_string())),
                 }
-                Err(e) => own.trouble = Some((which.0, e.to_string())),
-            },
+            }
             Job::Small(which) => {
                 let small = made.ok().map(|p| shrunk(&p));
                 own.made.push((which, small));
@@ -158,8 +219,27 @@ enum Asked {
     Looks(Receiver<std::result::Result<Movie, String>>),
     /// Where it goes, and whether its sound comes along.
     Ready(Box<Movie>, Place, bool),
-    /// Its sound is being written, and goes there once it is.
-    Sounds(Receiver<std::result::Result<PathBuf, String>>, u64),
+    /// Its sound is being written. Both go there together once it is.
+    Sounds(Sounds),
+}
+/// The sound of a movie on its way, which is given up with this.
+struct Sounds {
+    from: Receiver<std::result::Result<tempfile::NamedTempFile, String>>,
+    stop: Arc<Stop>,
+    movie: Box<Movie>,
+    start: u64,
+}
+impl Drop for Sounds {
+    fn drop(&mut self) {
+        self.stop.end();
+    }
+}
+/// The picture in the window: which one, of which turn, and where it begins.
+struct Shown {
+    turn: u64,
+    which: Which,
+    since: u64,
+    texture: egui::TextureHandle,
 }
 #[derive(Clone, Copy)]
 enum Hold {
@@ -172,14 +252,51 @@ pub(super) struct Videos {
     /// The picture fills the window, whatever its shape is.
     stretch: bool,
     viewer: Option<Viewer>,
-    /// What shows, with its texture.
-    shown: Option<(Which, egui::TextureHandle)>,
+    shown: Option<Shown>,
+    /// The number of the present turn, and what it is about: the clip, where that begins, and
+    /// the picture it is at.
+    turn: u64,
+    about: Option<(PathBuf, u64, u64)>,
     small: BTreeMap<Which, Option<egui::TextureHandle>>,
     asked: Option<Asked>,
     chosen: Option<usize>,
     hold: Option<Hold>,
 }
 
+impl Videos {
+    /// Another session, which has nothing to do with any of this.
+    pub fn reset(&mut self) {
+        *self = Self {
+            open: self.open,
+            stretch: self.stretch,
+            ..Self::default()
+        };
+    }
+    /// An edit was made, after which clips can have other numbers.
+    pub fn let_go(&mut self) {
+        (self.chosen, self.hold) = (None, None);
+    }
+    /// Nothing is to be seen here.
+    fn clear(&mut self) {
+        (self.shown, self.about) = (None, None);
+        if let Some(viewer) = &self.viewer {
+            viewer.ask(None);
+        }
+    }
+}
+/// Where in a loop something is heard that was thought to be here. `turns` is how often it
+/// has come round, and the loops are those of the last round and of this one.
+fn looped(at: f64, turns: u64, [was, now]: [Option<std::ops::Range<u64>>; 2]) -> f64 {
+    let ends = |r: std::ops::Range<u64>| (r.start as f64, r.end as f64);
+    match (was.map(ends), now.map(ends)) {
+        // The device is late, and this is the end of the last round.
+        (Some((from, to)), Some((start, _))) if turns > 0 && at < start => {
+            (to - (start - at)).max(from)
+        }
+        (_, Some((from, to))) if at >= to && to > from => from + (at - to) % (to - from),
+        _ => at,
+    }
+}
 impl Studio {
     pub(super) fn has_video(&self) -> bool {
         self.doc.as_ref().is_some_and(|d| d.video.is_some())
@@ -243,7 +360,7 @@ impl Studio {
         self.videos.asked = match asked {
             Asked::Looks(from) => match from.try_recv() {
                 Ok(Ok(movie)) => {
-                    let sounds = movie.sounds;
+                    let sounds = movie.sound_late().is_some();
                     Some(Asked::Ready(Box::new(movie), Place::Start, sounds))
                 }
                 Ok(Err(e)) => {
@@ -274,7 +391,7 @@ impl Studio {
                     ui.radio_value(&mut place, Place::Start, "Session Start");
                     ui.radio_value(&mut place, Place::Insertion, "Insertion");
                     let from = egui::Checkbox::new(&mut sounds, "Import Audio from File");
-                    ui.add_enabled(movie.sounds, from);
+                    ui.add_enabled(movie.sound_late().is_some(), from);
                     ui.horizontal(|ui| {
                         if ui.button("Cancel").clicked() {
                             done = Some(false);
@@ -287,75 +404,115 @@ impl Studio {
                 match done.or(answer.should_close().then_some(false)) {
                     None => Some(Asked::Ready(movie, place, sounds)),
                     Some(false) => None,
-                    Some(true) => self.take_video(&movie, place, sounds),
+                    Some(true) => self.take_video(movie, place, sounds),
                 }
             }
-            Asked::Sounds(from, start) => match from.try_recv() {
+            Asked::Sounds(own) => match own.from.try_recv() {
                 Ok(Ok(file)) => {
-                    self.take_sound(file, start);
+                    self.commit_video(&own.movie, own.start, Some(file));
                     None
                 }
                 Ok(Err(e)) => {
-                    self.status = format!("Error · the sound of the movie: {e}");
+                    self.status = format!("Error · the video was not imported: {e}");
                     None
                 }
                 Err(TryRecvError::Empty) => {
                     ctx.request_repaint_after(again);
-                    Some(Asked::Sounds(from, start))
+                    Some(Asked::Sounds(own))
                 }
                 Err(TryRecvError::Disconnected) => None,
             },
         };
     }
-    fn take_video(&mut self, movie: &Movie, place: Place, sounds: bool) -> Option<Asked> {
+    fn take_video(&mut self, movie: Box<Movie>, place: Place, sounds: bool) -> Option<Asked> {
         let start = if place == Place::Start {
             0
         } else {
             self.cursor
         };
-        self.cut_video(Cut::Add(Shot {
-            media: movie.path.clone(),
-            start,
-            first: 0,
-            count: movie.count,
-            whole: movie.count,
-            pace: movie.pace,
-            muted: false,
-        }));
-        self.has_video().then_some(())?;
-        self.videos.open = true;
-        if let Some(words) = self.uneven_words() {
-            self.status = format!("Video imported · {words}");
+        if !sounds {
+            self.commit_video(&movie, start, None);
+            return None;
         }
-        let folder = self.path.parent().filter(|_| sounds)?.join("Audio Files");
-        let (movie, (say, said)) = (movie.clone(), sync_channel(1));
+        // The picture waits for the sound, so that both are one edit of this session.
+        let hz = self.doc.as_ref()?.sample_rate;
+        let folder = self.path.parent()?.join("Audio Files");
+        let (say, from) = sync_channel(1);
+        let stop = Arc::<Stop>::default();
+        let (own, theirs) = (movie.clone(), stop.clone());
         let work = move || {
-            let write = || -> Result<PathBuf> {
+            let write = || -> Result<tempfile::NamedTempFile> {
                 std::fs::create_dir_all(&folder)?;
-                let name = movie.path.file_stem().unwrap_or_default().to_string_lossy();
-                let place = |n: u32| match n {
-                    0 => folder.join(format!("{name}.wav")),
-                    n => folder.join(format!("{name}-{n:02}.wav")),
-                };
-                let free = (0..1_000).map(place).find(|p| !p.exists());
-                let to = free.ok_or("there are too many files of this name")?;
-                movie.write_sound(&to)?;
-                Ok(to)
+                let mut how = tempfile::Builder::new();
+                let file = how.prefix("video-").suffix(".wav").tempfile_in(&folder)?;
+                own.write_sound(hz, file.reopen()?, &theirs)?;
+                Ok(file)
             };
             let _ = say.send(write().map_err(|e| e.to_string()));
         };
         let thread = std::thread::Builder::new().name("video sound".into());
         thread.spawn(work).ok()?;
-        Some(Asked::Sounds(said, start))
+        self.status = "Taking the sound out of the movie…".into();
+        Some(Asked::Sounds(Sounds {
+            from,
+            stop,
+            movie,
+            start,
+        }))
     }
-    /// Its sound goes on a track of its own, where the movie begins.
-    fn take_sound(&mut self, file: PathBuf, start: u64) {
-        let before = self.doc.as_ref().map_or(0, |d| d.tracks.len());
-        self.action(Action::Import(vec![file], false));
-        let after = self.doc.as_ref().map_or(0, |d| d.tracks.len());
-        if start > 0 && after > before {
-            self.action(Action::Move(before, 0, start));
+    fn commit_video(&mut self, movie: &Movie, at: u64, sound: Option<tempfile::NamedTempFile>) {
+        match self.add_video(movie, at, sound) {
+            Ok(()) => {
+                self.videos.open = true;
+                let words = self.uneven_words().map(|w| format!(" · {w}"));
+                self.status = format!("Video imported{}", words.unwrap_or_default());
+            }
+            Err(e) => self.status = format!("Error · the video was not imported: {e}"),
         }
+    }
+    /// Picture and sound in one edit, each as late as it lies in the movie.
+    fn add_video(
+        &mut self,
+        movie: &Movie,
+        at: u64,
+        sound: Option<tempfile::NamedTempFile>,
+    ) -> Result<()> {
+        self.commit_pending_mix();
+        let before = self.doc.clone().ok_or("open a session")?;
+        let mut next = before.clone();
+        let late = |seconds: f64| {
+            let own = (seconds * f64::from(before.sample_rate)).round() as u64;
+            at.saturating_add(own)
+        };
+        next.cut_video(&Cut::Add(Shot {
+            media: movie.path.clone(),
+            start: late(movie.late),
+            first: 0,
+            count: movie.count,
+            whole: movie.count,
+            pace: movie.pace,
+            muted: false,
+        }))?;
+        if let Some(sound) = sound {
+            let folder = sound.path().parent().ok_or("no folder")?.to_owned();
+            let name = movie.path.file_stem().unwrap_or_default().to_string_lossy();
+            let named = |n: u32| match n {
+                0 => folder.join(format!("{name}.wav")),
+                n => folder.join(format!("{name}-{n:02}.wav")),
+            };
+            let free = (0..1_000).map(named).find(|p| !p.exists());
+            let file = free.ok_or("there are too many files of this name")?;
+            sound.persist_noclobber(&file)?;
+            let mut own = Session::stems(&self.path, &[file])?;
+            let start = late(movie.sound_late().unwrap_or_default());
+            let clips = own.tracks.iter_mut().flat_map(|t| &mut t.clips);
+            clips.for_each(|c| c.start = start);
+            own.bind_media(&self.path)?;
+            next.tracks.append(&mut own.tracks);
+        }
+        self.refresh(next, self.path.clone(), self.pool.clone())?;
+        self.history.record(before);
+        Ok(())
     }
     /// What is wrong with the pace of the video, if so.
     fn uneven_words(&self) -> Option<String> {
@@ -374,23 +531,30 @@ impl Studio {
         }
         let hz = self.doc.as_ref().map_or(1, |d| d.sample_rate);
         let playing = self.playback.as_ref().filter(|_| !self.paused);
-        let heard = playing.and_then(|p| p.ctrl.heard_at(Instant::now(), hz));
+        let heard = playing.and_then(|p| {
+            let at = p.ctrl.heard_at(Instant::now(), hz)?;
+            let turns = p.ctrl.moment().map_or(0, |m| m.turns);
+            // What follows timecode plays without the loop.
+            let last = self.prepared.0.clone().filter(|_| !self.sync.leads());
+            let own = |turn| self.riding.loop_of(turn, &last);
+            Some(looped(
+                at,
+                turns,
+                [own(turns.saturating_sub(1)), own(turns)],
+            ))
+        });
         let heard = heard.map(|at| at.max(0.) as u64);
         (heard.unwrap_or(self.cursor), heard.is_some())
     }
     /// The Video window, and what its thread has to know. Returns a key for the session.
     pub(super) fn video_window(&mut self, ctx: &egui::Context) -> Option<Action> {
         if !self.has_video() {
-            (self.videos.viewer, self.videos.shown) = (None, None);
+            self.videos.clear();
+            self.videos.viewer = None;
             self.videos.small.clear();
         }
         if !self.videos.open {
-            self.videos.shown = None;
-            if let Some(viewer) = &self.videos.viewer {
-                let mut board = viewer.board();
-                board.want = None;
-                board.ready.clear();
-            }
+            self.videos.clear();
             return None;
         }
         let shell = window::Shell {
@@ -402,12 +566,12 @@ impl Studio {
         let words = self.follow_picture(ctx);
         let uneven = self.uneven_words();
         let videos = &mut self.videos;
-        let mut spot = false;
+        let mut spot = None;
         let (open, key) = window::show(ctx, &shell, |ui| {
             let all = ui.max_rect();
             let back = ui.interact(all, ui.id().with("picture"), egui::Sense::click());
             ui.painter().rect_filled(all, 0., C::BLACK);
-            if let Some((_, own)) = &videos.shown {
+            if let Some(own) = videos.shown.as_ref().map(|s| &s.texture) {
                 let size = own.size_vec2();
                 let fit = (all.width() / size.x).min(all.height() / size.y);
                 let place = match videos.stretch {
@@ -428,22 +592,20 @@ impl Studio {
                 ui.radio_value(&mut videos.stretch, false, "Pillarbox/Letterbox");
                 ui.radio_value(&mut videos.stretch, true, "Stretch");
                 ui.separator();
-                spot |= ui.button("Move Selected Clip to This Frame").clicked();
+                let to = egui::Button::new("Move Selected Clip to This Frame");
+                if ui.add_enabled(videos.shown.is_some(), to).clicked() {
+                    spot = videos.shown.as_ref().map(|s| s.since);
+                }
             });
         });
         self.videos.open = open;
-        if spot {
-            self.spot_to_picture();
+        if spot.is_some() {
+            self.spot_to_picture(spot);
         }
         key
     }
-    /// The selected clip begins where the picture that shows does.
-    pub(super) fn spot_to_picture(&mut self) {
-        let doc = self.doc.as_ref();
-        let since = doc.and_then(|d| {
-            let shown = d.video.as_ref()?.at(self.cursor, d.sample_rate)?;
-            Some(shown.2)
-        });
+    /// The selected clip begins where this picture does.
+    fn spot_to_picture(&mut self, since: Option<u64>) {
         match (self.selection, since) {
             (Some((track, clip)), Some(at)) => self.action(Action::Move(track, clip, at)),
             (None, _) => self.status = "Select a clip to move first".into(),
@@ -458,46 +620,68 @@ impl Studio {
         let video = doc.video.as_ref()?;
         if video.offline {
             // Whatever was wrong is looked at anew once it is online.
-            (self.videos.shown, self.videos.viewer) = (None, None);
+            self.videos.clear();
+            self.videos.viewer = None;
             return Some("The video track is offline".into());
         }
-        let Some((n, picture, _)) = video.at(at, doc.sample_rate) else {
-            self.videos.shown = None;
+        let hz = doc.sample_rate;
+        let Some((n, picture, _)) = video.at(at, hz) else {
+            self.videos.clear();
             return None;
         };
-        let which = (movie_file(&video.clips[n].media, &self.path), picture);
+        let shot = video.clips[n].clone();
+        let which = (movie_file(&shot.media, &self.path), picture);
         if self.videos.viewer.is_none() {
             match Viewer::new(ctx) {
                 Ok(own) => self.videos.viewer = Some(own),
                 Err(e) => return Some(e.to_string()),
             }
         }
-        let viewer = self.videos.viewer.as_ref()?;
-        let mut board = viewer.board();
-        let want = Some((which.clone(), runs));
-        if board.want != want {
-            board.want = want;
-            viewer.0.1.notify_all();
+        // What goes on in the same clip belongs together. A scrub can also go back.
+        let near = |was: u64| match (runs, self.scrub.is_some()) {
+            (true, _) => (was..=was.saturating_add(NEAR)).contains(&picture),
+            (_, true) => was.abs_diff(picture) <= NEAR,
+            _ => was == picture,
+        };
+        let videos = &mut self.videos;
+        let about = videos.about.as_ref();
+        if !about.is_some_and(|a| a.0 == which.0 && a.1 == shot.start && near(a.2)) {
+            videos.turn += 1;
         }
-        let trouble = board.trouble.as_ref().filter(|t| t.0 == which.0);
-        let trouble = trouble.map(|t| t.1.clone());
-        // This one, or the last one before it that has come.
-        let ready = board
-            .ready
-            .iter()
-            .filter(|p| p.0.0 == which.0 && p.0.1 <= which.1);
+        videos.about = Some((which.0.clone(), shot.start, picture));
+        let turn = videos.turn;
+        let viewer = videos.viewer.as_ref()?;
+        viewer.ask(Some(Want {
+            turn,
+            which: which.clone(),
+            last: shot.first + shot.count - 1,
+            runs,
+        }));
+        let board = viewer.board();
+        let bad = board.bad.iter().find(|b| b.0 == which);
+        let trouble = bad.map(|b| b.1.clone());
+        // This one, or the last one before it that has come in time.
+        let ready = board.ready.iter();
+        let ready = ready.filter(|p| p.0.0 == which.0 && p.0.1 <= picture && p.0.1 >= shot.first);
         let ready = ready.max_by_key(|p| p.0.1).cloned();
         drop(board);
-        if let Some((own, picture)) = ready
-            && self.videos.shown.as_ref().is_none_or(|s| s.0 != own)
-        {
+        let fits = |s: &Shown| s.which == which || s.turn == turn;
+        if trouble.is_some() || !videos.shown.as_ref().is_some_and(fits) {
+            videos.shown = None;
+        }
+        if let Some((own, picture)) = ready.filter(|_| trouble.is_none()) {
             let how = egui::TextureOptions::LINEAR;
-            match &mut self.videos.shown {
-                Some((which, texture)) => {
-                    texture.set(image(&picture), how);
-                    *which = own;
-                }
-                none => *none = Some((own, ctx.load_texture("video", image(&picture), how))),
+            let since = shot.since(own.1, hz);
+            if videos.shown.as_ref().is_none_or(|s| s.which != own) {
+                let texture = ctx.load_texture("video", image(&picture), how);
+                videos.shown = Some(Shown {
+                    turn,
+                    which: own,
+                    since,
+                    texture,
+                });
+            } else if let Some(shown) = &mut videos.shown {
+                (shown.turn, shown.since) = (turn, since);
             }
         }
         if runs {
@@ -590,15 +774,17 @@ impl Studio {
             let ends = [at < r.left() + near, at > r.right() - near];
             ends.contains(&true).then_some(ends[1])
         };
-        if let Some((n, own)) = touch.hover_pos().and_then(&find) {
+        if let Some((_, own)) = touch.hover_pos().and_then(&find) {
             let at = touch.hover_pos().map_or(0., |p| p.x);
             ui.ctx().set_cursor_icon(match edge(own, at) {
                 Some(_) => egui::CursorIcon::ResizeHorizontal,
                 None => egui::CursorIcon::Grab,
             });
-            if touch.secondary_clicked() {
-                self.videos.chosen = Some(n);
-            }
+        }
+        if touch.secondary_clicked() {
+            // The menu is for the clip here, or for none.
+            let at = touch.interact_pointer_pos();
+            self.videos.chosen = at.and_then(&find).map(|c| c.0);
         }
         if touch.drag_started_by(egui::PointerButton::Primary)
             && let Some(at) = ui.input(|i| i.pointer.press_origin())
@@ -722,7 +908,8 @@ impl Studio {
             self.ask_video();
         }
         if spots {
-            self.spot_to_picture();
+            let since = video.at(cursor, hz).map(|v| v.2);
+            self.spot_to_picture(since);
         }
         if let (Some(grid), Some(Cut::Move(_, at) | Cut::Trim(_, _, at))) = (grid, &mut cut) {
             *at = self.score.snap(*at, hz, grid);
@@ -742,7 +929,7 @@ impl Studio {
         // What has gone out of sight is not needed any more.
         board.small = wanted.into_iter().take(KEPT / 2).collect();
         if !board.small.is_empty() {
-            viewer.0.1.notify_all();
+            viewer.shared.1.notify_all();
         }
         drop(board);
         if self.videos.small.len() + made.len() > KEPT {
