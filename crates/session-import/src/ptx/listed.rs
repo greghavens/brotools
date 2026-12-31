@@ -19,6 +19,8 @@ pub(super) struct List {
     /// How many channels each recording has.
     files: HashMap<PathBuf, u8>,
     clips: HashMap<(PathBuf, u32, u64, u64), Vec<Entry>>,
+    /// How many clips have a name, offset and length, whatever they play.
+    named: HashMap<(String, u64, u64), usize>,
 }
 impl List {
     /// The paths of recordings are known from tracks of the file, or of the one
@@ -46,6 +48,8 @@ impl List {
         };
         let mut out = Self::default();
         for (n, clip) in written.clips.iter().enumerate() {
+            let named = (clip.name.clone(), clip.offset, clip.frames);
+            *out.named.entry(named).or_default() += 1;
             let Some(path) = path(clip.media) else {
                 continue;
             };
@@ -74,7 +78,7 @@ impl List {
     }
     /// Whether the file has this very clip: its part of the same recordings, with
     /// its gain. The sides of a stereo clip have to be there under one name, each
-    /// on its side. A name that the user gave has to be the one in the file.
+    /// on its side, and only once. A name that the user gave has to be the one in the file.
     pub fn holds(&self, clip: &Clip) -> bool {
         let mut rest = clip.props.clone();
         (rest.name, rest.channel, rest.line) = Default::default();
@@ -93,14 +97,23 @@ impl List {
             let sides = self.alike(right, clip);
             let sides = sides.into_iter().filter_map(|n| n.strip_suffix(".R"));
             let sides = sides.collect::<std::collections::HashSet<_>>();
+            // Names alone make two of them a pair, so no other may have them.
+            let only = |name: String| {
+                let named = (name, clip.offset, clip.frames);
+                self.named.get(&named) == Some(&1)
+            };
             let mut names = self.alike(left, clip).into_iter();
             names.any(|n| {
                 let name = n.strip_suffix(".L").filter(|n| sides.contains(n));
-                name.is_some_and(|n| own.is_none_or(|own| own == n))
+                name.is_some_and(|n| {
+                    let pair = only(format!("{n}.L")) && only(format!("{n}.R"));
+                    pair && own.is_none_or(|own| own == n)
+                })
             })
         };
         let left = clip.media.as_path();
         match (&clip.right, clip.props.channel, channels(left)) {
+            (Some(_), ..) if clip.sides_agree() == Some(false) => false,
             (Some(right), None, Some(1)) => {
                 let right = right.media.as_path();
                 channels(right) == Some(1) && two(part(left, 0), part(right, 0))
