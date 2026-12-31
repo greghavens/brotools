@@ -635,6 +635,24 @@ fn an_input_and_an_output_that_are_missing_are_both_named() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_missing_output_is_told_again_under_its_new_name() -> Result<()> {
+    let mut room = Room::new()?;
+    room.studio.doc.as_mut().unwrap().outputs = vec![output_at("Phones", 2)];
+    room.press(2, arm::Press::Input);
+    room.step(10);
+    room.studio.tell_silent_outputs();
+    assert!(room.studio.status.contains("Phones is not heard"));
+    // The input stays open, and the older words do not stay beside the new ones.
+    let opened = room.opened();
+    room.studio.doc.as_mut().unwrap().outputs = vec![output_at("Cans", 2)];
+    room.step(5);
+    room.studio.tell_silent_outputs();
+    let status = &room.studio.status;
+    assert!(status.contains("Cans is not heard") && !status.contains("Phones"));
+    assert_eq!(room.opened(), opened);
+    Ok(())
+}
+#[test]
 fn a_lost_input_leaves_playback_alone() -> Result<()> {
     let mut room = Room::new()?;
     room.press(2, arm::Press::Record);

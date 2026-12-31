@@ -1088,6 +1088,8 @@ impl Studio {
         if !taking && !self.reopen(&now, needed, plays) {
             return;
         }
+        // They can have another name or other channels while all stays open.
+        self.name_silent_outputs();
         let Tried { list, on, .. } = now;
         let needed = needed || plays;
         if needed && let Err(e) = self.tune(&list, ready, &on) {
