@@ -2,7 +2,7 @@
 use super::{audio::Clap, load, parts};
 use brotools_hosting::{
     Result,
-    wire::{BLOCK, LATEST},
+    wire::{BLOCK, KNOBS, Kind, Knob, LATEST},
 };
 use clack_extensions::{
     audio_ports::{
@@ -11,9 +11,18 @@ use clack_extensions::{
     },
     latency::{HostLatency, HostLatencyImpl, PluginLatency},
     log::{HostLog, HostLogImpl, LogSeverity},
+    params::{
+        HostParams, HostParamsImplMainThread, HostParamsImplShared, ParamClearFlags,
+        ParamInfoBuffer, ParamInfoFlags, ParamRescanFlags, PluginParams,
+    },
     thread_check::{HostThreadCheck, HostThreadCheckImpl},
 };
-use clack_host::{prelude::*, process::StoppedPluginAudioProcessor};
+use clack_host::{
+    events::{Pckn, event_types::ParamValueEvent, io::EventBuffer},
+    prelude::*,
+    process::StoppedPluginAudioProcessor,
+    utils::ClapId,
+};
 use std::{
     ffi::CString,
     path::Path,
@@ -86,6 +95,15 @@ impl HostAudioPortsImpl for Own<'_> {
         }
     }
 }
+impl HostParamsImplShared for Shared {
+    // Every block has its events, so there is no need for one without audio.
+    fn request_flush(&self) {}
+}
+impl HostParamsImplMainThread for Own<'_> {
+    // The list was read when it was opened, and is kept.
+    fn rescan(&self, _: ParamRescanFlags) {}
+    fn clear(&self, _: ClapId, _: ParamClearFlags) {}
+}
 pub(super) struct Tools;
 impl HostHandlers for Tools {
     type Shared<'a> = Shared;
@@ -95,7 +113,8 @@ impl HostHandlers for Tools {
         all.register::<HostLog>()
             .register::<HostThreadCheck>()
             .register::<HostLatency>()
-            .register::<HostAudioPorts>();
+            .register::<HostAudioPorts>()
+            .register::<HostParams>();
     }
 }
 pub(super) type Stopped = StoppedPluginAudioProcessor<Tools>;
@@ -111,10 +130,25 @@ pub(super) struct Ready {
     pub audio: Stopped,
     pub latency: u32,
     pub ports: [Ports; 2],
+    pub knobs: Vec<Knob>,
+}
+/// Sets a control, from the first frame of the next block on.
+pub(super) fn turn(id: u32, value: f64) -> Option<ParamValueEvent> {
+    Some(ParamValueEvent::new(
+        0,
+        ClapId::from_raw(id)?,
+        Pckn::match_all(),
+        value,
+    ))
 }
 /// What the audio thread asks of the main one.
 pub(super) enum Word {
-    Open(String, u32, SyncSender<Result<(Ready, Arc<Wishes>)>>),
+    Open(
+        String,
+        u32,
+        Vec<(u32, f64)>,
+        SyncSender<Result<(Ready, Arc<Wishes>)>>,
+    ),
     /// Stop it here, start it again and give it back.
     Again(Stopped, SyncSender<Result<Ready>>),
     Close(Stopped),
@@ -123,10 +157,10 @@ pub(super) enum Word {
 #[derive(Clone)]
 pub struct Door(pub(super) Sender<Word>);
 impl Door {
-    pub fn open(&self, name: &str, rate: u32) -> Result<Clap> {
+    pub fn open(&self, name: &str, rate: u32, values: &[(u32, f64)]) -> Result<Clap> {
         let (answer, answered) = sync_channel(1);
         let ended = "the main thread of the helper has ended";
-        let word = Word::Open(name.into(), rate, answer);
+        let word = Word::Open(name.into(), rate, values.into(), answer);
         self.0.send(word).map_err(|_| ended)?;
         let (ready, wishes) = answered.recv().map_err(|_| ended)??;
         Clap::new(ready, wishes, self.0.clone())
@@ -149,8 +183,8 @@ impl Main {
         let mut own: Option<One> = None;
         loop {
             match self.0.recv_timeout(LOOK) {
-                Ok(Word::Open(name, rate, answer)) => {
-                    let made = One::open(&name, rate).map(|(one, ready)| {
+                Ok(Word::Open(name, rate, values, answer)) => {
+                    let made = One::open(&name, rate, &values).map(|(one, ready)| {
                         let wishes = one.wishes.clone();
                         own = Some(one);
                         (ready, wishes)
@@ -181,7 +215,7 @@ impl Main {
     }
 }
 impl One {
-    fn open(name: &str, rate: u32) -> Result<(Self, Ready)> {
+    fn open(name: &str, rate: u32, values: &[(u32, f64)]) -> Result<(Self, Ready)> {
         let (id, file) = parts(name).ok_or("this names no plug-in")?;
         let entry = load(Path::new(file))?;
         let id = CString::new(id)?;
@@ -198,8 +232,61 @@ impl One {
             wishes,
             rate,
         };
+        own.set(values);
         let ready = own.ready()?;
         Ok((own, ready))
+    }
+    /// Sets controls before it starts, as its delay can depend on them.
+    fn set(&mut self, values: &[(u32, f64)]) {
+        let Some(mut plugin) = self.instance.inactive_plugin_handle() else {
+            return;
+        };
+        let Some(all) = plugin.get_extension::<PluginParams>() else {
+            return;
+        };
+        let mut events = EventBuffer::new();
+        for event in values.iter().filter_map(|&(id, value)| turn(id, value)) {
+            events.push(&event);
+        }
+        let mut said = EventBuffer::new();
+        all.flush(
+            &mut plugin,
+            &InputEvents::from_buffer(&events),
+            &mut OutputEvents::from_buffer(&mut said),
+        );
+    }
+    /// Its controls. Those whose numbers make no sense are left out.
+    fn knobs(&mut self) -> Vec<Knob> {
+        let plugin = self.instance.plugin_handle();
+        let Some(all) = plugin.get_extension::<PluginParams>() else {
+            return vec![];
+        };
+        let text = |s: &[u8]| -> String {
+            let s = String::from_utf8_lossy(s);
+            s.chars().filter(|c| !c.is_control()).collect()
+        };
+        let count = all.count(&plugin).min(KNOBS as u32);
+        let knob = |n| {
+            let mut room = ParamInfoBuffer::new();
+            let own = all.get_info(&plugin, n, &mut room)?;
+            let is = |flag| own.flags.contains(flag);
+            let knob = Knob {
+                id: own.id.get(),
+                name: text(own.name),
+                group: text(own.module),
+                least: own.min_value,
+                most: own.max_value,
+                start: own.default_value,
+                kind: Kind {
+                    steps: is(ParamInfoFlags::IS_STEPPED),
+                    automated: is(ParamInfoFlags::IS_AUTOMATABLE),
+                    hidden: is(ParamInfoFlags::IS_HIDDEN),
+                    shows: is(ParamInfoFlags::IS_READONLY),
+                },
+            };
+            knob.is_sound().then_some(knob)
+        };
+        (0..count).filter_map(knob).collect()
     }
     /// Starts it, and reads all that may only change while it is stopped.
     fn ready(&mut self) -> Result<Ready> {
@@ -211,6 +298,7 @@ impl One {
             min_frames_count: block,
             max_frames_count: block,
         };
+        let knobs = self.knobs();
         let audio = self.instance.activate(|_, _| (), how)?;
         let plugin = self.instance.plugin_handle();
         let late = plugin.get_extension::<PluginLatency>();
@@ -223,6 +311,7 @@ impl One {
             audio,
             latency,
             ports,
+            knobs,
         })
     }
     fn ports(&mut self, input: bool) -> Result<Ports> {
