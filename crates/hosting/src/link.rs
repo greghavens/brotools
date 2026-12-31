@@ -24,6 +24,8 @@ const PORT: &str = "BROTOOLS_HELPER_PORT";
 const ALONE: &str = "only Bro Tools starts this program";
 /// How long who calls may take to show the password.
 const SHOW: Duration = Duration::from_secs(1);
+/// So many can do so at once.
+const CALLS: usize = 32;
 
 #[derive(Debug)]
 pub enum Stream {
@@ -69,6 +71,69 @@ impl Write for Stream {
         Ok(())
     }
 }
+/// Somebody who has called, and may be the helper.
+struct Call {
+    stream: TcpStream,
+    shown: Vec<u8>,
+    since: Instant,
+}
+impl Call {
+    /// Whether it has shown the password, or never will. Does not wait.
+    fn look(&mut self, password: &[u8]) -> Option<bool> {
+        let mut some = [0; 64];
+        let room = some.len().min(password.len() - self.shown.len());
+        if self.stream.set_nonblocking(true).is_err() || self.since.elapsed() > SHOW {
+            return Some(false);
+        }
+        match self.stream.read(&mut some[..room]) {
+            Ok(0) => return Some(false),
+            Ok(n) => self.shown.extend(&some[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return None,
+            Err(_) => return Some(false),
+        }
+        if !password.starts_with(&self.shown) {
+            return Some(false);
+        }
+        (self.shown.len() == password.len()).then_some(true)
+    }
+}
+/// Waits for whoever knows the password, until `stop` says why not to. Whatever others do
+/// that call, none of them is waited for.
+fn greet(
+    listener: &TcpListener,
+    password: &[u8],
+    mut stop: impl FnMut() -> Result<()>,
+) -> Result<Stream> {
+    listener.set_nonblocking(true)?;
+    let mut calls: Vec<Call> = vec![];
+    loop {
+        stop()?;
+        if let Ok((stream, from)) = listener.accept()
+            && from.ip().is_loopback()
+            && calls.len() < CALLS
+        {
+            calls.push(Call {
+                stream,
+                shown: vec![],
+                since: Instant::now(),
+            });
+        }
+        // Each shows its password bit by bit. Whoever does not know it is sent away.
+        for n in (0..calls.len()).rev() {
+            match calls[n].look(password) {
+                None => {}
+                Some(false) => _ = calls.remove(n),
+                Some(true) => {
+                    let stream = calls.remove(n).stream;
+                    stream.set_nonblocking(false)?;
+                    stream.set_nodelay(true)?;
+                    return Ok(Stream::Net(stream));
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+}
 /// Starts a helper. `stop` is asked while it is waited for, and says why not to.
 pub fn begin(
     helper: &Helper,
@@ -86,7 +151,6 @@ pub fn begin(
         return Ok((command.spawn().map_err(failed)?, Stream::Pair(own)));
     }
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-    listener.set_nonblocking(true)?;
     let word = || format!("{:016x}", RandomState::new().hash_one(0));
     let password = [word(), word(), word(), word()].concat();
     command.env(PORT, listener.local_addr()?.port().to_string());
@@ -95,26 +159,13 @@ pub fn begin(
         let mut say = child.stdin.take().ok_or("no pipe to the helper")?;
         writeln!(say, "{password}")?;
         drop(say);
-        loop {
+        greet(&listener, password.as_bytes(), || {
             stop()?;
-            if let Ok((mut stream, from)) = listener.accept() {
-                // Whoever else calls is sent away.
-                let mut shown = vec![0; password.len()];
-                stream.set_nonblocking(false)?;
-                stream.set_read_timeout(Some(SHOW))?;
-                let right = from.ip().is_loopback() && stream.read_exact(&mut shown).is_ok();
-                if right && shown == password.as_bytes() {
-                    stream.set_read_timeout(None)?;
-                    stream.set_nodelay(true)?;
-                    return Ok(Stream::Net(stream));
-                }
-                continue;
+            match child.try_wait() {
+                Ok(None) => Ok(()),
+                _ => Err("the helper has ended".into()),
             }
-            if !matches!(child.try_wait(), Ok(None)) {
-                return Err("the helper has ended".into());
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
+        })
     })();
     match called {
         Ok(stream) => Ok((child, stream)),
@@ -152,5 +203,47 @@ pub(crate) fn end(child: &mut Child, wait: Duration) {
     let since = Instant::now();
     while matches!(child.try_wait(), Ok(None)) && since.elapsed() < wait {
         thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whoever_calls_and_says_nothing_holds_nobody_up() -> Result<()> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let place = listener.local_addr()?;
+        let call = |says: &[u8]| -> Result<TcpStream> {
+            let mut stream = TcpStream::connect(place)?;
+            stream.write_all(says)?;
+            Ok(stream)
+        };
+        // One is silent, one shows a part and one something else. They all stay.
+        let _others = [call(b"")?, call(b"pass")?, call(b"wrong one")?];
+        let since = Instant::now();
+        let late = || match since.elapsed() < Duration::from_millis(300) {
+            true => Ok(()),
+            false => Err("too late".into()),
+        };
+        let told = greet(&listener, b"password", late).unwrap_err();
+        assert_eq!(told.to_string(), "too late");
+        assert!(since.elapsed() < Duration::from_millis(900));
+        // The right one shows it in two parts, behind more of the others.
+        let _more = [call(b"")?, call(b"passwore")?];
+        let mut right = call(b"passw")?;
+        let shows = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            right.write_all(b"ord and what follows").map(|()| right)
+        });
+        let since = Instant::now();
+        let mut stream = greet(&listener, b"password", || Ok(()))?;
+        assert!(since.elapsed() < Duration::from_millis(900));
+        let _right = shows.join().map_err(|_| "nobody showed it")??;
+        // Nothing of what follows was taken.
+        let mut next = [0; 16];
+        stream.read_exact(&mut next)?;
+        assert_eq!(&next, b" and what follow");
+        Ok(())
     }
 }
