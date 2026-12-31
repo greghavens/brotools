@@ -9,6 +9,8 @@ struct Choice {
     key: Key,
     edit: Arc<Hand>,
     windows: Vec<(u64, Arc<Hand>)>,
+    /// Lines of the MIDI Event List that are no notes.
+    events: Option<Arc<event_list::Picked>>,
 }
 /// Tells two of them apart without going through every chosen note. A hand
 /// counts its turns, and its notes only become fewer without one.
@@ -25,6 +27,7 @@ struct Key {
     /// The MIDI Editor notes were chosen in last, and whether nothing was
     /// chosen in the Edit window since.
     recent: Option<(u64, bool)>,
+    events: event_list::Turn,
 }
 pub(super) struct Recalled(Arc<Choice>);
 #[derive(Default)]
@@ -52,6 +55,7 @@ impl Studio {
                 .map(|e| (e.id, e.hand.turn, e.hand.chosen.len()))
                 .collect(),
             recent: self.recent_window(),
+            events: self.event_list.turn(),
         }
     }
     /// Look at the selection, and keep it with the steps made since last time.
@@ -79,7 +83,16 @@ impl Studio {
                 (e.id, hand)
             };
             let windows = self.editors.open.iter().map(kept).collect();
-            self.choices.now = Arc::new(Choice { key, edit, windows });
+            let events = match key.events == before.key.events {
+                true => before.events.clone(),
+                false => self.event_list.picked(),
+            };
+            self.choices.now = Arc::new(Choice {
+                key,
+                edit,
+                windows,
+                events,
+            });
         }
         let (done, revision) = (self.history.done(), self.history.revision());
         let all = &mut self.choices;
@@ -150,6 +163,7 @@ impl Studio {
             }
         }
         self.recall_window(key.recent);
+        self.recall_events(to.events.as_deref());
         self.note_choice();
     }
 }
