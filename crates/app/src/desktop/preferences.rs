@@ -14,6 +14,7 @@ const SENDS: &str = "show_send_assignment_level_meter";
 const KEYPAD: &str = "numeric_keypad_mode";
 const APART: &str = "separate_play_and_stop_keys";
 const POINTS: &str = "double_click_selects_automation_breakpoints";
+const DELAY_MODE: &str = "delay_compensation_time_mode";
 const MONITOR: &str = "input_monitoring_follows_selected_track";
 
 /// An object with its values as they are written, which may be more than can be
@@ -65,6 +66,8 @@ pub(super) struct Draft {
     pub send_meters: bool,
     /// Double-Click Selects Automation Breakpoints.
     pub points: bool,
+    /// Delays are shown in milliseconds, not samples.
+    pub delay_ms: bool,
     pub zoom: Choices,
 }
 #[derive(Default)]
@@ -78,6 +81,8 @@ pub(super) struct Preferences {
     pub bare_sends: bool,
     /// A double-click in a lane selects a clip, and not between two points.
     pub whole_clips: bool,
+    /// Delays are shown in milliseconds, not samples.
+    pub delay_ms: bool,
     pub page: Page,
     /// What the window opened with, and what it shows now.
     pub open: Option<(Draft, Draft)>,
@@ -106,6 +111,11 @@ impl Preferences {
         *thru_off = !saved["midi"]["thru"].as_bool().unwrap_or(!*thru_off);
         let points = &saved["editing"][POINTS];
         self.whole_clips = !points.as_bool().unwrap_or(!self.whole_clips);
+        match saved["mixing"][DELAY_MODE].as_str() {
+            Some("milliseconds") => self.delay_ms = true,
+            Some("samples") => self.delay_ms = false,
+            _ => {}
+        }
         zoom.read(&saved["editing"]["zoom_toggle"]);
     }
     /// Writes one setting, or those named of a group. The others stay as another running Bro Tools may
@@ -157,6 +167,7 @@ impl Studio {
             monitor: self.preferences.monitor,
             send_meters: !self.preferences.bare_sends,
             points: !self.preferences.whole_clips,
+            delay_ms: self.preferences.delay_ms,
             zoom: self.zooming.toggle.choices,
         };
         self.preferences.open = Some((now, now));
@@ -184,6 +195,14 @@ impl Studio {
         if now.points != was.points {
             self.preferences.whole_clips = !now.points;
             self.keep_preference("editing", POINTS, now.points.into());
+        }
+        if now.delay_ms != was.delay_ms {
+            self.preferences.delay_ms = now.delay_ms;
+            let unit = match now.delay_ms {
+                true => "milliseconds",
+                false => "samples",
+            };
+            self.keep_preference("mixing", DELAY_MODE, unit.into());
         }
         if now.zoom != was.zoom {
             self.zooming.toggle.choices = now.zoom;
@@ -273,6 +292,19 @@ pub(super) fn face(ui: &mut egui::Ui, page: &mut Page, draft: &mut Draft) -> Opt
             for (n, (name, on)) in all.into_iter().enumerate() {
                 let place = at(64. + 22. * n as f32, 14., 20., 300.);
                 ui.add_enabled_ui(on, |ui| ui.put(place, egui::RadioButton::new(on, name)));
+            }
+            let head = at(150., 14., 16., 300.).left_center();
+            let name = "Delay Compensation Time Mode";
+            text(ui, head, Align2::LEFT_CENTER, 11., HEAD, name);
+            for (n, (name, ms)) in [("Milliseconds", true), ("Samples", false)]
+                .into_iter()
+                .enumerate()
+            {
+                let place = at(174. + 22. * n as f32, 14., 20., 300.);
+                let on = egui::RadioButton::new(draft.delay_ms == ms, name);
+                if ui.put(place, on).clicked() {
+                    draft.delay_ms = ms;
+                }
             }
         }
         Page::Metering => {
