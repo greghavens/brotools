@@ -39,6 +39,7 @@ pub(super) struct Show {
     pub sends: bool,
     pub more_sends: bool,
     pub io: bool,
+    pub delays: bool,
     pub faders: bool,
     pub narrow: bool,
 }
@@ -50,6 +51,7 @@ impl Default for Show {
             sends: true,
             more_sends: false,
             io: true,
+            delays: false,
             faders: true,
             narrow: false,
         }
@@ -357,6 +359,9 @@ impl Turning {
 impl Studio {
     pub(super) fn mix_window(&mut self, ui: &mut egui::Ui) {
         let follows = self.follows();
+        if self.mixer_show.delays {
+            self.time_delays();
+        }
         let Some(doc) = &self.doc else {
             return self.timeline(ui);
         };
@@ -377,6 +382,7 @@ impl Studio {
             + (inserts.len() + sends.len()) as f32 * RACK
             + sends::views::extra(&self.sends, slots)
             + if show.io { PATHS } else { 0. }
+            + if show.delays { delay_view::HIGH } else { 0. }
             + if show.faders { MAIN } else { MAIN - THROW };
         let mut asked = None;
         let mut dark = None;
@@ -421,6 +427,7 @@ impl Studio {
                         meter: self.meters.strips.get(i).copied().unwrap_or_default(),
                         ahead: self.meters.ahead,
                         show,
+                        delay: self.delays.view(doc, i, self.preferences.delay_ms),
                         inserts: inserts.clone(),
                         sends: sends.clone(),
                         rack: sends::views::Rack {
@@ -626,6 +633,7 @@ impl Studio {
             }
             Ask::Arm(how) => self.arm(i, how),
             Ask::Source(choice) => self.choose_source(i, choice),
+            Ask::Delay(to) => self.action(edits::Command::Delay(i, to).into()),
             Ask::MuteAll(mute) => {
                 let all = |d: &mut Session| {
                     d.set_mutes(mute);
@@ -836,6 +844,7 @@ struct Strip<'a> {
     meter: Meter,
     ahead: bool,
     show: &'a Show,
+    delay: delay_view::View,
     inserts: std::ops::Range<usize>,
     sends: std::ops::Range<usize>,
     rack: sends::views::Rack<'a>,
@@ -928,6 +937,15 @@ fn strip(
             ask = act.map(Ask::Track).or(ask);
         }
         y += PATHS;
+    }
+    if look.show.delays {
+        let place = at(y + 2., 3., delay_view::HIGH - 4., part);
+        ui.painter().rect_filled(place, 2., SHADE);
+        if sounds {
+            let place = at(y + 9., 5., 44., slot);
+            ask = delay_view::show(ui, place, &look.delay, track.props.delay).or(ask);
+        }
+        y += delay_view::HIGH;
     }
 
     ui.painter()
