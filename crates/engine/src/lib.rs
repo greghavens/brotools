@@ -29,7 +29,7 @@ mod groups;
 pub use groups::{ClipGroup, LoopTo, Origin, Pass, Unloop};
 mod keys;
 mod loose;
-pub use loose::{Laying, Listed, Row};
+pub use loose::{LATEST, Laying, Listed, Plan, Row, Seat};
 pub mod midi;
 pub mod midi_heard;
 pub mod midi_take;
