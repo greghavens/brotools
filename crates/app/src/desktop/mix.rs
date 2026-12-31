@@ -746,6 +746,7 @@ impl Studio {
     fn turn_one(&mut self, i: usize, n: usize, control: Knob, goal: f32) -> Result<()> {
         let before = self.doc.clone().ok_or("open a session")?;
         let done = self.turn_control(i, riding::What::of(control), goal);
+        let done = done.map(drop);
         let Some(doc) = self.doc.as_ref().filter(|d| **d != before) else {
             return done;
         };
