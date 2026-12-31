@@ -78,12 +78,24 @@ impl Drop for Job {
         self.gone.store(true, Relaxed);
     }
 }
+/// What the window does.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Mode {
+    #[default]
+    Separate,
+    Conform,
+}
 struct Found {
     source: Source,
     all: Triggers,
     seen: u64,
 }
 pub(super) struct Detective {
+    mode: Mode,
+    strength: Option<u8>,
+    exclude: Option<u8>,
+    /// Of these notes, by so much.
+    swing: Option<(u8, u8)>,
     start: String,
     end: String,
     beats: u8,
@@ -120,6 +132,10 @@ pub(super) struct Detective {
 impl Default for Detective {
     fn default() -> Self {
         Self {
+            mode: Mode::default(),
+            strength: Some(100),
+            exclude: None,
+            swing: None,
             start: "1|1".into(),
             end: "2|1".into(),
             beats: 4,
@@ -151,6 +167,7 @@ enum Press {
     Capture,
     Analyze,
     Separate,
+    Conform,
     /// Go to the next beat, or the one before.
     Next(bool),
     /// The beat was tapped, at this second.
@@ -310,7 +327,10 @@ impl Studio {
                 .is_none_or(|f| holds(&f.source, &mut f.seen));
         if !same {
             (d.job, d.found, d.drag) = (None, None, None);
-            d.message = CHANGED.into();
+            // Conforming moves the audio itself, and needs no lines.
+            if d.mode == Mode::Separate {
+                d.message = CHANGED.into();
+            }
         }
         let ready = |j: &mut Job| j.work.as_ref().is_some_and(|w| w.is_finished());
         if let Some(mut job) = d.job.take_if(ready) {
@@ -337,6 +357,7 @@ impl Studio {
         // More or other tracks can be selected by now, as long as the range is
         // the same.
         if let (Some(found), Some(doc), Some(area)) = (&d.found, doc, area)
+            && d.mode == Mode::Separate
             && self.aims(&found.source, &area)
         {
             match self.passage(d, area.range) {
@@ -401,6 +422,24 @@ impl Studio {
             let first = line.at as f64 - sight.visible() / 2.;
             self.show_from(first.max(0.), sight.visible());
         }
+    }
+    /// How far each selected clip goes to the bar and beat that it stands for.
+    fn conform(&self, d: &Detective) -> Result<brotools_engine::ClipMoves> {
+        let area = self.work()?;
+        let passage = self.passage(d, area.range)?;
+        if area.clips.is_empty() {
+            return Err("Select the clips to conform first".into());
+        }
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let bars = Bars::new(doc, &self.score);
+        let how = brotools_engine::Conform {
+            strength: d.strength.unwrap_or(100),
+            exclude: d.exclude,
+            swing: d.swing,
+        };
+        // Places count the ticks of the counters, as those of the bars do.
+        let frame = |p: brotools_engine::Place| bars.at([p.bar, p.beat.into(), p.tick.into()]);
+        doc.conform_moves(&area.clips, &passage, &how, frame)
     }
     /// Opens the question which bar and beat a line stands for.
     pub(super) fn ask_trigger(&mut self, at: u64) {
@@ -467,9 +506,17 @@ impl Studio {
             self.next_beat(&mut d, back);
             ctx.request_repaint();
         }
-        let act = (press == Some(Press::Separate))
-            .then(|| d.cuts(self))
-            .flatten();
+        let act = match press {
+            Some(Press::Separate) => d.cuts(self),
+            Some(Press::Conform) => match self.conform(&d) {
+                Ok(moves) => Some(Action::Command(Command::Conform(moves))),
+                Err(e) => {
+                    d.message = e.to_string();
+                    None
+                }
+            },
+            _ => None,
+        };
         if d.job.is_some() {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
@@ -728,7 +775,13 @@ impl Detective {
                     press = self.selection(ui).or(press);
                 });
                 ui.separator();
-                ui.vertical(|ui| press = self.detection(ui).or(press));
+                ui.vertical(|ui| {
+                    let new = match self.mode {
+                        Mode::Separate => self.detection(ui),
+                        Mode::Conform => self.conforming(ui),
+                    };
+                    press = new.or(press);
+                });
             });
             ui.add_space(4.);
             ui.horizontal(|ui| {
@@ -755,8 +808,16 @@ impl Detective {
                 menus::later(ui, &["MIDI"]);
             });
         for mode in MODES {
-            let own = mode == "Clip Separation";
-            ui.add_enabled(own, egui::RadioButton::new(own, mode));
+            let own = match mode {
+                "Clip Separation" => Some(Mode::Separate),
+                "Clip Conform" => Some(Mode::Conform),
+                _ => None,
+            };
+            let on = own == Some(self.mode);
+            let press = ui.add_enabled(own.is_some(), egui::RadioButton::new(on, mode));
+            if let Some(own) = own.filter(|_| press.clicked()) {
+                self.mode = own;
+            }
         }
     }
     fn selection(&mut self, ui: &mut egui::Ui) -> Option<Press> {
@@ -805,6 +866,42 @@ impl Detective {
         let key = tap.clicked() && !ui.input(|i| i.pointer.primary_released());
         let tapped = (down || key).then(|| Press::Tap(ui.input(|i| i.time)));
         press.or(tapped)
+    }
+    fn conforming(&mut self, ui: &mut egui::Ui) -> Option<Press> {
+        ui.strong("Conform");
+        egui::ComboBox::from_id_salt("conform")
+            .selected_text("Standard")
+            .show_ui(ui, |ui| {
+                _ = ui.selectable_label(true, "Standard");
+                menus::later(ui, &["Groove"]);
+            });
+        for (name, value, first) in [
+            ("Strength", &mut self.strength, 100),
+            ("Exclude Within", &mut self.exclude, 10),
+        ] {
+            ui.horizontal(|ui| {
+                let mut on = value.is_some();
+                if ui.checkbox(&mut on, name).changed() {
+                    *value = on.then_some(first);
+                }
+                if let Some(value) = value {
+                    ui.add(egui::Slider::new(value, 0..=100).suffix("%"));
+                }
+            });
+        }
+        ui.horizontal(|ui| {
+            let mut on = self.swing.is_some();
+            if ui.checkbox(&mut on, "Swing").changed() {
+                self.swing = on.then_some((8, 100));
+            }
+            if let Some((note, percent)) = &mut self.swing {
+                for (own, name) in [(8, "1/8"), (16, "1/16")] {
+                    ui.selectable_value(note, own, name);
+                }
+                ui.add(egui::Slider::new(percent, 0..=150).suffix("%"));
+            }
+        });
+        ui.button("Conform").clicked().then_some(Press::Conform)
     }
     fn detection(&mut self, ui: &mut egui::Ui) -> Option<Press> {
         let mut press = None;
