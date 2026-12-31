@@ -1,0 +1,7 @@
+schema = 1
+name = "Digidesign 003 through a bridge"
+status = "unverified"
+note = "Needs Neyrinck V-Control Pro, a separate program for Mac or Windows, set to Mackie Control, and a FireWire driver for the 003. It has 8 strips. Without that program, use the 003 in MIDI mode."
+protocol = "mackie_control"
+units = 1
+ports = ["V-Control", "V-Control XT-2", "V-Control XT-3", "V-Control XT-4"]

@@ -159,12 +159,17 @@ pub fn begin(
         let mut say = child.stdin.take().ok_or("no pipe to the helper")?;
         writeln!(say, "{password}")?;
         drop(say);
+        // One that is quick has called, said all and ended before anybody looks.
+        let mut gone = None;
         greet(&listener, password.as_bytes(), || {
             stop()?;
-            match child.try_wait() {
-                Ok(None) => Ok(()),
-                _ => Err("the helper has ended".into()),
+            if !matches!(child.try_wait(), Ok(None)) {
+                let since = *gone.get_or_insert_with(Instant::now);
+                if since.elapsed() > Duration::from_millis(500) {
+                    return Err("the helper for plug-ins does not start".into());
+                }
             }
+            Ok(())
         })
     })();
     match called {
