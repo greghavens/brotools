@@ -571,10 +571,11 @@ impl Studio {
                 Command::Repeat(_) | Command::Silence | Command::Strip(..) => true,
                 Command::Group | Command::Ungroup { .. } | Command::Regroup => true,
                 Command::Loop(..) | Command::Unloop(_) | Command::Rename(_) => true,
-                Command::ClearGain | Command::Sync | Command::Unsync => true,
+                Command::ClearGain | Command::Gain(_) | Command::Sync | Command::Unsync => true,
                 Command::Quantize | Command::ToMain => true,
                 Command::SeparateAt(_) | Command::SeparateBeats(..) => true,
                 Command::Conform(_) | Command::Smooth(_) => true,
+                Command::MarkBeats(..) => false,
                 // Of what a MIDI Editor has, only its notes are meant.
                 Command::Notes(change) => {
                     !in_editor() || change.both().is_some_and(|(own, sound, _)| sound && !own)

@@ -179,6 +179,34 @@ impl Triggers {
         };
         Ok(out.into_iter().map(line).collect())
     }
+    /// The frames of the bars and beats that these lines stand for, between both
+    /// ends of the passage. Frames and places rise: of several lines for one place
+    /// the closest counts, and one that meets an end gives way to it.
+    pub fn marks(&self, passage: &Passage, lines: &[Line]) -> Result<Vec<(u64, Place)>> {
+        // A place that was typed right at an end is that of the end.
+        let passage = self.pinned(passage)?;
+        let [start, end] = passage.ends();
+        let far = |(at, tick): (u64, f64)| (passage.exact(at) - tick).abs();
+        let mut out = vec![start];
+        for line in lines {
+            let new = (line.at, passage.tick(line.place)?);
+            if new.0 <= start.0 || new.0 >= end.0 || new.1 <= start.1 || new.1 >= end.1 {
+                continue;
+            }
+            match out[..] {
+                [.., before, last] if new.1 <= last.1 => {
+                    if new.1 > before.1 && far(new) < far(last) {
+                        out.pop();
+                        out.push(new);
+                    }
+                }
+                _ => out.push(new),
+            }
+        }
+        out.push(end);
+        let mark = |(at, tick)| (at, passage.place(tick));
+        Ok(out.into_iter().map(mark).collect())
+    }
 }
 
 #[cfg(test)]
