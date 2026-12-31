@@ -93,6 +93,7 @@ mod start;
 mod step_input;
 mod strip;
 mod surfaces;
+mod surround;
 mod tabbing;
 mod templates;
 mod tempo;
@@ -364,6 +365,7 @@ struct Studio {
     palette: palette::Palette,
     setup: session_setup::Setup,
     hardware: hardware::Hardware,
+    surround: surround::Window,
     scrolling: scrolling::Scrolling,
     usage: usage::Usage,
     workspace: workspace::Workspace,
@@ -2082,7 +2084,10 @@ impl Studio {
     /// The session as the solo and input buttons leave it.
     fn player(&mut self, doc: &Session) -> Result<Player> {
         let player = self.sounding(|own| -> Result<Player> {
-            let mut player = doc.metered(&own.path, &mut own.pool)?;
+            // On all of its channels, or on two.
+            let shown = doc.for_width(own.io.width(false));
+            let mut player = shown.metered(&own.path, &mut own.pool)?;
+            own.surround.strips = doc.channel_strips()?;
             own.add_keys(doc, &mut player);
             Ok(player)
         })?;
@@ -2248,6 +2253,7 @@ impl Studio {
         other.extend((0..strips).filter(|&i| live.is_some_and(|l| l.punched(i))));
         self.meters.listen(mixer, strips, &other);
         self.meters.listen_sends(mixer, self.doc.as_ref(), &other);
+        self.surround.listen(mixer);
         self.hear_load();
         // Once it is over or lost, the cursor read after that is where.
         let how = |p: &Playback| (p.failed(), p.ctrl.done.load(Acquire));
