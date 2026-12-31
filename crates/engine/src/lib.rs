@@ -1309,22 +1309,18 @@ impl Player {
         });
         let parts = parts.flat_map(|(r, both)| both.map(|m| (r.start..r.stop, r.offset, m)));
         let at = self.locate(self.pos);
-        let next = self.repeat.as_ref().map_or(at, |r| r.start);
-        self.head = disk::Head::new(self.rate, (at, next), parts);
+        let start = self.repeat.as_ref().map_or(at, |r| r.start);
+        self.head = disk::Head::new(self.rate, (at, start), parts);
         self.head.as_ref().map_or(Ok(()), |head| head.follow())
-    }
-    pub fn streams(&self) -> bool {
-        self.head.is_some()
     }
     /// Has everything there for a seek to this frame, which then waits for nothing. For
     /// the control thread.
     pub fn seeker(&self) -> impl Fn(u64) + use<> {
-        let own = [
-            self.head.clone(),
-            self.keys.as_ref().and_then(|k| k.player().head.clone()),
-        ];
+        let keys = self.keys.as_ref().and_then(|k| k.player().head.as_ref());
+        // Nothing is read for a player that is gone.
+        let own = [self.head.as_ref(), keys].map(|h| h.map(Arc::downgrade));
         move |frame| {
-            for head in own.iter().flatten() {
+            for head in own.iter().flatten().filter_map(std::sync::Weak::upgrade) {
                 head.next.store(frame, Relaxed);
                 head.prime();
             }
@@ -1332,7 +1328,6 @@ impl Player {
     }
     /// How often since the last time a recording was not there when it had to sound.
     pub fn take_gaps(&mut self) -> u64 {
-        // What plays into keys lacks the same, and that is no other gap.
         std::mem::take(&mut self.gaps)
     }
     fn silence(&mut self) {
@@ -1550,6 +1545,7 @@ impl Player {
         if self.mix(out, live) {
             self.since = self.since.saturating_add(out.len() as u64);
         }
+        self.lost.keys = false;
     }
     fn entry(&self) -> routing::Entry {
         routing::Entry {
@@ -1819,7 +1815,7 @@ impl Player {
             }
         }
         // One that goes on counts once.
-        let gap = std::mem::take(&mut self.lost.gap);
+        let gap = std::mem::take(&mut self.lost.gap) || self.lost.keys;
         self.gaps += u64::from(gap && !self.lost.lacked);
         self.lost.lacked = gap;
         let fade = u64::from(self.rate / 200).max(1);
@@ -1893,6 +1889,8 @@ impl Player {
     ) -> Result<()> {
         (self.monitor, self.keys) = (None, None);
         self.repeat = None;
+        // A file waits for the disk.
+        self.head = None;
         if self.processed() {
             // Tails and envelopes depend on everything before the range, and
             // the output trails the timeline by the plug-in latency.
