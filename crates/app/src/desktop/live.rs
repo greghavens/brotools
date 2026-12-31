@@ -1413,6 +1413,11 @@ impl Studio {
                     Ok(()) => {
                         self.history.record(before);
                         recorded = true;
+                        for (track, (_, clip)) in live.iter().flat_map(|l| &l.woven) {
+                            if let Ok((_, made)) = clip {
+                                made.used.set(inside.contains(track));
+                            }
+                        }
                     }
                     Err(e) => {
                         trouble.push(e.to_string());
