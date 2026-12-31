@@ -96,16 +96,20 @@ pub(super) struct Recovery {
     /// How often in a row only a plug-in has changed.
     alone: u32,
     pub(super) error: Option<String>,
+    /// Counts every change of the session, whatever made it.
+    pub(super) revision: u64,
     pub(super) cleanup_error: Option<String>,
 }
 impl Recovery {
     pub(super) fn changed(&mut self) {
         self.alone = 0;
+        self.revision += 1;
         // Do not postpone indefinitely during continuous edits.
         self.within(DELAY);
     }
     /// A plug-in has another state, which it can have again and again.
     pub(super) fn changed_by_itself(&mut self) {
+        self.revision += 1;
         // From half a minute up to a quarter of an hour, or a plug-in that never rests
         // would have the session written all the time.
         self.within(DELAY * 10 * (1 << self.alone.min(5)));
