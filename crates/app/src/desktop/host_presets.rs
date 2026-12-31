@@ -49,6 +49,21 @@ pub(super) enum Ask {
     /// A file, or the settings that the plug-in begins with.
     Take(Option<PathBuf>),
     Step(isize),
+    /// Yes to going on with the last known sound.
+    GoOn,
+}
+/// What waits for that yes, as a plug-in did not answer.
+#[derive(Clone)]
+pub(super) struct Stale {
+    now: Foreign,
+    values: Values,
+    ask: Ask,
+}
+impl Stale {
+    pub fn asks(&self) -> String {
+        let name = &self.now.name;
+        format!("{name} did not answer. Go on with the sound it was last known to have?")
+    }
 }
 /// Asks one plug-in how it sounds now, for what is to be done with that.
 pub(super) struct Wanted {
@@ -59,11 +74,9 @@ pub(super) struct Wanted {
     values: Values,
     ask: Ask,
 }
-/// The folder of one kind of plug-in. Its name is there for people.
+/// The folder of one kind of plug-in, whatever it is called.
 fn folder(root: &Path, own: &Foreign) -> PathBuf {
-    let plain = own.name.chars().filter(char::is_ascii_alphanumeric);
-    let plain = plain.take(40).collect::<String>();
-    root.join(HOSTED).join(format!("{plain}-{}", own.key()))
+    root.join(HOSTED).join(own.key())
 }
 fn name_of(path: &Path) -> String {
     path.file_stem()
@@ -83,15 +96,20 @@ fn list(root: &Path, own: &Foreign) -> Vec<PathBuf> {
     all.sort_by_key(|p| name_of(p).to_lowercase());
     all
 }
-fn read(path: &Path, own: &Foreign) -> Result<Sound> {
+/// All of a file, unless it is too large to be one of ours.
+fn bytes(path: &Path) -> Result<Vec<u8>> {
     let name = name_of(path);
     let mut bytes = Vec::new();
-    fs::File::open(path)?
-        .take(LARGE + 1)
-        .read_to_end(&mut bytes)?;
+    let file = fs::File::open(path).map_err(|e| format!("“{name}”: {e}"))?;
+    let read = file.take(LARGE + 1).read_to_end(&mut bytes);
+    read.map_err(|e| format!("“{name}”: {e}"))?;
     if bytes.len() as u64 > LARGE {
         return Err(format!("“{name}” is no settings file").into());
     }
+    Ok(bytes)
+}
+fn read(path: &Path, own: &Foreign) -> Result<Sound> {
+    let (name, bytes) = (name_of(path), bytes(path)?);
     let damaged = || format!("the settings file “{name}” is damaged");
     let file = serde_json::from_slice::<Settings>(&bytes).map_err(|_| damaged())?;
     if file.version != 1 {
@@ -106,14 +124,19 @@ fn read(path: &Path, own: &Foreign) -> Result<Sound> {
         false => Err(damaged().into()),
     }
 }
-/// The user default, unless it is one of another plug-in.
+/// Where the user default is or can be. One that is there has to be known for one of
+/// this plug-in, whatever else is wrong with it.
 fn default(root: &Path, own: &Foreign) -> Result<PathBuf> {
     let path = folder(root, own).join(DEFAULT);
-    let file = fs::read(&path).unwrap_or_default();
-    let file = serde_json::from_slice::<Settings>(&file).ok();
-    match file.filter(|f| (&f.format, &f.id) != (&own.format, &own.id)) {
-        Some(file) => Err(format!("this user default is for {}", file.plugin).into()),
-        None => Ok(path),
+    let there = path.symlink_metadata();
+    if there.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(path);
+    }
+    let file = serde_json::from_slice::<serde_json::Value>(&bytes(&path)?);
+    let same = file.is_ok_and(|f| f["format"] == own.format && f["id"] == own.id);
+    match same {
+        true => Ok(path),
+        false => Err(format!("“{}” is not known to be of {}", name_of(&path), own.name).into()),
     }
 }
 fn write(path: &Path, own: &Foreign, replace: bool) -> Result<()> {
@@ -277,6 +300,12 @@ impl Studio {
         if !root.is_absolute() {
             return Err("no folder for settings".into());
         }
+        if matches!(ask, Ask::GoOn) {
+            return match rack.question.take() {
+                Some(Question::Stale(stale)) => self.do_hosted(rack, *stale),
+                _ => Ok(()),
+            };
+        }
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let track = doc.tracks.get(rack.track).ok_or("this track is gone")?;
         let insert = track.inserts.get(rack.slot);
@@ -323,9 +352,11 @@ impl Studio {
             (ask, _) => ask,
         };
         // Nobody but this one is asked.
-        let mut part = doc.clone();
-        let mut only = track.clone();
-        only.inserts = insert.cloned().into_iter().collect();
+        let (mut part, mut only) = (doc.clone(), track.clone());
+        // It stays in its place, as those in frozen audio come first.
+        for (n, other) in only.inserts.iter_mut().enumerate() {
+            other.foreign.take_if(|_| n != rack.slot);
+        }
         part.tracks = vec![only];
         let (capture, of) = (self.hosts.capture(&part), own.instance);
         let worker = thread::Builder::new().name("plug-in settings".into());
@@ -371,25 +402,29 @@ impl Studio {
         }
     }
     fn finish_hosted(&mut self, rack: &mut Rack, wanted: Wanted) -> Result<()> {
-        let gone = "this plug-in is gone";
-        let (part, known) = wanted
-            .worker
-            .join()
-            .map_err(|_| "the plug-in was not asked")?;
-        let (_, _, own) = hosted(self.doc.as_ref(), wanted.of).ok_or(gone)?;
-        let mut now = hosted(Some(&part), wanted.of).ok_or(gone)?.2.clone();
-        if own.values != wanted.values {
+        let done = wanted.worker.join();
+        let (part, known) = done.map_err(|_| "the plug-in was not asked")?;
+        let now = hosted(Some(&part), wanted.of).ok_or("this plug-in is gone")?;
+        let stale = Stale {
+            now: now.2.clone(),
+            values: wanted.values,
+            ask: wanted.ask,
+        };
+        if !known {
+            rack.question = Some(Question::Stale(Box::new(stale)));
+            return Ok(());
+        }
+        self.do_hosted(rack, stale)
+    }
+    /// Does what was asked for with the sound that the plug-in has.
+    fn do_hosted(&mut self, rack: &mut Rack, wanted: Stale) -> Result<()> {
+        let mut now = wanted.now;
+        let own = hosted(self.doc.as_ref(), now.instance).ok_or("this plug-in is gone")?;
+        if own.2.values != wanted.values {
             // It was turned while it was asked.
-            now.values.clone_from(&own.values);
+            now.values.clone_from(&own.2.values);
         }
         let root = self.rack.shelf.root().to_owned();
-        let needs = matches!(
-            wanted.ask,
-            Ask::Save | Ask::SaveAs(_) | Ask::Copy | Ask::SetDefault
-        );
-        if needs && !known {
-            return Err(format!("{} did not answer", now.name).into());
-        }
         let hosted = |of: u64, name: String, path: Option<PathBuf>, kept: Sound| Hosted {
             of,
             name,
@@ -465,7 +500,7 @@ impl Studio {
                 let next = old.unwrap_or(0) as isize + by;
                 all[next.rem_euclid(all.len() as isize) as usize].clone()
             }
-            Ask::Import | Ask::ClearDefault => return Ok(()),
+            Ask::Import | Ask::ClearDefault | Ask::GoOn => return Ok(()),
         };
         let new = match &path {
             Some(path) => read(path, &now)?,
