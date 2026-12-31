@@ -31,6 +31,8 @@ pub(super) enum Dialog {
     },
     /// New beats from Beat Detective, and whether notes stay on their samples.
     Realign(Vec<(u64, Place)>, Meter, bool),
+    /// Pitch and length of clips.
+    Elastic(elastic::Properties),
 }
 impl Dialog {
     fn title(&self) -> &'static str {
@@ -47,6 +49,7 @@ impl Dialog {
             Self::Number(..) => "Renumber Bars",
             Self::Trigger { .. } => "Identify Trigger",
             Self::Realign(..) => "Realign Session",
+            Self::Elastic(_) => "Elastic Properties",
         }
     }
 }
@@ -444,6 +447,12 @@ impl Studio {
                     done |= press(ui, at(ui, 128., 144., 17., 78.), "Cancel", false);
                     ok |= press(ui, at(ui, 128., 229., 17., 78.), "OK", true);
                 }),
+                Dialog::Elastic(own) => sized(ui, 132., 280., |ui| {
+                    let place = at(ui, 8., 16., 88., 248.);
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(place), |ui| own.show(ui));
+                    done |= press(ui, at(ui, 106., 104., 17., 78.), "Cancel", false);
+                    ok |= press(ui, at(ui, 106., 189., 17., 78.), "OK", true);
+                }),
                 Dialog::Realign(_, _, stay) => sized(ui, 106., 300., |ui| {
                     let place = at(ui, 8., 16., 17., 268.);
                     label(
@@ -503,6 +512,7 @@ impl Studio {
             Dialog::Grid(ms) => Command::SeparateOnGrid(ms),
             Dialog::Transients(ms) => return self.separate_at_transients(ms),
             Dialog::Unloop => Command::Unloop(Unloop::Remove),
+            Dialog::Elastic(own) => return self.set_properties(&own),
             Dialog::Realign(marks, meter, stay) => Command::MarkBeats(marks, meter, stay),
             Dialog::Shift(mut shift) => {
                 if let Err(e) = shift.settle(&bars) {
