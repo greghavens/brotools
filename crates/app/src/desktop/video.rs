@@ -773,7 +773,7 @@ impl Studio {
             let ends = [at < r.left() + near, at > r.right() - near];
             ends.contains(&true).then_some(ends[1])
         };
-        if let Some((_, own)) = touch.hover_pos().and_then(&find) {
+        if let Some((_, own)) = touch.hover_pos().and_then(find) {
             let at = touch.hover_pos().map_or(0., |p| p.x);
             ui.ctx().set_cursor_icon(match edge(own, at) {
                 Some(_) => egui::CursorIcon::ResizeHorizontal,
@@ -783,7 +783,7 @@ impl Studio {
         if touch.secondary_clicked() {
             // The menu is for the clip here, or for none.
             let at = touch.interact_pointer_pos();
-            self.videos.chosen = at.and_then(&find).map(|c| c.0);
+            self.videos.chosen = at.and_then(find).map(|c| c.0);
         }
         if touch.drag_started_by(egui::PointerButton::Primary)
             && let Some(at) = ui.input(|i| i.pointer.press_origin())
