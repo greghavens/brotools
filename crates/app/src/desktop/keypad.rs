@@ -113,15 +113,12 @@ fn held_id() -> egui::Id {
 }
 /// Keys that went down as something got the focus, with their text. What it is
 /// shows once it has been drawn with that, so they come again in the next pass.
-#[derive(Clone, Default)]
-struct Unsure {
-    events: Vec<egui::Event>,
-    held: Held,
-}
+type Unsure = Vec<(egui::Event, Held)>;
 fn unsure_id(ctx: &egui::Context) -> egui::Id {
     egui::Id::new("keys for a new focus").with(ctx.viewport_id())
 }
-/// What held the session when those went down that come again in this pass.
+/// Those that come again in this pass, with what held the session as they went
+/// down.
 fn again_id(ctx: &egui::Context) -> egui::Id {
     egui::Id::new("keys that come again").with(ctx.viewport_id())
 }
@@ -173,12 +170,15 @@ pub(super) fn note_typing(ctx: &egui::Context) {
         let (unsure, again) = (unsure_id(ctx), again_id(ctx));
         let last = ctx.data_mut(|d| {
             d.insert_temp(id, now);
+            // Those of a pass that never came to it.
+            d.remove_temp::<Unsure>(again);
             let last = d.remove_temp::<Unsure>(unsure)?;
-            d.insert_temp(again, last.held);
+            d.insert_temp(again, last.clone());
             Some(last)
         });
         if let Some(last) = last {
-            ctx.input_mut(|i| drop(i.events.splice(0..0, last.events)));
+            let events = last.into_iter().map(|e| e.0);
+            ctx.input_mut(|i| drop(i.events.splice(0..0, events)));
         }
     };
     ctx.on_begin_pass("typing", std::sync::Arc::new(note));
@@ -204,42 +204,71 @@ pub(super) fn claim(ctx: &egui::Context) {
 pub(super) fn claim_beside_dialog(ctx: &egui::Context) {
     take(ctx, false);
 }
-fn take(ctx: &egui::Context, enter: bool) {
-    let (place, again) = (unsure_id(ctx), again_id(ctx));
-    let held = ctx.data_mut(|d| {
-        let again = d.remove_temp::<Held>(again).unwrap_or_default();
-        d.get_temp::<Held>(held_id()).unwrap_or_default().or(again)
+/// What held the session as each key went down. Those that come again are ahead of
+/// all others, in their order.
+struct Guards {
+    now: Held,
+    again: std::iter::Peekable<std::vec::IntoIter<(egui::Event, Held)>>,
+}
+impl Guards {
+    fn new(ctx: &egui::Context) -> Self {
+        let again = again_id(ctx);
+        let (now, again) = ctx.data(|d| (d.get_temp(held_id()), d.get_temp::<Unsure>(again)));
+        Self {
+            now: now.unwrap_or_default(),
+            again: again.unwrap_or_default().into_iter().peekable(),
+        }
+    }
+    fn of(&mut self, event: &egui::Event) -> Held {
+        // Some of them can have been taken by others.
+        let mut rest = self.again.clone();
+        match rest.find(|e| e.0 == *event) {
+            Some((_, held)) => {
+                self.again = rest;
+                self.now.or(held)
+            }
+            None => self.now,
+        }
+    }
+}
+/// Takes these keys out of this pass, with the text that follows them, and brings
+/// them again in the next one. To be asked while `is_unsure`.
+pub(super) fn wait(ctx: &egui::Context, own: impl Fn(&egui::Event) -> bool) {
+    let mut guards = Guards::new(ctx);
+    let mut events = vec![];
+    ctx.input_mut(|i| {
+        let mut after = false;
+        i.events.retain(|e| {
+            let key = own(e);
+            let taken = key || after && matches!(e, egui::Event::Text(_));
+            after = key;
+            if taken {
+                events.push((e.clone(), guards.of(e)));
+            }
+            !taken
+        });
     });
+    if !events.is_empty() {
+        let place = unsure_id(ctx);
+        ctx.data_mut(|d| {
+            d.get_temp_mut_or_default::<Unsure>(place).extend(events);
+        });
+        ctx.request_repaint();
+    }
+}
+fn take(ctx: &egui::Context, enter: bool) {
     if is_typed_in(ctx) {
         return;
     }
     let [before, now] = focus(ctx);
     if is_unsure(ctx) {
-        let mut events = vec![];
-        ctx.input_mut(|i| {
-            let mut after = false;
-            i.events.retain(|e| {
-                let own = match pad(e) {
-                    // It presses a button, or ends what is typed.
-                    Some((Pad::Enter, _)) => false,
-                    Some(_) => true,
-                    None => after && matches!(e, egui::Event::Text(_)),
-                };
-                after = own && pad(e).is_some();
-                if own {
-                    events.push(e.clone());
-                }
-                !own
-            });
-        });
-        if !events.is_empty() {
-            ctx.data_mut(|d| d.insert_temp(place, Unsure { events, held }));
-            ctx.request_repaint();
-        }
+        // Enter presses a button, or ends what is typed.
+        wait(ctx, |e| pad(e).is_some_and(|p| p.0 != Pad::Enter));
         return;
     }
     // A button that has the focus is pressed with it.
     let enter = enter && before.is_none() && now.is_none();
+    let mut guards = Guards::new(ctx);
     let mut new = vec![];
     untype(ctx);
     ctx.input_mut(|i| {
@@ -247,7 +276,7 @@ fn take(ctx: &egui::Context, enter: bool) {
             Some((Pad::Enter, _)) if !enter => true,
             Some((pad, repeat)) => {
                 if !repeat {
-                    new.push((pad, held));
+                    new.push((pad, guards.of(e)));
                 }
                 false
             }
