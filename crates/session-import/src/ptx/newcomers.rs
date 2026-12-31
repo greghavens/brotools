@@ -361,6 +361,15 @@ pub(crate) fn save_all(
         let saved = there(of);
         wants.push(Want { at, of, saved });
     }
+    // One that is another kind of track by now has no place.
+    let other = |t: &&Track| known(t.origin).is_some_and(|k| k.1 == 0 && there(k.0)) && !comes(t);
+    if let Some(track) = now.tracks.iter().find(other) {
+        return Err(format!(
+            "nothing was saved. {} is in the file as an audio track and is none any more. Undo that, or save as a Bro Tools session",
+            track.name
+        )
+        .into());
+    }
     // Those that are in the file already come first if there is a limit.
     wants.sort_by_key(|w| !w.saved);
     let mut refused = BTreeMap::new();
@@ -370,6 +379,17 @@ pub(crate) fn save_all(
         wants.retain(|w| !refused.contains_key(&w.at));
         let long = longer(raw, &before, &doc, now, &wants, project)?;
         refused.extend(long.refused);
+        // What an earlier save wrote must not go with this one.
+        if let Some(one) = wants
+            .iter()
+            .find(|w| w.saved && refused.contains_key(&w.at))
+        {
+            return Err(format!(
+                "nothing was saved. {} is in the file and cannot be written as it is now, because {}. Undo what was changed on it, or save as a Bro Tools session",
+                now.tracks[one.at].name, refused[&one.at]
+            )
+            .into());
+        }
         let made = long.made;
         let new = made.iter().filter(|m| !m.saved).map(|m| m.at);
         let new = new.collect::<Vec<_>>();
