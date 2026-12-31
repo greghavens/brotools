@@ -196,6 +196,6 @@ pub fn open(id: &str) -> Result<Box<dyn Unit>> {
             "large" => Some(usize::try_from(number(0))?),
             _ => None,
         },
-        changed: false,
+        changed: what == "large",
     }))
 }
