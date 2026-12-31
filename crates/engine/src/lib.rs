@@ -595,11 +595,18 @@ impl Session {
                 let last = stop.max(c.span().end);
                 end = end.max(last.saturating_sub(t.routing.lead as u64));
                 for part in layers.audible(n) {
+                    let shift = t.routing.shift;
+                    let at = |frame: u64| frame.saturating_add_signed(shift);
+                    // What would play ahead of the session is left out.
+                    let cut = shift.saturating_add_unsigned(part.start).min(0);
+                    if at(part.end) == 0 {
+                        continue;
+                    }
                     regions.push(Region {
                         source: Source::Audio(audio.clone(), right.clone()),
-                        start: part.start,
-                        stop: part.end,
-                        offset: c.offset + (part.start - c.start),
+                        start: at(part.start),
+                        stop: at(part.end),
+                        offset: c.offset + (part.start - c.start) + cut.unsigned_abs(),
                         track: index,
                         gain: if c.muted { 0. } else { c.gain },
                         fades: c.fades,
