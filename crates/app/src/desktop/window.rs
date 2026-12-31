@@ -189,6 +189,22 @@ pub(super) fn struck(i: &egui::InputState, key: egui::Key) -> Option<egui::Modif
         _ => None,
     })
 }
+/// What was held as the button that clicked went up. By the time the frame is
+/// drawn it can be let go. A click by the keyboard goes by the frame.
+pub(super) fn click_keys(ui: &egui::Ui) -> egui::Modifiers {
+    ui.input(|i| {
+        let up = i.events.iter().rev().find_map(|event| match event {
+            egui::Event::PointerButton {
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+                ..
+            } => Some(*modifiers),
+            _ => None,
+        });
+        up.unwrap_or(i.modifiers)
+    })
+}
 /// The choices of a pop-up, which scroll where the window is low.
 pub(super) fn choices(press: &egui::Response, add: impl FnOnce(&mut egui::Ui)) {
     egui::Popup::menu(press).show(|ui| scrolled(ui, add));
