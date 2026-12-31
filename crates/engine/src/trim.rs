@@ -323,6 +323,7 @@ fn mends(a: &Clip, b: &Clip) -> bool {
         && a.files().eq(b.files())
         && (a.gain, a.muted, a.fades) == (b.gain, b.muted, b.fades)
         && a.props.line == b.props.line
+        && a.props.bypassed == b.props.bypassed
         && kept(a) == kept(b)
         && groups::rejoins(a, b)
 }
