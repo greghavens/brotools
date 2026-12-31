@@ -542,6 +542,9 @@ pub(super) fn insert(ui: &mut egui::Ui, place: Rect, track: &Track, n: usize) ->
                             ask = Some(Ask::Wire(mix::Wire::Insert(usize::MAX, s.id)));
                         }
                     }
+                    if let Some(new) = hosts::menu(ui) {
+                        ask = Some(Ask::Wire(mix::Wire::Found(usize::MAX, Box::new(new))));
+                    }
                 });
         });
         return ask;
@@ -553,7 +556,8 @@ pub(super) fn insert(ui: &mut egui::Ui, place: Rect, track: &Track, n: usize) ->
         let press = press.on_hover_text(format!("{title}\nFrozen"));
         return freeze::insert_menu(&press, track, n);
     }
-    let lit = !now.bypass && spec(&now.plugin).is_some();
+    let there = spec(&now.plugin).is_some() || now.foreign.is_some();
+    let lit = !now.bypass && there;
     // All of ours begin alike, which would fill a narrow slot.
     let short = match place.width() < 50. {
         true => title.strip_prefix("Bro ").unwrap_or(&title),
