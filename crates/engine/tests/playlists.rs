@@ -1,7 +1,7 @@
 //! The playlists of audio tracks, through the public API.
 use brotools_engine::{
-    Attribute, Clip, Clips, Duplicate, Fades, GainPoint, Group, History, MediaPool, Result,
-    Session, Take, Track, plugins::Insert,
+    Attribute, Clip, Clips, Duplicate, Fades, GainPoint, Group, History, MediaPool, Reserved,
+    Result, Session, Take, Track, Watch, plugins::Insert,
 };
 use std::{collections::BTreeSet, path::PathBuf};
 
@@ -535,6 +535,37 @@ fn what_is_left_without_them_is_named() -> Result<()> {
     // A damaged file is refused.
     b.doc.tracks[0].props.aside = true;
     assert!(b.render().is_err());
+    Ok(())
+}
+
+#[test]
+fn a_frozen_track_keeps_its_playlist() -> Result<()> {
+    let mut b = bench()?;
+    b.doc.new_playlists(&set([0]), None, false)?;
+    show(&mut b.doc, "Kick.01", "Kick")?;
+    let mut gate = Insert::new("gate");
+    gate.key = None;
+    b.doc.tracks[0].inserts.push(gate);
+    b.doc.save_new(&b.path)?;
+    let reserved = Reserved::default();
+    b.doc.freeze_tracks(
+        &b.path,
+        &mut b.pool,
+        &[(0, None)],
+        &reserved,
+        &Watch::default(),
+    )?;
+    let before = b.doc.clone();
+    // Its file would go on playing what is not there any more.
+    assert!(show(&mut b.doc, "Kick", "Kick.01").is_err());
+    assert!(b.doc.new_playlists(&set([0]), None, false).is_err());
+    // A group it is in stays together, and does not switch in part.
+    let snare = at(&b.doc, "Snare");
+    group(&mut b.doc, 1, set([0, snare]))?;
+    let grouped = b.doc.clone();
+    assert!(b.doc.new_playlists(&set([snare]), None, false).is_err());
+    assert_eq!(b.doc, grouped);
+    assert_eq!(b.doc.tracks[0].clips, before.tracks[0].clips);
     Ok(())
 }
 
