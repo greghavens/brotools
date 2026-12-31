@@ -871,7 +871,7 @@ impl Out {
     }
     fn take_on(
         &mut self,
-        player: Player,
+        mut player: Player,
         clock: Option<Arc<Clock>>,
         cue: Option<Cue>,
         follows: Option<Arc<Control>>,
@@ -881,6 +881,7 @@ impl Out {
         if self.failed() {
             return Err("the output device has stopped".into());
         }
+        player.stream()?;
         let halt = follows.as_ref().map(|last| last.halt.clone());
         // It goes on with what the last one has left of its count-off.
         let left = follows.as_ref().map(|last| last.waits.load(Relaxed));
@@ -888,6 +889,7 @@ impl Out {
             prior: follows.as_ref().map(Arc::downgrade),
             waits: AtomicU64::new(left.unwrap_or(count.frames)),
             halt: halt.unwrap_or_default(),
+            seeker: Some(Box::new(player.seeker())),
             ..Default::default()
         };
         let playback = Playback {

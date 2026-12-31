@@ -89,20 +89,39 @@ impl Reader {
         buffers: &mut [[Frame; routing::TILE]],
         count: usize,
         (rate, end): (u32, u64),
+        (room, lost, live): (&mut [Vec<Frame>; 2], &mut disk::Lost, bool),
     ) {
         self.step(count, rate, end);
         let places = &self.places[..count];
         let ends = places
             .iter()
             .fold((f64::MAX, 0f64), |(a, b), p| (a.min(p.0), b.max(p.0)));
+        // What stands still needs nothing.
+        if places.iter().all(|p| p.1 == 0.) {
+            return;
+        }
+        let [first, second] = room;
         for r in schedule.candidates(regions, ends.0 as u64, ends.1 as u64 + 1) {
             let Source::Audio(left, right) = &r.source else {
                 continue;
             };
-            let right = right.as_ref().unwrap_or(left);
             let sides = r.channel.map_or([0, 1], |ch| [ch; 2]);
             // What was cut away beside it is not heard.
-            let own = r.offset as usize..(r.offset + (r.stop - r.start)) as usize;
+            let (low, high) = (r.start.max(ends.0 as u64), r.stop.min(ends.1 as u64 + 1));
+            if low >= high {
+                continue;
+            }
+            let own = |place: u64| (r.offset + (place - r.start)) as usize;
+            // With those beside them that a line between two goes through. A tile has no
+            // more than a piece, however fast it goes.
+            let part =
+                own(low).saturating_sub(1).max(own(r.start))..(own(high) + 2).min(own(r.stop));
+            let begin = part.start;
+            let left = left.take(part.clone(), live, first, lost);
+            let right = match right {
+                Some(right) => right.take(part, live, second, lost),
+                None => left,
+            };
             for (out, &(place, level)) in buffers[r.track].iter_mut().zip(places) {
                 let whole = place as u64;
                 if !(r.start..r.stop).contains(&whole) {
@@ -116,13 +135,7 @@ impl Reader {
                 };
                 let part = place.fract() as f32;
                 for (n, audio) in [left, right].into_iter().enumerate() {
-                    out[n] += level
-                        * between(
-                            &audio[own.clone()],
-                            sides[n],
-                            from as usize - own.start,
-                            part,
-                        );
+                    out[n] += level * between(audio, sides[n], from as usize - begin, part);
                 }
             }
         }

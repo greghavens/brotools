@@ -39,7 +39,7 @@ pub(super) fn drain(mut file: &File, path: &Path, mut to: impl Write) -> Result<
     Ok(hex(&hash.finalize()))
 }
 /// How much of a file is verified at once.
-const BLOCK: usize = 1 << 20;
+pub(super) const BLOCK: usize = 1 << 18;
 /// Hashes every block of what is written to it.
 #[derive(Default)]
 struct Blocks {
@@ -106,6 +106,9 @@ impl Verified {
             at: 0,
         };
         Ok((hash, verified))
+    }
+    pub fn blocks(&self) -> Vec<[u8; 32]> {
+        self.blocks.clone()
     }
 }
 impl Read for Verified {

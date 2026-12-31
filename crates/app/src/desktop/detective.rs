@@ -66,7 +66,7 @@ struct Job {
     seen: u64,
     /// Nobody waits for it any more.
     gone: Arc<AtomicBool>,
-    work: Option<thread::JoinHandle<Vec<Transient>>>,
+    work: Option<thread::JoinHandle<std::result::Result<Vec<Transient>, String>>>,
 }
 impl Drop for Job {
     fn drop(&mut self) {
@@ -354,14 +354,15 @@ impl Studio {
             for (recorded, behind, at) in all {
                 let place = |at: u64, by: i128| u64::try_from(i128::from(at) + by).unwrap_or(0);
                 let range = place(at.start, -behind)..place(at.end, -behind);
-                let mut own = recorded.transients_in(&range, rate, how, &stop);
+                let own = recorded.transients_in(&range, rate, how, &stop);
+                let mut own = own.map_err(|e| e.to_string())?;
                 if stop.load(Relaxed) {
-                    return vec![];
+                    return Ok(vec![]);
                 }
                 own.iter_mut().for_each(|t| t.at = place(t.at, behind));
                 heard.push(own);
             }
-            brotools_engine::beats_of(heard, rate)
+            Ok(brotools_engine::beats_of(heard, rate))
         };
         let work = thread::Builder::new().name("beats".into()).spawn(look)?;
         (d.found, d.drag, d.chosen, d.fresh) = (None, None, None, None);
@@ -410,7 +411,7 @@ impl Studio {
         let ready = |j: &mut Job| j.work.as_ref().is_some_and(|w| w.is_finished());
         if let Some(mut job) = d.job.take_if(ready) {
             match job.work.take().map(thread::JoinHandle::join) {
-                Some(Ok(all)) => {
+                Some(Ok(Ok(all))) => {
                     let all = Triggers::new(&all);
                     d.message = match all.is_empty() {
                         true => "No beats were found".into(),
@@ -423,6 +424,7 @@ impl Studio {
                         seen: job.seen,
                     });
                 }
+                Some(Ok(Err(e))) => d.message = format!("The analysis failed: {e}"),
                 _ => d.message = "The analysis failed".into(),
             }
         }
