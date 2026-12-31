@@ -781,6 +781,8 @@ pub(super) struct Riding {
     passed: BTreeSet<usize>,
     /// The strips that are let go right now, and the mark that tells of it.
     release: Option<(BTreeSet<usize>, u64)>,
+    /// The stream had no room to let go of what is barred, so that is tried again.
+    letting: bool,
     /// These are taken out of write mode, so nothing begins there.
     leaving: BTreeSet<usize>,
     /// What was written while an edit was prepared, and whether that goes on.
@@ -909,7 +911,9 @@ impl Riding {
     /// Takes the hands off all controls that may not be written any more. The
     /// session has what was written of them.
     pub fn let_barred_go(&mut self, doc: Option<&Session>) {
-        let Some(doc) = doc else { return };
+        let Some(doc) = doc.filter(|_| !self.letting) else {
+            return;
+        };
         for n in (0..self.holds.len()).rev() {
             let hold = &self.holds[n];
             if self.bar(doc, hold.track, hold.what).is_some() {
@@ -1529,6 +1533,9 @@ impl Studio {
         if self.riding.late {
             self.mix();
         }
+        if self.riding.letting {
+            self.hold_back(|riding, doc, i, what| riding.bar(doc, i, what).is_some());
+        }
     }
     /// Where a hand moves a fader. The window may not have seen the stream go on,
     /// or begin elsewhere.
@@ -2039,6 +2046,7 @@ impl Studio {
     /// told first and looked at then, so that no move it has played is missed.
     pub(super) fn hold_back(&mut self, barred: impl Fn(&Riding, &Session, usize, What) -> bool) {
         self.advance();
+        self.riding.letting = false;
         let Some(doc) = &self.doc else { return };
         let over = |r: &Riding, h: &Hold| h.open && barred(r, doc, h.track, h.what);
         let holds = std::mem::take(&mut self.riding.holds).into_iter();
@@ -2052,6 +2060,11 @@ impl Studio {
         self.riding.release = Some((strips, self.riding.marks));
         self.mix();
         self.riding.holds.extend(out);
+        if self.riding.late {
+            // It plays them still, and never heard of this.
+            (self.riding.release, self.riding.letting) = (None, true);
+            return;
+        }
         self.advance();
         self.riding.release = None;
         let Some(doc) = &self.doc else { return };
