@@ -162,6 +162,8 @@ struct Job {
     watch: Arc<Watch>,
     /// The session the render began with.
     before: Session,
+    /// A script waits for it.
+    told: bool,
     worker: Option<thread::JoinHandle<Work>>,
 }
 impl Drop for Job {
@@ -460,17 +462,19 @@ impl Studio {
             title,
             watch,
             before,
+            told: false,
             worker: Some(worker),
         });
         Ok(())
     }
     /// Take over what a finished render made.
-    fn finish_render(&mut self) -> Result<()> {
+    /// Returns the files it has written, or none if it was cancelled.
+    fn finish_render(&mut self) -> Result<Option<Vec<PathBuf>>> {
         let Some(mut job) = self.freezer.job.take() else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(worker) = job.worker.take() else {
-            return Ok(());
+            return Ok(None);
         };
         let made = worker.join().map_err(|_| "the render stopped")?;
         // Cancel can come while the new audio is decoded, or later still.
@@ -489,10 +493,12 @@ impl Studio {
             Ok(made) => made,
             Err(e) if e.is_empty() => {
                 self.status = format!("{} cancelled", job.title);
-                return Ok(());
+                return Ok(None);
             }
             Err(e) => return Err(e.into()),
         };
+        let files = made.files.iter().map(|f| f.to_path_buf());
+        let files = files.collect::<Vec<_>>();
         let Some(doc) = made.doc else {
             let first = made.files.first().map(|f| f.display().to_string());
             let first = first.unwrap_or_default();
@@ -509,12 +515,12 @@ impl Studio {
                         format!("{}, but the session changed meanwhile", self.status).into(),
                     );
                 }
-                return self.arrange(&done, |doc| {
+                self.arrange(&done, |doc| {
                     doc.loose.extend(made.clips);
                     Ok(())
-                });
+                })?;
             }
-            return Ok(());
+            return Ok(Some(files));
         };
         // What was written meanwhile comes on top of the result.
         self.settle_mix();
@@ -528,7 +534,10 @@ impl Studio {
             }
             false => Err("the session changed during the render".into()),
         };
-        result.map_err(|e| discard(&made.files, e))
+        match result {
+            Ok(()) => Ok(Some(files)),
+            Err(e) => Err(discard(&made.files, e)),
+        }
     }
     /// Take the session over, with the new tracks chosen if there are any.
     fn rendered(
@@ -621,7 +630,11 @@ impl Studio {
                 files: doc.bounce_mix(path, pool, &options, reserved, watch)?,
                 ..Default::default()
             })
-        })
+        })?;
+        if let Some(job) = &mut self.freezer.job {
+            job.told = true;
+        }
+        Ok(())
     }
     /// The entries of the Track menu.
     pub(super) fn render_menu(&mut self, ui: &mut egui::Ui) {
@@ -836,7 +849,12 @@ impl Studio {
             job.watch.cancel();
         }
         if job.worker.as_ref().is_none_or(|w| w.is_finished()) {
-            if let Err(e) = self.finish_render() {
+            let told = job.told;
+            let done = self.finish_render();
+            if told {
+                self.end_script_bounce(&done);
+            }
+            if let Err(e) = done {
                 self.status = format!("Error · {e}");
             }
             ctx.request_repaint();
