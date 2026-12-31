@@ -29,7 +29,7 @@ impl Scrub {
     }
 }
 /// The speeds of the keys from 1 to 9. The slowest are in the middle.
-fn locked(digit: u8) -> f64 {
+fn speed(digit: u8) -> f64 {
     match digit {
         0 => 0.,
         1..=4 => -f64::from(1 << (4 - digit)),
@@ -113,8 +113,12 @@ impl Studio {
         own.place = (own.place + by * fine).clamp(0., end);
         own.aim.follow(own.place);
     }
-    /// Fades it out. Returns where it was, and its first track.
+    /// Every scrub ends here, whatever the reason: its sound, its drag and its lock.
+    /// Returns where it was, and its first track.
     pub(super) fn hush_scrub(&mut self) -> Option<(usize, u64)> {
+        if matches!(self.drag, Some(tools::Drag::Scrub)) {
+            self.drag = None;
+        }
         let own = self.scrub.take()?;
         let at = match &own.play {
             Some(_) => own.heard(),
@@ -131,73 +135,94 @@ impl Studio {
         let Some((track, at)) = self.hush_scrub() else {
             return;
         };
-        if extends {
-            let old = self.span.take().map(|s| s.leave_lane(self.end));
-            let mut span = old.unwrap_or_else(|| tools::Span::new(track, self.cursor));
-            span.extend(track, at);
-            self.selection = None;
-            let start = span.range().start;
-            self.span = Some(span);
-            self.action(Action::Place(start));
-        } else if self.preferences.usual.scrubs {
-            self.selection = None;
-            self.span = Some(tools::Span::new(track, at));
-            self.action(Action::Place(at));
-        }
+        let point = tools::Span::new(track, at);
+        let span = match extends {
+            true => {
+                let old = self.span.take().map(|s| s.leave_lane(self.end));
+                let mut span = old.unwrap_or_else(|| tools::Span::new(track, self.cursor));
+                span.extend(track, at);
+                span
+            }
+            false if self.preferences.usual.scrubs => point,
+            false => return,
+        };
+        // As a click or a drag over the tracks does it.
+        self.editors.picks += 1;
+        self.choose_lane(track);
+        let start = span.range().start;
+        self.span = Some(span);
+        self.action(Action::Place(start));
     }
-    /// It was ended from elsewhere, or its output is lost.
+    /// Looks in every frame whether it goes on. One of the mouse ends with its button, and
+    /// a lock only by its keys.
     pub(super) fn poll_scrub(&mut self, ctx: &egui::Context) {
         let Some(own) = &self.scrub else { return };
-        let over = |p: &Playback| p.failed() || p.ctrl.done.load(Relaxed);
-        if own.play.as_ref().is_some_and(over) {
-            self.scrub = None;
-        } else {
-            ctx.request_repaint();
+        let lost = own.play.as_ref().is_some_and(|p| {
+            let over = p.ctrl.done.load(Relaxed) || p.ctrl.retire.load(Relaxed);
+            over || !self.carries(p)
+        });
+        let mouse = own.lock.is_none();
+        let dragged = matches!(self.drag, Some(tools::Drag::Scrub));
+        let away = mouse && (!dragged || self.view != mix::View::Edit);
+        if lost || away || mouse && tools::escaped(ctx) {
+            self.hush_scrub();
+            return;
         }
+        let held = ctx.input(|i| i.pointer.primary_down() && zooming::released(i).is_none());
+        if mouse && !held {
+            let extends = ctx.input(|i| i.modifiers.shift);
+            self.end_scrub(extends);
+            return;
+        }
+        ctx.request_repaint();
     }
     /// Shuttle Lock: the Start key with a digit of the keypad, then more digits, plus
-    /// and minus. The space bar and Escape end it.
-    pub(super) fn shuttle_keys(&mut self, ctx: &egui::Context) -> bool {
-        use egui::{Key, Modifiers};
-        let lock = self.scrub.as_ref().and_then(|s| s.lock);
-        if lock.is_some() {
-            let gone = |key| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key));
-            if gone(Key::Space) || gone(Key::Escape) {
-                self.end_scrub(false);
-                return true;
+    /// and minus. The space bar and Escape end it. Takes them in the order in which they
+    /// came, ahead of all else.
+    pub(super) fn shuttle_keys(&mut self, ctx: &egui::Context) {
+        use keypad::Stroke;
+        let mut from = 0;
+        loop {
+            let lock = self.locked();
+            let Some(key) = keypad::stroke(ctx, &mut from, lock.is_some()) else {
+                return;
+            };
+            match (key, lock) {
+                (Stroke::Digit(n), _) => self.shuttle(speed(n)),
+                (Stroke::Forward, Some(now)) => self.shuttle(now.abs()),
+                (Stroke::Back, Some(now)) => self.shuttle(-now.abs()),
+                (Stroke::End, _) => self.end_scrub(false),
+                _ => {}
             }
         }
-        let Some(start) = edit_menus::START else {
-            return false;
-        };
-        let speed = match (keypad::started(ctx, start, lock.is_some()), lock) {
-            (Some(digit), _) => locked(digit),
-            (None, Some(now)) => {
-                let side = |key, sign: f64| {
-                    let hit = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key));
-                    hit.then_some(now.abs() * sign)
-                };
-                let side = side(Key::Plus, 1.).or_else(|| side(Key::Minus, -1.));
-                let Some(speed) = side else { return false };
-                speed
-            }
-            _ => return false,
-        };
-        if lock.is_none() {
+    }
+    /// The speed of the lock, if there is one.
+    pub(super) fn locked(&self) -> Option<f64> {
+        self.scrub.as_ref()?.lock
+    }
+    /// A digit that came from another window, if there is a lock.
+    pub(super) fn shuttle_digit(&mut self, digit: u8) -> bool {
+        let locked = self.locked().is_some();
+        if locked {
+            self.shuttle(speed(digit));
+        }
+        locked
+    }
+    fn shuttle(&mut self, speed: f64) {
+        if self.locked().is_none() {
             let own = self.span.as_ref().map(|s| s.tracks().collect::<Vec<_>>());
             let own = own.unwrap_or_else(|| self.chosen().into_iter().collect());
             let shown = |i: &usize| self.doc.as_ref().is_some_and(|d| board::seen(d, *i));
             let own = own.into_iter().filter(shown).collect();
             if let Err(e) = self.begin_scrub(own, 0., self.cursor) {
                 self.status = format!("Error · {e}");
-                return true;
+                return;
             }
         }
         if let Some(own) = &mut self.scrub {
             own.aim.run(speed);
             own.lock = Some(speed);
         }
-        true
     }
 }
 
