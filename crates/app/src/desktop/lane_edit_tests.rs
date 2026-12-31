@@ -88,6 +88,63 @@ fn part(gain: f32) -> f32 {
 }
 
 #[test]
+fn a_track_shows_a_control_and_edits_it() -> Result<()> {
+    let mut w = window(Tool::Grab)?;
+    let view = |w: &mut Window, what| {
+        w.studio.answer(0, tracks::Ask::View(what));
+        w.frame(vec![]);
+        w.frame(vec![]);
+    };
+    view(&mut w, Some(What::Volume));
+    let clips = doc(&w).tracks[0].clips.clone();
+    // A click on the line makes a point, and the clip below stays.
+    let row = w.at(0.5, 0, 0.);
+    let lane = Rect::from_min_size(row, vec2(1., tracks::MEDIUM));
+    let at = pos2(row.x, auto_lanes::height(lane, part(1.)));
+    w.hit(at, egui::PointerButton::Primary);
+    assert_eq!(
+        doc(&w).tracks[0].gain_points.len(),
+        1,
+        "{}",
+        w.studio.status
+    );
+    assert_eq!(doc(&w).tracks[0].clips, clips);
+    w.studio.run(Action::Undo(false))?;
+    assert!(doc(&w).tracks[0].gain_points.is_empty());
+    assert_eq!(w.studio.auto_lanes.view(0), Some(What::Volume));
+    // A selection is one of its points, for the clipboard of the lanes.
+    curve(&mut w, 0, &[(12_000, 0.5), (36_000, 0.25)]);
+    w.studio.tool = Tool::Select;
+    let across = |w: &Window, second: f32| pos2(w.at(second, 0, 0.).x, at.y);
+    let (from, to) = (across(&w, 0.1), across(&w, 0.5));
+    drag(&mut w, from, to, Modifiers::NONE);
+    assert_eq!(w.studio.chosen_lane().map(|l| l.2), Some(What::Volume));
+    key(&mut w, egui::Key::C, COMMAND);
+    w.studio.run(Action::Delete)?;
+    assert_eq!(frames(&w, 0), [36_000]);
+    assert_eq!(doc(&w).tracks[0].clips, clips);
+    curve(&mut w, 0, &[]);
+    // The key goes back to the view before, and once more to this one.
+    let minus = [true, false].map(|pressed| Event::Key {
+        key: egui::Key::Minus,
+        physical_key: Some(egui::Key::Minus),
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    w.studio.board.focus = focus::Focus::Commands;
+    w.frame(minus.to_vec());
+    assert_eq!(w.studio.auto_lanes.view(0), None);
+    w.frame(minus.to_vec());
+    assert_eq!(w.studio.auto_lanes.view(0), Some(What::Volume));
+    w.studio.tool = Tool::Grab;
+    view(&mut w, None);
+    w.hit(at, egui::PointerButton::Primary);
+    assert!(doc(&w).tracks[0].gain_points.is_empty());
+    assert!(w.studio.selection.is_some());
+    Ok(())
+}
+#[test]
 fn points_are_added_moved_and_removed_by_the_mouse() -> Result<()> {
     for tool in [Tool::Grab, Tool::Pencil] {
         let mut w = window(tool)?;

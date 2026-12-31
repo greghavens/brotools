@@ -836,6 +836,15 @@ impl PartialEq<PathBuf> for NewFile {
     }
 }
 impl NewFile {
+    /// A file that was just made there, still open.
+    pub fn made(path: PathBuf, file: Option<File>) -> Self {
+        let id = file.and_then(|f| Id::of(f).ok()).map(Arc::new);
+        Self {
+            path,
+            id,
+            halved: false,
+        }
+    }
     /// Move a finished file to this path, unless there is one.
     pub(super) fn publish(
         file: tempfile::NamedTempFile,

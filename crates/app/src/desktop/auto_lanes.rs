@@ -49,6 +49,10 @@ pub(super) enum Do {
     Within,
     /// The height of one lane, or of all that the track has.
     High(Option<u64>, f32),
+    /// The control that the track itself shows, or its clips.
+    View(Option<What>),
+    /// The one that it showed before.
+    LastView,
 }
 /// What the timeline knows and every lane needs.
 pub(super) struct Sight<'a> {
@@ -76,6 +80,10 @@ pub(super) struct Sight<'a> {
 #[derive(Default)]
 pub(super) struct Lanes {
     own: BTreeMap<usize, Own>,
+    /// What tracks show over their clips.
+    views: BTreeMap<usize, Lane>,
+    /// What each of them showed before that.
+    before: BTreeMap<usize, Option<What>>,
     next: u64,
     sums: riding::Sums,
     /// What the mouse holds in one of them.
@@ -86,19 +94,40 @@ pub(super) struct Lanes {
 impl Lanes {
     /// What this lane shows, if it is there.
     pub fn what(&self, i: usize, id: u64) -> Option<What> {
-        let mut all = self.shown(i).iter();
+        let mut all = self.shown(i).iter().chain(self.views.get(&i));
         all.find(|l| l.id == id).map(|l| l.what)
     }
     /// The lane that was made last, if it shows this.
     fn newest(&self, i: usize, what: What) -> Option<u64> {
-        let mut all = self.shown(i).iter();
+        let mut all = self.shown(i).iter().chain(self.views.get(&i));
         all.find(|l| (l.id, l.what) == (self.next, what))
             .map(|l| l.id)
     }
     /// The first lane that shows this.
     pub fn id(&self, i: usize, what: What) -> Option<u64> {
-        let mut all = self.shown(i).iter();
+        let mut all = self.shown(i).iter().chain(self.views.get(&i));
         all.find(|l| l.what == what).map(|l| l.id)
+    }
+    /// What the track itself shows in place of its clips.
+    pub fn view(&self, i: usize) -> Option<What> {
+        self.views.get(&i).map(|l| l.what)
+    }
+    /// The curve over the clips of a track.
+    pub fn show_view(
+        &self,
+        ui: &egui::Ui,
+        i: usize,
+        body: Rect,
+        sight: &Sight,
+        marked: Option<&Range<u64>>,
+    ) -> Option<Ask> {
+        let view = self.views.get(&i)?;
+        let trace = sight.riding.trace(sight.drawn, i, view.what, &self.sums);
+        ui.painter_at(body)
+            .rect_filled(body, 0., C::from_black_alpha(150));
+        paint(ui, body, sight, i, trace.as_ref(), marked, true);
+        let own = (i, view.id, view.what);
+        lane_edit::show(ui, body, sight, own, &trace?, marked, self.hand.as_ref())
     }
     /// The lanes that a track shows.
     fn shown(&self, i: usize) -> &[Lane] {
@@ -122,6 +151,8 @@ impl Lanes {
         self.hand = None;
         self.lost = false;
         self.own.clear();
+        self.views.clear();
+        self.before.clear();
     }
     /// The tracks have moved to other places, or are gone, and so have sends.
     pub fn follow(
@@ -145,6 +176,24 @@ impl Lanes {
             Some((to, own))
         };
         self.own = all.filter_map(place).collect();
+        let all = std::mem::take(&mut self.views).into_iter();
+        let place = |(i, mut view): (usize, Lane)| {
+            let to = places.get(i).copied().flatten()?;
+            let (a, b) = (old.tracks.get(i)?, new.tracks.get(to)?);
+            view.what = view
+                .what
+                .moved(trail, i, a, b)
+                .filter(|what| what.is_there(b))?;
+            Some((to, view))
+        };
+        self.views = all.filter_map(place).collect();
+        let all = std::mem::take(&mut self.before).into_iter();
+        let place = |(i, what): (usize, Option<What>)| {
+            let to = places.get(i).copied().flatten()?;
+            let (a, b) = (old.tracks.get(i)?, new.tracks.get(to)?);
+            Some((to, what.and_then(|what| what.moved(trail, i, a, b))))
+        };
+        self.before = all.filter_map(place).collect();
     }
     fn lane(&mut self, what: What, high: f32) -> Lane {
         self.next += 1;
@@ -227,6 +276,26 @@ impl Lanes {
                     self.next = next;
                 }
             }
+            Do::View(to) => {
+                let was = self.view(i);
+                if was != to {
+                    self.before.insert(i, was);
+                    self.views.remove(&i);
+                }
+                if let Some(what) = to.filter(|_| was != to) {
+                    let lane = self.lane(what, USUAL);
+                    self.views.insert(i, lane);
+                }
+            }
+            Do::LastView => {
+                // Of a track that had only one it is the volume or the clips.
+                let usual = self.view(i).is_none().then_some(What::Volume);
+                let last = self.before.get(&i).copied().unwrap_or(usual);
+                let last = last.filter(|what| can.contains(what)).or(usual);
+                if last.is_none_or(|what| can.contains(&what)) {
+                    return self.act(doc, i, Do::View(last), None);
+                }
+            }
             Do::Only(what) => self.put(i, &[what]),
             Do::All => self.put(i, &can),
             Do::Automated | Do::Within => {
@@ -303,7 +372,7 @@ impl Lanes {
             }
             let [head, body] = row.split_left_right_at_x(sight.left).into();
             let trace = sight.riding.trace(sight.drawn, i, lane.what, &self.sums);
-            paint(ui, body, sight, i, trace.as_ref(), marked.as_ref());
+            paint(ui, body, sight, i, trace.as_ref(), marked.as_ref(), false);
             if let Some(trace) = &trace {
                 let own = (i, lane.id, lane.what);
                 let hand = self.hand.as_ref();
@@ -449,9 +518,12 @@ fn paint(
     i: usize,
     trace: Option<&Trace>,
     marked: Option<&Range<u64>>,
+    over: bool,
 ) {
     let p = ui.painter_at(lane);
-    p.rect_filled(lane, 0., C::from_gray(19));
+    if !over {
+        p.rect_filled(lane, 0., C::from_gray(19));
+    }
     for &at in &sight.lines {
         p.vline(at, lane.y_range(), Stroke::new(1_f32, C::from_gray(42)));
     }
@@ -480,7 +552,10 @@ fn paint(
         }
         let still = sight.doc.tracks[i].is_automation_off() || !sight.doc.is_active(i);
         let ink = match still {
+            true if over => C::from_gray(170),
             true => C::from_gray(110),
+            // It has to stand out from the clips.
+            false if over => C::WHITE,
             false => tracks::color(sight.doc, i),
         };
         let (line, dots) = drawn(trace, lane, sight.x, sight.frame);
@@ -610,12 +685,28 @@ impl Studio {
             _ => None,
         };
         let Some(doc) = &self.doc else { return };
+        let view = |all: &Lanes| all.views.get(&i).map(|l| l.id);
+        let shown = view(&self.auto_lanes);
         if let Err(e) = self.auto_lanes.act(doc, i, act, within) {
             self.status = e.into();
         }
+        if view(&self.auto_lanes) != shown {
+            // Whatever the mouse holds belongs to what was there.
+            (self.drag, self.auto_lanes.hand) = (None, None);
+            self.editors.edit.cancel();
+            if let Some(detective) = &mut self.editing.detective {
+                detective.let_go();
+            }
+        }
+        // The lane that shows another control now.
+        let turned = match act {
+            Do::Turn(id, what) => Some((id, what)),
+            Do::View(_) | Do::LastView => shown.zip(self.auto_lanes.view(i)),
+            _ => None,
+        };
         let was = self.span.clone();
         // What is selected now is in the lane that is turned, and stays there.
-        if let (Do::Turn(id, what), Some(span)) = (act, &self.span)
+        if let (Some((id, what)), Some(span)) = (turned, &self.span)
             && (span.lane(), *span.tracks().start()) == (Some(id), i)
             && !self.lane_shown(Some(span))
         {
@@ -634,8 +725,8 @@ impl Studio {
         if let Some(kept) = self.zooming.toggle.span()
             && !self.lane_shown(Some(kept))
         {
-            let turned = match act {
-                Do::Turn(id, what) if kept.lane() == Some(id) => {
+            let turned = match turned {
+                Some((id, what)) if kept.lane() == Some(id) => {
                     self.auto_lanes.newest(*kept.tracks().start(), what)
                 }
                 _ => None,
