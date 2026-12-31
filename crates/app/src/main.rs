@@ -791,7 +791,12 @@ impl Renderer {
         }
         let live = if self.carries { live } else { &[] };
         self.fed |= !live.is_empty();
+        let at = self.player.position();
         self.player.render_with(frames, live);
+        let gaps = self.player.take_gaps();
+        if gaps > 0 {
+            self.ctrl.notices.lack(gaps, at);
+        }
         if let Some(cue) = self.cue.as_mut().filter(|_| self.playing) {
             cue.gone += frames.len() as u64;
         }
@@ -846,13 +851,15 @@ impl Renderer {
         }
     }
 }
-fn play(player: Player, id: Option<&String>) -> Result<()> {
+fn play(mut player: Player, id: Option<&String>) -> Result<()> {
     let reach = player
         .placed()
         .map(|(_, (first, stereo), _)| first.saturating_add(stereo.into()));
     let reach = reach.collect();
     let id = id.map(String::as_str);
     let mut out = Out::open(id, player.sample_rate(), None, None, &reach)?;
+    player.stream()?;
+    let prepare = player.seeker();
     let playback = out.play(player, None)?;
     let ctrl = &playback.ctrl;
     println!("Commands are pause, play, seek FRAME, stop (rewind), quit");
@@ -876,7 +883,10 @@ fn play(player: Player, id: Option<&String>) -> Result<()> {
                     .and_then(|n| n.parse::<u64>().ok())
                     .filter(|n| *n < STOP - 1)
                 {
-                    Some(n) => n + 1,
+                    Some(n) => {
+                        prepare(n);
+                        n + 1
+                    }
                     None => {
                         eprintln!("invalid command");
                         continue;
