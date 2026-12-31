@@ -670,6 +670,8 @@ fn states(a: &TrackProps, b: &TrackProps) -> [(&'static str, bool); 12] {
         playlist: _,
         // As before, this is not written, and is no edit.
         input_only: _,
+        // Taken out ahead of a save, with the clips.
+        note_clips: _,
         mark: _,
     } = a;
     [
