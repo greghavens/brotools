@@ -128,6 +128,55 @@ impl Passage {
         let exact = last.map_or(exact, |l| exact.max(l + 1.));
         next.map_or(exact, |n| exact.min(n - 1.))
     }
+    /// The place in ticks that a clip at this frame is meant for, how far it is from
+    /// there, and half the way from line to line. The lines are those that sounds
+    /// fall on, as far as the clip can `reach` them. Of these notes every other one
+    /// swings, by so many percent of a triplet.
+    pub(super) fn target(
+        &self,
+        at: u64,
+        swing: Option<(u8, u8)>,
+        reach: impl Fn(f64) -> bool,
+    ) -> Option<(f64, [f64; 2])> {
+        let own = self.exact(at);
+        let first = (own / self.bar).floor();
+        let shift = |line: f64| match swing {
+            Some((note, percent)) => {
+                let unit = TICKS * 4. / f64::from(note.max(1));
+                let n = (line / unit).round();
+                let odd = n % 2. == 1. && (line - n * unit).abs() < 0.5;
+                f64::from(u8::from(odd)) * unit / 3. * f64::from(percent) / 100.
+            }
+            None => 0.,
+        };
+        let mut best: Option<f64> = None;
+        // The first bar from here on that will do as a whole.
+        let holds = |n: u64| reach((first + n as f64) * self.bar);
+        let far = (0..48).map(|n| 1_u64 << n).find(|n| holds(*n))?;
+        let (mut low, mut far) = (0, far);
+        while low < far {
+            let middle = low + (far - low) / 2;
+            match holds(middle) {
+                true => far = middle,
+                false => low = middle + 1,
+            }
+        }
+        // Its last lines ahead can do as well.
+        for n in [0, 1, far.saturating_sub(1), far] {
+            let start = (first + n as f64) * self.bar;
+            for step in [self.step, self.beat] {
+                let lines = (0..).map(|n| f64::from(n) * step);
+                for line in lines.take_while(|l| *l < self.bar) {
+                    let line = start + line + shift(line);
+                    let nearer = best.is_none_or(|b| (line - own).abs() < (b - own).abs());
+                    if nearer && reach(line) {
+                        best = Some(line);
+                    }
+                }
+            }
+        }
+        best.map(|line| (line, [(line - own).abs(), self.step / 2.]))
+    }
     /// The line that a frame falls on, in ticks, what it is, and how far off.
     pub(super) fn line(&self, at: u64) -> (f64, Pulse, f64) {
         let place = self.exact(at);
