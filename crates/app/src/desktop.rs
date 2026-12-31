@@ -2335,10 +2335,9 @@ impl Studio {
             if self.edit_window_notes(ctx) {
                 return;
             }
-            // Digits set the speed of a shuttle while there is one.
-            self.shuttle_keys(ctx);
             // A 1 of the keypad is no 1 for what follows.
             keypad::claim(ctx);
+            self.shuttle_keys(ctx);
             if self.dynamic_keys(ctx)
                 || self.render_keys(ctx)
                 || self.tab_keys(ctx)
