@@ -207,7 +207,42 @@ impl Recovery {
         Ok(())
     }
 }
+/// The program as the window holds it. However that ends, what is not saved yet is written
+/// once more on the way out.
+pub(super) struct Kept(pub Studio);
+impl eframe::App for Kept {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+        let done = catch_unwind(AssertUnwindSafe(|| self.0.update(ctx, frame)));
+        start::forget_lost();
+        if let Err(why) = done {
+            // At once, as the system can end the program while the rest is taken apart.
+            self.0.keep_unsaved();
+            resume_unwind(why);
+        }
+    }
+}
+impl Drop for Kept {
+    fn drop(&mut self) {
+        self.0.keep_unsaved();
+    }
+}
 impl Studio {
+    /// Writes an autosave now if the last edits have none yet. Closing in the usual way has
+    /// asked before, and leaves nothing to do here.
+    fn keep_unsaved(&mut self) {
+        let owed = self.recovery.due.take().is_some() | self.recovery.job.take().is_some();
+        let doc = self.doc.as_ref().filter(|_| owed && !self.allow_close);
+        let Some(doc) = doc.filter(|_| self.dirty()) else {
+            return;
+        };
+        let written =
+            root().and_then(|dir| Snapshot::write(&dir, doc, &self.path, self.original.as_ref()));
+        match written {
+            Ok(own) => eprintln!("Autosaved to {}", own.path.display()),
+            Err(e) => eprintln!("Autosave failed: {e}"),
+        }
+    }
     pub(super) fn recover(&mut self) -> Result<()> {
         if self.dirty() {
             return Err("save edits before recovering another session".into());
