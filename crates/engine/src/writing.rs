@@ -53,13 +53,10 @@ pub struct Automated {
     /// No mode writes the volume, the pan or the mute.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub safe: bool,
-    /// What is written of levels goes into their trims, which change them by that
-    /// much.
+    /// What is written of levels changes their automation by that much, and does
+    /// not take its place.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub trim: bool,
-    /// Changes the volume over time, until that takes it over.
-    #[serde(skip_serializing_if = "<[GainPoint]>::is_empty")]
-    pub trims: Points,
 }
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -579,6 +576,58 @@ pub fn write((own, old): &Volume, ride: &Ride, back: u64) -> Result<Volume> {
     let point = |((frame, [gain, _]), step): Held| GainPoint { frame, gain, step };
     let out = all.into_iter().map(point).collect::<Vec<_>>();
     Ok((gain, out.into()))
+}
+/// Changes a volume by as much as a fader was moved from its middle. What was there
+/// goes on below it, and behind it the change fades within `back` frames.
+pub fn trim(old: &Volume, by: &Ride, back: u64) -> Result<Volume> {
+    let lines = by.lines();
+    let (Some(&(from, _)), Some(&(last, end))) = (lines.first(), lines.last()) else {
+        return Ok(old.clone());
+    };
+    if lines.iter().all(|l| l.1 == 1.) {
+        return Ok(old.clone());
+    }
+    let points = |line: &[(u64, f32)]| -> Points {
+        let point = |&(frame, gain): &(u64, f32)| GainPoint {
+            frame,
+            gain,
+            step: false,
+        };
+        line.iter().map(point).collect()
+    };
+    let behind = last.checked_add(back.max(1)).ok_or("position overflow")?;
+    let mut fades = lines.clone();
+    if end != 1. {
+        fades.push((behind, 1.));
+    }
+    let to = fades.last().map_or(last, |l| l.0);
+    let by = points(&fades);
+    let mut frames = fades.iter().map(|l| l.0).collect::<BTreeSet<_>>();
+    for p in old.1.iter().filter(|p| (from..=to).contains(&p.frame)) {
+        // One frame ahead, as it can jump there.
+        frames.extend([p.frame.saturating_sub(1).max(from), p.frame]);
+    }
+    let level = |frame| level_at((old.0, &old.1), frame) * level_at((1., &by), frame);
+    // Between two of them both can move, and then the line is bent.
+    const PARTS: u64 = 8;
+    let mut ride = Ride::default();
+    let mut before = None::<u64>;
+    for frame in frames {
+        if let Some(a) = before.filter(|a| frame - a > PARTS) {
+            let moves = |line: &Volume| {
+                level_at((line.0, &line.1), a) != level_at((line.0, &line.1), frame)
+            };
+            if moves(old) && moves(&(1., by.clone())) {
+                (1..PARTS).for_each(|n| {
+                    let at = a + (frame - a) * n / PARTS;
+                    ride.note(at, level(at).min(MAX_GAIN));
+                });
+            }
+        }
+        ride.note(frame, level(frame).min(MAX_GAIN));
+        before = Some(frame);
+    }
+    write(old, &ride, 1)
 }
 /// The positions of a pan: where it stands and the points that move it instead.
 pub type Path = (Pan, Arc<[PanPoint]>);
