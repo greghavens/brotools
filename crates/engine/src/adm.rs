@@ -127,12 +127,18 @@ fn clean(text: &str) -> String {
     }
     out
 }
-fn time(frame: u64, rate: u32) -> String {
+/// Hundred thousandths of a second, as times are written.
+fn ticks(frame: u64, rate: u32) -> u64 {
     let rate = u64::from(rate.max(1));
-    let (seconds, rest) = (frame / rate, frame % rate);
-    let part = rest * 100_000 / rate;
+    frame / rate * 100_000 + frame % rate * 100_000 / rate
+}
+fn written(ticks: u64) -> String {
+    let seconds = ticks / 100_000;
     let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
-    format!("{h:02}:{m:02}:{s:02}.{part:05}")
+    format!("{h:02}:{m:02}:{s:02}.{:05}", ticks % 100_000)
+}
+fn time(frame: u64, rate: u32) -> String {
+    written(ticks(frame, rate))
 }
 fn label(s: &Speaker) -> String {
     match s.angles {
@@ -150,31 +156,45 @@ impl Object {
     /// Until when each block lasts, and where the object is by then.
     fn blocks(&self, range: &Range<u64>, rate: u32) -> Vec<(u64, Position)> {
         let still = self.at(range.start);
-        let mut out = Vec::new();
+        let mut out = Vec::<(u64, Position)>::new();
+        // A block that is too short to be written goes into the one ahead of it.
+        let mut push = |to: u64, at: Position| {
+            let from = out.last().map_or(range.start, |b| b.0);
+            match out.last_mut() {
+                Some(last) if ticks(to - range.start, rate) == ticks(from - range.start, rate) => {
+                    last.1 = at;
+                }
+                _ => out.push((to, at)),
+            }
+        };
         // A place is reached at the end of its block, so the first one only tells where
         // it begins.
         let step = u64::from(rate / 20).max(1);
+        let least = range.start + u64::from(rate.div_ceil(100_000));
         let mut from = range.start;
         for p in self.how.points.windows(2).filter(|p| p[0].at != p[1].at) {
             let (first, last) = (p[0].frame.max(range.start), p[1].frame.min(range.end));
             if first >= last {
                 continue;
             }
-            if first > from || out.is_empty() {
-                let begin = first.max(range.start + 1);
-                out.push((begin, self.at(first)));
-                from = begin;
+            if first > from || from == range.start {
+                from = first.max(least).min(range.end);
+                push(from, self.at(first));
             }
             while from < last {
                 from = (from + step).min(last);
-                out.push((from, self.at(from)));
+                push(from, self.at(from));
             }
         }
-        if out.is_empty() {
+        if from == range.start {
             return vec![(range.end, still)];
         }
         if from < range.end {
-            out.push((range.end, self.at(range.end)));
+            push(range.end, self.at(range.end));
+        }
+        // The last one reaches the end, also where that is too near to be written.
+        if let Some(last) = out.last_mut() {
+            last.0 = range.end;
         }
         out
     }
@@ -330,12 +350,7 @@ fn model(
 }
 /// The time between two frames, as both are written.
 fn span(from: u64, to: u64, rate: u32) -> String {
-    let rate = u64::from(rate.max(1));
-    let part = |frame: u64| frame / rate * 100_000 + frame % rate * 100_000 / rate;
-    let long = part(to) - part(from);
-    let seconds = long / 100_000;
-    let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
-    format!("{h:02}:{m:02}:{s:02}.{:05}", long % 100_000)
+    written(ticks(to, rate) - ticks(from, rate))
 }
 
 impl Session {
@@ -386,8 +401,12 @@ impl Session {
             // It is noted by itself on the way to the master, which nobody writes.
             let number = MOST_OUTPUTS + objects.len();
             let into = doc.aside(number);
-            doc.tracks[t].routing.output = Some(into);
-            surround::unpan(&mut doc.tracks[t]);
+            let send = surround::whole(track, into);
+            doc.tracks[t].routing.sends.push(send);
+            // Its part of the LFE is still in the bed, as an object has none.
+            if let Some(own) = &mut doc.tracks[t].props.surround {
+                own.bare = true;
+            }
             let sides: &[f32] = if surround::is_mono(track) {
                 &[0.]
             } else {
@@ -413,7 +432,11 @@ impl Session {
         let range = options.range.clone();
         let (reels, range) = doc.reels(project, pool, &froms, (range, &options.folder), watch)?;
         let rate = self.sample_rate;
-        let (text, table) = model(base, layout, &objects, &range, rate)?;
+        let (mut text, table) = model(base, layout, &objects, &range, rate)?;
+        // Some readers stumble over the padding of an odd length.
+        if !text.len().is_multiple_of(2) {
+            text.push('\n');
+        }
         let shape = Shape {
             rate,
             depth: Depth::Int24,
