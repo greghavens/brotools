@@ -1078,6 +1078,7 @@ fn a_groove_is_taken_kept_and_given_to_notes_and_clips() -> Result<()> {
     (d.mode, d.grooves) = (Mode::Conform, true);
     d.groove = Some(grooves::Chosen {
         name: grooves::CLIPBOARD.into(),
+        path: None,
         groove: groove.clone(),
     });
     let moves = w.studio.conform(&d)?;
