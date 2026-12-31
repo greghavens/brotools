@@ -510,7 +510,7 @@ fn knob(ui: &mut egui::Ui, at: Rect, p: &Param, value: &mut f32, ink: C, lit: bo
     let touch = ui.interact(at, ui.id().with("knob"), egui::Sense::click_and_drag());
     let on = ui.is_enabled();
     touch.widget_info(|| egui::WidgetInfo::slider(on, f64::from(*value), p.name));
-    if touch.double_clicked() || touch.clicked() && window::click_keys(ui).alt {
+    if touch.double_clicked() || touch.clicked() && window::click_keys(&touch).alt {
         *value = p.default;
     } else if touch.dragged() {
         let moved = touch.drag_delta();
