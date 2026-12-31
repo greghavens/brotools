@@ -185,7 +185,7 @@ impl Studio {
         }
     }
     pub(super) fn ask_repeat(&mut self) {
-        // Notes repeat too.
+        // Notes repeat too, and points in a lane.
         let notes = self
             .doc
             .as_ref()
@@ -194,7 +194,7 @@ impl Studio {
                 let all = clipboard::Holds::Notes.reach(doc, span.tracks());
                 self.ranged() && !all.is_empty()
             });
-        match notes && !self.in_lane() {
+        match self.chosen_lane().is_some() || notes && !self.in_lane() {
             true => self.editing.dialog = Some(Dialog::Repeat(1)),
             false => self.open_edit(Dialog::Repeat(1)),
         }
