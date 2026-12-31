@@ -1089,7 +1089,10 @@ impl Studio {
             kit: ed.kit,
             shape: ed.shape,
             snap: gridded.then_some(&nearest),
-            line: &|t| grid.edges(&(t..=t), &bars).get(1).map_or(u64::MAX, |l| *l),
+            line: &|t| {
+                let edges = grid.edges(&(t..=t), &bars).unwrap_or_default();
+                edges.get(1).map_or(u64::MAX, |l| *l)
+            },
             length: ed.entry.length(Some(ed.grid)),
             velocity: ed.entry.velocity,
         };
@@ -1285,6 +1288,9 @@ impl Studio {
                 let time = (ed.hand.span.clone(), ed.hand.scope.clone());
                 self.obey(&mut ed.hand, Some(ed.id), vec![Did::Edit(edits)]);
                 (ed.hand.span, ed.hand.scope) = time;
+            }
+            LaneDid::TooLong => {
+                self.status = "Error · This stroke is too long for the grid".into();
             }
             LaneDid::Seek(tick) => {
                 self.obey(&mut ed.hand, Some(ed.id), vec![Did::Seek(tick)]);
