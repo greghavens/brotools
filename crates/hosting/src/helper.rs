@@ -51,6 +51,9 @@ struct Saving {
     next: Option<u64>,
     /// It changed by itself.
     changed: bool,
+    /// It has played. Before that Bro Tools does not listen, and would later take
+    /// what it said then for the newest.
+    plays: bool,
     last: Option<Instant>,
 }
 impl Saving {
@@ -73,7 +76,7 @@ impl Saving {
                 self.ask(unit, number);
             }
         }
-        self.changed |= unit.changed();
+        self.changed |= self.plays && unit.changed();
         let rested = self.last.is_none_or(|t| t.elapsed() >= REST);
         if self.changed && self.asked.is_none() && rested {
             self.ask(unit, 0);
@@ -160,6 +163,7 @@ pub fn serve(
         asked: None,
         next: None,
         changed: false,
+        plays: false,
         last: None,
     };
     loop {
@@ -195,6 +199,7 @@ pub fn serve(
             unit.reset();
         }
         unit.run(&mut block.audio);
+        saving.plays = true;
         if unit.latency() != latency {
             // Bro Tools ends the helper once it hears of it.
             saving.finish(&mut *unit, &mut to)?;
@@ -302,6 +307,10 @@ mod tests {
         let load = [Ask::Load(quarter.into()), audio(0)];
         let own = say("test/learn/9", None, &load);
         assert!(matches!(&own[1], Answer::Audio(b) if b.audio == [[0.25; 2]; BLOCK]));
+        // One that has changed as it was opened keeps that to itself until it plays.
+        assert_eq!(say("test/large/8", None, &[]).len(), 1);
+        let own = say("test/large/8", None, &[Ask::Load(quarter.into()), audio(0)]);
+        assert_eq!(saves(own), (0, Saved::State(quarter.into())));
         // One that cannot take it does not play as if nothing were wrong.
         let own = say("test/half", Some(&quarter), &[audio(0)]);
         assert!(matches!(&own[..], [Answer::Refused(_)]), "{own:?}");
