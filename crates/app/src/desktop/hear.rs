@@ -268,8 +268,6 @@ pub(super) struct Ears {
     silent: Option<(std::path::PathBuf, String)>,
     /// That, until the window shows it.
     untold: String,
-    /// What the window showed last. An error that is still there is an older one.
-    shown: String,
     /// Tracks whose recordings are silent for their inputs.
     only: BTreeSet<usize>,
     /// Read and not shown yet.
@@ -782,16 +780,17 @@ impl Studio {
     /// is drawn, so that nothing takes its place unseen.
     pub(super) fn tell_silent_outputs(&mut self) {
         let new = std::mem::take(&mut self.ears.untold);
-        let fresh = self.status != self.ears.shown;
+        // Every text that is written comes in a string of its own, which has no such room,
+        // also if it says the same again. So one that has it is older.
+        const SHOWN: usize = 1 << 16;
+        let fresh = self.status.capacity() < SHOWN;
         if !new.is_empty() {
             self.status = match fresh && self.status.starts_with("Error") {
                 true => format!("{} · {new}", self.status),
                 false => format!("Error · {new}"),
             };
         }
-        if self.status != self.ears.shown {
-            self.ears.shown.clone_from(&self.status);
-        }
+        self.status.reserve_exact(SHOWN);
     }
     /// Whether the open input can go on for these tracks. It need not open anew
     /// for tracks that came or moved, only for channels it could reach.

@@ -650,6 +650,15 @@ fn a_missing_output_is_told_again_under_its_new_name() -> Result<()> {
     let status = &room.studio.status;
     assert!(status.contains("Cans is not heard") && !status.contains("Phones"));
     assert_eq!(room.opened(), opened);
+    // An error that is written again is a new one, though it says the same.
+    room.studio.status = "Error · Keys is not heard".into();
+    room.studio.tell_silent_outputs();
+    room.studio.status = "Error · Keys is not heard".into();
+    room.studio.doc.as_mut().unwrap().outputs = vec![output_at("Desk", 2)];
+    room.step(5);
+    room.studio.tell_silent_outputs();
+    let status = &room.studio.status;
+    assert!(status.contains("Keys is not heard") && status.contains("Desk is not heard"));
     Ok(())
 }
 #[test]
