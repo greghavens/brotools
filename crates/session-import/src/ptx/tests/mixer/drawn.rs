@@ -4,7 +4,7 @@ use super::super::super::{
     tree::{Document as Tree, Node},
 };
 use super::*;
-use brotools_engine::{GainPoint, MutePoint, PanPoint};
+use brotools_engine::{GainPoint, MutePoint, PanPoint, Part};
 
 pub(super) struct Desk {
     pub raw: Vec<u8>,
@@ -886,6 +886,27 @@ fn a_fader_written_during_playback_is_saved() {
         desk.now.set_automation(at.unwrap(), mode, 0).unwrap();
         assert_eq!(desk.save().1, ["Mono: automation mode"]);
     }
+}
+#[test]
+fn what_is_safe_has_no_place_in_the_file_and_leaves_the_rest_alone() {
+    let hall = Feed {
+        to: ("Hall", 103),
+        ..PLAIN_FEED
+    };
+    let mut desk = Desk::new(&sources(vec![SWITCHED, hall], vec![PLAIN_FEED]));
+    let at = desk.now.tracks.iter().position(|t| t.name == "Mono");
+    let at = at.unwrap();
+    assert!(!desk.now.tracks[at].routing.sends.is_empty());
+    for part in [Part::Output, Part::Send(0)] {
+        desk.now.set_safe(at, part, true).unwrap();
+        assert_eq!(desk.save().1, ["Mono: Automation Safe"]);
+    }
+    // Another edit of the track is written along with it.
+    desk.track("Mono").gain = 0.5;
+    let (raw, lost) = desk.save();
+    assert_eq!(lost, ["Mono: Automation Safe"]);
+    desk.track("Mono").unguard();
+    assert_eq!(desk.save(), (raw, vec![]));
 }
 
 #[test]
