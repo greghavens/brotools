@@ -1,0 +1,199 @@
+//! A plug-in for the tests: half the level, and whatever `BROTOOLS_TEST_PLUGIN`
+//! asks for. It checks that it is called as CLAP demands.
+use clack_extensions::{audio_ports::*, latency::*, thread_check::*};
+use clack_plugin::prelude::*;
+use std::{
+    collections::VecDeque,
+    sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+};
+
+fn asked(what: &str) -> bool {
+    std::env::var("BROTOOLS_TEST_PLUGIN").is_ok_and(|all| all.split(',').any(|w| w == what))
+}
+struct Gain;
+struct Shared<'a> {
+    host: HostSharedHandle<'a>,
+    late: AtomicU32,
+    called: AtomicBool,
+}
+impl Shared<'_> {
+    /// Whether this is the main thread, or else the audio thread.
+    fn is_on(&self, main: bool) -> bool {
+        let check = self.host.get_extension::<HostThreadCheck>().unwrap();
+        let on = [
+            check.is_main_thread(&self.host),
+            check.is_audio_thread(&self.host),
+        ];
+        on == [Some(main), Some(!main)]
+    }
+}
+impl<'a> PluginShared<'a> for Shared<'a> {}
+struct Main<'a>(&'a Shared<'a>);
+impl<'a> PluginMainThread<'a, Shared<'a>> for Main<'a> {
+    fn on_main_thread(&self) {
+        self.0.called.store(self.0.is_on(true), Relaxed);
+    }
+}
+impl PluginLatencyImpl for Main<'_> {
+    fn get(&self) -> u32 {
+        match self.0.is_on(true) {
+            true => self.0.late.load(Relaxed),
+            false => u32::MAX,
+        }
+    }
+}
+impl PluginAudioPortsImpl for Main<'_> {
+    fn count(&self, input: bool) -> u32 {
+        if asked("instrument") && input { 0 } else { 2 }
+    }
+    fn get(&self, index: u32, input: bool, writer: &mut AudioPortInfoWriter) {
+        // The main one is not always the first.
+        let main = index == 1;
+        let channels = match (main, asked("mono")) {
+            (true, true) => 1,
+            (true, false) => 2,
+            _ => 3,
+        };
+        let flags = if main {
+            AudioPortFlags::IS_MAIN
+        } else {
+            AudioPortFlags::empty()
+        };
+        writer.set(&AudioPortInfo {
+            id: ClapId::new(index + if input { 0 } else { 10 }),
+            name: b"port",
+            channel_count: channels,
+            flags,
+            port_type: None,
+            in_place_pair: None,
+        });
+    }
+}
+impl Plugin for Gain {
+    type AudioProcessor<'a> = Audible<'a>;
+    type Shared<'a> = Shared<'a>;
+    type MainThread<'a> = Main<'a>;
+    fn declare_extensions(all: &mut PluginExtensions<Self>, _: Option<&Shared>) {
+        all.register::<PluginLatency>()
+            .register::<PluginAudioPorts>();
+    }
+}
+impl DefaultPluginFactory for Gain {
+    fn get_descriptor() -> PluginDescriptor {
+        PluginDescriptor::new("org.brotools.test.gain", "Test\nGain")
+            .with_vendor("Bro Tools")
+            .with_version("1.2")
+            .with_features([c"audio-effect"])
+    }
+    fn new_shared(host: HostSharedHandle<'_>) -> Result<Shared<'_>, PluginError> {
+        // This must not get in the way of what the helper says.
+        println!("\0BTHELP\nhello");
+        if asked("refuse") {
+            return Err(PluginError::Message("not today"));
+        }
+        Ok(Shared {
+            host,
+            late: AtomicU32::new(if asked("late") { 64 } else { 0 }),
+            called: AtomicBool::new(false),
+        })
+    }
+    fn new_main_thread<'a>(
+        _: HostMainThreadHandle<'a>,
+        shared: &'a Shared<'a>,
+    ) -> Result<Main<'a>, PluginError> {
+        Ok(Main(shared))
+    }
+}
+struct Audible<'a> {
+    shared: &'a Shared<'a>,
+    count: u64,
+    line: VecDeque<[f32; 2]>,
+}
+impl<'a> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Audible<'a> {
+    fn activate(
+        _: HostAudioProcessorHandle<'a>,
+        _: &Main<'a>,
+        shared: &'a Shared<'a>,
+        how: PluginAudioConfiguration,
+    ) -> Result<Self, PluginError> {
+        if how.sample_rate != 48_000. || !shared.is_on(true) {
+            return Err(PluginError::Message("started in a wrong way"));
+        }
+        // The second start is as it has asked for.
+        if shared.called.load(Relaxed) && asked("restart") {
+            shared.late.store(32, Relaxed);
+        }
+        let late = shared.late.load(Relaxed) as usize;
+        Ok(Self {
+            shared,
+            count: 0,
+            line: vec![[0.; 2]; late].into(),
+        })
+    }
+    fn process(
+        &mut self,
+        process: Process,
+        mut audio: Audio,
+        _: Events,
+    ) -> Result<ProcessStatus, PluginError> {
+        if !self.shared.is_on(false) || process.steady_time.is_none() {
+            return Err(PluginError::Message("called in a wrong way"));
+        }
+        if self.count == 0 {
+            println!("first block");
+            self.shared.host.request_callback();
+        }
+        self.count += 1;
+        if self.count == 60 && asked("restart") {
+            self.shared.host.request_restart();
+        }
+        if self.count == 60 && asked("crash") {
+            std::process::abort();
+        }
+        if self.count == 60 && asked("fail") {
+            return Err(PluginError::Message("it has failed"));
+        }
+        // Nobody has called it on the main thread by now.
+        let lost = self.count > 400 && !self.shared.called.load(Relaxed);
+        for (n, mut pair) in audio.port_pairs().enumerate() {
+            let Some(channels) = pair.channels()?.into_f32() else {
+                return Err(PluginError::Message("no 32 bits"));
+            };
+            let mut all = channels.into_iter().collect::<Vec<_>>();
+            let frames = process_frames(&all);
+            for i in 0..frames {
+                let mut frame = [0.; 2];
+                for (c, pair) in all.iter().take(2).enumerate() {
+                    let ChannelPair::InputOutput(input, _) = pair else {
+                        return Err(PluginError::Message("a port has no input"));
+                    };
+                    // Nothing comes in beside the main one.
+                    frame[c] = if n == 1 { input[i] / 2. } else { 9. * input[i] };
+                }
+                if n == 1 {
+                    self.line.push_back(frame);
+                    frame = self.line.pop_front().unwrap_or_default();
+                }
+                if lost {
+                    frame = [f32::NAN; 2];
+                }
+                for (c, pair) in all.iter_mut().enumerate() {
+                    if let ChannelPair::InputOutput(_, output) = pair {
+                        output[i] = if n == 1 { frame[c] } else { 5. };
+                    }
+                }
+            }
+        }
+        Ok(ProcessStatus::Continue)
+    }
+    fn reset(&mut self) {
+        self.line.iter_mut().for_each(|f| *f = [0.; 2]);
+    }
+}
+fn process_frames(all: &[ChannelPair<f32>]) -> usize {
+    match all.first() {
+        Some(ChannelPair::InputOutput(input, _)) => input.len(),
+        _ => 0,
+    }
+}
+clack_export_entry!(SinglePluginEntry<Gain>);
