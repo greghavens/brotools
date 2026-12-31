@@ -406,6 +406,13 @@ impl Session {
         let native = root.join(name);
         control.prepare(&native)?;
         let mut sizes = BTreeMap::new();
+        // The recording behind a stretched clip need not have been played. Then there is
+        // nothing to compare it with, and the copy just checked is its identity.
+        let played = self.tracks.iter().flat_map(|t| t.recordings());
+        let played = played.chain(&self.loose).flat_map(|c| c.files());
+        let played = played
+            .map(|(media, _)| media)
+            .collect::<std::collections::BTreeSet<_>>();
         for (hash, target) in unique {
             let (audio, _) = super::decode(&root.join(&target), next.sample_rate, Some(&hash))?;
             if let Some(pool) = pool {
@@ -413,11 +420,10 @@ impl Session {
                     .iter()
                     .filter(|r| !r.previously_verified && r.collected == target)
                 {
-                    pool.matches_source(
-                        &parent(project).join(&record.original),
-                        next.sample_rate,
-                        &audio,
-                    )?;
+                    let source = parent(project).join(&record.original);
+                    if played.contains(&record.original) || pool.holds(&source, next.sample_rate) {
+                        pool.matches_source(&source, next.sample_rate, &audio)?;
+                    }
                 }
             }
             sizes.insert(target, audio.len() as u64);

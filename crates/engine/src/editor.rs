@@ -478,6 +478,10 @@ impl MediaPool {
         let held = self.files.get(&(path, rate));
         Ok(held.ok_or("source not present in open project cache")?.wide)
     }
+    pub(super) fn holds(&self, path: &Path, rate: u32) -> bool {
+        let path = path.canonicalize();
+        path.is_ok_and(|path| self.files.contains_key(&(path, rate)))
+    }
     pub(super) fn matches_source(&self, path: &Path, rate: u32, frames: &[Frame]) -> Result<()> {
         let cached = self
             .files
