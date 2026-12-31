@@ -12,7 +12,7 @@ use super::{
 use brotools_engine::{Result, broadcast, file_sha256, holds_aiff, inspect_wav, sha256};
 use hound::SampleFormat;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -70,8 +70,46 @@ pub(super) struct Shelf<'a> {
     pub held: BTreeSet<PathBuf>,
     /// What was found out about files. All attempts of a save share it.
     pub known: Known,
-    /// Whether any attempt of this save met a limit that all tracks share.
-    pub limited: std::cell::Cell<bool>,
+    pub limits: Limits<'a>,
+}
+/// What all attempts to write a session share.
+#[derive(Default)]
+pub(super) struct Limits<'a> {
+    /// Whether one of them met a limit that all tracks share.
+    pub met: Cell<bool>,
+    /// It is a way back to what was saved before.
+    pub back: Cell<bool>,
+    pub budget: Option<&'a Budget>,
+    /// All of the document is known, so that rows of tracks can go and move.
+    pub ours: bool,
+}
+/// The attempts that are left for a whole save. Every one goes through the whole
+/// session, and there are sessions in which most tracks have to be tried one by one.
+pub(super) struct Budget(Cell<usize>);
+impl Budget {
+    pub fn new() -> Self {
+        Self(Cell::new(2 * ATTEMPTS + RESERVE))
+    }
+}
+/// The most for one search, and for one on the way back.
+const ATTEMPTS: usize = 64;
+const BACK: usize = 16;
+/// What only ways back can take.
+const RESERVE: usize = 6 * BACK;
+impl Limits<'_> {
+    pub fn most(&self) -> usize {
+        if self.back.get() { BACK } else { ATTEMPTS }
+    }
+    /// Takes one more attempt, if there is any.
+    pub fn take(&self) -> bool {
+        let Some(Budget(left)) = self.budget else {
+            return true;
+        };
+        let least = if self.back.get() { 0 } else { RESERVE };
+        let more = left.get() > least;
+        left.set(left.get() - usize::from(more));
+        more
+    }
 }
 impl Shelf<'_> {
     fn named(&self, name: &str) -> &[PathBuf] {
@@ -377,7 +415,7 @@ pub(super) fn refusal(media: &Path, home: &Path, rate: u32) -> Result<Option<&'s
         most: 0,
         held: BTreeSet::new(),
         known: Known::default(),
-        limited: Default::default(),
+        limits: Default::default(),
     };
     let new = New {
         sha256: None,

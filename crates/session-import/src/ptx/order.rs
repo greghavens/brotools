@@ -811,7 +811,7 @@ pub(super) fn arrange(
     full: Option<&[u8]>,
     doc: &Document,
     homes: &Homes,
-    wish: &Order,
+    (wish, stay): (&Order, bool),
 ) -> Result<Arranged> {
     let mixer = doc.mixer.as_ref().ok().and_then(|m| m.as_ref());
     let mixer = mixer.ok_or_else(unknown)?;
@@ -828,7 +828,7 @@ pub(super) fn arrange(
     if order.is_sorted() {
         return Ok(Arranged::Already);
     }
-    if rows_stay() {
+    if stay {
         return Err(unknown());
     }
     let groups = linked_groups(&c, doc)?;

@@ -2,6 +2,7 @@
 //! its edits into. That is a generated one with a mono and a stereo audio track and
 //! nothing else of note, whose tracks go again.
 use super::{
+    newcomers,
     original::{Original, publish},
     recordings, tree,
 };
@@ -298,8 +299,16 @@ pub fn export(
     let path = home.join(name).with_added_extension("ptx");
     let project = path.with_extension("brotools");
     let raw = skeleton(depths, rate)?;
-    let out = Original::new(&path, raw, None, &project).rewrite(&now)?;
+    let out = Original::blank(&path, raw, &project).rewrite(&now)?;
     missing.extend(out.missing);
+    // Those that the document was made with go, as far as others take their places.
+    let own = |t: &&brotools_engine::Track| newcomers::is_new(t);
+    let all = &out.reopened.tracks;
+    match all.iter().filter(own).count() {
+        n if n == all.len() => {}
+        0 => missing.push("No audio track goes along, so the new session has an empty one".into()),
+        _ => missing.push("The new session has an empty track beside yours".into()),
+    }
     publish(&path, |f| Ok(f.write_all(&out.bytes)?), || Ok(()))?;
     // Nobody gets a file that we cannot read ourselves.
     let opened = crate::open(&path, &Default::default())?;
