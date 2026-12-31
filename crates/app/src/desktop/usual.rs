@@ -58,6 +58,8 @@ pub(super) struct Usual {
     pub f11: bool,
     /// Megabytes for recordings that are held in memory.
     pub cache: u64,
+    /// The insertion goes to where scrubbing stops.
+    pub scrubs: bool,
 }
 impl Default for Usual {
     fn default() -> Self {
@@ -72,6 +74,7 @@ impl Default for Usual {
             lights: Lights::default(),
             f11: true,
             cache: 1024,
+            scrubs: true,
         }
     }
 }
@@ -80,7 +83,7 @@ fn named<T: Copy + PartialEq>(all: &[(T, &'static str)], own: T) -> &'static str
 }
 impl Usual {
     /// The page and the name of each setting in the file.
-    pub fn written(&self) -> [(&'static str, &'static str, Value); 12] {
+    pub fn written(&self) -> [(&'static str, &'static str, Value); 13] {
         let shape = |n: usize| named(&SHAPES, self.fades[n]).into();
         let lights = named(&Lights::ALL, self.lights).into();
         [
@@ -104,6 +107,11 @@ impl Usual {
             ("metering", "clip_indication", lights),
             ("midi", "f11_for_wait_for_note", self.f11.into()),
             ("operation", "disk_cache_mb", self.cache.into()),
+            (
+                "operation",
+                "edit_insertion_follows_scrub_shuttle",
+                self.scrubs.into(),
+            ),
         ]
     }
     /// What cannot be read stays as it is.
@@ -121,6 +129,7 @@ impl Usual {
             lights,
             f11,
             cache,
+            scrubs,
         ] = self.written().map(|(page, name, _)| &saved[page][name]);
         for (own, value) in [
             (&mut self.tips, tips),
@@ -128,6 +137,7 @@ impl Usual {
             (&mut self.quiet_sends, quiet),
             (&mut self.follow_pan, pan),
             (&mut self.f11, f11),
+            (&mut self.scrubs, scrubs),
         ] {
             *own = value.as_bool().unwrap_or(*own);
         }
@@ -194,12 +204,15 @@ impl Usual {
                 check(ui, place, &mut self.tips, "Show Tool Tips");
             }
             Page::Operation => {
-                head(ui, 170., "Record");
+                head(ui, 186., "Record");
                 let word = "Latch Record Enable Buttons";
-                check(ui, at(194., 14., 20., 420.), &mut self.latch, word);
-                head(ui, 264., "Playback");
-                name(ui, 288., "Disk Cache:");
-                let (place, now) = (at(288., 262., 18., 100.), named(&CACHES, self.cache));
+                check(ui, at(208., 14., 20., 420.), &mut self.latch, word);
+                head(ui, 284., "Scrub/Shuttle");
+                let place = at(306., 14., 20., 420.);
+                check(ui, place, &mut self.scrubs, scrub::FOLLOWS);
+                head(ui, 334., "Playback");
+                name(ui, 356., "Disk Cache:");
+                let (place, now) = (at(356., 262., 18., 100.), named(&CACHES, self.cache));
                 let press = tracks::field(ui, place, "Disk Cache", now, true);
                 window::choices(&press, |ui| {
                     for (size, word) in CACHES {
@@ -207,7 +220,7 @@ impl Usual {
                     }
                 });
                 let word = "Recordings longer than a sixteenth of it play from the disk. Counts when a session opens.";
-                let place = at(312., 14., 18., 530.).left_center();
+                let place = at(378., 14., 18., 530.).left_center();
                 text(ui, place, Align2::LEFT_CENTER, 10., LABEL, word);
             }
             Page::Editing => {

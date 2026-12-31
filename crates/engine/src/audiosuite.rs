@@ -1090,7 +1090,7 @@ impl<'a> Work<'a> {
                 tile[n] = audio.get(at + n).copied().unwrap_or_default();
                 keys[0][n] = key.and_then(|k| k.get(at + n)).copied().unwrap_or_default();
             }
-            rack.run(&mut tile[..count], &keys, &[], at as u64);
+            rack.run(&mut tile[..count], &keys, &[], (at as u64, None));
             // The output trails what was read, so nothing is overwritten early.
             for (n, x) in tile[..count].iter().enumerate() {
                 if let Some(to) = (at + n).checked_sub(late) {

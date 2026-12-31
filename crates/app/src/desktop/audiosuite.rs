@@ -251,6 +251,7 @@ impl Studio {
     pub(super) fn quiet_auditions(&mut self) {
         self.workspace.void();
         self.quiet_audiosuite();
+        self.hush_scrub();
         self.editors.hush();
     }
     /// The clips or the range that a plug-in would process.

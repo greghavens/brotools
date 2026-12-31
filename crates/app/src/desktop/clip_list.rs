@@ -1217,6 +1217,7 @@ impl Studio {
     /// A clip from the Clip List is let go wherever the button comes up, also
     /// where no track could take it.
     pub(super) fn settle_drag(&mut self, ctx: &egui::Context) {
+        self.poll_scrub(ctx);
         let held = ctx.input(|i| i.pointer.primary_down() && zooming::released(i).is_none());
         if !held || self.view != mix::View::Edit {
             self.held_clips.clear();

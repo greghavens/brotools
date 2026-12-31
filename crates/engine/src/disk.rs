@@ -23,8 +23,10 @@ const PAGE: usize = 8192;
 const PAGES: usize = 8192;
 /// Seconds that are read ahead, and that are there before anything sounds.
 const AHEAD: [f64; 2] = [2., 0.5];
-/// So many frames of a recording are mixed at once.
-pub(super) const PIECE: usize = 1024;
+/// So many frames of a recording are mixed at once. A tile that is scrubbed as fast as
+/// it goes fits as well.
+pub(super) const PIECE: usize = 2048;
+const _: () = assert!(super::routing::TILE * super::scrub::MOST as usize + 4 <= PIECE);
 /// Memory for recordings that are held, unless a pool has a limit of its own.
 static LIMIT: AtomicU64 = AtomicU64::new(1 << 30);
 
@@ -357,6 +359,8 @@ pub(super) struct Head {
     pub next: AtomicU64,
     /// Where its loop starts.
     start: u64,
+    /// It can go backwards as well.
+    back: bool,
     rate: u32,
     parts: Vec<Part>,
 }
@@ -373,6 +377,7 @@ impl Head {
     pub fn new<'a>(
         rate: u32,
         (at, start): (u64, u64),
+        back: bool,
         parts: impl Iterator<Item = (Range<u64>, u64, &'a Media)>,
     ) -> Option<Arc<Self>> {
         let parts = parts.filter_map(|(range, from, media)| match &media.kind {
@@ -389,6 +394,7 @@ impl Head {
                 at: at.into(),
                 next: at.into(),
                 start,
+                back,
                 rate,
                 parts,
             })
@@ -430,15 +436,23 @@ impl Head {
         let places = [&self.at, &self.next].map(|at| at.load(Relaxed));
         for at in places.into_iter().chain([self.start]) {
             let end = at.saturating_add(ahead);
+            let first = if self.back {
+                at.saturating_sub(ahead)
+            } else {
+                at
+            };
             for part in &self.parts {
-                let (from, to) = (part.range.start.max(at), part.range.end.min(end));
+                let (from, to) = (part.range.start.max(first), part.range.end.min(end));
                 if from >= to {
                     continue;
                 }
                 let place = |x: u64| (part.from + (x - part.range.start)) as usize;
                 for page in place(from) / PAGE..=place(to - 1) / PAGE {
-                    let sounds = (page * PAGE).saturating_sub(place(from)) as u64;
-                    all.push((from - at + sounds, part.of.clone(), page));
+                    // How far it is from there to the first of it, or back to the last.
+                    let sounds = |frame: usize| from + frame.saturating_sub(place(from)) as u64;
+                    let (near, far) = (sounds(page * PAGE), sounds((page + 1) * PAGE).min(to));
+                    let away = near.saturating_sub(at).max(at.saturating_sub(far));
+                    all.push((away, part.of.clone(), page));
                 }
             }
         }

@@ -796,6 +796,8 @@ pub(super) struct Fade {
 pub(super) struct Moving<'a> {
     pub curves: &'a [Points],
     pub fades: &'a [Fade],
+    /// Where each frame comes from, if a hand moves it.
+    pub places: Option<&'a [u64]>,
     /// The clock at the first frame.
     pub now: u64,
     /// Of a fade.

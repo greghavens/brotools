@@ -958,6 +958,10 @@ impl Out {
     pub fn change(&self) -> Change {
         Change::new(self.line.clone())
     }
+    /// Whether this one plays on it.
+    pub fn carries(&self, play: &Playback) -> bool {
+        Arc::ptr_eq(&self.line, &play.line)
+    }
     pub fn failed(&self) -> bool {
         self.line.failed.load(Relaxed)
     }

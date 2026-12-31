@@ -219,8 +219,21 @@ impl Studio {
             }
         }
         let place = at(o, 13., 170., 33., 34.);
-        key(ui, place, Key::new("Scrubber", "Scrubber").enabled(false));
-        icons::mark(ui, place, "tool-scrubber", LABEL.gamma_multiply(0.4));
+        let on = self.tool == Tool::Scrub;
+        let press = key(
+            ui,
+            place,
+            Key::new("Scrubber", help(Tool::Scrub)).lit(on, BLUE),
+        );
+        icons::mark(
+            ui,
+            place,
+            "tool-scrubber",
+            if on { C::WHITE } else { LABEL },
+        );
+        if press.clicked() {
+            self.tool = Tool::Scrub;
+        }
         let place = at(o, 13., 208., 33., 34.);
         let on = self.tool == Tool::Pencil;
         let press = key(

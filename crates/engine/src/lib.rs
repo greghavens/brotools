@@ -83,6 +83,7 @@ pub use restore::Performed;
 mod safe;
 pub use safe::Part;
 mod schedule;
+mod scrub;
 mod silence;
 pub use silence::{Naming, Quiet, Silence, Strip};
 mod smooth;
@@ -116,6 +117,7 @@ mod thru;
 pub use takes::Take;
 pub mod timecode;
 mod tracks;
+pub use scrub::{Aim, MOST as MOST_SHUTTLE};
 pub use tracks::{Duplicate, Folder, InputOnly, Kind, Mark, TrackProps, Vca};
 mod transients;
 pub use transients::{Emphasis, Recorded, Transient, apart};
@@ -652,6 +654,8 @@ impl Session {
             room: Default::default(),
             lost: Default::default(),
             gaps: 0,
+            reader: None,
+            reach: 0,
         };
         let held = |r: &Region| match &r.source {
             Source::Audio(a, b) => a.is_held() && b.as_ref().is_none_or(|b| b.is_held()),
@@ -941,6 +945,9 @@ pub struct Player {
     lost: disk::Lost,
     /// How often something was not there in time.
     gaps: u64,
+    /// A hand moves it, no further than to here.
+    reader: Option<Box<scrub::Reader>>,
+    reach: u64,
 }
 /// So many marks of a strip are remembered. Whoever sets a new one looks first,
 /// so no more than two are ever new.
@@ -1317,9 +1324,10 @@ impl Player {
             Source::Synth(_) => None,
         });
         let parts = parts.flat_map(|(r, both)| both.map(|m| (r.start..r.stop, r.offset, m)));
-        let at = self.locate(self.pos);
+        let hand = self.reader.as_ref().map(|r| r.at());
+        let at = hand.unwrap_or_else(|| self.locate(self.pos));
         let start = self.repeat.as_ref().map_or(at, |r| r.start);
-        self.head = disk::Head::new(self.rate, (at, start), parts);
+        self.head = disk::Head::new(self.rate, (at, start), hand.is_some(), parts);
         self.head.as_ref().map_or(Ok(()), |head| head.follow())
     }
     /// Has everything there for a seek to this frame, which then waits for nothing. For
@@ -1550,6 +1558,11 @@ impl Player {
     }
     /// The same with live inputs on its buses. Those go on after the end.
     pub fn render_with(&mut self, out: &mut [Frame], live: &[&Feed]) {
+        if let Some(reader) = &self.reader {
+            // It never comes to the end, wherever the hand is.
+            let last = self.end.saturating_sub(out.len() as u64 + 1);
+            self.pos = reader.at().min(last);
+        }
         // Delays stand still while it is paused.
         if self.mix(out, live) {
             self.since = self.since.saturating_add(out.len() as u64);
@@ -1655,6 +1668,7 @@ impl Player {
                             automation::Moving {
                                 curves: &self.curves,
                                 fades: &self.fades,
+                                places: None,
                                 now: self.clock + advanced as u64,
                                 length,
                             },
@@ -1739,7 +1753,18 @@ impl Player {
         }
         let out = &mut *master;
         let next = self.pos + out.len() as u64;
-        for r in self.schedule.candidates(&self.regions, self.pos, next) {
+        let mut heard = self.pos..next;
+        if let (Some(reader), Some(graph)) = (&mut self.reader, &mut self.graph) {
+            let how = (&self.regions[..], &self.schedule);
+            let from = (&mut self.room, &mut self.lost, self.head.is_some());
+            let ends = (self.rate, self.reach);
+            reader.fill(how, &mut graph.buffers, out.len(), ends, from);
+            heard = 0..0;
+        }
+        for r in self
+            .schedule
+            .candidates(&self.regions, heard.start, heard.end)
+        {
             let first = r.start.max(self.pos);
             let last = r.stop.min(next);
             if first >= last {
@@ -1848,6 +1873,7 @@ impl Player {
         }
         let entry = self.entry();
         let length = self.fade_length();
+        let tile = master.len();
         if let Some(graph) = &mut self.graph
             && !graph.direct_capture
         {
@@ -1859,6 +1885,7 @@ impl Player {
                 automation::Moving {
                     curves: &self.curves,
                     fades: &self.fades,
+                    places: self.reader.as_ref().map(|r| r.frames(tile)),
                     now: self.clock + tile_offset as u64,
                     length,
                 },
@@ -1874,7 +1901,8 @@ impl Player {
         }
         self.pos = next;
         if let Some(head) = &self.head {
-            head.at.store(next, Relaxed);
+            let hand = self.reader.as_ref().map(|r| r.at());
+            head.at.store(hand.unwrap_or(next), Relaxed);
         }
     }
     fn blocks(self, consume: impl FnMut(u64, &[Frame]) -> Result<()>) -> Result<()> {

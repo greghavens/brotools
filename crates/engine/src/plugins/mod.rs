@@ -751,14 +751,15 @@ impl Rack {
             }
         }
     }
-    /// `from` is the session frame of the first sample. `own` has what there is
+    /// `from` is the session frame of the first sample, and of each if a hand moves
+    /// them. `own` has what there is
     /// to listen to in each key, or nothing if that is the key itself.
     pub fn run(
         &mut self,
         audio: &mut [Frame],
         keys: &[[Frame; TILE]],
         own: &[[Frame; TILE]],
-        from: u64,
+        from: (u64, Option<&[u64]>),
     ) {
         for slot in &mut self.slots {
             slot.run(audio, keys, own, from);
@@ -1036,11 +1037,14 @@ impl Slot {
         mut audio: &mut [Frame],
         keys: &[[Frame; TILE]],
         own: &[[Frame; TILE]],
-        frame: u64,
+        (frame, places): (u64, Option<&[u64]>),
     ) {
         let mut from = 0;
         if let Some(times) = &mut self.times {
-            times.enter(frame, audio.len());
+            match places {
+                Some(places) => times.take(places.iter().copied().take(audio.len())),
+                None => times.enter(frame, audio.len()),
+            }
         }
         if let Some(feed) = &mut self.feed {
             feed.enter(frame, audio.len());
@@ -1049,7 +1053,11 @@ impl Slot {
             let mut count = audio.len();
             if let Some(times) = &self.times {
                 let now = &times.now[from..from + count];
-                let follows = |a: u64, b: u64| b == if a == NONE { NONE } else { a + 1 };
+                // Under a hand no two have to be neighbours.
+                let follows = |a: u64, b: u64| {
+                    let hand = places.is_some() && a != NONE && b != NONE;
+                    hand || b == if a == NONE { NONE } else { a + 1 }
+                };
                 // What moves is read afresh where the audio jumps. Until any
                 // arrives, it stays where it will be then.
                 if !follows(self.last, now[0]) {
