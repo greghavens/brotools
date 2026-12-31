@@ -37,7 +37,8 @@ impl Session {
         });
         let names = names.collect::<BTreeSet<_>>();
         let all = self.outputs.iter().enumerate();
-        all.filter(|(_, o)| names.contains(&o.name))
+        let path = self.grouping.listen.output(&self.outputs);
+        all.filter(|(i, o)| names.contains(&o.name) || Some(*i) == path)
             .map(|(i, _)| i)
             .collect()
     }
@@ -98,6 +99,10 @@ impl Session {
                     }
                 }
             }
+            let path = &mut doc.grouping.listen.path;
+            if let Some(to) = path.as_ref().and_then(|p| names.get(p)) {
+                path.clone_from(to);
+            }
             doc.outputs = new.iter().map(|(_, o)| o.clone()).collect();
             doc.check_mix()
         })
@@ -117,6 +122,22 @@ pub(super) struct Exit {
     pub filled: usize,
 }
 impl Graph {
+    /// Gives soloed tracks a path of their own, if the session has one. On the control
+    /// thread.
+    pub(super) fn listen_to(
+        &mut self,
+        how: &Listen,
+        all: &[HardwareOutput],
+        rate: u32,
+    ) -> Result<()> {
+        let output = how.output(all);
+        let exit = self.exits.iter().position(|e| Some(e.output) == output);
+        if exit.is_some() || how.path.as_deref() == Some(Listen::MASTER) {
+            let path = listen::Path::new(exit, &self.late, self.latency, rate)?;
+            self.listen = Some(Box::new(path));
+        }
+        Ok(())
+    }
     pub(super) fn place_outputs(&mut self, all: &[HardwareOutput]) {
         for exit in &mut self.exits {
             exit.place = all
