@@ -19,6 +19,7 @@ mod cycle;
 mod detective;
 mod devices;
 mod dialogs;
+mod drum_steps;
 mod edit_dialogs;
 mod edit_menus;
 mod edits;
@@ -36,6 +37,7 @@ mod gain_commands;
 mod groups;
 mod hardware;
 mod hear;
+mod host_presets;
 mod hosts;
 mod icons;
 mod import_data;
@@ -840,6 +842,7 @@ impl Studio {
             return Ok(());
         };
         self.note_choice();
+        self.rack.open.iter_mut().for_each(|r| r.hosted.forget());
         let (from, mut choice) = (self.history.done(), None);
         // Solos follow every edit on the way, as single steps would have them.
         let (mut solo, mut arm) = (self.solo.clone(), self.arm.clone());

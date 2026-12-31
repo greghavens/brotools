@@ -319,6 +319,10 @@ impl Grid {
 }
 
 impl Score {
+    /// How many ticks a quarter note has.
+    pub(crate) fn ppq(&self) -> u16 {
+        self.clock.as_ref().map_or(960, |c| c.ppq)
+    }
     pub fn has_clock(&self) -> bool {
         self.clock.is_some()
     }

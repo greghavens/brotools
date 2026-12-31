@@ -1177,6 +1177,7 @@ fn commands_refuse_what_a_session_cannot_hold() -> Result<()> {
             foreign: None,
             impulse: None,
             outside: None,
+            sequence: None,
         });
     }
     b.doc.set_param(0, 0, "trim", 6.)?;
@@ -1339,6 +1340,7 @@ fn copies_keep_the_sound_files_of_their_plug_ins() -> Result<()> {
                 sha256: Some(hash),
             }),
             outside: None,
+            sequence: None,
         });
     let sound = b.doc.tracks[0].inserts.clone();
     b.doc.duplicate_tracks(&set([0]), &Duplicate::default())?;
@@ -1370,6 +1372,7 @@ fn insert(plugin: &str) -> brotools_engine::plugins::Insert {
         foreign: None,
         impulse: None,
         outside: None,
+        sequence: None,
     }
 }
 fn sound(file: &str, hash: Option<String>) -> brotools_engine::plugins::Insert {

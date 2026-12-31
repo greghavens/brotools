@@ -704,7 +704,7 @@ pub const PADS: usize = 16;
 /// Controls of one pad.
 pub const PAD: usize = 5;
 /// Key of the first pad.
-const FIRST: u8 = 36;
+pub const FIRST: u8 = 36;
 /// Tone Hz, its first pitch, seconds of the drop, tone level, tone seconds, noise level, noise
 /// seconds, noise edge Hz, metal level.
 const DRUMS: [[f64; 9]; 14] = [
