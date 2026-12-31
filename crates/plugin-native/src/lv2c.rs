@@ -224,7 +224,9 @@ pub fn find(library: &Path, uri: &str) -> Result<Found> {
 
 /// Memory that ports lead to, in places of eight bytes. It stays where it is for as long as
 /// this is there. Both sides only ever come to it by this one pointer.
-pub struct Memory(NonNull<u64>, usize);
+///
+/// With events it begins with the head of a list without any.
+pub struct Memory(NonNull<u64>, usize, u64);
 // SAFETY: it is the only owner of what it leads to.
 #[allow(unsafe_code)]
 unsafe impl Send for Memory {}
@@ -242,7 +244,24 @@ impl Memory {
     }
     fn of(all: Box<[u64]>) -> Self {
         let long = all.len();
-        Self(NonNull::from(Box::leak(all)).cast(), long)
+        Self(NonNull::from(Box::leak(all)).cast(), long, 0)
+    }
+    /// For a list of events, which a plug-in reads or writes.
+    pub fn events(bytes: usize, input: bool) -> Self {
+        let mut own = Self::new(bytes);
+        let kind = if input { "Sequence" } else { "Chunk" };
+        let kind = number_of(&format!("http://lv2plug.in/ns/ext/atom#{kind}"));
+        // Its size counts the rest of its own head. For a plug-in to write into it says how
+        // much room there is.
+        let size = if input {
+            8
+        } else {
+            bytes.saturating_sub(8) as u32
+        };
+        let [a, b, c, d] = size.to_ne_bytes();
+        let [e, f, g, h] = kind.to_ne_bytes();
+        own.2 = u64::from_ne_bytes([a, b, c, d, e, f, g, h]);
+        own
     }
     /// All of it as samples, the first of which is the value of a control.
     // SAFETY: every number is a sound sample, and two of them fit into each place. The
@@ -256,22 +275,9 @@ impl Memory {
     fn places(&mut self) -> &mut [u64] {
         unsafe { std::slice::from_raw_parts_mut(self.0.as_ptr(), self.1) }
     }
-    /// Has it be without events, for a plug-in to read or to write into.
-    pub fn no_events(&mut self, input: bool) {
-        static KINDS: OnceLock<[u32; 2]> = OnceLock::new();
-        let kinds = KINDS.get_or_init(|| {
-            ["Sequence", "Chunk"].map(|k| number_of(&format!("http://lv2plug.in/ns/ext/atom#{k}")))
-        });
-        let room = (self.1 * 8).saturating_sub(8) as u32;
-        // A size and a kind. Those of a list of events count its own head too, and the
-        // other one says how much room there is.
-        let (size, kind) = if input {
-            (8, kinds[0])
-        } else {
-            (room, kinds[1])
-        };
-        let head = [size.to_ne_bytes(), kind.to_ne_bytes()].concat();
-        let head = head.try_into().map_or(0, u64::from_ne_bytes);
+    /// Has it be without events.
+    pub fn no_events(&mut self) {
+        let head = self.2;
         if let [first, second, ..] = self.places() {
             (*first, *second) = (head, 0);
         }
@@ -280,13 +286,31 @@ impl Memory {
 
 /// One property of a state: what it is called, of what kind it is, its flags and itself.
 pub type Property = (String, String, u32, Vec<u8>);
+/// Values of these kinds hold numbers of addresses, which are others in the next helper.
+const NUMBERS: [&str; 10] = [
+    "URID", "Property", "Object", "Sequence", "Tuple", "Vector", "Literal", "Event", "Resource",
+    "Blank",
+];
+/// Whether this can be kept, and be given back later.
+pub fn check((key, kind, flags, bytes): &Property) -> Result<()> {
+    let names = |s: &String| !s.is_empty() && !s.contains('\0');
+    let atom = kind.strip_prefix("http://lv2plug.in/ns/ext/atom#");
+    if atom.is_some_and(|k| NUMBERS.contains(&k)) {
+        return Err(format!("its state has a value of the kind {kind}, which is not kept").into());
+    }
+    // Others lead to places in the memory of the plug-in.
+    match names(key) && names(kind) && flags & POD != 0 && !bytes.is_empty() {
+        true => Ok(()),
+        false => Err("a value of its state makes no sense".into()),
+    }
+}
 #[derive(Default)]
 struct Kept {
     all: Vec<Property>,
     bytes: usize,
     most: usize,
-    /// Something could not be kept, whatever the plug-in makes of that.
-    failed: bool,
+    /// Why something could not be kept, whatever the plug-in makes of that.
+    failed: Option<String>,
 }
 const POD: u32 = 1;
 // SAFETY: a plug-in calls it while it saves, with the handle that came with it and as many
@@ -302,20 +326,27 @@ unsafe extern "C" fn store(
 ) -> i32 {
     let own = lock(unsafe { &*this.cast::<Mutex<Kept>>() });
     let mut own = own;
-    let names = (name(key), name(kind));
-    let (Some(key), Some(kind)) = names else {
-        own.failed = true;
-        return 1;
-    };
-    own.bytes = own.bytes.saturating_add(size + key.len() + kind.len() + 32);
-    // Others lead to places in the memory of the plug-in.
-    if value.is_null() || flags & POD == 0 || own.bytes > own.most {
-        own.failed = true;
-        return if flags & POD == 0 { 3 } else { 6 };
+    let (key, kind) = (
+        name(key).unwrap_or_default(),
+        name(kind).unwrap_or_default(),
+    );
+    own.bytes = own.bytes.saturating_add(size);
+    own.bytes = own.bytes.saturating_add(key.len() + kind.len() + 32);
+    if own.bytes > own.most {
+        own.failed = Some("its state is too large".into());
+        return 6;
     }
-    let all = unsafe { std::slice::from_raw_parts(value.cast::<u8>(), size) };
-    own.all.retain(|p| p.0 != key);
-    own.all.push((key, kind, flags, all.into()));
+    let all = match value.is_null() {
+        true => vec![],
+        false => unsafe { std::slice::from_raw_parts(value.cast::<u8>(), size) }.into(),
+    };
+    let one = (key, kind, flags, all);
+    if let Err(e) = check(&one) {
+        own.failed = Some(e.to_string());
+        return 2;
+    }
+    own.all.retain(|p| p.0 != one.0);
+    own.all.push(one);
     0
 }
 /// A state to be given back. Its bytes lie where any kind of number can be read.
@@ -430,9 +461,9 @@ impl Instance {
         let done = unsafe { save(self.this.as_ptr(), store, to, 1 | 2, self.given) };
         let kept = kept.into_inner().unwrap_or_else(PoisonError::into_inner);
         match (kept.failed, done) {
-            (false, 0) => Ok(kept.all),
-            _ if kept.bytes > most => Err("its state is too large".into()),
-            _ => Err("it does not say all of its state".into()),
+            (Some(why), _) => Err(why.into()),
+            (None, 0) => Ok(kept.all),
+            _ => Err("it does not say its state".into()),
         }
     }
     pub fn restore(&self, all: &[Property]) -> Result<()> {
@@ -448,6 +479,9 @@ impl Instance {
             (number_of(key), number_of(kind), *flags, bytes.len(), own)
         });
         let back = Back(back.collect());
+        if back.0.iter().any(|p| p.0 == 0 || p.1 == 0) {
+            return Err("there are too many names".into());
+        }
         let from = (&raw const back).cast_mut().cast();
         // SAFETY: `back` is there for longer than the call.
         #[allow(unsafe_code)]
