@@ -15,12 +15,19 @@ pub struct Frozen {
     /// How far ahead of the session the audio begins. The clips are that much later.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub lead: u64,
+    /// How much further than that offsets had what went into it ahead of the timeline.
+    /// Below zero if something else sounded even earlier.
+    #[serde(default, skip_serializing_if = "is_even")]
+    pub shift: i64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clips: Vec<Clip>,
 }
 
 fn is_zero(frames: &u64) -> bool {
     *frames == 0
+}
+fn is_even(shift: &i64) -> bool {
+    *shift == 0
 }
 impl Track {
     /// The clips on the timeline and those of the frozen audio.
@@ -100,11 +107,15 @@ impl Session {
         }
         let arrive =
             routing::arrivals(&self.tracks, self.sample_rate, self.grouping.uncompensated)?;
+        // Offsets of buses can bring this much of what is ahead of the session into it.
+        let pushed = |t: &Track| delays::Lag::of(t, 0, self.sample_rate, false).offset.max(0);
+        let buses = self.tracks.iter().filter(|t| t.routing.auxiliary);
+        let pushed = buses.map(pushed).sum::<i64>();
         // A lane nobody hears holds nothing up.
         let asleep = takes::asleep(&self.tracks);
         let mut doc = self.clone();
         doc.minimum_frames = Some(self.end()?);
-        for ((track, arrive), asleep) in doc.tracks.iter_mut().zip(arrive).zip(asleep) {
+        for ((track, (arrive, _)), asleep) in doc.tracks.iter_mut().zip(arrive).zip(asleep) {
             let Some(frozen) = track.frozen.take() else {
                 continue;
             };
@@ -121,7 +132,13 @@ impl Session {
             let lag = delays::Lag::of(track, 0, self.sample_rate, self.grouping.uncompensated);
             // The strip has to wait for what comes ahead of the session.
             track.routing.lead = usize::try_from(frozen.lead)?;
-            track.routing.printed = (arrive + late - lag.printed).max(track.routing.lead);
+            // What is read earlier loses its start, so only what is never heard may go.
+            let lead = track.routing.lead as i64;
+            let most = delay_limit(self.sample_rate) as i64;
+            let shift = frozen.shift.min(most).max((pushed - lead).min(0));
+            track.routing.shift = shift;
+            let least = track.routing.lead + shift.max(0) as usize;
+            track.routing.printed = (arrive + late - lag.printed).max(least);
             if let Some(midi) = &mut track.midi {
                 // The tempo stays, the notes are in the audio.
                 midi.hush();
@@ -199,6 +216,9 @@ impl Session {
             return Err("select a track first".into());
         }
         let root = parent(project).canonicalize()?.join(FOLDER);
+        let heard = self.heard()?;
+        let off = self.grouping.uncompensated;
+        let arrive = routing::arrivals(&heard.tracks, self.sample_rate, off)?;
         let made = self.render(project, pool, &jobs, &root, "freeze", (reserved, watch))?;
         let mut doc = self.clone();
         for (n, (job, (clips, lead))) in jobs.iter().zip(made.clips).enumerate() {
@@ -206,6 +226,10 @@ impl Session {
                 made: stamp + n as u64,
                 inserts: job.inserts,
                 lead,
+                shift: match clips.is_empty() {
+                    true => 0,
+                    false => arrive[job.track].1 as i64 - lead as i64,
+                },
                 clips,
             }));
         }
