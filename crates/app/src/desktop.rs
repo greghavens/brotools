@@ -905,6 +905,9 @@ impl Studio {
             // Lights belong to tracks that may have moved.
             self.meters.clear();
         }
+        // The track in use stays, with its lane, wherever it is now. Clips are
+        // chosen again by the edits that keep them.
+        let mut stays = None;
         // Heights go along with their tracks.
         match self.doc.as_ref().filter(|_| self.path == path) {
             Some(old) => {
@@ -914,6 +917,7 @@ impl Studio {
                 self.heights = heights.filter_map(place).collect();
                 self.auto_lanes.follow(old, &doc, &places);
                 self.zooming.toggle.move_rows(&places);
+                stays = (!replaces).then(|| self.in_use(&doc, &places));
             }
             None => {
                 self.heights.clear();
@@ -990,10 +994,9 @@ impl Studio {
         self.recovery.changed();
         self.cursor = self.cursor.min(end);
         self.selection = None;
-        self.paste_target = None;
-        self.board.forget();
+        self.board.drag = None;
+        self.use_again(stays.unwrap_or_default());
         self.drag = None;
-        self.span = None;
         self.inspector = None;
         self.mix_before = None;
         // At the end there is nothing left to play.
@@ -1025,6 +1028,7 @@ impl Studio {
             self.interrupt("Stopped");
         }
         self.cursor = self.cursor.min(end);
+        self.settle_point();
         Ok(())
     }
     /// A player for the edited session that ends where the current one does.
