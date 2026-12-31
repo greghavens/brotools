@@ -267,6 +267,8 @@ impl Main {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
+            #[cfg(target_os = "macos")]
+            super::auc::turn();
             if let Some(one) = &mut own
                 && one.wishes.call.swap(false, Relaxed)
             {
