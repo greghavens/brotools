@@ -105,6 +105,8 @@ pub use tracks::{Duplicate, Folder, Kind, Mark, TrackProps, Vca};
 mod transients;
 pub use transients::{Emphasis, Recorded, Transient, apart};
 mod triggers;
+
+mod trims;
 pub use triggers::{Line, Triggers};
 mod trim;
 pub use trim::{Edge, Trim};
@@ -649,6 +651,11 @@ impl Session {
                 || !fine.all(|(points, pan)| automation::valid_pans(points, pan))
             {
                 return Err(format!("invalid pan automation in {}", t.name).into());
+            }
+            let trims = sends.iter().map(|s| &s.trims);
+            let mut trims = trims.chain([&t.props.automation.trims]);
+            if !trims.all(|trims| automation::valid(trims, automation::MAX_GAIN)) {
+                return Err(format!("invalid trim automation in {}", t.name).into());
             }
             if !sends
                 .iter()
