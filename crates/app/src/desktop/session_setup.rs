@@ -103,7 +103,7 @@ impl Studio {
         let hz = f64::from(doc.sample_rate) / 1000.;
         for (top, left, wide, spot, word, value) in [
             (36., 0., 87., 91., "Sample Rate:", format!("{hz} kHz")),
-            (84., 0., 87., 91., "System Delay:", delay),
+            (84., 200., 93., 297., "System Delay:", delay),
             (108., 0., 87., 91., "Session Name:", called),
             (60., 415., 110., 529., "Session Length:", length),
         ] {
