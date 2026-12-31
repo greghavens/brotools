@@ -179,6 +179,20 @@ fn a_request_waits_for_the_state_of_the_successor() {
     let why = told(&open).unwrap().unwrap();
     assert!(why.contains("not started again"), "{why}");
     assert_eq!(told(&own.ask()), Some(Some(why)));
+    // One that is closing is waited for. Then nobody is left who could change anything.
+    let mut own = opened();
+    let old = next(&mut own);
+    own.close(old);
+    assert!(own.is_closing());
+    own.saved(old, 0, state(6));
+    own.gone(old, Last::Said);
+    assert!(!own.is_closing());
+    own.reserve(None);
+    own.abandon(own.top);
+    assert_eq!((told(&own.ask()), has(&own)), (Some(None), Some(6)));
+    let new = next(&mut own);
+    own.close(old);
+    assert!(own.owner() == Some(new) && !own.is_closing());
     // Before anybody has played there is nothing to hand over.
     let mut own = opened();
     own.reserve(None);
