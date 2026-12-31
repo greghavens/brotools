@@ -58,23 +58,48 @@ impl Typed {
             Field::Long => (self.exact().or_else(|| self.long(how, from, bars).ok())?, 1),
             _ => (self.place(how, bars).ok()?, 0),
         };
-        let go = |n: i64| now.checked_add_signed(n * by).filter(|to| *to >= least);
+        let far = |to: u64| match field {
+            Field::Long => from.checked_add(to).is_some_and(|end| bars.holds(end)),
+            _ => bars.holds(to),
+        };
+        let go = |by_ticks: u64| match by < 0 {
+            true => now.checked_sub(by_ticks).filter(|to| *to >= least),
+            false => now.checked_add(by_ticks).filter(|to| far(*to)),
+        };
         let to = match how.units {
             rulers::Units::Bars => go(1),
             _ => {
                 let old = show(now);
-                let mut other = (1..=FAR).map_while(go);
-                // Close to an end there may be no other words.
-                let end = if by < 0 { Some(least) } else { go(FAR) };
-                other.find(|to| show(*to) != old).or(end)
+                let (to, last) = next_shown(go, |to| show(to) != old);
+                // Down there may be no other words left, but still a tick.
+                to.or(last.filter(|_| by < 0))
             }
         };
-        let to = to.filter(|to| *to != now)?;
+        let to = to?;
         Some(Self::new(show(to), Some(to)))
     }
 }
-/// The longest way to look for a tick that is written in another way.
-const FAR: i64 = 4_096;
+/// The closest place that is written in another way, if there is one, and the
+/// last one ahead of that.
+fn next_shown(
+    go: impl Fn(u64) -> Option<u64>,
+    other: impl Fn(u64) -> bool,
+) -> (Option<u64>, Option<u64>) {
+    // Places so near are written the same, and those so far are not, or are
+    // not there.
+    let (mut near, mut far) = (0, 1);
+    while go(far).is_some_and(|to| !other(to)) {
+        (near, far) = (far, far.saturating_mul(2));
+    }
+    while far - near > 1 {
+        let middle = near + (far - near) / 2;
+        match go(middle).is_some_and(|to| !other(to)) {
+            true => near = middle,
+            false => far = middle,
+        }
+    }
+    (go(far), go(near).filter(|_| near > 0))
+}
 
 /// What a key asks for.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -129,14 +154,20 @@ pub(super) fn ordered(event: &E) -> bool {
         E::Text(_) | E::Paste(_) | E::Copy | E::Cut | E::Ime(_)
     )
 }
-/// Whether the window's shell takes a key even while something is typed.
-pub(super) fn of_the_shell(event: &E) -> bool {
-    let mut probe = egui::InputState::default();
-    probe.events = vec![event.clone()];
-    if let E::Key { modifiers, .. } = event {
-        probe.modifiers = *modifiers;
-    }
-    window::tape_key(&mut probe).is_some()
+/// What a key asks of the session, whatever window it is struck in. None within
+/// that if it belongs to the session and does nothing now, as when it repeats.
+pub(super) fn for_the_session(
+    ctx: &egui::Context,
+    event: &E,
+    typing: bool,
+) -> Option<Option<Action>> {
+    let E::Key { modifiers, .. } = event else {
+        return None;
+    };
+    let mut probe = ctx.input(|i| i.clone());
+    (probe.events, probe.modifiers) = (vec![event.clone()], *modifiers);
+    let action = window::session_key(&mut probe, typing);
+    (action.is_some() || probe.events.is_empty()).then_some(action)
 }
 /// The font of every field.
 fn font() -> FontId {
