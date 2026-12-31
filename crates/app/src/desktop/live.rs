@@ -15,8 +15,6 @@ pub(super) const DIALOG: &str = "close the dialog that is open first";
 /// The picture of a running take holds this many columns a second.
 const COLUMNS: u32 = 20;
 pub(super) const FULL: &str = "a pass holds 200 punches. Stop to go on";
-/// Milliseconds of the crossfade beside each end of a punch.
-const FADE: u64 = 10;
 pub(super) type Place = (u64, Option<Range<u64>>, bool);
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -1378,7 +1376,8 @@ impl Studio {
                     }
                     None => split(&mut new, whole),
                 };
-                let length = u64::from(before.sample_rate) * FADE / 1000;
+                let length =
+                    u64::from(before.sample_rate) * u64::from(self.preferences.usual.punch) / 1000;
                 // What goes into an old recording is no clip of its own.
                 let mut inside = BTreeSet::new();
                 for &(track, _) in &new {
@@ -1402,7 +1401,7 @@ impl Studio {
                 let single = single.cloned().collect::<Vec<_>>();
                 let placed = lay(&mut next, &single)
                     .map(|()| {
-                        if punches.is_some() {
+                        if punches.is_some() && length > 0 {
                             soften(&mut next, &new, &files, length);
                         }
                     })
