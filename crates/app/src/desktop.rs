@@ -9,6 +9,7 @@ mod beats;
 mod board;
 mod choices;
 mod click;
+mod clip_list;
 mod clip_view;
 mod clipboard;
 mod count;
@@ -338,8 +339,9 @@ struct Studio {
     close_cleanup_failed: bool,
     allow_close: bool,
     drag: Option<tools::Drag>,
-    /// A clip on its way from the Clip List to a track.
-    held_clip: Option<brotools_engine::Clip>,
+    /// Clips on their way from the Clip List to a track.
+    held_clips: Vec<brotools_engine::Clip>,
+    clip_list: clip_list::Bin,
     show: tracks::Show,
     mixer_show: mix::Show,
     units: rulers::Units,
@@ -832,12 +834,13 @@ impl Studio {
         Ok(())
     }
     /// Take over an edited session, unless the edit reached a frozen track.
-    fn refresh(&mut self, doc: Session, path: PathBuf, pool: MediaPool) -> Result<()> {
-        if let Some(old) = self.doc.as_ref().filter(|_| self.path == path)
-            && let Err(e) = old.check_frozen(&doc)
-        {
-            self.editing.steady = Default::default();
-            return Err(e);
+    fn refresh(&mut self, mut doc: Session, path: PathBuf, pool: MediaPool) -> Result<()> {
+        if let Some(old) = self.doc.as_ref().filter(|_| self.path == path) {
+            if let Err(e) = old.check_frozen(&doc) {
+                self.editing.steady = Default::default();
+                return Err(e);
+            }
+            doc.keep_listed(old);
         }
         self.take_up(doc, path, pool)
     }
@@ -3387,7 +3390,7 @@ impl Studio {
         // It is let go where the button came up, wherever the mouse is by now. The
         // lanes below a track take no clips.
         let let_go = ui.input(|i| zooming::released(i).map(|r| r.0));
-        if let Some(at) = let_go.or(pointer).filter(|_| self.held_clip.is_some()) {
+        if let Some(at) = let_go.or(pointer).filter(|_| !self.held_clips.is_empty()) {
             let to = pointer_frame(at.x);
             let lanes = Rect::from_min_max(pos2(left, r.bottom()), pos2(r.right(), names.bottom()));
             self.drop_clip(ui, lanes, &rows, at, (x(to), to, scale));
@@ -3742,6 +3745,8 @@ impl eframe::App for Studio {
             self.track_dialog(ctx);
         } else if self.editing.dialog.is_some() {
             self.edit_dialog(ctx);
+        } else if self.clip_list.dialog.is_some() {
+            self.clip_list_dialog(ctx);
         } else if self.locations.is_some() {
             self.location_editor(ctx);
         } else if self.routes.is_some() {
@@ -3912,6 +3917,7 @@ impl Studio {
             || self.freezer.busy()
             || self.board.dialog.is_some()
             || self.editing.dialog.is_some()
+            || self.clip_list.dialog.is_some()
             || self.editing.strip.as_ref().is_some_and(strip::Window::asks)
             || self.locations.is_some()
             || self.routes.is_some()
@@ -4084,6 +4090,9 @@ mod tests {
         studio.run(Action::Copy(true))?;
         assert!(studio.doc.as_ref().unwrap().tracks[0].clips.is_empty());
         studio.run(Action::Paste)?;
+        // The Clip List kept it meanwhile.
+        doc.loose.clone_from(&studio.doc.as_ref().unwrap().loose);
+        assert_eq!(doc.loose.len(), 1);
         assert_eq!(studio.doc.as_ref(), Some(&doc));
         studio.run(Action::Duplicate)?;
         let mut after = doc.tracks[0].clips[0].clone();
