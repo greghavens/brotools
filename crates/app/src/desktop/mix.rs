@@ -704,6 +704,7 @@ impl Studio {
                 }
             }
             Ask::Roll => self.open_midi_editor(i),
+            Ask::Score => self.open_score_editor(i),
             Ask::Curve => {
                 let points = &doc.tracks[i].gain_points;
                 self.gain_editor = Some(automation::GainEditor::new(i, points));
