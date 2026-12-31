@@ -1039,6 +1039,10 @@ pub(super) struct Earlier<'a> {
     pub folded: bool,
     /// The number for the next track that the opened file does not have.
     pub next: u64,
+    /// The document is made here, and all of it is known.
+    pub ours: bool,
+    /// Made where a save begins.
+    pub(in crate::ptx) budget: Option<&'a recordings::Budget>,
 }
 impl<'a> From<Before<'a>> for Earlier<'a> {
     fn from(last: Before<'a>) -> Self {
@@ -1049,6 +1053,8 @@ impl<'a> From<Before<'a>> for Earlier<'a> {
             repair: false,
             folded: false,
             next: 0,
+            ours: false,
+            budget: None,
         }
     }
 }
@@ -1069,6 +1075,8 @@ fn write_edits(
         repair,
         folded,
         next,
+        ours,
+        budget,
     } = earlier;
     let doc = Document::decode(raw)?;
     let shown = |doc: &Document| assemble(doc, folder, chosen, Place::Keep(project));
@@ -1127,7 +1135,11 @@ fn write_edits(
         most,
         held: gain::held(&doc, &before.lanes, &before.session),
         known: Default::default(),
-        limited: Default::default(),
+        limits: recordings::Limits {
+            ours,
+            budget,
+            ..Default::default()
+        },
     };
     type Read = (Session, listed::List);
     type Written = (Vec<u8>, Read, Vec<save::Lost>, Option<save::Stuck>);
@@ -1150,6 +1162,7 @@ fn write_edits(
     };
     let write = |now: &Session, order: &Order, first: bool| -> Result<Written> {
         // Later the tracks in question have their last saved clips.
+        shelf.limits.back.set(!first);
         let (locked, doubtful) = match first {
             true => (&locked, &doubtful[..]),
             false => (&none, &[][..]),
@@ -1169,10 +1182,10 @@ fn write_edits(
         save::settle(&mut reopened, now, was, &refused);
         Ok((bytes, (reopened, list), refused, stuck))
     };
-    let (mut bytes, (mut parted, mut list), mut refused, mut why) =
-        write(now, &Order::of(now), true)?;
+    let (mut bytes, (mut parted, list), refused, mut why) = write(now, &Order::of(now), true)?;
     let mut lost = save::with_refused(save::unwritten(now, (&parted, &list), was), &refused);
     let mut undone = vec![];
+    let mut hint = None;
     let held;
     let last = match last {
         _ if lost.is_empty() => None,
@@ -1184,57 +1197,124 @@ fn write_edits(
         }
     };
     if let Some(last) = last {
-        let held = save::fall_back(now, last, &lost, &before.homes);
-        let order = save::Lost::from("Track order");
-        // An order that cannot be written must not undo the one before it. With
-        // the tracks that stay, that can show only now.
-        let round = match lost.contains(&order) {
-            true => None,
-            false => Some(write(&held, &Order::after(now, last), false)?),
-        };
-        why = why.or(round.as_ref().and_then(|r| r.3));
-        let round = round.filter(|r| r.3.is_none());
-        let (again, stuck);
-        (bytes, (parted, list), again, stuck) = match round {
-            Some(round) => round,
-            None => write(&held, &Order::of(last), false)?,
-        };
-        // Recordings of the earlier save can be gone by now.
-        let files = again
-            .iter()
-            .filter(|l| l.file.is_some() && !refused.contains(l));
-        refused.extend(files.cloned().collect::<Vec<_>>());
-        unnamed(&mut refused, &parted);
-        lost = save::with_refused(save::unwritten(now, (&parted, &list), was), &refused);
         let known = save::Was {
             last: Some(last),
             ..was
         };
-        undone = save::with_refused(save::unwritten(last, (&parted, &list), known), &again);
-        // Not even the last order can be written any more. The tracks that are
-        // left need not show that.
-        if stuck.is_some() && undone.contains(&order) && !lost.contains(&order) {
-            lost.push(order);
+        // What such a file lacks of this session and of the last save.
+        let order = save::Lost::from("Track order");
+        let judge = |(parted, list): &Read, again: &[save::Lost], stuck: bool| {
+            let mut all = refused.clone();
+            // Recordings of the earlier save can be gone by now.
+            let files = again.iter().filter(|l| l.file.is_some());
+            let files = files.filter(|l| !refused.contains(l));
+            all.extend(files.cloned());
+            unnamed(&mut all, parted);
+            let mut lost = save::with_refused(save::unwritten(now, (parted, list), was), &all);
+            let undone = save::unwritten(last, (parted, list), known);
+            let undone = save::with_refused(undone, again);
+            // Not even the last order can be written any more. The tracks that are
+            // left need not show that.
+            if stuck && undone.contains(&order) && !lost.contains(&order) {
+                lost.push(order.clone());
+            }
+            (lost, undone)
+        };
+        let held = save::fall_back(now, last, &lost, &before.homes);
+        let gone = save::only_saved(now, last, &before.session);
+        let (mut wish, after) = (Order::of(last), Order::after(now, last));
+        // An order that cannot be written must not undo the one before it. With
+        // the tracks that stay, that can show only now.
+        let round = match lost.contains(&order) {
+            true => None,
+            false => write(&held, &after, false).ok(),
+        };
+        why = why.or(round.as_ref().and_then(|r| r.3));
+        let round = match round.filter(|r| r.3.is_none()) {
+            Some(round) => {
+                wish = after;
+                Ok(round)
+            }
+            None => write(&held, &wish, false),
+        };
+        match round {
+            Ok((new, read, again, stuck)) => {
+                (lost, undone) = judge(&read, &again, stuck.is_some());
+                (bytes, parted) = (new, read.0);
+            }
+            // Without the recordings that are in the way, or the first result stays, with
+            // all that it takes out of the file named.
+            Err(e) => {
+                match write(&save::without_files(held.clone(), &gone), &wish, false) {
+                    Ok((new, read, again, stuck)) => {
+                        (lost, undone) = judge(&read, &again, stuck.is_some());
+                        (bytes, parted) = (new, read.0);
+                    }
+                    Err(_) => {
+                        undone = save::unwritten(last, (&parted, &list), known);
+                        undone = save::with_refused(undone, &refused);
+                    }
+                }
+                let files = gone.iter().map(|f| f.file_name().unwrap_or_default());
+                let files = files.map(|f| f.to_string_lossy()).collect::<Vec<_>>();
+                let files = match files.is_empty() {
+                    true => String::new(),
+                    false => format!(
+                        ". It has recordings that this session lacks: {}",
+                        files.join(", ")
+                    ),
+                };
+                hint = Some(format!(
+                    "What was saved before cannot be written again: {e}{files}"
+                ));
+            }
         }
         // All tracks share some limits, so a new edit can take the place of a saved
-        // one, in any attempt. Then the file is left alone if it has any.
-        let saved = save::recut(now, last, &before.session);
-        if shelf.limited.get() && !saved.is_empty() {
-            return Err(format!(
-                "nothing was saved. The new edits need more than one save can hold, and clip \
-                 edits that are in the file could be lost on: {}. Undo some of the new ones \
-                 and save again",
-                saved.join(", ")
-            )
-            .into());
+        // one, in any attempt. Then no new edit of clips goes in. Only recordings that
+        // turn out to be gone are left out of what was saved.
+        let mut calm = save::without_new_clips(&held, last, &before.session);
+        if shelf.limits.met.get() && save::clips_undone(&lost, &parted, &calm) > 0 {
+            for _ in 0..2 {
+                let round = write(&calm, &wish, false);
+                let lacks = match &round {
+                    Ok(round) => round.2.iter().filter_map(|l| l.file.clone()).collect(),
+                    Err(_) => gone.clone(),
+                };
+                calm = save::without_files(calm, &lacks);
+                let left = save::clips_undone(&lost, &parted, &calm);
+                if let Ok((new, read, again, stuck)) = round
+                    && let (less, still) = judge(&read, &again, stuck.is_some())
+                    && save::clips_undone(&less, &read.0, &calm) < left
+                {
+                    (lost, undone) = (less, still);
+                    (bytes, parted) = (new, read.0);
+                }
+                if lacks.is_empty() || save::clips_undone(&lost, &parted, &calm) == 0 {
+                    break;
+                }
+            }
+            hint.get_or_insert(
+                "The new edits of clips need more than one save can hold. Undo some of them \
+                 to have the others saved"
+                    .into(),
+            );
         }
     }
-    let why = save::why_tracks_stay(raw, &doc, &before.homes, now, &lost, why);
+    if ours {
+        // Those that the session lacks are the ones that the document was made with.
+        lost.retain(|l| !save::is_removed(l));
+    }
+    // Tracks of an own document are none that the user knows.
+    let why = match ours {
+        true => None,
+        false => save::why_tracks_stay(raw, &doc, &before.homes, now, &lost, why),
+    };
     let mut missing = save::lines(&save::unite(lost, &whole), &undone);
     let aside = aside.iter();
     missing.extend(aside.map(|[track, name]| format!("{track}: alternate playlist {name}")));
     let edits = missing.len();
     missing.extend(why);
+    missing.extend(hint);
     let mut reopened = parted.clone();
     reopened.join_sides();
     playlists::fold(&mut reopened, raw);

@@ -10,6 +10,7 @@ use super::{
     mixer::{Kind, Strip},
     numbers,
     original::Rewritten,
+    recordings::Budget,
     save::{self, Origin, origin},
     settle_paths, write_edits,
 };
@@ -39,6 +40,10 @@ fn number(of: u64, part: u64) -> u64 {
 fn known(origin: Option<u64>) -> Option<(u64, u64)> {
     let origin = origin.filter(|o| o & (NEW | STRAY) == NEW)? & !NEW;
     Some((origin / PARTS, origin % PARTS))
+}
+/// Whether a save has put this track into a file that did not have it.
+pub(super) fn is_new(track: &Track) -> bool {
+    known(track.origin).is_some()
 }
 /// The identifier of the track in the file. The opened file and the number make it,
 /// so it stays the same when other new tracks go.
@@ -325,6 +330,11 @@ pub(crate) fn save_all(
     now: &Session,
     earlier: Earlier,
 ) -> Result<Rewritten> {
+    let budget = Budget::new();
+    let earlier = Earlier {
+        budget: Some(&budget),
+        ..earlier
+    };
     let before_it = match earlier.last {
         Before::Known(last) => vec![now, last],
         _ => vec![now],

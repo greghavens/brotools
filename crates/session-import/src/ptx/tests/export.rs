@@ -111,7 +111,7 @@ fn a_session_becomes_a_new_pro_tools_session() {
     now.bind_media(&project).unwrap();
 
     let to = dir.path().join("Song v1.2");
-    let made = export(&now, (&project, &MediaPool::default()), &to).unwrap();
+    let made = as_built(|| export(&now, (&project, &MediaPool::default()), &to)).unwrap();
     let missing = [
         "Verb: aux input",
         "Quiet: output to Verb, so it plays into the main output",
@@ -138,6 +138,20 @@ fn a_session_becomes_a_new_pro_tools_session() {
     assert!((quiet.pan.unwrap().left + 0.5).abs() < 0.006);
     // Without a pan it was three decibels louder than one in the center.
     assert!((there.tracks[0].gain - 1.4125).abs() < 0.01);
+    let empty = Session {
+        tracks: vec![],
+        ..now.clone()
+    };
+    let e = as_built(|| {
+        export(
+            &empty,
+            (&project, &MediaPool::default()),
+            &dir.path().join("Empty"),
+        )
+    })
+    .unwrap();
+    let empty = "No audio track goes along, so the new session has an empty one";
+    assert_eq!(e.missing, [empty]);
     // Nothing is ever replaced.
     assert!(export(&now, (&project, &MediaPool::default()), &to).is_err());
     now.sample_rate = 44_100;

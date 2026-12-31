@@ -121,6 +121,7 @@ strong { color: var(--text); font-weight: 620; }
 .side a:hover, .toc a:hover { color: var(--text); background: var(--well); }
 .side a[aria-current] { color: var(--mint); background: var(--panel); font-weight: 600; }
 .side a:focus-visible, .toc a:focus-visible, .menu a:focus-visible { outline-offset: -2px; }
+.toc .sub { padding-left: 28px; }
 .toc a { font-size: 14.5px; color: var(--dim); border-left: 1px solid var(--line); }
 .menu { display: none; }
 
@@ -140,6 +141,13 @@ code { font: 500 .87em/1.5 var(--mono); color: var(--text); background: var(--pa
 pre { margin: 24px 0; padding: 18px 20px; background: var(--well); border: 1px solid var(--line); border-radius: 8px; overflow-x: auto; }
 pre code { display: block; width: max-content; background: none; padding: 0; font-size: 14.5px; line-height: 1.75; overflow-wrap: normal; }
 kbd { font: 560 .84em/1.4 Archivo, system-ui, sans-serif; color: var(--text); background: var(--panel); border: 1px solid var(--line-strong); border-bottom-width: 2px; border-radius: 5px; padding: 1px 7px; white-space: nowrap; }
+.doc h3 { font-size: 20px; line-height: 1.25; letter-spacing: -.01em; margin: 40px 0 12px; }
+.doc table { width: 100%; margin: 24px 0; border-collapse: collapse; font-size: 16px; line-height: 1.5; }
+.doc th, .doc td { padding: 11px 16px 11px 0; border-top: 1px solid var(--line); text-align: left; vertical-align: top; }
+.doc th { color: var(--text); font-weight: 620; }
+.doc thead th { border-top: 0; color: var(--dim); font-size: 14px; font-weight: 400; }
+.doc tbody th { width: 27%; }
+.boards td:last-child { white-space: nowrap; }
 .doc figure { margin: 28px 0; }
 .doc .lead + figure { margin-top: 36px; }
 .next { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 72px; }
@@ -210,4 +218,10 @@ kbd { font: 560 .84em/1.4 Archivo, system-ui, sans-serif; color: var(--text); ba
   :root { color-scheme: light; --bg: #fff; --well: #fff; --panel: #f2f2f2; --text: #000; --body: #111; --dim: #444; --mint: #064; --line: #ccc; --line-strong: #999; }
   .top, .side, .toc, .menu, .next, .foot nav { display: none; }
   .docs { display: block; }
+}
+@media (max-width: 640px) {
+  .doc table, .doc tbody, .doc tr, .doc tbody th, .doc td { display: block; width: auto; }
+  .doc thead { display: none; }
+  .doc tr { padding: 12px 0; border-top: 1px solid var(--line); }
+  .doc tbody th, .doc td { padding: 2px 0; border: 0; }
 }

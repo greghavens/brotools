@@ -834,7 +834,7 @@ fn oversized_models_and_sessions_take_no_recording() {
         most: usize::MAX,
         held: Default::default(),
         known: Default::default(),
-        limited: Default::default(),
+        limits: Default::default(),
         folded: false,
     };
     let doc = Document::decode(&song.raw).unwrap();
@@ -906,7 +906,7 @@ fn a_record_that_is_not_about_its_file_is_no_model() {
             most: usize::MAX,
             held: Default::default(),
             known: Default::default(),
-            limited: Default::default(),
+            limits: Default::default(),
             folded: false,
         };
         let doc = Document::decode(&raw).unwrap();
@@ -1471,13 +1471,16 @@ fn many_takes_that_shut_each_other_out_are_given_up() {
         assert!(lost.iter().any(|l| l == "Mono: clips"), "{lost:?}");
         assert!(!lost.iter().any(|l| l.starts_with("Wide")), "{lost:?}");
         assert_eq!(listed(&saved).len(), 2);
-        // With clip edits in the file, giving up is a reason to leave it alone.
-        let out = song.after(super::super::Before::File(&first));
-        let said = out.err().expect("a refused save").to_string();
-        assert!(
-            said.contains("could be lost on: Wide · L, Wide · R."),
-            "{said}"
-        );
+        // Clip edits that are in the file stay there.
+        let out = song.after(super::super::Before::File(&first)).unwrap();
+        assert_eq!(out.missing[0], "Mono: clips");
+        let events = |raw: &[u8], list: usize| {
+            let doc = Document::decode(raw).unwrap();
+            doc.playlists[list].events.len()
+        };
+        for list in 0..3 {
+            assert_eq!(events(&out.bytes, list), events(&first, list));
+        }
     }
 }
 /// The clip of a new recording has a name as well.
@@ -1501,4 +1504,36 @@ fn a_cut_gets_no_name_of_a_new_recording() {
     let new = new.collect::<std::collections::BTreeSet<_>>();
     assert!(new.contains(format!("{name}-01").as_str()), "{new:?}");
     assert!(new.contains(format!("{name}-02").as_str()), "{new:?}");
+}
+
+/// A saved take that is not in the session any more can have another file by now. Then
+/// its track cannot go back to the last save, which is said, and all else is saved.
+#[test]
+fn a_save_that_cannot_go_back_to_the_last_one_says_so() {
+    let mut song = Song::new(&blocks(0));
+    take(&song.file("Vox.wav"), MONO, 48_000, 9_000);
+    song.track("Mono")
+        .clips
+        .push(clip("Vox.wav", 900_000, 0, 9_000));
+    let (_, lost) = song.save();
+    assert_eq!(lost, Vec::<String>::new());
+    song.replace();
+    fs::remove_file(song.file("Vox.wav")).unwrap();
+    take(&song.file("Vox.wav"), MONO, 48_000, 4_000);
+    song.track("Mono").clips.pop();
+    song.track("Mono")
+        .clips
+        .push(clip("Gone.wav", 900_000, 0, 9_000));
+    song.track("Wide").clips[0].start += 500;
+    let start = song.track("Wide").clips[0].start;
+    let (saved, lost) = song.save();
+    assert_eq!(lost.len(), 3, "{lost:?}");
+    assert!(lost[0].starts_with("Mono: clips, and what was saved of it before goes back"));
+    assert!(lost[1].starts_with("Gone.wav: "));
+    assert!(lost[2].starts_with("What was saved before cannot be written again: "));
+    assert!(lost[2].ends_with("It has recordings that this session lacks: Vox.wav"));
+    let moved = song.reopened();
+    let wide = moved.tracks.iter().find(|t| t.name.starts_with("Wide"));
+    assert_eq!(wide.unwrap().clips[0].start, start);
+    assert_eq!(listed(&saved).len(), 2);
 }
