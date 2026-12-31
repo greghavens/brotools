@@ -303,7 +303,10 @@ impl Studio {
         let go = |at| by.from(at, later, &bars).ok_or(off);
         let point = self.paste_target.unwrap_or(0);
         let (range, tracks) = match (&self.span, self.area()) {
-            (Some(span), _) => (span.range(), span.tracks()),
+            (Some(span), _) => {
+                let range = self.time_range();
+                (range.unwrap_or_else(|| span.range()), span.tracks())
+            }
             (None, Ok(area)) => (area.range.clone(), area.span().tracks()),
             (None, Err(_)) => (self.cursor..self.cursor, point..=point),
         };
