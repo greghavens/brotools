@@ -45,6 +45,9 @@ pub struct TrackProps {
     pub comments: String,
     #[serde(skip_serializing_if = "delays::DelayProps::is_plain")]
     pub delay: delays::DelayProps,
+    /// A MIDI track shows its clips, which take the edits, and not its notes.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub note_clips: bool,
     /// The keyboard and channel that a MIDI track records.
     #[serde(skip_serializing_if = "midi_heard::Listen::is_all")]
     pub listen: midi_heard::Listen,
@@ -217,6 +220,7 @@ impl TrackProps {
                 color: self.color,
                 comments: self.comments.clone(),
                 delay: self.delay,
+                note_clips: self.note_clips,
                 listen: self.listen.clone(),
                 mark: self.mark,
                 input_only: self.input_only,
@@ -555,6 +559,7 @@ impl Session {
             let stray = |c: &Clip| {
                 c.start.checked_add(c.frames).is_none()
                     || c.props.channel.is_some_and(|n| n > 1 || c.right.is_some())
+                    || c.props.notes.as_ref().is_some_and(|n| !n.valid())
             };
             if t.recordings().any(stray) {
                 return Err(format!("invalid clip in {}", t.name).into());
@@ -582,6 +587,7 @@ impl Session {
             c.frames == 0
                 || c.start.checked_add(c.frames).is_none()
                 || c.props.channel.is_some_and(|n| n > 1 || c.right.is_some())
+                || c.props.notes.as_ref().is_some_and(|n| !n.valid())
         };
         if self.loose.iter().any(stray) {
             return Err("invalid clip in the Clip List".into());
