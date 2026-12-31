@@ -50,6 +50,8 @@ pub(super) struct Arm {
     /// Tracks of notes that play what keyboards do, armed or not. They go on
     /// playing their recordings, unlike those in `input`.
     monitor: BTreeSet<usize>,
+    /// Arming a track takes it from the others.
+    pub single: bool,
 }
 /// What the buttons of one track show.
 #[derive(Clone, Copy, Default)]
@@ -199,6 +201,10 @@ impl Arm {
                     return Err(format!("up to {MOST_KEYS} MIDI tracks can record together").into());
                 }
                 tracks.retain(|n| !keys.contains(n));
+                if on && stopped && self.single && reach == Reach::One {
+                    self.on.clear();
+                    self.keys.clear();
+                }
                 match on {
                     true => self.keys.extend(keys),
                     false => self.keys.retain(|n| !keys.contains(n)),
@@ -563,6 +569,7 @@ impl Studio {
             self.status = format!("Error · {}", live::BUSY);
             return;
         }
+        self.arm.single = !self.preferences.usual.latch && self.tape.live.is_none();
         let before = self.arm.clone();
         if let Err(e) = self.arm.press(doc, i, &picked, how, stopped) {
             self.status = format!("Error · {e}");
@@ -592,6 +599,7 @@ impl Studio {
         if one && arm::able(doc, i) && !lanes.contains(&i) {
             return Err(LATE.into());
         }
+        self.arm.single = false;
         let before = self.arm.clone();
         self.arm.press(doc, i, picked, how, true)?;
         self.arm.on.retain(|n| lanes.contains(n));
