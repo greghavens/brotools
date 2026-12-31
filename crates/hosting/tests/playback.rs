@@ -781,3 +781,37 @@ fn a_helper_that_has_ended_was_heard_to_its_last_word() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn nobody_is_heard_with_settings_from_before() -> Result<()> {
+    let mut room = Room::new(3);
+    let hosting = Hosting::open(helper(), "test/half", RATE)?;
+    hosting.set(LEVEL, 0.75)?;
+    // Something is edited again and again for as long as many openings take.
+    let (own, since) = (hosting.clone(), Instant::now());
+    let edits = thread::spawn(move || {
+        while since.elapsed() < Duration::from_millis(2000) {
+            for level in [0.75, 0.125] {
+                own.set(LEVEL, level).unwrap();
+                thread::sleep(Duration::from_micros(200));
+            }
+        }
+    });
+    let mut player = room.player(&hosting);
+    while since.elapsed() < Duration::from_millis(1800) {
+        assert!(!player.ready(), "it is heard after {:?}", since.elapsed());
+        thread::sleep(Duration::from_millis(1));
+    }
+    edits.join().unwrap();
+    // It is not given up, and has the last of them from the first block on.
+    hosting.set(LEVEL, 0.25)?;
+    assert!(until_ready(&player) < Duration::from_secs(5));
+    let mut out = vec![];
+    play(&mut player, &mut out, 12_000, 4.);
+    let late = player.latency();
+    assert!(as_loud(&out, &room.music, late, late, 0.25) > 8_000);
+    for old in [0.75, 0.125] {
+        assert_eq!(as_loud(&out, &room.music, late, late, old), 0);
+    }
+    Ok(())
+}
