@@ -113,8 +113,8 @@ impl Rack<'_> {
             let mut touched = vec![];
             let ask = look.show(ui, &places, &mut touched);
             let level = self.levels.get(slot).copied().unwrap_or_default();
-            if mix::show_meter(ui, meter, level.level, [level.clipped; 2]) {
-                let every = window::click_keys(ui).alt;
+            let light = mix::show_meter(ui, meter, level.level, [level.clipped; 2]);
+            if let Some(every) = light {
                 return Some(Ask::ClearSend { slot, every });
             }
             let moves = matches!(ask, Some(Ask::Send(..)));
