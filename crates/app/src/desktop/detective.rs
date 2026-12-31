@@ -110,8 +110,8 @@ pub(super) struct Detective {
     mode: Mode,
     /// The beats that were cut at last. They count for the very clips that this made.
     cut: Option<Cut>,
-    /// What Conform and Smooth have to say.
-    note: String,
+    /// What Conform and Smooth have to say, each for itself.
+    notes: [String; 2],
     strength: Option<u8>,
     exclude: Option<u8>,
     /// Of these notes, by so much.
@@ -156,7 +156,7 @@ impl Default for Detective {
         Self {
             mode: Mode::default(),
             cut: None,
-            note: String::new(),
+            notes: Default::default(),
             strength: Some(100),
             exclude: None,
             swing: None,
@@ -579,7 +579,7 @@ impl Studio {
             Some(Press::Conform) => match self.conform(&d) {
                 Ok(moves) => Some(Action::Command(Command::Conform(moves))),
                 Err(e) => {
-                    d.note = e.to_string();
+                    d.notes[0] = e.to_string();
                     None
                 }
             },
@@ -640,7 +640,8 @@ impl Detective {
     fn told(&mut self) -> &mut String {
         match self.mode {
             Mode::Separate => &mut self.message,
-            Mode::Conform | Mode::Smooth => &mut self.note,
+            Mode::Conform => &mut self.notes[0],
+            Mode::Smooth => &mut self.notes[1],
         }
     }
     /// Works out anew what shows.
@@ -864,7 +865,8 @@ impl Detective {
             ui.add_space(4.);
             ui.horizontal(|ui| {
                 let busy = match self.job {
-                    _ if self.mode != Mode::Separate => &self.note,
+                    _ if self.mode == Mode::Conform => &self.notes[0],
+                    _ if self.mode == Mode::Smooth => &self.notes[1],
                     Some(_) => "Analyzing…",
                     None => self
                         .fault
