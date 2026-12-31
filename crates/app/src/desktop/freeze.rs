@@ -426,14 +426,13 @@ impl Studio {
         let reserved = self.history.reserved(&self.path, &before);
         let watch = Arc::new(Watch::default());
         let seen = watch.clone();
-        let plugs = self.hosts.plugs().cloned();
+        let capture = self.hosts.capture();
         let worker = thread::Builder::new()
             .name("track-render".into())
             .spawn(move || {
                 // What is written sounds as what was heard last.
-                if let Some(plugs) = plugs.filter(|p| p.plays(&doc)) {
-                    plugs.fetch(&mut doc, hosts::WAIT);
-                }
+                capture.insist(&mut doc).map_err(|e| e.to_string())?;
+                pool.watch = Some(seen.clone());
                 let before = doc.clone();
                 let made =
                     work(&mut doc, &path, &mut pool, &reserved, &seen).map_err(|e| match e
@@ -442,6 +441,7 @@ impl Studio {
                         true => String::new(),
                         false => e.to_string(),
                     })?;
+                pool.watch = None;
                 let new = doc != before;
                 // Decode the new audio here and not in the window.
                 if new && let Err(e) = doc.audition(&path, &mut pool) {
