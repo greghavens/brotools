@@ -26,6 +26,7 @@ mod entry;
 mod event_list;
 mod event_rows;
 mod event_typing;
+mod export_ptx;
 mod faces;
 mod floats;
 mod focus;
@@ -350,6 +351,7 @@ struct Studio {
     universe: universe::Universe,
     dialog: Option<dialogs::Dialog>,
     session_data: Option<Box<import_data::Window>>,
+    exporting: Option<export_ptx::Exporting>,
     surfaces: surfaces::Surfaces,
     inputs: inputs::Inputs,
     zoom: f32,
@@ -4031,6 +4033,8 @@ impl eframe::App for Studio {
             self.dialog_window(ctx);
         } else if self.session_data.is_some() {
             self.session_data_window(ctx);
+        } else if self.exporting.is_some() {
+            self.export_window(ctx);
         } else if self.freezer.busy() {
             self.freezer_window(ctx);
         } else if self.board.dialog.is_some() {
@@ -4212,6 +4216,7 @@ impl Studio {
             || self.inputs.is_open()
             || self.dialog.is_some()
             || self.session_data.is_some()
+            || self.exporting.is_some()
             || self.freezer.busy()
             || self.board.dialog.is_some()
             || self.editing.dialog.is_some()
@@ -4258,6 +4263,9 @@ impl Studio {
         } else if self.fetching() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.status = "Import still running · cancel it or wait".into();
+        } else if self.is_exporting() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.status = "Export still writing · close when it completes".into();
         } else if !self.drop_session_data() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         } else if let Some(live) = &mut self.tape.live {
