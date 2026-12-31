@@ -116,6 +116,8 @@ pub(super) enum Ask {
     Solo(solo::Press),
     Arm(arm::Press),
     Source(arm::Choice),
+    /// What the track does about its delay.
+    Delay(brotools_engine::DelayProps),
     MuteAll(bool),
     Wire(mix::Wire),
     Rack(usize),
