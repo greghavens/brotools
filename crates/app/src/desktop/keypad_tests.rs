@@ -754,3 +754,29 @@ fn a_new_key_beside_one_that_comes_again_answers_for_itself() {
     };
     assert_eq!(soon(vec![key('0')]), both);
 }
+/// Whoever asks first for its own keys.
+#[test]
+fn keys_that_wait_keep_their_order() {
+    let ctx = egui::Context::default();
+    prepare(&ctx);
+    let mut pass = |events| {
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| drop(ui.button("Play")));
+            if is_unsure(ctx) {
+                let three = |e: &egui::Event| matches!(pad(e), Some((Pad::Digit(3), _)));
+                wait(ctx, three);
+            }
+            claim(ctx);
+        });
+        pressed(&ctx)
+    };
+    assert_eq!(pass(vec![]), []);
+    let tab = event(Key::Tab, Key::Tab, false);
+    assert_eq!(pass(vec![tab, key('9'), key('3'), key('1')]), []);
+    let all = [9, 3, 1].map(Pad::Digit);
+    assert_eq!(pass(vec![]), all);
+}
