@@ -320,6 +320,22 @@ fn turn_pan(path: &Path, side: PanSide, place: &Place, turn: Turn) -> Result<Pat
         false => Ok((*own, all)),
     }
 }
+/// The frames from which on this line is all the way over to a side, or is so no
+/// longer.
+fn turns(line: &[Held]) -> BTreeSet<u64> {
+    let mut out = line.iter().map(|h| h.0.0).collect::<BTreeSet<_>>();
+    for w in line.windows(2) {
+        let ((from, [at, _]), step) = w[0];
+        let (to, [goal, _]) = w[1].0;
+        if !step {
+            let ends = edges(at, goal, to - from).into_iter().flatten();
+            out.extend(ends.map(|n| from + n));
+        }
+    }
+    let over = |f| on_side(line, f).abs() == 1.;
+    out.retain(|&f| f > 0 && over(f) != over(f - 1));
+    out
+}
 /// The line is the same without this point, which lies between these two. Only
 /// they matter, so a long line is gone through once.
 fn is_spare(last: Option<Held>, own: Held, next: Option<Held>) -> bool {
@@ -330,8 +346,7 @@ fn is_spare(last: Option<Held>, own: Held, next: Option<Held>) -> bool {
     }
     // Where a side leaves the edge or gets there can count to the frame, however
     // close the two lines are.
-    let edge = with.iter().any(|h| h.0.1[0].abs() >= END);
-    if edge && with.iter().any(|h| h.0.1[0] != own.0.1[0]) {
+    if turns(&with) != turns(&less) {
         return false;
     }
     let at = own.0.0;

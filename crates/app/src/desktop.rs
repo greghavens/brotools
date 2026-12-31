@@ -945,6 +945,7 @@ impl Studio {
                 self.arm.follow(&places, &doc);
                 self.surfaces.follow(&places, doc.tracks.len());
                 self.riding.check_sends(old, &doc, &places);
+                self.riding.note_choices(old, &doc, &places);
                 self.riding.follow(&places);
                 self.counted.follow(&self.rack.follow(&places, old, &doc));
                 self.sends.follow(&places, old, &doc);
@@ -1128,6 +1129,9 @@ impl Studio {
         };
         if self.end == 0 {
             return Ok(());
+        }
+        if !halted {
+            self.riding.start_over();
         }
         let over = self.cursor >= self.end;
         if over {
@@ -1887,6 +1891,7 @@ impl Studio {
             return Ok(());
         };
         self.click.records = false;
+        self.riding.start_over();
         let mut player = self.player(&doc)?;
         player.seek(self.cursor);
         self.roll(player, None, Default::default())?;
