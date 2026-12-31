@@ -2,7 +2,7 @@
 pub(crate) mod pieces;
 use super::*;
 use crate::{Control, stretch};
-use pieces::Playlist;
+use pieces::{Placed, Playlist, placed};
 use std::ops::Range;
 
 /// One change to the points of a volume or of one side of a pan. Levels are
@@ -105,9 +105,26 @@ fn value(line: &[Held], still: f32, frame: u64) -> f32 {
         false => on_side(line, frame),
     }
 }
-/// Puts a point on the curve, unless one is here.
-fn put(line: &mut Vec<Held>, still: f32, frame: u64) {
+/// Puts a point on the curve, unless one is here. A pan is still all the way over
+/// for as long as it was.
+fn put(line: &mut Vec<Held>, still: f32, frame: u64, pans: bool) {
     if let Err(n) = find(line, frame) {
+        if let Some(from) = n.checked_sub(1).filter(|&n| pans && n + 1 < line.len()) {
+            let (from, to) = (line[from].0.0, line[n].0.0);
+            let guards = |p: &[Placed]| {
+                let mut all = stretch::guards(p, from, frame);
+                all.extend(stretch::guards(p, frame, to));
+                all
+            };
+            let guards = placed(line, guards);
+            if !guards.is_empty() {
+                let own = [on_side(line, frame); 2];
+                line.extend(guards);
+                line.push(((frame, own), false));
+                line.sort_by_key(|p| p.0.0);
+                return;
+            }
+        }
         let own = [value(line, still, frame); 2];
         // Between two points it goes on as it was, held or not.
         let held = n.checked_sub(1).is_some_and(|n| line[n].1);
@@ -119,16 +136,26 @@ fn room(frames: &[u64], n: usize) -> (u64, u64) {
     let low = n.checked_sub(1).map_or(0, |n| frames[n] + 1);
     (low, frames.get(n + 1).map_or(u64::MAX, |f| f - 1))
 }
-fn edited(line: &[Held], still: f32, place: &Place, new: &dyn Fn(f32) -> f32) -> Result<Vec<Held>> {
+/// `pans` tells that 1 and -1 are the ends of a field. Outside of what an edit is
+/// for these are left and reached at the same frames as before.
+fn edited(
+    line: &[Held],
+    still: f32,
+    place: &Place,
+    new: &dyn Fn(f32) -> f32,
+    pans: bool,
+) -> Result<Vec<Held>> {
     let mut out = line.to_vec();
     match *place {
         Place::Add(frame) => {
             if find(&out, frame).is_ok() {
                 return Err(THERE.into());
             }
-            put(&mut out, still, frame);
+            let own = value(&out, still, frame);
+            // One that goes elsewhere takes the curve beside it along.
+            put(&mut out, still, frame, pans && new(own) == own);
             let n = find(&out, frame).map_err(|_| GONE)?;
-            out[n].0.1 = [new(out[n].0.1[0]); 2];
+            out[n].0.1 = [new(own); 2];
         }
         Place::Move(from, to) => {
             let n = find(&out, from).map_err(|_| GONE)?;
@@ -146,10 +173,10 @@ fn edited(line: &[Held], still: f32, place: &Place, new: &dyn Fn(f32) -> f32) ->
             if anchors {
                 // Only the last frame ahead and the first one behind.
                 if let Some(before) = range.start.checked_sub(1) {
-                    put(&mut out, still, before);
+                    put(&mut out, still, before, pans);
                 }
                 for frame in [range.start, range.end, range.end - 1] {
-                    put(&mut out, still, frame);
+                    put(&mut out, still, frame, pans);
                 }
             }
             for ((_, at), _) in out.iter_mut().filter(|p| range.contains(&p.0.0)) {
@@ -174,7 +201,7 @@ fn edited(line: &[Held], still: f32, place: &Place, new: &dyn Fn(f32) -> f32) ->
             let behind = slopes(own.end - 1, own.end);
             let ends = [before.then_some(from), behind.then_some(to)];
             for frame in ends.into_iter().flatten() {
-                put(&mut out, still, frame);
+                put(&mut out, still, frame, pans);
             }
             let own = within(&out);
             for n in own.clone() {
@@ -195,10 +222,22 @@ fn edited(line: &[Held], still: f32, place: &Place, new: &dyn Fn(f32) -> f32) ->
                 return Err(NONE.into());
             }
         }
-        Place::Cut(ref range) => out = stretch::cleared(&out, range),
+        Place::Cut(ref range) => {
+            out = match pans {
+                true => placed(&out, |p| stretch::cleared(p, range)),
+                false => stretch::cleared(&out, range),
+            };
+        }
         Place::Lay(ref range, ref new) => {
             let rest = ((0, [still; 2]), false);
-            out = stretch::woven(&out, &[(range.clone(), new.clone())], rest);
+            out = match pans {
+                true => {
+                    let new = new.iter().map(|&p| Placed(p)).collect();
+                    let pieces = [(range.clone(), new)];
+                    placed(&out, |p| stretch::woven(p, &pieces, Placed(rest)))
+                }
+                false => stretch::woven(&out, &[(range.clone(), new.clone())], rest),
+            };
         }
     }
     Ok(out)
@@ -249,7 +288,7 @@ fn turn_volume((own, old): &Volume, place: &Place, turn: Turn) -> Result<Volume>
             Box::new(move |at| (at * by).min(most.max(at)))
         }
     };
-    let out = edited(&line, still, place, &new)?;
+    let out = edited(&line, still, place, &new, false)?;
     if out.is_empty() {
         let last = own * line.first().map_or(still, |p| p.0.1[0]);
         if last > MAX_GAIN * OVER {
@@ -269,11 +308,13 @@ fn turn_volume((own, old): &Volume, place: &Place, turn: Turn) -> Result<Volume>
     };
     Ok((own * share, out.iter().map(point).collect()))
 }
-fn turn_mutes((button, old): &Mutes, place: &Place) -> Result<Mutes> {
+/// While its automation is `off` the button is what counts, also once the points
+/// are gone.
+fn turn_mutes((button, old): &Mutes, off: bool, place: &Place) -> Result<Mutes> {
     let on = |mute| f32::from(u8::from(mute));
     let line = old.iter().map(|p| ((p.frame, [on(p.mute); 2]), true));
     let line = line.collect::<Vec<_>>();
-    let out = edited(&line, on(*button), place, &|at| at)?;
+    let out = edited(&line, on(*button), place, &|at| at, false)?;
     let Some(first) = old.first().filter(|_| out.is_empty()) else {
         let point = |&((frame, [at, _]), _): &Held| MutePoint {
             frame,
@@ -281,7 +322,7 @@ fn turn_mutes((button, old): &Mutes, place: &Place) -> Result<Mutes> {
         };
         return Ok((*button, out.iter().map(point).collect()));
     };
-    Ok((first.mute, Default::default()))
+    Ok((if off { *button } else { first.mute }, Default::default()))
 }
 /// Changes the points of one side of a pan. The other side stays where it is.
 pub fn edit_pan(path: &Path, side: PanSide, edit: &PointEdit) -> Result<Path> {
@@ -311,7 +352,7 @@ fn turn_pan(path: &Path, side: PanSide, place: &Place, turn: Turn) -> Result<Pat
     if !fits {
         return Err(WRONG.into());
     }
-    let mut out = edited(&line, still, place, &new)?;
+    let mut out = edited(&line, still, place, &new, true)?;
     let bare = out.is_empty();
     // A side that stands still has one point, and what comes behind it later
     // does not begin with a jump.
@@ -442,7 +483,7 @@ impl Session {
                     }
                     Own::Level(_) => Turn::By(goal / was),
                     // A switch is not one of these controls.
-                    Own::Switch(_) => return Err(WRONG.into()),
+                    Own::Switch(..) => return Err(WRONG.into()),
                 }
             }
             _ => turn,
@@ -478,7 +519,8 @@ impl Session {
 enum Own {
     Level(Volume),
     Side(PanSide, Path),
-    Switch(Mutes),
+    /// And whether its automation is off.
+    Switch(Mutes, bool),
 }
 impl Own {
     fn of(track: &Track, curve: Playlist) -> Option<Self> {
@@ -488,8 +530,13 @@ impl Own {
             Some(Self::Side(side, path))
         };
         let control = match curve {
-            Playlist::Mute => return Some(Self::Switch(track.mutes())),
-            Playlist::SendMute(n) => return Some(Self::Switch(send(n)?.mutes())),
+            Playlist::Mute => {
+                return Some(Self::Switch(track.mutes(), track.is_automation_off()));
+            }
+            Playlist::SendMute(n) => {
+                let send = send(n)?;
+                return Some(Self::Switch(send.mutes(), send.is_automation_off()));
+            }
             Playlist::Control(control) => control,
         };
         match control {
@@ -505,7 +552,7 @@ impl Own {
         Ok(match self {
             Self::Level(own) => Self::Level(turn_volume(own, place, turn)?),
             Self::Side(side, own) => Self::Side(*side, turn_pan(own, *side, place, turn)?),
-            Self::Switch(own) => Self::Switch(turn_mutes(own, place)?),
+            Self::Switch(own, off) => Self::Switch(turn_mutes(own, *off, place)?, *off),
         })
     }
     fn at(&self, frame: u64) -> f32 {
@@ -515,14 +562,14 @@ impl Own {
                 let pan = pan_at(Some(*own), points, frame);
                 pan.and_then(|p| side.of(p)).unwrap_or(0.)
             }
-            Self::Switch((on, points)) => f32::from(u8::from(muted_at((*on, points), frame))),
+            Self::Switch((on, points), _) => f32::from(u8::from(muted_at((*on, points), frame))),
         }
     }
     fn frames(&self) -> Vec<u64> {
         match self {
             Self::Level((_, p)) => p.iter().map(|p| p.frame).collect(),
             Self::Side(_, (_, p)) => p.iter().map(|p| p.frame).collect(),
-            Self::Switch((_, p)) => p.iter().map(|p| p.frame).collect(),
+            Self::Switch((_, p), _) => p.iter().map(|p| p.frame).collect(),
         }
     }
     fn has(&self, frame: u64) -> bool {
@@ -549,8 +596,8 @@ impl Own {
             (Self::Side(_, (pan, points)), Some(send)) => {
                 (send.pan, send.pan_points) = (Some(pan), points);
             }
-            (Self::Switch(own), None) => (track.mute, track.mute_points) = own,
-            (Self::Switch(own), Some(send)) => (send.mute, send.mute_points) = own,
+            (Self::Switch(own, _), None) => (track.mute, track.mute_points) = own,
+            (Self::Switch(own, _), Some(send)) => (send.mute, send.mute_points) = own,
         }
     }
 }
