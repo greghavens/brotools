@@ -420,3 +420,52 @@ fn nobody_else_can_hold_a_scan_up() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn what_crashed_is_left_alone_with_a_list_from_before() -> Result<()> {
+    let room = Room::new();
+    let a = room.put("a.clap", "crash");
+    room.put("b.clap", "org.b");
+    // For a folder, which only a Mac has, the first version had another number than now.
+    // There the size has to do, as it does here.
+    let c = room.put("c.clap", "crash");
+    let gone = room.folders[0].join("gone.clap");
+    let entry = |file: &Path, size: u64, sha256: &str, outcome: &str| {
+        serde_json::json!({
+            "file": file, "size": size, "sha256": sha256, "here": true,
+            "outcome": serde_json::from_str::<serde_json::Value>(outcome).unwrap(),
+        })
+    };
+    let own = brotools_engine::file_sha256(&a).map_err(|e| e.to_string())?;
+    let list = serde_json::json!({
+        "version": 1,
+        "cut": false,
+        "entries": [
+            entry(&a, fs::metadata(&a)?.len(), &own, r#""crashed""#),
+            entry(&room.folders[0].join("b.clap"), 1, "", r#"{"found":[]}"#),
+            entry(&c, fs::metadata(&c)?.len(), "another", r#""crashed""#),
+            entry(&gone, 5, "gone", r#""hung""#),
+        ],
+    });
+    fs::write(room.store(), list.to_string())?;
+    // The window has them at once, and nothing is put aside.
+    assert_eq!(List::load(&room.store()).entries.len(), 3);
+    for _ in 0..2 {
+        let (all, opened) = room.scan(Which::New);
+        let wanted = [
+            ("a.clap", "crashed"),
+            ("b.clap", "org.b"),
+            ("c.clap", "crashed"),
+        ];
+        assert_eq!(ids(&all), wanted);
+        assert!(!opened.iter().any(|o| o != "b.clap"), "{opened:?}");
+    }
+    assert!(!room.dir.path().join("list.json.damaged-1").exists());
+    let list = List::load(&room.store());
+    let bad = list.entries.iter().filter(|e| e.outcome.is_bad());
+    assert_eq!(bad.count(), 3);
+    // Whoever asks for them has them opened, and so does a change.
+    room.put("a.clap", "org.other");
+    assert_eq!(room.scan(Which::New).1, ["a.clap"]);
+    assert_eq!(room.scan(Which::Bad).1.len(), 1);
+    Ok(())
+}
