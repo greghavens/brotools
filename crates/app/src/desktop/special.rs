@@ -1,7 +1,7 @@
 //! Cut, Copy, Paste and Clear Special: automation and controllers without the
 //! clips and notes they belong to.
 use super::*;
-use brotools_engine::{Automation, Kind, Moves, Paste, Phrase, Thin};
+use brotools_engine::{Automation, Kind, Missing, Moves, Paste, Phrase, Thin};
 use std::{collections::BTreeSet, ops::Range};
 
 /// What an edit of automation alone does.
@@ -104,8 +104,18 @@ impl Curves {
         let all = all.collect::<Option<Vec<_>>>().filter(|a| !a.is_empty());
         all.ok_or_else(|| "the tracks here do not match the copied ones".into())
     }
-    fn paste(&self, doc: &mut Session, tracks: &BTreeSet<usize>, range: Range<u64>) -> Result<()> {
+    /// Returns what the tracks have no place for.
+    fn paste(
+        &self,
+        doc: &mut Session,
+        tracks: &BTreeSet<usize>,
+        range: Range<u64>,
+    ) -> Result<Missing> {
         let all = self.fit(doc, tracks)?;
+        let missing = all
+            .iter()
+            .map(|(i, r)| r.automation.missing(&doc.tracks[*i]));
+        let missing = missing.fold(Missing::default(), |all, own| all | own);
         let curves = all.iter().map(|(i, r)| (*i, &r.automation));
         doc.paste_automation(&curves.collect::<Vec<_>>(), range.clone())?;
         for (i, row) in all {
@@ -113,7 +123,7 @@ impl Curves {
                 doc.paste_controllers(i, range.clone(), new)?;
             }
         }
-        Ok(())
+        Ok(missing)
     }
     pub fn steers(&self) -> bool {
         self.rows.iter().any(|r| r.controllers.is_some())
@@ -185,8 +195,8 @@ impl Studio {
         }
     }
     /// Edit the session as told, and say what was done.
-    pub(super) fn special(&self, doc: &mut Session, how: Special) -> Result<&'static str> {
-        Ok(match how {
+    pub(super) fn special(&self, doc: &mut Session, how: Special) -> Result<String> {
+        let done = match how {
             Special::Clear(what) => {
                 let (tracks, range) = self.stretch()?;
                 doc.clear_automation(&tracks, range.clone(), what)?;
@@ -243,18 +253,18 @@ impl Studio {
                 let Some(clipboard::Audio::Curves(held)) = &self.clipboard else {
                     return Err("copy automation first".into());
                 };
-                if fill {
-                    let (tracks, range) = self.stretch()?;
-                    held.paste(doc, &tracks, range)?;
+                let (tracks, range) = if fill {
+                    self.stretch()?
                 } else {
                     let (tracks, at) = self.landing(doc)?;
                     let end = at.checked_add(held.frames);
-                    let end = end.ok_or("paste exceeds the timeline")?;
-                    held.paste(doc, &tracks, at..end)?;
-                }
-                "Pasted automation"
+                    (tracks, at..end.ok_or("paste exceeds the timeline")?)
+                };
+                let missing = held.paste(doc, &tracks, range)?;
+                return Ok(format!("Pasted automation{}", follow::left_out(missing)));
             }
-        })
+        };
+        Ok(done.into())
     }
 }
 
