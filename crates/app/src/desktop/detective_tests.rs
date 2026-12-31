@@ -787,6 +787,71 @@ fn tapping_along_finds_the_end() -> Result<()> {
     assert_eq!(d.end, "3|4|000");
     Ok(())
 }
+/// The bars of the session go by the beats, and notes stay or move along.
+#[test]
+fn the_bars_of_the_session_go_by_the_beats() -> Result<()> {
+    for stay in [true, false] {
+        let mut w = window()?;
+        let mut track = brotools_engine::Track::auxiliary("Notes".into());
+        track.routing.auxiliary = false;
+        let note = |tick, status| brotools_engine::midi::Event {
+            tick,
+            status,
+            meta: None,
+            data: vec![60, 100],
+            was: None,
+        };
+        let end = brotools_engine::midi::Event {
+            meta: Some(0x2f),
+            data: vec![],
+            ..note(1_000, 0xff)
+        };
+        track.midi = Some(brotools_engine::midi::MidiTrack {
+            patch: Default::default(),
+            format: 1,
+            ppq: 960,
+            events: Arc::new(vec![note(700, 0x90), note(1_000, 0x80), end]),
+        });
+        edit(&mut w, |doc| doc.tracks.push(track));
+        select(&mut w, 0..48_000, (0, 1));
+        let mut d = analyzed(&w);
+        d.mode = Mode::Mark;
+        w.studio.follow_beats(&mut d);
+        let shown = d.shown.iter().map(|l| l.at).collect::<Vec<_>>();
+        let before = w.studio.doc.clone().unwrap();
+        let heard = |w: &Window| {
+            let doc = w.studio.doc.as_ref().unwrap();
+            let score = brotools_engine::midi::Score::compile(doc).unwrap();
+            score.notes.last().unwrap()[0].start
+        };
+        let was = heard(&w);
+        assert!(w.studio.beat_marks(&d)?.is_none());
+        let asked = w.studio.editing.dialog.take();
+        let Some(edit_dialogs::Dialog::Realign(marks, meters, true)) = asked else {
+            panic!("it asks about the notes");
+        };
+        let command = Command::MarkBeats(marks, meters, stay);
+        w.studio.run(Action::Command(command))?;
+        let now = w.studio.doc.clone().unwrap();
+        let bars = Bars::new(&now, &w.studio.score);
+        let places = shown.iter().map(|at| bars.written(*at)).collect::<Vec<_>>();
+        let wanted = ["1|1|480", "1|1|720", "1|2|240", "1|2|720"];
+        assert_eq!(places, wanted);
+        assert_eq!(bars.written(0), "1|1|000");
+        assert_eq!(bars.written(48_000), "1|3|000");
+        for (old, new) in before.tracks.iter().zip(&now.tracks) {
+            assert_eq!(old.clips, new.clips);
+        }
+        let notes = |s: &Session| s.tracks.last().unwrap().midi.as_ref().unwrap().events[0].tick;
+        match stay {
+            true => assert!(heard(&w).abs_diff(was) <= 25 && notes(&now) != 700),
+            false => assert!(heard(&w).abs_diff(was) > 100 && notes(&now) == 700),
+        }
+        w.studio.run(Action::Undo(false))?;
+        assert!(w.studio.doc == Some(before));
+    }
+    Ok(())
+}
 /// Clips that Beat Detective has cut go to the bars and beats they stand for.
 #[test]
 fn separated_clips_are_conformed_to_the_beats() -> Result<()> {
