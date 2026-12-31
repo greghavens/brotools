@@ -1036,3 +1036,17 @@ fn a_paste_does_not_select_the_slot_of_another_track() -> Result<()> {
     assert_eq!(w.studio.span.as_ref().unwrap().range(), 5_000..10_000);
     Ok(())
 }
+/// Also behind the end of the session, where a lane can have points.
+#[test]
+fn the_end_of_a_range_in_a_lane_goes_on_with_every_nudge() -> Result<()> {
+    let mut w = window(&[(0, What::Volume)])?;
+    let end = w.studio.end;
+    choose(&mut w, 0, What::Volume, end - 1_000..end);
+    let by = nudge::Value::Samples(100);
+    for n in 1..=3 {
+        w.studio.nudge_range(nudge::What::End, true, by)?;
+        let range = w.studio.span.as_ref().unwrap().range();
+        assert_eq!(range, end - 1_000..end + n * 100);
+    }
+    Ok(())
+}

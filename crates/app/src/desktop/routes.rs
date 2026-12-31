@@ -180,7 +180,10 @@ impl Editor {
         let paths = paths::Names::of(&self.draft);
         let (mut remove, mut turned) = (None, None);
         let depth = self.draft.pan_depth;
-        for (i, t) in self.draft.tracks.iter_mut().enumerate() {
+        // Playlists that are not showing have no strip.
+        let strips = self.draft.tracks.iter_mut().enumerate();
+        let strips = strips.filter(|(_, t)| !t.props.aside);
+        for (number, (i, t)) in (1..).zip(strips) {
             ui.push_id(i, |ui| {
                 let own = t.routing.auxiliary.then(|| t.name.clone());
                 let possible = || paths.all().filter(|name| own.as_ref() != Some(*name));
@@ -189,7 +192,7 @@ impl Editor {
                         if t.routing.auxiliary { ACCENT } else { DIM },
                         format!(
                             "{:02}  {}",
-                            i + 1,
+                            number,
                             if t.routing.auxiliary {
                                 "AUX"
                             } else if t.midi.is_some() {

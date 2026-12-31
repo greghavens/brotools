@@ -118,6 +118,11 @@ impl Track {
         }
     }
 }
+/// Where a curve reaches zero for good.
+pub(super) fn silent_from(points: &[GainPoint]) -> u64 {
+    let silent = points.iter().rev().take_while(|p| p.gain == 0.);
+    silent.last().map_or(u64::MAX, |p| p.frame)
+}
 impl Send {
     /// A single point holds everywhere, so it is part of the level.
     pub(super) fn curve(&self) -> &[GainPoint] {
@@ -179,6 +184,8 @@ struct Edge {
     path: Path,
     /// Frames its audio trails the timeline behind the pad.
     due: usize,
+    /// From this frame on nothing goes through any more, by what is written.
+    shut: u64,
 }
 impl Edge {
     fn new(target: usize) -> Self {
@@ -197,6 +204,7 @@ impl Edge {
             level: Path::default(),
             path: Path::default(),
             due: 0,
+            shut: u64::MAX,
         }
     }
     fn moves(&self) -> bool {
@@ -233,6 +241,8 @@ struct Node {
     exit: Option<usize>,
     /// What arrives goes into this one of the exits too, in time with the master.
     noted: Option<(usize, Pad)>,
+    /// From this frame on its fader lets nothing through, by what is written.
+    shut: u64,
     edges: Vec<Edge>,
 }
 /// Where an edge goes, whether to a key input, and how long it waits.
@@ -366,6 +376,8 @@ pub(super) struct Graph {
     addresses: Vec<Address>,
     /// Scratch for the longest tail reaching each strip, in seconds.
     reach: Vec<f64>,
+    /// What is silent from here on adds nothing to that.
+    end: Option<u64>,
 }
 /// What live inputs send to the buses and key inputs of a session, so that a
 /// player of it can process each bus once, with both.
@@ -525,7 +537,7 @@ pub fn arrivals(tracks: &[Track], rate: u32) -> Result<Vec<usize>> {
             edges.extend(found.map(|to| (i, to)));
         }
         for (key, ..) in &plans[i].keys {
-            let found = tracks.iter().position(|t| t.name == *key);
+            let found = tracks.iter().position(|t| t.answers_to(key));
             edges.extend(found.map(|from| (from, i)));
         }
     }
@@ -673,6 +685,7 @@ impl Graph {
                 master: t.routing.output.is_none().then(|| Pad::new(0)),
                 exit: t.routing.exit.map(&mut leave),
                 noted: t.routing.noted.map(|n| (leave(n), Pad::new(0))),
+                shut: u64::MAX,
                 edges,
             });
         }
@@ -682,7 +695,7 @@ impl Graph {
         for (target, &(ref name, key, before)) in wanted {
             let own = tracks.iter().enumerate();
             let own = own.filter(|(_, t)| t.routing.exit.is_none());
-            let mut found = own.filter(|(_, t)| t.name == *name);
+            let mut found = own.filter(|(_, t)| t.answers_to(name));
             let (Some((source, _)), None) = (found.next(), found.next()) else {
                 return Err(format!(
                     "key input {name:?} on {} needs exactly one track with that name",
@@ -839,6 +852,7 @@ impl Graph {
                     .map(|(i, t)| t.routing.exit.map_or(Address::Track(i), Address::Output))
                     .collect(),
                 reach: vec![0.; tracks.len()],
+                end: None,
             }),
             controls,
         )))
@@ -1099,9 +1113,25 @@ impl Graph {
         racks.for_each(|r| r.foresee_keys(end, rate));
         self.ring(true, |rack, more| rack.foresee(end, more, rate));
     }
+    /// Notes from which frame on each strip, and each send by its number, lets
+    /// nothing through any more. Not for the audio thread.
+    pub fn see_shut(&mut self, strip: impl Fn(usize) -> u64, is_down: impl Fn(usize) -> bool) {
+        for (i, node) in self.nodes.iter_mut().enumerate() {
+            node.shut = strip(i);
+            for edge in &mut node.edges {
+                edge.shut = match edge.send {
+                    Some(n) if is_down(n) => 0,
+                    Some(_) => edge.level.silent_from(),
+                    None => u64::MAX,
+                };
+            }
+        }
+    }
     /// Seconds of sound after the last source, limited for endless settings. What
     /// only sounds in outputs beside the master counts with `beside`.
-    pub fn tail(&mut self, beside: bool) -> f64 {
+    /// With `shut` it leaves out what is silent from that frame on.
+    pub fn tail(&mut self, beside: bool, shut: Option<u64>) -> f64 {
+        self.end = shut;
         self.ring(beside, |rack, more| more + rack.tail())
     }
     /// The longest way out, given what a rack makes of the seconds for which it
@@ -1112,7 +1142,8 @@ impl Graph {
         for &i in &self.order {
             let here = through(&mut self.racks[i], self.reach[i]).min(MAX_TAIL);
             let node = &self.nodes[i];
-            if node.master.is_some() && (beside || node.exit.is_none()) {
+            let closed = self.end.is_some_and(|end| node.shut <= end);
+            if node.master.is_some() && (beside || node.exit.is_none()) && !closed {
                 longest = longest.max(here);
             }
             // Its own way can end here, where all it plays into is frozen.
@@ -1122,6 +1153,11 @@ impl Graph {
             for edge in &self.nodes[i].edges {
                 // A detector only carries sound while someone listens to it.
                 if edge.key.is_some_and(|k| !self.racks[edge.target].hears(k)) {
+                    continue;
+                }
+                // What goes ahead of the fader goes on beside it.
+                let passes = edge.pre || edge.key.is_some() || !closed;
+                if !passes || self.end.is_some_and(|end| edge.shut <= end) {
                     continue;
                 }
                 self.reach[edge.target] = self.reach[edge.target].max(here);

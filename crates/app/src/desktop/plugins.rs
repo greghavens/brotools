@@ -988,7 +988,8 @@ impl Look<'_> {
         let track = &self.doc.tracks[self.rack.track];
         let press = tracks::field(ui, at(20., 7., 17., 98.), "Track", &track.name, true);
         window::choices(&press, |ui| {
-            for (n, t) in self.doc.tracks.iter().enumerate() {
+            for n in self.doc.rows() {
+                let t = &self.doc.tracks[n];
                 if ui.selectable_label(n == self.rack.track, &t.name).clicked() {
                     wish = Some(Wish::Track(n));
                 }
@@ -1099,7 +1100,8 @@ impl Look<'_> {
                 if ui.selectable_label(!lit, "no key input").clicked() {
                     wish = Some(Wish::Chain(Change::Key(slot, None)));
                 }
-                for t in self.doc.tracks.iter().filter(|t| t.name != track.name) {
+                let others = self.doc.rows().map(|n| &self.doc.tracks[n]);
+                for t in others.filter(|t| t.name != track.name) {
                     let now = insert.key.as_ref() == Some(&t.name);
                     if ui.selectable_label(now, &t.name).clicked() {
                         wish = Some(Wish::Chain(Change::Key(slot, Some(t.name.clone()))));

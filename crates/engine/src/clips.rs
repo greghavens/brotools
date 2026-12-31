@@ -269,8 +269,8 @@ impl Session {
             keys.extend(self.clip(at)?.outer());
         }
         if !keys.is_empty() {
-            for (t, track) in self.tracks.iter().enumerate() {
-                for (c, clip) in track.clips.iter().enumerate() {
+            for t in self.rows() {
+                for (c, clip) in self.tracks[t].clips.iter().enumerate() {
                     if clip.outer().is_some_and(|k| keys.contains(&k)) {
                         out.insert((t, c));
                     }

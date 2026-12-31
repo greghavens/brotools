@@ -7,17 +7,17 @@ use std::collections::{BTreeMap, btree_map::Entry};
 
 /// One curve of a track, which an automation lane can show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Playlist {
+pub enum CurveOf {
     Control(Control),
     Mute,
     SendMute(u8),
 }
-impl From<Control> for Playlist {
+impl From<Control> for CurveOf {
     fn from(control: Control) -> Self {
         Self::Control(control)
     }
 }
-impl Playlist {
+impl CurveOf {
     /// That of the send it belongs to.
     pub fn slot(self) -> Option<usize> {
         match self {
@@ -51,7 +51,7 @@ struct Home {
     send: Option<(String, usize)>,
 }
 impl Home {
-    fn of(track: &Track, curve: Playlist) -> Option<Self> {
+    fn of(track: &Track, curve: CurveOf) -> Option<Self> {
         let send = match curve.slot() {
             Some(n) => Some(track.routing.sends.get(n)?),
             None => None,
@@ -81,7 +81,7 @@ impl Piece {
         self.frames
     }
     /// The curve of the same kind on this track, if it has one.
-    pub fn place(&self, track: &Track) -> Option<Playlist> {
+    pub fn place(&self, track: &Track) -> Option<CurveOf> {
         let own = match &self.home.send {
             None => None,
             Some((bus, nth)) => {
@@ -97,8 +97,8 @@ impl Piece {
             (Part::Side(PanSide::Left), Some(n)) => Control::SendLeft(n).into(),
             (Part::Side(PanSide::Right), None) => Control::Right.into(),
             (Part::Side(PanSide::Right), Some(n)) => Control::SendRight(n).into(),
-            (Part::Mute, None) => Playlist::Mute,
-            (Part::Mute, Some(n)) => Playlist::SendMute(n),
+            (Part::Mute, None) => CurveOf::Mute,
+            (Part::Mute, Some(n)) => CurveOf::SendMute(n),
         };
         (Home::of(track, curve)? == self.home).then_some(curve)
     }
@@ -106,7 +106,7 @@ impl Piece {
     /// it is another. None between a switch and what moves gradually.
     pub fn turned(
         &self,
-        to: Playlist,
+        to: CurveOf,
         level_to_pan: impl Fn(f32) -> f32,
         pan_to_level: impl Fn(f32) -> f32,
     ) -> Option<Self> {
@@ -233,7 +233,7 @@ impl Session {
     pub fn copy_curve(
         &self,
         track: usize,
-        curve: Playlist,
+        curve: CurveOf,
         range: &Range<u64>,
     ) -> Result<Option<Piece>> {
         check(range)?;
@@ -254,7 +254,7 @@ impl Session {
     }
     /// The frame of the last point of a curve, which can lie behind the end of
     /// the session.
-    pub fn last_point(&self, track: usize, curve: Playlist) -> Option<u64> {
+    pub fn last_point(&self, track: usize, curve: CurveOf) -> Option<u64> {
         let own = self.tracks.get(track).and_then(|t| Own::of(t, curve));
         own?.frames().last().copied()
     }
@@ -266,7 +266,7 @@ impl Session {
     pub fn clear_curve(
         &mut self,
         tracks: &BTreeSet<usize>,
-        curve: Playlist,
+        curve: CurveOf,
         range: &Range<u64>,
         cut: bool,
     ) -> Result<usize> {
@@ -300,7 +300,7 @@ impl Session {
     /// cannot go there, nothing changes.
     pub fn paste_curves(
         &mut self,
-        rows: &[(usize, Playlist, &Piece)],
+        rows: &[(usize, CurveOf, &Piece)],
         range: &Range<u64>,
     ) -> Result<()> {
         check(range)?;
@@ -347,9 +347,9 @@ impl Session {
 mod tests {
     use super::*;
 
-    const LEVEL: Playlist = Playlist::Control(Control::Volume);
-    const LEFT: Playlist = Playlist::Control(Control::Left);
-    const RIGHT: Playlist = Playlist::Control(Control::Right);
+    const LEVEL: CurveOf = CurveOf::Control(Control::Volume);
+    const LEFT: CurveOf = CurveOf::Control(Control::Left);
+    const RIGHT: CurveOf = CurveOf::Control(Control::Right);
 
     fn session(tracks: Vec<Track>) -> Session {
         let text = r#"{"version":1,"sample_rate":48000,"tracks":[]}"#;
@@ -369,7 +369,7 @@ mod tests {
     fn near(a: f32, b: f32) {
         assert!((a - b).abs() < 1e-5, "{a} {b}");
     }
-    fn piece(doc: &Session, curve: Playlist, range: Range<u64>) -> Piece {
+    fn piece(doc: &Session, curve: CurveOf, range: Range<u64>) -> Piece {
         doc.copy_curve(0, curve, &range).unwrap().unwrap()
     }
     fn one() -> BTreeSet<usize> {
@@ -541,26 +541,26 @@ mod tests {
         own.mute_points = all.into();
         let old = session(vec![own]);
         let muted = |doc: &Session, f| doc.tracks[0].mute_at(f);
-        let part = piece(&old, Playlist::Mute, 300..500);
+        let part = piece(&old, CurveOf::Mute, 300..500);
         let mut new = old.clone();
-        new.paste_curves(&[(0, Playlist::Mute, &part)], &(1_000..1_200))?;
+        new.paste_curves(&[(0, CurveOf::Mute, &part)], &(1_000..1_200))?;
         for f in 0..2_000 {
             let is = (400..600).contains(&f) || (1_100..1_200).contains(&f);
             assert_eq!(muted(&new, f), is, "{f}");
         }
         let mut new = old.clone();
-        new.clear_curve(&one(), Playlist::Mute, &(300..500), true)?;
+        new.clear_curve(&one(), CurveOf::Mute, &(300..500), true)?;
         for f in (0..300).chain(500..900) {
             assert_eq!(muted(&new, f), muted(&old, f), "{f}");
         }
         assert!(!muted(&new, 450));
         let mut new = old.clone();
-        new.clear_curve(&one(), Playlist::Mute, &(0..900), false)?;
+        new.clear_curve(&one(), CurveOf::Mute, &(0..900), false)?;
         assert!(new.tracks[0].mute_points.is_empty() && !new.tracks[0].mute);
         assert!(part.turned(LEVEL, |a| a, |a| a).is_none());
         let level = session(vec![track(1., &[(0, 1., false)])]);
         let level = piece(&level, LEVEL, 0..9);
-        assert!(level.turned(Playlist::Mute, |a| a, |a| a).is_none());
+        assert!(level.turned(CurveOf::Mute, |a| a, |a| a).is_none());
         Ok(())
     }
     #[test]
@@ -606,7 +606,7 @@ mod tests {
         other.routing.sends = vec![send("Two"), send("Two")];
         let doc = session(vec![own, other]);
         for (n, there) in [(0, None), (1, Some(0)), (2, Some(1))] {
-            let curve = |n| Playlist::Control(Control::SendLevel(n));
+            let curve = |n| CurveOf::Control(Control::SendLevel(n));
             let own = piece(&doc, curve(n), 0..50);
             assert_eq!(own.place(&doc.tracks[0]), Some(curve(n)));
             assert_eq!(own.place(&doc.tracks[1]), there.map(curve));
@@ -667,7 +667,7 @@ mod tests {
             let old = ramped(from, to);
             for i in 0..2 {
                 let before = hard(&old, i);
-                let curves = [Control::Left, Control::SendLeft(0)].map(Playlist::from);
+                let curves = [Control::Left, Control::SendLeft(0)].map(CurveOf::from);
                 for range in [601..700, 100..200, 480..520, 900..1_000] {
                     let same = |new: &Session, what: &str| {
                         let all = hard(new, i).into_iter().zip(&before).enumerate();
@@ -739,7 +739,7 @@ mod tests {
             [Control::Left, Control::Right],
             [Control::SendLeft(0), Control::SendRight(0)],
         ] {
-            let [left, right] = [left, right].map(Playlist::from);
+            let [left, right] = [left, right].map(CurveOf::from);
             let a = from.copy_curve(1, left, &(0..100))?.unwrap();
             let b = from.copy_curve(1, right, &(0..100))?.unwrap();
             for rows in [
@@ -764,7 +764,7 @@ mod tests {
             let twice = [(1, left, &a), (1, left, &a)];
             assert!(new.paste_curves(&twice, &(300..400)).is_err());
             // One that cannot go there leaves all as it was.
-            let wrong = [(1, left, &a), (1, Playlist::Mute, &a)];
+            let wrong = [(1, left, &a), (1, CurveOf::Mute, &a)];
             assert!(new.paste_curves(&wrong, &(300..400)).is_err());
             assert_eq!(new, old);
         }
@@ -789,7 +789,7 @@ mod tests {
                 doc.set_automation(0, AutomationMode::Off, 200)?;
                 assert!(doc.tracks[0].mute && doc.tracks[0].routing.sends[0].mute);
             }
-            for curve in [Playlist::Mute, Playlist::SendMute(0)] {
+            for curve in [CurveOf::Mute, CurveOf::SendMute(0)] {
                 doc.clear_curve(&one(), curve, &(0..900), false)?;
             }
             let track = &doc.tracks[0];
