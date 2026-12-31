@@ -668,3 +668,42 @@ fn what_goes_round_inside_is_heard_once_it_is_let_out() -> Result<()> {
     assert!(long > late as usize + 4_000, "{long}");
     Ok(())
 }
+/// Settings of the two sides of a delay that is only heard on the left.
+fn left_only(echo: &mut Insert, all: &[(&str, f32)]) {
+    for &(id, value) in [("r_mix", 0.), ("r_delay", 0.)].iter().chain(all) {
+        let params = spec("moddelay").unwrap().params.iter();
+        echo.set(params.clone().find(|p| p.id == id).unwrap(), value);
+    }
+}
+/// The line gets longer as it stops to go round, so its tail as such is shorter.
+#[test]
+fn what_went_round_before_the_line_got_longer_is_whole() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let turn = LONG as u64 + 21_600;
+    let mut echo = moved("moddelay", "l_delay", &[(0, 100.), (turn, 1_000.)], true);
+    let back = moved("moddelay", "l_feedback", &[(0, 50.), (turn, 0.)], true);
+    echo.moves.extend(back.moves);
+    left_only(&mut echo, &[("l_mix", 100.)]);
+    let (path, doc) = click(dir.path(), vec![echo])?;
+    let long = ends_as_it_plays(&doc, &path)?;
+    let heard = play(&doc, &path, 0, LONG + 120_000, 512)?;
+    let last = heard.iter().rposition(|x| x[0].abs() > 1e-3).unwrap();
+    assert!(last > LONG + 60_000 && long > last, "{long} {last}");
+    Ok(())
+}
+/// It is let in just as it is turned down, and glides on the way.
+#[test]
+fn an_echo_between_a_bypass_and_its_mix_is_whole() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let turn = LONG as u64 + 23_808;
+    let mut echo = moved("moddelay", "l_mix", &[(0, 100.), (turn, 0.)], true);
+    let shut = line(&[(0, 1.), (turn, 0.)], true);
+    echo.moves.insert(BYPASS.into(), shut);
+    left_only(&mut echo, &[("l_delay", 500.), ("l_feedback", 0.)]);
+    let (path, doc) = click(dir.path(), vec![echo])?;
+    let long = ends_as_it_plays(&doc, &path)?;
+    let heard = play(&doc, &path, 0, LONG + 40_000, 512)?;
+    let last = heard.iter().rposition(|x| x[0].abs() > 1e-4).unwrap();
+    assert!(last > LONG + 23_000 && long > last, "{long} {last}");
+    Ok(())
+}
