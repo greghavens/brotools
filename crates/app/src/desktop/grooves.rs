@@ -90,10 +90,9 @@ pub(super) fn menu(ui: &mut egui::Ui, chosen: &mut Option<Chosen>) -> Option<Str
         }));
     }
     for path in &offer.files {
-        let mut name = name_of(path);
-        if name == CLIPBOARD {
-            name = format!("{name}.{ENDING}");
-        }
+        // With its ending, so that no two read the same.
+        let name = path.file_name().unwrap_or_default();
+        let name = name.to_string_lossy().into_owned();
         if ui.selectable_label(on(Some(path)), &name).clicked() {
             let groove = read(path).map(Arc::new);
             new = Some(groove.map(|groove| Chosen {

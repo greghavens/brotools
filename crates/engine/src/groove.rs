@@ -206,7 +206,8 @@ impl Session {
                 let near = |p: u8| far.round() * 100. <= half * f64::from(p);
                 if !how.exclude.is_some_and(near) {
                     own = toward(own, line, how.strength.into());
-                    new = part(at, to(line + shift)?, how.strength.into());
+                    // As Standard Conform rounds.
+                    new = crate::quantize::toward(at, to(line + shift)?, how.strength);
                 }
             }
             if let Some(timing) = timing {
