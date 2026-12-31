@@ -889,11 +889,14 @@ fn a_fader_written_during_playback_is_saved() {
 }
 #[test]
 fn what_is_safe_has_no_place_in_the_file_and_leaves_the_rest_alone() {
-    let hall = Feed {
+    let send = Feed {
         to: ("Hall", 103),
         ..PLAIN_FEED
     };
-    let mut desk = Desk::new(&sources(vec![SWITCHED, hall], vec![PLAIN_FEED]));
+    let mut hall = strip(0x261e, "Hall", vec![PLAIN_FEED]);
+    hall.input = Some(("Hall", 103));
+    let [mono, wide, keys] = sources(vec![SWITCHED, send], vec![PLAIN_FEED]);
+    let mut desk = Desk::new(&[mono, wide, keys, hall]);
     let at = desk.now.tracks.iter().position(|t| t.name == "Mono");
     let at = at.unwrap();
     assert!(!desk.now.tracks[at].routing.sends.is_empty());
