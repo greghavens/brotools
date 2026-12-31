@@ -107,8 +107,8 @@ impl Verified {
         };
         Ok((hash, verified))
     }
-    pub fn into_blocks(self) -> Vec<[u8; 32]> {
-        self.blocks
+    pub fn blocks(&self) -> Vec<[u8; 32]> {
+        self.blocks.clone()
     }
 }
 impl Read for Verified {
