@@ -1,0 +1,1040 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Plug-ins · Bro Tools</title>
+  <meta name="description" content="All effects and instruments of Bro Tools, with every control.">
+  <meta name="theme-color" content="#0c0f14">
+  <meta property="og:title" content="Plug-ins · Bro Tools">
+  <meta property="og:description" content="All effects and instruments of Bro Tools, with every control.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://greghavens.github.io/brotools/plugins.html">
+  <meta property="og:image" content="https://greghavens.github.io/brotools/img/share.jpg">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="icon.png?v=4" type="image/png" sizes="256x256">
+  <link rel="preload" href="fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="style.css?v=54bb325b">
+  <style>
+    .plug { padding-top: 34px; }
+    .doc .plug h3 { font-size: 21px; margin: 0 0 12px; }
+    .plug h3 a { color: inherit; text-decoration: none; }
+    .plug h3 a:hover { color: var(--mint); }
+    .doc .plug .small { float: right; width: 300px; margin: 6px 0 18px 26px; }
+    .index { display: grid; grid-template-columns: 116px 1fr; margin: 20px 0; }
+    .index dt { font-weight: 620; }
+    .index dt a { color: var(--text); text-decoration: none; }
+    .index dd { margin: 0 0 8px; }
+    .set { clear: both; width: 100%; margin-top: 20px; border-collapse: collapse; font-size: 15px; line-height: 1.4; }
+    .set th, .set td { padding: 5px 14px 5px 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; font-weight: 400; }
+    .set thead th { color: var(--dim); font-size: 14px; }
+    .set tbody th { color: var(--text); width: 34%; }
+    .set:not(.grid) td:last-child { width: 24%; padding-right: 0; }
+    .wide { clear: both; overflow-x: auto; }
+    .grid { min-width: 620px; }
+    .grid tbody th { width: auto; white-space: nowrap; }
+    .grid b { display: block; color: var(--text); font-weight: 620; }
+    @media (max-width: 640px) { .doc .plug .small { float: none; width: auto; margin: 18px 0; } }
+  </style>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top">
+    <div class="top-in">
+      <a class="brand" href="./"><img src="icon.png?v=4" alt="" width="30" height="30">Bro Tools</a>
+      <nav aria-label="Site"><a href="getting-started.html" aria-current="true">Documentation</a><a href="https://github.com/greghavens/brotools">GitHub</a></nav>
+    </div>
+  </header>
+  <div class="docs">
+    <nav class="side" aria-label="Documentation">
+      <p>Learn</p>
+      <a href="getting-started.html">Getting started</a>
+      <a href="recording.html">Recording</a>
+      <a href="editing.html">Editing</a>
+      <a href="mixing.html">Mixing</a>
+      <a href="plugins.html" aria-current="page">Plug-ins</a>
+      <a href="midi.html">MIDI</a>
+      <p>Sessions</p>
+      <a href="open.html">Opening sessions</a>
+      <a href="projects.html">Projects and backups</a>
+      <a href="collaboration.html">Working together</a>
+      <p>Advanced</p>
+      <a href="command-line.html">Command line</a>
+      <a href="scripting.html">Scripting</a>
+      <a href="build.html">Building from source</a>
+    </nav>
+    <details class="menu">
+      <summary>Plug-ins</summary>
+      <nav aria-label="Documentation">
+        <a href="getting-started.html">Getting started</a>
+        <a href="recording.html">Recording</a>
+        <a href="editing.html">Editing</a>
+        <a href="mixing.html">Mixing</a>
+        <a href="plugins.html" aria-current="page">Plug-ins</a>
+        <a href="midi.html">MIDI</a>
+        <a href="open.html">Opening sessions</a>
+        <a href="projects.html">Projects and backups</a>
+        <a href="collaboration.html">Working together</a>
+        <a href="command-line.html">Command line</a>
+        <a href="scripting.html">Scripting</a>
+        <a href="build.html">Building from source</a>
+      </nav>
+    </details>
+    <script>
+      // Fold the menu once the keyboard moves on, so it never covers the text.
+      const menu = document.querySelector(".menu");
+      menu.addEventListener("focusout", (e) => {
+        if (e.relatedTarget && !menu.contains(e.relatedTarget)) menu.open = false;
+      });
+    </script>
+    <main class="doc" id="main">
+<h1>Plug-ins</h1>
+<p class="lead">All 51 effects and instruments of Bro Tools, with every control.</p>
+<h2 id="use-a-plug-in">Use a plug-in</h2>
+<p>Click an empty insert of a track and choose a plug-in. The menu groups them as this page does. The sound runs through the inserts from top to bottom, ahead of the fader. More about this under <a href="mixing.html#plug-ins">Mixing</a>.</p>
+<p>Drag a knob to turn it, and hold <kbd>Ctrl</kbd>, or <kbd>Cmd</kbd> on a Mac, for fine steps. Double-click it for its default, or type a value into the number below it. The top of the window has the rest:</p>
+<ul>
+<li><strong>Track</strong> and the letter beside it show another track or insert in the same window. The plug-in name below them changes the plug-in.</li>
+<li><strong>Preset</strong> keeps and loads settings, and <strong>Compare</strong> switches between the file and your edits. See <a href="mixing.html#plug-in-settings">Keep plug-in settings</a>.</li>
+<li><strong>Auto</strong> chooses which controls you can automate, and <strong>Safe</strong> protects them. See <a href="mixing.html#plug-in-automation">Write plug-in controls</a>.</li>
+<li><strong>Bypass</strong> lets the sound through unchanged, without a click.</li>
+<li><strong>Key</strong> chooses another track that a compressor, gate or auto pan listens to instead of its own. Only plug-ins that can do this show it.</li>
+<li>While the target button at the right is lit, the next plug-in opens in this window. Turn it off to keep several open.</li>
+</ul>
+<p>Some plug-ins need to hear the sound a moment early and delay it for that. Their latency is given below. Bro Tools <a href="mixing.html#delay-compensation">keeps all tracks in time</a>.</p>
+<p>Plug-ins of other makers work too, as CLAP, VST3, LV2 or Audio Units. See <a href="mixing.html#clap-plug-ins">Plug-ins of other makers</a>.</p>
+<h2 id="all-plug-ins">All plug-ins</h2>
+<dl class="index">
+<dt><a href="#dynamics">Dynamics</a></dt><dd><a href="#bro-strip">Strip</a>, <a href="#bro-comp">Comp</a>, <a href="#bro-pro-comp">Pro Comp</a>, <a href="#bro-76">76</a>, <a href="#bro-opto">Opto</a>, <a href="#bro-gate">Gate</a>, <a href="#bro-de-esser">De-Esser</a>, <a href="#bro-expander">Expander</a>, <a href="#bro-limiter">Limiter</a>, <a href="#bro-bus-comp">Bus Comp</a>, <a href="#bro-multiband">Multiband</a></dd>
+<dt><a href="#eq">EQ</a></dt><dd><a href="#bro-eq-7">EQ 7</a>, <a href="#bro-eq-1">EQ 1</a>, <a href="#bro-program-eq">Program EQ</a></dd>
+<dt><a href="#reverb">Reverb</a></dt><dd><a href="#bro-verb">Verb</a>, <a href="#bro-hall">Hall</a>, <a href="#bro-space">Space</a></dd>
+<dt><a href="#delay">Delay</a></dt><dd><a href="#bro-mod-delay">Mod Delay</a>, <a href="#bro-tape-echo">Tape Echo</a>, <a href="#bro-time-adjuster">Time Adjuster</a></dd>
+<dt><a href="#modulation">Modulation</a></dt><dd><a href="#bro-chorus">Chorus</a>, <a href="#bro-flanger">Flanger</a>, <a href="#bro-ensemble">Ensemble</a>, <a href="#bro-modular">Modular</a>, <a href="#bro-ladder">Ladder</a>, <a href="#bro-phaser">Phaser</a>, <a href="#bro-rotor">Rotor</a></dd>
+<dt><a href="#harmonic">Harmonic</a></dt><dd><a href="#bro-drive">Drive</a>, <a href="#bro-lo-fi">Lo-Fi</a>, <a href="#bro-tape">Tape</a>, <a href="#bro-preamp">Preamp</a>, <a href="#bro-amp">Amp</a>, <a href="#bro-warmth">Warmth</a>, <a href="#bro-rectifier">Rectifier</a></dd>
+<dt><a href="#utility">Utility</a></dt><dd><a href="#bro-trim">Trim</a>, <a href="#bro-signal">Signal</a>, <a href="#bro-dither">Dither</a>, <a href="#bro-note-stack">Note Stack</a>, <a href="#bro-pitch-control">Pitch Control</a>, <a href="#bro-velocity-control">Velocity Control</a></dd>
+<dt><a href="#pitch">Pitch</a></dt><dd><a href="#bro-shifter">Shifter</a>, <a href="#bro-pitch">Pitch</a></dd>
+<dt><a href="#spatial">Spatial</a></dt><dd><a href="#bro-width">Width</a>, <a href="#bro-auto-pan">Auto Pan</a>, <a href="#bro-down-mixer">Down Mixer</a></dd>
+<dt><a href="#instruments">Instruments</a></dt><dd><a href="#bro-click">Click</a>, <a href="#bro-grand">Grand</a>, <a href="#bro-layers">Layers</a>, <a href="#bro-solo">Solo</a>, <a href="#bro-drums">Drums</a>, <a href="#bro-organ">Organ</a></dd>
+</dl>
+<p>The tables give the range of each control and where it stands when you add the plug-in. In the wide tables, the default is below the range.</p>
+<h2 id="dynamics">Dynamics</h2>
+<p>Compressors, gates, a de-esser and a limiter. Their meter, <strong>GR</strong>, shows how far the sound is turned down. Many of them can be triggered by another track, which you choose as <strong>Key</strong> at the top of the window. <strong>Key high pass</strong> and <strong>Key low pass</strong> then limit what the plug-in reacts to, also without a key track, and <strong>Key listen</strong> plays just that.</p>
+<section class="plug">
+<h3 id="bro-strip"><a href="#bro-strip">Bro Strip</a></h3>
+<p>Input trim, expander, compressor and a seven-band EQ in one window, for a channel that would need several plug-ins otherwise. The EQ is on when you open it, the expander and the compressor are off.</p>
+<p><strong>Key input:</strong> another track can trigger it, through the <a href="#dynamics">key filters</a>.</p>
+<p><strong>Try it:</strong> On a lead vocal, turn on <strong>High pass</strong> at 90 Hz and set <strong>Order</strong> to EQ first, so that rumble does not reach the compressor. Then turn on <strong>Compressor</strong> at −24 dB, 3:1, 10 ms attack and 80 ms release.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Input trim</th><td>−36 to 36 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Invert polarity</th><td>Off, On</td><td>Off</td></tr>
+<tr><th scope="row">Output</th><td>−96 to 12 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Order</th><td>Dynamics first, EQ first</td><td>Dynamics first</td></tr>
+<tr><th scope="row">EQ</th><td>Off, On</td><td>On</td></tr>
+<tr><th scope="row">Expander</th><td>Off, On</td><td>Off</td></tr>
+<tr><th scope="row">Compressor</th><td>Off, On</td><td>Off</td></tr>
+<tr><th scope="row">Expander threshold</th><td>−96 to 0 dB</td><td>−48 dB</td></tr>
+<tr><th scope="row">Expander ratio</th><td>1:1 to 100:1</td><td>2:1</td></tr>
+<tr><th scope="row">Expander attack</th><td>0.01 to 300 ms</td><td>2 ms</td></tr>
+<tr><th scope="row">Expander hold</th><td>5 ms to 4 s</td><td>50 ms</td></tr>
+<tr><th scope="row">Expander release</th><td>5 ms to 4 s</td><td>100 ms</td></tr>
+<tr><th scope="row">Expander depth</th><td>−96 to 0 dB</td><td>−40 dB</td></tr>
+<tr><th scope="row">Expander knee</th><td>0 to 30 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Compressor threshold</th><td>−60 to 0 dB</td><td>−24 dB</td></tr>
+<tr><th scope="row">Compressor ratio</th><td>1:1 to 100:1</td><td>3:1</td></tr>
+<tr><th scope="row">Compressor attack</th><td>0.01 to 300 ms</td><td>10 ms</td></tr>
+<tr><th scope="row">Compressor release</th><td>5 ms to 4 s</td><td>80 ms</td></tr>
+<tr><th scope="row">Compressor knee</th><td>0 to 30 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Compressor gain</th><td>0 to 40 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Most reduction</th><td>0 to 100 dB</td><td>100 dB</td></tr>
+<tr><th scope="row">Key high pass</th><td>20 Hz to 20 kHz</td><td>20 Hz</td></tr>
+<tr><th scope="row">Key low pass</th><td>20 Hz to 20 kHz</td><td>20 kHz</td></tr>
+<tr><th scope="row">Key listen</th><td>Off, On</td><td>Off</td></tr>
+</tbody></table>
+<div class="wide" tabindex="0" role="region" aria-label="Controls by band"><table class="set grid"><thead><tr><th scope="col">Band</th><th scope="col">On</th><th scope="col">Type</th><th scope="col">Frequency</th><th scope="col">Q</th><th scope="col">Slope</th></tr></thead><tbody>
+<tr><th scope="row">High pass</th><td>Off, On<b>Off</b></td><td>High pass, Notch<b>High pass</b></td><td>20 Hz to 8 kHz<b>20 Hz</b></td><td>0.1 to 10<b>1</b></td><td>6 dB/oct, 12 dB/oct, 18 dB/oct, 24 dB/oct<b>12 dB/oct</b></td></tr>
+<tr><th scope="row">Low pass</th><td>Off, On<b>Off</b></td><td>Low pass, Notch<b>Low pass</b></td><td>120 Hz to 20 kHz<b>20 kHz</b></td><td>0.1 to 10<b>1</b></td><td>6 dB/oct, 12 dB/oct, 18 dB/oct, 24 dB/oct<b>12 dB/oct</b></td></tr>
+</tbody></table></div><div class="wide" tabindex="0" role="region" aria-label="Controls by band"><table class="set grid"><thead><tr><th scope="col">Band</th><th scope="col">On</th><th scope="col">Type</th><th scope="col">Frequency</th><th scope="col">Q</th><th scope="col">Gain</th></tr></thead><tbody>
+<tr><th scope="row">Low</th><td>Off, On<b>On</b></td><td>Shelf, Peak<b>Shelf</b></td><td>20 to 500 Hz<b>100 Hz</b></td><td>0.1 to 10<b>1</b></td><td>−18 to 18 dB<b>0 dB</b></td></tr>
+<tr><th scope="row">Low mid</th><td>Off, On<b>On</b></td><td>Peak</td><td>40 Hz to 1 kHz<b>200 Hz</b></td><td>0.1 to 10<b>1</b></td><td>−18 to 18 dB<b>0 dB</b></td></tr>
+<tr><th scope="row">Mid</th><td>Off, On<b>On</b></td><td>Peak</td><td>125 Hz to 8 kHz<b>1 kHz</b></td><td>0.1 to 10<b>1</b></td><td>−18 to 18 dB<b>0 dB</b></td></tr>
+<tr><th scope="row">High mid</th><td>Off, On<b>On</b></td><td>Peak</td><td>200 Hz to 18 kHz<b>2 kHz</b></td><td>0.1 to 10<b>1</b></td><td>−18 to 18 dB<b>0 dB</b></td></tr>
+<tr><th scope="row">High</th><td>Off, On<b>On</b></td><td>Shelf, Peak<b>Shelf</b></td><td>1.8 to 20 kHz<b>6 kHz</b></td><td>0.1 to 10<b>1</b></td><td>−18 to 18 dB<b>0 dB</b></td></tr>
+</tbody></table></div>
+</section>
+<section class="plug">
+<h3 id="bro-comp"><a href="#bro-comp">Bro Comp</a></h3>
+<figure class="shot small"><img src="img/plugin-bro-comp-906.webp" srcset="img/plugin-bro-comp-906.webp 906w" sizes="(max-width: 640px) 92vw, 300px" width="906" height="1072" alt="Bro Comp on the drum bus, with the curve above the knobs and 3.6 dB of reduction on the meter." loading="lazy"></figure>
+<p>Turns down what is louder than the threshold. Both sides of a stereo track get the same gain, so the picture does not shift. <strong>Most reduction</strong> caps how far it may turn down.</p>
+<p><strong>Key input:</strong> another track can trigger it, through the <a href="#dynamics">key filters</a>.</p>
+<p><strong>Try it:</strong> To make room for the kick, put it on the bass, choose the kick track as <strong>Key</strong>, and set the threshold to −30 dB, the ratio to 4:1, the attack to 1 ms, the release to 100 ms and <strong>Most reduction</strong> to 6 dB.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Threshold</th><td>−60 to 0 dB</td><td>−24 dB</td></tr>
+<tr><th scope="row">Ratio</th><td>1:1 to 100:1</td><td>3:1</td></tr>
+<tr><th scope="row">Attack</th><td>0.01 to 300 ms</td><td>10 ms</td></tr>
+<tr><th scope="row">Release</th><td>5 ms to 4 s</td><td>80 ms</td></tr>
+<tr><th scope="row">Knee</th><td>0 to 30 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Gain</th><td>0 to 40 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Most reduction</th><td>0 to 100 dB</td><td>100 dB</td></tr>
+<tr><th scope="row">Key high pass</th><td>20 Hz to 20 kHz</td><td>20 Hz</td></tr>
+<tr><th scope="row">Key low pass</th><td>20 Hz to 20 kHz</td><td>20 kHz</td></tr>
+<tr><th scope="row">Key listen</th><td>Off, On</td><td>Off</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-pro-comp"><a href="#bro-pro-comp">Bro Pro Comp</a></h3>
+<p>The compressor above with input and output trims, a soft knee from the start, and <strong>Dry mix</strong>, which blends the uncompressed sound back in.</p>
+<p><strong>Key input:</strong> another track can trigger it, through the <a href="#dynamics">key filters</a>.</p>
+<p><strong>Try it:</strong> For parallel compression on a drum bus, compress hard with −40 dB, 10:1, 1 ms attack and 100 ms release, then raise <strong>Dry mix</strong> to 60%.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Input</th><td>−36 to 36 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Output</th><td>−36 to 36 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Dry mix</th><td>0 to 100%</td><td>0%</td></tr>
+<tr><th scope="row">Threshold</th><td>−60 to 0 dB</td><td>−24 dB</td></tr>
+<tr><th scope="row">Ratio</th><td>1:1 to 100:1</td><td>3:1</td></tr>
+<tr><th scope="row">Attack</th><td>0.01 to 300 ms</td><td>10 ms</td></tr>
+<tr><th scope="row">Release</th><td>5 ms to 4 s</td><td>80 ms</td></tr>
+<tr><th scope="row">Knee</th><td>0 to 30 dB</td><td>15 dB</td></tr>
+<tr><th scope="row">Makeup gain</th><td>0 to 40 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Most reduction</th><td>0 to 100 dB</td><td>100 dB</td></tr>
+<tr><th scope="row">Key high pass</th><td>20 Hz to 20 kHz</td><td>20 Hz</td></tr>
+<tr><th scope="row">Key low pass</th><td>20 Hz to 20 kHz</td><td>20 kHz</td></tr>
+<tr><th scope="row">Key listen</th><td>Off, On</td><td>Off</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-76"><a href="#bro-76">Bro 76</a></h3>
+<figure class="shot small"><img src="img/plugin-bro-76-906.webp" srcset="img/plugin-bro-76-906.webp 906w" sizes="(max-width: 640px) 92vw, 300px" width="906" height="516" alt="Bro 76 on the lead vocal with input, output, attack, release and ratio." loading="lazy"></figure>
+<p>A very fast compressor with a fixed threshold. <strong>Input</strong> drives the sound into it, and <strong>Output</strong> sets the level behind it. At −30 and −18 dB, quiet sound keeps its level. The attack is in microseconds. After long stretches of reduction it lets go more slowly. <strong>All</strong> starts earlier and holds harder than any single ratio.</p>
+<p><strong>Try it:</strong> On a lead vocal, try input −24 dB, output −14 dB, 140 µs attack, 120 ms release and 4:1. Turn <strong>Input</strong> up for more compression and <strong>Output</strong> down by as much.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Input</th><td>−60 to 0 dB</td><td>−30 dB</td></tr>
+<tr><th scope="row">Output</th><td>−60 to 0 dB</td><td>−18 dB</td></tr>
+<tr><th scope="row">Attack</th><td>20 to 800 µs</td><td>200 µs</td></tr>
+<tr><th scope="row">Release</th><td>50 ms to 1.1 s</td><td>200 ms</td></tr>
+<tr><th scope="row">Ratio</th><td>4:1, 8:1, 12:1, 20:1, All</td><td>4:1</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-opto"><a href="#bro-opto">Bro Opto</a></h3>
+<figure class="shot small"><img src="img/plugin-bro-opto-906.webp" srcset="img/plugin-bro-opto-906.webp 906w" sizes="(max-width: 640px) 92vw, 300px" width="906" height="516" alt="Bro Opto on the bass, turning it down by 3.8 dB." loading="lazy"></figure>
+<p>Levels a performance smoothly. One knob, <strong>Peak reduction</strong>, sets how much. Half of the reduction lets go quickly, the rest takes up to a few seconds, longer after heavy reduction. <strong>Solid state</strong> reacts faster than <strong>Tube</strong>. <strong>Gain</strong> at 40 leaves the level as it is.</p>
+<p><strong>Try it:</strong> On a bass, set <strong>Peak reduction</strong> to 45 and raise <strong>Gain</strong> until it is as loud as before. If low notes pull everything down, turn <strong>Less lows in the detector</strong> up to 50%.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Peak reduction</th><td>0 to 100</td><td>30</td></tr>
+<tr><th scope="row">Gain</th><td>0 to 100</td><td>40</td></tr>
+<tr><th scope="row">Mode</th><td>Compress, Limit</td><td>Compress</td></tr>
+<tr><th scope="row">Less lows in the detector</th><td>0 to 100%</td><td>0%</td></tr>
+<tr><th scope="row">Speed</th><td>Tube, Solid state</td><td>Tube</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-gate"><a href="#bro-gate">Bro Gate</a></h3>
+<figure class="shot small"><img src="img/plugin-bro-gate-906.webp" srcset="img/plugin-bro-gate-906.webp 906w" sizes="(max-width: 640px) 92vw, 300px" width="906" height="1072" alt="Bro Gate on the snare, with a threshold of −35 dB in the curve and the key filter at 150 Hz." loading="lazy"></figure>
+<p>Turns down what is quieter than the threshold, by up to <strong>Range</strong>. <strong>Hold</strong> keeps it open for a while after each hit.</p>
+<p><strong>Key input:</strong> another track can trigger it, through the <a href="#dynamics">key filters</a>.</p>
+<p><strong>Latency:</strong> none, or 2 ms with <strong>Look ahead</strong>, which lets it open before the hit arrives.</p>
+<p><strong>Try it:</strong> On a snare with kick in the microphone, set the threshold to −35 dB, the ratio to 10:1, the attack to 0.1 ms, the hold to 60 ms, the release to 120 ms and the range to −20 dB. Raise <strong>Key high pass</strong> to 150 Hz, so that the kick does not open it.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Threshold</th><td>−96 to 0 dB</td><td>−48 dB</td></tr>
+<tr><th scope="row">Ratio</th><td>1:1 to 100:1</td><td>2:1</td></tr>
+<tr><th scope="row">Attack</th><td>0.01 to 300 ms</td><td>2 ms</td></tr>
+<tr><th scope="row">Hold</th><td>5 ms to 4 s</td><td>50 ms</td></tr>
+<tr><th scope="row">Release</th><td>5 ms to 4 s</td><td>100 ms</td></tr>
+<tr><th scope="row">Range</th><td>−96 to 0 dB</td><td>−40 dB</td></tr>
+<tr><th scope="row">Knee</th><td>0 to 30 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Look ahead</th><td>Off, On</td><td>Off</td></tr>
+<tr><th scope="row">Key high pass</th><td>20 Hz to 20 kHz</td><td>20 Hz</td></tr>
+<tr><th scope="row">Key low pass</th><td>20 Hz to 20 kHz</td><td>20 kHz</td></tr>
+<tr><th scope="row">Key listen</th><td>Off, On</td><td>Off</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-de-esser"><a href="#bro-de-esser">Bro De-Esser</a></h3>
+<figure class="shot small"><img src="img/plugin-bro-de-esser-906.webp" srcset="img/plugin-bro-de-esser-906.webp 906w" sizes="(max-width: 640px) 92vw, 300px" width="906" height="516" alt="Bro De-Esser on the lead vocal, set to 6.4 kHz." loading="lazy"></figure>
+<p>Turns down sharp s sounds. It has no threshold: it acts when most of the sound lies above <strong>Frequency</strong>, so quiet and loud lines are treated alike. With <strong>High frequencies only</strong>, everything below that frequency stays as it is.</p>
+<p><strong>Try it:</strong> On a vocal, turn on <strong>Listen</strong> and move <strong>Frequency</strong> until you mostly hear the s sounds, often around 6.4 kHz. Turn <strong>Listen</strong> off and set <strong>Range</strong> to −8 dB.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Frequency</th><td>500 Hz to 16 kHz</td><td>5 kHz</td></tr>
+<tr><th scope="row">Range</th><td>−40 to 0 dB</td><td>−12 dB</td></tr>
+<tr><th scope="row">High frequencies only</th><td>Off, On</td><td>On</td></tr>
+<tr><th scope="row">Listen</th><td>Off, On</td><td>Off</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-expander"><a href="#bro-expander">Bro Expander</a></h3>
+<p>Three jobs in one. <strong>Expand below</strong> turns quiet parts down, <strong>Expand above</strong> turns loud parts up, and <strong>Duck</strong> turns the track down while its key is loud. A ratio of 100:1 makes a gate, and <strong>Hysteresis</strong> then keeps it from chattering around the threshold. <strong>Depth</strong> is the most it may change.</p>
+<p><strong>Key input:</strong> another track can trigger it, through the <a href="#dynamics">key filters</a>.</p>
+<p><strong>Latency:</strong> none, or as much as you set for <strong>Look ahead</strong>, up to 10 ms.</p>
+<p><strong>Try it:</strong> To tuck keys under a singer, put it on the keys, choose the vocal as <strong>Key</strong> and <strong>Duck</strong> as the mode. Set the threshold to −35 dB, the ratio to 4:1, the attack to 20 ms, the release to 300 ms and the depth to 4 dB.</p>
+<p>In a Pro Tools session that you open, it does the job of Pro Expander.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Input</th><td>−36 to 36 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Output</th><td>−96 to 12 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Dry mix</th><td>0 to 100%</td><td>0%</td></tr>
+<tr><th scope="row">Threshold</th><td>−96 to 0 dB</td><td>−40 dB</td></tr>
+<tr><th scope="row">Ratio (100 gates)</th><td>1:1 to 100:1</td><td>2:1</td></tr>
+<tr><th scope="row">Knee</th><td>0 to 30 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Attack</th><td>0.01 to 300 ms</td><td>1 ms</td></tr>
+<tr><th scope="row">Release</th><td>5 ms to 4 s</td><td>100 ms</td></tr>
+<tr><th scope="row">Hold</th><td>0.1 ms to 4 s</td><td>10 ms</td></tr>
+<tr><th scope="row">Depth</th><td>0 to 96 dB</td><td>40 dB</td></tr>
+<tr><th scope="row">Mode</th><td>Expand below, Expand above, Duck</td><td>Expand below</td></tr>
+<tr><th scope="row">Hysteresis</th><td>0 to 24 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Look ahead</th><td>0 to 10 ms</td><td>0 ms</td></tr>
+<tr><th scope="row">Key high pass</th><td>20 Hz to 20 kHz</td><td>20 Hz</td></tr>
+<tr><th scope="row">Key low pass</th><td>20 Hz to 20 kHz</td><td>20 kHz</td></tr>
+<tr><th scope="row">Key listen</th><td>Off, On</td><td>Off</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-limiter"><a href="#bro-limiter">Bro Limiter</a></h3>
+<figure class="shot small"><img src="img/plugin-bro-limiter-906.webp" srcset="img/plugin-bro-limiter-906.webp 906w" sizes="(max-width: 640px) 92vw, 300px" width="906" height="668" alt="Bro Limiter on the drum bus with a ceiling of −1 dB." loading="lazy"></figure>
+<p>Keeps peaks at or below the <strong>Ceiling</strong>, also those that arise between two samples. Lowering the <strong>Threshold</strong> makes everything louder by as much and limits what no longer fits. <strong>Character</strong> rounds off what comes near the ceiling. With <strong>Automatic release</strong>, short peaks let go quickly and long ones slowly, and the <strong>Release</strong> knob does nothing. <strong>Mix</strong> below 100% lets peaks of the dry sound through.</p>
+<p><strong>Latency:</strong> 78 samples at 48 kHz, or 1.6 ms.</p>
+<p><strong>Try it:</strong> At the end of a mix, set the <strong>Ceiling</strong> to −1 dB, turn on <strong>Automatic release</strong> and lower the <strong>Threshold</strong> until the meter shows 2 to 3 dB in the loudest parts.</p>
+<p>In a Pro Tools session that you open, it does the job of Pro Limiter and Maxim.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Threshold</th><td>−30 to 0 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Ceiling</th><td>−30 to 0 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Character</th><td>0 to 100%</td><td>0%</td></tr>
+<tr><th scope="row">Release</th><td>0.1 ms to 1 s</td><td>50 ms</td></tr>
+<tr><th scope="row">Automatic release</th><td>Off, On</td><td>Off</td></tr>
+<tr><th scope="row">Mix</th><td>0 to 100%</td><td>100%</td></tr>
+<tr><th scope="row">Listen to the reduction</th><td>Off, On</td><td>Off</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-bus-comp"><a href="#bro-bus-comp">Bro Bus Comp</a></h3>
+<p>A compressor with four fixed ratios and a soft knee, for groups of tracks and whole mixes.</p>
+<p><strong>Key input:</strong> another track can trigger it, through the <a href="#dynamics">key filters</a>.</p>
+<p><strong>Try it:</strong> On a drum bus, choose 4:1, 10 ms attack and 200 ms release, and lower the threshold until the meter shows 2 to 4 dB. Raise <strong>Key high pass</strong> to 100 Hz if the kick makes everything else dip.</p>
+<p>In a Pro Tools session that you open, it does the job of Impact.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Threshold</th><td>−70 to 0 dB</td><td>−20 dB</td></tr>
+<tr><th scope="row">Ratio</th><td>2:1, 4:1, 10:1, 20:1</td><td>4:1</td></tr>
+<tr><th scope="row">Attack</th><td>0.1 to 30 ms</td><td>10 ms</td></tr>
+<tr><th scope="row">Release</th><td>20 ms to 2.5 s</td><td>200 ms</td></tr>
+<tr><th scope="row">Make-up</th><td>0 to 40 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Key high pass</th><td>20 Hz to 20 kHz</td><td>20 Hz</td></tr>
+<tr><th scope="row">Key low pass</th><td>20 Hz to 20 kHz</td><td>20 kHz</td></tr>
+<tr><th scope="row">Key listen</th><td>Off, On</td><td>Off</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-multiband"><a href="#bro-multiband">Bro Multiband</a></h3>
+<p>Splits the sound into four bands and turns each one down or up by itself. <strong>Depth</strong> decides what happens: below zero a band gets quieter once it passes its threshold, above zero louder, and at zero, where all bands start, nothing moves. <strong>Slope</strong> is how strongly it reacts; at 100% with enough depth the band stays at its threshold. <strong>Acts below</strong> makes a band react to quiet sound instead of loud.</p>
+<p><strong>Try it:</strong> To hold a boomy low end, leave three bands at 0 dB depth. In the low band, set the depth to −6 dB, the threshold to −25 dB and the slope to 50%, with <strong>First split</strong> at 120 Hz.</p>
+<p>In a Pro Tools session that you open, it does the job of Pro Multiband Dynamics.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Input</th><td>−36 to 36 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Output</th><td>−36 to 12 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">First split</th><td>20 Hz to 20 kHz</td><td>120 Hz</td></tr>
+<tr><th scope="row">Second split</th><td>20 Hz to 20 kHz</td><td>1 kHz</td></tr>
+<tr><th scope="row">Third split</th><td>20 Hz to 20 kHz</td><td>6 kHz</td></tr>
+<tr><th scope="row">Active, each band</th><td>Off, On</td><td>On</td></tr>
+<tr><th scope="row">Solo, each band</th><td>Off, On</td><td>Off</td></tr>
+<tr><th scope="row">Threshold, each band</th><td>−60 to 0 dB</td><td>−20 dB</td></tr>
+<tr><th scope="row">Slope, each band</th><td>0 to 100%</td><td>50%</td></tr>
+<tr><th scope="row">Knee, each band</th><td>0 to 30 dB</td><td>6 dB</td></tr>
+<tr><th scope="row">Attack, each band</th><td>0.05 to 200 ms</td><td>30 ms, 20 ms, 10 ms, 5 ms</td></tr>
+<tr><th scope="row">Release, each band</th><td>5 ms to 4 s</td><td>200 ms, 150 ms, 100 ms, 80 ms</td></tr>
+<tr><th scope="row">Gain, each band</th><td>−24 to 24 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Depth, each band</th><td>−36 to 36 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Acts below, each band</th><td>Off, On</td><td>Off</td></tr>
+</tbody></table>
+</section>
+<h2 id="eq">EQ</h2>
+<section class="plug">
+<h3 id="bro-eq-7"><a href="#bro-eq-7">Bro EQ 7</a></h3>
+<figure class="shot"><img src="img/plugin-bro-eq-7-1700.webp" srcset="img/plugin-bro-eq-7-1000.webp 1000w, img/plugin-bro-eq-7-1700.webp 1700w" sizes="(max-width: 860px) 92vw, 720px" width="1700" height="1156" alt="Bro EQ 7 on the lead vocal, with its curve and the controls of all bands." loading="lazy"></figure>
+<p>Five bands to boost or cut, and a filter at each end that can also be a narrow notch. Drag the points in the graph, or turn the knobs. The low and high bands are shelves or peaks. The Q of the two outer filters only counts as a notch, and their slope only as a filter.</p>
+<p><strong>Try it:</strong> On a vocal: high pass at 95 Hz with 18 dB/oct, −3 dB at 320 Hz against mud, +2.5 dB at 3.4 kHz for clear words and a high shelf of +3.5 dB at 11 kHz.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Input</th><td>−36 to 12 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Output</th><td>−36 to 12 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Invert polarity</th><td>Off, On</td><td>Off</td></tr>
+</tbody></table>
+<div class="wide" tabindex="0" role="region" aria-label="Controls by band"><table class="set grid"><thead><tr><th scope="col">Band</th><th scope="col">On</th><th scope="col">Type</th><th scope="col">Frequency</th><th scope="col">Q</th><th scope="col">Slope</th></tr></thead><tbody>
+<tr><th scope="row">High pass</th><td>Off, On<b>Off</b></td><td>High pass, Notch<b>High pass</b></td><td>20 Hz to 8 kHz<b>20 Hz</b></td><td>0.1 to 10<b>1</b></td><td>6 dB/oct, 12 dB/oct, 18 dB/oct, 24 dB/oct<b>12 dB/oct</b></td></tr>
+<tr><th scope="row">Low pass</th><td>Off, On<b>Off</b></td><td>Low pass, Notch<b>Low pass</b></td><td>120 Hz to 20 kHz<b>20 kHz</b></td><td>0.1 to 10<b>1</b></td><td>6 dB/oct, 12 dB/oct, 18 dB/oct, 24 dB/oct<b>12 dB/oct</b></td></tr>
+</tbody></table></div><div class="wide" tabindex="0" role="region" aria-label="Controls by band"><table class="set grid"><thead><tr><th scope="col">Band</th><th scope="col">On</th><th scope="col">Type</th><th scope="col">Frequency</th><th scope="col">Q</th><th scope="col">Gain</th></tr></thead><tbody>
+<tr><th scope="row">Low</th><td>Off, On<b>On</b></td><td>Shelf, Peak<b>Shelf</b></td><td>20 to 500 Hz<b>100 Hz</b></td><td>0.1 to 10<b>1</b></td><td>−18 to 18 dB<b>0 dB</b></td></tr>
+<tr><th scope="row">Low mid</th><td>Off, On<b>On</b></td><td>Peak</td><td>40 Hz to 1 kHz<b>200 Hz</b></td><td>0.1 to 10<b>1</b></td><td>−18 to 18 dB<b>0 dB</b></td></tr>
+<tr><th scope="row">Mid</th><td>Off, On<b>On</b></td><td>Peak</td><td>125 Hz to 8 kHz<b>1 kHz</b></td><td>0.1 to 10<b>1</b></td><td>−18 to 18 dB<b>0 dB</b></td></tr>
+<tr><th scope="row">High mid</th><td>Off, On<b>On</b></td><td>Peak</td><td>200 Hz to 18 kHz<b>2 kHz</b></td><td>0.1 to 10<b>1</b></td><td>−18 to 18 dB<b>0 dB</b></td></tr>
+<tr><th scope="row">High</th><td>Off, On<b>On</b></td><td>Shelf, Peak<b>Shelf</b></td><td>1.8 to 20 kHz<b>6 kHz</b></td><td>0.1 to 10<b>1</b></td><td>−18 to 18 dB<b>0 dB</b></td></tr>
+</tbody></table></div>
+</section>
+<section class="plug">
+<h3 id="bro-eq-1"><a href="#bro-eq-1">Bro EQ 1</a></h3>
+<p>One band of your choice, for when a whole EQ is too much. <strong>Slope</strong> counts for high pass and low pass, <strong>Q</strong> for the others, and <strong>Gain</strong> for shelves and the peak.</p>
+<p><strong>Try it:</strong> On an acoustic guitar that plays with a band, choose <strong>High pass</strong> at 100 Hz with 12 dB/oct.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Type</th><td>High pass, Notch, High shelf, Low shelf, Peak, Low pass</td><td>Peak</td></tr>
+<tr><th scope="row">Frequency</th><td>20 Hz to 20 kHz</td><td>1 kHz</td></tr>
+<tr><th scope="row">Q</th><td>0.1 to 10</td><td>1</td></tr>
+<tr><th scope="row">Gain</th><td>−18 to 18 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Slope</th><td>6 dB/oct, 12 dB/oct, 18 dB/oct, 24 dB/oct</td><td>12 dB/oct</td></tr>
+<tr><th scope="row">Input</th><td>−36 to 12 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Invert polarity</th><td>Off, On</td><td>Off</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-program-eq"><a href="#bro-program-eq">Bro Program EQ</a></h3>
+<p>Broad lows and highs with few controls, marked from 0 to 10. <strong>Low boost</strong> and <strong>Low cut</strong> work side by side: together they lift the bottom and dip just above it. A wide <strong>Bandwidth</strong> gives a gentler <strong>High boost</strong>.</p>
+<p><strong>Try it:</strong> On a kick or bass, choose 60 Hz, then set <strong>Low boost</strong> to 4 and <strong>Low cut</strong> to 3.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Low frequency</th><td>20 Hz, 30 Hz, 60 Hz, 100 Hz</td><td>60 Hz</td></tr>
+<tr><th scope="row">Low boost</th><td>0 to 10</td><td>0</td></tr>
+<tr><th scope="row">Low cut</th><td>0 to 10</td><td>0</td></tr>
+<tr><th scope="row">High frequency</th><td>3 kHz, 4 kHz, 5 kHz, 8 kHz, 10 kHz, 12 kHz, 16 kHz</td><td>8 kHz</td></tr>
+<tr><th scope="row">Bandwidth</th><td>0 to 10</td><td>5</td></tr>
+<tr><th scope="row">High boost</th><td>0 to 10</td><td>0</td></tr>
+<tr><th scope="row">High cut</th><td>0 to 10</td><td>0</td></tr>
+<tr><th scope="row">High cut frequency</th><td>5 kHz, 10 kHz, 20 kHz</td><td>10 kHz</td></tr>
+</tbody></table>
+</section>
+<h2 id="reverb">Reverb</h2>
+<p>Reverbs start with <strong>Mix</strong> at 100%, for an auxiliary track that you send to. Bro Space starts at 50%. Directly on a track, begin at about 20%.</p>
+<section class="plug">
+<h3 id="bro-verb"><a href="#bro-verb">Bro Verb</a></h3>
+<figure class="shot small"><img src="img/plugin-bro-verb-906.webp" srcset="img/plugin-bro-verb-906.webp 906w" sizes="(max-width: 640px) 92vw, 300px" width="906" height="668" alt="Bro Verb on the Reverb track with the plate and 1.8 seconds of decay." loading="lazy"></figure>
+<p>Halls, a church, a plate, two rooms, a short ambience, and <strong>Nonlinear</strong>, a burst that stops at once. For Nonlinear, <strong>Decay</strong> is its length, up to one second. <strong>High frequency cut</strong> makes the reverb darker as it fades, and <strong>Low pass</strong> filters all of it. At a decay of 60 seconds the sound stays until you stop it.</p>
+<p><strong>Try it:</strong> Put it on an auxiliary track with <strong>Mix</strong> at 100% and send the vocal to it. Choose <strong>Plate</strong>, 1.8 s decay and 30 ms pre-delay, so that the words stay in front.</p>
+<p>In a Pro Tools session that you open, it does the job of AIR Reverb.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Input</th><td>−24 to 0 dB</td><td>−4 dB</td></tr>
+<tr><th scope="row">Mix</th><td>0 to 100%</td><td>100%</td></tr>
+<tr><th scope="row">Algorithm</th><td>Hall, Church, Plate, Room 1, Room 2, Ambient, Nonlinear</td><td>Hall</td></tr>
+<tr><th scope="row">Size</th><td>Small, Medium, Large</td><td>Large</td></tr>
+<tr><th scope="row">Diffusion</th><td>0 to 100%</td><td>87%</td></tr>
+<tr><th scope="row">Decay (60 s holds)</th><td>0.1 to 60 s</td><td>2.3 s</td></tr>
+<tr><th scope="row">Pre-delay</th><td>0 to 300 ms</td><td>0 ms</td></tr>
+<tr><th scope="row">High frequency cut</th><td>200 Hz to 20 kHz</td><td>15 kHz</td></tr>
+<tr><th scope="row">Low pass</th><td>200 Hz to 20 kHz</td><td>20 kHz</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-hall"><a href="#bro-hall">Bro Hall</a></h3>
+<figure class="shot"><img src="img/plugin-bro-hall-1700.webp" srcset="img/plugin-bro-hall-1000.webp 1000w, img/plugin-bro-hall-1700.webp 1700w" sizes="(max-width: 860px) 92vw, 720px" width="1700" height="928" alt="Bro Hall with its main controls, six reflections and the decay of lows, mids and highs." loading="lazy"></figure>
+<p>A hall that you can shape in detail: size in meters, six early reflections with a level and a time each, how the sound builds up, and a decay of its own for lows, mids and highs. With a <strong>Decay ratio</strong> above 1, loud passages ring longer than quiet ones; below 1 it is the other way round. The three <strong>gain</strong> knobs are an EQ for the reverb. At a time of 60 seconds the sound stays.</p>
+<p><strong>Try it:</strong> For strings on a send, set <strong>Time</strong> to 2.4 s, <strong>Pre-delay</strong> to 20 ms, <strong>High damping</strong> to 6 kHz and <strong>Low decay</strong> to 0.7x, so that the low notes do not pile up.</p>
+<p>In a Pro Tools session that you open, it does the job of Reverb One, ReVibe and ReVibe II.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Mix</th><td>0 to 100%</td><td>100%</td></tr>
+<tr><th scope="row">Width</th><td>0 to 100%</td><td>100%</td></tr>
+<tr><th scope="row">Late level</th><td>0 to 100%</td><td>100%</td></tr>
+<tr><th scope="row">Time (60 s holds)</th><td>0.1 to 60 s</td><td>2 s</td></tr>
+<tr><th scope="row">Attack</th><td>0 to 100%</td><td>40%</td></tr>
+<tr><th scope="row">Spread</th><td>0 to 100%</td><td>60%</td></tr>
+<tr><th scope="row">Size</th><td>4 to 40 m</td><td>25 m</td></tr>
+<tr><th scope="row">Diffusion</th><td>0 to 100%</td><td>80%</td></tr>
+<tr><th scope="row">Pre-delay</th><td>0 to 200 ms</td><td>10 ms</td></tr>
+<tr><th scope="row">High cut</th><td>120 Hz to 24 kHz</td><td>24 kHz</td></tr>
+<tr><th scope="row">High damping</th><td>120 Hz to 24 kHz</td><td>8 kHz</td></tr>
+<tr><th scope="row">Early reflections</th><td>Off, On</td><td>On</td></tr>
+<tr><th scope="row">Early level</th><td>0 to 100%</td><td>60%</td></tr>
+<tr><th scope="row">Early spread</th><td>0 to 100%</td><td>100%</td></tr>
+<tr><th scope="row">Early delay</th><td>0 to 300 ms</td><td>0 ms</td></tr>
+<tr><th scope="row">Reflection 1 to 6, level</th><td>−54 to 0 dB</td><td>−3 dB, −5 dB, −7 dB, −9 dB, −11 dB, −14 dB</td></tr>
+<tr><th scope="row">Reflection 1 to 6, time</th><td>0 to 500 ms</td><td>11 ms, 19 ms, 27 ms, 38 ms, 51 ms, 67 ms</td></tr>
+<tr><th scope="row">Decay ratio</th><td>0.05 to 20</td><td>1</td></tr>
+<tr><th scope="row">Decay threshold</th><td>−48 to 0 dB</td><td>−12 dB</td></tr>
+<tr><th scope="row">Chorus depth</th><td>0 to 100%</td><td>0%</td></tr>
+<tr><th scope="row">Chorus rate</th><td>0.05 to 30 Hz</td><td>1 Hz</td></tr>
+<tr><th scope="row">Low split</th><td>60 Hz to 22.5 kHz</td><td>430 Hz</td></tr>
+<tr><th scope="row">High split</th><td>64 Hz to 24 kHz</td><td>3 kHz</td></tr>
+<tr><th scope="row">Low gain</th><td>−24 to 12 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Mid gain</th><td>−24 to 12 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">High gain</th><td>−24 to 12 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Low decay split</th><td>60 Hz to 22.5 kHz</td><td>430 Hz</td></tr>
+<tr><th scope="row">High decay split</th><td>64 Hz to 24 kHz</td><td>3 kHz</td></tr>
+<tr><th scope="row">Low decay</th><td>0.125 to 8x</td><td>1x</td></tr>
+<tr><th scope="row">Mid decay</th><td>0.125 to 8x</td><td>1x</td></tr>
+<tr><th scope="row">High decay</th><td>0.125 to 8x</td><td>1x</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-space"><a href="#bro-space">Bro Space</a></h3>
+<p>Places a sound in a real room, or plays it through a real cabinet, from a sound file that you choose with <strong>Choose…</strong>, a so-called impulse response. It uses the first 10 seconds of the file. Files of any level play equally loud. Without a file the sound passes through unchanged.</p>
+<p><strong>Latency:</strong> 1,024 samples at 48 kHz, or 21 ms.</p>
+<p><strong>Try it:</strong> Record a balloon that you pop in a stairwell, choose that file on an auxiliary track, set <strong>Mix</strong> to 100% and <strong>Low cut</strong> to 200 Hz, and send the snare to it.</p>
+<p>In a Pro Tools session that you open, it does the job of Space.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Mix</th><td>0 to 100%</td><td>50%</td></tr>
+<tr><th scope="row">Level</th><td>−48 to 24 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Pre-delay</th><td>0 to 500 ms</td><td>0 ms</td></tr>
+<tr><th scope="row">Low cut</th><td>20 Hz to 2 kHz</td><td>20 Hz</td></tr>
+<tr><th scope="row">High cut</th><td>500 Hz to 20 kHz</td><td>20 kHz</td></tr>
+</tbody></table>
+</section>
+<h2 id="delay">Delay</h2>
+<section class="plug">
+<h3 id="bro-mod-delay"><a href="#bro-mod-delay">Bro Mod Delay</a></h3>
+<figure class="shot small"><img src="img/plugin-bro-mod-delay-906.webp" srcset="img/plugin-bro-mod-delay-906.webp 906w" sizes="(max-width: 640px) 92vw, 300px" width="906" height="1056" alt="Bro Mod Delay with 300 ms on the left and 450 ms on the right." loading="lazy"></figure>
+<p>Two delays, one for each side, with all controls of their own. <strong>Low pass</strong> sits in the feedback, so every repeat gets darker. <strong>Rate</strong> and <strong>Depth</strong> sway the delay time by up to 10 ms. Negative feedback turns the repeats upside down. At 100% the repeats never end.</p>
+<p><strong>Try it:</strong> Put it on an auxiliary track with both <strong>Mix</strong> knobs at 100%. At 100 BPM, set the left side to 300 ms, an eighth note, and the right side to 450 ms, a dotted eighth. Give both 30% feedback and a low pass of 5 kHz. For other tempos, a quarter note is 60,000 divided by the BPM, in milliseconds.</p>
+<p>In a Pro Tools session that you open, it does the job of Mod Delay II, AIR Dynamic Delay and moogerfooger Analog Delay.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Delay, left and right</th><td>0 ms to 5 s</td><td>250 ms</td></tr>
+<tr><th scope="row">Feedback, left and right</th><td>−100 to 100%</td><td>0%</td></tr>
+<tr><th scope="row">Low pass, left and right</th><td>10 Hz to 22 kHz</td><td>22 kHz</td></tr>
+<tr><th scope="row">Rate, left and right</th><td>0 to 20 Hz</td><td>0 Hz</td></tr>
+<tr><th scope="row">Depth, left and right</th><td>0 to 100%</td><td>0%</td></tr>
+<tr><th scope="row">Mix, left and right</th><td>0 to 100%</td><td>50%</td></tr>
+<tr><th scope="row">Output, left and right</th><td>−24 to 12 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Invert, left and right</th><td>Off, On</td><td>Off</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-tape-echo"><a href="#bro-tape-echo">Bro Tape Echo</a></h3>
+<figure class="shot small"><img src="img/plugin-bro-tape-echo-906.webp" srcset="img/plugin-bro-tape-echo-906.webp 906w" sizes="(max-width: 640px) 92vw, 300px" width="906" height="668" alt="Bro Tape Echo on the Echo track with a delay of 375 ms." loading="lazy"></figure>
+<p>An echo that gets softer and drifts a little with every repeat. <strong>Record level</strong> is how hard the sound hits the tape, <strong>Wow and flutter</strong> how much the speed wavers, and <strong>Tone</strong> makes the repeats darker below 5 and brighter above. From about 9 on, <strong>Feedback</strong> no longer fades out.</p>
+<p><strong>Try it:</strong> Put it on an auxiliary track with <strong>Mix</strong> at 100%, 375 ms delay, feedback 3 and tone 4. Send only the last word of each line to it.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Input trim</th><td>0 to 4x</td><td>1x</td></tr>
+<tr><th scope="row">Output trim</th><td>0 to 4x</td><td>1x</td></tr>
+<tr><th scope="row">Mix</th><td>0 to 100%</td><td>30%</td></tr>
+<tr><th scope="row">Delay</th><td>10 ms to 2.6 s</td><td>375 ms</td></tr>
+<tr><th scope="row">Feedback</th><td>0 to 10</td><td>4</td></tr>
+<tr><th scope="row">Record level</th><td>0 to 10</td><td>3</td></tr>
+<tr><th scope="row">Wow and flutter</th><td>0 to 2%</td><td>0.35%</td></tr>
+<tr><th scope="row">Tone</th><td>0 to 10</td><td>5</td></tr>
+<tr><th scope="row">Tape hiss</th><td>Off, On</td><td>Off</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-time-adjuster"><a href="#bro-time-adjuster">Bro Time Adjuster</a></h3>
+<p>Moves a track later by whole samples, up to 8,192, to line up microphones. <strong>Delay compensation</strong> does not take this delay back. It also has gain and polarity.</p>
+<p><strong>Try it:</strong> Sound takes about 140 samples for one meter at 48 kHz. If the close microphone stands two meters nearer to the amp than the room microphone, delay the close one by 280 samples.</p>
+<p>In a Pro Tools session that you open, it does the job of Time Adjuster.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Delay</th><td>0 to 8,192 samples</td><td>0 samples</td></tr>
+<tr><th scope="row">Gain</th><td>−24 to 24 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Invert polarity</th><td>Off, On</td><td>Off</td></tr>
+</tbody></table>
+</section>
+<h2 id="modulation">Modulation</h2>
+<section class="plug">
+<h3 id="bro-chorus"><a href="#bro-chorus">Bro Chorus</a></h3>
+<p>Adds a copy that sways in pitch, with the two sides out of step. In <strong>Chorus</strong> mode only <strong>Chorus intensity</strong> counts. In <strong>Vibrato</strong> mode the depth and rate knobs do.</p>
+<p><strong>Try it:</strong> On a clean guitar, stay in <strong>Chorus</strong> with intensity 4 and 40% mix. For a real vibrato, choose <strong>Vibrato</strong> and set <strong>Mix</strong> to 100%, so that only the moving copy is left.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Mix</th><td>0 to 100%</td><td>50%</td></tr>
+<tr><th scope="row">Mode</th><td>Chorus, Vibrato</td><td>Chorus</td></tr>
+<tr><th scope="row">Chorus intensity</th><td>0 to 10</td><td>5</td></tr>
+<tr><th scope="row">Vibrato depth</th><td>0 to 10</td><td>5</td></tr>
+<tr><th scope="row">Vibrato rate</th><td>0 to 10</td><td>5</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-flanger"><a href="#bro-flanger">Bro Flanger</a></h3>
+<p>A very short delay that sweeps up and down against the dry sound. At 100% <strong>Mix</strong> both are equally loud, which gives the strongest effect. Negative <strong>Feedback</strong> gives another color than positive.</p>
+<p><strong>Try it:</strong> On a guitar or on cymbals, try 0.2 Hz speed, depth 6, 40% feedback and 1 ms pre-delay.</p>
+<p>In a Pro Tools session that you open, it does the job of AIR Flanger.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Mix</th><td>0 to 100%</td><td>100%</td></tr>
+<tr><th scope="row">Speed</th><td>0 to 10 Hz</td><td>0.5 Hz</td></tr>
+<tr><th scope="row">Depth</th><td>0 to 10</td><td>5</td></tr>
+<tr><th scope="row">Feedback</th><td>−99 to 99%</td><td>25%</td></tr>
+<tr><th scope="row">Pre-delay</th><td>0 to 30 ms</td><td>1 ms</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-ensemble"><a href="#bro-ensemble">Bro Ensemble</a></h3>
+<p>One swaying copy for each side, with rate, depth and the distance between the sides under your control, and feedback on top.</p>
+<p><strong>Try it:</strong> To widen a synth pad, set the rate to 0.6 Hz, the depth to 4 ms, the phase between the sides to 90 degrees and the mix to 50%.</p>
+<p>In a Pro Tools session that you open, it does the job of AIR Ensemble and AIR Multi-Chorus.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Rate</th><td>0.01 to 10 Hz</td><td>1 Hz</td></tr>
+<tr><th scope="row">Depth</th><td>0 to 24 ms</td><td>4 ms</td></tr>
+<tr><th scope="row">Wave</th><td>Sine, Triangle</td><td>Sine</td></tr>
+<tr><th scope="row">Phase between the sides</th><td>0 to 180°</td><td>90°</td></tr>
+<tr><th scope="row">Feedback</th><td>0 to 95%</td><td>0%</td></tr>
+<tr><th scope="row">Pre-delay</th><td>0 to 24 ms</td><td>8 ms</td></tr>
+<tr><th scope="row">Mix</th><td>0 to 100%</td><td>50%</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-modular"><a href="#bro-modular">Bro Modular</a></h3>
+<p>Four effects around one <strong>Frequency</strong>: <strong>Ring</strong> multiplies the sound with a tone, <strong>Freak</strong> shakes its pitch very fast, and the two resonators make it ring at a pitch, not lower than 40 Hz. The frequency can move with an oscillator, with the loudness, or in random steps, up to two octaves either way. <strong>Trigger and hold</strong> only steps while the sound is above the threshold. <strong>Slewing</strong> smooths the loudness.</p>
+<p><strong>Try it:</strong> On drums in a song in A, choose <strong>Resonator +</strong>, 110 Hz and 40% amount.</p>
+<p>In a Pro Tools session that you open, it does the job of moogerfooger Ring Mod.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Input</th><td>−12 to 0 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Effect</th><td>Ring, Freak, Resonator +, Resonator -</td><td>Ring</td></tr>
+<tr><th scope="row">Frequency</th><td>1 Hz to 22.1 kHz</td><td>440 Hz</td></tr>
+<tr><th scope="row">Amount</th><td>0 to 100%</td><td>50%</td></tr>
+<tr><th scope="row">Modulation</th><td>Oscillator, Envelope, Sample and hold, Trigger and hold</td><td>Oscillator</td></tr>
+<tr><th scope="row">Modulation depth</th><td>0 to 100%</td><td>0%</td></tr>
+<tr><th scope="row">Modulation rate</th><td>0.1 to 20 Hz</td><td>1 Hz</td></tr>
+<tr><th scope="row">Trigger threshold</th><td>−95 to 0 dB</td><td>−40 dB</td></tr>
+<tr><th scope="row">Slewing</th><td>0 to 100%</td><td>30%</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-ladder"><a href="#bro-ladder">Bro Ladder</a></h3>
+<p>A low-pass filter with resonance. <strong>Envelope</strong> opens it with the loudness of the sound, up to five octaves. <strong>Drive</strong> pushes the sound into it without making it much louder.</p>
+<p><strong>Try it:</strong> For a filter that opens with every note of a synth bass, set the cutoff to 300 Hz, the resonance to 4, the envelope to 5 and the response to <strong>Fast</strong>.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Cutoff</th><td>20 Hz to 20 kHz</td><td>2 kHz</td></tr>
+<tr><th scope="row">Resonance</th><td>0 to 10</td><td>2</td></tr>
+<tr><th scope="row">Slope</th><td>2 poles, 4 poles</td><td>4 poles</td></tr>
+<tr><th scope="row">Envelope</th><td>0 to 10</td><td>0</td></tr>
+<tr><th scope="row">Response</th><td>Smooth, Fast</td><td>Smooth</td></tr>
+<tr><th scope="row">Drive</th><td>−12 to 36 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Mix</th><td>0 to 100%</td><td>100%</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-phaser"><a href="#bro-phaser">Bro Phaser</a></h3>
+<p>Moves a row of notches through the sound. More <strong>Stages</strong> make more notches. At 100% <strong>Depth</strong> they travel two octaves up and down from <strong>Center</strong>. At 100% <strong>Mix</strong> the effect is strongest.</p>
+<p><strong>Try it:</strong> On an electric piano, try 0.4 Hz, 60% depth and 4 stages. For a stereo track, set the phase between the sides to 90 degrees.</p>
+<p>In a Pro Tools session that you open, it does the job of AIR Phaser and moogerfooger Phaser.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Rate</th><td>0.01 to 20 Hz</td><td>0.5 Hz</td></tr>
+<tr><th scope="row">Depth</th><td>0 to 100%</td><td>50%</td></tr>
+<tr><th scope="row">Center</th><td>50 Hz to 8 kHz</td><td>800 Hz</td></tr>
+<tr><th scope="row">Feedback</th><td>−95 to 95%</td><td>30%</td></tr>
+<tr><th scope="row">Stages</th><td>4, 6, 8, 12</td><td>4</td></tr>
+<tr><th scope="row">Phase between the sides</th><td>0 to 180°</td><td>0°</td></tr>
+<tr><th scope="row">Mix</th><td>0 to 100%</td><td>100%</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-rotor"><a href="#bro-rotor">Bro Rotor</a></h3>
+<p>A turning speaker with a horn for the highs and a drum for the lows, picked up by two microphones. It takes a while to speed up and slow down, as set by <strong>Time to change</strong>. The input is summed to mono.</p>
+<p><strong>Try it:</strong> On an organ or guitar, play the verse on <strong>Slow</strong> and automate <strong>Speed</strong> to <strong>Fast</strong> for the chorus. <a href="#bro-organ">Bro Organ</a> has such a speaker built in.</p>
+<p>In a Pro Tools session that you open, it does the job of Voce Spin.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Speed</th><td>Stop, Slow, Fast</td><td>Slow</td></tr>
+<tr><th scope="row">Slow rate</th><td>0.1 to 3 Hz</td><td>0.8 Hz</td></tr>
+<tr><th scope="row">Fast rate</th><td>3 to 10 Hz</td><td>6.8 Hz</td></tr>
+<tr><th scope="row">Time to change</th><td>0.1 to 10 s</td><td>1.2 s</td></tr>
+<tr><th scope="row">Microphone spread</th><td>0 to 100%</td><td>60%</td></tr>
+<tr><th scope="row">Drum to horn</th><td>−100 to 100</td><td>0</td></tr>
+<tr><th scope="row">Drive</th><td>0 to 36 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Mix</th><td>0 to 100%</td><td>100%</td></tr>
+</tbody></table>
+</section>
+<h2 id="harmonic">Harmonic</h2>
+<section class="plug">
+<h3 id="bro-drive"><a href="#bro-drive">Bro Drive</a></h3>
+<p>Two kinds of distortion. <strong>Warm</strong> leaves the lows clean and drives what lies above. <strong>Hard</strong> drives nearly everything. <strong>Tone</strong> gets brighter as you turn it up in Warm, and darker in Hard. <strong>Mix</strong> blends in the dry sound.</p>
+<p><strong>Try it:</strong> On a bass, choose <strong>Warm</strong> with drive 3 and 40% mix. The lows stay firm, and the line can be heard on small speakers.</p>
+<p>In a Pro Tools session that you open, it does the job of AIR Distortion.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Voice</th><td>Warm, Hard</td><td>Warm</td></tr>
+<tr><th scope="row">Drive</th><td>0 to 10</td><td>4</td></tr>
+<tr><th scope="row">Tone</th><td>0 to 10</td><td>5</td></tr>
+<tr><th scope="row">Level</th><td>0 to 10</td><td>5</td></tr>
+<tr><th scope="row">Mix</th><td>0 to 100%</td><td>100%</td></tr>
+<tr><th scope="row">Input trim</th><td>0 to 4x</td><td>1x</td></tr>
+<tr><th scope="row">Output trim</th><td>0 to 4x</td><td>1x</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-lo-fi"><a href="#bro-lo-fi">Bro Lo-Fi</a></h3>
+<p>Lowers the sample rate and the number of bits. <strong>Anti-alias</strong> filters out the tones that a low sample rate adds. <strong>Saturation</strong> bends the wave softly, and <strong>Distortion</strong> cuts its tops off. As it opens, it changes nothing.</p>
+<p><strong>Try it:</strong> On a drum loop, set the sample rate to 12 kHz and the bits to 8, and turn <strong>Anti-alias</strong> off.</p>
+<p>In a Pro Tools session that you open, it does the job of AIR Lo-Fi.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Sample rate</th><td>700 Hz to 192 kHz</td><td>192 kHz</td></tr>
+<tr><th scope="row">Bits</th><td>2 to 24</td><td>24</td></tr>
+<tr><th scope="row">Anti-alias</th><td>Off, On</td><td>On</td></tr>
+<tr><th scope="row">Distortion</th><td>0 to 100%</td><td>0%</td></tr>
+<tr><th scope="row">Saturation</th><td>0 to 100%</td><td>0%</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-tape"><a href="#bro-tape">Bro Tape</a></h3>
+<p>Rounds off peaks and shapes the tone as a tape machine does. Slower tape lifts lower lows and loses its highs earlier. <strong>Round</strong> has the biggest lift, <strong>Narrow</strong> keeps only about 140 Hz to 4.5 kHz. <strong>High output</strong> tape takes 4 dB more before it saturates, and a higher <strong>Calibration</strong> saturates sooner. More <strong>Bias</strong> is darker and cleaner. <strong>Noise</strong> is off at −84 dB.</p>
+<p><strong>Try it:</strong> On a drum bus, stay with <strong>Clear</strong> at 15 ips and raise <strong>Drive</strong> to 4 dB. The level stays about the same, so you hear the difference and not the volume.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Drive</th><td>−12 to 12 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Output</th><td>−12 to 12 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Machine</th><td>Round, Clear, Narrow</td><td>Clear</td></tr>
+<tr><th scope="row">Formula</th><td>Classic, High output</td><td>Classic</td></tr>
+<tr><th scope="row">Speed</th><td>7.5 ips, 15 ips, 30 ips</td><td>15 ips</td></tr>
+<tr><th scope="row">Noise</th><td>−84 to −24 dB</td><td>−84 dB</td></tr>
+<tr><th scope="row">Bias</th><td>−6 to 6 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Calibration</th><td>+3 dB, +6 dB, +9 dB</td><td>+6 dB</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-preamp"><a href="#bro-preamp">Bro Preamp</a></h3>
+<p>A preamplifier for bass and guitar with a speaker curve built in, so it needs no cabinet. <strong>Buzz</strong>, <strong>Punch</strong> and <strong>Crunch</strong> decide how much of the lows, mids and highs is driven. <strong>Low</strong> and <strong>High</strong> are the tone controls behind that.</p>
+<p><strong>Try it:</strong> On a bass recorded straight into the interface, try preamp 4, drive 3, punch 6 and buzz 4, then match the level.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Preamp</th><td>0 to 10</td><td>5</td></tr>
+<tr><th scope="row">Buzz</th><td>0 to 10</td><td>5</td></tr>
+<tr><th scope="row">Punch</th><td>0 to 10</td><td>5</td></tr>
+<tr><th scope="row">Crunch</th><td>0 to 10</td><td>5</td></tr>
+<tr><th scope="row">Drive</th><td>0 to 10</td><td>3</td></tr>
+<tr><th scope="row">Low</th><td>−12 to 12 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">High</th><td>−12 to 12 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Level</th><td>0 to 10</td><td>5</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-amp"><a href="#bro-amp">Bro Amp</a></h3>
+<figure class="shot small"><img src="img/plugin-bro-amp-906.webp" srcset="img/plugin-bro-amp-906.webp 906w" sizes="(max-width: 640px) 92vw, 300px" width="906" height="712" alt="Bro Amp on a guitar with the Crunch voice and the closed 4 x 12 cabinet." loading="lazy"></figure>
+<p>A guitar amplifier with a noise gate, four voices, tremolo and five speaker cabinets. The gate is off at −90 dB. <strong>Amplifier</strong> and <strong>Cabinet</strong> can be turned off one by one, for example if you record a real amplifier without a microphone.</p>
+<p><strong>Try it:</strong> On a guitar recorded straight into the interface, choose <strong>Crunch</strong> and the closed 4 x 12. Set gain 1 and bass to 4, the middle to 6 and the gate to −60 dB.</p>
+<p>In a Pro Tools session that you open, it does the job of Eleven, Eleven Lite and Eleven Free.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Input</th><td>−60 to 18 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Output</th><td>−60 to 18 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Gate threshold (-90 is off)</th><td>−90 to 0 dB</td><td>−90 dB</td></tr>
+<tr><th scope="row">Gate release</th><td>1 ms to 3 s</td><td>100 ms</td></tr>
+<tr><th scope="row">Amplifier</th><td>Off, On</td><td>On</td></tr>
+<tr><th scope="row">Voice</th><td>Clean, Edge, Crunch, Lead</td><td>Edge</td></tr>
+<tr><th scope="row">Gain 1</th><td>0 to 10</td><td>5</td></tr>
+<tr><th scope="row">Gain 2</th><td>0 to 10</td><td>5</td></tr>
+<tr><th scope="row">Bass</th><td>0 to 10</td><td>5</td></tr>
+<tr><th scope="row">Middle</th><td>0 to 10</td><td>5</td></tr>
+<tr><th scope="row">Treble</th><td>0 to 10</td><td>5</td></tr>
+<tr><th scope="row">Presence</th><td>0 to 10</td><td>5</td></tr>
+<tr><th scope="row">Master</th><td>0 to 10</td><td>5</td></tr>
+<tr><th scope="row">Bright</th><td>Off, On</td><td>Off</td></tr>
+<tr><th scope="row">Tremolo depth</th><td>0 to 10</td><td>0</td></tr>
+<tr><th scope="row">Tremolo rate</th><td>0 to 10</td><td>5</td></tr>
+<tr><th scope="row">Cabinet</th><td>Off, On</td><td>On</td></tr>
+<tr><th scope="row">Cabinet type</th><td>1 x 12, 2 x 12 open, 4 x 12 closed, 4 x 12 bright, 4 x 10 bass</td><td>2 x 12 open</td></tr>
+<tr><th scope="row">Speaker breakup</th><td>0 to 10</td><td>0</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-warmth"><a href="#bro-warmth">Bro Warmth</a></h3>
+<p>A little color with two knobs. <strong>Drive</strong> above zero adds even harmonics, below zero odd ones, and at zero it changes nothing. <strong>Tone</strong> above zero colors the highs more, below zero the lows.</p>
+<p><strong>Try it:</strong> On a vocal that sounds too clean, set <strong>Drive</strong> to 2. Turn it to −2 to compare the other kind.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Drive</th><td>−6 to 6</td><td>0</td></tr>
+<tr><th scope="row">Tone</th><td>−6 to 6</td><td>0</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-rectifier"><a href="#bro-rectifier">Bro Rectifier</a></h3>
+<p>Flips parts of the wave over, which makes new tones. <strong>Positive</strong> and <strong>Negative</strong> add an octave above, <strong>Alternating</strong> an octave below. It works best on single notes. The filters before and after it tame the result. They are off at 22 kHz.</p>
+<p><strong>Try it:</strong> To put an octave below a bass line, choose <strong>Alternating</strong>, <strong>Pre filter</strong> 300 Hz, <strong>Post filter</strong> 120 Hz and 30% mix.</p>
+<p>In a Pro Tools session that you open, it does the job of Recti-Fi.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Pre filter</th><td>43 Hz to 22 kHz</td><td>22 kHz</td></tr>
+<tr><th scope="row">Rectify</th><td>Positive, Negative, Alternating, Alternating peak</td><td>Positive</td></tr>
+<tr><th scope="row">Gain</th><td>−18 to 18 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Post filter</th><td>43 Hz to 22 kHz</td><td>22 kHz</td></tr>
+<tr><th scope="row">Mix</th><td>0 to 100%</td><td>100%</td></tr>
+</tbody></table>
+</section>
+<h2 id="utility">Utility</h2>
+<section class="plug">
+<h3 id="bro-trim"><a href="#bro-trim">Bro Trim</a></h3>
+<p>Clean gain, polarity and mute. <strong>Range</strong> sets how far up the gain goes: with +6 dB, anything above that has no effect. At −96 dB it is silent.</p>
+<p><strong>Try it:</strong> If a snare gets thin when you add the bottom microphone, put Bro Trim on that track and turn on <strong>Invert polarity</strong>.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Gain</th><td>−96 to 12 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Range</th><td>+6 dB, +12 dB</td><td>+6 dB</td></tr>
+<tr><th scope="row">Invert polarity</th><td>Off, On</td><td>Off</td></tr>
+<tr><th scope="row">Mute</th><td>Off, On</td><td>Off</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-signal"><a href="#bro-signal">Bro Signal</a></h3>
+<p>Plays test tones and noise in place of the input. It sounds as soon as you play, at −20 dB, so turn your speakers down first. At −95 dB it is off.</p>
+<p><strong>Try it:</strong> To compare speakers, choose <strong>Pink noise</strong> at −20 dB with the <strong>RMS</strong> reference and listen to the left and right side in turn.</p>
+<p>In a Pro Tools session that you open, it does the job of Signal Generator.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Frequency</th><td>20 Hz to 20 kHz</td><td>1 kHz</td></tr>
+<tr><th scope="row">Level (-95 is off)</th><td>−95 to 0 dB</td><td>−20 dB</td></tr>
+<tr><th scope="row">Signal</th><td>Sine, Square, Sawtooth, Triangle, White noise, Pink noise</td><td>Sine</td></tr>
+<tr><th scope="row">Reference</th><td>Peak, RMS</td><td>Peak</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-dither"><a href="#bro-dither">Bro Dither</a></h3>
+<p>Rounds the sound to the number of bits of your file and adds a trace of noise, so that quiet endings fade out smoothly. <strong>Noise shaping</strong> moves that noise up in frequency, where it is harder to hear. A bounce adds no dither by itself.</p>
+<p><strong>Try it:</strong> Before you bounce to 16 bits, put it last on the track that everything plays into, behind the limiter, with 16 bits and <strong>Gentle</strong>. Nothing should change the level after it.</p>
+<p>In a Pro Tools session that you open, it does the job of Dither and POW-r Dither.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Word length</th><td>16 bits, 18 bits, 20 bits, 24 bits</td><td>16 bits</td></tr>
+<tr><th scope="row">Noise shaping</th><td>None, Gentle, Steep, Curved</td><td>None</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-note-stack"><a href="#bro-note-stack">Bro Note Stack</a></h3>
+<p>Adds up to eight more notes to each note you play. Each has an offset in semitones, a loudness and a probability. It goes ahead of the instrument on the track.</p>
+<p><strong>Try it:</strong> To play fifths with one finger, turn on <strong>Note 2</strong> with an offset of 7 and a velocity of 80%.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Note 1 to 9</th><td>Off, On</td><td>On, Off, Off, Off, Off, Off, Off, Off, Off</td></tr>
+<tr><th scope="row">Offset 1 to 9</th><td>−24 to 24 semitones</td><td>0 semitones</td></tr>
+<tr><th scope="row">Velocity 1 to 9</th><td>1 to 200%</td><td>100%</td></tr>
+<tr><th scope="row">Probability 1 to 9</th><td>0 to 100%</td><td>100%</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-pitch-control"><a href="#bro-pitch-control">Bro Pitch Control</a></h3>
+<p>Transposes notes on their way to the instrument: by an interval, from one key to another, all to one key, or by steps of the scale. The last needs a key signature in the session. It can act on a range of keys or velocities only. Keys are numbers, and 60 is C3. It goes ahead of the instrument on the track.</p>
+<p><strong>Try it:</strong> To move your left hand down an octave, turn on <strong>Choose by key</strong> with 59 as the highest key and set <strong>Octaves</strong> to −1.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Choose by key</th><td>Off, On</td><td>Off</td></tr>
+<tr><th scope="row">Apply by key</th><td>Inside, Outside</td><td>Inside</td></tr>
+<tr><th scope="row">Lowest key</th><td>0 to 127</td><td>0</td></tr>
+<tr><th scope="row">Highest key</th><td>0 to 127</td><td>127</td></tr>
+<tr><th scope="row">Choose by velocity</th><td>Off, On</td><td>Off</td></tr>
+<tr><th scope="row">Apply by velocity</th><td>Inside, Outside</td><td>Inside</td></tr>
+<tr><th scope="row">Lowest velocity</th><td>1 to 127</td><td>1</td></tr>
+<tr><th scope="row">Highest velocity</th><td>1 to 127</td><td>127</td></tr>
+<tr><th scope="row">Transpose</th><td>By interval, From key to key, All to one key, In the scale</td><td>By interval</td></tr>
+<tr><th scope="row">Octaves</th><td>−10 to 10</td><td>0</td></tr>
+<tr><th scope="row">Semitones</th><td>−12 to 12</td><td>0</td></tr>
+<tr><th scope="row">From key</th><td>0 to 127</td><td>60</td></tr>
+<tr><th scope="row">To key</th><td>0 to 127</td><td>60</td></tr>
+<tr><th scope="row">All to key</th><td>0 to 127</td><td>60</td></tr>
+<tr><th scope="row">Scale steps</th><td>−14 to 14</td><td>0</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-velocity-control"><a href="#bro-velocity-control">Bro Velocity Control</a></h3>
+<p>Changes how hard notes are played on their way to the instrument. It can set, add, subtract or scale, then vary the result at random and keep it within limits. While <strong>Change</strong> is None, nothing happens, whatever the other controls say. It goes ahead of the instrument on the track.</p>
+<p><strong>Try it:</strong> To loosen programmed drums, choose <strong>Scale by</strong> with 100%, turn on <strong>Randomize</strong> with 15% and <strong>Limit</strong> from 40 to 120.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Choose by key</th><td>Off, On</td><td>Off</td></tr>
+<tr><th scope="row">Apply by key</th><td>Inside, Outside</td><td>Inside</td></tr>
+<tr><th scope="row">Lowest key</th><td>0 to 127</td><td>0</td></tr>
+<tr><th scope="row">Highest key</th><td>0 to 127</td><td>127</td></tr>
+<tr><th scope="row">Choose by velocity</th><td>Off, On</td><td>Off</td></tr>
+<tr><th scope="row">Apply by velocity</th><td>Inside, Outside</td><td>Inside</td></tr>
+<tr><th scope="row">Lowest velocity</th><td>1 to 127</td><td>1</td></tr>
+<tr><th scope="row">Highest velocity</th><td>1 to 127</td><td>127</td></tr>
+<tr><th scope="row">Change</th><td>None, Set all to, Add, Subtract, Scale by</td><td>None</td></tr>
+<tr><th scope="row">Set to</th><td>1 to 127</td><td>80</td></tr>
+<tr><th scope="row">Add</th><td>1 to 127</td><td>1</td></tr>
+<tr><th scope="row">Subtract</th><td>1 to 127</td><td>1</td></tr>
+<tr><th scope="row">Scale</th><td>1 to 400%</td><td>100%</td></tr>
+<tr><th scope="row">Limit</th><td>Off, On</td><td>Off</td></tr>
+<tr><th scope="row">Lowest</th><td>1 to 127</td><td>1</td></tr>
+<tr><th scope="row">Highest</th><td>1 to 127</td><td>127</td></tr>
+<tr><th scope="row">Randomize</th><td>Off, On</td><td>Off</td></tr>
+<tr><th scope="row">Random amount</th><td>0 to 100%</td><td>10%</td></tr>
+</tbody></table>
+</section>
+<h2 id="pitch">Pitch</h2>
+<section class="plug">
+<h3 id="bro-shifter"><a href="#bro-shifter">Bro Shifter</a></h3>
+<p>Moves all frequencies by the same number of hertz. That is not a transposition: chords go out of tune, which is the point. <strong>Stereo</strong> shifts the left side up and the right side down.</p>
+<p><strong>Try it:</strong> For a slow sweep that never turns back, choose <strong>Up</strong> with 0.3 Hz and 50% mix.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Mode</th><td>Up, Down, Up and down, Stereo</td><td>Up</td></tr>
+<tr><th scope="row">Frequency</th><td>0.01 Hz to 10 kHz</td><td>0.316 Hz</td></tr>
+<tr><th scope="row">Feedback</th><td>0 to 100%</td><td>0%</td></tr>
+<tr><th scope="row">Mix</th><td>0 to 100%</td><td>100%</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-pitch"><a href="#bro-pitch">Bro Pitch</a></h3>
+<p>Shifts the pitch by up to two octaves either way, with fine tuning, delay and feedback. A longer <strong>Grain</strong> suits low notes, a shorter one fast parts. With feedback, every repeat is shifted once more.</p>
+<p><strong>Latency:</strong> half of the grain. That is 15 ms at first and 21 ms at most.</p>
+<p><strong>Try it:</strong> To double a vocal, set <strong>Fine</strong> to 8 cents, <strong>Delay</strong> to 20 ms and <strong>Mix</strong> to 50%.</p>
+<p>In a Pro Tools session that you open, it does the job of Pitch II.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Input</th><td>−6 to 0 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Semitones</th><td>−24 to 24</td><td>0</td></tr>
+<tr><th scope="row">Fine</th><td>−50 to 50 cents</td><td>0 cents</td></tr>
+<tr><th scope="row">Grain</th><td>6 to 42 ms</td><td>30 ms</td></tr>
+<tr><th scope="row">Delay</th><td>0 ms to 1 s</td><td>0 ms</td></tr>
+<tr><th scope="row">Feedback</th><td>−95 to 95%</td><td>0%</td></tr>
+<tr><th scope="row">Low pass</th><td>10 Hz to 20 kHz</td><td>20 kHz</td></tr>
+<tr><th scope="row">Mix</th><td>0 to 100%</td><td>100%</td></tr>
+</tbody></table>
+</section>
+<h2 id="spatial">Spatial</h2>
+<section class="plug">
+<h3 id="bro-width"><a href="#bro-width">Bro Width</a></h3>
+<p>Makes a stereo track wider or narrower, with separate amounts below 300 Hz, in the middle and above 3 kHz. <strong>Comb</strong> and <strong>Phase</strong> also spread a mono sound. What you hear in mono stays the same.</p>
+<p><strong>Try it:</strong> On a wide synth, set <strong>Low</strong> to 0% and <strong>High</strong> to 140%. The bass then sits in the middle.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Mode</th><td>Widen, Comb, Phase</td><td>Widen</td></tr>
+<tr><th scope="row">Width</th><td>0 to 200%</td><td>100%</td></tr>
+<tr><th scope="row">Low</th><td>0 to 200%</td><td>100%</td></tr>
+<tr><th scope="row">Mid</th><td>0 to 200%</td><td>100%</td></tr>
+<tr><th scope="row">High</th><td>0 to 200%</td><td>100%</td></tr>
+<tr><th scope="row">Side delay</th><td>0 to 8 ms</td><td>0 ms</td></tr>
+<tr><th scope="row">Level</th><td>−60 to 12 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Pan</th><td>−100 to 100</td><td>0</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-auto-pan"><a href="#bro-auto-pan">Bro Auto Pan</a></h3>
+<p>Moves a sound between left and right, in time with a tempo or with the loudness of the sound. <strong>Width</strong> is how far it goes, around the place set by <strong>Manual</strong>. The tempo is a knob of its own and does not follow the session, and a bar is always four beats. The input is summed to mono.</p>
+<p><strong>Key input:</strong> another track can move it, with <strong>Envelope</strong> as the source or with <strong>Envelope trigger</strong>, which starts the movement again.</p>
+<p><strong>Try it:</strong> On a shaker, set <strong>Width</strong> to 50%, <strong>Duration</strong> to 1 bar and <strong>Tempo</strong> to that of your song.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Output</th><td>−24 to 12 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Width</th><td>0 to 100%</td><td>100%</td></tr>
+<tr><th scope="row">Manual</th><td>0 to 100%</td><td>50%</td></tr>
+<tr><th scope="row">Source</th><td>Oscillator, Envelope</td><td>Oscillator</td></tr>
+<tr><th scope="row">Path</th><td>Left to right, Right to left</td><td>Left to right</td></tr>
+<tr><th scope="row">Tempo</th><td>20 to 300 BPM</td><td>120 BPM</td></tr>
+<tr><th scope="row">Duration</th><td>1/16, 1/8, 1 beat, 2 beats, 1 bar, 2 bars, 4 bars</td><td>1 bar</td></tr>
+<tr><th scope="row">Wave</th><td>Sine, Triangle, Ramp up, Ramp down, Square, Random</td><td>Sine</td></tr>
+<tr><th scope="row">Single sweep</th><td>Off, On</td><td>Off</td></tr>
+<tr><th scope="row">Envelope trigger</th><td>Off, On</td><td>Off</td></tr>
+<tr><th scope="row">Threshold</th><td>−60 to 0 dB</td><td>−20 dB</td></tr>
+<tr><th scope="row">Attack</th><td>0.1 ms to 1 s</td><td>10 ms</td></tr>
+<tr><th scope="row">Release</th><td>1 ms to 5 s</td><td>20 ms</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-down-mixer"><a href="#bro-down-mixer">Bro Down Mixer</a></h3>
+<p>Adds both sides together, so that left and right play the same. Each side has a level, a mute and a polarity switch.</p>
+<p><strong>Try it:</strong> To hear a mix in mono, put it last on the track that everything plays into. Bypass it before you bounce.</p>
+<p>In a Pro Tools session that you open, it does the job of Down Mixer.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Level, left and right</th><td>−45 to 12 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Mute, left and right</th><td>Off, On</td><td>Off</td></tr>
+<tr><th scope="row">Invert, left and right</th><td>Off, On</td><td>Off</td></tr>
+<tr><th scope="row">Output</th><td>−45 to 12 dB</td><td>−6 dB</td></tr>
+</tbody></table>
+</section>
+<h2 id="instruments">Instruments</h2>
+<p>They play the notes of an instrument track. How to write notes is under <a href="midi.html">MIDI</a>.</p>
+<section class="plug">
+<h3 id="bro-click"><a href="#bro-click">Bro Click</a></h3>
+<p>Plays the beats of the session, with a sound for the first beat of each bar and one for the others. <strong>Track → Create Click Track</strong> sets it up for you. A level of −60 dB is off.</p>
+<p><strong>Try it:</strong> If the click gets lost behind loud drums, choose <strong>Stick</strong> for both sounds. More about it under <a href="recording.html#click">Click</a>.</p>
+<p>In a Pro Tools session that you open, it does the job of Click II and TL Metro.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Accent level (-60 is off)</th><td>−60 to 0 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Beat level (-60 is off)</th><td>−60 to 0 dB</td><td>−6 dB</td></tr>
+<tr><th scope="row">Accent sound</th><td>Beep, Block, Stick, Click, Bell</td><td>Beep</td></tr>
+<tr><th scope="row">Beat sound</th><td>Beep, Block, Stick, Click, Bell</td><td>Beep</td></tr>
+<tr><th scope="row">Accent pitch</th><td>−12 to 12 semitones</td><td>5 semitones</td></tr>
+<tr><th scope="row">Output</th><td>−48 to 12 dB</td><td>0 dB</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-grand"><a href="#bro-grand">Bro Grand</a></h3>
+<figure class="shot small"><img src="img/plugin-bro-grand-906.webp" srcset="img/plugin-bro-grand-906.webp 906w" sizes="(max-width: 640px) 92vw, 300px" width="906" height="728" alt="Bro Grand with a large room." loading="lazy"></figure>
+<p>A piano that is calculated and not recorded. <strong>Dynamics</strong> is how much your touch counts: at 0% every key sounds as if struck firmly. <strong>Length</strong> is how long strings ring, and <strong>Release</strong> how quickly they stop when you let go. The top keys ring on, as on a real piano.</p>
+<p><strong>Try it:</strong> For a ballad, set <strong>Brightness</strong> to −20, <strong>Release</strong> to 300 ms, and <strong>Room</strong> to 30% with the large size.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Level</th><td>−48 to 12 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Brightness</th><td>−100 to 100</td><td>0</td></tr>
+<tr><th scope="row">Dynamics</th><td>0 to 100%</td><td>70%</td></tr>
+<tr><th scope="row">Length</th><td>10 to 200%</td><td>100%</td></tr>
+<tr><th scope="row">Release</th><td>20 ms to 3 s</td><td>200 ms</td></tr>
+<tr><th scope="row">Room</th><td>0 to 100%</td><td>20%</td></tr>
+<tr><th scope="row">Room size</th><td>Small, Medium, Large</td><td>Medium</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-layers"><a href="#bro-layers">Bro Layers</a></h3>
+<p>A synthesizer with four parts that play together or on different parts of the keyboard. Each has one of nine sounds, a level, a pan and a transposition. The knobs above them bend all four sounds at once: 25 steps double or halve the attack, decay and release, or move the filter by one octave. Keys are numbers, and 60 is C3.</p>
+<p><strong>Try it:</strong> To split the keyboard, set <strong>Sound A</strong> to Bass with 47 as its highest key. Turn on <strong>Part B</strong> as Pad with 48 as its lowest key.</p>
+<p>In a Pro Tools session that you open, it does the job of SynthCell.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Attack</th><td>−100 to 100</td><td>0</td></tr>
+<tr><th scope="row">Decay</th><td>−100 to 100</td><td>0</td></tr>
+<tr><th scope="row">Release</th><td>−100 to 100</td><td>0</td></tr>
+<tr><th scope="row">Cutoff</th><td>−100 to 100</td><td>0</td></tr>
+<tr><th scope="row">Envelope to cutoff</th><td>−100 to 100</td><td>0</td></tr>
+<tr><th scope="row">Level</th><td>−48 to 12 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Bend range</th><td>0 to 24 semitones</td><td>2 semitones</td></tr>
+<tr><th scope="row">Part A to D</th><td>Off, On</td><td>On, Off, Off, Off</td></tr>
+<tr><th scope="row">Sound A to D</th><td>Pad, Strings, Brass, Lead, Bass, Pluck, Keys, Bell, Organ</td><td>Pad</td></tr>
+<tr><th scope="row">Level A to D</th><td>−48 to 12 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Pan A to D</th><td>−100 to 100</td><td>0</td></tr>
+<tr><th scope="row">Transpose A to D</th><td>−36 to 36 semitones</td><td>0 semitones</td></tr>
+<tr><th scope="row">Lowest key A to D</th><td>0 to 127</td><td>0</td></tr>
+<tr><th scope="row">Highest key A to D</th><td>0 to 127</td><td>127</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-solo"><a href="#bro-solo">Bro Solo</a></h3>
+<figure class="shot small"><img src="img/plugin-bro-solo-906.webp" srcset="img/plugin-bro-solo-906.webp 906w" sizes="(max-width: 640px) 92vw, 300px" width="906" height="820" alt="Bro Solo on the synth track of the song." loading="lazy"></figure>
+<p>A synthesizer that plays one note at a time, for basses and lead lines. Mix saw, pulse and sine, and shape them with a filter and an envelope. The cutoff counts in octaves above the key you play, so all notes sound alike. <strong>Glide</strong> slides from a note that still sounds to the next.</p>
+<p><strong>Try it:</strong> For a round bass, set <strong>Saw</strong> to 60%, <strong>Pulse</strong> to 0%, <strong>Sine</strong> to 40%, the cutoff to 1.5 octaves and <strong>Glide</strong> to 60 ms.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Saw</th><td>0 to 100%</td><td>70%</td></tr>
+<tr><th scope="row">Pulse</th><td>0 to 100%</td><td>30%</td></tr>
+<tr><th scope="row">Sine</th><td>0 to 100%</td><td>0%</td></tr>
+<tr><th scope="row">Detune</th><td>0 to 100 cents</td><td>6 cents</td></tr>
+<tr><th scope="row">Cutoff above the key</th><td>−2 to 8 octaves</td><td>2 octaves</td></tr>
+<tr><th scope="row">Resonance</th><td>0 to 100%</td><td>20%</td></tr>
+<tr><th scope="row">Envelope to cutoff</th><td>−4 to 8 octaves</td><td>2 octaves</td></tr>
+<tr><th scope="row">Attack</th><td>1 ms to 10 s</td><td>3 ms</td></tr>
+<tr><th scope="row">Decay</th><td>5 ms to 10 s</td><td>400 ms</td></tr>
+<tr><th scope="row">Sustain</th><td>0 to 100%</td><td>70%</td></tr>
+<tr><th scope="row">Release</th><td>5 ms to 10 s</td><td>120 ms</td></tr>
+<tr><th scope="row">Glide</th><td>0 ms to 2 s</td><td>0 ms</td></tr>
+<tr><th scope="row">Level</th><td>−48 to 12 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Bend range</th><td>0 to 24 semitones</td><td>2 semitones</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-drums"><a href="#bro-drums">Bro Drums</a></h3>
+<figure class="shot"><img src="img/plugin-bro-drums-1700.webp" srcset="img/plugin-bro-drums-1000.webp 1000w, img/plugin-bro-drums-1700.webp 1700w" sizes="(max-width: 860px) 92vw, 720px" width="1700" height="1007" alt="Bro Drums with its sixteen pads, each with a sound, level, tuning, length and pan." loading="lazy"></figure>
+<p>A drum machine with sixteen pads, on the keys from C1 to D#2, that are 36 to 51. All sounds are calculated and not recorded. Each pad takes one of fourteen drums and has a level, a tuning, a length and a pan. A closed hat stops an open one. <strong>Steps</strong> opens its sequencer, explained under <a href="mixing.html#drum-steps">Program drums in steps</a>.</p>
+<p><strong>Try it:</strong> For a deeper kick, set <strong>Tuning 1</strong> to −2 semitones and <strong>Length 1</strong> to 150%.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Level</th><td>−48 to 12 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Pad 1 to 16</th><td>Empty, Kick, Snare, Clap, Rim, Closed hat, Open hat, Low tom, Middle tom, High tom, Crash, Ride, Cowbell, Shaker, Conga</td><td>Kick, Rim, Snare, Clap, Kick, Closed hat, Low tom, Closed hat, Middle tom, Open hat, High tom, Crash, Ride, Cowbell, Shaker, Conga</td></tr>
+<tr><th scope="row">Level 1 to 16</th><td>−48 to 12 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Tuning 1 to 16</th><td>−24 to 24 semitones</td><td>0 semitones</td></tr>
+<tr><th scope="row">Length 1 to 16</th><td>10 to 400%</td><td>100%</td></tr>
+<tr><th scope="row">Pan 1 to 16</th><td>−100 to 100</td><td>0</td></tr>
+</tbody></table>
+</section>
+<section class="plug">
+<h3 id="bro-organ"><a href="#bro-organ">Bro Organ</a></h3>
+<p>An organ with nine drawbars, percussion, key click and a turning speaker. The drawbars add tones from an octave below to three octaves above the key. Percussion only sounds on the first key after a pause. How hard you play makes no difference.</p>
+<p><strong>Try it:</strong> For a solo, leave the first three drawbars at 8 and turn on <strong>Percussion</strong>. Automate <strong>Speed</strong> from Slow to Fast for long notes.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Drawbar 16</th><td>0 to 8</td><td>8</td></tr>
+<tr><th scope="row">Drawbar 5 1/3</th><td>0 to 8</td><td>8</td></tr>
+<tr><th scope="row">Drawbar 8</th><td>0 to 8</td><td>8</td></tr>
+<tr><th scope="row">Drawbar 4</th><td>0 to 8</td><td>0</td></tr>
+<tr><th scope="row">Drawbar 2 2/3</th><td>0 to 8</td><td>0</td></tr>
+<tr><th scope="row">Drawbar 2</th><td>0 to 8</td><td>0</td></tr>
+<tr><th scope="row">Drawbar 1 3/5</th><td>0 to 8</td><td>0</td></tr>
+<tr><th scope="row">Drawbar 1 1/3</th><td>0 to 8</td><td>0</td></tr>
+<tr><th scope="row">Drawbar 1</th><td>0 to 8</td><td>0</td></tr>
+<tr><th scope="row">Percussion</th><td>Off, On</td><td>Off</td></tr>
+<tr><th scope="row">Percussion level</th><td>0 to 100%</td><td>60%</td></tr>
+<tr><th scope="row">Percussion decay</th><td>Slow, Fast</td><td>Fast</td></tr>
+<tr><th scope="row">Percussion harmonic</th><td>Second, Third</td><td>Third</td></tr>
+<tr><th scope="row">Key click</th><td>0 to 100%</td><td>40%</td></tr>
+<tr><th scope="row">Turning speaker</th><td>Off, On</td><td>On</td></tr>
+<tr><th scope="row">Speed</th><td>Stop, Slow, Fast</td><td>Slow</td></tr>
+<tr><th scope="row">Drive</th><td>0 to 36 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Drum to horn</th><td>−100 to 100</td><td>0</td></tr>
+<tr><th scope="row">Microphone spread</th><td>0 to 100%</td><td>60%</td></tr>
+<tr><th scope="row">Level</th><td>−48 to 12 dB</td><td>0 dB</td></tr>
+</tbody></table>
+</section>
+<nav class="next" aria-label="More documentation"><a rel="prev" href="mixing.html"><span>Previous</span>Mixing</a><a rel="next" href="midi.html"><span>Next</span>MIDI</a></nav>
+    </main>
+    <nav class="toc" aria-label="On this page">
+      <p>On this page</p>
+      <a href="#use-a-plug-in">Use a plug-in</a>
+      <a href="#all-plug-ins">All plug-ins</a>
+      <a href="#dynamics">Dynamics</a>
+      <a href="#eq">EQ</a>
+      <a href="#reverb">Reverb</a>
+      <a href="#delay">Delay</a>
+      <a href="#modulation">Modulation</a>
+      <a href="#harmonic">Harmonic</a>
+      <a href="#utility">Utility</a>
+      <a href="#pitch">Pitch</a>
+      <a href="#spatial">Spatial</a>
+      <a href="#instruments">Instruments</a>
+    </nav>
+  </div>
+  <footer class="foot">
+    <div class="wrap">
+      <p>Bro Tools is free, open-source software under the MIT license. Pro Tools is a trademark of Avid Technology, Inc. Bro Tools is an independent project.</p>
+      <nav aria-label="Footer"><a href="getting-started.html">Documentation</a><a href="https://github.com/greghavens/brotools">GitHub</a><a href="https://github.com/greghavens/brotools/blob/main/LICENSE">License</a></nav>
+    </div>
+  </footer>
+</body>
+</html>
