@@ -519,3 +519,152 @@ fn edits_of_a_range_take_the_moves_along() -> Result<()> {
     near(at(&next, 0, 25_000), -12., 0.01);
     Ok(())
 }
+/// A short click as the last sound, and these behind it.
+fn click(dir: &Path, inserts: Vec<Insert>) -> Result<(PathBuf, Session)> {
+    let (path, mut doc) = steady(dir, inserts)?;
+    let file = dir.join("click.wav");
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: RATE,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut w = hound::WavWriter::create(&file, spec)?;
+    for n in 0..LONG {
+        w.write_sample(if n > LONG - 200 { 0.5f32 } else { 0. })?;
+    }
+    w.finalize()?;
+    let made = Session::stems(&path, &[file])?;
+    let old = std::mem::replace(&mut doc.tracks[0], made.tracks[0].clone());
+    doc.tracks[0].inserts = old.inserts;
+    Ok((path, doc))
+}
+/// Neither of them alone would have it ring.
+#[test]
+fn an_echo_that_two_controls_make_together_is_not_cut_off() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let end = LONG as u64;
+    for turn in [end - 9_600, end + 4_800] {
+        let mut echo = moved("moddelay", "l_delay", &[(0, 0.), (turn, 500.)], true);
+        let mix = moved("moddelay", "l_mix", &[(0, 0.), (turn, 100.)], true);
+        echo.moves.extend(mix.moves);
+        for (id, value) in [("r_mix", 0.), ("r_delay", 0.)] {
+            let all = spec("moddelay").unwrap().params.iter();
+            echo.set(all.clone().find(|p| p.id == id).unwrap(), value);
+        }
+        let (path, doc) = click(dir.path(), vec![echo])?;
+        let long = ends_as_it_plays(&doc, &path)?;
+        let heard = play(&doc, &path, 0, LONG + 30_000, 512)?;
+        let echo = &heard[LONG + 23_800..LONG + 24_000];
+        assert!(echo.iter().any(|x| x[0].abs() > 0.1), "{turn}");
+        assert!(long >= LONG + 24_000, "{long}");
+        // Nor is it silent for much longer.
+        assert!(long < LONG + 72_000, "{long}");
+    }
+    Ok(())
+}
+#[test]
+fn a_bypass_that_opens_again_lets_out_what_still_rings() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let end = LONG as u64;
+    let shut = [(0, 0.), (end + 2_400, 1.), (end + 48_000, 0.)];
+    for (first, opens) in [(0., true), (1., true), (1., false)] {
+        let mut hall = moved("verb", "decay", &[(0, 8.)], false);
+        let mut shut = shut.to_vec();
+        shut[0].1 = first;
+        if !opens {
+            shut.pop();
+        }
+        hall.moves.insert(BYPASS.into(), line(&shut, true));
+        let (path, doc) = steady(dir.path(), vec![hall])?;
+        let long = ends_as_it_plays(&doc, &path)?;
+        assert_eq!(long > LONG + 96_000, opens, "{long}");
+    }
+    Ok(())
+}
+#[test]
+fn a_pre_roll_begins_with_the_settings_of_its_first_frame() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let louder = || moved("trim", "gain", &[(0, -24.), (20_000, 0.)], true);
+    let mut late = Insert::new("pitch");
+    let grain = spec("pitch").unwrap().params.iter();
+    late.set(grain.clone().find(|p| p.structural).unwrap(), 40.);
+    let faster = moved("rotor", "speed", &[(0, 1.), (20_000, 2.)], true);
+    for chain in [vec![louder()], vec![late, louder()], vec![faster]] {
+        let (path, doc) = steady(dir.path(), chain)?;
+        let from = |ahead: bool| -> Result<Vec<Frame>> {
+            let mut p = doc.prepare(&path)?;
+            match ahead {
+                true => {
+                    p.set_loop(Some(20_000..40_000))?;
+                    p.approach(12_000);
+                }
+                false => p.seek(12_000),
+            }
+            p.play();
+            let mut out = vec![[0.; 2]; 7_000];
+            out.chunks_mut(256).for_each(|part| p.render(part));
+            Ok(out)
+        };
+        assert!(from(true)? == from(false)?);
+    }
+    Ok(())
+}
+/// Halfway is on, as playback reads it.
+#[test]
+fn an_echo_through_a_key_that_is_listened_to_is_whole() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let echo = || {
+        let mut echo = Insert::new("moddelay");
+        for (id, value) in [
+            ("l_delay", 500.),
+            ("l_mix", 100.),
+            ("r_delay", 500.),
+            ("r_mix", 100.),
+        ] {
+            let all = spec("moddelay").unwrap().params.iter();
+            echo.set(all.clone().find(|p| p.id == id).unwrap(), value);
+        }
+        echo
+    };
+    let (path, mut doc) = click(dir.path(), vec![echo()])?;
+    let mut other = doc.tracks[0].clone();
+    other.name = "Listens".into();
+    let mut comp = Insert::new("comp");
+    comp.key = Some(doc.tracks[0].name.clone());
+    let half = GainPoint {
+        frame: 0,
+        gain: 0.5,
+        step: true,
+    };
+    comp.moves.insert("key_listen".into(), [half].into());
+    other.inserts = vec![comp, echo()];
+    doc.tracks[0].gain = 0.;
+    doc.tracks.push(other);
+    let long = ends_as_it_plays(&doc, &path)?;
+    assert!(long >= LONG + 48_000, "{long}");
+    let heard = play(&doc, &path, 0, LONG + 50_000, 512)?;
+    let echo = &heard[LONG + 47_800..LONG + 48_000];
+    assert!(echo.iter().any(|x| x[0].abs() > 0.05));
+    Ok(())
+}
+/// It goes round inside unheard, and is let out as it stops doing so.
+#[test]
+fn what_goes_round_inside_is_heard_once_it_is_let_out() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let late = LONG as u64 + 24_000;
+    let mut echo = moved("moddelay", "l_feedback", &[(0, 90.), (late, 0.)], true);
+    let mix = moved("moddelay", "l_mix", &[(0, 0.), (late, 100.)], true);
+    echo.moves.extend(mix.moves);
+    for (id, value) in [("l_delay", 100.), ("r_mix", 0.), ("r_delay", 0.)] {
+        let all = spec("moddelay").unwrap().params.iter();
+        echo.set(all.clone().find(|p| p.id == id).unwrap(), value);
+    }
+    let (path, doc) = click(dir.path(), vec![echo])?;
+    let long = ends_as_it_plays(&doc, &path)?;
+    let heard = play(&doc, &path, 0, LONG + 40_000, 512)?;
+    let out = &heard[late as usize + 1_000..];
+    assert!(out.iter().any(|x| x[0].abs() > 0.05));
+    assert!(long > late as usize + 4_000, "{long}");
+    Ok(())
+}
