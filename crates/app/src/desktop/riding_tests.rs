@@ -2698,9 +2698,9 @@ fn what_the_last_stream_played_is_written_too() -> Result<()> {
         studio.riding.follow(&places.map(Some));
         let mut old = studio.playback.take().unwrap();
         studio.cursor = old.ctrl.reached();
-        let player = studio.successor(&next)?;
+        let (player, looped) = studio.successor(&next)?;
         studio.doc = Some(next);
-        studio.roll(player, Some(&mut old), Default::default())?;
+        studio.roll(player, Some(&mut old), Default::default(), looped)?;
         studio.retiring = Some((old, Instant::now()));
         room.stall(blocks);
         room.studio.follow_ride();

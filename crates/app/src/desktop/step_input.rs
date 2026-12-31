@@ -570,7 +570,7 @@ impl Studio {
             self.lend_output();
             // Redo comes back here too.
             self.cursor = frame.min(self.end);
-            self.action(Action::Seek(frame));
+            self.action(Action::Place(frame));
             if let Some(walk) = &mut self.editing.steps.walk {
                 walk.cursor = self.cursor;
             }

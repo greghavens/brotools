@@ -21,6 +21,7 @@ mod detective;
 mod devices;
 mod dialogs;
 mod drum_steps;
+mod dynamic;
 mod edit_dialogs;
 mod edit_menus;
 mod edits;
@@ -339,6 +340,7 @@ struct Studio {
     transport_status: String,
     playback_warning: String,
     cycle: cycle::Cycle,
+    dynamic: dynamic::Dynamic,
     cursor: u64,
     end: u64,
     selection: Option<(usize, usize)>,
@@ -589,6 +591,8 @@ enum Action {
     /// Hold playback where it is, or go on from there.
     Pause,
     Stop,
+    /// The insertion goes there, and the transport with it unless that is dynamic.
+    Place(u64),
     /// Stop, and go to the start of the session.
     Home,
     /// Record at once, or stop the running take.
@@ -1111,6 +1115,10 @@ impl Studio {
         self.ears.stale();
         self.recovery.changed();
         self.cursor = self.cursor.min(end);
+        self.dynamic.at = self.dynamic.at.min(end);
+        if replaces {
+            self.dynamic.reset(self.cursor);
+        }
         self.selection = None;
         self.board.drag = None;
         self.use_again(stays.unwrap_or_default());
@@ -1122,7 +1130,9 @@ impl Studio {
             && let Some(mut old) = self.playback.take()
         {
             // Bars that still pass are heard on.
-            match next.and_then(|p| self.roll(p, Some(&mut old), Default::default())) {
+            match next
+                .and_then(|(p, looped)| self.roll(p, Some(&mut old), Default::default(), looped))
+            {
                 // It fades as soon as the new one plays.
                 Ok(()) => {
                     self.retiring = Some((old, Instant::now()));
@@ -1150,30 +1160,35 @@ impl Studio {
         Ok(())
     }
     /// A player for the edited session that ends where the current one does.
-    fn successor(&mut self, doc: &Session) -> Result<Player> {
+    /// Comes with its loop.
+    fn successor(&mut self, doc: &Session) -> Result<(Player, Option<std::ops::Range<u64>>)> {
         let mut p = self.player(doc)?;
-        p.set_loop(self.cycle.active())?;
+        let looped = self.looped(self.cursor);
+        p.set_loop(looped.clone())?;
         if let Some(part) = &self.part {
             p.end_at(part.end);
         }
         p.go_on(self.cursor);
-        Ok(p)
+        Ok((p, looped))
     }
     /// Play this after a count-off, or have it go on from the last one. It
-    /// neither records nor punches.
+    /// neither records nor punches. `looped` is what the player was given.
     fn roll(
         &mut self,
         mut p: Player,
         last: Option<&mut Playback>,
         count: stage::Count,
+        looped: Option<std::ops::Range<u64>>,
     ) -> Result<()> {
         let goes_on = last.is_some();
+        let old = self.prepared.0.clone();
         let playback = self
             .arm_rides(&mut p, goes_on)
             .and_then(|()| self.start_after(p, last, count));
         let playback = playback.inspect_err(|_| self.disarm_rides())?;
         let counting = playback.ctrl.waits.load(Relaxed) > 0;
         self.riding.begin(&playback, goes_on);
+        let ctrl = playback.ctrl.clone();
         let stamp = playback.stamp;
         self.playback = Some(playback);
         self.paused = false;
@@ -1181,6 +1196,13 @@ impl Studio {
         self.prepared = self.setup();
         // Another plug-in can be open by now, which this one is without.
         self.prepared.4 = stamp;
+        if self.dynamic.on {
+            // Without the one that the marker is behind.
+            self.prepared.0 = looped;
+        }
+        if goes_on && old != self.prepared.0 {
+            self.riding.loops.push((ctrl, old));
+        }
         let told = if counting { count::TOLD } else { "Playing" };
         self.transport_status = told.into();
         self.playback_warning.clear();
@@ -1190,10 +1212,16 @@ impl Studio {
     fn turn_playback(&mut self) -> Result<()> {
         // As it is now, before anything of it is settled.
         let kept = self.standing();
+        let sought = std::mem::take(&mut self.dynamic.sought);
+        if self.dynamic.on && (kept.is_none() && self.playback.is_none() || sought) {
+            let done = self.play_marker(true);
+            self.dynamic.sought = sought && done.is_err();
+            return self.stand_again(kept, done);
+        }
         let moved = self.settle_pause();
         if moved {
             // A loop is played from its start then, without what led to it.
-            self.cursor = folded(&self.cycle.active(), self.cursor);
+            self.cursor = folded(&self.looped(self.cursor), self.cursor);
             (self.began, self.halt) = (Some(self.cursor), Some(self.cursor));
         }
         let done = self.play_or_stop(kept.is_some(), moved);
@@ -1267,14 +1295,16 @@ impl Studio {
         }
         self.click.records = false;
         let mut p = self.player(&doc)?;
-        let looped = self.cycle.active();
+        let looped = self.looped(self.cursor);
         p.set_loop(looped.clone())?;
         let [before, after] = self.rolls.active();
         // A selection plays alone, unless the cursor was moved away. A pause
         // that nothing has moved knows whether it was in one, and one at the
         // end of the session was moved away from any.
         let fresh = !halted || moved && !over;
-        let part = self.loopable().filter(|_| looped.is_none() && fresh);
+        let part = self
+            .loopable()
+            .filter(|_| looped.is_none() && fresh && !self.dynamic.on);
         let part = part.filter(|r| r.start == self.cursor);
         let part = part.map(|r| r.start..r.end.saturating_add(after));
         // What was paused goes on from there, only counted off again,
@@ -1295,7 +1325,7 @@ impl Studio {
             }
         }
         let before = if resumed { 0 } else { before };
-        match looped {
+        match looped.clone() {
             Some(range) if range.start < self.cursor && self.cursor < range.end => {
                 p.seek(self.cursor);
             }
@@ -1305,7 +1335,7 @@ impl Studio {
         }
         self.quiet_auditions();
         let count = self.count_in(&doc, p.position());
-        self.roll(p, None, count)?;
+        self.roll(p, None, count, looped)?;
         (self.part, self.began) = (part, Some(began));
         // It can be over before the next frame.
         self.scrolling.watch(true);
@@ -1355,6 +1385,15 @@ impl Studio {
                 _ => Err(live::BUSY.into()),
             };
         }
+        let a = match a {
+            Action::Place(at) if self.dynamic.on => {
+                self.place_insertion(at);
+                return Ok(());
+            }
+            Action::Place(at) => Action::Seek(at),
+            Action::Seek(at) if self.dynamic.on && self.move_marker(at) => return Ok(()),
+            a => a,
+        };
         if matches!(a, Action::Cancel) {
             // The take is over already.
             self.give_up_wait();
@@ -1518,6 +1557,7 @@ impl Studio {
                 }
                 self.history = History::default();
                 self.cursor = 0;
+                self.dynamic.reset(0);
                 self.zoom = 1.;
                 self.scroll = 0.;
                 self.forget_zoom();
@@ -1639,15 +1679,16 @@ impl Studio {
                 self.quiet_auditions();
                 self.stop_playback();
                 if matches!(a, Action::Home) {
-                    self.landing = None;
-                    self.cursor = 0;
-                    self.settle_point();
+                    self.go_to_zero();
                 }
                 self.transport_status = "Stopped".into();
             }
             Action::Seek(frame) => {
                 // Whoever knows the exact tick says so afterwards.
                 self.editors.mark = None;
+                if self.dynamic.on && self.relocate(frame)? {
+                    return Ok(());
+                }
                 self.cursor = frame.min(self.end);
                 let halted = self.paused || self.aside;
                 let part = self.part.take().is_some() && self.playback.is_some();
@@ -1669,7 +1710,9 @@ impl Studio {
                 } else if halted {
                     (self.aside, self.halt) = (true, None);
                 }
-                self.began = self.began.map(|_| self.cursor);
+                if !self.dynamic.on {
+                    self.began = self.began.map(|_| self.cursor);
+                }
                 if halted || self.playback.is_some() {
                     self.inputs.thru.hush();
                 }
@@ -2018,7 +2061,7 @@ impl Studio {
         self.riding.start_over();
         let mut player = self.player(&doc)?;
         player.seek(self.cursor);
-        self.roll(player, None, Default::default())?;
+        self.roll(player, None, Default::default(), None)?;
         self.began = Some(self.cursor);
         self.scrolling.watch(true);
         Ok(())
@@ -2031,10 +2074,16 @@ impl Studio {
         self.settle_pause();
         let held = self.finish_pass();
         self.part = None;
-        if let Some(began) = self.began.take().filter(|_| !self.preferences.follows) {
-            self.cursor = began.min(self.end);
-            self.settle_point();
+        match self.began.take() {
+            // The marker goes along with the insertion.
+            Some(_) if self.preferences.follows => self.dynamic.at = self.cursor,
+            Some(began) => {
+                self.cursor = began.min(self.end);
+                self.settle_point();
+            }
+            None => {}
         }
+        self.dynamic.sought = false;
         self.release(reason);
         if held {
             // Inputs go back to their own levels.
@@ -2095,12 +2144,21 @@ impl Studio {
             && self.cursor == was
         {
             self.cursor = at.min(self.end);
+            if self.dynamic.at == was {
+                self.dynamic.at = self.cursor;
+            }
             if self.halt == Some(was) {
                 // A pause that nothing has moved goes on from there.
                 self.halt = Some(self.cursor);
             }
             self.settle_point();
         }
+    }
+    /// The insertion and the marker.
+    fn go_to_zero(&mut self) {
+        self.landing = None;
+        (self.cursor, self.dynamic.at) = (0, 0);
+        self.settle_point();
     }
     /// End playback for a take, which begins where the cursor is now.
     fn make_way(&mut self) {
@@ -2183,6 +2241,7 @@ impl Studio {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
         self.follow_count();
+        self.poll_dynamic();
         self.poll_live(ctx);
         self.poll_ears(ctx);
         let fresh = self.ears.peak();
@@ -2237,7 +2296,8 @@ impl Studio {
             }
             // A 1 of the keypad is no 1 for what follows.
             keypad::claim(ctx);
-            if self.render_keys(ctx)
+            if self.dynamic_keys(ctx)
+                || self.render_keys(ctx)
                 || self.tab_keys(ctx)
                 || self.focus_keys(ctx)
                 || self.nudge_keys(ctx)
@@ -2670,8 +2730,9 @@ impl Studio {
         sight.scroll = self.scrolling.follow(&sight);
         self.scroll = sight.scroll;
         let start = hidden * self.scroll;
+        let strip = f32::from(u8::from(self.dynamic.on)) * tracks::RULER;
         let (r, response) = ui.allocate_exact_size(
-            vec2(width + head, self.show.rulers()),
+            vec2(width + head, self.show.rulers() + strip),
             egui::Sense::click_and_drag(),
         );
         let left = r.left() + head;
@@ -2741,6 +2802,17 @@ impl Studio {
             let top = r.top() + n as f32 * tracks::RULER;
             Rect::from_min_size(pos2(r.left(), top), vec2(r.width(), tracks::RULER))
         };
+        // The main ruler, or the first of those that show time.
+        let shows = [
+            (rulers::Units::Bars, self.show.bars),
+            (rulers::Units::Minutes, self.show.minutes),
+            (rulers::Units::Timecode, self.show.timecode),
+            (rulers::Units::Samples, self.show.samples),
+        ];
+        let main = shows.iter().find(|s| s.1 && s.0 == self.units);
+        let main = main.or_else(|| shows.iter().find(|s| s.1)).map(|s| s.0);
+        let dynamic = self.dynamic.on;
+        let mut strip = None;
         let mut n = 0;
         // Names, colours and marks of one ruler.
         let mut ruler = |name: &str, back: C, ink: C, marks: &[(u64, String)]| {
@@ -2787,14 +2859,23 @@ impl Studio {
                 .map(|(bar, at)| (*at, bars.number(*bar).to_string()))
                 .collect::<Vec<_>>();
             ruler("Bars|Beats", plain.0, plain.1, &marks);
+            if dynamic && main.is_none_or(|m| m == rulers::Units::Bars) {
+                strip = Some(ruler("", plain.0, plain.1, &[]));
+            }
         }
         if self.show.minutes {
             let marks = rulers::seconds(view.clone(), sample_rate, most);
             ruler("Min:Secs", plain.0, plain.1, &marks);
+            if dynamic && main == Some(rulers::Units::Minutes) {
+                strip = Some(ruler("", plain.0, plain.1, &[]));
+            }
         }
         if self.show.timecode {
             let marks = rulers::timecodes(view.clone(), &bars, most);
             ruler("Timecode", plain.0, plain.1, &marks);
+            if dynamic && main == Some(rulers::Units::Timecode) {
+                strip = Some(ruler("", plain.0, plain.1, &[]));
+            }
         }
         if self.show.samples {
             let marks = rulers::seconds(view.clone(), sample_rate, most * 2 / 3);
@@ -2803,6 +2884,13 @@ impl Studio {
                 .map(|(at, _)| (at, at.to_string()))
                 .collect::<Vec<_>>();
             ruler("Samples", plain.0, plain.1, &marks);
+            if dynamic && main == Some(rulers::Units::Samples) {
+                strip = Some(ruler("", plain.0, plain.1, &[]));
+            }
+        }
+        if dynamic && strip.is_none() {
+            // Only tempo, meter or markers are there.
+            strip = Some(ruler("", plain.0, plain.1, &[]));
         }
         if self.show.tempo {
             let marks = self
@@ -2861,7 +2949,7 @@ impl Studio {
                 );
                 if response.clicked() && pointer_at.is_some_and(|at| mark.contains(at)) {
                     self.editors.picks += 1;
-                    action = Some(Action::Seek(at));
+                    action = Some(Action::Place(at));
                 }
             }
         }
@@ -2937,6 +3025,11 @@ impl Studio {
             r.y_range(),
             Stroke::new(1_f32, C::from_rgb(254, 60, 60)),
         );
+        if let Some(strip) = strip {
+            let strip = Rect::from_min_max(pos2(left, strip.top()), strip.max);
+            let to = self.dynamic.strip(ui, (strip, self.end), x, pointer_frame);
+            action = to.map(Action::Seek).or(action);
+        }
         // Out of sight, the cursor has a marker at the edge of the main ruler.
         let mut found = false;
         if let Some(side) = sight.away() {
@@ -2982,7 +3075,7 @@ impl Studio {
                 let point = tools::Span::new(*s.tracks().start(), at.min(self.end));
                 Some(point.in_lane(Some(s.lane()?)))
             });
-            action = Some(Action::Seek(at));
+            action = Some(Action::Place(at));
         }
         // Dragging along the ruler selects that time on every track.
         let last = doc.tracks.len().saturating_sub(1);
@@ -3326,7 +3419,7 @@ impl Studio {
                         self.editors.edit.let_go();
                         self.span = None;
                         self.selection = hit.map(|h| (i, h.0));
-                        action = Some(Action::Seek(pointer_frame(at.x)));
+                        action = Some(Action::Place(pointer_frame(at.x)));
                         if self.mode == tools::Mode::Spot && zone == tools::Zone::Grab {
                             spot = self.selection;
                         }
@@ -3590,7 +3683,7 @@ impl Studio {
             if !ui.input(|i| i.pointer.primary_down()) {
                 self.drag = None;
                 if let Some(range) = self.span.as_ref().map(tools::Span::range) {
-                    action = Some(Action::Seek(range.start));
+                    action = Some(Action::Place(range.start));
                 }
             }
         }
@@ -3657,7 +3750,7 @@ impl Studio {
                     self.choose_lane(i);
                     let point = tools::Span::new(i, at.min(self.end));
                     self.span = Some(point.in_lane(Some(lane)));
-                    action = Some(Action::Seek(at));
+                    action = Some(Action::Place(at));
                 }
                 lane_edit::Ask::Zoom(lane, at, by) => {
                     self.look_in_lane(i, lane);

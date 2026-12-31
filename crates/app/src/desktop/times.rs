@@ -471,7 +471,7 @@ impl Studio {
             // The cursor goes no further than the session does.
             let at = at.min(self.end);
             self.editing.times = Some(window);
-            return self.run(Action::Seek(at));
+            return self.run(Action::Place(at));
         }
         self.editing.times = Some(window);
         Ok(())

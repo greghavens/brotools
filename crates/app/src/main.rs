@@ -225,6 +225,8 @@ struct Control {
     /// What it goes on from, and whether it has done so.
     prior: Option<std::sync::Weak<Self>>,
     begun: AtomicBool,
+    /// The turns that it goes on counting from.
+    inherited: AtomicU64,
 }
 /// Where a stream is, and how it got there.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -619,6 +621,7 @@ impl Renderer {
             self.begins();
             if let Some(pass) = pass {
                 self.began = (pass.began, self.began.1.wrapping_sub(pass.turns));
+                self.ctrl.inherited.store(pass.turns, Relaxed);
             }
             self.ctrl.publish(self.now(), None, |_| ());
             self.ctrl.begun.store(true, Release);
