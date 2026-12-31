@@ -1,39 +1,43 @@
 //! Finds the CLAP plug-ins of this computer. A helper process of its own looks into
 //! each file, so a bad one ends neither Bro Tools nor the search. What was found is
 //! kept on disk, and a file that crashed or hung is left alone from then on.
+//!
+//! What is known of a file belongs to its contents and not to its name. An error on the
+//! way, or a search that ends early, takes nothing from the list.
 pub use super::clap::Found;
 use super::{
     Helper, Result,
-    clap::{CLAP, HEAD, MOST, System, Told, fits, name},
-    wire::TEXT,
+    clap::{CLAP, LONG, MOST, System, Told, fits, name, program},
+    keep::Line,
+    link,
+    wire::{Answer, Inbox, TEXT, greeted},
 };
-use brotools_engine::{file_sha256, plugins::Foreign, sha256};
+use brotools_engine::plugins::Foreign;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs::{self, File, TryLockError},
-    io::{Read, Write},
+    io::{ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    process::{Child, Stdio},
-    sync::mpsc::sync_channel,
+    sync::mpsc::{RecvTimeoutError, sync_channel},
     thread,
     time::{Duration, Instant},
 };
 
 /// How long a file may take. The helper ends by itself later than this.
 pub const LIMIT: Duration = Duration::from_secs(20);
-/// How long the end of one that was ended is waited for.
-const LEAVE: Duration = Duration::from_secs(2);
-/// The most that a helper may say of a file, in bytes.
-const SAYS: u64 = 4 << 20;
+/// How long a file may take to be read, and all folders to be searched. Drives that
+/// have gone away do not answer at all.
+const READS: Duration = Duration::from_secs(60);
 /// No folder for plug-ins is as deep or as full as this.
 const DEEP: usize = 16;
 const ENTRIES: usize = 200_000;
 const FILES: usize = 4096;
-/// The largest list that is read.
-const STORE: u64 = 256 << 20;
-const VERSION: u32 = 1;
+/// The largest list that is written or read.
+const STORE: usize = 256 << 20;
+const VERSION: u32 = 2;
 
 /// Where the plug-ins of a system are, those of the user first. `var` reads the
 /// environment, with `HOME` for the folder of the user.
@@ -65,49 +69,72 @@ pub fn folders() -> Vec<PathBuf> {
     })
 }
 
+/// One path for each file, whatever ways lead there, and without loss where it is no
+/// text.
+fn key(place: &Path) -> String {
+    match place.to_str() {
+        Some(text) => text.into(),
+        None => format!("{:?}", place.as_os_str()),
+    }
+}
 #[derive(Default)]
 struct Walk {
-    files: Vec<PathBuf>,
-    /// Each place once, whatever ways lead there.
+    /// In the order of the folders, and by name in each.
+    files: Vec<(PathBuf, String)>,
     seen: BTreeSet<PathBuf>,
     entries: usize,
-    /// There is more than can be searched.
+    /// There is more than can be searched, or something could not be read.
     cut: bool,
 }
 impl Walk {
     fn folder(&mut self, folder: &Path, deep: usize) {
+        let gone = |e: &std::io::Error| e.kind() == ErrorKind::NotFound;
         // Most of these folders are not there.
-        let Ok(place) = folder.canonicalize() else {
-            return;
+        let place = match folder.canonicalize() {
+            Ok(place) => place,
+            Err(e) => {
+                self.cut |= !gone(&e);
+                return;
+            }
         };
         if !self.seen.insert(place) {
             return;
         }
         let Ok(all) = fs::read_dir(folder) else {
+            self.cut = true;
             return;
         };
         let room = ENTRIES.saturating_sub(self.entries);
-        let mut all = all.flatten().take(room + 1).collect::<Vec<_>>();
+        let all = all.take(room + 1).collect::<Vec<_>>();
         self.entries += all.len();
-        self.cut |= all.len() > room;
+        self.cut |= all.len() > room || all.iter().any(|e| e.is_err());
+        let mut all = all.into_iter().flatten().collect::<Vec<_>>();
         all.sort_by_key(|e| e.file_name());
         for path in all.into_iter().map(|e| e.path()) {
             // Links are followed. A pipe or a device is neither of the two.
-            let Ok(there) = fs::metadata(&path) else {
-                continue;
+            let there = match fs::metadata(&path) {
+                Ok(there) => there,
+                Err(e) => {
+                    self.cut |= !gone(&e);
+                    continue;
+                }
             };
             let named = path
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("clap"));
             let bundle = named && there.is_dir() && System::HERE == System::Mac;
             if bundle || named && there.is_file() {
+                let Ok(place) = path.canonicalize() else {
+                    self.cut = true;
+                    continue;
+                };
                 if self.files.len() == FILES {
                     self.cut = true;
                     return;
                 }
-                let new = path.canonicalize().is_ok_and(|p| self.seen.insert(p));
-                if new {
-                    self.files.push(path);
+                let own = key(&place);
+                if self.seen.insert(place) {
+                    self.files.push((path, own));
                 }
             } else if there.is_dir() {
                 match deep < DEEP {
@@ -117,6 +144,118 @@ impl Walk {
             }
         }
     }
+}
+/// Does this on a thread of its own, and waits no longer than this for it.
+fn within<T: Send + 'static>(
+    time: Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T> {
+    let (say, said) = sync_channel(1);
+    let thread = thread::Builder::new().name("plug-in files".into());
+    thread.spawn(move || {
+        let _ = say.send(work());
+    })?;
+    let late = |_| "the drive does not answer".into();
+    said.recv_timeout(time).map_err(late)
+}
+
+/// What a file is known by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Identity {
+    size: u64,
+    sha256: String,
+}
+/// Opens a file that is one. A pipe in its place would hold up whoever opens it.
+fn open(path: &Path) -> Result<(File, u64)> {
+    let mut how = File::options();
+    how.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        how.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
+    let file = how.open(path)?;
+    let there = file.metadata()?;
+    match there.is_file() {
+        true => Ok((file, there.len())),
+        false => Err("it is no file".into()),
+    }
+}
+/// All of an open file, which stays as long as it is.
+fn hash(file: &mut File, long: u64) -> Result<String> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut hash = Sha256::new();
+    // One that grows all the time has an end here too.
+    let read = std::io::copy(&mut file.take(long + 1), &mut Taker(&mut hash))?;
+    match read == long && file.metadata()?.len() == long {
+        true => Ok(hex(&hash.finalize())),
+        false => Err("it changes while it is read".into()),
+    }
+}
+struct Taker<'a>(&'a mut Sha256);
+impl Write for Taker<'_> {
+    fn write(&mut self, part: &[u8]) -> std::io::Result<usize> {
+        self.0.update(part);
+        Ok(part.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+fn hex(all: &[u8]) -> String {
+    all.iter().map(|b| format!("{b:02x}")).collect()
+}
+/// What a file or a bundle is known by, and whether it is for this computer. Both are
+/// read from the same open file.
+fn inspect(path: &Path) -> Result<(Identity, bool)> {
+    let arm = cfg!(target_arch = "aarch64");
+    if fs::metadata(path)?.is_file() {
+        let (mut file, long) = open(path)?;
+        let fits = fits(&mut file, long, System::HERE, arm)?;
+        let sha256 = hash(&mut file, long)?;
+        return Ok((Identity { size: long, sha256 }, fits));
+    }
+    let main = program(path)?.canonicalize()?;
+    let (mut size, mut all, mut own) = (0u64, vec![], None);
+    let mut folders = vec![(path.to_path_buf(), String::new())];
+    let mut seen = BTreeSet::new();
+    while let Some((folder, inside)) = folders.pop() {
+        // A link can lead back here, and also to where the program is.
+        if !seen.insert(folder.canonicalize()?) {
+            continue;
+        }
+        for entry in fs::read_dir(&folder)? {
+            let entry = entry?;
+            let place = entry.path();
+            let name = format!("{inside}/{}", key(Path::new(&entry.file_name())));
+            // A link to nowhere is part of it as well.
+            let Ok(there) = fs::metadata(&place) else {
+                all.push((name, String::new()));
+                continue;
+            };
+            if there.is_dir() {
+                folders.push((place, name));
+            } else if there.is_file() {
+                let (mut file, long) = open(&place)?;
+                if place.canonicalize()? == main {
+                    own = Some(fits(&mut file, long, System::HERE, arm)?);
+                }
+                size = size.saturating_add(long);
+                all.push((name, hash(&mut file, long)?));
+            }
+            if all.len() + folders.len() > ENTRIES {
+                return Err("it has too many files".into());
+            }
+        }
+    }
+    all.sort();
+    let own = own.ok_or("its program lies elsewhere")?;
+    let sha256 = hex(&Sha256::digest(serde_json::to_vec(&all)?));
+    Ok((Identity { size, sha256 }, own))
+}
+fn inspect_soon(path: &Path) -> Result<(Identity, bool)> {
+    let path = path.to_path_buf();
+    within(READS, move || inspect(&path))?
 }
 
 /// What came of looking into a file.
@@ -140,44 +279,87 @@ impl Outcome {
 /// A file, on a Mac also a folder, that was looked into.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
+    /// See `key`.
+    pub place: String,
+    /// How it was found, for whoever reads the list and for the helper.
     pub file: String,
     pub size: u64,
     pub sha256: String,
-    /// It was there the last time. Bad ones are remembered when they are gone.
+    /// It was there the last time, and could be read. Only then it is offered.
     pub here: bool,
     pub outcome: Outcome,
 }
-/// All that was found on this computer, by the path.
+impl Entry {
+    fn is(&self, own: &Identity) -> bool {
+        (self.size, &self.sha256) == (own.size, &own.sha256)
+    }
+}
+/// All that was found on this computer, in the order of the folders.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct List {
     version: u32,
     pub entries: Vec<Entry>,
-    /// There were more files or folders than are searched.
+    /// There were more files or folders than are searched, some could not be read, or
+    /// the search ended early.
     pub cut: bool,
+}
+/// The file that a plug-in is in, as it was when it was looked into.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Placed {
+    id: String,
+    file: PathBuf,
+    own: Identity,
+}
+impl Placed {
+    /// What a helper opens it by. An error if the file is another one by now, which
+    /// nobody has looked into. Reads all of it.
+    pub fn name(&self) -> Result<String> {
+        match inspect_soon(&self.file)?.0 == self.own {
+            true => name(&self.id, &self.file),
+            false => Err("has changed on this computer. Look for plug-ins again".into()),
+        }
+    }
 }
 impl List {
     /// What the last scan has found. Nothing if there was none, or if the list
-    /// cannot be read. The next scan makes it anew then.
+    /// cannot be read.
     pub fn load(store: &Path) -> Self {
-        let read = || -> Result<Self> {
-            let mut bytes = vec![];
-            File::open(store)?.take(STORE).read_to_end(&mut bytes)?;
-            Ok(serde_json::from_slice(&bytes)?)
+        Self::read(store).ok().flatten().unwrap_or_default()
+    }
+    /// The same for whoever writes the next one. None if there is no list yet, or a
+    /// damaged one, which is put aside. An error is no reason to forget it.
+    fn read(store: &Path) -> Result<Option<Self>> {
+        #[derive(Deserialize)]
+        struct Head {
+            version: u32,
+        }
+        let mut bytes = vec![];
+        match File::open(store) {
+            Ok(file) => file.take(STORE as u64 + 1).read_to_end(&mut bytes)?,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
         };
-        let list = read().ok().filter(|l| l.version == VERSION);
-        list.unwrap_or_default()
+        let head = serde_json::from_slice::<Head>(&bytes);
+        if head.as_ref().is_ok_and(|h| h.version > VERSION) {
+            return Err("the list of plug-ins is of a newer Bro Tools".into());
+        }
+        Ok(serde_json::from_slice(&bytes).ok())
     }
     /// In one step, so that a crash leaves the old or the new one.
     fn save(&self, store: &Path) -> Result<()> {
+        let all = serde_json::to_vec_pretty(self)?;
+        if all.len() > STORE {
+            return Err("there are too many plug-ins for the list".into());
+        }
         let folder = store.parent().ok_or("the list needs a folder")?;
         let mut temp = tempfile::NamedTempFile::new_in(folder)?;
-        temp.write_all(&serde_json::to_vec_pretty(self)?)?;
+        temp.write_all(&all)?;
         temp.as_file().sync_all()?;
         temp.persist(store)?;
         Ok(())
     }
     /// All plug-ins that can be opened, each with its file. One that is there twice
-    /// is told twice.
+    /// is told twice, that of the first folder first.
     pub fn found(&self) -> impl Iterator<Item = (&Found, &Path)> {
         let here = self.entries.iter().filter(|e| e.here);
         here.flat_map(|e| {
@@ -188,15 +370,22 @@ impl List {
             all.iter().map(|f| (f, Path::new(&e.file)))
         })
     }
-    /// What a helper opens the plug-in of a session by. None if it is not on this
-    /// computer.
-    pub fn place(&self, kept: &Foreign) -> Option<String> {
+    /// Where the plug-in of a session is. None if it is not on this computer.
+    pub fn place(&self, kept: &Foreign) -> Option<Placed> {
         let same = |(own, _): &(&Found, &Path)| kept.format == CLAP && own.id == kept.id;
         // The version that the session was made with is the best.
         let all = self.found().filter(same).collect::<Vec<_>>();
         let best = all.iter().find(|(own, _)| own.version == kept.version);
         let (own, file) = best.or(all.first())?;
-        name(&own.id, file).ok()
+        let entry = self.entries.iter().find(|e| Path::new(&e.file) == *file)?;
+        Some(Placed {
+            id: own.id.clone(),
+            file: file.to_path_buf(),
+            own: Identity {
+                size: entry.size,
+                sha256: entry.sha256.clone(),
+            },
+        })
     }
 }
 /// Which files are opened.
@@ -219,6 +408,81 @@ pub struct Scan<'a> {
     /// See `LIMIT`.
     pub limit: Duration,
 }
+/// Lets the next scan begin. Closing the file is not enough, as a process that is
+/// just being started has it open for a moment too.
+struct Turn(File);
+impl Turn {
+    /// The file beside the list is never emptied and never replaced.
+    fn take(store: &Path) -> Result<Self> {
+        let mut name = store.file_name().ok_or("the list needs a name")?.to_owned();
+        name.push(".lock");
+        let mut how = File::options();
+        let lock = how.create(true).truncate(false).write(true);
+        let lock = lock.open(store.with_file_name(name))?;
+        match lock.try_lock() {
+            Ok(()) => Ok(Self(lock)),
+            Err(TryLockError::WouldBlock) => {
+                Err("another window looks for plug-ins right now".into())
+            }
+            Err(TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+}
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+/// What is known, and what this scan has seen of it.
+struct Known {
+    all: BTreeMap<String, Entry>,
+    /// The files in their order.
+    order: Vec<String>,
+    /// Those that are not among them, and may still be there.
+    rest: Vec<String>,
+    cut: bool,
+}
+impl Known {
+    fn new(old: List, walk: &Walk) -> Self {
+        let order = walk.files.iter().map(|f| f.1.clone()).collect::<Vec<_>>();
+        let there = order.iter().collect::<BTreeSet<_>>();
+        let mut all = BTreeMap::new();
+        let mut rest = vec![];
+        for mut entry in old.entries {
+            if !there.contains(&entry.place) {
+                // Bad ones are remembered when they are gone, and all others for as
+                // long as nobody knows that they are.
+                let gone = fs::symlink_metadata(&entry.file);
+                let gone = gone.is_err_and(|e| e.kind() == ErrorKind::NotFound);
+                if gone && !entry.outcome.is_bad() {
+                    continue;
+                }
+                entry.here &= walk.cut && !gone;
+                rest.push(entry.place.clone());
+            }
+            all.insert(entry.place.clone(), entry);
+        }
+        Self {
+            all,
+            order,
+            rest,
+            cut: walk.cut,
+        }
+    }
+    fn list(&self) -> List {
+        let all = self.order.iter().chain(&self.rest);
+        List {
+            version: VERSION,
+            entries: all.filter_map(|p| self.all.get(p).cloned()).collect(),
+            cut: self.cut,
+        }
+    }
+    /// What crashed or hung in another place, with the same contents.
+    fn bad(&self, own: &Identity) -> Option<&Entry> {
+        let mut bad = self.all.values().filter(|e| e.outcome.is_bad());
+        bad.find(|e| e.is(own))
+    }
+}
 impl Scan<'_> {
     /// Looks into one file after the other, and notes each at once. `each` hears
     /// which one is next, of how many, and ends the scan by returning false. That
@@ -229,196 +493,156 @@ impl Scan<'_> {
         mut each: impl FnMut(&Path, usize, usize) -> bool,
     ) -> Result<List> {
         // Two at once would forget what the other has learnt.
-        let lock = File::create(self.store.with_extension("lock"))?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                return Err("another window looks for plug-ins right now".into());
+        let _turn = Turn::take(self.store)?;
+        let old = match List::read(self.store)? {
+            Some(old) => old,
+            None => {
+                let mut name = self.store.file_name().unwrap_or_default().to_owned();
+                name.push(".damaged");
+                // Without a list there is nothing to put aside.
+                let _ = fs::rename(self.store, self.store.with_file_name(name));
+                List::default()
             }
-            Err(TryLockError::Error(e)) => return Err(e.into()),
-        }
-        let _turn = Turn(lock);
-        let old = List::load(self.store).entries.into_iter();
-        let mut known = old.map(|e| (e.file.clone(), e)).collect::<BTreeMap<_, _>>();
-        let mut walk = Walk::default();
-        self.folders.iter().for_each(|f| walk.folder(f, 0));
-        let there = walk.files.iter().map(|f| f.to_string_lossy());
-        let there = there.collect::<BTreeSet<_>>();
-        known.retain(|file, entry| {
-            // What is not seen for want of room may well be there.
-            entry.here = there.contains(&**file) || walk.cut && Path::new(file).exists();
-            entry.here || entry.outcome.is_bad()
-        });
-        let list = |known: &BTreeMap<String, Entry>| List {
-            version: VERSION,
-            entries: known.values().cloned().collect(),
-            cut: walk.cut,
         };
-        for (n, file) in walk.files.iter().enumerate() {
+        let folders = self.folders.to_vec();
+        let walk = within(READS, move || {
+            let mut walk = Walk::default();
+            folders.iter().for_each(|f| walk.folder(f, 0));
+            walk
+        })?;
+        let mut known = Known::new(old, &walk);
+        let asked = match which {
+            Which::Again(one) => Some(key(&one.canonicalize()?)),
+            _ => None,
+        };
+        for (n, (file, place)) in walk.files.iter().enumerate() {
             if !each(file, n, walk.files.len()) {
+                known.cut = true;
                 break;
             }
-            let name = file.to_string_lossy().into_owned();
-            let bad = || known.get(&name).is_some_and(|e| e.outcome.is_bad());
-            let asked = match which {
+            let bad = known.all.get(place).is_some_and(|e| e.outcome.is_bad());
+            let again = match which {
                 Which::New => false,
-                Which::Again(one) => one == file,
-                Which::Bad => bad(),
+                Which::Again(_) => asked.as_ref() == Some(place),
+                Which::Bad => bad,
                 Which::All => true,
             };
-            let entry = self.look(file, known.get(&name).filter(|_| !asked))?;
-            if known.get(&name) != Some(&entry) {
-                known.insert(name, entry);
-                list(&known).save(self.store)?;
+            let entry = self.look(file, place, &known, again)?;
+            if known.all.get(place) != Some(&entry) {
+                known.all.insert(place.clone(), entry);
+                known.list().save(self.store)?;
             }
         }
-        let list = list(&known);
+        let list = known.list();
         list.save(self.store)?;
         Ok(list)
     }
     /// What is to be noted of a file. It is not opened if what is known of it
-    /// still holds. An error is not that of the file.
-    fn look(&self, file: &Path, known: Option<&Entry>) -> Result<Entry> {
-        let entry = |(size, sha256), outcome| Entry {
+    /// still holds, unless somebody asks for it. An error is not that of the file.
+    fn look(&self, file: &Path, place: &str, known: &Known, again: bool) -> Result<Entry> {
+        let old = known.all.get(place);
+        let entry = |own: Identity, outcome| Entry {
+            place: place.into(),
             file: file.to_string_lossy().into(),
-            size,
-            sha256,
+            size: own.size,
+            sha256: own.sha256,
             here: true,
             outcome,
         };
-        let own = match (identity(file), known) {
-            (Ok(own), _) => own,
-            // Nothing says that a bad one has changed.
-            (Err(_), Some(known)) if known.outcome.is_bad() => return Ok(known.clone()),
-            (Err(e), _) => return Ok(entry((0, String::new()), Outcome::Refused(e.to_string()))),
+        // Nothing is known of it now, which is no news of what was.
+        let unread = |why: String| match old {
+            Some(old) => Entry {
+                here: false,
+                ..old.clone()
+            },
+            None => entry(
+                Identity {
+                    size: 0,
+                    sha256: String::new(),
+                },
+                Outcome::Refused(why),
+            ),
         };
-        if let Some(known) = known
-            && (known.size, &known.sha256) == (own.0, &own.1)
-            && !matches!(known.outcome, Outcome::Refused(_))
-        {
-            return Ok(known.clone());
+        let (own, fits) = match inspect_soon(file) {
+            Ok(own) => own,
+            Err(e) => return Ok(unread(e.to_string())),
+        };
+        if !again {
+            let same = old.filter(|o| o.is(&own));
+            let same = same.or_else(|| known.bad(&own));
+            if let Some(same) = same.filter(|s| !matches!(s.outcome, Outcome::Refused(_))) {
+                return Ok(entry(own, same.outcome.clone()));
+            }
         }
         // One that cannot be named to a helper later is of no use now.
         let outcome = match name("a", file) {
             Err(e) => Outcome::Refused(e.to_string()),
-            Ok(name) if name.len() + super::clap::LONG > TEXT => {
-                Outcome::Refused("its path is too long".into())
-            }
-            Ok(_) if !is_for_here(file) => Outcome::Foreign,
+            Ok(name) if name.len() + LONG > TEXT => Outcome::Refused("its path is too long".into()),
+            Ok(_) if !fits => Outcome::Foreign,
             Ok(_) => self.open(file)?,
         };
-        Ok(entry(own, outcome))
+        // Whatever came of it belongs to what was read before only if that is still
+        // there.
+        match inspect_soon(file) {
+            Ok((now, _)) if now == own => Ok(entry(own, outcome)),
+            Ok(_) => Ok(unread("it changed while it was looked into".into())),
+            Err(e) => Ok(unread(e.to_string())),
+        }
     }
-    /// Has a helper look into it.
+    /// Has a helper look into it. Only what happens once the helper has said that it is
+    /// up, and turns to the file, is the fault of the file.
     fn open(&self, file: &Path) -> Result<Outcome> {
-        let mut command = self.helper.command();
-        command.arg("--list").arg(file).stdin(Stdio::null());
-        let program = self.helper.program.display();
-        let child = command.spawn();
-        let mut child = Guard(child.map_err(|e| format!("cannot start {program}: {e}"))?);
-        let out = child.0.stdout.take().ok_or("no pipe from the helper")?;
-        let (say, said) = sync_channel(1);
-        thread::Builder::new()
-            .name("plug-in scan".into())
-            .spawn(move || {
-                let mut all = vec![];
-                // Behind the limit the pipe is closed.
-                let read = out.take(SAYS + 1).read_to_end(&mut all);
-                let _ = say.send(read.map(|_| all));
-            })?;
-        let since = Instant::now();
-        let end = loop {
-            if let Some(end) = child.0.try_wait()? {
-                break end;
-            }
-            if since.elapsed() > self.limit {
-                return Ok(Outcome::Hung);
-            }
-            thread::sleep(Duration::from_millis(5));
+        enum Step {
+            Up,
+            Told(Vec<u8>),
+        }
+        let until = Instant::now() + self.limit;
+        let late = || match Instant::now() < until {
+            true => Ok(()),
+            false => Err("the helper for plug-ins does not start in time".into()),
         };
-        // Something that it has started can keep the pipe open.
-        let Ok(said) = said.recv_timeout(LEAVE) else {
-            return Ok(Outcome::Hung);
+        let args = ["--list".as_ref(), file.as_os_str()];
+        let (child, stream) = link::begin(self.helper, &args, &late)?;
+        let line = Line::new(child, stream);
+        let mut from = line.stream()?;
+        let (say, said) = sync_channel(2);
+        // It ends with the way, which is cut below whoever else holds the other end.
+        let reader = thread::Builder::new().name("plug-in scan".into());
+        reader.spawn(move || {
+            if greeted(&mut from).is_err() || say.send(Step::Up).is_err() {
+                return;
+            }
+            if let Ok(Answer::Told(all)) = Inbox::default().read(&mut from) {
+                let _ = say.send(Step::Told(all.to_vec()));
+            }
+        })?;
+        let mut up = false;
+        let outcome = loop {
+            let left = until.saturating_duration_since(Instant::now());
+            match said.recv_timeout(left) {
+                Ok(Step::Up) => up = true,
+                Ok(Step::Told(all)) => break Self::told(&all),
+                Err(RecvTimeoutError::Timeout) if up => break Outcome::Hung,
+                Err(RecvTimeoutError::Disconnected) if up => break Outcome::Crashed,
+                Err(RecvTimeoutError::Timeout) => late()?,
+                Err(RecvTimeoutError::Disconnected) => {
+                    line.cut();
+                    return Err("the helper for plug-ins does not start".into());
+                }
+            }
         };
-        let said = said.ok().filter(|s| s.len() as u64 <= SAYS);
-        let told = said.and_then(|s| serde_json::from_slice(&s).ok());
-        Ok(match (told, end.code()) {
-            (Some(Told::Found(all)), Some(0))
-                if all.len() <= MOST && all.iter().all(Found::is_sound) =>
-            {
+        line.cut();
+        Ok(outcome)
+    }
+    fn told(all: &[u8]) -> Outcome {
+        match serde_json::from_slice(all) {
+            Ok(Told::Found(all)) if all.len() <= MOST && all.iter().all(Found::is_sound) => {
                 Outcome::Found(all)
             }
-            (Some(Told::Refused(why)), Some(1)) => {
-                Outcome::Refused(why.chars().take(1000).collect())
-            }
-            // Whoever ends without a word did not mean to.
-            _ => Outcome::Crashed,
-        })
-    }
-}
-/// Lets the next scan begin. Closing the file is not enough, as a process that is
-/// just being started has it open for a moment too.
-struct Turn(File);
-impl Drop for Turn {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
-/// Ends a helper that still runs, and does not wait forever for that.
-struct Guard(Child);
-impl Drop for Guard {
-    fn drop(&mut self) {
-        let since = Instant::now();
-        let _ = self.0.kill();
-        while matches!(self.0.try_wait(), Ok(None)) && since.elapsed() < LEAVE {
-            thread::sleep(Duration::from_millis(2));
+            Ok(Told::Refused(why)) => Outcome::Refused(why.chars().take(1000).collect()),
+            _ => Outcome::Refused("what it tells of itself makes no sense".into()),
         }
     }
-}
-fn digest(file: &Path) -> Result<String> {
-    file_sha256(file).map_err(|e| e.to_string().into())
-}
-/// The size and the SHA-256 of a file. For a folder it is that of a list of all
-/// files in it.
-fn identity(file: &Path) -> Result<(u64, String)> {
-    if fs::metadata(file)?.is_file() {
-        return Ok((fs::metadata(file)?.len(), digest(file)?));
-    }
-    let (mut size, mut all, mut folders) = (0u64, vec![], vec![file.to_path_buf()]);
-    while let Some(folder) = folders.pop() {
-        for entry in fs::read_dir(folder)? {
-            let entry = entry?;
-            let path = entry.path();
-            // A link to a folder could lead back here.
-            if entry.file_type()?.is_dir() {
-                folders.push(path);
-            } else if fs::metadata(&path).is_ok_and(|m| m.is_file()) {
-                size = size.saturating_add(fs::metadata(&path)?.len());
-                let name = path.strip_prefix(file)?.to_string_lossy().into_owned();
-                all.push((name, digest(&path)?));
-            }
-            if all.len() + folders.len() > ENTRIES {
-                return Err("it has too many files".into());
-            }
-        }
-    }
-    all.sort();
-    Ok((size, sha256(&serde_json::to_vec(&all)?)))
-}
-fn is_for_here(file: &Path) -> bool {
-    let fits = |file: &Path| {
-        let mut head = vec![];
-        let read = File::open(file).map(|f| f.take(HEAD as u64).read_to_end(&mut head));
-        read.is_ok_and(|r| r.is_ok()) && fits(&head, System::HERE, cfg!(target_arch = "aarch64"))
-    };
-    if file.is_file() {
-        return fits(file);
-    }
-    let inside = fs::read_dir(file.join("Contents/MacOS"));
-    inside.is_ok_and(|all| {
-        let mut files = all.flatten().map(|e| e.path()).filter(|p| p.is_file());
-        files.any(|p| fits(&p))
-    })
 }
 
 #[cfg(test)]
@@ -464,17 +688,70 @@ mod tests {
     #[test]
     fn a_folder_is_known_by_all_its_files() {
         let dir = tempfile::tempdir().unwrap();
-        let inside = dir.path().join("A.clap/Contents/MacOS");
+        let bundle = dir.path().join("A.clap");
+        let inside = bundle.join("Contents/MacOS");
         fs::create_dir_all(&inside).unwrap();
         fs::write(inside.join("A"), "one").unwrap();
         fs::write(inside.join("../Info.plist"), "two").unwrap();
-        let own = || identity(&dir.path().join("A.clap")).unwrap();
+        let own = || inspect(&bundle).unwrap();
         let first = own();
-        assert_eq!((first.0, &first), (6, &own()));
+        assert_eq!((first.0.size, first.1), (6, false));
+        assert_eq!(first, own());
         fs::write(inside.join("A"), "One").unwrap();
         let second = own();
-        assert_ne!(first.1, second.1);
-        fs::rename(inside.join("A"), inside.join("B")).unwrap();
-        assert_ne!(second.1, own().1);
+        assert_ne!(first.0, second.0);
+        fs::write(inside.join("B"), "").unwrap();
+        assert_ne!(second.0, own().0);
+        // Also when its program is behind a link, and one leads back.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let far = dir.path().join("far");
+            fs::rename(&inside, &far).unwrap();
+            symlink(&far, &inside).unwrap();
+            symlink(&bundle, far.join("back")).unwrap();
+            let linked = own();
+            fs::write(far.join("A"), "Two").unwrap();
+            assert_ne!(linked.0, own().0);
+        }
+    }
+    #[test]
+    fn a_drive_that_does_not_answer_ends_nothing_else() {
+        let since = Instant::now();
+        let slow = within(Duration::from_millis(50), || {
+            thread::sleep(Duration::from_secs(5));
+        });
+        assert!(slow.is_err() && since.elapsed() < Duration::from_secs(2));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_in_place_of_a_file_holds_nobody_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = dir.path().join("a.clap");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        let told = within(Duration::from_secs(5), move || open(&pipe).map(|_| ()));
+        assert!(told.unwrap().unwrap_err().to_string().contains("no file"));
+    }
+    #[test]
+    fn a_list_that_is_too_large_leaves_the_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("list");
+        let entry = |size: usize| Entry {
+            place: "/a".into(),
+            file: "/a".into(),
+            size: 1,
+            sha256: String::new(),
+            here: true,
+            outcome: Outcome::Refused("x".repeat(size)),
+        };
+        let list = |size| List {
+            version: VERSION,
+            entries: vec![entry(size)],
+            cut: false,
+        };
+        list(1).save(&store).unwrap();
+        assert!(list(STORE).save(&store).is_err());
+        assert_eq!(List::load(&store), list(1));
     }
 }
