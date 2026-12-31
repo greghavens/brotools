@@ -135,16 +135,26 @@ impl Profile {
         self.strips.map_or(STRIPS, usize::from)
     }
     /// The ports of a unit, as far as the system has some by the names that its
-    /// program gives them. A hyphen or a space more or less is no other name.
+    /// program gives them. A hyphen or a space more or less counts only where no port
+    /// has the very name, and where several would do none is taken.
     pub fn find(&self, unit: usize, names: &Names) -> Pair {
         let plain = |name: &str| {
             let letters = name.chars().filter(|c| !" -".contains(*c));
             letters.collect::<String>().to_lowercase()
         };
-        let wanted = self.ports.get(unit).map(|name| plain(name));
+        let wanted = self.ports.get(unit);
         let one = |all: &[String]| {
-            let mut same = all.iter().filter(|n| Some(plain(n)) == wanted);
-            same.next().cloned().unwrap_or_default()
+            let Some(wanted) = wanted else {
+                return String::new();
+            };
+            let mut own = all.iter().filter(|n| *n == wanted).collect::<Vec<_>>();
+            if own.is_empty() {
+                own.extend(all.iter().filter(|n| plain(n) == plain(wanted)));
+            }
+            match own[..] {
+                [one] => one.clone(),
+                _ => String::new(),
+            }
         };
         Pair {
             input: one(&names.inputs),
