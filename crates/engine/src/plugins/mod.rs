@@ -27,7 +27,7 @@ use catalog::PLAIN;
 pub use catalog::{CATALOG, Param, Role, Spec, for_identity, spec};
 pub(super) use feed::{Act, Cues, beats, cues};
 use feed::{Feed, NONE, Times};
-pub use foreign::{Foreign, State, Values};
+pub use foreign::{Foreign, Settings, State, Values};
 use moves::Lines;
 pub use moves::{BYPASS, Paths};
 pub(super) use notes::{ROOM, TOGETHER, Touch, perform};
