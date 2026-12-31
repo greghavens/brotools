@@ -316,6 +316,54 @@ impl Session {
     /// meters stay on their ticks as well, so the numbers of later bars change
     /// if the new meter is longer or shorter.
     pub fn identify_beat(&mut self, range: Range<u64>, from: Beat, to: Beat) -> Result<()> {
+        self.identify(range, from, to, &[])
+    }
+    /// The same for beats in order, each at its frame, of which the first and
+    /// the last are the ends. The bars have the first of these meters up to the
+    /// last beat, and then the other. With `stay` notes are heard where they were,
+    /// to the closest tick, and get other bars and beats.
+    pub fn mark_beats(
+        &mut self,
+        marks: &[(u64, Place)],
+        [meter, after]: [Meter; 2],
+        stay: bool,
+    ) -> Result<()> {
+        let [first, between @ .., last] = marks else {
+            return Err("there are too few beats for a tempo".into());
+        };
+        let beat = |(_, place): &(u64, Place), meter| Beat {
+            place: *place,
+            meter,
+        };
+        self.staged(|doc| {
+            doc.put_song(doc.gathered())?;
+            let old = Score::compile(doc)?;
+            let heard = doc.lasting(&(0..0))?;
+            let ends = (beat(first, meter), beat(last, after));
+            doc.identify(first.0..last.0, ends.0, ends.1, between)?;
+            if !stay {
+                return Ok(());
+            }
+            let new = Score::compile(doc)?;
+            let start = new.frame_at_tick(0)?;
+            if old.notes.iter().flatten().any(|n| n.start < start) {
+                return Err("notes would lie ahead of the first bar".into());
+            }
+            let place = |tick| match old.frame_at_tick(tick)? {
+                early if early <= start => Ok(0),
+                frame => new.tick_at_frame(frame),
+            };
+            doc.slide_ticks(0..0, place, true, false)?;
+            doc.sounds(&heard)
+        })
+    }
+    fn identify(
+        &mut self,
+        range: Range<u64>,
+        from: Beat,
+        to: Beat,
+        between: &[(u64, Place)],
+    ) -> Result<()> {
         let one = range.start == range.end;
         if range.start > range.end {
             return Err("select a range first".into());
@@ -393,6 +441,9 @@ impl Session {
             }
             let mut new = vec![(first, range.start), (last, range.end)];
             new.dedup();
+            for (frame, place) in between {
+                new.push((tick_of(&kept, ppq, *place)?, *frame));
+            }
             let base = None;
             spots.extend(
                 new.into_iter()
