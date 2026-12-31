@@ -1126,9 +1126,9 @@ impl Player {
         self.tail_of(false)
     }
     fn tail_of(&mut self, beside: bool) -> u64 {
-        let rate = f64::from(self.rate);
+        let (rate, end) = (f64::from(self.rate), self.end);
         let graph = self.graph.as_mut().filter(|g| g.processed);
-        graph.map_or(0, |g| (g.tail(beside) * rate).ceil() as u64)
+        graph.map_or(0, |g| (g.tail(beside, end) * rate).ceil() as u64)
     }
     /// Work out ahead of playback how long what moves in plug-ins rings on.
     fn foresee(&mut self) {

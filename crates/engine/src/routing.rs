@@ -140,6 +140,14 @@ impl Send {
             0.
         }
     }
+    /// From where on it is silent to the end of time, by its mute and its curve.
+    fn shut(&self) -> u64 {
+        if self.start() == 0. {
+            return 0;
+        }
+        let silent = self.curve().iter().rev().take_while(|p| p.gain == 0.);
+        silent.last().map_or(u64::MAX, |p| p.frame)
+    }
     /// The same for an input, which has no place on the timeline, so nothing
     /// can move there.
     pub fn unmoved(&self) -> Self {
@@ -176,6 +184,8 @@ struct Edge {
     path: Path,
     /// Frames its audio trails the timeline behind the pad.
     due: usize,
+    /// From this frame on nothing goes through any more, by what is written.
+    shut: u64,
 }
 impl Edge {
     fn new(target: usize) -> Self {
@@ -194,6 +204,7 @@ impl Edge {
             level: Path::default(),
             path: Path::default(),
             due: 0,
+            shut: u64::MAX,
         }
     }
     fn moves(&self) -> bool {
@@ -363,6 +374,8 @@ pub(super) struct Graph {
     addresses: Vec<Address>,
     /// Scratch for the longest tail reaching each strip, in seconds.
     reach: Vec<f64>,
+    /// Where the session ends, for what rings on behind it.
+    end: u64,
 }
 /// What live inputs send to the buses and key inputs of a session, so that a
 /// player of it can process each bus once, with both.
@@ -650,6 +663,7 @@ impl Graph {
                     path: Path::from(
                         lanes.pan(&send.pan_points, send.pan.map_or(0., |p| p.center))?,
                     ),
+                    shut: send.shut(),
                     ..Edge::new(find(&send.bus)?)
                 });
                 sends += 1;
@@ -836,6 +850,7 @@ impl Graph {
                     .map(|(i, t)| t.routing.exit.map_or(Address::Track(i), Address::Output))
                     .collect(),
                 reach: vec![0.; tracks.len()],
+                end: 0,
             }),
             controls,
         )))
@@ -1098,7 +1113,8 @@ impl Graph {
     }
     /// Seconds of sound after the last source, limited for endless settings. What
     /// only sounds in outputs beside the master counts with `beside`.
-    pub fn tail(&mut self, beside: bool) -> f64 {
+    pub fn tail(&mut self, beside: bool, end: u64) -> f64 {
+        self.end = end;
         self.ring(beside, |rack, more| more + rack.tail())
     }
     /// The longest way out, given what a rack makes of the seconds for which it
@@ -1119,6 +1135,11 @@ impl Graph {
             for edge in &self.nodes[i].edges {
                 // A detector only carries sound while someone listens to it.
                 if edge.key.is_some_and(|k| !self.racks[edge.target].hears(k)) {
+                    continue;
+                }
+                // A file has nothing of what stays shut behind the end. A player
+                // can be told to open it.
+                if !beside && edge.shut <= self.end {
                     continue;
                 }
                 self.reach[edge.target] = self.reach[edge.target].max(here);
