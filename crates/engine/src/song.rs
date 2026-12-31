@@ -493,18 +493,23 @@ fn held<'a>(old: &'a Score, new: &'a Score) -> Result<impl Fn(u64) -> Result<u64
         false => new.tick_at_frame(frame),
     };
     let mut early = BTreeSet::new();
-    for n in old.notes.iter().flatten().filter(|n| n.start < n.stop) {
-        if n.start < start {
+    let notes = old.notes.iter().flatten().filter(|n| n.start < n.stop);
+    let mut notes = notes.map(|n| (n.start, n.stop)).collect::<Vec<_>>();
+    // From the last one on, so that what begins at a release is settled by then.
+    notes.sort_unstable_by(|a, b| b.cmp(a));
+    for (from, to) in notes {
+        if from < start {
             return Err("notes would lie ahead of the first bar".into());
         }
-        let tick = near(n.start)?;
+        let tick = near(from)?;
+        let release = near(to)? - u64::from(early.contains(&to));
         // Nothing that is heard before goes to the later tick, so all stay in order.
-        if tick == 0 || near(n.stop)? > tick || near(n.start - 1)? == tick {
+        if tick == 0 || release > tick || near(from - 1)? == tick {
             continue;
         }
         let (last, next) = (new.frame_at_tick(tick - 1)?, new.frame_at_tick(tick)?);
-        if n.start.abs_diff(last) == n.start.abs_diff(next) {
-            early.insert(n.start);
+        if from.abs_diff(last) == from.abs_diff(next) {
+            early.insert(from);
         }
     }
     Ok(move |tick| {
