@@ -273,7 +273,24 @@ fn picked_elsewhere(tool: Tool) -> Result<Window> {
 #[test]
 fn a_press_anywhere_in_a_lane_puts_it_in_use() -> Result<()> {
     type Press = fn(&mut Window);
-    let presses: [(&str, Tool, Press); 10] = [
+    let presses: [(&str, Tool, Press); 14] = [
+        ("closer look", Tool::Zoom, |w| {
+            let there = at(w, 0.5, part(0.5));
+            click(w, there, Modifiers::NONE);
+            assert!(w.studio.zoom > 1.);
+        }),
+        ("look from further away", Tool::Zoom, |w| {
+            let there = at(w, 0.3, 0.1);
+            click(w, there, Modifiers::ALT);
+        }),
+        ("drag with the Zoomer", Tool::Zoom, |w| {
+            let (a, b) = (at(w, 0.3, 0.2), at(w, 0.6, 0.2));
+            drag(w, a, b, Modifiers::NONE);
+        }),
+        ("click with the Pencil", Tool::Pencil, |w| {
+            let there = at(w, 0.7, 0.02);
+            click(w, there, Modifiers::NONE);
+        }),
         ("drag beside the line", Tool::Grab, |w| {
             let (a, b) = (at(w, 0.7, 0.02), at(w, 0.8, 0.02));
             drag(w, a, b, Modifiers::NONE);
@@ -462,5 +479,155 @@ fn another_session_from_the_same_file_starts_afresh() -> Result<()> {
     assert!(!w.studio.lost_lane());
     w.studio.select_all();
     assert!(w.studio.ranged(), "{}", w.studio.status);
+    Ok(())
+}
+#[test]
+fn a_closer_look_keeps_what_is_marked() -> Result<()> {
+    for in_lane in [false, true] {
+        for drags in [false, true] {
+            let mut w = window(Tool::Zoom)?;
+            curve(&mut w, 0, &[(0, 1.), (24_000, 0.5), (40_000, 1.)]);
+            w.studio.mark(choice(&w, in_lane))?;
+            w.frame(vec![]);
+            let (a, b) = (at(&w, 0.5, 0.5), at(&w, 0.6, 0.5));
+            match drags {
+                true => drag(&mut w, a, b, Modifiers::NONE),
+                false => click(&mut w, a, Modifiers::NONE),
+            }
+            assert!(w.studio.in_lane());
+            let range = w.studio.span.as_ref().unwrap().range();
+            assert_eq!(range, 12_000..36_000);
+            let was = clips(&w);
+            w.studio.action(Action::Delete);
+            assert_eq!((clips(&w), frames(&w, 0)), (was, vec![0, 40_000]));
+        }
+    }
+    Ok(())
+}
+#[test]
+fn a_command_that_is_given_up_puts_back_that_the_lane_was_lost() -> Result<()> {
+    type Ask = fn(&mut Studio);
+    let asks: [(&str, Ask); 4] = [
+        ("rename", |s| s.track_do_on(1, board::Do::Rename)),
+        ("duplicate", |s| s.track_do_on(1, board::Do::Duplicate)),
+        ("delete", |s| s.track_do_on(1, board::Do::Delete)),
+        ("refused", |s| s.track_do_on(1, board::Do::Coalesce)),
+    ];
+    for lost in [true, false] {
+        for (what, ask) in asks {
+            let mut w = clicked()?;
+            if lost {
+                w.studio.hide(|d| d.set_hidden(&[0].into(), true))?;
+            }
+            w.frame(vec![]);
+            assert_eq!(w.studio.lost_lane(), lost, "{what}");
+            let was = doc(&w).clone();
+            ask(&mut w.studio);
+            assert_eq!(w.studio.board.dialog.is_none(), what == "refused");
+            // It stays open for a while.
+            for _ in 0..3 {
+                w.frame(vec![]);
+            }
+            if what != "refused" {
+                key(&mut w, egui::Key::Escape, Modifiers::NONE);
+                w.frame(vec![]);
+            }
+            assert!(w.studio.board.dialog.is_none(), "{what}");
+            assert_eq!(w.studio.lost_lane(), lost, "{what}");
+            assert_eq!(w.studio.in_lane(), !lost, "{what}");
+            key(&mut w, egui::Key::A, COMMAND);
+            key(&mut w, egui::Key::Delete, Modifiers::NONE);
+            for (a, b) in doc(&w).tracks.iter().zip(&was.tracks) {
+                assert_eq!(a.clips, b.clips, "{what}");
+            }
+        }
+    }
+    Ok(())
+}
+#[test]
+fn an_edit_puts_back_all_that_was_chosen() -> Result<()> {
+    let mut w = clicked()?;
+    let span = w.studio.span.clone();
+    w.studio.board.chosen = [0, 1].into();
+    let mut next = doc(&w).clone();
+    next.tracks[1].gain_points = next.tracks[0].gain_points.clone();
+    assert!(w.studio.put_curves(next)?);
+    assert_eq!((w.studio.chosen(), &w.studio.span), ([0, 1].into(), &span));
+    w.studio
+        .set_automation(0, brotools_engine::AutomationMode::Off)?;
+    assert_eq!((w.studio.chosen(), &w.studio.span), ([0, 1].into(), &span));
+    // With the lane gone, too.
+    w.studio.hide(|d| d.set_hidden(&[0].into(), true))?;
+    w.studio
+        .set_automation(0, brotools_engine::AutomationMode::Read)?;
+    let mut next = doc(&w).clone();
+    next.tracks[1].gain_points = Default::default();
+    assert!(w.studio.put_curves(next)?);
+    assert!(w.studio.lost_lane());
+    Ok(())
+}
+#[test]
+fn all_points_of_a_lane_are_no_more_time_than_the_session_has() -> Result<()> {
+    let mut w = clicked()?;
+    curve(&mut w, 0, &[(0, 1.), (24_000, 0.5), (u64::MAX, 1.)]);
+    w.studio.select_all();
+    let end = w.studio.end;
+    let all = |w: &Window| w.studio.span.as_ref().unwrap().range();
+    assert_eq!(all(&w), 0..u64::MAX);
+    // Whoever asks for a time gets that of the session.
+    let bounded = |w: &Window, what: &str| {
+        let s = &w.studio;
+        assert_eq!(s.time_range(), Some(0..end), "{what}");
+        assert_eq!(s.loopable(), Some(0..end), "{what}");
+        assert_eq!(s.rolled(), 0..end, "{what}");
+        assert_eq!(s.area().unwrap().range, 0..end, "{what}");
+        assert_eq!(s.place().1, Some(0..end), "{what}");
+    };
+    bounded(&w, "selected");
+    // The windows that show it, and the views.
+    w.studio.open_times(None);
+    w.studio.ask_beat();
+    w.frame(vec![]);
+    w.studio.editing.dialog = None;
+    for look in [zooming::Look::Selection, zooming::Look::Toggle] {
+        w.studio.look(look);
+        w.frame(vec![]);
+        assert!(w.studio.zoom.is_finite() && w.studio.zoom >= 1.);
+    }
+    w.studio.look(zooming::Look::Toggle);
+    w.frame(vec![]);
+    bounded(&w, "zoomed");
+    // Its ends and all of it are moved without running over.
+    let by = nudge::Value::Samples(100);
+    for what in [nudge::What::Clips, nudge::What::Start, nudge::What::End] {
+        for later in [true, false] {
+            w.studio.select_all();
+            w.studio.nudge_selection(what, later, by);
+            w.frame(vec![]);
+            assert_eq!(frames(&w, 0).len(), 3);
+        }
+    }
+    // Automation and controllers of the track go by the same selection.
+    w.studio.select_all();
+    w.studio
+        .run(Command::Special(special::Special::Thin).into())?;
+    // On the track itself nothing lies behind the end.
+    let leaves: [fn(&mut Studio); 3] = [
+        |s| s.do_lanes(0, auto_lanes::Do::Hide),
+        |s| s.reselect(edits::Select::ExtendDown).unwrap(),
+        |s| s.reselect(edits::Select::Down).unwrap(),
+    ];
+    for leave in leaves {
+        let mut w = clicked()?;
+        curve(&mut w, 0, &[(0, 1.), (u64::MAX, 1.)]);
+        w.studio.select_all();
+        leave(&mut w.studio);
+        assert!(!w.studio.in_lane());
+        assert_eq!(all(&w), 0..end);
+    }
+    // A range on tracks can still be put behind the end, to record there.
+    w.studio
+        .mark(tools::Span::over(1..=1, &(end..end + 9_000)))?;
+    assert_eq!(w.studio.place().1, Some(end..end + 9_000));
     Ok(())
 }
