@@ -1263,6 +1263,34 @@ fn winding_stops_at_both_ends() {
     }
 }
 #[test]
+fn a_click_on_the_screen_ends_the_wind_of_a_surface() {
+    for (name, view, [rewind, _]) in WINDS {
+        let mut bar = Bar::new(1920.);
+        bar.studio.view = view;
+        bar.frame(vec![Event::PointerMoved(rewind)]);
+        let event = brotools_surface::Event::Button {
+            button: brotools_surface::Button::Forward,
+            down: true,
+        };
+        bar.studio.heed(0, event, true);
+        let before = bar.studio.cursor;
+        // Down and up again within one frame.
+        let click = [true, false].map(|pressed| Event::PointerButton {
+            pos: rewind,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        bar.frame(click.into());
+        let last = bar.wait(1);
+        assert!(last < before, "{name}");
+        // Until it is no tap any more.
+        std::thread::sleep(std::time::Duration::from_millis(410));
+        bar.studio.wind(&egui::Context::default(), true);
+        assert_eq!(bar.wait(1), last, "{name}");
+    }
+}
+#[test]
 fn a_wind_ends_at_the_edge_of_a_loop_that_plays() -> Result<()> {
     const LOOP: std::ops::Range<u64> = 10_000..30_000;
     let ways = WINDS.map(Some).into_iter().chain([None]);
