@@ -1,7 +1,7 @@
 //! The commands of clip gain. In here a line holds the whole gain of its clip, so that a
 //! part of it can be changed. Points count frames of the recording.
 use super::*;
-use std::ops::Range;
+use std::{collections::BTreeSet, ops::Range};
 
 /// The clip gain that Bypass has taken out of force.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -14,11 +14,12 @@ pub struct Bypassed {
 /// Clip gain on the clipboard, counted from where it was copied.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CopiedGain {
-    points: Vec<GainPoint>,
+    /// One curve for each side of a pair.
+    sides: Vec<Vec<GainPoint>>,
     frames: u64,
 }
-/// How much louder a track can be made.
-const TOP: f32 = automation::MAX_GAIN;
+/// The volume of a track, and the parts of its clips that are heard.
+type Plan = Vec<(usize, Vec<GainPoint>, Vec<(usize, Range<u64>)>)>;
 
 /// The level at a frame, and whether it holds there until the next point.
 fn value(points: &[GainPoint], frame: u64) -> (f32, bool) {
@@ -91,27 +92,38 @@ fn plain(mut points: Vec<GainPoint>) -> (f32, Arc<[GainPoint]>) {
     }
     (1., points.into())
 }
-/// Two levels at once. Between points that both move the product bends, which these
-/// follow closely.
-fn product(a: &[GainPoint], b: &[GainPoint], part: &Range<u64>) -> Vec<GainPoint> {
-    let mut frames = [within(a, part), within(b, part)].concat();
-    frames.sort_by_key(|p| p.frame);
-    frames.dedup_by_key(|p| p.frame);
-    let mut out = Vec::new();
-    for (n, from) in frames.iter().enumerate() {
-        let long = frames.get(n + 1).map_or(1, |to| to.frame - from.frame);
-        let still = value(a, from.frame).1 || value(b, from.frame).1;
-        let parts = if still { 1 } else { long.min(8) };
-        for k in 0..parts {
-            let frame = from.frame + long * k / parts;
-            let ((x, one), (y, two)) = (value(a, frame), value(b, frame));
-            out.push(GainPoint {
-                frame,
-                gain: x * y,
-                step: one && two,
-            });
-        }
-    }
+/// Two levels at once, as playback multiplies them.
+fn product(a: &[GainPoint], b: &[GainPoint], part: &Range<u64>) -> Result<Vec<GainPoint>> {
+    let both = vec![within(a, part).into(), within(b, part).into()];
+    let (share, points) = automation::Products::default().of(both)?;
+    let level = |p: &GainPoint| GainPoint {
+        gain: p.gain * share,
+        ..*p
+    };
+    Ok(points.iter().map(level).collect())
+}
+/// Whether two curves are one in this part.
+fn same(a: &[GainPoint], b: &[GainPoint], part: &Range<u64>) -> bool {
+    let points = [within(a, part), within(b, part)].concat();
+    // A step shows on the frame ahead of the next point.
+    let frames = points
+        .iter()
+        .flat_map(|p| [p.frame.saturating_sub(1).max(part.start), p.frame]);
+    frames
+        .into_iter()
+        .all(|f| (value(a, f).0 - value(b, f).0).abs() <= 1e-4)
+}
+/// Moves what is in a part. The line around the old and the new place stays.
+fn slid(line: &[GainPoint], part: &Range<u64>, start: u64) -> Vec<GainPoint> {
+    let to = start..start + (part.end - part.start);
+    let free = |frame: &u64| !part.contains(frame) && !to.contains(frame);
+    let ends = [part, &to].map(|r| [r.start.checked_sub(1), Some(r.end)]);
+    let ends = ends.into_iter().flatten().flatten().filter(free);
+    let mut out = ends.map(|frame| at(line, frame)).collect::<Vec<_>>();
+    out.extend(line.iter().filter(|p| free(&p.frame)));
+    out.extend(moved(&within(line, part), part.start, start));
+    out.sort_by_key(|p| p.frame);
+    out.dedup_by_key(|p| p.frame);
     out
 }
 fn moved(points: &[GainPoint], from: u64, to: u64) -> Vec<GainPoint> {
@@ -160,6 +172,24 @@ impl Clip {
             Some(_) => Err("the clip gain is bypassed. Unbypass it first".into()),
             None => Ok(()),
         }
+    }
+    /// The gain in this time, by the frames of the session.
+    fn gain_over(&self, time: &Range<u64>) -> Vec<GainPoint> {
+        let part = self.part(time);
+        let points = within(&self.gain_curve(), &part);
+        moved(&points, part.start, time.start.max(self.start))
+    }
+    /// Back to 0 dB in this time.
+    fn clear_gain(&mut self, time: &Range<u64>) -> Result<()> {
+        self.editable()?;
+        if self.is_inside(time) {
+            self.gain = 1.;
+            (self.props.line, self.props.bypassed) = Default::default();
+            return Ok(());
+        }
+        self.in_force()?;
+        let part = self.part(time);
+        self.put_gain(rewrite(&self.gain_curve(), &part, within(&[], &part)))
     }
     fn has_gain(&self) -> bool {
         self.gain != 1. || !self.props.line.is_empty()
@@ -212,55 +242,42 @@ impl Session {
                     Err(_) => line.to_vec(),
                 };
             }
-            let own = within(line, part);
-            let left = line.iter().filter(|p| !part.contains(&p.frame));
-            let mut left = left.copied().collect::<Vec<_>>();
-            if left.is_empty() {
-                left.push(at(line, part.start));
+            match part.start.checked_add_signed(by) {
+                Some(start) => slid(line, part, start),
+                None => line.to_vec(),
             }
-            let Some(start) = part.start.checked_add_signed(by) else {
-                return line.to_vec();
-            };
-            let to = start..start + (part.end - part.start);
-            rewrite(&left, &to, moved(&own, part.start, start))
         })
     }
     /// Back to 0 dB in this time.
     pub fn clear_clip_gain_in(&mut self, clips: &Clips, range: &Range<u64>) -> Result<()> {
         let whole = self.whole_clips(clips)?;
-        let mut covered = Clips::new();
-        for &at in &whole {
-            let clip = self.clip(at)?;
-            if clip.is_inside(range) {
-                covered.insert(at);
-            }
-        }
-        let rest = whole.difference(&covered).copied().collect::<Clips>();
         self.staged(|doc| {
-            if !covered.is_empty() {
-                doc.clear_clip_gain(&covered)?;
+            for (t, c) in whole {
+                let clip = &mut doc.tracks[t].clips[c];
+                if clip.overlaps(range) {
+                    clip.clear_gain(range)?;
+                }
             }
-            if rest.is_empty() {
-                return Ok(());
-            }
-            doc.regain(&rest, range, |line, (part, _)| {
-                rewrite(line, part, within(&[], part))
-            })
+            Ok(())
         })
     }
-    /// What Copy takes, from one clip alone.
+    /// What Copy takes, from one clip alone with both its sides.
     pub fn copy_clip_gain(&self, clip: (usize, usize), range: &Range<u64>) -> Result<CopiedGain> {
-        let clip = self.clip(clip)?;
-        if range.is_empty() || range.start < clip.start || clip.end() < range.end {
+        let one = self.clip(clip)?;
+        if range.is_empty() || range.start < one.start || one.end() < range.end {
             return Err("select one clip, or a part of one".into());
         }
-        if clip.props.bypassed.is_some() {
-            return Err("the clip gain is bypassed. Unbypass it first".into());
+        let mut sides = vec![];
+        for t in self.lanes(&[clip.0].into())?.concat() {
+            let clip = self.clip((t, clip.1))?;
+            if clip.props.bypassed.is_some() {
+                return Err("the clip gain is bypassed. Unbypass it first".into());
+            }
+            sides.push(moved(&clip.gain_over(range), range.start, 0));
         }
-        let part = clip.part(range);
         Ok(CopiedGain {
-            points: moved(&within(&clip.gain_curve(), &part), part.start, 0),
-            frames: part.end - part.start,
+            sides,
+            frames: range.end - range.start,
         })
     }
     /// Put it into a clip from here on. What reaches past its end shows once the clip is
@@ -276,15 +293,21 @@ impl Session {
             return Err("place the cursor in a clip".into());
         }
         let range = from..one.end();
-        let sides = self.linked([clip.0]).into_iter().map(|t| (t, clip.1));
+        let sides = self.lanes(&[clip.0].into())?.concat();
+        let first = gain.sides.first().ok_or("copy clip gain first")?;
+        if sides.len() != gain.sides.len() && gain.sides.iter().any(|s| s != first) {
+            return Err(
+                "the two sides of this clip gain differ. Paste it into a stereo clip".into(),
+            );
+        }
         self.staged(|doc| {
-            for (t, c) in sides {
-                let clip = &mut doc.tracks[t].clips[c];
+            for (n, t) in sides.into_iter().enumerate() {
+                let clip = &mut doc.tracks[t].clips[clip.1];
                 clip.in_force()?;
                 let start = clip.part(&range).start;
                 let end = start.checked_add(gain.frames).ok_or("no time left")?;
                 let line = clip.gain_curve();
-                let new = moved(&gain.points, 0, start);
+                let new = moved(gain.sides.get(n).unwrap_or(first), 0, start);
                 let all = from == clip.start && end >= clip.offset + clip.frames;
                 clip.put_gain(lay(&line, (&(start..end), all), new))?;
             }
@@ -316,6 +339,52 @@ impl Session {
         }
         Ok(off)
     }
+    /// What of these clips is heard in this time, by track. Clips that sound at once
+    /// share a fader, so all of them have to want the same level of it. `wanted` tells
+    /// that from the volume, for a clip that is meant or for another one.
+    fn gain_plan(
+        &self,
+        clips: &Clips,
+        range: &Range<u64>,
+        wanted: impl Fn(&[GainPoint], Option<&Clip>, &Range<u64>) -> Vec<GainPoint>,
+    ) -> Result<Plan> {
+        let whole = self.whole_clips(clips)?;
+        let mut out = Plan::new();
+        for t in whole.iter().map(|c| c.0).collect::<BTreeSet<_>>() {
+            let all = &self.tracks[t].clips;
+            let layers = clips::Layers::new(all);
+            let mut heard = Vec::new();
+            for c in (0..all.len()).filter(|&c| all[c].overlaps(range)) {
+                let parts = layers.audible(c).into_iter();
+                let parts = parts.map(|r| r.start.max(range.start)..r.end.min(range.end));
+                heard.extend(parts.filter(|r| !r.is_empty()).map(|r| (c, r)));
+            }
+            heard.sort_by_key(|h| h.1.start);
+            let meant = |c: usize| whole.contains(&(t, c)).then(|| &all[c]);
+            if !heard.iter().any(|h| meant(h.0).is_some()) {
+                continue;
+            }
+            let volume = self.tracks[t].volume_curve()?;
+            for (n, (a, one)) in heard.iter().enumerate() {
+                meant(*a).map_or(Ok(()), Clip::in_force)?;
+                let later = heard[n + 1..].iter();
+                for (b, two) in later.take_while(|h| h.1.start < one.end) {
+                    let both = two.start..one.end.min(two.end);
+                    let [x, y] = [*a, *b].map(|c| wanted(&volume, meant(c), &both));
+                    if !same(&x, &y, &both) {
+                        return Err(format!(
+                            "clips that sound at once on {} would need different volumes",
+                            self.tracks[t].name
+                        )
+                        .into());
+                    }
+                }
+            }
+            heard.retain(|h| meant(h.0).is_some());
+            out.push((t, volume, heard));
+        }
+        Ok(out)
+    }
     /// Move clip gain in this time to the volume automation of the tracks, in place of
     /// what is there or on top of it.
     pub fn clip_gain_to_volume(
@@ -324,28 +393,26 @@ impl Session {
         range: &Range<u64>,
         on_top: bool,
     ) -> Result<()> {
-        let whole = self.whole_clips(clips)?;
+        let plan = self.gain_plan(clips, range, |volume, clip, time| match clip {
+            Some(clip) => clip.gain_over(time),
+            None if on_top => within(&[], time),
+            None => volume.to_vec(),
+        })?;
         self.staged(|doc| {
-            for &(t, c) in &whole {
-                let clip = doc.clip((t, c))?.clone();
-                if !clip.overlaps(range) {
-                    continue;
+            for (t, volume, heard) in plan {
+                let mut new = volume.clone();
+                for (c, time) in heard {
+                    let clip = &mut doc.tracks[t].clips[c];
+                    let mut level = clip.gain_over(&time);
+                    if on_top {
+                        level = product(&volume, &level, &time)?;
+                    }
+                    new = rewrite(&new, &time, level);
+                    clip.clear_gain(&time)?;
                 }
-                clip.in_force()?;
-                let time = range.start.max(clip.start)..range.end.min(clip.end());
-                let part = clip.part(range);
-                let gain = within(&clip.gain_curve(), &part);
-                let gain = moved(&gain, part.start, time.start);
-                let volume = doc.tracks[t].volume_curve()?;
-                let mut new = match on_top {
-                    true => product(&volume, &gain, &time),
-                    false => gain,
-                };
-                // A fader ends there.
-                new.iter_mut().for_each(|p| p.gain = p.gain.min(TOP));
-                doc.tracks[t].put_volume(rewrite(&volume, &time, new));
+                doc.tracks[t].put_volume(new)?;
             }
-            doc.clear_clip_gain_in(clips, range)
+            Ok(())
         })
     }
     /// The other way round. The volume is at 0 dB there then.
@@ -355,29 +422,25 @@ impl Session {
         range: &Range<u64>,
         on_top: bool,
     ) -> Result<()> {
-        let whole = self.whole_clips(clips)?;
+        let plan = self.gain_plan(clips, range, |volume, clip, time| match clip {
+            Some(_) => within(&[], time),
+            None => volume.to_vec(),
+        })?;
         self.staged(|doc| {
-            let old = doc.clone();
-            for &(t, c) in &whole {
-                let clip = &mut doc.tracks[t].clips[c];
-                if !clip.overlaps(range) {
-                    continue;
+            for (t, volume, heard) in plan {
+                let mut rest = volume.clone();
+                for (c, time) in heard {
+                    let clip = &mut doc.tracks[t].clips[c];
+                    let part = clip.part(&time);
+                    let line = clip.gain_curve();
+                    let mut new = moved(&within(&volume, &time), time.start, part.start);
+                    if on_top {
+                        new = product(&line, &new, &part)?;
+                    }
+                    clip.put_gain(lay(&line, (&part, clip.is_inside(&time)), new))?;
+                    rest = rewrite(&rest, &time, within(&[], &time));
                 }
-                clip.in_force()?;
-                let time = range.start.max(clip.start)..range.end.min(clip.end());
-                let part = clip.part(range);
-                let volume = within(&old.tracks[t].volume_curve()?, &time);
-                let volume = moved(&volume, time.start, part.start);
-                let line = clip.gain_curve();
-                let new = match on_top {
-                    true => product(&line, &volume, &part),
-                    false => volume,
-                };
-                let all = clip.is_inside(range);
-                clip.put_gain(lay(&line, (&part, all), new))?;
-                let track = &mut doc.tracks[t];
-                let volume = track.volume_curve()?;
-                track.put_volume(rewrite(&volume, &time, within(&[], &time)));
+                doc.tracks[t].put_volume(rest)?;
             }
             Ok(())
         })
@@ -479,7 +542,22 @@ impl Track {
             false => self.gain_points.iter().map(level).collect(),
         })
     }
-    fn put_volume(&mut self, points: Vec<GainPoint>) {
-        (self.gain, self.gain_points) = plain(points);
+    /// Points end where a fader does, so the fader takes what is above that.
+    fn put_volume(&mut self, mut points: Vec<GainPoint>) -> Result<()> {
+        const MAX: f32 = automation::MAX_GAIN;
+        let peak = points.iter().map(|p| p.gain).fold(0., f32::max);
+        if peak > MAX * MAX {
+            return Err("this is louder than the automation can be".into());
+        }
+        if peak <= MAX {
+            (self.gain, self.gain_points) = plain(points);
+            return Ok(());
+        }
+        let share = peak / MAX;
+        for p in &mut points {
+            p.gain = (p.gain / share).min(MAX);
+        }
+        (self.gain, self.gain_points) = (share, points.into());
+        Ok(())
     }
 }
