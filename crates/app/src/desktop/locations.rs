@@ -6,6 +6,8 @@ use std::collections::BTreeSet;
 pub(super) struct Editor {
     draft: Vec<Location>,
     error: String,
+    /// What was typed last is no place. It is told before anything is saved.
+    typed: String,
 }
 impl Editor {
     fn insert(&mut self, start: u64, end: Option<u64>) {
@@ -36,6 +38,7 @@ impl Studio {
             self.locations = Some(Editor {
                 draft: doc.locations.clone(),
                 error: String::new(),
+                typed: String::new(),
             });
         }
     }
@@ -44,6 +47,7 @@ impl Studio {
         let mut editor = Editor {
             draft: doc.locations.clone(),
             error: String::new(),
+            typed: String::new(),
         };
         let frame = self
             .playback
@@ -108,6 +112,18 @@ impl Studio {
         let Some(mut editor) = self.locations.take() else {
             return;
         };
+        let empty = blank();
+        let bars = rulers::Bars::new(self.doc.as_ref().unwrap_or(&empty), &self.score);
+        let units = self.units;
+        let show = |at| rulers::show(units, at, &bars);
+        let speed = match units {
+            rulers::Units::Samples => 1.,
+            _ => f64::from(bars.rate()) / 1000.,
+        };
+        let field = |ui: &mut egui::Ui, at: &mut u64, typed: &mut String| {
+            let read = |text: &str| rulers::read(units, text, &bars);
+            times::place_field(ui, at, speed, show, read, typed);
+        };
         let mut apply = false;
         let mut go = None;
         let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
@@ -124,9 +140,7 @@ impl Studio {
                     editor.insert(range.start, Some(range.end));
                 }
             });
-            ui.label(
-                "Times in samples · End is exclusive · Go saves changes and recalls the location",
-            );
+            ui.label("End is exclusive · Go saves changes and recalls the location");
             ui.separator();
             let mut remove = None;
             egui::ScrollArea::vertical()
@@ -138,10 +152,10 @@ impl Studio {
                                 ui.colored_label(ACCENT, format!("#{}", l.number));
                                 ui.add(egui::TextEdit::singleline(&mut l.name).desired_width(160.));
                                 ui.label("Start");
-                                ui.add(egui::DragValue::new(&mut l.start));
+                                field(ui, &mut l.start, &mut editor.typed);
                                 if let Some(end) = &mut l.end {
                                     ui.label("End");
-                                    ui.add(egui::DragValue::new(end));
+                                    field(ui, end, &mut editor.typed);
                                 }
                                 if ui.button("Go").clicked() {
                                     go = Some(l.clone());
@@ -163,7 +177,7 @@ impl Studio {
                         ui.horizontal(|ui| {
                             ui.colored_label(DIM, "MIDI");
                             ui.label(&cue.name);
-                            ui.monospace(cue.frame.to_string());
+                            ui.monospace(show(cue.frame));
                             if ui.button("Go").clicked() {
                                 go = Some(Location {
                                     number: 0,
@@ -183,13 +197,19 @@ impl Studio {
             ui.horizontal(|ui| {
                 apply |= ui.button("Apply").clicked();
                 cancel |= ui.button("Cancel").clicked();
-                ui.colored_label(C::LIGHT_RED, &editor.error);
+                let told = match editor.typed.is_empty() {
+                    true => &editor.error,
+                    false => &editor.typed,
+                };
+                ui.colored_label(C::LIGHT_RED, told);
             });
         });
         if cancel {
             return;
         }
-        if apply {
+        if apply && !editor.typed.is_empty() {
+            editor.error = std::mem::take(&mut editor.typed);
+        } else if apply {
             let done = Location::validate(&editor.draft);
             match done.and_then(|()| self.commit_locations(editor.draft.clone())) {
                 Ok(()) => {
@@ -217,6 +237,7 @@ mod tests {
         let mut editor = Editor {
             draft: studio.doc.as_ref().unwrap().locations.clone(),
             error: String::new(),
+            typed: String::new(),
         };
         editor.insert(1000, Some(4000));
         let range = editor.draft[1].clone();
@@ -228,6 +249,110 @@ mod tests {
         assert_eq!(studio.doc.as_ref().unwrap().locations.len(), 1);
         studio.run(Action::Undo(true))?;
         assert_eq!(studio.doc.as_ref().unwrap().locations[1], range);
+        Ok(())
+    }
+    /// What a frame of both windows writes, and where.
+    fn words(
+        studio: &mut Studio,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> Vec<(String, egui::Pos2)> {
+        fn texts(shape: egui::Shape, all: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::Shape::Vec(own) => own.into_iter().for_each(|s| texts(s, all)),
+                egui::Shape::Text(t) => {
+                    let at = t.pos + t.galley.rect.center().to_vec2();
+                    all.push((t.galley.job.text.clone(), at));
+                }
+                _ => {}
+            }
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1_200., 600.))),
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            studio.location_editor(ctx);
+            studio.edit_tempo(ctx);
+        });
+        let mut all = vec![];
+        for s in out.shapes {
+            texts(s.shape, &mut all);
+        }
+        all
+    }
+    fn click(studio: &mut Studio, ctx: &egui::Context, on: &str) {
+        words(studio, ctx, vec![]);
+        let all = words(studio, ctx, vec![]);
+        let found = all.iter().find(|w| w.0 == on);
+        let pos = found.unwrap_or_else(|| panic!("no {on} in {all:?}")).1;
+        words(studio, ctx, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let button = egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            words(studio, ctx, vec![button]);
+        }
+        words(studio, ctx, vec![]);
+    }
+    #[test]
+    fn places_are_in_the_main_time_scale_and_keep_what_nobody_edits() -> Result<()> {
+        use rulers::Units;
+        let ctx = egui::Context::default();
+        let mut studio = Studio::default();
+        studio.add_midi(None)?;
+        let mut doc = studio.doc.clone().unwrap();
+        doc.set_tempo(961, Some(400_000))?;
+        doc.locations = vec![Location {
+            number: 1,
+            start: 24_001,
+            end: Some(96_007),
+            name: "Verse".into(),
+            comments: String::new(),
+        }];
+        studio.refresh(doc.clone(), studio.path.clone(), Default::default())?;
+        for (units, typed, start) in [
+            (Units::Minutes, "0:00.250", 12_000),
+            (Units::Samples, "777", 777),
+            (Units::Timecode, "00:00:00:10", 16_000),
+            (Units::Bars, "1|1|480", 12_000),
+        ] {
+            studio.units = units;
+            studio.refresh(doc.clone(), studio.path.clone(), Default::default())?;
+            let bars = |s: &Studio, at| rulers::show(units, at, &rulers::Bars::new(&doc, &s.score));
+            let (from, to) = (bars(&studio, 24_001), bars(&studio, 96_007));
+            // Going into both fields and out again changes nothing.
+            studio.open_locations();
+            click(&mut studio, &ctx, &from);
+            click(&mut studio, &ctx, &to);
+            click(&mut studio, &ctx, "Apply");
+            assert!(studio.locations.is_none());
+            assert_eq!(studio.doc.as_ref().unwrap().locations, doc.locations);
+            // What is no place is not saved, and what is one leaves the other.
+            studio.open_locations();
+            click(&mut studio, &ctx, &from);
+            words(&mut studio, &ctx, vec![egui::Event::Text("x".into())]);
+            click(&mut studio, &ctx, "Apply");
+            assert!(studio.locations.is_some(), "{units:?}");
+            click(&mut studio, &ctx, &from);
+            words(&mut studio, &ctx, vec![egui::Event::Text(typed.into())]);
+            click(&mut studio, &ctx, "Apply");
+            let own = &studio.doc.as_ref().unwrap().locations[0];
+            assert_eq!((own.start, own.end), (start, Some(96_007)), "{units:?}");
+            // The tempo event keeps its tick as well.
+            studio.open_tempo();
+            studio.tempo.as_mut().unwrap().place(961);
+            let bars = rulers::Bars::new(&doc, &studio.score);
+            let place = event_rows::show_place(units, 961, &bars);
+            click(&mut studio, &ctx, &place);
+            click(&mut studio, &ctx, "Remove tempo");
+            assert!(studio.tempo.is_none());
+            assert_eq!(studio.score.tempo_events().len(), 1, "{units:?}");
+        }
         Ok(())
     }
 }
