@@ -722,19 +722,7 @@ impl Rack {
                 };
                 continue;
             }
-            let until = |rings: f64| {
-                let seconds = (more + rings).min(MAX_TAIL);
-                end.saturating_add((seconds * f64::from(rate)).ceil() as u64)
-            };
-            // What happens while it rings can have it ring on.
-            slot.rings = 0.;
-            for _ in 0..64 {
-                let rings = slot.longest(Self::near(end, rate)..=until(slot.rings));
-                if rings <= slot.rings {
-                    break;
-                }
-                slot.rings = rings;
-            }
+            slot.rings = slot.foresee(end, more, rate);
             more += slot.rings;
         }
         more
@@ -745,7 +733,8 @@ impl Rack {
             let span = Self::near(end, rate)..=u64::MAX;
             let listen = slot.spec.params.iter().position(|p| p.id == "key_listen");
             let on = |i: usize| match slot.lines.reach(Some(i), &span) {
-                Some([_, most]) => most > 0.5,
+                // As playback reads it.
+                Some([_, most]) => slot.spec.params[i].at(most) > 0.5,
                 None => slot.want[i] > 0.5,
             };
             slot.listens = slot.opens(&span) && listen.is_some_and(on);
@@ -806,51 +795,71 @@ impl Slot {
             None => self.on,
         }
     }
-    /// The longest it can ring with what its controls are in this span. They
-    /// are tried one after the other, as each only ever makes it longer or
-    /// shorter on its way. Notes keep what they were struck with.
-    fn longest(&mut self, span: RangeInclusive<u64>) -> f64 {
-        if !self.opens(&span) {
-            return 0.;
-        }
-        let span = match self.spec.role {
-            Role::Instrument => 0..=*span.end(),
-            _ => span,
+    /// How long it can be heard behind its last input, which comes `more` seconds
+    /// after the end. Goes through the settings as playback has them, one moment
+    /// after the other.
+    fn foresee(&mut self, end: u64, more: f64, rate: u32) -> f64 {
+        let frames = |seconds: f64| (seconds * f64::from(rate)).ceil() as u64;
+        let input = end.saturating_add(frames(more));
+        let last = input.saturating_add(frames(MAX_TAIL));
+        // Notes keep what they were struck with.
+        let first = match self.spec.role {
+            Role::Instrument => 0,
+            _ => Rack::near(end, rate),
         };
         let mut set = self.current.clone();
-        let mut moving = Vec::new();
-        for (n, p) in self.spec.params.iter().enumerate() {
-            if let Some([least, most]) = self.lines.reach(Some(n), &span) {
-                let [low, high] = [p.at(least), p.at(most)];
-                let mut all = vec![low, high];
-                if !p.choices.is_empty() {
-                    all.extend((low as i32 + 1..high as i32).map(|x| x as f32));
-                }
-                set[n] = low;
-                moving.push((n, all));
+        let mut on = self.on;
+        // What is inside can be let out later, so it counts as if it was let out
+        // all along.
+        let mixes = self.spec.params.iter().enumerate();
+        let mixes = mixes.filter(|(_, p)| p.id == "mix" || p.id.ends_with("_mix"));
+        let mixes = mixes.map(|(n, _)| {
+            let most = self.lines.reach(Some(n), &(first..=last));
+            (
+                n,
+                most.map_or(set[n], |[_, most]| self.spec.params[n].at(most)),
+            )
+        });
+        let mixes = mixes.collect::<Vec<_>>();
+        let mut known: Option<(Vec<f32>, [f64; 2])> = None;
+        // Until when anything is left inside, and the longest that it can ring.
+        let (mut reach, mut most) = (0f64, 0f64);
+        let (mut heard, mut open) = (0f64, false);
+        for frame in self.lines.moments(first..=last, input) {
+            self.lines.read(frame, self.spec.params, &mut set, &mut on);
+            let same = known.as_ref().filter(|k| k.0 == set[..]).map(|k| k.1);
+            let [own, full] = same.unwrap_or_else(|| {
+                self.process.set(&set);
+                let own = self.process.tail();
+                let mut wide = set.clone();
+                mixes.iter().for_each(|&(n, most)| wide[n] = most);
+                self.process.set(&wide);
+                [own, own.max(self.process.tail())]
+            });
+            if same.is_none() {
+                known = Some((set.to_vec(), [own, full]));
             }
-        }
-        let mut longest = 0f64;
-        for _ in 0..2 {
-            for (n, all) in &moving {
-                let mut best = (-1., set[*n]);
-                for &x in all {
-                    set[*n] = x;
-                    self.process.set(&set);
-                    let tail = self.process.tail();
-                    if tail > best.0 {
-                        best = (tail, x);
-                    }
-                }
-                set[*n] = best.1;
-                longest = longest.max(best.0);
+            let behind = |frame: u64| frame.saturating_sub(input) as f64 / f64::from(rate);
+            let at = behind(frame);
+            if open {
+                // Controls glide, so what is shut here is still heard for a while.
+                heard = heard.max(behind(frame + u64::from(rate / 4)).min(reach));
             }
+            // A longer line has what is older, and a longer decay goes on with
+            // what is left.
+            if at <= reach || at < full {
+                if full > most {
+                    reach = reach.max(at + full);
+                }
+                (reach, most) = (reach.max(full), most.max(full));
+            }
+            open = on && own > 0. && at <= reach;
         }
-        if moving.is_empty() {
-            longest = self.process.tail();
+        if open {
+            heard = heard.max(reach);
         }
         self.process.set(&self.current);
-        longest
+        heard.min(MAX_TAIL)
     }
     /// Move the controls part of the way to their live values.
     fn steer(&mut self, share: f32) {
