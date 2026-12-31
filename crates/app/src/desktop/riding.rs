@@ -31,6 +31,8 @@ pub(super) enum Hand {
     Desk(usize, u64),
     /// The same on its knob, which never tells.
     Knob(usize, u64),
+    /// In the plug-in window with this number.
+    Plugin(u64),
 }
 /// The hands on one control. Those that cannot tell when they let go do so by
 /// themselves.
@@ -47,6 +49,8 @@ pub(super) enum What {
     SendPan(u8, PanSide),
     Mute,
     SendMute(u8),
+    /// The control at this place of the plug-in in this slot.
+    Plugin(u8, u8),
 }
 /// Does the same with a track or with its send, whichever has the control.
 macro_rules! owner {
@@ -73,6 +77,7 @@ impl What {
             all.extend([Self::Send(n), Self::SendMute(n)]);
             all.extend(sides.map(|side| Self::SendPan(n, side)));
         }
+        all.extend(Self::plugs(track));
         all
     }
     pub fn of(knob: Knob) -> Self {
@@ -94,7 +99,7 @@ impl What {
             Self::Send(n) => Knob::SendLevel(n),
             Self::SendPan(n, PanSide::Left) => Knob::SendLeft(n),
             Self::SendPan(n, PanSide::Right) => Knob::SendRight(n),
-            Self::Mute | Self::SendMute(_) => return None,
+            Self::Mute | Self::SendMute(_) | Self::Plugin(..) => return None,
         })
     }
     pub fn attribute(self) -> Attribute {
@@ -105,6 +110,8 @@ impl What {
             Self::SendPan(n, _) => Attribute::SendPan(n),
             Self::Mute => Attribute::Mute,
             Self::SendMute(n) => Attribute::SendMute(n),
+            Self::Plugin(n, plugs::BYPASSED) => Attribute::Bypass(n),
+            Self::Plugin(n, _) => Attribute::Plugin(n),
         }
     }
     fn is_mute(self) -> bool {
@@ -113,12 +120,15 @@ impl What {
     /// That of the send it belongs to.
     pub fn slot(self) -> Option<usize> {
         match self {
-            Self::Volume | Self::Pan(_) | Self::Mute => None,
+            Self::Volume | Self::Pan(_) | Self::Mute | Self::Plugin(..) => None,
             Self::Send(n) | Self::SendPan(n, _) | Self::SendMute(n) => Some(n.into()),
         }
     }
     /// The same control after an edit of its track. None if its send is gone.
     pub fn after(self, old: &Track, new: &Track) -> Option<Self> {
+        if self.is_plugin() {
+            return self.is_alike(old, new).then_some(self);
+        }
         let Some(n) = self.slot() else {
             return Some(self);
         };
@@ -164,6 +174,7 @@ impl What {
         let pan = match self {
             Self::Volume => return "volume".into(),
             Self::Mute => return "mute".into(),
+            Self::Plugin(..) => return self.plug_name(track),
             Self::Send(_) => "level",
             Self::SendMute(_) => "mute",
             // A mono strip has only one.
@@ -190,18 +201,20 @@ impl What {
             .is_some_and(|line| line.moves(&sums.of(&line), within))
     }
     pub fn is_level(self) -> bool {
-        self.side().is_none() && !self.is_mute()
+        self.side().is_none() && !self.is_mute() && !self.is_plugin()
     }
     /// The value at a height of its lane, from 0 to 1.
     pub fn value_at(self, part: f32) -> f32 {
         match self.is_level() {
             true => mix::gain_at(part),
+            false if self.is_plugin() => part,
             false => 1. - 2. * part,
         }
     }
     /// A value in words.
-    pub fn reads(self, value: f32) -> String {
+    pub fn reads(self, track: &Track, value: f32) -> String {
         match self.is_level() {
+            false if self.is_plugin() => self.plug_reads(track, value),
             true => format!("{} dB", mix::written(value)),
             false => tracks::pan_text(value),
         }
@@ -209,11 +222,16 @@ impl What {
     fn side(self) -> Option<PanSide> {
         match self {
             Self::Volume | Self::Send(_) | Self::Mute | Self::SendMute(_) => None,
+            Self::Plugin(..) => None,
             Self::Pan(side) | Self::SendPan(_, side) => Some(side),
         }
     }
     /// The control moves by itself.
     fn moves(self, track: &Track) -> bool {
+        if self.is_plugin() {
+            let line = self.plug_line(track).filter(|l| l.len() > 0);
+            return line.is_some() && !track.is_automation_off();
+        }
         let moves = owner!(self, track, get, own => match self.side() {
             None if self.is_mute() => own.is_switched(),
             None => own.is_ridden(),
@@ -233,6 +251,9 @@ impl What {
     }
     /// Where the control stands without its automation.
     fn rest(self, track: &Track) -> Option<At> {
+        if self.is_plugin() {
+            return self.plug_rest(track).map(At::Spot);
+        }
         owner!(self, track, get, own => match self.side() {
             None if self.is_mute() => Some(At::Mute(own.mute)),
             None => Some(At::Level(own.level())),
@@ -241,6 +262,12 @@ impl What {
     }
     /// Where its automation has it at this frame.
     fn at(self, track: &Track, frame: u64) -> Option<At> {
+        if self.is_plugin() {
+            return match track.is_automation_off() {
+                true => self.rest(track),
+                false => self.plug_line(track)?.at(frame),
+            };
+        }
         owner!(self, track, get, own => match self.side() {
             None if self.is_mute() => Some(At::Mute(own.mute_at(frame))),
             None => Some(At::Level(own.level_at(frame))),
@@ -248,6 +275,9 @@ impl What {
         })?
     }
     fn line(self, track: &Track) -> Option<Line> {
+        if self.is_plugin() {
+            return self.plug_line(track);
+        }
         owner!(self, track, get, own => match self.side() {
             None if self.is_mute() => Some(Line::Mute(own.mutes())),
             None => Some(Line::Volume(own.volume())),
@@ -259,9 +289,13 @@ impl What {
     }
     /// Puts the control there without its automation.
     fn set(self, track: &mut Track, to: At) {
+        if let At::Spot(spot) = to {
+            return self.plug_set(track, spot);
+        }
         owner!(self, track, get_mut, own => match to {
             At::Level(level) => own.set_level(level),
             At::Mute(on) => own.mute = on,
+            At::Spot(_) => {}
             At::Pan(side, at) => {
                 if let Some(mut pan) = own.place() {
                     side.set(&mut pan, at);
@@ -272,27 +306,40 @@ impl What {
     }
     /// The same, and takes its automation away.
     fn stand(self, track: &mut Track, to: At) {
+        if let At::Spot(spot) = to {
+            self.plug_set(track, spot);
+            return self.plug_give(track, Default::default());
+        }
         owner!(self, track, get_mut, own => match to {
             At::Level(level) => own.stand(level),
             At::Mute(on) => own.stand_mute(on),
+            At::Spot(_) => {}
             At::Pan(side, at) => own.stand_side(side, at),
         });
     }
     /// Has all of this line as it is. Joining the sides of a pan again could move
     /// points, and then it would no longer be what was written.
     fn give(self, track: &mut Track, line: Line) {
+        if let Line::Spot(line) = line {
+            return self.plug_give(track, line.points);
+        }
         owner!(self, track, get_mut, own => match line {
             Line::Volume(line) => (own.gain, own.gain_points) = line,
             Line::Pan(_, (pan, points)) => (own.pan, own.pan_points) = (Some(pan), points),
             Line::Mute(line) => (own.mute, own.mute_points) = line,
+            Line::Spot(_) => {}
         });
     }
     /// Only what belongs to it. The other side of a pan stays.
     fn put(self, track: &mut Track, line: Line) {
+        if let Line::Spot(line) = line {
+            return self.plug_give(track, line.points);
+        }
         owner!(self, track, get_mut, own => match line {
             Line::Volume(line) => (own.gain, own.gain_points) = line,
             Line::Pan(side, path) => own.put_side(side, &path),
             Line::Mute(line) => (own.mute, own.mute_points) = line,
+            Line::Spot(_) => {}
         });
     }
 }
@@ -303,6 +350,8 @@ enum At {
     Level(f32),
     Pan(PanSide, f32),
     Mute(bool),
+    /// A control of a plug-in, on its way from zero to one.
+    Spot(f32),
 }
 impl At {
     fn side(side: PanSide, pan: Pan) -> Option<Self> {
@@ -316,6 +365,7 @@ enum Line {
     /// This side of the path counts.
     Pan(PanSide, PanPath),
     Mute(Mutes),
+    Spot(plugs::Spots),
 }
 impl Line {
     fn at(&self, frame: u64) -> Option<At> {
@@ -323,6 +373,7 @@ impl Line {
             Self::Volume((gain, points)) => Some(At::Level(level_at((*gain, points), frame))),
             Self::Pan(side, (pan, points)) => At::side(*side, pan_at(Some(*pan), points, frame)?),
             Self::Mute((on, points)) => Some(At::Mute(muted_at((*on, points), frame))),
+            Self::Spot(own) => Some(At::Spot(own.at(frame))),
         }
     }
     /// Puts the moves into it. What does not belong to it is as in `now`.
@@ -334,6 +385,7 @@ impl Line {
                 Ok(Self::Pan(side, done))
             }
             (Self::Mute(own), _, Moves::Mute(ride)) => write_mutes(own, ride).map(Self::Mute),
+            (Self::Spot(own), _, Moves::Level(ride)) => own.write(ride, back).map(Self::Spot),
             _ => Err("these moves belong to another control".into()),
         }
     }
@@ -344,6 +396,7 @@ impl Line {
             Self::Volume((_, points)) => points.len(),
             Self::Pan(_, (_, points)) => points.len(),
             Self::Mute((_, points)) => points.len(),
+            Self::Spot(own) => own.points.len(),
         }
     }
     fn is_shared(&self) -> bool {
@@ -351,6 +404,7 @@ impl Line {
             Self::Volume((_, points)) => Arc::strong_count(points) > 1,
             Self::Pan(_, (_, points)) => Arc::strong_count(points) > 1,
             Self::Mute((_, points)) => Arc::strong_count(points) > 1,
+            Self::Spot(own) => Arc::strong_count(&own.points) > 1,
         }
     }
     fn frame(&self, n: usize) -> u64 {
@@ -358,12 +412,14 @@ impl Line {
             Self::Volume((_, points)) => points[n].frame,
             Self::Pan(_, (_, points)) => points[n].frame,
             Self::Mute((_, points)) => points[n].frame,
+            Self::Spot(own) => own.points[n].frame,
         }
     }
     fn is_step(&self, n: usize) -> bool {
         match self {
             Self::Volume((_, points)) => points[n].step,
             Self::Pan(_, (_, points)) => points[n].step,
+            Self::Spot(own) => own.points[n].step,
             // It stays as it is up to the next one.
             Self::Mute(_) => true,
         }
@@ -374,6 +430,7 @@ impl Line {
             Self::Volume((_, points)) => points.partition_point(|p| p.frame < frame),
             Self::Pan(_, (_, points)) => points.partition_point(|p| p.frame < frame),
             Self::Mute((_, points)) => points.partition_point(|p| p.frame < frame),
+            Self::Spot(own) => own.points.partition_point(|p| p.frame < frame),
         }
     }
     /// What a point says, for one side of a pan.
@@ -382,12 +439,13 @@ impl Line {
             (Self::Volume((_, points)), _) => points[n].gain,
             (Self::Pan(_, (_, points)), PanSide::Left) => points[n].left,
             (Self::Pan(_, (_, points)), PanSide::Right) => points[n].right.unwrap_or(0.),
+            (Self::Spot(own), _) => own.points[n].gain,
             (Self::Mute((_, points)), _) => f32::from(u8::from(!points[n].mute)),
         }
     }
     fn side(&self) -> PanSide {
         match self {
-            Self::Volume(_) | Self::Mute(_) => PanSide::Left,
+            Self::Volume(_) | Self::Mute(_) | Self::Spot(_) => PanSide::Left,
             Self::Pan(side, _) => *side,
         }
     }
@@ -506,6 +564,7 @@ impl Sums {
             Line::Volume((_, points)) => points.as_ptr() as usize,
             Line::Pan(_, (_, points)) => points.as_ptr() as usize,
             Line::Mute((_, points)) => points.as_ptr() as usize,
+            Line::Spot(own) => own.points.as_ptr() as usize,
         };
         let mut all = self.0.borrow_mut();
         // The points are held here, so nothing else can be in their place.
@@ -516,6 +575,7 @@ impl Sums {
                 (Line::Volume(_), Line::Volume(_))
                     | (Line::Pan(..), Line::Pan(..))
                     | (Line::Mute(_), Line::Mute(_))
+                    | (Line::Spot(_), Line::Spot(_))
             )
         {
             return sum.clone();
@@ -536,6 +596,7 @@ impl Trace {
             At::Pan(_, at) => (1. - at) / 2.,
             // Muted is down.
             At::Mute(on) => f32::from(u8::from(!on)),
+            At::Spot(at) => at,
         }
     }
     pub fn at(&self, frame: u64) -> f32 {
@@ -566,6 +627,7 @@ impl Trace {
                 .to_vec(),
             Line::Pan(..) => vec![(1., "L"), (0.5, "C"), (0., "R")],
             Line::Mute(_) => vec![(1., "on"), (0., "muted")],
+            Line::Spot(_) => vec![(1., "max"), (0., "min")],
         }
     }
 }
@@ -580,7 +642,7 @@ enum Moves {
 impl Moves {
     fn new(frame: u64, to: At) -> Self {
         match to {
-            At::Level(level) => {
+            At::Level(level) | At::Spot(level) => {
                 let mut ride = Ride::default();
                 ride.note(frame, level);
                 Self::Level(ride)
@@ -591,7 +653,7 @@ impl Moves {
     }
     fn note(&mut self, frame: u64, to: At) {
         match (self, to) {
-            (Self::Level(ride), At::Level(level)) => ride.note(frame, level),
+            (Self::Level(ride), At::Level(level) | At::Spot(level)) => ride.note(frame, level),
             (Self::Pan(ride), At::Pan(_, at)) => ride.note(frame, at),
             (Self::Mute(ride), At::Mute(on)) => ride.note(frame, on),
             _ => {}
@@ -801,6 +863,8 @@ pub(super) struct Riding {
     bare: bool,
     /// A mute was heard, and the next turn of a loop has to play it from there.
     turned: bool,
+    /// The points of the plug-ins that the stream was made with.
+    made: plugs::Made,
     /// The last mark that was given out.
     marks: u64,
     /// The last marks of presses that others followed before they were heard. Each
@@ -813,6 +877,7 @@ impl Riding {
     /// A new stream plays by the curves of this session.
     pub fn fresh(&mut self, heard: &Session, delays: brotools_engine::Delays) {
         self.sent = Sent::of(&heard.tracks);
+        self.made = plugs::made(heard);
         self.delays = delays;
         self.late = false;
         self.owed.clear();
@@ -1004,7 +1069,7 @@ impl Riding {
     /// The value that its automation has here, also while that is off.
     pub fn value(&self, doc: &Session, i: usize, what: What, at: u64) -> Option<f32> {
         self.line(doc, i, what)?.at(at).map(|at| match at {
-            At::Level(v) | At::Pan(_, v) => v,
+            At::Level(v) | At::Pan(_, v) | At::Spot(v) => v,
             At::Mute(on) => f32::from(u8::from(!on)),
         })
     }
@@ -1019,6 +1084,7 @@ impl Riding {
             At::Pan(_, at) => tracks::pan_text(at),
             At::Mute(true) => "muted".into(),
             At::Mute(false) => "not muted".into(),
+            At::Spot(at) => what.reads(&doc.tracks[i], at),
         })
     }
     fn own(&self, doc: &Session, i: usize, what: What, at: u64) -> Option<At> {
@@ -1292,6 +1358,9 @@ fn near(doc: &Session) -> u64 {
     u64::from(doc.sample_rate) / 20
 }
 
+#[path = "riding_plugs.rs"]
+pub(super) mod plugs;
+
 impl Studio {
     /// Automation is written while the session plays. A take has its own plans
     /// for the session, so nothing is written during one, nor behind a dialog.
@@ -1335,7 +1404,8 @@ impl Studio {
         };
         let mut began = false;
         for n in doc.followers(i, what.attribute()) {
-            if !self.riding.may_write(doc, n, what) || !fits(&doc.tracks[n]) {
+            let alike = what.is_alike(&doc.tracks[i], &doc.tracks[n]);
+            if !self.riding.may_write(doc, n, what) || !fits(&doc.tracks[n]) || !alike {
                 continue;
             }
             if self.riding.open(n, what).is_none() {
@@ -1441,10 +1511,21 @@ impl Studio {
                 owner!(what, track, get_mut, own => own.stand_at(pan));
             }
         }
-        let knob = what.knob().ok_or("a button cannot be turned")?;
-        moved.turn(i, knob, goal, false)?;
         let mut kept = None;
-        let group = doc.followers(i, what.attribute());
+        let mut group = doc.followers(i, what.attribute());
+        if what.is_plugin() {
+            let own = |&n: &usize| {
+                let track = &doc.tracks[n];
+                what.is_alike(&doc.tracks[i], track) && !what.is_frozen(track)
+            };
+            group.retain(own);
+            for &n in &group {
+                what.set(&mut moved.tracks[n], At::Spot(goal));
+            }
+        } else {
+            let knob = what.knob().ok_or("a button cannot be turned")?;
+            moved.turn(i, knob, goal, false)?;
+        }
         let writes = group.iter().any(|&n| self.riding.open(n, what).is_some());
         for &n in &group {
             // It is still played, but takes no more moves.
@@ -1528,6 +1609,7 @@ impl Studio {
             What::SendPan(..) => "send pan",
             What::Mute => "mute",
             What::SendMute(_) => "send mute",
+            What::Plugin(..) => "plug-in",
         };
         let name = &doc.tracks[i].name;
         self.status = format!("{name} follows its {what} automation · {how}");
@@ -1545,6 +1627,7 @@ impl Studio {
         if self.riding.letting {
             self.hold_back(|riding, doc, i, what| riding.bar(doc, i, what).is_some());
         }
+        self.lead_inserts();
     }
     /// Where a hand moves a fader. The window may not have seen the stream go on,
     /// or begin elsewhere.
@@ -1978,7 +2061,7 @@ impl Studio {
             let writes = self.riding.mode(doc, i) == AutomationMode::Write;
             let writes = writes && !self.riding.leaving.contains(&i) && fits(track);
             for what in What::all(track).into_iter().filter(|_| writes) {
-                if self.riding.bar(doc, i, what).is_some() {
+                if self.riding.bar(doc, i, what).is_some() || what.is_frozen(track) {
                     continue;
                 }
                 // The button of a take that is not chosen is no mute, and neither is
