@@ -926,7 +926,10 @@ impl Studio {
                 self.editing.steady = Default::default();
                 return Err(e);
             }
+            doc.settle_note_clips(Some(old))?;
             doc.keep_listed(old);
+        } else {
+            doc.settle_note_clips(None)?;
         }
         self.take_in(doc, path, pool, bound)
     }
@@ -3332,7 +3335,8 @@ impl Studio {
                         bars: &bars,
                         track: i,
                         lane,
-                        covered,
+                        covered: covered || track.shows_note_clips(),
+                        clips: track.shows_note_clips(),
                         color: if quiet { C::from_gray(119) } else { color },
                         tool: self.tool,
                         shape: self.editors.shape,
@@ -3360,7 +3364,7 @@ impl Studio {
                 let order = clip_view::order(shown);
                 let find = |at: egui::Pos2| {
                     // What plays is not what could be edited.
-                    if frozen {
+                    if frozen || track.midi.is_some() && !track.shows_note_clips() {
                         return None;
                     }
                     let clips = order.iter().rev().map(|&j| (j, place(&track.clips[j])));
@@ -3507,7 +3511,7 @@ impl Studio {
                         _ => color,
                     };
                     // Over notes the waveform stands on its own.
-                    let bare = frozen && track.midi.is_some();
+                    let bare = track.midi.is_some() && !track.shows_note_clips();
                     let ink = match bare {
                         true => C::from_white_alpha(110),
                         false => ink,
@@ -3532,7 +3536,11 @@ impl Studio {
                             wave(k, ink.gamma_multiply(0.6)).paint(&p, both, self.waves, &drawing);
                         }
                     }
-                    if own.sides.is_empty() {
+                    if clip.holds_notes() {
+                        if track.shows_note_clips() {
+                            clip_view::sketch(&cp, clip, whole, ink);
+                        }
+                    } else if own.sides.is_empty() {
                         let place = rect.shrink2(vec2(4., 0.));
                         tracks::fitted(ui, place, 10., ink, "Offline");
                     }
