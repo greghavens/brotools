@@ -49,6 +49,9 @@ pub struct ClipProps {
     /// It is a clip of notes and has no recording.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notes: Option<Box<NoteClip>>,
+    /// What it was stretched from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warp: Option<Box<elastic::Warp>>,
     #[serde(skip)]
     pub mark: ClipMark,
 }

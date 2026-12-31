@@ -180,11 +180,11 @@ pub(super) fn listed(doc: &Session) -> Result<BTreeMap<PathBuf, Option<String>>>
 /// Every media reference of a session with its identity.
 pub(super) fn sources(doc: &Session) -> impl Iterator<Item = (&Path, Option<&str>)> {
     let tracks = doc.tracks.iter().flat_map(|t| {
-        let clips = t.recordings().flat_map(|c| c.files());
+        let clips = t.recordings().flat_map(|c| c.sources());
         let sounds = t.inserts.iter().filter_map(|i| i.impulse.as_ref());
         clips.chain(sounds.map(|i| (i.media.as_path(), i.sha256.as_deref())))
     });
-    tracks.chain(doc.loose.iter().flat_map(|c| c.files()))
+    tracks.chain(doc.loose.iter().flat_map(|c| c.sources()))
 }
 /// The same, to change them.
 pub(super) fn references(
@@ -193,11 +193,11 @@ pub(super) fn references(
     let tracks = doc.tracks.iter_mut().flat_map(|t| {
         let frozen = t.frozen.iter_mut().flat_map(|f| &mut f.clips);
         let clips = t.clips.iter_mut().chain(frozen);
-        let clips = clips.flat_map(|c| c.files_mut());
+        let clips = clips.flat_map(|c| c.sources_mut());
         let sounds = t.inserts.iter_mut().filter_map(|i| i.impulse.as_mut());
         clips.chain(sounds.map(|i| (&mut i.media, &mut i.sha256)))
     });
-    tracks.chain(doc.loose.iter_mut().flat_map(|c| c.files_mut()))
+    tracks.chain(doc.loose.iter_mut().flat_map(|c| c.sources_mut()))
 }
 impl super::plugins::Impulse {
     /// Refer to a sound file from this project, and to what it holds now.
@@ -406,6 +406,13 @@ impl Session {
         let native = root.join(name);
         control.prepare(&native)?;
         let mut sizes = BTreeMap::new();
+        // The recording behind a stretched clip need not have been played. Then there is
+        // nothing to compare it with, and the copy just checked is its identity.
+        let played = self.tracks.iter().flat_map(|t| t.recordings());
+        let played = played.chain(&self.loose).flat_map(|c| c.files());
+        let played = played
+            .map(|(media, _)| media)
+            .collect::<std::collections::BTreeSet<_>>();
         for (hash, target) in unique {
             let (audio, _) = super::decode(&root.join(&target), next.sample_rate, Some(&hash))?;
             if let Some(pool) = pool {
@@ -413,11 +420,12 @@ impl Session {
                     .iter()
                     .filter(|r| !r.previously_verified && r.collected == target)
                 {
-                    pool.matches_source(
-                        &parent(project).join(&record.original),
-                        next.sample_rate,
-                        &audio,
-                    )?;
+                    let source = parent(project).join(&record.original);
+                    if played.contains(record.original.as_path())
+                        || pool.holds(&source, next.sample_rate)
+                    {
+                        pool.matches_source(&source, next.sample_rate, &audio)?;
+                    }
                 }
             }
             sizes.insert(target, audio.len() as u64);

@@ -63,6 +63,9 @@ pub struct TrackProps {
     pub automation: Automated,
     #[serde(skip_serializing_if = "InputOnly::is_off")]
     pub input_only: InputOnly,
+    /// It has Elastic Audio, of this kind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elastic: Option<elastic::Elastic>,
     #[serde(skip)]
     pub mark: Mark,
 }

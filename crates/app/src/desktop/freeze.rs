@@ -379,7 +379,7 @@ impl Studio {
         }
         let mut next = before.clone();
         next.unfreeze_tracks(&tracks);
-        self.rendered(before, next, self.pool.clone(), BTreeSet::new())?;
+        self.rendered(before, next, self.pool.clone(), (BTreeSet::new(), "Frozen"))?;
         self.status = "Unfrozen".into();
         Ok(())
     }
@@ -397,7 +397,7 @@ impl Studio {
         })
     }
     /// Run a render beside the window. It works on copies of the session.
-    fn render(
+    pub(super) fn render(
         &mut self,
         title: &'static str,
         work: impl FnOnce(
@@ -497,6 +497,7 @@ impl Studio {
             let first = made.files.first().map(|f| f.display().to_string());
             let first = first.unwrap_or_default();
             self.status = match made.files.len() {
+                0 => "Nothing to change".into(),
                 1 => format!("Bounced · {first}"),
                 n => format!("Bounced {n} files · {first}"),
             };
@@ -518,7 +519,13 @@ impl Studio {
         // What was written meanwhile comes on top of the result.
         self.settle_mix();
         let result = match self.doc.as_ref() == Some(&job.before) {
-            true => self.rendered(job.before.clone(), doc, made.pool, made.tracks),
+            true => {
+                let done = match job.title {
+                    elastic::NAME => "Warped",
+                    _ => "Frozen",
+                };
+                self.rendered(job.before.clone(), doc, made.pool, (made.tracks, done))
+            }
             false => Err("the session changed during the render".into()),
         };
         result.map_err(|e| discard(&made.files, e))
@@ -529,13 +536,13 @@ impl Studio {
         before: Session,
         next: Session,
         pool: MediaPool,
-        new: BTreeSet<usize>,
+        (new, done): (BTreeSet<usize>, &str),
     ) -> Result<()> {
         if !new.is_empty() {
             return self.adopt(before, next, pool, new, "Committed");
         }
         let (span, chosen) = (self.span.clone(), self.chosen());
-        self.adopt(before, next, pool, chosen, "Frozen")?;
+        self.adopt(before, next, pool, chosen, done)?;
         self.span = span;
         self.reveal = None;
         Ok(())

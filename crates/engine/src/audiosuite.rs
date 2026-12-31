@@ -1286,5 +1286,6 @@ fn attach(clip: &mut Clip, file: PathBuf, project: &Path) -> Result<()> {
     clip.muted = false;
     // The channel it played is all there is in the new file.
     clip.props.channel = None;
+    clip.props.warp = None;
     Ok(())
 }

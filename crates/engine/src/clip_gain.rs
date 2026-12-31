@@ -503,7 +503,7 @@ impl Session {
                     (f.first, f.end) = (f.first - from, f.end - from);
                 }
                 let props = &mut clip.props;
-                (props.line, props.channel) = Default::default();
+                (props.line, props.channel, props.warp) = Default::default();
                 props.sync = props.sync.and_then(|s| s.checked_sub(from));
                 let back = i64::try_from(from)?;
                 for group in props.groups.iter_mut().chain(&mut props.ungrouped) {

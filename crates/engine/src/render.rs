@@ -1039,7 +1039,7 @@ fn put_back(from: &Path, to: &Path) -> Result<()> {
     }
 }
 /// Publish a finished file under the first free name.
-fn keep(
+pub(super) fn keep(
     mut file: tempfile::NamedTempFile,
     root: &Path,
     name: &str,

@@ -478,6 +478,10 @@ impl MediaPool {
         let held = self.files.get(&(path, rate));
         Ok(held.ok_or("source not present in open project cache")?.wide)
     }
+    pub(super) fn holds(&self, path: &Path, rate: u32) -> bool {
+        let path = path.canonicalize();
+        path.is_ok_and(|path| self.files.contains_key(&(path, rate)))
+    }
     pub(super) fn matches_source(&self, path: &Path, rate: u32, frames: &[Frame]) -> Result<()> {
         let cached = self
             .files
@@ -748,7 +752,7 @@ impl Session {
         // What only the Clip List uses is not heard. It may be missing, and then
         // still says where it was.
         let old = std::path::absolute(parent(from))?;
-        for (media, _) in loose.iter_mut().flat_map(|c| c.files_mut()) {
+        for (media, _) in loose.iter_mut().flat_map(|c| c.sources_mut()) {
             let full = old.join(&*media);
             let full = full.canonicalize().unwrap_or(full);
             *media = portable_path(&full, &root);
