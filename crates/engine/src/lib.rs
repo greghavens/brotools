@@ -47,6 +47,8 @@ mod phrases;
 mod picking;
 pub use phrases::{Close, Paste, Phrase};
 pub use picking::{Criteria, Pick, Split};
+mod playlists;
+pub use playlists::Playlist;
 pub mod plugins;
 mod ranges;
 pub use pan::{Pan, PanDepth};
@@ -600,7 +602,7 @@ impl Session {
     }
     /// Everything about strips and clips that shows without their files.
     fn check_strips(&self) -> Result<()> {
-        takes::validate(&self.tracks)?;
+        takes::validate_lanes(&self.tracks)?;
         for t in &self.tracks {
             if !(-1.0..=1.0).contains(&t.balance) || !t.gain.is_finite() {
                 return Err("invalid mixer settings".into());

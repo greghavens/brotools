@@ -171,7 +171,7 @@ impl Numbers {
             made: BTreeMap::new(),
         }
     }
-    fn take(&mut self) -> Result<u32> {
+    pub fn take(&mut self) -> Result<u32> {
         let id = self.next.ok_or("clip group limit")?;
         self.next = id.checked_add(1);
         Ok(id)
@@ -519,8 +519,8 @@ impl Session {
             for &c in &out {
                 keys.extend(self.clip(c)?.groups_across(at));
             }
-            for (t, track) in self.tracks.iter().enumerate() {
-                for (c, clip) in track.clips.iter().enumerate() {
+            for t in self.rows() {
+                for (c, clip) in self.tracks[t].clips.iter().enumerate() {
                     if clip.groups_across(at).any(|k| keys.contains(&k)) {
                         out.insert((t, c));
                     }
