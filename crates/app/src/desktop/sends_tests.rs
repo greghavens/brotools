@@ -514,3 +514,30 @@ fn escape_and_the_release_count_in_their_order() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn a_send_is_made_safe_in_its_window() -> Result<()> {
+    let mut window = window()?;
+    window.send();
+    let first = sent(&window, 0, 0);
+    let done = window.studio.history.done();
+    click(&mut window, 123., 54.);
+    let safe = BusSend {
+        safe: true,
+        ..first.clone()
+    };
+    assert_eq!(sent(&window, 0, 0), safe);
+    assert_eq!(window.studio.history.done(), done + 1);
+    // It is there with every other change, and no other send has it.
+    click(&mut window, 65., 167.);
+    assert!(sent(&window, 0, 0).mute && sent(&window, 0, 0).safe);
+    assert!(!sent(&window, 0, 1).safe);
+    for _ in 0..2 {
+        window.studio.run(Action::Undo(false))?;
+    }
+    assert_eq!(sent(&window, 0, 0), first);
+    // The next click takes it off.
+    click(&mut window, 123., 54.);
+    click(&mut window, 123., 54.);
+    assert_eq!(sent(&window, 0, 0), first);
+    Ok(())
+}

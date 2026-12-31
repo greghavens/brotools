@@ -1,0 +1,454 @@
+//! What may be written, on simulated streams and in the window itself.
+use super::super::hear::tests::Room;
+use super::super::riding::Hand;
+use super::super::riding::tests::{change, doc, mode, points, pull, release};
+use super::*;
+use brotools_engine::{AutomationMode, Group, Pan, PanSide, Send, Track};
+use tools::tests::Window;
+
+const VOLUME: Part = Part::Output;
+
+#[track_caller]
+fn near(is: f32, wanted: f32) {
+    assert!((is - wanted).abs() < 0.01, "{is} instead of {wanted}");
+}
+fn only(off: &[Type]) -> Writing {
+    let all = off.iter();
+    all.fold(Writing::default(), |w, &one| w.turned(one, false))
+}
+fn suspended() -> Writing {
+    Writing {
+        suspended: true,
+        ..Default::default()
+    }
+}
+fn shown(room: &Room, i: usize) -> f32 {
+    room.studio.riding.fader(doc(room), i, room.studio.cursor)
+}
+fn steps(room: &Room) -> usize {
+    room.studio.history.done()
+}
+type Set = fn(&mut Studio, bool);
+/// Ways to bar the volume of the first track, and to let it be again.
+fn bars() -> [(&'static str, Set); 3] {
+    [
+        ("enable", |s, on| {
+            s.set_writing(if on { only(&[Type::Volume]) } else { only(&[]) })
+        }),
+        ("suspend", |s, on| {
+            s.set_writing(if on { suspended() } else { only(&[]) })
+        }),
+        ("safe", |s, on| s.set_safe(0, VOLUME, on).unwrap()),
+    ]
+}
+
+#[test]
+fn a_held_fader_is_written_only_until_it_is_barred() -> Result<()> {
+    for (name, bar) in bars() {
+        for how in [AutomationMode::Touch, AutomationMode::Latch] {
+            let mut room = Room::new()?;
+            mode(&mut room, 0, how);
+            room.play()?;
+            room.step(10);
+            pull(&mut room, 0, 0.25);
+            room.step(20);
+            assert!(room.studio.riding.writes_now(|w| w == What::Volume));
+            bar(&mut room.studio, true);
+            let to = room.studio.cursor;
+            assert!(!room.studio.riding.writes_now(|_| true), "{name}");
+            // The hand is still there, and what it does is not written.
+            room.step(60);
+            let kept = doc(&room).clone();
+            near(shown(&room, 0), 1.);
+            room.studio.answer(0, tracks::Ask::Touch(What::Volume));
+            pull(&mut room, 0, 0.5);
+            room.step(20);
+            assert_eq!(doc(&room), &kept, "{name}");
+            assert!(room.studio.status.contains("follows its volume"), "{name}");
+            let track = &kept.tracks[0];
+            near(track.level_at(to - 256), 0.25);
+            near(track.level_at(to + 14_000), 1.);
+            // It can be taken up again in the same pass.
+            bar(&mut room.studio, false);
+            pull(&mut room, 0, 0.5);
+            room.step(20);
+            near(shown(&room, 0), 0.5);
+            release(&mut room);
+            room.studio.run(Action::Stop)?;
+            near(doc(&room).tracks[0].level_at(to - 256), 0.25);
+            let own = &doc(&room).tracks[0].props.automation;
+            assert!(own.mode == how && !own.safe);
+        }
+    }
+    Ok(())
+}
+#[test]
+fn write_mode_leaves_out_what_is_barred_and_goes_on_with_the_rest() -> Result<()> {
+    for (name, bar) in bars() {
+        let mut room = Room::new()?;
+        let line = points(&[(0, 1., false), (48_000, 0.5, false)]);
+        change(&mut room, |doc| {
+            doc.tracks[0].gain_points = line.clone();
+            doc.tracks[0].mute_points = vec![brotools_engine::MutePoint {
+                frame: 0,
+                mute: false,
+            }]
+            .into();
+        })?;
+        mode(&mut room, 0, AutomationMode::Write);
+        bar(&mut room.studio, true);
+        room.play()?;
+        room.step(40);
+        assert_eq!(doc(&room).tracks[0].gain_points, line, "{name}");
+        near(
+            shown(&room, 0),
+            doc(&room).tracks[0].level_at(room.studio.cursor),
+        );
+        // Let in, it is written from here on.
+        let from = room.studio.cursor;
+        bar(&mut room.studio, false);
+        room.step(20);
+        pull(&mut room, 0, 0.1);
+        room.step(20);
+        let to = room.studio.cursor;
+        bar(&mut room.studio, true);
+        room.step(40);
+        room.studio.run(Action::Stop)?;
+        let track = &doc(&room).tracks[0];
+        near(
+            track.level_at(from - 512),
+            1. - (from as f32 - 512.) / 96_000.,
+        );
+        near(track.level_at(to - 512), 0.1);
+        near(track.level_at(47_000), 0.51);
+        // The pass has written it, so another one does not erase that.
+        assert_eq!(track.props.automation.mode, AutomationMode::Touch, "{name}");
+    }
+    Ok(())
+}
+#[test]
+fn a_track_that_is_all_barred_waits_in_write_mode() -> Result<()> {
+    let mut room = Room::new()?;
+    mode(&mut room, 0, AutomationMode::Write);
+    room.studio.set_writing(suspended());
+    assert!(!room.studio.writes_next());
+    let (before, done) = (doc(&room).clone(), steps(&room));
+    room.play()?;
+    room.step(20);
+    room.studio.run(Action::Stop)?;
+    assert_eq!((doc(&room), steps(&room)), (&before, done));
+    // Safe is about the output, and the sends are written still.
+    room.studio.set_writing(Default::default());
+    room.studio.set_safe(0, VOLUME, true)?;
+    assert!(!room.studio.writes_next());
+    change(&mut room, |doc| {
+        doc.tracks.push(Track::auxiliary("Verb".into()));
+        doc.tracks[0].routing.sends = vec![Send {
+            bus: "Verb".into(),
+            gain: 0.5,
+            ..Default::default()
+        }];
+    })?;
+    assert!(room.studio.writes_next());
+    room.play()?;
+    room.step(20);
+    room.studio.run(Action::Stop)?;
+    let track = &doc(&room).tracks[0];
+    assert!(track.gain_points.is_empty() && track.mute_points.is_empty());
+    assert_eq!(track.props.automation.mode, AutomationMode::Touch);
+    Ok(())
+}
+#[test]
+fn each_type_and_each_part_is_barred_by_itself() -> Result<()> {
+    let mut room = Room::new()?;
+    change(&mut room, |doc| {
+        let pan = Some(Pan {
+            left: 0.,
+            right: None,
+            center: 0.,
+        });
+        doc.tracks.push(Track::auxiliary("Verb".into()));
+        doc.tracks[0].pan = pan;
+        doc.tracks[0].props.automation.mode = AutomationMode::Latch;
+        let send = Send {
+            bus: "Verb".into(),
+            gain: 0.5,
+            pan,
+            ..Default::default()
+        };
+        doc.tracks[0].routing.sends = vec![send.clone(), send];
+    })?;
+    let left = PanSide::Left;
+    let all = [
+        (What::Volume, Type::Volume, VOLUME),
+        (What::Pan(left), Type::Pan, VOLUME),
+        (What::Mute, Type::Mute, VOLUME),
+        (What::Send(0), Type::SendLevel, Part::Send(0)),
+        (What::SendPan(0, left), Type::SendPan, Part::Send(0)),
+        (What::SendMute(0), Type::SendMute, Part::Send(0)),
+        (What::Send(1), Type::SendLevel, Part::Send(1)),
+    ];
+    for (_, one, own) in all {
+        room.studio.set_writing(only(&[one]));
+        let bar = |what| room.studio.riding.bar(doc(&room), 0, what);
+        for (what, other, _) in all {
+            let wanted = (other == one).then_some(Bar::Disabled);
+            assert_eq!(bar(what), wanted, "{what:?} without {one:?}");
+        }
+        room.studio.set_writing(Default::default());
+        room.studio.set_safe(0, own, true)?;
+        let bar = |what| room.studio.riding.bar(doc(&room), 0, what);
+        for (what, _, part) in all {
+            let wanted = (part == own).then_some(Bar::Safe);
+            assert_eq!(bar(what), wanted, "{what:?} with {own:?}");
+        }
+        room.studio.set_safe(0, own, false)?;
+    }
+    Ok(())
+}
+#[test]
+fn a_safe_member_stays_while_its_group_is_written() -> Result<()> {
+    let mut room = Room::new()?;
+    let line = points(&[(0, 0.5, false)]);
+    change(&mut room, |doc| {
+        doc.grouping.groups.push(Group::new(1, "Band"));
+        for track in &mut doc.tracks {
+            track.props.groups.insert(1);
+            track.props.automation.mode = AutomationMode::Touch;
+        }
+        doc.tracks[1].gain_points = line.clone();
+    })?;
+    room.studio.set_safe(1, VOLUME, true)?;
+    room.studio.set_safe(2, VOLUME, true)?;
+    room.play()?;
+    room.step(10);
+    pull(&mut room, 0, 0.5);
+    room.step(20);
+    // It says why one of them stays.
+    assert!(room.studio.status.contains("Automation Safe"));
+    release(&mut room);
+    room.step(4);
+    room.studio.run(Action::Stop)?;
+    let tracks = &doc(&room).tracks;
+    assert!(!tracks[0].gain_points.is_empty());
+    assert_eq!(tracks[1].gain_points, line);
+    // One without automation is simply moved, as in read mode.
+    assert!(tracks[2].gain_points.is_empty());
+    near(tracks[2].gain, 0.5);
+    // One that is safe itself moves none of them if it cannot move.
+    let before = doc(&room).clone();
+    pull(&mut room, 1, 0.1);
+    assert_eq!(doc(&room), &before);
+    Ok(())
+}
+#[test]
+fn a_loop_goes_round_without_what_is_barred() -> Result<()> {
+    for (name, bar) in bars() {
+        let mut room = Room::new()?;
+        mode(&mut room, 0, AutomationMode::Write);
+        room.studio.cycle.recall(Some(8_000..40_000));
+        room.play()?;
+        room.step(10);
+        pull(&mut room, 0, 0.25);
+        room.step(10);
+        let to = room.studio.cursor;
+        bar(&mut room.studio, true);
+        for _ in 0..200 {
+            room.step(1);
+        }
+        room.studio.run(Action::Stop)?;
+        let track = &doc(&room).tracks[0];
+        near(track.level_at(to - 512), 0.25);
+        near(track.level_at(39_900), 1.);
+        assert_eq!(track.props.automation.mode, AutomationMode::Touch, "{name}");
+    }
+    Ok(())
+}
+#[test]
+fn undo_takes_back_safe_and_then_what_was_written_before_it() -> Result<()> {
+    let mut room = Room::new()?;
+    mode(&mut room, 0, AutomationMode::Latch);
+    let done = steps(&room);
+    room.play()?;
+    room.step(10);
+    pull(&mut room, 0, 0.25);
+    room.step(20);
+    room.studio.set_safe(0, VOLUME, true)?;
+    assert_eq!(steps(&room), done + 2);
+    let written = doc(&room).tracks[0].gain_points.clone();
+    assert!(!written.is_empty());
+    room.step(5);
+    // It is heard as before, so the session plays on.
+    room.studio.run(Action::Undo(false))?;
+    assert!(room.studio.playback.is_some());
+    let track = &doc(&room).tracks[0];
+    assert!(!track.is_safe(VOLUME));
+    assert_eq!(track.gain_points, written);
+    room.studio.run(Action::Undo(true))?;
+    assert!(doc(&room).tracks[0].is_safe(VOLUME));
+    room.studio.run(Action::Undo(false))?;
+    room.studio.run(Action::Undo(false))?;
+    assert!(doc(&room).tracks[0].gain_points.is_empty());
+    assert_eq!(steps(&room), done);
+    // What is safe already makes no step.
+    room.studio.set_safe(0, VOLUME, false)?;
+    assert_eq!(steps(&room), done);
+    Ok(())
+}
+#[test]
+fn an_undo_after_suspend_takes_the_pass_back() -> Result<()> {
+    let mut room = Room::new()?;
+    mode(&mut room, 0, AutomationMode::Write);
+    let before = doc(&room).clone();
+    room.play()?;
+    room.step(10);
+    pull(&mut room, 0, 0.25);
+    room.step(20);
+    room.studio.set_writing(suspended());
+    room.step(5);
+    room.studio.run(Action::Undo(false))?;
+    assert_eq!(doc(&room), &before);
+    // The switches of the window are no edits.
+    assert_eq!(room.studio.riding.writing, suspended());
+    room.studio.run(Action::Stop)?;
+    assert_eq!(doc(&room), &before);
+    Ok(())
+}
+#[test]
+fn a_desk_writes_no_more_than_the_screen() -> Result<()> {
+    for (name, bar) in bars() {
+        let mut room = Room::new()?;
+        change(&mut room, |doc| {
+            doc.tracks[0].gain_points = points(&[(0, 1., false)]);
+        })?;
+        mode(&mut room, 0, AutomationMode::Touch);
+        room.play()?;
+        room.step(10);
+        room.studio.riding.hand = Hand::Desk(0, 0);
+        pull(&mut room, 0, 0.25);
+        room.step(10);
+        assert!(room.studio.riding.writes_now(|_| true));
+        bar(&mut room.studio, true);
+        let kept = doc(&room).tracks[0].clone();
+        pull(&mut room, 0, 0.5);
+        room.step(60);
+        assert!(!room.studio.riding.writes_now(|_| true), "{name}");
+        assert_eq!(doc(&room).tracks[0].gain_points, kept.gain_points, "{name}");
+        near(shown(&room, 0), 1.);
+        room.studio.riding.hand = Hand::Window;
+    }
+    Ok(())
+}
+#[test]
+fn a_mute_is_pressed_without_being_written() -> Result<()> {
+    for (off, part) in [(vec![Type::Mute], None), (vec![], Some(VOLUME))] {
+        let mut room = Room::new()?;
+        mode(&mut room, 0, AutomationMode::Latch);
+        room.studio.set_writing(only(&off));
+        if let Some(part) = part {
+            room.studio.set_safe(0, part, true)?;
+        }
+        room.play()?;
+        room.step(10);
+        room.studio.press_mutes(true, |d| d.set_mute(0, true))?;
+        room.step(10);
+        let track = &doc(&room).tracks[0];
+        assert!(track.mute && track.mute_points.is_empty());
+        // One that moves stays as it is.
+        change(&mut room, |doc| {
+            doc.tracks[0].mute_points = vec![brotools_engine::MutePoint {
+                frame: 0,
+                mute: false,
+            }]
+            .into();
+        })?;
+        let before = doc(&room).clone();
+        room.studio.press_mutes(true, |d| d.set_mute(0, true))?;
+        assert_eq!(doc(&room), &before);
+    }
+    Ok(())
+}
+#[test]
+fn another_session_begins_with_all_of_it_on() -> Result<()> {
+    let mut room = Room::new()?;
+    room.studio.set_writing(suspended());
+    room.studio.run(Action::Open(room.studio.path.clone()))?;
+    assert_eq!(room.studio.riding.writing, Writing::default());
+    Ok(())
+}
+#[test]
+fn a_dialog_ends_a_write_pass_that_was_suspended() -> Result<()> {
+    let mut room = Room::new()?;
+    mode(&mut room, 0, AutomationMode::Write);
+    room.play()?;
+    room.step(20);
+    room.studio.set_writing(suspended());
+    room.step(5);
+    room.studio.rest_rides();
+    let own = &doc(&room).tracks[0].props.automation;
+    assert_eq!(own.mode, AutomationMode::Touch);
+    Ok(())
+}
+
+/// The window alone, in place of the whole screen.
+fn click(window: &mut Window, at: egui::Pos2, modifiers: egui::Modifiers) {
+    let button = |pressed| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers,
+    };
+    let moved = egui::Event::PointerMoved(at);
+    for events in [vec![moved], vec![button(true)], vec![button(false)]] {
+        window.time += 0.4;
+        let input = egui::RawInput {
+            modifiers,
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, SIZE)),
+            time: Some(window.time),
+            events,
+            ..Default::default()
+        };
+        let studio = &mut window.studio;
+        let _ = window.ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    let (all, _) = ui.allocate_exact_size(SIZE, egui::Sense::hover());
+                    let now = studio.riding.writing;
+                    let next = face(ui, all, now, [false; Type::ALL.len()]);
+                    if next != now {
+                        studio.set_writing(next);
+                    }
+                });
+        });
+    }
+}
+#[test]
+fn the_buttons_turn_what_they_name() -> Result<()> {
+    let mut window = Window::new()?;
+    window.ctx = egui::Context::default();
+    let none = egui::Modifiers::NONE;
+    for (one, [x, y, wide], ..) in Type::ALL {
+        let at = egui::pos2(x + wide / 2., y + 8.);
+        click(&mut window, at, none);
+        assert_eq!(window.studio.riding.writing, only(&[one]));
+        click(&mut window, at, none);
+        assert_eq!(window.studio.riding.writing, Writing::default());
+        // With Alt the others go along.
+        click(&mut window, at, egui::Modifiers::ALT);
+        assert_eq!(window.studio.riding.writing.off, [true; 7]);
+        click(&mut window, at, egui::Modifiers::ALT);
+        assert_eq!(window.studio.riding.writing, Writing::default());
+    }
+    let suspend = egui::pos2(50., 16.);
+    click(&mut window, suspend, none);
+    assert_eq!(window.studio.riding.writing, suspended());
+    // The rest is not there yet, and does nothing.
+    for y in [160., 180., 220., 240., 266., 286., 306., 326.] {
+        click(&mut window, egui::pos2(40., y), none);
+        assert_eq!(window.studio.riding.writing, suspended());
+    }
+    click(&mut window, suspend, none);
+    assert_eq!(window.studio.riding.writing, Writing::default());
+    Ok(())
+}

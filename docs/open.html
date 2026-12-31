@@ -77,6 +77,18 @@
 <p>If the mixer of a session cannot be read, the edits still open and the list says so.</p>
 <p>Alternate playlists open as muted tracks. Plug-in automation does not come across yet.</p>
 <p>Keep the original session, and compare against a bounce before relying on the result. Tested with sessions saved between 2022 and 2026. PTF and other older formats need one of the exports below.</p>
+<h2 id="import-session-data">Import session data</h2>
+<p><strong>File → Import → Session Data</strong> (Shift+Alt+I) brings tracks of another Bro Tools or Pro Tools session into the open one. The other session is only read.</p>
+<ol>
+  <li>Pick the session. The <strong>Tracks</strong> tab lists its tracks.</li>
+  <li>Click a track to bring it in as a <strong>New Track</strong>, or choose a track that is already here under <strong>Destination</strong>. Only tracks of the same kind and width are offered. <strong>Match All</strong> finds tracks by name: green has exactly the same name, orange a similar one, and blue is new.</li>
+  <li><strong>Choose…</strong> under Main Playlist Options picks what comes along: alternate playlists, clip gain, volume, pan and mute with their automation, outputs, sends, plug-ins and their settings, comments, colors and groups.</li>
+  <li>Say what happens to the clips of a track that is here: replace them, lay the new ones over them, or leave them alone.</li>
+  <li>Pick whether to link to the audio files or to copy them, and where the start of the other session goes.</li>
+  <li><strong>Tempo/Meter Map</strong> replaces the bars of this session. Without it, notes follow the bars that are here. Markers are on the <strong>Marker Rulers</strong> tab.</li>
+</ol>
+<p>If something will differ from the other session, a list names it before anything changes. A send to a bus that is not here is left out, and a new track whose output or audio files are missing comes in inactive. New tracks go behind the selected one. One Undo takes the whole import back, and copied files stay on the drive.</p>
+<p>Both sessions need the same sample rate. The start time of a Pro Tools session is not read, so its times count from the start of the session.</p>
 <h2 id="aaf-session-text-and-aiff">AAF, session text and AIFF</h2>
 <p>These formats hold audio that has to be unpacked or converted, so Bro Tools creates a new folder next to the file, named after it, and opens the project inside. Import.json in that folder lists anything left out.</p>
 <p>Session text and snapshots without audio hashes always ask for the audio folder, because a file name alone cannot prove it is the right recording.</p>

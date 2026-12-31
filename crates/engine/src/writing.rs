@@ -50,6 +50,9 @@ pub struct Automated {
     /// itself stays as it is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub still: Option<Still>,
+    /// No mode writes the volume, the pan or the mute.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub safe: bool,
 }
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
 #[serde(deny_unknown_fields)]
