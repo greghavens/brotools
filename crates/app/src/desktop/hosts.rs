@@ -554,7 +554,7 @@ impl Studio {
         }
     }
     /// What plays goes on with the plug-ins that are there now.
-    fn prepare_again(&mut self) {
+    pub(super) fn prepare_again(&mut self) {
         let rolling = |p: &Playback| !p.failed() && !p.ctrl.done.load(Acquire);
         if self.paused || !self.playback.as_ref().is_some_and(rolling) {
             return;
