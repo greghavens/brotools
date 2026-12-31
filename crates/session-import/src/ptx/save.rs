@@ -673,6 +673,7 @@ fn states(a: &TrackProps, b: &TrackProps) -> [(&'static str, bool); 12] {
         // Taken out ahead of a save, with the clips.
         note_clips: _,
         notes_end: _,
+        sheet_rules: _,
         mark: _,
     } = a;
     [
