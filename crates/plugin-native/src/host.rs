@@ -1,10 +1,10 @@
 //! What plug-ins may ask of Bro Tools, and the main thread that makes them.
-use super::{audio::Clap, load};
+use super::{audio::Clap, load::load};
 use brotools_hosting::{
     Result,
     clap::parts,
     helper::Opening,
-    wire::{BLOCK, KNOBS, Kind, Knob, LATEST, STATE, Saved},
+    wire::{BLOCK, KNOBS, Kind, Knob, LATEST, STATE, Saved, accepted},
 };
 use clack_extensions::{
     audio_ports::{
@@ -27,11 +27,12 @@ use clack_host::{
     utils::ClapId,
 };
 use std::{
+    collections::BTreeSet,
     ffi::CString,
     io::Write,
     path::Path,
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering::Relaxed},
         mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel},
     },
@@ -56,8 +57,18 @@ pub(super) struct Wishes {
     pub restart: AtomicBool,
     /// Its state is another one than it has said.
     pub changed: AtomicBool,
+    /// Its controls are others, or stand elsewhere.
+    scan: AtomicBool,
+    knobs: Mutex<Option<(Vec<Knob>, u32)>>,
     main: OnceLock<ThreadId>,
     pub audio: OnceLock<ThreadId>,
+}
+impl Wishes {
+    /// The controls, if they were read again.
+    pub fn take_knobs(&self) -> Option<(Vec<Knob>, u32)> {
+        let knobs = self.knobs.lock();
+        knobs.unwrap_or_else(PoisonError::into_inner).take()
+    }
 }
 pub(super) struct Shared(Arc<Wishes>);
 impl SharedHandler<'_> for Shared {
@@ -113,8 +124,9 @@ impl HostParamsImplShared for Shared {
     fn request_flush(&self) {}
 }
 impl HostParamsImplMainThread for Own<'_> {
-    // The list was read when it was opened, and is kept.
-    fn rescan(&self, _: ParamRescanFlags) {}
+    fn rescan(&self, _: ParamRescanFlags) {
+        self.0.0.scan.store(true, Relaxed);
+    }
     fn clear(&self, _: ClapId, _: ParamClearFlags) {}
 }
 pub(super) struct Tools;
@@ -145,6 +157,8 @@ pub(super) struct Ready {
     pub latency: u32,
     pub ports: [Ports; 2],
     pub knobs: Vec<Knob>,
+    /// Controls that make no sense.
+    pub omitted: u32,
 }
 /// Sets a control, from the first frame of the next block on.
 pub(super) fn turn(id: u32, value: f64) -> Option<ParamValueEvent> {
@@ -185,14 +199,13 @@ impl Write for Limited {
 pub(super) enum Word {
     Open(Whole, SyncSender<Result<(Ready, Arc<Wishes>)>>),
     Save(SyncSender<Saved>),
-    Load(Vec<u8>, SyncSender<Result<()>>),
     /// Stop it here, start it again and give it back.
     Again(Stopped, SyncSender<Result<Ready>>),
     Close(Stopped),
 }
 /// Where the audio thread asks for plug-ins.
 #[derive(Clone)]
-pub struct Door(pub(super) Sender<Word>);
+pub(super) struct Door(pub(super) Sender<Word>);
 impl Door {
     pub fn open(&self, how: Opening) -> Result<Clap> {
         let (answer, answered) = sync_channel(1);
@@ -208,7 +221,7 @@ impl Door {
     }
 }
 /// The main thread of the helper.
-pub struct Main(Receiver<Word>);
+pub(super) struct Main(Receiver<Word>);
 struct One {
     instance: PluginInstance<Tools>,
     wishes: Arc<Wishes>,
@@ -243,10 +256,6 @@ impl Main {
                     let saved = own.as_mut().map_or(Saved::Nothing, One::save);
                     let _ = answer.send(saved);
                 }
-                Ok(Word::Load(state, answer)) => {
-                    let one = own.as_mut().ok_or("there is no plug-in".into());
-                    let _ = answer.send(one.and_then(|one| one.load(&state)));
-                }
                 Ok(Word::Close(audio)) => {
                     if let Some(mut one) = own.take() {
                         one.instance.deactivate(audio);
@@ -259,6 +268,13 @@ impl Main {
                 && one.wishes.call.swap(false, Relaxed)
             {
                 one.instance.call_on_main_thread_callback();
+            }
+            if let Some(one) = &mut own
+                && one.wishes.scan.swap(false, Relaxed)
+            {
+                let knobs = one.knobs();
+                let fresh = one.wishes.knobs.lock();
+                *fresh.unwrap_or_else(PoisonError::into_inner) = Some(knobs);
             }
         }
     }
@@ -309,17 +325,19 @@ impl One {
         Ok(own.load(&plugin, &mut state)?)
     }
     /// Sets controls before it starts, as its delay can depend on them.
+    /// They keep to the same rule as those that a hand moves.
     fn set(&mut self, values: &[(u32, f64)]) {
+        let values = accepted(&self.knobs().0, values);
+        let mut events = EventBuffer::new();
+        for event in values.iter().filter_map(|&(id, value)| turn(id, value)) {
+            events.push(&event);
+        }
         let Some(mut plugin) = self.instance.inactive_plugin_handle() else {
             return;
         };
         let Some(all) = plugin.get_extension::<PluginParams>() else {
             return;
         };
-        let mut events = EventBuffer::new();
-        for event in values.iter().filter_map(|&(id, value)| turn(id, value)) {
-            events.push(&event);
-        }
         let mut said = EventBuffer::new();
         all.flush(
             &mut plugin,
@@ -327,33 +345,30 @@ impl One {
             &mut OutputEvents::from_buffer(&mut said),
         );
     }
-    /// Its controls. Those whose numbers make no sense are left out.
-    fn knobs(&mut self) -> Vec<Knob> {
+    /// Its controls, and how many are left out, as their numbers make no sense or
+    /// another has the same.
+    fn knobs(&mut self) -> (Vec<Knob>, u32) {
         let plugin = self.instance.plugin_handle();
         let Some(all) = plugin.get_extension::<PluginParams>() else {
-            return vec![];
+            return (vec![], 0);
         };
         let text = |s: &[u8]| -> String {
             let s = String::from_utf8_lossy(s);
             s.chars().filter(|c| !c.is_control()).collect()
         };
-        let count = all.count(&plugin).min(KNOBS as u32);
+        let count = all.count(&plugin);
         let knob = |n| {
             let mut room = ParamInfoBuffer::new();
             let own = all.get_info(&plugin, n, &mut room)?;
             let is = |flag| own.flags.contains(flag);
-            let range = own.min_value..=own.max_value;
-            let now = all.get_value(&plugin, own.id);
-            let knob = Knob {
+            let mut knob = Knob {
                 id: own.id.get(),
                 name: text(own.name),
                 group: text(own.module),
                 least: own.min_value,
                 most: own.max_value,
                 start: own.default_value,
-                now: now
-                    .filter(|x| range.contains(x))
-                    .unwrap_or(own.default_value),
+                now: own.default_value,
                 kind: Kind {
                     steps: is(ParamInfoFlags::IS_STEPPED),
                     automated: is(ParamInfoFlags::IS_AUTOMATABLE),
@@ -361,9 +376,18 @@ impl One {
                     shows: is(ParamInfoFlags::IS_READONLY),
                 },
             };
+            // Where it stands can lie a little beside what it can be.
+            let now = all.get_value(&plugin, own.id).filter(|x| x.is_finite());
+            if let Some(now) = now.filter(|_| knob.is_sound()) {
+                knob.now = knob.fits(now);
+            }
             knob.is_sound().then_some(knob)
         };
-        (0..count).filter_map(knob).collect()
+        let mut seen = BTreeSet::new();
+        let knobs = (0..count.min(KNOBS as u32)).filter_map(knob);
+        let knobs = knobs.filter(|k| seen.insert(k.id)).collect::<Vec<_>>();
+        let omitted = count - knobs.len() as u32;
+        (knobs, omitted)
     }
     /// Starts it, and reads all that may only change while it is stopped.
     fn ready(&mut self) -> Result<Ready> {
@@ -375,7 +399,8 @@ impl One {
             min_frames_count: block,
             max_frames_count: block,
         };
-        let knobs = self.knobs();
+        let (knobs, omitted) = self.knobs();
+        self.wishes.scan.store(false, Relaxed);
         let audio = self.instance.activate(|_, _| (), how)?;
         let plugin = self.instance.plugin_handle();
         let late = plugin.get_extension::<PluginLatency>();
@@ -389,8 +414,11 @@ impl One {
             latency,
             ports,
             knobs,
+            omitted,
         })
     }
+    /// Its ports, one of which is the main one. Which that is has to be clear, or the
+    /// track would go through a side chain.
     fn ports(&mut self, input: bool) -> Result<Ports> {
         let plugin = self.instance.plugin_handle();
         let way = if input { "input" } else { "output" };
@@ -401,6 +429,7 @@ impl One {
             return Err(format!("it has {count} audio {way}s").into());
         }
         let mut ports = Ports::default();
+        let mut main = vec![];
         for n in 0..count {
             let mut room = AudioPortInfoBuffer::new();
             let port = all.get(&plugin, n, input, &mut room);
@@ -409,10 +438,19 @@ impl One {
                 return Err(format!("an audio {way} has {} channels", port.channel_count).into());
             }
             if port.flags.contains(AudioPortFlags::IS_MAIN) {
-                ports.main = n as usize;
+                main.push(n as usize);
             }
             ports.channels.push(port.channel_count as usize);
         }
+        ports.main = match (&main[..], count) {
+            ([one], _) => *one,
+            // There is no other.
+            ([], 1) => 0,
+            (all, _) => {
+                let many = all.len();
+                return Err(format!("{many} of its {count} audio {way}s are the main one").into());
+            }
+        };
         match ports.channels[ports.main] {
             1 | 2 => Ok(ports),
             n => Err(format!("its main {way} has {n} channels, not one or two").into()),
