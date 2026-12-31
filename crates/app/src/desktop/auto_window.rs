@@ -14,7 +14,6 @@ const WRITES: C = C::from_rgb(214, 38, 38);
 /// The types of automation that can be written or not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Type {
-    /// Nothing writes these yet.
     Plugin,
     Volume,
     SendLevel,
@@ -42,6 +41,7 @@ impl Type {
             What::Send(_) => Self::SendLevel,
             What::SendPan(..) => Self::SendPan,
             What::SendMute(_) => Self::SendMute,
+            What::Plugin(..) => Self::Plugin,
         }
     }
 }
@@ -83,7 +83,10 @@ impl Bar {
 }
 impl What {
     fn part(self) -> Part {
-        self.slot().map_or(Part::Output, Part::Send)
+        match self {
+            Self::Plugin(n, _) => Part::Insert(n.into()),
+            _ => self.slot().map_or(Part::Output, Part::Send),
+        }
     }
 }
 impl Riding {
@@ -100,7 +103,8 @@ impl Riding {
     }
     /// The mode of the track writes this control.
     pub fn may_write(&self, doc: &Session, i: usize, what: What) -> bool {
-        self.mode(doc, i).writes() && self.bar(doc, i, what).is_none()
+        let frozen = what.is_frozen(&doc.tracks[i]);
+        self.mode(doc, i).writes() && self.bar(doc, i, what).is_none() && !frozen
     }
 }
 
