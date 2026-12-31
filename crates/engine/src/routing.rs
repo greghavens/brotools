@@ -383,6 +383,8 @@ pub(super) struct Graph {
     /// The mute that moves of the strip at hand, for its keys.
     gates: [f32; TILE],
     pub buffers: Vec<[Frame; TILE]>,
+    /// Where soloed tracks go in the modes AFL and PFL.
+    pub listen: Option<Box<crate::listen::Path>>,
     /// The outputs beside the master, in the order of their strips.
     pub exits: Vec<crate::outputs::Exit>,
     /// Of each strip.
@@ -861,6 +863,7 @@ impl Graph {
                 own: vec![[[0.; 2]; TILE]; key_count],
                 buffers: vec![[[0.; 2]; TILE]; tracks.len()],
                 gates: [1.; TILE],
+                listen: None,
                 exits,
                 addresses: (tracks.iter().enumerate())
                     .map(|(i, t)| t.routing.exit.map_or(Address::Track(i), Address::Output))
@@ -1259,6 +1262,7 @@ impl Graph {
         mut link: Link<'_>,
     ) {
         let Self {
+            listen,
             exits,
             addresses,
             nodes,
@@ -1292,6 +1296,11 @@ impl Graph {
                 }
             }
         }
+        if let Some(path) = listen {
+            path.begin(mixer.listened(), out.len());
+        }
+        // Buses that a player can take over leave by a way of their own.
+        let apart = matches!(link, Link::Give(..));
         for &i in order.iter() {
             let own = match &link {
                 Link::Give(..) => &heard[..],
@@ -1327,6 +1336,10 @@ impl Graph {
                 monitor.map_or_else(|| mixer.read(i).map(Trim::fixed), |m| m[i]);
             // One reading for all that listen to it, on either way.
             let gated = !node.gate.is_empty();
+            let ear = listen.as_mut().filter(|_| node.exit.is_none());
+            let on = ear.is_some() && mixer.is_listened(i);
+            let mut ear = ear.and_then(|path| Some((path.wants(i, on)?, path)));
+            let bus = apart && node.auxiliary;
             let come = Entry {
                 since: moving.now.saturating_sub(node.gate.start),
                 length: moving.length,
@@ -1391,6 +1404,14 @@ impl Graph {
                         louder(&mut after, [0, 1].map(|ch| x[ch] * gain[ch] * shown));
                     }
                     mixer.meter(i, [before, after]);
+                }
+                if let Some((pre, path)) = &mut ear {
+                    let gain = if *pre { [open.at(0)[0]; 2] } else { post.at(0) };
+                    let spot = spot.filter(|_| !*pre);
+                    for (n, x) in buffers[i][..out.len()].iter().enumerate() {
+                        let x = spot.map_or(*x, |spot| place(*x, spot));
+                        path.put(i, on, bus, n, [x[0] * gain[0], x[1] * gain[1]]);
+                    }
                 }
                 if node.master.is_some() {
                     let own = match &mut link {
@@ -1503,6 +1524,11 @@ impl Graph {
                 let mixed = [0, 1].map(|ch| set[ch] * over(gain[ch], whole[0][ch]));
                 let shown = told(n);
                 louder(&mut after, mixed.map(|x| x * shown));
+                if let Some((pre, path)) = &mut ear {
+                    let gate = open.at(at)[0];
+                    let x = if *pre { src.map(|x| x * gate) } else { mixed };
+                    path.put(i, on, bus, n, x);
+                }
                 if let Some(pad) = &mut node.master {
                     let mixed = pad.step(mixed);
                     let dst = match &mut link {
@@ -1598,6 +1624,19 @@ impl Graph {
             }
             if *metered {
                 mixer.meter(i, [before, after]);
+            }
+        }
+        if let Some(path) = listen {
+            if let Some(n) = path.exit {
+                let exit = exits.get_mut(n);
+                let to = exit.and_then(|e| e.audio.get_mut(first..first + out.len()));
+                path.end(to.unwrap_or_default(), None);
+            } else {
+                let buses = match link {
+                    Link::Give(_, _, buses, _) => Some(buses),
+                    _ => None,
+                };
+                path.end(out, buses);
             }
         }
     }
