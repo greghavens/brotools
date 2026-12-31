@@ -380,6 +380,17 @@ fn the_free_slot_stays_where_it_is_shown() -> Result<()> {
     assert_eq!(open(&window), [(0, 1), (0, 0)]);
     Ok(())
 }
+#[test]
+fn an_undo_leaves_one_window_on_each_send() -> Result<()> {
+    let mut window = window()?;
+    window.studio.rewire(mix::Wire::Unsend(0, 0))?;
+    // The free slot, and beside it the send that is left.
+    window.studio.sends.show(0, 1);
+    window.studio.sends.beside(0, 0);
+    window.studio.run(Action::Undo(false))?;
+    assert_eq!(open(&window), [(0, 2), (0, 1)]);
+    Ok(())
+}
 
 thread_local! {
     static HEARD: std::cell::RefCell<Vec<egui::Event>> = const { std::cell::RefCell::new(vec![]) };
