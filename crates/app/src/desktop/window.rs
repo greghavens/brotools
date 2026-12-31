@@ -189,20 +189,26 @@ pub(super) fn struck(i: &egui::InputState, key: egui::Key) -> Option<egui::Modif
         _ => None,
     })
 }
-/// What was held as the button that clicked went up. By the time the frame is
-/// drawn it can be let go. A click by the keyboard goes by the frame.
-pub(super) fn click_keys(ui: &egui::Ui) -> egui::Modifiers {
-    ui.input(|i| {
-        let up = i.events.iter().rev().find_map(|event| match event {
-            egui::Event::PointerButton {
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                modifiers,
-                ..
-            } => Some(*modifiers),
-            _ => None,
-        });
-        up.unwrap_or(i.modifiers)
+/// What was held as this was clicked. The mouse goes by its own button, as the keys
+/// can be up again by the time the frame is drawn. A click by the keyboard goes by
+/// the frame, whatever the mouse did elsewhere.
+pub(super) fn click_keys(press: &egui::Response) -> egui::Modifiers {
+    let clicked = press.clicked_by(egui::PointerButton::Primary);
+    let own = |event: &egui::Event| match event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers,
+        } => Some((*pos, *modifiers)),
+        _ => None,
+    };
+    press.ctx.input(|i| {
+        let mut ups = i.events.iter().rev().filter_map(own);
+        let last = ups.clone().next();
+        let here = ups.find(|up| press.interact_rect.contains(up.0));
+        let up = here.or(last).filter(|_| clicked);
+        up.map_or(i.modifiers, |up| up.1)
     })
 }
 /// The choices of a pop-up, which scroll where the window is low.
