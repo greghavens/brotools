@@ -87,6 +87,8 @@ pub(super) fn at(o: egui::Pos2, top: f32, left: f32, high: f32, wide: f32) -> Re
     Rect::from_min_size(o + vec2(left, top), vec2(wide, high))
 }
 
+/// Marks the press of a winding button whose wind is over, until it is let go.
+const SPENT: &str = "spent";
 impl Studio {
     pub(super) fn toolbar(&mut self, ui: &mut egui::Ui) {
         let wide = ui.available_width();
@@ -622,6 +624,8 @@ impl Studio {
         let rate = self.doc.as_ref().map_or(48_000, |d| d.sample_rate.max(1));
         let mut act = None;
         let mut winds = vec![];
+        // Where a wind goes from here, and the button that is spent once it is over.
+        let mut wind = None;
         let from = self.whence();
         for (left, name, art, help, action) in [
             (
@@ -684,15 +688,20 @@ impl Studio {
                         (presses, held && since > Some(0.4), spent)
                     });
                     if bar {
-                        winds.push((place, forward));
+                        winds.push((place, forward, press.id));
                     }
+                    if since.is_none() {
+                        ui.data_mut(|d| d.remove::<bool>(press.id.with(SPENT)));
+                    }
+                    let spent_press = ui.data(|d| d.get_temp(press.id.with(SPENT)));
+                    let long = long && spent_press != Some(true);
                     let name = press.id.with("winds to");
                     if !long {
                         ui.data_mut(|d| d.remove::<u64>(name));
                     }
                     if presses > 0 {
                         let to = (0..presses).fold(from, |at, _| self.nudged(at, forward));
-                        act = Some(Action::Seek(to));
+                        wind = Some((from, to, press.id));
                     } else if long {
                         // Ten times the normal speed for as long as it is held.
                         let step = (spent * 10. * f64::from(rate)) as u64;
@@ -703,7 +712,7 @@ impl Studio {
                             false => at.saturating_sub(step),
                         };
                         ui.data_mut(|d| d.insert_temp(name, to));
-                        act = Some(Action::Seek(to));
+                        wind = Some((at, to, press.id));
                     }
                     if held {
                         ui.ctx().request_repaint();
@@ -715,14 +724,14 @@ impl Studio {
         // Both ways in the order in which they were pressed.
         let clicks = self.toolbars.grip.clicks.iter().filter_map(|pos| {
             let found = winds.iter().find(|w| open && w.0.contains(*pos));
-            found.map(|w| w.1)
+            found.map(|w| (w.1, w.2))
         });
         let clicks: Vec<_> = clicks.collect();
-        if !clicks.is_empty() {
+        if let Some((_, last)) = clicks.last() {
             let to = clicks
                 .iter()
-                .fold(from, |at, to| self.nudged(at, *to).min(self.end));
-            act = Some(Action::Seek(to));
+                .fold(from, |at, (to, _)| self.nudged(at, *to).min(self.end));
+            wind = Some((from, to, *last));
         }
         let place = spot(0.);
         let (words, on) = (self.online_words(), self.sync.online);
@@ -857,7 +866,27 @@ impl Studio {
         }
         if let Some(action) = act {
             self.action(action);
+        } else if let Some((at, to, button)) = wind
+            && !self.wind_to(at, to)
+        {
+            ui.data_mut(|d| d.insert_temp(button.with(SPENT), true));
         }
+    }
+    /// Winds from one place to another. A loop that plays is not left: at its edge playback
+    /// goes on, and the wind is over. Returns whether it can go on.
+    pub(super) fn wind_to(&mut self, at: u64, to: u64) -> bool {
+        let playing = self.playback.is_some() && !self.paused;
+        // Dynamic Transport can play outside its loop, and winds there as well.
+        let inside = |r: &std::ops::Range<u64>| !self.dynamic.on || r.contains(&at);
+        let looped = self.prepared.0.as_ref().filter(|r| playing && inside(r));
+        let Some(start) = looped.filter(|r| !r.contains(&to)).map(|r| r.start) else {
+            self.action(Action::Seek(to));
+            return true;
+        };
+        if start != at && (start > at) == (to > at) {
+            self.action(Action::Seek(start));
+        }
+        false
     }
     /// One step of the main time scale away: a bar, a frame or else a second.
     pub(super) fn nudged(&self, at: u64, forward: bool) -> u64 {
