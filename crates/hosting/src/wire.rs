@@ -5,7 +5,7 @@ use super::{Frame, Result};
 use std::io::{Read, Write};
 
 /// Both sides have to speak the same.
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 /// Frames in each block of audio.
 pub const BLOCK: usize = 128;
 /// The helper says this first. Whatever comes ahead of it is passed over, as a
@@ -18,6 +18,74 @@ pub const TEXT: usize = 1024;
 /// Longest delay a plug-in may have, in frames.
 pub const LATEST: u32 = 1 << 20;
 const AUDIO: usize = 12 + BLOCK * 8;
+/// The most controls a plug-in may have.
+pub const KNOBS: usize = 8192;
+/// The longest name of one, in bytes.
+pub const NAME: usize = 256;
+/// A control that is set: its number and its value.
+const SET: usize = 12;
+/// The most that all controls take, with their names.
+const LIST: usize = KNOBS * (29 + 2 * (2 + NAME));
+
+/// A control of a plug-in, as it tells of it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Knob {
+    /// Stays the same for as long as the plug-in has it.
+    pub id: u32,
+    pub name: String,
+    /// What it belongs to, with a slash between a group and one within it.
+    pub group: String,
+    pub least: f64,
+    pub most: f64,
+    /// Where it stands at first.
+    pub start: f64,
+    pub kind: Kind,
+}
+/// What can be done with a control.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Kind {
+    /// It has whole numbers alone.
+    pub steps: bool,
+    pub automated: bool,
+    pub hidden: bool,
+    /// It only shows something.
+    pub shows: bool,
+}
+impl Kind {
+    fn bits(self) -> u8 {
+        let all = [self.steps, self.automated, self.hidden, self.shows];
+        let all = all.into_iter().enumerate();
+        all.map(|(n, on)| u8::from(on) << n).sum()
+    }
+    fn of(bits: u8) -> Self {
+        let [steps, automated, hidden, shows] = [0, 1, 2, 3].map(|n| bits >> n & 1 == 1);
+        Self {
+            steps,
+            automated,
+            hidden,
+            shows,
+        }
+    }
+}
+impl Knob {
+    /// The value that it can have next to this one.
+    pub fn fits(&self, value: f64) -> f64 {
+        let value = if value.is_finite() { value } else { self.start };
+        let value = if self.kind.steps {
+            value.round()
+        } else {
+            value
+        };
+        value.clamp(self.least, self.most)
+    }
+    /// Whether its numbers make sense.
+    pub fn is_sound(&self) -> bool {
+        let all = [self.least, self.most, self.start];
+        all.iter().all(|x| x.is_finite())
+            && self.least <= self.most
+            && (self.least..=self.most).contains(&self.start)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Block {
@@ -40,8 +108,17 @@ impl Default for Block {
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ask {
-    Open { version: u16, rate: u32, id: String },
+    Open {
+        version: u16,
+        rate: u32,
+        id: String,
+        /// Where its controls stand from the start, but for those that stand where
+        /// the plug-in has them.
+        values: Vec<(u32, f64)>,
+    },
     Audio(Block),
+    /// Counts from the next block on.
+    Set(u32, f64),
 }
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
@@ -49,6 +126,7 @@ pub enum Answer {
     Ready {
         version: u16,
         latency: u32,
+        knobs: Vec<Knob>,
     },
     Refused(String),
     Audio(Block),
@@ -74,6 +152,16 @@ fn put_audio(all: &mut Vec<u8>, block: &Block) {
 }
 fn put_text(all: &mut Vec<u8>, text: &str) {
     all.extend(&text.as_bytes()[..text.floor_char_boundary(TEXT)]);
+}
+/// A text that something follows.
+fn put_name(all: &mut Vec<u8>, text: &str, most: usize) {
+    let text = &text.as_bytes()[..text.floor_char_boundary(most)];
+    all.extend((text.len() as u16).to_le_bytes());
+    all.extend(text);
+}
+fn put_value(all: &mut Vec<u8>, (id, value): (u32, f64)) {
+    all.extend(id.to_le_bytes());
+    all.extend(value.to_le_bytes());
 }
 /// Takes what a message holds from its front.
 struct Body(Vec<u8>);
@@ -111,6 +199,48 @@ impl Body {
         let text = self.0.get(at..).ok_or("a message is cut short")?;
         Ok(std::str::from_utf8(text)?.into())
     }
+    /// A text and where it ends.
+    fn name(&self, at: usize, most: usize) -> Result<(String, usize)> {
+        let long = usize::from(u16::from_le_bytes(self.part(at)?));
+        let (from, to) = (at + 2, at + 2 + long);
+        let text = self.0.get(from..to).filter(|_| long <= most);
+        let text = std::str::from_utf8(text.ok_or("a name is cut short")?)?;
+        Ok((text.into(), to))
+    }
+    fn value(&self, at: usize) -> Result<(u32, f64)> {
+        let id = u32::from_le_bytes(self.part(at)?);
+        let value = f64::from_le_bytes(self.part(at + 4)?);
+        match value.is_finite() {
+            true => Ok((id, value)),
+            false => Err("a control is set to what is no number".into()),
+        }
+    }
+    fn knobs(&self, mut at: usize) -> Result<Vec<Knob>> {
+        let mut all = Vec::<Knob>::new();
+        while at < self.0.len() {
+            if all.len() == KNOBS {
+                return Err("a plug-in has too many controls".into());
+            }
+            let number = |n: usize| self.part(at + 5 + 8 * n).map(f64::from_le_bytes);
+            let (name, next) = self.name(at + 29, NAME)?;
+            let (group, next) = self.name(next, NAME)?;
+            let knob = Knob {
+                id: u32::from_le_bytes(self.part(at)?),
+                name,
+                group,
+                least: number(0)?,
+                most: number(1)?,
+                start: number(2)?,
+                kind: Kind::of(self.part::<1>(at + 4)?[0]),
+            };
+            if !knob.is_sound() {
+                return Err("a control has numbers that make no sense".into());
+            }
+            all.push(knob);
+            at = next;
+        }
+        Ok(all)
+    }
     fn latency(&self, at: usize) -> Result<u32> {
         let late = u32::from_le_bytes(self.part(at)?);
         match late <= LATEST {
@@ -122,37 +252,69 @@ impl Body {
 impl Ask {
     pub fn write(&self, to: &mut impl Write) -> Result<()> {
         match self {
-            Self::Open { version, rate, id } => send(to, 1, |all| {
+            Self::Open {
+                version,
+                rate,
+                id,
+                values,
+            } => send(to, 1, |all| {
                 all.extend(version.to_le_bytes());
                 all.extend(rate.to_le_bytes());
-                put_text(all, id);
+                put_name(all, id, TEXT);
+                values.iter().take(KNOBS).for_each(|v| put_value(all, *v));
             }),
+            Self::Set(id, value) => send(to, 3, |all| put_value(all, (*id, *value))),
             Self::Audio(block) => send(to, 2, |all| put_audio(all, block)),
         }
     }
     pub fn read(from: &mut impl Read) -> Result<Self> {
         let fits = |kind, length| match kind {
-            1 => (6..=6 + TEXT).contains(&length),
+            1 => (8..=8 + TEXT + KNOBS * SET).contains(&length),
             2 => length == AUDIO,
+            3 => length == SET,
             _ => false,
         };
         let (kind, body) = Body::read(from, fits)?;
         Ok(match kind {
-            1 => Self::Open {
-                version: u16::from_le_bytes(body.part(0)?),
-                rate: u32::from_le_bytes(body.part(2)?),
-                id: body.text(6)?,
-            },
-            _ => Self::Audio(body.audio()?),
+            1 => {
+                let (id, end) = body.name(6, TEXT)?;
+                if (body.0.len() - end) % SET != 0 {
+                    return Err("a message is cut short".into());
+                }
+                let values = (end..body.0.len()).step_by(SET);
+                Self::Open {
+                    version: u16::from_le_bytes(body.part(0)?),
+                    rate: u32::from_le_bytes(body.part(2)?),
+                    id,
+                    values: values.map(|at| body.value(at)).collect::<Result<_>>()?,
+                }
+            }
+            2 => Self::Audio(body.audio()?),
+            _ => {
+                let (id, value) = body.value(0)?;
+                Self::Set(id, value)
+            }
         })
     }
 }
 impl Answer {
     pub fn write(&self, to: &mut impl Write) -> Result<()> {
         match self {
-            Self::Ready { version, latency } => send(to, 1, |all| {
+            Self::Ready {
+                version,
+                latency,
+                knobs,
+            } => send(to, 1, |all| {
                 all.extend(version.to_le_bytes());
                 all.extend(latency.to_le_bytes());
+                for knob in knobs.iter().take(KNOBS) {
+                    all.extend(knob.id.to_le_bytes());
+                    all.push(knob.kind.bits());
+                    let numbers = [knob.least, knob.most, knob.start];
+                    all.extend(numbers.iter().flat_map(|x| x.to_le_bytes()));
+                    put_name(all, &knob.name, NAME);
+                    put_name(all, &knob.group, NAME);
+                }
             }),
             Self::Refused(why) => send(to, 2, |all| put_text(all, why)),
             Self::Audio(block) => send(to, 3, |all| put_audio(all, block)),
@@ -161,7 +323,7 @@ impl Answer {
     }
     pub fn read(from: &mut impl Read) -> Result<Self> {
         let fits = |kind, length| match kind {
-            1 => length == 6,
+            1 => (6..=6 + LIST).contains(&length),
             2 => length <= TEXT,
             3 => length == AUDIO,
             4 => length == 4,
@@ -172,6 +334,7 @@ impl Answer {
             1 => Self::Ready {
                 version: u16::from_le_bytes(body.part(0)?),
                 latency: body.latency(2)?,
+                knobs: body.knobs(6)?,
             },
             2 => Self::Refused(body.text(0)?),
             3 => Self::Audio(body.audio()?),
@@ -207,6 +370,48 @@ mod tests {
         }
         block
     }
+    fn knob() -> Knob {
+        Knob {
+            id: 12,
+            name: "Größe".into(),
+            group: "Amp/Low".into(),
+            least: -1.,
+            most: 4.,
+            start: 0.5,
+            kind: Kind {
+                automated: true,
+                shows: true,
+                ..Kind::default()
+            },
+        }
+    }
+    #[test]
+    fn a_control_keeps_to_what_it_can_be() {
+        let mut knob = knob();
+        let all = [-2., 0.6, 9., f64::NAN].map(|x| knob.fits(x));
+        assert_eq!(all, [-1., 0.6, 4., 0.5]);
+        knob.kind.steps = true;
+        assert_eq!(knob.fits(0.6), 1.);
+        for (least, most, start) in [(1., 0., 0.5), (0., 1., 2.), (f64::NAN, 1., 0.)] {
+            let wrong = Knob {
+                least,
+                most,
+                start,
+                ..knob.clone()
+            };
+            let mut all = vec![];
+            let ready = Answer::Ready {
+                version: VERSION,
+                latency: 0,
+                knobs: vec![wrong],
+            };
+            ready.write(&mut all).unwrap();
+            assert!(Answer::read(&mut &all[..]).is_err());
+        }
+        for kind in 0..16 {
+            assert_eq!(Kind::of(kind).bits(), kind);
+        }
+    }
     #[test]
     fn what_is_said_is_understood() -> Result<()> {
         let id = "ä".repeat(TEXT);
@@ -215,13 +420,16 @@ mod tests {
                 version: VERSION,
                 rate: 48_000,
                 id: "test/half".into(),
+                values: vec![(7, -0.25), (u32::MAX, 1e300)],
             },
             Ask::Audio(block()),
+            Ask::Set(3, 0.5),
         ];
         let answers = [
             Answer::Ready {
                 version: 9,
                 latency: LATEST,
+                knobs: vec![knob(), knob()],
             },
             Answer::Refused("no".into()),
             Answer::Audio(block()),
@@ -267,6 +475,7 @@ mod tests {
             Answer::Ready {
                 version: 1,
                 latency: 0,
+                knobs: vec![knob()],
             },
             Answer::Latency(1),
             Answer::Refused("ab".into()),
@@ -277,10 +486,12 @@ mod tests {
                 for byte in 0..=255 {
                     let mut all = all.clone();
                     all[n] = byte;
-                    if let Ok(Answer::Ready { latency, .. } | Answer::Latency(latency)) =
-                        Answer::read(&mut &all[..])
-                    {
-                        assert!(latency <= LATEST);
+                    match Answer::read(&mut &all[..]) {
+                        Ok(Answer::Latency(latency)) => assert!(latency <= LATEST),
+                        Ok(Answer::Ready { latency, knobs, .. }) => {
+                            assert!(latency <= LATEST && knobs.iter().all(Knob::is_sound));
+                        }
+                        _ => {}
                     }
                 }
             }
