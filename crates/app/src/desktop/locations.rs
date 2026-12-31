@@ -87,6 +87,9 @@ impl Studio {
             self.cycle
                 .recall(location.end.map(|end| location.start..end));
         }
+        if self.dynamic.on {
+            self.action(Action::Place(location.start));
+        }
         self.action(Action::Seek(location.start));
         if self.zoom > 1. {
             let visible = self.end as f64 / self.zoom as f64;

@@ -560,7 +560,7 @@ impl Studio {
             Action::Play | Action::Pause | Action::Stop | Action::Home => false,
             Action::Record | Action::Wait | Action::Cancel => false,
             Action::Undo(_) | Action::Recall(_) => false,
-            Action::Seek(_) | Action::Select(_) => false,
+            Action::Seek(_) | Action::Place(_) | Action::Select(_) => false,
             Action::Command(command) => match command {
                 Command::EditLock | Command::TimeLock | Command::Front(_) => true,
                 Command::Mute | Command::Color(Paint::Clips, _) => true,

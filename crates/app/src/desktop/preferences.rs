@@ -14,6 +14,7 @@ pub(super) const SEND_METERS: &str = "Show Send Assignment Level Meter";
 const SENDS: &str = "show_send_assignment_level_meter";
 const KEYPAD: &str = "numeric_keypad_mode";
 const APART: &str = "separate_play_and_stop_keys";
+const MARKER: &str = "play_start_marker_follows_selection";
 const POINTS: &str = "double_click_selects_automation_breakpoints";
 const MONITOR: &str = "input_monitoring_follows_selected_track";
 
@@ -62,6 +63,8 @@ pub(super) enum Page {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Draft {
     pub follows: bool,
+    /// The Play Start Marker goes along with the selection.
+    pub marker: bool,
     pub keypad: keypad::Choices,
     pub monitor: bool,
     pub send_meters: bool,
@@ -75,6 +78,8 @@ pub(super) struct Preferences {
     /// The cursor stays where playback stops, rather than going back to where
     /// it began.
     pub follows: bool,
+    /// The Play Start Marker does not go along with the selection.
+    pub stays: bool,
     /// MIDI Input Monitoring Follows Selected Track.
     pub monitor: bool,
     /// Without Show Send Assignment Level Meter.
@@ -97,6 +102,8 @@ impl Preferences {
         let saved = known(std::str::from_utf8(&bytes).unwrap_or_default(), 3);
         let follows = &saved["operation"]["insertion_follows_playback"];
         self.follows = follows.as_bool().unwrap_or(self.follows);
+        let marker = &saved["operation"][MARKER];
+        self.stays = !marker.as_bool().unwrap_or(!self.stays);
         let named = |m: &&(keypad::Mode, &str)| saved["operation"][KEYPAD] == m.1;
         if let Some(mode) = keypad::Mode::ALL.iter().find(named) {
             keypad.mode = mode.0;
@@ -158,6 +165,7 @@ impl Studio {
     pub(super) fn open_preferences(&mut self) {
         let now = Draft {
             follows: self.preferences.follows,
+            marker: !self.preferences.stays,
             keypad: self.keypad.choices,
             monitor: self.preferences.monitor,
             send_meters: !self.preferences.bare_sends,
@@ -171,6 +179,10 @@ impl Studio {
         // What was not touched here may have changed elsewhere since.
         if now.follows != was.follows {
             self.follow_playback(now.follows);
+        }
+        if now.marker != was.marker {
+            self.preferences.stays = !now.marker;
+            self.keep_preference("operation", MARKER, now.marker.into());
         }
         if now.keypad.mode != was.keypad.mode {
             self.keypad.choices.mode = now.keypad.mode;
@@ -269,6 +281,8 @@ pub(super) fn face(ui: &mut egui::Ui, page: &mut Page, draft: &mut Draft) -> Opt
             let name = "Timeline Insertion/Play Start Marker Follows Playback";
             check(ui, place, &mut draft.follows, name);
             keypad::page(ui, all, &mut draft.keypad);
+            let place = at(152., 14., 20., 400.);
+            check(ui, place, &mut draft.marker, dynamic::FOLLOWS);
         }
         Page::Editing => {
             zoom_toggle::page(ui, all, &mut draft.zoom);

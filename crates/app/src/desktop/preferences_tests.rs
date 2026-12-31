@@ -5,6 +5,7 @@ use serde_json::json;
 fn draft(follows: bool) -> Draft {
     Draft {
         follows,
+        marker: true,
         keypad: Default::default(),
         monitor: false,
         send_meters: true,

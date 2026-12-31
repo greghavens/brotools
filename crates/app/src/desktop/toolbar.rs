@@ -597,6 +597,7 @@ impl Studio {
         let rate = self.doc.as_ref().map_or(48_000, |d| d.sample_rate.max(1));
         let mut act = None;
         let mut winds = vec![];
+        let from = self.whence();
         for (left, name, art, help, action) in [
             (
                 41.,
@@ -665,13 +666,13 @@ impl Studio {
                         ui.data_mut(|d| d.remove::<u64>(name));
                     }
                     if presses > 0 {
-                        let to = (0..presses).fold(self.cursor, |at, _| self.nudged(at, forward));
+                        let to = (0..presses).fold(from, |at, _| self.nudged(at, forward));
                         act = Some(Action::Seek(to));
                     } else if long {
                         // Ten times the normal speed for as long as it is held.
                         let step = (spent * 10. * f64::from(rate)) as u64;
                         // From where it was itself: the cursor may play on.
-                        let at = ui.data(|d| d.get_temp(name)).unwrap_or(self.cursor);
+                        let at = ui.data(|d| d.get_temp(name)).unwrap_or(from);
                         let to = match forward {
                             true => (at + step).min(self.end),
                             false => at.saturating_sub(step),
@@ -695,7 +696,7 @@ impl Studio {
         if !clicks.is_empty() {
             let to = clicks
                 .iter()
-                .fold(self.cursor, |at, to| self.nudged(at, *to).min(self.end));
+                .fold(from, |at, to| self.nudged(at, *to).min(self.end));
             act = Some(Action::Seek(to));
         }
         let place = spot(0.);

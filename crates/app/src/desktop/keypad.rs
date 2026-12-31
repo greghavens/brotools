@@ -66,6 +66,16 @@ pub(super) struct Keypad {
     /// frame. So was a take, which can land before its keys are heard.
     held: Held,
 }
+impl Keypad {
+    /// Its point was pressed, and no digit since.
+    pub fn pointed(&self, now: f64) -> bool {
+        let open = self.typed.as_ref().filter(|t| now - t.1 <= REST);
+        open.is_some_and(|t| t.0.is_empty())
+    }
+    pub fn point_done(&mut self) {
+        self.typed = None;
+    }
+}
 /// How long a number waits for its next key.
 const REST: f64 = 2.;
 
@@ -432,7 +442,7 @@ impl Studio {
             // At once, like F12.
             3 => return self.window_key(Action::Record, free),
             _ if !free => {}
-            1 | 2 => self.action(Action::Seek(self.nudged(self.cursor, digit == 2))),
+            1 | 2 => self.action(Action::Seek(self.nudged(self.whence(), digit == 2))),
             4 if !records => self.button(Button::Loop),
             5 if !records => self.turn_mode(live::Mode::Loop),
             6 if !records => self.turn_mode(live::Mode::Quick),

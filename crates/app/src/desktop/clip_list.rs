@@ -703,7 +703,7 @@ impl Studio {
                 } else {
                     self.status = "This clip is on a hidden track".into();
                 }
-                self.action(Action::Seek(shown.start));
+                self.action(Action::Place(shown.start));
             }
             None => {
                 self.selection = None;
