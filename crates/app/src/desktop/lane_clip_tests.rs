@@ -1,0 +1,602 @@
+use super::super::tools::tests::Window;
+use super::*;
+use brotools_engine::{GainPoint, Group, MutePoint, Pan, PanPoint, PanSide, Send};
+
+const LEFT: What = What::Pan(PanSide::Left);
+const RIGHT: What = What::Pan(PanSide::Right);
+
+/// Two tracks with a clip of a second each, and lanes for these.
+fn window(lanes: &[(usize, What)]) -> Result<Window> {
+    let mut w = Window::new()?;
+    w.studio.mode = tools::Mode::Slip;
+    let mut doc = w.studio.doc.clone().unwrap();
+    for track in &mut doc.tracks {
+        track.pan = Some(Pan {
+            left: -1.,
+            right: Some(1.),
+            center: -3.,
+        });
+        track.routing.sends.push(Send {
+            bus: "Room".into(),
+            gain: 1.,
+            ..Send::default()
+        });
+    }
+    for name in ["Room", "Hall"] {
+        doc.tracks
+            .push(brotools_engine::Track::auxiliary(name.into()));
+    }
+    // Taking it over marks the sends.
+    w.studio.put_curves(doc)?;
+    w.studio.history = History::default();
+    for &(i, what) in lanes {
+        w.studio.do_lanes(i, auto_lanes::Do::Only(what));
+    }
+    w.frame(vec![]);
+    Ok(w)
+}
+fn doc(w: &Window) -> &Session {
+    w.studio.doc.as_ref().unwrap()
+}
+fn curve(w: &mut Window, i: usize, all: &[(u64, f32)]) {
+    let point = |&(frame, gain)| GainPoint {
+        frame,
+        gain,
+        step: false,
+    };
+    let points = all.iter().map(point).collect();
+    w.studio.doc.as_mut().unwrap().tracks[i].gain_points = points;
+}
+fn frames(w: &Window, i: usize) -> Vec<u64> {
+    let points = &doc(w).tracks[i].gain_points;
+    points.iter().map(|p| p.frame).collect()
+}
+fn level(doc: &Session, i: usize, frame: u64) -> f32 {
+    doc.tracks[i].level_at(frame)
+}
+fn near(a: f32, b: f32) {
+    assert!((a - b).abs() < 1e-3, "{a} {b}");
+}
+/// Selects in the lane that shows this.
+fn choose(w: &mut Window, i: usize, what: What, range: Range<u64>) {
+    let lane = w.studio.auto_lanes.id(i, what);
+    assert!(lane.is_some());
+    let span = tools::Span::over(i..=i, &range).in_lane(lane);
+    w.studio.mark(span).unwrap();
+    w.frame(vec![]);
+}
+fn on_track(w: &mut Window, i: usize, range: Range<u64>) {
+    w.studio.mark(tools::Span::over(i..=i, &range)).unwrap();
+    w.frame(vec![]);
+}
+fn act(w: &mut Window, a: impl Into<Action>) {
+    w.studio.status.clear();
+    w.studio.action(a.into());
+    w.frame(vec![]);
+}
+fn fine(w: &Window, start: &str) {
+    assert!(w.studio.status.starts_with(start), "{}", w.studio.status);
+}
+fn refused(w: &mut Window, a: impl Into<Action>, why: &str) {
+    let (before, steps) = (doc(w).clone(), w.studio.history.done());
+    act(w, a);
+    assert!(w.studio.status.starts_with("Error"), "{}", w.studio.status);
+    assert!(w.studio.status.contains(why), "{}", w.studio.status);
+    assert_eq!((doc(w), w.studio.history.done()), (&before, steps));
+}
+fn current() -> Command {
+    Command::Special(Special::ToCurrent)
+}
+fn fill() -> Command {
+    Command::Special(Special::Paste { fill: true })
+}
+/// One edit group of the first tracks.
+fn group(w: &mut Window, count: usize) {
+    let doc = w.studio.doc.as_mut().unwrap();
+    let mut group = Group::new(1, "Band");
+    (group.edit, group.edit_on, group.mix, group.mix_on) = (true, true, false, false);
+    doc.grouping.groups.push(group);
+    for track in &mut doc.tracks[..count] {
+        track.props.groups.insert(1);
+    }
+}
+fn same_clips(w: &Window, before: &Session) {
+    for (a, b) in doc(w).tracks.iter().zip(&before.tracks) {
+        assert_eq!(a.clips, b.clips);
+    }
+}
+
+#[test]
+fn points_are_cut_and_pasted_and_come_back_with_undo() -> Result<()> {
+    // Shuffle moves no clips here either.
+    for mode in [tools::Mode::Slip, tools::Mode::Shuffle] {
+        let mut w = window(&[(0, What::Volume), (1, What::Volume)])?;
+        w.studio.mode = mode;
+        curve(&mut w, 0, &[(0, 1.), (10_000, 0.2), (20_000, 0.8)]);
+        curve(&mut w, 1, &[(0, 0.6)]);
+        let first = doc(&w).clone();
+        choose(&mut w, 0, What::Volume, 5_000..15_000);
+        w.studio.status.clear();
+        w.frame(vec![egui::Event::Cut]);
+        fine(&w, "Cut automation · volume");
+        let cut = doc(&w).clone();
+        assert_eq!(frames(&w, 0), [0, 5_000, 15_000, 20_000]);
+        near(level(&cut, 0, 10_000), 0.55);
+        assert!(w.studio.chosen_lane().is_some());
+        choose(&mut w, 1, What::Volume, 8_000..8_500);
+        w.frame(vec![egui::Event::Paste("x".into())]);
+        fine(&w, "Pasted automation · volume");
+        let pasted = doc(&w).clone();
+        for f in (0..48_000).step_by(499) {
+            let goal = match (8_000..18_000).contains(&f) {
+                true => level(&first, 0, f - 3_000),
+                false => 0.6,
+            };
+            near(level(&pasted, 1, f), goal);
+        }
+        // What was pasted is selected, in its lane.
+        assert_eq!(w.studio.span.as_ref().unwrap().range(), 8_000..18_000);
+        assert_eq!(w.studio.chosen_lane().unwrap().0, 1);
+        same_clips(&w, &first);
+        assert_eq!(w.studio.history.done(), 2);
+        for (redo, goal) in [
+            (false, &cut),
+            (false, &first),
+            (true, &cut),
+            (true, &pasted),
+        ] {
+            act(&mut w, Action::Undo(redo));
+            assert_eq!(doc(&w), goal);
+        }
+        // Undo leaves the clipboard alone.
+        assert!(w.studio.holds_points());
+    }
+    Ok(())
+}
+#[test]
+fn a_deletion_leaves_no_points_at_the_ends() -> Result<()> {
+    let ways: [fn(&mut Window); 4] = [
+        |w| w.studio.action(Action::Delete),
+        |w| w.studio.action(w.studio.deletion()),
+        |w| w.studio.action(Command::Delete.into()),
+        |w| w.studio.button(brotools_surface::Button::Delete),
+    ];
+    for way in ways {
+        let mut w = window(&[(0, What::Volume)])?;
+        curve(&mut w, 0, &[(0, 1.), (10_000, 0.2), (20_000, 0.8)]);
+        let first = doc(&w).clone();
+        choose(&mut w, 0, What::Volume, 5_000..15_000);
+        way(&mut w);
+        fine(&w, "Automation points deleted · volume");
+        assert_eq!(frames(&w, 0), [0, 20_000]);
+        assert!(w.studio.clipboard.is_none());
+        same_clips(&w, &first);
+        refused(&mut w, Action::Delete, "no automation points");
+        // All of them, with the level that was there first.
+        w.studio.select_all();
+        assert!(w.studio.chosen_lane().is_some());
+        way(&mut w);
+        assert!(frames(&w, 0).is_empty());
+        near(level(doc(&w), 0, 9), 1.);
+        same_clips(&w, &first);
+        act(&mut w, Action::Undo(false));
+        act(&mut w, Action::Undo(false));
+        assert_eq!(doc(&w), &first);
+    }
+    Ok(())
+}
+#[test]
+fn a_lane_without_points_has_nothing_to_copy() -> Result<()> {
+    let mut w = window(&[(0, What::Volume)])?;
+    choose(&mut w, 0, What::Volume, 5_000..15_000);
+    for a in [Action::Copy(false), Action::Copy(true), Action::Duplicate] {
+        refused(&mut w, a, "no automation in this lane");
+        assert!(w.studio.clipboard.is_none());
+    }
+    // Nor is there anything to paste.
+    refused(&mut w, Action::Paste, NOTHING);
+    refused(&mut w, fill(), NOTHING);
+    refused(&mut w, current(), NOTHING);
+    // A lone point at the start is copied, and a cut adds none.
+    curve(&mut w, 0, &[(0, 0.5)]);
+    let steps = w.studio.history.done();
+    act(&mut w, Action::Copy(true));
+    fine(&w, "Cut automation");
+    assert_eq!((frames(&w, 0), w.studio.history.done()), (vec![0], steps));
+    assert!(w.studio.holds_points());
+    Ok(())
+}
+#[test]
+fn clips_and_points_do_not_get_mixed_up() -> Result<()> {
+    let mut w = window(&[(0, What::Volume), (1, What::Volume)])?;
+    curve(&mut w, 0, &[(0, 1.), (20_000, 0.5)]);
+    // Clips do not go into a lane.
+    on_track(&mut w, 0, 0..10_000);
+    act(&mut w, Action::Copy(false));
+    choose(&mut w, 1, What::Volume, 5_000..9_000);
+    refused(&mut w, Action::Paste, lane_edit::CLIPS);
+    refused(&mut w, fill(), lane_edit::CLIPS);
+    refused(&mut w, current(), NOTHING);
+    // Points take their place, and leave the clips of a track alone.
+    choose(&mut w, 0, What::Volume, 0..10_000);
+    act(&mut w, Action::Copy(false));
+    let first = doc(&w).clone();
+    on_track(&mut w, 1, 5_000..9_000);
+    act(&mut w, Action::Paste);
+    fine(&w, "Pasted automation");
+    same_clips(&w, &first);
+    near(level(doc(&w), 1, 5_000), 1.);
+    refused(&mut w, Command::Special(Special::Merge), "copy notes");
+    // The clips are pasted again once they were copied again.
+    on_track(&mut w, 0, 0..10_000);
+    act(&mut w, Action::Copy(false));
+    assert!(!w.studio.holds_points());
+    on_track(&mut w, 1, 20_000..20_000);
+    let old = doc(&w).clone();
+    act(&mut w, Action::Paste);
+    assert_ne!(doc(&w).tracks[1].clips, old.tracks[1].clips);
+    // Automation from Copy Special still goes to the track.
+    on_track(&mut w, 0, 0..10_000);
+    w.studio.copy_special(brotools_engine::Moves::All, false)?;
+    choose(&mut w, 1, What::Volume, 30_000..31_000);
+    let old = doc(&w).clone();
+    act(&mut w, Action::Paste);
+    fine(&w, "Pasted automation");
+    same_clips(&w, &old);
+    near(level(doc(&w), 1, 30_000), 1.);
+    // On the track itself all is about clips again.
+    on_track(&mut w, 0, 0..10_000);
+    let old = doc(&w).clone();
+    act(&mut w, Action::ClearRange);
+    assert_ne!(doc(&w).tracks[0].clips, old.tracks[0].clips);
+    Ok(())
+}
+#[test]
+fn a_group_is_edited_together() -> Result<()> {
+    let mut w = window(&[(0, What::Volume), (1, What::Volume)])?;
+    group(&mut w, 2);
+    curve(&mut w, 0, &[(0, 1.), (10_000, 0.2), (20_000, 0.8)]);
+    curve(&mut w, 1, &[(0, 0.3), (12_000, 0.9), (20_000, 0.1)]);
+    let first = doc(&w).clone();
+    // Each track gets its own back, from whichever lane.
+    choose(&mut w, 1, What::Volume, 5_000..15_000);
+    act(&mut w, Action::Copy(true));
+    for (i, was) in [(0, 10_000), (1, 12_000)] {
+        assert_eq!(frames(&w, i), [0, 5_000, 15_000, 20_000]);
+        assert!((level(doc(&w), i, was) - level(&first, i, was)).abs() > 0.1);
+    }
+    choose(&mut w, 0, What::Volume, 30_000..31_000);
+    act(&mut w, Action::Paste);
+    for i in 0..2 {
+        for f in (0..10_000).step_by(100) {
+            near(level(doc(&w), i, 30_000 + f), level(&first, i, 5_000 + f));
+        }
+    }
+    act(&mut w, Action::Undo(false));
+    act(&mut w, Action::Undo(false));
+    assert_eq!(doc(&w), &first);
+    // One that is frozen stays as it is.
+    let ice = brotools_engine::Frozen {
+        made: 1,
+        inserts: 0,
+        clips: first.tracks[1].clips.clone(),
+    };
+    w.studio.doc.as_mut().unwrap().tracks[1].frozen = Some(Box::new(ice));
+    choose(&mut w, 0, What::Volume, 5_000..15_000);
+    act(&mut w, Action::Delete);
+    assert!(w.studio.status.contains("1 track of the group"));
+    assert_eq!(doc(&w).tracks[1].gain_points, first.tracks[1].gain_points);
+    act(&mut w, Action::Undo(false));
+    w.studio.doc.as_mut().unwrap().tracks[1].frozen = None;
+    // Without the group only the track itself, with the curve of the lane.
+    choose(&mut w, 1, What::Volume, 5_000..15_000);
+    act(&mut w, Action::Copy(false));
+    w.studio.doc.as_mut().unwrap().grouping.groups[0].edit_on = false;
+    choose(&mut w, 0, What::Volume, 30_000..31_000);
+    let old = doc(&w).clone();
+    act(&mut w, Action::Paste);
+    near(level(doc(&w), 0, 37_000), 0.9);
+    assert_eq!(doc(&w).tracks[1], old.tracks[1]);
+    // And what one track has goes to all of a group.
+    act(&mut w, Action::Copy(false));
+    w.studio.doc.as_mut().unwrap().grouping.groups[0].edit_on = true;
+    act(&mut w, Action::Paste);
+    near(level(doc(&w), 1, 37_000), 0.9);
+    Ok(())
+}
+#[test]
+fn a_paste_finds_its_own_curve_or_goes_to_the_selected_lane() -> Result<()> {
+    let mut w = window(&[(0, What::Volume), (1, LEFT)])?;
+    curve(&mut w, 0, &[(0, 1.), (10_000, 0.2), (20_000, 0.8)]);
+    choose(&mut w, 0, What::Volume, 5_000..15_000);
+    act(&mut w, Action::Copy(false));
+    let first = doc(&w).clone();
+    // Volume goes to the volume, whatever lane is selected.
+    choose(&mut w, 1, LEFT, 1_000..2_000);
+    act(&mut w, Action::Paste);
+    fine(&w, "Pasted automation · volume");
+    near(level(doc(&w), 1, 6_000), 0.2);
+    assert!(doc(&w).tracks[1].pan_points.is_empty());
+    act(&mut w, Action::Undo(false));
+    // By its height in the lane as a pan, on this side only.
+    choose(&mut w, 1, LEFT, 1_000..2_000);
+    act(&mut w, current());
+    fine(&w, "Pasted automation · pan left");
+    let pan = doc(&w).tracks[1].place_at(6_000).unwrap();
+    near(pan.left, 1. - 2. * mix::throw(0.2));
+    assert_eq!(pan.right, Some(1.));
+    near(doc(&w).tracks[1].place_at(500).unwrap().left, -1.);
+    assert_eq!(doc(&w).tracks[1].gain_points, first.tracks[1].gain_points);
+    // From one side to the other, and back to a volume.
+    act(&mut w, Action::Copy(false));
+    for (what, slot) in [(RIGHT, None), (What::Send(0), Some(0))] {
+        w.studio.do_lanes(1, auto_lanes::Do::Only(what));
+        choose(&mut w, 1, what, 20_000..21_000);
+        act(&mut w, current());
+        fine(&w, "Pasted automation");
+        let track = &doc(&w).tracks[1];
+        match slot {
+            None => near(track.place_at(25_000).unwrap().right.unwrap(), pan.left),
+            Some(n) => near(track.routing.sends[n].level_at(25_000), 0.2),
+        }
+    }
+    // Never as a mute.
+    w.studio
+        .do_lanes(1, auto_lanes::Do::Only(What::SendMute(0)));
+    choose(&mut w, 1, What::SendMute(0), 1_000..2_000);
+    refused(&mut w, current(), "mutes");
+    on_track(&mut w, 1, 1_000..2_000);
+    refused(&mut w, current(), "select a range in an automation lane");
+    Ok(())
+}
+#[test]
+fn mutes_and_sends_go_to_their_own_kind() -> Result<()> {
+    let mut w = window(&[(0, What::Mute), (1, What::SendMute(0))])?;
+    let all = [(0, false), (8_000, true), (12_000, false)];
+    let all = all.map(|(frame, mute)| MutePoint { frame, mute });
+    w.studio.doc.as_mut().unwrap().tracks[0].mute_points = all.into();
+    let first = doc(&w).clone();
+    choose(&mut w, 0, What::Mute, 5_000..10_000);
+    act(&mut w, Action::Copy(true));
+    fine(&w, "Cut automation · mute");
+    assert!(!doc(&w).tracks[0].mute_at(9_000) && !doc(&w).tracks[0].mute_at(10_500 - 501));
+    assert!(doc(&w).tracks[0].mute_at(11_000));
+    choose(&mut w, 1, What::SendMute(0), 20_000..21_000);
+    act(&mut w, current());
+    let send = |w: &Window, f| doc(w).tracks[1].routing.sends[0].mute_at(f);
+    assert!(send(&w, 24_000) && !send(&w, 22_999) && !send(&w, 25_000));
+    assert!(doc(&w).tracks[1].mute_points.is_empty());
+    act(&mut w, Action::Delete);
+    assert!(!send(&w, 24_000));
+    act(&mut w, Action::Undo(false));
+    act(&mut w, Action::Undo(false));
+    act(&mut w, Action::Undo(false));
+    assert_eq!(doc(&w), &first);
+    // A send goes to the one with the same bus, and a track without it has none.
+    w.studio.do_lanes(0, auto_lanes::Do::Only(What::Send(0)));
+    let points = [(0, 0.5), (9_000, 0.1)].map(|(frame, gain)| GainPoint {
+        frame,
+        gain,
+        step: false,
+    });
+    let doc_ = w.studio.doc.as_mut().unwrap();
+    doc_.tracks[0].routing.sends[0].gain_points = points.into();
+    choose(&mut w, 0, What::Send(0), 0..10_000);
+    act(&mut w, Action::Copy(false));
+    on_track(&mut w, 1, 0..0);
+    act(&mut w, Action::Paste);
+    near(doc(&w).tracks[1].routing.sends[0].level_at(9_500), 0.1);
+    w.studio.doc.as_mut().unwrap().tracks[1].routing.sends[0].bus = "Hall".into();
+    refused(&mut w, Action::Paste, "does not have the control");
+    Ok(())
+}
+#[test]
+fn one_side_of_a_pan_leaves_the_other_alone() -> Result<()> {
+    for (what, other) in [(LEFT, RIGHT), (RIGHT, LEFT)] {
+        let mut w = window(&[(0, what)])?;
+        let all = [(0, -1., 1.), (10_000, 0.4, -0.6), (20_000, -0.2, 0.3)];
+        let all = all.map(|(frame, left, right)| PanPoint {
+            frame,
+            left,
+            right: Some(right),
+            step: false,
+        });
+        w.studio.doc.as_mut().unwrap().tracks[0].pan_points = all.into();
+        let first = doc(&w).clone();
+        let side = |doc: &Session, what: What, f| match what {
+            LEFT => doc.tracks[0].place_at(f).unwrap().left,
+            _ => doc.tracks[0].place_at(f).unwrap().right.unwrap(),
+        };
+        for a in [
+            Action::Copy(true),
+            Action::Paste,
+            Action::Duplicate,
+            Action::Delete,
+        ] {
+            choose(&mut w, 0, what, 5_000..15_000);
+            act(&mut w, a);
+            assert!(!w.studio.status.starts_with("Error"), "{}", w.studio.status);
+            for f in (0..48_000).step_by(333) {
+                near(side(doc(&w), other, f), side(&first, other, f));
+            }
+        }
+        assert_eq!(w.studio.history.done(), 4);
+    }
+    Ok(())
+}
+#[test]
+fn copies_go_right_behind_the_selection() -> Result<()> {
+    let mut w = window(&[(0, What::Volume)])?;
+    curve(&mut w, 0, &[(0, 1.), (4_000, 0.2), (40_000, 0.2)]);
+    let first = doc(&w).clone();
+    choose(&mut w, 0, What::Volume, 0..4_000);
+    act(&mut w, Action::Duplicate);
+    fine(&w, "Duplicated automation");
+    near(level(doc(&w), 0, 4_000), 1.);
+    near(level(doc(&w), 0, 7_000), 0.4);
+    near(level(doc(&w), 0, 8_000), 0.2);
+    // The next one goes behind that.
+    assert_eq!(w.studio.span.as_ref().unwrap().range(), 4_000..8_000);
+    assert!(w.studio.clipboard.is_none());
+    w.studio.ask_repeat();
+    assert!(w.studio.editing.dialog.take().is_some());
+    act(&mut w, Command::Repeat(3));
+    fine(&w, "Repeated automation");
+    for at in [8_000, 12_000, 16_000] {
+        near(level(doc(&w), 0, at), 1.);
+    }
+    near(level(doc(&w), 0, 20_000), 0.2);
+    same_clips(&w, &first);
+    // A range is filled, with the last copy cut short.
+    choose(&mut w, 0, What::Volume, 0..4_000);
+    act(&mut w, Action::Copy(false));
+    choose(&mut w, 0, What::Volume, 30_000..36_000);
+    act(&mut w, fill());
+    near(level(doc(&w), 0, 34_000), 1.);
+    near(level(doc(&w), 0, 35_999), 0.6);
+    near(level(doc(&w), 0, 36_000), 0.2);
+    on_track(&mut w, 0, 9..9);
+    refused(&mut w, fill(), "select a range");
+    Ok(())
+}
+#[test]
+fn a_paste_can_go_past_the_end() -> Result<()> {
+    let mut w = window(&[(0, What::Volume)])?;
+    curve(&mut w, 0, &[(0, 1.), (10_000, 0.2), (20_000, 0.8)]);
+    choose(&mut w, 0, What::Volume, 0..20_000);
+    act(&mut w, Action::Copy(false));
+    let end = w.studio.end;
+    choose(&mut w, 0, What::Volume, end - 5_000..end - 1_000);
+    act(&mut w, Action::Paste);
+    fine(&w, "Pasted automation");
+    // Nothing is lost, the session is as long as before, and the selection
+    // stays in it.
+    near(level(doc(&w), 0, end + 5_000), 0.2);
+    assert_eq!(w.studio.end, end);
+    assert_eq!(w.studio.span.as_ref().unwrap().range(), end - 5_000..end);
+    // There is an end to time itself.
+    w.studio.span = Some(tools::Span::over(0..=0, &(u64::MAX - 9..u64::MAX - 5)));
+    refused(&mut w, Action::Paste, "timeline");
+    Ok(())
+}
+#[test]
+fn what_cannot_be_edited_is_refused() -> Result<()> {
+    let mut w = window(&[(0, What::Volume)])?;
+    curve(&mut w, 0, &[(0, 1.), (10_000, 0.2), (20_000, 0.8)]);
+    choose(&mut w, 0, What::Volume, 5_000..15_000);
+    let ice = brotools_engine::Frozen {
+        made: 1,
+        inserts: 0,
+        clips: vec![],
+    };
+    w.studio.doc.as_mut().unwrap().tracks[0].frozen = Some(Box::new(ice));
+    act(&mut w, Action::Copy(false));
+    fine(&w, "Copied");
+    for a in [
+        Action::Copy(true),
+        Action::Delete,
+        Action::Paste,
+        Action::Duplicate,
+        fill().into(),
+        current().into(),
+    ] {
+        refused(&mut w, a, "Unfreeze");
+    }
+    Ok(())
+}
+#[test]
+fn points_are_saved_as_they_were_pasted() -> Result<()> {
+    let mut w = window(&[(0, What::Volume)])?;
+    curve(&mut w, 0, &[(0, 1.), (10_000, 0.2), (20_000, 0.8)]);
+    choose(&mut w, 0, What::Volume, 5_000..15_000);
+    act(&mut w, Action::Copy(true));
+    choose(&mut w, 0, What::Volume, 30_000..31_000);
+    act(&mut w, Action::Paste);
+    w.studio.run(Action::Save(false))?;
+    let saved = Session::load(&w.studio.path)?;
+    assert_eq!(saved.tracks[0].gain_points, doc(&w).tracks[0].gain_points);
+    Ok(())
+}
+#[test]
+fn playback_goes_on_through_a_paste() -> Result<()> {
+    let mut room = super::super::hear::tests::Room::new()?;
+    let s = &mut room.studio;
+    s.doc.as_mut().unwrap().tracks[0].gain_points = [(0, 0.), (20_000, 0.)]
+        .map(|(frame, gain)| GainPoint {
+            frame,
+            gain,
+            step: false,
+        })
+        .into();
+    s.do_lanes(0, auto_lanes::Do::Only(What::Volume));
+    let lane = s.auto_lanes.id(0, What::Volume);
+    let span = |r: Range<u64>| tools::Span::over(0..=0, &r).in_lane(lane);
+    room.play()?;
+    room.step(10);
+    let from = room.studio.cursor;
+    for a in [
+        Action::Copy(true),
+        Action::Duplicate,
+        Action::Paste,
+        Action::Delete,
+    ] {
+        room.studio.mark(span(0..10_000))?;
+        room.studio.run(a)?;
+        room.step(4);
+        assert!(room.studio.playback.is_some() && !room.studio.paused);
+    }
+    assert!(room.studio.cursor > from);
+    Ok(())
+}
+#[test]
+fn a_curve_that_a_fader_writes_is_left_alone() -> Result<()> {
+    let mut room = super::super::hear::tests::Room::new()?;
+    let mode = brotools_engine::AutomationMode::Touch;
+    room.studio.set_automation(0, mode)?;
+    let point = GainPoint {
+        frame: 40_000,
+        gain: 1.,
+        step: false,
+    };
+    let mut next = room.studio.doc.clone().unwrap();
+    next.tracks[0].gain_points = [point].into();
+    room.studio.put_curves(next)?;
+    room.studio.do_lanes(0, auto_lanes::Do::Only(What::Volume));
+    let lane = room.studio.auto_lanes.id(0, What::Volume);
+    let span = tools::Span::over(0..=0, &(39_000..41_000)).in_lane(lane);
+    room.play()?;
+    room.step(10);
+    room.studio.mark(span)?;
+    room.studio.run(Action::Copy(false))?;
+    room.studio.touch(0, What::Volume);
+    room.studio.turn_volume(0, 0.5)?;
+    room.step(4);
+    let steps = room.studio.history.done();
+    for a in [
+        Action::Copy(true),
+        Action::Delete,
+        Action::Paste,
+        Action::Duplicate,
+    ] {
+        let why = room.studio.run(a).unwrap_err();
+        assert_eq!(why.to_string(), lane_edit::TAKEN);
+    }
+    assert_eq!(room.studio.history.done(), steps);
+    Ok(())
+}
+#[test]
+fn a_click_says_where_to_paste() -> Result<()> {
+    let mut w = window(&[(0, What::Volume), (1, What::Volume)])?;
+    curve(&mut w, 0, &[(0, 1.), (10_000, 0.2), (20_000, 0.8)]);
+    choose(&mut w, 0, What::Volume, 5_000..15_000);
+    act(&mut w, Action::Copy(false));
+    // As a click in the lane of the other track does.
+    w.studio.choose_lane(1);
+    act(&mut w, Action::Seek(20_000));
+    act(&mut w, Action::Paste);
+    fine(&w, "Pasted automation");
+    near(level(doc(&w), 1, 25_000), 0.2);
+    near(level(doc(&w), 1, 19_999), 1.);
+    assert_eq!(frames(&w, 0), [0, 10_000, 20_000]);
+    Ok(())
+}
