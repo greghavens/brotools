@@ -184,13 +184,11 @@ impl Studio {
     }
     /// The tracks that automation is pasted on, and where.
     fn landing(&self, doc: &Session) -> Result<(BTreeSet<usize>, u64)> {
-        let (tracks, at) = match &self.span {
-            Some(span) => (reach(doc, span.tracks()), span.range().start),
-            None => {
-                let own = self.selection.map(|s| s.0).or(self.paste_target);
-                (reach(doc, own), self.cursor)
-            }
+        let tracks = match &self.span {
+            Some(span) => reach(doc, span.tracks()),
+            None => reach(doc, self.selection.map(|s| s.0).or(self.paste_target)),
         };
+        let at = self.paste_place().start;
         match tracks.is_empty() {
             true => Err("click the target track first".into()),
             false => Ok((tracks, at)),
@@ -230,7 +228,7 @@ impl Studio {
                     let track = track.or(self.selection.map(|s| s.0));
                     let track = track.or(self.paste_target);
                     let track = track.ok_or("click the target track first")?;
-                    let at = self.span.as_ref().map_or(self.cursor, |s| s.range().start);
+                    let at = self.paste_place().start;
                     let copies = held.tunes(doc, track)?;
                     if copies.is_empty() {
                         return Err("copy notes first".into());
