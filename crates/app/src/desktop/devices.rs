@@ -107,6 +107,7 @@ mod tests {
                 input: 18,
                 output: 20,
             },
+            offers: Default::default(),
         });
         // Drive the rendered labels, independent of font and display scaling.
         let mut frame = |events| {
