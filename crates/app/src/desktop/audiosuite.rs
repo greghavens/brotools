@@ -243,13 +243,13 @@ impl Studio {
         self.suites.open.push(Suite::new(id, plugin.id));
     }
     pub(super) fn quiet_audiosuite(&mut self) {
-        self.workspace.void();
         if let Some(play) = self.suites.quiet() {
             self.editors.ringing.push((play, Instant::now()));
         }
     }
     /// Fade out everything that is heard beside the transport.
     pub(super) fn quiet_auditions(&mut self) {
+        self.workspace.void();
         self.quiet_audiosuite();
         self.editors.hush();
     }
@@ -639,8 +639,11 @@ impl Studio {
                 let plays = self.suites.preview.as_ref();
                 if plays.is_some_and(|p| p.owner == own.id) {
                     self.quiet_audiosuite();
-                } else if let Err(e) = self.begin_audiosuite(own, true) {
-                    self.status = format!("Error · {e}");
+                } else {
+                    self.workspace.void();
+                    if let Err(e) = self.begin_audiosuite(own, true) {
+                        self.status = format!("Error · {e}");
+                    }
                 }
             }
             Some(Ask::Plugin(s)) => own.load(s.id),
