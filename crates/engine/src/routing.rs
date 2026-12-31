@@ -1089,6 +1089,10 @@ impl Graph {
     pub fn failed(&self) -> Option<String> {
         self.racks.iter().find_map(Rack::failed)
     }
+    /// Whether all plug-ins can be heard by now.
+    pub fn ready(&self) -> bool {
+        self.racks.iter().all(Rack::ready)
+    }
     /// Whether a plug-in rings on for longer by now than was reckoned with.
     pub fn rings_longer(&self) -> bool {
         self.racks.iter().any(Rack::rings_longer)
