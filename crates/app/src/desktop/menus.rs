@@ -354,7 +354,11 @@ impl Studio {
                     ui.close();
                     self.open_locations();
                 }
-                later(ui, &["Workspace"]);
+                let files = egui::Button::new("Workspace").selected(self.workspace.open);
+                if ui.add(files.shortcut_text("Alt+;")).clicked() {
+                    ui.close();
+                    self.turn_workspace();
+                }
                 let counter = egui::Button::new("Big Counter");
                 if ui.add(counter.selected(self.floats.counter)).clicked() {
                     ui.close();
