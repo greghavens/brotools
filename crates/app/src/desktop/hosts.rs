@@ -6,7 +6,7 @@ use brotools_engine::{
     plugins::{Foreign, Insert, Use},
 };
 use brotools_hosting::{
-    Helper, Plugs,
+    Helper, Pinned, Plugs,
     clap::CLAP,
     scan::{self, List, Outcome, Scan, Which},
 };
@@ -60,10 +60,11 @@ const TELLS: Duration = Duration::from_secs(20);
 /// The plug-ins that did not answer, and when.
 type Silent = (Vec<String>, Instant);
 /// Gets the states of all plug-ins into a copy of the session, on the thread that
-/// writes it. Everything that writes the open session goes through this.
+/// writes it. Everything that writes the open session goes through this. It keeps hold of
+/// the plug-ins as they were when it was made, and has asked them by then.
 #[derive(Clone, Default)]
 pub(super) struct Capture {
-    plugs: Option<Plugs>,
+    pins: Pinned,
     /// Which did not answer the last time, and when that was told.
     known: Arc<Mutex<Option<Silent>>>,
     /// What the window is to tell.
@@ -75,10 +76,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Capture {
     /// What was said last is in it even if nobody plays any more.
     fn fetch(&self, doc: &mut Session, stop: &dyn Fn() -> Result<()>) -> Vec<String> {
-        let plugs = self.plugs.as_ref();
-        plugs.map_or(vec![], |p| {
-            p.fetch(doc, WAIT, &|| stop().map_err(|e| e.to_string().into()))
-        })
+        let stop = || stop().map_err(|e| e.to_string().into());
+        self.pins.fetch(doc, WAIT, &stop)
     }
     /// For a document. One that does not answer is in it with its last known state,
     /// and the window says so.
@@ -101,9 +100,7 @@ impl Capture {
         }
         if old.is_some_and(|(all, t)| all == silent && t.elapsed() < AGAIN) {
             // The user knows, and goes on.
-            if let Some(plugs) = &self.plugs {
-                plugs.accept(doc);
-            }
+            self.pins.accept();
             return Ok(());
         }
         let all = silent.join(", ");
@@ -244,15 +241,19 @@ impl Hosts {
         })
     }
     pub fn install(&mut self, plugs: Option<Plugs>) {
-        self.capture.plugs.clone_from(&plugs);
         self.plugs = plugs;
     }
     /// What players were made with. Another one means that they are to be made anew.
     pub fn stamp(&self) -> u64 {
         self.plugs.as_ref().map_or(0, Plugs::stamp)
     }
-    pub fn capture(&self) -> Capture {
-        self.capture.clone()
+    /// For this copy of the open session, or for a part of it.
+    pub fn capture(&self, doc: &Session) -> Capture {
+        let pins = self.plugs.as_ref().map(|p| p.pin(doc));
+        Capture {
+            pins: pins.unwrap_or_default(),
+            ..self.capture.clone()
+        }
     }
     /// What is wrong with some of them.
     pub fn words(&self) -> impl Iterator<Item = &String> {
@@ -290,7 +291,7 @@ impl Hosts {
         if self.asking.back().is_some_and(same) {
             return Ok(true);
         }
-        let (capture, mut copy) = (self.capture.clone(), doc.clone());
+        let (capture, mut copy) = (self.capture(doc), doc.clone());
         let worker = thread::Builder::new().name("plug-in states".into());
         self.asking.push_back(Asking {
             worker: worker.spawn(move || {
