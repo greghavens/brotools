@@ -660,7 +660,7 @@ mod block_index;
 mod source;
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn block(kind: u16, body: &[u8]) -> Vec<u8> {
@@ -674,7 +674,7 @@ mod tests {
         [&(s.len() as u32).to_le_bytes()[..], s.as_bytes()].concat()
     }
     /// A generated document with one clip on one track.
-    fn document() -> Vec<u8> {
+    pub(in crate::desktop) fn document() -> Vec<u8> {
         document_with(None)
     }
     fn document_with(more: Option<Vec<u8>>) -> Vec<u8> {

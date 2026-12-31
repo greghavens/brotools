@@ -1,7 +1,7 @@
 //! What stands to the left of every track, and the lists at the window's sides.
 use super::*;
 use brotools_engine::{
-    AutomationMode, Kind, Pan, Track,
+    AutomationMode, Kind, Pan, Part, Track,
     plugins::{CATALOG, Insert, spec},
 };
 use skin::*;
@@ -109,6 +109,8 @@ pub(super) enum Ask {
     /// A hand is on the fader, which may not move yet.
     Touch(riding::What),
     Automation(AutomationMode),
+    /// Whether the modes leave the output or a send alone.
+    Safe(Part, bool),
     Solo(solo::Press),
     Arm(arm::Press),
     Source(arm::Choice),
@@ -355,7 +357,7 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
     if high >= 90. && kind != Kind::Folder {
         let place = at(58., 17., 17., 13.);
         ask = freeze::button(ui, place, look.doc, look.track).or(ask);
-        ask = automated(ui, at(58., 63., 17., 59.), track).or(ask);
+        ask = automated(ui, at(58., 63., 17., 59.), track, Some(Part::Output)).or(ask);
         let place = at(76., 17., 17., 13.);
         let art = match track.midi {
             Some(_) => "timebase-ticks",
@@ -481,7 +483,13 @@ pub(super) fn name(ui: &mut egui::Ui, place: Rect, track: &Track, picked: bool) 
     fitted(ui, place.shrink2(vec2(4., 0.)), 11., ink, &track.name);
     press.on_hover_text(&track.name)
 }
-pub(super) fn automated(ui: &mut egui::Ui, place: Rect, track: &Track) -> Option<Ask> {
+/// The automation mode. With `safe` its menu also has Automation Safe for that.
+pub(super) fn automated(
+    ui: &mut egui::Ui,
+    place: Rect,
+    track: &Track,
+    safe: Option<Part>,
+) -> Option<Ask> {
     let mode = track.props.automation.mode;
     let press = field(ui, place, "Automation", "", true);
     // Green plays and red writes.
@@ -511,6 +519,14 @@ pub(super) fn automated(ui: &mut egui::Ui, place: Rect, track: &Track) -> Option
         }
         ui.separator();
         ui.add_enabled(false, egui::Button::new("trim"));
+        if let Some(part) = safe {
+            let on = track.is_safe(part);
+            let press = ui.selectable_label(on, "Automation Safe");
+            let help = "No mode writes the volume, the pan or the mute of this track";
+            if press.on_hover_text(help).clicked() {
+                ask = Some(Ask::Safe(part, !on));
+            }
+        }
     });
     ask
 }

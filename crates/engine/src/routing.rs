@@ -85,6 +85,9 @@ pub struct Send {
     /// Where it is while the automation of its track is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub still: Option<Still>,
+    /// No automation mode writes it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub safe: bool,
     /// Tells it from others of its track that play into the same bus.
     #[serde(skip)]
     pub mark: crate::Mark,

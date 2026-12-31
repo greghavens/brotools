@@ -105,7 +105,7 @@ impl Control {
         }
     }
     /// The same control after its send went to the slot that `place` tells.
-    fn moved(self, place: impl Fn(u8) -> Option<u8>) -> Option<Self> {
+    pub(super) fn moved(self, place: impl Fn(u8) -> Option<u8>) -> Option<Self> {
         Some(match self {
             Self::SendLevel(n) => Self::SendLevel(place(n)?),
             Self::SendLeft(n) => Self::SendLeft(place(n)?),

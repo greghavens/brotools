@@ -18,7 +18,7 @@ pub(super) fn pretend() {
 }
 #[cfg(test)]
 thread_local! {
-    /// What the next question and the next choice of a folder get.
+    /// What the next question and the next choice of a file or folder get.
     pub(super) static ANSWER: Cell<Option<rfd::MessageDialogResult>> = const { Cell::new(None) };
     pub(super) static FOLDER: Cell<Option<Option<PathBuf>>> = const { Cell::new(None) };
 }
@@ -55,6 +55,10 @@ impl FileDialog {
     }
     pub fn pick_file(self) -> Option<PathBuf> {
         SHOWN.set(true);
+        #[cfg(test)]
+        if let Some(file) = FOLDER.take() {
+            return file;
+        }
         self.0.pick_file()
     }
     pub fn pick_files(self) -> Option<Vec<PathBuf>> {

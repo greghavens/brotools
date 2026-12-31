@@ -204,6 +204,19 @@ pub(super) fn claim(ctx: &egui::Context) {
 pub(super) fn claim_beside_dialog(ctx: &egui::Context) {
     take(ctx, false);
 }
+/// Command and 4 open and close the Automation window, whatever has the keys.
+fn is_automation(event: &egui::Event) -> bool {
+    matches!(event, egui::Event::Key {
+        key: Key::Num4,
+        physical_key: Some(Key::F24),
+        pressed: true,
+        modifiers,
+        ..
+    } if modifiers.matches_exact(egui::Modifiers::COMMAND))
+}
+fn automation_id() -> egui::Id {
+    egui::Id::new("the key of the automation window")
+}
 /// What held the session as each key went down. Those that come again are ahead of
 /// all others, in their order.
 struct Guards {
@@ -259,6 +272,15 @@ pub(super) fn wait(ctx: &egui::Context, own: impl Fn(&egui::Event) -> bool) {
     }
 }
 fn take(ctx: &egui::Context, enter: bool) {
+    let window = ctx.input_mut(|i| {
+        let new = |e: &egui::Event| matches!(e, egui::Event::Key { repeat: false, .. });
+        let found = i.events.iter().any(|e| is_automation(e) && new(e));
+        i.events.retain(|e| !is_automation(e));
+        found
+    });
+    if window {
+        ctx.data_mut(|d| d.insert_temp(automation_id(), true));
+    }
     if is_typed_in(ctx) {
         return;
     }
@@ -310,6 +332,12 @@ impl Studio {
     /// one of them stops a recording then.
     pub(super) fn run_pads(&mut self, ctx: &egui::Context, free: bool) -> bool {
         let all = ctx.data_mut(|d| d.remove_temp::<Vec<(Pad, Held)>>(pressed_id()));
+        if ctx
+            .data_mut(|d| d.remove_temp::<bool>(automation_id()))
+            .is_some()
+        {
+            self.floats.automation ^= true;
+        }
         let now = ctx.input(|i| i.time);
         let mut stop = false;
         let begun = self.keypad.held;

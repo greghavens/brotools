@@ -1,7 +1,7 @@
 //! Send windows: the level, the pan and the switches of one send, beside the
 //! main window. What is moved in one of them goes the way of every other fader.
 use super::*;
-use brotools_engine::{Pan, PanSide, Send as BusSend, Track};
+use brotools_engine::{Pan, PanSide, Part, Send as BusSend, Track};
 use riding::{Hand, What};
 use skin::*;
 use std::{
@@ -272,12 +272,18 @@ impl Look<'_> {
             }
         });
         ui.add_enabled_ui(!self.taking, |ui| {
-            if let Some(ask) = tracks::automated(ui, at(7., 46., 96., 17.), self.track) {
+            if let Some(ask) = tracks::automated(ui, at(7., 46., 96., 17.), self.track, None) {
                 wish = Some(Wish::Do(ask));
             }
         });
-        let safe = Key::new("Automation Safe", "Automation Safe is not available yet");
-        plate(ui, at(107., 46., 32., 17.), safe.enabled(false), "Safe");
+        let part = Part::Send(slot);
+        let on = self.track.is_safe(part);
+        let help = "Automation Safe: no mode writes the level, the pan or the mute of this send";
+        let safe = Key::new("Automation Safe", help).lit(on, RED);
+        let usable = now.is_some() && !self.taking;
+        if plate(ui, at(107., 46., 32., 17.), safe.enabled(usable), "Safe").clicked() {
+            wish = Some(Wish::Do(Ask::Safe(part, !on)));
+        }
         let Some(now) = now else {
             let middle = pos2(all.center().x, all.top() + 200.);
             let line = "Choose a path above";

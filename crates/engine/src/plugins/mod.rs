@@ -78,6 +78,9 @@ pub struct Insert {
     /// Controls that move over time, by their ids.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub moves: Paths,
+    /// No automation mode writes its controls.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub safe: bool,
     /// Track whose signal drives the detector.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
@@ -119,6 +122,14 @@ impl Insert {
     fn values(&self, spec: &Spec) -> Vec<f32> {
         spec.params.iter().map(|p| self.value(p)).collect()
     }
+    /// Whether both are the same but for Automation Safe, which changes no sound.
+    pub fn is_alike(&self, other: &Self) -> bool {
+        let same = || Self {
+            safe: self.safe,
+            ..other.clone()
+        };
+        self == other || self.safe != other.safe && *self == same()
+    }
     /// Whether one that was prepared as the other can be set to this by its
     /// controls alone.
     pub fn reaches(&self, other: &Self) -> bool {
@@ -132,7 +143,7 @@ impl Insert {
         // Effects on notes have no controls.
         let live = self.spec().filter(|s| s.role != Role::Notes);
         let Some(spec) = live.filter(|_| self.outside == other.outside) else {
-            return self == other;
+            return self.is_alike(other);
         };
         let mut fixed = spec.params.iter().filter(|p| p.structural);
         (&self.plugin, &self.key, &self.impulse) == (&other.plugin, &other.key, &other.impulse)

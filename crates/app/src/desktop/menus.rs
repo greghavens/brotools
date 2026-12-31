@@ -68,7 +68,12 @@ impl Studio {
                         ui.close();
                         self.import(true);
                     }
-                    later(ui, &["Session Data…", "Video…"]);
+                    let data = egui::Button::new("Session Data…").shortcut_text("Shift+Alt+I");
+                    if ui.add_enabled(open, data).clicked() {
+                        ui.close();
+                        self.ask_session_data();
+                    }
+                    later(ui, &["Video…"]);
                 });
                 self.midi_menu(ui);
                 self.media_menu(ui);
@@ -344,7 +349,15 @@ impl Studio {
                     ui.close();
                     self.floats.counter ^= true;
                 }
-                later(ui, &["Automation"]);
+                let automation = egui::Button::new("Automation").selected(self.floats.automation);
+                let keys = format!(
+                    "{}+Num 4",
+                    ui.ctx().format_modifiers(egui::Modifiers::COMMAND)
+                );
+                if ui.add(automation.shortcut_text(keys)).clicked() {
+                    ui.close();
+                    self.floats.automation ^= true;
+                }
                 let undo = egui::Button::new("Undo History").selected(self.floats.undo);
                 if ui.add(undo).clicked() {
                     ui.close();

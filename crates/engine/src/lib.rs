@@ -27,7 +27,13 @@ mod grouping;
 pub use grouping::{Attribute, Control, Group, Grouping};
 mod groups;
 pub use groups::{ClipGroup, LoopTo, Origin, Pass, Unloop};
+mod import_data;
+mod import_media;
 mod keys;
+pub use import_data::{
+    Destination, Imported, MainPlaylist, SessionData, SessionRow, TimeMap, TrackData, Width,
+};
+pub use import_media::Fetched;
 mod latest;
 mod loose;
 pub use loose::{LATEST, Laying, Listed, Plan, Row, Seat};
@@ -60,6 +66,8 @@ mod routing;
 pub use routing::{Routing, Send};
 mod restore;
 pub use restore::Performed;
+mod safe;
+pub use safe::Part;
 mod schedule;
 mod silence;
 pub use silence::{Naming, Quiet, Silence, Strip};
