@@ -453,37 +453,161 @@ fn missing_rows_are_explained_like_in_every_small_session() {
 
 #[test]
 fn clips_without_a_track_are_named() {
-    let song = Song::new(&document(&tables(&[]), 0xc5));
+    let song = Song::new(&document(&sample(), 0xc5));
     let (first, original) = song.open();
     let mut now = first.clone();
-    now.loose = first
-        .tracks
-        .iter()
-        .find_map(|t| t.clips.first().cloned())
-        .into_iter()
-        .collect();
-    assert_eq!(now.loose.len(), 1);
-    // The file has this one in its list, on a track or not.
-    assert!(original.rewrite(&now).unwrap().missing.is_empty());
-    now.loose[0].frames -= 1;
+    // The first one was drawn out by the crossfade behind it. The file has none
+    // as long as that.
+    let clips = first.tracks.iter().flat_map(|t| &t.clips);
+    now.loose = clips.take(1).map(|c| c.off_track()).collect();
+    assert_eq!((now.loose[0].offset, now.loose[0].frames), (1_000, 24_200));
     let out = original.rewrite(&now).unwrap();
     assert_eq!(out.missing, ["Clips without a track"]);
     assert!(out.bytes == original.rewrite(&first).unwrap().bytes);
 }
-
 #[test]
 fn a_clip_taken_off_its_track_stays_in_the_list_of_the_file() {
-    let song = Song::new(&document(&tables(&[]), 0xc5));
+    let raw = document(&sample(), 0xc5);
+    let song = Song::new(&raw);
     let (first, original) = song.open();
     let mut now = first.clone();
-    let track = now.tracks.iter_mut().find(|t| !t.clips.is_empty()).unwrap();
-    track.clips.clear();
+    for track in &mut now.tracks {
+        if track.clips.iter().any(|c| c.media.ends_with("Wide.wav")) {
+            track.clips.clear();
+        }
+    }
     now.keep_listed(&first);
-    assert!(!now.loose.is_empty());
+    let [wide] = &now.loose[..] else {
+        panic!("{:?}", now.loose)
+    };
+    assert!(wide.media.ends_with("Wide.wav") && wide.props.channel.is_none());
     let out = original.rewrite(&now).unwrap();
     assert!(out.missing.is_empty(), "{:?}", out.missing);
     let count = |bytes: &[u8]| Document::decode(bytes).unwrap().clips.len();
-    assert!(count(&out.bytes) >= count(&document(&tables(&[]), 0xc5)));
-    let again = Document::decode(&out.bytes).unwrap();
-    assert!(again.playlists.iter().any(|p| p.events.is_empty()));
+    assert!(count(&out.bytes) >= count(&raw));
+}
+
+#[test]
+fn only_clips_that_the_file_really_lists_are_not_named() {
+    use brotools_engine::{Clip, GainPoint, Side};
+    // The list has parts a and b of Mono.wav, and w.L and w.R of Wide.wav.
+    let song = Song::new(&document(&sample(), 0xc5));
+    let (first, original) = song.open();
+    let clip = |file: &str| {
+        let clips = first.tracks.iter().flat_map(|t| &t.clips);
+        let clip = clips.clone().find(|c| c.media.ends_with(file)).unwrap();
+        let mut clip = clip.off_track();
+        if file == "Mono.wav" {
+            // On its track it reaches into the crossfade.
+            (clip.offset, clip.frames) = (1_000, 24_000);
+        }
+        clip
+    };
+    let told = |clip: Clip| {
+        let mut now = first.clone();
+        now.loose = vec![clip];
+        let missing = original.rewrite(&now).unwrap().missing;
+        assert!(missing.iter().all(|m| m == "Clips without a track"));
+        !missing.is_empty()
+    };
+    type Change = fn(&mut Clip);
+    let of = |file: &str, change: Change| {
+        let mut clip = clip(file);
+        change(&mut clip);
+        told(clip)
+    };
+    // Whole stereo, one side of it, and a mono part.
+    for (file, change) in [
+        ("Wide.wav", (|_| {}) as Change),
+        ("Wide.wav", |c| c.props.channel = Some(0)),
+        ("Wide.wav", |c| c.props.channel = Some(1)),
+        ("Mono.wav", |_| {}),
+        // This is what the part is called there.
+        ("Mono.wav", |c| c.props.name = Some("a".into())),
+        ("Wide.wav", |c| c.props.name = Some("w".into())),
+    ] {
+        assert!(!of(file, change), "{file}");
+    }
+    for (file, change) in [
+        ("Mono.wav", (|c| c.frames -= 1) as Change),
+        ("Mono.wav", |c| c.offset += 1),
+        ("Mono.wav", |c| c.gain = 0.5),
+        ("Mono.wav", |c| c.props.name = Some("b".into())),
+        ("Mono.wav", |c| c.props.color = Some([1, 2, 3])),
+        // Flat at one, with a line on top.
+        ("Mono.wav", |c| {
+            let point = |frame, gain| GainPoint {
+                frame,
+                gain,
+                step: false,
+            };
+            c.props.line = [point(1_000, 1.), point(20_000, 0.25)].into();
+        }),
+        // Two files that nobody called the sides of one sound.
+        ("Mono.wav", |c| {
+            c.right = Some(Side {
+                media: c.media.clone(),
+                sha256: c.sha256.clone(),
+            });
+        }),
+        ("Mono.wav", |c| c.media = "Elsewhere.wav".into()),
+    ] {
+        assert!(of(file, change), "{file}");
+    }
+}
+
+#[test]
+fn two_mono_clips_of_the_file_are_no_stereo_clip() {
+    use brotools_engine::Side;
+    // Left and right of one sound by their names, and one that is of neither.
+    let names = [("One.L.wav", "x.L"), ("One.R.wav", "x.R"), ("Two.wav", "y")];
+    let mut parts = sample();
+    let mut files = vec![("Mono.wav", 1, 96_000), ("Wide.wav", 2, 48_000)];
+    files.extend(names.iter().map(|n| (n.0, 1, 9_000)));
+    parts[0] = media(&files);
+    let mut clips = vec![
+        clip("a", 1000, 24_000, 0, 0),
+        clip("b", 40_000, 10_000, 0, 0),
+        clip("w.L", 0, 48_000, 1, 0),
+        clip("w.R", 0, 48_000, 1, 1),
+    ];
+    clips.extend(
+        (2..)
+            .zip(&names)
+            .map(|(n, name)| clip(name.1, 0, 9_000, n, 0)),
+    );
+    parts[1] = list(0x262a, &clips);
+    let lane = |clip| playlist(0x1052, 0x1050, "Mono", &[At(clip, 24_000, PLAIN)]);
+    parts[3] = list(0x1054, &[lane(4), lane(5), lane(6)]);
+    parts[4] = list(
+        0x1015,
+        &[track("P", &[0]), track("Q", &[1]), track("S", &[2])],
+    );
+    let raw = document(&parts, 0xc5);
+    let song = Song::new_with(&raw, |audio| {
+        for (name, _) in names {
+            wav(&audio.join(name), 1, 9_000);
+        }
+    });
+    let (first, original) = song.open();
+    let find = |file: &str| {
+        let mut clips = first.tracks.iter().flat_map(|t| &t.clips);
+        clips.find(|c| c.media.ends_with(file)).unwrap().off_track()
+    };
+    for (left, right, told) in [
+        ("One.L.wav", "One.R.wav", false),
+        ("One.R.wav", "One.L.wav", true),
+        ("One.L.wav", "Two.wav", true),
+        ("Two.wav", "One.R.wav", true),
+    ] {
+        let (mut clip, other) = (find(left), find(right));
+        clip.right = Some(Side {
+            media: other.media,
+            sha256: other.sha256,
+        });
+        let mut now = first.clone();
+        now.loose = vec![clip];
+        let missing = original.rewrite(&now).unwrap().missing;
+        assert_eq!(!missing.is_empty(), told, "{left} {right} {missing:?}");
+    }
 }
