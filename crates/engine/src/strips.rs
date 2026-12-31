@@ -118,14 +118,11 @@ impl Session {
         let strip = |(i, track): (usize, &Track)| {
             let midi = track.midi.as_ref();
             let midi = midi.filter(|_| keys || heard.contains(&i));
+            // Without the automation that heard() may have put into it.
+            let track = &self.live(i, track);
             let mut strip = Track {
                 routing: track.routing.clone(),
-                // Without the automation that heard() may have put into it.
-                gain: if i < self.tracks.len() {
-                    self.fader(i)
-                } else {
-                    1.
-                },
+                gain: track.gain,
                 balance: track.balance,
                 pan: track.pan,
                 mute: track.mute,
@@ -158,6 +155,7 @@ impl Session {
             bar_offset: 0,
             container: Default::default(),
             outputs: self.outputs.clone(),
+            loose: vec![],
             tracks: all.tracks.iter().enumerate().map(strip).collect(),
         };
         (bare, reached)

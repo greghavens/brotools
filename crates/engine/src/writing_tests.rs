@@ -1830,6 +1830,7 @@ fn a_send_changes_over_to_a_hand_and_back_without_a_jump() -> Result<()> {
             pan: Some(pan(1., None)),
             gain_points: vec![point(0, 0.5), point(1_000, 0.5)].into(),
             pan_points: pinned(-1.).into(),
+            mute_points: Default::default(),
             still: None,
         }];
         doc.tracks.push(Track::auxiliary("Bus".into()));
@@ -2375,4 +2376,115 @@ fn a_track_edited_alone_still_goes_with_its_other_side() {
     assert_eq!(with(Attribute::Volume, false), BTreeSet::from([1, 2]));
     assert_eq!(with(Attribute::Volume, true), BTreeSet::from([1]));
     assert_eq!(with(Attribute::Pan, true), BTreeSet::new());
+}
+
+fn switches(all: &[(u64, bool)]) -> Arc<[MutePoint]> {
+    let point = |&(frame, mute)| MutePoint { frame, mute };
+    all.iter().map(point).collect()
+}
+#[test]
+fn a_mute_is_written_where_it_was_pressed_and_nowhere_else() {
+    // The rule itself: within the moves they count, and elsewhere what was there.
+    let olds = [
+        (false, switches(&[])),
+        (true, switches(&[])),
+        (
+            false,
+            switches(&[(0, false), (30, true), (50, false), (90, true)]),
+        ),
+        (true, switches(&[(40, true), (61, false)])),
+        (false, switches(&[(20, false), (60, true), (70, true)])),
+    ];
+    let rides: [&[(u64, bool)]; 6] = [
+        &[(40, true), (60, true)],
+        &[(40, false), (45, true), (60, false)],
+        &[(0, true), (60, true)],
+        &[(40, true), (40, false), (60, false)],
+        &[(40, true), (60, false), (60, true)],
+        &[(55, false)],
+    ];
+    for old in &olds {
+        for moves in rides {
+            let mut ride = MuteRide::new(moves[0].0, moves[0].1);
+            moves[1..].iter().for_each(|m| ride.note(m.0, m.1));
+            let new = write_mutes(old, &ride).unwrap();
+            assert!(crate::automation::valid_mutes(&new.1), "{old:?} {moves:?}");
+            let (from, last) = (moves[0].0, moves[moves.len() - 1].0);
+            for frame in 0..120 {
+                let hand = moves.iter().rev().find(|m| m.0 <= frame);
+                let want = match hand.filter(|_| (from..=last).contains(&frame)) {
+                    Some(m) => m.1,
+                    None => muted_at((old.0, &old.1), frame),
+                };
+                let is = muted_at((new.0, &new.1), frame);
+                assert_eq!(is, want, "{old:?} {moves:?} at {frame}");
+            }
+            // Points outside of the moves are somebody's and stay.
+            let kept = |p: &&MutePoint| p.frame < from || p.frame > last + 1;
+            assert!(old.1.iter().filter(kept).all(|p| new.1.contains(p)));
+        }
+    }
+}
+#[test]
+fn a_mute_that_never_changed_stays_with_its_button() {
+    for on in [false, true] {
+        let mut ride = MuteRide::new(10, on);
+        ride.note(500, on);
+        let old = (on, switches(&[]));
+        assert_eq!(write_mutes(&old, &ride).unwrap(), old);
+    }
+}
+#[test]
+fn a_mute_goes_on_from_its_last_state_and_never_back() {
+    let mut ride = MuteRide::new(100, true);
+    ride.note(50, false);
+    assert_eq!(ride, MuteRide::new(100, false));
+    ride.note(200, true);
+    ride.note(300, true);
+    ride.restart();
+    assert_eq!((ride.last(), &ride), (300, &MuteRide::new(300, true)));
+    let end = MuteRide::new(u64::MAX, true);
+    assert!(write_mutes(&(false, switches(&[])), &end).is_err());
+}
+/// Points that hardly turn a side still say at which frame it leaves the edge.
+#[test]
+fn a_side_that_leaves_the_edge_keeps_its_points() -> Result<()> {
+    use breakpoints::{PointEdit, edit_pan};
+    let step = 2f32.powi(-24);
+    for sign in [1., -1.] {
+        let point = |(frame, by): (u64, f32)| PanPoint {
+            frame,
+            left: -0.5 + frame as f32 / 1_000.,
+            right: Some(sign * (1. - by)),
+            step: false,
+        };
+        let all = [
+            (0, 0.),
+            (100, 0.),
+            (200, step),
+            (300, 3. * step),
+            (900, 0.5),
+        ];
+        let own = Pan {
+            left: 0.,
+            right: Some(0.),
+            center: 0.,
+        };
+        let path = (own, all.map(point).into());
+        let nudge = PointEdit::Nudge {
+            from: 0,
+            to: 301,
+            by: 50,
+        };
+        let done = edit_pan(&path, PanSide::Left, &nudge)?;
+        for frame in 0..900 {
+            let right = |path: &(Pan, Arc<[PanPoint]>)| {
+                let pan = pan_at(Some(path.0), &path.1, frame).unwrap();
+                pan.right.unwrap()
+            };
+            let (was, is) = (right(&path), right(&done));
+            assert_eq!(was.abs() == 1., is.abs() == 1., "{sign} {frame} {was} {is}");
+        }
+    }
+    Ok(())
 }

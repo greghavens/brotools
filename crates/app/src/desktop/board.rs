@@ -20,6 +20,9 @@ pub(super) struct Board {
     pub focus: focus::Focus,
     /// The start of a name or of a group's letters as typed, and when.
     pub typed: (String, f64),
+    /// The clip without a track that was chosen in the Clip List, and whether
+    /// the list still has to show it.
+    pub sought: Option<(super::tracks::Row, bool)>,
     /// A track name that is being dragged.
     pub drag: Option<usize>,
 }
@@ -402,15 +405,7 @@ impl Studio {
         slots: std::ops::Range<usize>,
         on: bool,
     ) -> Result<()> {
-        let doc = self.doc.as_mut().ok_or("open a session")?;
-        let before = doc.clone();
-        doc.mute_sends(tracks, slots, on)?;
-        if *doc != before {
-            self.mix_before.get_or_insert(before);
-            self.recovery.changed();
-            self.mix();
-        }
-        Ok(())
+        self.press_mutes(on, |d| d.mute_sends(tracks, slots.clone(), on))
     }
     /// Nothing came of a command that chose its track first.
     pub(super) fn choose_again(&mut self) {
@@ -455,11 +450,14 @@ impl Studio {
             Do::MuteSends(bank) => {
                 let slots = bank.slots();
                 let tracks = some()?;
-                let sends = tracks.iter().flat_map(|&i| {
-                    let own = doc.tracks[i].routing.sends.iter();
-                    own.take(slots.end).skip(slots.start)
+                // As they are heard, which automation may have changed.
+                let mutes = tracks.iter().flat_map(|&i| {
+                    let track = self.riding.shown(doc, i, self.cursor);
+                    let own = track.routing.sends.iter();
+                    let own = own.take(slots.end).skip(slots.start);
+                    own.map(|s| s.mute).collect::<Vec<_>>()
                 });
-                let mutes = sends.map(|s| s.mute).collect::<Vec<_>>();
+                let mutes = mutes.collect::<Vec<_>>();
                 if mutes.is_empty() {
                     return Err("there is no send here".into());
                 }

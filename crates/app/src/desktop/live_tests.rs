@@ -415,6 +415,31 @@ fn a_fader_moves_during_a_take_and_undoes_after_it() -> Result<()> {
     assert_eq!(desk.studio.doc.as_ref().unwrap().tracks[2].gain, 1.);
     Ok(())
 }
+/// Whatever is automated, a take leaves the modes alone.
+#[test]
+fn no_automation_mode_changes_during_a_take() -> Result<()> {
+    use brotools_engine::AutomationMode::{Off, Read, Write};
+    let mut desk = Desk::new()?;
+    desk.arm(&[2]);
+    desk.record()?;
+    desk.step(20);
+    let (doc, steps) = (desk.studio.doc.clone(), desk.studio.history.done());
+    for mode in [Write, Off] {
+        desk.studio.answer(2, tracks::Ask::Automation(mode));
+        assert_eq!(desk.studio.status, format!("Error · {BUSY}"));
+        assert!(desk.studio.doc == doc && desk.studio.history.done() == steps);
+    }
+    desk.studio.run(Action::Play)?;
+    desk.land();
+    let mode = |desk: &Desk| {
+        let doc = desk.studio.doc.as_ref().unwrap();
+        doc.tracks[2].props.automation.mode
+    };
+    assert_eq!(mode(&desk), Read);
+    desk.studio.answer(2, tracks::Ask::Automation(Write));
+    assert_eq!(mode(&desk), Write);
+    Ok(())
+}
 #[test]
 fn a_lost_device_keeps_what_was_recorded() -> Result<()> {
     let mut desk = Desk::new()?;
@@ -5398,5 +5423,42 @@ fn a_take_goes_on_with_outputs_beside_the_master() -> Result<()> {
     desk.studio.run(Action::Stop)?;
     desk.land();
     assert_eq!(desk.clips(1).len(), 1);
+    Ok(())
+}
+#[test]
+fn tab_moves_the_selection_and_not_a_running_take() -> Result<()> {
+    for on in [false, true] {
+        let mut desk = Desk::new()?;
+        desk.arm(&[1]);
+        desk.studio.cursor = 5000;
+        desk.record()?;
+        desk.step(20);
+        desk.studio.tab_to_transients(on);
+        desk.studio.mark(tools::Span::over(0..=0, &(100..100)))?;
+        let at = desk.studio.cursor;
+        assert!(at > 5000);
+        let step = |back, extend| tabbing::Step { back, extend };
+        let end = desk.clips(0)[0].frames;
+        let mut to = |step| {
+            desk.studio.tab(&[step]);
+            let since = Instant::now();
+            // The take goes on while the recording is looked through.
+            while desk.studio.status.ends_with('…') {
+                assert!(since.elapsed() < Duration::from_secs(60));
+                desk.step(1);
+                desk.studio.poll_tabs(&desk.ctx.clone());
+            }
+            desk.studio.span.as_ref().unwrap().range()
+        };
+        let next = to(step(false, false));
+        assert!(next.is_empty() && next.start > 100 && next.start <= end);
+        // It goes back from there, not from what is heard.
+        assert_eq!(to(step(true, true)).end, next.start);
+        assert!(on || next.start == end);
+        assert!(desk.studio.cursor >= at && desk.studio.tape.live.is_some());
+        desk.studio.run(Action::Stop)?;
+        desk.land();
+        assert_eq!(desk.studio.status, "Recorded 1 track");
+    }
     Ok(())
 }

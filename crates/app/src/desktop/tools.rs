@@ -251,6 +251,10 @@ impl Span {
     pub fn extend(&mut self, track: usize, at: u64) {
         self.head = (track, at);
     }
+    /// The end that moves.
+    pub fn head(&self) -> (usize, u64) {
+        self.head
+    }
     pub fn range(&self) -> std::ops::Range<u64> {
         self.anchor.1.min(self.head.1)..self.anchor.1.max(self.head.1)
     }
@@ -339,6 +343,22 @@ pub(super) fn drag_events(ctx: &egui::Context) -> Vec<egui::Event> {
         Some((_, all)) => all.to_vec(),
         None => ctx.input(|i| i.events.clone()),
     }
+}
+/// Whether Escape came while the mouse still held what it drags.
+pub(super) fn gives_up(ctx: &egui::Context) -> bool {
+    for event in drag_events(ctx) {
+        match event {
+            egui::Event::Key {
+                key: egui::Key::Escape,
+                pressed: true,
+                ..
+            } => return true,
+            // The drag was over before that.
+            egui::Event::PointerButton { pressed: false, .. } => return false,
+            _ => {}
+        }
+    }
+    false
 }
 /// The mouse drags nothing any more. Any button drags, and the toolkit ends that
 /// when any is let go, even if others stay down.
@@ -507,6 +527,8 @@ pub(super) mod tests {
         pub ctx: egui::Context,
         pub studio: Studio,
         pub time: f64,
+        /// Shows the Clip List below the tracks.
+        pub list: bool,
         _dir: tempfile::TempDir,
     }
     impl Window {
@@ -537,6 +559,7 @@ pub(super) mod tests {
                 ctx: egui::Context::default(),
                 studio,
                 time: 0.,
+                list: false,
                 _dir: dir,
             };
             menus_first(&window.ctx);
@@ -579,7 +602,7 @@ pub(super) mod tests {
                 events,
                 ..Default::default()
             };
-            let studio = &mut self.studio;
+            let (studio, list) = (&mut self.studio, self.list);
             self.ctx.run(input, |ctx| {
                 studio.heed_escape(ctx);
                 // As the window does, with one dialog at a time.
@@ -598,12 +621,20 @@ pub(super) mod tests {
                         studio.shortcuts(ctx);
                     }
                 }
+                studio.send_windows(ctx, studio.dialog.is_none());
                 let frame = egui::Frame::NONE;
+                if list {
+                    let panel = egui::TopBottomPanel::bottom("clip list").frame(frame);
+                    panel
+                        .exact_height(150.)
+                        .show(ctx, |ui| studio.clip_list(ui));
+                }
                 let panel = egui::CentralPanel::default().frame(frame);
                 panel.show(ctx, |ui| match studio.view {
                     mix::View::Edit => studio.timeline(ui),
                     mix::View::Mix => studio.mix_window(ui),
                 });
+                studio.settle_drag(ctx);
             })
         }
         /// Where a moment of a track is, `down` being a part of its height.
@@ -832,7 +863,35 @@ pub(super) mod tests {
             let shapes = self.shapes(vec![]);
             shapes.iter().rev().find_map(|s| find(s, word))
         }
-        fn button(&mut self, pos: Pos2, pressed: bool) {
+        /// Opens the window of the first send, unless one is open.
+        pub fn send(&mut self) {
+            if !self.studio.sends.any() {
+                // The names are 142 points wide, and each rack 75.
+                let cell = pos2(142. + 75. + 30., tracks::Show::default().rulers() + 10.);
+                self.hit(cell, egui::PointerButton::Primary);
+            }
+            self.frame(vec![]);
+            self.frame(vec![]);
+        }
+        fn face(&self) -> Pos2 {
+            self.studio.sends.area.expect("a window").min
+        }
+        /// On its fader, at this part of the way.
+        pub fn cap(&self, part: f32) -> Pos2 {
+            self.face() + vec2(181., 335. - part * 244.)
+        }
+        /// On the only pan knob, and on the left and right one.
+        pub fn knob(&self) -> Pos2 {
+            self.face() + vec2(65., 98.)
+        }
+        pub fn knobs(&self) -> [Pos2; 2] {
+            [36., 94.].map(|x| self.face() + vec2(x, 98.))
+        }
+        /// On a button or field of the window.
+        pub fn spot(&self, x: f32, y: f32) -> Pos2 {
+            self.face() + vec2(x, y)
+        }
+        pub fn button(&mut self, pos: Pos2, pressed: bool) {
             self.frame(vec![egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Primary,
@@ -891,16 +950,12 @@ pub(super) mod tests {
         let steps = window.studio.history.done();
         let send = |w: &Window| w.studio.doc.as_ref().unwrap().tracks[0].routing.sends[0].gain;
         let quiet = send(&window);
-        let level = format!("{} dB", mix::written(quiet));
         for escapes in [true, false] {
-            // The names are 142 points wide, and each rack 75.
-            let cell = pos2(142. + 75. + 30., tracks::Show::default().rulers() + 10.);
-            window.hit(cell, egui::PointerButton::Primary);
-            assert!(window.menu());
-            let from = window.word(&level).unwrap() + vec2(-60., 6.);
+            window.send();
+            let from = window.cap(0.3);
             window.frame(vec![egui::Event::PointerMoved(from)]);
             window.button(from, true);
-            let to = from - vec2(25., 0.);
+            let to = window.cap(0.5);
             window.frame(vec![egui::Event::PointerMoved(to)]);
             window.frame(vec![]);
             // It is heard while the hand is still on it.
@@ -912,19 +967,10 @@ pub(super) mod tests {
             }
             window.button(to, false);
             window.frame(vec![]);
-            if !escapes {
-                assert!(send(&window) > quiet);
-                assert_eq!(window.studio.history.done(), steps + 1);
-                break;
-            }
-            assert!(!window.menu());
-            // Nor does it come back with the menu.
-            window.hit(cell, egui::PointerButton::Primary);
-            assert!(window.menu());
-            window.frame(vec![]);
-            assert_eq!(window.studio.doc, before);
-            assert_eq!(window.studio.history.done(), steps);
-            window.frame(escape());
+            assert_eq!(window.studio.history.done(), steps + usize::from(!escapes));
+            // Its window stays, and does not set it again.
+            assert!(window.studio.sends.any());
+            assert_eq!(window.studio.doc == before, escapes);
         }
         Ok(())
     }
@@ -975,9 +1021,8 @@ pub(super) mod tests {
             let send = &w.studio.doc.as_ref().unwrap().tracks[0].routing.sends[0];
             send.pan.unwrap().left
         };
-        let cell = pos2(142. + 75. + 30., tracks::Show::default().rulers() + 10.);
-        window.hit(cell, egui::PointerButton::Primary);
-        let from = window.word("C").unwrap() + vec2(3., 6.);
+        window.send();
+        let from = window.knob();
         let mut kept = 0.;
         for escapes in [false, true] {
             window.frame(vec![egui::Event::PointerMoved(from)]);
@@ -1014,7 +1059,6 @@ pub(super) mod tests {
             let send = &w.studio.doc.as_ref().unwrap().tracks[0].routing.sends[0];
             send.pan.unwrap().left
         };
-        let cell = pos2(142. + 75. + 30., tracks::Show::default().rulers() + 10.);
         let button = |from, pressed| egui::Event::PointerButton {
             pos: from,
             button: egui::PointerButton::Middle,
@@ -1022,10 +1066,8 @@ pub(super) mod tests {
             modifiers: Default::default(),
         };
         for escapes in [true, false] {
-            if !window.menu() {
-                window.hit(cell, egui::PointerButton::Primary);
-            }
-            let from = window.word("C").unwrap() + vec2(3., 6.);
+            window.send();
+            let from = window.knob();
             window.frame(vec![egui::Event::PointerMoved(from)]);
             window.frame(vec![button(from, true)]);
             for n in [10., 20., 30.] {
@@ -1061,9 +1103,8 @@ pub(super) mod tests {
             let send = &w.studio.doc.as_ref().unwrap().tracks[0].routing.sends[0];
             send.pan.unwrap().left
         };
-        let cell = pos2(142. + 75. + 30., tracks::Show::default().rulers() + 10.);
-        window.hit(cell, Primary);
-        let from = window.word("C").unwrap() + vec2(3., 6.);
+        window.send();
+        let from = window.knob();
         let press = |pos, button, pressed| {
             vec![egui::Event::PointerButton {
                 pos,
@@ -1096,22 +1137,15 @@ pub(super) mod tests {
         assert_eq!(pan(&window), places[0]);
         Ok(())
     }
-    /// A window with a send on the first track, its menu open, and the place on
-    /// its level where this part of the way is.
+    /// The window of a send on the first track, and the place on its level where
+    /// this part of the way is.
     fn send_menu() -> Result<(Window, impl Fn(f32) -> Pos2)> {
         let mut window = Window::new()?;
         window.studio.rewire(mix::Wire::Bus(0))?;
         window.frame(vec![]);
-        let cell = pos2(142. + 75. + 30., tracks::Show::default().rulers() + 10.);
-        window.hit(cell, egui::PointerButton::Primary);
-        let gain = level(&window);
-        let written = format!("{} dB", mix::written(gain));
-        let right = window.word(&written).ok_or("no level")?;
-        let style = window.ctx.style();
-        let wide = style.spacing.slider_width;
-        let left = right.x - style.spacing.item_spacing.x - wide;
-        let y = right.y + 6.;
-        Ok((window, move |part| pos2(left + part * wide, y)))
+        window.send();
+        let (low, high) = (window.cap(0.), window.cap(1.));
+        Ok((window, move |part| low.lerp(high, part)))
     }
     fn level(window: &Window) -> f32 {
         let doc = window.studio.doc.as_ref().unwrap();
@@ -1232,31 +1266,28 @@ pub(super) mod tests {
             window.frame(vec![primary(at(part + 0.1), false)]);
             window.frame(vec![]);
         }
-        let unity = window.word("0 dB").ok_or("no button")? + vec2(4., 4.);
+        let unity = at(0.1);
+        let alt = |w: &mut Window, events| {
+            w.run(events, egui::Modifiers::ALT);
+        };
         window.frame(vec![egui::Event::PointerMoved(unity)]);
         window.studio.run(Action::Undo(false))?;
         assert_ne!(level(&window), 1.);
-        window.frame(vec![primary(unity, true), primary(unity, false)]);
-        window.frame(vec![]);
-        assert_eq!(level(&window), 1.);
-        // Nor does it hold back a click that had begun.
-        window.frame(vec![primary(unity, true)]);
-        window.studio.run(Action::Undo(false))?;
-        assert_ne!(level(&window), 1.);
-        window.frame(vec![primary(unity, false)]);
+        let both = vec![primary(unity, true), primary(unity, false)];
+        alt(&mut window, both);
         window.frame(vec![]);
         assert_eq!(level(&window), 1.);
         Ok(())
     }
     #[test]
-    fn escape_gives_up_a_send_whose_menu_is_gone() -> Result<()> {
+    fn escape_gives_up_a_send_whose_window_is_gone() -> Result<()> {
         let (mut window, at) = send_menu()?;
         let (steps, was) = (window.studio.history.done(), level(&window));
         window.frame(vec![egui::Event::PointerMoved(at(0.3))]);
         window.frame(vec![primary(at(0.3), true)]);
         window.frame(vec![egui::Event::PointerMoved(at(0.4))]);
         assert_ne!(level(&window), was);
-        window.studio.view = mix::View::Mix;
+        window.studio.sends.clear();
         window.frame(vec![]);
         window.frame(vec![]);
         assert_ne!(level(&window), was);
@@ -1269,7 +1300,7 @@ pub(super) mod tests {
         Ok(())
     }
     #[test]
-    fn the_pan_of_a_send_is_turned_in_its_menu() -> Result<()> {
+    fn the_pan_of_a_send_is_turned_in_its_window() -> Result<()> {
         let mut window = Window::new()?;
         window.studio.rewire(mix::Wire::Bus(0))?;
         let own = brotools_engine::Pan {
@@ -1285,10 +1316,8 @@ pub(super) mod tests {
             send.pan.unwrap().left
         };
         for escapes in [true, false] {
-            let cell = pos2(142. + 75. + 30., tracks::Show::default().rulers() + 10.);
-            window.hit(cell, egui::PointerButton::Primary);
-            assert!(window.menu());
-            let from = window.word("C").unwrap() + vec2(3., 6.);
+            window.send();
+            let from = window.knob();
             window.frame(vec![egui::Event::PointerMoved(from)]);
             window.button(from, true);
             for n in [10., 20., 30.] {
@@ -1335,10 +1364,8 @@ pub(super) mod tests {
             for escapes in [true, false] {
                 let before = send(&window);
                 window.frame(escape());
-                let cell = pos2(142. + 75. + 30., tracks::Show::default().rulers() + 10.);
-                window.hit(cell, egui::PointerButton::Primary);
-                assert!(window.menu());
-                let from = window.word("C").unwrap() + vec2(3., 6.);
+                window.send();
+                let from = window.knob();
                 window.frame(vec![egui::Event::PointerMoved(from)]);
                 window.button(from, true);
                 for n in [10., 20., 30.] {

@@ -9,7 +9,10 @@ use brotools_engine::{
     midi::{Grid, Score},
 };
 use brotools_engine::{Container, Depth, PanDepth};
-use std::{collections::BTreeSet, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Command {
@@ -33,6 +36,10 @@ pub(super) enum Command {
     Move(usize, usize, u64),
     /// Cut at every grid line, this many milliseconds ahead of it.
     SeparateOnGrid(u32),
+    /// Cut all selected tracks here, each time with the beat that follows.
+    SeparateBeats(BTreeMap<u64, Option<u64>>),
+    /// Cut each track at these places, which are its transients.
+    SeparateAt(BTreeMap<usize, BTreeSet<u64>>),
     Heal,
     Consolidate,
     Trim(Cut),
@@ -146,6 +153,7 @@ pub(super) enum Select {
 pub(super) struct Editing {
     pub dialog: Option<edit_dialogs::Dialog>,
     pub strip: Option<strip::Window>,
+    pub detective: Option<detective::Detective>,
     /// The selection that the last trim by nudging left, and its clips.
     pub trims: Option<(tools::Span, nudge::Held)>,
     pub times: Option<times::Window>,
@@ -1067,6 +1075,18 @@ impl Studio {
                     doc.separate_range(&area.tracks, pair[0]..end)?;
                 }
                 "Separated on the grid".into()
+            }
+            Command::SeparateBeats(cuts) => {
+                let area = self.work()?;
+                doc.separate_beats(&area.tracks, cuts)?;
+                Done {
+                    range: Some(area.range),
+                    ..Done::from("Separated at the beat triggers")
+                }
+            }
+            Command::SeparateAt(cuts) => {
+                doc.separate_at(cuts)?;
+                "Separated at transients".into()
             }
             Command::Heal => {
                 let area = self.work()?;

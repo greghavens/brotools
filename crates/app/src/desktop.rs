@@ -1,6 +1,7 @@
 //! Native editing surface. All document and filesystem work stays off the audio callback.
 mod arm;
 mod arrange;
+mod at_transients;
 mod audiosuite;
 mod auto_lanes;
 mod automation;
@@ -13,6 +14,7 @@ mod clipboard;
 mod count;
 mod curves;
 mod cycle;
+mod detective;
 mod devices;
 mod dialogs;
 mod edit_dialogs;
@@ -60,6 +62,7 @@ mod rolls;
 mod routes;
 mod rulers;
 mod scrolling;
+mod sends;
 mod session_setup;
 mod skin;
 mod solo;
@@ -68,6 +71,7 @@ mod special;
 mod step_input;
 mod strip;
 mod surfaces;
+mod tabbing;
 mod templates;
 mod tempo;
 mod times;
@@ -325,6 +329,7 @@ struct Studio {
     inputs: inputs::Inputs,
     zoom: f32,
     zooming: zooming::Zooming,
+    tabbing: tabbing::Tabbing,
     /// Position of the scroll bar, 0 to 1.
     scroll: f64,
     /// Level of the input during a plain take.
@@ -334,6 +339,8 @@ struct Studio {
     close_cleanup_failed: bool,
     allow_close: bool,
     drag: Option<tools::Drag>,
+    /// A clip on its way from the Clip List to a track.
+    held_clip: Option<brotools_engine::Clip>,
     show: tracks::Show,
     mixer_show: mix::Show,
     units: rulers::Units,
@@ -357,6 +364,7 @@ struct Studio {
     held: bool,
     overtaken: bool,
     rack: plugins::Racks,
+    sends: sends::Sends,
     editing: edits::Editing,
     choices: choices::Choices,
     board: board::Board,
@@ -861,7 +869,9 @@ impl Studio {
             // Nothing that is playing or selected has changed.
             // Going through several steps can still have moved the windows.
             if let Some(old) = &self.doc {
-                self.riding.follow(&solo::Solo::places(old, &doc));
+                let places = solo::Solo::places(old, &doc);
+                self.riding.follow(&places);
+                self.sends.follow(&places, old, &doc);
             }
             if let Some(old) = self.doc.as_ref().filter(|_| self.rack.plan.is_some()) {
                 self.rack.follow(&solo::Solo::places(old, &doc), old, &doc);
@@ -932,6 +942,7 @@ impl Studio {
                 self.riding.check_sends(old, &doc, &places);
                 self.riding.follow(&places);
                 self.counted.follow(&self.rack.follow(&places, old, &doc));
+                self.sends.follow(&places, old, &doc);
                 // A session that was read again still has the same tracks.
                 for (old, place) in old.tracks.iter().zip(places.iter().copied()) {
                     if let Some(new) = place.and_then(|n| doc.tracks.get_mut(n)) {
@@ -946,6 +957,7 @@ impl Studio {
                 self.arm.reset();
                 self.tape.ready = false;
                 self.rack.clear();
+                self.sends.clear();
                 self.board.hidden = None;
                 self.editors.reset();
                 self.surfaces.follow(&[], doc.tracks.len());
@@ -1325,11 +1337,13 @@ impl Studio {
                 self.give_up_wait();
                 self.arm.end_monitor();
                 self.editing = Default::default();
+                self.forget_searches();
                 self.setup.forget();
                 self.unsaved = unsaved;
                 self.original = original;
                 self.unwritten = None;
                 self.rack.clear();
+                self.sends.clear();
                 self.board.hidden = None;
                 // Tempo rounding alone does not warrant an interruption.
                 self.left_out_open = left_out.iter().any(|l| !l.starts_with("MIDI can sit"));
@@ -1359,6 +1373,7 @@ impl Studio {
                 } else {
                     "Project loaded".into()
                 };
+                self.tell_loose();
             }
             Action::Import(files, spot) => {
                 if files.is_empty() {
@@ -1387,6 +1402,7 @@ impl Studio {
                     bar_offset: 0,
                     container: Default::default(),
                     outputs: vec![],
+                    loose: vec![],
                     version: 1,
                     locations: vec![],
                     minimum_frames: None,
@@ -1432,6 +1448,7 @@ impl Studio {
                 {
                     let backup = doc.save_revision(&self.path, old, &mut self.pool)?;
                     self.status = format!("Saved · Previous version in {}", backup.display());
+                    self.tell_loose();
                 } else {
                     let mut dialog =
                         FileDialog::new().add_filter("Bro Tools session", &["brotools", "json"]);
@@ -1476,20 +1493,7 @@ impl Studio {
                     );
                 }
             }
-            Action::Bounce => {
-                let Some(doc) = &self.doc else { return Ok(()) };
-                if let Some(mut path) = FileDialog::new()
-                    .add_filter("Float WAV", &["wav"])
-                    .set_file_name("Mix.wav")
-                    .save_file()
-                {
-                    if path.extension().is_none() {
-                        path.set_extension("wav");
-                    }
-                    doc.compile(&self.path, &mut self.pool)?.bounce(&path)?;
-                    self.status = format!("Exported full mix · {}", path.display());
-                }
-            }
+            Action::Bounce => self.ask_mix(),
             Action::Play => self.turn_playback()?,
             Action::Pause => match &self.playback {
                 Some(play) if !self.paused => {
@@ -2086,6 +2090,7 @@ impl Studio {
                 return;
             }
             if self.render_keys(ctx)
+                || self.tab_keys(ctx)
                 || self.focus_keys(ctx)
                 || self.nudge_keys(ctx)
                 || self.zoom_keys(ctx)
@@ -2525,9 +2530,15 @@ impl Studio {
         let snap = |sample| snap_with(sample, now);
         let pointer_frame = |at| snap(frame(at));
         let mut action = None;
+        if let Some(detective) = &mut self.editing.detective {
+            detective.missed(ui.ctx());
+        }
         // The toolkit ends a drag on Escape as if the button had been let go.
         if tools::escaped(ui.ctx()) {
             self.auto_lanes.hand = None;
+            if let Some(detective) = &mut self.editing.detective {
+                detective.let_go();
+            }
             match self.drag {
                 Some(tools::Drag::Move { .. } | tools::Drag::Edge { .. }) => self.drag = None,
                 Some(tools::Drag::Roll(_, was)) => {
@@ -2538,6 +2549,7 @@ impl Studio {
             }
         }
         let mut open_tempo = false;
+        let mut identify = None;
         let p = ui.painter();
         let mut divisions = Vec::new();
         if gridded && self.show.grid && scale > 0. {
@@ -3050,6 +3062,26 @@ impl Studio {
                         Some((j, Rect::from_x_y_ranges(part, row.y_range())))
                     })
                 };
+                if let Some(detective) = &mut self.editing.detective
+                    && self.drag.is_none()
+                {
+                    let tool = self.tool;
+                    let hand = detective::Hand {
+                        touch: &touch,
+                        grabs: &|at| {
+                            let zone = tools::zone(tool, find(at).map(|h| h.1), at);
+                            tool == tools::Tool::Grab || zone == tools::Zone::Grab
+                        },
+                        x: &x,
+                        frame: &frame,
+                        rate: sample_rate,
+                    };
+                    match detective.touch(i, &hand) {
+                        detective::Handled::No => {}
+                        detective::Handled::Yes => noted = true,
+                        detective::Handled::Ask(at) => (noted, identify) = (true, Some(at)),
+                    }
+                }
                 if let Some(at) = touch.hover_pos().filter(|_| !noted)
                     && self.drag.is_none()
                 {
@@ -3203,6 +3235,9 @@ impl Studio {
                 clip_view::groups(&p, shown, self.clip_show.name, lane, x);
                 if let Some(strip) = &self.editing.strip {
                     strip.show(&p, i, lane, x);
+                }
+                if let Some(detective) = &self.editing.detective {
+                    detective.show(&p, i, lane, x, &bars);
                 }
                 let at = pointer.map_or(left, |p| p.x);
                 match self.drag {
@@ -3367,6 +3402,14 @@ impl Studio {
             }
         }
         let names = Rect::from_min_max(r.left_bottom(), pos2(left, r.bottom() + below));
+        // It is let go where the button came up, wherever the mouse is by now. The
+        // lanes below a track take no clips.
+        let let_go = ui.input(|i| zooming::released(i).map(|r| r.0));
+        if let Some(at) = let_go.or(pointer).filter(|_| self.held_clip.is_some()) {
+            let to = pointer_frame(at.x);
+            let lanes = Rect::from_min_max(pos2(left, r.bottom()), pos2(r.right(), names.bottom()));
+            self.drop_clip(ui, lanes, &rows, at, (x(to), to, scale));
+        }
         self.drop_tracks(ui, names, &drops, false);
         if !ui.input(|i| i.pointer.primary_down()) {
             // It was let go where no track can land.
@@ -3380,6 +3423,9 @@ impl Studio {
         }
         if open_tempo {
             self.open_tempo();
+        }
+        if let Some(at) = identify {
+            self.ask_trigger(at);
         }
         if let Some((center, factor)) = zoom_to {
             let was = self.sight();
@@ -3488,6 +3534,7 @@ impl Studio {
         self.doc = Some(next);
         self.history = History::default();
         self.status = "Saved new project · Undo history reset for new media paths".into();
+        self.tell_loose();
         Ok(())
     }
     fn window_title(&mut self, ctx: &egui::Context) {
@@ -3559,6 +3606,7 @@ pub(crate) fn blank() -> Session {
         bar_offset: 0,
         container: Default::default(),
         outputs: vec![],
+        loose: vec![],
         locations: vec![],
         minimum_frames: None,
         version: 1,
@@ -3571,6 +3619,7 @@ impl eframe::App for Studio {
         self.mark_blocked();
         self.poll_collection(ctx);
         self.poll_scan(ctx);
+        self.poll_tabs(ctx);
         self.poll_audiosuite(ctx);
         let played = self.inputs.hear();
         let [first, played] = self.part_played(played);
@@ -3857,6 +3906,7 @@ impl eframe::App for Studio {
                 mix::View::Edit => self.timeline(ui),
                 mix::View::Mix => self.mix_window(ui),
             });
+        self.settle_drag(ctx);
         self.poll_recovery(ctx);
         // A take or a dialog can have begun since, and holds the session. The
         // faders of a surface go on working through a take on armed tracks.
@@ -4118,6 +4168,7 @@ mod tests {
             bar_offset: 0,
             container: Default::default(),
             outputs: vec![],
+            loose: vec![],
             version: 1,
             sample_rate: 48000,
             locations: vec![],

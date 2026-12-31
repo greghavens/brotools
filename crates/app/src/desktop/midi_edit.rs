@@ -577,6 +577,7 @@ impl Studio {
             clips: vec![],
             routing: Default::default(),
             gain_points: Default::default(),
+            mute_points: Default::default(),
             pan_points: Default::default(),
             mute: false,
             take: None,

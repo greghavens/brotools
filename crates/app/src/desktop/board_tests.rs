@@ -394,9 +394,8 @@ fn sends_of_chosen_tracks_are_muted_and_come_back() -> Result<()> {
     assert!(w.studio.status.starts_with("Error"), "{}", w.studio.status);
     Ok(())
 }
-/// What a send answers to a click on it with these keys held, and to another at
-/// `next` in the menu that opens.
-fn click_send(mute: bool, held: Modifiers, next: Option<Pos2>) -> Option<tracks::Ask> {
+/// What a send answers to a click on it with these keys held.
+fn click_send(mute: bool, held: Modifiers) -> Option<tracks::Ask> {
     let mut track = Track::auxiliary("Verb".into());
     let send = brotools_engine::Send {
         bus: "Hall".into(),
@@ -426,49 +425,31 @@ fn click_send(mute: bool, held: Modifiers, next: Option<Pos2>) -> Option<tracks:
         });
     };
     frame(vec![]);
-    for at in [Some(place.center()), next].into_iter().flatten() {
-        frame(vec![Event::PointerMoved(at)]);
-        for pressed in [true, false] {
-            frame(vec![Event::PointerButton {
-                pos: at,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: held,
-            }]);
-        }
-        frame(vec![]);
+    let at = place.center();
+    frame(vec![Event::PointerMoved(at)]);
+    for pressed in [true, false] {
+        frame(vec![Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: held,
+        }]);
     }
+    frame(vec![]);
     ask
 }
 #[test]
-fn a_send_is_muted_in_its_menu_or_with_all_below_it() {
+fn a_send_opens_its_window_or_is_muted_with_all_below_it() {
     for mute in [false, true] {
-        assert!(click_send(mute, Modifiers::NONE, None).is_none());
-        // The button is somewhere at the top of the menu.
-        let places = (18..70)
-            .step_by(6)
-            .flat_map(|y| (4..60).step_by(8).map(move |x| (x, y)));
-        let asks = places.filter_map(|(x, y)| {
-            click_send(mute, Modifiers::NONE, Some(Pos2::new(x as f32, y as f32)))
-        });
-        let mutes = asks.filter_map(|ask| match ask {
-            tracks::Ask::MuteSends { slots, every, on } => Some((slots, every, on)),
-            _ => None,
-        });
-        let mutes = mutes.collect::<Vec<_>>();
-        assert!(!mutes.is_empty());
-        assert!(
-            mutes.iter().all(|m| *m == (1..2, false, !mute)),
-            "{mutes:?}"
-        );
+        let plain = click_send(mute, Modifiers::NONE);
+        assert!(matches!(plain, Some(tracks::Ask::SendWindow(1))));
         for alt in [false, true] {
             let held = Modifiers {
                 ctrl: true,
                 alt,
                 ..Default::default()
             };
-            let Some(tracks::Ask::MuteSends { slots, every, on }) = click_send(mute, held, None)
-            else {
+            let Some(tracks::Ask::MuteSends { slots, every, on }) = click_send(mute, held) else {
                 panic!("the click does nothing")
             };
             assert_eq!((slots, every, on), (1..usize::MAX, alt, !mute));

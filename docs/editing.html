@@ -98,6 +98,9 @@
 <h2 id="toolbar">Toolbar</h2>
 <p>Ctrl-drag a group of controls to move it to another place in the toolbar (Command on a Mac). Press <kbd>Esc</kbd> while dragging to leave it where it was. The round button in the upper right corner, or a right-click between the controls, opens a menu that hides and shows the Zoom Controls, the Quantize Controls and the Transport. Modes, tools, counters and the grid are always there.</p>
 <p>The toolbar of the <a href="midi.html">MIDI Editor</a> works the same way. Bro Tools remembers both arrangements. All MIDI Editor windows share one.</p>
+<h2 id="clip-list">Clip List</h2>
+<p>The Clip List on the right names every recording in the session. Click a name to go to its first clip. Drag a name onto an audio track to put a copy of that clip there. An outline shows where it will land, and <kbd>Esc</kbd> gives up the drag.</p>
+<p>The clip replaces what is under it. In Shuffle mode it makes room at the nearest clip edge instead. On a linked stereo pair, each side gets its own side of the sound.</p>
 <h2 id="keyboard-focus">Keyboard Focus</h2>
 <p>The <strong>a–z</strong> buttons decide what the letters on your keyboard do. One of the three can be on at a time. Click its button, or press Ctrl+Alt+1 for the commands of the Edit window, Ctrl+Alt+2 for the Clip List or Ctrl+Alt+3 for the Groups List (Command+Option on a Mac).</p>
 <p>With the commands on, single keys edit:</p>
@@ -121,6 +124,37 @@
 </ul>
 <p>On a Mac, Control with one of these keys does the same while the button is off.</p>
 <p>With the Clip List on, type the start of a clip’s name to select it. With the Groups List on, type a group’s letter as the list shows it, such as <kbd>b</kbd> or <kbd>2</kbd> <kbd>a</kbd>, to switch it on or off.</p>
+<h2 id="tab">Tab and Tab to Transients</h2>
+<p>Click in a track and press <kbd>Tab</kbd>. The cursor goes to the next start, end or sync point of a clip. To go back, press <kbd>Ctrl Tab</kbd>, or <kbd>Option Tab</kbd> on a Mac. Hold <kbd>Shift</kbd> as well to move the end of the selection instead.</p>
+<p>Turn on <strong>Tab to Transients</strong> with its button below the edit tools, or with <kbd>Ctrl Alt T</kbd> (Command+Option+Tab on a Mac). <kbd>Tab</kbd> then stops just ahead of drum hits, plucked strings and other sudden sounds, at both ends of every clip, and where MIDI notes begin and end. With several tracks selected it stops at the sounds of all of them. Hits within a fiftieth of a second count as one.</p>
+<p>The first press on a long recording can take a moment while Bro Tools listens to it. You can go on pressing.</p>
+<p>In dialogs, and until you click in a track, <kbd>Tab</kbd> goes from control to control.</p>
+<h3>Separate clips at transients</h3>
+<p>Select a range or a clip and choose <strong>Edit &gt; Separate Clip &gt; At Transients…</strong> to begin a new clip at each sudden sound. Type how many milliseconds ahead of the sounds to cut, or leave 0. Each selected track is cut at its own hits, and both sides of a stereo pair at the same places. MIDI notes stay as they are. If you change the selection while Bro Tools is still listening, nothing is cut.</p>
+<p>Up to 10,000 cuts on one track can be made at once. With more, select a shorter range.</p>
+<h2 id="beat-detective">Beat Detective</h2>
+<p>Beat Detective finds the beats in a recording and cuts the selected tracks there, all at the same places. Open it with <strong>Event &gt; Beat Detective</strong> or <kbd>Ctrl 8</kbd> (Command+8 on a Mac).</p>
+<ol>
+<li>Select whole bars or beats on one or more audio tracks.</li>
+<li>Click <strong>Capture Selection</strong>, or type the first and last bar and beat and the time signature. Under <strong>Contains</strong>, choose the shortest notes that are played.</li>
+<li>Choose what to listen for. <strong>High Emphasis</strong> suits cymbals and hi-hats, <strong>Low Emphasis</strong> suits bass drums and basses, and <strong>Enhanced Resolution</strong> suits mixes and loops. Click <strong>Analyze</strong>.</li>
+<li>Raise <strong>Sensitivity</strong> until a line stands at each beat you want. <strong>Resolution</strong> shows bars only, beats too, or sub-beats as well. The thickest lines are bars.</li>
+<li>Click <strong>Separate</strong>. With a <strong>Trigger Pad</strong>, the clips begin up to that many milliseconds ahead of the beats, but never before the selection or more than halfway back to the beat before. Each of these beats becomes the sync point of its clip, except in clip groups.</li>
+</ol>
+<h3>Correct the lines</h3>
+<p>Choose the Grabber. The Smart Tool does the same in the lower half of a clip, away from its edges, where it trims. Then, inside the selection:</p>
+<ul>
+<li>Click to add a line. If there is one within 20 milliseconds, it moves there instead. A click right on a line only chooses it, so zoom in to place one exactly.</li>
+<li>Drag a line to move it. It stays between the lines beside it, and then shows at any <strong>Sensitivity</strong> above 0% and any <strong>Resolution</strong>, like a promoted one.</li>
+<li><kbd>Alt</kbd>-click a line to remove it (<kbd>Option</kbd> on a Mac).</li>
+<li><kbd>Ctrl</kbd>-click a line to keep it when you lower <strong>Sensitivity</strong> (<kbd>Command</kbd> on a Mac). It then only goes away at 0%.</li>
+<li>Double-click a line to type its bar and beat. The lines around it are counted from there. After that it can only move to where its bar and beat still come in order.</li>
+</ul>
+<p>While lines are showing, the Grabber cannot move clips inside the selection. Close the Beat Detective window to move them again.</p>
+<p>Your changes last until you click <strong>Analyze</strong> again. They are not part of the undo history, as they change nothing in the session.</p>
+<p><strong>Scroll Next</strong> shows the next line in the middle of the window, and <kbd>Alt</kbd>-click shows the one before. <strong>Show Trigger Time</strong> writes the bar and beat beside each line.</p>
+<p>If you do not know how long the selection is, type its start and the time signature. Then start playback and click <strong>Tap End B|B</strong> with the beat until the end stops changing.</p>
+<p>To use the beats of one track on others, such as a bass drum for a whole kit, analyze it by itself. Then add the other tracks to the selection without changing its start or end, and click <strong>Separate</strong>.</p>
 <h2 id="zoom">Zoom</h2>
 <p>The zoom buttons sit beside the edit modes. The outer two zoom out and in along the timeline. The one with the waveform makes every waveform higher or lower. Click for one step, or drag to zoom smoothly.</p>
 <ul>
@@ -169,7 +203,10 @@
       <a href="#nudge">Nudge</a>
       <a href="#smart-tool">Smart Tool</a>
       <a href="#toolbar">Toolbar</a>
+      <a href="#clip-list">Clip List</a>
       <a href="#keyboard-focus">Keyboard Focus</a>
+      <a href="#tab">Tab to Transients</a>
+      <a href="#beat-detective">Beat Detective</a>
       <a href="#clipboard">Clipboard</a>
       <a href="#clip-mute-and-stereo-edits">Clip mute and stereo edits</a>
       <a href="#crossfades">Crossfades</a>

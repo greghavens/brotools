@@ -14,7 +14,7 @@ use super::{
     tree::{Document, Node},
 };
 use brotools_engine::{
-    Clip, Pan, Result, Session, Track, TrackProps,
+    Clip, Pan, Result, Send, Session, Track, TrackProps,
     midi::{self, MidiTrack},
 };
 use std::{
@@ -186,6 +186,10 @@ struct Main {
     drawn: [Option<Vec<(Position, i32)>>; 3],
     /// The volume that goes with the drawn one.
     start: [i32; 2],
+    /// The mute, where it moves or used to.
+    switched: Option<Vec<(Position, i32)>>,
+    /// The button that goes with it.
+    button: Option<bool>,
 }
 impl Main {
     fn between(
@@ -193,7 +197,7 @@ impl Main {
         now: &Track,
         strip: &Strip,
         feed: &Feed,
-        (pans, master): (bool, bool),
+        (pans, master, folded): (bool, bool, bool),
         clock: &Clock,
     ) -> (Self, Vec<&'static str>) {
         let mut refused = Vec::new();
@@ -204,31 +208,32 @@ impl Main {
         };
         let moves = feed.lefts.moves() || feed.rights.moves();
         let twice = feed.own.is_some();
-        let resting = pans && twice && !moves && now.pan_points.is_empty();
+        let odd = feed.lefts.odd || feed.rights.odd;
+        let resting = pans && twice && !moves && !odd && now.pan_points.is_empty();
         let moved =
             |right| side(now.pan, right).filter(|p| resting && Some(*p) != side(before.pan, right));
         let mut drawn = [None, None, None];
         let mut start = [0; 2];
         let more = offset(feed, master);
-        // Our curve holds volume and mutes together. While the mutes move, the
-        // level behind them is not known.
-        let still = !feed.mutes.moves();
         let line = feed.volumes.moves() || !now.gain_points.is_empty();
-        let moved_volume = (before.gain, &before.gain_points) != (now.gain, &now.gain_points);
-        if moved_volume && (line || !still) {
+        // Which part of such a volume is the mute cannot be told, so both lanes stay.
+        let mixed = folded && feed.mutes.moves();
+        let moved_volume =
+            !mixed && (before.gain, &before.gain_points) != (now.gain, &now.gain_points);
+        if moved_volume && line {
             match lanes::volume(&feed.volumes, clock, before, now) {
-                Ok(None) if still => {}
-                Ok(Some(points)) if still => match shared(points, more, feed.volumes.moves()) {
+                Ok(None) => {}
+                Ok(Some(points)) => match shared(points, more, feed.volumes.moves()) {
                     Some((points, both)) => (drawn[0], start) = (Some(points), both),
                     None => refused.push("volume automation"),
                 },
-                _ => refused.push("volume automation"),
+                Err(_) => refused.push("volume automation"),
             }
         }
         let volume = tenths(now.gain)
-            .filter(|_| still && !line && before.gain != now.gain)
+            .filter(|_| !mixed && !line && !feed.volumes.odd && before.gain != now.gain)
             .and_then(|v| Some([v, raised(v, -i64::from(more?))?]));
-        if moved_volume && !line && still && volume.is_none() {
+        if moved_volume && !line && volume.is_none() {
             refused.push("fader");
         }
         let changed = (before.pan, &before.pan_points) != (now.pan, &now.pan_points);
@@ -245,11 +250,31 @@ impl Main {
                 _ => refused.push("pan"),
             }
         }
+        let (was, is) = (lanes::switches(before), lanes::switches(now));
+        let mut switched = None;
+        if mixed {
+            if (before.gain, &before.gain_points) != (now.gain, &now.gain_points)
+                || (before.mute, &before.mute_points) != (now.mute, &now.mute_points)
+            {
+                refused.extend(["volume automation", "mute automation"]);
+            }
+        } else if was != is && (feed.mutes.moves() || !is.1.is_empty()) {
+            // What does not fit is missed when the file is opened again.
+            let drawn = lanes::mute(&feed.mutes, clock, &was.1, (is.0, &is.1));
+            switched = drawn.ok().flatten().filter(|_| twice && strip.active);
+        }
+        let resting = !feed.mutes.moves() && !feed.mutes.odd && is.1.is_empty();
+        // The button of a mute that moves only counts for live inputs.
+        // Some moves are all at one place, and their lane stays as it is.
+        let still = is.1.is_empty() && (switched.is_some() || !feed.mutes.moves());
+        let button = if still { is.0 } else { now.mute };
+        let pressed = !mixed && twice && strip.active && was == is && !still;
         let main = Self {
             volume,
+            button: (switched.is_some() || pressed && button != before.mute).then_some(button),
+            switched,
             // An inactive strip is silent whatever its mute says.
-            mute: (twice && strip.active && !feed.mutes.moves() && before.mute != now.mute)
-                .then_some(now.mute),
+            mute: (twice && strip.active && !mixed && resting && was.0 != is.0).then_some(is.0),
             left: moved(false),
             right: moved(true),
             drawn,
@@ -295,6 +320,12 @@ impl Main {
         if let Some(points) = volume {
             lanes::write(feed.child(0x260a)?, points)?;
         }
+        if let Some(points) = &self.switched {
+            // It comes right behind the volume.
+            let mut nodes = feed.nodes().filter(|n| n.kind == 0x260a);
+            let lane = nodes.nth(1).ok_or("a strip has no lane for its mute")?;
+            lanes::write(lane, points)?;
+        }
         let nodes = feed.nodes().filter(|n| n.kind == 0x260c);
         for (node, points) in nodes.zip(sides) {
             if let Some(points) = points {
@@ -304,6 +335,9 @@ impl Main {
         let values = feed.child(0x1029)?;
         if volume.is_some() {
             set(values, 1, self.start)?;
+        }
+        if let Some(button) = self.button {
+            set(values, 5, [i32::from(button); 2])?;
         }
         for (at, points) in [13, 41].into_iter().zip(sides) {
             if let Some((_, first)) = points.as_ref().and_then(|p| p.first()) {
@@ -336,7 +370,8 @@ pub(super) fn rewrite(
     if let Ok(Some(mixer)) = &doc.mixer {
         (refused, reached) = {
             let below = order::below_master(raw, doc);
-            faders(&mut tree, mixer, below, homes, clock, before, &tracks)
+            let now = (&tracks, shelf.folded);
+            faders(&mut tree, mixer, below, homes, clock, before, now)
         }?;
     }
     refused.extend(stranded(before, now, &reached));
@@ -465,7 +500,7 @@ fn faders(
     homes: &Homes,
     clock: &Clock,
     before: &Session,
-    now: &Tracks,
+    (now, folded): (&Tracks, bool),
 ) -> Result<(Vec<Lost>, BTreeSet<u64>)> {
     let mut refused = Vec::new();
     let mut reached = BTreeSet::new();
@@ -478,8 +513,14 @@ fn faders(
         let strip = mixer.strips.get(home.strip).ok_or("unknown strip")?;
         if let Some(feed) = strip.main.as_ref().filter(|_| a != b) {
             reached.insert(home.origin);
-            let (edit, not) =
-                Main::between(a, b, strip, feed, (home.pans, below(home.strip)), clock);
+            let (edit, not) = Main::between(
+                a,
+                b,
+                strip,
+                feed,
+                (home.pans, below(home.strip), folded),
+                clock,
+            );
             refused.extend(not.into_iter().map(|what| Lost::of(b, what)));
             edits.insert(home.strip, (edit, &strip.name));
         }
@@ -734,14 +775,18 @@ pub(super) fn fall_back(now: &Session, last: &Session, lost: &[Lost], homes: &Ho
                 "fader" | "volume automation" => {
                     (track.gain, track.gain_points) = (old.gain, old.gain_points.clone());
                 }
-                "mute" => track.mute = old.mute,
+                "mute" | "mute automation" => {
+                    (track.mute, track.mute_points) = (old.mute, old.mute_points.clone());
+                }
                 "pan" | "pan automation" => {
                     (track.pan, track.balance) = (old.pan, old.balance);
                     track.pan_points = old.pan_points.clone();
                 }
                 "clips" => (track.clips, track.take) = (old.clips.clone(), old.take),
                 "notes" => track.midi.clone_from(&old.midi),
-                "output and sends" => track.routing.clone_from(&old.routing),
+                "mute automation of sends" | "output and sends" => {
+                    track.routing.clone_from(&old.routing)
+                }
                 "plug-ins" => track.inserts.clone_from(&old.inserts),
                 _ => {}
             }
@@ -946,6 +991,9 @@ pub(super) fn unwritten(now: &Session, reopened: &Session, was: Was) -> Vec<Lost
     if now.outputs != reopened.outputs {
         out.push("Outputs".into());
     }
+    if now.loose != reopened.loose {
+        out.push("Clips without a track".into());
+    }
     let mut left = (0..reopened.tracks.len()).collect::<BTreeSet<_>>();
     let mut last = None;
     let mut sorted = true;
@@ -1029,6 +1077,11 @@ fn align(a: &Track, b: &mut Track, was: Option<&Track>) {
     if !(a.gain_points.is_empty() && b.gain_points.is_empty()) && lanes::alike(a, b) {
         (b.gain, b.gain_points) = (a.gain, a.gain_points.clone());
     }
+    // Points that change nothing are left out on opening.
+    let (x, y) = (lanes::switches(a), lanes::switches(b));
+    if x == y {
+        b.mute_points = a.mute_points.clone();
+    }
     let center = |t: &Track| t.pan.map(|p| p.center);
     if !(a.pan_points.is_empty() && b.pan_points.is_empty())
         && center(a) == center(b)
@@ -1069,6 +1122,7 @@ fn differences(a: &Track, b: &Track, was: Option<&Track>, out: &mut Vec<Lost>) {
         take: _,
         routing: _,
         gain_points: _,
+        mute_points: _,
         inserts: _,
         midi: _,
         name: _,
@@ -1098,18 +1152,45 @@ fn differences(a: &Track, b: &Track, was: Option<&Track>, out: &mut Vec<Lost>) {
     if a.origin.is_some() {
         align(a, &mut b, was);
     }
+    // Sends change places when others go, and those without moves have none to lose.
+    let open = |t: &Track| {
+        let mut routing = t.routing.clone();
+        for send in &mut routing.sends {
+            send.mute_points = Default::default();
+        }
+        routing
+    };
+    let routed = open(a) == open(&b);
+    let mutes = {
+        let sends = |t: &Track| t.routing.sends.clone();
+        let (all, mut there) = (sends(a), sends(&b));
+        if routed {
+            // The same sends in the same order, so each has to have its own moves.
+            let mut pairs = all.iter().zip(&there);
+            pairs.all(|(x, y)| x.mute_points == y.mute_points)
+        } else {
+            let moving = |s: &&Send| !s.mute_points.is_empty();
+            let found = all.iter().filter(moving).all(|x| {
+                let twin = there.iter().position(|y| x == y);
+                twin.map(|n| there.remove(n)).is_some()
+            });
+            found && there.iter().all(|s| s.mute_points.is_empty())
+        }
+    };
     for (what, same) in [
         ("name", a.name == b.name),
         ("fader", a.gain == b.gain),
         ("mute", a.mute == b.mute),
         ("pan", (a.pan, a.balance) == (b.pan, b.balance)),
         ("volume automation", a.gain_points == b.gain_points),
+        ("mute automation", a.mute_points == b.mute_points),
         ("pan automation", a.pan_points == b.pan_points),
         ("clips", (&a.clips, a.take) == (&b.clips, b.take)),
         ("notes", a.midi == b.midi),
         ("frozen audio", a.frozen == b.frozen),
         ("input", a.input == b.input),
-        ("output and sends", a.routing == b.routing),
+        ("mute automation of sends", mutes),
+        ("output and sends", routed),
         ("plug-ins", a.inserts == b.inserts),
         ("clip colors", !painted),
         ("performance to restore", !changed),

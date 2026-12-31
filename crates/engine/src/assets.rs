@@ -166,23 +166,25 @@ pub(super) fn listed(doc: &Session) -> Result<BTreeMap<PathBuf, Option<String>>>
 }
 /// Every media reference of a session with its identity.
 pub(super) fn sources(doc: &Session) -> impl Iterator<Item = (&Path, Option<&str>)> {
-    doc.tracks.iter().flat_map(|t| {
+    let tracks = doc.tracks.iter().flat_map(|t| {
         let clips = t.recordings().flat_map(|c| c.files());
         let sounds = t.inserts.iter().filter_map(|i| i.impulse.as_ref());
         clips.chain(sounds.map(|i| (i.media.as_path(), i.sha256.as_deref())))
-    })
+    });
+    tracks.chain(doc.loose.iter().flat_map(|c| c.files()))
 }
 /// The same, to change them.
 pub(super) fn references(
     doc: &mut Session,
 ) -> impl Iterator<Item = (&mut PathBuf, &mut Option<String>)> {
-    doc.tracks.iter_mut().flat_map(|t| {
+    let tracks = doc.tracks.iter_mut().flat_map(|t| {
         let frozen = t.frozen.iter_mut().flat_map(|f| &mut f.clips);
         let clips = t.clips.iter_mut().chain(frozen);
         let clips = clips.flat_map(|c| c.files_mut());
         let sounds = t.inserts.iter_mut().filter_map(|i| i.impulse.as_mut());
         clips.chain(sounds.map(|i| (&mut i.media, &mut i.sha256)))
-    })
+    });
+    tracks.chain(doc.loose.iter_mut().flat_map(|c| c.files_mut()))
 }
 impl super::plugins::Impulse {
     /// Refer to a sound file from this project, and to what it holds now.
@@ -411,6 +413,14 @@ impl Session {
             for clip in track.recordings() {
                 for (media, _) in clip.files() {
                     super::validate_region(track, clip, sizes[media])?;
+                }
+            }
+        }
+        for clip in &next.loose {
+            for (media, _) in clip.files() {
+                let length = clip.offset.checked_add(clip.frames);
+                if length.is_none_or(|n| n > sizes[media]) {
+                    return Err(format!("{} is shorter than its clip", media.display()).into());
                 }
             }
         }

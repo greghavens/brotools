@@ -613,6 +613,30 @@ fn a_bus_made_up_on_opening_is_no_removed_track() {
     assert_eq!(lost, ["Mono: output and sends", "No output: removed track"]);
 }
 #[test]
+fn a_new_send_loses_only_the_mute_moves_it_has() {
+    let raw = document(&bused(), 0xc5);
+    let song = Song::new(&raw);
+    let (mut now, original) = song.open();
+    let mono = now.tracks.iter().position(|t| t.name == "Mono").unwrap();
+    now.tracks[mono].routing.sends.push(brotools_engine::Send {
+        bus: "Hall".into(),
+        gain: 1.,
+        ..Default::default()
+    });
+    let out = original.rewrite(&now).unwrap();
+    assert_eq!(out.missing, ["Mono: output and sends"]);
+    let send = now.tracks[mono].routing.sends.last_mut().unwrap();
+    send.mute_points = vec![brotools_engine::MutePoint {
+        frame: 0,
+        mute: true,
+    }]
+    .into();
+    let mut lost = original.rewrite(&now).unwrap().missing;
+    lost.sort();
+    let wanted = ["Mono: mute automation of sends", "Mono: output and sends"];
+    assert_eq!(lost, wanted);
+}
+#[test]
 fn saving_again_keeps_what_went_and_what_stayed() {
     let groups = [group("All", &[0, 1, 2, 3, 4, 5]), group("One", &[3])];
     let raw = with_groups(&[], &groups);

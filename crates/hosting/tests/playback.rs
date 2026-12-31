@@ -360,6 +360,8 @@ fn what_cannot_be_opened_says_why() {
     assert!(why(helper(), "test/none").contains("no plug-in"));
     assert!(why(helper(), "other/half").contains("no plug-in"));
     assert!(why(helper(), "test/late/9999999").contains("too late"));
+    let shift = format!("test/shift/0/{}", brotools_hosting::wire::LATEST + 1);
+    assert!(why(helper(), &shift).contains("too late"));
     assert!(why(helper(), "test/stillborn").contains("failed"));
     assert!(why(helper(), "test/asleep").contains("in time"));
     assert!(why(Helper::new("/no/such/program"), "test/half").contains("cannot start"));

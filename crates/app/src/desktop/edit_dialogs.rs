@@ -20,9 +20,15 @@ pub(super) enum Dialog {
     },
     /// Milliseconds that each cut lies ahead of the grid.
     Grid(u32),
+    Transients(u32),
     Beat(beats::Ask),
     /// The number of a bar and its new one.
     Number(i64, i64),
+    /// The bar and beat of a line of Beat Detective.
+    Trigger {
+        at: u64,
+        place: String,
+    },
 }
 impl Dialog {
     fn title(&self) -> &'static str {
@@ -34,9 +40,10 @@ impl Dialog {
             Self::Loop(_) => "Clip Looping",
             Self::Unloop => "Remove or Flatten Clip Loops",
             Self::Rename { .. } => "Name",
-            Self::Grid(_) => "Pre-Separate Amount",
+            Self::Grid(_) | Self::Transients(_) => "Pre-Separate Amount",
             Self::Beat(_) => "Bar|Beat Markers",
             Self::Number(..) => "Renumber Bars",
+            Self::Trigger { .. } => "Identify Trigger",
         }
     }
 }
@@ -223,6 +230,9 @@ impl Studio {
     pub(super) fn ask_grid(&mut self) {
         self.open_edit(Dialog::Grid(0));
     }
+    pub(super) fn ask_transients(&mut self) {
+        self.open_edit(Dialog::Transients(0));
+    }
     /// One name for every selected clip or clip group, in order.
     pub(super) fn ask_names(&mut self) {
         let list = || -> Result<Vec<_>> {
@@ -315,7 +325,7 @@ impl Studio {
                     done |= press(ui, at(ui, 58., 13., 17., 78.), "Cancel", false);
                     ok |= press(ui, at(ui, 58., 97., 17., 78.), "OK", true);
                 }),
-                Dialog::Grid(ms) => sized(ui, 88., 187., |ui| {
+                Dialog::Grid(ms) | Dialog::Transients(ms) => sized(ui, 88., 187., |ui| {
                     let value = egui::DragValue::new(ms).range(0..=99);
                     let edit = ui.put(at(ui, 24., 24., 17., 69.), value);
                     first(ui, &edit);
@@ -323,6 +333,19 @@ impl Studio {
                     label(ui, place, Align2::LEFT_CENTER, "msec");
                     done |= press(ui, at(ui, 59., 12., 17., 78.), "Cancel", false);
                     ok |= press(ui, at(ui, 59., 97., 17., 78.), "OK", true);
+                }),
+                Dialog::Trigger { place, .. } => sized(ui, 88., 210., |ui| {
+                    label(
+                        ui,
+                        at(ui, 17., 16., 18., 60.),
+                        Align2::LEFT_CENTER,
+                        "Location:",
+                    );
+                    let edit = egui::TextEdit::singleline(place);
+                    let edit = ui.put(at(ui, 17., 82., 18., 112.), edit);
+                    first(ui, &edit);
+                    done |= press(ui, at(ui, 58., 32., 17., 78.), "Cancel", false);
+                    ok |= press(ui, at(ui, 58., 116., 17., 78.), "OK", true);
                 }),
                 Dialog::Number(from, to) => sized(ui, 114., 188., |ui| {
                     let rows = [("Renumber bar:", from), ("To bar:", to)];
@@ -456,8 +479,10 @@ impl Studio {
             Dialog::Locked(edit) => return self.allow(*edit),
             Dialog::Beat(ask) => return self.identify(ask),
             Dialog::Number(from, to) => Command::Renumber(from, to),
+            Dialog::Trigger { at, place } => return self.set_trigger(at, place),
             Dialog::Repeat(times) => Command::Repeat(times),
             Dialog::Grid(ms) => Command::SeparateOnGrid(ms),
+            Dialog::Transients(ms) => return self.separate_at_transients(ms),
             Dialog::Unloop => Command::Unloop(Unloop::Remove),
             Dialog::Shift(mut shift) => {
                 if let Err(e) = shift.settle(&bars) {
