@@ -546,6 +546,16 @@ impl Path {
         std::mem::swap(&mut self.old, new);
         (self.was, self.start) = (was, start);
     }
+    /// The same for a mute that opens and closes what its button lets through,
+    /// which is `live`.
+    pub fn gate(&mut self, live: f32, share: f32) -> f32 {
+        let now = self.now.sample().map_or(live, |s| s[0][0] * live);
+        let Some([[was, _], _]) = self.was else {
+            return now;
+        };
+        let old = self.old.sample().map_or(was, |s| s[0][0] * was);
+        old + (now - old) * share
+    }
     /// `live` is where the strip sits without points, and `share` how much of
     /// a change has come through.
     #[inline]
@@ -600,6 +610,8 @@ pub(super) struct Turn {
     pub paths: Vec<(usize, Lane)>,
     /// The levels and the pans of the sends at these places of these strips.
     pub sends: Vec<([usize; 2], [Lane; 2])>,
+    /// The mutes that key inputs hear of these strips.
+    pub gates: Vec<(usize, Lane)>,
 }
 /// By how many frames each strip of a player trails the timeline, and each strip
 /// of what plays into its key inputs.
@@ -635,6 +647,7 @@ impl Curves {
             curves,
             paths: vec![],
             sends: vec![],
+            gates: vec![],
         };
         Self {
             own: turn(all.clone()),
@@ -675,6 +688,34 @@ impl Curves {
             self.own.paths.push(delayed(&delays.own));
             if let Some(late) = &delays.keys {
                 self.keys.paths.push(delayed(late));
+            }
+        }
+        Ok(self)
+    }
+    /// Has key inputs hear these strips by other mutes too, which are those of
+    /// `Track::key_gate`. Without points only the button counts.
+    pub fn gates<'a>(
+        mut self,
+        delays: &Delays,
+        all: impl IntoIterator<Item = (usize, &'a [GainPoint])>,
+    ) -> Result<Self> {
+        let mut lanes = Lanes::default();
+        for (i, points) in all {
+            if self.own.gates.iter().any(|g| g.0 == i) {
+                return Err("a mute changes twice at once".into());
+            }
+            if !valid(points, 1.) {
+                return Err("this mute automation does not fit its track".into());
+            }
+            let made = lanes.gain(points)?;
+            let delayed = |late: &[usize]| {
+                let mut lane = Lane::new(made.knots.clone());
+                lane.delay(late.get(i).copied().unwrap_or(0));
+                (i, lane)
+            };
+            self.own.gates.push(delayed(&delays.own));
+            if let Some(late) = &delays.keys {
+                self.keys.gates.push(delayed(late));
             }
         }
         Ok(self)
