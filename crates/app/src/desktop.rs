@@ -281,8 +281,6 @@ struct Studio {
     tool: tools::Tool,
     span: Option<tools::Span>,
     clipboard: Option<clipboard::Audio>,
-    /// Clip gain, which Paste takes if nothing was copied since.
-    gain_copy: Option<brotools_engine::CopiedGain>,
     paste_target: Option<usize>,
     editors: midi_editor::Editors,
     event_list: event_list::EventList,
