@@ -669,6 +669,8 @@ fn states(a: &TrackProps, b: &TrackProps) -> [(&'static str, bool); 13] {
         // Other playlists are taken out ahead of a save, and named.
         aside: _,
         playlist: _,
+        // It stays with the session that is shared.
+        shared: _,
         // As before, this is not written, and is no edit.
         input_only: _,
         // Taken out ahead of a save, with the clips.
