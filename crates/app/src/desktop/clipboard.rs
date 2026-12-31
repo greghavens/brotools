@@ -61,7 +61,9 @@ impl Holds {
             Self::Audio => board::reach(doc, tracks),
             Self::Notes => {
                 let mut all = special::reach(doc, tracks);
-                all.retain(|&i| doc.tracks[i].midi.is_some());
+                // A track that shows clips of notes takes part as one with clips.
+                let notes = |t: &brotools_engine::Track| t.midi.is_some() && !t.shows_note_clips();
+                all.retain(|&i| notes(&doc.tracks[i]));
                 all
             }
         }
@@ -674,7 +676,7 @@ impl Audio {
             .tracks
             .get(destination)
             .ok_or("click the target audio lane")?;
-        if track.routing.auxiliary || track.midi.is_some() {
+        if track.routing.auxiliary || track.midi.is_some() && !track.shows_note_clips() {
             return Err("paste into an audio lane".into());
         }
         let mut tracks = vec![destination];
