@@ -81,6 +81,8 @@ mod roll;
 mod rolls;
 mod routes;
 mod rulers;
+mod scripts;
+pub(crate) use scripts::send as send_script;
 mod scrolling;
 mod sends;
 mod session_setup;
@@ -105,6 +107,7 @@ mod usual;
 mod wait;
 mod waves;
 mod window;
+mod wire;
 mod workspace;
 mod zoom_toggle;
 mod zooming;
@@ -168,6 +171,7 @@ pub fn launch(path: Option<PathBuf>) -> Result<()> {
             studio
                 .preferences
                 .load(zoom, &mut studio.inputs.thru_off, keypad);
+            studio.follow_scripts(&cc.egui_ctx);
             if let Some(p) = path {
                 studio.action(Action::Open(p));
             } else if recovery::available() {
@@ -289,6 +293,7 @@ struct Studio {
     view: mix::View,
     meters: mix::Meters,
     delays: delay_view::Delays,
+    scripts: scripts::Scripts,
     mode: tools::Mode,
     tool: tools::Tool,
     span: Option<tools::Span>,
@@ -4100,6 +4105,7 @@ impl eframe::App for Studio {
         self.follow_warps(ctx);
         self.poll_hosts(ctx);
         self.poll_audiosuite(ctx);
+        self.answer_scripts();
         let played = self.inputs.hear();
         let [first, played] = self.part_played(played);
         self.editing.steps.hear(played);
