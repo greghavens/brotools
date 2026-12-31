@@ -1,12 +1,32 @@
 use super::*;
 use std::{
     collections::{BTreeSet, HashSet, VecDeque},
-    sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
+    sync::atomic::{
+        AtomicBool, AtomicU32, AtomicU64,
+        Ordering::{Acquire, Relaxed, Release},
+        fence,
+    },
 };
 
 /// One publication per stereo pair, no lock or pointer exchange.
 #[derive(Clone)]
-pub struct Mixer(Arc<[Arc<Strip>]>, Arc<[(usize, usize)]>);
+pub struct Mixer(Arc<[Arc<Strip>]>, Arc<[(usize, usize)]>, Arc<Ears>);
+/// Which strips play into the AFL/PFL path.
+#[derive(Default)]
+struct Ears {
+    /// Counts the beginning and the end of each change, so it is odd during one.
+    changes: AtomicU64,
+    /// Whether any does, and whether ahead of the fader. Then the level.
+    how: AtomicU64,
+    on: Box<[AtomicBool]>,
+}
+/// The same for a block.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Listened {
+    pub on: bool,
+    pub pre: bool,
+    pub gain: f32,
+}
 struct Strip {
     /// Prepared with a pan of its own. The graph is built for one or the other.
     placed: bool,
@@ -87,6 +107,11 @@ impl Mixer {
         let m = Self(
             tracks.iter().zip(asleep).map(strip).collect(),
             sends.collect(),
+            Arc::new(Ears {
+                changes: Default::default(),
+                how: Default::default(),
+                on: tracks.iter().map(|_| AtomicBool::new(false)).collect(),
+            }),
         );
         for (i, t) in tracks.iter().enumerate() {
             m.set(i, t);
@@ -124,7 +149,42 @@ impl Mixer {
         Self(
             self.0.iter().enumerate().map(pick).collect(),
             self.1.clone(),
+            self.2.clone(),
         )
+    }
+    /// Has these strips play into the AFL/PFL path, if it was prepared with one. While
+    /// it is `active` its usual sound is silent, also without any of these.
+    pub fn listen(&self, how: &crate::Listen, active: bool, on: impl Fn(usize) -> bool) {
+        use crate::SoloMode::{Pfl, Sip};
+        let active = active && how.mode() != Sip;
+        self.2.changes.fetch_add(1, Relaxed);
+        fence(Release);
+        for (i, own) in self.2.on.iter().enumerate() {
+            own.store(active && on(i), Relaxed);
+        }
+        let bits = u64::from(active) | u64::from(how.mode() == Pfl) << 1;
+        let gain = u64::from(how.gain().to_bits()) << 32;
+        self.2.how.store(gain | bits, Relaxed);
+        self.2.changes.fetch_add(1, Release);
+    }
+    /// Whether all that this reads of `listened` and `is_listened` belongs together. It
+    /// does not if a change ran into it.
+    pub(super) fn listened_whole(&self, read: impl FnOnce()) -> bool {
+        let before = self.2.changes.load(Acquire);
+        read();
+        fence(Acquire);
+        before.is_multiple_of(2) && self.2.changes.load(Relaxed) == before
+    }
+    pub(super) fn listened(&self) -> Listened {
+        let how = self.2.how.load(Relaxed);
+        Listened {
+            on: how & 1 == 1,
+            pre: how & 2 == 2,
+            gain: f32::from_bits((how >> 32) as u32),
+        }
+    }
+    pub(super) fn is_listened(&self, i: usize) -> bool {
+        self.2.on.get(i).is_some_and(|on| on.load(Relaxed))
     }
     /// The sends of all strips, one after the other.
     pub(super) fn sends(&self) -> usize {

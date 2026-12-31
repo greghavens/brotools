@@ -560,7 +560,9 @@ pub(super) fn switches(
     let yellow = C::from_rgb(232, 196, 60);
     let safely = ui.ctx().format_modifiers(egui::Modifiers::COMMAND);
     let all = ui.ctx().format_modifiers(egui::Modifiers::ALT);
-    let help = format!("Solo · {safely}-click keeps the track audible, {all}-click solos all");
+    let help = format!(
+        "Solo · {safely}-click keeps the track audible, or shows the level of the AFL/PFL path, {all}-click solos all"
+    );
     let press = key(ui, solo_at, Key::new("Solo", &help).lit(soloed, yellow));
     let ink = match (soloed, safe) {
         (true, _) => C::BLACK,
