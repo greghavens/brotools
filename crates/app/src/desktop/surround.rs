@@ -1,0 +1,311 @@
+//! The Surround window: the meters of an output that is wider than stereo, the panner of
+//! the tracks that play into it, and its ADM file.
+use super::*;
+use brotools_engine::{
+    Committed, Depth, Format, Layout, MixSource, Mixdown, Position, Surround, SurroundPoint,
+};
+use skin::*;
+use std::collections::BTreeMap;
+
+const SIZE: egui::Vec2 = vec2(620., 330.);
+/// Channels as the panel of a mixer has them, whatever the order of the device is.
+const PANEL: [&str; 14] = [
+    "L", "C", "R", "Ls", "Rs", "Lss", "Rss", "Lsr", "Rsr", "LFE", "Ltf", "Rtf", "Ltr", "Rtr",
+];
+
+#[derive(Default)]
+pub(super) struct Window {
+    pub open: bool,
+    output: usize,
+    track: Option<usize>,
+    /// What is being changed, until the mouse lets go.
+    draft: Option<(usize, Surround)>,
+    /// The strips of each output while it plays, a pair of channels in each.
+    pub strips: BTreeMap<usize, Vec<usize>>,
+    levels: BTreeMap<usize, Vec<f32>>,
+}
+impl Window {
+    pub fn listen(&mut self, mixer: Option<&brotools_engine::Mixer>) {
+        for (output, strips) in &self.strips {
+            let levels = self.levels.entry(*output).or_default();
+            levels.resize(strips.len() * 2, 0.);
+            let fresh = strips
+                .iter()
+                .flat_map(|i| mixer.map(|m| m.take_peaks(*i)[1]).unwrap_or_default());
+            for (bar, peak) in levels.iter_mut().zip(fresh) {
+                *bar = (*bar * 0.9).max(peak);
+                if *bar < 1e-4 {
+                    *bar = 0.;
+                }
+            }
+        }
+    }
+}
+impl Studio {
+    pub(super) fn open_surround(&mut self) {
+        self.surround.open = true;
+        // What the device has decides how it is played.
+        if self.io.width(false).is_none() && self.tape.live.is_none() && self.recording.is_none() {
+            self.io.scan();
+        }
+    }
+    /// Returns a key meant for the session.
+    pub(super) fn surround_window(&mut self, ctx: &egui::Context, free: bool) -> Option<Action> {
+        if !self.surround.open || self.doc.is_none() {
+            self.surround.open = false;
+            return None;
+        }
+        let shell = window::Shell {
+            id: egui::Id::new("Surround"),
+            title: "Surround",
+            size: SIZE,
+            least: SIZE,
+        };
+        let mut own = std::mem::take(&mut self.surround);
+        let (mut done, mut export) = (None, false);
+        let (open, key) = window::show(ctx, &shell, |ui| {
+            ui.add_enabled_ui(free, |ui| {
+                egui::Frame::NONE.inner_margin(8).show(ui, |ui| {
+                    if let Some(doc) = &self.doc {
+                        (done, export) = own.face(ui, doc, self.cursor, self.io.width(false));
+                    }
+                });
+            });
+        });
+        own.open = open;
+        let output = own.output;
+        self.surround = own;
+        let mut told = Ok(());
+        if let Some((t, new)) = done {
+            told = self.arrange("Surround panner", |doc| {
+                for side in doc.linked([t]) {
+                    doc.tracks[side].props.surround = Some(Box::new(new.clone()));
+                }
+                Ok(())
+            });
+        } else if export {
+            told = self.export_adm(output);
+        }
+        if let Err(e) = told {
+            self.status = format!("Error · {e}");
+        }
+        key
+    }
+    fn export_adm(&mut self, output: usize) -> Result<()> {
+        let folder = self.path.parent().unwrap_or(std::path::Path::new(""));
+        let folder = folder.join("Bounced Files");
+        let stem = self.path.file_stem().unwrap_or_default();
+        let stem = stem.to_string_lossy().into_owned();
+        let mut names = (1..).map(|n| match n {
+            1 => format!("{stem} ADM"),
+            n => format!("{stem} ADM {n}"),
+        });
+        let free = |n: &String| !folder.join(format!("{n}.wav")).exists();
+        let options = Mixdown {
+            sources: vec![MixSource::Output(output)],
+            range: self.time_range().filter(|r| !r.is_empty()),
+            name: names.find(free).ok_or("no name left")?,
+            folder,
+            format: Format::Interleaved,
+            depth: Depth::Int24,
+            stems: false,
+        };
+        self.render("ADM BWF", move |doc, path, pool, reserved, watch| {
+            Ok(Committed {
+                files: doc.export_adm(path, pool, &options, reserved, watch)?,
+                ..Default::default()
+            })
+        })
+    }
+}
+impl Window {
+    /// Returns a track with another place, and whether the ADM file is asked for.
+    fn face(
+        &mut self,
+        ui: &mut egui::Ui,
+        doc: &Session,
+        cursor: u64,
+        device: Option<u16>,
+    ) -> (Option<(usize, Surround)>, bool) {
+        let wide = |i: usize| Some((i, doc.outputs.get(i)?.wide?));
+        let all = (0..doc.outputs.len()).filter_map(wide).collect::<Vec<_>>();
+        let chosen = all.iter().find(|o| o.0 == self.output).or(all.first());
+        let Some(&(output, layout)) = chosen else {
+            ui.label("No output is wider than stereo yet. Choose 5.1, 7.1 or 7.1.4 as the format of a path on the Output page of Setup → I/O.");
+            return (None, false);
+        };
+        self.output = output;
+        let own = &doc.outputs[output];
+        let (mut done, mut export) = (None, false);
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(270.);
+                egui::ComboBox::from_id_salt("surround output")
+                    .selected_text(format!("{} · {}", own.name, layout.name()))
+                    .show_ui(ui, |ui| {
+                        for (i, layout) in &all {
+                            let name = format!("{} · {}", doc.outputs[*i].name, layout.name());
+                            ui.selectable_value(&mut self.output, *i, name);
+                        }
+                    });
+                self.meters(ui, output, layout);
+                let wide = layout.speakers().len();
+                let fits = device.is_some_and(|n| usize::from(own.first) + wide <= n.into());
+                let first = own.first + 1;
+                ui.label(match fits {
+                    true => format!("Plays on outputs {first} to {}", usize::from(first) + wide - 1),
+                    false => format!("Folded down to outputs {first} and {}", first + 1),
+                });
+                export = ui
+                    .button("Export ADM BWF…")
+                    .on_hover_text("The bed, and every object with its positions, beside the session in Bounced Files")
+                    .clicked();
+            });
+            ui.separator();
+            ui.vertical(|ui| done = self.panner(ui, doc, output, cursor));
+        });
+        (done, export)
+    }
+    fn meters(&self, ui: &mut egui::Ui, output: usize, layout: Layout) {
+        let (all, _) = ui.allocate_exact_size(vec2(260., 180.), egui::Sense::hover());
+        let speakers = layout.speakers();
+        let place = |name: &&str| speakers.iter().position(|s| s.name == *name);
+        let order = PANEL.iter().filter_map(place).collect::<Vec<_>>();
+        let levels = self.levels.get(&output);
+        for (column, n) in order.into_iter().enumerate() {
+            let left = all.left() + column as f32 * 21.;
+            let bar = Rect::from_min_size(pos2(left, all.top()), vec2(15., 160.));
+            ui.painter().rect_filled(bar, 0., WELL);
+            let level = levels.and_then(|l| l.get(n)).copied().unwrap_or_default();
+            let full = (1. + 20. * level.max(1e-6).log10() / 60.).clamp(0., 1.);
+            let top = bar.bottom() - bar.height() * full;
+            let ink = if level >= 1. { RED } else { NUMBER };
+            let bar = Rect::from_min_max(pos2(bar.left(), top), bar.max);
+            ui.painter().rect_filled(bar, 0., ink);
+            let foot = pos2(left + 7.5, all.bottom() - 8.);
+            let name = speakers[n].name;
+            text(ui, foot, Align2::CENTER_CENTER, 9., LABEL, name);
+        }
+    }
+    fn panner(
+        &mut self,
+        ui: &mut egui::Ui,
+        doc: &Session,
+        output: usize,
+        cursor: u64,
+    ) -> Option<(usize, Surround)> {
+        let name = &doc.outputs[output].name;
+        let plays = |t: &usize| {
+            let own = doc.tracks[*t].routing.output.as_ref() == Some(name);
+            // One side of a pair stands for both.
+            own && doc.linked([*t]).first() == Some(t)
+        };
+        let tracks = (0..doc.tracks.len()).filter(plays).collect::<Vec<_>>();
+        self.track = self.track.filter(|t| tracks.contains(t));
+        let Some(t) = self.track.or(tracks.first().copied()) else {
+            ui.label("No track plays into this output.");
+            return None;
+        };
+        self.track = Some(t);
+        egui::ComboBox::from_id_salt("surround track")
+            .width(200.)
+            .selected_text(&doc.tracks[t].name)
+            .show_ui(ui, |ui| {
+                for t in &tracks {
+                    ui.selectable_value(&mut self.track, Some(*t), &doc.tracks[*t].name);
+                }
+            });
+        let now = doc.tracks[t].props.surround.as_deref();
+        let Some(now) = now else {
+            ui.label("This track plays on the front pair.");
+            let place = ui.button("Place It");
+            return place.clicked().then(|| (t, Surround::default()));
+        };
+        let draft = self.draft.take().filter(|d| d.0 == t);
+        let mut own = draft.map_or_else(|| now.clone(), |d| d.1);
+        let mut at = own.at(cursor);
+        let (pad, touch) = ui.allocate_exact_size(vec2(130., 130.), egui::Sense::click_and_drag());
+        ui.painter().rect_filled(pad, 2., WELL);
+        let thin = Stroke::new(1_f32, LABEL.gamma_multiply(0.4));
+        ui.painter().vline(pad.center().x, pad.y_range(), thin);
+        ui.painter().hline(pad.x_range(), pad.center().y, thin);
+        let mut moved = false;
+        if let Some(mouse) = touch.interact_pointer_pos()
+            && (touch.dragged() || touch.clicked())
+        {
+            at.x = ((mouse.x - pad.center().x) / pad.width() * 2.).clamp(-1., 1.);
+            at.y = ((pad.center().y - mouse.y) / pad.height() * 2.).clamp(-1., 1.);
+            moved = true;
+        }
+        let spot = pos2(
+            pad.center().x + at.x * pad.width() / 2.,
+            pad.center().y - at.y * pad.height() / 2.,
+        );
+        ui.painter().circle_filled(spot, 5., ACCENT);
+        let mut settled = touch.drag_stopped() || touch.clicked();
+        egui::Grid::new("surround panner").show(ui, |ui| {
+            let mut row = |ui: &mut egui::Ui, name: &str, value: &mut f32, from: f32| {
+                let label = ui.label(name);
+                let mut shown = *value * 100.;
+                let slider = egui::Slider::new(&mut shown, from..=100.).suffix(" %");
+                let slider = ui.add(slider.fixed_decimals(0)).labelled_by(label.id);
+                ui.end_row();
+                let changed = slider.changed();
+                if changed {
+                    *value = shown / 100.;
+                }
+                settled |= slider.drag_stopped() || changed && !slider.dragged();
+                changed
+            };
+            moved |= row(ui, "Left/Right", &mut at.x, -100.);
+            moved |= row(ui, "Front/Rear", &mut at.y, -100.);
+            moved |= row(ui, "Height", &mut at.z, 0.);
+            row(ui, "Width", &mut own.width, 0.);
+            row(ui, "Center %", &mut own.center, 0.);
+            row(ui, "LFE", &mut own.lfe, 0.);
+        });
+        if moved {
+            put(&mut own, cursor, at);
+        }
+        ui.horizontal(|ui| {
+            settled |= ui.checkbox(&mut own.object, "Object").changed();
+            let point = ui.button("Set Point").on_hover_text(
+                "Keeps this place at the cursor. From the first point on, moves count at the cursor",
+            );
+            if point.clicked() {
+                write(&mut own, cursor, at);
+                settled = true;
+            }
+            let any = !own.points.is_empty();
+            let clear = ui.add_enabled(any, egui::Button::new("Clear Points"));
+            if clear.clicked() {
+                (own.at, own.points) = (at, Default::default());
+                settled = true;
+            }
+        });
+        if own == *now {
+            return None;
+        }
+        if settled {
+            return Some((t, own));
+        }
+        self.draft = Some((t, own));
+        None
+    }
+}
+/// Puts it there. Once it moves over time, that counts at the cursor.
+fn put(own: &mut Surround, cursor: u64, at: Position) {
+    match own.points.is_empty() {
+        true => own.at = at,
+        false => write(own, cursor, at),
+    }
+}
+fn write(own: &mut Surround, frame: u64, at: Position) {
+    let mut all = own.points.to_vec();
+    let n = all.partition_point(|p| p.frame < frame);
+    match all.get_mut(n).filter(|p| p.frame == frame) {
+        Some(p) => p.at = at,
+        None => all.insert(n, SurroundPoint { frame, at }),
+    }
+    own.points = all.into();
+}
