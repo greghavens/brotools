@@ -625,7 +625,7 @@ impl<'a> Import<'a> {
             }
             let mut probe = self.doc.clone();
             if probe.ppq().is_none() {
-                probe.song = Some(Box::new(Song {
+                probe.song = Some(Arc::new(Song {
                     start: 0,
                     ppq,
                     events: vec![],
@@ -1111,7 +1111,8 @@ impl<'a> Import<'a> {
                     let sends = sends
                         .map(|s| s.gain_points.len() + s.pan_points.len() + s.mute_points.len());
                     let own = t.gain_points.len() + t.pan_points.len() + t.mute_points.len();
-                    own + sends.sum::<usize>()
+                    let moves = t.inserts.iter().map(|i| i.moves.len());
+                    own + sends.sum::<usize>() + moves.sum::<usize>()
                 };
                 if points(&was) > points(&from) {
                     lost.push(format!(
