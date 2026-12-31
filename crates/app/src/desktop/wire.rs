@@ -237,9 +237,10 @@ fn read(
         }
         if let Some(until) = until {
             let left = until.saturating_duration_since(Instant::now());
-            // None at all would mean without an end.
-            let left = left.clamp(Duration::from_millis(1), TURN);
-            from.get_ref().set_read_timeout(Some(left))?;
+            if left.is_zero() {
+                return Err("no hello came".into());
+            }
+            from.get_ref().set_read_timeout(Some(left.min(TURN)))?;
         }
         // Piece by piece, so that nobody can hold this up with a byte now and then.
         let more = match from.fill_buf() {
