@@ -9,8 +9,8 @@ chmod +x "$image"
 test "$("$image" --version)" = "Bro Tools $version"
 (cd "$work" && "$image" --appimage-extract > /dev/null)
 root=$work/squashfs-root
-# It says why it cannot open a file, so it runs here.
-("$root/usr/bin/brotools-plugin-helper" --list "$work/none.clap" 2> /dev/null || true) | grep -q refused
+# Alone it only says that Bro Tools has to start it, so it runs here.
+("$root/usr/bin/brotools-plugin-helper" 2>&1 < /dev/null || true) | grep -q "only Bro Tools"
 test -f "$root/usr/share/mime/packages/brotools.xml"
 test -f "$root/$(sed -n 's/^Icon=//p' "$root/brotools.desktop").png"
 if [ "${3:-}" = window ]; then

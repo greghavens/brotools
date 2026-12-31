@@ -14,8 +14,8 @@ codesign --verify --strict --deep "$app"
 lipo "$app/Contents/MacOS/brotools" -verify_arch arm64 x86_64
 helper="$app/Contents/MacOS/brotools-plugin-helper"
 lipo "$helper" -verify_arch arm64 x86_64
-# It says why it cannot open a file, so it runs here.
-("$helper" --list "$work/none.clap" 2> /dev/null || true) | grep -q refused
+# Alone it only says that Bro Tools has to start it, so it runs here.
+("$helper" 2>&1 < /dev/null || true) | grep -q "only Bro Tools"
 test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "${version%%[-+]*}"
 test "$("$app/Contents/MacOS/brotools" --version)" = "Bro Tools $version"
 echo "The DMG mounts, and the app runs on $(uname -m)"
