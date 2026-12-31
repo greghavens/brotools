@@ -63,6 +63,8 @@ fn two_sessions_share_tracks_through_a_folder() -> Result<()> {
     load(&mut ben, &ben_path, &board, &first, false)?;
     let mine = ben.shared_tracks()[&track][0];
     assert_eq!(ben.tracks[mine].name, "Ann");
+    // Its recording is stored by hash, and the clip is called as Ann sees it.
+    assert_eq!(ben.tracks[mine].clips[0].listed_name(), "Ann");
     let hash = |path: &Path, doc: &Session, i: usize| {
         file_sha256(&parent(path).join(&doc.tracks[i].clips[0].media))
     };
@@ -70,6 +72,7 @@ fn two_sessions_share_tracks_through_a_folder() -> Result<()> {
     ben.prepare(&ben_path)?;
     // What is not posted stays, whatever comes from others.
     ann.tracks[0].gain = 0.5;
+    ann.tracks[0].clips[0].props.name = Some("Verse".into());
     let second = post(&mut ann, &ann_path, &mut hers)?;
     ben.tracks[mine].gain = 0.25;
     let board = his.read(&shared)?;
@@ -78,6 +81,7 @@ fn two_sessions_share_tracks_through_a_folder() -> Result<()> {
     assert_eq!(ben, before);
     load(&mut ben, &ben_path, &board, &second, true)?;
     assert_eq!(ben.tracks.last().unwrap().gain, 0.5);
+    assert_eq!(ben.tracks.last().unwrap().clips[0].listed_name(), "Verse");
     ben.tracks.pop();
     // Both take the track at once, each before the post of the other has arrived.
     let away = dir.path().join("away");
