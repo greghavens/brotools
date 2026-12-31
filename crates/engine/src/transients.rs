@@ -89,13 +89,13 @@ pub struct Transient {
 /// A recording to search, or one side of it.
 #[derive(Clone)]
 pub struct Recorded {
-    pub(super) audio: Arc<Vec<Frame>>,
+    pub(super) audio: disk::Media,
     pub(super) side: Option<usize>,
 }
 impl Recorded {
-    /// The audio itself, which tells recordings apart for as long as it is kept.
-    pub fn audio(&self) -> &Arc<Vec<Frame>> {
-        &self.audio
+    /// Tells recordings apart for as long as it is kept.
+    pub fn audio(&self) -> &Arc<()> {
+        &self.audio.mark
     }
     pub fn side(&self) -> Option<usize> {
         self.side
@@ -103,7 +103,13 @@ impl Recorded {
     /// All transients of the recording, in order. This goes through every
     /// sample, so it is nothing for the audio thread or a window.
     pub fn transients(&self, rate: u32) -> Vec<Transient> {
-        find(&self.audio, self.side, rate, Emphasis::Full, &GO_ON)
+        find(
+            &self.audio.part(0..self.audio.len()),
+            self.side,
+            rate,
+            Emphasis::Full,
+            &GO_ON,
+        )
     }
     /// The same within a part of it. A sound that began right before the part
     /// counts as beginning with it, if it can still be heard there. Once `stop`
@@ -120,7 +126,7 @@ impl Recorded {
         let (from, to) = (place(range.start), place(range.end));
         // What went before tells whether a sound begins here or goes on.
         let lead = from.saturating_sub(rate as usize / 10);
-        let part = &self.audio[lead..to.max(lead)];
+        let part = &*self.audio.part(lead..to.max(lead));
         let (begin, near) = (from - lead, u64::from(rate) / APART);
         let hop = (rate / STEPS).max(2) as usize;
         // What is heard first, and what went before it.
@@ -648,7 +654,7 @@ mod tests {
             hit(&mut audio, at, 0.7, Some(120.), 0.4);
         }
         let whole = Recorded {
-            audio: Arc::new(audio),
+            audio: disk::Media::held(Arc::new(audio)),
             side: None,
         };
         let of = |range: Range<u64>, how| {
@@ -674,7 +680,7 @@ mod tests {
             hit(&mut audio, 20_000, 0.9, None, 0.0002);
             hit(&mut audio, 40_000, 0.5, None, 0.05);
             let own = Recorded {
-                audio: Arc::new(audio),
+                audio: disk::Media::held(Arc::new(audio)),
                 side: None,
             };
             let found = own.transients_in(&(20_240..48_000), RATE, how, &GO_ON);
@@ -685,7 +691,7 @@ mod tests {
             let stop = AtomicBool::new(true);
             let none = own.transients_in(&(0..48_000), RATE, how, &stop);
             assert!(none.is_empty());
-            assert!(measure(&own.audio, None, 48, None, &stop).is_empty());
+            assert!(measure(&own.audio.whole().unwrap(), None, 48, None, &stop).is_empty());
         }
     }
     #[test]
@@ -699,7 +705,7 @@ mod tests {
             audio[from - hidden] = [0.8; 2];
             hit(&mut audio, from + next, 0.5, None, 0.002);
             let own = Recorded {
-                audio: Arc::new(audio),
+                audio: disk::Media::held(Arc::new(audio)),
                 side: None,
             };
             let range = from as u64..48_000;
@@ -716,7 +722,7 @@ mod tests {
             *frame = [(time * 50. * std::f32::consts::TAU).sin() * (-time * 8.).exp(); 2];
         }
         let own = Recorded {
-            audio: Arc::new(audio),
+            audio: disk::Media::held(Arc::new(audio)),
             side: None,
         };
         for how in [Emphasis::Full, Emphasis::Low] {
