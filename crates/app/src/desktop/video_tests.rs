@@ -1,0 +1,115 @@
+use super::*;
+use crate::desktop::tools::tests::Window;
+
+fn atom(name: &[u8; 4], own: &[u8]) -> Vec<u8> {
+    [&(own.len() as u32 + 8).to_be_bytes()[..], name, own].concat()
+}
+fn numbers(own: &[u32]) -> Vec<u8> {
+    own.iter().flat_map(|n| n.to_be_bytes()).collect()
+}
+/// A movie of 25 pictures in a second with 4 × 2 pixels in one color each, and as much sound
+/// that only rises.
+fn movie(count: u32) -> Vec<u8> {
+    let pictures = (0..count).flat_map(|n| [n as u8, 10, 20].repeat(8));
+    let sound = (0..count * 1_920).flat_map(|n| (n as i16).to_le_bytes());
+    let data = pictures.chain(sound).collect::<Vec<_>>();
+    let first = 16 + 8;
+    let track = |kind: &[u8; 4], clock: u32, about: Vec<u8>, tables: Vec<u8>| {
+        let head = numbers(&[0, 0, 0, clock, 0, 0]);
+        let hdlr = [&numbers(&[0, 0])[..], kind, &[0; 13]].concat();
+        let stsd = [numbers(&[0, 1]), numbers(&[about.len() as u32 + 4]), about].concat();
+        let stbl = [atom(b"stsd", &stsd), tables].concat();
+        let minf = atom(b"minf", &atom(b"stbl", &stbl));
+        let all = [atom(b"mdhd", &head), atom(b"hdlr", &hdlr), minf].concat();
+        atom(b"trak", &atom(b"mdia", &all))
+    };
+    let mut about = [&b"raw "[..], &[0; 82]].concat();
+    (about[29], about[31], about[79]) = (4, 2, 24);
+    let tables = [
+        atom(b"stts", &numbers(&[0, 1, count, 1])),
+        atom(b"stsc", &numbers(&[0, 1, 1, count, 1])),
+        atom(b"stsz", &numbers(&[0, 24, count])),
+        atom(b"stco", &numbers(&[0, 1, first])),
+    ];
+    let video = track(b"vide", 25, about, tables.concat());
+    let mut about = [&b"sowt"[..], &[0; 28]].concat();
+    (about[21], about[23]) = (1, 16);
+    about[28..30].copy_from_slice(&48_000u16.to_be_bytes());
+    let moments = count * 1_920;
+    let tables = [
+        atom(b"stsc", &numbers(&[0, 1, 1, moments, 1])),
+        atom(b"stsz", &numbers(&[0, 1, moments])),
+        atom(b"stco", &numbers(&[0, 1, first + 24 * count])),
+    ];
+    let sound = track(b"soun", 48_000, about, tables.concat());
+    let head = atom(b"ftyp", b"qt  \0\0\0\0");
+    let all = atom(b"moov", &[video, sound].concat());
+    [head, atom(b"mdat", &data), all].concat()
+}
+#[test]
+fn a_movie_is_read_cut_and_shown_where_the_cursor_is() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("Scene.mov");
+    std::fs::write(&path, movie(50))?;
+    let own = movie::open(&path)?;
+    assert_eq!((own.size, own.pace, own.count), ([4, 2], [25, 1], 50));
+    let shown = Reader::new(own.clone())?.picture(7)?;
+    assert_eq!(
+        (shown.size, &shown.pixels[..4]),
+        ([4, 2], &[7, 10, 20, 255][..])
+    );
+    let wav = dir.path().join("Scene.wav");
+    own.write_sound(&wav)?;
+    let heard = hound::WavReader::open(&wav)?.into_samples::<i16>();
+    assert_eq!(heard.map_while(|x| x.ok()).nth(30_000), Some(30_000));
+    // A damaged one is refused by its name, and never more than that.
+    let whole = std::fs::read(&path)?;
+    for end in (0..whole.len()).step_by(97) {
+        std::fs::write(&path, &whole[..end])?;
+        let why = movie::open(&path).err().map(|e| e.to_string());
+        assert!(why.is_some_and(|w| w.contains("Scene.mov")), "{end}");
+    }
+    std::fs::write(&path, &whole)?;
+
+    let mut w = Window::new()?;
+    w.studio.take_video(&own, Place::Start, false);
+    assert_eq!(w.studio.end, 96_000);
+    // 30 frames in the session, and 25 in the movie.
+    assert!(w.studio.uneven_words().is_some());
+    for cut in [
+        Cut::Separate(48_000),
+        Cut::Move(1, 60_000),
+        Cut::Trim(0, true, 24_000),
+    ] {
+        w.studio.cut_video(cut);
+    }
+    let doc = w.studio.doc.clone().unwrap();
+    let video = doc.video.as_ref().unwrap();
+    let at = |sample| video.at(sample, 48_000).map(|s| s.1);
+    // Until 24 000 as it was, then nothing, and what followed is a quarter later.
+    assert_eq!(
+        [at(1_920), at(30_000), at(60_000)],
+        [Some(1), None, Some(25)]
+    );
+    let read = serde_json::from_str::<Session>(&serde_json::to_string(&doc)?)?;
+    assert_eq!(read, doc);
+
+    w.studio.action(Action::Seek(60_000 + 2 * 1_920));
+    let since = Instant::now();
+    loop {
+        w.studio.follow_picture(&w.ctx);
+        if let Some(((_, n), _)) = &w.studio.videos.shown {
+            assert_eq!(*n, 27);
+            break;
+        }
+        assert!(since.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    w.frame(vec![]);
+    w.studio.action(Action::Undo(false));
+    assert_eq!(
+        w.studio.doc.as_ref().unwrap().video.as_ref().unwrap().clips[0].count,
+        25
+    );
+    Ok(())
+}
