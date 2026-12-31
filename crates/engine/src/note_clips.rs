@@ -1,16 +1,60 @@
 //! Clips of notes. The notes of a track stay on its one sheet, which plays and which
 //! every edit of notes works on. A clip is a window over it. It keeps what it had
-//! outside that window, so it can be drawn out again. Commands for clips change the
-//! windows alone, and `settle_note_clips` brings the two together afterwards.
+//! outside that window, so it can be drawn out again. `settle_note_clips` brings the
+//! two together after an edit: the sheet rules if it changed, and else the clips.
+//!
+//! On the sheet the first release of a key ends its first note. A clip holds each note
+//! with its own release, so that no other notes around it can ever change that.
 use super::*;
 use clips::Layers;
 use midi::{Event, Score};
-use phrases::Sheet;
+use phrases::{Held, Sheet};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
 };
 
+/// A whole note, or something else that plays.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Item {
+    /// It goes by this, wherever its release is.
+    event: Event,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    release: Option<Event>,
+    /// Where both stood on the sheet they were read from, among others at their ticks.
+    #[serde(default)]
+    order: [usize; 2],
+}
+impl Item {
+    fn is(&self, other: &Self) -> bool {
+        (&self.event, &self.release) == (&other.event, &other.release)
+    }
+    /// The same at other ticks.
+    fn moved(&self, by: i128) -> Result<Self> {
+        let mut out = self.clone();
+        for e in std::iter::once(&mut out.event).chain(&mut out.release) {
+            let tick = i128::from(e.tick) + by;
+            e.tick = u64::try_from(tick).map_err(|_| "notes ahead of the first bar")?;
+        }
+        Ok(out)
+    }
+    fn valid(&self) -> bool {
+        let ends = |off: &Event| {
+            let key = |e: &Event| (e.status & 15, e.data.first().copied());
+            let ends = off.meta.is_none() && matches!(off.status >> 4, 8 | 9) && off.valid();
+            ends && !off.on() && key(off) == key(&self.event) && self.event.tick <= off.tick
+        };
+        let plays = self.event.meta.is_none() && self.event.valid();
+        plays
+            && self
+                .release
+                .as_ref()
+                .is_none_or(|off| self.event.on() && ends(off))
+    }
+}
 /// What a clip of notes holds. Its own ticks count from where it was made.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -18,42 +62,134 @@ pub struct NoteClip {
     /// Where the window begins on the timeline, and how long it is.
     tick: u64,
     ticks: u64,
-    /// Where it begins in what the clip holds.
-    skip: u64,
-    /// All of it, in the order of a track.
-    pub(super) events: Arc<Vec<Event>>,
+    /// Where it begins in what the clip holds, which can be ahead of all that.
+    skip: i64,
+    items: Arc<Vec<Item>>,
     /// Start, offset and length of the clip when these ticks were worked out.
     seen: (u64, u64, u64),
 }
-type Row = Vec<(Event, u64)>;
-
-/// Each event with the tick it goes by. A note goes by its start.
-fn rows(events: &[Event]) -> Row {
-    let mut open = BTreeMap::<_, VecDeque<u64>>::new();
-    let row = |e: &Event| {
-        let key = || (e.status & 15, e.data[0]);
-        let at = match e.status >> 4 {
-            _ if e.meta.is_some() => None,
-            9 if e.on() => {
-                open.entry(key()).or_default().push_back(e.tick);
-                None
+impl NoteClip {
+    /// From its own ticks to those of the timeline.
+    fn shift(&self) -> i128 {
+        i128::from(self.tick) - i128::from(self.skip)
+    }
+    fn on_timeline(&self, item: &Item) -> i128 {
+        i128::from(item.event.tick) + self.shift()
+    }
+    fn holds_the_same(&self, other: &Self) -> bool {
+        let (a, b) = (&self.items, &other.items);
+        Arc::ptr_eq(a, b) || a.len() == b.len() && a.iter().zip(&**b).all(|(a, b)| a.is(b))
+    }
+    /// Tells it from clips with other notes, also where those do not show.
+    pub(super) fn identity(&self) -> u64 {
+        let mut all = DefaultHasher::new();
+        for item in &*self.items {
+            for e in std::iter::once(&item.event).chain(&item.release) {
+                (e.tick, e.status, &e.data).hash(&mut all);
             }
-            8 | 9 => open.get_mut(&key()).and_then(VecDeque::pop_front),
-            _ => None,
-        };
-        (e.clone(), at.unwrap_or(e.tick))
-    };
-    events.iter().map(row).collect()
+        }
+        all.finish()
+    }
+    /// It can be read. Nobody checks the notes that do not show anywhere else.
+    pub(super) fn valid(&self) -> bool {
+        let ends = i64::try_from(self.ticks).ok();
+        let ends = ends.and_then(|n| self.skip.checked_add(n));
+        let ends = ends.is_some() && self.tick.checked_add(self.ticks).is_some();
+        ends && self.items.iter().all(Item::valid)
+    }
 }
-fn ends(e: &Event) -> bool {
-    e.meta.is_none() && (e.status >> 4 == 8 || e.status >> 4 == 9 && !e.on())
+/// What plays on a track, each note with its release.
+fn read(score: &Score, doc: &Session, t: usize) -> Vec<Item> {
+    let events = doc.tracks[t].midi.as_ref().map_or(&[][..], |m| &m.events);
+    let pairs = score.notes[t].iter().filter_map(|n| Some((n.on, n.off?)));
+    let pairs = pairs.collect::<BTreeMap<_, _>>();
+    let ends = pairs.values().copied().collect::<BTreeSet<_>>();
+    let own = events.iter().enumerate();
+    let own = own.filter(|(i, e)| e.meta.is_none() && !ends.contains(i));
+    let item = |(i, e): (usize, &Event)| {
+        let off = pairs.get(&i).copied();
+        Item {
+            event: e.clone(),
+            release: off.map(|off| events[off].clone()),
+            order: [i, off.unwrap_or(i)],
+        }
+    };
+    own.map(item).collect()
+}
+/// An item as it goes to the sheet, with its clip and its place in there.
+struct Shown {
+    from: (usize, usize),
+    item: Item,
+}
+/// What these clips show, in time. A note that would outlast the next one of its key is
+/// cut there, as a sheet cannot say that. Its clip keeps it whole.
+fn project(score: &Score, clips: &[Clip]) -> Result<Vec<Shown>> {
+    let mut out = Vec::new();
+    for (c, part) in heard_ticks(score, clips)? {
+        let Some(notes) = &clips[c].props.notes else {
+            continue;
+        };
+        let part = i128::from(part.start)..i128::from(part.end);
+        for (n, item) in notes.items.iter().enumerate() {
+            if part.contains(&notes.on_timeline(item)) {
+                let item = item.moved(notes.shift())?;
+                out.push(Shown { from: (c, n), item });
+            }
+        }
+    }
+    let mut keys = BTreeMap::<_, Vec<(u64, u64, usize)>>::new();
+    for (i, Item { event, release, .. }) in out.iter().map(|s| &s.item).enumerate() {
+        if let Some(off) = release {
+            let key = (event.status & 15, event.data[0]);
+            let all = keys.entry(key).or_default();
+            all.push((event.tick, off.tick, i));
+        }
+    }
+    for all in keys.values_mut() {
+        all.sort_unstable();
+        for i in 0..all.len() {
+            let (from, to, n) = all[i];
+            let later = all[i + 1..].iter().take_while(|l| l.0 < to);
+            let cut = later.filter(|l| l.0 > from && l.1 < to).map(|l| l.0).next();
+            if let Some((cut, off)) = cut.zip(out[n].item.release.as_mut()) {
+                (all[i].1, off.tick) = (cut, cut);
+            }
+        }
+    }
+    Ok(out)
+}
+/// The ticks where each of these clips is heard, from the first to the last.
+fn heard_ticks(score: &Score, clips: &[Clip]) -> Result<Vec<(usize, Range<u64>)>> {
+    let layers = Layers::new(clips);
+    let mut out = Vec::new();
+    for (c, clip) in clips.iter().enumerate() {
+        let Some(notes) = &clip.props.notes else {
+            continue;
+        };
+        for part in layers.audible(c) {
+            let from = match part.start == clip.start {
+                true => notes.tick,
+                false => score.tick_at_frame(part.start)?,
+            };
+            let to = match part.end == clip.end() {
+                true => notes.tick + notes.ticks,
+                false => score.tick_at_frame(part.end)?,
+            };
+            if from < to {
+                out.push((c, from..to));
+            }
+        }
+    }
+    out.sort_by_key(|(c, r)| (r.start, *c));
+    Ok(out)
 }
 /// Whether two halves of a cut can be one again: what one shows, the other holds.
 pub(super) fn mends(a: &Clip, b: &Clip) -> bool {
     match (&a.props.notes, &b.props.notes) {
         (None, None) => true,
         (Some(x), Some(y)) => {
-            a.end() == b.start && x.skip + x.ticks == y.skip && x.events == y.events
+            let next = i128::from(x.skip) + i128::from(x.ticks);
+            a.end() == b.start && next == i128::from(y.skip) && x.holds_the_same(y)
         }
         _ => false,
     }
@@ -61,14 +197,6 @@ pub(super) fn mends(a: &Clip, b: &Clip) -> bool {
 fn shape(c: &Clip) -> (u64, u64, u64, i32, Option<&NoteClip>) {
     let notes = c.props.notes.as_deref();
     (c.start, c.offset, c.frames, c.props.layer, notes)
-}
-impl NoteClip {
-    /// It can be read. Nobody checks the notes that do not show anywhere else.
-    pub(super) fn valid(&self) -> bool {
-        let ordered = self.events.windows(2).all(|w| w[0].tick <= w[1].tick);
-        let ends = [self.tick, self.skip].map(|from| from.checked_add(self.ticks));
-        ordered && ends.iter().all(Option::is_some) && self.events.iter().all(Event::valid)
-    }
 }
 impl Track {
     /// Its clips of notes take edits, and not the notes themselves.
@@ -99,34 +227,10 @@ impl Session {
         let start = from + (tick - from) / bar * bar;
         start..start + bar
     }
-    /// The ticks where each of these clips is heard, from the first to the last.
-    fn heard_ticks(score: &Score, clips: &[Clip]) -> Result<Vec<(usize, Range<u64>)>> {
-        let layers = Layers::new(clips);
-        let mut out = Vec::new();
-        for (c, clip) in clips.iter().enumerate() {
-            let Some(notes) = &clip.props.notes else {
-                continue;
-            };
-            for part in layers.audible(c) {
-                let from = match part.start == clip.start {
-                    true => notes.tick,
-                    false => score.tick_at_frame(part.start)?,
-                };
-                let to = match part.end == clip.end() {
-                    true => notes.tick + notes.ticks,
-                    false => score.tick_at_frame(part.end)?,
-                };
-                if from < to {
-                    out.push((c, from..to));
-                }
-            }
-        }
-        out.sort_by_key(|(c, r)| (r.start, *c));
-        Ok(out)
-    }
-    /// Brings notes and their clips together after an edit. Where clips changed, their
-    /// notes go along. Where notes did, the clips take them up, and new clips from bar
-    /// to bar hold what none did.
+    /// Brings notes and their clips together after an edit. If the notes of a track
+    /// changed, its clips take them up where they are now, and new clips from bar to bar
+    /// hold what none did. If only the clips changed, their notes go along. A track that
+    /// was not edited stays as it is.
     pub fn settle_note_clips(&mut self, before: Option<&Self>) -> Result<()> {
         let stray = |t: &Track| {
             let notes = t.midi.is_some() && !t.routing.frozen;
@@ -147,6 +251,10 @@ impl Session {
             return Ok(());
         }
         let score = Score::compile(self)?;
+        let same_clock = match before {
+            Some(old) => Score::compile(old)?.same_clock(&score),
+            None => false,
+        };
         for t in 0..self.tracks.len() {
             let track = &self.tracks[t];
             if !meant(track) {
@@ -154,9 +262,14 @@ impl Session {
             }
             let was = had(track);
             let same = |o: &Track| o.clips.iter().map(shape).eq(track.clips.iter().map(shape));
-            let placed = was.is_none_or(same);
-            if !placed && !track.props.note_clips && was.is_some_and(|o| o.clips.is_empty()) {
-                return Err(format!("show the MIDI clips of {} first", track.name).into());
+            let placed = was.is_some_and(same);
+            let written = was.is_some_and(|o| match (&o.midi, &track.midi) {
+                (Some(a), Some(b)) => Arc::ptr_eq(&a.events, &b.events) || a.events == b.events,
+                _ => false,
+            });
+            let shown = was.is_some_and(|o| o.props.note_clips) == track.props.note_clips;
+            if placed && written && shown && same_clock {
+                continue;
             }
             let mut clips = track.clips.clone();
             for clip in &mut clips {
@@ -173,14 +286,20 @@ impl Session {
                     clips[n].props.layer = layers.into_iter().max().unwrap_or(0) + 1;
                 }
             }
-            let moved = clips.iter().map(shape).ne(track.clips.iter().map(shape));
-            if !placed {
-                self.tracks[t].clips = clips;
+            // Only what shows its clips can have had its clips edited.
+            let clips_rule = written && !placed && track.props.note_clips;
+            let bare = clips.is_empty() && !track.props.note_clips;
+            self.tracks[t].clips = clips;
+            if clips_rule {
                 self.write_sheet(&score, t)?;
                 continue;
             }
-            if moved {
-                self.tracks[t].clips = clips;
+            if !written {
+                // Where the track ends was decided with its notes.
+                self.tracks[t].props.notes_end = None;
+            }
+            if bare {
+                continue;
             }
             self.take_up_notes(&score, t)?;
         }
@@ -188,88 +307,108 @@ impl Session {
     }
     /// The sheet of a track as its clips have it. Tempo, meter and marks stay.
     fn write_sheet(&mut self, score: &Score, t: usize) -> Result<()> {
+        let shown = project(score, &self.tracks[t].clips)?;
+        self.put_shown(t, shown)
+    }
+    fn put_shown(&mut self, t: usize, shown: Vec<Shown>) -> Result<()> {
         let track = &self.tracks[t];
         let midi = track.midi.as_ref().ok_or("not a MIDI track")?;
         let (end, all) = midi.events.split_last().ok_or("missing end of track")?;
-        // Tick, clip and place of each, so that all keep their order.
         let marks = all.iter().filter(|e| e.meta.is_some());
-        let mut out = marks
-            .map(|e| (e.tick, 0, e.clone(), e.tick))
-            .collect::<Vec<_>>();
-        let mut starts = BTreeMap::<_, Vec<(u64, usize)>>::new();
-        for (n, (c, part)) in Self::heard_ticks(score, &track.clips)?
-            .into_iter()
-            .enumerate()
-        {
-            let Some(notes) = &track.clips[c].props.notes else {
+        let mut events = marks.map(|e| (0, e.clone(), None)).collect::<Vec<_>>();
+        let mut notes = Vec::new();
+        for Shown { item, .. } in shown {
+            let [on, off] = item.order.map(|n| n + 1);
+            let Some(release) = item.release else {
+                events.push((on, item.event, None));
                 continue;
             };
-            let place = |tick: u64| (tick + notes.tick).checked_sub(notes.skip);
-            for (e, by) in rows(&notes.events) {
-                let Some((by, tick)) = place(by).zip(place(e.tick)) else {
-                    continue;
-                };
-                if part.contains(&by) {
-                    if e.on() {
-                        let key = (e.status & 15, e.data[0]);
-                        starts.entry(key).or_default().push((tick, n + 1));
-                    }
-                    out.push((tick, n + 1, Event { tick, ..e }, by));
-                }
-            }
-        }
-        // A note ends where the next clip strikes its key again.
-        for (tick, n, e, by) in &mut out {
-            if ends(e)
-                && let Some(all) = starts.get(&(e.status & 15, e.data[0]))
-            {
-                let next = all.iter().filter(|s| s.1 != *n && *by < s.0 && s.0 < *tick);
-                if let Some(next) = next.map(|s| s.0).min() {
-                    (*tick, e.tick) = (next, next);
-                }
-            }
-        }
-        out.sort_by_key(|x| (x.0, x.1));
-        let events = out.into_iter().map(|x| (x.2, None)).collect();
-        let sheet = Sheet {
-            notes: vec![],
-            events,
-            end: end.clone(),
-        };
-        sheet.write(self, t).map(|_| ())
-    }
-    /// What clips show becomes what is on the sheet.
-    fn take_up_notes(&mut self, score: &Score, t: usize) -> Result<()> {
-        let track = &self.tracks[t];
-        let midi = track.midi.as_ref().ok_or("not a MIDI track")?;
-        let ppq = midi.ppq;
-        let mut left = rows(&midi.events);
-        left.retain(|(e, _)| e.meta.is_none());
-        let parts = Self::heard_ticks(score, &track.clips)?;
-        let mut clips = track.clips.clone();
-        for (c, part) in &parts {
-            let Some(notes) = &mut clips[*c].props.notes else {
-                continue;
-            };
-            let own = part.start - notes.tick + notes.skip..part.end - notes.tick + notes.skip;
-            let mut all = rows(&notes.events);
-            let (tick, skip) = (notes.tick, notes.skip);
-            let new = left.iter().filter(|(_, by)| part.contains(by));
-            let new = new.map(|(e, by)| {
-                let tick = e.tick - tick + skip;
-                let event = Event { tick, ..e.clone() };
-                (event, by - notes.tick + skip)
+            let id = notes.len();
+            notes.push(Held {
+                start: item.event.tick,
+                stop: release.tick,
+                key: (item.event.status & 15, item.event.data[0]),
+                velocity: item.event.data[1],
+                off: (release.status & 0xf0, release.data[1]),
+                was: item.event.was.clone(),
             });
-            let new = new.collect::<Row>();
-            let old = all.iter().filter(|(_, by)| own.contains(by));
-            if !old.eq(&new) {
-                all.retain(|(_, by)| !own.contains(by));
-                all.extend(new);
-                all.sort_by_key(|x| x.0.tick);
-                notes.events = Arc::new(all.into_iter().map(|x| x.0).collect());
-            }
+            events.push((on, item.event, Some(id)));
+            events.push((off, release, Some(id)));
         }
-        left.retain(|(_, by)| !parts.iter().any(|p| p.1.contains(by)));
+        events.sort_by_key(|(order, e, _)| (e.tick, *order));
+        // Clips lengthen the track for as long as they reach that far, and no longer.
+        let own = track.props.notes_end.unwrap_or(end.tick);
+        let last = events.last().map_or(0, |(_, e, _)| e.tick);
+        let end = Event {
+            tick: own,
+            ..end.clone()
+        };
+        let mut sheet = Sheet {
+            events: events.into_iter().map(|(_, e, id)| (e, id)).collect(),
+            notes,
+            end,
+        };
+        sheet.pair(&(0..sheet.notes.len()).collect());
+        sheet.write(self, t)?;
+        self.tracks[t].props.notes_end = (last > own).then_some(own);
+        Ok(())
+    }
+    /// What clips show becomes what is on the sheet. A note that is there as its clip
+    /// put it stays what the clip has, also where the sheet had to cut it.
+    fn take_up_notes(&mut self, score: &Score, t: usize) -> Result<()> {
+        let mut left = read(score, self, t);
+        let track = &self.tracks[t];
+        let ppq = track.midi.as_ref().ok_or("not a MIDI track")?.ppq;
+        let parts = heard_ticks(score, &track.clips)?;
+        let mut known = BTreeMap::<_, Vec<Shown>>::new();
+        for shown in project(score, &track.clips)? {
+            let at = (shown.from.0, shown.item.event.tick);
+            known.entry(at).or_default().push(shown);
+        }
+        let mut clips = track.clips.clone();
+        for (c, clip) in clips.iter_mut().enumerate() {
+            let Some(notes) = &mut clip.props.notes else {
+                continue;
+            };
+            let own = parts.iter().filter(|p| p.0 == c).map(|p| p.1.clone());
+            let own = own.collect::<Vec<_>>();
+            let shift = notes.shift();
+            let shows = |item: &Item| {
+                let tick = u64::try_from(notes.on_timeline(item));
+                tick.is_ok_and(|tick| own.iter().any(|r| r.contains(&tick)))
+            };
+            let hidden = notes.items.iter().filter(|i| !shows(i));
+            // Ahead of its first tick there is room, as all of it can move up.
+            let new = left
+                .iter()
+                .filter(|i| own.iter().any(|r| r.contains(&i.event.tick)));
+            let new = new.collect::<Vec<_>>();
+            let least = new.iter().map(|i| i128::from(i.event.tick) - shift).min();
+            let up = least.map_or(0, |least| (-least).max(0));
+            let mut all = hidden.map(|i| i.moved(up)).collect::<Result<Vec<_>>>()?;
+            for item in new {
+                let same = known.get_mut(&(c, item.event.tick));
+                let same = same.and_then(|all| {
+                    let at = all.iter().position(|s| s.item.is(item))?;
+                    Some(all.remove(at).from.1)
+                });
+                let order = item.order;
+                all.push(Item {
+                    order,
+                    ..match same {
+                        Some(n) => notes.items[n].moved(up)?,
+                        None => item.moved(up - shift)?,
+                    }
+                });
+            }
+            all.sort_by_key(|i| (i.event.tick, i.order));
+            notes.skip = notes
+                .skip
+                .checked_add(i64::try_from(up)?)
+                .ok_or("too far out")?;
+            notes.items = Arc::new(all);
+        }
+        left.retain(|i| !parts.iter().any(|p| p.1.contains(&i.event.tick)));
         // What is in no clip lies between two of them.
         let mut gaps = Vec::new();
         let mut from = 0;
@@ -279,47 +418,71 @@ impl Session {
         }
         gaps.push(from..u64::MAX);
         for gap in gaps.into_iter().filter(|g| !g.is_empty()) {
-            let own = left.iter().filter(|(_, by)| gap.contains(by));
-            let own = own.cloned().collect::<Row>();
-            let first = own.iter().map(|x| x.1).min();
-            let last = own.iter().map(|x| x.0.tick).max();
-            let Some((first, last)) = first.zip(last) else {
+            let own = left.iter().filter(|i| gap.contains(&i.event.tick));
+            let own = own.cloned().collect::<Vec<_>>();
+            let Some(first) = own.iter().map(|i| i.event.tick).min() else {
                 continue;
             };
-            let start = self.bar_around(ppq, first).start.max(gap.start);
+            let begins = own.iter().map(|i| i.event.tick).max().unwrap_or(first);
+            let ends = own
+                .iter()
+                .filter_map(|i| Some(i.release.as_ref()?.tick))
+                .max();
+            let last = begins.max(ends.unwrap_or(0));
             let bar = self.bar_around(ppq, last);
-            let begins = own.iter().any(|x| x.1 == last);
-            let end = if last == bar.start && !begins {
-                last
-            } else {
-                bar.end
+            // One that ends on a bar line needs no bar behind it.
+            let end = match last == bar.start && begins < last {
+                true => last,
+                false => bar.end,
             };
-            let end = end.min(gap.end);
+            let start = self.bar_around(ppq, first).start.max(gap.start);
+            let (name, number) = (&self.tracks[t].name, clips.len() + 1);
             clips.push(Clip::of_notes(
                 score,
-                &self.tracks[t].name,
-                clips.len() + 1,
-                start..end,
-                own.into_iter().map(|x| x.0).collect(),
+                name,
+                number,
+                start..end.min(gap.end),
+                own,
             )?);
         }
         self.tracks[t].clips = clips;
         Ok(())
     }
-    /// The notes of a track that muted clips keep silent, by where they start.
-    pub(super) fn hush_clips(&self, track: usize, notes: &[midi::Note]) -> Option<Vec<midi::Note>> {
-        let clips = &self.tracks[track].clips;
-        let muted = |c: &Clip| c.muted && c.holds_notes();
-        if !clips.iter().any(muted) {
-            return None;
+    /// After the notes of a track were replaced, clips are made anew for what it has.
+    pub(super) fn renew_note_clips(&mut self, t: usize) -> Result<()> {
+        if self.tracks[t].midi.is_none() {
+            return Ok(());
         }
-        let layers = Layers::new(clips);
-        let quiet = clips.iter().enumerate().filter(|(_, c)| muted(c));
-        let quiet = quiet
-            .flat_map(|(n, _)| layers.audible(n))
-            .collect::<Vec<_>>();
-        let heard = |n: &&midi::Note| !quiet.iter().any(|q| q.contains(&n.start));
-        Some(notes.iter().filter(heard).cloned().collect())
+        self.tracks[t].clips.clear();
+        self.tracks[t].props.notes_end = None;
+        match self.tracks[t].props.note_clips {
+            true => self.take_up_notes(&Score::compile(self)?, t),
+            false => Ok(()),
+        }
+    }
+    /// The session as it plays: muted clips have no part in it, with their notes, pedals
+    /// and all else that they hold.
+    pub(super) fn hushed(&self) -> Result<Cow<'_, Self>> {
+        let muted = |t: &Track| {
+            let own = t.midi.is_some() && t.frozen.is_none();
+            own && t.clips.iter().any(|c| c.muted && c.holds_notes())
+        };
+        if !self.tracks.iter().any(muted) {
+            return Ok(Cow::Borrowed(self));
+        }
+        let score = Score::compile(self)?;
+        let mut doc = self.clone();
+        for t in (0..self.tracks.len()).filter(|&t| muted(&self.tracks[t])) {
+            let clips = &self.tracks[t].clips;
+            let mut shown = project(&score, clips)?;
+            shown.retain(|s| !clips[s.from.0].muted);
+            doc.put_shown(t, shown)?;
+            // They have had their say. The end stays, however little is left.
+            doc.tracks[t].clips.clear();
+            doc.tracks[t].props.notes_end = None;
+        }
+        doc.minimum_frames = Some(self.end()?);
+        Ok(Cow::Owned(doc))
     }
     /// Shows clips of notes on a MIDI track, or its notes.
     pub fn show_note_clips(&mut self, track: usize, on: bool) -> Result<()> {
@@ -336,7 +499,7 @@ impl Session {
         let mut doc = self.clone();
         for t in &mut doc.tracks {
             t.clips.retain(|c| !c.holds_notes());
-            t.props.note_clips = false;
+            (t.props.note_clips, t.props.notes_end) = (false, None);
         }
         doc.loose.retain(|c| !c.holds_notes());
         doc
@@ -359,7 +522,7 @@ impl Clip {
         track: &str,
         number: usize,
         ticks: Range<u64>,
-        events: Vec<Event>,
+        items: Vec<Item>,
     ) -> Result<Self> {
         let start = score.frame_at_tick(ticks.start)?;
         let frames = score.frame_at_tick(ticks.end)? - start;
@@ -379,8 +542,8 @@ impl Clip {
                 notes: Some(Box::new(NoteClip {
                     tick: ticks.start,
                     ticks: ticks.end - ticks.start,
-                    skip: ticks.start,
-                    events: Arc::new(events),
+                    skip: i64::try_from(ticks.start)?,
+                    items: Arc::new(items),
                     seen: (start, start, frames),
                 })),
                 ..Default::default()
@@ -410,7 +573,7 @@ impl Clip {
             };
             let (from, to) = (edge(self.offset)?, edge(self.offset + self.frames)?);
             let skip = i128::from(notes.skip) + from - i128::from(notes.tick);
-            notes.skip = u64::try_from(skip).unwrap_or(0);
+            notes.skip = i64::try_from(skip)?;
             notes.ticks = u64::try_from(to - from).unwrap_or(0);
             notes.tick = score.tick_at_frame(self.start)?;
         }
@@ -434,11 +597,14 @@ impl Clip {
         let Some(notes) = &self.props.notes else {
             return vec![];
         };
-        let part = |tick: u64| (tick as f64 - notes.skip as f64) / notes.ticks.max(1) as f64;
-        let window = notes.skip..notes.skip + notes.ticks;
-        let all = rows(&notes.events).into_iter();
-        let all = all.filter(|(e, by)| ends(e) && *by < e.tick && window.contains(by));
-        all.map(|(e, by)| ([part(by) as f32, part(e.tick).min(1.) as f32], e.data[0]))
-            .collect()
+        let part = |tick: i128| (tick - i128::from(notes.skip)) as f64 / notes.ticks.max(1) as f64;
+        let window = 0f64..1.;
+        let line = |i: &Item| {
+            let ends = i.release.as_ref()?.tick;
+            let [from, to] = [i.event.tick, ends].map(|tick| part(tick.into()));
+            let line = [from as f32, to.min(1.) as f32];
+            (window.contains(&from) && from < to).then_some((line, i.event.data[0]))
+        };
+        notes.items.iter().filter_map(line).collect()
     }
 }
