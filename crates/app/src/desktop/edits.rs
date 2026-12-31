@@ -721,6 +721,13 @@ impl Studio {
         // A copy can be the same as what it takes the place of.
         let same = next == before;
         if same && !matches!(command, Command::Repeat(_)) {
+            // All of it can be automation that there is no place for.
+            if let Command::Special(special::Special::Paste { .. }) = command
+                && let Some((_, why)) = done.status.split_once(follow::APART)
+            {
+                self.status = format!("Nothing pasted{}{why}", follow::APART);
+                return Ok(());
+            }
             self.status = match command {
                 Command::Strip(..) => "No silence to strip in the selection",
                 Command::Front(_) => "The clip overlaps no other",
