@@ -72,6 +72,7 @@ pub(super) enum Command {
     /// A new name for each clip or clip group.
     Rename(Vec<((usize, usize), String)>),
     ClearGain,
+    Gain(gain_commands::Gain),
     Sync,
     Unsync,
     Quantize,
@@ -128,7 +129,7 @@ impl Command {
             | Self::Notes(_) => true,
             Self::Move(..) | Self::Snap(_) | Self::Quantize => true,
             Self::Fade(_) | Self::Crossfade => true,
-            Self::Rename(_) | Self::ClearGain | Self::Sync | Self::Unsync => true,
+            Self::Rename(_) | Self::ClearGain | Self::Gain(_) | Self::Sync | Self::Unsync => true,
             // It can only remove clips.
             Self::NudgeEnd(..) => true,
             Self::Trim(_) | Self::Nudge(..) => {
@@ -1383,8 +1384,15 @@ impl Studio {
                 "Renamed".into()
             }
             Command::ClearGain => {
-                doc.clear_clip_gain(self.work()?.whole()?)?;
-                "Cleared clip gain".into()
+                let (said, _) = self.change_gain(doc, pool, gain_commands::Gain::Clear)?;
+                said.as_str().into()
+            }
+            Command::Gain(how) => {
+                let (said, files) = self.change_gain(doc, pool, *how)?;
+                Done {
+                    files,
+                    ..said.as_str().into()
+                }
             }
             Command::Sync => {
                 doc.set_sync_point(&self.under_cursor()?, self.cursor)?;

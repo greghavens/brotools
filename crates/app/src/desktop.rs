@@ -32,6 +32,7 @@ mod floats;
 mod focus;
 mod follow;
 mod freeze;
+mod gain_commands;
 mod groups;
 mod hear;
 mod hosts;
@@ -1800,6 +1801,9 @@ impl Studio {
                 self.editors.held = None;
                 self.editing.label = true;
                 self.status = if cut { "Cut clip" } else { "Copied clip" }.into();
+            }
+            Action::Paste if self.holds_gain() => {
+                self.command(edits::Command::Gain(gain_commands::Gain::Paste))?;
             }
             Action::Paste if self.pastes_notes() => self.paste_notes()?,
             Action::Duplicate if self.repeats() => {

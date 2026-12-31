@@ -198,6 +198,14 @@
 <p><strong>Scroll Next</strong> shows the next line in the middle of the window, and <kbd>Alt</kbd>-click shows the one before. <strong>Show Trigger Time</strong> writes the bar and beat beside each line.</p>
 <p>If you do not know how long the selection is, type its start and the time signature. Then start playback and click <strong>Tap End B|B</strong> with the beat until the end stops changing.</p>
 <p>To use the beats of one track on others, such as a bass drum for a whole kit, analyze it by itself. Then add the other tracks to the selection without changing its start or end, and click <strong>Separate</strong>.</p>
+<h2 id="clip-gain">Clip gain</h2>
+<p>Clip gain belongs to the clip and goes wherever the clip goes. Select one or more clips, or a range inside them. <strong>View → Clip</strong> shows the gain as a value and as a line.</p>
+<ul>
+<li><strong>Edit → Cut Special</strong>, <strong>Copy Special</strong> and <strong>Clear Special</strong> have Clip Gain. Copy it from one clip, click where it should go in another, and choose <strong>Paste</strong>.</li>
+<li><strong>Clip → Clip Gain → Bypass/Unbypass</strong> plays a clip at 0 dB and keeps its settings. <strong>Render Clip Gain</strong> writes them into a new audio file.</li>
+<li><strong>Edit → Automation</strong> turns clip gain into volume automation and back. <strong>Convert</strong> replaces what is there, and <strong>Coalesce</strong> goes on top of it. What moves leaves 0 dB behind. Volume ends at +12 dB.</li>
+</ul>
+<p>On a Mac, <kbd>Control</kbd>+<kbd>Shift</kbd> with <kbd>Up</kbd> or <kbd>Down</kbd> changes the gain by half a decibel. With <kbd>,</kbd> or <kbd>.</kbd> it moves the line inside the clip by the Nudge value, with <kbd>X</kbd>, <kbd>C</kbd> or <kbd>B</kbd> it cuts, copies or clears, and with <kbd>-</kbd> or <kbd>=</kbd> it shows the line or the value.</p>
 <h2 id="playlists">Playlists</h2>
 <p>A track can hold any number of playlists. Each one has its own clips and fades. The fader, plug-ins, sends and automation belong to the track and stay as they are when you change the playlist.</p>
 <p>Click the <strong>Playlist selector</strong>, the arrow on an audio track in the Edit window. It is blue once a track has several playlists.</p>
@@ -265,6 +273,7 @@
       <a href="#keyboard-focus">Keyboard Focus</a>
       <a href="#tab">Tab to Transients</a>
       <a href="#beat-detective">Beat Detective</a>
+      <a href="#clip-gain">Clip gain</a>
       <a href="#playlists">Playlists</a>
       <a href="#clipboard">Clipboard</a>
       <a href="#clip-mute-and-stereo-edits">Clip mute and stereo edits</a>
