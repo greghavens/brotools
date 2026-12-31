@@ -152,6 +152,10 @@ impl Outside for Far {
             }
         }
     }
+    fn failed(&self) -> Option<String> {
+        // It leaves out what is late, which no file may.
+        Some("a plug-in was prepared to be heard, not to be written".into())
+    }
     fn reset(&mut self) {
         // What was begun is not sent, and what is on its way not heard.
         self.fill.turn = self.fill.turn.wrapping_add(1);
