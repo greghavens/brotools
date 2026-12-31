@@ -315,7 +315,11 @@ impl AudioSuite {
             // Nothing else that lies in the same place goes in with it.
             let mut one = doc.clone();
             let key = self.insert.key.as_ref();
-            for track in one.tracks.iter_mut().filter(|t| Some(&t.name) != key) {
+            for track in one
+                .tracks
+                .iter_mut()
+                .filter(|t| !key.is_some_and(|k| t.answers_to(k)))
+            {
                 track.clips.clear();
             }
             for (n, &(track, _)) in sides.iter().enumerate() {
@@ -494,7 +498,7 @@ fn key_track(doc: &Session, name: &str) -> Result<usize> {
         .tracks
         .iter()
         .enumerate()
-        .filter(|(_, t)| t.name == name);
+        .filter(|(_, t)| t.answers_to(name));
     match (found.next(), found.next()) {
         (Some((_, t)), _) if t.routing.auxiliary || t.midi.is_some() => {
             Err(format!("The key input has to be an audio track, and {name} is not one.").into())

@@ -298,7 +298,7 @@ impl Session {
                 let sends = t.routing.sends.iter().any(|s| s.bus == target.name);
                 let feeds = bus && (sends || t.routing.output.as_ref() == Some(&target.name));
                 let mut wanted = heard.iter().filter_map(|i| i.key.as_ref());
-                let key = keys && wanted.any(|k| *k == t.name);
+                let key = keys && wanted.any(|k| t.answers_to(k));
                 if (feeds || key) && all.insert(i) {
                     open.push(i);
                 }
@@ -351,6 +351,10 @@ impl Session {
                 inactive: !self.is_active(i),
                 ..TrackProps::default()
             };
+            if self.is_aside(i) {
+                // It is a silent track here, which no key input may take for another.
+                t.name.clear();
+            }
         }
         if doc.tracks[job.track]
             .frozen
