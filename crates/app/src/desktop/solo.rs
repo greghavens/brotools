@@ -79,8 +79,13 @@ impl Solo {
     }
     /// Folders or groups have changed.
     pub fn update(&mut self, doc: &Session) {
+        let mode = doc.grouping.listen.mode();
+        if mode == SoloMode::Pfl && self.mode != mode {
+            // Ahead of the faders all of them together could be far too loud.
+            self.on.clear();
+        }
+        self.mode = mode;
         self.reach = self.on.iter().flat_map(|&i| doc.solo_reach(i)).collect();
-        self.mode = doc.grouping.listen.mode();
         // Folders and masters stand for their members. A bus has these in it already.
         let own = |&i: &usize| match doc.tracks.get(i).map(Track::kind) {
             Some(Kind::Folder | Kind::Vca) => doc.solo_reach(i),
@@ -93,7 +98,7 @@ impl Solo {
     }
     /// The same for what plays.
     pub fn listen(&self, doc: &Session, mixer: &Mixer) {
-        mixer.listen(&doc.grouping.listen, |i| self.is_listened(i));
+        mixer.listen(&doc.grouping.listen, self.any(), |i| self.is_listened(i));
     }
     pub fn clear(&mut self) {
         self.on.clear();
@@ -193,13 +198,7 @@ impl Studio {
     }
     fn set_listen(&mut self, change: impl FnOnce(&mut Listen)) {
         let Some(doc) = &mut self.doc else { return };
-        let old = doc.grouping.listen.mode();
         change(&mut doc.grouping.listen);
-        let new = doc.grouping.listen.mode();
-        if new == SoloMode::Pfl && old != new {
-            // Ahead of the faders all of them together could be far too loud.
-            self.solo.clear();
-        }
         self.solo.update(doc);
         self.recovery.changed();
         self.mix();
