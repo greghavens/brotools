@@ -136,6 +136,17 @@ fn tracks(doc: &Session, rows: &[Row]) -> Vec<Track> {
     made
 }
 
+/// Audio tracks with these names or, where one is taken, with a number after it.
+/// The names go with whether the track is stereo.
+pub(super) fn audio_tracks(doc: &Session, named: &[(String, bool)]) -> Vec<Track> {
+    let row = |(name, stereo): &(String, bool)| Row {
+        stereo: *stereo,
+        name: Some(name.clone()),
+        ..Row::default()
+    };
+    tracks(doc, &named.iter().map(row).collect::<Vec<_>>())
+}
+
 impl Studio {
     pub(super) fn new_session(&mut self) {
         let folder = std::env::home_dir().unwrap_or_default();
