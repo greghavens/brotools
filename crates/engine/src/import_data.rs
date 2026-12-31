@@ -285,6 +285,26 @@ macro_rules! hand_over {
     };
 }
 
+/// What tells one kind of plug-in from another.
+fn identity(i: &plugins::Insert) -> impl PartialEq {
+    let foreign = i.foreign.as_ref();
+    let foreign = foreign.map(|f| (f.format.clone(), f.id.clone()));
+    (i.plugin.clone(), i.compatibility.clone(), foreign)
+}
+/// The plug-in without anything that was set on it.
+fn bare(i: &plugins::Insert) -> plugins::Insert {
+    plugins::Insert {
+        plugin: i.plugin.clone(),
+        compatibility: i.compatibility.clone(),
+        foreign: i.foreign.clone().map(|f| plugins::Foreign {
+            values: Default::default(),
+            state: None,
+            ..f
+        }),
+        ..Default::default()
+    }
+}
+
 struct Import<'a> {
     doc: &'a mut Session,
     src: Session,
@@ -684,6 +704,13 @@ impl<'a> Import<'a> {
                     }
                 }
                 late += u64::from(at != nearest && !ends);
+                if ends {
+                    // Notes without an end of their own sound up to here.
+                    let held = open.values().flatten().filter(|(from, _)| own > *from);
+                    let held = held.map(|(_, on)| on + 1).max().unwrap_or(0);
+                    late += u64::from(held > at);
+                    at = at.max(held);
+                }
                 last = at;
                 event.tick = if leaves && ends { 0 } else { at };
                 if let Some(was) = &mut event.was {
@@ -979,8 +1006,26 @@ impl<'a> Import<'a> {
         }
         let output = |doc: &Session| doc.outputs.iter().find(|o| o.name == name).cloned();
         let (there, here) = (output(&self.src)?, output(self.doc)?);
-        // Its channels are a matter of this session.
         (there.stereo == here.stereo).then(|| name.to_owned())
+    }
+    /// Says that an output of this name plays on other channels here.
+    fn channels(&self, label: &str, name: &str) -> Option<String> {
+        let first = |doc: &Session| {
+            let output = doc.outputs.iter().find(|o| o.name == name)?;
+            Some(u32::from(output.first) + 1)
+        };
+        if self
+            .src
+            .tracks
+            .iter()
+            .any(|t| t.routing.auxiliary && t.name == name)
+        {
+            return None;
+        }
+        let (there, here) = (first(&self.src)?, first(self.doc)?);
+        (there != here).then(|| {
+            format!("{label}: {name} begins at output channel {here} here, and at {there} in the source session")
+        })
     }
     /// The track that a side-chain input listens to here.
     fn key(&self, name: &str) -> Option<String> {
@@ -1106,13 +1151,25 @@ impl<'a> Import<'a> {
             (true, false) => {
                 let was = from.clone();
                 from.rest();
+                // Only what was asked for and has a place counts.
+                let slots = match has(TrackData::SendOutput) {
+                    true => usize::MAX,
+                    false => t.routing.sends.len(),
+                };
+                let plugs = has(TrackData::Plugins) && has(TrackData::PluginSettings);
                 let points = |t: &Track| {
-                    let sends = t.routing.sends.iter();
-                    let sends = sends
-                        .map(|s| s.gain_points.len() + s.pan_points.len() + s.mute_points.len());
-                    let own = t.gain_points.len() + t.pan_points.len() + t.mute_points.len();
-                    let moves = t.inserts.iter().map(|i| i.moves.len());
-                    own + sends.sum::<usize>() + moves.sum::<usize>()
+                    let of = |data, count: usize| if has(data) { count } else { 0 };
+                    let sends = t.routing.sends.iter().take(slots).map(|s| {
+                        of(TrackData::SendVolume, s.gain_points.len())
+                            + of(TrackData::SendPan, s.pan_points.len())
+                            + of(TrackData::SendMute, s.mute_points.len())
+                    });
+                    let moves = t.inserts.iter().filter(|_| plugs).map(|i| i.moves.len());
+                    of(TrackData::Volume, t.gain_points.len())
+                        + of(TrackData::Pan, t.pan_points.len())
+                        + of(TrackData::Mute, t.mute_points.len())
+                        + sends.sum::<usize>()
+                        + moves.sum::<usize>()
                 };
                 if points(&was) > points(&from) {
                     lost.push(format!(
@@ -1156,19 +1213,17 @@ impl<'a> Import<'a> {
             let settings = has(TrackData::PluginSettings);
             let before = std::mem::take(&mut t.inserts);
             for (n, insert) in from.inserts.iter().enumerate() {
-                let like = |o: &&plugins::Insert| {
-                    (&o.plugin, &o.compatibility) == (&insert.plugin, &insert.compatibility)
-                };
+                let like = |o: &&plugins::Insert| identity(o) == identity(insert);
                 let same = before.get(n).filter(like);
                 let mut made = match same {
                     _ if settings => insert.clone(),
                     Some(same) => same.clone(),
-                    None => plugins::Insert {
-                        plugin: insert.plugin.clone(),
-                        compatibility: insert.compatibility.clone(),
-                        ..Default::default()
-                    },
+                    None => bare(insert),
                 };
+                if let (Some(foreign), true) = (&mut made.foreign, settings || same.is_none()) {
+                    // The number it had is one of the other session.
+                    foreign.instance = 0;
+                }
                 made.key = match (&insert.key, has(TrackData::SideChain)) {
                     (_, false) => same.and_then(|s| s.key.clone()),
                     (None, true) => None,
@@ -1181,6 +1236,30 @@ impl<'a> Import<'a> {
                     }
                 };
                 t.inserts.push(made);
+            }
+            for (n, old) in before.iter().enumerate() {
+                let stays = from
+                    .inserts
+                    .get(n)
+                    .is_some_and(|i| identity(old) == identity(i));
+                let bare = plugins::Insert {
+                    key: old.key.clone(),
+                    ..bare(old)
+                };
+                let set = !settings && *old != bare;
+                let keyed = !has(TrackData::SideChain) && old.key.is_some();
+                let what = match (set, keyed) {
+                    _ if stays => continue,
+                    (true, true) => "settings and side-chain input",
+                    (true, false) => "settings",
+                    (false, true) => "side-chain input",
+                    (false, false) => continue,
+                };
+                lost.push(format!(
+                    "{label}: the plug-in in insert {} ({}) goes, with its {what}",
+                    n + 1,
+                    old.title()
+                ));
             }
             if let (Some(own), Some(sheet), true) = (&mut t.midi, &from.midi, settings) {
                 own.patch = sheet.patch;
@@ -1221,7 +1300,10 @@ impl<'a> Import<'a> {
             let bus = from.routing.output.as_ref();
             let here = bus.and_then(|b| self.bus(b));
             match bus.filter(|_| here.is_none()) {
-                None => t.routing.output = here,
+                None => {
+                    lost.extend(bus.and_then(|b| self.channels(&label, b)));
+                    t.routing.output = here;
+                }
                 Some(bus) if new => {
                     t.props.inactive = true;
                     lost.push(format!(
@@ -1239,7 +1321,15 @@ impl<'a> Import<'a> {
                 }
             }
         }
-        let gone = self.unusable(&t).collect::<BTreeSet<_>>();
+        // Only what came from the source, as the track may have files of the same name.
+        let mut came = Track::blank("");
+        if self.what.main != MainPlaylist::Leave {
+            came.clips.clone_from(&from.clips);
+        }
+        if has(TrackData::Plugins) && has(TrackData::PluginSettings) {
+            came.inserts = from.inserts;
+        }
+        let gone = self.unusable(&came).collect::<BTreeSet<_>>();
         if let Some(first) = gone.first() {
             let name = first.file_name().unwrap_or_default().to_string_lossy();
             let more = match gone.len() {
@@ -1289,6 +1379,7 @@ impl<'a> Import<'a> {
                 }
                 old
             } else if let Some(here) = self.bus(bus) {
+                lost.extend(self.channels(label, bus));
                 let mut send = old.unwrap_or_else(|| Send {
                     still: off.then_some(Still {
                         gain: 0.,
