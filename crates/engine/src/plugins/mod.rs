@@ -76,6 +76,9 @@ pub struct Insert {
     /// Controls that move over time, by their ids.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub moves: Paths,
+    /// No automation mode writes its controls.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub safe: bool,
     /// Track whose signal drives the detector.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
