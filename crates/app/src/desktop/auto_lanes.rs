@@ -572,7 +572,7 @@ impl Studio {
             }
             Ask::Say(why) => self.status = why,
             // The window does these, as on a track.
-            Ask::Seek(_) | Ask::Zoom(..) => {}
+            Ask::Seek(..) | Ask::Zoom(..) => {}
         }
     }
     /// As a press on the track itself.
@@ -594,6 +594,7 @@ impl Studio {
         if let Err(e) = self.auto_lanes.act(doc, i, act, within) {
             self.status = e.into();
         }
+        let was = self.span.clone();
         // What is selected now is in the lane that is turned, and stays there.
         if let (Do::Turn(id, what), Some(span)) = (act, &self.span)
             && (span.lane(), *span.tracks().start()) == (Some(id), i)
@@ -607,8 +608,20 @@ impl Studio {
         if !self.lane_shown(self.span.as_ref()) {
             self.span = self.span.take().map(|s| s.in_lane(None));
         }
-        if !self.lane_shown(self.zooming.toggle.span()) {
-            self.zooming.toggle.leave_lane();
+        // The point that Zoom Toggle left is still the same one.
+        if let Some((was, now)) = was.as_ref().zip(self.span.as_ref()) {
+            self.zooming.toggle.carry_point(was, now);
+        }
+        if let Some(kept) = self.zooming.toggle.span()
+            && !self.lane_shown(Some(kept))
+        {
+            let turned = match act {
+                Do::Turn(id, what) if kept.lane() == Some(id) => {
+                    self.auto_lanes.newest(*kept.tracks().start(), what)
+                }
+                _ => None,
+            };
+            self.zooming.toggle.move_lane(turned);
         }
     }
     /// Whether the lane that this was made in is there, if it was made in one.
