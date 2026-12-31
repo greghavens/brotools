@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 const QUARTER: f64 = 960.;
+/// The parts of a tick in which the clock of the session counts here.
+const PARTS: u128 = 16;
 /// The most lines of a template, and the letters of what is said about it.
 const MOST: usize = 65_536;
 pub const COMMENT: usize = 255;
@@ -124,23 +126,34 @@ impl Groove {
             at if at % beat == 0. => 1,
             _ => 2,
         };
-        let mean = |all: &mut dyn Iterator<Item = f64>| {
-            let (sum, count) = all.fold((0., 0.), |(sum, n), x| (sum + x, n + 1.));
-            (count > 0.).then_some(sum / count)
+        // The sums of offsets and of levels, with their counts, of each kind and of
+        // all. Beats that were drawn by hand have no level.
+        let mut sums = [[(0., 0.); 2]; 4];
+        for (n, (offset, level)) in found
+            .iter()
+            .enumerate()
+            .filter_map(|(n, f)| Some((n, (*f)?)))
+        {
+            for own in [kind(n), 3] {
+                for (sum, x) in sums[own]
+                    .iter_mut()
+                    .zip([Some(offset), (level > 0.).then_some(level)])
+                {
+                    if let Some(x) = x {
+                        *sum = (sum.0 + x, sum.1 + 1.);
+                    }
+                }
+            }
+        }
+        let near = |n: usize, what: usize| {
+            let all = [sums[kind(n)][what], sums[3][what]];
+            let own = all.into_iter().find(|(_, count)| *count > 0.);
+            own.map(|(sum, count)| sum / count)
         };
-        // Beats that were drawn by hand have no level.
-        let like = |own: Option<usize>, of: fn((f64, f64)) -> Option<f64>| {
-            let all = found.iter().enumerate();
-            let all = all.filter(|(n, _)| own.is_none_or(|own| kind(*n) == own));
-            mean(&mut all.filter_map(|(_, f)| of((*f)?)))
-        };
-        let near = |n: usize, of: fn((f64, f64)) -> Option<f64>| {
-            like(Some(kind(n)), of).or_else(|| like(None, of))
-        };
-        let level = |f: (f64, f64)| (f.1 > 0.).then_some(f.1);
         let hits = found.iter().enumerate().map(|(n, own)| {
-            let offset = own.map(|o| o.0).or_else(|| near(n, |f| Some(f.0)));
-            let velocity = own.and_then(level).or_else(|| near(n, level));
+            let offset = own.map(|o| o.0).or_else(|| near(n, 0));
+            let velocity = own.map(|o| o.1).filter(|v| *v > 0.);
+            let velocity = velocity.or_else(|| near(n, 1));
             Hit {
                 offset: offset.unwrap_or(0.).round() as i32,
                 velocity: velocity.unwrap_or(100.).round().clamp(1., 127.) as u8,
@@ -161,35 +174,45 @@ impl Groove {
 }
 impl Session {
     /// How far each clip goes to the beats of a template. With `pre` they go to the
-    /// bars and beats first.
+    /// bars and beats first. The passage tells what a clip stands for, and the tempo
+    /// map of the session where that is.
     pub fn groove_moves(
         &self,
         clips: &Clips,
         passage: &Passage,
         pre: Option<&Conform>,
-        (groove, timing): (&Groove, u16),
+        (groove, timing): (&Groove, Option<u16>),
         frame: impl Fn(Place) -> u64,
     ) -> Result<ClipMoves> {
         groove.check()?;
+        let clock = midi::Score::compile(self)?.timing(self.sample_rate);
+        let ticks = f64::from(self.gathered().ppq) / QUARTER;
+        // The bars ahead of the passage can have other meters than it has.
+        let from = passage.ends()[0].1;
+        let first = clock.place(frame(passage.place(from)), PARTS)?;
+        let shift = (first as f64 / PARTS as f64 / ticks).round() - from;
+        let to = |tick: f64| -> Result<u64> {
+            let place = (tick * ticks * PARTS as f64).round() as i128;
+            Ok(clock.frame_at(place, PARTS)?.unwrap_or(0))
+        };
+        let part = |from: u64, to: u64, percent: u16| {
+            toward(from as f64, to as f64, percent).round().max(0.) as u64
+        };
         self.moves_to(clips, |at, ahead| {
-            let own = passage.exact(at);
-            let reach = |line| frame(passage.place(line)) >= ahead;
+            let (mut own, mut new) = (passage.exact(at), at);
+            let reach = |line| to(line + shift).is_ok_and(|f| f >= ahead);
             let aim = pre.and_then(|how| Some((how, passage.target(at, how.swing, reach)?)));
-            let first = match aim {
-                Some((how, (line, [far, half]))) => {
-                    let near = |p: u8| far.round() * 100. <= half * f64::from(p);
-                    match how.exclude.is_some_and(near) {
-                        true => own,
-                        false => toward(own, line, how.strength.into()),
-                    }
+            if let Some((how, (line, [far, half]))) = aim {
+                let near = |p: u8| far.round() * 100. <= half * f64::from(p);
+                if !how.exclude.is_some_and(near) {
+                    own = toward(own, line, how.strength.into());
+                    new = part(at, to(line + shift)?, how.strength.into());
                 }
-                None => own,
-            };
-            let new = toward(first, groove.target(first).0, timing).max(0.);
-            Ok(match new == own {
-                true => at,
-                false => frame(passage.place(new)).max(ahead),
-            })
+            }
+            if let Some(timing) = timing {
+                new = part(new, to(groove.target(own + shift).0)?, timing);
+            }
+            Ok(new.max(ahead))
         })
     }
     /// The same for the tempo map of the session.
@@ -203,7 +226,6 @@ impl Session {
         feel.check()?;
         let clock = midi::Score::compile(self)?.timing(self.sample_rate);
         let ticks = f64::from(self.gathered().ppq) / QUARTER;
-        const PARTS: u128 = 16;
         self.moves_to(clips, |at, ahead| {
             let place = clock.place(at, PARTS)? as f64 / PARTS as f64 / ticks;
             let new = feel.moved(place, groove.target(feel.first(place)).0);
@@ -230,12 +252,17 @@ impl Session {
                 let note = &mut sheet.notes[n];
                 let place = note.start as f64 / ticks;
                 let (to, level) = groove.target(feel.first(place));
-                let long = (note.stop - note.start) as f64 / ticks;
+                let long = note.stop - note.start;
                 // Audio tells no lengths, so each is half of a line's.
                 let half = f64::from(groove.step) / 2.;
-                let long = feel.duration.map_or(long, |p| toward(long, half, p));
-                note.start = (feel.moved(place, to) * ticks).round() as u64;
-                note.stop = note.start + (long * ticks).round().max(1.) as u64;
+                let long = match feel.duration {
+                    None | Some(0) => long,
+                    Some(p) => toward(long as f64, half * ticks, p).round().max(1.) as u64,
+                };
+                // No note begins ahead of the song.
+                note.start = (feel.moved(place, to).max(0.) * ticks).round() as u64;
+                let stop = note.start.checked_add(long);
+                note.stop = stop.ok_or("a note ends beyond the timeline")?;
                 if let Some(p) = feel.velocity {
                     let new = toward(note.velocity.into(), level.into(), p);
                     note.velocity = new.round().clamp(1., 127.) as u8;
@@ -258,6 +285,6 @@ impl Feel {
     }
     fn moved(&self, place: f64, to: f64) -> f64 {
         let first = self.first(place);
-        self.timing.map_or(first, |p| toward(first, to, p)).max(0.)
+        self.timing.map_or(first, |p| toward(first, to, p))
     }
 }
