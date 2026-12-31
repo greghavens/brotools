@@ -242,11 +242,10 @@ impl Span {
     pub fn in_lane(self, lane: Option<u64>) -> Self {
         Self { lane, ..self }
     }
-    /// The lane whose points it selects. Over more than one track, or without
-    /// a length, it selects none.
+    /// The lane whose points it selects, or in which the insertion point is.
+    /// Over more than one track there is none.
     pub fn lane(&self) -> Option<u64> {
-        let own = self.anchor.0 == self.head.0 && self.anchor.1 != self.head.1;
-        self.lane.filter(|_| own)
+        self.lane.filter(|_| self.anchor.0 == self.head.0)
     }
     pub fn extend(&mut self, track: usize, at: u64) {
         self.head = (track, at);
