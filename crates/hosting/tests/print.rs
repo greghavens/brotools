@@ -409,6 +409,7 @@ fn the_state_is_fetched_from_what_plays() {
     let mut doc = room.doc.clone();
     let silent = room
         .plugs
+        .pin(&doc)
         .fetch(&mut doc, Duration::from_millis(500), &|| Ok(()));
     assert!(since.elapsed() < Duration::from_secs(2));
     assert_eq!(silent, ["Echo on Two"]);
@@ -421,6 +422,7 @@ fn the_state_is_fetched_from_what_plays() {
     for _ in 0..2 {
         let silent = room
             .plugs
+            .pin(&doc)
             .fetch(&mut doc, Duration::from_secs(10), &|| Ok(()));
         assert_eq!(silent, ["Echo on Two"]);
     }
@@ -540,6 +542,7 @@ fn another_session_has_plug_ins_of_its_own() {
     play(&mut player, 2_000);
     let mut now = room.doc.clone();
     room.plugs
+        .pin(&now)
         .fetch(&mut now, Duration::from_secs(10), &|| Ok(()));
     // The other file was saved from this one, so its numbers are the same.
     let mut other = now.clone();
@@ -637,7 +640,7 @@ fn every_copy_has_what_was_said_last() {
     let learnt = 0.25f64.to_le_bytes();
     let mut first = before.clone();
     let wait = Duration::from_secs(10);
-    let old = room.plugs.fetch(&mut first, wait, &|| Ok(()));
+    let old = room.plugs.pin(&first).fetch(&mut first, wait, &|| Ok(()));
     assert_eq!((old, level(&first)), (vec![], learnt.to_vec()));
     drop(next);
     let since = Instant::now();
@@ -648,7 +651,10 @@ fn every_copy_has_what_was_said_last() {
     // Nobody plays it any more, and whoever reads takes nothing from the others.
     for _ in 0..3 {
         let mut copy = before.clone();
-        let old = room.plugs.fetch(&mut copy, Duration::ZERO, &|| Ok(()));
+        let old = room
+            .plugs
+            .pin(&copy)
+            .fetch(&mut copy, Duration::ZERO, &|| Ok(()));
         assert_eq!((old, level(&copy)), (vec![], learnt.to_vec()));
     }
     let mut copy = before.clone();
@@ -700,7 +706,10 @@ fn waiting_for_a_state_ends_when_told() {
         false => Err("enough".into()),
     };
     let mut copy = room.doc.clone();
-    let old = room.plugs.fetch(&mut copy, Duration::from_secs(30), &stop);
+    let old = room
+        .plugs
+        .pin(&copy)
+        .fetch(&mut copy, Duration::from_secs(30), &stop);
     assert_eq!(old, ["Echo on One"]);
     assert!(since.elapsed() < Duration::from_secs(1));
 }
@@ -716,4 +725,33 @@ fn a_player_from_before_is_without_what_opens_later() {
     let next = room.player();
     assert!(next.stamp() > player.stamp());
     assert!(room.plugs.missing(&room.doc, next.stamp()).is_empty());
+}
+
+#[test]
+fn a_captured_session_is_answered_by_the_plug_ins_it_had() {
+    let mut room = Room::new(&["test/learn/60", "test/heavy/600"]);
+    room.doc.audition(&room.path, &mut room.pool).unwrap();
+    while [0, 1].map(|n| room.plugs.hosting(kept(&room.doc, n).instance).is_none()) != [false; 2] {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let mut player = room.player();
+    while !player.ready() {
+        thread::sleep(Duration::from_millis(5));
+    }
+    play(&mut player, 62 * 128);
+    let pinned = room.plugs.pin(&room.doc);
+    let mut copy = room.doc.clone();
+    play(&mut player, 2_000);
+    // One is taken out, and another comes back under its number.
+    let instance = kept(&room.doc, 0).instance;
+    let insert = room.doc.tracks[0].inserts.pop().unwrap();
+    room.plugs.poll(&room.doc);
+    assert!(room.plugs.hosting(instance).is_none());
+    room.doc.tracks[0].inserts = vec![insert];
+    room.plugs.settle(&mut room.doc, None);
+    room.doc.audition(&room.path, &mut room.pool).unwrap();
+    let old = pinned.fetch(&mut copy, Duration::from_secs(10), &|| Ok(()));
+    assert_eq!(old, Vec::<String>::new());
+    let state = kept(&copy, 0).state.clone().unwrap();
+    assert_eq!(state.0[..], 0.25f64.to_le_bytes());
 }
