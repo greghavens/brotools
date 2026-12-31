@@ -218,11 +218,24 @@ impl Look<'_> {
             Rect::from_x_y_ranges(rect.x_range(), top..=top + tall)
         })
     }
-    /// Name, times, gain and locks.
-    pub fn labels(&self, p: &egui::Painter, clip: &Clip, rect: Rect, sides: usize) {
+    /// Name, times, gain and locks, where the clip is free.
+    pub fn labels(
+        &self,
+        p: &egui::Painter,
+        clip: &Clip,
+        rect: Rect,
+        sides: usize,
+        free: &[egui::Rangef],
+    ) {
         for part in self.parts(rect, sides) {
-            if part.width() > 14. && part.height() > 20. {
-                self.label(&p.with_clip_rect(part.intersect(p.clip_rect())), clip, part);
+            if part.width() <= 14. || part.height() <= 20. || free.is_empty() {
+                continue;
+            }
+            let shapes = self.label(p, clip, part);
+            for free in free {
+                let free = Rect::from_x_y_ranges(*free, part.y_range());
+                let p = p.with_clip_rect(free.intersect(rect.shrink(1.)).intersect(p.clip_rect()));
+                p.extend(shapes.iter().cloned());
             }
         }
     }
@@ -259,7 +272,8 @@ impl Look<'_> {
             }
         }
     }
-    fn label(&self, p: &egui::Painter, clip: &Clip, part: Rect) {
+    fn label(&self, p: &egui::Painter, clip: &Clip, part: Rect) -> Vec<egui::Shape> {
+        let mut out = Vec::new();
         let gains = self.show.gain_info && !clip.holds_notes();
         let plate = C::from_black_alpha(150);
         let write = |s: String| p.layout_no_wrap(s, FontId::proportional(10.), C::WHITE);
@@ -298,8 +312,12 @@ impl Look<'_> {
                 wide = 0.;
             }
             let place = Rect::from_min_size(at, size);
-            p.rect_filled(place, 1., plate);
-            p.galley(place.min + vec2(3., 0.), label, C::WHITE);
+            out.push(egui::Shape::rect_filled(place, 1., plate));
+            out.push(egui::Shape::galley(
+                place.min + vec2(3., 0.),
+                label,
+                C::WHITE,
+            ));
             at.y += size.y + 1.;
             wide = wide.max(size.x);
             if single {
@@ -310,11 +328,15 @@ impl Look<'_> {
             let label = decibels(clip).map(write);
             let wide = label.as_ref().map_or(0., |l| l.size().x + 4.);
             let place = Rect::from_min_size(pos2(left, lower - 12.), vec2(13. + wide, 12.));
-            p.rect_filled(place, 1., plate);
+            out.push(egui::Shape::rect_filled(place, 1., plate));
             let icon = Rect::from_min_size(place.min, vec2(12., 12.));
-            icons::mark_on(p, icon, "clip-gain", C::WHITE);
+            out.extend(icons::mark_shape(p.ctx(), icon, "clip-gain", C::WHITE));
             if let Some(label) = label {
-                p.galley(pos2(icon.right() + 1., place.top()), label, C::WHITE);
+                out.push(egui::Shape::galley(
+                    pos2(icon.right() + 1., place.top()),
+                    label,
+                    C::WHITE,
+                ));
             }
             left = place.right() + 2.;
         }
@@ -329,36 +351,43 @@ impl Look<'_> {
                 break;
             }
             let place = Rect::from_min_size(pos2(right - wide, lower - 12.), vec2(wide, 12.));
-            p.rect_filled(place, 1., plate);
+            out.push(egui::Shape::rect_filled(place, 1., plate));
             if icon {
-                icons::mark_on(p, place, mark, C::WHITE);
+                out.extend(icons::mark_shape(p.ctx(), place, mark, C::WHITE));
             } else {
-                p.galley(place.min + vec2(3., 0.), label, C::WHITE);
+                out.push(egui::Shape::galley(
+                    place.min + vec2(3., 0.),
+                    label,
+                    C::WHITE,
+                ));
             }
             right = place.left() - 2.;
         }
+        out
     }
 }
 
-/// Covers a stretch, and returns what of it was free. What is covered is in order, and
+/// Covers a stretch, and tells what of it was free. What is covered is in order, and
 /// touches nothing else in there.
-pub(super) fn cover(covered: &mut Vec<egui::Rangef>, on: egui::Rangef) -> Vec<egui::Rangef> {
+pub(super) fn cover(
+    covered: &mut Vec<egui::Rangef>,
+    on: egui::Rangef,
+    mut free: impl FnMut(egui::Rangef),
+) {
     let from = covered.partition_point(|c| c.max < on.min);
     let to = covered.partition_point(|c| c.min <= on.max);
-    let (mut free, mut at) = (Vec::new(), on.min);
-    let mut whole = on;
+    let (mut at, mut whole) = (on.min, on);
     for c in &covered[from..to] {
         if c.min > at {
-            free.push(egui::Rangef::new(at, c.min));
+            free(egui::Rangef::new(at, c.min));
         }
         at = at.max(c.max);
         whole = egui::Rangef::new(whole.min.min(c.min), whole.max.max(c.max));
     }
     if at < on.max {
-        free.push(egui::Rangef::new(at, on.max));
+        free(egui::Rangef::new(at, on.max));
     }
     covered.splice(from..to, [whole]);
-    free
 }
 /// The shadows that clips above cast to both sides on the clip in `on`.
 pub(super) fn shadows(p: &egui::Painter, above: impl Iterator<Item = Rect>, on: Rect) {
@@ -515,7 +544,7 @@ mod tests {
                 };
                 let (rect, p) = (look.lane, ctx.debug_painter());
                 look.paint(&p, clip, rect, (C::RED, C::BLUE), sides);
-                look.labels(&p, clip, rect, sides);
+                look.labels(&p, clip, rect, sides, &[rect.x_range()]);
                 let clips = std::slice::from_ref(clip);
                 groups(&p, clips, show.name, rect, |frame| sight.x(frame));
             });
