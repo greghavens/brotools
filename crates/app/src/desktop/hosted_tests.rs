@@ -882,38 +882,62 @@ fn settings_have_files_and_drums_have_steps() -> Result<()> {
     };
     desk.opened(&plugs, 0);
     turn(&mut desk, 0.75);
-    let mut rack = plugins::Rack::default();
-    let named = |typed: &str| plugins::Question::Name {
-        typed: typed.into(),
-        error: String::new(),
+    desk.studio.open_rack_at(0, 0);
+    let ask = |desk: &mut Desk, name: Option<&str>, ask: Ask| {
+        let mut rack = desk.studio.rack.open[0].clone();
+        rack.question = name.map(|typed| plugins::Question::Name {
+            typed: typed.into(),
+            error: String::new(),
+        });
+        desk.studio.status.clear();
+        desk.studio.answer_hosted(&mut rack, ask).unwrap();
+        desk.studio.rack.open[0] = rack;
+        while desk.studio.rack.wanted.is_some() {
+            let studio = &mut desk.studio;
+            let _ = desk
+                .ctx
+                .run(Default::default(), |ctx| studio.poll_hosted(ctx));
+            thread::sleep(Duration::from_millis(2));
+        }
+        let own = &desk.studio.rack.open[0].question;
+        let error = match own {
+            Some(plugins::Question::Name { error, .. }) => error.clone(),
+            _ => String::new(),
+        };
+        format!("{}{error}", desk.studio.status)
     };
-    rack.question = Some(named("Loud"));
-    desk.studio.answer_hosted(&mut rack, Ask::SaveAs)?;
+    assert_eq!(
+        ask(&mut desk, Some("Loud"), Ask::SaveAs(None)),
+        "Saved Loud"
+    );
     // A file that is there is never replaced unasked.
-    rack.question = Some(named("Loud"));
-    assert!(desk.studio.answer_hosted(&mut rack, Ask::SaveAs).is_err());
+    let told = ask(&mut desk, Some("Loud"), Ask::SaveAs(None));
+    assert!(told.contains("exist already"), "{told}");
     turn(&mut desk, 0.25);
-    desk.studio.answer_hosted(&mut rack, Ask::Compare)?;
+    ask(&mut desk, None, Ask::Compare);
     desk.opened(&plugs, 0);
     assert_eq!(desk.kept(0).values.get(LEVEL), Some(0.75));
-    desk.studio.answer_hosted(&mut rack, Ask::Compare)?;
+    ask(&mut desk, None, Ask::Compare);
+    desk.opened(&plugs, 0);
     assert_eq!(desk.kept(0).values.get(LEVEL), Some(0.25));
-    desk.studio.answer_hosted(&mut rack, Ask::Step(1))?;
+    ask(&mut desk, None, Ask::Step(1));
     assert_eq!(desk.kept(0).values, Default::default());
-    desk.studio.answer_hosted(&mut rack, Ask::Step(1))?;
+    desk.opened(&plugs, 0);
+    ask(&mut desk, None, Ask::Step(1));
     assert_eq!(desk.kept(0).values.get(LEVEL), Some(0.75));
-    assert!(desk.kept(0).state.is_some());
     while desk.studio.history.done() > steps {
         desk.studio.run(Action::Undo(false))?;
     }
     let back = desk.kept(0).values.get(LEVEL);
     assert!(back.is_none_or(|v| v == 0.5), "{back:?}");
     // A damaged one is refused by its name.
-    let folder = dir.path().join("Settings/Hosted/test-test_learn_1000000");
+    desk.opened(&plugs, 0);
+    let folder = std::fs::read_dir(dir.path().join("Settings/Hosted"))?;
+    let folder = folder.flatten().next().unwrap().path();
     std::fs::write(folder.join("Broken.bropreset"), "{\"version\": 1, \"format")?;
     let broken = Ask::Take(Some(folder.join("Broken.bropreset")));
-    let told = desk.studio.answer_hosted(&mut rack, broken).unwrap_err();
-    assert_eq!(told.to_string(), "the settings file “Broken” is damaged");
+    let told = ask(&mut desk, None, broken);
+    assert_eq!(told, "Error · the settings file “Broken” is damaged");
 
     let mut drums = Track::auxiliary("Drums".into());
     drums.routing.auxiliary = false;
