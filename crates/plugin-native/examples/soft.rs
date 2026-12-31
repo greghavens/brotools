@@ -52,7 +52,9 @@ unsafe extern "C" fn make(
     mut all: *const *const Feature,
 ) -> This {
     unsafe {
-        assert!(CStr::from_ptr(bundle).to_bytes().ends_with(b"/"));
+        assert!(
+            CStr::from_ptr(bundle).to_bytes().last() == Some(&(std::path::MAIN_SEPARATOR as u8))
+        );
         while !(*all).is_null() {
             let one = &**all;
             if CStr::from_ptr(one.uri) == c"http://lv2plug.in/ns/ext/urid#map" {
