@@ -44,6 +44,13 @@ impl Unwritten {
     fn wrong(&self) -> Vec<String> {
         wrong(&self.out)
     }
+    /// The question in one line, for whoever cannot answer it.
+    pub fn says(&self) -> String {
+        let mut all = self.wrong();
+        all.extend(self.rows());
+        let all = all.join("; ");
+        format!("saving to the Pro Tools file needs an answer in the window: {all}")
+    }
     /// The volumes that stay as they are and the edits that get lost, one per line.
     fn rows(&self) -> Vec<String> {
         let stuck = self.out.seconds.stuck.iter();
