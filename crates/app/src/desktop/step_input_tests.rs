@@ -962,6 +962,48 @@ fn the_page_keeps_the_keyboard_from_the_selected_track() -> Result<()> {
     Ok(())
 }
 #[test]
+fn step_input_has_the_keypad_beside_a_button_with_the_focus() -> Result<()> {
+    let mut w = window()?;
+    let ctx = egui::Context::default();
+    prepare(&ctx);
+    let studio = &mut w.studio;
+    studio.arm(0, arm::Press::Record(arm::Reach::One));
+    studio.editing.midi_ops.open = true;
+    studio.editing.midi_ops.page = midi_ops::Page::Step;
+    let steps = &mut studio.editing.steps;
+    (steps.on, steps.keypad, steps.note) = (true, true, 1);
+    let mut time = 1.;
+    let mut frame = |studio: &mut Studio, events| {
+        time += 0.1;
+        keypad::tests::frame(&ctx, studio, time, events);
+    };
+    let tab = egui::Event::Key {
+        key: egui::Key::Tab,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Default::default(),
+    };
+    for _ in 0..2 {
+        frame(studio, vec![]);
+    }
+    // Also in the very frame in which the button gets the focus.
+    frame(studio, vec![tab, keypad::tests::key('3')]);
+    let button = ctx.memory(|m| m.focused()).expect("a button");
+    assert!(egui::TextEdit::load_state(&ctx, button).is_none());
+    assert!(studio.editing.steps.tuplet.0);
+    frame(studio, vec![]);
+    frame(studio, vec![keypad::tests::key('3')]);
+    assert!(!studio.editing.steps.tuplet.0);
+    let at = studio.cursor;
+    frame(studio, vec![keypad::tests::key('0')]);
+    frame(studio, vec![]);
+    assert!(studio.tape.live.is_none() && studio.playback.is_none());
+    assert!(!studio.status.starts_with("Error"), "{}", studio.status);
+    assert_eq!(studio.cursor, at);
+    Ok(())
+}
+#[test]
 fn step_input_comes_before_the_transport_on_the_keypad() -> Result<()> {
     let mut w = window()?;
     let ctx = egui::Context::default();
