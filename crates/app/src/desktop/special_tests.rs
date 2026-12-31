@@ -1135,3 +1135,31 @@ fn a_paste_of_all_automation_tells_what_it_leaves_out() -> Result<()> {
     }
     Ok(())
 }
+/// Also where all of it is left out, so that nothing changes.
+#[test]
+fn a_paste_of_nothing_tells_why() -> Result<()> {
+    use brotools_engine::plugins::Insert;
+    for fill in [false, true] {
+        let mut w = window()?;
+        set(&mut w, |doc| {
+            for track in &mut doc.tracks[..2] {
+                track.gain_points = Default::default();
+                track.pan_points = Default::default();
+            }
+            let mut trim = Insert::new("trim");
+            let points = gains(&[(0, 0.4), (10_000, 0.7)]);
+            trim.moves.insert("gain".into(), points);
+            doc.tracks[0].inserts = vec![trim];
+        })?;
+        w.mark(0..12_000, (0, 0));
+        w.studio.copy_special(Moves::All, true)?;
+        w.mark(0..12_000, (1, 1));
+        let steps = w.studio.history.done();
+        w.studio.run(do_(Special::Paste { fill }))?;
+        assert_eq!(w.studio.history.done(), steps);
+        let told = &w.studio.status;
+        assert!(told.starts_with("Nothing pasted"), "{told}");
+        assert!(told.contains("left out for plug-ins"), "{told}");
+    }
+    Ok(())
+}
