@@ -2,6 +2,9 @@
 use super::*;
 use std::collections::BTreeSet;
 
+/// No clip is put down that ends later. This is as far as the time of a sample is
+/// exact in every place that shows it.
+pub const LATEST: u64 = 1 << 53;
 impl Session {
     /// A clip for each finished sound, be it in one file or in one for each side.
     pub fn clips_of(
