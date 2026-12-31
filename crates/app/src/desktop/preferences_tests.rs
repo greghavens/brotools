@@ -8,6 +8,7 @@ fn draft(follows: bool) -> Draft {
         marker: true,
         disarms: false,
         mutes: false,
+        scripts: false,
         keypad: Default::default(),
         monitor: false,
         send_meters: true,
