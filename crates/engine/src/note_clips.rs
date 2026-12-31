@@ -471,6 +471,9 @@ impl Session {
                     continue;
                 };
                 let (from, to) = (notes.tick, notes.tick + notes.ticks);
+                if from.max(ticks.start) < to.min(ticks.end) {
+                    clip.editable()?;
+                }
                 let ahead = from..to.min(ticks.start);
                 let behind = from.max(ticks.end)..to;
                 for (part, moves) in [(ahead, false), (behind, true)] {
