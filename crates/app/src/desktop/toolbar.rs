@@ -725,12 +725,14 @@ impl Studio {
             act = Some(Action::Seek(to));
         }
         let place = spot(0.);
-        key(
-            ui,
-            place,
-            Key::new("Online", "Follow external timecode").enabled(false),
-        );
-        icons::mark(ui, place, "online", LABEL.gamma_multiply(0.4));
+        let (words, on) = (self.online_words(), self.sync.online);
+        // It blinks until the code is there.
+        let lit = on && (self.follows_code() || arm::blink(ui));
+        let look = Key::new("Online", &words).lit(lit, BLUE).enabled(open);
+        if key(ui, place, look).clicked() {
+            self.turn_online();
+        }
+        icons::mark(ui, place, "online", if lit { C::WHITE } else { LABEL });
         let place = spot(187.);
         let press = key(ui, place, Key::new("Stop", "Stop · Space").enabled(open));
         icons::mark(ui, place, "stop", LABEL);
