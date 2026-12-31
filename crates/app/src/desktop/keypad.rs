@@ -537,7 +537,10 @@ impl Studio {
             // At once, like F12.
             3 => return self.window_key(Action::Record, free),
             _ if !free => {}
-            1 | 2 => self.action(Action::Seek(self.nudged(self.whence(), digit == 2))),
+            1 | 2 => {
+                let at = self.whence();
+                self.wind_to(at, self.nudged(at, digit == 2));
+            }
             4 if !records => self.button(Button::Loop),
             5 if !records => self.turn_mode(live::Mode::Loop),
             6 if !records => self.turn_mode(live::Mode::Quick),
