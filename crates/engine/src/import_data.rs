@@ -235,9 +235,7 @@ impl Session {
         self.staged(|doc| {
             // Which takes are heard stays, whatever happens to their mutes.
             takes::remember(&mut doc.tracks);
-            let mut source = source.clone();
-            source.coalesce_trims(&(0..source.tracks.len()).collect())?;
-            Import::new(doc, source, what)?.run()
+            Import::new(doc, source.clone(), what)?.run()
         })
     }
 }
@@ -1106,7 +1104,6 @@ impl<'a> Import<'a> {
             }),
             safe: from.props.automation.safe,
             trim: from.props.automation.trim,
-            trims: Default::default(),
         };
         t.clips = self.clips(i);
         t.midi.clone_from(&from.midi);

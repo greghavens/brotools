@@ -85,9 +85,6 @@ pub struct Send {
     /// Where it is while the automation of its track is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub still: Option<Still>,
-    /// Changes the level over time, until that takes it over.
-    #[serde(default, skip_serializing_if = "<[GainPoint]>::is_empty")]
-    pub trims: Arc<[GainPoint]>,
     /// No automation mode writes it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub safe: bool,

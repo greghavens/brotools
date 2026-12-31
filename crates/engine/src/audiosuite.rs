@@ -448,7 +448,6 @@ fn after(bus: &mut Track, clips: &mut [Clip], span: &Range<u64>, printed: bool) 
                 pan_points: Arc::default(),
                 mute_points: Arc::default(),
                 still: None,
-                trims: Default::default(),
                 safe: false,
             });
         }

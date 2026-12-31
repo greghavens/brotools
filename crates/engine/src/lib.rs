@@ -105,8 +105,6 @@ pub use tracks::{Duplicate, Folder, Kind, Mark, TrackProps, Vca};
 mod transients;
 pub use transients::{Emphasis, Recorded, Transient, apart};
 mod triggers;
-
-mod trims;
 pub use triggers::{Line, Triggers};
 mod trim;
 pub use trim::{Edge, Trim};
@@ -130,7 +128,7 @@ pub use writing::{
     Volume,
     breakpoints::pieces::{CurveOf, Piece},
     breakpoints::{PointEdit, edit_pan, edit_spots, edit_volume},
-    level_at, muted_at, pan_at, write, write_mutes, write_pan,
+    level_at, muted_at, pan_at, trim, write, write_mutes, write_pan,
 };
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -651,11 +649,6 @@ impl Session {
                 || !fine.all(|(points, pan)| automation::valid_pans(points, pan))
             {
                 return Err(format!("invalid pan automation in {}", t.name).into());
-            }
-            let trims = sends.iter().map(|s| &s.trims);
-            let mut trims = trims.chain([&t.props.automation.trims]);
-            if !trims.all(|trims| automation::valid(trims, automation::MAX_GAIN)) {
-                return Err(format!("invalid trim automation in {}", t.name).into());
             }
             if !sends
                 .iter()

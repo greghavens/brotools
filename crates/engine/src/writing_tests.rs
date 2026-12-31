@@ -1832,7 +1832,6 @@ fn a_send_changes_over_to_a_hand_and_back_without_a_jump() -> Result<()> {
             pan_points: pinned(-1.).into(),
             mute_points: Default::default(),
             still: None,
-            trims: Default::default(),
             safe: false,
         }];
         doc.tracks.push(Track::auxiliary("Bus".into()));

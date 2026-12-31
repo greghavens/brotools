@@ -74,7 +74,6 @@ impl Track {
         track.props.folder = None;
         if options.volume {
             (track.gain, track.gain_points) = (1., Default::default());
-            track.props.automation.trims = Default::default();
             (track.mute, track.mute_points) = (false, Default::default());
             if let Some(still) = &mut track.props.automation.still {
                 still.gain = 1.;

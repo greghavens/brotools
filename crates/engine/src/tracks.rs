@@ -206,7 +206,6 @@ impl TrackProps {
                     still: None,
                     safe: self.automation.safe,
                     trim: self.automation.trim,
-                    trims: Default::default(),
                 },
                 ..Self::default()
             }
@@ -347,11 +346,6 @@ impl Session {
         self.heard_tracks().map(Self::with_outputs)
     }
     fn heard_tracks(&self) -> Result<Cow<'_, Self>> {
-        if self.tracks.iter().any(Track::has_trims) {
-            let mut own = self.clone();
-            own.coalesce_trims(&(0..own.tracks.len()).collect())?;
-            return Ok(Cow::Owned(own.heard_tracks()?.into_owned()));
-        }
         let shut = takes::shut(&self.tracks);
         let known = shut.iter().zip(&self.tracks);
         let switched = |t: &Track| {
@@ -984,7 +978,6 @@ impl Session {
                 let held = t.frozen.as_ref().filter(|_| !t.is_automation_off());
                 let held = held.map_or(0, |f| f.inserts);
                 t.rest();
-                t.props.automation.trims = Default::default();
                 t.gain_points = Default::default();
                 t.pan_points = Default::default();
                 t.mute_points = Default::default();
@@ -992,7 +985,6 @@ impl Session {
                 open.for_each(|i| i.moves.clear());
                 for send in &mut t.routing.sends {
                     send.gain_points = Default::default();
-                    send.trims = Default::default();
                     send.pan_points = Default::default();
                     send.mute_points = Default::default();
                 }
