@@ -51,3 +51,7 @@ pub(super) fn strips(raw: &[u8]) -> Vec<mixer_of::Strip> {
     let doc = Document::decode(raw).unwrap();
     doc.mixer.unwrap().unwrap().strips
 }
+/// One group with all of these tracks.
+pub(super) fn grouped_as(tracks: &[u16]) -> Vec<u8> {
+    table(&[group("All", tracks)])
+}

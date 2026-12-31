@@ -4,6 +4,7 @@ mod clips;
 mod container;
 mod desk;
 mod document;
+pub(crate) mod export;
 mod gain;
 mod index;
 mod lanes;
@@ -18,6 +19,7 @@ mod newcomers;
 mod numbers;
 mod order;
 pub(crate) mod original;
+pub(crate) mod playlists;
 mod recordings;
 mod remove;
 mod save;
@@ -105,6 +107,8 @@ impl Warnings {
     }
 }
 
+/// Says which playlists became tracks.
+pub(crate) const AS_TRACKS: &str = "Alternate playlists opened as muted tracks: ";
 /// One line per omission for the person opening the session.
 fn describe(v: &Value) -> String {
     let text = |k: &str| v[k].as_str().unwrap_or_default().to_owned();
@@ -199,7 +203,7 @@ fn describe_mixer(v: &Value) -> Option<String> {
     Some(if let Some(reason) = v["mixer_not_applied"].as_str() {
         format!("Mixer settings were not applied: {reason}")
     } else if let Some(names) = list("alternate_playlists") {
-        format!("Alternate playlists opened as muted tracks: {names}")
+        format!("{AS_TRACKS}{names}")
     } else if let Some(names) = list("outputs_in_stereo") {
         format!("These outputs play through the stereo master: {names}")
     } else if let Some(names) = list("inactive_tracks") {
@@ -1095,8 +1099,12 @@ fn write_edits(
         let list = listed::List::of((&written, &media), (&doc, &before.media));
         Ok((session, list))
     };
-    // A track of the document has only the playlist that shows. The others are
-    // named, and stay open.
+    // Playlists that the document has are tracks of its own reading. New ones are named,
+    // and stay open.
+    let mut now = now.clone();
+    let mut joined = before.session.clone();
+    joined.join_sides();
+    playlists::unfold(&mut now, &joined, &doc)?;
     let (now, aside) = now.without_playlists()?;
     let mut user = now.into_owned();
     settle_paths(&mut user, project);
@@ -1229,6 +1237,7 @@ fn write_edits(
     missing.extend(why);
     let mut reopened = parted.clone();
     reopened.join_sides();
+    playlists::fold(&mut reopened, raw);
     Ok(original::Rewritten {
         bytes,
         missing,

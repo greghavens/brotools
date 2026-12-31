@@ -13,7 +13,9 @@ mod locations;
 mod ptx;
 mod smf;
 pub use ptx::{
-    PluginRef, inspect as inspect_ptx,
+    PluginRef,
+    export::{Export, export as export_pro_tools},
+    inspect as inspect_ptx,
     original::{Copies, Moved, Original, Rewritten, Strips},
     seconds::{Second, Seconds},
     stale::Stale,
@@ -101,9 +103,14 @@ pub fn open(path: &Path, choices: &Choices) -> Result<Opened> {
     if ptx::is_document(path) {
         let project = path.with_extension("brotools");
         let raw = ptx::read(path)?;
-        let (mut session, left_out) =
+        let (mut session, mut left_out) =
             ptx::open(&raw, picked.unwrap_or(parent), picked.is_some(), &project)?;
         session.join_sides();
+        let tracks = ptx::playlists::fold(&mut session, &raw);
+        left_out.retain(|l| !l.starts_with(ptx::AS_TRACKS));
+        if !tracks.is_empty() {
+            left_out.push(format!("{}{}", ptx::AS_TRACKS, tracks.join(", ")));
+        }
         return Ok(Opened {
             session,
             original: Some(Original::new(path, raw, picked, &project)),
