@@ -846,6 +846,7 @@ fn a_frozen_track_comes_in_unfrozen() -> Result<()> {
     frozen.frozen = Some(Box::new(brotools_engine::Frozen {
         made: 1,
         lead: 0,
+        shift: 0,
         inserts: 0,
         clips: vec![clip("B.wav", 0, 0, 90)],
     }));

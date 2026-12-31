@@ -3492,6 +3492,7 @@ fn a_click_behind_a_frozen_insert_counts_off() -> Result<()> {
         doc.tracks[1].frozen = Some(Box::new(brotools_engine::Frozen {
             made: 1,
             lead: 0,
+            shift: 0,
             inserts,
             clips: vec![],
         }));

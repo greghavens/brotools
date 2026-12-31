@@ -404,6 +404,9 @@ impl Session {
             t.frozen = None;
         }
         let end = self.end()?;
+        // It goes straight to the master, which frozen audio has to know.
+        doc.tracks[job.track].routing.output = None;
+        doc.tracks[job.track].routing.sends.clear();
         let mut doc = doc.played()?.into_owned();
         doc.minimum_frames = Some(end);
         doc.locations.clear();
@@ -423,8 +426,6 @@ impl Session {
             }
             if i == job.track {
                 t.inserts.truncate(job.inserts);
-                t.routing.output = None;
-                t.routing.sends.clear();
                 if !job.pan {
                     (t.balance, t.pan, t.pan_points) = (0., None, Default::default());
                 }
