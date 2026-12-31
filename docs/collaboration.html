@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Working together · Bro Tools</title>
+  <meta name="description" content="Work on one session with others through a folder that all of you have.">
+  <meta name="theme-color" content="#0c0f14">
+  <meta property="og:title" content="Working together · Bro Tools">
+  <meta property="og:description" content="Work on one session with others through a folder that all of you have.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://greghavens.github.io/brotools/collaboration.html">
+  <meta property="og:image" content="https://greghavens.github.io/brotools/img/share.jpg">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="icon.png?v=4" type="image/png" sizes="256x256">
+  <link rel="preload" href="fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="style.css?v=54bb325b">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top">
+    <div class="top-in">
+      <a class="brand" href="./"><img src="icon.png?v=4" alt="" width="30" height="30">Bro Tools</a>
+      <nav aria-label="Site"><a href="getting-started.html" aria-current="true">Documentation</a><a href="https://github.com/greghavens/brotools">GitHub</a></nav>
+    </div>
+  </header>
+  <div class="docs">
+    <nav class="side" aria-label="Documentation">
+      <p>Learn</p>
+      <a href="getting-started.html">Getting started</a>
+      <a href="recording.html">Recording</a>
+      <a href="editing.html">Editing</a>
+      <a href="mixing.html">Mixing</a>
+      <a href="midi.html">MIDI</a>
+      <p>Sessions</p>
+      <a href="open.html">Opening sessions</a>
+      <a href="projects.html">Projects and backups</a>
+      <a href="collaboration.html" aria-current="page">Working together</a>
+      <p>Advanced</p>
+      <a href="command-line.html">Command line</a>
+      <a href="scripting.html">Scripting</a>
+      <a href="build.html">Building from source</a>
+    </nav>
+    <details class="menu">
+      <summary>Working together</summary>
+      <nav aria-label="Documentation">
+        <a href="getting-started.html">Getting started</a>
+        <a href="recording.html">Recording</a>
+        <a href="editing.html">Editing</a>
+        <a href="mixing.html">Mixing</a>
+        <a href="midi.html">MIDI</a>
+        <a href="open.html">Opening sessions</a>
+        <a href="projects.html">Projects and backups</a>
+        <a href="collaboration.html" aria-current="page">Working together</a>
+        <a href="command-line.html">Command line</a>
+        <a href="scripting.html">Scripting</a>
+        <a href="build.html">Building from source</a>
+      </nav>
+    </details>
+    <script>
+      // Fold the menu once the keyboard moves on, so it never covers the text.
+      const menu = document.querySelector(".menu");
+      menu.addEventListener("focusout", (e) => {
+        if (e.relatedTarget && !menu.contains(e.relatedTarget)) menu.open = false;
+      });
+    </script>
+    <main class="doc" id="main">
+<h1>Working together</h1>
+<p class="lead">Several people can work on one session through a folder that all of them have. There is no account and no server.</p>
+<h2 id="share-a-session">Share a session</h2>
+<p>You need a folder that everybody can write to: a network drive, or one that a program of yours keeps in step between your computers. Save the session, choose <strong>File → Share Session…</strong>, type your name and click <strong>Share This Session…</strong>. Bro Tools makes a folder for the session inside of the one you choose and posts your tracks there with their recordings.</p>
+<p>The others choose <strong>File → Open Shared Session…</strong>, pick that new folder and then a place for a session of their own. Everybody works on a session of their own and exchanges tracks with the rest.</p>
+<h2 id="post-and-load">Post and load tracks</h2>
+<p>The <strong>Collaboration</strong> window lists the shared tracks.</p>
+<ul>
+  <li><strong>Post</strong> gives the others what you have changed on a track. <strong>Load</strong> gets what one of them has posted. <strong>Post All My Changes</strong> and <strong>Load All</strong> do that for every track.</li>
+  <li><strong>Post by Itself</strong> and <strong>Load by Itself</strong> do it for you while nothing plays. What is loaded together is one step to undo.</li>
+  <li><strong>Share Selected Track</strong> adds a track that is not shared yet.</li>
+</ul>
+<p>What you have not posted is never replaced. If you and somebody else changed the same track, choose <strong>Load as New Track</strong> to have both, or <strong>Post Over Theirs</strong>. Their post stays in the folder.</p>
+<h2 id="owners">Owners</h2>
+<p>Click <strong>Take</strong> to own a track while you work on it. The others can load it and cannot post it until you click <strong>Release</strong>. They can <strong>Request</strong> it, which you see beside its name, or <strong>Seize</strong> it if you are gone. A track that nobody owns can be posted by everybody.</p>
+<p>If two of you take or post a track at the same moment, one of them is first, and it is the same one for everybody. The other is told, and a post that came second can still be loaded as a new track.</p>
+<h2 id="shared-folder">What is in the folder</h2>
+<p>Each post is a file of its own that is never changed, and each recording is there once. Please leave them as they are. Files that have not arrived whole are named in the window and waited for. The recordings you load are copied into <strong>Shared Audio</strong> beside your session.</p>
+<p>Tracks are shared with their playlists, clips, notes, automation, sends and plug-ins. A track that needs a bus is loaded once that bus is there. Tempo, meter, markers, folders, VCA masters and groups stay with each session, so agree on a tempo first. All sessions need the same sample rate.</p>
+<nav class="next" aria-label="More documentation"><a rel="prev" href="projects.html"><span>Previous</span>Projects and backups</a><a rel="next" href="command-line.html"><span>Next</span>Command line</a></nav>
+    </main>
+    <nav class="toc" aria-label="On this page">
+      <p>On this page</p>
+      <a href="#portable-copies-and-offline-recordings">Portable copies and offline recordings</a>
+      <a href="#recover-unsaved-edits">Recover unsaved edits</a>
+    </nav>
+  </div>
+  <footer class="foot">
+    <div class="wrap">
+      <p>Bro Tools is free, open-source software under the MIT license. Pro Tools is a trademark of Avid Technology, Inc. Bro Tools is an independent project.</p>
+      <nav aria-label="Footer"><a href="getting-started.html">Documentation</a><a href="https://github.com/greghavens/brotools">GitHub</a><a href="https://github.com/greghavens/brotools/blob/main/LICENSE">License</a></nav>
+    </div>
+  </footer>
+</body>
+</html>
