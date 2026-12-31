@@ -8,10 +8,13 @@ pub mod clap;
 mod far;
 pub mod helper;
 mod keep;
+mod plugs;
+mod print;
 pub mod scan;
 mod units;
 pub mod wire;
 pub use keep::{Helper, Hosting, LEAD, State, Status};
+pub use plugs::{Plugs, Told};
 pub use units::{LEVEL, Unit};
 /// The left and the right sample.
 pub type Frame = [f32; 2];
