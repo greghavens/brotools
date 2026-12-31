@@ -467,7 +467,7 @@ impl Studio {
     fn nudge(&mut self, seconds: f64) {
         self.catch_up();
         let Some(doc) = &self.doc else { return };
-        let to = self.cursor as f64 + seconds * f64::from(doc.sample_rate);
+        let to = self.whence() as f64 + seconds * f64::from(doc.sample_rate);
         self.action(Action::Seek(to.max(0.) as u64));
     }
     pub(super) fn heed(&mut self, desk: usize, event: Event, free: bool) {
@@ -510,7 +510,7 @@ impl Studio {
                     self.surfaces.winding = Some((desk, button, Instant::now() + HOLD));
                     // A tap can be over before the next look at the clock.
                     if free {
-                        let to = self.nudged(self.cursor, button == Button::Forward);
+                        let to = self.nudged(self.whence(), button == Button::Forward);
                         self.action(Action::Seek(to));
                     }
                 } else if self
