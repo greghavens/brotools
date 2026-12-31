@@ -2827,8 +2827,14 @@ impl Studio {
             && pos.x >= left
         {
             self.editors.picks += 1;
-            self.span = None;
-            action = Some(Action::Seek(pointer_frame(pos.x)));
+            // The insertion point stays on its track, or in its lane.
+            let at = pointer_frame(pos.x);
+            let own = self.span.take().filter(|_| self.selection.is_none());
+            self.span = own.and_then(|s| {
+                let point = tools::Span::new(*s.tracks().start(), at.min(self.end));
+                Some(point.in_lane(Some(s.lane()?)))
+            });
+            action = Some(Action::Seek(at));
         }
         // Dragging along the ruler selects that time on every track.
         let last = doc.tracks.len().saturating_sub(1);
@@ -3476,8 +3482,10 @@ impl Studio {
         }
         if let Some((i, ask)) = lane_touched {
             match ask {
-                lane_edit::Ask::Seek(at) => {
+                lane_edit::Ask::Seek(lane, at) => {
                     self.choose_lane(i);
+                    let point = tools::Span::new(i, at.min(self.end));
+                    self.span = Some(point.in_lane(Some(lane)));
                     action = Some(Action::Seek(at));
                 }
                 lane_edit::Ask::Zoom(at, by) => {
