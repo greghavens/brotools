@@ -82,6 +82,13 @@ impl Studio {
                         self.ask_export();
                     }
                 });
+                // One window shares, opens and shows what the others do.
+                for name in ["Share Session…", "Open Shared Session…"] {
+                    if ui.button(name).clicked() {
+                        ui.close();
+                        self.shared.open = true;
+                    }
+                }
                 self.midi_menu(ui);
                 self.media_menu(ui);
                 ui.separator();
