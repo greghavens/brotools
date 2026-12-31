@@ -865,7 +865,8 @@ mod tests {
         // Placed again, it is written like any other.
         let clip = studio.doc.as_ref().unwrap().loose[0].clone();
         studio.run(Action::Undo(false))?;
-        studio.put_listed(&[clip], Some(vec![0]), 4_000)?;
+        let held = studio.grip(vec![clip])?;
+        studio.put_listed(&held, Some(0), 4_000)?;
         assert_eq!(at(&studio), 4_000);
         drop(dir);
         Ok(())
