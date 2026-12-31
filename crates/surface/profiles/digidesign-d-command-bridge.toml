@@ -1,0 +1,7 @@
+schema = 1
+name = "Digidesign D-Command through a bridge"
+status = "unverified"
+note = "Its own network protocol is not spoken here. It needs Neyrinck V-Control Pro, a separate program for Mac or Windows, set to Mackie Control for a DAW that is not Pro Tools. This is the main unit alone, with 8 strips. A second Fader Module only works with Pro Tools. So does the whole D-Control, which has no entry here for that reason."
+protocol = "mackie_control"
+units = 1
+ports = ["V-Control", "V-Control XT-2", "V-Control XT-3", "V-Control XT-4"]
