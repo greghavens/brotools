@@ -1259,8 +1259,13 @@ pub(super) mod tests {
         window.frame(vec![egui::Event::PointerMoved(unity)]);
         window.studio.run(Action::Undo(false))?;
         assert_ne!(level(&window), 1.);
-        let both = vec![primary(unity, true), primary(unity, false)];
-        alt(&mut window, both);
+        let both = [true, false].map(|pressed| egui::Event::PointerButton {
+            pos: unity,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::ALT,
+        });
+        alt(&mut window, both.into());
         window.frame(vec![]);
         assert_eq!(level(&window), 1.);
         Ok(())
