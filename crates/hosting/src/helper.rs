@@ -1,6 +1,6 @@
 //! The other side: what runs in the helper process.
 use super::{
-    Result, units,
+    Result, Unit, units,
     wire::{Answer, Ask, GREETING, VERSION},
 };
 use std::{
@@ -9,12 +9,22 @@ use std::{
     thread,
 };
 
-/// Serves one plug-in until `from` ends. That is noticed even while the plug-in
-/// hangs, and `gone` is called then.
+/// The same as `serve`, with the plug-ins for tests alone.
 pub fn run(
+    from: impl Read + Send + 'static,
+    to: impl Write,
+    gone: impl FnOnce() + Send + 'static,
+) -> Result<()> {
+    serve(from, to, gone, |id, _| units::open(id))
+}
+/// Serves one plug-in until `from` ends. That is noticed even while the plug-in
+/// hangs, and `gone` is called then. `open` makes the plug-in of a name, for this
+/// rate.
+pub fn serve(
     mut from: impl Read + Send + 'static,
     mut to: impl Write,
     gone: impl FnOnce() + Send + 'static,
+    open: impl FnOnce(&str, u32) -> Result<Box<dyn Unit>>,
 ) -> Result<()> {
     to.write_all(&GREETING)?;
     to.flush()?;
@@ -44,7 +54,7 @@ pub fn run(
     if rate == 0 {
         return refuse(&mut to, "there is no rate of zero".into());
     }
-    let mut unit = match units::open(&id) {
+    let mut unit = match open(&id, rate) {
         Ok(unit) => unit,
         Err(e) => return refuse(&mut to, e.to_string()),
     };
