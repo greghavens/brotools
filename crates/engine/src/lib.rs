@@ -411,9 +411,10 @@ impl Session {
     }
     /// As `audition`, for a player whose strips report their levels.
     pub fn metered(&self, path: &Path, pool: &mut MediaPool) -> Result<Player> {
-        let mut player = self.plan(path, pool, true)?;
+        let own = self.hosted(pool, pool.how);
+        let mut player = own.plan(path, pool, true)?;
         if player.graph.is_none() {
-            let heard = self.heard()?;
+            let heard = own.heard()?;
             let tracks = &heard.played()?.tracks;
             (player.graph, _) = routing::Graph::compile(tracks, true, self.sample_rate)?;
         }
@@ -424,6 +425,9 @@ impl Session {
         Ok(player)
     }
     fn plan(&self, path: &Path, pool: &mut MediaPool, audition: bool) -> Result<Player> {
+        if let std::borrow::Cow::Owned(doc) = self.hosted(pool, pool.how) {
+            return doc.plan(path, pool, audition);
+        }
         if self.version != 1 || self.sample_rate == 0 {
             return Err("invalid version or rate".into());
         }
@@ -1114,6 +1118,13 @@ impl Player {
     pub fn latency(&self) -> usize {
         self.graph.as_ref().map_or(0, |g| g.latency)
     }
+    /// An error once a plug-in has left something out of what goes into a file.
+    fn sound(&self) -> Result<()> {
+        match self.graph.as_ref().and_then(|g| g.failed()) {
+            Some(why) => Err(why.into()),
+            None => Ok(()),
+        }
+    }
     fn processed(&self) -> bool {
         self.graph.as_ref().is_some_and(|g| g.processed)
     }
@@ -1686,6 +1697,7 @@ impl Player {
                 let from = if at < start { start } else { end };
                 let len = (from - at).min(buf.len() as u64) as usize;
                 self.step(&mut buf[..len]);
+                self.sound()?;
                 if at >= start {
                     consume(at - late, &buf[..len], &self)?;
                 } else {
