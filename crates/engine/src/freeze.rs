@@ -12,10 +12,16 @@ pub struct Frozen {
     pub made: u64,
     /// How many inserts, from the top, the audio already went through.
     pub inserts: usize,
+    /// How far ahead of the session the audio begins. The clips are that much later.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub lead: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clips: Vec<Clip>,
 }
 
+fn is_zero(frames: &u64) -> bool {
+    *frames == 0
+}
 impl Track {
     /// The clips on the timeline and those of the frozen audio.
     pub(super) fn recordings(&self) -> impl Iterator<Item = &Clip> {
@@ -102,7 +108,9 @@ impl Session {
             track.clips = frozen.clips;
             (track.routing.frozen, track.routing.spent) = (true, late);
             let lag = delays::Lag::of(track, 0, self.sample_rate, self.grouping.uncompensated);
-            track.routing.printed = arrive + late - lag.printed;
+            // The strip has to wait for what comes ahead of the session.
+            track.routing.lead = usize::try_from(frozen.lead)?;
+            track.routing.printed = (arrive + late - lag.printed).max(track.routing.lead);
             if let Some(midi) = &mut track.midi {
                 // The tempo stays, the notes are in the audio.
                 midi.hush();
@@ -182,10 +190,11 @@ impl Session {
         let root = parent(project).canonicalize()?.join(FOLDER);
         let made = self.render(project, pool, &jobs, &root, "freeze", (reserved, watch))?;
         let mut doc = self.clone();
-        for (n, (job, clips)) in jobs.iter().zip(made.clips).enumerate() {
+        for (n, (job, (clips, lead))) in jobs.iter().zip(made.clips).enumerate() {
             doc.tracks[job.track].frozen = Some(Box::new(Frozen {
                 made: stamp + n as u64,
                 inserts: job.inserts,
+                lead,
                 clips,
             }));
         }
