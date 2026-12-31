@@ -536,7 +536,7 @@ impl Studio {
         };
         builder = builder.with_window_level(level);
         let id = egui::ViewportId::from_hash_of(("midi editor", ed.id));
-        ctx.show_viewport_immediate(id, builder, |ctx, class| {
+        let shown = window::viewport(ctx, id, builder, |ctx, class| {
             if class == egui::ViewportClass::Embedded {
                 let mut open = true;
                 egui::Window::new(&name)
@@ -563,7 +563,8 @@ impl Studio {
                 *space |= ctx.input(|i| i.key_pressed(egui::Key::Space));
             }
             !ctx.input(|i| i.viewport().close_requested())
-        })
+        });
+        shown.unwrap_or_else(|open| open)
     }
     /// Keys of a window that has the focus.
     pub(super) fn midi_editor_keys(&mut self, ctx: &egui::Context, ed: &mut Editor) {
