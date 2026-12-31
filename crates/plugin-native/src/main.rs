@@ -31,8 +31,11 @@ fn run() -> Result<()> {
             thread::sleep(Duration::from_secs(1));
             std::process::exit(0)
         };
-        let open = move |name: &str, rate| -> Result<Box<dyn brotools_hosting::Unit>> {
-            Ok(Box::new(door.open(name, rate)?))
+        let open = move |name: &str,
+                         rate,
+                         values: &[(u32, f64)]|
+              -> Result<Box<dyn brotools_hosting::Unit>> {
+            Ok(Box::new(door.open(name, rate, values)?))
         };
         helper::serve(std::io::stdin(), out, gone, open)
     })?;
