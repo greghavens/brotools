@@ -85,14 +85,30 @@ fn far(doc: &Session) -> BTreeMap<&Path, Vec<Span>> {
 /// one that came back a bit.
 fn later(old: &BTreeMap<&Path, Vec<Span>>, new: &BTreeMap<&Path, Vec<Span>>) -> bool {
     new.iter().any(|(media, new)| {
-        let old = old.get(media).map_or(&[][..], |o| o);
+        let mut old = old.get(media).cloned().unwrap_or_default();
+        // What has not changed is no part of anything else.
+        let mut same = BTreeMap::<(u64, u64), usize>::new();
+        for own in &old {
+            *same.entry((own.start, own.end)).or_default() += 1;
+        }
+        let mut new = new.clone();
+        let mut take = |s: &Span| match same.get_mut(&(s.start, s.end)) {
+            Some(count) if *count > 0 => {
+                *count -= 1;
+                true
+            }
+            _ => false,
+        };
+        new.retain(|s| !take(s));
+        // Now it counts only those that are not found again.
+        old.retain(|s| take(s));
         // Those that begin by now, the nearest end first, and up to where each has
         // its parts already.
         let mut there = BTreeMap::<(u64, usize), u64>::new();
         let mut next = old.iter().enumerate().peekable();
         let mut left = vec![true; old.len()];
         let mut moved = vec![];
-        for part in new {
+        for part in &new {
             while let Some((n, own)) = next.next_if(|(_, own)| own.start <= part.start) {
                 there.insert((own.end, n), own.start);
             }
@@ -194,6 +210,14 @@ mod tests {
             (&[(0, 100), (far, 60), (far + 40, 60)], false),
         ] {
             assert_eq!(allowed(&now, &session(clips)), fine, "{clips:?}");
+        }
+        // Only the longer one of two is cut. The other is as it was.
+        for short in [60, 40, 30] {
+            let two = session(&[(far, 100), (far, short)]);
+            let cut = session(&[(far, 40), (far + 40, 60), (far, short)]);
+            assert!(allowed(&two, &cut), "{short}");
+            let more = session(&[(far, 40), (far + 40, 60), (far, short), (far, short)]);
+            assert!(!allowed(&two, &more), "{short}");
         }
         // As many as there were, such as both sides of a pair, cut or not.
         let pair = session(&[(far, 100), (far, 100), (far + 10, 50)]);
