@@ -394,6 +394,48 @@ fn a_running_take_keeps_the_session_together() -> Result<()> {
     Ok(())
 }
 #[test]
+fn automation_in_lanes_is_not_edited_during_a_take() -> Result<()> {
+    let mut desk = Desk::new()?;
+    use edits::Command;
+    use riding::What;
+    use special::Special;
+    let mut next = desk.studio.doc.clone().unwrap();
+    let point = brotools_engine::GainPoint {
+        frame: 100,
+        gain: 0.5,
+        step: false,
+    };
+    next.tracks[0].gain_points = [point].into();
+    desk.studio.put_curves(next)?;
+    desk.studio.do_lanes(0, auto_lanes::Do::Only(What::Volume));
+    let lane = desk.studio.auto_lanes.id(0, What::Volume);
+    let span = tools::Span::over(0..=0, &(0..1_000)).in_lane(lane);
+    desk.studio.mark(span.clone())?;
+    desk.studio.run(Action::Copy(false))?;
+    desk.studio.span = None;
+    desk.arm(&[1]);
+    desk.record()?;
+    desk.step(20);
+    desk.studio.span = Some(span);
+    let doc = desk.studio.doc.clone();
+    for a in [
+        Action::Copy(true),
+        Action::Delete,
+        Action::ClearRange,
+        Action::Paste,
+        Action::Duplicate,
+        Command::Special(Special::Paste { fill: true }).into(),
+        Command::Special(Special::ToCurrent).into(),
+    ] {
+        let why = desk.studio.run(a).unwrap_err();
+        assert_eq!(why.to_string(), BUSY);
+        assert_eq!(desk.studio.doc, doc);
+    }
+    desk.studio.press_record()?;
+    desk.land();
+    Ok(())
+}
+#[test]
 fn a_fader_moves_during_a_take_and_undoes_after_it() -> Result<()> {
     let mut desk = Desk::new()?;
     desk.arm(&[2]);
