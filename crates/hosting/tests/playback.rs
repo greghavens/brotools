@@ -764,7 +764,8 @@ fn values_of_a_session_are_held_to_the_controls() -> Result<()> {
 #[test]
 fn a_helper_that_has_ended_was_heard_to_its_last_word() -> Result<()> {
     let mut room = Room::new(1);
-    let most = brotools_hosting::wire::STATE;
+    // Far more than a pipe holds, and soon said by a slow computer too.
+    let most = brotools_hosting::wire::STATE / 4;
     let hosting = Hosting::open(helper(), &format!("test/large/{most}"), RATE)?;
     for level in [0.75, 0.125, 0.25] {
         let mut player = room.player(&hosting);
