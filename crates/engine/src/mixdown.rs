@@ -310,6 +310,9 @@ impl Session {
         let beside = froms.iter().any(Option::is_some);
         let whole = 0..player.end + player.tail_of(beside);
         let range = range.unwrap_or(whole);
+        if range.is_empty() {
+            return Err("there is nothing to write".into());
+        }
         let frames = range.end - range.start;
         if frames > LONGEST {
             return Err("the mix is too long for one WAV file".into());
