@@ -513,16 +513,20 @@ fn whole(doc: &Session, new: &New) -> Vec<bool> {
     new.iter().map(whole).collect()
 }
 /// Leave only the latest pass of `length` frames to be placed, and return the
-/// earlier ones. A last pass that ended before its middle is given up, unless
-/// it is all there is.
+/// others. A last pass that ended before its middle is one of those, unless it is
+/// all there is.
 fn split(new: &mut New, length: u64) -> Vec<Vec<(usize, Vec<Clip>)>> {
     let mut earlier = Vec::new();
     for (track, clips) in new {
-        if clips.len() > 1 && clips.last().is_some_and(|c| c.frames < length.div_ceil(2)) {
-            clips.pop();
-        }
+        let short = |c: &mut Clip| c.frames < length.div_ceil(2);
+        let short = if clips.len() > 1 {
+            clips.pop_if(short)
+        } else {
+            None
+        };
         let latest = clips.split_off(clips.len().saturating_sub(1));
-        for (n, clip) in std::mem::replace(clips, latest).into_iter().enumerate() {
+        let others = std::mem::replace(clips, latest).into_iter().chain(short);
+        for (n, clip) in others.enumerate() {
             earlier.resize_with(earlier.len().max(n + 1), Vec::new);
             earlier[n].push((*track, vec![clip]));
         }
