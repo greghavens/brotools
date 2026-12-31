@@ -1,9 +1,10 @@
 //! Finds the CLAP plug-ins of this computer. A helper process of its own looks into
 //! each file, so a bad one ends neither Bro Tools nor the search. What was found is
 //! kept on disk, and a file that crashed or hung is left alone from then on.
+pub use super::clap::Found;
 use super::{
     Helper, Result,
-    clap::{CLAP, Found, HEAD, MOST, System, Told, fits, name},
+    clap::{CLAP, HEAD, MOST, System, Told, fits, name},
     wire::TEXT,
 };
 use brotools_engine::{file_sha256, plugins::Foreign, sha256};
@@ -205,6 +206,8 @@ pub enum Which<'a> {
     New,
     /// These and this one, whatever came of it before.
     Again(&'a Path),
+    /// These and those that crashed or hung.
+    Bad,
     All,
 }
 pub struct Scan<'a> {
@@ -256,9 +259,11 @@ impl Scan<'_> {
                 break;
             }
             let name = file.to_string_lossy().into_owned();
+            let bad = || known.get(&name).is_some_and(|e| e.outcome.is_bad());
             let asked = match which {
                 Which::New => false,
                 Which::Again(one) => one == file,
+                Which::Bad => bad(),
                 Which::All => true,
             };
             let entry = self.look(file, known.get(&name).filter(|_| !asked))?;
