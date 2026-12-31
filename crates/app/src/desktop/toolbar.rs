@@ -701,6 +701,8 @@ impl Studio {
                         ui.data_mut(|d| d.remove::<u64>(name));
                     }
                     if presses > 0 {
+                        // The latest press winds, and no older one on a surface.
+                        self.surfaces.winding = None;
                         let to = (0..presses).fold(from, |at, _| self.nudged(at, forward));
                         wind = Some((from, to, forward, press.id));
                     } else if long {
@@ -729,6 +731,7 @@ impl Studio {
         });
         let clicks: Vec<_> = clicks.collect();
         if let Some((forward, last)) = clicks.last() {
+            self.surfaces.winding = None;
             let to = clicks
                 .iter()
                 .fold(from, |at, (to, _)| self.nudged(at, *to).min(self.end));

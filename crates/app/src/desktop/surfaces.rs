@@ -292,7 +292,7 @@ pub(super) struct Surfaces {
     pub(super) wide: std::collections::BTreeMap<u64, Wide>,
     /// The winding button that is down, and when it last moved the cursor. That
     /// lies ahead for as long as the press may be a tap.
-    winding: Option<(usize, Button, Instant)>,
+    pub(super) winding: Option<(usize, Button, Instant)>,
     panel: Option<Panel>,
     /// One at a time, also if the window closes and opens again.
     asked: Asked,
