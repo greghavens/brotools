@@ -147,6 +147,32 @@ impl Suite {
     }
 }
 impl Suites {
+    #[cfg(test)]
+    pub fn keys(&self) -> impl Iterator<Item = Option<String>> + '_ {
+        self.open.iter().map(|s| s.job.insert.key.clone())
+    }
+    #[cfg(test)]
+    pub fn set_key(&mut self, name: &str) {
+        self.open[0].job.insert.key = Some(name.into());
+    }
+    /// Key inputs go on listening to their tracks when those get other names.
+    pub(super) fn follow_keys(
+        &mut self,
+        before: &Session,
+        now: &Session,
+        places: &[Option<usize>],
+    ) {
+        for suite in &mut self.open {
+            let Some(key) = &mut suite.job.insert.key else {
+                continue;
+            };
+            let mut rows = before.rows().filter(|&i| before.tracks[i].name == *key);
+            let to = rows.next().and_then(|i| *places.get(i)?);
+            if let Some(track) = to.and_then(|i| now.tracks.get(i)) {
+                key.clone_from(&track.name);
+            }
+        }
+    }
     pub fn busy(&self) -> bool {
         self.work.is_some()
     }
@@ -787,6 +813,13 @@ impl Studio {
             *asked = Some(Ask::Target);
         }
     }
+    /// The tracks that a key input can listen to.
+    pub(super) fn key_names(&self) -> Vec<String> {
+        let tracks = self.doc.iter();
+        let tracks = tracks.flat_map(|d| d.rows().map(|i| &d.tracks[i]));
+        let audio = tracks.filter(|t| t.midi.is_none() && !t.routing.auxiliary);
+        audio.map(|t| t.name.clone()).collect()
+    }
     fn audiosuite_key(&self, ui: &mut egui::Ui, o: Pos2, own: &mut Suite) {
         text(
             ui,
@@ -797,9 +830,7 @@ impl Studio {
             "KEY",
         );
         let key = &mut own.job.insert.key;
-        let tracks = self.doc.iter().flat_map(|d| &d.tracks);
-        let audio = tracks.filter(|t| t.midi.is_none() && !t.routing.auxiliary);
-        let names: Vec<String> = audio.map(|t| t.name.clone()).collect();
+        let names = self.key_names();
         if key.as_ref().is_some_and(|k| !names.contains(k)) {
             *key = None;
         }

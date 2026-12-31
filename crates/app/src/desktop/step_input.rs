@@ -311,10 +311,24 @@ impl StepInput {
     /// The keys of a trigger that is being learned, then those of the keypad.
     fn keys(&mut self, ctx: &egui::Context) -> Vec<Press> {
         let mut presses = vec![];
-        // A field that is written in has the keys. They come again if that is not
-        // known yet.
-        let other = keypad::is_typed_in(ctx) || keypad::is_unsure(ctx);
-        if other && self.learning.is_none() {
+        // A field that is written in has the keys. If that is not known yet, its own
+        // come again, from the keypad and from the row of numbers.
+        let unsure = self.learning.is_none() && keypad::is_unsure(ctx);
+        if unsure && self.keypad && self.on {
+            keypad::wait(ctx, |e| match e {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => {
+                    let own = [Key::Period, Key::Num0, Key::Num3];
+                    modifiers.is_none() && (DIGITS.contains(key) || own.contains(key))
+                }
+                _ => false,
+            });
+        }
+        if unsure || keypad::is_typed_in(ctx) && self.learning.is_none() {
             return presses;
         }
         // A button with the focus is pressed with Enter.

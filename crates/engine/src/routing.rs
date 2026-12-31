@@ -534,7 +534,7 @@ pub fn arrivals(tracks: &[Track], rate: u32) -> Result<Vec<usize>> {
             edges.extend(found.map(|to| (i, to)));
         }
         for (key, ..) in &plans[i].keys {
-            let found = tracks.iter().position(|t| t.name == *key);
+            let found = tracks.iter().position(|t| t.answers_to(key));
             edges.extend(found.map(|from| (from, i)));
         }
     }
@@ -692,7 +692,7 @@ impl Graph {
         for (target, &(ref name, key, before)) in wanted {
             let own = tracks.iter().enumerate();
             let own = own.filter(|(_, t)| t.routing.exit.is_none());
-            let mut found = own.filter(|(_, t)| t.name == *name);
+            let mut found = own.filter(|(_, t)| t.answers_to(name));
             let (Some((source, _)), None) = (found.next(), found.next()) else {
                 return Err(format!(
                     "key input {name:?} on {} needs exactly one track with that name",

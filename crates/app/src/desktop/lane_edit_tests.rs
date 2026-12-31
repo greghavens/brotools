@@ -1164,3 +1164,22 @@ fn a_mute_is_not_edited_by_hand_in_its_lane() -> Result<()> {
 fn choice_in(lane: Option<u64>) -> tools::Span {
     tools::Span::over(0..=0, &(12_000..36_000)).in_lane(lane)
 }
+/// Automation stays with the track, and so does what is selected in it.
+#[test]
+fn a_selection_in_a_lane_outlasts_another_playlist() -> Result<()> {
+    let mut w = window(Tool::Select)?;
+    curve(&mut w, 0, &[(9_600, 1.), (24_000, 0.5), (40_000, 1.)]);
+    let (a, b) = (at(&w, 0.45, 0.1), at(&w, 0.55, 0.1));
+    drag(&mut w, a, b, Modifiers::NONE);
+    let was = w.studio.span.clone().unwrap();
+    assert!(was.lane().is_some());
+    let fresh = playlists::Act::Fresh {
+        copy: false,
+        every: false,
+    };
+    w.studio.track_do_on(0, board::Do::Playlist(fresh));
+    assert!(doc(&w).tracks[0].clips.is_empty(), "{}", w.studio.status);
+    assert_eq!(w.studio.span, Some(was));
+    assert!(w.studio.chosen_lane().is_some());
+    Ok(())
+}

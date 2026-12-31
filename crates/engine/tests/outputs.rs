@@ -403,7 +403,7 @@ fn files_have_no_tail_of_what_a_muted_send_holds_back() -> Result<()> {
     let heard = u64::from(hound::WavReader::open(&file)?.duration());
     assert_eq!(heard, open);
     // Whoever turns something else leaves what is shut as it is.
-    let mut player = shut.prepare(&path)?;
+    let player = shut.prepare(&path)?;
     shut.tracks[1].balance = 0.5;
     assert!(player.mixer().set(1, &shut.tracks[1]));
     let file = path.with_file_name("beside.wav");

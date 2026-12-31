@@ -5633,3 +5633,57 @@ fn tab_moves_the_selection_and_not_a_running_take() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn takes_go_to_the_playlist_that_shows() -> Result<()> {
+    use playlists::Act;
+    let mut desk = Desk::new()?;
+    let fresh = board::Do::Playlist(Act::Fresh {
+        copy: false,
+        every: false,
+    });
+    desk.arm(&[1]);
+    let take = |desk: &mut Desk| -> Result<()> {
+        desk.studio.cursor = 0;
+        desk.record()?;
+        desk.step(30);
+        // Nothing switches under a running take.
+        let before = desk.studio.doc.clone();
+        desk.studio.track_do_on(1, fresh);
+        assert_eq!(desk.studio.status, format!("Error · {BUSY}"));
+        assert_eq!(desk.studio.doc, before);
+        desk.studio.run(Action::Stop)?;
+        desk.land();
+        Ok(())
+    };
+    take(&mut desk)?;
+    let first = desk.clips(1).to_vec();
+    desk.studio.track_do_on(1, fresh);
+    // The track stays armed under its new name, which its files get.
+    assert!(desk.studio.arm.has(1) && desk.clips(1).is_empty());
+    take(&mut desk)?;
+    assert!(desk.clips(1)[0].media.ends_with("Kick.01_01.wav"));
+    let doc = desk.studio.doc.clone().unwrap();
+    let lane = doc.playlists(1)[0].lane;
+    assert_eq!(doc.tracks[lane].clips, first);
+    // The files of a playlist that is not showing keep their names.
+    let kept = desk.studio.history.media(&doc);
+    assert!(kept.filter(|f| f.0 == first[0].media).count() > 0);
+    // Passes of a loop are more playlists of the same track.
+    looped(&mut desk, 0..48000, 520)?;
+    let doc = desk.studio.doc.clone().unwrap();
+    let names = doc.playlists(1).into_iter().map(|p| (p.name, p.aside));
+    assert_eq!(
+        names.collect::<Vec<_>>(),
+        [
+            ("Kick".into(), true),
+            ("Kick.01".into(), false),
+            ("Kick.01 · Take 2".into(), false),
+            ("Kick.01 · Take 3".into(), false),
+        ]
+    );
+    desk.studio.run(Action::Undo(false))?;
+    desk.studio
+        .track_do_on(1, board::Do::Playlist(Act::Step(false)));
+    assert_eq!(desk.clips(1), first);
+    Ok(())
+}

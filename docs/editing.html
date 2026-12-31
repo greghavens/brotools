@@ -155,6 +155,21 @@
 <p><strong>Scroll Next</strong> shows the next line in the middle of the window, and <kbd>Alt</kbd>-click shows the one before. <strong>Show Trigger Time</strong> writes the bar and beat beside each line.</p>
 <p>If you do not know how long the selection is, type its start and the time signature. Then start playback and click <strong>Tap End B|B</strong> with the beat until the end stops changing.</p>
 <p>To use the beats of one track on others, such as a bass drum for a whole kit, analyze it by itself. Then add the other tracks to the selection without changing its start or end, and click <strong>Separate</strong>.</p>
+<h2 id="playlists">Playlists</h2>
+<p>A track can hold any number of playlists. Each one has its own clips and fades. The fader, plug-ins, sends and automation belong to the track and stay as they are when you change the playlist.</p>
+<p>Click the <strong>Playlist selector</strong>, the arrow on an audio track in the Edit window. It is blue once a track has several playlists.</p>
+<ul>
+<li>Choose a playlist by its name to show it. Playback goes on, and the time you selected stays selected.</li>
+<li><strong>New…</strong> shows an empty playlist, for example for the next take.</li>
+<li><strong>Duplicate…</strong> makes a copy to try something on, and keeps the original.</li>
+<li><strong>Rename…</strong> renames the track and the playlist that shows. They share one name.</li>
+<li><strong>Delete Unused…</strong> lists the playlists that are not showing. Pick several with <kbd>Shift</kbd> or <kbd>Ctrl</kbd> (<kbd>Command</kbd> on a Mac). This cannot be undone and clears the undo history. The audio files stay on disk.</li>
+</ul>
+<p>If you delete a track, its playlists go with it, and Undo brings them all back. Insert Time and Cut Time move the clips of all playlists, so that they stay in time with the song.</p>
+<p>New playlists are named after the track with a number: Kick, Kick.01, Kick.02. New recordings take the name of the playlist they are made on.</p>
+<p><kbd>Shift</kbd>+<kbd>Down</kbd> and <kbd>Shift</kbd>+<kbd>Up</kbd> show the next and the previous playlist of the selected tracks. On a Mac, <kbd>Control</kbd>+<kbd>\</kbd> makes a new playlist on the first selected track and <kbd>Command</kbd>+<kbd>Control</kbd>+<kbd>\</kbd> duplicates the one that shows. Add <kbd>Option</kbd> for every track, or <kbd>Option</kbd>+<kbd>Shift</kbd> for all selected tracks.</p>
+<p>Both sides of a stereo pair change together, and so do the tracks of an edit group that is on. A new playlist gets the same number on all of them. If you go back to Kick.01, every track of the group shows its own .01, and a track that joined later gets an empty one.</p>
+<p>All playlists are saved in the Bro Tools session and collected with it. When you save a Pro Tools session, the playlist that shows on each track goes into the file. Bro Tools lists the others before it saves and keeps them open. Save as a Bro Tools session to keep them all.</p>
 <h2 id="zoom">Zoom</h2>
 <p>The zoom buttons sit beside the edit modes. The outer two zoom out and in along the timeline. The one with the waveform makes every waveform higher or lower. Click for one step, or drag to zoom smoothly.</p>
 <ul>
@@ -207,6 +222,7 @@
       <a href="#keyboard-focus">Keyboard Focus</a>
       <a href="#tab">Tab to Transients</a>
       <a href="#beat-detective">Beat Detective</a>
+      <a href="#playlists">Playlists</a>
       <a href="#clipboard">Clipboard</a>
       <a href="#clip-mute-and-stereo-edits">Clip mute and stereo edits</a>
       <a href="#crossfades">Crossfades</a>

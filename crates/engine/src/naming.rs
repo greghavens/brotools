@@ -269,6 +269,9 @@ impl Session {
         let mut new = BTreeMap::new();
         for (&i, name) in names {
             let track = self.tracks.get(i).ok_or("unknown track")?;
+            if self.is_aside(i) {
+                return Err(format!("the playlist {} is not showing", track.name).into());
+            }
             let name = name.trim();
             let Some((other, stem)) = self.twin(i) else {
                 new.insert(i, name.to_owned());
