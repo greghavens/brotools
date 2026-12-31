@@ -50,19 +50,25 @@ impl Studio {
             .as_ref()
             .map_or(self.cursor, |p| p.ctrl.cursor());
         editor.insert(frame, None);
-        self.commit_locations(editor.draft);
-    }
-    fn commit_locations(&mut self, mut draft: Vec<Location>) {
-        self.commit_pending_mix();
-        let Some(doc) = &mut self.doc else { return };
-        if draft == doc.locations {
-            return;
+        if let Err(e) = self.commit_locations(editor.draft) {
+            self.status = format!("Error · {e}");
         }
+    }
+    pub(super) fn commit_locations(&mut self, mut draft: Vec<Location>) -> Result<()> {
+        self.commit_pending_mix();
+        let Some(doc) = &mut self.doc else {
+            return Ok(());
+        };
+        if draft == doc.locations {
+            return Ok(());
+        }
+        Location::check_latest(&doc.locations, &draft)?;
         draft.sort_by_key(|l| (l.start, l.number));
         self.history.record(doc.clone());
         doc.locations = draft;
         self.recovery.changed();
         self.status = format!("{} memory locations", doc.locations.len());
+        Ok(())
     }
     pub(super) fn recall(&mut self, location: &Location) {
         if location.start > self.end || location.end.is_some_and(|end| end > self.end) {
@@ -175,9 +181,9 @@ impl Studio {
             return;
         }
         if apply {
-            match Location::validate(&editor.draft) {
+            let done = Location::validate(&editor.draft);
+            match done.and_then(|()| self.commit_locations(editor.draft.clone())) {
                 Ok(()) => {
-                    self.commit_locations(editor.draft);
                     if let Some(location) = go {
                         self.recall(&location);
                     }
@@ -205,7 +211,7 @@ mod tests {
         };
         editor.insert(1000, Some(4000));
         let range = editor.draft[1].clone();
-        studio.commit_locations(editor.draft);
+        studio.commit_locations(editor.draft)?;
         studio.recall(&range);
         assert_eq!(studio.cursor, 1000);
         assert_eq!(studio.cycle.active(), Some(1000..4000));
