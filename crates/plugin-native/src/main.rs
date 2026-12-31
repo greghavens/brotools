@@ -1,14 +1,20 @@
-//! The helper process, which loads one CLAP plug-in. Bro Tools starts it and speaks with
+//! The helper process, which loads one CLAP or VST3 plug-in. Bro Tools starts it and speaks with
 //! it, see `link`. With `--list FILE` it tells instead what plug-ins a file has, or why
 //! it cannot be opened.
 //!
 //! A plug-in is made, asked and ended on the main thread, which `Main::serve` keeps. Its
 //! audio runs on the thread that speaks with Bro Tools.
 mod audio;
+mod com;
 mod host;
 mod load;
+mod vst3;
 
-use brotools_hosting::{Result, Unit, helper, link};
+use brotools_hosting::{
+    Result, Unit,
+    clap::{VST3, format, parts_of},
+    helper, link,
+};
 use std::{path::PathBuf, process::ExitCode, thread, time::Duration};
 
 /// The longest that looking into one file may take.
@@ -38,7 +44,10 @@ fn run() -> Result<()> {
             thread::sleep(ALONE);
             std::process::abort()
         });
-        return helper::tell(to, || load::list(&file));
+        return helper::tell(to, || match format(&file) == VST3 {
+            true => vst3::list(&file),
+            false => load::list(&file),
+        });
     }
     let from = to.try_clone()?;
     let (main, door) = host::Main::new();
@@ -49,8 +58,12 @@ fn run() -> Result<()> {
             thread::sleep(Duration::from_secs(1));
             std::process::exit(0)
         };
-        let open =
-            move |how: helper::Opening| -> Result<Box<dyn Unit>> { Ok(Box::new(door.open(how)?)) };
+        let open = move |how: helper::Opening| -> Result<Box<dyn Unit>> {
+            match parts_of(VST3, how.name) {
+                Some(_) => vst3::open(&how, door.0.clone()),
+                None => Ok(Box::new(door.open(how)?)),
+            }
+        };
         helper::serve(from, to, gone, open)
     })?;
     main.serve();

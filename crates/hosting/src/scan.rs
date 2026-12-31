@@ -1,4 +1,4 @@
-//! Finds the CLAP plug-ins of this computer. A helper process of its own looks into
+//! Finds the CLAP and VST3 plug-ins of this computer. A helper process of its own looks into
 //! each file, so a bad one ends neither Bro Tools nor the search. What was found is
 //! kept on disk, and a file that crashed or hung is left alone from then on.
 //!
@@ -7,7 +7,7 @@
 pub use super::clap::Found;
 use super::{
     Helper, Result,
-    clap::{CLAP, LONG, MOST, System, Told, fits, name, program},
+    clap::{CLAP, LONG, MOST, System, Told, VST3, fits, format, name, program},
     keep::Line,
     link,
     wire::{Answer, Inbox, TEXT, greeted},
@@ -48,22 +48,33 @@ fn standard(system: System, var: impl Fn(&str) -> Option<OsString>) -> Vec<PathB
         let base = var(base).filter(|b| !b.is_empty())?;
         Some(PathBuf::from(base).join(rest))
     };
-    let library = "Library/Audio/Plug-Ins/CLAP";
-    let own = match system {
-        System::Linux => [at("HOME", ".clap"), Some("/usr/lib/clap".into())],
-        System::Windows => [
-            at("LOCALAPPDATA", "Programs/Common/CLAP"),
-            at("COMMONPROGRAMFILES", "CLAP"),
-        ],
-        System::Mac => [at("HOME", library), Some(Path::new("/").join(library))],
-    };
+    let library = |format| format!("Library/Audio/Plug-Ins/{format}");
+    let own = ["CLAP", "VST3"].map(|format| {
+        let small = format.to_lowercase();
+        match system {
+            System::Linux => [
+                at("HOME", &format!(".{small}")),
+                Some(Path::new("/usr/lib").join(small)),
+            ],
+            System::Windows => [
+                at("LOCALAPPDATA", &format!("Programs/Common/{format}")),
+                at("COMMONPROGRAMFILES", format),
+            ],
+            System::Mac => [
+                at("HOME", &library(format)),
+                Some(Path::new("/").join(library(format))),
+            ],
+        }
+    });
     // What the user names comes first. The place where a program was started
     // decides nothing.
     let named = var("CLAP_PATH").unwrap_or_default();
     let named = std::env::split_paths(&named).filter(|p| p.is_absolute());
-    named.chain(own.into_iter().flatten()).collect()
+    let local = (system == System::Linux).then(|| "/usr/local/lib/vst3".into());
+    let own = own.into_iter().flatten().flatten().chain(local);
+    named.chain(own).collect()
 }
-/// The folders for CLAP plug-ins on this computer, there or not.
+/// The folders for plug-ins on this computer, there or not.
 pub fn folders() -> Vec<PathBuf> {
     standard(System::HERE, |name| match name {
         "HOME" => std::env::home_dir().map(Into::into),
@@ -121,11 +132,15 @@ impl Walk {
                     continue;
                 }
             };
-            let named = path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("clap"));
-            let bundle = named && there.is_dir() && System::HERE == System::Mac;
-            if bundle || named && there.is_file() {
+            let is = |end| {
+                path.extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case(end))
+            };
+            let vst3 = is(VST3);
+            let bundle = there.is_dir() && (vst3 || is(CLAP) && System::HERE == System::Mac);
+            // Only on Windows VST3 has files without a folder of their own.
+            let file = there.is_file() && (is(CLAP) || vst3 && System::HERE == System::Windows);
+            if bundle || file {
                 let Ok(place) = path.canonicalize() else {
                     self.cut = true;
                     continue;
@@ -433,7 +448,7 @@ impl List {
     }
     /// Where the plug-in of a session is. None if it is not on this computer.
     pub fn place(&self, kept: &Foreign) -> Option<Placed> {
-        let same = |(own, _): &(&Found, &Path)| kept.format == CLAP && own.id == kept.id;
+        let same = |(own, file): &(&Found, &Path)| kept.format == format(file) && own.id == kept.id;
         // The version that the session was made with is the best.
         let all = self.found().filter(same).collect::<Vec<_>>();
         let best = all.iter().find(|(own, _)| own.version == kept.version);
@@ -775,19 +790,35 @@ mod tests {
             Some(value.into())
         };
         let all = |system| standard(system, var);
-        let paths = |all: [&str; 2]| all.map(PathBuf::from).to_vec();
-        let library = "/Library/Audio/Plug-Ins/CLAP";
+        let paths = |all: &[&str]| all.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let [library, other] = ["CLAP", "VST3"].map(|f| format!("/Library/Audio/Plug-Ins/{f}"));
         assert_eq!(
             all(System::Linux),
-            paths(["/home/a/.clap", "/usr/lib/clap"])
+            paths(&[
+                "/home/a/.clap",
+                "/usr/lib/clap",
+                "/home/a/.vst3",
+                "/usr/lib/vst3",
+                "/usr/local/lib/vst3"
+            ])
         );
         assert_eq!(
             all(System::Mac),
-            paths([&format!("/home/a{library}"), library])
+            paths(&[
+                &format!("/home/a{library}"),
+                &library,
+                &format!("/home/a{other}"),
+                &other
+            ])
         );
         assert_eq!(
             all(System::Windows),
-            paths(["/local/Programs/Common/CLAP", "/common/CLAP"])
+            paths(&[
+                "/local/Programs/Common/CLAP",
+                "/common/CLAP",
+                "/local/Programs/Common/VST3",
+                "/common/VST3"
+            ])
         );
         // What is not set is left out, and nothing is relative.
         assert_eq!(standard(System::Windows, |_| None), Vec::<PathBuf>::new());
@@ -796,7 +827,13 @@ mod tests {
         let named = std::env::join_paths(&more).unwrap();
         let var = |name: &str| (name == "CLAP_PATH").then(|| named.clone());
         let all = standard(System::Linux, var);
-        let wanted = [here.clone(), here.join("b"), "/usr/lib/clap".into()];
+        let wanted = [
+            here.clone(),
+            here.join("b"),
+            "/usr/lib/clap".into(),
+            "/usr/lib/vst3".into(),
+            "/usr/local/lib/vst3".into(),
+        ];
         assert_eq!(all, wanted);
     }
     #[test]
