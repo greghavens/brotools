@@ -114,7 +114,7 @@ impl Rack<'_> {
             let ask = look.show(ui, &places, &mut touched);
             let level = self.levels.get(slot).copied().unwrap_or_default();
             if mix::show_meter(ui, meter, level.level, [level.clipped; 2]) {
-                let every = ui.input(|i| i.modifiers.alt);
+                let every = window::click_keys(ui).alt;
                 return Some(Ask::ClearSend { slot, every });
             }
             let moves = matches!(ask, Some(Ask::Send(..)));
@@ -182,6 +182,17 @@ impl Studio {
             };
         }
     }
+    /// Opens sends A-E or all behind them in the window that is seen. Nothing would
+    /// be seen of their controls in a rack that is closed.
+    fn show_bank(&mut self, first: bool) {
+        let (edit, mix) = (&mut self.show, &mut self.mixer_show);
+        *match (self.view, first) {
+            (mix::View::Edit, true) => &mut edit.sends,
+            (mix::View::Edit, false) => &mut edit.more_sends,
+            (mix::View::Mix, true) => &mut mix.sends,
+            (mix::View::Mix, false) => &mut mix.more_sends,
+        } = true;
+    }
     /// A click on the selector of a send, alone or for all that stand with it.
     pub(in crate::desktop) fn flip_send(&mut self, slot: usize, bank: bool) {
         let first = slot - slot % BANK;
@@ -201,14 +212,7 @@ impl Studio {
             }
             self.expand_sends(n..n + 1, on);
             if on {
-                // Nothing would be seen of it in a rack that is closed.
-                let (edit, mix) = (&mut self.show, &mut self.mixer_show);
-                *match (self.view, n < BANK) {
-                    (mix::View::Edit, true) => &mut edit.sends,
-                    (mix::View::Edit, false) => &mut edit.more_sends,
-                    (mix::View::Mix, true) => &mut mix.sends,
-                    (mix::View::Mix, false) => &mut mix.more_sends,
-                } = true;
+                self.show_bank(n < BANK);
             }
         }
         ui.separator();
@@ -217,6 +221,8 @@ impl Studio {
             let tracks = self.doc.iter().flat_map(|d| &d.tracks);
             let most = tracks.map(|t| t.routing.sends.len()).max().unwrap_or(0);
             self.expand_sends(0..most.next_multiple_of(BANK).max(NAMED), true);
+            self.show_bank(true);
+            self.show_bank(false);
         }
         if ui.button("None").clicked() {
             ui.close();
