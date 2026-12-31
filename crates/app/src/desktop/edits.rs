@@ -27,6 +27,8 @@ pub(super) enum Command {
     Depth(PanDepth),
     /// Delay Compensation, on or off.
     Compensate(bool),
+    /// What the video track shows.
+    Video(brotools_engine::Cut),
     /// What a track does about its delay.
     Delay(usize, brotools_engine::DelayProps),
     /// What new recordings are written in.
@@ -140,6 +142,7 @@ impl Command {
             | Self::Clock(..)
             | Self::Depth(_)
             | Self::Compensate(_)
+            | Self::Video(_)
             | Self::Delay(..)
             | Self::Special(_)
             | Self::Notes(_) => true,
@@ -1013,6 +1016,7 @@ impl Studio {
                     files: vec![],
                 }
             }
+            Command::Video(cut) => doc.cut_video(cut)?.into(),
             &Command::Compensate(on) => {
                 doc.compensate(on);
                 let on = if on { "on" } else { "off" };
