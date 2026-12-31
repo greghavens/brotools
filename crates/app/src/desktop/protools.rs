@@ -510,7 +510,11 @@ impl Studio {
         keep_marks(&mut reopened, self.saved.as_ref().unwrap_or(&doc));
         reopened.mark_tracks();
         self.saved = Some(if lost == 0 { doc.clone() } else { reopened });
+        // Another file has other paths, and may have been read anew.
+        let mut doc = doc;
+        doc.mark_clips();
         self.doc = Some(doc);
+        self.edits += 1;
         if lost == 0 {
             self.recovery.clean();
         } else {
