@@ -5670,6 +5670,7 @@ fn a_take_goes_on_with_outputs_beside_the_master() -> Result<()> {
         name: "Cans".into(),
         first: 2,
         stereo: true,
+        ..Default::default()
     }];
     for i in [0, 1] {
         doc.tracks[i].routing.sends = vec![brotools_engine::Send {
