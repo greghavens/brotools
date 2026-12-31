@@ -259,22 +259,36 @@ pub(super) struct Rows {
     pub high: f32,
     /// Where the first one begins.
     pub top: f32,
+    /// A staff in place of the rows.
+    pub staff: Option<Box<score_editor::Ruled>>,
 }
 impl Rows {
     pub fn y(&self, key: u8) -> Option<f32> {
+        if let Some(staff) = &self.staff {
+            return Some(staff.y(key) - self.high / 2.);
+        }
         let n = self.keys.partition_point(|k| *k > key);
         let there = self.keys.get(n) == Some(&key);
         there.then_some(self.top + n as f32 * self.high)
     }
     fn row(&self, y: f32) -> usize {
+        if let Some(staff) = &self.staff {
+            return staff.row(y);
+        }
         let n = ((y - self.top) / self.high).max(0.) as usize;
         n.min(self.keys.len().saturating_sub(1))
     }
     pub fn key(&self, y: f32) -> u8 {
+        if let Some(staff) = &self.staff {
+            return staff.key(y);
+        }
         self.keys.get(self.row(y)).copied().unwrap_or(60)
     }
     /// The key this many rows further up.
     fn above(&self, key: u8, up: i64) -> Option<u8> {
+        if let Some(staff) = &self.staff {
+            return staff.above(key, up);
+        }
         let n = self.keys.iter().position(|k| *k == key)? as i64 - up;
         self.keys.get(usize::try_from(n).ok()?).copied()
     }
@@ -330,6 +344,9 @@ impl Pane<'_> {
     }
     /// Notes whose end is missing reach the end of their track.
     fn place(&self, track: usize, n: &Note) -> Option<Rect> {
+        if let Some(staff) = &self.rows.staff {
+            return staff.head((track, n.on));
+        }
         let events = self.events(track);
         let end = n.off.or(events.len().checked_sub(1))?;
         let from = (self.x)(events.get(n.on)?.tick);
@@ -338,6 +355,9 @@ impl Pane<'_> {
     }
     fn rect(&self, key: u8, from: f32, to: f32) -> Option<Rect> {
         let y = self.rows.y(key)?;
+        if let Some(staff) = &self.rows.staff {
+            return Some(staff.around(pos2(from, y + self.rows.high / 2.)));
+        }
         let least = if self.rows.high < 4. { 1. } else { 0. };
         Some(Rect::from_min_max(
             pos2(from, y),
@@ -385,16 +405,21 @@ impl Pane<'_> {
             Kit::Smart if start => Kit::Pencil,
             kit => kit,
         };
+        // On a staff a note is as wide as its head, however long it is.
+        let staff = self.rows.staff.is_some();
         let edge = |r: Rect| {
+            if staff {
+                return None;
+            }
             let near = (r.width() / 3.).min(6.);
             let (left, right) = (at.x < r.left() + near, at.x > r.right() - near);
             (left || right).then_some(right)
         };
         let aim = match (kit, hit) {
             (Kit::Zoom, _) => Aim::Zoom,
-            (Kit::Select, _) if m.alt => Aim::Notes,
+            (Kit::Select, _) if m.alt || staff => Aim::Notes,
             (Kit::Select, _) => Aim::Span,
-            (Kit::Trim, Some((_, r))) => Aim::Trim(at.x > r.center().x),
+            (Kit::Trim, Some((_, r))) => Aim::Trim(staff || at.x > r.center().x),
             (Kit::Trim, None) => Aim::Nothing,
             (Kit::Pencil, Some(_)) if m.alt => Aim::Erase,
             (Kit::Smart | Kit::Grab, Some(_)) if m.command => Aim::Velocity,
