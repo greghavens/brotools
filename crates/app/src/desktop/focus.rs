@@ -194,7 +194,7 @@ impl Studio {
             Press::ZoomToggle => return self.look(zooming::Look::Toggle),
             Press::Follow => return self.follow_playback(!self.preferences.follows),
             Press::Show(start) => {
-                let range = self.span.as_ref().map(tools::Span::range);
+                let range = self.time_range();
                 let range = range.or_else(|| Some(self.area().ok()?.span().range()));
                 let range = range.unwrap_or(self.cursor..self.cursor);
                 return self.magnify(if start { range.start } else { range.end }, 1.);
