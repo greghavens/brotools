@@ -765,6 +765,7 @@ impl Keeper {
             Prep::Asks(request, until) => {
                 let late = Instant::now() >= *until;
                 let waits = request.as_ref().is_some_and(|r| r.answer().is_none());
+                let waits = waits || self.settings.with(|l| l.is_closing());
                 if waits && !late {
                     return Came::Nothing;
                 }
@@ -852,6 +853,7 @@ impl Keeper {
             if status.gone.load(Relaxed) {
                 if let Some(plays) = plays {
                     let own = plays.own.generation;
+                    settings.with(|l| l.close(own));
                     let (last, _) = plays.close();
                     settings.with(|l| l.gone(own, last));
                 }
@@ -907,6 +909,7 @@ impl Keeper {
                     Goes::Changed => {
                         status.set(State::Changed);
                         if let Some(serving) = plays.take() {
+                            settings.with(|l| l.close(own));
                             let (last, _) = serving.close();
                             settings.with(|l| l.gone(own, last));
                         }
