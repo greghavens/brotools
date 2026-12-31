@@ -556,9 +556,17 @@ pub fn fits(end: u64, latency: usize, rate: u32) -> Result<()> {
     Ok(())
 }
 
-/// How late the sound reaches each of these tracks, ahead of its inserts, and how far
-/// offsets have it ahead of where it is on the timeline. The furthest counts.
-pub fn arrivals(tracks: &[Track], rate: u32, off: bool) -> Result<Vec<(usize, usize)>> {
+/// How sound comes to a track and goes on from it. The furthest way counts.
+#[derive(Clone, Copy, Default)]
+pub struct Passage {
+    /// How late it gets there, ahead of the inserts.
+    pub arrive: usize,
+    /// How far offsets have it ahead of where it is on the timeline.
+    pub ahead: usize,
+    /// How much later offsets have it on the way out. All that a file is made of counts.
+    pub pushed: i64,
+}
+pub fn arrivals(tracks: &[Track], rate: u32, off: bool) -> Result<Vec<Passage>> {
     let mut keys = 0;
     let plan = |(t, asleep): (&Track, bool)| match asleep {
         true => Ok(Plan::default()),
@@ -586,9 +594,20 @@ pub fn arrivals(tracks: &[Track], rate: u32, off: bool) -> Result<Vec<(usize, us
     let plays = |t: &Track| t.midi.is_some() || t.recordings().next().is_some();
     let sounds = |t: &Track| (!t.routing.auxiliary && plays(t)).then_some(0);
     let mut ahead = tracks.iter().map(sounds).collect::<Vec<Option<i64>>>();
+    let ends = |(t, l): (&Track, &Lag)| match t.routing.exact {
+        true => Some(i64::MAX / 2),
+        false => t.routing.output.is_none().then_some(l.offset),
+    };
+    let mut pushed = tracks.iter().zip(&lags).map(ends).collect::<Vec<_>>();
     for _ in 0..=tracks.len() {
         let mut settled = true;
         for &(from, to, heard) in &edges {
+            // Frozen audio has its input already.
+            let on = pushed[to].filter(|_| !heard || tracks[to].frozen.is_none());
+            let on = on.map(|p| p + lags[from].offset);
+            if !tracks[from].routing.exact && pushed[from] < on {
+                (pushed[from], settled) = (on, false);
+            }
             // A key input is not heard.
             let early = ahead[from].map(|a| a - lags[from].offset);
             if heard && ahead[to] < early {
@@ -601,8 +620,13 @@ pub fn arrivals(tracks: &[Track], rate: u32, off: bool) -> Result<Vec<(usize, us
             }
         }
         if settled {
-            let ahead = ahead.iter().map(|a| a.map_or(0, |a| a.max(0) as usize));
-            return Ok(arrive.into_iter().zip(ahead).collect());
+            let all = arrive.into_iter().zip(ahead).zip(pushed);
+            let all = all.map(|((arrive, ahead), pushed)| Passage {
+                arrive,
+                ahead: ahead.map_or(0, |a| a.max(0) as usize),
+                pushed: pushed.unwrap_or(0),
+            });
+            return Ok(all.collect());
         }
     }
     Err("feedback cycle in auxiliary outputs, sends or key inputs".into())
@@ -657,7 +681,9 @@ impl Graph {
         let lag = |(t, p): (&Track, &Plan)| Lag::of(t, p.latency, rate, off);
         let lags = tracks.iter().zip(&plans).map(lag).collect::<Vec<_>>();
         let moved = |l: &Lag| l.offset != 0 || l.printed > 0;
-        let led = tracks.iter().any(|t| t.routing.lead > 0);
+        let led = tracks
+            .iter()
+            .any(|t| t.routing.lead > 0 || t.routing.shift != 0);
         let processed = plans.iter().any(|p| p.active) || lags.iter().any(moved) || led;
         let build = |arrive: &[usize]| {
             let mut keys = 0;
