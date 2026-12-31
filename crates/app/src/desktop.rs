@@ -475,15 +475,13 @@ fn clip_members(session: &Session, index: usize, clip: usize) -> Result<Vec<usiz
     Ok(vec![index, other])
 }
 
-/// A clip as a drag would leave it, or none where it cannot go. One that is ahead
-/// of the session is shown at its start.
+/// A clip as a drag would leave it, or none where the move is refused.
 fn shifted(clip: &brotools_engine::Clip, by: i128) -> Option<brotools_engine::Clip> {
-    let start = (i128::from(clip.start) + by).max(0);
-    let end = start + i128::from(clip.frames);
+    let by = i64::try_from(by).ok()?;
+    let start = clip.start.checked_add_signed(by)?;
+    let end = start.checked_add(clip.frames)?;
     // One that is too late already may come back.
-    let latest = i128::from(brotools_engine::LATEST);
-    let start = u64::try_from(start).ok()?;
-    (end <= latest || by <= 0).then(|| brotools_engine::Clip {
+    (end <= brotools_engine::LATEST || by <= 0).then(|| brotools_engine::Clip {
         start,
         ..clip.clone()
     })
