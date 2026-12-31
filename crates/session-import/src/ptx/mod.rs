@@ -1104,7 +1104,7 @@ fn write_edits(
     let mut now = now.clone();
     let mut joined = before.session.clone();
     joined.join_sides();
-    playlists::unfold(&mut now, &joined, raw, &doc);
+    playlists::unfold(&mut now, &joined, &doc)?;
     let (now, aside) = now.without_playlists()?;
     let mut user = now.into_owned();
     settle_paths(&mut user, project);
