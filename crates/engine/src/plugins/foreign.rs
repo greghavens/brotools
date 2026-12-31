@@ -11,6 +11,10 @@ pub struct Foreign {
     /// What it is found by, on any computer.
     pub id: String,
     pub name: String,
+    /// Tells it from others of the same kind in the session. Zero if nobody has
+    /// numbered it yet.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub instance: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub vendor: String,
     /// The version that was used last.
@@ -22,6 +26,9 @@ pub struct Foreign {
     /// What it wants to be given back, byte for byte.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<State>,
+}
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 /// The state of a plug-in, which only the plug-in itself understands. Copies of a
 /// session share it. In a file it is hexadecimal.
