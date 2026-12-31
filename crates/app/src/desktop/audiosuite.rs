@@ -250,6 +250,7 @@ impl Studio {
     /// Fade out everything that is heard beside the transport.
     pub(super) fn quiet_auditions(&mut self) {
         self.quiet_audiosuite();
+        self.hush_scrub();
         self.editors.hush();
     }
     /// The clips or the range that a plug-in would process.
