@@ -232,6 +232,16 @@ impl Live {
         let open = self.by_track && self.stopping.is_none();
         open.then(|| self.lanes.iter().map(|l| l.track).collect())
     }
+    /// Its Record button punches, and does not end it.
+    pub fn punches(&self) -> bool {
+        self.button.is_some()
+    }
+    /// Whether it records right now, and whether it still plays, as others are told.
+    pub fn standing(&self) -> [bool; 2] {
+        let on = self.stopping.is_none();
+        let records = self.button.unwrap_or(!self.counting && self.within());
+        [on && records, on]
+    }
     /// The Record button is down, whether or not a track records.
     pub fn button(&self) -> bool {
         self.button == Some(true)
@@ -708,6 +718,7 @@ fn went_down(i: &mut egui::InputState, held: egui::Modifiers, own: egui::Key) ->
 impl Studio {
     /// The Record button of the transport.
     pub(super) fn press_record(&mut self) -> Result<()> {
+        self.sync.hand();
         if self.tape.live.is_some() {
             return self.press_live();
         } else if !self.tape.ready && self.dialog_open() {
@@ -1123,6 +1134,7 @@ impl Studio {
     }
     /// The keys that end a take work ahead of any dialog.
     pub(super) fn stop_keys(&mut self, ctx: &egui::Context) {
+        let sync = &mut self.sync;
         let Some(live) = &mut self.tape.live else {
             if self.waiting() && ctx.input_mut(cancel_key) {
                 self.give_up_wait();
@@ -1137,12 +1149,15 @@ impl Studio {
         };
         let typing = ctx.wants_keyboard_input();
         if ctx.input_mut(cancel_key) {
+            sync.hand();
             live.cancel();
         } else if ctx.input_mut(record_key) {
+            sync.hand();
             if let Err(e) = self.press_live() {
                 self.status = format!("Error · {e}");
             }
         } else if !typing && ctx.input_mut(play_key) {
+            sync.hand();
             live.stop();
         }
         if self.asked() {
