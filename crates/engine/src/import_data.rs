@@ -95,6 +95,8 @@ pub struct SessionRow {
     pub lanes: Vec<usize>,
     /// Those of the main lane.
     names: Vec<String>,
+    /// How many takes are heard at once.
+    heard: usize,
 }
 impl SessionRow {
     /// Only such tracks can take each other's data.
@@ -154,6 +156,7 @@ impl Session {
                     tracks: vec![i],
                     lanes: vec![],
                     names: vec![track.name.clone()],
+                    heard: 1,
                 });
                 continue;
             };
@@ -172,13 +175,16 @@ impl Session {
             let names = lanes.get(&0).map_or(vec![], |main| {
                 main.iter().map(|&n| self.tracks[n].name.clone()).collect()
             });
-            let heard = lanes.iter().find(|(_, l)| l.iter().any(|&n| !shut[n]));
-            let heard = heard.map_or(0, |(n, _)| *n);
+            let open = lanes.iter().filter(|(_, l)| l.iter().any(|&n| !shut[n]));
+            let open = open.map(|(n, _)| *n).collect::<Vec<_>>();
+            let heard = open.first().copied().unwrap_or(0);
+            let title = lanes.get(&0).and_then(|l| l.first()).copied().unwrap_or(i);
             let tracks = lanes.remove(&heard).unwrap_or_default();
             let first = tracks.first().map_or(track, |&n| &self.tracks[n]);
             let mono = first.pan.is_some_and(|p| p.right.is_none());
             rows.push(SessionRow {
-                name: names.first().map_or("", |n| stem(n).0).to_owned(),
+                name: self.title(title).to_owned(),
+                heard: open.len(),
                 kind,
                 width: match (tracks.len(), mono) {
                     (1, true) => Width::Mono,
@@ -233,26 +239,50 @@ impl Session {
         })
     }
 }
-/// A name without its side, and that side.
-fn stem(name: &str) -> (&str, &str) {
-    let side = [" · L", " · R"].into_iter().find(|s| name.ends_with(s));
-    let side = side.unwrap_or_default();
-    (name.strip_suffix(side).unwrap_or(name), side)
-}
-/// Free names that stay recognizable as those of one track.
+/// Free names for the sides of one lane, which stay recognizable as such.
 fn free(names: &[String], used: &mut BTreeSet<String>) -> Vec<String> {
-    let numbered = |n: u32| {
-        let one = |name: &String| match (n, stem(name)) {
-            (1, _) => name.clone(),
-            (n, (stem, side)) => format!("{stem} {n}{side}"),
-        };
-        names.iter().map(one).collect::<Vec<_>>()
+    let title = match names {
+        [left, right] => playlists::shared(left, right),
+        [one] => Some(one.as_str()),
+        _ => None,
     };
-    let mut all = (1..).map(numbered);
-    let out = all.find(|new| new.iter().all(|n| !used.contains(n)));
-    let out = out.unwrap_or_default();
-    used.extend(out.iter().cloned());
-    out
+    let Some(title) = title else {
+        // They have nothing in common.
+        return names
+            .iter()
+            .flat_map(|n| free(std::slice::from_ref(n), used))
+            .collect();
+    };
+    let titles = (1..).map(|n| match n {
+        1 => title.to_owned(),
+        n => format!("{title} {n}"),
+    });
+    let title = playlists::free_title(names.len(), titles, used);
+    playlists::sided(names.len(), &title)
+}
+/// Gives the level, the place or the mute of one track or send to another, with
+/// where it rests while automation is off.
+macro_rules! hand_over {
+    ($to:expr, $from:expr, $($still:ident).+, $volume:expr, $pan:expr, $mute:expr) => {
+        let (to, from) = ($to, $from);
+        let mut still = to.$($still).+;
+        if $volume {
+            (to.gain, to.gain_points) = (from.gain, from.gain_points.clone());
+            if let (Some(to), Some(from)) = (&mut still, from.$($still).+) {
+                to.gain = from.gain;
+            }
+        }
+        if $pan {
+            (to.pan, to.pan_points) = (from.pan, from.pan_points.clone());
+            if let (Some(to), Some(from)) = (&mut still, from.$($still).+) {
+                to.pan = from.pan;
+            }
+        }
+        if $mute {
+            (to.mute, to.mute_points) = (from.mute, from.mute_points.clone());
+        }
+        to.$($still).+ = still;
+    };
 }
 
 struct Import<'a> {
@@ -263,8 +293,8 @@ struct Import<'a> {
     own: Vec<SessionRow>,
     /// All that comes along.
     chosen: BTreeSet<usize>,
-    /// What each track of the source is called here.
-    names: BTreeMap<String, String>,
+    /// What each track of the source is called here. None if nothing stands for it.
+    names: BTreeMap<String, Option<String>>,
     groups: BTreeMap<u8, u8>,
     folders: BTreeMap<u32, u32>,
     home: Option<u32>,
@@ -276,8 +306,28 @@ impl<'a> Import<'a> {
         if rows.len() != what.to.len() {
             return Err("the tracks of the source session have changed".into());
         }
+        let has = |d| what.data.contains(&d);
+        if (has(TrackData::PluginSettings) || has(TrackData::SideChain)) && !has(TrackData::Plugins)
+        {
+            return Err(ALONE.into());
+        }
         let mut taken = BTreeSet::new();
         for (row, to) in rows.iter().zip(&what.to) {
+            let here = match to {
+                Destination::None => continue,
+                Destination::Track(n) => own.get(*n),
+                Destination::New => None,
+            };
+            let kept = here.is_none() && what.alternates();
+            for one in here.into_iter().chain((!kept).then_some(row)) {
+                if one.heard > 1 {
+                    return Err(format!(
+                        "Several takes of {} are heard at once, which only a new track with its alternate playlists can take over. Choose one of the takes first.",
+                        one.name
+                    )
+                    .into());
+                }
+            }
             let Destination::Track(n) = to else { continue };
             let to = own.get(*n).ok_or("a destination track is missing")?;
             if !row.fits(to) {
@@ -297,6 +347,29 @@ impl<'a> Import<'a> {
                     row.name
                 )
                 .into());
+            }
+            if what.main == MainPlaylist::Overlay {
+                let clips = |i: &usize| &src.tracks[*i].clips;
+                let spans = |i| clips(i).iter().map(|c| (c.start, c.frames));
+                if !row
+                    .tracks
+                    .iter()
+                    .all(|i| spans(i).eq(spans(&row.tracks[0])))
+                {
+                    return Err(format!(
+                        "The sides of {} have different clips, which cannot be laid over others. Choose another main playlist option.",
+                        row.name
+                    )
+                    .into());
+                }
+                let mut files = row.tracks.iter().flat_map(clips).flat_map(|c| c.files());
+                if files.any(|(media, _)| what.missing.contains(media)) {
+                    return Err(format!(
+                        "Recordings of {} cannot be used, and laying them over {} would silence all of it. Choose another main playlist option.",
+                        row.name, to.name
+                    )
+                    .into());
+                }
             }
         }
         let chosen = src.chosen_tracks(what);
@@ -326,7 +399,6 @@ impl<'a> Import<'a> {
         self.what.data.contains(&data)
     }
     fn run(mut self) -> Result<Imported> {
-        self.leave_masters();
         for &i in &self.chosen {
             let track = &mut self.src.tracks[i];
             if track.frozen.take().is_some() {
@@ -347,38 +419,49 @@ impl<'a> Import<'a> {
         self.doc
             .renew_groups(clips.flat_map(|(_, t)| &mut t.clips))?;
         self.group()?;
+        // What masters did in the source is compared with the result.
+        let source = self.src.clone();
         let tracks = self.place()?;
+        self.compare(&source);
         self.doc.check_mix()?;
         Ok(Imported {
             tracks,
             notes: self.notes,
         })
     }
-    /// Name the masters and folders that change a track and stay behind.
-    fn leave_masters(&mut self) {
-        for (row, to) in self.rows.iter().zip(&self.what.to) {
-            let Some(&i) = row.tracks.first().filter(|_| *to != Destination::None) else {
+    /// Name the masters and folders that change a track there and not here.
+    fn compare(&mut self, source: &Session) {
+        let place = |name: &str| {
+            let new = self.names.get(name)?.as_deref()?;
+            self.doc.tracks.iter().position(|t| t.answers_to(new))
+        };
+        let mut notes = BTreeSet::new();
+        for &i in self.chosen.iter().filter(|&&i| !source.is_aside(i)) {
+            let Some(here) = place(&source.tracks[i].name) else {
                 continue;
             };
-            let leads = self.src.masters(i);
-            for m in self.src.reaching(i).union(&leads).copied() {
-                let master = &self.src.tracks[m];
-                let moved = leads.contains(&m) && (master.level() != 1. || master.is_ridden());
-                let mutes = master.stays_mute() || master.is_switched();
-                let kept = self.chosen.contains(&m)
-                    && match master.kind() {
-                        Kind::Vca => self.has(TrackData::Groups),
-                        _ => *to == Destination::New,
-                    };
-                if m == i || kept || !(moved || mutes) {
-                    continue;
+            let mut kept = self.doc.masters(here);
+            kept.extend(self.doc.reaching(here));
+            kept.extend(self.doc.folder_chain(here).unwrap_or_default());
+            let leads = source.masters(i);
+            let mut all = source.reaching(i);
+            all.extend(&leads);
+            let folders = source.folder_chain(i).unwrap_or_default();
+            all.extend(folders.iter().filter(|&&f| source.tracks[f].props.inactive));
+            for m in all.into_iter().filter(|&m| m != i) {
+                let master = &source.tracks[m];
+                let moves = leads.contains(&m) && (master.level() != 1. || master.is_ridden());
+                let mutes = master.stays_mute() || master.is_switched() || master.props.inactive;
+                if (moves || mutes) && !place(&master.name).is_some_and(|m| kept.contains(&m)) {
+                    notes.insert(format!(
+                        "{}: {} controls it in the source session, and not here",
+                        self.doc.title(here),
+                        master.name
+                    ));
                 }
-                self.notes.push(format!(
-                    "{}: {} controls it in the source session and does not come along",
-                    row.name, master.name
-                ));
             }
         }
+        self.notes.extend(notes);
     }
     /// Without its playlist only the recordings of a track are of use.
     fn loosen(&mut self) {
@@ -472,7 +555,14 @@ impl<'a> Import<'a> {
         let leaves = self.what.main == MainPlaylist::Leave;
         let sheets = self.chosen.iter().copied();
         let sheets = sheets.filter(|&i| self.src.tracks[i].midi.is_some());
-        let sheets = sheets.collect::<Vec<_>>();
+        let mut sheets = sheets.collect::<Vec<_>>();
+        let new = |i: usize| {
+            let mut all = self.rows.iter().zip(&self.what.to);
+            all.any(|(r, to)| *to == Destination::New && r.tracks.contains(&i))
+        };
+        // Nothing of the others reaches a track that keeps its notes.
+        sheets.retain(|&i| !leaves || new(i));
+        let more = sheets.iter().any(|&i| new(i));
         if sheets.is_empty() && !self.what.tempo {
             return Ok(());
         }
@@ -559,6 +649,9 @@ impl<'a> Import<'a> {
                 continue;
             };
             let mut events = Vec::with_capacity(sheet.events.len());
+            // Where the notes that still sound begin, there and here.
+            let mut open = BTreeMap::<_, std::collections::VecDeque<(u64, u64)>>::new();
+            let (mut last, mut early, mut late) = (0, 0, 0);
             for event in sheet.events.iter() {
                 let ends = event.meta == Some(0x2f);
                 if tracks::conducts(event) || leaves && event.status != 0xff {
@@ -572,10 +665,27 @@ impl<'a> Import<'a> {
                     )
                     .into());
                 }
-                event.tick = match leaves && ends {
-                    true => 0,
-                    false => u64::try_from(tick.max(0))?,
-                };
+                if tick < 0 && (event.status != 0xff || matches!(event.meta, Some(1 | 5))) {
+                    early += 1;
+                }
+                let own = event.tick;
+                let nearest = u64::try_from(tick.max(0))?;
+                // Fewer ticks may not change the order, nor leave a note without length.
+                let mut at = nearest.max(last);
+                if matches!(event.status >> 4, 8 | 9) {
+                    let key = (event.status & 15, event.data.first().copied());
+                    let open = open.entry(key).or_default();
+                    if event.on() {
+                        open.push_back((own, at));
+                    } else if let Some((from, on)) = open.pop_front()
+                        && own > from
+                    {
+                        at = at.max(on + 1);
+                    }
+                }
+                late += u64::from(at != nearest && !ends);
+                last = at;
+                event.tick = if leaves && ends { 0 } else { at };
                 if let Some(was) = &mut event.was {
                     let far = |ticks: i64| -> Result<i64> {
                         Ok(i64::try_from(scaled(ticks.unsigned_abs())?)? * ticks.signum())
@@ -593,12 +703,23 @@ impl<'a> Import<'a> {
                 let tick = end.tick.max(last);
                 events.push(midi::Event { tick, ..end });
             }
+            if early > 0 {
+                self.notes.push(format!(
+                    "{name}: {early} MIDI events would lie ahead of the start and move to it"
+                ));
+            }
+            if late > 0 {
+                self.notes.push(format!(
+                    "{name}: {late} MIDI events are too close together for the resolution of this session and come later"
+                ));
+            }
             if let Some(sheet) = &mut self.src.tracks[i].midi {
                 (sheet.format, sheet.ppq) = (1, ppq);
                 sheet.events = Arc::new(events);
             }
         }
-        for sheet in self.doc.tracks.iter_mut().filter_map(|t| t.midi.as_mut()) {
+        let all = self.doc.tracks.iter_mut().filter(|_| more);
+        for sheet in all.filter_map(|t| t.midi.as_mut()) {
             sheet.format = 1;
         }
         Ok(())
@@ -648,7 +769,25 @@ impl<'a> Import<'a> {
     /// Put the tracks where they go. Returns the places of new ones.
     fn place(&mut self) -> Result<BTreeSet<usize>> {
         let lanes = self.what.alternates();
-        let mut used = self.doc.names();
+        let mut used = self.doc.titles();
+        // Those that are here have their groups before new ones get theirs.
+        let mut mains = BTreeMap::new();
+        for (row, to) in self.rows.iter().zip(&self.what.to) {
+            let Destination::Track(n) = to else { continue };
+            if !lanes || row.lanes.is_empty() {
+                continue;
+            }
+            // The others belong to the main lane, which need not be heard.
+            let first = self.own[*n].tracks[0];
+            let own = self.doc.tracks[first].take;
+            let main = own.and_then(|t| self.doc.lane_sides(t.group, 0).first().copied());
+            let main = main.unwrap_or(first);
+            match row.lanes.iter().any(|&i| self.src.is_aside(i)) {
+                true => self.doc.enroll_main(main)?,
+                false => self.doc.lead_takes(main)?,
+            };
+            mains.insert(*n, main);
+        }
         let takes = self.doc.tracks.iter().filter_map(|t| t.take);
         let mut group = takes.map(|t| t.group).max().unwrap_or(0);
         let mut folder = self.doc.free_folder()?;
@@ -657,20 +796,7 @@ impl<'a> Import<'a> {
         for (row, to) in self.rows.iter().zip(&self.what.to) {
             let new = match to {
                 Destination::None => continue,
-                Destination::New if lanes => {
-                    let mut new = vec![];
-                    let mut sides = BTreeMap::<u32, Vec<usize>>::new();
-                    for i in row.all(true) {
-                        let lane = self.src.tracks[i].take.map_or(0, |t| t.lane);
-                        sides.entry(lane).or_default().push(i);
-                    }
-                    for lane in sides.into_values() {
-                        let names = lane.iter().map(|&i| self.src.tracks[i].name.clone());
-                        let names = free(&names.collect::<Vec<_>>(), &mut used);
-                        new.extend(lane.into_iter().zip(names));
-                    }
-                    new
-                }
+                Destination::New if lanes => self.name_lanes(row.all(true), &mut used),
                 Destination::New => {
                     let names = match row.names.len() == row.tracks.len() {
                         true => row.names.clone(),
@@ -687,24 +813,24 @@ impl<'a> Import<'a> {
                     let to = self.own[*n].tracks.iter();
                     let to = to.map(|&i| self.doc.tracks[i].name.clone());
                     let mut new = row.tracks.iter().copied().zip(to).collect::<Vec<_>>();
-                    for &i in row.lanes.iter().filter(|_| lanes) {
-                        let names = free(&[self.src.tracks[i].name.clone()], &mut used);
-                        new.extend(names.into_iter().map(|name| (i, name)));
+                    if lanes {
+                        new.extend(self.name_lanes(row.lanes.iter().copied(), &mut used));
                     }
                     new
                 }
             };
-            if let Some((_, first)) = new.first() {
-                // A take that stays behind is stood in for by the one that comes.
-                for i in row.all(true).filter(|&i| !self.src.is_aside(i)) {
-                    let old = &self.src.tracks[i].name;
-                    self.names.insert(old.clone(), first.clone());
-                }
+            // A take that stays behind is stood in for by the same side of what comes.
+            let side = |i: usize| self.src.tracks[i].take.map_or(0, |t| t.side);
+            for i in row.all(true).filter(|&i| !self.src.is_aside(i)) {
+                let mut own = new.iter().filter(|(n, _)| row.tracks.contains(n));
+                let same = own.find(|(n, _)| side(*n) == side(i));
+                let old = self.src.tracks[i].name.clone();
+                self.names.insert(old, same.map(|(_, name)| name.clone()));
             }
             // Nothing listens to a playlist that is not showing.
             for (i, name) in new.iter().filter(|(i, _)| !self.src.is_aside(*i)) {
                 let old = &self.src.tracks[*i].name;
-                self.names.insert(old.clone(), name.clone());
+                self.names.insert(old.clone(), Some(name.clone()));
             }
             called.extend(new);
             let own = row
@@ -746,8 +872,7 @@ impl<'a> Import<'a> {
                     }
                     let shut = takes::shut(&self.src.tracks);
                     for i in all {
-                        let mut new =
-                            self.dressed(i, called.get(&i).ok_or("a name is missing")?)?;
+                        let mut new = self.fresh(i, called.get(&i).ok_or("a name is missing")?)?;
                         let old = &self.src.tracks[i];
                         new.take = old.take.filter(|t| whole || t.side != 0).map(|t| Take {
                             group,
@@ -775,20 +900,15 @@ impl<'a> Import<'a> {
                     if !lanes || row.lanes.is_empty() {
                         continue;
                     }
-                    // The others belong to the main lane, which need not be heard.
-                    let own = self.doc.tracks[to[0]].take;
-                    let main = own.and_then(|t| self.doc.lane_sides(t.group, 0).first().copied());
-                    let main = main.unwrap_or(to[0]);
-                    let home = self.doc.enroll(main)?.group;
-                    group = group.max(home);
+                    let main = *mains.get(&n).ok_or("a track is missing")?;
+                    let home = self.doc.tracks[main].take.map_or(0, |t| t.group);
                     let within = self.doc.tracks[main].props.within;
                     let mut last = self.doc.last_playlist(main).unwrap_or(0);
                     let all = self.doc.tracks.iter().filter_map(|t| t.take);
                     let top = all.filter(|t| t.group == home).map(|t| t.lane).max();
                     let mut numbers = BTreeMap::new();
                     for &i in &row.lanes {
-                        let mut new =
-                            self.dressed(i, called.get(&i).ok_or("a name is missing")?)?;
+                        let mut new = self.fresh(i, called.get(&i).ok_or("a name is missing")?)?;
                         let old = self.src.tracks[i].take.ok_or("a take is missing")?;
                         let next = top
                             .unwrap_or(0)
@@ -820,6 +940,26 @@ impl<'a> Import<'a> {
         }
         Ok(self.doc.weave(count, &anchors))
     }
+    /// Free names for whole lanes, with both sides of each together.
+    fn name_lanes(
+        &self,
+        tracks: impl Iterator<Item = usize>,
+        used: &mut BTreeSet<String>,
+    ) -> Vec<(usize, String)> {
+        let mut lanes = BTreeMap::<u32, Vec<usize>>::new();
+        for i in tracks {
+            let lane = self.src.tracks[i].take.map_or(0, |t| t.lane);
+            lanes.entry(lane).or_default().push(i);
+        }
+        let mut out = vec![];
+        for mut lane in lanes.into_values() {
+            lane.sort_by_key(|&i| self.src.tracks[i].take.map(|t| t.side));
+            let names = lane.iter().map(|&i| self.src.tracks[i].name.clone());
+            let names = free(&names.collect::<Vec<_>>(), used);
+            out.extend(lane.into_iter().zip(names));
+        }
+        out
+    }
     /// The folder of a new track: the closest one around it that came along.
     fn around(&self, i: usize) -> Option<u32> {
         let chain = self.src.folder_chain(i).unwrap_or_default().into_iter();
@@ -827,17 +967,31 @@ impl<'a> Import<'a> {
         let mut ids = ids.filter_map(|id| self.folders.get(&id));
         ids.next().copied().or(self.home)
     }
-    /// The bus or output that this one is here.
+    /// The bus or output that this one is here. One is never taken for the other.
     fn bus(&self, name: &str) -> Option<String> {
         let own = |t: &&Track| t.name == name && t.routing.auxiliary;
-        if self.src.tracks.iter().any(|t| own(&t))
-            && let Some(new) = self.names.get(name)
-        {
-            return Some(new.clone());
+        if self.src.tracks.iter().any(|t| own(&t)) {
+            let here = || self.doc.tracks.iter().any(|t| own(&t));
+            return match self.names.get(name) {
+                Some(new) => new.clone(),
+                None => here().then(|| name.to_owned()),
+            };
         }
-        let here = self.doc.tracks.iter().any(|t| own(&t))
-            || self.doc.outputs.iter().any(|o| o.name == name);
-        here.then(|| name.to_owned())
+        let output = |doc: &Session| doc.outputs.iter().find(|o| o.name == name).cloned();
+        let (there, here) = (output(&self.src)?, output(self.doc)?);
+        // Its channels are a matter of this session.
+        (there.stereo == here.stereo).then(|| name.to_owned())
+    }
+    /// The track that a side-chain input listens to here.
+    fn key(&self, name: &str) -> Option<String> {
+        if let Some(new) = self.names.get(name) {
+            return new.clone();
+        }
+        let find = |doc: &Session| {
+            let track = doc.tracks.iter().find(|t| t.answers_to(name))?;
+            Some((track.kind(), track.take.map_or(0, |t| t.side)))
+        };
+        (find(&self.src)? == find(self.doc)?).then(|| name.to_owned())
     }
     /// The files of a track that cannot be played.
     fn unusable<'t>(&'t self, t: &'t Track) -> impl Iterator<Item = &'t Path> {
@@ -846,209 +1000,80 @@ impl<'a> Import<'a> {
         let files = clips.chain(sounds.map(|s| s.media.as_path()));
         files.filter(|m| self.what.missing.contains(*m))
     }
-    /// A track of the source as a new one, with only what was asked for.
-    fn dressed(&mut self, i: usize, name: &str) -> Result<Track> {
-        let from = &self.src.tracks[i];
-        let label = from.name.clone();
-        let mut t = from.clone();
-        name.clone_into(&mut t.name);
-        t.origin = None;
-        t.props.mark = Mark::default();
-        t.props.hidden = false;
+    /// The clips of a track, with their gain if that was asked for.
+    fn clips(&self, i: usize) -> Vec<Clip> {
+        let mut clips = self.src.tracks[i].clips.clone();
         if !self.has(TrackData::ClipGain) {
-            for clip in &mut t.clips {
+            for clip in &mut clips {
                 (clip.gain, clip.props.line) = (1., Default::default());
             }
         }
-        if t.props.aside {
+        clips
+    }
+    /// A track of the source as a new one, with only what was asked for.
+    fn fresh(&mut self, i: usize, name: &str) -> Result<Track> {
+        let from = &self.src.tracks[i];
+        let mut t = Track::blank(name);
+        if from.props.aside {
             // It has nothing else.
-            (t.props.color, t.props.inactive) = Default::default();
+            t.clips = self.clips(i);
+            t.props.aside = true;
+            t.props.playlist = from.props.playlist;
             if self.unusable(&t).next().is_some() {
                 self.notes.push(format!(
-                    "{label}: recordings of this playlist cannot be used"
+                    "{}: recordings of this playlist cannot be used",
+                    from.name
                 ));
             }
             return Ok(t);
         }
-        if !self.has(TrackData::Volume) {
-            (t.gain, t.gain_points) = (1., Default::default());
-            if let Some(still) = &mut t.props.automation.still {
-                still.gain = 1.;
+        t.routing.auxiliary = from.routing.auxiliary;
+        t.props.vca = from.props.vca.map(|_| Vca::default());
+        t.props.playlist = from.props.playlist;
+        if let Some(f) = from.props.folder {
+            let id = self.folders.get(&f.id).copied();
+            let id = id.ok_or("a folder is missing")?;
+            t.props.folder = Some(Folder { id, ..f });
+        }
+        let wide = from.pan.is_some_and(|p| p.right.is_some());
+        let left = match (from.take.map_or(0, |t| t.side), wide) {
+            (1, _) | (_, true) => -1.,
+            (2, _) => 1.,
+            _ => 0.,
+        };
+        match from.pan {
+            Some(_) => {
+                t.pan = Some(Pan {
+                    left,
+                    right: wide.then_some(1.),
+                    center: self.doc.pan_depth.decibels(),
+                });
             }
+            None => t.balance = left,
         }
-        if !self.has(TrackData::Pan) {
-            let wide = t.pan.is_some_and(|p| p.right.is_some());
-            let side = t.take.map_or(0, |t| t.side);
-            let left = match (side, wide) {
-                (1, _) | (_, true) => -1.,
-                (2, _) => 1.,
-                _ => 0.,
-            };
-            let center = self.doc.pan_depth.decibels();
-            t.balance = if t.pan.is_none() && side != 0 {
-                left
-            } else {
-                0.
-            };
-            t.pan = t.pan.map(|_| Pan {
-                left,
-                right: wide.then_some(1.),
-                center,
-            });
-            t.pan_points = Default::default();
-            if let Some(still) = &mut t.props.automation.still {
-                still.pan = t.pan;
-            }
-        }
-        if !self.has(TrackData::Mute) {
-            (t.mute, t.mute_points) = Default::default();
-        }
-        if !(self.has(TrackData::Groups) && self.has(TrackData::Volume)) {
-            t.props.over.clear();
-        }
-        let groups = std::mem::take(&mut t.props.groups);
-        t.props.groups = groups
-            .iter()
-            .filter_map(|g| self.groups.get(g).copied())
-            .collect();
-        if let Some(vca) = &mut t.props.vca {
-            vca.group = vca.group.and_then(|g| self.groups.get(&g).copied());
-        }
-        if let Some(f) = &mut t.props.folder {
-            f.id = self
-                .folders
-                .get(&f.id)
-                .copied()
-                .ok_or("a folder is missing")?;
-        }
-        if !self.has(TrackData::Input) {
-            (t.input, t.props.listen) = Default::default();
-        }
-        if !self.has(TrackData::Comments) {
-            t.props.comments.clear();
-        }
-        if !self.has(TrackData::Color) {
-            t.props.color = None;
-        }
-        if !self.has(TrackData::Active) {
-            t.props.inactive = false;
-        }
-
-        if !self.has(TrackData::Plugins) {
-            t.inserts.clear();
-        }
-        let settings = self.has(TrackData::PluginSettings);
-        if !settings && let Some(sheet) = &mut t.midi {
+        t.props.automation = Automated {
+            mode: from.props.automation.mode,
+            still: from.is_automation_off().then_some(Still {
+                gain: 1.,
+                pan: t.pan,
+            }),
+        };
+        t.clips = self.clips(i);
+        t.midi.clone_from(&from.midi);
+        if let Some(sheet) = &mut t.midi {
             sheet.patch = Default::default();
         }
-        let mut lost = Vec::new();
-        for insert in &mut t.inserts {
-            if !settings {
-                *insert = plugins::Insert {
-                    plugin: std::mem::take(&mut insert.plugin),
-                    key: insert.key.take(),
-                    compatibility: insert.compatibility.take(),
-                    ..Default::default()
-                };
-            }
-            let Some(key) = insert.key.take().filter(|_| self.has(TrackData::SideChain)) else {
-                continue;
-            };
-            let here = || self.doc.tracks.iter().any(|t| t.answers_to(&key));
-            insert.key = self.names.get(&key).cloned();
-            if insert.key.is_none() && here() {
-                insert.key = Some(key);
-            } else if insert.key.is_none() {
-                lost.push(format!("{label}: the side-chain input from {key} is left out, as that track does not come along"));
-            }
-        }
-
-        if !self.has(TrackData::Output) {
-            t.routing.output = None;
-        }
-        if let Some(bus) = t.routing.output.take() {
-            t.routing.output = self.bus(&bus);
-            if t.routing.output.is_none() {
-                t.props.inactive = true;
-                lost.push(format!(
-                    "{label}: comes in inactive, as its output {bus} is not in this session"
-                ));
-            }
-        }
-        if !self.has(TrackData::SendOutput) {
-            t.keep_sends(|_| false);
-        }
-        let known = t
-            .routing
-            .sends
-            .iter()
-            .map(|s| (s.bus.clone(), self.bus(&s.bus)));
-        let known = known.collect::<BTreeMap<_, _>>();
-        t.keep_sends(|s| known[&s.bus].is_some());
-        for (bus, new) in &known {
-            if new.is_none() {
-                lost.push(format!(
-                    "{label}: the send to {bus} is left out, as that bus is not in this session"
-                ));
-            }
-        }
-        for send in &mut t.routing.sends {
-            if let Some(Some(new)) = known.get(&send.bus) {
-                send.bus.clone_from(new);
-            }
-            send.mark = Mark::default();
-            if !self.what.data.contains(&TrackData::SendVolume) {
-                (send.gain, send.gain_points) = (0., Default::default());
-                if let Some(still) = &mut send.still {
-                    still.gain = 0.;
-                }
-            }
-            if !self.what.data.contains(&TrackData::SendPan) {
-                (send.pan, send.pan_points) = Default::default();
-                if let Some(still) = &mut send.still {
-                    still.pan = None;
-                }
-            }
-            if !self.what.data.contains(&TrackData::SendMute) {
-                (send.mute, send.mute_points) = Default::default();
-            }
-        }
-
-        let gone = self.unusable(&t).collect::<BTreeSet<_>>();
-        if let Some(first) = gone.first() {
-            let name = first.file_name().unwrap_or_default().to_string_lossy();
-            let more = match gone.len() {
-                1 => String::new(),
-                n => format!(" and {} more", n - 1),
-            };
-            lost.push(format!(
-                "{label}: comes in inactive, as its recordings cannot be used: {name}{more}"
-            ));
-            t.props.inactive = true;
-        }
-        self.notes.extend(lost);
-        Ok(t)
+        self.merge(i, t, true)
     }
     /// Give a track that is here what was asked for of one of the source.
     fn replace(&mut self, i: usize, target: usize) -> Result<()> {
-        // Automation that is off here is as useful as any other.
-        self.src.tracks[i].set_mode(AutomationMode::Read, 0);
-        let silent = self.notes.len();
-        let was = self.doc.tracks[target].props.inactive;
-        let new = self.dressed(i, &self.doc.tracks[target].name.clone())?;
-        let unusable = self.unusable(&new).next().is_some();
-        let from = &self.src.tracks[i];
         let mut t = self.doc.tracks[target].clone();
-        let (mode, still) = (t.props.automation.mode, t.props.automation.still);
-        t.set_mode(AutomationMode::Read, 0);
-        let has = |d| self.what.data.contains(&d);
-
         match self.what.main {
             MainPlaylist::Leave => {}
-            MainPlaylist::Overlay => t.clips.extend(new.clips),
+            MainPlaylist::Overlay => t.clips.extend(self.clips(i)),
             MainPlaylist::Replace => {
-                t.clips = new.clips;
-                if let (Some(own), Some(sheet)) = (&mut t.midi, &new.midi) {
+                t.clips = self.clips(i);
+                if let (Some(own), Some(sheet)) = (&mut t.midi, &self.src.tracks[i].midi) {
                     // What rules the bars and the name of the track stay.
                     let stays = |e: &&midi::Event| tracks::conducts(e) || e.meta == Some(3);
                     let mut events = own.events.iter().filter(stays).cloned().collect::<Vec<_>>();
@@ -1062,94 +1087,239 @@ impl<'a> Import<'a> {
                 }
             }
         }
-        if has(TrackData::Volume) {
-            (t.gain, t.gain_points) = (new.gain, new.gain_points);
-            t.props.over.clear();
+        self.doc.tracks[target] = self.merge(i, t, false)?;
+        Ok(())
+    }
+    /// Change only the controls of a strip that were asked for. All others keep
+    /// every bit of what they are.
+    fn merge(&mut self, i: usize, mut t: Track, new: bool) -> Result<Track> {
+        let mut from = self.src.tracks[i].clone();
+        let has = |d| self.what.data.contains(&d);
+        let mut lost = Vec::new();
+        let label = if new {
+            from.name.clone()
+        } else {
+            t.name.clone()
+        };
+        // The source goes by the automation of the strip that takes it.
+        match (from.is_automation_off(), t.is_automation_off()) {
+            (true, false) => {
+                let was = from.clone();
+                from.rest();
+                let points = |t: &Track| {
+                    let sends = t.routing.sends.iter();
+                    let sends = sends
+                        .map(|s| s.gain_points.len() + s.pan_points.len() + s.mute_points.len());
+                    let own = t.gain_points.len() + t.pan_points.len() + t.mute_points.len();
+                    own + sends.sum::<usize>()
+                };
+                if points(&was) > points(&from) {
+                    lost.push(format!(
+                        "{label}: the automation is off in the source session, so only where its controls stand comes along"
+                    ));
+                }
+            }
+            (false, true) => from.set_mode(AutomationMode::Off, 0),
+            _ => {}
         }
-        if has(TrackData::Pan) {
-            (t.pan, t.balance, t.pan_points) = (new.pan, new.balance, new.pan_points);
-            t.props.over.clear();
+        let (volume, pan) = (has(TrackData::Volume), has(TrackData::Pan));
+        hand_over!(
+            &mut t,
+            &from,
+            props.automation.still,
+            volume,
+            pan,
+            has(TrackData::Mute)
+        );
+        if pan {
+            t.balance = from.balance;
         }
-        if has(TrackData::Mute) {
-            (t.mute, t.mute_points) = (new.mute, new.mute_points);
+        if has(TrackData::Input) {
+            (t.input, t.props.listen) = (from.input, from.props.listen.clone());
         }
-        // Without its output it keeps playing where it did.
-        if has(TrackData::Output) && (new.routing.output.is_some() || from.routing.output.is_none())
-        {
-            t.routing.output = new.routing.output;
+        if has(TrackData::Comments) {
+            t.props.comments.clone_from(&from.props.comments);
         }
+        if has(TrackData::Color) {
+            t.props.color = from.props.color;
+        }
+        // These are empty unless groups come along.
+        let groups = from.props.groups.iter().filter_map(|g| self.groups.get(g));
+        t.props.groups.extend(groups);
+        let led = from.props.vca.and_then(|v| self.groups.get(&v.group?));
+        if let (Some(vca), Some(group)) = (&mut t.props.vca, led) {
+            vca.group = Some(*group);
+        }
+
         if has(TrackData::Plugins) {
-            t.inserts = new.inserts;
-            if let (Some(own), Some(sheet)) = (&mut t.midi, &new.midi)
-                && has(TrackData::PluginSettings)
-            {
+            let settings = has(TrackData::PluginSettings);
+            let before = std::mem::take(&mut t.inserts);
+            for (n, insert) in from.inserts.iter().enumerate() {
+                let like = |o: &&plugins::Insert| {
+                    (&o.plugin, &o.compatibility) == (&insert.plugin, &insert.compatibility)
+                };
+                let same = before.get(n).filter(like);
+                let mut made = match same {
+                    _ if settings => insert.clone(),
+                    Some(same) => same.clone(),
+                    None => plugins::Insert {
+                        plugin: insert.plugin.clone(),
+                        compatibility: insert.compatibility.clone(),
+                        ..Default::default()
+                    },
+                };
+                made.key = match (&insert.key, has(TrackData::SideChain)) {
+                    (_, false) => same.and_then(|s| s.key.clone()),
+                    (None, true) => None,
+                    (Some(key), true) => {
+                        let here = self.key(key);
+                        if here.is_none() {
+                            lost.push(format!("{label}: the side-chain input from {key} is left out, as that track does not come along"));
+                        }
+                        here
+                    }
+                };
+                t.inserts.push(made);
+            }
+            if let (Some(own), Some(sheet), true) = (&mut t.midi, &from.midi, settings) {
                 own.patch = sheet.patch;
             }
         }
-        if has(TrackData::Input) {
-            (t.input, t.props.listen) = (new.input, new.props.listen);
-        }
-        if has(TrackData::Comments) {
-            t.props.comments = new.props.comments;
-        }
-        if has(TrackData::Color) {
-            t.props.color = new.props.color;
-        }
-        t.props.groups.extend(new.props.groups);
-        if let (Some(own), Some(vca)) = (&mut t.props.vca, new.props.vca)
-            && vca.group.is_some()
-        {
-            own.group = vca.group;
-        }
-        let before = std::mem::take(&mut t.routing.sends);
-        let (whole, levels) = match has(TrackData::SendOutput) {
-            true => (new.routing.sends.clone(), &new.routing.sends),
-            false => (before.clone(), &from.routing.sends),
+
+        let applied = self.merge_sends(&label, &from, &mut t, &mut lost);
+        // Offsets go with the controls they belong to.
+        let place = |n: u8| {
+            let at = applied.iter().position(|(slot, _)| *slot == usize::from(n));
+            at.and_then(|at| u8::try_from(at).ok())
         };
-        t.routing.sends = whole;
-        for (n, send) in t.routing.sends.iter_mut().enumerate() {
-            let pick = |data| match has(data) {
-                true => levels.get(n),
-                false => before.get(n),
+        let came = |control: Control| {
+            let send = |n: u8, data| {
+                let slot = usize::from(n);
+                has(data) && applied.iter().any(|(s, new)| *s == slot && *new)
             };
-            if let Some(level) = pick(TrackData::SendVolume) {
-                (send.gain, send.gain_points) = (level.gain, level.gain_points.clone());
+            match control {
+                Control::Volume => volume,
+                Control::Left | Control::Right => pan,
+                Control::SendLevel(n) => send(n, TrackData::SendVolume),
+                Control::SendLeft(n) | Control::SendRight(n) => send(n, TrackData::SendPan),
             }
-            if let Some(place) = pick(TrackData::SendPan) {
-                (send.pan, send.pan_points) = (place.pan, place.pan_points.clone());
-            }
-            if let Some(switch) = pick(TrackData::SendMute) {
-                (send.mute, send.mute_points) = (switch.mute, switch.mute_points.clone());
+        };
+        let mut over = std::mem::take(&mut t.props.over);
+        over.retain(|o| !came(o.0));
+        if new && has(TrackData::Groups) {
+            over.extend(from.props.over.iter().filter(|o| came(o.0)));
+        }
+        let moved = |(control, to): (Control, f32)| Some((control.moved(place)?, to));
+        t.props.over = over.into_iter().filter_map(moved).collect();
+
+        let was = t.props.inactive;
+        if has(TrackData::Active) {
+            t.props.inactive = from.props.inactive;
+        }
+        if has(TrackData::Output) {
+            let bus = from.routing.output.as_ref();
+            let here = bus.and_then(|b| self.bus(b));
+            match bus.filter(|_| here.is_none()) {
+                None => t.routing.output = here,
+                Some(bus) if new => {
+                    t.props.inactive = true;
+                    lost.push(format!(
+                        "{label}: comes in inactive, as its output {bus} is not in this session"
+                    ));
+                }
+                // It keeps playing where it did, and nothing starts to by itself.
+                Some(bus) => {
+                    t.props.inactive |= was;
+                    lost.push(format!(
+                        "{label}: keeps its output {}, as {bus} of the source is not in this session{}",
+                        t.routing.output.as_deref().unwrap_or("Master"),
+                        if t.props.inactive { ", and is inactive" } else { "" }
+                    ));
+                }
             }
         }
-        if t.routing.sends != before {
-            t.props.over.clear();
-        }
-        t.set_mode(mode, 0);
-        if let (Some(old), Some(now)) = (still, &mut t.props.automation.still) {
-            // What did not change still rests where it was.
-            if !has(TrackData::Volume) {
-                now.gain = old.gain;
-            }
-            if !has(TrackData::Pan) {
-                now.pan = old.pan;
-            }
-        }
-        t.props.inactive = unusable
-            || match has(TrackData::Active) {
-                true => from.props.inactive,
-                false => was,
+        let gone = self.unusable(&t).collect::<BTreeSet<_>>();
+        if let Some(first) = gone.first() {
+            let name = first.file_name().unwrap_or_default().to_string_lossy();
+            let more = match gone.len() {
+                1 => String::new(),
+                n => format!(" and {} more", n - 1),
             };
-        // It is told what became of the output, which is another thing here.
-        for note in &mut self.notes[silent..] {
-            if note.contains("as its output") {
-                *note = format!(
-                    "{}: keeps its output, as that of the source is not in this session",
-                    t.name
-                );
+            let how = if new { "comes in" } else { "becomes" };
+            lost.push(format!(
+                "{label}: {how} inactive, as its recordings cannot be used: {name}{more}"
+            ));
+            t.props.inactive = true;
+        }
+        self.notes.extend(lost);
+        Ok(t)
+    }
+    /// Sends go by their slot. Returns the slots that are left in order, and
+    /// whether each took something of the source.
+    fn merge_sends(
+        &self,
+        label: &str,
+        from: &Track,
+        t: &mut Track,
+        lost: &mut Vec<String>,
+    ) -> Vec<(usize, bool)> {
+        let has = |d| self.what.data.contains(&d);
+        let (volume, pan) = (has(TrackData::SendVolume), has(TrackData::SendPan));
+        let mute = has(TrackData::SendMute);
+        let off = t.is_automation_off();
+        let before = std::mem::take(&mut t.routing.sends);
+        let mut applied = Vec::new();
+        for n in 0..before.len().max(from.routing.sends.len()) {
+            let old = before.get(n).cloned();
+            let Some(source) = from.routing.sends.get(n) else {
+                // Other assignments take the place of all that were here.
+                if let Some(old) = old.filter(|_| !has(TrackData::SendOutput)) {
+                    applied.push((n, false));
+                    t.routing.sends.push(old);
+                }
+                continue;
+            };
+            let bus = &source.bus;
+            let made = if !has(TrackData::SendOutput) {
+                if old.is_none() && (volume || pan || mute) {
+                    lost.push(format!(
+                        "{label}: the settings of the send to {bus} are left out, as there is no send in that place"
+                    ));
+                }
+                old
+            } else if let Some(here) = self.bus(bus) {
+                let mut send = old.unwrap_or_else(|| Send {
+                    still: off.then_some(Still {
+                        gain: 0.,
+                        pan: None,
+                    }),
+                    ..Default::default()
+                });
+                if send.bus != here {
+                    send.mark = Mark::default();
+                }
+                (send.bus, send.pre_fader) = (here, source.pre_fader);
+                Some(send)
+            } else {
+                let stays = old.as_ref().map_or(String::new(), |o| {
+                    format!(". The one to {} stays in its place", o.bus)
+                });
+                lost.push(format!(
+                    "{label}: the send to {bus} is left out, as that bus is not in this session{stays}"
+                ));
+                if let Some(old) = old {
+                    applied.push((n, false));
+                    t.routing.sends.push(old);
+                }
+                continue;
+            };
+            if let Some(mut send) = made {
+                hand_over!(&mut send, source, still, volume, pan, mute);
+                applied.push((n, true));
+                t.routing.sends.push(send);
             }
         }
-        self.doc.tracks[target] = t;
-        Ok(())
+        applied
     }
 }
+const ALONE: &str = "Plug-in settings and side-chain assignments come along only with the plug-in assignments. Choose those as well, or none of them.";
