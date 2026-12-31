@@ -241,6 +241,8 @@ pub(super) fn weave(
         ..old.clone()
     };
     clip.props.channel = None;
+    // It can only be stretched again from the new recording.
+    clip.props.warp = None;
     // The take is heard as it was played, without the ramps that lay there.
     if let Some(fades) = &mut clip.fades {
         if own.start < fades.first + fades.fade_in {
