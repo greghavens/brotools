@@ -939,6 +939,7 @@ impl Studio {
                 self.arm.follow(&places, &doc);
                 self.surfaces.follow(&places, doc.tracks.len());
                 self.riding.check_sends(old, &doc, &places);
+                self.riding.note_choices(old, &doc, &places);
                 self.riding.follow(&places);
                 self.counted.follow(&self.rack.follow(&places, old, &doc));
                 self.sends.follow(&places, old, &doc);
