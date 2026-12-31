@@ -18,15 +18,16 @@ use std::{
     collections::BTreeSet,
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::Ordering::Relaxed,
         mpsc::{Receiver, Sender, TryRecvError, sync_channel},
     },
-    time::{Duration, Instant},
 };
 
 /// What a controller can want to be read again.
-const SHAPE: u32 = 1 | 2 | 8;
+const RELOAD: u32 = 1;
+const BUS: u32 = 2;
+const LATE: u32 = 8;
 const VALUES: u32 = 4 | 16;
 /// Flags of a control.
 const AUTOMATED: i32 = 1;
@@ -111,7 +112,14 @@ struct Shape {
     sides: [Side; 2],
     latency: u32,
 }
-/// A plug-in with both its halves. It is let go of in the order in which this is written.
+/// How far it has been started. Each step is taken back once, and only if it was taken.
+#[derive(Default)]
+struct Stage {
+    active: bool,
+    processing: bool,
+}
+/// A plug-in with both its halves, which have begun by then. It ends with this, on the main
+/// thread, and is let go of in the order in which this is written.
 struct Core {
     links: Option<[Ptr<Point>; 2]>,
     controller: Option<Ptr<Controller>>,
@@ -122,6 +130,7 @@ struct Core {
     handler: Ours<Handler>,
     _host: Ours<Host>,
     rate: u32,
+    stage: Mutex<Stage>,
 }
 impl Core {
     fn open(id: &str, file: &Path, rate: u32) -> Result<Self> {
@@ -131,49 +140,44 @@ impl Core {
         let class = com::text_id(id).ok_or("this names no plug-in")?;
         let component = factory.make::<Component>(&class);
         let component = component.ok_or("the file has no such plug-in")?;
+        let processor = component.query::<Processor>();
+        let processor = processor.ok_or("it processes no audio")?;
         if !component.begin(&host) {
             return Err("it does not begin".into());
         }
-        let processor = component.query::<Processor>();
-        let processor = processor.ok_or("it processes no audio")?;
-        let handler = Ours::new(Handler::default());
-        let one = component.query::<Controller>();
-        let apart = one.is_none();
-        let controller = one.or_else(|| {
-            let own = factory.make::<Controller>(&component.controller()?)?;
-            own.begin(&host).then_some(own)
-        });
-        let mut links = None;
-        if let Some(own) = &controller {
-            own.handler(Some(&handler));
-            if let (true, Some(a), Some(b)) = (apart, component.query(), own.query()) {
+        // From here on whatever has begun also ends.
+        let mut own = Self {
+            links: None,
+            controller: component.query(),
+            apart: false,
+            processor,
+            component,
+            handler: Ours::new(Handler::default()),
+            _host: host,
+            rate,
+            stage: Mutex::default(),
+        };
+        if own.controller.is_none()
+            && let Some(class) = own.component.controller()
+            && let Some(other) = factory.make::<Controller>(&class)
+            && other.begin(&own._host)
+        {
+            (own.controller, own.apart) = (Some(other), true);
+        }
+        if let Some(other) = &own.controller {
+            other.handler(Some(&own.handler));
+            if let (true, Some(a), Some(b)) = (own.apart, own.component.query(), other.query()) {
                 let [a, b]: [Ptr<Point>; 2] = [a, b];
                 a.connect(&b);
                 b.connect(&a);
-                links = Some([a, b]);
+                own.links = Some([a, b]);
             }
         }
-        let own = Self {
-            links,
-            controller,
-            apart,
-            processor,
-            component,
-            handler,
-            _host: host,
-            rate,
-        };
         // The controller has to know where the component stands.
-        let state = Stream::of(&[], STATE);
-        if own.component.save(&state) {
-            own.tell(&state.take());
+        if let (Some(state), Some(other)) = (own.component.save(STATE)?, &own.controller) {
+            other.hear(&Stream::of(&state, STATE));
         }
         Ok(own)
-    }
-    fn tell(&self, state: &[u8]) {
-        if let Some(own) = &self.controller {
-            own.hear(&Stream::of(state, STATE));
-        }
     }
     fn load(&self, state: &[u8]) -> Result<()> {
         let parts = || {
@@ -182,35 +186,35 @@ impl Core {
             rest.split_at_checked(u32::from_le_bytes(*long) as usize)
         };
         let (own, more) = parts().ok_or("its state is not one of VST3")?;
-        if !own.is_empty() {
-            if !self.component.load(&Stream::of(own, STATE)) {
-                return Err("it does not take back its state".into());
+        let [own, more] = [own, more].map(|s| (!s.is_empty()).then(|| Stream::of(s, STATE)));
+        let other = self.controller.as_ref();
+        let good = own.is_none_or(|s| {
+            self.component.load(&s) && {
+                s.rewind();
+                other.is_none_or(|c| c.hear(&s))
             }
-            self.tell(own);
+        });
+        match good && more.is_none_or(|s| other.is_some_and(|c| c.load(&s))) {
+            true => Ok(()),
+            false => Err("it does not take back its state".into()),
         }
-        if let (Some(own), false) = (&self.controller, more.is_empty()) {
-            own.load(&Stream::of(more, STATE));
-        }
-        Ok(())
     }
     fn save(&self) -> Saved {
-        let [own, more] = [(); 2].map(|()| Stream::of(&[], STATE));
-        let said = self.component.save(&own);
-        let more_said = self.controller.as_ref().is_some_and(|c| c.save(&more));
-        if !said && !more_said {
-            return Saved::Nothing;
-        }
-        if !said {
-            return Saved::Failed("it does not say its state".into());
-        }
-        let own = own.take();
+        let both = || -> Result<_> {
+            let own = self.component.save(STATE)?;
+            let other = self.controller.as_ref();
+            Ok((own, other.map_or(Ok(None), |c| c.save(STATE))?))
+        };
+        let (own, more) = match both() {
+            Ok((None, None)) => return Saved::Nothing,
+            Ok((own, more)) => (own.unwrap_or_default(), more.unwrap_or_default()),
+            Err(e) => return Saved::Failed(e.to_string()),
+        };
         let long = own.len() as u32;
-        // What the controller could only say in part is of no use.
-        let more = if more_said { more.take() } else { vec![] };
         let all = [&HEAD[..], &long.to_le_bytes(), &own, &more].concat();
         match all.len() <= STATE {
             true => Saved::State(all.into()),
-            false => Saved::Failed("the state is too large".into()),
+            false => Saved::Failed("its state is too large".into()),
         }
     }
     /// Its controls, and how many are left out.
@@ -260,41 +264,44 @@ impl Core {
             n => Err(format!("its main {name} has {n} channels, not one or two").into()),
         }
     }
+    /// Starts it from the beginning, whatever it did before.
     fn start(&self) -> Result<Shape> {
-        // Two channels, if it can. Else it stays as it is.
-        let sides = [self.side(INPUT), self.side(OUTPUT)];
+        self.stop();
+        self.handler.again.fetch_and(!BUS, Relaxed);
         let ways = [INPUT, OUTPUT];
-        let counts = ways.map(|w| self.component.buses(w).clamp(0, BUSES));
-        let main = [0, 1].map(|n| {
-            let kind = |b: i32| self.component.bus(ways[n], b).map(|b| b.kind);
-            let at = |b: &i32| kind(*b) == Some(0);
-            (0..counts[n]).find(at).unwrap_or(0) as usize
-        });
-        let mut wanted = [0, 1].map(|n| {
-            let own = |b| self.processor.arrangement(ways[n], b).unwrap_or(0);
-            let mut all = (0..counts[n]).map(own).collect::<Vec<_>>();
-            all.get_mut(main[n]).into_iter().for_each(|a| *a = STEREO);
-            all
-        });
-        let sides = match self.processor.arrange(&mut wanted) {
-            true => [self.side(INPUT)?, self.side(OUTPUT)?],
-            false => {
-                let [i, o] = sides;
-                [i?, o?]
+        // Two channels, if it can. Whatever it says to that, what counts is what it has
+        // then.
+        let mut wanted = [vec![], vec![]];
+        for (way, all) in ways.into_iter().zip(&mut wanted) {
+            let mut main = Some(STEREO);
+            for n in 0..self.component.buses(way).clamp(0, BUSES) {
+                let first = self.component.bus(way, n).is_some_and(|b| b.kind == 0);
+                let own = if first { main.take() } else { None };
+                let there = || self.processor.arrangement(way, n).unwrap_or(0);
+                all.push(own.unwrap_or_else(there));
             }
-        };
+        }
+        self.processor.arrange(&mut wanted);
+        let sides = [self.side(INPUT)?, self.side(OUTPUT)?];
         if !self.processor.setup(self.rate.into(), BLOCK) {
             return Err("it does not play at this rate".into());
         }
         for (way, side) in ways.into_iter().zip(&sides) {
             for n in 0..side.channels.len() {
-                self.component.open_bus(way, n as i32, n == side.main);
+                // Another one that stays open gets silence, and nobody hears it.
+                if !self.component.open_bus(way, n as i32, n == side.main) && n == side.main {
+                    return Err("it does not open its main bus".into());
+                }
             }
         }
         if !self.component.activate(true) {
             return Err("it does not start".into());
         }
+        self.stage().active = true;
         self.processor.processing(true);
+        self.stage().processing = true;
+        // Whatever it asks for from here on is not in this.
+        self.handler.again.fetch_and(!LATE, Relaxed);
         let latency = self.processor.latency();
         if latency > LATEST {
             self.stop();
@@ -302,11 +309,21 @@ impl Core {
         }
         Ok(Shape { sides, latency })
     }
-    fn stop(&self) {
-        self.processor.processing(false);
-        self.component.activate(false);
+    fn stage(&self) -> MutexGuard<'_, Stage> {
+        self.stage.lock().unwrap_or_else(PoisonError::into_inner)
     }
-    fn close(&self) {
+    fn stop(&self) {
+        let was = std::mem::take(&mut *self.stage());
+        if was.processing {
+            self.processor.processing(false);
+        }
+        if was.active {
+            self.component.activate(false);
+        }
+    }
+}
+impl Drop for Core {
+    fn drop(&mut self) {
         self.stop();
         if let Some([a, b]) = &self.links {
             a.disconnect(b);
@@ -334,7 +351,8 @@ fn there<T: Send + 'static>(
 
 /// The audio of one plug-in.
 struct Audio {
-    core: Arc<Core>,
+    /// None only once it ends, which it does on the main thread.
+    core: Option<Arc<Core>>,
     main: Sender<Word>,
     sides: [Side; 2],
     buses: [Buses; 2],
@@ -346,6 +364,8 @@ struct Audio {
     said: Ours<Changes>,
     context: Context,
     fails: u32,
+    /// Why it cannot go on.
+    broken: Option<String>,
     news: Vec<News>,
     saved: Option<Receiver<Saved>>,
 }
@@ -363,45 +383,26 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         if let Some(state) = &state {
             core.load(state)?;
         }
-        let (knobs, omitted) = core.knobs();
-        let mut shape = core.start()?;
-        // The delay can depend on them, so they come first. They keep to the same rule
-        // as those that a hand moves.
-        let changes = Ours::new(Changes::default());
-        for (id, value) in accepted(&knobs, &values) {
+        // They keep to the same rule as those that a hand moves.
+        let knobs = core.knobs().0;
+        let values = accepted(&knobs, &values);
+        for &(id, value) in &values {
             if let Some(knob) = knobs.iter().find(|k| k.id == id) {
-                changes.set(id, normal(knob, value));
                 core.set(id, normal(knob, value));
             }
         }
-        if !changes.last().is_empty() {
-            let [mut i, mut o] = buses(&shape.sides);
-            let said = Ours::new(Changes::default());
-            let mut context = Context {
-                rate: rate.into(),
-                ..Context::default()
-            };
-            let all = [&changes, &said];
-            core.processor
-                .process(0, [&mut i, &mut o], all, &mut context);
-            if core.processor.latency() != shape.latency {
-                core.stop();
-                shape = core.start()?;
-            }
-        }
-        let (knobs, _) = core.knobs();
-        core.handler.again.store(0, Relaxed);
-        core.handler.take();
+        // The other half only hears of them once it plays, so what was asked for until now
+        // is asked for again then.
+        let asked = core.handler.again.load(Relaxed);
+        let shape = core.start()?;
+        core.handler.again.fetch_or(asked, Relaxed);
+        let (knobs, omitted) = core.knobs();
         let tail = core.processor.tail();
-        Ok((Arc::new(core), shape, knobs, omitted, tail))
+        Ok((Arc::new(core), shape, knobs, omitted, tail, values))
     })?;
-    let (core, shape, knobs, omitted, tail) = made?;
-    let context = Context {
-        rate: rate.into(),
-        ..Context::default()
-    };
-    Ok(Box::new(Audio {
-        core,
+    let (core, shape, knobs, omitted, tail, values) = made?;
+    let mut own = Audio {
+        core: Some(core),
         main,
         buses: buses(&shape.sides),
         sides: shape.sides,
@@ -411,30 +412,58 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         omitted,
         changes: Ours::new(Changes::default()),
         said: Ours::new(Changes::default()),
-        context,
+        context: Context {
+            rate: rate.into(),
+            ..Context::default()
+        },
         fails: 0,
+        broken: None,
         news: vec![],
         saved: None,
-    }))
+    };
+    own.settle(&values)?;
+    Ok(Box::new(own))
 }
 impl Audio {
+    fn core(&self) -> Arc<Core> {
+        self.core.clone().expect("it has not ended")
+    }
+    /// The delay can depend on the controls, so these are passed on before it is told.
+    fn settle(&mut self, values: &[(u32, f64)]) -> Result<()> {
+        for &(id, value) in values {
+            if let Some(knob) = self.knobs.iter().find(|k| k.id == id) {
+                self.changes.set(id, normal(knob, value));
+            }
+        }
+        let core = self.core();
+        if !values.is_empty() {
+            let [i, o] = &mut self.buses;
+            let all = [&self.changes, &self.said];
+            // One that does not take them without audio gets them with the first block.
+            if core.processor.process(0, [i, o], all, &mut self.context) {
+                self.changes.clear();
+            }
+            self.heard();
+        }
+        // It was made a moment ago, so a new start is all that it can want.
+        let again = core.handler.again.fetch_and(!RELOAD, Relaxed);
+        if again & (RELOAD | BUS | LATE) != 0 || core.processor.latency() != self.latency {
+            self.restart()?;
+        }
+        Ok(())
+    }
     fn restart(&mut self) -> Result<()> {
-        let core = self.core.clone();
-        let shape = there(&self.main, move || {
-            core.stop();
-            core.start()
-        })??;
+        let core = self.core();
+        let shape = there(&self.main, move || core.start())??;
         if shape.sides != self.sides {
             (self.buses, self.sides) = (buses(&shape.sides), shape.sides);
         }
         self.latency = shape.latency;
-        // What it has said of that while it started is known by now.
-        self.core.handler.again.fetch_and(!SHAPE, Relaxed);
         Ok(())
     }
     /// The plug-in stands somewhere else by now, or has other controls.
     fn renew(&mut self) -> Result<()> {
-        let core = self.core.clone();
+        let core = self.core();
         let (knobs, omitted) = there(&self.main, move || core.knobs())?;
         for new in &knobs {
             if let Some(old) = self.knobs.iter_mut().find(|k| k.id == new.id)
@@ -452,6 +481,14 @@ impl Audio {
         self.news.push(News::State);
         Ok(())
     }
+    /// What it has said of its controls while it played.
+    fn heard(&mut self) {
+        for (id, value) in self.said.last() {
+            self.moved(id, value);
+            self.pass(id, value);
+        }
+        self.said.clear();
+    }
     /// It has moved one by itself.
     fn moved(&mut self, id: u32, value: f64) {
         let Some(knob) = self.knobs.iter_mut().find(|k| k.id == id) else {
@@ -466,7 +503,7 @@ impl Audio {
     }
     /// The controller hears of what is set, a little later and on its own thread.
     fn pass(&self, id: u32, value: f64) {
-        let core = self.core.clone();
+        let core = self.core();
         let call = Box::new(move || core.set(id, value));
         // If the main thread has ended, the next block tells.
         let _ = self.main.send(Word::Call(call));
@@ -488,17 +525,15 @@ impl Audio {
             }
             [] => {}
         }
-        self.said.clear();
+        let core = self.core();
         let [i, o] = &mut self.buses;
         let changes = [&self.changes, &self.said];
-        let processor = &self.core.processor;
-        let done = processor.process(BLOCK, [i, o], changes, &mut self.context);
+        let done = core
+            .processor
+            .process(BLOCK, [i, o], changes, &mut self.context);
         self.changes.clear();
         self.context.frame += BLOCK as i64;
-        for (id, value) in self.said.last() {
-            self.moved(id, value);
-            self.pass(id, value);
-        }
+        self.heard();
         match &self.buses[1].all[self.sides[1].main][..] {
             [one] => audio.iter_mut().zip(one).for_each(|(f, x)| *f = [*x; 2]),
             [left, right, ..] => {
@@ -535,14 +570,22 @@ impl Unit for Audio {
         }
     }
     fn run(&mut self, audio: &mut [Frame; BLOCK]) -> Result<()> {
-        let again = self.core.handler.again.swap(0, Relaxed);
-        if again & SHAPE != 0 {
+        if let Some(why) = self.broken.take() {
+            return Err(why.into());
+        }
+        let core = self.core();
+        let again = core.handler.again.swap(0, Relaxed);
+        if again & RELOAD != 0 {
+            // Another helper opens it with all that it has said last.
+            return Err("it asks to be opened again".into());
+        }
+        if again & (BUS | LATE) != 0 {
             self.restart()?;
         }
         if again & VALUES != 0 {
             self.renew()?;
         }
-        for (id, value) in self.core.handler.take() {
+        for (id, value) in core.handler.take() {
             self.changes.set(id, value);
             self.moved(id, value);
         }
@@ -556,7 +599,7 @@ impl Unit for Audio {
             return Ok(());
         }
         self.fails = 0;
-        let tail = self.core.processor.tail();
+        let tail = core.processor.tail();
         if tail != self.tail {
             self.tail = tail;
             self.news.push(News::Tail(tail));
@@ -564,13 +607,12 @@ impl Unit for Audio {
         Ok(())
     }
     fn reset(&mut self) {
-        if let Err(e) = self.restart() {
-            eprintln!("brotools-plugin-helper: {e}");
-        }
+        // The next block tells.
+        self.broken = self.restart().err().map(|e| e.to_string());
     }
     fn save(&mut self) {
         let (answer, answered) = sync_channel(1);
-        let core = self.core.clone();
+        let core = self.core();
         let call = Box::new(move || _ = answer.send(core.save()));
         // If it has ended, `saved` tells.
         let _ = self.main.send(Word::Call(call));
@@ -591,14 +633,11 @@ impl Unit for Audio {
 }
 impl Drop for Audio {
     fn drop(&mut self) {
-        // The last one that has it is the main thread, where it also has to be let go of.
-        let core = self.core.clone();
-        let _ = self.main.send(Word::Call(Box::new(move || {
-            core.close();
-            let since = Instant::now();
-            while Arc::strong_count(&core) > 1 && since.elapsed() < Duration::from_secs(1) {
-                std::thread::yield_now();
-            }
-        })));
+        // It goes along with the last word, behind all that was sent before. If the main
+        // thread has ended there is no place where it could end.
+        let core = self.core.take();
+        if let Err(e) = self.main.send(Word::Call(Box::new(move || drop(core)))) {
+            std::mem::forget(e);
+        }
     }
 }
