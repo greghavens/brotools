@@ -106,6 +106,7 @@ mod tests {
         let mut doc = doc();
         doc.tracks[0].frozen = Some(Box::new(crate::Frozen {
             made: 1,
+            lead: 0,
             inserts: 1,
             clips: vec![],
         }));
