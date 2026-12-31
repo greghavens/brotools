@@ -34,6 +34,8 @@ const ATOM: u64 = 64;
 const BLOCK: usize = 1 << 16;
 /// So long `ffmpeg` may say nothing.
 const LIMIT: Duration = Duration::from_secs(10);
+/// No track begins later or lasts longer, in seconds.
+const LONG: f64 = 1e6;
 /// Pictures that come through `ffmpeg` are no higher than this.
 const HIGH: u32 = 720;
 
@@ -160,6 +162,12 @@ pub fn open(path: &Path) -> Result<Movie> {
         if movie.count == 0 || movie.count > MOST {
             return Err(format!("it has {} pictures", movie.count).into());
         }
+        let heard = movie.heard.map(|h| h.0).unwrap_or_default();
+        let times = [heard.late, heard.skip, heard.long.unwrap_or(0.)];
+        let times = times.into_iter().chain([movie.late, movie.first.abs()]);
+        if !times.into_iter().all(|t| (0. ..=LONG).contains(&t)) {
+            return Err(EDITS.into());
+        }
         let ends = |p: &Part| p.at.checked_add(p.long.into()).is_none_or(|e| e > long);
         let sounds = movie.sound.iter().flat_map(|s| &s.parts);
         if movie.parts.iter().chain(sounds).any(ends) {
@@ -246,6 +254,8 @@ fn chunks(stbl: &[u8], room: &Room) -> Result<Vec<(u64, u32)>> {
     let runs = table(atom(stbl, &[b"stsc"], room)?, 4, 12, room)?;
     let runs = runs.map(|r| Ok((big(r, 0)?, big(r, 4)?)));
     let runs = runs.collect::<Result<Vec<_>>>()?;
+    // Another table beside that of the places.
+    room.spend(places.len() as u64 * 16)?;
     let mut all = Vec::with_capacity(places.len());
     for (n, &(first, each)) in runs.iter().enumerate() {
         let next = runs
@@ -271,7 +281,11 @@ fn samples(stbl: &[u8], room: &Room) -> Result<Vec<Part>> {
     if count as u64 > MOST {
         return Err("it has too many pictures".into());
     }
-    let mut parts = Vec::new();
+    // What each of them says of itself has to be there before there is room for any.
+    if same == 0 && sizes.len() < 12 + 4 * count {
+        return Err("the file is damaged".into());
+    }
+    let mut parts = Vec::with_capacity(count);
     for (mut at, each) in chunks(stbl, room)? {
         for _ in 0..(each as usize).min(count - parts.len()) {
             let long = match same {
@@ -288,6 +302,7 @@ fn samples(stbl: &[u8], room: &Room) -> Result<Vec<Part>> {
     }
 }
 fn quicktime(file: &mut BufReader<File>, long: u64) -> Result<Movie> {
+    let room = &Room(Cell::new(ROOM));
     let mut at = 0;
     let moov = loop {
         if at + 8 > long {
@@ -307,15 +322,16 @@ fn quicktime(file: &mut BufReader<File>, long: u64) -> Result<Movie> {
             return Err("it is no movie that can be read".into());
         }
         if &head[4..] == b"moov" {
-            let size = size.min(long - at) - ahead;
+            let size = size.min(long - at).checked_sub(ahead);
+            let size = size.ok_or("the file is cut short")?;
             if size > HEAD {
                 return Err("what it says of itself is too long".into());
             }
+            room.spend(size)?;
             break read(file, at + ahead, size as usize)?;
         }
         at = at.checked_add(size).ok_or("the file is damaged")?;
     };
-    let room = &Room(Cell::new(ROOM));
     for packed in [b"cmov", b"mvex"] {
         if find(&moov, packed, room)?.is_some() {
             return Err("it is packed in a way that cannot be read here".into());
@@ -358,6 +374,10 @@ fn quicktime(file: &mut BufReader<File>, long: u64) -> Result<Movie> {
             let pace = even(&runs.collect::<Result<Vec<_>>>()?, clock)?;
             // Pictures that are packed one by another come later than they lie there.
             let first = match find(stbl, b"ctts", room)? {
+                // The newer kind can also say that one comes sooner.
+                Some(all) if big(all, 4)? > 0 && all[0] == 1 => {
+                    f64::from(big(all, 12)? as i32) / f64::from(clock)
+                }
                 Some(all) if big(all, 4)? > 0 => f64::from(big(all, 12)?) / f64::from(clock),
                 _ => 0.,
             };
@@ -411,8 +431,10 @@ fn quicktime(file: &mut BufReader<File>, long: u64) -> Result<Movie> {
             let sound_of = |sample| -> Result<Sound> {
                 // Its samples are single moments, which lie one behind the other.
                 let mut left = big(atom(stbl, &[b"stsz"], room)?, 8)?;
-                let mut parts = vec![];
-                for (at, count) in chunks(stbl, room)? {
+                let all = chunks(stbl, room)?;
+                room.spend(all.len() as u64 * 16)?;
+                let mut parts = Vec::with_capacity(all.len());
+                for (at, count) in all {
                     let count = count.min(left);
                     left -= count;
                     let long = count.checked_mul(each).ok_or("the file is damaged")?;
@@ -522,6 +544,7 @@ fn avi(file: &mut BufReader<File>, long: u64) -> Result<Movie> {
         open.push((next, end));
         match &head[..4] {
             b"RIFF" | b"LIST" if head.len() == 12 => {
+                room.spend(32)?;
                 open.push((at + 12, (at + 8 + size).min(end)));
             }
             b"strh" if size >= 36 => {
@@ -603,7 +626,8 @@ fn avi(file: &mut BufReader<File>, long: u64) -> Result<Movie> {
                 {
                     // An empty one shows the last picture again.
                     let last = movie.parts.last().copied().unwrap_or_default();
-                    room.spend(16)?;
+                    // As these grow, there are two of them for a moment.
+                    room.spend(32)?;
                     movie.parts.push(if part.long == 0 { last } else { part });
                     if movie.parts.len() as u64 > MOST {
                         return Err("it has too many pictures".into());
@@ -613,7 +637,7 @@ fn avi(file: &mut BufReader<File>, long: u64) -> Result<Movie> {
                     && track == *own
                     && &[c, d] == b"wb"
                 {
-                    room.spend(16)?;
+                    room.spend(32)?;
                     sound.parts.push(part);
                 }
             }
@@ -648,25 +672,42 @@ impl Movie {
             Codec::Raw(raw) => self.raw(*raw, &bytes),
             Codec::Jpeg => self.jpeg(&bytes),
             Codec::Png => {
-                // Behind the mark of the format and the name of its first part.
-                self.fits([big(&bytes, 16)?, big(&bytes, 20)?])?;
+                // Its first part has to be the one that says this.
+                if bytes.get(12..16) != Some(b"IHDR") {
+                    return Err("a picture is damaged".into());
+                }
+                let size = [big(&bytes, 16)?, big(&bytes, 20)?];
+                // Finer ones take twice the room until they are done.
+                let each = if bytes.get(24) == Some(&16) { 8 } else { 4 };
+                self.fits(size, each)?;
                 let own = eframe::icon_data::from_png_bytes(&bytes).map_err(|e| e.to_string())?;
-                Ok(Picture {
+                let picture = Picture {
                     size: [own.width, own.height],
                     pixels: own.rgba,
-                })
+                };
+                Self::checked(picture, size)
             }
             Codec::Other(name) => Err(format!("{name} cannot be read here").into()),
         }
     }
     /// A picture is as large as its track says, but for what fills up its blocks, or half as
     /// high with one of two fields. Nothing is made room for before that is known.
-    fn fits(&self, size: [u32; 2]) -> Result<()> {
+    fn fits(&self, size: [u32; 2], each: u64) -> Result<()> {
+        let bytes = u64::from(size[0]) * u64::from(size[1]) * each;
+        if size[0].max(size[1]) > WIDE || size.contains(&0) || bytes > LARGE.into() {
+            return Err("a picture is too large".into());
+        }
         let [wide, high] = self.size;
         let near = |own: u32, wanted: u32| (wanted..wanted + 16).contains(&own);
         let fits = near(size[0], wide) && (near(size[1], high) || near(size[1], high.div_ceil(2)));
         fits.then_some(())
             .ok_or("a picture has another size than the movie".into())
+    }
+    /// It came out as it said ahead, which was found to fit.
+    fn checked(own: Picture, size: [u32; 2]) -> Result<Picture> {
+        let long = size[0] as usize * size[1] as usize * 4;
+        let fits = own.size == size && own.pixels.len() == long;
+        fits.then_some(own).ok_or("a picture is damaged".into())
     }
     fn raw(&self, raw: Raw, bytes: &[u8]) -> Result<Picture> {
         let [wide, high] = self.size.map(|n| n as usize);
@@ -725,12 +766,9 @@ impl Movie {
         own.decode_headers().map_err(damaged)?;
         let about = own.info().ok_or("a picture is damaged")?;
         let size = [u32::from(about.width), u32::from(about.height)];
-        self.fits(size)?;
+        self.fits(size, 4)?;
         let pixels = own.decode().map_err(damaged)?;
-        match pixels.len() == size[0] as usize * size[1] as usize * 4 {
-            true => Ok(Picture { size, pixels }),
-            false => Err("a picture is damaged".into()),
-        }
+        Self::checked(Picture { size, pixels }, size)
     }
     /// Seconds from the beginning of the movie to its sound. None if there is none.
     pub fn sound_late(&self) -> Option<f64> {
@@ -763,7 +801,8 @@ impl Movie {
                 let there = sound.parts.iter().map(|p| u64::from(p.long)).sum::<u64>();
                 let there = there / each as u64;
                 // The list counts in larger steps than single frames.
-                let wanted = skip + long.map_or(1, |l| l.saturating_sub(u64::from(hz / 100)));
+                let wanted = long.map_or(1, |l| l.saturating_sub(u64::from(hz / 100)));
+                let wanted = skip.checked_add(wanted).ok_or(EDITS)?;
                 if !sound.parts.iter().all(whole) || there < wanted {
                     return Err("some of its sound is missing".into());
                 }
@@ -950,16 +989,32 @@ impl Stop {
             let _ = child.wait();
         }
     }
-    /// All of it was read, or as much as was `enough`, and it has nothing to complain of.
+    /// All of it was read, or as much as was `enough`, and it has nothing to complain of. It
+    /// stays where others can end it until it has gone.
     fn ends_well(&self, out: ChildStdout, enough: bool) -> bool {
         drop(out);
-        let child = lock(&self.child).take();
-        child.is_some_and(|mut child| {
-            if enough {
-                let _ = child.kill();
+        if enough {
+            self.kill();
+            return true;
+        }
+        let until = Instant::now() + LIMIT;
+        loop {
+            {
+                let mut place = lock(&self.child);
+                let Some(child) = place.as_mut() else {
+                    return false;
+                };
+                if let Ok(Some(status)) = child.try_wait() {
+                    *place = None;
+                    return status.success();
+                }
             }
-            child.wait().is_ok_and(|s| enough || s.success())
-        })
+            if Instant::now() >= until {
+                self.kill();
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
     /// Nothing is started any more either.
     pub fn end(&self) {
