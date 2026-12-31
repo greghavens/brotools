@@ -29,6 +29,9 @@ const CALLS: usize = 4;
 const RATE: u32 = 100;
 /// How long the window may take to begin with a line.
 const PATIENCE: Duration = Duration::from_secs(20);
+/// How long the hello may take, on either side.
+const HELLO: Duration = Duration::from_secs(3);
+const NAME: &str = "Bro Tools";
 const TURN: Duration = Duration::from_millis(100);
 
 pub(super) enum Reply {
@@ -72,10 +75,14 @@ pub(super) struct Server {
     asked: Receiver<Asked>,
     file: PathBuf,
     worker: Option<thread::JoinHandle<()>>,
+    /// Whoever holds this answers scripts, and nobody else touches the socket. The
+    /// system lets go of it, however the program ends.
+    _own: std::fs::File,
 }
 impl Server {
     /// `wake` has the window look for lines.
     pub fn open(file: &Path, wake: impl Fn() + Send + Sync + 'static) -> Result<Self> {
+        let own = claim(file)?;
         let (listener, secret) = listen(file)?;
         listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -110,6 +117,7 @@ impl Server {
             asked,
             file: file.into(),
             worker: Some(worker),
+            _own: own,
         })
     }
     pub fn next(&self) -> Option<Asked> {
@@ -125,23 +133,36 @@ impl Drop for Server {
         let _ = std::fs::remove_file(&self.file);
     }
 }
-/// The folder is for this user alone, and so is the socket in it.
+/// Makes this the one Bro Tools of the user that answers. The folder is for the user
+/// alone.
+fn claim(file: &Path) -> Result<std::fs::File> {
+    let folder = file.parent().ok_or("no folder for the socket")?;
+    #[cfg(unix)]
+    {
+        let mut new = std::fs::DirBuilder::new();
+        new.recursive(true).mode(0o700).create(folder)?;
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(windows)]
+    std::fs::create_dir_all(folder)?;
+    let lock = file.with_extension("lock");
+    let mut open = std::fs::OpenOptions::new();
+    let own = open.write(true).create(true).truncate(false).open(lock)?;
+    own.try_lock().map_err(|e| match e {
+        std::fs::TryLockError::WouldBlock => {
+            "another running Bro Tools answers scripts already".into()
+        }
+        std::fs::TryLockError::Error(e) => Box::<dyn std::error::Error>::from(e),
+    })?;
+    Ok(own)
+}
 #[cfg(unix)]
 fn listen(file: &Path) -> Result<(Listener, Option<String>)> {
-    let folder = file.parent().ok_or("no folder for the socket")?;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(folder)?;
-    std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))?;
     if let Ok(old) = file.symlink_metadata() {
-        if Stream::connect(file).is_ok() {
-            return Err("another running Bro Tools answers scripts already".into());
-        }
         if !old.file_type().is_socket() {
             return Err(format!("{} is in the way", file.display()).into());
         }
-        // Left behind by one that did not end well.
+        // Left behind by an owner that did not end well.
         std::fs::remove_file(file)?;
     }
     let listener = Listener::bind(file)?;
@@ -150,33 +171,39 @@ fn listen(file: &Path) -> Result<(Listener, Option<String>)> {
 }
 #[cfg(unix)]
 fn connect(file: &Path) -> Result<Stream> {
-    Ok(Stream::connect(file)?)
+    greet(Stream::connect(file)?, Value::Null)
 }
 /// Any program can call a port, so it has to know what is in a file of this user.
 #[cfg(windows)]
 fn listen(file: &Path) -> Result<(Listener, Option<String>)> {
     use std::hash::{BuildHasher, RandomState};
-    if connect(file).is_ok() {
-        return Err("another running Bro Tools answers scripts already".into());
-    }
     let listener = Listener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let word = || format!("{:016x}", RandomState::new().hash_one(0));
     let secret = [word(), word(), word(), word()].concat();
     let port = listener.local_addr()?.port();
-    surfaces::write(
-        file,
-        json!({"port": port, "secret": secret})
-            .to_string()
-            .as_bytes(),
-    )?;
+    let line = json!({"port": port, "secret": secret}).to_string();
+    surfaces::write(file, line.as_bytes())?;
     Ok((listener, Some(secret)))
 }
 #[cfg(windows)]
 fn connect(file: &Path) -> Result<Stream> {
     let own: Value = serde_json::from_slice(&std::fs::read(file)?)?;
     let port = own["port"].as_u64().and_then(|p| u16::try_from(p).ok());
-    let stream = Stream::connect((Ipv4Addr::LOCALHOST, port.ok_or("no port")?))?;
-    tell(&stream, &json!({"secret": own["secret"]}))?;
+    let at = (Ipv4Addr::LOCALHOST, port.ok_or("no port")?).into();
+    greet(Stream::connect_timeout(&at, HELLO)?, own["secret"].clone())
+}
+/// Whoever is there has to say in a moment that it is Bro Tools.
+fn greet(stream: Stream, secret: Value) -> Result<Stream> {
+    tell(&stream, &json!({"hello": secret}))?;
+    stream.set_read_timeout(Some(HELLO))?;
+    let mut said = String::new();
+    // Nothing else comes before the first command.
+    BufReader::new((&stream).take(LINE as u64)).read_line(&mut said)?;
+    let said: Value = serde_json::from_str(&said).map_err(|_| "it gave no answer")?;
+    if said["hello"] != NAME || said["version"] != VERSION {
+        return Err("something else answered".into());
+    }
+    stream.set_read_timeout(None)?;
     Ok(stream)
 }
 fn tell(mut stream: &Stream, line: &Value) -> Result<()> {
@@ -188,9 +215,16 @@ fn refusal(id: &Value, why: &str) -> Value {
     json!({"version": VERSION, "id": id, "ok": false, "error": why})
 }
 /// The next line, or none at the end of the script.
-fn read(from: &mut BufReader<&Stream>, halt: &AtomicBool) -> Result<Option<Vec<u8>>> {
+fn read(
+    from: &mut BufReader<&Stream>,
+    halt: &AtomicBool,
+    until: Option<Instant>,
+) -> Result<Option<Vec<u8>>> {
     let mut line = Vec::new();
     loop {
+        if until.is_some_and(|until| Instant::now() > until) {
+            return Err("no hello came".into());
+        }
         if halt.load(Relaxed) {
             return Ok(None);
         }
@@ -217,16 +251,22 @@ fn serve(
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(TURN))?;
     let mut from = BufReader::new(stream);
+    // It may come first. On Windows it has to, with the secret.
+    let mut first = None;
     if let Some(secret) = secret {
-        let first = read(&mut from, halt)?.ok_or("no secret")?;
-        let first: Value = serde_json::from_slice(&first)?;
-        if first["secret"] != secret {
+        let said = read(&mut from, halt, Some(Instant::now() + HELLO))?.ok_or("no hello")?;
+        if serde_json::from_slice::<Value>(&said)?["hello"] != secret {
             return Err("the wrong secret".into());
         }
+        first = Some(said);
     }
     let (mut since, mut count) = (Instant::now(), 0);
     loop {
-        let line = match read(&mut from, halt) {
+        let next = match first.take() {
+            Some(line) => Ok(Some(line)),
+            None => read(&mut from, halt, None),
+        };
+        let line = match next {
             Ok(Some(line)) => line,
             Ok(None) => return Ok(()),
             Err(e) => return tell(stream, &refusal(&Value::Null, &e.to_string())),
@@ -256,6 +296,10 @@ fn serve(
                 continue;
             }
         };
+        if line.get("hello").is_some() {
+            tell(stream, &json!({"hello": NAME, "version": VERSION}))?;
+            continue;
+        }
         let id = line["id"].clone();
         if !(id.is_null() || id.is_string() || id.is_number()) {
             tell(
