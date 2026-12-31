@@ -2,7 +2,7 @@
 //! Editor with another view, so tools, keys and commands are the same.
 use super::*;
 use brotools_engine::midi::Score;
-use brotools_engine::notation::{self, Clef, Look, Piece, ScoreSetup, Sound, Time, WHOLE};
+use brotools_engine::notation::{self, Clef, Look, Piece, ScoreSetup, Sound, Spans, Time, WHOLE};
 use egui::{Button, Pos2, RichText};
 use midi_editor::Editor;
 use roll::{Did, Id, Pane, Rows, Value};
@@ -47,9 +47,11 @@ struct Stave {
     clef: Clef,
     look: Look,
     name: String,
-    sounds: Vec<Sound>,
-    /// The sounds that each bar has a part of.
-    bars: Vec<Vec<usize>>,
+    voices: [Spans; 2],
+    /// Notes that are the very same as another one.
+    twins: HashMap<usize, Vec<usize>>,
+    /// Where anything begins or ends.
+    edges: Vec<i64>,
 }
 #[derive(Clone)]
 struct System {
@@ -81,6 +83,8 @@ struct Pages {
     systems: Vec<System>,
     size: egui::Vec2,
     count: usize,
+    /// There are more bars than are shown.
+    cut: bool,
 }
 enum Draft {
     Setup(ScoreSetup),
@@ -91,62 +95,98 @@ pub(super) struct Sheet {
     /// It ends behind the last note.
     ended: bool,
     pages: Pages,
+    meters: Option<rulers::Meters>,
+    /// The file is written once the pages are up to date.
+    export: bool,
     draft: Option<Draft>,
     /// The system that was played last, which the view has followed.
     played: Option<usize>,
 }
-/// The staff that a mouse is on, for the hand that moves notes.
-pub(super) struct Ruled {
+/// The staves of a track on one system.
+struct Lines {
+    track: usize,
     look: Look,
-    sharps: i32,
-    /// The step on the lowest line and where that is, of the upper staff and of a lower
-    /// one.
-    lines: [(i32, f32); 2],
+    /// The step on the lowest line of each staff, and where that is.
+    lines: Vec<(i32, f32)>,
+}
+/// A system for the hand that moves notes: every place on it is a key, and the other way
+/// around, for the track and the bar it is in.
+pub(super) struct Ruled {
+    tracks: Vec<Lines>,
+    /// The track that the mouse is on.
+    own: usize,
+    /// The signature from each of these ticks on.
+    keys: Vec<(u64, i32)>,
     /// Half a space.
     half: f32,
     /// Where the heads of notes are drawn.
     heads: HashMap<Id, Pos2>,
 }
 impl Ruled {
-    fn step(&self, y: f32) -> i32 {
-        let of = |(low, at): (i32, f32)| low + ((at - y) / self.half).round() as i32;
-        let [upper, lower] = self.lines;
-        // Between two staves the nearer one counts.
-        let middle = (upper.1 + lower.1 - 8. * self.half) / 2.;
-        let own = if y <= middle { upper } else { lower };
-        of(own).clamp(0, 74)
+    fn sharps(&self, look: &Look, tick: u64) -> i32 {
+        let n = self.keys.partition_point(|k| k.0 <= tick).max(1) - 1;
+        notation::transposed(self.keys.get(n).map_or(0, |k| k.1), look.transpose)
     }
-    fn written(&self, step: i32) -> Option<u8> {
-        let key = notation::sounded(step, self.sharps) - i32::from(self.look.transpose);
+    /// The step of a key as it is written there.
+    fn step(&self, look: &Look, tick: u64, key: u8) -> i32 {
+        let written = i32::from(key) + i32::from(look.transpose);
+        notation::spell(written, self.sharps(look, tick)).0
+    }
+    fn key_of(&self, look: &Look, tick: u64, step: i32) -> Option<u8> {
+        let key = notation::sounded(step, self.sharps(look, tick)) - i32::from(look.transpose);
         u8::try_from(key).ok().filter(|k| *k < 128)
     }
-    /// The middle of a head for this key.
-    pub fn y(&self, key: u8) -> f32 {
-        let written = i32::from(key) + i32::from(self.look.transpose);
-        let (step, _) = notation::spell(written, self.sharps);
-        let (low, at) = self.lines[usize::from(key < self.look.split)];
-        at - (step - low) as f32 * self.half
+    /// The step at a height, which never rises on the way down. Between the two staves of
+    /// a track the nearer one counts, and each ends where the other begins.
+    pub fn at(&self, y: f32, tick: u64) -> i32 {
+        let own = &self.tracks[self.own];
+        let step = |(low, at): (i32, f32)| low + ((at - y) / self.half).round() as i32;
+        let [upper, lower] = own.lines[..] else {
+            return step(own.lines[0]);
+        };
+        let edge = self.step(&own.look, tick, own.look.split);
+        let place = |(low, at): (i32, f32), step: i32| at - (step - low) as f32 * self.half;
+        if y <= (place(upper, edge) + place(lower, edge - 1)) / 2. {
+            step(upper).max(edge)
+        } else {
+            step(lower).min(edge - 1)
+        }
     }
-    pub fn key(&self, y: f32) -> u8 {
-        self.written(self.step(y)).unwrap_or(60)
+    /// The nearest key that there is.
+    pub fn key(&self, y: f32, tick: u64) -> u8 {
+        let look = &self.tracks[self.own].look;
+        let mut step = self.at(y, tick);
+        loop {
+            let key = notation::sounded(step, self.sharps(look, tick)) - i32::from(look.transpose);
+            match key {
+                ..0 => step += 1,
+                128.. => step -= 1,
+                key => return key as u8,
+            }
+        }
     }
-    /// Steps from the top, as rows are counted.
-    pub fn row(&self, y: f32) -> usize {
-        (74 - self.step(y)) as usize
-    }
-    pub fn above(&self, key: u8, up: i64) -> Option<u8> {
+    /// The key of a note of any track so many steps further up, at another place.
+    pub fn moved(&self, track: usize, (key, from): (u8, u64), to: u64, up: i64) -> Option<u8> {
         if up == 0 {
             return Some(key);
         }
-        let written = i32::from(key) + i32::from(self.look.transpose);
-        let (step, _) = notation::spell(written, self.sharps);
-        self.written(step + i32::try_from(up).ok()?)
+        let look = &self.tracks.iter().find(|t| t.track == track)?.look;
+        let step = self.step(look, from, key) + i32::try_from(up).ok()?;
+        self.key_of(look, to, step)
     }
     /// The head of a note, as far as it is on this system.
     pub fn head(&self, id: Id) -> Option<Rect> {
         self.heads.get(&id).map(|at| self.around(*at))
     }
-    pub fn around(&self, at: Pos2) -> Rect {
+    /// Where the head of a new note would be.
+    pub fn ghost(&self, track: usize, key: u8, tick: u64, x: f32) -> Option<Rect> {
+        let own = self.tracks.iter().find(|t| t.track == track)?;
+        let lower = own.lines.len() > 1 && key < own.look.split;
+        let (low, at) = own.lines[usize::from(lower)];
+        let step = self.step(&own.look, tick, key);
+        Some(self.around(pos2(x, at - (step - low) as f32 * self.half)))
+    }
+    fn around(&self, at: Pos2) -> Rect {
         let size = vec2(HEAD_WIDE, 1.) * self.half * 2.;
         Rect::from_min_size(at - vec2(0., self.half), size)
     }
@@ -190,10 +230,12 @@ impl Pages {
         let end = ends.max().unwrap_or(0);
         let whole = bars.ppq() * 4;
         let units = |ticks: u64| {
-            (u128::from(ticks) * u128::from(WHOLE) * 2 / u128::from(whole)).div_ceil(2) as u32
+            let double = u128::from(ticks) * u128::from(WHOLE) * 2 / u128::from(whole);
+            u32::try_from(double.div_ceil(2)).unwrap_or(u32::MAX)
         };
         let mut all = Vec::<Bar>::new();
-        let (mut tick, mut at, mut more) = (0, 0, if seen.ended { 0 } else { EMPTY });
+        // Rounded notes can go on into the bars behind the last one.
+        let (mut tick, mut at, mut more) = (0, 0, 2 + EMPTY);
         while all.len() < MOST_BARS {
             if tick >= end && !all.is_empty() {
                 if more == 0 {
@@ -206,38 +248,46 @@ impl Pages {
                 break;
             }
             let meter = bars.signature(bars.frame(tick));
-            let long = units(ticks.end - ticks.start).clamp(3, WHOLE * 16);
+            let time = Time::new(meter.0, meter.1, units(ticks.end - ticks.start));
             let sharps = keys.range(..=ticks.start).next_back().map_or(0, |k| *k.1);
             all.push(Bar {
                 at,
                 meter,
-                time: Time::new(meter.0, meter.1, long),
+                time,
                 sharps,
                 lead: 0.,
                 wide: 0.,
                 ticks: ticks.clone(),
             });
-            at += i64::from(long);
+            at += i64::from(time.long);
             tick = ticks.end;
         }
+        let cut = tick < end;
         let mut staves = Vec::new();
         for (&track, (look, name)) in seen.shown.iter().zip(&seen.looks) {
             let events = roll::events(doc, track);
             let mut sounds = Vec::new();
-            let grid = look.grid();
+            // The bar and the part of it. The end of a bar is the beginning of the next.
             let place = |tick: u64| {
                 let n = all.partition_point(|b| b.ticks.start <= tick).max(1) - 1;
-                let bar = &all[n];
-                let off = units(tick.saturating_sub(bar.ticks.start));
-                let off = ((off + grid / 2) / grid * grid).min(bar.time.long);
-                bar.at + i64::from(off)
+                let long = all[n].time.long;
+                let off = units(tick.saturating_sub(all[n].ticks.start)).min(long);
+                match look.nearest(off, long) {
+                    off if off == long && n + 1 < all.len() => (n + 1, 0),
+                    off => (n, off),
+                }
             };
             for n in score.notes.get(track).into_iter().flatten() {
-                let start = place(events[n.on].tick);
-                let end = place(events[n.off.unwrap_or(events.len() - 1)].tick);
+                if events[n.on].tick >= tick {
+                    continue;
+                }
+                let (bar, off) = place(events[n.on].tick);
+                let start = all[bar].at + i64::from(off);
+                let (last, to) = place(events[n.off.unwrap_or(events.len() - 1)].tick);
+                let least = all[bar].at + i64::from(look.next(off, all[bar].time.long));
                 sounds.push(Sound {
                     start,
-                    end: end.max(start + i64::from(grid)),
+                    end: (all[last].at + i64::from(to)).max(least),
                     key: n.key,
                     id: n.on,
                 });
@@ -253,23 +303,26 @@ impl Pages {
             };
             for (n, (clef, mut sounds)) in clefs.into_iter().enumerate() {
                 notation::settle(&mut sounds, look.overlap);
-                let mut own = vec![Vec::new(); all.len()];
-                for (n, s) in sounds.iter().enumerate() {
-                    let first = all.partition_point(|b| b.at <= s.start).max(1) - 1;
-                    let bars = all[first..].iter().take_while(|b| b.at < s.end);
-                    let count = bars.count();
-                    own[first..first + count].iter_mut().for_each(|b| b.push(n));
-                }
+                let mut twins = HashMap::new();
+                let voices = notation::voices(sounds, &mut twins);
+                let own = voices.iter().flat_map(|v| v.all());
+                let mut edges = own.flat_map(|s| [s.start, s.end]).collect::<Vec<_>>();
+                edges.sort_unstable();
+                edges.dedup();
                 staves.push(Stave {
                     track,
                     clef,
                     look: *look,
                     name: if n == 0 { name.clone() } else { String::new() },
-                    sounds,
-                    bars: own,
+                    voices,
+                    twins,
+                    edges,
                 });
             }
         }
+        let last = staves.iter().filter_map(|s| s.edges.last()).max();
+        let last = last.map_or(1, |end| all.partition_point(|b| b.at < *end).max(1));
+        all.truncate(if seen.ended { last } else { last + EMPTY });
         let mut pages = Self {
             events,
             song: doc.song.clone(),
@@ -278,6 +331,7 @@ impl Pages {
             systems: vec![],
             size,
             count: 1,
+            cut,
             seen,
         };
         pages.lay();
@@ -295,13 +349,11 @@ impl Pages {
             // Notes of all staves stand at the same places.
             let mut near = bar.time.long;
             for stave in &self.staves {
-                let own = stave.bars[n].iter().map(|s| &stave.sounds[*s]);
-                let places = own.flat_map(|s| [s.start - bar.at, s.end - bar.at]);
-                let places = places.filter(|p| (0..i64::from(bar.time.long)).contains(p));
-                let mut places = places.collect::<Vec<_>>();
-                places.push(i64::from(bar.time.long));
-                places.sort_unstable();
-                places.dedup();
+                let end = bar.at + i64::from(bar.time.long);
+                let first = stave.edges.partition_point(|e| *e < bar.at);
+                let own = stave.edges[first..].iter().take_while(|e| **e < end);
+                let mut places = own.copied().collect::<Vec<_>>();
+                places.push(end);
                 let gaps = places.windows(2).map(|p| (p[1] - p[0]) as u32);
                 near = near.min(gaps.min().unwrap_or(near));
             }
@@ -359,6 +411,18 @@ impl Pages {
         self.count = page + 1;
         // Many staves make a page longer rather than disappear.
         self.size.y = self.size.y.max(MARGIN * 2. + head + deep);
+    }
+    /// The voices of a staff in a bar. There is only a second one where it has notes.
+    fn engraved(&self, stave: &Stave, bar: usize) -> Vec<Vec<Piece>> {
+        let own = &self.bars[bar];
+        let (look, end) = (&stave.look, own.at + i64::from(own.time.long));
+        let sharps = notation::transposed(own.sharps, look.transpose);
+        let all = stave.voices.iter().map(|v| v.within(own.at, end));
+        let all = all.enumerate().filter(|(n, s)| *n == 0 || !s.is_empty());
+        let all = all.map(|(_, sounds)| {
+            notation::engrave(&sounds, own.time, look.group(), sharps, look.transpose)
+        });
+        all.collect()
     }
     /// The left edges of the bars of a system, and where the last one ends.
     fn edges(&self, system: &System) -> Vec<f32> {
@@ -439,20 +503,32 @@ impl View<'_> {
         let n = ((y - self.system.top + 2. * SPACE) / STAFF).round().max(0.) as usize;
         n.min(self.pages.staves.len().saturating_sub(1))
     }
-    fn ruled(&self, stave: usize, sharps: i32, heads: HashMap<Id, Pos2>) -> Ruled {
-        let staves = &self.pages.staves;
-        let own = &staves[stave];
-        let of = |n: usize| (staves[n].clef.lowest(), self.spot(0., self.low(n)).y);
-        let same = |n: &usize| staves.get(*n).is_some_and(|s| s.track == own.track);
-        let first = stave.checked_sub(1).filter(same).unwrap_or(stave);
-        let second = Some(first + 1).filter(same).unwrap_or(first);
+    fn ruled(&self, stave: usize, heads: HashMap<Id, Pos2>) -> Ruled {
+        let mut tracks = Vec::<Lines>::new();
+        for (n, own) in self.pages.staves.iter().enumerate() {
+            let line = (own.clef.lowest(), self.spot(0., self.low(n)).y);
+            match tracks.last_mut().filter(|t| t.track == own.track) {
+                Some(last) => last.lines.push(line),
+                None => tracks.push(Lines {
+                    track: own.track,
+                    look: own.look,
+                    lines: vec![line],
+                }),
+            }
+        }
+        let track = self.pages.staves[stave].track;
+        let bars = &self.pages.bars[self.system.bars.clone()];
         Ruled {
-            look: own.look,
-            sharps: notation::transposed(sharps, own.look.transpose),
-            lines: [of(first), of(second)],
+            own: tracks.iter().position(|t| t.track == track).unwrap_or(0),
+            tracks,
+            keys: bars.iter().map(|b| (b.ticks.start, b.sharps)).collect(),
             half: SPACE * self.zoom / 2.,
             heads,
         }
+    }
+    fn ticks(&self) -> Range<u64> {
+        let bars = &self.pages.bars[self.system.bars.clone()];
+        bars[0].ticks.start..bars[bars.len() - 1].ticks.end
     }
     /// Draws all of it, and tells where the heads are.
     fn paint(&self, p: &egui::Painter, chosen: &BTreeSet<Id>) -> HashMap<Id, Pos2> {
@@ -508,10 +584,11 @@ impl View<'_> {
                         p.text(at, Align2::CENTER_CENTER, n, font.clone(), INK);
                     }
                 }
-                let sounds = self.sounds(stave, bar);
-                let pieces =
-                    notation::engrave(&sounds, own.time, sharps(bar), stave.look.transpose);
-                self.bar(&pen, (stave, low, bar), &pieces, chosen, &mut heads);
+                let voices = pages.engraved(stave, bar);
+                for (n, pieces) in voices.iter().enumerate() {
+                    let way = (voices.len() > 1).then_some(n == 0);
+                    self.bar(&pen, (stave, low, bar), (pieces, way), chosen, &mut heads);
+                }
                 let end = self.edges[bar - first + 1];
                 let closes = pages.seen.ended && bar + 1 == pages.bars.len();
                 // The staves of a track belong together.
@@ -541,16 +618,6 @@ impl View<'_> {
             }
         }
         heads
-    }
-    fn sounds(&self, stave: &Stave, bar: usize) -> Vec<Sound> {
-        let at = self.pages.bars[bar].at;
-        let own = stave.bars[bar].iter().map(|n| stave.sounds[*n]);
-        let own = own.map(|s| Sound {
-            start: s.start - at,
-            end: s.end - at,
-            ..s
-        });
-        own.collect()
     }
     /// A key signature, with naturals for what is left of the last one. Returns where it
     /// ends.
@@ -583,7 +650,8 @@ impl View<'_> {
         &self,
         pen: &Pen,
         (stave, low, bar): (&Stave, f32, usize),
-        pieces: &[Piece],
+        // With two voices the stems of each go their own way.
+        (pieces, way): (&[Piece], Option<bool>),
         chosen: &BTreeSet<Id>,
         heads: &mut HashMap<Id, Pos2>,
     ) {
@@ -602,7 +670,7 @@ impl View<'_> {
             });
             let steps = own.flat_map(|(_, p)| p.heads.iter().map(|h| h.step - middle));
             let far = steps.max_by_key(|s| s.abs()).unwrap_or(0);
-            far < 0
+            way.unwrap_or(far < 0)
         });
         let ways = ways.collect::<Vec<_>>();
         let mut stems = Vec::<(f32, f32, f32)>::new();
@@ -610,6 +678,11 @@ impl View<'_> {
             let up = *up;
             let x = x_of(piece.at);
             if piece.heads.is_empty() {
+                stems.push((x, 0., 0.));
+                // The first voice tells how the bar goes on.
+                if way == Some(false) {
+                    continue;
+                }
                 let whole = pieces.len() == 1;
                 let x = if whole {
                     (x + ends) / 2. - 1.6 * SPACE
@@ -620,7 +693,6 @@ impl View<'_> {
                 if piece.dotted {
                     pen.to(self.spot(x, low - 2. * SPACE)).dot((1.7, 0.5), 0.18);
                 }
-                stems.push((x, 0., 0.));
                 continue;
             }
             let (first, last) = (piece.heads[0].step, piece.heads[piece.heads.len() - 1].step);
@@ -635,19 +707,21 @@ impl View<'_> {
             let mut signs = [-100; 4];
             for (n, head) in piece.heads.iter().enumerate() {
                 // Of two neighbours one goes to the other side of the stem.
-                aside = !aside && n > 0 && head.step - piece.heads[n - 1].step <= 1;
+                aside = !aside && n > 0 && head.step - piece.heads[n - 1].step == 1;
                 let shift = match (aside, up) {
                     (false, _) => 0.,
                     (true, true) => HEAD_WIDE * SPACE,
                     (true, false) => -HEAD_WIDE * SPACE,
                 };
-                let id = (stave.track, head.id);
-                let ink = if chosen.contains(&id) { CHOSEN } else { INK };
+                let twins = stave.twins.get(&head.id).into_iter().flatten();
+                let ids = twins.chain([&head.id]).map(|id| (stave.track, *id));
+                let on = ids.clone().any(|id| chosen.contains(&id));
+                let ink = if on { CHOSEN } else { INK };
                 let at = self.spot(x + shift, place(head.step));
                 let own = Pen { at, ink, ..*pen };
                 own.head(piece.base, PAPER);
                 if !head.tied {
-                    heads.insert(id, at);
+                    heads.extend(ids.map(|id| (id, at)));
                 }
                 if let Some(alter) = head.sign {
                     let free = signs.iter().position(|s| head.step - *s >= 6);
@@ -763,26 +837,32 @@ impl View<'_> {
             }
             n += count;
         }
-        // One number for each beat of triplets.
-        let beat = self.pages.bars[bar].time.beat;
+        // A bracket with its number over each group of three.
         let mut threes = BTreeMap::<u32, (f32, f32, f32)>::new();
-        for (piece, stem) in pieces.iter().zip(&stems).filter(|(p, _)| p.triplet) {
-            let x = x_of(piece.at);
-            let y = if piece.heads.is_empty() {
-                low - 4. * SPACE
-            } else {
-                stem.1.min(stem.2)
+        for (piece, stem) in pieces.iter().zip(&stems) {
+            let Some(group) = piece.tuplet else { continue };
+            let (x, top) = (x_of(piece.at), low - 4. * SPACE);
+            let y = match piece.heads.is_empty() {
+                true => top,
+                false => stem.1.min(stem.2).min(top),
             };
-            let own = threes.entry(piece.at / beat).or_insert((x, x, y));
-            *own = (own.0, x, own.2.min(y));
+            let own = threes.entry(group).or_insert((x, x, y));
+            *own = (own.0, x + HEAD_WIDE * SPACE, own.2.min(y));
         }
         for (from, to, y) in threes.into_values() {
-            let at = self.spot(
-                (from + to) / 2. + 0.6 * SPACE,
-                y.min(low - 4. * SPACE) - 0.4 * SPACE,
-            );
-            let font = FontId::proportional(1.7 * pen.space);
-            pen.p.text(at, Align2::CENTER_BOTTOM, 3, font, INK);
+            let (y, middle) = (y - 1.4 * SPACE, (from + to) / 2.);
+            let stroke = Stroke::new((0.1 * pen.space).max(0.6), INK);
+            let line = |a: (f32, f32), b: (f32, f32)| {
+                let ends = [self.spot(a.0, a.1), self.spot(b.0, b.1)];
+                pen.p.line_segment(ends, stroke);
+            };
+            for (end, way) in [(from, -1.), (to, 1.)] {
+                line((end, y), (middle + way * 0.7 * SPACE, y));
+                line((end, y), (end, y + 0.6 * SPACE));
+            }
+            let font = FontId::proportional(1.6 * pen.space);
+            let at = self.spot(middle, y);
+            pen.p.text(at, Align2::CENTER_CENTER, 3, font, INK);
         }
     }
 }
@@ -795,12 +875,13 @@ impl Studio {
             self.status = "Error · Choose a MIDI or instrument track first.".into();
             return;
         }
-        if let Some(ed) = self.editors.open.iter_mut().find(|e| e.sheet.is_some()) {
+        if let Some(ed) = self.editors.open.iter_mut().find(|e| e.score) {
             ed.shown.insert(track);
             return;
         }
         let mut ed = Editor::new(self.editors.fresh_id(), track);
         ed.target = false;
+        ed.score = true;
         ed.sheet = Some(Box::default());
         self.editors.open.push(ed);
     }
@@ -833,6 +914,9 @@ impl Studio {
             };
             ed.magnify(by);
         }
+        if std::mem::take(&mut sheet.export) {
+            self.export_score(&sheet.pages);
+        }
         self.score_draft(ui.ctx(), &mut sheet);
         ed.sheet = Some(sheet);
     }
@@ -851,9 +935,8 @@ impl Studio {
                 sheet.draft = track.map(|t| Draft::Track(t, self.notation_of(t)));
             }
             ui.checkbox(&mut sheet.ended, "Double Bar");
-            if ui.button("Export MusicXML…").clicked() {
-                self.export_score(&sheet.pages);
-            }
+            let export = Button::new("Export MusicXML…");
+            sheet.export = ui.add_enabled(!ed.shown.is_empty(), export).clicked();
             ui.separator();
             for (name, by) in [("−", 0.8), ("+", 1.25)] {
                 let press = ui.button(name);
@@ -877,6 +960,7 @@ impl Studio {
         let Some(doc) = &self.doc else { return did };
         let shown = ed.shown.iter().copied().collect::<Vec<_>>();
         if shown.is_empty() {
+            sheet.pages = Pages::default();
             let words = "Show a track in the list to see its notes.";
             text(ui, area.center(), Align2::CENTER_CENTER, 12., LABEL, words);
             return did;
@@ -890,8 +974,11 @@ impl Studio {
             setup: doc.grouping.score.clone(),
             ended: sheet.ended,
         };
-        let meters = rulers::Meters::read(doc);
-        let bars = Bars::over(doc, &self.score, &meters);
+        let known = sheet.meters.take().filter(|m| m.fits(doc));
+        let meters = &*sheet
+            .meters
+            .insert(known.unwrap_or_else(|| rulers::Meters::read(doc)));
+        let bars = Bars::over(doc, &self.score, meters);
         if !sheet.pages.fits(doc, &seen) {
             sheet.pages = Pages::new(doc, &self.score, &bars, seen);
         }
@@ -976,16 +1063,11 @@ impl Studio {
                     continue;
                 };
                 let stave = view.stave(at.y);
-                let bar = pages.system_at(view.tick(at.x)).map(|_| view.tick(at.x));
-                let bar = pages
-                    .bars
-                    .partition_point(|b| b.ticks.start <= bar.unwrap_or(0));
-                let sharps = pages.bars[bar.max(1) - 1].sharps;
                 let rows = Rows {
                     keys: vec![],
                     high: SPACE * zoom,
                     top: 0.,
-                    staff: Some(Box::new(view.ruled(stave, sharps, heads))),
+                    staff: Some(Box::new(view.ruled(stave, heads))),
                 };
                 let track = pages.staves[stave].track;
                 let (grid, gridded) = (ed.grid, ed.mode == tools::Mode::Grid);
@@ -1003,6 +1085,7 @@ impl Studio {
                     kit: ed.kit,
                     shape: ed.shape,
                     snap: gridded.then_some(&nearest),
+                    room: Some(view.ticks()),
                     line: &|t| {
                         let edges = grid.edges(&(t..=t), &bars).unwrap_or_default();
                         edges.get(1).map_or(u64::MAX, |l| *l)
@@ -1011,7 +1094,8 @@ impl Studio {
                     velocity: ed.entry.velocity,
                 };
                 if let Some(at) = pointer.filter(|p| place.contains(*p)) {
-                    ed.hover = Some((view.tick(at.x), rows.key(at.y)));
+                    let tick = view.tick(at.x);
+                    ed.hover = Some((tick, pane.key(at.y, tick)));
                 }
                 let spot = ed.mode == tools::Mode::Spot;
                 did.extend(ed.hand.touch(ui, &press, &pane, spot));
@@ -1108,6 +1192,11 @@ impl Studio {
         }
     }
     fn export_score(&mut self, pages: &Pages) {
+        if pages.cut {
+            self.status =
+                format!("Error · A score has up to {MOST_BARS} bars, and this session has more.");
+            return;
+        }
         let Some(path) = FileDialog::new()
             .add_filter("MusicXML", &["musicxml"])
             .set_file_name("Score.musicxml")
@@ -1115,29 +1204,15 @@ impl Studio {
         else {
             return;
         };
-        let parts = pages.staves.iter().map(|stave| {
-            let view = |n: usize| {
-                let bar = &pages.bars[n];
-                let own = stave.bars[n].iter().map(|s| stave.sounds[*s]);
-                let own = own.map(|s| Sound {
-                    start: s.start - bar.at,
-                    end: s.end - bar.at,
-                    ..s
-                });
-                let sharps = notation::transposed(bar.sharps, stave.look.transpose);
-                let own = own.collect::<Vec<_>>();
-                notation::engrave(&own, bar.time, sharps, stave.look.transpose)
-            };
-            notation::Part {
-                name: stave.name.clone(),
-                clef: stave.clef,
-                transpose: stave.look.transpose,
-                bars: (0..pages.bars.len()).map(view).collect(),
-            }
+        let parts = pages.staves.iter().map(|stave| notation::Part {
+            name: stave.name.clone(),
+            clef: stave.clef,
+            transpose: stave.look.transpose,
         });
         let bars = pages.bars.iter().map(|b| (b.meter.0, b.meter.1, b.sharps));
-        let parts = parts.collect::<Vec<_>>();
-        let xml = notation::music_xml(&pages.seen.setup, &parts, &bars.collect::<Vec<_>>());
+        let (parts, bars) = (parts.collect::<Vec<_>>(), bars.collect::<Vec<_>>());
+        let own = |part: usize, bar: usize| pages.engraved(&pages.staves[part], bar);
+        let xml = notation::music_xml(&pages.seen.setup, &parts, &bars, own);
         self.status = match std::fs::write(&path, xml) {
             Ok(()) => format!("Exported {}", path.display()),
             Err(e) => format!("Error · {}: {e}", path.display()),
