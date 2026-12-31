@@ -189,8 +189,8 @@ impl Triggers {
         comment: &str,
     ) -> Result<Groove> {
         let beat = |line: &Line| {
-            let own = self.all.iter().find(|t| t.at == line.at);
-            let strength = own.map_or(0., |t| t.strength);
+            let own = self.all.binary_search_by_key(&line.at, |t| t.at);
+            let strength = own.map_or(0., |n| self.all[n].strength);
             Ok((line.at, passage.tick(line.place)?, strength))
         };
         let beats = lines.iter().map(beat).collect::<Result<Vec<_>>>()?;
