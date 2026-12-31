@@ -41,10 +41,24 @@ fn two_sessions_share_tracks_through_a_folder() -> Result<()> {
     assert!(!ann.is_unposted(&[0]));
     let board = his.read(&shared)?;
     let track = board.tracks.keys().next().unwrap().clone();
-    let load = |doc: &mut Session, path: &Path, board: &Board, id: &PostId, apart| {
-        let version = board.version(id).ok_or("no such post")?;
-        let new = doc.fetch_track(path, version)?;
-        doc.put_track(id, version, new, apart)
+    let load = |doc: &mut Session, path: &Path, board: &Board, id: &PostId, apart| -> Result<()> {
+        let version = board.version(id).ok_or("no such post")?.clone();
+        let tracks = doc
+            .fetch_track(path, &version)
+            .map_err(|e| e.why().to_owned())?;
+        let unit = doc.shared_tracks().remove(&version.track);
+        let from = unit.and_then(|u| doc.stake(&u)?.base.clone());
+        let one = Arrived {
+            id: id.clone(),
+            version,
+            tracks,
+            from,
+            apart,
+        };
+        match doc.load_tracks(vec![one]).pop() {
+            None => Ok(()),
+            Some((_, why)) => Err(why.why().into()),
+        }
     };
     load(&mut ben, &ben_path, &board, &first, false)?;
     let mine = ben.shared_tracks()[&track][0];
