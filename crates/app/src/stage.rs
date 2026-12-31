@@ -71,6 +71,8 @@ pub struct Line {
     peak: [AtomicU32; 2],
     /// Highest part of the available time the audio took, in thousandths.
     load: AtomicU64,
+    /// A player had the live inputs on its own buses since this was last asked.
+    carried: AtomicBool,
     began: Instant,
     /// When it failed, in nanoseconds since then.
     lost: AtomicU64,
@@ -87,6 +89,7 @@ impl Default for Line {
             failed: AtomicBool::new(false),
             peak: Default::default(),
             load: AtomicU64::new(0),
+            carried: AtomicBool::new(false),
             began: Instant::now(),
             lost: AtomicU64::new(0),
             trouble: Trouble::default(),
@@ -536,6 +539,12 @@ impl Stage {
                 }
             }
         }
+        let holds = |p: &Option<Box<Renderer>>| p.as_ref().is_some_and(|p| p.holds_live(count));
+        if holds(&self.now) || holds(&self.leaving) {
+            // Whoever sees a level of this block sees this as well.
+            self.line.carried.store(true, Relaxed);
+            fence(Release);
+        }
         // A jump has been made by now, so notes go by where this block plays.
         // One that ends has gone back to the start, and what is tried has a
         // start of its own. Neither is where the cursor is.
@@ -876,6 +885,12 @@ impl Out {
     /// Loudest sample of each side sent to the device since the last call.
     pub fn take_peak(&self) -> [f32; 2] {
         [0, 1].map(|side| f32::from_bits(self.line.peak[side].swap(0, Relaxed)))
+    }
+    /// Whether players had the live inputs on their own buses since the last call,
+    /// so that those of the inputs were not heard. Ask after the levels are read.
+    pub fn take_carried(&self) -> bool {
+        fence(Acquire);
+        self.line.carried.swap(false, Relaxed)
     }
     /// The highest load since the last call, in thousandths.
     pub fn take_load(&self) -> u64 {
