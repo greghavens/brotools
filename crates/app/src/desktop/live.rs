@@ -1371,7 +1371,8 @@ impl Studio {
         live: Option<&Live>,
     ) -> std::result::Result<String, String> {
         let mut trouble = errors.into_iter().map(|e| e.1).collect::<Vec<_>>();
-        let mut recorded = false;
+        // Where the tracks went that were there, once the audio is placed.
+        let mut placed_at = None;
         // Told of every take, wherever it ends up.
         let mut notes = Vec::from_iter(cut_short(self.doc.as_ref(), takes.iter().map(|t| &t.0)));
         notes.extend(takes.iter().map(|t| t.0.notices.clone()));
@@ -1460,8 +1461,9 @@ impl Studio {
                 match placed {
                     Ok(()) if new.is_empty() => {}
                     Ok(()) => {
+                        let now = self.doc.as_ref();
+                        placed_at = now.map(|doc| solo::Solo::places(&before, doc));
                         self.history.record(before);
-                        recorded = true;
                         for (track, (_, clip)) in live.iter().flat_map(|l| &l.woven) {
                             if let Ok((_, made)) = clip {
                                 made.used.set(inside.contains(track));
@@ -1491,7 +1493,7 @@ impl Studio {
                 format!("{e}. Audio kept at {}{at}", paths.join(" and "))
             }
         }));
-        let keys = live.map(|l| self.place_keys(&l.keys, l.loop_record, recorded));
+        let keys = live.map(|l| self.place_keys(&l.keys, l.loop_record, placed_at));
         let (played, [more, lost]) = keys.unwrap_or_default();
         notes.extend(more);
         trouble.extend(lost);
