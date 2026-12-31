@@ -711,6 +711,12 @@ impl Studio {
         let doc = self.doc.as_ref()?;
         let here = doc.shared_tracks();
         let known = self.shared.changes(self.changed_at());
+        // As in the session, and then those that are not here yet.
+        let mut order = board.tracks.iter().collect::<Vec<_>>();
+        order.sort_by_key(|(track, own)| {
+            let at = here.get(*track).and_then(|u| u.first());
+            (at.copied().unwrap_or(usize::MAX), &own.name)
+        });
         let (mut post, mut load) = (Vec::new(), Vec::new());
         let chosen = self.chosen().into_iter().next();
         let (mut posts, mut loads) = (self.shared.posts, self.shared.loads);
@@ -719,7 +725,7 @@ impl Studio {
             egui::Grid::new("shared tracks")
                 .striped(true)
                 .show(ui, |ui| {
-                    for (track, own) in &board.tracks {
+                    for &(track, own) in &order {
                         let unit = here.get(track);
                         ui.label(&own.name);
                         act = owner(ui, &board, own, &member, track).or(act.take());
