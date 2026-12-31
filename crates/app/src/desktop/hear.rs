@@ -226,6 +226,8 @@ pub(super) struct Ears {
     untold: String,
     /// Tracks whose recordings are silent for their inputs.
     only: BTreeSet<usize>,
+    /// The buses of a player had the inputs at the last look.
+    carried: bool,
     #[cfg(test)]
     pub ports: Option<Ports>,
 }
@@ -359,6 +361,28 @@ impl Ears {
     /// See `Out::change`.
     pub fn change(&self) -> Option<stage::Change> {
         self.out.as_ref().map(|o| o.1.change())
+    }
+    /// The levels of the strips in use since the last call, ahead of the fader and
+    /// behind it, and those of their sends. Nothing stays there for later, whether
+    /// or not it is shown.
+    fn levels(&self) -> Vec<(usize, [[f32; 2]; 2], Vec<[f32; 2]>)> {
+        let Some(sound) = &self.sound else {
+            return vec![];
+        };
+        let mixer = &sound.live.mixer;
+        let own = |&i: &usize| {
+            let sends = mixer.take_send_peaks(i).collect();
+            let all = (i, mixer.take_peaks(i), sends);
+            sound.holds(i).then_some(all)
+        };
+        sound.reached.iter().filter_map(own).collect()
+    }
+    /// Whether the buses in use were heard all the time since the last call, and
+    /// not those of a player in their place. It is asked after `levels`.
+    fn buses_heard(&mut self) -> bool {
+        let now = self.out.as_ref().is_some_and(|o| o.1.take_carried());
+        // A block that was under way at the last look has told of it there.
+        !(std::mem::replace(&mut self.carried, now) || now)
     }
     /// Loudest sample of each side since the last call, if an output is open.
     pub fn peak(&self) -> Option<[f32; 2]> {
@@ -873,6 +897,9 @@ impl Studio {
         self.ears.on = on;
     }
     fn listen(&mut self, ctx: &egui::Context) {
+        // Read in every case, or a level would show long after it was heard.
+        let levels = self.ears.levels();
+        let buses = self.ears.buses_heard();
         let Some(doc) = self.doc.as_ref().filter(|_| self.recording.is_none()) else {
             return self.ears.close();
         };
@@ -923,16 +950,13 @@ impl Studio {
         if !lacks.is_empty() {
             self.status = missing(doc, &lacks, &self.io);
         }
-        if let Some(sound) = &self.ears.sound {
-            let mixer = &sound.live.mixer;
-            for &i in sound.reached.iter().filter(|i| sound.holds(**i)) {
-                let levels = mixer.take_peaks(i);
-                // A bus carries playback as well, and shows the louder one.
-                let bus = doc.tracks.get(i).is_some_and(|t| t.routing.auxiliary);
-                if on.contains(&i) || bus {
-                    self.meters.feed(i, levels);
-                    self.meters.feed_sends(i, mixer.take_send_peaks(i));
-                }
+        for (i, strip, sends) in levels {
+            // While a player has the inputs on its own buses, it tells of both.
+            let bus = doc.tracks.get(i).is_some_and(|t| t.routing.auxiliary);
+            let shown = if bus { buses } else { on.contains(&i) };
+            if shown {
+                self.meters.feed(i, strip);
+                self.meters.feed_sends(i, sends);
             }
         }
         self.ears.on = on;
