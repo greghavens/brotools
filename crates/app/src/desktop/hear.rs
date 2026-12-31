@@ -874,10 +874,8 @@ impl Studio {
         on.extend(heard);
         let mut ready = list.iter().map(|l| l.track).collect::<BTreeSet<_>>();
         ready.retain(|i| on.contains(i) || taken.contains(i) || self.arm.has(*i));
-        let keys = self.thru_tracks();
-        for all in [&mut ready, &mut on] {
-            all.extend(keys.iter().map(|k| k.0));
-        }
+        ready.extend(self.thru_ready());
+        on.extend(self.thru_tracks().iter().map(|k| k.0));
         if !self.hears_all(&want, &list) {
             self.open_ear(&want, &list)?;
         }
@@ -924,7 +922,7 @@ impl Studio {
             self.ears.ride(doc, &staged, held, self.cursor);
         }
         let quiet = self.ears.quiet.is_none_or(|q| q.elapsed() > REST);
-        let idle = self.ears.ear.is_none() && !self.sounds() && self.thru_tracks().is_empty();
+        let idle = self.ears.ear.is_none() && !self.sounds() && self.thru_ready().is_empty();
         if idle && quiet {
             self.ears.out = None;
         } else if idle && let Some(since) = self.ears.quiet.filter(|_| self.ears.out.is_some()) {
@@ -962,13 +960,22 @@ impl Studio {
     /// The tracks that are heard while keyboards play on them, each once, and
     /// which keyboards. That is so at any time, as nothing else plays those notes.
     pub(super) fn thru_tracks(&self) -> Vec<(usize, brotools_engine::midi_heard::Listen)> {
+        self.keyed(self.follows())
+    }
+    /// Those whose strips are there for keyboards. The selected one keeps its own while
+    /// Step Input has the keyboard, so that it can have it back at once.
+    fn thru_ready(&self) -> BTreeSet<usize> {
+        let all = self.keyed(self.selected_keys()).into_iter();
+        all.map(|k| k.0).collect()
+    }
+    fn keyed(&self, selected: Option<usize>) -> Vec<(usize, brotools_engine::midi_heard::Listen)> {
         let doc = self
             .doc
             .as_ref()
             .filter(|_| !self.inputs.thru_off && !self.deaf() && self.recording.is_none());
         let Some(doc) = doc else { return vec![] };
         let mut all = self.arm.played();
-        all.extend(self.follows());
+        all.extend(selected);
         all.into_iter()
             .filter(|&i| arm::playable(doc, i))
             .map(|i| (i, doc.tracks[i].props.listen.clone()))
@@ -1060,9 +1067,9 @@ impl Studio {
         });
         let mut ready = ready.collect::<BTreeSet<_>>();
         let needed = taking || !ready.is_empty();
-        let keys = self.thru_tracks();
+        let keys = self.thru_ready();
         let plays = !keys.is_empty();
-        ready.extend(keys.iter().map(|k| k.0));
+        ready.extend(keys);
         let now = Tried {
             want: self.want(doc.sample_rate),
             route: self.route(doc.sample_rate),
