@@ -200,6 +200,11 @@ pub(super) fn show(ui: &mut egui::Ui, area: Rect, lane: &mut Lane, sight: &Sight
         });
         near.min_by(|a, b| a.1.total_cmp(&b.1)).map(|n| n.0)
     };
+    // Beyond the last tick there is no place to edit.
+    if touch.contains_pointer() && now.is_some_and(|at| (sight.tick)(at.x) > Bars::LAST) {
+        lane.pull = None;
+        return did;
+    }
     let start = m.ctrl && !m.command;
     let kit = if sight.kit == Kit::Smart && start {
         Kit::Pencil
