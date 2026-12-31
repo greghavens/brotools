@@ -76,7 +76,9 @@ pub use routing::Feed;
 pub use stereo::Side;
 mod bars;
 mod beat_detective;
+mod conform;
 pub use beat_detective::{Heard, Passage, Pulse, beat_cuts, beats_later, beats_of};
+pub use conform::Conform;
 mod song;
 pub use bars::{Reach, Realign, Shifts};
 #[cfg(debug_assertions)]
