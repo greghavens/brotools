@@ -358,6 +358,7 @@ impl Studio {
     pub(super) fn picked(&mut self) {
         self.editors.picks += 1;
         self.board.sought = None;
+        self.clip_list.chosen.clear();
     }
     /// Remember the window that notes were chosen in last.
     pub(super) fn note_turn(&mut self, ed: &mut Editor) {
@@ -729,14 +730,15 @@ impl Studio {
             Some(Ask::Solo) => self.midi_solo(&ed.shown),
             Some(Ask::Mute) => {
                 let mute = !self.muted(&ed.shown).0;
-                if let Some(doc) = &mut self.doc {
-                    self.mix_before.get_or_insert_with(|| doc.clone());
-                    for t in &ed.shown {
-                        doc.tracks[*t].mute = mute;
-                    }
-                    self.recovery.changed();
+                let all = |d: &mut Session| {
+                    let shown = d.tracks.iter_mut().enumerate();
+                    let shown = shown.filter(|(t, _)| ed.shown.contains(t));
+                    shown.for_each(|(_, t)| t.mute = mute);
+                    Ok(())
+                };
+                if let Err(e) = self.press_mutes(mute, all) {
+                    self.status = format!("Error · {e}");
                 }
-                self.mix();
                 self.commit_pending_mix();
             }
             None => {}
@@ -751,7 +753,7 @@ impl Studio {
         let Some(doc) = &self.doc else {
             return (false, false);
         };
-        let mut on = shown.iter().map(|t| doc.tracks[*t].mute);
+        let mut on = shown.iter().map(|t| self.riding.mute(doc, *t, self.cursor));
         (!shown.is_empty() && on.clone().all(|s| s), on.any(|s| s))
     }
     fn midi_solo(&mut self, shown: &BTreeSet<usize>) {

@@ -235,7 +235,8 @@ impl Session {
             let at = at.ok_or("folder missing")?;
             if routing && route {
                 for i in new {
-                    let sound = !doc.tracks[i].is_control();
+                    // Playlists that are not showing play through the track.
+                    let sound = !doc.tracks[i].is_control() && !doc.is_aside(i);
                     if sound && doc.parent(i) == Some(at) {
                         doc.tracks[i].routing.output = Some(name.into());
                     }

@@ -244,6 +244,7 @@ impl Session {
     }
     pub fn group_members(&self, id: u8) -> BTreeSet<usize> {
         let all = self.tracks.iter().enumerate();
+        let all = all.filter(|(_, t)| !t.props.aside);
         all.filter(|(_, t)| id == 0 || t.props.groups.contains(&id))
             .map(|(i, _)| i)
             .collect()
@@ -284,7 +285,7 @@ impl Session {
                     return Ok(());
                 }
                 for (i, track) in doc.tracks.iter_mut().enumerate() {
-                    if members.contains(&i) {
+                    if members.contains(&i) && !track.props.aside {
                         track.props.groups.insert(id);
                     } else {
                         track.props.groups.remove(&id);
@@ -538,7 +539,8 @@ impl Session {
     pub fn set_mutes(&mut self, on: bool) {
         takes::remember(&mut self.tracks);
         let shut = takes::shut(&self.tracks);
-        for (track, shut) in self.tracks.iter_mut().zip(shut) {
+        let all = self.tracks.iter_mut().zip(shut);
+        for (track, shut) in all.filter(|(t, _)| !t.props.aside) {
             track.mute = on || shut;
         }
     }
@@ -784,6 +786,7 @@ impl Session {
         for (i, own) in given.iter().enumerate() {
             self.tracks[i].take_mutes(before.joined_mutes(own), shut[i])?;
         }
+        self.tidy_playlists();
         Ok(())
     }
 }

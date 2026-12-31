@@ -136,6 +136,17 @@ fn tracks(doc: &Session, rows: &[Row]) -> Vec<Track> {
     made
 }
 
+/// Audio tracks with these names or, where one is taken, with a number after it.
+/// The names go with whether the track is stereo.
+pub(super) fn audio_tracks(doc: &Session, named: &[(String, bool)]) -> Vec<Track> {
+    let row = |(name, stereo): &(String, bool)| Row {
+        stereo: *stereo,
+        name: Some(name.clone()),
+        ..Row::default()
+    };
+    tracks(doc, &named.iter().map(row).collect::<Vec<_>>())
+}
+
 impl Studio {
     pub(super) fn new_session(&mut self) {
         let folder = std::env::home_dir().unwrap_or_default();
@@ -588,7 +599,7 @@ fn template_list(ui: &mut egui::Ui, fresh: &mut Fresh) {
 /// Tracks whose names begin with what was typed, in either case.
 fn matching(doc: &Session, typed: &str) -> Vec<(usize, String)> {
     let typed = typed.to_lowercase();
-    let all = doc.tracks.iter().enumerate();
+    let all = doc.rows().map(|i| (i, &doc.tracks[i]));
     all.filter(|(_, t)| t.name.to_lowercase().starts_with(&typed))
         .map(|(i, t)| (i, t.name.clone()))
         .collect()

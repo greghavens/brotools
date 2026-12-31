@@ -251,10 +251,23 @@ impl Span {
     pub fn within(&self, seen: impl Fn(usize) -> bool) -> Option<Self> {
         let first = self.tracks().find(|t| seen(*t))?;
         let last = self.tracks().rev().find(|t| seen(*t))?;
-        let whole = (first..=last) == self.tracks();
-        Some(match whole {
-            true => self.clone(),
-            false => Self::over(first..=last, &self.range()),
+        let fit = |(track, at): (usize, u64)| (track.clamp(first, last), at);
+        Some(Self {
+            anchor: fit(self.anchor),
+            head: fit(self.head),
+        })
+    }
+    /// The same selection once tracks have other places, or none. Which end moves
+    /// stays as it is.
+    pub fn moved(
+        &self,
+        place: impl Fn(usize) -> Option<usize>,
+        seen: impl Fn(usize) -> bool,
+    ) -> Option<Self> {
+        let own = self.within(&seen)?;
+        Some(Self {
+            anchor: (place(own.anchor.0)?, own.anchor.1),
+            head: (place(own.head.0)?, own.head.1),
         })
     }
 }
@@ -600,6 +613,8 @@ pub(super) mod tests {
                     studio.track_dialog(ctx);
                 } else if studio.editing.dialog.is_some() {
                     studio.edit_dialog(ctx);
+                } else if studio.clip_list.dialog.is_some() {
+                    studio.clip_list_dialog(ctx);
                 } else {
                     studio.times_window(ctx);
                     studio.midi_ops_window(ctx);

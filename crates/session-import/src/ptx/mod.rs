@@ -8,6 +8,7 @@ mod index;
 mod lanes;
 mod levels;
 mod links;
+mod listed;
 mod markers;
 mod marks;
 mod mixer;
@@ -462,6 +463,7 @@ fn settle_paths(session: &mut Session, project: &Path) {
     let home = project.parent().unwrap_or(Path::new(""));
     let mut known = HashMap::new();
     let clips = session.tracks.iter_mut().flat_map(|t| &mut t.clips);
+    let clips = clips.chain(&mut session.loose);
     for (media, _) in clips.flat_map(|c| c.files_mut()) {
         let path = known.entry(media.clone()).or_insert_with(|| {
             let found = kept(project, &home.join(&*media));
@@ -1072,16 +1074,22 @@ pub(super) fn save(
         numbers::State::Mended(_, tracks) => (raw, Strips::Repairable { tracks: *tracks }),
     };
     // A file made from this one, with every track known for what it was here.
-    let again = |bytes: &[u8]| -> Result<Session> {
+    let again = |bytes: &[u8]| -> Result<(Session, listed::List)> {
         let mut written = Document::decode(bytes)?;
         let links = links::Links::between(&written, &doc);
         links.conduct(&mut written);
-        let mut session = shown(&written)?.session;
+        let Assembled {
+            mut session, media, ..
+        } = shown(&written)?;
         links.carry(&mut session);
         recognize(&mut session, &before.session, project)?;
-        Ok(session)
+        let list = listed::List::of((&written, &media), (&doc, &before.media));
+        Ok((session, list))
     };
-    let mut user = now.clone();
+    // A track of the document has only the playlist that shows. The others are
+    // named, and stay open.
+    let (now, aside) = now.without_playlists()?;
+    let mut user = now.into_owned();
     settle_paths(&mut user, project);
     // The document keeps the sides of a stereo track apart.
     let whole = user.whole_tracks(&before.session);
@@ -1104,7 +1112,8 @@ pub(super) fn save(
         known: Default::default(),
         limited: Default::default(),
     };
-    type Written = (Vec<u8>, Session, Vec<save::Lost>, Option<save::Stuck>);
+    type Read = (Session, listed::List);
+    type Written = (Vec<u8>, Read, Vec<save::Lost>, Option<save::Stuck>);
     // What the user did to clips that can have a gain shows only before anything
     // is taken apart, rounded or left out.
     let (doubtful, locked) = gain::touched(
@@ -1138,13 +1147,14 @@ pub(super) fn save(
             &shelf,
         )?;
         refused.extend_from_slice(doubtful);
-        let mut reopened = again(&bytes)?;
+        let (mut reopened, list) = again(&bytes)?;
         unnamed(&mut refused, &reopened);
         save::settle(&mut reopened, now, was, &refused);
-        Ok((bytes, reopened, refused, stuck))
+        Ok((bytes, (reopened, list), refused, stuck))
     };
-    let (mut bytes, mut parted, mut refused, mut why) = write(now, &Order::of(now), true)?;
-    let mut lost = save::with_refused(save::unwritten(now, &parted, was), &refused);
+    let (mut bytes, (mut parted, mut list), mut refused, mut why) =
+        write(now, &Order::of(now), true)?;
+    let mut lost = save::with_refused(save::unwritten(now, (&parted, &list), was), &refused);
     let mut undone = vec![];
     let held;
     let last = match last {
@@ -1152,7 +1162,7 @@ pub(super) fn save(
         Before::Nothing => None,
         Before::Known(last) => Some(last),
         Before::File(bytes) => {
-            held = again(bytes)?;
+            held = again(bytes)?.0;
             Some(&held)
         }
     };
@@ -1168,7 +1178,7 @@ pub(super) fn save(
         why = why.or(round.as_ref().and_then(|r| r.3));
         let round = round.filter(|r| r.3.is_none());
         let (again, stuck);
-        (bytes, parted, again, stuck) = match round {
+        (bytes, (parted, list), again, stuck) = match round {
             Some(round) => round,
             None => write(&held, &Order::of(last), false)?,
         };
@@ -1178,12 +1188,12 @@ pub(super) fn save(
             .filter(|l| l.file.is_some() && !refused.contains(l));
         refused.extend(files.cloned().collect::<Vec<_>>());
         unnamed(&mut refused, &parted);
-        lost = save::with_refused(save::unwritten(now, &parted, was), &refused);
+        lost = save::with_refused(save::unwritten(now, (&parted, &list), was), &refused);
         let known = save::Was {
             last: Some(last),
             ..was
         };
-        undone = save::with_refused(save::unwritten(last, &parted, known), &again);
+        undone = save::with_refused(save::unwritten(last, (&parted, &list), known), &again);
         // Not even the last order can be written any more. The tracks that are
         // left need not show that.
         if stuck.is_some() && undone.contains(&order) && !lost.contains(&order) {
@@ -1204,6 +1214,8 @@ pub(super) fn save(
     }
     let why = save::why_tracks_stay(raw, &doc, &before.homes, now, &lost, why);
     let mut missing = save::lines(&save::unite(lost, &whole), &undone);
+    let aside = aside.iter();
+    missing.extend(aside.map(|[track, name]| format!("{track}: alternate playlist {name}")));
     let edits = missing.len();
     missing.extend(why);
     let mut reopened = parted.clone();
