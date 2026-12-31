@@ -4,6 +4,7 @@ mod arrange;
 mod at_transients;
 mod audiosuite;
 mod auto_lanes;
+mod auto_window;
 mod automation;
 mod beats;
 mod board;
