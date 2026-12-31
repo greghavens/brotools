@@ -1,18 +1,19 @@
 //! A Bro Tools session as a new Pro Tools session.
-use super::super::export::{BLANK, BLANKS, export};
+use super::super::export::{BLANK, SKELETONS, blanks, export};
 use super::add::{grouped_as, sending};
 use super::newcomers::one_sided;
 use super::order::layout_with;
 use super::recordings::{Song, part, record};
 use super::*;
-use brotools_engine::{FadeShape, Fades, Pan, Track};
+use brotools_engine::{FadeShape, Fades, MediaPool, Pan, Track};
 
 /// No track of a user is called like this.
 const TRACKS: [&str; 2] = ["Blank \u{2020} mono", "Blank \u{2020} stereo"];
-/// The document that an export begins with. The file in the source is this.
-fn skeleton() -> Vec<u8> {
-    let frames = u64::from(BLANK);
-    let mut names = 3u32.to_le_bytes().to_vec();
+/// The document that an export begins with. The files in the source are these.
+fn skeleton(depths: usize) -> Vec<u8> {
+    let own = blanks(depths);
+    let count = own.len() as u32;
+    let mut names = (count + 1).to_le_bytes().to_vec();
     let mut row = |kind: u8, parent: u32, name: &str, end: &[u8; 4]| {
         names.push(kind);
         names.extend(parent.to_le_bytes());
@@ -20,20 +21,25 @@ fn skeleton() -> Vec<u8> {
         names.extend(end);
     };
     row(1, u32::MAX, "Audio Files", &[0; 4]);
-    row(2, 0, BLANKS[0].0, b"EVAW");
-    row(2, 0, BLANKS[1].0, b"EVAW");
-    let media = [
-        2u32.to_le_bytes().to_vec(),
+    own.iter().for_each(|b| row(2, 0, &b.0, b"EVAW"));
+    let mut media = vec![
+        count.to_le_bytes().to_vec(),
         block(0x103a, 1, &names),
         block(0x103a, 1, &[0; 4]),
-        record(1, [1, 16], frames, "Bro Tools", 0, 0),
-        record(2, [2, 16], frames, "Bro Tools", 0, 0),
     ];
-    let clips = [
-        part("Blank mono", 0, BLANK, 0, 0),
-        part("Blank stereo.L", 0, BLANK, 1, 0),
-        part("Blank stereo.R", 0, BLANK, 1, 1),
-    ];
+    let mut clips = vec![];
+    for (n, (name, channels, bits)) in (0..).zip(&own) {
+        let kind = [*channels as u8, *bits as u8];
+        media.push(record(n + 1, kind, BLANK.into(), "Bro Tools", 0, 0));
+        let stem = name.trim_end_matches(".wav");
+        match channels {
+            1 => clips.push(part(stem, 0, BLANK, n, 0)),
+            _ => {
+                clips.push(part(&format!("{stem}.L"), 0, BLANK, n, 0));
+                clips.push(part(&format!("{stem}.R"), 0, BLANK, n, 1));
+            }
+        }
+    }
     let lists = [TRACKS[0], TRACKS[1], TRACKS[1]].map(|n| playlist(0x1052, 0x1050, n, &[]));
     let mut blocks = vec![
         block(0x1004, 2, &media.concat()),
@@ -53,13 +59,30 @@ fn skeleton() -> Vec<u8> {
 
 #[test]
 fn a_session_becomes_a_new_pro_tools_session() {
-    let kept = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ptx/skeleton.dat");
-    assert!(fs::read(kept).unwrap() == skeleton());
+    for (n, kept) in (1..).zip(SKELETONS) {
+        if let Ok(to) = std::env::var("MAKE_SKELETON") {
+            fs::write(
+                Path::new(&to).join(format!("skeleton-{n}.dat")),
+                skeleton(n),
+            )
+            .unwrap();
+            continue;
+        }
+        assert!(kept == skeleton(n));
+    }
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("Own");
     fs::create_dir_all(home.join("More")).unwrap();
     wav(&home.join("Voice.wav"), 1, 20_000);
-    wav(&home.join("More/voice.wav"), 2, 30_000);
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: 48_000,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut float = hound::WavWriter::create(home.join("More/voice.wav"), spec).unwrap();
+    (0..60_000).for_each(|n| float.write_sample(n as f32 / 60_000.).unwrap());
+    float.finalize().unwrap();
     let project = home.join("Own.brotools");
     let files = ["Voice.wav", "More/voice.wav"].map(|f| home.join(f));
     let mut now = Session::stems(&project, &files).unwrap();
@@ -88,7 +111,7 @@ fn a_session_becomes_a_new_pro_tools_session() {
     now.bind_media(&project).unwrap();
 
     let to = dir.path().join("Song v1.2");
-    let made = export(&now, &project, &to).unwrap();
+    let made = export(&now, (&project, &MediaPool::default()), &to).unwrap();
     let missing = [
         "Verb: aux input",
         "Quiet: output to Verb, so it plays into the main output",
@@ -116,10 +139,15 @@ fn a_session_becomes_a_new_pro_tools_session() {
     // Without a pan it was three decibels louder than one in the center.
     assert!((there.tracks[0].gain - 1.4125).abs() < 0.01);
     // Nothing is ever replaced.
-    assert!(export(&now, &project, &to).is_err());
+    assert!(export(&now, (&project, &MediaPool::default()), &to).is_err());
     now.sample_rate = 44_100;
     now.tracks.iter_mut().for_each(|t| t.clips.clear());
-    let slow = export(&now, &project, &dir.path().join("Slow")).unwrap();
+    let slow = export(
+        &now,
+        (&project, &MediaPool::default()),
+        &dir.path().join("Slow"),
+    )
+    .unwrap();
     let slow = open(&slow.finish().unwrap(), &Choices::default()).unwrap();
     assert_eq!(
         (slow.session.sample_rate, slow.session.tracks.len()),
