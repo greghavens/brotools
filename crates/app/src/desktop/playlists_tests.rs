@@ -180,3 +180,65 @@ fn a_playlist_changes_while_the_session_plays() -> Result<()> {
     assert_eq!(doc(&room.studio), &shown);
     Ok(())
 }
+
+#[test]
+fn the_selector_lists_the_playlists_ahead_of_its_commands() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.pick(0);
+    act(
+        &mut w.studio,
+        Act::Fresh {
+            copy: true,
+            every: false,
+        },
+    );
+    let ctx = egui::Context::default();
+    let frame = |events| {
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let mut what = None;
+        let out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| what = menu(ui, doc(&w.studio), 0));
+        });
+        let texts = out.shapes.into_iter().filter_map(|s| match s.shape {
+            egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.visual_bounding_rect())),
+            _ => None,
+        });
+        (what, texts.collect::<Vec<_>>())
+    };
+    frame(vec![]);
+    let (_, texts) = frame(vec![]);
+    let names = texts.iter().map(|t| t.0.as_str()).collect::<Vec<_>>();
+    let wanted = [
+        "one",
+        "one.01",
+        "New…",
+        "Duplicate…",
+        "Rename…",
+        "Delete Unused…",
+    ];
+    assert_eq!(names, wanted);
+    let lane = doc(&w.studio).playlists(0)[0].lane;
+    let asks = [
+        Do::Playlist(Act::Show(lane)),
+        Do::Playlist(Act::Show(0)),
+        Do::Playlist(NEW),
+        Do::Playlist(COPY),
+        Do::Rename,
+        Do::Playlist(Act::Unused),
+    ];
+    for ((_, place), ask) in texts.iter().zip(asks) {
+        let button = |pressed| Event::PointerButton {
+            pos: place.center(),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(vec![Event::PointerMoved(place.center())]);
+        frame(vec![button(true)]);
+        assert_eq!(frame(vec![button(false)]).0, Some(ask));
+    }
+    Ok(())
+}
