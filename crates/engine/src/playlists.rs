@@ -119,6 +119,9 @@ pub(super) fn validate(tracks: &[Track]) -> Result<()> {
             if lane.iter().any(|t| own(t) != (props.aside, props.playlist)) {
                 return refuse("disagree between left and right");
             }
+            if lane.len() != sides(lane).len() {
+                return refuse("have a side twice");
+            }
             if props.playlist.is_some_and(|n| !numbers.insert(n)) {
                 return refuse("share a number");
             }
@@ -659,7 +662,9 @@ impl Session {
     /// The session with only the playlists that show, and what is missing then: the
     /// name of each track with that of the playlist.
     pub fn without_playlists(&self) -> Result<(Cow<'_, Self>, Vec<[String; 2]>)> {
-        takes::validate(&self.tracks)?;
+        // An export names half a pair among what it cannot take. Only playlists have
+        // to be whole here.
+        validate(&self.tracks)?;
         let gone = (0..self.tracks.len()).filter(|&i| self.is_aside(i));
         let gone = gone.collect::<BTreeSet<_>>();
         if gone.is_empty() {
