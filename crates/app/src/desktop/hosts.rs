@@ -554,25 +554,36 @@ impl Studio {
         }
     }
     /// What plays goes on with the plug-ins that are there now.
-    pub(super) fn prepare_again(&mut self) {
+    /// Returns whether it does.
+    pub(super) fn prepare_again(&mut self) -> bool {
         let rolling = |p: &Playback| !p.failed() && !p.ctrl.done.load(Acquire);
         if self.paused || !self.playback.as_ref().is_some_and(rolling) {
-            return;
+            return false;
         }
-        let Some(doc) = self.doc.clone() else { return };
+        let Some(doc) = self.doc.clone() else {
+            return false;
+        };
         self.cursor = self.playback.as_ref().map_or(0, |p| p.ctrl.reached());
         if self.cursor >= self.end {
-            return;
+            return false;
         }
         let next = self.successor(&doc);
         let Some(mut old) = self.playback.take() else {
-            return;
+            return false;
         };
-        match next.and_then(|p| self.roll(p, Some(&mut old), Default::default())) {
-            Ok(()) => self.retiring = Some((old, Instant::now())),
+        let next = next.and_then(|(p, looped)| {
+            let count = Default::default();
+            self.roll(p, Some(&mut old), count, looped)
+        });
+        match next {
+            Ok(()) => {
+                self.retiring = Some((old, Instant::now()));
+                true
+            }
             Err(e) => {
                 self.playback = Some(old);
                 self.playback_warning = format!("The plug-ins are not heard yet: {e}");
+                false
             }
         }
     }
