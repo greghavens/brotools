@@ -346,7 +346,7 @@ impl Studio {
                     ui.close();
                     self.turn_event_list();
                 }
-                let shown = self.editors.open.iter().any(|e| e.sheet.is_some());
+                let shown = self.editors.open.iter().any(|e| e.score);
                 let score = egui::Button::new("Score Editor").selected(shown);
                 if ui.add_enabled(midi.is_some(), score).clicked() {
                     ui.close();
