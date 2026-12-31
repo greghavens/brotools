@@ -460,6 +460,10 @@ impl Ears {
     pub fn peak(&self) -> Option<[f32; 2]> {
         self.out.as_ref().map(|o| o.1.take_peak())
     }
+    /// How many channels the open output has.
+    pub fn channels(&self) -> Option<usize> {
+        self.out.as_ref().map(|o| o.1.channels)
+    }
     /// How much of its time the open output takes, in thousandths.
     pub fn load(&self) -> Option<u64> {
         self.out.as_ref().map(|o| o.1.take_load())
@@ -583,7 +587,8 @@ impl Studio {
                 .doc
                 .iter()
                 .flat_map(|d| &d.outputs)
-                .map(|o| last_of(o).unwrap_or(spot(o).last()))
+                // The pair that it is folded down to, if the device has no more.
+                .flat_map(|o| last_of(o).into_iter().chain([spot(o).last()]))
                 .collect(),
         }
     }
