@@ -1,7 +1,7 @@
 //! Playback through real helper processes that crash, hang and are late.
 use brotools_engine::{MediaPool, Player, Session};
 use brotools_hosting::{
-    Frame, Helper, Hosting, Result, State, Status,
+    Frame, Helper, Hosting, LEVEL, Result, State, Status,
     wire::{BLOCK, Block},
 };
 use std::{
@@ -380,6 +380,7 @@ fn a_helper_ends_with_bro_tools_even_if_it_hangs() -> Result<()> {
             version: VERSION,
             rate: RATE,
             id: id.into(),
+            values: vec![],
         };
         open.write(&mut ask)?;
         Ask::Audio(Block::default()).write(&mut ask)?;
@@ -393,4 +394,38 @@ fn a_helper_ends_with_bro_tools_even_if_it_hangs() -> Result<()> {
         }
     }
     Ok(())
+}
+#[test]
+fn a_control_stays_where_it_was_set_behind_a_crash() -> Result<()> {
+    let mut room = Room::new(3);
+    let start = [(LEVEL, 0.25)];
+    let hosting = Hosting::open_at(helper(), "test/crash/200", RATE, &start)?;
+    let mut player = room.player(&hosting);
+    let late = player.latency();
+    let status = hosting.statuses()[0].clone();
+    let near = |out: &[Frame], music: &[Frame], part: f32| {
+        let all = out.iter().zip(music);
+        let near = |(x, m): &(&Frame, &Frame)| (0..2).all(|c| (x[c] - m[c] * part).abs() < 1e-5);
+        all.filter(near).count()
+    };
+    let mut out = vec![];
+    play(&mut player, &mut out, 12_000, 2.);
+    let first = near(&out[late..], &room.music, 0.25);
+    assert_eq!(hosting.set(LEVEL, 0.75)?, 0.75);
+    // It crashes behind 25,600 frames, and again as many later.
+    until_played(&mut player, &mut out, &status);
+    let from = out.len();
+    play(&mut player, &mut out, from + 24_000, 4.);
+    let again = near(&out[from..], &room.music[from - late..], 0.75);
+    assert!(first > 6_000 && again > 6_000, "{first} {again}");
+    assert_eq!(hosting.values(), [(LEVEL, 0.75)]);
+    Ok(())
+}
+/// Plays on until it was started again.
+fn until_played(player: &mut Player, out: &mut Vec<Frame>, status: &Status) {
+    while status.restarts() == 0 {
+        assert!(out.len() < 100_000);
+        let more = out.len() + 2_000;
+        play(player, out, more, 2.);
+    }
 }
