@@ -53,7 +53,8 @@ pub(super) enum Ask {
     Select(u64, u64),
     /// From one point to the next one, or to the end of the session.
     Between(u64, u64, Option<u64>),
-    Seek(u64),
+    /// Puts the insertion point into this lane here.
+    Seek(u64, u64),
     Zoom(u64, f32),
     Say(String),
 }
@@ -296,10 +297,10 @@ pub(super) fn show(
         Zone::Select if touch.double_clicked() => {
             return Some(match between(sight, i, trace, frame) {
                 Some((from, to)) => Ask::Between(id, from, to),
-                None => Ask::Seek((sight.snap)(frame, held)),
+                None => Ask::Seek(id, (sight.snap)(frame, held)),
             });
         }
-        Zone::Select if clicked => return Some(Ask::Seek((sight.snap)(frame, held))),
+        Zone::Select if clicked => return Some(Ask::Seek(id, (sight.snap)(frame, held))),
         Zone::Select => return Some(Ask::Select(id, (sight.snap)(frame, held))),
         Zone::Trim if clicked => return None,
         _ => {}
@@ -459,13 +460,15 @@ pub(super) fn tell(ui: &egui::Ui, reads: &str) {
     p.galley(place.min + vec2(4., 2.), text, ink);
 }
 impl Studio {
-    /// The lane in which the selection was made, while it is still that one.
+    /// The lane in which the selection was made or that was clicked last, while
+    /// it is still that one.
     pub(super) fn chosen_lane(&self) -> Option<(usize, u64, What)> {
         let span = self.span.as_ref().filter(|_| self.selection.is_none())?;
         let (track, lane) = (*span.tracks().start(), span.lane()?);
         Some((track, lane, self.auto_lanes.what(track, lane)?))
     }
-    /// Whether the selection is one of points, so that no clip is meant.
+    /// Whether the selection or the insertion point is in a lane, so that no clip
+    /// is meant.
     pub(super) fn in_lane(&self) -> bool {
         let span = self.span.as_ref().filter(|_| self.selection.is_none());
         span.is_some_and(|s| s.lane().is_some())
@@ -536,11 +539,15 @@ impl Studio {
         let (Some(doc), Some(span)) = (&self.doc, &self.span) else {
             return Ok(false);
         };
+        let range = span.range();
+        if range.is_empty() {
+            // The insertion point goes, and stays in its lane.
+            return Ok(false);
+        }
         let records = self.tape.live.is_some();
         if let Some(why) = refused(doc, &self.riding, records, track, what) {
             return Err(why.into());
         }
-        let range = span.range();
         let moved = self.nudge_by(doc, range.start, by, later)?;
         let to = |f: u64| {
             f.checked_add_signed(moved)
