@@ -21,6 +21,8 @@ mod crossfade;
 pub use crossfade::FadeShape;
 mod delays;
 pub use delays::{DelayProps, Timing, Waits, delay_limit};
+mod disk;
+pub use disk::hold_recordings;
 mod editor;
 mod folders;
 mod follow;
@@ -125,7 +127,7 @@ use std::{
     fs::File,
     io::{BufWriter, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, atomic::Ordering::Relaxed},
 };
 mod writing;
 pub use wav::{
@@ -478,7 +480,7 @@ impl Session {
             if !self.is_active(i) {
                 for (media, _) in track.recordings().flat_map(Clip::files) {
                     if let Ok(full) = parent(path).join(media).canonicalize() {
-                        let _ = pool.resolve(full, self.sample_rate, files[media].as_deref(), true);
+                        let _ = pool.open(full, self.sample_rate, files[media].as_deref(), true);
                     }
                 }
             }
@@ -516,8 +518,8 @@ impl Session {
         let mut regions = Vec::new();
         // Resolve each logical path once per plan. Repeated edits share one
         // snapshot even when a source changes during a later compile.
-        let mut resolved = HashMap::<PathBuf, Arc<Vec<Frame>>>::new();
-        let mut open = |media: &Path| -> Result<Arc<Vec<Frame>>> {
+        let mut resolved = HashMap::<PathBuf, disk::Media>::new();
+        let mut open = |media: &Path| -> Result<disk::Media> {
             if let Some(audio) = resolved.get(media) {
                 return Ok(audio.clone());
             }
@@ -526,7 +528,7 @@ impl Session {
                 .canonicalize()
                 .map_err(|e| format!("{}: {e}", source.display()))?;
             let identity = identities[media].as_deref();
-            let data = pool.resolve(key, self.sample_rate, identity, audition)?;
+            let data = pool.open(key, self.sample_rate, identity, audition)?;
             resolved.insert(media.into(), data.clone());
             Ok(data)
         };
@@ -589,7 +591,12 @@ impl Session {
             for (i, t) in self.tracks.iter().enumerate() {
                 let files = t.inserts.iter().filter(|i| i.convolves());
                 let files = files
-                    .map(|i| i.impulse.as_ref().map(|m| open(&m.media)).transpose())
+                    .map(|i| {
+                        i.impulse
+                            .as_ref()
+                            .map(|m| open(&m.media)?.whole())
+                            .transpose()
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 graph.load(i, files.into_iter());
             }
@@ -632,7 +639,18 @@ impl Session {
             until: None,
             whole: false,
             stamp: pool.stamp(),
+            head: None,
+            room: Default::default(),
+            lost: Default::default(),
+            gaps: 0,
         };
+        let held = |r: &Region| match &r.source {
+            Source::Audio(a, b) => a.is_held() && b.as_ref().is_none_or(|b| b.is_held()),
+            Source::Synth(_) => true,
+        };
+        if !player.regions.iter().all(held) {
+            player.room = [(); 2].map(|_| vec![[0.; 2]; disk::PIECE]);
+        }
         player.foresee();
         Ok(player)
     }
@@ -774,10 +792,7 @@ fn decode_staging(
     };
     let verify = |actual: String| match actual == expected {
         true => Ok(()),
-        false => Err(format!(
-            "media SHA-256 mismatch: {}. Relink from an unchanged copy.",
-            path.display()
-        )),
+        false => Err(mismatch(path)),
     };
     let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     // Decode the bytes we hashed. Never reopen by path between verification
@@ -791,6 +806,12 @@ fn decode_staging(
     let (hash, verified) = assets::Verified::new(file, path, &|| false)?;
     verify(hash)?;
     samples(wav::stream(verified)?, hz, &|| false)
+}
+fn mismatch(path: &Path) -> String {
+    format!(
+        "media SHA-256 mismatch: {}. Relink from an unchanged copy.",
+        path.display()
+    )
 }
 fn samples<R: std::io::Read>(
     mut r: hound::WavReader<R>,
@@ -834,7 +855,7 @@ fn samples<R: std::io::Read>(
 
 enum Source {
     /// The second one, if any, supplies the right side.
-    Audio(Arc<Vec<Frame>>, Option<Arc<Vec<Frame>>>),
+    Audio(disk::Media, Option<disk::Media>),
     Synth(midi::Voice),
 }
 struct Region {
@@ -903,6 +924,14 @@ pub struct Player {
     whole: bool,
     /// What the plug-ins of others were when it was made, see `plugins::Hosts::stamp`.
     stamp: u64,
+    /// Tells the thread that reads recordings where this is. Without it whatever plays
+    /// waits for the disk.
+    head: Option<Arc<disk::Head>>,
+    /// Where both sides of a recording are put that is not held.
+    room: [Vec<Frame>; 2],
+    lost: disk::Lost,
+    /// How often something was not there in time.
+    gaps: u64,
 }
 /// So many marks of a strip are remembered. Whoever sets a new one looks first,
 /// so no more than two are ever new.
@@ -1201,6 +1230,9 @@ impl Player {
     }
     /// An error once a plug-in has left something out of what goes into a file.
     fn sound(&self) -> Result<()> {
+        if let Some(why) = &self.lost.fault {
+            return Err(why.as_str().into());
+        }
         match self.graph.as_ref().and_then(|g| g.failed()) {
             Some(why) => Err(why.into()),
             None => Ok(()),
@@ -1263,7 +1295,50 @@ impl Player {
     pub fn finished(&self) -> bool {
         self.pos == self.end && !self.playing
     }
+    /// Recordings that are not held come from a cache from here on, and nothing waits
+    /// for the disk any more. What the place needs where it is, and the start of its
+    /// loop, are read before this returns. Call on the control thread, after the last
+    /// change of the loop and ahead of the device.
+    pub fn stream(&mut self) -> Result<()> {
+        if let Some(keys) = &mut self.keys {
+            keys.player_mut().stream()?;
+        }
+        let parts = self.regions.iter().filter_map(|r| match &r.source {
+            Source::Audio(left, right) => Some((r, std::iter::once(left).chain(right))),
+            Source::Synth(_) => None,
+        });
+        let parts = parts.flat_map(|(r, both)| both.map(|m| (r.start..r.stop, r.offset, m)));
+        let at = self.locate(self.pos);
+        let next = self.repeat.as_ref().map_or(at, |r| r.start);
+        self.head = disk::Head::new(self.rate, (at, next), parts);
+        self.head.as_ref().map_or(Ok(()), |head| head.follow())
+    }
+    pub fn streams(&self) -> bool {
+        self.head.is_some()
+    }
+    /// Has everything there for a seek to this frame, which then waits for nothing. For
+    /// the control thread.
+    pub fn seeker(&self) -> impl Fn(u64) + use<> {
+        let own = [
+            self.head.clone(),
+            self.keys.as_ref().and_then(|k| k.player().head.clone()),
+        ];
+        move |frame| {
+            for head in own.iter().flatten() {
+                head.next.store(frame, Relaxed);
+                head.prime();
+            }
+        }
+    }
+    /// How often since the last time a recording was not there when it had to sound.
+    pub fn take_gaps(&mut self) -> u64 {
+        // What plays into keys lacks the same, and that is no other gap.
+        std::mem::take(&mut self.gaps)
+    }
     fn silence(&mut self) {
+        if let Some(head) = &self.head {
+            head.at.store(self.pos, Relaxed);
+        }
         (self.fed, self.live) = (false, false);
         self.drained = 0;
         self.over = false;
@@ -1693,41 +1768,60 @@ impl Player {
             trim.advance(dst);
             let mut curve = automation::Curve::new(points, first);
             let (audio, right) = match &r.source {
-                Source::Audio(audio, right) => (audio, right.as_ref().unwrap_or(audio)),
+                Source::Audio(audio, right) => (audio, right),
                 Source::Synth(voice) => {
                     self.instrument
                         .mix(voice, src as u64, trim, curve, &mut out[dst..dst + n]);
                     continue;
                 }
             };
-            let sides = audio[src..src + n].iter().zip(&right[src..src + n]);
-            // Keep the common static path vectorizable. Curves, fades and
-            // live fader transitions only incur per-sample work when active.
-            if r.fades.is_none() && r.line.is_empty() && points.is_empty() && !trim.active() {
-                let gains = trim.at(0).map(|g| r.gain * g);
-                if let Some(ch) = r.channel {
-                    for (o, (x, _)) in out[dst..dst + n].iter_mut().zip(sides) {
-                        o[0] += x[ch] * gains[0];
-                        o[1] += x[ch] * gains[1];
+            let mut line = automation::Curve::new(&r.line, src as u64);
+            let held = audio.is_held() && right.as_ref().is_none_or(|r| r.is_held());
+            let piece = if held { n } else { disk::PIECE };
+            let [first, second] = &mut self.room;
+            let live = self.head.is_some();
+            for done in (0..n).step_by(piece) {
+                let n = piece.min(n - done);
+                let (src, dst) = (src + done, dst + done);
+                let audio = audio.take(src..src + n, live, first, &mut self.lost);
+                let right = right.as_ref().map_or(audio, |r| {
+                    r.take(src..src + n, live, second, &mut self.lost)
+                });
+                let sides = audio.iter().zip(right);
+                // Keep the common static path vectorizable. Curves, fades and
+                // live fader transitions only incur per-sample work when active.
+                if r.fades.is_none() && r.line.is_empty() && points.is_empty() && !trim.active() {
+                    let gains = trim.at(0).map(|g| r.gain * g);
+                    if let Some(ch) = r.channel {
+                        for (o, (x, _)) in out[dst..dst + n].iter_mut().zip(sides) {
+                            o[0] += x[ch] * gains[0];
+                            o[1] += x[ch] * gains[1];
+                        }
+                        continue;
+                    }
+                    for (o, (l, r)) in out[dst..dst + n].iter_mut().zip(sides) {
+                        o[0] += l[0] * gains[0];
+                        o[1] += r[1] * gains[1];
                     }
                     continue;
                 }
-                for (o, (l, r)) in out[dst..dst + n].iter_mut().zip(sides) {
-                    o[0] += l[0] * gains[0];
-                    o[1] += r[1] * gains[1];
+                let [from_left, from_right] = r.channel.map_or([0, 1], |ch| [ch; 2]);
+                for (index, (o, (left, right))) in
+                    out[dst..dst + n].iter_mut().zip(sides).enumerate()
+                {
+                    let level =
+                        curve.sample() * r.fades.map_or(1., |f| f.level((src + index) as u64));
+                    let level = level * line.sample();
+                    let gains = trim.at(done + index + 1);
+                    o[0] += left[from_left] * (r.gain * gains[0]) * level;
+                    o[1] += right[from_right] * (r.gain * gains[1]) * level;
                 }
-                continue;
-            }
-            let mut line = automation::Curve::new(&r.line, src as u64);
-            let [from_left, from_right] = r.channel.map_or([0, 1], |ch| [ch; 2]);
-            for (index, (o, (left, right))) in out[dst..dst + n].iter_mut().zip(sides).enumerate() {
-                let level = curve.sample() * r.fades.map_or(1., |f| f.level((src + index) as u64));
-                let level = level * line.sample();
-                let gains = trim.at(index + 1);
-                o[0] += left[from_left] * (r.gain * gains[0]) * level;
-                o[1] += right[from_right] * (r.gain * gains[1]) * level;
             }
         }
+        // One that goes on counts once.
+        let gap = std::mem::take(&mut self.lost.gap);
+        self.gaps += u64::from(gap && !self.lost.lacked);
+        self.lost.lacked = gap;
         let fade = u64::from(self.rate / 200).max(1);
         if let Some(until) = self.until
             && next + fade > until
@@ -1774,6 +1868,9 @@ impl Player {
             );
         }
         self.pos = next;
+        if let Some(head) = &self.head {
+            head.at.store(next, Relaxed);
+        }
     }
     fn blocks(self, consume: impl FnMut(u64, &[Frame]) -> Result<()>) -> Result<()> {
         let end = self.end;
@@ -1826,6 +1923,7 @@ impl Player {
             let start = self.pos;
             let len = (range.end - start).min(buf.len() as u64) as usize;
             self.render(&mut buf[..len]);
+            self.sound()?;
             consume(start, &buf[..(self.pos - start) as usize], &self)?;
         }
         Ok(())
