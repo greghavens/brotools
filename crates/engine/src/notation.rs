@@ -399,9 +399,6 @@ pub fn engrave(
     }
     edges.sort_unstable();
     edges.dedup();
-    // Where the signs that stand in this bar have brought each step.
-    let own = signature(sharps);
-    let mut signs = std::collections::BTreeMap::new();
     let mut out = Vec::new();
     for pair in edges.windows(2) {
         let (from, to) = (pair[0], pair[1]);
@@ -425,17 +422,9 @@ pub fn engrave(
         for (n, (long, base, dotted, tuplet)) in all.into_iter().enumerate() {
             let heads = active.iter().map(|s| {
                 let tied = n > 0 || s.start < from;
-                let (step, alter) = spell(i32::from(s.key) + i32::from(transpose), sharps);
-                let now = signs
-                    .entry(step)
-                    .or_insert(own[step.rem_euclid(7) as usize]);
-                let sign = (!tied && *now != alter).then_some(alter);
-                if !tied {
-                    *now = alter;
-                }
                 Head {
-                    step,
-                    sign,
+                    step: spell(i32::from(s.key) + i32::from(transpose), sharps).0,
+                    sign: None,
                     tie: n + 1 < count || s.end > to,
                     tied,
                     key: s.key,
@@ -470,7 +459,31 @@ pub fn engrave(
         }
         first += count.max(1);
     }
+    signs(std::slice::from_mut(&mut out), sharps, transpose);
     out
+}
+/// The signs of a bar, for all voices of its staff in the order of time.
+pub fn signs(voices: &mut [Vec<Piece>], sharps: i32, transpose: i8) {
+    let own = signature(sharps);
+    let pieces = voices.iter_mut().flatten();
+    let heads = pieces.flat_map(|p| p.heads.iter_mut().map(|h| (p.at, h)));
+    let mut heads = heads.filter(|(_, h)| !h.tied).collect::<Vec<_>>();
+    heads.sort_by_key(|(at, h)| (*at, h.step, h.key));
+    // Where they have brought each step. None if two at once left that open.
+    let mut now = HashMap::new();
+    for same in heads.chunk_by_mut(|a, b| (a.0, a.1.step) == (b.0, b.1.step)) {
+        let step = same[0].1.step;
+        let was = now.get(&step).copied();
+        let was = was.unwrap_or(Some(own[step.rem_euclid(7) as usize]));
+        let alter = |h: &Head| spell(i32::from(h.key) + i32::from(transpose), sharps).1;
+        let first = alter(same[0].1);
+        let one = same.iter().all(|(_, h)| alter(h) == first);
+        for (_, head) in same {
+            let alter = alter(head);
+            head.sign = (was != Some(alter)).then_some(alter);
+        }
+        now.insert(step, one.then_some(first));
+    }
 }
 
 /// A staff for another program.
