@@ -388,6 +388,11 @@ impl Session {
             Cow::Borrowed(doc) => doc.heard_tracks()?,
             Cow::Owned(doc) => Cow::Owned(doc.heard_tracks()?.into_owned()),
         };
+        // Ways are laid out for the outputs, so they have to be sound before.
+        let odd = |t: &&Track| t.props.surround.as_ref().is_some_and(|s| !s.valid());
+        if let Some(track) = doc.tracks.iter().find(odd) {
+            return Err(format!("invalid surround position on {}", track.name).into());
+        }
         Ok(Self::with_outputs(doc))
     }
     fn heard_tracks(&self) -> Result<Cow<'_, Self>> {
