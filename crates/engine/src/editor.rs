@@ -709,7 +709,7 @@ impl Session {
         // What only the Clip List uses is not heard. It may be missing, and then
         // still says where it was.
         let old = std::path::absolute(parent(from))?;
-        for (media, _) in loose.iter_mut().flat_map(|c| c.files_mut()) {
+        for (media, _) in loose.iter_mut().flat_map(|c| c.sources_mut()) {
             let full = old.join(&*media);
             let full = full.canonicalize().unwrap_or(full);
             *media = portable_path(&full, &root);
