@@ -97,13 +97,17 @@ impl Studio {
             ("Inputs", channels(d.width.input)),
             ("Outputs", channels(d.width.output)),
         ];
-        if !d.offers.rates.is_empty() {
-            let rates = d.offers.rates.iter().map(|r| khz(*r));
+        let rates = d.offers.rates();
+        if !rates.is_empty() {
+            let rates = rates.into_iter().map(khz);
             let rates = rates.collect::<Vec<_>>().join(", ");
             rows.push(("Sample Rates", format!("{rates} kHz")));
         }
-        if let Some((least, most)) = d.offers.block {
-            rows.push(("Buffer Sizes", format!("{least} to {most} samples")));
+        let blocks = d.offers.blocks();
+        if !blocks.is_empty() {
+            let blocks = blocks.into_iter().map(|(a, b)| format!("{a} to {b}"));
+            let blocks = blocks.collect::<Vec<_>>().join(", ");
+            rows.push(("Buffer Sizes", format!("{blocks} samples")));
         }
         if !used.is_empty() {
             rows.push(("Chosen for", used.join(" and ")));
@@ -128,9 +132,10 @@ impl Studio {
             };
             let menu = egui::ComboBox::from_id_salt("buffer").selected_text(name(io.block));
             let menu = menu.show_ui(ui, |ui| {
-                let fits = |n: &u32| d.offers.block.is_none_or(|(a, b)| (a..=b).contains(n));
-                let sizes = (4..=12).map(|power| 1 << power).filter(fits);
-                for size in std::iter::once(None).chain(sizes.map(Some)) {
+                let rate = self.doc.as_ref().map(|d| d.sample_rate);
+                let sizes = (4..=12).map(|power| 1 << power);
+                let sizes = sizes.filter(|n| io.takes(*n, rate)).collect::<Vec<_>>();
+                for size in std::iter::once(None).chain(sizes.into_iter().map(Some)) {
                     ui.selectable_value(&mut io.block, size, name(size));
                 }
             });
