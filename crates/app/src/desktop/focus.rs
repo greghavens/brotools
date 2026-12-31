@@ -15,9 +15,6 @@ pub(super) enum Focus {
     Groups,
 }
 
-/// The place of a clip on the tracks, or the file of one that is on none.
-type Listed = std::result::Result<(usize, usize), brotools_engine::Row>;
-
 /// What a single key does.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Press {
@@ -258,38 +255,11 @@ impl Studio {
         }
         *last = now;
         let word = word.clone();
-        // Only what the list shows can be found in it.
+        // Only what the list shows can be found in it, as if it was clicked.
         self.sync_list();
-        let Some(doc) = &self.doc else { return };
-        let mut found: Option<(String, Listed)> = None;
-        for (t, track) in doc.tracks.iter().enumerate() {
-            for (c, clip) in track.clips.iter().enumerate() {
-                let name = clip_list::title(clip).to_lowercase();
-                let first = found.as_ref().is_none_or(|f| name < f.0);
-                if name.starts_with(&word) && first && board::seen(doc, t) {
-                    found = Some((name, Ok((t, c))));
-                }
-            }
-        }
-        for clip in &doc.loose {
-            let name = clip_list::title(clip).to_lowercase();
-            let row = clip.row();
-            let first = found.as_ref().is_none_or(|f| name < f.0);
-            if name.starts_with(&word) && first && self.clip_list.sees(&row) {
-                found = Some((name, Err(row)));
-            }
-        }
-        if let Some((_, Err(row))) = found {
-            self.picked();
-            self.selection = None;
+        if let Some(row) = self.clip_list.begins(&word) {
+            self.click_listed(&row);
             self.board.sought = Some((row, true));
-            self.status = clip_list::LOOSE.into();
-        } else if let Some((_, Ok((t, c)))) = found {
-            let start = doc.tracks[t].clips[c].start;
-            self.picked();
-            self.pick_clip(t, c);
-            self.reveal = Some(t);
-            self.action(Action::Seek(start));
         }
     }
 }
