@@ -318,6 +318,12 @@ impl Studio {
                         self.open_midi_editor(track);
                     }
                 }
+                let list = egui::Button::new("MIDI Event List").selected(self.event_list.open);
+                let list = list.shortcut_text("Alt+=");
+                if ui.add_enabled(midi.is_some(), list).clicked() {
+                    ui.close();
+                    self.turn_event_list();
+                }
                 later(ui, &["Score Editor"]);
                 let transport = egui::Button::new("Transport");
                 if ui.add(transport.selected(self.floats.transport)).clicked() {
