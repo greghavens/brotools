@@ -50,6 +50,7 @@ pub use loose::{LATEST, Laying, Listed, Plan, Row, Seat};
 pub mod midi;
 pub mod midi_heard;
 pub mod midi_take;
+pub mod notation;
 mod note_clips;
 mod notes;
 pub use note_clips::NoteClip;
