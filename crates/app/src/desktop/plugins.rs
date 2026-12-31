@@ -326,6 +326,8 @@ enum Change {
     /// A plug-in for the place after the last one.
     Add(&'static str),
     Replace(usize, &'static str),
+    /// One of others, in this place or behind the last.
+    Found(Option<usize>, Box<Insert>),
     Remove(usize),
     Swap(usize, usize),
     Key(usize, Option<String>),
@@ -390,6 +392,7 @@ impl Studio {
         }
         self.ears.rewire(doc, self.cursor);
         self.ears.retry();
+        self.hosts.follow(self.doc.as_ref());
     }
     /// Change the chain as one operation. Returns whether there was a change.
     fn change_chain(&mut self, track: usize, change: Change) -> Result<bool> {
@@ -443,6 +446,13 @@ impl Studio {
                 list[i] = self.rack.shelf.fresh(id);
                 map[i] = None;
             }
+            Change::Found(at, new) => match at {
+                Some(i) => {
+                    list[i] = *new;
+                    map[i] = None;
+                }
+                None => list.push(*new),
+            },
             Change::Remove(i) => {
                 list.remove(i);
                 map.insert(i, None);
@@ -468,7 +478,7 @@ impl Studio {
     }
     /// Change controls without preparing the session again. The undo step
     /// closes when the pointer is released.
-    fn edit_insert(&mut self, track: usize, slot: usize, next: Insert) {
+    pub(super) fn edit_insert(&mut self, track: usize, slot: usize, next: Insert) {
         if self.rack.gesture.is_none() {
             self.commit_pending_mix();
         }
@@ -599,7 +609,10 @@ impl Studio {
         rack.listen(lane.and_then(|l| l.get(rack.slot)?.as_deref()));
         let s = insert.as_ref().and_then(|i| spec(&i.plugin));
         let face = s.map(Face::new);
-        let inside = face.as_ref().map_or(vec2(HEADER.x, 96.), |f| f.size);
+        let own = insert.as_ref().is_some_and(|i| i.foreign.is_some());
+        let bare = vec2(HEADER.x, if own { 260. } else { 96. });
+        let inside = face.as_ref().map_or(bare, |f| f.size);
+        let plugs = self.hosts.plugs().cloned();
         let files = s.is_some_and(|s| s.impulse);
         let row = if files { sounds::HIGH } else { 0. };
         let size = vec2(
@@ -649,6 +662,10 @@ impl Studio {
                             let settled = face.show(ui, s, insert, depth, doc.sample_rate);
                             let slot = look.rack.slot;
                             settled.map(|(p, v)| Wish::Chain(Change::Structural(slot, p, v)))
+                        }
+                        (_, _, Some(insert)) if insert.foreign.is_some() => {
+                            hosts::sliders(ui, insert, plugs.as_ref());
+                            None
                         }
                         (_, _, insert) => {
                             words(ui, insert.as_deref());
@@ -725,7 +742,7 @@ impl Studio {
             }
             Wish::Chain(change) => {
                 let removed = matches!(change, Change::Remove(_));
-                let replaced = matches!(change, Change::Replace(..));
+                let replaced = matches!(change, Change::Replace(..) | Change::Found(Some(_), _));
                 let list = self.doc.as_ref().map(|d| &d.tracks[at].inserts);
                 if let Change::Swap(from, to) = change
                     && list.is_some_and(|l| l[from] != l[to])
@@ -1024,7 +1041,7 @@ impl Look<'_> {
             at(38., 7., 17., 123.),
             "Plug-In",
             title,
-            self.s.is_some(),
+            self.s.is_some() || insert.as_ref().is_some_and(|i| i.foreign.is_some()),
         );
         window::choices(&press, |ui| {
             let empty = insert.is_none();
@@ -1037,6 +1054,10 @@ impl Look<'_> {
                     true => Change::Add(id),
                     false => Change::Replace(slot, id),
                 }));
+            }
+            if let Some(new) = hosts::menu(ui) {
+                let at = (!empty).then_some(slot);
+                wish = Some(Wish::Chain(Change::Found(at, Box::new(new))));
             }
         });
         let Some(insert) = insert else { return wish };
