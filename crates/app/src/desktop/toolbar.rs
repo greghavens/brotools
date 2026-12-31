@@ -198,7 +198,19 @@ impl Studio {
             let place = at(o, 13., left, 33., 38.);
             let on = self.tool == tool || smart && tool != Tool::Zoom;
             let press = key(ui, place, Key::new(name, help(tool)).lit(on, BLUE));
+            let tce = tool == Tool::Trim && self.warps.tce;
+            let art = if tce { "tool-trim-tce" } else { art };
             icons::mark(ui, place, art, if on { C::WHITE } else { LABEL });
+            if tool == Tool::Trim {
+                egui::Popup::context_menu(&press).show(|ui| {
+                    for (tce, name) in [(false, "Standard"), (true, "TCE")] {
+                        if ui.radio(self.warps.tce == tce, name).clicked() {
+                            (self.warps.tce, self.tool) = (tce, tool);
+                            ui.close();
+                        }
+                    }
+                });
+            }
             if tool == Tool::Zoom {
                 self.zoomer_pressed(&press);
             }
