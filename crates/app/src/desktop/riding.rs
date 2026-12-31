@@ -931,7 +931,13 @@ impl Riding {
     }
     /// An edit may have taken a send away or put another one in its slot. Nobody
     /// holds that one. `places` has the new place of each track.
-    pub fn check_sends(&mut self, old: &Session, new: &Session, places: &[Option<usize>]) {
+    pub fn check_sends(
+        &mut self,
+        old: &Session,
+        new: &Session,
+        places: &[Option<usize>],
+        trail: Option<&plugins::Trail>,
+    ) {
         self.holds.retain_mut(|h| {
             let there = places.get(h.track).copied().flatten();
             let pair = old
@@ -939,7 +945,7 @@ impl Riding {
                 .get(h.track)
                 .zip(there.and_then(|n| new.tracks.get(n)));
             let Some((a, b)) = pair else { return true };
-            let now = h.what.after(a, b);
+            let now = h.what.moved(trail, h.track, a, b);
             h.what = now.unwrap_or(h.what);
             now.is_some()
         });
@@ -2230,7 +2236,7 @@ impl Studio {
             let all = What::all(was).into_iter();
             // The edit may have put its sends into other slots.
             let all = all.filter_map(|what| {
-                let now = what.after(was, track)?;
+                let now = what.moved(self.rack.plan.as_ref(), i, was, track)?;
                 Some((what, now, now.line(track) == what.line(was)))
             });
             for (what, now, alike) in all.collect::<Vec<_>>() {
