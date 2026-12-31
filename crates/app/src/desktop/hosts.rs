@@ -1,0 +1,464 @@
+//! Plug-ins of others in the open session: what opens them, the list of all that
+//! were found, and the state they are asked for before the session is written.
+use super::*;
+use brotools_engine::plugins::{Foreign, Insert, Use};
+use brotools_hosting::{
+    Helper, Plugs,
+    clap::CLAP,
+    scan::{self, List, Outcome, Scan, Which},
+};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize};
+
+/// How long the plug-ins may take to say their states before the session is saved.
+pub(super) const WAIT: Duration = Duration::from_secs(2);
+/// In place of the folders for plug-ins, if set. Nothing in it is no folder.
+const FOLDERS: &str = "BROTOOLS_CLAP_FOLDERS";
+
+/// What the menus offer. They reach it through the window they are in.
+#[derive(Default)]
+pub(super) struct Offer {
+    list: Arc<List>,
+    /// How many files the running scan has looked into, and of how many.
+    scan: Option<[usize; 2]>,
+    /// One asks for a scan of what is new, two for those that failed as well.
+    wish: AtomicU8,
+}
+struct Search {
+    worker: thread::JoinHandle<std::result::Result<List, String>>,
+    seen: Arc<[AtomicUsize; 2]>,
+    /// The program ends.
+    stop: Arc<AtomicBool>,
+}
+struct Asking {
+    worker: thread::JoinHandle<Vec<String>>,
+    then: Action,
+}
+#[derive(Default)]
+pub(super) struct Hosts {
+    plugs: Option<Plugs>,
+    helper: Option<Helper>,
+    folders: Vec<PathBuf>,
+    store: PathBuf,
+    search: Option<Search>,
+    offer: Arc<Offer>,
+    /// A save that waits for the plug-ins.
+    asking: Option<Asking>,
+    /// They were asked, and it goes on now.
+    asked: bool,
+    /// Which could not be opened, and which do not play right now.
+    failed: Vec<String>,
+    now: Vec<String>,
+}
+impl Drop for Hosts {
+    fn drop(&mut self) {
+        if let Some(search) = &self.search {
+            search.stop.store(true, Relaxed);
+        }
+    }
+}
+fn offer_id() -> egui::Id {
+    egui::Id::new("plug-ins of others")
+}
+/// The program beside this one that runs the plug-ins.
+fn helper() -> Result<Helper> {
+    let name = format!("brotools-plugin-helper{}", std::env::consts::EXE_SUFFIX);
+    Ok(Helper::new(std::env::current_exe()?.with_file_name(name)))
+}
+/// The list of the last scan, beside what else is kept on this computer.
+fn store() -> Result<PathBuf> {
+    let root = recovery::root()?;
+    let folder = root.parent().ok_or("no local state directory")?;
+    Ok(folder.join("Plug-ins.json"))
+}
+/// Has a session without a window open the plug-ins that the last scan has found.
+pub(crate) fn pool() -> MediaPool {
+    let mut pool = MediaPool::default();
+    if let (Ok(helper), Ok(store)) = (helper(), store()) {
+        pool.hosts = Some(Arc::new(Plugs::new(helper, List::load(&store))));
+    }
+    pool
+}
+impl Hosts {
+    /// At the start of the program. The scan runs beside it.
+    pub fn load(&mut self) {
+        let (Ok(helper), Ok(store)) = (helper(), store()) else {
+            return;
+        };
+        let folders = match std::env::var_os(FOLDERS) {
+            Some(own) => std::env::split_paths(&own)
+                .filter(|p| p.is_absolute())
+                .collect(),
+            None => scan::folders(),
+        };
+        let there = helper.program.is_file();
+        self.set(helper, folders, store);
+        if there && let Err(e) = self.search(Which::New) {
+            self.failed = vec![format!("Plug-ins were not looked for: {e}")];
+        }
+    }
+    /// The same with a helper that has plug-ins of its own, and without any folder.
+    #[cfg(test)]
+    pub fn for_tests(&mut self, plugs: Plugs) {
+        self.plugs = Some(plugs);
+    }
+    pub(super) fn set(&mut self, helper: Helper, folders: Vec<PathBuf>, store: PathBuf) {
+        let plugs = Plugs::new(helper.clone(), List::load(&store));
+        self.offer = Arc::new(Offer {
+            list: plugs.list(),
+            ..Offer::default()
+        });
+        (self.plugs, self.helper) = (Some(plugs), Some(helper));
+        (self.folders, self.store) = (folders, store);
+    }
+    pub(super) fn search(&mut self, which: Which) -> Result<()> {
+        if self.search.is_some() || self.folders.is_empty() {
+            return Ok(());
+        }
+        let helper = self.helper.clone().ok_or("there is no helper program")?;
+        let (folders, store) = (self.folders.clone(), self.store.clone());
+        std::fs::create_dir_all(store.parent().ok_or("no local state directory")?)?;
+        let seen = Arc::<[AtomicUsize; 2]>::default();
+        let stop = Arc::<AtomicBool>::default();
+        let (told, ends) = (seen.clone(), stop.clone());
+        let bad = which == Which::Bad;
+        let worker = thread::Builder::new().name("plug-in search".into());
+        let worker = worker.spawn(move || {
+            let scan = Scan {
+                helper: &helper,
+                folders: &folders,
+                store: &store,
+                limit: scan::LIMIT,
+            };
+            let which = if bad { Which::Bad } else { Which::New };
+            let done = scan.run(which, |_, n, of| {
+                told[0].store(n, Relaxed);
+                told[1].store(of, Relaxed);
+                !ends.load(Relaxed)
+            });
+            done.map_err(|e| e.to_string())
+        })?;
+        self.search = Some(Search { worker, seen, stop });
+        Ok(())
+    }
+    /// Players that are prepared with this pool find their plug-ins.
+    pub fn equip(&self, pool: &mut MediaPool) {
+        pool.hosts = self.plugs.clone().map(|p| Arc::new(p) as _);
+    }
+    /// What is wrong with some of them.
+    pub fn words(&self) -> impl Iterator<Item = &String> {
+        self.failed.iter().chain(&self.now)
+    }
+    pub fn plugs(&self) -> Option<&Plugs> {
+        self.plugs.as_ref()
+    }
+    pub fn settle(&self, doc: &mut Session) {
+        if let Some(plugs) = &self.plugs {
+            plugs.settle(doc);
+        }
+    }
+    pub fn follow(&self, doc: Option<&Session>) {
+        if let (Some(plugs), Some(doc)) = (&self.plugs, doc) {
+            plugs.follow(doc);
+        }
+    }
+    /// A save waits for the plug-ins, and the window has to stay for it.
+    pub fn is_asking(&self) -> bool {
+        self.asking.is_some()
+    }
+    /// Asks the plug-ins that play for their states, before this is done. Returns
+    /// whether it has to wait for that.
+    pub fn ask(&mut self, doc: &Session, then: &Action) -> Result<bool> {
+        if std::mem::take(&mut self.asked) {
+            return Ok(false);
+        }
+        if self.asking.is_some() {
+            return Ok(true);
+        }
+        let Some(plugs) = self.plugs.clone().filter(|p| p.plays(doc)) else {
+            return Ok(false);
+        };
+        let mut doc = doc.clone();
+        let worker = thread::Builder::new().name("plug-in states".into());
+        self.asking = Some(Asking {
+            worker: worker.spawn(move || plugs.fetch(&mut doc, WAIT))?,
+            then: then.clone(),
+        });
+        Ok(true)
+    }
+}
+/// What the user is told if some did not say their state.
+pub(super) fn silent(all: &[String]) -> Option<String> {
+    (!all.is_empty()).then(|| {
+        format!(
+            "{} did not answer, so the last known state was saved",
+            all.join(", ")
+        )
+    })
+}
+/// An insert for one that was found.
+fn fresh(found: &scan::Found) -> Insert {
+    Insert {
+        foreign: Some(Foreign {
+            format: CLAP.into(),
+            id: found.id.clone(),
+            name: found.name.clone(),
+            vendor: found.vendor.clone(),
+            version: found.version.clone(),
+            ..Foreign::default()
+        }),
+        ..Insert::default()
+    }
+}
+/// The found effects by their makers, and the scan. Returns what was chosen.
+pub(super) fn menu(ui: &mut egui::Ui) -> Option<Insert> {
+    let offer = ui.data(|d| d.get_temp::<Arc<Offer>>(offer_id()))?;
+    let mut chosen = None;
+    let mut makers = std::collections::BTreeMap::<&str, Vec<&scan::Found>>::new();
+    for (found, _) in offer.list.found().filter(|f| !f.0.instrument) {
+        let maker = match found.vendor.trim() {
+            "" => "Other",
+            maker => maker,
+        };
+        let all = makers.entry(maker).or_default();
+        // The same one can be in two folders.
+        if !all.iter().any(|f| f.id == found.id) {
+            all.push(found);
+        }
+    }
+    ui.separator();
+    for (maker, mut all) in makers {
+        all.sort_by_key(|f| f.name.to_lowercase());
+        ui.menu_button(maker, |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(420.)
+                .show(ui, |ui| {
+                    for found in all {
+                        let name = if found.name.trim().is_empty() {
+                            &found.id
+                        } else {
+                            &found.name
+                        };
+                        if ui.button(name).clicked() {
+                            chosen = Some(fresh(found));
+                            ui.close();
+                        }
+                    }
+                });
+        });
+    }
+    if let Some([n, of]) = offer.scan {
+        ui.weak(format!("Looking for plug-ins · {n} of {of}"));
+        return chosen;
+    }
+    if ui.button("Look for Plug-Ins").clicked() {
+        offer.wish.store(1, Relaxed);
+        ui.close();
+    }
+    let bad = offer.list.entries.iter();
+    let bad = bad.filter(|e| e.here && matches!(e.outcome, Outcome::Crashed | Outcome::Hung));
+    let bad = bad.map(|e| e.file.as_str()).collect::<Vec<_>>();
+    if !bad.is_empty() {
+        let press = ui.button(format!("Try Failed Again ({})", bad.len()));
+        if press.on_hover_text(bad.join("\n")).clicked() {
+            offer.wish.store(2, Relaxed);
+            ui.close();
+        }
+    }
+    chosen
+}
+/// The controls of one as plain sliders. Returns nothing, since the insert itself
+/// is changed.
+pub(super) fn sliders(ui: &mut egui::Ui, insert: &mut Insert, plugs: Option<&Plugs>) {
+    let Some(kept) = &mut insert.foreign else {
+        return;
+    };
+    let hosting = plugs.and_then(|p| p.hosting(kept.instance));
+    egui::Frame::NONE.inner_margin(12).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 4.;
+        ui.heading(&kept.name);
+        let trouble = match plugs {
+            Some(plugs) => plugs.trouble(kept.instance),
+            None => Some("The plug-in is not available here".into()),
+        };
+        if let Some(why) = trouble {
+            ui.label(why);
+        }
+        let Some(hosting) = hosting else {
+            ui.label("Its settings stay with the session.");
+            return;
+        };
+        let mut group = "";
+        for knob in hosting.knobs().iter().filter(|k| !k.kind.hidden) {
+            if knob.group != group {
+                group = &knob.group;
+                ui.label(RichText::new(group).color(DIM));
+            }
+            let size = vec2(ui.available_width(), 20.);
+            let (place, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+            // There can be thousands of them.
+            if !ui.is_rect_visible(place) {
+                continue;
+            }
+            let own = kept.values.get(&knob.id).copied();
+            let mut value = own.unwrap_or_else(|| hosting.value(knob));
+            let before = value;
+            let mut row = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt(("knob", knob.id))
+                    .max_rect(place)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            row.spacing_mut().slider_width = 170.;
+            row.add_enabled_ui(!knob.kind.shows, |ui| {
+                let slider = egui::Slider::new(&mut value, knob.least..=knob.most);
+                let slider = match knob.kind.steps {
+                    true => slider.step_by(1.),
+                    false => slider,
+                };
+                ui.add(slider.text(&knob.name));
+            });
+            if value != before {
+                kept.values.insert(knob.id, knob.fits(value));
+            }
+        }
+    });
+}
+
+impl Studio {
+    /// Has what is prepared in here play, and not only look at the session.
+    pub(super) fn sounding<T>(&mut self, prepare: impl FnOnce(&mut Self) -> T) -> T {
+        let before = std::mem::replace(&mut self.pool.how, Use::Play);
+        let made = prepare(self);
+        self.pool.how = before;
+        made
+    }
+    /// Once in each picture, and before anything of it is drawn.
+    pub(super) fn poll_hosts(&mut self, ctx: &egui::Context) {
+        self.poll_search(ctx);
+        self.poll_asking(ctx);
+        // Nothing may change the session under these.
+        let busy = self.tape.live.is_some()
+            || self.recording.is_some()
+            || self.rendering()
+            || self.collection.is_some()
+            || self.suites.busy();
+        let Some(plugs) = self.hosts.plugs.clone().filter(|_| !busy) else {
+            return;
+        };
+        let Some(doc) = &mut self.doc else { return };
+        let told = plugs.poll(doc);
+        // A step to undo that is open compares the session with how it was.
+        if self.mix_before.is_none() && plugs.note(doc) {
+            self.recovery.changed_by_itself();
+        }
+        if told.anew {
+            self.hosts.failed = told.words;
+        }
+        self.hosts.now = told.now;
+        if told.anew {
+            self.prepare_again();
+            ctx.request_repaint();
+        }
+        let foreign = |t: &brotools_engine::Track| t.inserts.iter().any(|i| i.foreign.is_some());
+        if self
+            .doc
+            .as_ref()
+            .is_some_and(|d| d.tracks.iter().any(foreign))
+        {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+    /// What plays goes on with the plug-ins that are there now.
+    fn prepare_again(&mut self) {
+        self.ears.stale();
+        let rolling = |p: &Playback| !p.failed() && !p.ctrl.done.load(Acquire);
+        if self.paused || !self.playback.as_ref().is_some_and(rolling) {
+            return;
+        }
+        let Some(doc) = self.doc.clone() else { return };
+        self.cursor = self.playback.as_ref().map_or(0, |p| p.ctrl.reached());
+        if self.cursor >= self.end {
+            return;
+        }
+        let next = self.successor(&doc);
+        let Some(mut old) = self.playback.take() else {
+            return;
+        };
+        match next.and_then(|p| self.roll(p, Some(&mut old), Default::default())) {
+            Ok(()) => self.retiring = Some((old, Instant::now())),
+            Err(e) => {
+                self.playback = Some(old);
+                self.playback_warning = format!("The plug-ins are not heard yet: {e}");
+            }
+        }
+    }
+    fn poll_search(&mut self, ctx: &egui::Context) {
+        let hosts = &mut self.hosts;
+        let wish = hosts.offer.wish.swap(0, Relaxed);
+        if wish > 0 {
+            let which = if wish == 2 { Which::Bad } else { Which::New };
+            if let Err(e) = hosts.search(which) {
+                self.status = format!("Error · {e}");
+            }
+        }
+        if hosts
+            .search
+            .as_ref()
+            .is_some_and(|s| s.worker.is_finished())
+            && let Some(search) = hosts.search.take()
+        {
+            match search.worker.join() {
+                Ok(Ok(list)) => {
+                    if let Some(plugs) = &hosts.plugs {
+                        plugs.set_list(list);
+                    }
+                }
+                Ok(Err(e)) => self.status = format!("Error · plug-ins were not looked for: {e}"),
+                Err(_) => self.status = "Error · the search for plug-ins stopped".into(),
+            }
+        }
+        let scan = hosts.search.as_ref().map(|s| {
+            ctx.request_repaint_after(Duration::from_millis(200));
+            [0, 1].map(|n| s.seen[n].load(Relaxed))
+        });
+        let list = hosts.plugs.as_ref().map(Plugs::list).unwrap_or_default();
+        if scan != hosts.offer.scan || !Arc::ptr_eq(&list, &hosts.offer.list) {
+            hosts.offer = Arc::new(Offer {
+                list,
+                scan,
+                wish: AtomicU8::new(0),
+            });
+        }
+        if hosts.plugs.is_some() {
+            ctx.data_mut(|d| d.insert_temp(offer_id(), hosts.offer.clone()));
+        }
+    }
+    fn poll_asking(&mut self, ctx: &egui::Context) {
+        let Some(asking) = &self.hosts.asking else {
+            return;
+        };
+        if !asking.worker.is_finished() {
+            ctx.request_repaint_after(Duration::from_millis(20));
+            return;
+        }
+        // A take may have begun, which writes to the session when it ends.
+        if self.tape.live.is_some() || self.recording.is_some() || self.rendering() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+            return;
+        }
+        let Some(asking) = self.hosts.asking.take() else {
+            return;
+        };
+        let all = asking.worker.join().unwrap_or_default();
+        if let (Some(plugs), Some(doc)) = (&self.hosts.plugs, &mut self.doc) {
+            plugs.note(doc);
+        }
+        self.status.clear();
+        self.hosts.asked = true;
+        self.action(asking.then);
+        self.hosts.asked = false;
+        if let Some(words) = silent(&all) {
+            self.status = format!("{} · {words}", self.status);
+        }
+    }
+}

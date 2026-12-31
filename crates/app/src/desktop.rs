@@ -28,6 +28,7 @@ mod follow;
 mod freeze;
 mod groups;
 mod hear;
+mod hosts;
 mod icons;
 mod inputs;
 mod keylive;
@@ -90,6 +91,7 @@ mod zooming;
 use super::*;
 use brotools_engine::{Depth, History, MediaPool};
 use eframe::egui::{self, Align2, Color32 as C, FontId, Rect, RichText, Stroke, pos2, vec2};
+pub(crate) use hosts::pool;
 use picker::FileDialog;
 
 const BG: C = skin::WINDOW;
@@ -137,6 +139,7 @@ pub fn launch(path: Option<PathBuf>) -> Result<()> {
             let used = |name: &str| surfaces.user(name).is_some();
             studio.inputs.load(&cc.egui_ctx, used);
             studio.rack.shelf.load();
+            studio.hosts.load();
             studio.toolbars.load();
             let zoom = &mut studio.zooming.toggle.choices;
             let keypad = &mut studio.keypad.choices;
@@ -252,6 +255,7 @@ struct Studio {
     recovery: recovery::Recovery,
     collection: Option<media::Job>,
     freezer: freeze::Freezer,
+    hosts: hosts::Hosts,
     io: audio_io::Setup,
     setup_open: bool,
     score: brotools_engine::midi::Score,
@@ -851,6 +855,8 @@ impl Studio {
         if self.tape.live.is_some() {
             return Err(live::BUSY.into());
         }
+        self.hosts.equip(&mut pool);
+        self.hosts.settle(&mut doc);
         let steady = std::mem::take(&mut self.editing.steady);
         let carry = std::mem::take(&mut self.editing.carry);
         let replaces = std::mem::take(&mut self.editing.replaces) || self.path != path;
@@ -885,10 +891,12 @@ impl Studio {
             self.recovery.changed();
             return Ok(());
         }
-        let plan = doc.audition(&path, &mut pool)?;
-        let end = plan.end();
-        let score = plan.into_score();
-        let peaks = waves::load(&doc, &path, &pool)?;
+        let made = doc.audition(&path, &mut pool).and_then(|plan| {
+            let peaks = waves::load(&doc, &path, &pool)?;
+            Ok((plan.end(), plan.into_score(), peaks))
+        });
+        // The plug-ins have followed the new session, and now go back.
+        let (end, score, peaks) = made.inspect_err(|_| self.hosts.follow(self.doc.as_ref()))?;
         let carry = carry && !self.paused && self.playback.is_some();
         // Nothing can fail from here on.
         match replaces {
@@ -1227,6 +1235,13 @@ impl Studio {
         if matches!(a, Action::Cancel) {
             // The take is over already.
             self.give_up_wait();
+            return Ok(());
+        }
+        if matches!(a, Action::Save(_) | Action::RecoveryCopy)
+            && let Some(doc) = &self.doc
+            && self.hosts.ask(doc, &a)?
+        {
+            self.status = "Waiting for the plug-ins to save their settings".into();
             return Ok(());
         }
         if matches!(a, Action::Wait) {
@@ -1865,10 +1880,13 @@ impl Studio {
     }
     /// The session as the solo and input buttons leave it.
     fn player(&mut self, doc: &Session) -> Result<Player> {
-        let mut player = doc.metered(&self.path, &mut self.pool)?;
+        let player = self.sounding(|own| -> Result<Player> {
+            let mut player = doc.metered(&own.path, &mut own.pool)?;
+            own.add_keys(doc, &mut player);
+            Ok(player)
+        })?;
         // Read once it is told where to begin.
         self.click.wire(doc, &player.controls());
-        self.add_keys(doc, &mut player);
         self.riding.fresh(&*doc.heard()?, player.delays());
         self.meters.clear();
         let m = player.mixer();
@@ -3570,6 +3588,7 @@ impl Studio {
         let mut lines = [&self.recovery.error, &self.recovery.cleanup_error]
             .into_iter()
             .flatten()
+            .chain(self.hosts.words())
             .map(|e| (true, e.to_string()))
             .collect::<Vec<_>>();
         if !warning.is_empty() {
@@ -3626,6 +3645,7 @@ impl eframe::App for Studio {
         self.poll_collection(ctx);
         self.poll_scan(ctx);
         self.poll_tabs(ctx);
+        self.poll_hosts(ctx);
         self.poll_audiosuite(ctx);
         let played = self.inputs.hear();
         let [first, played] = self.part_played(played);
@@ -3997,6 +4017,9 @@ impl Studio {
             // It can have begun in this very frame.
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.status = "Export still writing · close when it completes".into();
+        } else if self.hosts.is_asking() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.status = "The session is being saved · close when it completes".into();
         } else if self.rendering() || self.suites.busy() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.status = "Render still running · cancel it or wait".into();
