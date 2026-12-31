@@ -60,6 +60,7 @@ impl Studio {
     }
     /// Look at the selection, and keep it with the steps made since last time.
     pub(super) fn note_choice(&mut self) {
+        self.editors.leave_mark(self.cursor);
         // A window that is being drawn is not in the list.
         if self.editors.away {
             return;

@@ -86,10 +86,19 @@ impl Editors {
     }
     /// Where new material goes.
     pub fn insertion(&self, cursor: u64, bars: &Bars) -> u64 {
-        match self.mark {
-            Some((tick, at)) if at == cursor => tick,
-            _ => bars.tick(cursor),
-        }
+        self.exact(cursor, bars)
+            .unwrap_or_else(|| bars.tick(cursor))
+    }
+    /// The tick the cursor was sent to, if it still stands for that. It can be
+    /// behind the end of the session, where the cursor cannot go.
+    pub fn exact(&self, cursor: u64, bars: &Bars) -> Option<u64> {
+        let (tick, at) = self.mark?;
+        (at == cursor && bars.frame(tick) >= cursor).then_some(tick)
+    }
+    /// The exact tick is lost with any other move of the cursor, even if that
+    /// comes back later.
+    pub fn leave_mark(&mut self, cursor: u64) {
+        self.mark = self.mark.filter(|m| m.1 == cursor);
     }
     /// Tracks went to other places.
     pub fn follow(&mut self, places: &[Option<usize>]) {
