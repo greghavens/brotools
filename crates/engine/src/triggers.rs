@@ -179,6 +179,23 @@ impl Triggers {
         };
         Ok(out.into_iter().map(line).collect())
     }
+    /// The groove of the lines that show. The passage is that of the selection, as if
+    /// it were played in time.
+    pub fn groove(
+        &self,
+        passage: &Passage,
+        lines: &[Line],
+        meter: Meter,
+        comment: &str,
+    ) -> Result<Groove> {
+        let beat = |line: &Line| {
+            let own = self.all.binary_search_by_key(&line.at, |t| t.at);
+            let strength = own.map_or(0., |n| self.all[n].strength);
+            Ok((line.at, passage.tick(line.place)?, strength))
+        };
+        let beats = lines.iter().map(beat).collect::<Result<Vec<_>>>()?;
+        Groove::of(passage, meter, &beats, comment)
+    }
     /// The frames of the bars and beats that these lines stand for, between both
     /// ends of the passage. Frames and places rise: of several lines for one place
     /// the closest counts, and one that meets an end gives way to it.

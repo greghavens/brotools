@@ -1237,7 +1237,12 @@ fn quantize(note: u8) -> midi_ops::Change {
         random: 0,
     };
     let (audio, seed) = (true, 1);
-    midi_ops::Change::Quantize(midi_ops::Quantizing { to, audio, seed })
+    midi_ops::Change::Quantize(midi_ops::Quantizing {
+        to,
+        groove: None,
+        audio,
+        seed,
+    })
 }
 #[test]
 fn quantized_notes_stay_chosen_in_the_window() {

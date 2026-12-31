@@ -36,6 +36,7 @@ mod focus;
 mod follow;
 mod freeze;
 mod gain_commands;
+mod grooves;
 mod groups;
 mod hardware;
 mod hear;
@@ -753,7 +754,13 @@ impl Studio {
         })
     }
     fn dirty(&self) -> bool {
-        self.doc != self.saved || self.riding.waits()
+        self.doc != self.saved || self.riding.waits() || self.monitors_anew()
+    }
+    /// Whether other tracks are in Input Only than in the file. One of Pro Tools does
+    /// not take that.
+    fn monitors_anew(&self) -> bool {
+        let both = self.doc.as_ref().zip(self.saved.as_ref());
+        self.original.is_none() && both.is_some_and(|(doc, saved)| !arm::alike(doc, saved))
     }
     /// Choose the track that commands and pasted audio go to.
     fn pick(&mut self, track: usize) {
@@ -1001,6 +1008,7 @@ impl Studio {
                 // is from the same file.
                 self.choices = Default::default();
                 self.auto_lanes.lost = false;
+                self.groove_clipboard(None);
                 self.riding.forget();
                 self.overtake();
                 // Also if it is read from the same place again.
@@ -1098,6 +1106,10 @@ impl Studio {
                 self.surfaces.follow(&[], doc.tracks.len());
             }
         }
+        if replaces {
+            self.arm.open(&doc);
+        }
+        self.arm.keep(&mut doc);
         doc.mark_tracks();
         if !self.score.same_clock(&score) {
             // Its tick is at another place now.
@@ -1408,6 +1420,10 @@ impl Studio {
         }
         let mut captured = None;
         if matches!(a, Action::Save(_) | Action::RecoveryCopy) {
+            // One that was captured before keeps what it had then.
+            if let Some(doc) = &mut self.doc {
+                self.arm.keep(doc);
+            }
             captured = self.hosts.captured();
             if captured.is_none() {
                 // What is held right now belongs to it.
@@ -1579,6 +1595,7 @@ impl Studio {
                     "Project loaded".into()
                 };
                 self.tell_loose();
+                self.tell_inputs();
             }
             Action::Import(files, spot) => {
                 if files.is_empty() {
@@ -3839,7 +3856,12 @@ impl Studio {
             return Ok(());
         };
         let (doc, mut later) = match captured {
-            Some(own) if own.base == open => (own.doc, None),
+            Some(own)
+                if own.base == open
+                    && (self.original.is_some() || arm::alike(&own.base, &open)) =>
+            {
+                (own.doc, None)
+            }
             Some(own) => (own.doc, Some(open)),
             None => {
                 let mut doc = open;

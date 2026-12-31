@@ -15,6 +15,8 @@ const SENDS: &str = "show_send_assignment_level_meter";
 const KEYPAD: &str = "numeric_keypad_mode";
 const APART: &str = "separate_play_and_stop_keys";
 const MARKER: &str = "play_start_marker_follows_selection";
+const DISARMS: &str = "disable_input_when_disarming_track";
+const MUTES: &str = "mute_record_armed_tracks_while_stopped";
 const POINTS: &str = "double_click_selects_automation_breakpoints";
 const DELAY_MODE: &str = "delay_compensation_time_mode";
 const MONITOR: &str = "input_monitoring_follows_selected_track";
@@ -66,6 +68,10 @@ pub(super) struct Draft {
     pub follows: bool,
     /// The Play Start Marker goes along with the selection.
     pub marker: bool,
+    /// Disable "Input" When Disarming Track.
+    pub disarms: bool,
+    /// Mute Record-Armed Tracks While Stopped.
+    pub mutes: bool,
     pub keypad: keypad::Choices,
     pub monitor: bool,
     pub send_meters: bool,
@@ -83,6 +89,10 @@ pub(super) struct Preferences {
     pub follows: bool,
     /// The Play Start Marker does not go along with the selection.
     pub stays: bool,
+    /// Taking a track out of record enable while stopped ends its Input Only.
+    pub disarms: bool,
+    /// Armed tracks are not heard while stopped, but for those in Input Only.
+    pub mutes: bool,
     /// MIDI Input Monitoring Follows Selected Track.
     pub monitor: bool,
     /// Without Show Send Assignment Level Meter.
@@ -109,6 +119,9 @@ impl Preferences {
         self.follows = follows.as_bool().unwrap_or(self.follows);
         let marker = &saved["operation"][MARKER];
         self.stays = !marker.as_bool().unwrap_or(!self.stays);
+        let own = |name: &str, now| saved["operation"][name].as_bool().unwrap_or(now);
+        self.disarms = own(DISARMS, self.disarms);
+        self.mutes = own(MUTES, self.mutes);
         let named = |m: &&(keypad::Mode, &str)| saved["operation"][KEYPAD] == m.1;
         if let Some(mode) = keypad::Mode::ALL.iter().find(named) {
             keypad.mode = mode.0;
@@ -176,6 +189,8 @@ impl Studio {
         let now = Draft {
             follows: self.preferences.follows,
             marker: !self.preferences.stays,
+            disarms: self.preferences.disarms,
+            mutes: self.preferences.mutes,
             keypad: self.keypad.choices,
             monitor: self.preferences.monitor,
             send_meters: !self.preferences.bare_sends,
@@ -194,6 +209,14 @@ impl Studio {
         if now.marker != was.marker {
             self.preferences.stays = !now.marker;
             self.keep_preference("operation", MARKER, now.marker.into());
+        }
+        if now.disarms != was.disarms {
+            self.preferences.disarms = now.disarms;
+            self.keep_preference("operation", DISARMS, now.disarms.into());
+        }
+        if now.mutes != was.mutes {
+            self.preferences.mutes = now.mutes;
+            self.keep_preference("operation", MUTES, now.mutes.into());
         }
         if now.keypad.mode != was.keypad.mode {
             self.keypad.choices.mode = now.keypad.mode;
@@ -302,6 +325,12 @@ pub(super) fn face(ui: &mut egui::Ui, page: &mut Page, draft: &mut Draft) -> Opt
             keypad::page(ui, all, &mut draft.keypad);
             let place = at(152., 14., 20., 400.);
             check(ui, place, &mut draft.marker, dynamic::FOLLOWS);
+            let head = at(186., 14., 16., 200.).left_center();
+            text(ui, head, Align2::LEFT_CENTER, 11., HEAD, "Record");
+            let name = "Disable \"Input\" When Disarming Track (In \"Stop\")";
+            check(ui, at(208., 14., 20., 400.), &mut draft.disarms, name);
+            let name = "Mute Record-Armed Tracks While Stopped";
+            check(ui, at(230., 14., 20., 400.), &mut draft.mutes, name);
         }
         Page::Editing => {
             zoom_toggle::page(ui, all, &mut draft.zoom);

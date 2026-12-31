@@ -668,6 +668,8 @@ fn states(a: &TrackProps, b: &TrackProps) -> [(&'static str, bool); 12] {
         // Other playlists are taken out ahead of a save, and named.
         aside: _,
         playlist: _,
+        // As before, this is not written, and is no edit.
+        input_only: _,
         mark: _,
     } = a;
     [

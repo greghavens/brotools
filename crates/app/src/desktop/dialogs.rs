@@ -244,6 +244,7 @@ impl Studio {
             let path = templates::begin(template, &folder, name)?;
             self.run(Action::Open(path))?;
             self.status = format!("Created {}", folder.display());
+            self.tell_inputs();
             return Ok(());
         }
         std::fs::create_dir(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
@@ -307,6 +308,7 @@ impl Studio {
             self.lose_lane();
         }
         self.status = "Reverted to the saved session".into();
+        self.tell_inputs();
         Ok(())
     }
     /// New tracks follow the picked one, or come last.

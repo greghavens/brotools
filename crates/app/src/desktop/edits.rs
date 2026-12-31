@@ -171,6 +171,8 @@ pub(super) struct Editing {
     pub trims: Option<(tools::Span, nudge::Held)>,
     pub times: Option<times::Window>,
     pub midi_ops: midi_ops::Window,
+    /// The Groove Clipboard, for as long as the session is open.
+    pub groove: Option<Arc<brotools_engine::Groove>>,
     pub steps: step_input::StepInput,
     /// The user allowed the edit under way to change locked clips.
     allow: bool,

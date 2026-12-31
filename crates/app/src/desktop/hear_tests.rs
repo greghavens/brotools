@@ -251,6 +251,30 @@ fn an_input_in_input_only_goes_on_through_play_and_stop() -> Result<()> {
     Ok(())
 }
 #[test]
+fn input_only_comes_back_with_the_session_and_is_no_edit() -> Result<()> {
+    let mut room = Room::new()?;
+    for track in &mut room.studio.doc.as_mut().unwrap().tracks[..2] {
+        track.mute = true;
+    }
+    room.studio.run(Action::Save(false))?;
+    room.press(2, arm::Press::Input);
+    room.step(1);
+    assert!(room.studio.dirty() && room.studio.history.done() == 0);
+    room.studio.run(Action::Save(false))?;
+    assert!(!room.studio.dirty());
+    // Only the file knows of it now.
+    room.studio.arm = Default::default();
+    room.studio.run(Action::Open(room.studio.path.clone()))?;
+    assert!(room.studio.status.ends_with("Input Monitor is on: Keys"));
+    assert!(room.studio.arm.only().contains(&2) && !room.studio.dirty());
+    room.step(10);
+    assert!(every(&room.step(1), [0.3, 0.4]));
+    room.play()?;
+    room.step(2);
+    assert!(every(&room.step(1), [0.3, 0.4]));
+    Ok(())
+}
+#[test]
 fn a_performer_is_heard_from_before_a_take_until_after_it() -> Result<()> {
     let mut room = Room::new()?;
     for track in &mut room.studio.doc.as_mut().unwrap().tracks[..2] {

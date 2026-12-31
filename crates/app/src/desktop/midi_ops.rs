@@ -3,8 +3,8 @@
 use super::*;
 use brotools_engine::midi::{Grid, Score};
 use brotools_engine::{
-    ClipMoves, Clips, Criteria, Duration, Length, Level, Lines, Notes, Performed, Pick, Pitch,
-    Ramp, Shape, Split, Velocity,
+    ClipMoves, Clips, Criteria, Duration, Feel, Length, Level, Lines, Notes, Performed, Pick,
+    Pitch, Ramp, Shape, Split, Velocity,
 };
 use edits::Command;
 use std::{
@@ -38,7 +38,7 @@ impl Page {
     ];
 }
 /// What Apply does, with the seed of its random part.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum Change {
     Velocity(Velocity, u64),
     Duration(Duration, u64),
@@ -48,27 +48,32 @@ pub(super) enum Change {
     Flatten(Performed),
 }
 /// What to quantize, and how.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Quantizing {
     pub to: brotools_engine::Quantize,
+    /// A template in place of a grid.
+    pub groove: Option<(Arc<brotools_engine::Groove>, Feel)>,
     pub audio: bool,
     pub seed: u64,
 }
 impl Quantizing {
     pub fn notes(&self) -> bool {
-        self.to.starts || self.to.ends
+        self.groove.is_some() || self.to.starts || self.to.ends
     }
 }
 impl Change {
     /// Returns where the notes are now.
-    pub fn apply(self, doc: &mut Session, notes: &Notes) -> Result<Notes> {
+    pub fn apply(&self, doc: &mut Session, notes: &Notes) -> Result<Notes> {
         match self {
-            Self::Velocity(to, seed) => doc.change_velocity(notes, to, seed),
-            Self::Duration(to, seed) => doc.change_duration(notes, to, seed),
-            Self::Transpose(to) => doc.transpose_notes(notes, to),
-            Self::Quantize(how) => doc.quantize_notes(notes, &how.to, how.seed),
-            Self::Restore(what) => doc.restore_notes(notes, what),
-            Self::Flatten(what) => doc.flatten_notes(notes, what),
+            Self::Velocity(to, seed) => doc.change_velocity(notes, *to, *seed),
+            Self::Duration(to, seed) => doc.change_duration(notes, *to, *seed),
+            Self::Transpose(to) => doc.transpose_notes(notes, *to),
+            Self::Quantize(how) => match &how.groove {
+                Some((groove, feel)) => doc.groove_notes(notes, groove, feel),
+                None => doc.quantize_notes(notes, &how.to, how.seed),
+            },
+            Self::Restore(what) => doc.restore_notes(notes, *what),
+            Self::Flatten(what) => doc.flatten_notes(notes, *what),
         }
     }
     /// Whether notes and audio clips are meant, and what becomes of them, for
@@ -84,14 +89,20 @@ impl Change {
     /// How far it moves each clip.
     pub fn moves(&self, doc: &Session, clips: &Clips) -> Result<ClipMoves> {
         match self {
-            Self::Quantize(how) => doc.quantize_moves(clips, &how.to, how.seed),
+            Self::Quantize(how) => match &how.groove {
+                Some((groove, feel)) => doc.groove_quantize_moves(clips, groove, feel),
+                None => doc.quantize_moves(clips, &how.to, how.seed),
+            },
             Self::Restore(_) => doc.restore_moves(clips),
             _ => Ok(ClipMoves::new()),
         }
     }
     pub fn apply_audio(&self, doc: &mut Session, clips: &Clips) -> Result<()> {
         match self {
-            Self::Quantize(how) => doc.quantize_audio(clips, &how.to, how.seed),
+            Self::Quantize(how) => match &how.groove {
+                Some((groove, feel)) => doc.groove_audio(clips, groove, feel),
+                None => doc.quantize_audio(clips, &how.to, how.seed),
+            },
             Self::Restore(_) => doc.restore_audio(clips),
             Self::Flatten(_) => doc.flatten_audio(clips),
             _ => Ok(()),
@@ -347,6 +358,14 @@ pub(super) struct Settings {
     exclude: (bool, u8),
     pub strength: (bool, u8),
     random: (bool, u8),
+    /// In place of all grids.
+    pub groove: Option<grooves::Chosen>,
+    timing: (bool, u16),
+    duration: (bool, u16),
+    velocity: (bool, u16),
+    pre: bool,
+    /// Why a template could not be taken.
+    refused: Option<String>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -363,6 +382,12 @@ impl Default for Settings {
             exclude: (false, 10),
             strength: (false, 75),
             random: (false, 5),
+            groove: None,
+            timing: (true, 100),
+            duration: (false, 100),
+            velocity: (true, 100),
+            pre: false,
+            refused: None,
         }
     }
 }
@@ -399,6 +424,9 @@ impl Settings {
         self.tuplet.0 || self.offset.0 || fields.iter().any(|f| f.0)
     }
     pub fn grid_name(&self) -> String {
+        if let Some(groove) = &self.groove {
+            return groove.name.clone();
+        }
         match self.note {
             None => "Follow Grid".into(),
             Some((_, Shape::Straight)) => note_name(self.note) + " note",
@@ -415,15 +443,17 @@ impl Settings {
     }
     /// The entries of the Quantize Grid menu. True if another one was chosen.
     pub fn grids(&mut self, ui: &mut egui::Ui) -> bool {
-        let old = self.note;
-        for note in [1, 2, 4, 8, 16, 32, 64] {
-            for shape in [Shape::Straight, Shape::Dotted, Shape::Triplet] {
-                let note = Some((note, shape));
-                ui.selectable_value(&mut self.note, note, note_name(note));
+        let shapes = [Shape::Straight, Shape::Dotted, Shape::Triplet];
+        let notes = [1, 2, 4, 8, 16, 32, 64].into_iter();
+        let notes = notes.flat_map(|n| shapes.map(|shape| Some((n, shape))));
+        let mut new = false;
+        for note in notes.chain([None]) {
+            let on = self.groove.is_none() && self.note == note;
+            if ui.selectable_label(on, note_name(note)).clicked() && !on {
+                (self.note, self.groove, new) = (note, None, true);
             }
         }
-        ui.selectable_value(&mut self.note, None, FOLLOW);
-        self.note != old
+        new
     }
     /// To this grid, for notes or audio clips.
     #[cfg(test)]
@@ -443,13 +473,21 @@ impl Settings {
             (None, Grid::EighthTriplet) => (8, Shape::Triplet),
             (None, Grid::Sixteenth) => (16, Shape::Straight),
             (None, Grid::ThirtySecond) => (32, Shape::Straight),
+            _ if self.groove.is_some() => (16, Shape::Straight),
             _ => return Err("the grid is not in bars and beats. Choose a note value".into()),
         };
-        if !self.starts && !self.ends && !self.audio {
-            return Err("choose what to quantize".into());
-        }
         fn own<T: Copy>(value: &(bool, T)) -> Option<T> {
             value.0.then_some(value.1)
+        }
+        let feel = Feel {
+            timing: own(&self.timing),
+            duration: own(&self.duration),
+            velocity: own(&self.velocity),
+            pre: self.pre,
+        };
+        let groove = self.groove.as_ref().map(|g| (g.groove.clone(), feel));
+        if groove.is_none() && !self.starts && !self.ends && !self.audio {
+            return Err("choose what to quantize".into());
         }
         let to = brotools_engine::Quantize {
             starts: self.starts,
@@ -468,10 +506,82 @@ impl Settings {
             random: own(&self.random).unwrap_or(0),
         };
         let audio = self.audio;
-        Ok(Quantizing { to, audio, seed })
+        Ok(Quantizing {
+            to,
+            groove,
+            audio,
+            seed,
+        })
+    }
+    /// The menu of all grids, and with `grooves` of templates as well.
+    fn grid_row(&mut self, ui: &mut egui::Ui, grooves: bool) {
+        ui.label("Quantize Grid:");
+        let name = match &self.groove {
+            Some(groove) => groove.name.clone(),
+            None => note_name(self.note),
+        };
+        egui::ComboBox::from_id_salt("quantize grid")
+            .width(170.)
+            .selected_text(name)
+            .show_ui(ui, |ui| {
+                if self.grids(ui) {
+                    self.refused = None;
+                }
+                if grooves {
+                    ui.separator();
+                    let was = self.groove.clone();
+                    let refused = grooves::menu(ui, &mut self.groove);
+                    if refused.is_some() || self.groove != was {
+                        self.refused = refused;
+                    }
+                }
+            });
+        ui.end_row();
+        if let Some(refused) = &self.refused {
+            ui.label("");
+            ui.colored_label(skin::RED, refused);
+            ui.end_row();
+        }
+    }
+    /// The page while a groove template is chosen.
+    fn groove_rows(&mut self, ui: &mut egui::Ui) {
+        self.grid_row(ui, true);
+        if let Some(chosen) = &self.groove {
+            ui.label("");
+            ui.label(chosen.groove.about());
+            ui.end_row();
+            if !chosen.groove.comment.is_empty() {
+                ui.label("Comments:");
+                ui.add(egui::Label::new(&chosen.groove.comment).wrap());
+                ui.end_row();
+            }
+        }
+        ui.label("What to Quantize:");
+        ui.checkbox(&mut self.audio, "Audio Clips");
+        ui.end_row();
+        ui.label("");
+        ui.checkbox(&mut self.pre, "Pre-Quantize");
+        ui.end_row();
+        for (name, value) in [
+            ("Timing:", &mut self.timing),
+            ("Duration:", &mut self.duration),
+            ("Velocity:", &mut self.velocity),
+        ] {
+            switched(ui, value, name, |ui, by| {
+                let slider = egui::Slider::new(by, 0..=200).suffix("%");
+                ui.add(slider).changed()
+            });
+        }
     }
     /// `clips` tells whether there can be audio clips to move.
     fn rows(&mut self, ui: &mut egui::Ui, clips: bool) {
+        if !clips {
+            // Takes go to a grid.
+            self.groove = None;
+        }
+        if self.groove.is_some() {
+            return self.groove_rows(ui);
+        }
         ui.label("What to Quantize:");
         ui.vertical(|ui| {
             ui.horizontal(|ui| {
@@ -486,12 +596,7 @@ impl Settings {
             }
         });
         ui.end_row();
-        ui.label("Quantize Grid:");
-        egui::ComboBox::from_id_salt("quantize grid")
-            .width(170.)
-            .selected_text(note_name(self.note))
-            .show_ui(ui, |ui| self.grids(ui));
-        ui.end_row();
+        self.grid_row(ui, clips);
         switched(ui, &mut self.tuplet, "Tuplet:", |ui, (notes, of)| {
             let one = typed(ui, notes, 1..=99, 0.1, |v| v.to_string(), whole);
             ui.label("in time of");
@@ -1325,6 +1430,9 @@ impl Studio {
         Ok(())
     }
     pub(super) fn midi_ops_window(&mut self, ctx: &egui::Context) {
+        if self.editing.midi_ops.open {
+            self.offer_grooves(ctx);
+        }
         if std::mem::take(&mut self.editing.midi_ops.fresh) {
             Typed::default().keep(ctx);
         }
