@@ -1081,3 +1081,86 @@ fn only_the_notes_of_a_midi_editor_are_meant_beside_a_lane() -> Result<()> {
     assert_ne!(doc(&w), &before);
     Ok(())
 }
+/// A lane that shows another control is another lane to an earlier selection.
+#[test]
+fn an_earlier_selection_does_not_move_points_of_another_control() -> Result<()> {
+    let other = What::Mute;
+    for undo in [false, true] {
+        let mut w = window(Tool::Select)?;
+        curve(&mut w, 0, &[(24_000, 0.5)]);
+        w.studio.mark(choice(&w, true))?;
+        w.frame(vec![]);
+        if undo {
+            w.studio
+                .run(Action::Edge(0, 0, tools::Zone::TrimStart, 1_000))?;
+            w.frame(vec![]);
+        }
+        w.studio.mark(tools::Span::over(1..=1, &(0..9_000)))?;
+        w.frame(vec![]);
+        let id = w.studio.auto_lanes.id(0, What::Volume).unwrap();
+        w.studio.do_lanes(0, auto_lanes::Do::Turn(id, other));
+        let now = w.studio.auto_lanes.id(0, other).unwrap();
+        assert_ne!(now, id);
+        match undo {
+            true => w.studio.run(Action::Undo(false))?,
+            false => assert!(w.studio.reselect(edits::Select::Restore).is_err()),
+        }
+        assert!(!w.studio.in_lane());
+        // The same control again is no change.
+        w.studio.do_lanes(0, auto_lanes::Do::Turn(now, other));
+        assert_eq!(w.studio.auto_lanes.id(0, other), Some(now));
+        // What is selected in a lane while it is turned stays there.
+        let span = tools::Span::over(0..=0, &(12_000..36_000));
+        w.studio.mark(span.in_lane(Some(now)))?;
+        w.studio
+            .do_lanes(0, auto_lanes::Do::Turn(now, What::Volume));
+        let lane = w.studio.chosen_lane().unwrap();
+        assert_eq!((lane.0, lane.2), (0, What::Volume));
+        assert_ne!(lane.1, now);
+    }
+    Ok(())
+}
+#[test]
+fn zoom_toggle_does_not_bring_back_the_range_of_a_closed_lane() -> Result<()> {
+    for reopens in [false, true] {
+        let mut w = window(Tool::Select)?;
+        w.studio.zooming.toggle.choices.collapse = true;
+        w.studio.mark(choice(&w, true))?;
+        w.frame(vec![]);
+        w.studio.toggle_zoom();
+        assert!(!w.studio.in_lane());
+        w.studio.do_lanes(0, auto_lanes::Do::Hide);
+        if reopens {
+            w.studio.do_lanes(0, auto_lanes::Do::Toggle);
+        }
+        w.studio.toggle_zoom();
+        let span = w.studio.span.clone().unwrap();
+        assert_eq!(span.range(), 12_000..36_000);
+        assert!(!w.studio.in_lane());
+    }
+    // With the lane open all along, it is one of points as before.
+    let mut w = window(Tool::Select)?;
+    w.studio.zooming.toggle.choices.collapse = true;
+    w.studio.mark(choice(&w, true))?;
+    w.studio.toggle_zoom();
+    w.studio.toggle_zoom();
+    assert!(w.studio.in_lane());
+    Ok(())
+}
+#[test]
+fn a_mute_is_not_edited_by_hand_in_its_lane() -> Result<()> {
+    let mut w = window(Tool::Select)?;
+    let id = w.studio.auto_lanes.id(0, What::Volume).unwrap();
+    w.studio.do_lanes(0, auto_lanes::Do::Turn(id, What::Mute));
+    let lane = w.studio.auto_lanes.id(0, What::Mute);
+    w.studio.mark(choice_in(lane))?;
+    let before = doc(&w).clone();
+    let by = nudge::Value::Samples(100);
+    let told = w.studio.nudge_points(true, by).unwrap_err().to_string();
+    assert_eq!(told, MUTES);
+    assert_eq!(doc(&w), &before);
+    Ok(())
+}
+fn choice_in(lane: Option<u64>) -> tools::Span {
+    tools::Span::over(0..=0, &(12_000..36_000)).in_lane(lane)
+}
