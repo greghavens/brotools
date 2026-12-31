@@ -383,6 +383,17 @@ impl Pane<'_> {
         let more = (0..63).filter_map(back).map(|t| self.near(t, free));
         std::iter::once(near).chain(more).find(fits)
     }
+    /// Where a note begins that is drawn from here.
+    fn onset(&self, x: f32, free: bool) -> u64 {
+        let start = (self.tick)(x);
+        match &self.room {
+            Some(room) => {
+                let ends = (room.start, room.end - 1);
+                self.between(start, free, ends).unwrap_or(room.start)
+            }
+            None => self.near(start, free),
+        }
+    }
     fn ghost(&self, track: usize, e: &NoteEdit) -> Option<Rect> {
         if let Some(staff) = &self.rows.staff {
             return staff.ghost(track, e.key, e.tick, (self.x)(e.tick));
@@ -500,7 +511,8 @@ impl Pane<'_> {
                         let (low, high) =
                             there.fold((held.tick, held.tick), |(a, b), t| (a.min(t), b.max(t)));
                         let ends = (
-                            held.tick - low.saturating_sub(room.start).min(held.tick),
+                            // Nor does any other go ahead of the session.
+                            held.tick - low.saturating_sub(room.start).min(first),
                             held.tick
                                 .saturating_add((room.end - 1).saturating_sub(high)),
                         );
@@ -575,14 +587,7 @@ impl Pane<'_> {
         shown: bool,
         room: usize,
     ) -> Vec<NoteEdit> {
-        let start = (self.tick)(from.x);
-        let start = match &self.room {
-            Some(room) => {
-                let ends = (room.start, room.end - 1);
-                self.between(start, free, ends).unwrap_or(room.start)
-            }
-            None => self.near(start, free),
-        };
+        let start = self.onset(from.x, free);
         let snapped = self.snap.is_some() && !free;
         let length = self.length.ticks(self.bars, start);
         let mut note = NoteEdit {
@@ -1015,7 +1020,7 @@ impl Hand {
                     None => did.push(Did::Endless),
                 },
                 (Aim::Draw, _) => {
-                    let key = pane.key(at.y, (pane.tick)(at.x));
+                    let key = pane.key(at.y, pane.onset(at.x, m.command));
                     self.rang = Some(key);
                     let first = pane.pencil.iter().take(1);
                     did.extend(first.map(|t| Did::Preview(*t, key, pane.velocity)));
