@@ -98,7 +98,8 @@ pub fn open(id: &str) -> Result<Box<dyn Unit>> {
         },
         _ => return Err(format!("there is no plug-in {id}").into()),
     }
-    if latency > super::wire::LATEST {
+    let shifted = if let At::Shift(late) = at { late } else { 0 };
+    if latency.max(shifted) > super::wire::LATEST {
         return Err("it is too late".into());
     }
     Ok(Box::new(Test {

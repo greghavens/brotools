@@ -269,7 +269,13 @@ fn hear(
                     let _ = from.push(back);
                 }
             }
-            Ok(Answer::Latency(_)) => changed.store(true, Relaxed),
+            Ok(Answer::Latency(_)) => {
+                changed.store(true, Relaxed);
+                // Audio from here on would be in another place than was prepared
+                // for. The keeper ends the helper, and with it this.
+                while Answer::read(answer).is_ok() {}
+                return from;
+            }
             _ => return from,
         }
     }
@@ -557,8 +563,9 @@ mod tests {
             ..Block::default()
         }
     }
-    /// How many of these answers are passed on, to blocks 0 to 3 of turn 0.
-    fn heard(answers: &[Block]) -> usize {
+    /// How many of these answers are passed on, to blocks 0 to 3 of turn 0, and
+    /// whether another delay was told.
+    fn passed(answers: &[Answer]) -> (usize, bool) {
         let owed = Owed::default();
         for number in 0..4 {
             let at = Instant::now();
@@ -570,12 +577,25 @@ mod tests {
             }));
         }
         let mut all = vec![];
-        for block in answers {
-            Answer::Audio(*block).write(&mut all).unwrap();
+        for answer in answers {
+            answer.write(&mut all).unwrap();
         }
         let (from, back) = RingBuffer::new(ROOM);
-        hear(&mut &all[..], from, &owed, &AtomicBool::default());
-        back.slots()
+        let changed = AtomicBool::default();
+        hear(&mut &all[..], from, &owed, &changed);
+        (back.slots(), changed.load(Relaxed))
+    }
+    fn heard(blocks: &[Block]) -> usize {
+        let all = blocks.iter().map(|b| Answer::Audio(*b));
+        passed(&all.collect::<Vec<_>>()).0
+    }
+    #[test]
+    fn no_audio_is_taken_behind_another_delay() {
+        let audio = |n| Answer::Audio(block(n, 0));
+        assert_eq!(passed(&[audio(0), audio(1)]), (2, false));
+        let all = [audio(0), Answer::Latency(77), audio(1), audio(2)];
+        assert_eq!(passed(&all), (1, true));
+        assert_eq!(passed(&[Answer::Latency(77), audio(0)]), (0, true));
     }
     #[test]
     fn only_what_was_asked_is_an_answer() {

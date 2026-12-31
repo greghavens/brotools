@@ -380,7 +380,10 @@ impl Studio {
         }
         // A hand on a control surface does not keep what the mouse has let go.
         if tools::let_go(ctx) {
-            self.turning = None;
+            // A send may be held in a window of its own.
+            if !self.sends.holding() {
+                self.turning = None;
+            }
             self.let_go(|hand, _| hand == riding::Hand::Window);
         }
     }
@@ -389,21 +392,13 @@ impl Studio {
     pub(super) fn overtake(&mut self) {
         self.turning = None;
         self.overtaken = self.held;
+        self.sends.overtake();
     }
     /// Escape gives up a send that is dragged, before any control hears of it.
     /// The one under the mouse may not be drawn any more.
     pub(super) fn heed_escape(&mut self, ctx: &egui::Context) {
-        for event in tools::drag_events(ctx) {
-            match event {
-                egui::Event::Key {
-                    key: egui::Key::Escape,
-                    pressed: true,
-                    ..
-                } => self.give_up_send(),
-                // The drag was over before that.
-                egui::Event::PointerButton { pressed: false, .. } => return,
-                _ => {}
-            }
+        if tools::gives_up(ctx) {
+            self.give_up_send();
         }
     }
     /// Carries out what a control under the mouse asked for, unless its drag was
@@ -521,6 +516,8 @@ impl Studio {
             Ask::Take(kind) => self.action(kind(i)),
             Ask::Rack(slot) => self.open_rack_at(i, slot),
             Ask::Another(slot) => self.rack.beside(i, slot),
+            Ask::SendWindow(slot) => self.sends.show(i, slot),
+            Ask::AnotherSend(slot) => self.sends.beside(i, slot),
             Ask::Routes => self.open_routes(routes::Page::Bus),
             Ask::Wire(wire) => {
                 if let Err(e) = self.rewire(wire.on(i)) {
@@ -601,6 +598,7 @@ impl Studio {
         let (Some(doc), Some(turning)) = (&mut self.doc, self.turning.take()) else {
             return;
         };
+        self.sends.overtake();
         // A step that still goes on takes it in. Otherwise an edit may have come
         // between and made a step of the move so far.
         if !self.history.is_open() {
@@ -946,7 +944,7 @@ fn pans(ui: &mut egui::Ui, area: Rect, track: &Track) -> Option<Ask> {
     held.map(|side| Ask::Touch(riding::What::Pan(side)))
 }
 /// Returns whether a button is down on it.
-fn dial(ui: &mut egui::Ui, at: Rect, name: &str, value: &mut f32) -> bool {
+pub(super) fn dial(ui: &mut egui::Ui, at: Rect, name: &str, value: &mut f32) -> bool {
     let touch = ui.interact(at, ui.id().with(name), egui::Sense::click_and_drag());
     let on = ui.is_enabled();
     touch.widget_info(|| egui::WidgetInfo::slider(on, f64::from(*value), name));
@@ -990,7 +988,7 @@ fn dial(ui: &mut egui::Ui, at: Rect, name: &str, value: &mut f32) -> bool {
 }
 /// The slot, its scale and the cap. Marks sit where the cap's line meets them.
 /// Returns whether the pointer holds it.
-fn fader(ui: &mut egui::Ui, area: Rect, gain: &mut f32) -> bool {
+pub(super) fn fader(ui: &mut egui::Ui, area: Rect, gain: &mut f32) -> bool {
     let touch = ui.interact(area, ui.id().with("fader"), egui::Sense::click_and_drag());
     let level = f64::from(decibels(*gain).max(-144.));
     touch.widget_info(|| egui::WidgetInfo::slider(true, level, "Volume"));

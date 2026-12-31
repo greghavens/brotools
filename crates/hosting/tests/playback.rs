@@ -5,7 +5,7 @@ use brotools_hosting::{
     wire::{BLOCK, Block},
 };
 use std::{
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     thread,
     time::{Duration, Instant},
 };
@@ -17,7 +17,10 @@ const PART: usize = 256;
 fn helper() -> Helper {
     Helper::new(env!("CARGO_BIN_EXE_brotools-plugin-helper"))
 }
+/// One at a time plays, or they make the helpers of each other late.
+static ALONE: Mutex<()> = Mutex::new(());
 struct Room {
+    _alone: MutexGuard<'static, ()>,
     dir: tempfile::TempDir,
     doc: Session,
     music: Vec<Frame>,
@@ -25,6 +28,7 @@ struct Room {
 impl Room {
     /// Noise on one track, never close to zero.
     fn new(seconds: usize) -> Self {
+        let alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let wav = dir.path().join("Noise.wav");
         let spec = hound::WavSpec {
@@ -46,7 +50,12 @@ impl Room {
         }
         file.finalize().unwrap();
         let doc = Session::stems(&dir.path().join("Room.brotools"), &[wav]).unwrap();
-        Self { dir, doc, music }
+        Self {
+            _alone: alone,
+            dir,
+            doc,
+            music,
+        }
     }
     fn player(&mut self, hosting: &Arc<Hosting>) -> Player {
         self.doc.tracks[0].inserts = vec![hosting.insert()];
@@ -119,15 +128,23 @@ fn until(status: &Status, done: impl Fn(&Status) -> bool) {
         thread::sleep(Duration::from_millis(5));
     }
 }
-/// A busy computer can make any helper late, but hardly three times.
-fn calm(mut run: impl FnMut() -> bool) {
-    assert!((0..3).any(|_| run()), "late every time");
+/// A busy computer can make any helper late. `run` plays that many times slower
+/// than real time, and returns how many blocks were late. Once none may be.
+fn calm(mut run: impl FnMut(f64) -> u64) {
+    let mut late = vec![];
+    for slow in [2., 8., 32.] {
+        late.push(run(slow));
+        if late.last() == Some(&0) {
+            return;
+        }
+    }
+    panic!("so many blocks were late in each try: {late:?}");
 }
 
 #[test]
 fn a_plug_in_is_heard_as_late_as_it_says() -> Result<()> {
     for (id, own) in [("test/half", 0), ("test/late/1000", 1000)] {
-        calm(|| {
+        calm(|slow| {
             let mut room = Room::new(1);
             let hosting = Hosting::open(helper(), id, RATE).unwrap();
             let mut player = room.player(&hosting);
@@ -135,17 +152,17 @@ fn a_plug_in_is_heard_as_late_as_it_says() -> Result<()> {
             assert_eq!(late, brotools_hosting::LEAD * BLOCK + own);
             let status = hosting.statuses()[0].clone();
             let mut out = vec![];
-            play(&mut player, &mut out, 40_000, 2.);
+            play(&mut player, &mut out, 40_000, slow);
             let all = heard(&out, &room.music, late);
-            let clean = status.missed() == 0;
-            if clean {
+            let missed = status.missed();
+            if missed == 0 {
                 assert_eq!(count(&all, Heard::Made), all.len());
                 assert_eq!((status.state(), status.told()), (State::Running, None));
             }
             // Nobody plays it any more, so nobody hears of it either.
             drop(player);
             assert!(hosting.statuses().is_empty());
-            clean
+            missed
         });
     }
     Ok(())
@@ -228,31 +245,34 @@ fn a_late_block_is_replaced_and_told() -> Result<()> {
     // It was only late, and is heard again.
     assert_eq!((status.state(), status.restarts()), (State::Running, 0));
     assert!(status.missed() > 0 && status.told().unwrap().contains("late"));
-    calm(|| {
+    calm(|slow| {
         player.seek(0);
         let (mut out, before) = (vec![], status.missed());
-        play(&mut player, &mut out, 20_000, 2.);
+        play(&mut player, &mut out, 20_000, slow);
         let all = heard(&out, &room.music, late);
-        status.missed() == before && count(&all, Heard::Made) == all.len()
+        let missed = status.missed() - before;
+        assert_eq!(missed == 0, count(&all, Heard::Made) == all.len());
+        missed
     });
     Ok(())
 }
 #[test]
 fn what_is_no_number_is_not_heard() -> Result<()> {
-    calm(|| {
+    calm(|slow| {
         let mut room = Room::new(1);
         let hosting = Hosting::open(helper(), "test/nonsense/50", RATE).unwrap();
         let mut player = room.player(&hosting);
         let (late, status) = (player.latency(), hosting.statuses()[0].clone());
         let mut out = vec![];
-        play(&mut player, &mut out, 30_000, 2.);
+        play(&mut player, &mut out, 30_000, slow);
         let all = heard(&out, &room.music, late);
         // Only the one block, and the two fades around it.
-        let clean = status.missed() == 1;
-        if clean {
+        let missed = status.missed();
+        assert!(missed > 0);
+        if missed == 1 {
             assert_eq!(all.len() - count(&all, Heard::Made), 2 * BLOCK);
         }
-        clean
+        missed - 1
     });
     Ok(())
 }
@@ -340,6 +360,8 @@ fn what_cannot_be_opened_says_why() {
     assert!(why(helper(), "test/none").contains("no plug-in"));
     assert!(why(helper(), "other/half").contains("no plug-in"));
     assert!(why(helper(), "test/late/9999999").contains("too late"));
+    let shift = format!("test/shift/0/{}", brotools_hosting::wire::LATEST + 1);
+    assert!(why(helper(), &shift).contains("too late"));
     assert!(why(helper(), "test/stillborn").contains("failed"));
     assert!(why(helper(), "test/asleep").contains("in time"));
     assert!(why(Helper::new("/no/such/program"), "test/half").contains("cannot start"));

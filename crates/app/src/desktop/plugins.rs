@@ -357,7 +357,7 @@ impl Studio {
     }
     /// Something outside the main window holds a control.
     pub(super) fn holding(&self) -> bool {
-        self.surfaces.holding() || self.rack.holding()
+        self.surfaces.holding() || self.rack.holding() || self.sends.holding()
     }
     pub(super) fn update_inserts(&mut self) {
         let Some(doc) = &self.doc else { return };
@@ -1519,6 +1519,7 @@ mod tests {
             bar_offset: 0,
             container: Default::default(),
             outputs: vec![],
+            loose: vec![],
             version: 1,
             sample_rate: 48_000,
             locations: vec![],
@@ -1579,6 +1580,7 @@ mod tests {
                 bar_offset: 0,
                 container: Default::default(),
                 outputs: vec![],
+                loose: vec![],
             };
             let path = dir.path().join("Song").join("Song.brotools");
             studio.refresh(doc, path, MediaPool::default())?;

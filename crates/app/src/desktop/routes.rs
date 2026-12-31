@@ -4,7 +4,7 @@ use super::*;
 use brotools_engine::{Pan, PanDepth, Send as BusSend, Track};
 
 /// Both sides where they came from.
-fn wide(depth: PanDepth) -> Pan {
+pub(super) fn wide(depth: PanDepth) -> Pan {
     Pan {
         left: -1.,
         right: Some(1.),

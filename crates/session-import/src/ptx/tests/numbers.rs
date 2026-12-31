@@ -450,3 +450,20 @@ fn missing_rows_are_explained_like_in_every_small_session() {
     }
     assert_eq!(agreed, real.len());
 }
+
+#[test]
+fn clips_without_a_track_are_named() {
+    let song = Song::new(&document(&tables(&[]), 0xc5));
+    let (first, original) = song.open();
+    let mut now = first.clone();
+    now.loose = first
+        .tracks
+        .iter()
+        .find_map(|t| t.clips.first().cloned())
+        .into_iter()
+        .collect();
+    assert_eq!(now.loose.len(), 1);
+    let out = original.rewrite(&now).unwrap();
+    assert_eq!(out.missing, ["Clips without a track"]);
+    assert!(out.bytes == original.rewrite(&first).unwrap().bytes);
+}

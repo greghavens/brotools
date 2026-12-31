@@ -398,7 +398,8 @@ impl Studio {
         }
         let stop = self.heed_all(heard, free);
         self.wind(ctx, free && !self.taken());
-        if !self.surfaces.holding() && tools::let_go(ctx) {
+        // A Send or plug-in window hears of its own button only.
+        if !self.holding() && tools::let_go(ctx) {
             self.rest_mix();
         }
         if let Some(turned) = self.surfaces.turned {
@@ -958,7 +959,7 @@ impl Studio {
         if let Some(n) = remove {
             self.surfaces.desks.remove(n);
             self.surfaces.held.clear();
-            self.let_go(|hand, _| hand != Hand::Window);
+            self.let_go(|hand, _| matches!(hand, Hand::Desk(..) | Hand::Knob(..)));
             self.surfaces.winding = None;
         }
         if add && let Some(profile) = panel.profiles.get(panel.picked) {
@@ -1076,6 +1077,7 @@ mod tests {
             bar_offset: 0,
             container: Default::default(),
             outputs: vec![],
+            loose: vec![],
             version: 1,
             locations: vec![],
             minimum_frames: None,

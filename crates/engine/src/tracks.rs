@@ -65,8 +65,11 @@ impl Mark {
 }
 impl Track {
     /// Whether this is the same track in another state of the session. One that
-    /// nobody has marked goes by its name.
+    /// nobody has marked goes by its name. An output is never a track.
     pub fn is(&self, other: &Self) -> bool {
+        if self.routing.exit.is_some() != other.routing.exit.is_some() {
+            return false;
+        }
         match [self, other].map(|t| t.props.mark.id()) {
             [Some(a), Some(b)] => a == b,
             _ => self.name == other.name,
@@ -524,6 +527,14 @@ impl Session {
             {
                 return Err(format!("folder {} has an invalid number", t.name).into());
             }
+        }
+        let stray = |c: &Clip| {
+            c.frames == 0
+                || c.start.checked_add(c.frames).is_none()
+                || c.props.channel.is_some_and(|n| n > 1 || c.right.is_some())
+        };
+        if self.loose.iter().any(stray) {
+            return Err("invalid clip in the Clip List".into());
         }
         let mut led = BTreeSet::new();
         for (i, t) in self.tracks.iter().enumerate() {
