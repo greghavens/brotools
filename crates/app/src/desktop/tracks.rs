@@ -263,9 +263,18 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
         12.,
     );
     if audio {
-        let press = field(ui, place, "Playlists", "", false);
+        // Blue once there are several.
+        let several = look.doc.playlists(look.track).len() > 1;
+        let face = several.then_some(PICKED);
+        let press = faced(ui, place, "Playlists", "", several, face);
         icons::mark(ui, place, "dropdown-small", LABEL);
-        egui::Popup::menu(&press).show(|ui| {
+        super::window::choices(&press, |ui| {
+            if let Some(what) = playlists::menu(ui, look.doc, look.track) {
+                ask = Some(Ask::Track(what));
+            }
+            if !look.doc.playlists(look.track).is_empty() {
+                ui.separator();
+            }
             if ui.button("Duplicate as muted take").clicked() {
                 ask = Some(Ask::Take(Action::DuplicateTake));
             }
@@ -761,7 +770,7 @@ impl Studio {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.;
                 for (i, t) in doc.tracks.iter().enumerate() {
-                    if doc.is_folded(i) {
+                    if doc.is_folded(i) || doc.is_aside(i) {
                         continue;
                     }
                     let on = chosen.contains(&i);

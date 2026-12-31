@@ -48,6 +48,7 @@ mod nudge;
 mod palette;
 mod paths;
 mod picker;
+mod playlists;
 mod plugins;
 mod preferences;
 mod preflight;

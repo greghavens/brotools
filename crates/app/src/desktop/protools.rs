@@ -1042,6 +1042,55 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn playlists_that_are_not_showing_are_named_and_stay_open() -> Result<()> {
+        let Song {
+            dir,
+            path,
+            raw,
+            mut studio,
+        } = song()?;
+        let copy = playlists::Act::Fresh {
+            copy: true,
+            every: false,
+        };
+        studio.track_do_on(0, board::Do::Playlist(copy));
+        // The file has the name of the track in no strip, so that stays as well.
+        studio.doc.as_mut().unwrap().tracks[0].name = "Tone".into();
+        studio.doc.as_mut().unwrap().tracks[1].name = "First".into();
+        studio.run(Action::Move(0, 0, 3000))?;
+        studio.run(Action::Save(false))?;
+        let asked = studio.unwritten.as_ref().unwrap();
+        assert_eq!(asked.out.missing, ["Tone: alternate playlist First"]);
+        assert!(std::fs::read(&path)? == raw);
+        studio.save_without()?;
+        assert!(stored(&path)? == 3000 && studio.dirty());
+        assert!(studio.status.contains("without 1 edit"));
+        let lists = |s: &Studio| s.doc.as_ref().unwrap().playlists(0);
+        assert_eq!(lists(&studio).len(), 2);
+        // Another folder has the recordings of both, and they are named again.
+        let away = dir.path().join("Away");
+        std::fs::create_dir(&away)?;
+        studio.write_pro_tools(Some(away.join("Copy.ptx")))?;
+        assert!(studio.unwritten.is_some());
+        studio.save_without()?;
+        assert_eq!(lists(&studio).len(), 2);
+        let doc = studio.doc.clone().unwrap();
+        for lane in lists(&studio) {
+            let media = &doc.tracks[lane.lane].clips[0].media;
+            assert!(away.join(media).is_file(), "{media:?}");
+        }
+        // The other one can be shown and saved in its place.
+        let lane = lists(&studio)[0].lane;
+        studio.track_do_on(0, board::Do::Playlist(playlists::Act::Show(lane)));
+        assert_eq!(at(&studio), 2000);
+        // A Bro Tools session holds all of them.
+        let own = away.join("Own.brotools");
+        studio.save_pro_tools_as(own.clone())?;
+        assert_eq!(Session::load(&own)?.playlists(0).len(), 2);
+        Ok(())
+    }
+
     /// Sessions of the importer's tests. In the first, tracks moved without the
     /// numbers in their strips. The second also has a playlist of a deleted track.
     const OLD: &[u8] = include_bytes!("../../../session-import/src/ptx/tests/old-numbers.dat");

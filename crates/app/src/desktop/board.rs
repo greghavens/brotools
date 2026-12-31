@@ -95,6 +95,7 @@ pub(super) enum Do {
     Coalesce,
     /// Mute these sends, or have all of them back.
     MuteSends(Bank),
+    Playlist(playlists::Act),
 }
 /// Which sends of a track, by their columns.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -126,6 +127,8 @@ pub(super) enum Dialog {
     Group(Box<groups::Draft>),
     Name(names::Naming),
     Batch(Box<BatchRename>),
+    Playlist(playlists::Naming),
+    Unused(playlists::Unused),
     Either(Box<Either>),
 }
 /// The session with the level of a VCA master kept in its members, and without.
@@ -468,6 +471,7 @@ impl Studio {
                 }
                 self.mute_sends(&tracks, slots, mutes.contains(&false))?;
             }
+            Do::Playlist(act) => self.playlist_act(act)?,
             Do::Render(press) => {
                 let first = some()?.first().copied();
                 self.press_render(first.ok_or("select a track first")?, press);
@@ -762,6 +766,12 @@ impl Studio {
                         "Clips on them are removed from the session. No audio file is deleted.",
                     );
                 }
+                if chosen
+                    .iter()
+                    .any(|&i| doc.playlists(i).iter().any(|l| l.aside))
+                {
+                    ui.label("Their alternate playlists are deleted with them.");
+                }
                 if *folders {
                     ui.label("Keep or delete the tracks in the selected folders?");
                     ui.separator();
@@ -803,6 +813,8 @@ impl Studio {
             Dialog::Group(draft) => draft.show(ui, doc, &mut ok, &mut done),
             Dialog::Name(naming) => naming.show(ui, doc, &mut ok, &mut done),
             Dialog::Batch(how) => names::batch(ui, how, &mut ok, &mut done),
+            Dialog::Playlist(naming) => naming.show(ui, &mut ok, &mut done),
+            Dialog::Unused(unused) => unused.show(ui, &mut ok, &mut done),
             Dialog::Either(e) => {
                 ui.set_width(360.);
                 ui.heading("Coalesce VCA Master Automation");
@@ -848,6 +860,8 @@ impl Studio {
             Dialog::Group(draft) => self.put_draft(draft),
             Dialog::Name(naming) => self.put_names(naming),
             Dialog::Batch(how) => self.put_batch(&chosen, how),
+            Dialog::Playlist(naming) => self.put_playlist(naming),
+            Dialog::Unused(unused) => self.delete_unused(unused),
             Dialog::Either(e) if self.doc.as_ref() != Some(&e.before) => {
                 Err("the session has changed. Try the edit again.".into())
             }
@@ -865,10 +879,16 @@ impl Studio {
             // What was typed can be put right.
             if matches!(
                 dialog,
-                Dialog::Group(_) | Dialog::Folder { .. } | Dialog::Name(_) | Dialog::Batch(_)
+                Dialog::Group(_)
+                    | Dialog::Folder { .. }
+                    | Dialog::Name(_)
+                    | Dialog::Batch(_)
+                    | Dialog::Playlist(_)
             ) {
-                if let Dialog::Name(naming) = &mut dialog {
-                    naming.again();
+                match &mut dialog {
+                    Dialog::Name(naming) => naming.again(),
+                    Dialog::Playlist(naming) => naming.again(),
+                    _ => {}
                 }
                 self.board.dialog = Some(dialog);
             } else {
@@ -999,7 +1019,8 @@ impl Studio {
     /// Returns whether a key was one of the Track menu.
     pub(super) fn track_shortcuts(&mut self, ctx: &egui::Context) -> bool {
         let (all, alt, shift) = (Modifiers::COMMAND, Modifiers::ALT, Modifiers::SHIFT);
-        let keys = [
+        let mut keys = playlists::keys();
+        keys.extend([
             (all | alt | shift, Key::N, Do::NewFolder),
             (all, Key::G, Do::Group(groups::Act::New)),
             (alt | shift, Key::D, Do::Duplicate),
@@ -1008,7 +1029,7 @@ impl Studio {
             (shift, Key::Q, Do::MuteSends(Bank::All)),
             (shift, Key::Num4, Do::MuteSends(Bank::First)),
             (shift, Key::Num5, Do::MuteSends(Bank::Second)),
-        ];
+        ]);
         let hit = ctx.input_mut(|i| {
             let at = i.events.iter().position(|e| {
                 let egui::Event::Key {

@@ -171,10 +171,11 @@ impl Look<'_> {
         let press = tracks::field(ui, at(7., 6., 130., 17.), "Track", &self.track.name, true);
         window::choices(&press, |ui| {
             for (n, t) in self.doc.tracks.iter().enumerate() {
-                if matches!(
+                let silent = matches!(
                     t.kind(),
                     brotools_engine::Kind::Folder | brotools_engine::Kind::Vca
-                ) {
+                );
+                if silent || t.props.aside {
                     continue;
                 }
                 if ui.selectable_label(n == self.view.track, &t.name).clicked() {
