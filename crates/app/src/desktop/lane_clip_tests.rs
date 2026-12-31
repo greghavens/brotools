@@ -387,7 +387,7 @@ fn mutes_and_sends_go_to_their_own_kind() -> Result<()> {
     act(&mut w, Action::Paste);
     near(doc(&w).tracks[1].routing.sends[0].level_at(9_500), 0.1);
     w.studio.doc.as_mut().unwrap().tracks[1].routing.sends[0].bus = "Hall".into();
-    refused(&mut w, Action::Paste, "does not have the control");
+    refused(&mut w, Action::Paste, "does not fit");
     Ok(())
 }
 #[test]
@@ -469,11 +469,12 @@ fn a_paste_can_go_past_the_end() -> Result<()> {
     choose(&mut w, 0, What::Volume, end - 5_000..end - 1_000);
     act(&mut w, Action::Paste);
     fine(&w, "Pasted automation");
-    // Nothing is lost, the session is as long as before, and the selection
-    // stays in it.
+    // Nothing is lost, the session is as long as before, and all that was
+    // pasted is selected.
     near(level(doc(&w), 0, end + 5_000), 0.2);
     assert_eq!(w.studio.end, end);
-    assert_eq!(w.studio.span.as_ref().unwrap().range(), end - 5_000..end);
+    let range = w.studio.span.as_ref().unwrap().range();
+    assert_eq!(range, end - 5_000..end + 15_000);
     // There is an end to time itself.
     w.studio.span = Some(tools::Span::over(0..=0, &(u64::MAX - 9..u64::MAX - 5)));
     refused(&mut w, Action::Paste, "timeline");
@@ -598,5 +599,272 @@ fn a_click_says_where_to_paste() -> Result<()> {
     near(level(doc(&w), 1, 25_000), 0.2);
     near(level(doc(&w), 1, 19_999), 1.);
     assert_eq!(frames(&w, 0), [0, 10_000, 20_000]);
+    Ok(())
+}
+/// Two more tracks like the first two, in no group. Returns where they are.
+fn copies(w: &mut Window) -> Result<Vec<usize>> {
+    let mut new = BTreeSet::new();
+    w.studio.rework("", |d, _, _| {
+        new = d.duplicate_tracks(&[0, 1].into(), &Default::default())?;
+        for &i in &new {
+            d.tracks[i].props.groups.clear();
+        }
+        Ok(new.clone())
+    })?;
+    w.frame(vec![]);
+    Ok(new.into_iter().collect())
+}
+fn send_level(w: &Window, i: usize, frame: u64) -> f32 {
+    doc(w).tracks[i].routing.sends[0].level_at(frame)
+}
+/// Points for the first send of a track, from here down to nearly nothing.
+fn send_curve(w: &mut Window, i: usize, from: f32) {
+    let points = [(0, from), (10_000, 0.01)].map(|(frame, gain)| GainPoint {
+        frame,
+        gain,
+        step: false,
+    });
+    let doc = w.studio.doc.as_mut().unwrap();
+    let send = &mut doc.tracks[i].routing.sends[0];
+    (send.gain, send.gain_points) = (1., points.into());
+}
+#[test]
+fn each_track_gets_the_send_of_its_own_piece() -> Result<()> {
+    let mut w = window(&[])?;
+    w.studio.rewire(mix::Wire::Unsend(1, 0))?;
+    w.studio.rewire(mix::Wire::Send(1, "Hall".into()))?;
+    let new = copies(&mut w)?;
+    let old = (0..doc(&w).tracks.len()).filter(|i| !new.contains(i));
+    let [a, b] = old.take(2).collect::<Vec<_>>()[..] else {
+        panic!("two tracks");
+    };
+    let session = w.studio.doc.as_mut().unwrap();
+    let mut band = Group::new(1, "Band");
+    (band.edit, band.edit_on, band.mix, band.mix_on) = (true, true, false, false);
+    session.grouping.groups.push(band);
+    for i in [a, b] {
+        session.tracks[i].props.groups.insert(1);
+    }
+    send_curve(&mut w, a, 1.);
+    send_curve(&mut w, b, 0.5);
+    w.studio.do_lanes(a, auto_lanes::Do::Only(What::Send(0)));
+    choose(&mut w, a, What::Send(0), 0..5_000);
+    act(&mut w, Action::Copy(false));
+    // One of them has only Room and the other one only Hall.
+    let both = tools::Span::over(new[0]..=new[1], &(20_000..21_000));
+    w.studio.mark(both.clone())?;
+    act(&mut w, Action::Paste);
+    fine(&w, "Pasted automation");
+    near(send_level(&w, new[0], 20_000), 1.);
+    near(send_level(&w, new[1], 20_000), 0.5);
+    // What cannot go to a track that was chosen refuses all of it.
+    let session = w.studio.doc.as_mut().unwrap();
+    session.tracks[new[1]].routing.sends[0].bus = "Room".into();
+    w.studio.mark(both.clone())?;
+    refused(&mut w, Action::Paste, "does not fit");
+    // The same for a single one that is meant for both.
+    w.studio.doc.as_mut().unwrap().grouping.groups[0].edit_on = false;
+    choose(&mut w, a, What::Send(0), 0..5_000);
+    act(&mut w, Action::Copy(false));
+    let session = w.studio.doc.as_mut().unwrap();
+    session.tracks[new[1]].routing.sends[0].bus = "Hall".into();
+    w.studio.mark(both)?;
+    refused(&mut w, Action::Paste, "does not fit");
+    // One that only follows in its group is left out, and told of.
+    w.studio.doc.as_mut().unwrap().grouping.groups[0].edit_on = true;
+    let before = doc(&w).tracks[b].clone();
+    w.studio.mark(tools::Span::over(a..=a, &(20_000..21_000)))?;
+    act(&mut w, Action::Paste);
+    fine(&w, "Pasted automation");
+    assert!(w.studio.status.contains("1 track of the group"));
+    assert_eq!(doc(&w).tracks[b], before);
+    Ok(())
+}
+#[test]
+fn a_basic_folder_gets_no_automation() -> Result<()> {
+    let mut w = window(&[])?;
+    // One track is in a folder that is in a group with the other one.
+    w.studio.rework("", |d, _, _| {
+        let at = d.move_to_new_folder(&[0].into(), "F", false, false)?;
+        Ok([at].into())
+    })?;
+    let place = |w: &Window, name: &str| doc(w).tracks.iter().position(|t| t.name == name);
+    let folder = place(&w, "F").unwrap();
+    let (inside, lead) = (place(&w, "one").unwrap(), place(&w, "two").unwrap());
+    let session = w.studio.doc.as_mut().unwrap();
+    let mut band = Group::new(1, "Band");
+    (band.edit, band.edit_on, band.mix, band.mix_on) = (true, true, false, false);
+    session.grouping.groups.push(band);
+    for i in [folder, lead] {
+        session.tracks[i].props.groups.insert(1);
+    }
+    let points = [(0, false), (4_000, true)].map(|(frame, mute)| MutePoint { frame, mute });
+    session.tracks[lead].mute_points = points.into();
+    let bare = (
+        doc(&w).tracks[folder].clone(),
+        doc(&w).tracks[inside].clone(),
+    );
+    w.studio.do_lanes(lead, auto_lanes::Do::Only(What::Mute));
+    for a in [
+        Action::Copy(false),
+        Action::Paste,
+        Action::Duplicate,
+        Command::Repeat(2).into(),
+        fill().into(),
+        current().into(),
+        Action::Copy(true),
+        Action::Paste,
+        Action::Delete,
+    ] {
+        choose(&mut w, lead, What::Mute, 0..5_000);
+        let what = format!("{:?}", std::mem::discriminant(&a));
+        let copies = matches!(a, Action::Copy(false));
+        act(&mut w, a);
+        assert!(!w.studio.status.starts_with("Error"), "{}", w.studio.status);
+        assert!(copies || w.studio.status.contains("1 track of the group"));
+        assert_eq!(doc(&w).tracks[folder], bare.0, "{what}");
+        assert_eq!(doc(&w).tracks[inside], bare.1, "{what}");
+    }
+    // Nor with the mouse, in a lane of the volume.
+    w.studio.do_lanes(lead, auto_lanes::Do::Only(What::Volume));
+    assert!(
+        !others(doc(&w), lead, What::Volume, false)
+            .0
+            .contains(&folder)
+    );
+    assert_eq!(doc(&w).tracks[folder], bare.0);
+    // Chosen by itself it has no lane at all.
+    w.studio.do_lanes(lead, auto_lanes::Do::Only(What::Mute));
+    w.studio.doc.as_mut().unwrap().tracks[lead].mute_points = points.into();
+    choose(&mut w, lead, What::Mute, 0..5_000);
+    act(&mut w, Action::Copy(false));
+    on_track(&mut w, folder, 0..5_000);
+    w.studio.doc.as_mut().unwrap().grouping.groups[0].edit_on = false;
+    refused(&mut w, Action::Paste, "does not have the control");
+    Ok(())
+}
+#[test]
+fn what_was_cut_from_a_group_fits_its_place_again() -> Result<()> {
+    // The track of the lane has no automation, or the other one, or both have.
+    for empty in [Some(0), Some(1), None] {
+        let mut w = window(&[(0, What::Volume)])?;
+        group(&mut w, 2);
+        for i in (0..2).filter(|i| empty != Some(*i)) {
+            curve(
+                &mut w,
+                i,
+                &[(0, 1.), (10_000, 0.2 + i as f32 / 4.), (20_000, 0.8)],
+            );
+        }
+        let old = doc(&w).clone();
+        choose(&mut w, 0, What::Volume, 5_000..15_000);
+        act(&mut w, Action::Copy(true));
+        fine(&w, "Cut automation");
+        assert_ne!(doc(&w), &old);
+        assert_eq!(empty.is_some(), w.studio.status.contains("1 track"));
+        act(&mut w, Action::Paste);
+        fine(&w, "Pasted automation");
+        assert_eq!(empty.is_some(), w.studio.status.contains("1 track"));
+        for i in 0..2 {
+            for f in (0..48_000).step_by(499) {
+                near(level(doc(&w), i, f), level(&old, i, f));
+            }
+            let none = doc(&w).tracks[i].gain_points.is_empty();
+            assert_eq!(none, empty == Some(i));
+        }
+        // Copies of it behave the same way.
+        for a in [Action::Duplicate, Command::Repeat(2).into()] {
+            choose(&mut w, 0, What::Volume, 5_000..15_000);
+            act(&mut w, a);
+            assert!(!w.studio.status.starts_with("Error"), "{}", w.studio.status);
+        }
+        if empty == Some(0) {
+            // A track by itself would get nothing, and is told so.
+            choose(&mut w, 0, What::Volume, 5_000..15_000);
+            act(&mut w, Action::Copy(false));
+            w.studio.doc.as_mut().unwrap().grouping.groups[0].edit_on = false;
+            choose(&mut w, 0, What::Volume, 5_000..15_000);
+            refused(&mut w, Action::Paste, "nothing to paste");
+        }
+    }
+    Ok(())
+}
+#[test]
+fn select_all_and_delete_take_points_behind_the_end_too() -> Result<()> {
+    for last in [None, Some(u64::MAX)] {
+        let mut w = window(&[(0, What::Volume)])?;
+        group(&mut w, 2);
+        for i in 0..2 {
+            curve(&mut w, i, &[(0, 1.), (10_000, 0.2), (20_000, 0.8)]);
+        }
+        choose(&mut w, 0, What::Volume, 0..20_000);
+        act(&mut w, Action::Copy(false));
+        let end = w.studio.end;
+        choose(&mut w, 0, What::Volume, end - 5_000..end);
+        act(&mut w, Action::Paste);
+        if let Some(last) = last {
+            // Only on the one that goes along, at the very last frame.
+            let mut all = doc(&w).tracks[1].gain_points.to_vec();
+            all.push(GainPoint {
+                frame: last,
+                gain: 0.1,
+                step: false,
+            });
+            w.studio.doc.as_mut().unwrap().tracks[1].gain_points = all.into();
+        }
+        choose(&mut w, 0, What::Volume, 0..0);
+        w.studio.select_all();
+        act(&mut w, Action::Delete);
+        fine(&w, "Automation points deleted");
+        for i in 0..2 {
+            assert!(frames(&w, i).is_empty(), "{last:?} {i}");
+            near(level(doc(&w), i, 30_000), 1.);
+        }
+        assert_eq!(w.studio.end, end);
+        // On a track it is the session, as before.
+        on_track(&mut w, 0, 0..0);
+        w.studio.select_all();
+        assert_eq!(w.studio.span.as_ref().unwrap().range(), 0..end);
+    }
+    Ok(())
+}
+#[test]
+fn a_paste_goes_to_the_cursor_that_is_shown() -> Result<()> {
+    for playing in [false, true] {
+        for a in [Action::Paste, current().into()] {
+            let mut room = super::super::hear::tests::Room::new()?;
+            let mut next = room.studio.doc.clone().unwrap();
+            next.tracks[0].gain_points = [(0, 0.5), (100, 0.3)]
+                .map(|(frame, gain)| GainPoint {
+                    frame,
+                    gain,
+                    step: false,
+                })
+                .into();
+            room.studio.put_curves(next)?;
+            room.studio.do_lanes(0, auto_lanes::Do::Only(What::Volume));
+            let lane = room.studio.auto_lanes.id(0, What::Volume);
+            let span = |r: &Range<u64>| tools::Span::over(0..=0, r).in_lane(lane);
+            room.studio.mark(span(&(0..100)))?;
+            room.studio.run(Action::Copy(false))?;
+            room.studio.mark(span(&(1_000..1_000)))?;
+            if playing {
+                room.play()?;
+                room.step(20);
+                assert!(room.studio.playback.is_some());
+                assert!(room.studio.cursor > 2_000);
+            }
+            room.studio.run(a)?;
+            // It went where the cursor was when the command came.
+            let points = &room.studio.doc.as_ref().unwrap().tracks[0].gain_points;
+            let first = points.iter().find(|p| p.frame > 200 && p.gain == 0.5);
+            let first = first.unwrap().frame;
+            match playing {
+                true => assert!(first > 2_000 && first <= room.studio.cursor, "{first}"),
+                false => assert_eq!(first, 1_000),
+            }
+            assert_eq!(room.studio.span.as_ref().unwrap().range().start, first);
+        }
+    }
     Ok(())
 }
