@@ -272,6 +272,19 @@ impl Session {
         *self = next;
         Ok(out)
     }
+    /// New clips come to the list, all of them or none. One that is there already stays
+    /// the only one.
+    pub fn list_new(&mut self, clips: Vec<Clip>) -> Result<()> {
+        let mut known = self.clip_list().into_keys().collect::<BTreeSet<_>>();
+        let mut next = self.clone();
+        next.loose.extend(clips.iter().cloned());
+        // Also of those that are there already the files must be the same.
+        assets::listed(&next)?;
+        next.check_tracks()?;
+        let new = clips.into_iter().filter(|c| known.insert(c.row()));
+        self.loose.extend(new);
+        Ok(())
+    }
     /// Takes these rows off the list. Their recordings stay on the disk, and
     /// clips on tracks where they are. Returns how many rows went.
     pub fn remove_listed(&mut self, rows: &BTreeSet<Row>) -> usize {

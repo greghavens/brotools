@@ -466,6 +466,40 @@ pub fn inspect(path: &Path) -> Result<(hound::WavSpec, u64)> {
     Ok((reader.spec(), u64::from(reader.duration())))
 }
 
+/// The lowest and highest sample in each of so many parts of a file, over all of its
+/// channels. A reader that is no longer wanted can `stop` it.
+pub fn outline(path: &Path, parts: usize, stop: impl Fn() -> bool) -> Result<Vec<[f32; 2]>> {
+    let mut reader = open(path)?;
+    let spec = reader.spec();
+    let (frames, channels) = (u64::from(reader.duration()), u64::from(spec.channels));
+    let mut out = vec![None::<[f32; 2]>; parts];
+    let mut hear = |n: usize, x: f32| -> Result<()> {
+        if n.is_multiple_of(1 << 16) && stop() {
+            return Err("no longer wanted".into());
+        }
+        let part = n as u64 / channels * parts as u64 / frames;
+        if let Some(own) = out.get_mut(part as usize) {
+            let [low, high] = own.unwrap_or([x, x]);
+            *own = Some([low.min(x), high.max(x)]);
+        }
+        Ok(())
+    };
+    match spec.sample_format {
+        hound::SampleFormat::Float => {
+            for (n, x) in reader.samples::<f32>().enumerate() {
+                hear(n, x?)?;
+            }
+        }
+        hound::SampleFormat::Int => {
+            let full = (1_u64 << (spec.bits_per_sample.max(1) - 1)) as f32;
+            for (n, x) in reader.samples::<i32>().enumerate() {
+                hear(n, x? as f32 / full)?;
+            }
+        }
+    }
+    Ok(out.into_iter().map(Option::unwrap_or_default).collect())
+}
+
 /// Frames in a day, which a time reference cannot reach.
 pub fn day(rate: u32) -> u64 {
     86_400 * u64::from(rate)
