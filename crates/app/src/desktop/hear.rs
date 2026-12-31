@@ -69,8 +69,36 @@ pub(super) struct Ports {
     pub output: Box<OpenOut>,
     pub input: Box<OpenEar>,
 }
-/// A track, the levels of its strip and those of its sends.
-type Levels = (usize, [[f32; 2]; 2], Vec<[f32; 2]>);
+/// What was heard through a strip, whatever has become of it since.
+struct Levels {
+    track: usize,
+    strip: [[f32; 2]; 2],
+    /// Each with the mark of its send.
+    sends: Vec<(Option<u64>, [f32; 2])>,
+    /// The strip as it was made.
+    made: brotools_engine::Track,
+}
+impl Levels {
+    /// Where its track is in this session.
+    fn place(&self, doc: &Session) -> Option<usize> {
+        let same = |i: &usize| doc.tracks.get(*i).is_some_and(|t| t.is(&self.made));
+        let other = || doc.tracks.iter().position(|t| t.is(&self.made));
+        Some(self.track).filter(same).or_else(other)
+    }
+    /// The slots of its sends there.
+    fn slots(&self, now: &brotools_engine::Track) -> Vec<(usize, [f32; 2])> {
+        let sends = &now.routing.sends;
+        let slot = |(n, (id, level)): (usize, &(Option<u64>, [f32; 2]))| {
+            let same = |s: &brotools_engine::Send| s.mark.id() == *id;
+            let slot = match id {
+                Some(_) => sends.iter().position(same)?,
+                None => Some(n).filter(|n| sends.get(*n).is_some_and(same))?,
+            };
+            Some((slot, *level))
+        };
+        self.sends.iter().enumerate().filter_map(slot).collect()
+    }
+}
 /// The strips that inputs are heard through.
 struct Sound {
     /// Tracks that are heard, or armed and about to be.
@@ -96,6 +124,25 @@ impl Sound {
     fn spoil(&mut self) {
         self.stale = true;
         self.right.clear();
+    }
+    /// Whether anything of this bus goes to an output beside the master.
+    fn leads_out(&self, bus: usize) -> bool {
+        let tracks = &self.made.tracks;
+        let (mut next, mut seen) = (vec![bus], BTreeSet::new());
+        while let Some(i) = next.pop() {
+            let Some(track) = tracks.get(i).filter(|_| seen.insert(i)) else {
+                continue;
+            };
+            let sends = track.routing.sends.iter().map(|s| &s.bus);
+            for name in sends.chain(&track.routing.output) {
+                if self.made.outputs.iter().any(|o| o.name == *name) {
+                    return true;
+                }
+                let to = |t: &brotools_engine::Track| t.routing.auxiliary && t.name == *name;
+                next.extend(tracks.iter().position(to));
+            }
+        }
+        false
     }
     /// Whether this track or bus is still heard as it should be.
     fn holds(&self, i: usize) -> bool {
@@ -228,8 +275,11 @@ pub(super) struct Ears {
     untold: String,
     /// Tracks whose recordings are silent for their inputs.
     only: BTreeSet<usize>,
-    /// The buses of a player had the inputs at the last look.
-    carried: bool,
+    /// Whether the buses of the transport and those of a preview had the inputs at
+    /// the last look.
+    carried: [bool; 2],
+    /// Read and not shown yet.
+    levels: Vec<Levels>,
     #[cfg(test)]
     pub ports: Option<Ports>,
 }
@@ -240,6 +290,7 @@ impl Ears {
         self.on.clear();
     }
     fn shut(&mut self) {
+        self.note();
         self.close();
         (self.out, self.sound, self.unmade) = (None, None, None);
         self.silent = None;
@@ -261,6 +312,7 @@ impl Ears {
     }
     /// Lets out nothing but these tracks, whichever strips are in use.
     fn hush(&mut self, on: &BTreeSet<usize>) {
+        self.note();
         // The output gives back what it is done with.
         self.past.retain(|p| Arc::strong_count(&p.gates) > 1);
         for sound in self.past.iter().chain(&self.sound) {
@@ -364,27 +416,52 @@ impl Ears {
     pub fn change(&self) -> Option<stage::Change> {
         self.out.as_ref().map(|o| o.1.change())
     }
-    /// The levels of the strips in use since the last call, ahead of the fader and
-    /// behind it, and those of their sends. Nothing stays there for later, whether
-    /// or not it is shown.
-    fn levels(&self) -> Vec<Levels> {
-        let Some(sound) = &self.sound else {
-            return vec![];
-        };
-        let mixer = &sound.live.mixer;
-        let own = |&i: &usize| {
-            let sends = mixer.take_send_peaks(i).collect();
-            let all = (i, mixer.take_peaks(i), sends);
-            sound.holds(i).then_some(all)
-        };
-        sound.reached.iter().filter_map(own).collect()
-    }
-    /// Whether the buses in use were heard all the time since the last call, and
-    /// not those of a player in their place. It is asked after `levels`.
-    fn buses_heard(&mut self) -> bool {
-        let now = self.out.as_ref().is_some_and(|o| o.1.take_carried());
+    /// Reads the levels of all strips, and keeps those that were heard. Call it
+    /// before anything changes about that, so that each belongs to what made it.
+    fn note(&mut self) {
+        let mut all = vec![];
+        for sound in self.past.iter().chain(&self.sound) {
+            let mixer = &sound.live.mixer;
+            for &track in &sound.reached {
+                let strip = mixer.take_peaks(track);
+                let sends = mixer.take_send_peaks(track).collect::<Vec<_>>();
+                let mut every = strip.iter().chain(&sends).flatten();
+                let own = sound.made.tracks.get(track);
+                if let Some(made) = own.filter(|_| every.any(|x| *x > 0.)) {
+                    all.push((sound, track, strip, sends, made));
+                }
+            }
+        }
+        // It is asked after the levels, see there.
+        let now = self.out.as_ref().map(|o| o.1.take_carried());
+        let now = now.unwrap_or_default();
         // A block that was under way at the last look has told of it there.
-        !(std::mem::replace(&mut self.carried, now) || now)
+        let [played, tried] = [0, 1].map(|n| now[n] || self.carried[n]);
+        let heard = |sound: &Sound, track: usize, made: &brotools_engine::Track| {
+            if made.routing.auxiliary {
+                // A player tells of its own buses, with the inputs. What is only tried
+                // knows no outputs, so buses that lead to one sound as before.
+                return !played && (!tried || sound.leads_out(track));
+            }
+            let mut gates = sound.routes.iter().zip(sound.gates.iter());
+            gates.any(|(route, gate)| route.0 == track && gate.load(Relaxed))
+        };
+        let kept = all.into_iter().filter(|a| heard(a.0, a.1, a.4));
+        let kept = kept.map(|(_, track, strip, sends, made)| Levels {
+            track,
+            strip,
+            sends: {
+                let marks = made.routing.sends.iter().map(|s| s.mark.id());
+                marks.zip(sends).collect()
+            },
+            made: brotools_engine::Track {
+                clips: vec![],
+                ..made.clone()
+            },
+        });
+        let kept = kept.collect::<Vec<_>>();
+        self.levels.extend(kept);
+        self.carried = now;
     }
     /// Loudest sample of each side since the last call, if an output is open.
     pub fn peak(&self) -> Option<[f32; 2]> {
@@ -580,6 +657,7 @@ impl Studio {
         {
             Ok(strips) => strips,
             Err(e) => {
+                self.ears.note();
                 // Those in use go on for as much as they are still right for.
                 if let Some(old) = &mut self.ears.sound {
                     old.right = old.same((&made, &reached), (way, &routes));
@@ -898,10 +976,20 @@ impl Studio {
         }
         self.ears.on = on;
     }
+    /// The meters take in what was noted since the last time.
+    fn show_levels(&mut self) {
+        let levels = std::mem::take(&mut self.ears.levels);
+        let Some(doc) = &self.doc else { return };
+        for level in levels {
+            if let Some(i) = level.place(doc) {
+                self.meters.feed(i, level.strip);
+                self.meters.feed_sends(i, level.slots(&doc.tracks[i]));
+            }
+        }
+    }
     fn listen(&mut self, ctx: &egui::Context) {
-        // Read in every case, or a level would show long after it was heard.
-        let levels = self.ears.levels();
-        let buses = self.ears.buses_heard();
+        self.ears.note();
+        self.show_levels();
         let Some(doc) = self.doc.as_ref().filter(|_| self.recording.is_none()) else {
             return self.ears.close();
         };
@@ -951,15 +1039,6 @@ impl Studio {
         let lacks = lacks.collect::<Vec<_>>();
         if !lacks.is_empty() {
             self.status = missing(doc, &lacks, &self.io);
-        }
-        for (i, strip, sends) in levels {
-            // While a player has the inputs on its own buses, it tells of both.
-            let bus = doc.tracks.get(i).is_some_and(|t| t.routing.auxiliary);
-            let shown = if bus { buses } else { on.contains(&i) };
-            if shown {
-                self.meters.feed(i, strip);
-                self.meters.feed_sends(i, sends);
-            }
         }
         self.ears.on = on;
         ctx.request_repaint_after(Duration::from_millis(16));
