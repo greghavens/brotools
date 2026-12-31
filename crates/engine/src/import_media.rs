@@ -77,6 +77,10 @@ impl Session {
                 return Err(discard(&out.files, e));
             }
         }
+        // It can have been given up during the last one.
+        if let Err(e) = watch.go_on() {
+            return Err(discard(&out.files, e));
+        }
         for (media, sha256) in assets::references(&mut out.session) {
             if let Some((path, hash)) = found.get(media) {
                 (*media, *sha256) = (path.clone(), hash.clone());
@@ -103,6 +107,19 @@ fn check(path: &Path, identity: Option<&str>, rate: u32, watch: &Watch) -> Resul
     match identity.is_some_and(|i| i != hash) {
         true => Err("changed since the source session was saved".into()),
         false => Ok(hash),
+    }
+}
+/// Writes until the import is given up.
+struct Heeding<'a>(&'a mut File, &'a Watch);
+impl Write for Heeding<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.1
+            .go_on()
+            .map_err(|_| std::io::Error::other("cancelled"))?;
+        self.0.write(bytes)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
     }
 }
 enum Copied {
@@ -140,11 +157,14 @@ fn copy(
             Some(file) => file,
             None => {
                 let mut file = tempfile::NamedTempFile::new_in(&folder)?;
-                let made = assets::transfer(from, file.as_file_mut())?;
+                let made = assets::transfer(from, Heeding(file.as_file_mut(), watch));
+                watch.go_on()?;
+                let made = made?;
                 if made != hash {
                     return Err(format!("{} changed while it was copied", from.display()).into());
                 }
                 file.as_file().sync_all()?;
+                watch.go_on()?;
                 file
             }
         };
