@@ -421,7 +421,9 @@ impl Session {
                     .filter(|r| !r.previously_verified && r.collected == target)
                 {
                     let source = parent(project).join(&record.original);
-                    if played.contains(&record.original) || pool.holds(&source, next.sample_rate) {
+                    if played.contains(record.original.as_path())
+                        || pool.holds(&source, next.sample_rate)
+                    {
                         pool.matches_source(&source, next.sample_rate, &audio)?;
                     }
                 }
