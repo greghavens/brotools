@@ -14,7 +14,7 @@
   <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" href="icon.png?v=4" type="image/png" sizes="256x256">
   <link rel="preload" href="fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="style.css?v=54bb325b">
+  <link rel="stylesheet" href="style.css?v=eb85b842">
 </head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
@@ -31,7 +31,9 @@
       <a href="recording.html">Recording</a>
       <a href="editing.html">Editing</a>
       <a href="mixing.html">Mixing</a>
+      <a href="plugins.html">Plug-ins</a>
       <a href="midi.html" aria-current="page">MIDI</a>
+      <a href="hardware.html">Hardware</a>
       <p>Sessions</p>
       <a href="open.html">Opening sessions</a>
       <a href="projects.html">Projects and backups</a>
@@ -48,7 +50,9 @@
         <a href="recording.html">Recording</a>
         <a href="editing.html">Editing</a>
         <a href="mixing.html">Mixing</a>
+        <a href="plugins.html">Plug-ins</a>
         <a href="midi.html" aria-current="page">MIDI</a>
+        <a href="hardware.html">Hardware</a>
         <a href="open.html">Opening sessions</a>
         <a href="projects.html">Projects and backups</a>
         <a href="collaboration.html">Working together</a>
@@ -138,7 +142,7 @@ brotools export-midi Song.brotools Revised.mid</code></pre>
 <p>With <strong>Enable Numeric Keypad Shortcuts</strong>, the keys <kbd>1</kbd> <kbd>2</kbd> <kbd>4</kbd> <kbd>5</kbd> <kbd>6</kbd> <kbd>7</kbd> <kbd>8</kbd> choose a whole to a sixty-fourth note, <kbd>.</kbd> dotted and <kbd>3</kbd> the tuplet. <kbd>Enter</kbd> is <strong>Next Step</strong> and <kbd>0</kbd> is <strong>Undo Step</strong>. The number keys above the letters do the same.</p>
 <h2 id="tempo-changes">Tempo changes</h2>
 <p>Choose <strong>Event → Tempo Operations…</strong>. Type the <strong>Start</strong> in the main time scale or use <strong>Cursor</strong>, enter a tempo in beats per minute and apply. Click a listed event to replace or remove it.</p>
-<figure class="shot"><img src="img/tempo-map-1130.webp" srcset="img/tempo-map-1000.webp 1000w, img/tempo-map-1130.webp 1130w" sizes="(max-width: 860px) 92vw, 720px" width="1130" height="450" alt="The Tempo map window with the tick, the tempo and the list of tempo events." loading="lazy"></figure>
+<figure class="shot"><img src="img/tempo-map-1130.webp" srcset="img/tempo-map-1000.webp 1000w, img/tempo-map-1130.webp 1130w" sizes="(max-width: 860px) 92vw, 720px" width="1130" height="450" alt="The Tempo map window with the place in bars and beats, the tempo and the list of tempo events." loading="lazy"></figure>
 <p>For audio recorded without a click, select a stretch that is a whole number of bars or beats and choose <strong>Event → Identify Beat…</strong> (<kbd>Ctrl</kbd>+<kbd>I</kbd>). Type the bar and beat it starts and ends at. The bars and MIDI notes move to fit, and the audio stays where it is. With no selection, it names the place at the cursor.</p>
 <p><strong>Event → Time Operations → Change Meter…</strong> gives bars another meter. Select the bars, choose the meter and press <strong>Apply</strong>. Time is put in or taken out at the end of the selection, so the music behind it keeps its place in the bar. Audio, automation and memory locations move along, and fewer beats remove what lies at the end of the selection. Under <strong>Realign</strong>, choose <strong>No</strong> to leave audio tracks and memory locations where they are, or <strong>Meter Ruler Only</strong> to move nothing but the meters. Choose <strong>Until the Next Bar</strong> to enter meters one bar at a time.</p>
 <p><strong>Event → Time Operations → Insert Time…</strong> puts empty time ahead of a place, and <strong>Cut Time…</strong> takes a stretch out. Select the stretch, or type <strong>Start</strong> and <strong>Length</strong> as bars, beats and ticks, for example <code>4|0|0</code> for four bars. Turn on <strong>Set Meter</strong> to insert whole bars of another meter. With another main time scale, type times in its units and choose whether the rulers, MIDI tracks and audio tracks move. A cut removes the notes that start in it. A note that starts earlier keeps its length. Meter changes inside a cut are removed, while the last tempo, key and controller positions in it go on counting behind it. Unfreeze all tracks first.</p>
@@ -147,7 +151,7 @@ brotools export-midi Song.brotools Revised.mid</code></pre>
 <p>Every MIDI track and the musical audio grid follow the shared tempo. The tempo map editor leaves audio and memory locations where they are.</p>
 <p>Undo and redo restore the clock with the other edits. Export MIDI to retain the changes in a Standard MIDI File.</p>
 <p>Native clipboard shortcuts use the operating system clipboard events. Copy and cut publish the text “Bro Tools timeline clip”. Bro Tools holds the actual references in the open editor. Use the edit menu to paste after clearing the system clipboard.</p>
-<nav class="next" aria-label="More documentation"><a rel="prev" href="mixing.html"><span>Previous</span>Mixing</a><a rel="next" href="open.html"><span>Next</span>Opening sessions</a></nav>
+<nav class="next" aria-label="More documentation"><a rel="prev" href="mixing.html"><span>Previous</span>Mixing</a><a rel="next" href="hardware.html"><span>Next</span>Hardware</a></nav>
     </main>
     <nav class="toc" aria-label="On this page">
       <p>On this page</p>
