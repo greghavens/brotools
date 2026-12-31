@@ -76,6 +76,36 @@ pub struct Endpoint {
     pub input: bool,
     pub output: bool,
     pub width: Width,
+    pub offers: Offers,
+}
+/// What a device says it can do, in either direction.
+#[derive(Default)]
+pub struct Offers {
+    pub rates: Vec<u32>,
+    /// The smallest and the largest buffer, if it tells.
+    pub block: Option<(u32, u32)>,
+}
+impl Offers {
+    fn of(d: &cpal::Device) -> Self {
+        let input = d.supported_input_configs().into_iter().flatten();
+        let output = d.supported_output_configs().into_iter().flatten();
+        let all = input.chain(output).collect::<Vec<_>>();
+        let has = |rate: &u32| {
+            let mut all = all.iter();
+            all.any(|c| (c.min_sample_rate()..=c.max_sample_rate()).contains(rate))
+        };
+        let blocks = all.iter().filter_map(|c| match *c.buffer_size() {
+            SupportedBufferSize::Range { min, max } => Some((min, max)),
+            SupportedBufferSize::Unknown => None,
+        });
+        Self {
+            rates: [44_100, 48_000, 88_200, 96_000, 176_400, 192_000]
+                .into_iter()
+                .filter(has)
+                .collect(),
+            block: blocks.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))),
+        }
+    }
 }
 pub struct Found {
     pub endpoints: Vec<Endpoint>,
@@ -137,6 +167,7 @@ fn endpoint(id: String, d: &cpal::Device) -> Endpoint {
         input: d.supports_input(),
         output: d.supports_output(),
         width: Width::of(d),
+        offers: Offers::of(d),
     }
 }
 
