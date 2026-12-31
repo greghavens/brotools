@@ -1300,6 +1300,12 @@ impl Studio {
             let off = early || live.as_ref().is_some_and(|l| l.called_off);
             let back = cancelled.filter(|_| off && self.preferences.follows);
             let cancelled = cancelled.filter(|_| !unused);
+            // The output may not have heard yet that a pass is over.
+            let pass = live
+                .as_ref()
+                .filter(|l| l.button.is_some() && back.is_none());
+            let pass = pass.filter(|_| self.preferences.follows);
+            let pass = pass.map(|l| l.ctrl.clone());
             let punches = live.as_ref().filter(|l| l.button.is_some());
             let punches = punches.map(|l| {
                 let lanes = l.lanes.iter();
@@ -1308,6 +1314,10 @@ impl Studio {
             let mut said = Ok(String::new());
             if let Some((live, written)) = live.zip(written) {
                 self.end = live.end;
+                if let Some(ctrl) = &pass {
+                    // The marker goes there too once the take is placed.
+                    self.cursor = ctrl.reached().min(self.end);
+                }
                 said = match written.map(|w| w.0) {
                     Ok((_, left)) if cancelled.is_some() => match left.is_empty() {
                         true => Ok("Recording canceled".to_owned()),
@@ -1341,6 +1351,7 @@ impl Studio {
             self.end_playback("Stopped");
             self.ears.renew();
             self.cursor = back.unwrap_or(self.cursor).min(self.end);
+            self.landing = pass.map(|ctrl| (ctrl, self.cursor));
             if home {
                 self.go_to_zero();
             }
