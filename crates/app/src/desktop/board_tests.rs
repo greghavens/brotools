@@ -416,7 +416,14 @@ fn click_send(mute: bool, held: Modifiers) -> Option<tracks::Ask> {
             egui::Area::new("send".into())
                 .fixed_pos(Pos2::ZERO)
                 .show(ctx, |ui| {
-                    let new = tracks::send(ui, place, &track, 1, &Default::default());
+                    let new = tracks::send(
+                        ui,
+                        place,
+                        &track,
+                        1,
+                        &Default::default(),
+                        &Default::default(),
+                    );
                     // Resting on a control is no answer.
                     ask = new
                         .filter(|a| !matches!(a, tracks::Ask::Touch(_)))
