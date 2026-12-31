@@ -210,6 +210,23 @@ fn entries(r: &mut Cursor) -> Result<()> {
     }
     Ok(())
 }
+/// Where the strip of an audio track lists tracks by their identifiers.
+pub(super) fn listed(c: &Container, strip: &Block) -> Result<Vec<usize>> {
+    let (mut r, end) = behind(c, strip, strip.only(0x200b)?, &[None])?;
+    r.skip(6)?;
+    let mut out = Vec::new();
+    for _ in 0..2 {
+        for _ in 0..r.u16()? {
+            r.skip(4)?;
+            if r.u32()? != TAG {
+                return Err(unknown());
+            }
+            out.push(end - r.rest().len());
+            r.skip(size_of::<Id>() + 4)?;
+        }
+    }
+    Ok(out)
+}
 fn audio(c: &Container, strip: &Block, rows: &mut Rows, out: &mut Vec<Number>) -> Result<bool> {
     let (body, last) = (strip.only(0x261b)?, strip.only(0x200b)?);
     let (mut r, end) = behind(c, strip, body, &[Some(0x200b)])?;
