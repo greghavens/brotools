@@ -574,7 +574,7 @@ impl Studio {
                 Command::ClearGain | Command::Sync | Command::Unsync => true,
                 Command::Quantize | Command::ToMain => true,
                 Command::SeparateAt(_) | Command::SeparateBeats(..) => true,
-                Command::Conform(_) => true,
+                Command::Conform(_) | Command::Smooth(_) => true,
                 // Of what a MIDI Editor has, only its notes are meant.
                 Command::Notes(change) => {
                     !in_editor() || change.both().is_some_and(|(own, sound, _)| sound && !own)

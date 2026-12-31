@@ -832,3 +832,43 @@ fn separated_clips_are_conformed_to_the_beats() -> Result<()> {
     );
     Ok(())
 }
+/// The gaps that conforming leaves are filled, with a crossfade ahead of each clip.
+#[test]
+fn smoothing_fills_the_gaps_between_conformed_clips() -> Result<()> {
+    let mut w = window()?;
+    select(&mut w, 0..48_000, (0, 1));
+    let mut d = analyzed(&w);
+    w.studio.action(d.cuts(&w.studio).unwrap());
+    (d.mode, d.contains) = (Mode::Conform, 16);
+    let moves = w.studio.conform(&d)?;
+    w.studio.run(Action::Command(Command::Conform(moves)))?;
+    let sorted = |w: &Window, t: usize| {
+        let mut all = w.studio.doc.as_ref().unwrap().tracks[t].clips.clone();
+        all.sort_by_key(|c| c.start);
+        all
+    };
+    let end = |c: &Clip| c.start + c.frames;
+    let old = sorted(&w, 0);
+    assert!(old.windows(2).any(|p| end(&p[0]) < p[1].start));
+    for fade in [None, Some(240)] {
+        w.studio.run(Action::Command(Command::Smooth(fade)))?;
+        for t in [0, 1] {
+            let now = sorted(&w, t);
+            assert_eq!(now.len(), old.len());
+            for (n, pair) in now.windows(2).enumerate() {
+                // What was there still plays at the same time.
+                let place = |c: &Clip| c.start as i64 - c.offset as i64;
+                assert_eq!(place(&pair[1]), place(&sorted(&w, 0)[n + 1]));
+                let over = end(&pair[0]) - pair[1].start;
+                assert_eq!(over, fade.unwrap_or(0), "{n}");
+                assert_eq!(pair[0].crossfades(&pair[1]), fade.is_some());
+            }
+        }
+        // Where a gap was, the clip ahead of it keeps its beat.
+        let kept = sorted(&w, 0)[2].sync_point();
+        assert_eq!(kept, Some(old[2].start));
+        w.studio.run(Action::Undo(false))?;
+        assert_eq!(sorted(&w, 0), old);
+    }
+    Ok(())
+}
