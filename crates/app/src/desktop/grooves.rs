@@ -12,7 +12,13 @@ pub(super) const CLIPBOARD: &str = "Groove Clipboard";
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Chosen {
     pub name: String,
+    /// Its file, unless it is that of the clipboard.
+    pub path: Option<PathBuf>,
     pub groove: Arc<Groove>,
+}
+/// Another template is on the clipboard, or none.
+pub(super) fn replaced(chosen: &mut Option<Chosen>) {
+    chosen.take_if(|c| c.path.is_none());
 }
 /// What there is to choose from, for the menus of all windows.
 struct Offer {
@@ -72,21 +78,29 @@ fn write(folder: &Path, name: &str, groove: &Groove) -> Result<()> {
 /// The entries of a menu. Tells why one could not be taken.
 pub(super) fn menu(ui: &mut egui::Ui, chosen: &mut Option<Chosen>) -> Option<String> {
     let offer = ui.data(|d| d.get_temp::<Arc<Offer>>(offer_id()))?;
-    let on = |name: &str| chosen.as_ref().is_some_and(|c| c.name == name);
+    let on = |path: Option<&PathBuf>| chosen.as_ref().is_some_and(|c| c.path.as_ref() == path);
     let mut new = None;
     if let Some(groove) = &offer.clipboard
-        && ui.selectable_label(on(CLIPBOARD), CLIPBOARD).clicked()
+        && ui.selectable_label(on(None), CLIPBOARD).clicked()
     {
         new = Some(Ok(Chosen {
             name: CLIPBOARD.into(),
+            path: None,
             groove: groove.clone(),
         }));
     }
     for path in &offer.files {
-        let name = name_of(path);
-        if ui.selectable_label(on(&name), &name).clicked() {
+        let mut name = name_of(path);
+        if name == CLIPBOARD {
+            name = format!("{name}.{ENDING}");
+        }
+        if ui.selectable_label(on(Some(path)), &name).clicked() {
             let groove = read(path).map(Arc::new);
-            new = Some(groove.map(|groove| Chosen { name, groove }));
+            new = Some(groove.map(|groove| Chosen {
+                name,
+                path: Some(path.clone()),
+                groove,
+            }));
         }
     }
     if offer.clipboard.is_none() && offer.files.is_empty() {
@@ -166,10 +180,18 @@ impl Studio {
             ctx.data_mut(|d| d.insert_temp(offer_id(), Arc::new(offer)));
         }
     }
+    /// What was chosen from the clipboard before is no longer chosen.
+    pub(super) fn groove_clipboard(&mut self, new: Option<Arc<Groove>>) {
+        self.editing.groove = new;
+        replaced(&mut self.editing.midi_ops.settings.groove);
+        if let Some(d) = &mut self.editing.detective {
+            replaced(&mut d.groove);
+        }
+    }
     pub(super) fn keep_groove(&mut self, groove: Groove, name: Option<&str>) -> Result<()> {
         match name {
             Some(name) => write(&self.rack.shelf.grooves, name, &groove)?,
-            None => self.editing.groove = Some(Arc::new(groove)),
+            None => self.groove_clipboard(Some(Arc::new(groove))),
         }
         let place = name.map_or_else(|| CLIPBOARD.to_owned(), |n| n.trim().to_owned());
         self.status = format!("Groove template saved · {place}");
