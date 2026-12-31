@@ -346,7 +346,7 @@ fn a_paste_finds_its_own_curve_or_goes_to_the_selected_lane() -> Result<()> {
     choose(&mut w, 1, What::SendMute(0), 1_000..2_000);
     refused(&mut w, current(), "mutes");
     on_track(&mut w, 1, 1_000..2_000);
-    refused(&mut w, current(), "select a range in an automation lane");
+    refused(&mut w, current(), "click in an automation lane");
     Ok(())
 }
 #[test]
