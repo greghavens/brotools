@@ -179,7 +179,7 @@ impl Ruler {
     }
 }
 /// A part of the way from here to there, to the nearest place.
-fn toward(from: u64, to: u64, strength: u8) -> u64 {
+pub(super) fn toward(from: u64, to: u64, strength: u8) -> u64 {
     let far = u128::from(from.abs_diff(to)) * u128::from(strength);
     let far = u64::try_from((far + 50) / 100).unwrap_or(u64::MAX);
     match to >= from {

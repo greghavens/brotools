@@ -37,7 +37,9 @@ pub(super) enum Command {
     /// Cut at every grid line, this many milliseconds ahead of it.
     SeparateOnGrid(u32),
     /// Cut all selected tracks here, each time with the beat that follows.
-    SeparateBeats(BTreeMap<u64, Option<u64>>),
+    SeparateBeats(BTreeMap<u64, Option<u64>>, brotools_engine::Triggers),
+    /// Take clips to the bars and beats that Beat Detective found for them.
+    Conform(brotools_engine::ClipMoves),
     /// Cut each track at these places, which are its transients.
     SeparateAt(BTreeMap<usize, BTreeSet<u64>>),
     Heal,
@@ -261,7 +263,7 @@ impl Area {
         }
         clips
     }
-    fn whole(&self) -> Result<&Clips> {
+    pub(super) fn whole(&self) -> Result<&Clips> {
         match self.clips.is_empty() {
             true => Err("select one or more whole clips first".into()),
             false if self.hidden => Err(HIDDEN.into()),
@@ -821,6 +823,9 @@ impl Studio {
         if !same {
             self.history.record(before);
         }
+        if let Command::SeparateBeats(_, beats) = command {
+            self.keep_beats(&beats);
+        }
         self.status = done.status;
         Ok(())
     }
@@ -1085,12 +1090,25 @@ impl Studio {
                 }
                 "Separated on the grid".into()
             }
-            Command::SeparateBeats(cuts) => {
+            Command::SeparateBeats(cuts, _) => {
                 let area = self.work()?;
                 doc.separate_beats(&area.tracks, cuts)?;
                 Done {
                     range: Some(area.range),
                     ..Done::from("Separated at the beat triggers")
+                }
+            }
+            Command::Conform(moves) => {
+                let area = self.work()?;
+                area.whole()?;
+                if follow {
+                    let moved = doc.carried(moves);
+                    doc.carry_automation(&moved)?;
+                }
+                doc.conform_clips(moves)?;
+                Done {
+                    range: Some(area.range),
+                    ..Done::from("Conformed to the bars and beats")
                 }
             }
             Command::SeparateAt(cuts) => {

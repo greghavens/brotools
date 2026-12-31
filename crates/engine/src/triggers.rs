@@ -96,7 +96,8 @@ impl Triggers {
         *self = new;
         Ok(())
     }
-    fn pinned(&self, passage: &Passage) -> Result<Passage> {
+    /// The passage with the bars and beats that were typed.
+    pub fn pinned(&self, passage: &Passage) -> Result<Passage> {
         passage.pinned(self.all.iter().filter_map(|t| Some((t.at, t.set?))))
     }
     /// Those that show at a sensitivity in percent, down to this kind. None do
