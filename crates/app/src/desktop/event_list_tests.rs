@@ -1327,7 +1327,7 @@ fn no_note_is_entered_ahead_of_the_first_bar() {
     let mut rig = Rig::new(&[note(60, 4_000, 100)]);
     let mut doc = rig.doc().clone();
     let ppq = doc.tracks[0].midi.as_ref().unwrap().ppq;
-    doc.song = Some(Box::new(brotools_engine::Song {
+    doc.song = Some(Arc::new(brotools_engine::Song {
         ppq,
         start: 90_000,
         events: vec![],
@@ -1807,7 +1807,7 @@ fn an_exact_place_is_lost_with_the_cursor_and_the_tempo() {
     assert_eq!(exact(&rig), Some(bars_end(&rig)));
     // Another first bar, or another tempo.
     let song = |start, tempo: &[u8]| {
-        Some(Box::new(brotools_engine::Song {
+        Some(Arc::new(brotools_engine::Song {
             ppq: start_ppq(),
             start,
             events: vec![Event {
@@ -1847,4 +1847,83 @@ fn an_exact_place_is_lost_with_the_cursor_and_the_tempo() {
 }
 fn start_ppq() -> u16 {
     Rig::new(&[]).ppq() as u16
+}
+
+#[test]
+fn a_click_is_forgotten_with_its_selection() {
+    // Beside every field, and on one, with the keyboard or a hand in between.
+    for x in [6., 200.] {
+        for by_key in [true, false] {
+            let mut rig = three();
+            let at = pos2(x, rig.at(0, Field::Key).y);
+            rig.at_once(click(at).to_vec());
+            if by_key {
+                rig.at_once(vec![down(K::ArrowDown)]);
+            } else {
+                let doc = rig.studio.doc.clone().unwrap();
+                let on = rig.studio.score.notes[0][1].on;
+                let to = BTreeSet::from([(0, on)]);
+                rig.studio.editors.edit.choose(&doc, to);
+                rig.shown();
+            }
+            assert_eq!(rig.chosen(), [200]);
+            // Within the time of a double click, which this is not.
+            rig.time = rig.studio.event_list.click.map_or(rig.time, |c| c.0);
+            let mut all = click(at).to_vec();
+            all.push(down(K::Delete));
+            rig.at_once(all);
+            assert_eq!(rig.keys(), [62, 64], "{x} {by_key}");
+        }
+    }
+    // Twice beside the fields selects the line as well.
+    let mut rig = three();
+    let at = pos2(6., rig.at(1, Field::Key).y);
+    let twice = [click(at), click(at)].concat();
+    rig.at_once([twice, vec![down(K::Delete)]].concat());
+    assert_eq!(rig.keys(), [60, 64]);
+}
+#[cfg(debug_assertions)]
+#[test]
+fn a_frame_without_a_change_compares_no_tempo_maps() {
+    let mut rig = three();
+    let mut doc = rig.doc().clone();
+    let events = (0..500).map(|n| Event {
+        tick: n * 10,
+        status: 0xff,
+        meta: Some(0x51),
+        data: vec![0x07, 0xa1, n as u8],
+        was: None,
+    });
+    let song = brotools_engine::Song {
+        ppq: rig.ppq() as u16,
+        start: 0,
+        events: events.collect(),
+        spread: vec![],
+    };
+    doc.song = Some(Arc::new(song.clone()));
+    let (path, pool) = (rig.studio.path.clone(), rig.studio.pool.clone());
+    rig.studio.refresh(doc, path, pool).unwrap();
+    rig.shown();
+    let counts = || {
+        let compared = brotools_engine::SONGS_COMPARED.get();
+        (compared, rulers::SEARCHED.get())
+    };
+    let before = counts();
+    let meters = |rig: &Rig| rig.studio.event_bars(rig.doc()).meters.clone();
+    let own = meters(&rig);
+    for _ in 0..5 {
+        rig.shown();
+        rig.frame(vec![down(K::ArrowDown)], Modifiers::NONE);
+    }
+    assert!(
+        Arc::ptr_eq(&own, &meters(&rig)),
+        "the signatures were copied"
+    );
+    assert_eq!(counts(), before);
+    // One that is made anew is read once, and not compared either.
+    rig.studio.doc.as_mut().unwrap().song = Some(Arc::new(song));
+    for _ in 0..3 {
+        rig.shown();
+    }
+    assert_eq!(counts(), (before.0, before.1 + 1));
 }
