@@ -250,7 +250,10 @@ impl Studio {
                 if ui.add(both.shortcut_text("Ctrl+K")).clicked() {
                     self.rolls.switch();
                 }
-                later(ui, &["Dynamic Transport"]);
+                let mut on = self.dynamic.on;
+                if ui.checkbox(&mut on, "Dynamic Transport").changed() {
+                    self.turn_dynamic();
+                }
                 let mut on = self.click.on;
                 if ui.checkbox(&mut on, "Click").changed() {
                     self.turn_click();
