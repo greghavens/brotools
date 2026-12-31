@@ -607,8 +607,10 @@ pub(super) fn timecodes(
 }
 /// Round clock distances in view: whole seconds, or tenths when zoomed in.
 pub(super) fn seconds(view: std::ops::Range<u64>, rate: u32, most: usize) -> Vec<(u64, String)> {
-    let rate = u64::from(rate.max(1));
-    let span = view.end - view.start;
+    // Wide enough for every time that fits a sample position.
+    let rate = u128::from(rate.max(1));
+    let (from, to) = (u128::from(view.start), u128::from(view.end.max(view.start)));
+    let most = most.max(1) as u128;
     let steps = [
         (1, 1000),
         (1, 100),
@@ -624,20 +626,27 @@ pub(super) fn seconds(view: std::ops::Range<u64>, rate: u32, most: usize) -> Vec
         (600, 1),
         (3600, 1),
     ];
-    let fits = |(n, d): &(u64, u64)| span * d / (rate * n) <= most.max(1) as u64;
-    let (n, d) = steps.into_iter().find(fits).unwrap_or((36_000, 1));
-    let first = view.start * d / (rate * n);
-    let last = view.end * d / (rate * n);
+    let fits = |(n, d): &(u128, u128)| (to - from) * d / (rate * n) <= most;
+    // Beyond that as many times ten hours as keep them apart.
+    let long = || {
+        (
+            ((to - from) / (rate * most)).div_ceil(36_000).max(1) * 36_000,
+            1,
+        )
+    };
+    let (n, d) = steps.into_iter().find(fits).unwrap_or_else(long);
+    let first = from * d / (rate * n);
+    let last = to * d / (rate * n);
     (first..=last)
-        .map(|k| {
-            let at = k * n * rate / d;
-            let text = minutes(at + rate / 10_000, rate as u32);
+        .filter_map(|k| {
+            let at = u64::try_from(k * n * rate / d).ok()?;
+            let text = minutes(at.saturating_add(rate as u64 / 10_000), rate as u32);
             let short = if d == 1 {
                 &text[..text.len() - 4]
             } else {
                 &text
             };
-            (at, short.to_owned())
+            Some((at, short.to_owned()))
         })
         .collect()
 }
@@ -936,5 +945,37 @@ mod tests {
         assert_eq!((lines[1].0 - 1) % 4, 0);
         let marks = seconds(0..minute, doc.sample_rate, 10);
         assert_eq!(marks[1].1, "0:10");
+    }
+    #[test]
+    fn a_ruler_has_few_marks_however_long_the_time_is() {
+        for end in [
+            1,
+            48_000,
+            1 << 40,
+            1 << 53,
+            1_000_000_000_000_000_000,
+            u64::MAX,
+        ] {
+            for view in [0..end, end / 2..end] {
+                let marks = seconds(view.clone(), 48_000, 20);
+                assert!((1..=22).contains(&marks.len()), "{view:?} {}", marks.len());
+                assert!(marks.windows(2).all(|m| m[0].0 < m[1].0));
+                assert!(marks.last().unwrap().0 <= end);
+            }
+        }
+    }
+    #[test]
+    fn a_clip_moved_far_away_leaves_a_window_that_draws() -> Result<()> {
+        let mut w = tools::tests::Window::new()?;
+        for ruler in [&mut w.studio.show.samples, &mut w.studio.show.timecode] {
+            *ruler = true;
+        }
+        w.studio.selection = Some((0, 0));
+        let mut clip = w.studio.doc.as_ref().unwrap().tracks[0].clips[0].clone();
+        clip.start = 1_000_000_000_000_000_000;
+        w.studio.run(Action::Edit(clip))?;
+        assert!(w.clips(0)[0].0 > 1 << 59, "{}", w.studio.status);
+        w.frame(vec![]);
+        Ok(())
     }
 }
