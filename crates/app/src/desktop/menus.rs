@@ -220,9 +220,7 @@ impl Studio {
                     self.editing.apart = !on;
                 }
                 ui.menu_button("Solo Mode", |ui| {
-                    let mut on = true;
-                    ui.radio_value(&mut on, true, "SIP (Solo In Place)");
-                    later(ui, &["AFL (After Fader Listen)", "PFL (Pre Fader Listen)"]);
+                    self.solo_modes(ui);
                     ui.separator();
                     self.solo.choices(ui);
                     later(ui, &["Momentary"]);
