@@ -918,3 +918,51 @@ fn a_track_monitored_during_a_take_is_not_recorded() -> Result<()> {
     assert!(room.0.studio.arm.played().contains(&second));
     Ok(())
 }
+#[test]
+fn a_take_over_all_points_of_a_lane_lasts_as_long_as_the_session() -> Result<()> {
+    // Keyboards alone, and with an input.
+    for inputs in [&[][..], &[1]] {
+        let mut room = Room::new()?;
+        let studio = &mut room.0.studio;
+        let mut next = studio.doc.clone().unwrap();
+        let point = |frame| brotools_engine::GainPoint {
+            frame,
+            gain: 1.,
+            step: false,
+        };
+        next.tracks[0].gain_points = [point(0), point(u64::MAX)].into();
+        studio.put_curves(next)?;
+        studio.do_lanes(0, auto_lanes::Do::Only(riding::What::Volume));
+        let lane = studio.auto_lanes.id(0, riding::What::Volume);
+        studio.mark(tools::Span::over(0..=0, &(0..9)).in_lane(lane))?;
+        studio.select_all();
+        assert_eq!(studio.span.as_ref().unwrap().range(), 0..u64::MAX);
+        studio.rolls.on = [true, true];
+        studio.rolls.amounts = [4_800, 4_800];
+        let end = studio.end;
+        room.0.arm(inputs);
+        room.0.record()?;
+        room.step(20);
+        assert!(room.0.studio.tape.live.is_some());
+        // It ends by itself, and no later than it should.
+        room.step(((end + 4_800) / 256) as usize + 60);
+        room.land();
+        assert_eq!(room.0.studio.end, end);
+        assert!(!room.0.studio.status.contains("Error"));
+    }
+    Ok(())
+}
+#[test]
+fn a_take_without_a_near_end_goes_on_until_stop() -> Result<()> {
+    let mut room = Room::new()?;
+    room.0.studio.rolls.on = [true, true];
+    room.0.studio.rolls.amounts = [4_800, 4_800];
+    let range = 9_600..u64::MAX;
+    room.0.studio.mark(tools::Span::over(KEYS..=KEYS, &range))?;
+    room.0.record()?;
+    room.step(80);
+    let live = room.0.studio.tape.live.as_ref();
+    let at = live.expect("the take goes on").at;
+    assert!((9_600..48_000).contains(&at), "{at}");
+    room.stop()
+}
