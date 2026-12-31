@@ -1012,6 +1012,9 @@ pub(super) fn unwritten(now: &Session, (reopened, list): (&Session, &List), was:
     if now.outputs != reopened.outputs {
         out.push("Outputs".into());
     }
+    if now.video.is_some() {
+        out.push("Video track".into());
+    }
     if !now.loose.iter().all(|c| list.holds(c)) {
         out.push("Clips without a track".into());
     }
