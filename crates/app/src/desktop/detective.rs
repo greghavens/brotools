@@ -56,12 +56,7 @@ impl Source {
         self.tracks.iter().all(|(id, own)| {
             let track = |t: &&brotools_engine::Track| t.props.mark.id() == Some(*id);
             let now = doc.tracks.iter().find(track);
-            now.is_some_and(|t| {
-                heard(t, &self.range)
-                    .into_iter()
-                    .map(|h| h.0)
-                    .eq(own.iter().cloned())
-            })
+            now.is_some_and(|t| playing(t, &self.range) == *own)
         })
     }
 }
@@ -78,12 +73,48 @@ impl Drop for Job {
         self.gone.store(true, Relaxed);
     }
 }
+/// What the window does.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Mode {
+    #[default]
+    Separate,
+    Conform,
+}
+/// A clip as it was cut: its recording and channel, where it begins there, how
+/// long it is and where it lies.
+type Piece = (PathBuf, Option<PathBuf>, Option<u8>, [u64; 3]);
+fn pieces(track: &brotools_engine::Track, range: &Range<u64>) -> BTreeSet<Piece> {
+    let clips = track.clips.iter();
+    let inside = clips.filter(|c| c.start < range.end && range.start < c.start + c.frames);
+    inside.map(piece).collect()
+}
+fn piece(c: &Clip) -> Piece {
+    let right = c.right.as_ref().map(|r| r.media.clone());
+    let place = [c.offset, c.frames, c.start];
+    (c.media.clone(), right, c.props.channel, place)
+}
+struct Cut {
+    path: PathBuf,
+    range: Range<u64>,
+    /// Those of each track, by its mark.
+    tracks: BTreeMap<u64, BTreeSet<Piece>>,
+    beats: Triggers,
+}
 struct Found {
     source: Source,
     all: Triggers,
     seen: u64,
 }
 pub(super) struct Detective {
+    mode: Mode,
+    /// The beats that were cut at last. They count for the very clips that this made.
+    cut: Option<Cut>,
+    /// What Conform has to say.
+    note: String,
+    strength: Option<u8>,
+    exclude: Option<u8>,
+    /// Of these notes, by so much.
+    swing: Option<(u8, u8)>,
     start: String,
     end: String,
     beats: u8,
@@ -120,6 +151,12 @@ pub(super) struct Detective {
 impl Default for Detective {
     fn default() -> Self {
         Self {
+            mode: Mode::default(),
+            cut: None,
+            note: String::new(),
+            strength: Some(100),
+            exclude: None,
+            swing: None,
             start: "1|1".into(),
             end: "2|1".into(),
             beats: 4,
@@ -151,6 +188,7 @@ enum Press {
     Capture,
     Analyze,
     Separate,
+    Conform,
     /// Go to the next beat, or the one before.
     Next(bool),
     /// The beat was tapped, at this second.
@@ -185,6 +223,11 @@ fn heard(track: &brotools_engine::Track, range: &Range<u64>) -> Vec<(Stretch, us
         }
     }
     out
+}
+
+/// The same without the clips.
+fn playing(track: &brotools_engine::Track, range: &Range<u64>) -> Vec<Stretch> {
+    heard(track, range).into_iter().map(|h| h.0).collect()
 }
 
 impl Studio {
@@ -337,6 +380,7 @@ impl Studio {
         // More or other tracks can be selected by now, as long as the range is
         // the same.
         if let (Some(found), Some(doc), Some(area)) = (&d.found, doc, area)
+            && d.mode == Mode::Separate
             && self.aims(&found.source, &area)
         {
             match self.passage(d, area.range) {
@@ -402,6 +446,60 @@ impl Studio {
             self.show_from(first.max(0.), sight.visible());
         }
     }
+    /// How far each selected clip goes to the bar and beat that it stands for.
+    fn conform(&self, d: &Detective) -> Result<brotools_engine::ClipMoves> {
+        let area = self.work()?;
+        let plain = self.passage(d, area.range.clone())?;
+        let clips = area.whole()?;
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let cut = d.cut.as_ref();
+        let cut = cut.filter(|c| (&c.path, &c.range) == (&self.path, &area.range));
+        let was_cut = |&&(t, c): &&(usize, usize)| {
+            let track = &doc.tracks[t];
+            let own = cut.zip(track.props.mark.id());
+            let own = own.and_then(|(cut, id)| cut.tracks.get(&id));
+            own.is_some_and(|own| own.contains(&piece(&track.clips[c])))
+        };
+        let (cut_ones, others): (brotools_engine::Clips, brotools_engine::Clips) =
+            clips.iter().partition(was_cut);
+        let bars = Bars::new(doc, &self.score);
+        let how = brotools_engine::Conform {
+            strength: d.strength.unwrap_or(100),
+            exclude: d.exclude,
+            swing: d.swing,
+        };
+        // Places count the ticks of the counters, as those of the bars do.
+        let frame = |p: brotools_engine::Place| bars.at([p.bar, p.beat.into(), p.tick.into()]);
+        let mut moves = brotools_engine::ClipMoves::new();
+        if !others.is_empty() {
+            moves = doc.conform_moves(&others, &plain, &how, frame)?;
+        }
+        if let Some(cut) = cut.filter(|_| !cut_ones.is_empty()) {
+            let passage = cut.beats.pinned(&plain)?;
+            moves.extend(doc.conform_moves(&cut_ones, &passage, &how, frame)?);
+        }
+        Ok(moves)
+    }
+    /// The selected tracks were cut at these beats.
+    pub(super) fn keep_beats(&mut self, beats: &Triggers) {
+        let (Ok(area), Some(doc)) = (self.work(), &self.doc) else {
+            return;
+        };
+        let own = |t: usize| {
+            let track = &doc.tracks[t];
+            Some((track.props.mark.id()?, pieces(track, &area.range)))
+        };
+        let tracks = doc.linked(area.tracks).into_iter().filter_map(own);
+        let tracks = tracks.collect();
+        if let Some(d) = &mut self.editing.detective {
+            d.cut = Some(Cut {
+                path: self.path.clone(),
+                range: area.range,
+                tracks,
+                beats: beats.clone(),
+            });
+        }
+    }
     /// Opens the question which bar and beat a line stands for.
     pub(super) fn ask_trigger(&mut self, at: u64) {
         let (Some(doc), Some(d)) = (&self.doc, &self.editing.detective) else {
@@ -458,8 +556,8 @@ impl Studio {
             _ => Ok(()),
         };
         match done {
-            Err(e) => d.message = e.to_string(),
-            Ok(()) if press.is_some() => d.message.clear(),
+            Err(e) => d.told().clone_from(&e.to_string()),
+            Ok(()) if press.is_some() => d.told().clear(),
             Ok(()) => {}
         }
         let new = self.follow_beats(&mut d);
@@ -467,9 +565,17 @@ impl Studio {
             self.next_beat(&mut d, back);
             ctx.request_repaint();
         }
-        let act = (press == Some(Press::Separate))
-            .then(|| d.cuts(self))
-            .flatten();
+        let act = match press {
+            Some(Press::Separate) => d.cuts(self),
+            Some(Press::Conform) => match self.conform(&d) {
+                Ok(moves) => Some(Action::Command(Command::Conform(moves))),
+                Err(e) => {
+                    d.note = e.to_string();
+                    None
+                }
+            },
+            _ => None,
+        };
         if d.job.is_some() {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
@@ -521,6 +627,13 @@ fn nearest(lines: &[Line], at: u64) -> Option<u64> {
 }
 
 impl Detective {
+    /// Where the operation that is chosen puts its words.
+    fn told(&mut self) -> &mut String {
+        match self.mode {
+            Mode::Separate => &mut self.message,
+            Mode::Conform => &mut self.note,
+        }
+    }
     /// Works out anew what shows.
     fn draw(&mut self) {
         let lines = match (&self.made, &self.found) {
@@ -709,7 +822,9 @@ impl Detective {
         let beats = self.shown.iter().map(|l| l.at);
         let cuts: BTreeMap<_, _> =
             brotools_engine::beat_cuts(beats, range, studio.frames_of(self.pad));
-        (!self.shown.is_empty()).then_some(Action::Command(Command::SeparateBeats(cuts)))
+        let beats = &self.found.as_ref()?.all;
+        (!self.shown.is_empty())
+            .then(|| Action::Command(Command::SeparateBeats(cuts, beats.clone())))
     }
     fn face(&mut self, ui: &mut egui::Ui) -> Option<Press> {
         let mut press = None;
@@ -728,11 +843,18 @@ impl Detective {
                     press = self.selection(ui).or(press);
                 });
                 ui.separator();
-                ui.vertical(|ui| press = self.detection(ui).or(press));
+                ui.vertical(|ui| {
+                    let new = match self.mode {
+                        Mode::Separate => self.detection(ui),
+                        Mode::Conform => self.conforming(ui),
+                    };
+                    press = new.or(press);
+                });
             });
             ui.add_space(4.);
             ui.horizontal(|ui| {
                 let busy = match self.job {
+                    _ if self.mode == Mode::Conform => &self.note,
                     Some(_) => "Analyzing…",
                     None => self
                         .fault
@@ -755,8 +877,16 @@ impl Detective {
                 menus::later(ui, &["MIDI"]);
             });
         for mode in MODES {
-            let own = mode == "Clip Separation";
-            ui.add_enabled(own, egui::RadioButton::new(own, mode));
+            let own = match mode {
+                "Clip Separation" => Some(Mode::Separate),
+                "Clip Conform" => Some(Mode::Conform),
+                _ => None,
+            };
+            let on = own == Some(self.mode);
+            let press = ui.add_enabled(own.is_some(), egui::RadioButton::new(on, mode));
+            if let Some(own) = own.filter(|_| press.clicked()) {
+                self.mode = own;
+            }
         }
     }
     fn selection(&mut self, ui: &mut egui::Ui) -> Option<Press> {
@@ -805,6 +935,42 @@ impl Detective {
         let key = tap.clicked() && !ui.input(|i| i.pointer.primary_released());
         let tapped = (down || key).then(|| Press::Tap(ui.input(|i| i.time)));
         press.or(tapped)
+    }
+    fn conforming(&mut self, ui: &mut egui::Ui) -> Option<Press> {
+        ui.strong("Conform");
+        egui::ComboBox::from_id_salt("conform")
+            .selected_text("Standard")
+            .show_ui(ui, |ui| {
+                _ = ui.selectable_label(true, "Standard");
+                menus::later(ui, &["Groove"]);
+            });
+        for (name, value, first) in [
+            ("Strength", &mut self.strength, 100),
+            ("Exclude Within", &mut self.exclude, 10),
+        ] {
+            ui.horizontal(|ui| {
+                let mut on = value.is_some();
+                if ui.checkbox(&mut on, name).changed() {
+                    *value = on.then_some(first);
+                }
+                if let Some(value) = value {
+                    ui.add(egui::Slider::new(value, 0..=100).suffix("%"));
+                }
+            });
+        }
+        ui.horizontal(|ui| {
+            let mut on = self.swing.is_some();
+            if ui.checkbox(&mut on, "Swing").changed() {
+                self.swing = on.then_some((8, 100));
+            }
+            if let Some((note, percent)) = &mut self.swing {
+                for (own, name) in [(8, "1/8"), (16, "1/16")] {
+                    ui.selectable_value(note, own, name);
+                }
+                ui.add(egui::Slider::new(percent, 0..=150).suffix("%"));
+            }
+        });
+        ui.button("Conform").clicked().then_some(Press::Conform)
     }
     fn detection(&mut self, ui: &mut egui::Ui) -> Option<Press> {
         let mut press = None;
