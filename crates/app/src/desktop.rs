@@ -295,6 +295,8 @@ struct Studio {
     original: Option<brotools_session_import::Original>,
     /// Edits that file cannot take, waiting for an answer.
     unwritten: Option<protools::Unwritten>,
+    /// What saves call new tracks, by their marks, for every step of the history.
+    origins: std::collections::BTreeMap<u64, u64>,
     left_out: Vec<String>,
     left_out_open: bool,
     path: PathBuf,
@@ -871,6 +873,7 @@ impl Studio {
         let count = self.doc.as_ref().map_or(0, |d| d.tracks.len());
         self.surfaces.follow(&places, count);
         self.recall_choice(choice);
+        self.know_origins();
         let back = self.history.done() < from;
         self.status = if back { "Undone" } else { "Redone" }.into();
         Ok(())

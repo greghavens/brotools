@@ -240,7 +240,7 @@ fn a_held_row_is_no_reason_if_a_folder_is_one() {
 }
 
 /// Changes the first marker, at its number of tracks, and leaves only that.
-fn in_a_marker(b: &mut Vec<u8>, change: fn(&mut Vec<u8>, usize)) {
+pub(super) fn in_a_marker(b: &mut Vec<u8>, change: fn(&mut Vec<u8>, usize)) {
     let (_, (a, z)) = check::blocks(b, (9, b.len()))[0];
     let mut row = b[a..z].to_vec();
     let name = u32::from_le_bytes(row[6..10].try_into().unwrap()) as usize;

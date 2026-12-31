@@ -8,12 +8,14 @@ use super::{
 use brotools_engine::Session;
 use std::{fs, path::Path};
 
+mod add;
 pub(super) mod check;
 mod gain;
 mod index;
 mod levels;
 mod links;
 mod mixer;
+mod newcomers;
 mod numbers;
 mod order;
 mod original;

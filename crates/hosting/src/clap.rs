@@ -1,4 +1,4 @@
-//! What Bro Tools has to know of CLAP plug-ins without loading one: how they are
+//! What Bro Tools has to know of CLAP and VST3 plug-ins without loading one: how they are
 //! named, what they tell, and which files can be some for this system.
 use super::{Result, plist};
 use serde::{Deserialize, Serialize};
@@ -9,25 +9,38 @@ use std::{
 
 /// The name of the format, in sessions and ahead of what a helper opens.
 pub const CLAP: &str = "clap";
+pub const VST3: &str = "vst3";
 /// The most plug-ins that are read from one file.
 pub const MOST: usize = 1024;
 /// The longest name of anything, in characters.
 pub const LONG: usize = 200;
 
+/// Which of them a file has, by its name.
+pub fn format(file: &Path) -> &'static str {
+    match file.extension() {
+        Some(e) if e.eq_ignore_ascii_case(VST3) => VST3,
+        _ => CLAP,
+    }
+}
 /// What a helper opens a plug-in by. The id and the file follow the format, each
 /// behind a line break.
 pub fn name(id: &str, file: &Path) -> Result<String> {
+    let format = format(file);
     let file = file.to_str().ok_or("the path of the plug-in is no text")?;
     if [id, file].iter().any(|s| s.is_empty() || s.contains('\n')) {
         return Err("a plug-in needs an id and a file, each in one line".into());
     }
-    Ok(format!("{CLAP}\n{id}\n{file}"))
+    Ok(format!("{format}\n{id}\n{file}"))
 }
-/// The id and the file in such a name.
+/// The id and the file in such a name, if it is one of CLAP.
 pub fn parts(name: &str) -> Option<(&str, &str)> {
+    parts_of(CLAP, name)
+}
+/// The same for either format.
+pub fn parts_of<'a>(format: &str, name: &'a str) -> Option<(&'a str, &'a str)> {
     let mut all = name.split('\n');
     match (all.next()?, all.next()?, all.next()?, all.next()) {
-        (CLAP, id, file, None) => Some((id, file)),
+        (own, id, file, None) if own == format => Some((id, file)),
         _ => None,
     }
 }
@@ -147,8 +160,24 @@ pub(crate) fn fits(
         _ => Ok(false),
     }
 }
-/// The program of a bundle, which its Info.plist names, or else its own name.
-pub(crate) fn program(bundle: &Path) -> Result<PathBuf> {
+/// The program of a bundle, which its Info.plist names, or else its own name. One for
+/// VST3 has a folder for each system, and goes by its own name on all but a Mac.
+pub fn program(bundle: &Path) -> Result<PathBuf> {
+    let place = match System::HERE {
+        System::Linux => Some(("Contents/x86_64-linux", "so")),
+        System::Windows => Some(("Contents/x86_64-win", "vst3")),
+        System::Mac => None,
+    };
+    if let Some((folder, end)) = place.filter(|_| format(bundle) == VST3) {
+        let name = bundle.file_stem().ok_or("the bundle has no name")?;
+        let mut name = name.to_owned();
+        name.push(format!(".{end}"));
+        let program = bundle.join(folder).join(name);
+        return match program.is_file() {
+            true => Ok(program),
+            false => Err("the bundle has nothing for this computer".into()),
+        };
+    }
     let named = plist::program(&bundle.join("Contents/Info.plist"))?;
     let own = || Some(bundle.file_stem()?.to_string_lossy().into_owned());
     let name = named.map(|n| n.trim().to_owned()).or_else(own);
