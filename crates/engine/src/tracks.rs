@@ -43,6 +43,8 @@ pub struct TrackProps {
     pub color: Option<[u8; 3]>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub comments: String,
+    #[serde(skip_serializing_if = "delays::DelayProps::is_plain")]
+    pub delay: delays::DelayProps,
     /// The keyboard and channel that a MIDI track records.
     #[serde(skip_serializing_if = "midi_heard::Listen::is_all")]
     pub listen: midi_heard::Listen,
@@ -214,6 +216,7 @@ impl TrackProps {
             == Self {
                 color: self.color,
                 comments: self.comments.clone(),
+                delay: self.delay,
                 listen: self.listen.clone(),
                 mark: self.mark,
                 input_only: self.input_only,

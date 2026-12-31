@@ -12,6 +12,7 @@ fn draft(follows: bool) -> Draft {
         monitor: false,
         send_meters: true,
         points: true,
+        delay_ms: false,
         zoom: Choices::default(),
         usual: Default::default(),
     }

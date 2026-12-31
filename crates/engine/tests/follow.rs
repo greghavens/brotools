@@ -280,6 +280,7 @@ fn a_frozen_track_keeps_its_automation_in_place() -> Result<()> {
     doc.tracks[2].clips = vec![];
     doc.tracks[2].frozen = Some(Box::new(brotools_engine::Frozen {
         made: 1,
+        lead: 0,
         inserts: 0,
         clips: vec![clip(0, 1_000)],
     }));

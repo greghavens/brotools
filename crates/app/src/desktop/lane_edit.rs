@@ -586,6 +586,7 @@ impl Studio {
                 Command::Color(Paint::Tracks, _) | Command::Move(..) => false,
                 Command::Clock(..) | Command::Depth(_) | Command::Bits(_) => false,
                 Command::Interleaved(_) | Command::Container(_) => false,
+                Command::Compensate(_) | Command::Delay(..) => false,
                 Command::Meter(..) | Command::SongStart(..) | Command::Renumber(..) => false,
                 Command::InsertTime(..) | Command::CutTime(..) => false,
                 Command::InsertFrames(..) | Command::CutFrames(..) => false,

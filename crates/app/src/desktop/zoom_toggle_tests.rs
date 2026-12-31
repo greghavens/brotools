@@ -180,6 +180,7 @@ fn preferences_take_effect_with_ok_only() {
         monitor: false,
         send_meters: true,
         points: true,
+        delay_ms: false,
         zoom: Choices::default(),
         usual: Default::default(),
     };

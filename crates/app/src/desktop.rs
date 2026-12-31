@@ -16,6 +16,7 @@ mod clipboard;
 mod count;
 mod curves;
 mod cycle;
+mod delay_view;
 mod detective;
 mod devices;
 mod dialogs;
@@ -285,6 +286,7 @@ struct Studio {
     nudge: nudge::Nudge,
     view: mix::View,
     meters: mix::Meters,
+    delays: delay_view::Delays,
     mode: tools::Mode,
     tool: tools::Tool,
     span: Option<tools::Span>,
@@ -4127,6 +4129,7 @@ impl eframe::App for Studio {
             return;
         }
         self.heed_escape(ctx);
+        self.settle_offset(ctx);
         // Taken in every state, or the key would enlarge the whole interface.
         let switch = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Equals);
         if ctx.input_mut(|i| i.consume_shortcut(&switch)) {
