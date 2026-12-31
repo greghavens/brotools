@@ -1,7 +1,9 @@
 //! The playlists of audio tracks, through the public API.
 use brotools_engine::{
-    Attribute, Clip, Clips, Duplicate, Fades, GainPoint, Group, History, MediaPool, Reserved,
-    Result, Session, Take, Track, Watch, plugins::Insert,
+    Attribute, Clip, Clips, Commit, CommitSource, Duplicate, Fades, GainPoint, Group, History,
+    Input, MediaPool, Place, Realign, Reserved, Result, Session, Take, Track, Watch,
+    audiosuite::{AudioSuite, Progress, Target},
+    plugins::Insert,
 };
 use std::{collections::BTreeSet, path::PathBuf};
 
@@ -226,7 +228,7 @@ fn copies_keep_what_shows_and_numbers_count_on() -> Result<()> {
     let before = b.doc.clone();
     for name in ["Snare", "Two", "Kick", " "] {
         let refused = b.doc.new_playlists(&set([0]), Some(name), false);
-        assert_eq!(refused.is_err(), name != "Two", "{name}");
+        assert!(refused.is_err(), "{name}");
         b.doc = before.clone();
     }
     assert!(
@@ -400,9 +402,9 @@ fn deleting_a_playlist_leaves_what_others_use() -> Result<()> {
     let lane = b.doc.playlists(0)[0].lane;
     let known = brotools_engine::file_sha256(&b.dir.path().join("K.wav"))?;
     b.doc.tracks[lane].clips[0].sha256 = Some(known.clone());
-    assert!(b.doc.delete_playlists(&set([0])).is_err());
+    assert!(b.doc.delete_playlists(0, &set([0])).is_err());
     let before = b.doc.clone();
-    b.doc.delete_playlists(&set([lane]))?;
+    b.doc.delete_playlists(0, &set([lane]))?;
     assert_eq!(rows(&b.doc), rows(&before));
     let two = at(&b.doc, "Two · L");
     assert_eq!(b.doc.tracks[two].clips[0].sha256, Some(known));
@@ -416,8 +418,9 @@ fn deleting_a_playlist_leaves_what_others_use() -> Result<()> {
     b.doc.new_playlists(&set([two + 1]), None, false)?;
     let count = b.doc.tracks.len();
     let two = at(&b.doc, "Two.01 · L");
-    b.doc
-        .delete_playlists(&set([b.doc.playlists(two)[0].lane]))?;
+    let lanes = set([b.doc.playlists(two)[0].lane]);
+    assert!(b.doc.delete_playlists(0, &lanes).is_err());
+    b.doc.delete_playlists(two, &lanes)?;
     assert_eq!(b.doc.tracks.len(), count - 2);
     assert_eq!(b.doc.linked([two]).len(), 2);
     b.render()?;
@@ -478,7 +481,7 @@ fn keys_and_copies_follow_the_track() -> Result<()> {
     let first = *new.first().unwrap();
     assert_eq!((new.len(), b.doc.playlists(first).len()), (1, 1));
     assert_eq!(b.doc.tracks[first].take, None);
-    assert_eq!(b.doc.tracks[first].props.playlist, 0);
+    assert_eq!(b.doc.tracks[first].props.playlist, None);
     // They move, and go, with their track.
     let end = b.doc.tracks.len();
     let kick = at(&b.doc, "Kick");
@@ -617,5 +620,290 @@ fn any_order_of_commands_loses_no_clip() -> Result<()> {
     assert!(steps.iter().any(|s| s.name == "New Playlist"));
     assert!(steps.iter().any(|s| s.name == "Change Playlist"));
     assert!(steps.iter().all(|s| s.name != "New Track"));
+    Ok(())
+}
+
+#[test]
+fn audiosuite_and_ranges_pass_playlists_aside_by() -> Result<()> {
+    let mut b = bench()?;
+    b.doc.new_playlists(&set([0]), None, false)?;
+    let aside = b.doc.playlists(0)[0].lane;
+    let snare = at(&b.doc, "Snare");
+    // It lies between the rows that a selection goes across.
+    assert!((0..snare).contains(&aside));
+    b.doc.save_new(&b.path)?;
+    let before = b.doc.tracks[aside].clone();
+    assert_eq!(b.doc.linked(0..=snare), set([0, snare]));
+    let mut target = Target {
+        tracks: b.doc.linked(0..=snare),
+        range: 150..400,
+        clip: None,
+    };
+    let job = AudioSuite::new("trim");
+    let progress = Progress::default();
+    let (made, _) = job.render(&b.doc, &b.path, &mut b.pool, &target, &progress)?;
+    assert_eq!(made.tracks[aside], before);
+    assert_ne!(made.tracks[snare], b.doc.tracks[snare]);
+    // Whoever asks for it by mistake is refused, also for a preview.
+    target.tracks.insert(aside);
+    let render = job.render(&b.doc, &b.path, &mut b.pool, &target, &progress);
+    assert!(render.is_err());
+    let folder = b.dir.path();
+    let listen = job.preview(&b.doc, &b.path, &mut b.pool, &target, folder, &progress);
+    assert!(listen.is_err());
+    // So are commits and new names. Edits of a range leave it alone.
+    let commit = Commit {
+        tracks: set([aside]),
+        up_to: None,
+        range: None,
+        consolidate: false,
+        volume: false,
+        pan: false,
+        sends: true,
+        groups: true,
+        after_last: false,
+        source: CommitSource::Keep,
+    };
+    let (none, watch) = (Reserved::default(), Watch::default());
+    let refused = b
+        .doc
+        .commit_tracks(&b.path, &mut b.pool, &commit, &none, &watch);
+    assert!(refused.unwrap_err().to_string().contains("not showing"));
+    let names = [(aside, "Other".to_owned())].into();
+    assert!(b.doc.rename_tracks(&names).is_err());
+    let all = (0..b.doc.tracks.len()).collect();
+    b.doc.clear_range(&all, 0..300, false)?;
+    assert_eq!(b.doc.tracks[aside], before);
+    Ok(())
+}
+
+#[test]
+fn a_group_returns_to_its_originals_through_a_take() -> Result<()> {
+    let mut b = bench()?;
+    let before = b.doc.clone();
+    b.doc.duplicate_take(0)?;
+    let snare = at(&b.doc, "Snare");
+    group(&mut b.doc, 1, set([0, snare]))?;
+    show(&mut b.doc, "Kick", "Kick · Take 1")?;
+    assert_eq!(b.doc.tracks[at(&b.doc, "Snare.01")].clips, []);
+    // It also holds after the session was saved and opened.
+    b.doc.save_new(&b.path)?;
+    b.doc = Session::load(&b.path)?;
+    show(&mut b.doc, "Kick · Take 1", "Kick")?;
+    let snare = at(&b.doc, "Snare");
+    assert_eq!(b.doc.tracks[snare].clips, before.tracks[1].clips);
+    assert_eq!(lists(&b.doc, snare), ["Snare", "Snare.01"]);
+    assert_eq!(lists(&b.doc, 0), ["Kick", "Kick · Take 1"]);
+    // A take that comes later is numbered behind all others.
+    b.doc.duplicate_take(0)?;
+    b.doc.new_playlists(&set([0]), None, false)?;
+    let last = lists(&b.doc, 0);
+    assert_eq!(last[2..], ["Kick · Take 2", "Kick.03"]);
+    Ok(())
+}
+
+#[test]
+fn damaged_playlists_are_refused_everywhere() -> Result<()> {
+    let mut b = bench()?;
+    b.doc.new_playlists(&set([0, 2]), None, true)?;
+    let whole = b.doc.clone();
+    let left = b.doc.playlists(at(&whole, "Two.01 · L"))[0].lane;
+    let (kick, right) = (b.doc.playlists(0)[0].lane, left + 1);
+    assert_eq!(whole.tracks[right].name, "Two · R");
+    type Damage<'a> = (&'a str, usize, fn(&mut Track));
+    let damages: [Damage; 14] = [
+        ("one side shows", right, |t| t.props.aside = false),
+        ("two numbers", right, |t| t.props.playlist = Some(9)),
+        ("no number", kick, |t| t.props.playlist = None),
+        ("a double number", kick, |t| t.props.playlist = Some(1)),
+        ("no take", kick, |t| t.take = None),
+        ("main aside", 0, |t| t.props.aside = true),
+        ("main without number", 0, |t| t.props.playlist = None),
+        ("another shape", kick, |t| t.take.as_mut().unwrap().side = 1),
+        ("plug-ins", kick, |t| t.inserts.push(Insert::new("gate"))),
+        ("a group", kick, |t| _ = t.props.groups.insert(1)),
+        ("a fader", kick, |t| t.gain = 0.5),
+        ("comments", kick, |t| t.props.comments = "loud".into()),
+        ("an input", kick, |t| {
+            t.input = Some(Input {
+                first: 0,
+                stereo: false,
+            })
+        }),
+        ("a folder", kick, |t| t.props.within = Some(1)),
+    ];
+    for (n, (what, i, damage)) in damages.into_iter().enumerate() {
+        b.doc = whole.clone();
+        damage(&mut b.doc.tracks[i]);
+        assert!(b.render().is_err(), "played with {what}");
+        let path = b.dir.path().join(format!("{n}.brotools"));
+        assert!(b.doc.save_new(&path).is_err(), "saved with {what}");
+        assert!(b.doc.without_playlists().is_err(), "exported with {what}");
+        let damaged = b.doc.clone();
+        let two = at(&b.doc, "Two.01 · L");
+        assert!(b.doc.delete_playlists(two, &set([left])).is_err());
+        assert!(b.doc.new_playlists(&set([0]), None, false).is_err());
+        assert!(b.doc.step_playlists(&set([0]), true).is_err(), "{what}");
+        assert!(b.doc.select_take(0).is_err(), "{what}");
+        assert_eq!(b.doc, damaged);
+    }
+    b.doc = whole;
+    b.render()?;
+    Ok(())
+}
+
+#[test]
+fn no_two_playlists_get_one_name() -> Result<()> {
+    let mut b = bench()?;
+    group(&mut b.doc, 1, set([0, 1]))?;
+    let before = b.doc.clone();
+    // Its own name stays with the old playlist. The others get theirs with it, and
+    // Two is what the pair is called.
+    for name in ["Kick", "Snare", "Snare.01", "Two", "Two · L", "Bus"] {
+        let refused = b.doc.new_playlists(&set([0]), Some(name), false);
+        assert!(refused.is_err(), "{name}");
+        assert_eq!(b.doc, before);
+    }
+    // Only a side of a pair is a side. A mono track may be called like one.
+    let mut b = bench()?;
+    b.doc.tracks[0].name = "Room · L".into();
+    assert_eq!((b.doc.title(0), b.doc.title(3)), ("Room · L", "Two"));
+    b.doc.new_playlists(&set([0]), Some("Room"), false)?;
+    b.doc.new_playlists(&set([0]), None, false)?;
+    assert_eq!(lists(&b.doc, 0), ["Room · L", "Room", "Room.02"]);
+    let named = b.doc.without_playlists()?.1;
+    assert_eq!(named[0], ["Room.02", "Room · L"]);
+    // An old session can have one name twice. The list still tells them apart.
+    let lanes = b.doc.playlists(0);
+    b.doc.tracks[lanes[1].lane].name = "Room · L".into();
+    assert_eq!(lists(&b.doc, 0)[..2], ["Room · L (1)", "Room · L (2)"]);
+    Ok(())
+}
+
+#[test]
+fn other_clip_groups_outlive_the_one_that_parts() -> Result<()> {
+    let mut b = bench()?;
+    let starts = [0, 500, 700, 900, 1_100];
+    b.doc.tracks[0].clips = starts.map(|start| clip("K.wav", start, 0, 100)).into();
+    b.doc.tracks[1].clips = vec![clip("S.wav", 0, 0, 100)];
+    b.doc.group_clips(&set([0]), 900..1_200, None)?;
+    b.doc.group_clips(&set([0]), 500..800, None)?;
+    let place = |doc: &Session, start| {
+        let mut clips = doc.tracks[0].clips.iter();
+        (0, clips.position(|c| c.start == start).unwrap())
+    };
+    let one = |doc: &Session, start| Clips::from([place(doc, start)]);
+    let own = one(&b.doc, 500);
+    b.doc.ungroup_clips(&own, false)?;
+    b.doc.group_clips(&set([0, 1]), 0..100, None)?;
+    let kept = b.doc.tracks[0].clips.clone();
+    for copy in [false, true] {
+        let mut doc = b.doc.clone();
+        doc.new_playlists(&set([0]), None, copy)?;
+        if copy {
+            // What shows can be put back together as well, and alone.
+            assert_eq!(doc.tracks[0].clips, kept);
+            let own = one(&doc, 500);
+            doc.regroup_clips(&own)?;
+        }
+        show(&mut doc, "Kick.01", "Kick")?;
+        let own = one(&doc, 500);
+        doc.regroup_clips(&own)?;
+        let pair = doc.whole_clips(&one(&doc, 500))?;
+        assert_eq!(pair, [place(&doc, 500), place(&doc, 700)].into());
+        assert_eq!(doc.whole_clips(&one(&doc, 900))?.len(), 2);
+        // Only the group that went across has parted.
+        assert_eq!(doc.whole_clips(&one(&doc, 0))?.len(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn the_last_playlist_leaves_a_plain_track() -> Result<()> {
+    let mut b = bench()?;
+    let gone = |doc: &Session, i| {
+        let lanes = doc.playlists(i).into_iter().filter(|l| l.aside);
+        lanes.map(|l| l.lane).collect::<BTreeSet<_>>()
+    };
+    for (track, name) in [("Kick", "Best"), ("Two · L", "Wide")] {
+        let i = at(&b.doc, track);
+        b.doc.new_playlists(&set([i]), Some(name), true)?;
+        let lanes = gone(&b.doc, i);
+        b.doc.delete_playlists(i, &lanes)?;
+        for i in b.doc.linked([i]) {
+            assert_eq!(b.doc.tracks[i].props.playlist, None);
+        }
+        // Nothing is left that a file could lose without a word.
+        assert_eq!(b.doc.playlist_name(i)?, format!("{name}.01"));
+    }
+    assert_eq!(b.doc.tracks[0].take, None);
+    // Where takes still show, their numbers go on.
+    b.doc.duplicate_take(0)?;
+    b.doc.new_playlists(&set([0]), None, false)?;
+    let lanes = gone(&b.doc, 0);
+    b.doc.delete_playlists(0, &lanes)?;
+    assert_eq!(lists(&b.doc, 0), ["Best · Take 1", "Best.02"]);
+    b.render()?;
+    Ok(())
+}
+
+#[test]
+fn time_put_into_the_session_reaches_all_playlists() -> Result<()> {
+    let mut b = bench()?;
+    b.doc.new_playlists(&set([0]), None, true)?;
+    let place = |bar| Place {
+        bar,
+        beat: 1,
+        tick: 0,
+    };
+    let bars = Realign::Bars { samples: true };
+    b.doc.insert_time(place(1), place(2), None, bars)?;
+    let lanes = b.doc.playlists(0);
+    let starts = |doc: &Session| [0, 1].map(|n: usize| doc.tracks[lanes[n].lane].clips[0].start);
+    let [old, new] = starts(&b.doc);
+    assert!(old > 0 && old == new && b.doc.is_aside(lanes[0].lane));
+    b.doc.cut_time(place(1), place(2), bars)?;
+    assert_eq!(starts(&b.doc), [0, 0]);
+    Ok(())
+}
+
+#[test]
+fn commands_on_all_tracks_leave_playlists_plain() -> Result<()> {
+    let mut b = bench()?;
+    b.doc.new_playlists(&set([0]), None, true)?;
+    // A folder that a master mutes hands that down when it goes.
+    b.doc.move_to_new_folder(&set([0]), "All", false, false)?;
+    b.doc.add_vca("Lead", 0)?;
+    let (folder, master) = (at(&b.doc, "All"), at(&b.doc, "Lead"));
+    group(&mut b.doc, 1, set([folder]))?;
+    b.doc.assign_vca(master, Some(1), true)?;
+    (b.doc.tracks[master].mute, b.doc.tracks[master].gain) = (true, 0.5);
+    b.render()?;
+    let mut what = Duplicate {
+        groups: false,
+        automation: false,
+        ..Default::default()
+    };
+    for automation in [false, true] {
+        what.automation = automation;
+        let folder = at(&b.doc, "All");
+        b.doc.duplicate_tracks(&set([folder]), &what)?;
+        b.render()?;
+    }
+    b.doc.delete_groups(&BTreeSet::from([1]), true)?;
+    b.render()?;
+    let folder = at(&b.doc, "All");
+    assert!(!b.doc.have_aside(&set([folder]), false));
+    assert!(b.doc.have_aside(&set([folder]), true));
+    b.doc.delete_tracks(&set([folder]), false)?;
+    b.render()?;
+    let kick = at(&b.doc, "Kick.01");
+    b.doc.set_active(&set([kick]), false)?;
+    b.doc.set_hidden(&set([kick]), true)?;
+    b.doc.set_color(&set([kick]), Some([1, 2, 3]))?;
+    b.render()?;
+    assert!(b.doc.have_aside(&set([kick]), false));
+    let snare = at(&b.doc, "Snare");
+    assert!(!b.doc.have_aside(&set([snare]), true));
     Ok(())
 }
