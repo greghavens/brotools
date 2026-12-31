@@ -38,6 +38,8 @@ const FILES: usize = 4096;
 /// The largest list that is written or read.
 const STORE: usize = 256 << 20;
 const VERSION: u32 = 2;
+/// Ahead of what the first version of the list knew a file by.
+const BEFORE: &str = "1:";
 
 /// Where the plug-ins of a system are, those of the user first. `var` reads the
 /// environment, with `HOME` for the folder of the user.
@@ -301,7 +303,13 @@ pub struct Entry {
 }
 impl Entry {
     fn is(&self, own: &Identity) -> bool {
-        (self.size, &self.sha256) == (own.size, &own.sha256)
+        let sha256 = self.before().unwrap_or(&self.sha256);
+        (self.size, sha256) == (own.size, &own.sha256)
+    }
+    /// What the first version of the list knew it by. For a folder that was another
+    /// number than now.
+    fn before(&self) -> Option<&str> {
+        self.sha256.strip_prefix(BEFORE)
     }
 }
 /// All that was found on this computer, in the order of the folders.
@@ -337,6 +345,38 @@ impl List {
     pub fn load(store: &Path) -> Self {
         Self::read(store).ok().flatten().unwrap_or_default()
     }
+    /// The first version of the list. What crashed or hung is still left alone, and all the
+    /// rest is looked into again.
+    fn first(bytes: &[u8]) -> Option<Self> {
+        #[derive(Deserialize)]
+        struct Old {
+            file: String,
+            size: u64,
+            sha256: String,
+            here: bool,
+            outcome: Outcome,
+        }
+        #[derive(Deserialize)]
+        struct First {
+            version: u32,
+            entries: Vec<Old>,
+        }
+        let old = serde_json::from_slice::<First>(bytes).ok();
+        let old = old.filter(|o| o.version == 1)?.entries.into_iter();
+        let bad = old.filter(|o| o.outcome.is_bad()).map(|o| Entry {
+            place: o.file.clone(),
+            file: o.file,
+            size: o.size,
+            sha256: format!("{BEFORE}{}", o.sha256),
+            here: o.here,
+            outcome: o.outcome,
+        });
+        Some(Self {
+            version: VERSION,
+            entries: bad.collect(),
+            cut: true,
+        })
+    }
     /// The same for whoever writes the next one. None if there is no list yet, or a
     /// damaged one, which is put aside. An error is no reason to forget it.
     fn read(store: &Path) -> Result<Option<Self>> {
@@ -363,8 +403,7 @@ impl List {
             Ok(head) if head.version > VERSION => {
                 Err("the list of plug-ins is of a newer Bro Tools".into())
             }
-            // One from before, or none at all.
-            _ => Ok(None),
+            _ => Ok(Self::first(&bytes)),
         }
     }
     /// In one step, so that a crash leaves the old or the new one.
@@ -537,7 +576,7 @@ impl Scan<'_> {
     ) -> Result<List> {
         // Two at once would forget what the other has learnt.
         let _turn = Turn::take(self.store)?;
-        let old = match List::read(self.store)? {
+        let mut old = match List::read(self.store)? {
             Some(old) => old,
             None => {
                 put_aside(self.store)?;
@@ -550,26 +589,43 @@ impl Scan<'_> {
             .iter()
             .map(|e| (e.place.clone(), e.file.clone()));
         let known = known.collect::<Vec<_>>();
+        let first = old.entries.iter().filter(|e| e.before().is_some());
+        let first = first.map(|e| e.file.clone()).collect::<Vec<_>>();
         let one = match which {
             Which::Again(one) => Some(one.to_path_buf()),
             _ => None,
         };
         // Everything that asks a drive is in here, or one that has gone away would keep
         // the lock for ever.
-        let (walk, gone, asked) = within(READS, &|| Ok(()), move || {
+        let (walk, gone, asked, moved) = within(READS, &|| Ok(()), move || {
+            // These were known by the way that led there.
+            let moved = first.into_iter().filter_map(|file| {
+                let there = Path::new(&file).canonicalize().ok()?;
+                Some((file, key(&there)))
+            });
+            let moved = moved.collect::<BTreeMap<_, _>>();
             let mut walk = Walk::default();
             folders.iter().for_each(|f| walk.folder(f, 0));
             let there = walk.files.iter().map(|f| &f.1).collect::<BTreeSet<_>>();
+            let known = known.into_iter().map(|(place, file)| {
+                let place = moved.get(&place).cloned().unwrap_or(place);
+                (place, file)
+            });
             let missing = |file: &String| {
                 let there = fs::symlink_metadata(file);
                 there.is_err_and(|e| e.kind() == ErrorKind::NotFound)
             };
-            let gone = known.into_iter().filter(|k| !there.contains(&k.0));
+            let gone = known.filter(|k| !there.contains(&k.0));
             let gone = gone.filter(|k| missing(&k.1)).map(|k| k.0);
             let gone = gone.collect::<BTreeSet<_>>();
-            (walk, gone, one.map(|one| one.canonicalize()))
+            (walk, gone, one.map(|one| one.canonicalize()), moved)
         })?;
         let asked = asked.transpose()?.map(|one| key(&one));
+        for entry in &mut old.entries {
+            if let Some(place) = moved.get(&entry.place) {
+                entry.place.clone_from(place);
+            }
+        }
         let mut known = Known::new(old, &walk, &gone);
         for (n, (file, place)) in walk.files.iter().enumerate() {
             if !each(file, n, walk.files.len()) {
@@ -624,7 +680,9 @@ impl Scan<'_> {
             Err(e) => return Ok(unread(e.to_string())),
         };
         if !again {
-            let same = old.filter(|o| o.is(&own));
+            // The number of a folder was made in another way before, so its size has to do.
+            let as_before = |o: &Entry| o.before().is_some() && o.size == own.size;
+            let same = old.filter(|o| o.is(&own) || as_before(o));
             let same = same.or_else(|| known.bad(&own));
             if let Some(same) = same.filter(|s| !matches!(s.outcome, Outcome::Refused(_))) {
                 return Ok(entry(own, same.outcome.clone()));
