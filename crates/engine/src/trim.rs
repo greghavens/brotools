@@ -24,7 +24,7 @@ pub enum Edge {
 }
 
 /// The part of a clip in this window. Fades at an edge follow it.
-pub(super) fn trimmed(clip: &Clip, window: &Range<u64>) -> Result<Option<Clip>> {
+fn trimmed(clip: &Clip, window: &Range<u64>) -> Result<Option<Clip>> {
     let Some(mut out) = takes::portion(clip, window.clone())? else {
         return Ok(None);
     };
