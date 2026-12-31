@@ -3,7 +3,7 @@ use super::super::export::{BLANK, BLANKS, export};
 use super::add::{grouped_as, sending};
 use super::newcomers::one_sided;
 use super::order::layout_with;
-use super::recordings::{part, record};
+use super::recordings::{Song, part, record};
 use super::*;
 use brotools_engine::{FadeShape, Fades, Pan, Track};
 
@@ -125,4 +125,52 @@ fn a_session_becomes_a_new_pro_tools_session() {
         (slow.session.sample_rate, slow.session.tracks.len()),
         (44_100, 3)
     );
+
+    // The other way round, a track comes with its playlists and goes back with them.
+    let mut blocks = super::order::several(&[("Mono", 2)]);
+    let mut put = |kind: u16, rows: &[Vec<u8>]| {
+        let own = blocks.iter_mut().find(|b| b[7..9] == kind.to_le_bytes());
+        *own.unwrap() = list(kind, rows);
+    };
+    let lists = [
+        ("Mono", 0, 0),
+        ("Wide", 2, 0),
+        ("Wide", 3, 0),
+        ("Old take", 1, 9_000),
+    ];
+    let lists = lists.map(|(n, clip, at)| playlist(0x1052, 0x1050, n, &[At(clip, at, PLAIN)]));
+    put(0x1054, &lists);
+    let rows = [("Mono", &[0][..]), ("Wide", &[1, 2]), ("Old take", &[3])];
+    put(0x1015, &rows.map(|(n, channels)| track(n, channels)));
+    let raw = document(&blocks, 0xc5);
+    let mut song = Song::of(
+        raw.clone(),
+        &[("Mono.wav", 1, 96_000), ("Wide.wav", 2, 48_000)],
+    );
+    let main = song
+        .now
+        .tracks
+        .iter()
+        .position(|t| t.name == "Mono")
+        .unwrap();
+    let lists = |s: &Session| {
+        let all = s.playlists(main).into_iter();
+        all.map(|l| (l.name, l.aside)).collect::<Vec<_>>()
+    };
+    let is = |name: &str, aside| (name.to_owned(), aside);
+    assert_eq!(lists(&song.now), [is("Mono", false), is("Old take", true)]);
+    assert_eq!(song.save(), (raw, vec![]));
+    // The other one shows now, and the first is moved while it does not.
+    let other = song.now.playlists(main)[1].lane;
+    song.now.choose_playlist(main, other).unwrap();
+    song.now.tracks[other].clips[0].start = 7;
+    let (bytes, lost) = song.save();
+    // Rows of other playlists keep their names, and that is said.
+    assert_eq!(lost, ["Mono: name"]);
+    fs::write(song.dir().join("Song/Again.ptx"), bytes).unwrap();
+    let again = open(&song.dir().join("Song/Again.ptx"), &Choices::default());
+    let again = again.unwrap().session;
+    let other = again.playlists(main).iter().find(|l| l.aside).unwrap().lane;
+    let starts = [main, other].map(|i| again.tracks[i].clips[0].start);
+    assert_eq!(starts, [9_000, 7]);
 }
