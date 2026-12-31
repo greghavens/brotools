@@ -74,6 +74,7 @@ impl Studio {
         (key, act)
     }
     fn setup_face(&mut self, ui: &mut egui::Ui) -> Option<Action> {
+        self.time_delays();
         let doc = self.doc.as_ref()?;
         let code = doc.timecode;
         self.setup.typed.take_if(|t| t.0 != code);
@@ -97,11 +98,14 @@ impl Studio {
             text(ui, place, Align2::RIGHT_CENTER, 10., ink, word);
         };
 
+        let view = self.delays.view(doc, 0, self.preferences.delay_ms);
+        let unit = if view.ms { "ms" } else { "samples" };
+        let delay = format!("{} {unit}", view.written(self.delays.now.system as f64));
         let hz = f64::from(doc.sample_rate) / 1000.;
         for (top, left, wide, spot, word, value) in [
             (36., 0., 87., 91., "Sample Rate:", Some(format!("{hz} kHz"))),
             (84., 0., 87., 91., "Clock Source:", None),
-            (108., 0., 87., 91., "System Delay:", None),
+            (108., 0., 87., 91., "System Delay:", Some(delay)),
             (84., 200., 93., 297., "Ch 1-2 Input:", None),
             (60., 415., 110., 529., "Session Length:", None),
             (84., 415., 110., 529., "Incoming Time:", None),
