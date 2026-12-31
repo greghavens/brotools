@@ -9,6 +9,8 @@ use zoom_toggle::{Choices, SIZE};
 
 const FILE: &str = "preferences.json";
 pub(super) const FOLLOWS: &str = "Insertion Follows Playback";
+pub(super) const SEND_METERS: &str = "Show Send Assignment Level Meter";
+const SENDS: &str = "show_send_assignment_level_meter";
 const MONITOR: &str = "input_monitoring_follows_selected_track";
 
 /// An object with its values as they are written, which may be more than can be
@@ -47,6 +49,7 @@ pub(super) enum Page {
     Operation,
     #[default]
     Editing,
+    Metering,
     Midi,
 }
 /// The settings as they are being changed.
@@ -54,6 +57,7 @@ pub(super) enum Page {
 pub(super) struct Draft {
     pub follows: bool,
     pub monitor: bool,
+    pub send_meters: bool,
     pub zoom: Choices,
 }
 #[derive(Default)]
@@ -63,6 +67,8 @@ pub(super) struct Preferences {
     pub follows: bool,
     /// MIDI Input Monitoring Follows Selected Track.
     pub monitor: bool,
+    /// Without Show Send Assignment Level Meter.
+    pub bare_sends: bool,
     pub page: Page,
     /// What the window opened with, and what it shows now.
     pub open: Option<(Draft, Draft)>,
@@ -80,6 +86,8 @@ impl Preferences {
         self.follows = follows.as_bool().unwrap_or(self.follows);
         let monitor = &saved["midi"][MONITOR];
         self.monitor = monitor.as_bool().unwrap_or(self.monitor);
+        let meters = &saved["metering"][SENDS];
+        self.bare_sends = !meters.as_bool().unwrap_or(!self.bare_sends);
         *thru_off = !saved["midi"]["thru"].as_bool().unwrap_or(!*thru_off);
         zoom.read(&saved["editing"]["zoom_toggle"]);
     }
@@ -120,10 +128,16 @@ impl Studio {
         self.preferences.monitor = on;
         self.keep_preference("midi", MONITOR, on.into());
     }
+    /// Whether the buttons of sends show levels.
+    pub(super) fn meter_sends(&mut self, on: bool) {
+        self.preferences.bare_sends = !on;
+        self.keep_preference("metering", SENDS, on.into());
+    }
     pub(super) fn open_preferences(&mut self) {
         let now = Draft {
             follows: self.preferences.follows,
             monitor: self.preferences.monitor,
+            send_meters: !self.preferences.bare_sends,
             zoom: self.zooming.toggle.choices,
         };
         self.preferences.open = Some((now, now));
@@ -135,6 +149,9 @@ impl Studio {
         }
         if now.monitor != was.monitor {
             self.follow_selected(now.monitor);
+        }
+        if now.send_meters != was.send_meters {
+            self.meter_sends(now.send_meters);
         }
         if now.zoom != was.zoom {
             self.zooming.toggle.choices = now.zoom;
@@ -181,7 +198,7 @@ pub(super) fn face(ui: &mut egui::Ui, page: &mut Page, draft: &mut Draft) -> Opt
         ("Operation", Some(Page::Operation)),
         ("Editing", Some(Page::Editing)),
         ("Mixing", None),
-        ("Metering", None),
+        ("Metering", Some(Page::Metering)),
         ("Processing", None),
         ("MIDI", Some(Page::Midi)),
     ]
@@ -205,6 +222,12 @@ pub(super) fn face(ui: &mut egui::Ui, page: &mut Page, draft: &mut Draft) -> Opt
             check(ui, place, &mut draft.follows, name);
         }
         Page::Editing => zoom_toggle::page(ui, all, &mut draft.zoom),
+        Page::Metering => {
+            let head = at(40., 14., 16., 200.).left_center();
+            text(ui, head, Align2::LEFT_CENTER, 11., HEAD, "Display");
+            let place = at(64., 14., 20., 420.);
+            check(ui, place, &mut draft.send_meters, SEND_METERS);
+        }
         Page::Midi => {
             let name = "MIDI Input Monitoring Follows Selected Track";
             check(ui, at(44., 14., 20., 420.), &mut draft.monitor, name);
