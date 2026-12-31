@@ -52,7 +52,7 @@ pub(crate) fn name(before: &Session, after: &Session) -> String {
         None => {}
     }
     type Differs = fn(&Track, &Track) -> bool;
-    let fields: [(&str, Differs); 17] = [
+    let fields: [(&str, Differs); 18] = [
         ("Rename Track", |a, b| a.name != b.name),
         ("Volume", |a, b| a.gain != b.gain),
         ("Pan", |a, b| a.balance != b.balance || a.pan != b.pan),
@@ -70,7 +70,20 @@ pub(crate) fn name(before: &Session, after: &Session) -> String {
             };
             bare(a) == bare(b) && moves(a) != moves(b)
         }),
-        ("Routing", |a, b| a.routing != b.routing),
+        ("Automation Safe", |a, b| {
+            let safe = |t: &Track| {
+                let sends = t.routing.sends.iter().map(|s| s.safe);
+                let sends = sends.collect::<Vec<_>>();
+                let inserts = t.inserts.iter().map(|i| i.safe).collect::<Vec<_>>();
+                (t.props.automation.safe, sends, inserts)
+            };
+            // One that comes, goes or moves takes its own along.
+            let alike = bare(a) == bare(b) && a.unguarded().routing == b.unguarded().routing;
+            alike && safe(a) != safe(b)
+        }),
+        ("Routing", |a, b| {
+            a.routing != b.routing && a.unguarded().routing != b.unguarded().routing
+        }),
         ("MIDI", |a, b| a.midi != b.midi),
         ("Make Active or Inactive", |a, b| {
             a.props.inactive != b.props.inactive
@@ -182,6 +195,7 @@ fn clip(a: &Clip, b: &Clip) -> &'static str {
 fn bare(track: &Track) -> Vec<Insert> {
     let bare = |i: &Insert| Insert {
         moves: Default::default(),
+        safe: false,
         ..i.clone()
     };
     track.inserts.iter().map(bare).collect()
