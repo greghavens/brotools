@@ -80,6 +80,8 @@ pub(super) struct Lanes {
     sums: riding::Sums,
     /// What the mouse holds in one of them.
     pub hand: Option<Hand>,
+    /// An edit took the lane in use away, and nothing was chosen since.
+    pub lost: bool,
 }
 impl Lanes {
     /// What this lane shows, if it is there.
@@ -118,6 +120,7 @@ impl Lanes {
     }
     pub fn clear(&mut self) {
         self.hand = None;
+        self.lost = false;
         self.own.clear();
     }
     /// The tracks have moved to other places, or are gone, and so have sends.
