@@ -474,7 +474,7 @@ impl Studio {
             }
             Ask::MuteSends { slots, every, on } => {
                 let tracks = match every {
-                    true => (0..doc.tracks.len()).collect(),
+                    true => doc.rows().collect(),
                     false => BTreeSet::from([i]),
                 };
                 if let Err(e) = self.mute_sends(&tracks, slots, on) {
@@ -497,7 +497,7 @@ impl Studio {
                 self.heights.insert(i, size);
             }
             Ask::Every(size) => {
-                self.heights = (0..doc.tracks.len()).map(|n| (n, size)).collect();
+                self.heights = doc.rows().map(|n| (n, size)).collect();
             }
             Ask::Pick(held) => self.click_name(i, held),
             Ask::Drag => self.board.drag = Some(i),
