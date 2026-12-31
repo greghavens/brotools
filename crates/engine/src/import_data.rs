@@ -1159,7 +1159,9 @@ impl<'a> Import<'a> {
                 let plugs = has(TrackData::Plugins) && has(TrackData::PluginSettings);
                 let points = |t: &Track| {
                     let of = |data, count: usize| if has(data) { count } else { 0 };
-                    let sends = t.routing.sends.iter().take(slots).map(|s| {
+                    // A send to a bus that is not here is left out as a whole.
+                    let comes = |s: &&Send| slots != usize::MAX || self.bus(&s.bus).is_some();
+                    let sends = t.routing.sends.iter().take(slots).filter(comes).map(|s| {
                         of(TrackData::SendVolume, s.gain_points.len())
                             + of(TrackData::SendPan, s.pan_points.len())
                             + of(TrackData::SendMute, s.mute_points.len())
