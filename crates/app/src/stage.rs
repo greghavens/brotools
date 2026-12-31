@@ -71,8 +71,9 @@ pub struct Line {
     peak: [AtomicU32; 2],
     /// Highest part of the available time the audio took, in thousandths.
     load: AtomicU64,
-    /// A player had the live inputs on its own buses since this was last asked.
-    carried: AtomicBool,
+    /// The transport, and something that is only tried, had the live inputs on
+    /// buses of their own since this was last asked.
+    carried: [AtomicBool; 2],
     began: Instant,
     /// When it failed, in nanoseconds since then.
     lost: AtomicU64,
@@ -89,7 +90,7 @@ impl Default for Line {
             failed: AtomicBool::new(false),
             peak: Default::default(),
             load: AtomicU64::new(0),
-            carried: AtomicBool::new(false),
+            carried: Default::default(),
             began: Instant::now(),
             lost: AtomicU64::new(0),
             trouble: Trouble::default(),
@@ -133,6 +134,11 @@ impl Line {
     fn settled(&self, then: u64) -> bool {
         fence(Acquire);
         self.changes.load(Relaxed) == then
+    }
+    fn carry(&self, players: [bool; 2]) {
+        for (shared, own) in self.carried.iter().zip(players) {
+            shared.fetch_or(own, Relaxed);
+        }
     }
     /// When the device failed, if it has.
     pub fn lost(&self) -> Option<Instant> {
@@ -539,12 +545,13 @@ impl Stage {
                 }
             }
         }
-        let holds = |p: &Option<Box<Renderer>>| p.as_ref().is_some_and(|p| p.holds_live(count));
-        if holds(&self.now) || holds(&self.leaving) {
-            // Whoever sees a level of this block sees this as well.
-            self.line.carried.store(true, Relaxed);
-            fence(Release);
+        let mut carries = [false; 2];
+        for p in [&self.now, &self.leaving].into_iter().flatten() {
+            carries[usize::from(p.aside)] |= p.holds_live(count);
         }
+        // Whoever sees a level of this block sees this as well.
+        self.line.carry(carries);
+        fence(Release);
         // A jump has been made by now, so notes go by where this block plays.
         // One that ends has gone back to the start, and what is tried has a
         // start of its own. Neither is where the cursor is.
@@ -651,6 +658,9 @@ impl Stage {
         for p in [&mut self.now, &mut self.leaving].into_iter().flatten() {
             p.end(count, time);
         }
+        // The last look may have come right after the block began.
+        fence(Release);
+        self.line.carry(carries);
         for (shared, peak) in self.line.peak.iter().zip(peak) {
             shared.fetch_max(peak.to_bits(), Relaxed);
         }
@@ -886,11 +896,13 @@ impl Out {
     pub fn take_peak(&self) -> [f32; 2] {
         [0, 1].map(|side| f32::from_bits(self.line.peak[side].swap(0, Relaxed)))
     }
-    /// Whether players had the live inputs on their own buses since the last call,
-    /// so that those of the inputs were not heard. Ask after the levels are read.
-    pub fn take_carried(&self) -> bool {
+    /// Whether the transport, and something that is only tried, had the live inputs
+    /// on buses of their own since the last call, so that those of the inputs were
+    /// not heard there. Ask after the levels are read.
+    pub fn take_carried(&self) -> [bool; 2] {
         fence(Acquire);
-        self.line.carried.swap(false, Relaxed)
+        let all = self.line.carried.each_ref();
+        all.map(|c| c.swap(false, Relaxed))
     }
     /// The highest load since the last call, in thousandths.
     pub fn take_load(&self) -> u64 {
