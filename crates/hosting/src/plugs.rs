@@ -2,7 +2,7 @@
 //! and is there for every way to play it.
 use super::{
     Helper, Hosting, State,
-    clap::{CLAP, VST3},
+    clap::FORMATS,
     print::Print,
     scan::{List, Placed},
     settings::{Request, lock},
@@ -229,7 +229,7 @@ impl Plugs {
         }
         let how = if self.0.plain {
             How::Is(kept.id.clone())
-        } else if ![CLAP, VST3].contains(&&*kept.format) {
+        } else if !FORMATS.contains(&&*kept.format) {
             How::Not("is of a kind that cannot be opened here")
         } else {
             self.list()
