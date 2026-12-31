@@ -70,7 +70,9 @@ fn standard(system: System, var: impl Fn(&str) -> Option<OsString>) -> Vec<PathB
     // decides nothing.
     let named = var("CLAP_PATH").unwrap_or_default();
     let named = std::env::split_paths(&named).filter(|p| p.is_absolute());
-    named.chain(own.into_iter().flatten().flatten()).collect()
+    let local = (system == System::Linux).then(|| "/usr/local/lib/vst3".into());
+    let own = own.into_iter().flatten().flatten().chain(local);
+    named.chain(own).collect()
 }
 /// The folders for plug-ins on this computer, there or not.
 pub fn folders() -> Vec<PathBuf> {
@@ -788,20 +790,21 @@ mod tests {
             Some(value.into())
         };
         let all = |system| standard(system, var);
-        let paths = |all: [&str; 4]| all.map(PathBuf::from).to_vec();
+        let paths = |all: &[&str]| all.iter().map(PathBuf::from).collect::<Vec<_>>();
         let [library, other] = ["CLAP", "VST3"].map(|f| format!("/Library/Audio/Plug-Ins/{f}"));
         assert_eq!(
             all(System::Linux),
-            paths([
+            paths(&[
                 "/home/a/.clap",
                 "/usr/lib/clap",
                 "/home/a/.vst3",
-                "/usr/lib/vst3"
+                "/usr/lib/vst3",
+                "/usr/local/lib/vst3"
             ])
         );
         assert_eq!(
             all(System::Mac),
-            paths([
+            paths(&[
                 &format!("/home/a{library}"),
                 &library,
                 &format!("/home/a{other}"),
@@ -810,7 +813,7 @@ mod tests {
         );
         assert_eq!(
             all(System::Windows),
-            paths([
+            paths(&[
                 "/local/Programs/Common/CLAP",
                 "/common/CLAP",
                 "/local/Programs/Common/VST3",
@@ -829,6 +832,7 @@ mod tests {
             here.join("b"),
             "/usr/lib/clap".into(),
             "/usr/lib/vst3".into(),
+            "/usr/local/lib/vst3".into(),
         ];
         assert_eq!(all, wanted);
     }
