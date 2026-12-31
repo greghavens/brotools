@@ -521,7 +521,10 @@ impl Cache {
         let now = Instant::now();
         let due = {
             let mut filled = lock(&self.filled);
-            filled.failed.retain(|page, _| kept.contains(page));
+            // One that nobody asks for now still waits, as it can be asked for again.
+            filled
+                .failed
+                .retain(|page, until| *until > now || kept.contains(page));
             let until = |p: &Page| filled.failed.get(&p.1.key(p.2)).copied();
             let all = wanted.iter().filter(|p| self.waits(p));
             let all = all.filter_map(|p| Some((until(p)?, p)));
