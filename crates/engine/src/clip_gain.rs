@@ -109,9 +109,11 @@ fn same(a: &[GainPoint], b: &[GainPoint], part: &Range<u64>) -> bool {
     let frames = points
         .iter()
         .flat_map(|p| [p.frame.saturating_sub(1).max(part.start), p.frame]);
+    // Only rounding may differ, and silence is nothing but silence.
+    let close = |x: f32, y: f32| (x - y).abs() <= 1e-5 * x.abs().max(y.abs());
     frames
         .into_iter()
-        .all(|f| (value(a, f).0 - value(b, f).0).abs() <= 1e-4)
+        .all(|f| close(value(a, f).0, value(b, f).0))
 }
 /// Moves what is in a part. The line around the old and the new place stays.
 fn slid(line: &[GainPoint], part: &Range<u64>, start: u64) -> Vec<GainPoint> {
@@ -261,6 +263,12 @@ impl Session {
             Ok(())
         })
     }
+    /// A track with its other side, in the order of the channels.
+    fn left_first(&self, track: usize) -> Result<Vec<usize>> {
+        let mut sides = self.lanes(&[track].into())?.concat();
+        sides.sort_by_key(|&t| self.tracks[t].take.map(|take| take.side));
+        Ok(sides)
+    }
     /// What Copy takes, from one clip alone with both its sides.
     pub fn copy_clip_gain(&self, clip: (usize, usize), range: &Range<u64>) -> Result<CopiedGain> {
         let one = self.clip(clip)?;
@@ -268,7 +276,7 @@ impl Session {
             return Err("select one clip, or a part of one".into());
         }
         let mut sides = vec![];
-        for t in self.lanes(&[clip.0].into())?.concat() {
+        for t in self.left_first(clip.0)? {
             let clip = self.clip((t, clip.1))?;
             if clip.props.bypassed.is_some() {
                 return Err("the clip gain is bypassed. Unbypass it first".into());
@@ -293,7 +301,7 @@ impl Session {
             return Err("place the cursor in a clip".into());
         }
         let range = from..one.end();
-        let sides = self.lanes(&[clip.0].into())?.concat();
+        let sides = self.left_first(clip.0)?;
         let first = gain.sides.first().ok_or("copy clip gain first")?;
         if sides.len() != gain.sides.len() && gain.sides.iter().any(|s| s != first) {
             return Err(
