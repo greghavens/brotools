@@ -277,6 +277,13 @@ impl Studio {
         p.item(ui, open, "Identify Sync Point", "", Command::Sync);
         p.item(ui, any, "Remove Sync Point", "", Command::Unsync);
         p.item(ui, any, "Quantize to Grid", "Ctrl+0", Command::Quantize);
+        p.item(
+            ui,
+            any,
+            "Elastic Properties…",
+            "",
+            Do::Ask(Self::ask_elastic),
+        );
         ui.menu_button("Clip Gain", |ui| {
             p.item(ui, any, "Clear Clip Gain", "", Command::ClearGain);
             let copy = Do::Ask(|s| s.copy_gain(false));

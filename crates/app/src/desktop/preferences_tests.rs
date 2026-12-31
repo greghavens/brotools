@@ -91,6 +91,8 @@ fn single_choices_are_kept_and_count_at_once() -> Result<()> {
         follow_pan: false,
         lights: usual::Lights::Never,
         f11: false,
+        cache: 4096,
+        scrubs: false,
     };
     studio.take_preferences(was, now);
     assert_eq!(studio.preferences.usual, now.usual);

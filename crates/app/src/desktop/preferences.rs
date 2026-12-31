@@ -147,6 +147,7 @@ impl Preferences {
             _ => {}
         }
         self.usual.read(&saved);
+        brotools_engine::hold_recordings(self.usual.cache << 20);
         zoom.read(&saved["editing"]["zoom_toggle"]);
     }
     /// Writes one setting, or those named of a group. The others stay as another running Bro Tools may
@@ -264,6 +265,7 @@ impl Studio {
                 self.keep_preference(page, name, new);
             }
         }
+        brotools_engine::hold_recordings(self.preferences.usual.cache << 20);
         if now.zoom != was.zoom {
             self.zooming.toggle.choices = now.zoom;
             let mut new = now.zoom.written();
@@ -337,18 +339,12 @@ pub(super) fn face(ui: &mut egui::Ui, page: &mut Page, draft: &mut Draft) -> Opt
             keypad::page(ui, all, &mut draft.keypad);
             let place = at(152., 14., 20., 400.);
             check(ui, place, &mut draft.marker, dynamic::FOLLOWS);
-            let head = at(186., 14., 16., 200.).left_center();
-            text(ui, head, Align2::LEFT_CENTER, 11., HEAD, "Record");
             let name = "Disable \"Input\" When Disarming Track (In \"Stop\")";
-            check(ui, at(208., 14., 20., 400.), &mut draft.disarms, name);
+            check(ui, at(230., 14., 20., 400.), &mut draft.disarms, name);
             let name = "Mute Record-Armed Tracks While Stopped";
-            check(ui, at(230., 14., 20., 400.), &mut draft.mutes, name);
-            check(
-                ui,
-                at(264., 14., 20., 400.),
-                &mut draft.scripts,
-                scripts::NAME,
-            );
+            check(ui, at(252., 14., 20., 400.), &mut draft.mutes, name);
+            let place = at(286., 14., 20., 400.);
+            check(ui, place, &mut draft.scripts, scripts::NAME);
         }
         Page::Editing => {
             zoom_toggle::page(ui, all, &mut draft.zoom);

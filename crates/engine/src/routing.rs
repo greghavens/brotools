@@ -1390,7 +1390,8 @@ impl Graph {
                     *to = pad.step(*x);
                 }
             }
-            racks[i].run(&mut buffers[i][..out.len()], detectors, own, timeline.start);
+            let from = (timeline.start, moving.places);
+            racks[i].run(&mut buffers[i][..out.len()], detectors, own, from);
             let node = &mut nodes[i];
             let [mut before, mut after] = [[0.; 2]; 2];
             // Peaks tell only of what is heard.
@@ -1420,8 +1421,10 @@ impl Graph {
             if gated {
                 let round = (timeline.end - timeline.start) as usize;
                 for (n, gate) in gates[..out.len()].iter_mut().enumerate() {
-                    if n.is_multiple_of(round) {
-                        node.gate.seek(timeline.start);
+                    match moving.places {
+                        Some(places) => node.gate.seek(places[n]),
+                        None if n.is_multiple_of(round) => node.gate.seek(timeline.start),
+                        None => {}
                     }
                     let share = match node.gate.fades() {
                         true => come.at(n + 1, late[i]),
@@ -1535,10 +1538,11 @@ impl Graph {
                 }
                 continue;
             }
-            let both = || {
-                let old = past.as_ref().map(|p| Curve::new(p.0, timeline.start));
-                (Curve::new(&curves[i], timeline.start), old)
+            let from = |at| {
+                let old = past.as_ref().map(|p| Curve::new(p.0, at));
+                (Curve::new(&curves[i], at), old)
             };
+            let both = || from(timeline.start);
             // What enters the delay after the fade already belongs to the next
             // changeover, which finds the new curve in both places.
             let fades = |n: usize| past.is_some_and(|p| p.2.at(n, 0) < 1.);
@@ -1549,7 +1553,7 @@ impl Graph {
             };
             let mut curve = both();
             let period = (timeline.end - timeline.start) as usize;
-            let held = (period == 1).then(|| both().0.sample());
+            let held = (period == 1 && moving.places.is_none()).then(|| both().0.sample());
             let mut wrap = period;
             let panned = node.path.fades().then(|| Entry {
                 since: moving.now - node.path.start,
@@ -1560,6 +1564,10 @@ impl Graph {
                 let src = buffers[i][n];
                 if n > 0 && n.is_multiple_of(period) {
                     node.seek(timeline.start);
+                }
+                if let Some(places) = moving.places {
+                    node.seek(places[n]);
+                    curve = from(places[n]);
                 }
                 let gain = post.at(offset + n + 1);
                 let was = past.filter(|_| held.is_some() && fades(n));

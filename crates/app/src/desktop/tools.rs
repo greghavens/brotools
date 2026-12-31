@@ -42,46 +42,54 @@ pub(super) enum Tool {
     Trim,
     Select,
     Grab,
+    /// Plays what it is dragged over.
+    Scrub,
     /// Draws notes. Clips have nothing for it.
     Pencil,
 }
 impl Tool {
-    pub const ALL: [(Self, &str, &str, egui::Key); 6] = [
+    pub const ALL: [(Self, &str, &str, Option<egui::Key>); 7] = [
         (
             Self::Zoom,
             "Zoom",
             "F5 · Click to zoom in, Alt-click to zoom out",
-            egui::Key::F5,
+            Some(egui::Key::F5),
         ),
         (
             Self::Trim,
             "Trim",
             "F6 · Drag the nearer end of a clip",
-            egui::Key::F6,
+            Some(egui::Key::F6),
         ),
         (
             Self::Select,
             "Select",
             "F7 · Drag across time and tracks",
-            egui::Key::F7,
+            Some(egui::Key::F7),
         ),
         (
             Self::Grab,
             "Grab",
             "F8 · Select and move clips",
-            egui::Key::F8,
+            Some(egui::Key::F8),
         ),
         (
             Self::Smart,
             "Smart Tool",
-            "F9 · Top half selects, bottom half grabs, ends trim, top corners fade",
-            egui::Key::F9,
+            "F6+F7 · Top half selects, bottom half grabs, ends trim, top corners fade",
+            None,
+        ),
+        (
+            Self::Scrub,
+            "Scrubber",
+            "F9 · Drag to hear a track under the mouse, between two tracks for both",
+            Some(egui::Key::F9),
         ),
         (
             Self::Pencil,
             "Pencil",
             "F10 · Draw notes, Alt-click to erase · again or right-click for shapes",
-            egui::Key::F10,
+            Some(egui::Key::F10),
         ),
     ];
 }
@@ -95,6 +103,7 @@ pub(super) enum Zone {
     Select,
     Grab,
     Zoom,
+    Scrub,
     Nothing,
 }
 impl Zone {
@@ -107,6 +116,7 @@ impl Zone {
             Self::Select => egui::CursorIcon::Text,
             Self::Grab => egui::CursorIcon::Grab,
             Self::Zoom => egui::CursorIcon::ZoomIn,
+            Self::Scrub => egui::CursorIcon::ResizeHorizontal,
             Self::Nothing => egui::CursorIcon::NotAllowed,
         }
     }
@@ -116,6 +126,7 @@ pub(super) fn zone(tool: Tool, clip: Option<Rect>, at: Pos2) -> Zone {
     match (tool, clip) {
         (Tool::Zoom, _) => Zone::Zoom,
         (Tool::Pencil, _) => Zone::Nothing,
+        (Tool::Scrub, _) => Zone::Scrub,
         (Tool::Select, _) | (_, None) => Zone::Select,
         (Tool::Grab, _) => Zone::Grab,
         (Tool::Trim, Some(r)) if at.x < r.center().x => Zone::TrimStart,
@@ -298,6 +309,16 @@ impl Span {
             lane: own.lane,
         })
     }
+}
+/// The Smart Tool: two neighbouring function keys at once, or Command and 7.
+pub(super) fn smart(ctx: &egui::Context) -> bool {
+    use egui::{Key, Modifiers};
+    let both = ctx.input(|i| {
+        let hit = |a, b| window::presses(i, a) > 0 && i.key_down(b);
+        let pairs = [(Key::F6, Key::F7), (Key::F7, Key::F8)];
+        pairs.into_iter().any(|(a, b)| hit(a, b) || hit(b, a))
+    });
+    both || ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Num7))
 }
 /// Whether the mouse holds something, or let go of it just now. Escape gives
 /// that up then, and leaves alone what is chosen. Some controls can be dragged
@@ -485,6 +506,7 @@ pub(super) enum Drag {
         zone: Zone,
     },
     Select,
+    Scrub,
     /// The flag of the pre-roll or the post-roll, and both amounts before.
     Roll(usize, [u64; 2]),
 }

@@ -237,6 +237,8 @@ struct Control {
     begun: AtomicBool,
     /// The turns that it goes on counting from.
     inherited: AtomicU64,
+    /// Reads what its player needs from a frame on.
+    seeker: Option<Box<dyn Fn(u64) + Send + Sync>>,
 }
 /// Where a stream is, and how it got there.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -248,6 +250,13 @@ struct Moment {
     turns: u64,
 }
 impl Control {
+    /// Has everything there that sounds after a jump to this frame. Call it ahead of
+    /// that, and never in the callback.
+    fn prepare(&self, frame: u64) {
+        if let Some(seeker) = &self.seeker {
+            seeker(frame);
+        }
+    }
     /// None while a seek is on its way. Until it goes on from another one, that
     /// of the other.
     fn moment(&self) -> Option<Moment> {
@@ -801,7 +810,12 @@ impl Renderer {
         }
         let live = if self.carries { live } else { &[] };
         self.fed |= !live.is_empty();
+        let at = self.player.position();
         self.player.render_with(frames, live);
+        let gaps = self.player.take_gaps();
+        if gaps > 0 {
+            self.ctrl.notices.lack(gaps, at);
+        }
         if let Some(cue) = self.cue.as_mut().filter(|_| self.playing) {
             cue.gone += frames.len() as u64;
         }
@@ -876,7 +890,11 @@ fn play(player: Player, id: Option<&String>) -> Result<()> {
             let cmd = match line.trim() {
                 "pause" => PAUSE,
                 "play" => PLAY,
-                "stop" => STOP,
+                "stop" => {
+                    // It goes back to the start.
+                    input.prepare(0);
+                    STOP
+                }
                 "quit" => {
                     input.done.store(true, Relaxed);
                     break;
@@ -886,7 +904,10 @@ fn play(player: Player, id: Option<&String>) -> Result<()> {
                     .and_then(|n| n.parse::<u64>().ok())
                     .filter(|n| *n < STOP - 1)
                 {
-                    Some(n) => n + 1,
+                    Some(n) => {
+                        input.prepare(n);
+                        n + 1
+                    }
                     None => {
                         eprintln!("invalid command");
                         continue;

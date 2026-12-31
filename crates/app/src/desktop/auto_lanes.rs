@@ -692,6 +692,7 @@ impl Studio {
         }
         if view(&self.auto_lanes) != shown {
             // Whatever the mouse holds belongs to what was there.
+            self.hush_scrub();
             (self.drag, self.auto_lanes.hand) = (None, None);
             self.editors.edit.cancel();
             if let Some(detective) = &mut self.editing.detective {

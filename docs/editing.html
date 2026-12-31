@@ -87,6 +87,15 @@
 <li><kbd>Ctrl</kbd>+<kbd>Alt</kbd>: change the nudge value. <kbd>+</kbd> picks the one above it in the menu, <kbd>-</kbd> the one below.</li>
 </ul>
 <p>On a Mac use <kbd>Option</kbd> for Alt and <kbd>Command</kbd> for Ctrl.</p>
+<h2 id="scrubber">Scrubber</h2>
+<p>Choose the Scrubber or press <kbd>F9</kbd>, and drag over an audio track to hear it under the mouse, forwards and backwards, up to the speed of the recording. Press near the edge between two tracks to hear both, or inside a selection to hear its first two.</p>
+<ul>
+  <li>Hold <kbd>Ctrl</kbd> (<kbd>Command</kbd> on a Mac) to move ten times finer.</li>
+  <li>Hold <kbd>Alt</kbd> (<kbd>Option</kbd> on a Mac) to shuttle. The further you drag from where you pressed, the faster it goes, up to eight times.</li>
+  <li>The insertion goes to where you stop, unless you turn off <strong>Edit Insertion Follows Scrub/Shuttle</strong> on the Operation page of the preferences. Let go with <kbd>Shift</kbd> held to extend the selection to there.</li>
+  <li>On a Mac, hold <kbd>Control</kbd> to scrub with the Selector. <kbd>Control</kbd> with <kbd>1</kbd> to <kbd>9</kbd> of the keypad locks the shuttle at a speed: 5 is normal, higher is faster, lower goes back. Plus and minus change the direction, <kbd>0</kbd> stops, and <kbd>Space</kbd> or <kbd>Esc</kbd> ends it.</li>
+</ul>
+<p>The Smart Tool is on <kbd>F6</kbd> and <kbd>F7</kbd> together, or <kbd>Ctrl+7</kbd> (<kbd>Command+7</kbd> on a Mac).</p>
 <h2 id="smart-tool">Smart Tool</h2>
 <p>The Smart Tool picks the right tool from where you point at a clip.</p>
 <ul>
@@ -230,6 +239,10 @@
 <li><kbd>Alt</kbd>-click a warp marker to remove it (<kbd>Option</kbd> on a Mac).</li>
 </ul>
 <p>To stretch a whole clip, right-click the <strong>Trim</strong> tool, choose <strong>TCE</strong> and drag the start or the end of the clip.</p>
+<h3>Change the pitch</h3>
+<p>Select one or more clips and choose <strong>Clip &gt; Elastic Properties…</strong>. <strong>Pitch Shift</strong> goes up or down by 24 semitones and cents, and the clips keep their place and length. <strong>TCE Factor</strong> sets the length in percent of what was recorded. A clip shows its pitch shift in semitones at its lower right corner, which <strong>View &gt; Clip &gt; Processing State</strong> turns on and off.</p>
+<p>With audio clips and no notes selected, <strong>Transpose by</strong> (<kbd>Alt</kbd>+<kbd>T</kbd>) shifts their pitch as well.</p>
+<p>With <strong>Varispeed</strong>, the pitch cannot be set by itself: it follows the length. With both back at 0 and 100%, and no warp markers moved, a clip plays its recording again.</p>
 <p>Each change is made ahead of playback, in a new file beside the recording, and a window shows the progress. The recording itself is never changed, and one <strong>Undo</strong> takes a change back. Both sides of a stereo track move together. With <strong>None</strong>, the clips stay as you hear them, and their warp markers go.</p>
 <h2 id="playlists">Playlists</h2>
 <p>A track can hold any number of playlists. Each one has its own clips and fades. The fader, plug-ins, sends and automation belong to the track and stay as they are when you change the playlist.</p>

@@ -24,6 +24,67 @@ fn recording(path: &Path, clicks: &[(usize, f32)]) -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_tone_goes_up_an_octave_and_keeps_its_length() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (path, file) = (
+        dir.path().join("Song.brotools"),
+        dir.path().join("Tone.wav"),
+    );
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 48_000,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut wav = hound::WavWriter::create(&file, spec)?;
+    for n in 0..96_000 {
+        wav.write_sample((n as f32 * 440. / 48_000. * std::f32::consts::TAU).sin() * 0.5)?;
+    }
+    wav.finalize()?;
+    let mut doc = Session::stems(&path, std::slice::from_ref(&file))?;
+    doc.bind_media(&path)?;
+    // A part of the recording, somewhere in the session.
+    let clip = &mut doc.tracks[0].clips[0];
+    (clip.start, clip.offset, clip.frames) = (7_000, 20_000, 48_000);
+    let start = doc.clone();
+    let mut pool = MediaPool::default();
+    let mut tune = |doc: &mut Session, cents, frames| {
+        let edits = [((0, 0), WarpEdit::Tune(cents, frames))];
+        let (reserved, watch) = (Reserved::default(), Watch::default());
+        doc.warp_clips(&path, &mut pool, &edits, &reserved, &watch)
+    };
+    for (how, _) in Elastic::ALL {
+        doc = start.clone();
+        doc.set_elastic(&[0].into(), Some(how))?;
+        if how == Elastic::Varispeed {
+            assert!(tune(&mut doc, 1_200, 48_000).is_err());
+            continue;
+        }
+        for (cents, frames, wanted) in [(1_200, 48_000, 880.), (-700, 72_000, 293.66)] {
+            assert_eq!(tune(&mut doc, cents, frames)?.len(), 1);
+            let clip = &doc.tracks[0].clips[0];
+            assert_eq!(
+                (clip.start, clip.frames, clip.cents()),
+                (7_000, frames, cents)
+            );
+            assert!((clip.recorded() - 48_000.).abs() < 1.);
+            let all = open_audio(&dir.path().join(&clip.media))?.into_samples::<f32>();
+            let all = all.collect::<std::result::Result<Vec<_>, _>>()?;
+            let from = clip.offset as usize;
+            let own = &all[from..from + frames as usize];
+            let ups = own.windows(2).filter(|w| w[0] < 0. && w[1] >= 0.).count();
+            let tone = ups as f64 * 48_000. / frames as f64;
+            assert!((tone - wanted).abs() < wanted * 0.01, "{how:?} {tone}");
+            let loud = own.iter().fold(0f32, |m, x| m.max(x.abs()));
+            assert!((0.45..0.6).contains(&loud), "{how:?} {loud}");
+        }
+        // Without either it plays the recording itself again.
+        assert!(tune(&mut doc, 0, 48_000)?.is_empty());
+        assert_eq!(doc.tracks[0].clips, start.tracks[0].clips);
+    }
+    Ok(())
+}
+#[test]
 fn a_moved_warp_marker_stretches_both_sides_and_nothing_else() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (path, file) = (dir.path().join("Song.brotools"), dir.path().join("Kit.wav"));

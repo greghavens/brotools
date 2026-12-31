@@ -154,6 +154,46 @@ impl Warps {
     }
 }
 
+/// What the Elastic Properties window shows, and what it opened with.
+pub(super) struct Properties {
+    clips: Vec<(usize, usize)>,
+    /// Hundredths of a semitone, and the length in percent of what was recorded. Those
+    /// of the first clip, and nothing else until they are changed.
+    was: (i32, f64),
+    now: (i32, f64),
+    /// The length was edited.
+    long: bool,
+    /// The pitch follows the length.
+    tape: bool,
+}
+impl Properties {
+    pub fn show(&mut self, ui: &mut egui::Ui) {
+        let grid = egui::Grid::new("elastic properties").num_columns(2);
+        grid.spacing([10., 6.]).show(ui, |ui| {
+            let (mut whole, mut cents) = (self.now.0 / 100, self.now.0 % 100);
+            for (name, value, most, unit) in [
+                ("Pitch Shift", &mut whole, 24, " semitones"),
+                ("", &mut cents, 99, " cents"),
+            ] {
+                let label = ui.label(name);
+                let edit = egui::DragValue::new(value).range(-most..=most).suffix(unit);
+                let edit = ui.add_enabled(!self.tape, edit);
+                edit.labelled_by(label.id)
+                    .on_disabled_hover_text("With Varispeed the pitch follows the length");
+                ui.end_row();
+            }
+            let most = brotools_engine::MOST_CENTS;
+            self.now.0 = (whole * 100 + cents).clamp(-most, most);
+            let label = ui.label("TCE Factor");
+            let edit = egui::DragValue::new(&mut self.now.1).range(12.5..=800.);
+            // One that is there already can be further than what is offered.
+            let edit = edit.clamp_existing_to_range(false);
+            let edit = edit.speed(0.1).max_decimals(2).suffix(" %");
+            self.long |= ui.add(edit).labelled_by(label.id).changed();
+            ui.end_row();
+        });
+    }
+}
 /// The outline of a clip with an end that is dragged.
 pub(super) fn stretched(
     clip: &brotools_engine::Clip,
@@ -227,6 +267,86 @@ impl Studio {
                 ..Default::default()
             })
         })
+    }
+    /// The selected clips, one for both sides of a pair.
+    fn elastic_clips(&self) -> Result<Vec<(usize, usize)>> {
+        if self.in_lane() {
+            return Err(lane_edit::CLIPS.into());
+        }
+        let area = self.area()?;
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let ahead = |t: usize| {
+            let mut sides = doc.linked([t]).into_iter().filter(|s| *s < t);
+            sides.any(|s| area.clips.iter().any(|c| c.0 == s))
+        };
+        let own = area.clips.iter().filter(|c| !ahead(c.0));
+        Ok(own.copied().collect())
+    }
+    /// Asks for the pitch and the length of the selected clips.
+    pub(super) fn ask_elastic(&mut self) {
+        let list = || -> Result<Properties> {
+            let clips = self.elastic_clips()?;
+            let doc = self.doc.as_ref().ok_or("open a session")?;
+            let (t, c) = *clips.first().ok_or("select audio clips first")?;
+            let clip = &doc.tracks[t].clips[c];
+            let long = clip.frames as f64 / clip.recorded().max(1.) * 100.;
+            let was = (clip.cents(), long);
+            let tape =
+                |c: &(usize, usize)| doc.tracks[c.0].props.elastic == Some(Elastic::Varispeed);
+            let tape = clips.iter().any(tape);
+            Ok(Properties {
+                clips,
+                was,
+                now: was,
+                long: false,
+                tape,
+            })
+        };
+        match list() {
+            Ok(own) => self.editing.dialog = Some(edit_dialogs::Dialog::Elastic(own)),
+            Err(e) => self.status = format!("Error · {e}"),
+        }
+    }
+    /// Shifts the pitch of the selected clips by so many semitones.
+    pub(super) fn transpose_clips(&mut self, by: i16) -> Result<()> {
+        let clips = self.elastic_clips()?;
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let edit = |own: (usize, usize)| {
+            let clip = &doc.tracks[own.0].clips[own.1];
+            let cents = clip.cents().checked_add(i32::from(by) * 100)?;
+            Some((own, WarpEdit::Tune(cents, clip.frames)))
+        };
+        let edits = clips.into_iter().map(edit).collect::<Option<Vec<_>>>();
+        let edits = edits.ok_or("this pitch is out of all bounds")?;
+        match edits.is_empty() || by == 0 {
+            true => Err("select notes or audio clips first".into()),
+            false => self.warp(edits),
+        }
+    }
+    pub(super) fn set_properties(&mut self, own: &Properties) {
+        let Some(doc) = &self.doc else { return };
+        let mut edits = Vec::new();
+        for &(t, c) in &own.clips {
+            let Some(clip) = doc.tracks.get(t).and_then(|t| t.clips.get(c)) else {
+                continue;
+            };
+            let cents = match own.now.0 == own.was.0 {
+                true => clip.cents(),
+                false => own.now.0,
+            };
+            let frames = match own.long {
+                false => clip.frames,
+                true => (clip.recorded() * own.now.1 / 100.).round().max(1.) as u64,
+            };
+            if (cents, frames) != (clip.cents(), clip.frames) {
+                edits.push(((t, c), WarpEdit::Tune(cents, frames)));
+            }
+        }
+        if edits.is_empty() {
+            self.status = "Nothing to change".into();
+        } else if let Err(e) = self.warp(edits) {
+            self.status = format!("Error · {e}");
+        }
     }
     /// Another kind of Elastic Audio for a track, or none.
     pub(super) fn choose_elastic(&mut self, i: usize, how: Option<Elastic>) -> Result<()> {

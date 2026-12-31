@@ -81,7 +81,7 @@ mod tests {
 
     #[test]
     fn sparse_seek_visits_only_one_leaf() {
-        let audio = Arc::new(vec![[0.; 2]]);
+        let audio = crate::disk::Media::held(Arc::new(vec![[0.; 2]]));
         let regions: Vec<_> = (0..65536)
             .map(|i| Region {
                 channel: None,

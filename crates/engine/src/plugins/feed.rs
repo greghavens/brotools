@@ -208,7 +208,11 @@ impl Times {
         }
     }
     pub fn enter(&mut self, from: u64, count: usize) {
-        for (time, frame) in self.now[..count].iter_mut().zip(from..) {
+        self.take((from..).take(count));
+    }
+    /// The same, wherever each of them comes from.
+    pub fn take(&mut self, frames: impl Iterator<Item = u64>) {
+        for (time, frame) in self.now.iter_mut().zip(frames) {
             if self.line.is_empty() {
                 *time = frame;
                 continue;

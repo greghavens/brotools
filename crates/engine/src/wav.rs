@@ -66,6 +66,47 @@ pub(super) fn stream(mut f: impl Read + Seek + 'static) -> Result<Reader> {
     Err("missing WAV data".into())
 }
 
+/// Where a file has its samples, if they can be read at any place.
+pub(super) struct Layout {
+    pub at: u64,
+    pub spec: hound::WavSpec,
+    pub frames: usize,
+}
+/// None for whatever has to be read from its beginning on.
+pub(super) fn layout(mut f: impl Read + Seek + 'static) -> Result<Option<Layout>> {
+    if aiff(&mut f)? {
+        return Ok(None);
+    }
+    let mut chunks = Chunks::new(&mut f)?;
+    let mut align = 0;
+    let (at, len) = loop {
+        match chunks.next(&mut f)? {
+            Some((tag, _)) if &tag == b"fmt " => {
+                let mut bytes = [0; 14];
+                f.read_exact(&mut bytes)?;
+                align = u16::from_le_bytes([bytes[12], bytes[13]]);
+            }
+            Some((tag, len)) if &tag == b"data" => break (f.stream_position()?, len),
+            Some(_) => {}
+            None => return Ok(None),
+        }
+    };
+    let reader = stream(f)?;
+    let (spec, frames) = (reader.spec(), reader.duration());
+    let bits = spec.bits_per_sample;
+    let plain = match spec.sample_format {
+        hound::SampleFormat::Float => bits == 32,
+        hound::SampleFormat::Int => matches!(bits, 8 | 16 | 24 | 32),
+    };
+    let fits = u32::from(align) == u32::from(spec.channels) * u32::from(bits / 8);
+    let fits = fits && plain && len / u64::from(align.max(1)) == u64::from(frames);
+    Ok(fits.then_some(Layout {
+        at,
+        spec,
+        frames: usize::try_from(frames)?,
+    }))
+}
+
 /// Whether this is an AIFF. Anything too short for either is left to the WAV
 /// reader to refuse.
 fn aiff(file: &mut (impl Read + Seek)) -> Result<bool> {
