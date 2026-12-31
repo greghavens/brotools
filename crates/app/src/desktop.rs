@@ -746,7 +746,19 @@ impl Studio {
         })
     }
     fn dirty(&self) -> bool {
-        self.doc != self.saved || self.riding.waits()
+        self.doc != self.saved || self.riding.waits() || self.monitors_anew()
+    }
+    /// Whether other tracks are in Input Only than in the file. One of Pro Tools does
+    /// not take that.
+    fn monitors_anew(&self) -> bool {
+        let Some((doc, saved)) = self.doc.as_ref().zip(self.saved.as_ref()) else {
+            return false;
+        };
+        let mut all = doc.tracks.iter().zip(&saved.tracks);
+        let other = |(a, b): (&brotools_engine::Track, &brotools_engine::Track)| {
+            a.props.input_only.0 != b.props.input_only.0
+        };
+        self.original.is_none() && all.any(other)
     }
     /// Choose the track that commands and pasted audio go to.
     fn pick(&mut self, track: usize) {
@@ -1089,6 +1101,10 @@ impl Studio {
                 self.surfaces.follow(&[], doc.tracks.len());
             }
         }
+        if replaces {
+            self.arm.open(&doc);
+        }
+        self.arm.keep(&mut doc);
         doc.mark_tracks();
         if !self.score.same_clock(&score) {
             // Its tick is at another place now.
@@ -1570,6 +1586,7 @@ impl Studio {
                     "Project loaded".into()
                 };
                 self.tell_loose();
+                self.tell_inputs();
             }
             Action::Import(files, spot) => {
                 if files.is_empty() {
@@ -3846,6 +3863,9 @@ impl Studio {
     fn write_session(&mut self, copy: bool, later: &mut Option<Session>) -> Result<()> {
         if self.original.is_some() {
             return self.save_pro_tools(copy);
+        }
+        for doc in self.doc.iter_mut().chain(later.as_mut()) {
+            self.arm.keep(doc);
         }
         let Some(doc) = &self.doc else { return Ok(()) };
         if !copy
