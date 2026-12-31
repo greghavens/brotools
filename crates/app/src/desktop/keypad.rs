@@ -104,27 +104,45 @@ fn pad(event: &egui::Event) -> Option<(Pad, bool)> {
 fn pressed_id() -> egui::Id {
     egui::Id::new("keys of the keypad")
 }
-/// The digit that went down here with the Start key, or `alone` without it. Takes it.
-pub(super) fn started(ctx: &egui::Context, start: egui::Modifiers, alone: bool) -> Option<u8> {
-    let digit = |event: &egui::Event| {
+/// What a key says to Shuttle Lock.
+pub(super) enum Stroke {
+    Digit(u8),
+    Forward,
+    Back,
+    End,
+    /// A key that is held down says nothing new.
+    Again,
+}
+/// Takes the next of these keys that went down here, looking on from this event. The first
+/// one needs the Start key.
+pub(super) fn stroke(ctx: &egui::Context, from: &mut usize, locked: bool) -> Option<Stroke> {
+    let read = |event: &egui::Event| {
         let egui::Event::Key {
-            physical_key: Some(place),
+            key,
+            physical_key,
             pressed: true,
+            repeat,
             modifiers,
-            ..
         } = event
         else {
             return None;
         };
-        let fits = modifiers.matches_exact(start) || alone && modifiers.is_none();
-        match PADS.iter().find(|p| p.0 == *place)?.1 {
-            Pad::Digit(n) if fits => Some(n),
-            _ => None,
-        }
+        let pad = PADS.iter().find(|p| Some(p.0) == *physical_key);
+        let start = edit_menus::START.is_some_and(|s| modifiers.matches_exact(s));
+        let plain = locked && modifiers.is_none();
+        let own = match (pad.map(|p| p.1), key) {
+            (Some(Pad::Digit(n)), _) if start || plain => Stroke::Digit(n),
+            (None, Key::Plus) if plain => Stroke::Forward,
+            (None, Key::Minus) if plain => Stroke::Back,
+            (None, Key::Space | Key::Escape) if plain => Stroke::End,
+            _ => return None,
+        };
+        Some(if *repeat { Stroke::Again } else { own })
     };
     ctx.input_mut(|i| {
-        let at = i.events.iter().position(|e| digit(e).is_some())?;
-        digit(&i.events.remove(at))
+        let found = i.events.iter().skip(*from).position(|e| read(e).is_some());
+        *from += found?;
+        read(&i.events.remove(*from))
     })
 }
 /// What held the session as a key went down.
@@ -382,6 +400,11 @@ impl Studio {
         stop
     }
     fn run_pad(&mut self, pad: Pad, now: f64, free: bool) -> bool {
+        if let Pad::Digit(n) = pad
+            && self.shuttle_digit(n)
+        {
+            return false;
+        }
         let Choices { mode, apart } = self.keypad.choices;
         let typed = self.keypad.typed.take();
         // Also where it leads nowhere, or its digits would do something else.
