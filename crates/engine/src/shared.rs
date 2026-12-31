@@ -706,10 +706,14 @@ impl Session {
         lone.loose.clear();
         // The others have the recordings under their hashes, so each clip says what it is
         // called here.
-        for t in &mut lone.tracks {
+        let own = lone.tracks.clone();
+        lone.name_as_listed();
+        for (t, own) in lone.tracks.iter_mut().zip(&own) {
             let frozen = t.frozen.iter_mut().flat_map(|f| &mut f.clips);
-            for c in t.clips.iter_mut().chain(frozen) {
-                if c.props.name.is_none() && !c.media.as_os_str().is_empty() {
+            let had = own.frozen.iter().flat_map(|f| &f.clips);
+            let had = own.clips.iter().chain(had);
+            for (c, had) in t.clips.iter_mut().chain(frozen).zip(had) {
+                if had.props.name.is_none() && !c.media.as_os_str().is_empty() {
                     let name = plain(&c.listed_name(), 250);
                     c.props.name = Some(name).filter(|n| !n.is_empty());
                 }
