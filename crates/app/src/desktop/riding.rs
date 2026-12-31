@@ -136,7 +136,7 @@ impl What {
         match track.kind() {
             // It holds other tracks and has no sound of its own.
             Kind::Folder => Vec::new(),
-            Kind::Vca => vec![Self::Volume],
+            Kind::Vca => vec![Self::Volume, Self::Mute],
             _ => {
                 let all = Self::all(track).into_iter();
                 all.filter(|w| w.is_there(track)).collect()
@@ -150,7 +150,9 @@ impl What {
     pub fn name(self, track: &Track) -> String {
         let pan = match self {
             Self::Volume => return "volume".into(),
+            Self::Mute => return "mute".into(),
             Self::Send(_) => "level",
+            Self::SendMute(_) => "mute",
             // A mono strip has only one.
             Self::Pan(PanSide::Left) if !Self::Pan(PanSide::Right).is_there(track) => "pan",
             Self::SendPan(n, PanSide::Left)
@@ -311,18 +313,22 @@ impl Line {
         match self {
             Self::Volume((_, points)) => points.len(),
             Self::Pan(_, (_, points)) => points.len(),
+            Self::Mute((_, points)) => points.len(),
         }
     }
     fn frame(&self, n: usize) -> u64 {
         match self {
             Self::Volume((_, points)) => points[n].frame,
             Self::Pan(_, (_, points)) => points[n].frame,
+            Self::Mute((_, points)) => points[n].frame,
         }
     }
     fn is_step(&self, n: usize) -> bool {
         match self {
             Self::Volume((_, points)) => points[n].step,
             Self::Pan(_, (_, points)) => points[n].step,
+            // It stays as it is up to the next one.
+            Self::Mute(_) => true,
         }
     }
     /// How many points come before this frame.
@@ -330,6 +336,7 @@ impl Line {
         match self {
             Self::Volume((_, points)) => points.partition_point(|p| p.frame < frame),
             Self::Pan(_, (_, points)) => points.partition_point(|p| p.frame < frame),
+            Self::Mute((_, points)) => points.partition_point(|p| p.frame < frame),
         }
     }
     /// What a point says, for one side of a pan.
@@ -338,11 +345,12 @@ impl Line {
             (Self::Volume((_, points)), _) => points[n].gain,
             (Self::Pan(_, (_, points)), PanSide::Left) => points[n].left,
             (Self::Pan(_, (_, points)), PanSide::Right) => points[n].right.unwrap_or(0.),
+            (Self::Mute((_, points)), _) => f32::from(u8::from(!points[n].mute)),
         }
     }
     fn side(&self) -> PanSide {
         match self {
-            Self::Volume(_) => PanSide::Left,
+            Self::Volume(_) | Self::Mute(_) => PanSide::Left,
             Self::Pan(side, _) => *side,
         }
     }
@@ -456,6 +464,7 @@ impl Sums {
         let place = match line {
             Line::Volume((_, points)) => points.as_ptr() as usize,
             Line::Pan(_, (_, points)) => points.as_ptr() as usize,
+            Line::Mute((_, points)) => points.as_ptr() as usize,
         };
         let mut all = self.0.borrow_mut();
         // The points are held here, so nothing else can be in their place.
@@ -463,7 +472,9 @@ impl Sums {
             && held.len() == line.len()
             && matches!(
                 (held, line),
-                (Line::Volume(_), Line::Volume(_)) | (Line::Pan(..), Line::Pan(..))
+                (Line::Volume(_), Line::Volume(_))
+                    | (Line::Pan(..), Line::Pan(..))
+                    | (Line::Mute(_), Line::Mute(_))
             )
         {
             return sum.clone();
@@ -471,6 +482,7 @@ impl Sums {
         all.retain(|_, (held, _)| match held {
             Line::Volume((_, points)) => Arc::strong_count(points) > 1,
             Line::Pan(_, (_, points)) => Arc::strong_count(points) > 1,
+            Line::Mute((_, points)) => Arc::strong_count(points) > 1,
         });
         let sum = Rc::new(Sum::new(line));
         all.insert(place, (line.clone(), sum.clone()));
@@ -485,6 +497,8 @@ impl Trace {
             At::Level(level) => mix::throw(level),
             // Left is up.
             At::Pan(_, at) => (1. - at) / 2.,
+            // Muted is down.
+            At::Mute(on) => f32::from(u8::from(!on)),
         }
     }
     pub fn at(&self, frame: u64) -> f32 {
@@ -508,11 +522,13 @@ impl Trace {
         Some(self.point(last).1)
     }
     /// The heights that have a line of their own.
-    pub fn marks(&self) -> [(f32, &'static str); 3] {
+    pub fn marks(&self) -> Vec<(f32, &'static str)> {
         match self.0 {
             Line::Volume(_) => [(4., "+12"), (1., "0"), (0.251_19, "-12")]
-                .map(|(gain, name)| (mix::throw(gain), name)),
-            Line::Pan(..) => [(1., "L"), (0.5, "C"), (0., "R")],
+                .map(|(gain, name)| (mix::throw(gain), name))
+                .to_vec(),
+            Line::Pan(..) => vec![(1., "L"), (0.5, "C"), (0., "R")],
+            Line::Mute(_) => vec![(1., "on"), (0., "muted")],
         }
     }
 }
@@ -628,6 +644,14 @@ impl Hold {
         self.note(at, near);
         true
     }
+    /// A mute turns here, ahead of what was noted of it already.
+    fn back_to(&mut self, at: u64) {
+        for ride in [&mut self.ride, &mut self.rest] {
+            if let Moves::Mute(ride) = ride {
+                ride.back_to(at);
+            }
+        }
+    }
     /// Nobody has heard it, and it is there from the first sound on.
     fn preset(&mut self, level: At) {
         (self.level, self.heard) = (level, level);
@@ -719,6 +743,9 @@ pub(super) struct Riding {
     tails: Option<Vec<Tail>>,
     /// What the stream plays by.
     sent: Sent,
+    /// What has changed in curves that the player may not have taken, by their
+    /// numbers. Those that replace them have to bring it again.
+    owed: Vec<(u64, Owed)>,
     /// How late each of its strips is.
     delays: brotools_engine::Delays,
     /// It had no room for the next ones, so all that was set waits here and is
@@ -728,6 +755,9 @@ pub(super) struct Riding {
     bare: bool,
     /// The last mark that was given out.
     marks: u64,
+    /// The last marks of presses that others followed before they were heard. Each
+    /// of them is a step of its own.
+    bounds: Vec<u64>,
     /// Whose controls are being moved.
     pub hand: Hand,
 }
@@ -737,6 +767,7 @@ impl Riding {
         self.sent = Sent::of(&heard.tracks);
         self.delays = delays;
         self.late = false;
+        self.owed.clear();
     }
     /// This stream plays, in place of another one if that `goes_on` in it.
     pub fn begin(&mut self, play: &Playback, goes_on: bool) {
@@ -751,6 +782,7 @@ impl Riding {
         if !goes_on {
             (self.place, self.first, self.spent) = (None, None, false);
             self.picked.clear();
+            self.bounds.clear();
         }
     }
     /// The session has other tracks. `places` has the new place of each.
@@ -791,6 +823,7 @@ impl Riding {
         (self.streams, self.holds, self.place) = Default::default();
         self.punched.clear();
         self.picked.clear();
+        self.bounds.clear();
     }
     /// There are moves that the session does not have yet.
     pub fn waits(&self) -> bool {
@@ -869,6 +902,8 @@ impl Riding {
         Some(match self.own(doc, i, what, at)? {
             At::Level(level) => format!("{} dB", mix::written(level)),
             At::Pan(_, at) => tracks::pan_text(at),
+            At::Mute(true) => "muted".into(),
+            At::Mute(false) => "not muted".into(),
         })
     }
     fn own(&self, doc: &Session, i: usize, what: What, at: u64) -> Option<At> {
@@ -982,6 +1017,7 @@ impl Riding {
             None => (now, ride.clone()),
         };
         if !hold.waits.is_empty() {
+            ride.back_to(hold.from);
             ride.note(hold.from, on);
         }
         Some((base, ride))
@@ -1049,19 +1085,36 @@ impl Riding {
         let moved = next.paths != self.sent.paths || next.gates != self.sent.gates;
         (!same || moved || next.turned(&self.sent).next().is_some()).then_some(next)
     }
-    /// That for a player that is so late, and plays by what was sent before.
-    fn curves(&self, next: &Sent) -> Result<brotools_engine::Curves> {
-        let pairs = next.paths.iter().zip(&self.sent.paths).enumerate();
-        let other = pairs.filter(|(_, (new, old))| new != old);
-        let other = other.map(|(i, ((center, points), _))| (i, &**points, *center));
-        let gates = next.gates.iter().zip(&self.sent.gates).enumerate();
-        let gates = gates.filter(|(_, (new, old))| new != old);
-        let gates = gates.map(|(i, (new, _))| (i, &**new));
-        brotools_engine::Curves::new(next.curves.clone())
-            .pans(&self.delays, other)?
+    /// That for a player that is so late, and plays by what was sent before. Also
+    /// what it brings beside the volumes, of which it always has all.
+    fn curves(&self, next: &Sent) -> Result<(brotools_engine::Curves, Owed)> {
+        let mut owed = next.differs(&self.sent);
+        for (_, old) in &self.owed {
+            owed.paths.extend(&old.paths);
+            owed.gates.extend(&old.gates);
+            owed.sends.extend(&old.sends);
+        }
+        let paths = owed.paths.iter().filter_map(|&i| {
+            let (center, points) = next.paths.get(i)?;
+            Some((i, &**points, *center))
+        });
+        let gates = owed.gates.iter();
+        let gates = gates.filter_map(|&i| Some((i, &**next.gates.get(i)?)));
+        let sends = owed.sends.iter();
+        let sends = sends.filter_map(|&(i, n)| Some((i, n, next.sends.get(i)?.get(n)?)));
+        let curves = brotools_engine::Curves::new(next.curves.clone())
+            .pans(&self.delays, paths)?
             .gates(&self.delays, gates)?
-            .sends(&self.delays, next.turned(&self.sent))
+            .sends(&self.delays, sends)?;
+        Ok((curves, owed))
     }
+}
+/// Which pans, key gates and sends of which slots curves bring anew.
+#[derive(Clone, Default)]
+struct Owed {
+    paths: BTreeSet<usize>,
+    gates: BTreeSet<usize>,
+    sends: BTreeSet<(usize, usize)>,
 }
 /// The volume curves of all tracks, and the pans that move with their level at
 /// the center.
@@ -1084,6 +1137,15 @@ impl Sent {
             paths: tracks.iter().map(path).collect(),
             sends: tracks.iter().map(|t| t.routing.sends.clone()).collect(),
             gates: tracks.iter().map(|t| t.key_gate().clone()).collect(),
+        }
+    }
+    fn differs(&self, old: &Self) -> Owed {
+        let paths = self.paths.iter().zip(&old.paths).enumerate();
+        let gates = self.gates.iter().zip(&old.gates).enumerate();
+        Owed {
+            paths: paths.filter(|(_, (a, b))| a != b).map(|p| p.0).collect(),
+            gates: gates.filter(|(_, (a, b))| a != b).map(|p| p.0).collect(),
+            sends: self.turned(old).map(|(i, n, _)| (i, n)).collect(),
         }
     }
     /// The sends that move otherwise than there, each with its track and slot.
@@ -1428,7 +1490,30 @@ impl Studio {
     /// that did. Faders without automation go back to where they were before, as
     /// the moves are written now. A mute that came too late for where it is played
     /// is pressed once more, at `now`. Returns whether one was.
-    fn begin_holds(&mut self, taken: &[Heard], turn: u64, now: u64) -> bool {
+    fn begin_holds(&mut self, taken: &[Heard], turn: u64, now: &Moment) -> bool {
+        // Presses that were heard with one block are steps of their own still. While
+        // an edit is prepared, all goes into what it finds.
+        while let Some(&bound) = self.riding.bounds.first()
+            && self.riding.tails.is_none()
+        {
+            let early = |h: &Hold| h.open && h.waits.iter().any(|w| w.0 <= bound);
+            let waited = self.riding.holds.iter().any(early);
+            if waited && self.begin_until(taken, turn, now, bound) {
+                return true;
+            }
+            if self.riding.holds.iter().any(early) {
+                break;
+            }
+            self.riding.bounds.remove(0);
+            if waited {
+                self.write_rides();
+                self.close_step();
+            }
+        }
+        self.begin_until(taken, turn, now, u64::MAX)
+    }
+    /// The same for what has this mark or an older one.
+    fn begin_until(&mut self, taken: &[Heard], turn: u64, now: &Moment, bound: u64) -> bool {
         let Some(doc) = &mut self.doc else {
             return false;
         };
@@ -1447,20 +1532,30 @@ impl Studio {
             let began = |mark| Self::began(&strips, mark, taken).filter(|b| b.0 <= turn);
             // One level after the other. Of those that came at once, only the
             // last one was heard.
-            while let Some(from) = hold.waits.first().and_then(|w| began(w.0)) {
+            let next = |h: &Hold| h.waits.first().filter(|w| w.0 <= bound).map(|w| w.0);
+            while let Some(from) = next(hold).and_then(began) {
                 let late = |(start, end): (u64, Option<u64>)| {
                     from.1 < start || end.is_some_and(|end| from.1 >= end)
                 };
                 if span.is_some_and(late) {
                     self.riding.marks += 1;
                     hold.waits = vec![(self.riding.marks, hold.level)];
-                    hold.from = now;
+                    hold.from = now.at;
                     again = true;
                     break;
                 }
                 let same = hold.waits.iter().map(|w| w.0);
-                let same = same.take_while(|&mark| began(mark) == Some(from));
-                hold.hear(same.last().unwrap_or(0), from.1, near);
+                let same = same.take_while(|&m| m <= bound && began(m) == Some(from));
+                let mark = same.last().unwrap_or(0);
+                let mut at = from.1;
+                // The loop came round before anybody looked, and has played the last
+                // press from where it was made.
+                let last = hold.waits.last().is_some_and(|w| w.0 == mark);
+                if hold.what.is_mute() && last && from.0 < now.turns {
+                    at = hold.from;
+                    hold.back_to(at);
+                }
+                hold.hear(mark, at, near);
                 let Some(level) = hold.stood.take() else {
                     continue;
                 };
@@ -1530,7 +1625,7 @@ impl Studio {
                 }
             }
             for turn in turns {
-                self.begin_holds(&taken, turn, now.at);
+                self.begin_holds(&taken, turn, &now);
                 let end = range.end.saturating_sub(1).max(range.start);
                 // A mute may have met the next one in this turn.
                 self.meet_mutes(end);
@@ -1551,7 +1646,7 @@ impl Studio {
             }
             changed = true;
         }
-        changed |= self.begin_holds(&taken, now.turns, now.at);
+        changed |= self.begin_holds(&taken, now.turns, &now);
         self.riding.streams.drain(..over);
         changed |= self.meet_mutes(now.at);
         let near = self.doc.as_ref().map_or(0, near);
@@ -1637,6 +1732,9 @@ impl Studio {
                             hold.preset(At::Mute(on));
                         }
                     }
+                    if what == What::Mute {
+                        self.riding.picked.remove(&i);
+                    }
                     continue;
                 }
                 // Its button stays, and it is chosen as before. Others of its takes
@@ -1668,7 +1766,9 @@ impl Studio {
                     let holds = self.riding.holds.iter_mut().filter(own);
                     holds.for_each(|h| h.open = false);
                 }
-                (false, true) if self.rides() => {
+                // Also ahead of the first sound and in a pause, as the same pass goes
+                // on from there.
+                (false, true) if self.ridden().is_some() && !self.taken() => {
                     self.riding.picked.insert(i);
                 }
                 _ => {}
@@ -1678,6 +1778,14 @@ impl Studio {
         if !held.is_empty() {
             // Each press is a step of its own.
             self.close_step();
+            if self
+                .riding
+                .holds
+                .iter()
+                .any(|h| h.open && !h.waits.is_empty())
+            {
+                self.riding.bounds.push(self.riding.marks);
+            }
         }
         for &(i, what) in &held {
             if what == What::Mute {
@@ -1911,7 +2019,7 @@ impl Studio {
         }
         let next = Sent::of(&levels);
         self.riding.delays = player.delays();
-        let mut new = self.riding.curves(&next)?;
+        let (mut new, _) = self.riding.curves(&next)?;
         player.turn_over(&mut new);
         self.riding.sent = next;
         Ok(())
@@ -2038,14 +2146,18 @@ impl Studio {
         self.riding.late = false;
         // The rest is heard at once, also in a take, which cannot stop for this.
         if let Some(next) = self.riding.changed(&levels) {
-            let Ok(new) = self.riding.curves(&next) else {
+            let taken = play.ctrl.turned.load(Acquire);
+            self.riding.owed.retain(|o| o.0 > taken);
+            let Ok((new, owed)) = self.riding.curves(&next) else {
                 return false;
             };
-            self.riding.late = !self.ears.turn(play, new);
-            if self.riding.late {
+            let Some(number) = self.ears.turn(play, new) else {
+                self.riding.late = true;
                 // Without these the faders and marks would mean something else.
                 return true;
-            }
+            };
+            // It has all that the ones before it had.
+            self.riding.owed = vec![(number, owed)];
             self.riding.sent = next;
         }
         let mut fits = true;
