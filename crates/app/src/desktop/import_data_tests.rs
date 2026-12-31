@@ -84,17 +84,20 @@ impl Bench {
     }
 }
 fn frame(studio: &mut Studio, ctx: &egui::Context, key: Option<(Key, Modifiers)>) {
-    let events = key.map(|(key, modifiers)| egui::Event::Key {
-        key,
-        physical_key: None,
-        pressed: true,
-        repeat: false,
-        modifiers,
+    // Down and up again.
+    let events = key.into_iter().flat_map(|(key, modifiers)| {
+        [true, false].map(|pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        })
     });
     let input = egui::RawInput {
         screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(1280., 800.))),
         modifiers: key.map(|k| k.1).unwrap_or_default(),
-        events: events.into_iter().collect(),
+        events: events.collect(),
         ..Default::default()
     };
     let _ = ctx.run(input, |ctx| studio.session_data_window(ctx));
@@ -108,6 +111,8 @@ fn press(studio: &mut Studio, ctx: &egui::Context, key: Key) {
         thread::sleep(Duration::from_millis(1));
         frame(studio, ctx, None);
     }
+    // What it has to say is seen.
+    frame(studio, ctx, None);
 }
 fn names(doc: &Session) -> Vec<&str> {
     doc.tracks.iter().map(|t| t.name.as_str()).collect()
@@ -415,7 +420,14 @@ fn an_import_ends_playback_and_waits_for_a_take() -> Result<()> {
         (&Default::default(), &Watch::default()),
     )?;
     let notes = vec![];
-    let refused = room.studio.import_session_data(&w, &Ready { made, notes });
+    let refused = room.studio.import_session_data(
+        &w,
+        &Ready {
+            made,
+            notes,
+            shown: true,
+        },
+    );
     assert_eq!(refused.unwrap_err().to_string(), live::BUSY);
     assert!(room.studio.tape.live.is_some());
     assert_eq!(room.studio.doc, Some(doc));
