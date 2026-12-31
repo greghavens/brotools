@@ -263,7 +263,7 @@ impl Area {
         }
         clips
     }
-    fn whole(&self) -> Result<&Clips> {
+    pub(super) fn whole(&self) -> Result<&Clips> {
         match self.clips.is_empty() {
             true => Err("select one or more whole clips first".into()),
             false if self.hidden => Err(HIDDEN.into()),
@@ -1096,14 +1096,15 @@ impl Studio {
                 }
             }
             Command::Conform(moves) => {
-                let range = self.work()?.range;
+                let area = self.work()?;
+                area.whole()?;
                 if follow {
                     let moved = doc.carried(moves);
                     doc.carry_automation(&moved)?;
                 }
                 doc.conform_clips(moves)?;
                 Done {
-                    range: Some(range),
+                    range: Some(area.range),
                     ..Done::from("Conformed to the bars and beats")
                 }
             }
