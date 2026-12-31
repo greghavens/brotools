@@ -1123,6 +1123,9 @@ impl Studio {
         if self.end == 0 {
             return Ok(());
         }
+        if !halted {
+            self.riding.start_over();
+        }
         let over = self.cursor >= self.end;
         if over {
             // Nothing is left of what was paused.
@@ -1875,6 +1878,7 @@ impl Studio {
             return Ok(());
         };
         self.click.records = false;
+        self.riding.start_over();
         let mut player = self.player(&doc)?;
         player.seek(self.cursor);
         self.roll(player, None, Default::default())?;
