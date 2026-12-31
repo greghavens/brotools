@@ -125,7 +125,7 @@ pub use writing::{
     Automated, AutomationMode, MuteRide, Mutes, PanRide, PanSide, Path as PanPath, Ride, Still,
     Volume,
     breakpoints::pieces::{CurveOf, Piece},
-    breakpoints::{PointEdit, edit_pan, edit_volume},
+    breakpoints::{PointEdit, edit_pan, edit_spots, edit_volume},
     level_at, muted_at, pan_at, write, write_mutes, write_pan,
 };
 
