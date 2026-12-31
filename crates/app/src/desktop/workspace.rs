@@ -365,6 +365,8 @@ pub(super) struct Workspace {
     rows: Vec<Entry>,
     chosen: HashSet<PathBuf>,
     anchor: Option<PathBuf>,
+    /// What the last click was on, with whatever keys.
+    clicked: Option<PathBuf>,
     sort: Field,
     descending: bool,
     scan: Option<Job<Found>>,
@@ -383,7 +385,7 @@ pub(super) struct Workspace {
     /// Where the window is.
     area: Option<Rect>,
     /// A session that waits for the answer what becomes of the changes.
-    leaving: Option<PathBuf>,
+    pub leaving: Option<PathBuf>,
     /// The next session may be opened over them.
     pub discard: bool,
 }
@@ -422,7 +424,7 @@ impl Workspace {
         });
         (self.rows, self.waves, self.wave) = Default::default();
         self.chosen.clear();
-        self.anchor = None;
+        (self.anchor, self.clicked) = (None, None);
         self.told.clear();
         let (folder, sought) = (self.folder.clone(), self.sought.clone());
         // The old one ends with this.
@@ -492,6 +494,7 @@ impl Workspace {
     }
     fn press(&mut self, n: usize, keys: egui::Modifiers) {
         let path = self.rows[n].path.clone();
+        self.clicked = Some(path.clone());
         if keys.shift {
             let from = self
                 .rows
@@ -677,7 +680,7 @@ impl Workspace {
                     }
                 }
                 // Both clicks were on this one, wherever it lay.
-                if press.double_clicked() && self.anchor.as_ref() == Some(&own.path) {
+                if press.double_clicked() && self.clicked.as_ref() == Some(&own.path) {
                     match own.kind {
                         Kind::Folder => go = Some(own.path.clone()),
                         Kind::Session(_) => ask = Some(Ask::Open(own.path.clone())),
@@ -880,7 +883,12 @@ impl Studio {
     }
     fn leave_for(&mut self, discard: bool) {
         let path = self.workspace.leaving.take();
-        if let Some(path) = path.filter(|_| discard) {
+        if self.dialog.is_some() {
+            // A template goes on in its own dialog.
+            if discard {
+                self.leave_for_template();
+            }
+        } else if let Some(path) = path.filter(|_| discard) {
             self.workspace.discard = true;
             self.action(Action::Open(path));
             // It counts for this one alone, even if that was refused.
