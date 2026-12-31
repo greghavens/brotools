@@ -144,9 +144,16 @@ impl Graph {
         rate: u32,
     ) -> Result<()> {
         let output = how.output(all);
+        // One that is wider plays it on its front pair, or folded down.
+        let wide = |i: &usize| all.get(*i).is_some_and(|o| o.wide.is_some() && o.apart);
+        let apart = output.filter(wide);
+        let output = apart.map(|i| i + surround::PAIRS).or(output);
         let exit = self.exits.iter().position(|e| Some(e.output) == output);
         if exit.is_some() || how.path.as_deref() == Some(Listen::MASTER) {
-            let path = listen::Path::new(exit, &self.waits, rate)?;
+            let mut path = listen::Path::new(exit, &self.waits, rate)?;
+            let all = self.exits.iter().enumerate();
+            let rest = all.filter(|(n, e)| Some(*n) != exit && surround::is_part(e.output, apart));
+            path.rest = rest.map(|(n, _)| n).collect();
             self.listen = Some(Box::new(path));
         }
         Ok(())
