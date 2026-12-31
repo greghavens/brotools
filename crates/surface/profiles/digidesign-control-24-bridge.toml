@@ -1,7 +1,7 @@
 schema = 1
 name = "Digidesign Control 24 through a bridge"
 status = "unverified"
-note = "Its own network protocol is not spoken here. It needs Neyrinck V-Control Pro, a separate program for Mac or Windows, set to Mackie Control for a DAW that is not Pro Tools. Its 24 strips are three units. What its other buttons do is set in that program."
+note = "Its own network protocol is not spoken here. It needs Neyrinck V-Control Pro, a separate program for Mac or Windows, set to Mackie Control for a DAW that is not Pro Tools. Its 24 strips are three units. What its other buttons do is up to that program."
 protocol = "mackie_control"
 units = 3
 ports = ["V-Control", "V-Control XT-2", "V-Control XT-3", "V-Control XT-4"]
