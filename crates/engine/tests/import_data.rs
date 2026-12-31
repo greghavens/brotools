@@ -74,6 +74,7 @@ fn session(tracks: Vec<Track>) -> Session {
         container: Default::default(),
         outputs: vec![],
         loose: vec![],
+        video: None,
     }
 }
 fn event(tick: u64, status: u8, data: &[u8]) -> midi::Event {

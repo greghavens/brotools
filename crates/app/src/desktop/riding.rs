@@ -924,7 +924,7 @@ impl Riding {
     }
     /// The loop in which this turn was played, given that of the last stream. Until
     /// another one has begun, that is the loop of the one before.
-    fn loop_of(&self, turn: u64, last: &Option<Range<u64>>) -> Option<Range<u64>> {
+    pub fn loop_of(&self, turn: u64, last: &Option<Range<u64>>) -> Option<Range<u64>> {
         let before = self.loops.iter().find(|(ctrl, _)| {
             let begun = ctrl.begun.load(std::sync::atomic::Ordering::Acquire);
             !begun || turn < ctrl.inherited.load(Relaxed)

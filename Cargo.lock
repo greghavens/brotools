@@ -451,6 +451,7 @@ dependencies = [
  "tempfile",
  "winapi-util",
  "winit",
+ "zune-jpeg",
 ]
 
 [[package]]

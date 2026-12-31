@@ -34,7 +34,8 @@ impl Session {
     pub fn end(&self) -> Result<u64> {
         let last = self.tracks.iter().map(Track::last).max().unwrap_or(0);
         let least = self.minimum_frames.unwrap_or(0);
-        Ok(last.max(least).max(Score::compile(self)?.end))
+        let video = self.video.as_ref().map_or(0, |v| v.end(self.sample_rate));
+        Ok(last.max(least).max(video).max(Score::compile(self)?.end))
     }
     /// Move clips by their own distance each. Expects complete groups.
     pub(super) fn displace(&mut self, moves: &ClipMoves) -> Result<()> {

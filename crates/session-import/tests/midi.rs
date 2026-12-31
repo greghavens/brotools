@@ -425,6 +425,7 @@ fn a_tempo_map_of_its_own_is_exported() -> Result<()> {
         container: Default::default(),
         outputs: vec![],
         loose: vec![],
+        video: None,
     };
     let mut keys = brotools_engine::Track::auxiliary("Keys".into());
     keys.routing.auxiliary = false;

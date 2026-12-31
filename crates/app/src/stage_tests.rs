@@ -50,6 +50,7 @@ impl Desk {
             container: Default::default(),
             outputs: vec![],
             loose: vec![],
+            video: None,
             minimum_frames: None,
         };
         let all = (0..list.len()).collect();
@@ -129,6 +130,7 @@ impl Desk {
             container: Default::default(),
             outputs: vec![],
             loose: vec![],
+            video: None,
             minimum_frames: Some(frames),
         };
         doc.prepare(&self.dir.path().join("Silence.brotools"))
@@ -804,6 +806,7 @@ fn bused() -> Result<(Desk, Session)> {
         container: Default::default(),
         outputs: vec![],
         loose: vec![],
+        video: None,
         minimum_frames: Some(4800),
     };
     desk.tune(&doc)?;

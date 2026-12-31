@@ -78,6 +78,7 @@ impl Rig {
             container: Default::default(),
             outputs: vec![],
             loose: vec![],
+            video: None,
             bar_offset: 0,
             version: 1,
             locations: vec![],

@@ -73,7 +73,11 @@ impl Studio {
                         ui.close();
                         self.ask_session_data();
                     }
-                    later(ui, &["Video…"]);
+                    let video = egui::Button::new("Video…").shortcut_text("Ctrl+Alt+Shift+I");
+                    if ui.add_enabled(open, video).clicked() {
+                        ui.close();
+                        self.ask_video();
+                    }
                 });
                 ui.menu_button("Export", |ui| {
                     let export = egui::Button::new("Pro Tools Session…");
@@ -402,6 +406,15 @@ impl Studio {
                 if ui.add(undo).clicked() {
                     ui.close();
                     self.floats.undo ^= true;
+                }
+                let video = egui::Button::new("Video").selected(self.videos.open);
+                let there = self.has_video();
+                if ui
+                    .add_enabled(there, video.shortcut_text("Ctrl+9"))
+                    .clicked()
+                {
+                    ui.close();
+                    self.videos.open ^= true;
                 }
                 let usage = egui::Button::new("System Usage").selected(self.usage.open);
                 if ui.add(usage).clicked() {

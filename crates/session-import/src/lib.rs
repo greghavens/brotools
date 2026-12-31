@@ -540,6 +540,7 @@ fn import_text(info: &Path, media: &Path, destination: &Path) -> Result<Session>
         container: Default::default(),
         outputs: vec![],
         loose: vec![],
+        video: None,
         version: 1,
         locations: report.markers.clone(),
         minimum_frames: None,

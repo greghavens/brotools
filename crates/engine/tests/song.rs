@@ -24,6 +24,7 @@ fn session(rate: u32) -> Session {
         container: Default::default(),
         outputs: vec![],
         loose: vec![],
+        video: None,
     }
 }
 fn bar(bar: u64) -> Beat {

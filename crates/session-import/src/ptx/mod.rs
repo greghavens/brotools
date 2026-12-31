@@ -1437,6 +1437,7 @@ fn assemble(doc: &Document, folder: &Path, chosen: bool, place: Place) -> Result
         container: Default::default(),
         outputs: vec![],
         loose: vec![],
+        video: None,
         version: 1,
         locations: locations(doc, &clock, &mut warnings),
         minimum_frames: None,

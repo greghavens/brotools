@@ -25,6 +25,7 @@ winit={version="=0.30.13",default-features=false}
 rfd="0.15.4"
 brotools-session-import={path="../session-import"}
 rtrb="0.4.1"
+zune-jpeg="0.5.19"
 hound="3.5"
 tempfile="3"
 serde_json={version="1",features=["raw_value"]}

@@ -288,6 +288,7 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
         container: Default::default(),
         outputs: vec![],
         loose: vec![],
+        video: None,
         version: 1,
         sample_rate: rate.ok_or("no audio rate")?,
         locations: vec![],

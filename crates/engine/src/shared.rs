@@ -314,6 +314,7 @@ impl Post {
 /// A session with nothing in it, for the tracks of a shared one.
 pub fn blank(sample_rate: u32) -> Session {
     Session {
+        video: Default::default(),
         locations: vec![],
         minimum_frames: None,
         version: 1,

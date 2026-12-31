@@ -111,6 +111,7 @@ fn parse(bytes: &[u8], rate: u32) -> Result<Session> {
         container: Default::default(),
         outputs: vec![],
         loose: vec![],
+        video: None,
         version: 1,
         locations: vec![],
         minimum_frames: None,

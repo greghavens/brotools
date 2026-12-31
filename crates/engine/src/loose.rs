@@ -568,6 +568,7 @@ impl Session {
             tracks: tracks.iter().map(track).collect::<Result<_>>()?,
             locations: vec![],
             loose: vec![],
+            video: None,
             minimum_frames: self.minimum_frames,
             version: self.version,
             sample_rate: self.sample_rate,

@@ -110,6 +110,7 @@ mod tracks;
 mod universe;
 mod usage;
 mod usual;
+mod video;
 mod wait;
 mod waves;
 mod window;
@@ -386,6 +387,7 @@ struct Studio {
     surfaces: surfaces::Surfaces,
     sync: sync::Sync,
     shared: collaboration::Collaboration,
+    videos: video::Videos,
     inputs: inputs::Inputs,
     zoom: f32,
     zooming: zooming::Zooming,
@@ -1181,6 +1183,10 @@ impl Studio {
         self.selection = None;
         self.board.drag = None;
         self.use_again(stays.unwrap_or_default());
+        if replaces {
+            self.videos.reset();
+        }
+        self.videos.let_go();
         self.hush_scrub();
         self.drag = None;
         self.inspector = None;
@@ -1667,6 +1673,7 @@ impl Studio {
                     container: Default::default(),
                     outputs: vec![],
                     loose: vec![],
+                    video: None,
                     version: 1,
                     locations: vec![],
                     minimum_frames: None,
@@ -2391,6 +2398,7 @@ impl Studio {
             keypad::claim(ctx);
             self.shuttle_keys(ctx);
             if self.sync_keys(ctx)
+                || self.video_keys(ctx)
                 || self.dynamic_keys(ctx)
                 || self.render_keys(ctx)
                 || self.tab_keys(ctx)
@@ -2834,8 +2842,9 @@ impl Studio {
         self.scroll = sight.scroll;
         let start = hidden * self.scroll;
         let strip = f32::from(u8::from(self.dynamic.on)) * tracks::RULER;
+        let movies = if doc.video.is_some() { video::HIGH } else { 0. };
         let (r, response) = ui.allocate_exact_size(
-            vec2(width + head, self.show.rulers() + strip),
+            vec2(width + head, self.show.rulers() + strip + movies),
             egui::Sense::click_and_drag(),
         );
         let left = r.left() + head;
@@ -3846,6 +3855,17 @@ impl Studio {
             let lanes = Rect::from_min_max(pos2(left, r.bottom()), pos2(r.right(), names.bottom()));
             self.drop_clip(ui, lanes, (&rows, bottom), at, (x(to), to, scale));
         }
+        if movies > 0. {
+            let row = Rect::from_min_max(pos2(r.left(), r.bottom() - movies), r.max);
+            let grid = gridded.then_some(chosen).filter(|_| !now.shift);
+            let act = self.video_lane(ui, (row, left), x, frame, grid);
+            action = act.or(action);
+            let at = x(self.cursor);
+            if (left..=r.right()).contains(&at) {
+                let ink = Stroke::new(1_f32, C::from_rgb(254, 60, 60));
+                floor.vline(at, row.y_range(), ink);
+            }
+        }
         if let Some((i, from)) = scrub_from {
             let at = frame(from.x).min(self.end);
             let own = scrub::under(&rows, i, from, self.span.as_ref(), Some(at));
@@ -4160,6 +4180,7 @@ pub(crate) fn blank() -> Session {
         container: Default::default(),
         outputs: vec![],
         loose: vec![],
+        video: None,
         locations: vec![],
         minimum_frames: None,
         version: 1,
@@ -4482,6 +4503,7 @@ impl eframe::App for Studio {
                 mix::View::Mix => self.mix_window(ui),
             });
         self.settle_drag(ctx);
+        self.poll_video(ctx);
         self.workspace_window(ctx, free && !self.taken());
         self.collaborate(ctx, free && !self.taken());
         self.poll_recovery(ctx);
@@ -4552,7 +4574,11 @@ impl Studio {
     }
     /// The same with the dialogs that leave the session free.
     pub(super) fn dialog_open(&self) -> bool {
-        self.asked() || self.editors.spot.is_some() || self.rack.asks() || self.setup.asks()
+        self.asked()
+            || self.editors.spot.is_some()
+            || self.rack.asks()
+            || self.setup.asks()
+            || self.asks_video()
     }
     /// A dialog, a drag or a held control has the session, so nothing else may change it
     /// now.
@@ -4785,6 +4811,7 @@ mod tests {
             container: Default::default(),
             outputs: vec![],
             loose: vec![],
+            video: None,
             version: 1,
             sample_rate: 48000,
             locations: vec![],

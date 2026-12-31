@@ -52,6 +52,7 @@ fn session(tracks: Vec<Track>) -> Session {
         container: Default::default(),
         outputs: vec![],
         loose: vec![],
+        video: None,
         song: None,
         split_stereo: false,
         bar_offset: 0,

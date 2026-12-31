@@ -140,6 +140,7 @@ impl Studio {
         (keys[8], beats) = self.detective_window(ctx, free);
         keys[9] = self.send_windows(ctx, mixes);
         keys[10] = self.automation_window(ctx, mixes);
+        keys[12] = self.video_window(ctx);
         if !self.floats.undo {
             self.floats.seen = None;
             self.floats.steps.clear();
