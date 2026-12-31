@@ -769,6 +769,10 @@ impl Scan<'_> {
             if greeted(&mut from).is_err() || say.send(Step::Up).is_err() {
                 return;
             }
+            // Only now it turns to the file.
+            if from.write_all(&[0]).is_err() {
+                return;
+            }
             if let Ok(Answer::Told(all)) = Inbox::default().read(&mut from) {
                 let _ = say.send(Step::Told(all.to_vec()));
             }

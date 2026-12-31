@@ -62,10 +62,12 @@ pub fn run(
     })
 }
 /// Tells what a file has instead. `look` runs the code of the file, and whatever it
-/// does to this process then is the fault of the file.
-pub fn tell(mut to: impl Write, look: impl FnOnce() -> Result<Vec<Found>>) -> Result<()> {
+/// does to this process then is the fault of the file. It begins once the other end has
+/// heard that this one is up, as a crash can take along what is still on its way.
+pub fn tell(mut to: impl Read + Write, look: impl FnOnce() -> Result<Vec<Found>>) -> Result<()> {
     to.write_all(&GREETING)?;
     to.flush()?;
+    to.read_exact(&mut [0])?;
     let told = look().map_or_else(|e| Told::Refused(e.to_string()), Told::Found);
     Answer::Told(serde_json::to_vec(&told)?.into()).write(&mut to)
 }
