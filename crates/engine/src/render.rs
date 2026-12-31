@@ -477,7 +477,7 @@ impl Session {
         root: &Path,
         progress: impl Fn(f32) -> Result<()>,
     ) -> Result<Vec<Piece>> {
-        let doc = self.alone(job)?;
+        let doc = self.hosted(pool, plugins::Use::Print).alone(job)?;
         let spans = doc.spans(job)?;
         let track = &doc.tracks[job.track];
         let mut tape = Tape {
