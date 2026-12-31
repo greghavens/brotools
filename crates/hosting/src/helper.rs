@@ -82,6 +82,8 @@ struct Desk {
     long: VecDeque<Long>,
     /// Blocks since the last part of something long.
     blocks: u32,
+    /// The last edit that the plug-in has.
+    edit: u64,
 }
 impl Desk {
     fn ask(&mut self, unit: &mut dyn Unit, number: u64) {
@@ -108,7 +110,7 @@ impl Desk {
                 News::Tail(tail) => Answer::Tail(tail).write(to)?,
                 News::Moved(id, value) => {
                     self.changed = true;
-                    Answer::Moved(id, value).write(to)?;
+                    Answer::Moved(id, value, self.edit).write(to)?;
                 }
                 News::Knobs(knobs) => self.queue(&Answer::Knobs(knobs))?,
             }
@@ -275,8 +277,9 @@ pub fn serve(
         };
         let mut block = match next? {
             Ask::Audio(block) => block,
-            Ask::Set(id, value) => {
+            Ask::Set(id, value, edit) => {
                 unit.set(id, value);
+                desk.edit = edit;
                 continue;
             }
             Ask::Save(number) => {
@@ -464,7 +467,7 @@ mod tests {
             0,
         );
         let told = |a: &Answer| own.contains(a);
-        assert!(told(&Answer::Moved(units::LEVEL, 0.125)));
+        assert!(told(&Answer::Moved(units::LEVEL, 0.125, 0)));
         assert!(told(&Answer::Tail(4800)));
         let Some(Answer::Knobs(knobs)) = own.iter().find(|a| matches!(a, Answer::Knobs(_))) else {
             panic!("{own:?}")
