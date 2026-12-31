@@ -12,6 +12,8 @@ use std::{
 use tracks::{list_head, row};
 
 pub(super) const LOOSE: &str = "Drag this clip onto an audio track";
+/// How long the files of the list are taken for what they were.
+const WATCH: Duration = Duration::from_secs(3);
 const CHANGED: &str = "the session changed meanwhile, so nothing was placed";
 /// The name a clip has in the list.
 pub(super) fn title(clip: &Clip) -> String {
@@ -45,11 +47,31 @@ struct Shown {
 /// What decides which rows show, and in which order.
 #[derive(Clone, PartialEq, Default)]
 struct View {
-    /// The clips of the session, and how often the files were looked at.
-    state: (u64, u64),
+    /// The edits of the session, and how often the files were found changed.
+    state: (Revision, u64),
     find: String,
     hide: (bool, bool),
     sort: (By, bool),
+}
+/// The state of a session: how often it was replaced or edited, and the steps of its
+/// history. It is another one after every edit, of whatever kind.
+pub(super) type Revision = (u64, u64);
+/// When a file was changed, and how long it is.
+type Stamp = Option<(std::time::SystemTime, u64)>;
+/// Length and channels of a recording, or none if it cannot be read.
+type Facts = Option<(u64, u16)>;
+/// Files that were looked at beside the window, and what changed.
+type Looked = Vec<(PathBuf, (Stamp, Facts))>;
+fn look(file: &Path) -> (Stamp, Facts) {
+    let read = brotools_engine::inspect_wav(file).ok();
+    (
+        stamp(file),
+        read.map(|(spec, frames)| (frames, spec.channels)),
+    )
+}
+fn stamp(file: &Path) -> Stamp {
+    let meta = file.metadata().ok()?;
+    Some((meta.modified().ok()?, meta.len()))
 }
 /// What the list shows, chooses and asks.
 #[derive(Default)]
@@ -65,37 +87,36 @@ pub(super) struct Bin {
     /// Dropped clips follow each other on one track.
     in_a_row: bool,
     pub dialog: Option<Dialog>,
-    /// Length and channels of each recording, or none if it cannot be read.
-    files: HashMap<PathBuf, Option<(u64, u16)>>,
+    files: HashMap<PathBuf, (Stamp, Facts)>,
+    /// They are looked at again now and then, by a thread of their own.
+    watch: Option<thread::JoinHandle<Looked>>,
+    watched: Option<Instant>,
     /// The session these files are from.
     home: PathBuf,
     looked: u64,
     view: View,
     rows: Rc<Vec<Shown>>,
-    /// Another number for each session that was open.
-    session: u64,
-    /// Where the clips that are held would go, for one place of the mouse.
-    outline: Option<(Goal, Outline)>,
     /// The clip that was last played from the list.
     heard: Option<(Row, Arc<Control>)>,
 }
-/// A place to drop clips: a track or none, the time and the way, and the state of the
-/// session.
-type Goal = (Option<usize>, u64, Laying, u64);
+/// A place to drop clips: a track or none, the time and the way.
+type Goal = (Option<usize>, u64, Laying);
 type Outline = std::result::Result<Vec<Seat>, String>;
 /// Clips on their way from the list to tracks, and whether each is stereo. They
 /// belong to the session as it was when they were taken up.
 #[derive(Default)]
 pub(super) struct Held {
     pub clips: Vec<(Clip, bool)>,
-    from: (u64, u64),
+    from: Revision,
+    /// Where they would go, for one place of the mouse.
+    outline: Option<(Goal, Outline)>,
 }
 impl Held {
     pub fn is_empty(&self) -> bool {
         self.clips.is_empty()
     }
     pub fn clear(&mut self) {
-        self.clips.clear();
+        *self = Self::default();
     }
 }
 pub(super) enum Dialog {
@@ -131,35 +152,61 @@ impl Bin {
         self.anchor = None;
         self.find.clear();
         self.dialog = None;
-        self.files.clear();
-        self.outline = None;
-        self.heard = None;
-        self.session += 1;
-        self.looked += 1;
+        self.look_again();
+        // What was heard may no longer be there to be asked to end.
+        if let Some((_, ctrl)) = self.heard.take() {
+            ctrl.retire.store(true, Relaxed);
+        }
     }
     /// Files can have come or gone.
     fn look_again(&mut self) {
         self.files.clear();
+        self.watch = None;
         self.looked += 1;
     }
-    fn facts(&mut self, project: &Path, file: &Path) -> Option<(u64, u16)> {
-        if let Some(known) = self.files.get(file) {
+    fn facts(&mut self, project: &Path, file: &Path) -> Facts {
+        if let Some((_, known)) = self.files.get(file) {
             return *known;
         }
-        let full = project.parent().unwrap_or(Path::new("")).join(file);
-        let read = brotools_engine::inspect_wav(&full).ok();
-        let facts = read.map(|(spec, frames)| (frames, spec.channels));
-        self.files.insert(file.to_owned(), facts);
-        facts
+        let found = look(&folder_of(project).join(file));
+        self.files.insert(file.to_owned(), found);
+        found.1
+    }
+    /// Look at all files again from time to time, without holding up the window.
+    fn watch(&mut self, project: &Path) {
+        if self.watch.as_ref().is_some_and(|w| w.is_finished())
+            && let Some(Ok(found)) = self.watch.take().map(|w| w.join())
+            && !found.is_empty()
+        {
+            self.files.extend(found);
+            self.looked += 1;
+        }
+        let since = self.watched.get_or_insert_with(Instant::now);
+        if self.watch.is_some() || since.elapsed() < WATCH || self.home != project {
+            return;
+        }
+        self.watched = Some(Instant::now());
+        let known = self.files.iter().map(|(f, k)| (f.clone(), k.0));
+        let known = known.collect::<Vec<_>>();
+        let home = folder_of(project).to_owned();
+        let work = move || {
+            let changed = |(file, was): (PathBuf, Stamp)| {
+                let full = home.join(&file);
+                (stamp(&full) != was).then(|| (file, look(&full)))
+            };
+            known.into_iter().filter_map(changed).collect()
+        };
+        // Without a thread it is tried again the next time.
+        self.watch = thread::Builder::new().spawn(work).ok();
     }
     /// Bring the rows up to date. What does not show is not chosen either.
-    fn sync(&mut self, project: &Path, doc: &Session) {
+    fn sync(&mut self, project: &Path, doc: &Session, revision: Revision) {
         if self.home != project {
             self.home = project.to_owned();
             self.look_again();
         }
         let view = View {
-            state: (doc.list_state(), self.looked),
+            state: (revision, self.looked),
             find: self.find.to_lowercase(),
             hide: (self.hide_whole, self.hide_parts),
             sort: (self.sort, self.descending),
@@ -168,7 +215,7 @@ impl Bin {
             return;
         }
         // One that was missing can have come with the edit.
-        self.files.retain(|_, known| known.is_some());
+        self.files.retain(|_, known| known.1.is_some());
         let mut rows = Vec::new();
         for (row, listed) in doc.clip_list() {
             let left = self.facts(project, &row.media);
@@ -195,7 +242,7 @@ impl Bin {
             By::Length => shown.row.frames,
             By::Start => shown.row.offset,
             By::End => shown.row.offset.saturating_add(shown.row.frames),
-            By::FileLength => files[&shown.row.media].map_or(0, |f| f.0),
+            By::FileLength => files[&shown.row.media].1.map_or(0, |f| f.0),
             By::Width => u64::from(shown.is_wide()),
             By::Name | By::File => 0,
         };
@@ -217,9 +264,15 @@ impl Bin {
         }
         (self.view, self.rows) = (view, rows.into());
     }
-    /// Whether the list shows this row now.
-    pub fn sees(&self, row: &Row) -> bool {
-        self.rows.iter().any(|s| s.row == *row)
+    /// The first row whose name begins like this, by name.
+    pub fn begins(&self, word: &str) -> Option<Row> {
+        let rows = self
+            .rows
+            .iter()
+            .map(|s| (s.row.name.to_lowercase(), &s.row));
+        let rows = rows.filter(|(name, _)| name.starts_with(word));
+        let first = rows.reduce(|a, b| if b.0 < a.0 { b } else { a });
+        first.map(|(_, row)| row.clone())
     }
     /// Whether a row is one of the selected ones, for the eye and for every command.
     fn is_on(&self, shown: &Shown, sought: Option<&Row>, spot: Option<(usize, usize)>) -> bool {
@@ -305,6 +358,9 @@ impl Bin {
         out
     }
 }
+fn folder_of(project: &Path) -> &Path {
+    project.parent().unwrap_or(Path::new(""))
+}
 impl Shown {
     fn is_wide(&self) -> bool {
         let two = self.row.channel.is_none() && self.channels == Some(2);
@@ -347,29 +403,25 @@ fn name_apart(rows: &mut [Shown], rate: u32) {
         }
     }
 }
+/// Clips for new tracks: one for each, or all of a width together.
+fn sets(clips: &[(Clip, bool)], in_a_row: bool) -> Vec<Vec<(Clip, bool)>> {
+    if !in_a_row {
+        return clips.iter().map(|c| vec![c.clone()]).collect();
+    }
+    let of = |wide| clips.iter().filter(move |c| c.1 == wide).cloned();
+    let sets = [false, true].map(|wide| of(wide).collect::<Vec<_>>());
+    sets.into_iter().filter(|w| !w.is_empty()).collect()
+}
 /// Puts clips on this track and those below it, or on new tracks behind all
-/// others. Both the outline and the edit are what this does.
-fn drop_on(
-    doc: &mut Session,
-    clips: &[(Clip, bool)],
-    (onto, at, how): (Option<usize>, u64, Laying),
-) -> Result<Vec<Seat>> {
+/// others.
+fn drop_on(doc: &mut Session, clips: &[(Clip, bool)], (onto, at, how): Goal) -> Result<Vec<Seat>> {
     if let Some(track) = onto {
         let plan = doc.plan_drop(clips, track, at, how)?;
         doc.lay(&plan)?;
         return Ok(plan.seats);
     }
-    // One track for each clip, or one for all of a width.
-    let sets = match how.in_a_row {
-        true => {
-            let of = |wide| clips.iter().filter(move |c| c.1 == wide).cloned();
-            let sets = [false, true].map(|wide| of(wide).collect::<Vec<_>>());
-            sets.into_iter().filter(|w| !w.is_empty()).collect()
-        }
-        false => clips.iter().map(|c| vec![c.clone()]).collect::<Vec<_>>(),
-    };
     let mut seats = Vec::new();
-    for set in sets {
+    for set in sets(clips, how.in_a_row) {
         let name = title(&set[0].0);
         let name = name.strip_suffix(" (Stereo)").unwrap_or(&name).to_owned();
         let new = dialogs::audio_tracks(doc, &[(name, set[0].1)]);
@@ -378,6 +430,26 @@ fn drop_on(
         let plan = doc.plan_drop(&set, to, at, how)?;
         doc.lay(&plan)?;
         seats.extend(plan.seats);
+    }
+    Ok(seats)
+}
+/// Where `drop_on` puts them, tried on a copy of no more than the tracks that get
+/// any.
+fn outline(doc: &Session, clips: &[(Clip, bool)], goal: Goal) -> Result<Vec<Seat>> {
+    if let (Some(track), at, how) = goal {
+        let plan = doc.plan_drop(clips, track, at, how)?;
+        doc.try_plan(&plan)?;
+        return Ok(plan.seats);
+    }
+    // New tracks are alike in every session.
+    let mut bare = Session {
+        sample_rate: doc.sample_rate,
+        pan_depth: doc.pan_depth,
+        ..blank()
+    };
+    let mut seats = drop_on(&mut bare, clips, goal)?;
+    for (track, _) in seats.iter_mut().flat_map(|s| &mut s.parts) {
+        *track += doc.tracks.len();
     }
     Ok(seats)
 }
@@ -415,10 +487,15 @@ fn name_row(ui: &egui::Ui, at: Rect, ink: C, value: &str, whole: bool, offline: 
 }
 
 impl Studio {
+    /// The state of the session, for whatever was made from it.
+    pub(super) fn revision(&self) -> Revision {
+        (self.edits, self.history.revision())
+    }
     /// Bring the list up to date with the session.
     pub(super) fn sync_list(&mut self) {
+        let revision = self.revision();
         if let Some(doc) = &self.doc {
-            self.clip_list.sync(&self.path, doc);
+            self.clip_list.sync(&self.path, doc, revision);
         }
     }
     /// The rows a command is for: those that show as selected.
@@ -431,18 +508,18 @@ impl Studio {
     }
     /// Take up clips, for this session as it is now.
     pub(super) fn grip(&self, clips: Vec<Clip>) -> Result<Held> {
-        let doc = self.doc.as_ref().ok_or("open a session")?;
+        self.doc.as_ref().ok_or("open a session")?;
         let with_width = |c: Clip| Ok((c.off_track(), c.is_wide(&self.path)?));
         Ok(Held {
             clips: clips.into_iter().map(with_width).collect::<Result<_>>()?,
-            from: (self.clip_list.session, doc.list_state()),
+            from: self.revision(),
+            outline: None,
         })
     }
     /// Whether nothing happened to the session that these clips and the places of
     /// its tracks were taken from.
     fn is_current(&self, held: &Held) -> bool {
-        let state = self.doc.as_ref().map(Session::list_state);
-        Some(held.from) == state.map(|s| (self.clip_list.session, s))
+        self.doc.is_some() && held.from == self.revision()
     }
     /// The clips of these rows, in the order of the list.
     fn clips_of_rows(&self, rows: &BTreeSet<Row>) -> Vec<Clip> {
@@ -491,6 +568,8 @@ impl Studio {
             let any = !self.listed_rows().is_empty();
             egui::Popup::menu(&press).show(|ui| act = self.clip_list.menu(ui, any));
         }
+        self.clip_list.watch(&self.path);
+        ui.ctx().request_repaint_after(WATCH);
         self.sync_list();
         let Some(doc) = &self.doc else { return };
         let rows = self.clip_list.rows.clone();
@@ -553,6 +632,8 @@ impl Studio {
                 true => self.listed_rows(),
                 false => BTreeSet::from([rows[n].row.clone()]),
             };
+            // A fader that was moved is an edit of its own ahead of this.
+            self.commit_pending_mix();
             match self.grip(self.clips_of_rows(&along)) {
                 Ok(held) => self.held_clips = held,
                 Err(e) => self.status = format!("Error · {e}"),
@@ -583,24 +664,30 @@ impl Studio {
                 self.selection = None;
                 self.clip_list.chosen = chosen;
             } else {
-                self.click_listed(shown.row.clone(), shown.spots.first().copied(), shown.start);
+                self.click_listed(&shown.row);
             }
         }
         if let Some(what) = act {
             self.clip_list_do(what);
         }
     }
-    fn click_listed(&mut self, row: Row, spot: Option<(usize, usize)>, start: u64) {
+    /// Select a row, and go to its clip.
+    pub(super) fn click_listed(&mut self, row: &Row) {
+        self.sync_list();
+        let rows = self.clip_list.rows.clone();
+        let Some(shown) = rows.iter().find(|s| s.row == *row) else {
+            return;
+        };
         self.picked();
-        match spot {
-            Some((i, j)) => {
+        match shown.spots.first() {
+            Some(&(i, j)) => {
                 if self.doc.as_ref().is_some_and(|d| board::seen(d, i)) {
                     self.pick_clip(i, j);
                     self.reveal = Some(i);
                 } else {
                     self.status = "This clip is on a hidden track".into();
                 }
-                self.action(Action::Seek(start));
+                self.action(Action::Seek(shown.start));
             }
             None => {
                 self.selection = None;
@@ -609,24 +696,23 @@ impl Studio {
             }
         }
         self.clip_list.chosen = BTreeSet::from([row.clone()]);
-        self.clip_list.anchor = Some(row);
+        self.clip_list.anchor = Some(row.clone());
     }
     /// Play a clip by itself, or end that.
     pub(super) fn hear_listed(&mut self, row: &Row) {
-        let heard = self.clip_list.heard.take();
         let sounds = |c: &Control| !c.done.load(Relaxed) && !c.retire.load(Relaxed);
-        if heard.is_some_and(|(own, ctrl)| own == *row && sounds(&ctrl)) {
+        let heard = self.clip_list.heard.as_ref();
+        if heard.is_some_and(|(own, ctrl)| own == row && sounds(ctrl)) {
+            self.clip_list.heard = None;
             return self.quiet_auditions();
         }
+        // Until this one plays, the other one does.
         match self.try_listed(row) {
-            Ok(ctrl) => {
-                self.status = format!("Playing {}", row.name);
-                self.clip_list.heard = ctrl.map(|c| (row.clone(), c));
-            }
+            Ok(()) => self.status = format!("Playing {}", row.name),
             Err(e) => self.status = format!("Error · {e}"),
         }
     }
-    fn try_listed(&mut self, row: &Row) -> Result<Option<Arc<Control>>> {
+    fn try_listed(&mut self, row: &Row) -> Result<()> {
         if self.recording.is_some() || self.tape.live.is_some() {
             return Err(live::BUSY.into());
         }
@@ -641,15 +727,16 @@ impl Studio {
         drop(list);
         let player = one.audition(&self.path, &mut self.pool)?;
         self.quiet_auditions();
+        self.clip_list.heard = None;
         if self.deaf() {
-            return Ok(None);
+            return Ok(());
         }
         let play = self.start_audition(player)?;
-        let ctrl = play.ctrl.clone();
+        self.clip_list.heard = Some((row.clone(), play.ctrl.clone()));
         // It is swept away some seconds after it should be over.
         let over = Instant::now() + Duration::from_secs_f64(length);
         self.editors.ringing.push((play, over));
-        Ok(Some(ctrl))
+        Ok(())
     }
     pub(super) fn clip_list_do(&mut self, what: Do) {
         if self.doc.is_none() {
@@ -921,7 +1008,7 @@ impl Studio {
             let edge = Stroke::new(2_f32, ink);
             p.rect_stroke(ghost, 0., edge, egui::StrokeKind::Inside);
         };
-        match self.clip_list.outline.as_ref().map(|o| &o.1) {
+        match self.held_clips.outline.as_ref().map(|o| &o.1) {
             Some(Ok(seats)) => {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                 for seat in seats {
@@ -971,20 +1058,17 @@ impl Studio {
             in_a_row: self.clip_list.in_a_row,
         }
     }
-    /// Do the drop on a copy, once for each place of the mouse. So the outline
-    /// knows of everything that would stand in its way.
+    /// Work the drop out, once for each place of the mouse. The outline knows of
+    /// everything that would stand in its way.
     fn plan_outline(&mut self, onto: Option<usize>, at: u64) {
-        let how = self.laying(onto);
-        let goal = (onto, at, how, self.held_clips.from.1);
-        if self.clip_list.outline.as_ref().is_some_and(|o| o.0 == goal) {
+        let goal = (onto, at, self.laying(onto));
+        let held = &mut self.held_clips;
+        if held.outline.as_ref().is_some_and(|o| o.0 == goal) {
             return;
         }
-        let Some(mut doc) = self.doc.clone() else {
-            return;
-        };
-        let made = drop_on(&mut doc, &self.held_clips.clips, (onto, at, how));
-        let made = made.map_err(|e| e.to_string());
-        self.clip_list.outline = Some((goal, made));
+        let Some(doc) = &self.doc else { return };
+        let made = outline(doc, &held.clips, goal).map_err(|e| e.to_string());
+        held.outline = Some((goal, made));
     }
     /// Clips let go on the Track List get new tracks, from the start of the session.
     pub(super) fn drop_on_list(&mut self, ui: &egui::Ui, view: Rect) {
@@ -999,7 +1083,6 @@ impl Studio {
         }
     }
     fn let_go_of(&mut self, held: Held, onto: Option<usize>, at: u64) {
-        self.clip_list.outline = None;
         if self.mode == tools::Mode::Spot
             && let Some(doc) = &self.doc
         {
