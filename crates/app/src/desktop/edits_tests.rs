@@ -244,10 +244,10 @@ fn a_new_name_shows_in_place_of_the_recording() -> Result<()> {
     window.frame(vec![Event::Text("Verse".into())]);
     window.press(Modifiers::NONE, Key::Enter);
     assert!(window.studio.editing.dialog.is_none());
-    let name = tracks::title(window.clip(1, 0));
+    let name = clip_list::title(window.clip(1, 0));
     assert!(name.contains("Verse"), "{name}");
     window.undo();
-    assert_eq!(tracks::title(window.clip(1, 0)), "two");
+    assert_eq!(clip_list::title(window.clip(1, 0)), "two");
     Ok(())
 }
 #[test]
