@@ -300,9 +300,17 @@ pub fn check((key, kind, flags, bytes): &Property) -> Result<()> {
                 && s.chars()
                     .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
         };
-        let odd = |c: char| c.is_whitespace() || c.is_control() || "<>\"{}|\\^`".contains(c);
+        // What RFC 3986 allows, but for the brackets of numeric hosts.
+        let fits = |c: char| c.is_ascii_alphanumeric() || "-._~:/?#@!$&'()*+,;=%".contains(c);
+        let hex = |s: &str| {
+            let two = s.as_bytes().get(..2);
+            two.is_some_and(|t| t.iter().all(u8::is_ascii_hexdigit))
+        };
         let parts = s.split_once(':');
-        parts.is_some_and(|(a, b)| scheme(a) && !b.is_empty()) && !s.contains(odd)
+        parts.is_some_and(|(a, b)| scheme(a) && !b.is_empty())
+            && s.chars().all(fits)
+            && s.split('%').skip(1).all(hex)
+            && s.matches('#').count() < 2
     };
     let atom = kind.strip_prefix("http://lv2plug.in/ns/ext/atom#");
     if atom.is_some_and(|k| NUMBERS.contains(&k)) {
