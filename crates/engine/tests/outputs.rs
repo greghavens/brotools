@@ -430,3 +430,64 @@ fn files_have_no_tail_of_what_a_muted_send_holds_back() -> Result<()> {
     assert_eq!(heard, short);
     Ok(())
 }
+#[test]
+fn soloed_tracks_play_into_the_path_of_afl_and_pfl() -> Result<()> {
+    use brotools_engine::{Listen, SoloMode};
+    let (_dir, path, mut doc) = session()?;
+    assert!(!serde_json::to_string(&doc)?.contains("listen"));
+    // The other track is late, and the soloed one has to stay in time with it.
+    doc.tracks[1].inserts = vec![Insert::new("limiter")];
+    doc.tracks[0].gain = 0.5;
+    let heard = |doc: &Session, on: bool| -> Result<Vec<Vec<Frame>>> {
+        let mut p = doc.metered(&path, &mut MediaPool::default())?;
+        p.open_outputs(256);
+        p.mixer().listen(&doc.grouping.listen, on, |i| i == 0);
+        let late = p.latency();
+        assert!(late > 0);
+        p.play();
+        let mut out = vec![vec![]; 2];
+        for _ in 0..16 {
+            let mut part = vec![[0.; 2]; 256];
+            p.render(&mut part);
+            out[0].extend(part);
+            let desk = p.outputs(256).find(|o| o.0 == 0);
+            out[1].extend(desk.map_or(vec![[0.; 2]; 256], |o| o.1.to_vec()));
+        }
+        // Once it has come in.
+        out.iter_mut().for_each(|o| _ = o.drain(..late + 1_000));
+        Ok(out)
+    };
+    let usual = heard(&doc, true)?;
+    let mut alone = doc.clone();
+    alone.tracks[1].mute = true;
+    let alone = heard(&alone, false)?.swap_remove(0);
+    let times = |x: f32| alone.iter().map(|f| f.map(|s| s * x)).collect::<Vec<_>>();
+    doc.grouping.listen = Listen {
+        mode: SoloMode::Afl,
+        path: Some(Listen::MASTER.into()),
+        afl: -200,
+        pfl: 0,
+    };
+    assert_eq!(
+        serde_json::from_str::<Session>(&serde_json::to_string(&doc)?)?,
+        doc
+    );
+    // Behind the fader, and in place of the master.
+    near(&heard(&doc, true)?[0], &times(0.1));
+    near(&heard(&doc, false)?[0], &usual[0]);
+    // Ahead of the fader and the mute, on an output beside the master.
+    doc.tracks[0].mute = true;
+    let muted = heard(&doc, false)?.swap_remove(0);
+    (doc.grouping.listen.mode, doc.grouping.listen.path) = (SoloMode::Pfl, Some("Desk".into()));
+    let [master, desk] = &heard(&doc, true)?[..] else {
+        panic!("two were asked for");
+    };
+    near(master, &muted);
+    near(desk, &times(2.));
+    // The path goes along with its output, and is gone with it.
+    doc.set_outputs(vec![(Some(0), output("Big", 4))])?;
+    assert_eq!(doc.grouping.listen.path.as_deref(), Some("Big"));
+    doc.set_outputs(vec![])?;
+    assert_eq!(doc.grouping.listen.mode(), SoloMode::Sip);
+    Ok(())
+}

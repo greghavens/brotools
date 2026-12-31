@@ -1,6 +1,6 @@
 //! Which tracks are heard while others are soloed. Never saved or undone.
 use super::*;
-use brotools_engine::{Attribute, Kind, Track};
+use brotools_engine::{Attribute, Kind, Listen, Mixer, SoloMode, Track};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -19,6 +19,12 @@ pub(super) struct Solo {
     safe: BTreeMap<usize, bool>,
     /// A new solo cancels the ones before it.
     pub alone: bool,
+    /// What the session has.
+    mode: SoloMode,
+    /// What plays into the AFL/PFL path while that is on.
+    ear: BTreeSet<usize>,
+    /// Its level is on show.
+    pub fader: bool,
 }
 impl Solo {
     pub fn any(&self) -> bool {
@@ -36,7 +42,11 @@ impl Solo {
     pub fn hides(&self, i: usize, track: &Track) -> bool {
         // Folders and masters have no sound that could be kept quiet.
         let silent = matches!(track.kind(), Kind::Folder | Kind::Vca);
-        self.any() && !silent && !self.reach.contains(&i) && !self.safe(i, track)
+        self.any()
+            && self.mode == SoloMode::Sip
+            && !silent
+            && !self.reach.contains(&i)
+            && !self.safe(i, track)
     }
     pub fn press(&mut self, doc: &Session, i: usize, how: Press) {
         let Some(track) = doc.tracks.get(i) else {
@@ -49,6 +59,8 @@ impl Solo {
         let all = doc.followers(i, Attribute::Solo);
         let on = self.has(i);
         match how {
+            // With a path of their own solos hide nobody.
+            Press::Safe if self.mode != SoloMode::Sip => self.fader = true,
             Press::Safe => {
                 let safe = !self.safe(i, track);
                 self.safe.extend(both.into_iter().map(|n| (n, safe)));
@@ -67,11 +79,31 @@ impl Solo {
     }
     /// Folders or groups have changed.
     pub fn update(&mut self, doc: &Session) {
+        let mode = doc.grouping.listen.mode();
+        if mode == SoloMode::Pfl && self.mode != mode {
+            // Ahead of the faders all of them together could be far too loud.
+            self.on.clear();
+        }
+        self.mode = mode;
         self.reach = self.on.iter().flat_map(|&i| doc.solo_reach(i)).collect();
+        // Folders and masters stand for their members. A bus has these in it already.
+        let own = |&i: &usize| match doc.tracks.get(i).map(Track::kind) {
+            Some(Kind::Folder | Kind::Vca) => doc.solo_reach(i),
+            _ => BTreeSet::from([i]),
+        };
+        self.ear = self.on.iter().flat_map(own).collect();
+    }
+    pub fn is_listened(&self, i: usize) -> bool {
+        self.ear.contains(&i)
+    }
+    /// The same for what plays.
+    pub fn listen(&self, doc: &Session, mixer: &Mixer) {
+        mixer.listen(&doc.grouping.listen, self.any(), |i| self.is_listened(i));
     }
     pub fn clear(&mut self) {
         self.on.clear();
         self.reach.clear();
+        self.ear.clear();
     }
     /// Another session starts afresh, with solos adding up the same way.
     pub fn reset(&mut self) {
@@ -138,6 +170,77 @@ impl Solo {
     pub fn choices(&mut self, ui: &mut egui::Ui) {
         ui.radio_value(&mut self.alone, false, "Latch");
         ui.radio_value(&mut self.alone, true, "X-OR (Cancels Previous Solos)");
+    }
+}
+
+impl Studio {
+    /// The modes of the Solo button. Only the first one works without a path.
+    pub(super) fn solo_modes(&mut self, ui: &mut egui::Ui) {
+        let Some(doc) = &self.doc else { return };
+        let listen = &doc.grouping.listen;
+        let (old, there) = (listen.mode(), listen.path.is_some());
+        let mut mode = old;
+        ui.radio_value(&mut mode, SoloMode::Sip, "SIP (Solo In Place)");
+        for (own, name) in [
+            (SoloMode::Afl, "AFL (After Fader Listen)"),
+            (SoloMode::Pfl, "PFL (Pre Fader Listen)"),
+        ] {
+            let press = egui::RadioButton::new(mode == own, name);
+            let press = ui.add_enabled(there, press);
+            let none = "Choose an AFL/PFL path on the Output page of the I/O Setup";
+            if press.on_disabled_hover_text(none).clicked() {
+                mode = own;
+            }
+        }
+        if mode != old {
+            self.set_listen(|listen| listen.mode = mode);
+        }
+    }
+    fn set_listen(&mut self, change: impl FnOnce(&mut Listen)) {
+        let Some(doc) = &mut self.doc else { return };
+        change(&mut doc.grouping.listen);
+        self.solo.update(doc);
+        self.recovery.changed();
+        self.mix();
+    }
+    /// The level of the AFL/PFL path, for the mode that is on.
+    pub(super) fn solo_fader(&mut self, ctx: &egui::Context) {
+        let Some(doc) = self.doc.as_ref().filter(|_| self.solo.fader) else {
+            self.solo.fader = false;
+            return;
+        };
+        let mut listen = doc.grouping.listen.clone();
+        let mode = listen.mode();
+        let name = match mode {
+            SoloMode::Sip => return self.solo.fader = false,
+            SoloMode::Afl => "AFL Path Level",
+            SoloMode::Pfl => "PFL Path Level",
+        };
+        let level = listen.level_mut(mode);
+        let old = *level;
+        let shown = egui::Modal::new("solo level".into()).show(ctx, |ui| {
+            ui.heading(name);
+            let slider = egui::Slider::new(level, Listen::LEAST..=Listen::MOST);
+            let text = |x: f64, _| match x <= f64::from(Listen::LEAST) {
+                true => "-inf dB".to_owned(),
+                false => format!("{:+.1} dB", x / 10.),
+            };
+            let read = |text: &str| {
+                let text = text.trim().trim_end_matches("dB");
+                Some(text.trim().parse::<f64>().ok()? * 10.)
+            };
+            ui.add(slider.custom_formatter(text).custom_parser(read));
+            if ui.button("0 dB").clicked() {
+                *level = 0;
+            }
+        });
+        let new = *level;
+        if new != old {
+            self.set_listen(|listen| *listen.level_mut(mode) = new);
+        }
+        if shown.should_close() {
+            self.solo.fader = false;
+        }
     }
 }
 

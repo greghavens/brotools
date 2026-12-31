@@ -1067,6 +1067,7 @@ impl Studio {
             }
             _ => {
                 self.solo.reset();
+                self.solo.update(&doc);
                 self.riding.forget();
                 self.arm.reset();
                 self.tape.ready = false;
@@ -1992,6 +1993,7 @@ impl Studio {
         for (i, level) in self.levels(doc)?.iter().enumerate() {
             m.set(i, level);
         }
+        self.solo.listen(doc, &m);
         Ok(player)
     }
     /// Play from the cursor to the end of the session, whatever else the Play
@@ -4049,6 +4051,8 @@ impl eframe::App for Studio {
             self.clip_list_dialog(ctx);
         } else if self.locations.is_some() {
             self.location_editor(ctx);
+        } else if self.solo.fader {
+            self.solo_fader(ctx);
         } else if self.routes.is_some() {
             self.routing_window(ctx);
         } else if self.setup_open {
