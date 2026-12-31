@@ -95,30 +95,41 @@ fn pad(event: &egui::Event) -> Option<(Pad, bool)> {
 fn pressed_id() -> egui::Id {
     egui::Id::new("keys of the keypad")
 }
-/// What had the keys of a window as a pass began.
-#[derive(Clone, Copy, Default)]
-struct Focus {
+/// Digits that were pressed as this got the focus. What it is shows once it has
+/// been drawn with that.
+#[derive(Clone, Default)]
+struct Unsure {
     on: Option<egui::Id>,
-    field: bool,
+    pads: Vec<Pad>,
+}
+fn unsure_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::new("keys for a new focus").with(ctx.viewport_id())
 }
 fn focus_id(ctx: &egui::Context) -> egui::Id {
     egui::Id::new("focus as the pass began").with(ctx.viewport_id())
 }
-/// What has them now. A button has no use for digits, but what got the focus
-/// just now may turn out to be a field.
-fn focus(ctx: &egui::Context, before: Focus) -> Focus {
-    let on = ctx.memory(|m| m.focused());
-    let field = |id| before.on != Some(id) || egui::TextEdit::load_state(ctx, id).is_some();
-    let field = on.is_some_and(field);
-    Focus { on, field }
+/// What had the keys as the pass began, and what has them now.
+fn focus(ctx: &egui::Context) -> [Option<egui::Id>; 2] {
+    // The closures hold the lock, so the places are found first.
+    let id = focus_id(ctx);
+    let before = ctx.data(|d| d.get_temp(id)).flatten();
+    [before, ctx.memory(|m| m.focused())]
+}
+/// A button has no use for digits. A number that can be dragged is a field from
+/// the first time on that it is drawn with the focus.
+fn is_field(ctx: &egui::Context, id: egui::Id) -> bool {
+    egui::TextEdit::load_state(ctx, id).is_some()
+}
+/// Whether a field in this window is written in. Ask once it is drawn.
+pub(super) fn is_typed_in(ctx: &egui::Context) -> bool {
+    let mut all = focus(ctx).into_iter().flatten();
+    all.any(|id| is_field(ctx, id))
 }
 /// Notes in every window what has the keys as a pass begins. Enter takes them
 /// away from a field, and is not meant for anything else.
 pub(super) fn note_typing(ctx: &egui::Context) {
     let note = |ctx: &egui::Context| {
-        let id = focus_id(ctx);
-        let before = ctx.data(|d| d.get_temp(id)).unwrap_or_default();
-        let now = focus(ctx, before);
+        let (id, now) = (focus_id(ctx), ctx.memory(|m| m.focused()));
         ctx.data_mut(|d| d.insert_temp(id, now));
     };
     ctx.on_begin_pass("typing", std::sync::Arc::new(note));
@@ -145,27 +156,38 @@ pub(super) fn claim_beside_dialog(ctx: &egui::Context) {
     take(ctx, false);
 }
 fn take(ctx: &egui::Context, enter: bool) {
-    let before: Focus = ctx.data(|d| d.get_temp(focus_id(ctx))).unwrap_or_default();
-    let now = focus(ctx, before);
-    if before.field || now.field {
-        return;
-    }
-    // A button that has the focus is pressed with it.
-    let enter = enter && before.on.is_none() && now.on.is_none();
-    untype(ctx);
-    let mut new = vec![];
-    ctx.input_mut(|i| {
-        i.events.retain(|e| match pad(e) {
-            Some((Pad::Enter, _)) if !enter => true,
-            Some((pad, repeat)) => {
-                if !repeat {
-                    new.push(pad);
+    let place = unsure_id(ctx);
+    let last = ctx.data_mut(|d| d.remove_temp::<Unsure>(place));
+    let last = last.filter(|last| last.on.is_some_and(|id| !is_field(ctx, id)));
+    let mut new = last.map_or_else(Vec::new, |last| last.pads);
+    let [before, now] = focus(ctx);
+    let mut unsure = vec![];
+    if !is_typed_in(ctx) {
+        let fresh = now.is_some() && now != before;
+        // A button that has the focus is pressed with it.
+        let enter = enter && before.is_none() && now.is_none();
+        untype(ctx);
+        ctx.input_mut(|i| {
+            i.events.retain(|e| match pad(e) {
+                Some((Pad::Enter, _)) if !enter => true,
+                Some((pad, repeat)) => {
+                    if !repeat {
+                        match fresh {
+                            true => unsure.push(pad),
+                            false => new.push(pad),
+                        }
+                    }
+                    false
                 }
-                false
-            }
-            None => true,
+                None => true,
+            });
         });
-    });
+    }
+    if !unsure.is_empty() {
+        let (on, pads) = (now, unsure);
+        ctx.data_mut(|d| d.insert_temp(place, Unsure { on, pads }));
+        ctx.request_repaint();
+    }
     if !new.is_empty() {
         ctx.data_mut(|d| {
             d.get_temp_mut_or_default::<Vec<Pad>>(pressed_id())
