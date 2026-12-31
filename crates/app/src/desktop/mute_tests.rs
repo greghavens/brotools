@@ -841,3 +841,113 @@ fn a_second_press_that_is_taken_late_in_a_loop_counts_from_where_it_was_made() -
     assert!(track.mute_at(from - 1) && !track.mute_at(from), "{track:?}");
     Ok(())
 }
+/// The window has seen where a late press was heard, and hangs through the wrap.
+#[test]
+fn a_late_press_that_was_seen_is_played_from_there_in_the_next_turn() -> Result<()> {
+    let mut room = Room::new()?;
+    change(&mut room, |doc| {
+        doc.tracks[1].mute = true;
+        doc.tracks[0].mute_points = switches(&[(0, false), (23_900, false)]);
+    })?;
+    mode(&mut room, 0, TOUCH);
+    room.studio.cycle.recall(Some(0..24_000));
+    room.play()?;
+    while room.studio.now() < 4_000 {
+        room.step(1);
+    }
+    let from = room.studio.now();
+    press(&mut room, 0);
+    let wait = room.studio.ears.change();
+    assert!(peak(&room.stall(8)) > 0.001);
+    drop(wait);
+    room.step(2);
+    assert_eq!(peak(&room.step(1)), 0.);
+    // Round to just ahead of the press, and on to where it was heard.
+    room.stall((24_000 - 11 * 256) / 256);
+    room.stall(2);
+    assert!(peak(&room.stall(4)) > 0.001);
+    assert!(peak(&room.stall(1)) > 0.001);
+    room.stall(3);
+    assert_eq!(peak(&room.stall(1)), 0.);
+    room.studio.run(Action::Stop)?;
+    let track = &doc(&room).tracks[0];
+    let heard = track.mute_points.iter().find(|p| p.mute).unwrap().frame;
+    assert!(
+        heard >= from + 7 * 256 && heard <= from + 10 * 256,
+        "{heard} {from}"
+    );
+    Ok(())
+}
+/// Write mode needs a stream of its own after a pause, and the pass is the same.
+#[test]
+fn a_take_that_is_chosen_in_a_pause_keeps_its_mutes_in_a_new_stream() -> Result<()> {
+    let old = switches(&[(0, false), (6_000, true), (9_000, false)]);
+    for lent in [false, true] {
+        let mut room = takes([true, false], [false, true])?;
+        change(&mut room, |doc| doc.tracks[0].mute_points = old.clone())?;
+        room.play()?;
+        room.step(4);
+        room.studio.run(Action::Pause)?;
+        room.step(4);
+        mode(&mut room, 0, AutomationMode::Write);
+        if lent {
+            room.studio.lend_output();
+            assert!(room.studio.playback.is_none() && room.studio.aside);
+        }
+        press(&mut room, 0);
+        assert!(doc(&room).chosen()[0]);
+        room.studio.run(Action::Pause)?;
+        while room.studio.cursor < 12_000 {
+            room.step(1);
+        }
+        room.studio.run(Action::Stop)?;
+        assert_eq!(doc(&room).tracks[0].mute_points, old, "{lent}");
+        // Playback that starts anew writes it as any other.
+        mode(&mut room, 0, AutomationMode::Write);
+        room.studio.run(Action::Seek(0))?;
+        room.play()?;
+        while room.studio.cursor < 12_000 {
+            room.step(1);
+        }
+        room.studio.run(Action::Stop)?;
+        assert_ne!(doc(&room).tracks[0].mute_points, old, "{lent}");
+    }
+    Ok(())
+}
+/// Nobody has looked between the presses and the edit.
+#[test]
+fn presses_that_an_edit_finds_in_one_block_are_steps_of_their_own() -> Result<()> {
+    // Playback stops for one of the edits, and goes on through the other.
+    for rolls in [false, true] {
+        let mut room = Room::new()?;
+        for i in [0, 1] {
+            mode(&mut room, i, LATCH);
+        }
+        room.play()?;
+        room.step(8);
+        let steps = room.studio.history.done();
+        press(&mut room, 0);
+        press(&mut room, 1);
+        room.stall(8);
+        let before = doc(&room).clone();
+        room.studio.editing.carry = rolls;
+        change(&mut room, |doc| doc.tracks[1].clips[0].start += 100)?;
+        room.studio.history.record(before);
+        assert_eq!(room.studio.history.done(), steps + 3, "{rolls}");
+        room.step(8);
+        room.studio.run(Action::Stop)?;
+        let written = |room: &Room| [0, 1].map(|i| doc(room).tracks[i].is_switched());
+        assert_eq!(written(&room), [true, true]);
+        // What was still written after the edit is a step on top.
+        while doc(&room).tracks[1].clips[0].start > 0 {
+            room.studio.run(Action::Undo(false))?;
+        }
+        assert_eq!(written(&room), [true, true], "{rolls}");
+        assert_eq!(room.studio.history.done(), steps + 2, "{rolls}");
+        room.studio.run(Action::Undo(false))?;
+        assert_eq!(written(&room), [true, false], "{rolls}");
+        room.studio.run(Action::Undo(false))?;
+        assert_eq!(written(&room), [false, false], "{rolls}");
+    }
+    Ok(())
+}
