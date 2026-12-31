@@ -9,6 +9,7 @@ fn draft(follows: bool) -> Draft {
         monitor: false,
         send_meters: true,
         points: true,
+        trims: Default::default(),
         zoom: Choices::default(),
     }
 }
