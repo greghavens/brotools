@@ -548,6 +548,11 @@ fn missing(doc: &Session, tracks: &[usize], io: &audio_io::Setup) -> String {
 fn unmixed(e: &dyn std::error::Error) -> String {
     format!("Error · inputs are not heard as they are mixed: {e}")
 }
+/// The last channel of one that is wider than stereo.
+fn last_of(o: &brotools_engine::HardwareOutput) -> Option<u16> {
+    let wide = o.wide?.speakers().len() as u16;
+    Some(o.first.saturating_add(wide - 1))
+}
 /// The channels that it plays on.
 fn spot(o: &brotools_engine::HardwareOutput) -> audio_io::Pick {
     audio_io::Pick {
@@ -578,7 +583,7 @@ impl Studio {
                 .doc
                 .iter()
                 .flat_map(|d| &d.outputs)
-                .map(|o| spot(o).last())
+                .map(|o| last_of(o).unwrap_or(spot(o).last()))
                 .collect(),
         }
     }
