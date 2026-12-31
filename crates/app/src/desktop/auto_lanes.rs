@@ -685,12 +685,28 @@ impl Studio {
             _ => None,
         };
         let Some(doc) = &self.doc else { return };
+        let view = |all: &Lanes| all.views.get(&i).map(|l| l.id);
+        let shown = view(&self.auto_lanes);
         if let Err(e) = self.auto_lanes.act(doc, i, act, within) {
             self.status = e.into();
         }
+        if view(&self.auto_lanes) != shown {
+            // Whatever the mouse holds belongs to what was there.
+            (self.drag, self.auto_lanes.hand) = (None, None);
+            self.editors.edit.cancel();
+            if let Some(detective) = &mut self.editing.detective {
+                detective.let_go();
+            }
+        }
+        // The lane that shows another control now.
+        let turned = match act {
+            Do::Turn(id, what) => Some((id, what)),
+            Do::View(_) | Do::LastView => shown.zip(self.auto_lanes.view(i)),
+            _ => None,
+        };
         let was = self.span.clone();
         // What is selected now is in the lane that is turned, and stays there.
-        if let (Do::Turn(id, what), Some(span)) = (act, &self.span)
+        if let (Some((id, what)), Some(span)) = (turned, &self.span)
             && (span.lane(), *span.tracks().start()) == (Some(id), i)
             && !self.lane_shown(Some(span))
         {
@@ -709,8 +725,8 @@ impl Studio {
         if let Some(kept) = self.zooming.toggle.span()
             && !self.lane_shown(Some(kept))
         {
-            let turned = match act {
-                Do::Turn(id, what) if kept.lane() == Some(id) => {
+            let turned = match turned {
+                Some((id, what)) if kept.lane() == Some(id) => {
                     self.auto_lanes.newest(*kept.tracks().start(), what)
                 }
                 _ => None,
