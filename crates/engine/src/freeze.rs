@@ -27,6 +27,13 @@ impl Track {
     pub(super) fn recordings(&self) -> impl Iterator<Item = &Clip> {
         self.clips.iter().chain(self.heard_frozen())
     }
+    /// Where the last of these ends. Frozen audio can have a start ahead of the session.
+    pub(super) fn last(&self) -> u64 {
+        let end = |clips: &[Clip]| clips.iter().map(|c| c.span().end).max().unwrap_or(0);
+        let own = end(&self.clips).saturating_sub(self.routing.lead as u64);
+        let lead = self.frozen.as_ref().map_or(0, |f| f.lead);
+        own.max(end(self.heard_frozen()).saturating_sub(lead))
+    }
     fn heard_frozen(&self) -> &[Clip] {
         self.frozen.as_ref().map_or(&[], |f| &f.clips)
     }
