@@ -91,6 +91,8 @@ pub(super) struct Bin {
     /// They are looked at again now and then, by a thread of their own.
     watch: Option<thread::JoinHandle<Looked>>,
     watched: Option<Instant>,
+    /// There is reason to do that at once.
+    hurry: bool,
     /// The session these files are from.
     home: PathBuf,
     looked: u64,
@@ -172,6 +174,13 @@ impl Bin {
         self.files.insert(file.to_owned(), found);
         found.1
     }
+    /// When the window should ask for what the thread found.
+    fn next_look(&self) -> Duration {
+        match self.watch.is_some() || self.hurry {
+            true => Duration::from_millis(100),
+            false => WATCH,
+        }
+    }
     /// Look at all files again from time to time, without holding up the window.
     fn watch(&mut self, project: &Path) {
         if self.watch.as_ref().is_some_and(|w| w.is_finished())
@@ -182,17 +191,21 @@ impl Bin {
             self.looked += 1;
         }
         let since = self.watched.get_or_insert_with(Instant::now);
-        if self.watch.is_some() || since.elapsed() < WATCH || self.home != project {
+        if self.watch.is_some() || !self.hurry && since.elapsed() < WATCH || self.home != project {
             return;
         }
         self.watched = Some(Instant::now());
-        let known = self.files.iter().map(|(f, k)| (f.clone(), k.0));
+        self.hurry = false;
+        let known = self.files.iter().map(|(f, k)| (f.clone(), *k));
         let known = known.collect::<Vec<_>>();
         let home = folder_of(project).to_owned();
         let work = move || {
-            let changed = |(file, was): (PathBuf, Stamp)| {
+            let changed = |(file, was): (PathBuf, (Stamp, Facts))| {
                 let full = home.join(&file);
-                (stamp(&full) != was).then(|| (file, look(&full)))
+                // One that could not be read is always tried again.
+                let same = was.1.is_some() && stamp(&full) == was.0;
+                let now = if same { was } else { look(&full) };
+                (now != was).then_some((file, now))
             };
             known.into_iter().filter_map(changed).collect()
         };
@@ -214,8 +227,6 @@ impl Bin {
         if self.view == view {
             return;
         }
-        // One that was missing can have come with the edit.
-        self.files.retain(|_, known| known.1.is_some());
         let mut rows = Vec::new();
         for (row, listed) in doc.clip_list() {
             let left = self.facts(project, &row.media);
@@ -550,7 +561,7 @@ impl Studio {
         // A drive can have been connected while another window was in front.
         let back = |e: &egui::Event| matches!(e, egui::Event::WindowFocused(true));
         if ui.input(|i| i.events.iter().any(back)) {
-            self.clip_list.look_again();
+            self.clip_list.hurry = true;
         }
         let mut act = None;
         let place = Rect::from_min_max(pos2(head.right() - 18., head.top()), head.max);
@@ -560,7 +571,7 @@ impl Studio {
         });
         icons::mark(ui, place, "menu-round", LABEL);
         if press.clicked() {
-            self.clip_list.look_again();
+            self.clip_list.hurry = true;
         }
         if egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&press))
             || press.clicked()
@@ -569,7 +580,7 @@ impl Studio {
             egui::Popup::menu(&press).show(|ui| act = self.clip_list.menu(ui, any));
         }
         self.clip_list.watch(&self.path);
-        ui.ctx().request_repaint_after(WATCH);
+        ui.ctx().request_repaint_after(self.clip_list.next_look());
         self.sync_list();
         let Some(doc) = &self.doc else { return };
         let rows = self.clip_list.rows.clone();
