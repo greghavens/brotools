@@ -786,6 +786,7 @@ impl Session {
         for (i, own) in given.iter().enumerate() {
             self.tracks[i].take_mutes(before.joined_mutes(own), shut[i])?;
         }
+        self.tidy_playlists();
         Ok(())
     }
 }

@@ -382,6 +382,11 @@ const NOTHING: &str = "Select the audio clips to process first.";
 /// The session with clips, clip groups and loops cut at the ends of the range,
 /// once nothing in it is frozen or locked.
 fn prepared(doc: &Session, target: &Target) -> Result<Session> {
+    // It would change what nobody sees or hears.
+    if let Some(&i) = target.tracks.iter().find(|&&i| doc.is_aside(i)) {
+        let name = &doc.tracks[i].name;
+        return Err(format!("the playlist {name} is not showing").into());
+    }
     let hit =
         |(n, c): &(usize, &Clip)| target.clip.is_none_or(|o| o == *n) && c.overlaps(&target.range);
     for t in doc.linked(target.tracks.iter().copied()) {

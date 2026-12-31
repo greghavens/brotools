@@ -274,6 +274,9 @@ impl Session {
         if track.is_control() {
             return Err(format!("{} has no audio of its own", track.name).into());
         }
+        if self.is_aside(i) {
+            return Err(format!("the playlist {} is not showing", track.name).into());
+        }
         if !self.is_active(i) {
             return Err(format!("{} is inactive", track.name).into());
         }

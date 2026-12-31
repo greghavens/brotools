@@ -600,7 +600,7 @@ impl Session {
     }
     /// Everything about strips and clips that shows without their files.
     fn check_strips(&self) -> Result<()> {
-        takes::validate(&self.tracks)?;
+        takes::validate_lanes(&self.tracks)?;
         for t in &self.tracks {
             if !(-1.0..=1.0).contains(&t.balance) || !t.gain.is_finite() {
                 return Err("invalid mixer settings".into());

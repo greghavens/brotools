@@ -31,8 +31,10 @@ pub struct TrackProps {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub aside: bool,
     /// Which playlist of the track this lane holds. Edit groups go by it.
-    #[serde(skip_serializing_if = "is_first")]
-    pub playlist: u32,
+    /// The original has 0. Takes have none until an edit of playlists, and neither
+    /// does a track with just one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playlist: Option<u32>,
     /// Where grouped controls would be if they had no ends.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub over: Vec<(Control, f32)>,
@@ -48,9 +50,6 @@ pub struct TrackProps {
     pub automation: Automated,
     #[serde(skip)]
     pub mark: Mark,
-}
-fn is_first(playlist: &u32) -> bool {
-    *playlist == 0
 }
 /// Tells which track or send this is while the program runs, whatever its name
 /// and place. Copies of a session keep it, so undo does too. It is never saved, and
@@ -513,6 +512,7 @@ impl Session {
 
     /// Everything a saved document has to keep about folders, groups and VCAs.
     pub(super) fn check_tracks(&self) -> Result<()> {
+        takes::validate(&self.tracks)?;
         self.grouping.validate()?;
         self.check_outputs()?;
         let mut folders = BTreeSet::new();
@@ -613,7 +613,7 @@ impl Session {
         Ok(out)
     }
     pub(super) fn sides(&self, i: usize) -> BTreeSet<usize> {
-        let mut out = self.linked([i]);
+        let mut out = self.paired([i]);
         out.insert(i);
         out
     }
@@ -667,18 +667,27 @@ impl Session {
             .any(|t| t.props.hidden || t.props.aside)
     }
 
+    /// All that goes when these tracks are deleted.
+    pub(super) fn deleted(
+        &self,
+        tracks: &BTreeSet<usize>,
+        members: bool,
+    ) -> Result<BTreeSet<usize>> {
+        let mut gone = self.strips(tracks)?;
+        if members {
+            for i in gone.clone() {
+                gone.extend(self.members(i));
+            }
+            gone = self.strips(&gone)?;
+        }
+        Ok(gone)
+    }
     /// Remove tracks, and the members of folders or only the folders. Members
     /// of a VCA master keep the level it gave them.
     pub fn delete_tracks(&mut self, tracks: &BTreeSet<usize>, members: bool) -> Result<()> {
         self.staged(|doc| {
             let before = doc.clone();
-            let mut gone = doc.strips(tracks)?;
-            if members {
-                for i in gone.clone() {
-                    gone.extend(doc.members(i));
-                }
-                gone = doc.strips(&gone)?;
-            }
+            let gone = doc.deleted(tracks, members)?;
             for i in 0..doc.tracks.len() {
                 if gone.contains(&i) {
                     continue;
@@ -901,6 +910,7 @@ impl Session {
                 midi::Score::compile(doc)?;
             }
             let new = doc.weave(count, &anchors);
+            doc.tidy_playlists();
             doc.check_mix()?;
             Ok(new)
         })
@@ -978,7 +988,7 @@ impl Session {
                 }
                 t.props.chosen &= whole;
                 if !whole {
-                    t.props.playlist = 0;
+                    t.props.playlist = None;
                 }
                 let group = *takes.entry(old.group).or_insert_with(|| {
                     take = take.saturating_add(1);
@@ -1101,7 +1111,7 @@ impl Session {
                 for (t, side) in made.iter_mut().zip(["L", "R"]) {
                     t.name = free_name(&format!("{name}.{side}"), &mut names);
                     t.take = None;
-                    t.props.playlist = 0;
+                    t.props.playlist = None;
                     t.origin = None;
                     t.props.mark = Mark::default();
                 }

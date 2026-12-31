@@ -8,8 +8,16 @@ use std::{
 
 impl Session {
     /// These tracks and the other sides of any stereo pairs among them.
-    /// Tracks without audio clips are left out.
+    /// Tracks without audio clips are left out, and so are playlists that are not
+    /// showing. All commands on clips and ranges find their tracks here, so none
+    /// can reach one, whatever lies between the tracks that were selected.
     pub fn linked(&self, tracks: impl IntoIterator<Item = usize>) -> BTreeSet<usize> {
+        let mut out = self.paired(tracks);
+        out.retain(|&i| !self.is_aside(i));
+        out
+    }
+    /// The same with playlists aside, for what moves, copies or deletes whole lanes.
+    pub(super) fn paired(&self, tracks: impl IntoIterator<Item = usize>) -> BTreeSet<usize> {
         let mut out = BTreeSet::new();
         let mut others = Vec::new();
         for i in tracks {

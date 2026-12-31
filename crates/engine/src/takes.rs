@@ -17,13 +17,15 @@ pub struct Take {
     pub side: u8,
 }
 
+/// What a saved document has to keep about takes and playlists.
 pub(super) fn validate(tracks: &[Track]) -> Result<()> {
+    validate_lanes(tracks)?;
+    crate::playlists::validate(tracks)
+}
+/// The part of it that also holds for the tracks as they play.
+pub(super) fn validate_lanes(tracks: &[Track]) -> Result<()> {
     let mut groups = BTreeMap::<u32, BTreeMap<u32, u8>>::new();
     for track in tracks {
-        let main = track.take.is_none_or(|t| t.lane == 0);
-        if track.props.aside && (main || !track.props.groups.is_empty()) {
-            return Err("invalid playlist".into());
-        }
         let Some(take) = track.take else { continue };
         if take.group == 0 || take.side > 2 || track.routing.auxiliary || track.midi.is_some() {
             return Err("invalid audio take".into());
