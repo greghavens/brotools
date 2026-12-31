@@ -81,6 +81,20 @@
 <p>Detected changes can block playback and saves. Use <strong>Recovery copy</strong> before reopening if audio goes offline or changes. This writes your edits to a new .brotools file without copying or validating audio. It leaves the open session and its unsaved status intact. Restore and verify the original media before playback.</p>
 <p>Full files are decoded to memory. Import, waveform preparation and saves currently run on the control thread and can stall interaction.</p></li>
 </ul>
+<h2 id="setup">Setup windows</h2>
+<ul>
+  <li><strong>Setup → Hardware…</strong> lists the audio devices of your computer. Choose one to see its inputs, outputs, sample rates and buffer sizes. For a device you chose under <strong>Playback Engine</strong>, you can also set the buffer size there. It counts from the next playback on.</li>
+  <li><strong>Setup → Session</strong> shows the name, sample rate and length of the session, and sets the format of new recordings, the session start and the timecode rate.</li>
+</ul>
+<p><strong>Setup → Preferences…</strong> has these settings among others. Bro Tools remembers them:</p>
+<ul>
+  <li><strong>Display</strong>: whether help shows beside the mouse.</li>
+  <li><strong>Operation</strong>: with <strong>Latch Record Enable Buttons</strong> off, arming a track turns the others off.</li>
+  <li><strong>Editing</strong>: the shape of new fades and crossfades, the length of the crossfades beside punches, and how many steps <strong>Undo</strong> keeps.</li>
+  <li><strong>Mixing</strong>: whether new sends start silent, and whether they follow the pan of their track.</li>
+  <li><strong>Metering</strong>: how long clip lights stay on.</li>
+  <li><strong>MIDI</strong>: whether <kbd>F11</kbd> turns on <strong>Wait for Note</strong>.</li>
+</ul>
 <h2 id="numeric-keypad">Numeric keypad</h2>
 <p>Choose what the numeric keypad does in <strong>Setup → Preferences…</strong> on the <strong>Operation</strong> page. Bro Tools remembers it. <strong>Transport</strong> is on at first:</p>
 <ul>
