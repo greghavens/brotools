@@ -2298,3 +2298,53 @@ fn a_muted_send_is_silent_and_keeps_its_level() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn a_plug_in_that_is_missing_here_keeps_all_it_had() -> Result<()> {
+    use brotools_engine::{
+        MediaPool,
+        plugins::{Foreign, State},
+    };
+    let dir = tempfile::tempdir()?;
+    let (path, plain) = session(dir.path(), vec![("A", sine(100., 0.5).collect())])?;
+    let path = path.with_extension("brotools");
+    let mut doc = plain.clone();
+    let foreign = Foreign {
+        format: "clap".into(),
+        id: "org.nobody.echo".into(),
+        name: "Echo".into(),
+        vendor: "Nobody".into(),
+        version: "3.1".into(),
+        values: [(9, 0.1 + 0.2), (4_000_000_000, -1e-300)].into(),
+        state: Some(State((0..100_000).map(|n| (n % 251) as u8).collect())),
+    };
+    doc.tracks[0].inserts = vec![Insert {
+        foreign: Some(foreign.clone()),
+        ..Insert::default()
+    }];
+    assert_eq!(doc.tracks[0].inserts[0].title(), "Echo");
+    // It passes the audio.
+    let heard = play(&doc, &path, 1000, 128)?;
+    assert_eq!(heard, play(&plain, &path, 1000, 128)?);
+    // Every way of saving, with other changes in between.
+    doc.save_new(&path)?;
+    let mut now = Session::load(&path)?;
+    assert_eq!(now, doc);
+    now.tracks[0].name = "Other".into();
+    now.set_bypass(0, 0, true)?;
+    now.save_revision(&path, &doc, &mut MediaPool::default())?;
+    assert_eq!(Session::load(&path)?, now);
+    let copy = dir.path().join("Copy.brotools");
+    now.save_recovery_copy(&path, &copy)?;
+    for doc in [&now, &Session::load(&path)?, &Session::load(&copy)?] {
+        let insert = &doc.tracks[0].inserts[0];
+        assert!(insert.bypass);
+        assert_eq!(insert.foreign.as_ref(), Some(&foreign));
+    }
+    // Its controls cannot be told from here, and it stands for nothing else.
+    assert!(now.set_param(0, 0, "x", 1.).is_err());
+    now.tracks[0].inserts[0].plugin = "gain".into();
+    assert!(now.prepare(&path).is_err());
+    // Without one a session is written as before.
+    assert!(!serde_json::to_string(&plain)?.contains("foreign"));
+    Ok(())
+}
