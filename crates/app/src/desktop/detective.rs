@@ -79,6 +79,7 @@ enum Mode {
     #[default]
     Separate,
     Conform,
+    Smooth,
 }
 /// A clip as it was cut: its recording and channel, where it begins there, how
 /// long it is and where it lies.
@@ -109,12 +110,14 @@ pub(super) struct Detective {
     mode: Mode,
     /// The beats that were cut at last. They count for the very clips that this made.
     cut: Option<Cut>,
-    /// What Conform has to say.
-    note: String,
+    /// What Conform and Smooth have to say, each for itself.
+    notes: [String; 2],
     strength: Option<u8>,
     exclude: Option<u8>,
     /// Of these notes, by so much.
     swing: Option<(u8, u8)>,
+    /// Milliseconds of each crossfade.
+    fade: Option<u32>,
     start: String,
     end: String,
     beats: u8,
@@ -153,10 +156,11 @@ impl Default for Detective {
         Self {
             mode: Mode::default(),
             cut: None,
-            note: String::new(),
+            notes: Default::default(),
             strength: Some(100),
             exclude: None,
             swing: None,
+            fade: None,
             start: "1|1".into(),
             end: "2|1".into(),
             beats: 4,
@@ -189,6 +193,7 @@ enum Press {
     Analyze,
     Separate,
     Conform,
+    Smooth,
     /// Go to the next beat, or the one before.
     Next(bool),
     /// The beat was tapped, at this second.
@@ -567,10 +572,14 @@ impl Studio {
         }
         let act = match press {
             Some(Press::Separate) => d.cuts(self),
+            Some(Press::Smooth) => {
+                let fade = d.fade.map(|ms| self.frames_of(ms));
+                Some(Action::Command(Command::Smooth(fade)))
+            }
             Some(Press::Conform) => match self.conform(&d) {
                 Ok(moves) => Some(Action::Command(Command::Conform(moves))),
                 Err(e) => {
-                    d.note = e.to_string();
+                    d.notes[0] = e.to_string();
                     None
                 }
             },
@@ -631,7 +640,8 @@ impl Detective {
     fn told(&mut self) -> &mut String {
         match self.mode {
             Mode::Separate => &mut self.message,
-            Mode::Conform => &mut self.note,
+            Mode::Conform => &mut self.notes[0],
+            Mode::Smooth => &mut self.notes[1],
         }
     }
     /// Works out anew what shows.
@@ -847,6 +857,7 @@ impl Detective {
                     let new = match self.mode {
                         Mode::Separate => self.detection(ui),
                         Mode::Conform => self.conforming(ui),
+                        Mode::Smooth => self.smoothing(ui),
                     };
                     press = new.or(press);
                 });
@@ -854,7 +865,8 @@ impl Detective {
             ui.add_space(4.);
             ui.horizontal(|ui| {
                 let busy = match self.job {
-                    _ if self.mode == Mode::Conform => &self.note,
+                    _ if self.mode == Mode::Conform => &self.notes[0],
+                    _ if self.mode == Mode::Smooth => &self.notes[1],
                     Some(_) => "Analyzing…",
                     None => self
                         .fault
@@ -880,6 +892,7 @@ impl Detective {
             let own = match mode {
                 "Clip Separation" => Some(Mode::Separate),
                 "Clip Conform" => Some(Mode::Conform),
+                "Edit Smoothing" => Some(Mode::Smooth),
                 _ => None,
             };
             let on = own == Some(self.mode);
@@ -971,6 +984,26 @@ impl Detective {
             }
         });
         ui.button("Conform").clicked().then_some(Press::Conform)
+    }
+    fn smoothing(&mut self, ui: &mut egui::Ui) -> Option<Press> {
+        ui.strong("Smoothing");
+        if ui.radio(self.fade.is_none(), "Fill Gaps").clicked() {
+            self.fade = None;
+        }
+        if ui
+            .radio(self.fade.is_some(), "Fill And Crossfade")
+            .clicked()
+        {
+            self.fade = self.fade.or(Some(5));
+        }
+        if let Some(fade) = &mut self.fade {
+            ui.horizontal(|ui| {
+                let label = ui.label("Crossfade Length");
+                ui.add(egui::DragValue::new(fade).range(1..=500).suffix(" ms"))
+                    .labelled_by(label.id);
+            });
+        }
+        ui.button("Smooth").clicked().then_some(Press::Smooth)
     }
     fn detection(&mut self, ui: &mut egui::Ui) -> Option<Press> {
         let mut press = None;
