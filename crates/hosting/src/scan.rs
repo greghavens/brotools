@@ -234,6 +234,7 @@ impl Scan<'_> {
             }
             Err(TryLockError::Error(e)) => return Err(e.into()),
         }
+        let _turn = Turn(lock);
         let old = List::load(self.store).entries.into_iter();
         let mut known = old.map(|e| (e.file.clone(), e)).collect::<BTreeMap<_, _>>();
         let mut walk = Walk::default();
@@ -348,6 +349,14 @@ impl Scan<'_> {
             // Whoever ends without a word did not mean to.
             _ => Outcome::Crashed,
         })
+    }
+}
+/// Lets the next scan begin. Closing the file is not enough, as a process that is
+/// just being started has it open for a moment too.
+struct Turn(File);
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
     }
 }
 /// Ends a helper that still runs, and does not wait forever for that.
