@@ -2,9 +2,9 @@
 use super::{
     Result,
     far::{Back, Far, ROOM},
-    wire::{Answer, Ask, BLOCK, Block, Knob, VERSION, greeted},
+    wire::{Answer, Ask, BLOCK, Block, Knob, STATE, Saved, TEXT, VERSION, greeted},
 };
-use brotools_engine::plugins::{Host, Hosted, Insert, Outside};
+use brotools_engine::plugins::{Foreign, Host, Hosted, Insert, Outside};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -12,7 +12,7 @@ use std::{
     path::PathBuf,
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed},
         mpsc::{SyncSender, sync_channel},
     },
@@ -50,6 +50,18 @@ impl Helper {
             env: vec![],
         }
     }
+    /// It has no console of its own, and nobody hears what it prints.
+    pub(crate) fn command(&self) -> Command {
+        let mut command = Command::new(&self.program);
+        command.args(&self.args).envs(self.env.iter().cloned());
+        command.stdout(Stdio::piped()).stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000);
+        }
+        command
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -75,6 +87,8 @@ pub struct Status {
     /// Nobody plays it any more.
     pub(crate) gone: AtomicBool,
     again: AtomicBool,
+    /// The last time that the state of the plug-in was asked for.
+    wanted: AtomicU64,
 }
 impl Status {
     pub fn state(&self) -> State {
@@ -112,16 +126,67 @@ impl Status {
     }
 }
 
-/// Where the controls of a plug-in stand that were set. Every helper gets them
-/// all, so one that is started again goes on as it was.
+/// The state that a plug-in has said last.
+#[derive(Default)]
+struct Kept {
+    state: Option<Arc<[u8]>>,
+    /// Counts the states.
+    version: u64,
+    /// The last request that was answered, and why the plug-in could not.
+    answered: u64,
+    failed: Option<String>,
+}
+/// Where the controls of a plug-in stand that were set, and its state. Every
+/// helper gets them all, so one that is started again goes on as it was. What was
+/// set counts more than what the state says of it.
 #[derive(Default)]
 struct Settings {
+    kept: Mutex<Kept>,
+    said: Condvar,
+    /// Counts the requests for a state.
+    asks: AtomicU64,
     /// Each with the change that it came with.
     values: Mutex<BTreeMap<u32, (f64, u64)>>,
     /// Counts the changes.
     changes: AtomicU64,
 }
 impl Settings {
+    fn kept(&self) -> MutexGuard<'_, Kept> {
+        self.kept.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// The state and its version.
+    fn state(&self) -> (Option<Arc<[u8]>>, u64) {
+        let kept = self.kept();
+        (kept.state.clone(), kept.version)
+    }
+    /// Takes what a plug-in says. One that cannot say it leaves what was there.
+    fn keep(&self, number: u64, saved: Saved) {
+        let mut kept = self.kept();
+        kept.failed = match saved {
+            Saved::Nothing => None,
+            Saved::State(state) => {
+                if kept.state.as_ref() != Some(&state) {
+                    kept.state = Some(state);
+                    kept.version += 1;
+                }
+                None
+            }
+            Saved::Failed(why) => Some(why),
+        };
+        kept.answered = kept.answered.max(number);
+        self.said.notify_all();
+    }
+    /// Waits for the answer to this request.
+    fn wait(&self, number: u64, wait: Duration) -> Result<()> {
+        let waits = |kept: &mut Kept| kept.answered < number;
+        let done = self.said.wait_timeout_while(self.kept(), wait, waits);
+        let (kept, time) = done.unwrap_or_else(PoisonError::into_inner);
+        match &kept.failed {
+            _ if time.timed_out() => Err("the plug-in does not say its state in time".into()),
+            Some(why) => Err(why.clone().into()),
+            None => Ok(()),
+        }
+    }
     fn all(&self) -> MutexGuard<'_, BTreeMap<u32, (f64, u64)>> {
         self.values.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -201,8 +266,9 @@ struct Ready {
     ask: Option<ChildStdin>,
     latency: u32,
     knobs: Vec<Knob>,
-    /// The last change of the settings that it has.
+    /// The last change of the settings that it has, and the version of its state.
     change: u64,
+    version: u64,
     /// Lets the reader go on to the audio.
     play: SyncSender<(Producer<Back>, Arc<Owed>, Arc<AtomicBool>)>,
     reader: Option<Reader>,
@@ -222,39 +288,51 @@ impl Drop for Ready {
         let _ = self.child.wait();
     }
 }
-fn start(helper: &Helper, id: &str, rate: u32, settings: &Settings) -> Result<Ready> {
-    let (values, change) = settings.since(0);
-    let mut command = Command::new(&helper.program);
-    command.args(&helper.args).envs(helper.env.iter().cloned());
-    command.stdin(Stdio::piped()).stdout(Stdio::piped());
-    command.stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        // It opens no console.
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
+/// `first` asks for its state too, as nobody knows it yet.
+fn start(
+    helper: &Helper,
+    id: &str,
+    rate: u32,
+    settings: &Arc<Settings>,
+    first: bool,
+) -> Result<Ready> {
+    let ((state, version), (values, change)) = (settings.state(), settings.since(0));
+    // Neither would arrive whole.
+    if id.len() > TEXT {
+        return Err("the name of the plug-in and its file is too long".into());
     }
-    let mut child = command
+    if state.as_ref().is_some_and(|s| s.len() > STATE) {
+        return Err("the state of the plug-in is too large".into());
+    }
+    let mut child = helper
+        .command()
+        .stdin(Stdio::piped())
         .spawn()
         .map_err(|e| format!("cannot start {}: {e}", helper.program.display()))?;
     let (ask, answer) = (child.stdin.take(), child.stdout.take());
-    let (say, ready) = sync_channel(1);
+    let (say, ready) = sync_channel(2);
     let (play, begin) = sync_channel(1);
     let mut started = Ready {
         child,
-        ask,
+        ask: None,
         latency: 0,
         knobs: vec![],
         change,
+        version,
         play,
         reader: None,
     };
     let mut answer = answer.ok_or("no pipe from the helper")?;
+    let own = settings.clone();
     let read = move || {
-        let first = greeted(&mut answer).and_then(|()| Answer::read(&mut answer));
-        say.send(first).ok()?;
+        let said = greeted(&mut answer).and_then(|()| Answer::read(&mut answer));
+        let more = first && matches!(said, Ok(Answer::Ready { .. }));
+        say.send(said).ok()?;
+        if more {
+            say.send(Answer::read(&mut answer)).ok()?;
+        }
         let (from, owed, changed) = begin.recv().ok()?;
-        Some(hear(&mut answer, from, &owed, &changed))
+        Some(hear(&mut answer, from, &owed, &changed, &own))
     };
     let reader = thread::Builder::new().name("plug-in answers".into());
     started.reader = Some(reader.spawn(read)?);
@@ -262,32 +340,60 @@ fn start(helper: &Helper, id: &str, rate: u32, settings: &Settings) -> Result<Re
         version: VERSION,
         rate,
         id: id.into(),
+        state,
         values,
     };
+    // It can be more than a pipe holds, and a helper may never read it.
+    let mut ask = ask.ok_or("no pipe to the helper")?;
+    let asker = thread::Builder::new().name("plug-in opens".into());
+    let asker = asker.spawn(move || {
+        let asked = open.write(&mut ask);
+        let asked = asked.and_then(|()| match first {
+            true => Ask::Save(0).write(&mut ask),
+            false => Ok(()),
+        });
+        (ask, asked)
+    })?;
     // One that has ended already says why, if it could.
-    let asked = open.write(started.ask.as_mut().ok_or("no pipe to the helper")?);
     match ready.recv_timeout(READY) {
         Ok(Ok(Answer::Ready {
             version,
             latency,
             knobs,
         })) if version == VERSION => {
+            let (ask, asked) = join(asker).ok_or("the helper does not listen")?;
+            started.ask = Some(ask);
             asked?;
             (started.latency, started.knobs) = (latency, knobs);
-            Ok(started)
         }
         Ok(Ok(Answer::Ready { version, .. })) => {
-            Err(format!("the helper speaks version {version}, not {VERSION}").into())
+            return Err(format!("the helper speaks version {version}, not {VERSION}").into());
         }
-        Ok(Ok(Answer::Refused(why))) => Err(why.into()),
-        Ok(Ok(_)) => Err("the helper answers what nobody asked".into()),
-        Ok(Err(e)) => Err(format!("the plug-in failed as it was opened: {e}").into()),
+        Ok(Ok(Answer::Refused(why))) => return Err(why.into()),
+        Ok(Ok(_)) => return Err("the helper answers what nobody asked".into()),
+        Ok(Err(e)) => return Err(format!("the plug-in failed as it was opened: {e}").into()),
         Err(_) => {
             // It is of no use to ask it to leave.
             let _ = started.child.kill();
-            Err("the plug-in does not open in time".into())
+            return Err("the plug-in does not open in time".into());
         }
     }
+    if first {
+        match ready.recv_timeout(READY) {
+            Ok(Ok(Answer::Saved(_, saved))) => {
+                settings.keep(0, saved);
+                // It is its own.
+                started.version = settings.state().1;
+            }
+            Ok(Ok(_)) => return Err("the helper answers what nobody asked".into()),
+            Ok(Err(e)) => return Err(format!("the plug-in failed to say its state: {e}").into()),
+            Err(_) => {
+                let _ = started.child.kill();
+                return Err("the plug-in does not say its state in time".into());
+            }
+        }
+    }
+    Ok(started)
 }
 /// Passes on what comes back, until nothing does or it makes no sense.
 fn hear(
@@ -295,6 +401,7 @@ fn hear(
     mut from: Producer<Back>,
     owed: &Owed,
     changed: &AtomicBool,
+    settings: &Settings,
 ) -> Producer<Back> {
     loop {
         match Answer::read(answer) {
@@ -308,6 +415,7 @@ fn hear(
                     let _ = from.push(back);
                 }
             }
+            Ok(Answer::Saved(number, saved)) => settings.keep(number, saved),
             Ok(Answer::Latency(_)) => {
                 changed.store(true, Relaxed);
                 // Audio from here on would be in another place than was prepared
@@ -319,16 +427,27 @@ fn hear(
         }
     }
 }
-/// Passes on what the callback has, and controls that are set behind this change,
-/// until told to stop.
+/// Passes on what the callback has, and what is set behind the change and the
+/// version that the helper has, until told to stop.
 fn say(
     mut ask: ChildStdin,
     mut to: Consumer<Block>,
     owed: &Owed,
     stop: &AtomicBool,
     settings: &Settings,
-    mut change: u64,
+    status: &Status,
+    (mut change, version): (u64, u64),
 ) -> Consumer<Block> {
+    // One that waited has a state from before. The new one says of the controls
+    // what it likes, so they follow all.
+    let (state, last) = settings.state();
+    if let Some(state) = state.filter(|_| last != version) {
+        if Ask::Load(state).write(&mut ask).is_err() {
+            return to;
+        }
+        change = 0;
+    }
+    let mut wanted = 0;
     // The first without a gap, and the one that would go on from there.
     let mut run = None;
     while !stop.load(Relaxed) {
@@ -339,6 +458,11 @@ fn say(
                 break;
             }
             change = last;
+        }
+        let last = status.wanted.load(Relaxed);
+        if last != std::mem::replace(&mut wanted, last) && Ask::Save(last).write(&mut ask).is_err()
+        {
+            break;
         }
         let Ok(block) = to.pop() else {
             thread::sleep(LOOK);
@@ -382,7 +506,7 @@ fn join<T>(thread: JoinHandle<T>) -> Option<T> {
 fn serve(
     mut ready: Ready,
     ends: Ends,
-    status: &Status,
+    status: &Arc<Status>,
     settings: &Arc<Settings>,
 ) -> (State, Option<Ends>) {
     let owed = Arc::<Owed>::default();
@@ -401,8 +525,9 @@ fn serve(
     let writer = {
         let (owed, stop) = (owed.clone(), stop.clone());
         let writer = thread::Builder::new().name("plug-in asks".into());
-        let (settings, change) = (settings.clone(), ready.change);
-        writer.spawn(move || say(ask, to, &owed, &stop, &settings, change))
+        let (settings, status) = (settings.clone(), status.clone());
+        let has = (ready.change, ready.version);
+        writer.spawn(move || say(ask, to, &owed, &stop, &settings, &status, has))
     };
     let Ok(writer) = writer else {
         return (State::Off, None);
@@ -446,12 +571,12 @@ struct Keeper {
 impl Keeper {
     /// Keeps a helper running for as long as somebody plays it.
     fn run(self, mut ready: Option<Ready>, mut ends: Ends) {
-        let status = &*self.status;
+        let status = &self.status;
         let mut failed: Vec<Instant> = vec![];
         loop {
             let next = match ready.take() {
                 Some(ready) => Ok(ready),
-                None => start(&self.helper, &self.id, self.rate, &self.settings),
+                None => start(&self.helper, &self.id, self.rate, &self.settings, false),
             };
             if let Ok(next) = next {
                 if next.latency != self.latency {
@@ -534,10 +659,28 @@ impl Hosting {
         rate: u32,
         values: &[(u32, f64)],
     ) -> Result<Arc<Self>> {
+        Self::open_with(helper, id, rate, values, None)
+    }
+    /// One that a session has kept, with its controls and its state. If it cannot
+    /// take them back it does not open, and what the session has stays as it is.
+    pub fn open_kept(helper: Helper, id: &str, rate: u32, kept: &Foreign) -> Result<Arc<Self>> {
+        let values = kept.values.iter().map(|(id, value)| (*id, *value));
+        let state = kept.state.as_ref().map(|s| s.0.clone());
+        Self::open_with(helper, id, rate, &values.collect::<Vec<_>>(), state)
+    }
+    fn open_with(
+        helper: Helper,
+        id: &str,
+        rate: u32,
+        values: &[(u32, f64)],
+        state: Option<Arc<[u8]>>,
+    ) -> Result<Arc<Self>> {
         let settings = Arc::<Settings>::default();
+        let first = state.is_none();
+        settings.kept().state = state;
         let sound = values.iter().filter(|v| v.1.is_finite());
         sound.for_each(|&(id, value)| settings.set(id, value));
-        let mut ready = start(&helper, id, rate, &settings)?;
+        let mut ready = start(&helper, id, rate, &settings, first)?;
         Ok(Arc::new(Self {
             helper,
             id: id.into(),
@@ -579,6 +722,29 @@ impl Hosting {
     pub fn values(&self) -> Vec<(u32, f64)> {
         self.settings.since(0).0
     }
+    /// Asks the plug-in for its state where it plays, and waits for it this long at
+    /// most. If that fails, `keep_in` still has the one from before. Not for the
+    /// thread of the audio.
+    pub fn fetch(&self, wait: Duration) -> Result<()> {
+        // Where it does not play nothing can have changed since.
+        let Some(status) = self.statuses().pop() else {
+            return Ok(());
+        };
+        if matches!(status.state(), State::Off | State::Changed) {
+            return Err("the plug-in does not run".into());
+        }
+        let number = self.settings.asks.fetch_add(1, Relaxed) + 1;
+        status.wanted.store(number, Relaxed);
+        self.settings.wait(number, wait)
+    }
+    /// Notes in what a session keeps where the controls stand and what the plug-in
+    /// has said last of its state.
+    pub fn keep_in(&self, kept: &mut Foreign) {
+        kept.values = self.values().into_iter().collect();
+        if let (Some(state), _) = self.settings.state() {
+            kept.state = Some(brotools_engine::plugins::State(state));
+        }
+    }
     /// One for each place where it plays now, the oldest first.
     pub fn statuses(&self) -> Vec<Arc<Status>> {
         let mut all = self.all.lock().unwrap_or_else(PoisonError::into_inner);
@@ -594,7 +760,7 @@ impl Hosting {
         let spare = Arc::downgrade(&self.spare);
         let thread = thread::Builder::new().name("plug-in spare".into());
         let begun = thread.spawn(move || {
-            let ready = start(&helper, &id, rate, &settings).ok();
+            let ready = start(&helper, &id, rate, &settings, false).ok();
             if let Some(spare) = spare.upgrade() {
                 came(&spare, ready);
             }
@@ -677,7 +843,7 @@ mod tests {
         }
         let (from, back) = RingBuffer::new(ROOM);
         let changed = AtomicBool::default();
-        hear(&mut &all[..], from, &owed, &changed);
+        hear(&mut &all[..], from, &owed, &changed, &Settings::default());
         (back.slots(), changed.load(Relaxed))
     }
     fn heard(blocks: &[Block]) -> usize {
@@ -700,6 +866,26 @@ mod tests {
         assert_eq!(heard(&[0, 2, 3].map(|n| block(n, 0))), 1);
         assert_eq!(heard(&[block(0, 0), block(1, 1), block(2, 0)]), 1);
         assert_eq!(heard(&[0, 1, 2, 3, 4, 5].map(|n| block(n, 0))), 4);
+    }
+    #[test]
+    fn a_state_that_cannot_be_said_leaves_the_last() {
+        let settings = Settings::default();
+        let state = |n: u8| Saved::State([n].into());
+        settings.keep(0, state(1));
+        assert_eq!(settings.state(), (Some([1].into()), 1));
+        settings.keep(1, state(1));
+        assert_eq!(settings.state().1, 1, "it is the same");
+        settings.keep(2, Saved::Failed("full".into()));
+        settings.keep(3, Saved::Nothing);
+        assert_eq!(settings.state(), (Some([1].into()), 1));
+        settings.keep(4, Saved::Failed("full".into()));
+        let short = Duration::from_millis(1);
+        assert_eq!(settings.wait(4, short).unwrap_err().to_string(), "full");
+        settings.keep(0, state(2));
+        assert_eq!(settings.state(), (Some([2].into()), 2));
+        assert!(settings.wait(4, short).is_ok());
+        let late = settings.wait(5, short).unwrap_err().to_string();
+        assert!(late.contains("in time"));
     }
     #[test]
     fn the_oldest_says_how_long_it_is_owed() {
