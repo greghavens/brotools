@@ -331,15 +331,18 @@ fn run(
         machines.look(setup.master && !setup.master_port.is_empty(), || {
             Output::open(&setup.master_port)
         });
-        let source = {
+        let (source, anew) = {
             let mut board = board.lock().unwrap_or_else(PoisonError::into_inner);
             let errors = [&input.error, &code.error, &machines.error];
             board.errors = errors.into_iter().flatten().cloned().collect();
             for port in [&mut code, &mut machines] {
                 board.anew |= port.open.is_some() && std::mem::take(&mut port.lost);
             }
-            board.source.clone()
+            (board.source.clone(), board.anew)
         };
+        if anew {
+            ctx.request_repaint();
+        }
         let mut rest = Duration::from_millis(10);
         match source.filter(|_| code.open.is_some()) {
             None => clock = Generator::default(),
@@ -451,6 +454,9 @@ pub(super) struct Sync {
     drift: f64,
     trouble: String,
     told: Told,
+    /// The ends of a recording and of playback that others have yet to hear, whatever has
+    /// begun since.
+    owed: [bool; 2],
     #[cfg(test)]
     pub fake: Vec<Message>,
 }
@@ -523,17 +529,18 @@ impl Studio {
     /// Online or not. Going offline ends what the code has started.
     pub(super) fn turn_online(&mut self) {
         let was = self.sync.online;
+        if !was && !self.sync.setup.hears() {
+            self.status = "Error · choose an MTC Reader Port in Setup > Peripherals".into();
+            return;
+        }
         if was && self.sync.follow == Follow::Runs
             || !was && self.tape.live.is_none() && self.playback.is_some()
         {
             self.action(Action::Stop);
         }
         self.sync.forget();
-        self.sync.online = !was && self.sync.setup.hears();
+        self.sync.online = !was;
         self.sync.trouble.clear();
-        if !was && !self.sync.online {
-            self.status = "Error · choose an MTC Reader Port in Setup > Peripherals".into();
-        }
     }
     pub(super) fn heed_hand(&mut self, a: &Action) {
         if matches!(
@@ -632,7 +639,7 @@ impl Studio {
                     if self.sync.setup.remote && ours && (free || ends) {
                         self.do_for_machine(what, code, hz);
                         self.sync.told = self.standing_for_others();
-                        self.sync.jumped = false;
+                        (self.sync.jumped, self.sync.owed) = (false, [false; 2]);
                     }
                 }
             }
@@ -779,7 +786,7 @@ impl Studio {
     fn tell_others(&mut self, ctx: &egui::Context) {
         let now = self.standing_for_others();
         let Some((worker, doc)) = self.sync.worker.as_ref().zip(self.doc.as_ref()) else {
-            (self.sync.told, self.sync.jumped) = (now, false);
+            (self.sync.told, self.sync.jumped, self.sync.owed) = (now, false, [false; 2]);
             return;
         };
         let (code, hz) = (doc.timecode, doc.sample_rate);
@@ -812,14 +819,18 @@ impl Studio {
         let machine = |what| !master || self.sync.say(Say::Machine(command(id, what, kind)));
         let mut told = self.sync.told;
         let mut jumped = self.sync.jumped;
+        let mut owed = self.sync.owed;
+        owed[0] |= told.records && !now.records;
+        owed[1] |= told.plays && !now.plays;
         let mut tell = || {
-            if told.records && !now.records {
+            if owed[0] {
                 machine(Machine::RecordEnd).then_some(())?;
-                told.records = false;
+                (told.records, owed[0]) = (false, false);
             }
-            if told.plays && !now.plays {
+            if owed[1] {
                 machine(Machine::Stop).then_some(())?;
-                told.plays = false;
+                // The place where it rests is told in any case.
+                (told.plays, owed[1], jumped) = (false, false, true);
             }
             if jumped || !told.plays && (now.plays || now.cursor != told.cursor) {
                 // Running code goes there by itself.
@@ -841,7 +852,7 @@ impl Studio {
         if tell().is_none() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
-        (self.sync.told, self.sync.jumped) = (told, jumped);
+        (self.sync.told, self.sync.jumped, self.sync.owed) = (told, jumped, owed);
     }
     /// What the Online button says.
     pub(super) fn online_words(&self) -> String {
