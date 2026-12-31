@@ -98,7 +98,7 @@ impl Session {
             return Err("select a range first".into());
         }
         let known = self.mix_sources();
-        let mut doc = self.clone();
+        let mut doc = self.hosted(pool, plugins::Use::Print).into_owned();
         // Where each one plays, the master for none, and the files it becomes.
         let mut jobs = Vec::new();
         for (n, source) in options.sources.iter().enumerate() {
