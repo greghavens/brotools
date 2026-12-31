@@ -27,12 +27,17 @@ impl Session {
             return Err("choose a strength of up to 100 percent".into());
         }
         self.moves_to(clips, |at, ahead| {
-            let (line, near) = passage.target(at, how.swing);
-            if how.exclude.is_some_and(|p| near * 100. < f64::from(p)) {
+            // What is ahead of a sync point needs room as well.
+            let to = |line| frame(passage.place(line));
+            let Some((line, [far, half])) = passage.target(at, how.swing, |l| to(l) >= ahead)
+            else {
+                return Ok(at);
+            };
+            let near = |p: u8| far.round() * 100. <= half * f64::from(p);
+            if how.exclude.is_some_and(near) {
                 return Ok(at);
             }
-            let to = frame(passage.place(line));
-            Ok(quantize::toward(at, to, how.strength).max(ahead))
+            Ok(quantize::toward(at, to(line), how.strength))
         })
     }
     pub fn conform_clips(&mut self, moves: &ClipMoves) -> Result<()> {
