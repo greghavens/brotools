@@ -554,7 +554,7 @@ impl Studio {
             .with_max_inner_size(vec2(size.x, 2_000.))
             .with_always_on_top();
         let id = egui::ViewportId::from_hash_of(("audiosuite", own.id));
-        ctx.show_viewport_immediate(id, builder, |ctx, class| {
+        let shown = window::viewport(ctx, id, builder, |ctx, class| {
             if class == egui::ViewportClass::Embedded {
                 let mut open = true;
                 egui::Window::new(&title)
@@ -585,7 +585,8 @@ impl Studio {
                 });
             }
             !ctx.input(|i| i.viewport().close_requested())
-        })
+        });
+        shown.unwrap_or_else(|open| open)
     }
     /// The whole window.
     fn audiosuite(&mut self, ui: &mut egui::Ui, own: &mut Suite) {
