@@ -224,6 +224,8 @@ impl Session {
     /// Take these data of another session in, all of them or none. The paths of
     /// its recordings have to lead there from this session.
     pub fn import_session(&mut self, source: &Self, what: &SessionData) -> Result<Imported> {
+        // Its notes come along, and get new clips where those show.
+        let source = &source.without_note_clips();
         if source.sample_rate != self.sample_rate {
             return Err(format!(
                 "The source session has {} Hz and this one {} Hz. Its sample rate has to be converted first.",
@@ -1135,7 +1137,10 @@ impl<'a> Import<'a> {
             }
         }
         self.doc.tracks[target] = self.merge(i, t, false)?;
-        Ok(())
+        match self.what.main {
+            MainPlaylist::Replace => self.doc.renew_note_clips(target),
+            _ => Ok(()),
+        }
     }
     /// Change only the controls of a strip that were asked for. All others keep
     /// every bit of what they are.

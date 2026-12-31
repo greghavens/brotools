@@ -695,7 +695,7 @@ impl Sheet {
         Ok(())
     }
     /// Puts the events back into the track.
-    fn write(mut self, doc: &mut Session, track: usize) -> Result<Vec<Held>> {
+    pub fn write(mut self, doc: &mut Session, track: usize) -> Result<Vec<Held>> {
         let last = self.events.last().map_or(0, |(e, _)| e.tick);
         self.end.tick = self.end.tick.max(last);
         let mut left = BTreeSet::new();
@@ -1100,9 +1100,24 @@ impl Session {
             self.last_key(&ticks);
         }
         let tracks = (0..self.tracks.len()).filter(|&i| self.tracks[i].midi.is_some());
-        self.sheets(&tracks.collect(), |_, sheet| {
+        let tracks = tracks.collect();
+        let shows = self.tracks.iter().map(Track::shows_note_clips);
+        let shows = shows.collect::<Vec<_>>();
+        if notes {
+            self.carry_windows(&ticks, &place)?;
+        }
+        self.each_sheet(&tracks, |i, _, sheet| {
             if notes {
                 sheet.clear_sounds(&ticks);
+            }
+            if notes && shows[i] {
+                // What a clip holds ends where time was cut out of it.
+                let cut = |n: &Held| n.start < ticks.start && ticks.contains(&n.stop);
+                let own = sheet.notes.iter().enumerate().filter(|(_, n)| cut(n));
+                let own = own.map(|(id, _)| id).collect::<BTreeSet<_>>();
+                own.iter()
+                    .for_each(|&id| sheet.notes[id].shorten(ticks.start));
+                sheet.renew(&own);
             }
             let marks = |e: &Event| notes && is_mark(e);
             let events = &mut sheet.events;

@@ -25,6 +25,7 @@ mod dynamic;
 mod edit_dialogs;
 mod edit_menus;
 mod edits;
+mod elastic;
 mod entry;
 mod event_list;
 mod event_rows;
@@ -414,6 +415,7 @@ struct Studio {
     rack: plugins::Racks,
     sends: sends::Sends,
     editing: edits::Editing,
+    warps: elastic::Warps,
     choices: choices::Choices,
     board: board::Board,
 }
@@ -930,7 +932,10 @@ impl Studio {
                 self.editing.steady = Default::default();
                 return Err(e);
             }
+            doc.settle_note_clips(Some(old))?;
             doc.keep_listed(old);
+        } else {
+            doc.settle_note_clips(None)?;
         }
         self.take_in(doc, path, pool, bound)
     }
@@ -1791,6 +1796,16 @@ impl Studio {
             Action::Split => self.command(edits::Command::Split)?,
             Action::Delete => self.command(edits::Command::Delete)?,
             Action::ToggleClipMute => self.command(edits::Command::Mute)?,
+            Action::Edge(
+                track,
+                clip,
+                zone @ (tools::Zone::TrimStart | tools::Zone::TrimEnd),
+                to,
+            ) if self.stretches() => {
+                let start = zone == tools::Zone::TrimStart;
+                let edit = brotools_engine::WarpEdit::Stretch(start, to);
+                self.warp(vec![((track, clip), edit)])?;
+            }
             Action::Edge(track, clip, zone, to) => {
                 let before = self.doc.clone().ok_or("open a session")?;
                 let mut next = before.clone();
@@ -2723,6 +2738,7 @@ impl Studio {
             one => one.into_iter().collect(),
         };
         self.follow_zoom();
+        let stretches = self.stretches();
         let rolled = self.rolled();
         let still = !rolled.is_empty() || self.stopped();
         let follows = self.follows();
@@ -2816,6 +2832,7 @@ impl Studio {
             if let Some(detective) = &mut self.editing.detective {
                 detective.let_go();
             }
+            self.warps.let_go();
             match self.drag {
                 Some(tools::Drag::Move { .. } | tools::Drag::Edge { .. }) => self.drag = None,
                 Some(tools::Drag::Roll(_, was)) => {
@@ -2827,6 +2844,7 @@ impl Studio {
         }
         let mut open_tempo = false;
         let mut identify = None;
+        let mut warped = None;
         let p = ui.painter();
         let mut divisions = Vec::new();
         if gridded && self.show.grid && scale > 0. {
@@ -3294,6 +3312,7 @@ impl Studio {
                         .map_or([0.; 2], |m| m.level[usize::from(!self.meters.ahead)]),
                     loops: self.cycle.enabled,
                     view: self.auto_lanes.view(i),
+                    warps: self.warps.shows(doc, i),
                 };
                 let ask = ui
                     .push_id(("track", i), |ui| {
@@ -3347,7 +3366,8 @@ impl Studio {
                         bars: &bars,
                         track: i,
                         lane,
-                        covered,
+                        covered: covered || track.shows_note_clips(),
+                        clips: track.shows_note_clips(),
                         color: if quiet { C::from_gray(119) } else { color },
                         tool: self.tool,
                         shape: self.editors.shape,
@@ -3375,7 +3395,7 @@ impl Studio {
                 let order = clip_view::order(shown);
                 let find = |at: egui::Pos2| {
                     // What plays is not what could be edited.
-                    if frozen {
+                    if frozen || track.midi.is_some() && !track.shows_note_clips() {
                         return None;
                     }
                     let clips = order.iter().rev().map(|&j| (j, place(&track.clips[j])));
@@ -3408,6 +3428,23 @@ impl Studio {
                         detective::Handled::Yes => noted = true,
                         detective::Handled::Ask(at) => (noted, identify) = (true, Some(at)),
                     }
+                }
+                if self.drag.is_none() && !noted {
+                    let tool = self.tool;
+                    let hand = detective::Hand {
+                        touch: &touch,
+                        grabs: &|at| {
+                            let zone = tools::zone(tool, find(at).map(|h| h.1), at);
+                            tool == tools::Tool::Grab || zone == tools::Zone::Grab
+                        },
+                        x: &x,
+                        frame: &frame,
+                        rate: sample_rate,
+                    };
+                    let clip = |at| find(at).map(|h| h.0);
+                    let (meant, edit) = self.warps.touch(doc, i, clip, &hand);
+                    noted |= meant;
+                    warped = edit.or(warped);
                 }
                 if let Some(at) = touch.hover_pos().filter(|_| !noted)
                     && self.drag.is_none()
@@ -3535,7 +3572,7 @@ impl Studio {
                         _ => color,
                     };
                     // Over notes the waveform stands on its own.
-                    let bare = frozen && track.midi.is_some();
+                    let bare = track.midi.is_some() && !track.shows_note_clips();
                     let ink = match bare {
                         true => C::from_white_alpha(110),
                         false => ink,
@@ -3560,7 +3597,11 @@ impl Studio {
                             wave(k, ink.gamma_multiply(0.6)).paint(&p, both, self.waves, &drawing);
                         }
                     }
-                    if own.sides.is_empty() {
+                    if clip.holds_notes() {
+                        if track.shows_note_clips() {
+                            clip_view::sketch(&cp, clip, whole, ink);
+                        }
+                    } else if own.sides.is_empty() {
                         let place = rect.shrink2(vec2(4., 0.));
                         tracks::fitted(ui, place, 10., ink, "Offline");
                     }
@@ -3584,6 +3625,7 @@ impl Studio {
                 if let Some(strip) = &self.editing.strip {
                     strip.show(&p, i, lane, x);
                 }
+                self.warps.show(&p, doc, i, lane, x);
                 if let Some(detective) = &self.editing.detective {
                     detective.show(&p, i, lane, x, &bars);
                 }
@@ -3624,7 +3666,10 @@ impl Studio {
                         let to = pointer_frame(at.max(left));
                         let files = (&self.pool, self.path.as_path());
                         // A drop tells what stands in the way.
-                        let made = edits::edges(doc, files, (i, j), zone, to);
+                        let made = match stretches {
+                            true => Ok(elastic::stretched(&track.clips[j], (i, j), zone, to)),
+                            false => edits::edges(doc, files, (i, j), zone, to),
+                        };
                         let usual = self.preferences.usual;
                         let made = made.unwrap_or_default().into_iter();
                         ghosts.extend(made.map(|((t, c), mut clip)| {
@@ -3797,6 +3842,11 @@ impl Studio {
         }
         if let Some(at) = identify {
             self.ask_trigger(at);
+        }
+        if let Some(edit) = warped
+            && let Err(e) = self.warp(vec![edit])
+        {
+            self.status = format!("Error · {e}");
         }
         if let Some((center, factor)) = zoom_to {
             let was = self.sight();
@@ -4087,6 +4137,7 @@ impl eframe::App for Studio {
         self.poll_collection(ctx);
         self.poll_scan(ctx);
         self.poll_tabs(ctx);
+        self.follow_warps(ctx);
         self.poll_hosts(ctx);
         self.poll_audiosuite(ctx);
         let played = self.inputs.hear();

@@ -478,6 +478,10 @@ impl MediaPool {
         let held = self.files.get(&(path, rate));
         Ok(held.ok_or("source not present in open project cache")?.wide)
     }
+    pub(super) fn holds(&self, path: &Path, rate: u32) -> bool {
+        let path = path.canonicalize();
+        path.is_ok_and(|path| self.files.contains_key(&(path, rate)))
+    }
     pub(super) fn matches_source(&self, path: &Path, rate: u32, frames: &[Frame]) -> Result<()> {
         let cached = self
             .files
@@ -499,6 +503,9 @@ impl MediaPool {
             let summary = || Arc::new(sound::Summary::new(&from.audio));
             Sound::new(&from.audio, from.summary.get_or_init(summary), clip, side)
         };
+        if clip.holds_notes() {
+            return Ok(vec![]);
+        }
         let left = entry(&clip.media)?;
         match &clip.right {
             Some(right) => Ok(vec![of(left, Some(0))?, of(entry(&right.media)?, Some(1))?]),
@@ -607,6 +614,9 @@ impl MediaPool {
     }
     /// Length of the recording behind a clip, once it is loaded.
     pub fn length(&self, project: &Path, hz: u32, clip: &Clip) -> Option<u64> {
+        if clip.holds_notes() {
+            return Some(Clip::OPEN);
+        }
         let length = |media| {
             let full = parent(project).join(media).canonicalize().ok()?;
             Some(self.files.get(&(full, hz))?.audio.len() as u64)
@@ -742,7 +752,7 @@ impl Session {
         // What only the Clip List uses is not heard. It may be missing, and then
         // still says where it was.
         let old = std::path::absolute(parent(from))?;
-        for (media, _) in loose.iter_mut().flat_map(|c| c.files_mut()) {
+        for (media, _) in loose.iter_mut().flat_map(|c| c.sources_mut()) {
             let full = old.join(&*media);
             let full = full.canonicalize().unwrap_or(full);
             *media = portable_path(&full, &root);

@@ -14,6 +14,8 @@ pub struct Row {
     pub channel: Option<u8>,
     pub offset: u64,
     pub frames: u64,
+    /// Tells clips of other notes apart, as those have no recording.
+    pub notes: Option<u64>,
 }
 /// One row of the Clip List.
 pub struct Listed<'a> {
@@ -96,6 +98,7 @@ impl Clip {
             channel: self.props.channel,
             offset: self.offset,
             frames: self.frames,
+            notes: self.props.notes.as_ref().map(|n| n.identity()),
         }
     }
     /// The clip as the list keeps it, without what it had from its track.
@@ -114,6 +117,7 @@ impl Clip {
     }
     pub fn is_wide(&self, project: &Path) -> Result<bool> {
         let channels = match (&self.right, self.props.channel) {
+            _ if self.holds_notes() => 1,
             (None, None) => wav::inspect(&parent(project).join(&self.media))?.0.channels,
             _ => 1,
         };
@@ -222,7 +226,10 @@ impl Session {
             let id = clip.props.mark.id();
             let all = id.and_then(|_| became.get(&id)).into_iter().flatten();
             // Another recording in its place is another clip.
-            let source = |c: &Clip| (c.media.clone(), c.right.clone(), c.props.channel);
+            let source = |c: &Clip| {
+                let notes = c.props.notes.as_ref().map(|n| n.identity());
+                (c.media.clone(), c.right.clone(), c.props.channel, notes)
+            };
             all.into_iter().any(|c| {
                 let end = |c: &Clip| c.offset.saturating_add(c.frames);
                 source(c) == source(clip) && c.offset < end(clip) && clip.offset < end(c)
@@ -435,8 +442,12 @@ impl Session {
     ) -> Result<Vec<(usize, Clip)>> {
         let on = self.tracks.get(track).ok_or("choose an audio track")?;
         let name = &on.name;
-        if on.kind() != Kind::Audio {
-            return Err(format!("{name} holds no audio clips").into());
+        if clip.holds_notes() && on.shows_note_clips() {
+            on.thawed()?;
+            return Ok(vec![(track, clip.off_track())]);
+        }
+        if on.kind() != Kind::Audio || clip.holds_notes() {
+            return Err(format!("{name} does not show clips of this kind").into());
         }
         if clip.frames == 0 {
             return Err("this clip is empty".into());

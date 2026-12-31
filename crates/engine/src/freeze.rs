@@ -29,7 +29,11 @@ impl Track {
     }
     /// Where the last of these ends. Frozen audio can have a start ahead of the session.
     pub(super) fn last(&self) -> u64 {
-        let end = |clips: &[Clip]| clips.iter().map(|c| c.span().end).max().unwrap_or(0);
+        // Notes end where the last of them does, whatever their clips show.
+        let end = |clips: &[Clip]| {
+            let sounds = clips.iter().filter(|c| !c.holds_notes());
+            sounds.map(|c| c.span().end).max().unwrap_or(0)
+        };
         let own = end(&self.clips).saturating_sub(self.routing.lead as u64);
         let lead = self.frozen.as_ref().map_or(0, |f| f.lead);
         own.max(end(self.heard_frozen()).saturating_sub(lead))

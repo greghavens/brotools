@@ -222,6 +222,22 @@
 <li><strong>Edit → Automation</strong> turns clip gain into volume automation and back. <strong>Convert</strong> replaces what is there, and <strong>Coalesce</strong> goes on top of it. What moves leaves 0 dB behind. Volume ends at +12 dB.</li>
 </ul>
 <p>On a Mac, <kbd>Control</kbd>+<kbd>Shift</kbd> with <kbd>Up</kbd> or <kbd>Down</kbd> changes the gain by half a decibel. With <kbd>,</kbd> or <kbd>.</kbd> it moves the line inside the clip by the Nudge value, with <kbd>X</kbd>, <kbd>C</kbd> or <kbd>B</kbd> it cuts, copies or clears, and with <kbd>-</kbd> or <kbd>=</kbd> it shows the line or the value.</p>
+<h2 id="elastic-audio">Elastic Audio</h2>
+<p>Move single sounds in time, or stretch whole clips. Click the <strong>Track View</strong> menu of an audio track and choose a kind under <strong>Elastic Audio</strong>:</p>
+<ul>
+<li><strong>Polyphonic</strong> for chords and mixes. It sounds best with small changes.</li>
+<li><strong>Rhythmic</strong> for drums.</li>
+<li><strong>Monophonic</strong> for a single voice or instrument.</li>
+<li><strong>Varispeed</strong> changes the pitch with the speed, like a tape.</li>
+</ul>
+<p>The track then shows <strong>Warp</strong>, which you can turn off in the same menu. Thin lines stand where sounds begin, thick ones with a foot are warp markers. With the Grabber, or the Smart Tool where it grabs clips:</p>
+<ul>
+<li>Drag a line. The audio on both sides is stretched up to the next warp marker or the end of the clip, and all else stays. A thin line becomes a warp marker.</li>
+<li>Double-click to add a warp marker that holds a place still.</li>
+<li><kbd>Alt</kbd>-click a warp marker to remove it (<kbd>Option</kbd> on a Mac).</li>
+</ul>
+<p>To stretch a whole clip, right-click the <strong>Trim</strong> tool, choose <strong>TCE</strong> and drag the start or the end of the clip.</p>
+<p>Each change is made ahead of playback, in a new file beside the recording, and a window shows the progress. The recording itself is never changed, and one <strong>Undo</strong> takes a change back. Both sides of a stereo track move together. With <strong>None</strong>, the clips stay as you hear them, and their warp markers go.</p>
 <h2 id="playlists">Playlists</h2>
 <p>A track can hold any number of playlists. Each one has its own clips and fades. The fader, plug-ins, sends and automation belong to the track and stay as they are when you change the playlist.</p>
 <p>Click the <strong>Playlist selector</strong>, the arrow on an audio track in the Edit window. It is blue once a track has several playlists.</p>
@@ -291,6 +307,7 @@
       <a href="#tab">Tab to Transients</a>
       <a href="#beat-detective">Beat Detective</a>
       <a href="#clip-gain">Clip gain</a>
+      <a href="#elastic-audio">Elastic Audio</a>
       <a href="#playlists">Playlists</a>
       <a href="#clipboard">Clipboard</a>
       <a href="#clip-mute-and-stereo-edits">Clip mute and stereo edits</a>

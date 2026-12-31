@@ -22,6 +22,8 @@ pub use crossfade::FadeShape;
 mod delays;
 pub use delays::{DelayProps, Timing, Waits, delay_limit};
 mod editor;
+mod elastic;
+pub use elastic::{Elastic, Warp, WarpEdit, WarpMark};
 mod folders;
 mod follow;
 pub use follow::Moved;
@@ -46,7 +48,9 @@ pub use loose::{LATEST, Laying, Listed, Plan, Row, Seat};
 pub mod midi;
 pub mod midi_heard;
 pub mod midi_take;
+mod note_clips;
 mod notes;
+pub use note_clips::NoteClip;
 pub use notes::{Controller, NoteChange, NoteWrite, Past, Release};
 mod naming;
 mod outputs;
@@ -474,7 +478,11 @@ impl Session {
         // What is inactive still takes its time.
         let end = self.end()?;
         let heard = self.heard()?;
-        let player = heard.plan_heard(path, pool, audition, &files, end)?;
+        let mut player = heard.plan_heard(path, pool, audition, &files, end)?;
+        if let std::borrow::Cow::Owned(_) = self.hushed()? {
+            // Notes in muted clips are still there to be seen.
+            player.score = midi::Score::compile(self)?;
+        }
         // Inactive clips are still drawn, as far as their files can be found.
         for (i, track) in self.tracks.iter().enumerate() {
             if !self.is_active(i) {
@@ -559,7 +567,8 @@ impl Session {
                 });
             }
             let layers = clips::Layers::new(&t.clips);
-            for (n, c) in t.clips.iter().enumerate() {
+            let sounds = t.clips.iter().enumerate();
+            for (n, c) in sounds.filter(|(_, c)| !c.holds_notes()) {
                 let audio = open(&c.media)?;
                 let right = c.right.as_ref().map(|r| open(&r.media)).transpose()?;
                 let length = right
