@@ -1,6 +1,6 @@
-//! What Bro Tools has to know of CLAP and VST3 plug-ins without loading one: how they are
+//! What Bro Tools has to know of CLAP, VST3 and LV2 plug-ins without loading one: how they are
 //! named, what they tell, and which files can be some for this system.
-use super::{Result, plist};
+use super::{Result, lv2, plist};
 use serde::{Deserialize, Serialize};
 use std::{
     io::{Read, Seek, SeekFrom},
@@ -10,6 +10,9 @@ use std::{
 /// The name of the format, in sessions and ahead of what a helper opens.
 pub const CLAP: &str = "clap";
 pub const VST3: &str = "vst3";
+pub const LV2: &str = "lv2";
+/// All that can be opened.
+pub const FORMATS: [&str; 3] = [CLAP, VST3, LV2];
 /// The most plug-ins that are read from one file.
 pub const MOST: usize = 1024;
 /// The longest name of anything, in characters.
@@ -19,6 +22,7 @@ pub const LONG: usize = 200;
 pub fn format(file: &Path) -> &'static str {
     match file.extension() {
         Some(e) if e.eq_ignore_ascii_case(VST3) => VST3,
+        Some(e) if e.eq_ignore_ascii_case(LV2) => LV2,
         _ => CLAP,
     }
 }
@@ -52,6 +56,9 @@ pub struct Found {
     pub vendor: String,
     pub version: String,
     pub instrument: bool,
+    /// Why it cannot be played here, if so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not: Option<String>,
 }
 impl Found {
     /// Whether it keeps to the limits. Whoever says so ran the code of a plug-in.
@@ -62,6 +69,7 @@ impl Found {
             && names.iter().all(|s| s.chars().count() <= LONG)
             && !names.iter().any(|s| s.contains(char::is_control))
             && !self.id.contains(char::is_control)
+            && self.not.iter().all(|s| s.chars().count() <= 2 * LONG)
     }
 }
 /// What a helper says of a file.
@@ -163,6 +171,9 @@ pub(crate) fn fits(
 /// The program of a bundle, which its Info.plist names, or else its own name. One for
 /// VST3 has a folder for each system, and goes by its own name on all but a Mac.
 pub fn program(bundle: &Path) -> Result<PathBuf> {
+    if format(bundle) == LV2 {
+        return lv2::library(bundle);
+    }
     let place = match System::HERE {
         System::Linux => Some(("Contents/x86_64-linux", "so")),
         System::Windows => Some(("Contents/x86_64-win", "vst3")),
