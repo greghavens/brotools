@@ -3,6 +3,7 @@
 //! lanes belong to the window and not to the session.
 use super::*;
 use egui::Pos2;
+use lane_edit::{Ask, Hand};
 use riding::{Trace, What};
 use skin::*;
 use std::collections::BTreeMap;
@@ -52,6 +53,15 @@ pub(super) enum Do {
 /// What the timeline knows and every lane needs.
 pub(super) struct Sight<'a> {
     pub doc: &'a Session,
+    /// The same, with what the mouse is doing to a curve.
+    pub drawn: &'a Session,
+    pub tool: tools::Tool,
+    /// A take is running.
+    pub records: bool,
+    /// Double-Click Selects Automation Breakpoints.
+    pub by_points: bool,
+    /// To the grid, by the keys of the mouse and not those held later.
+    pub snap: &'a dyn Fn(u64, egui::Modifiers) -> u64,
     pub riding: &'a riding::Riding,
     pub cursor: u64,
     /// Where the timeline begins.
@@ -68,8 +78,26 @@ pub(super) struct Lanes {
     own: BTreeMap<usize, Own>,
     next: u64,
     sums: riding::Sums,
+    /// What the mouse holds in one of them.
+    pub hand: Option<Hand>,
 }
 impl Lanes {
+    /// What this lane shows, if it is there.
+    pub fn what(&self, i: usize, id: u64) -> Option<What> {
+        let mut all = self.shown(i).iter();
+        all.find(|l| l.id == id).map(|l| l.what)
+    }
+    /// The lane that was made last, if it shows this.
+    fn newest(&self, i: usize, what: What) -> Option<u64> {
+        let mut all = self.shown(i).iter();
+        all.find(|l| (l.id, l.what) == (self.next, what))
+            .map(|l| l.id)
+    }
+    #[cfg(test)]
+    pub fn id(&self, i: usize, what: What) -> Option<u64> {
+        let mut all = self.shown(i).iter();
+        all.find(|l| l.what == what).map(|l| l.id)
+    }
     /// The lanes that a track shows.
     fn shown(&self, i: usize) -> &[Lane] {
         let own = self.own.get(&i).filter(|own| own.open);
@@ -79,11 +107,22 @@ impl Lanes {
     pub fn high(&self, i: usize) -> f32 {
         self.shown(i).iter().map(|l| l.high).sum()
     }
+    /// How it looks while the mouse does something to a curve.
+    pub fn preview(&self, doc: &Session) -> Option<Session> {
+        let hand = self.hand.as_ref().filter(|h| !h.edits.is_empty())?;
+        hand.applied(doc).ok().map(|(next, _)| next)
+    }
+    /// Once a frame.
+    pub fn tidy(&mut self) {
+        self.sums.tidy();
+    }
     pub fn clear(&mut self) {
+        self.hand = None;
         self.own.clear();
     }
     /// The tracks have moved to other places, or are gone, and so have sends.
     pub fn follow(&mut self, old: &Session, new: &Session, places: &[Option<usize>]) {
+        self.hand = None;
         let all = std::mem::take(&mut self.own).into_iter();
         let place = |(i, mut own): (usize, Own)| {
             let to = places.get(i).copied().flatten()?;
@@ -169,10 +208,14 @@ impl Lanes {
                 }
             }
             Do::Turn(id, what) => {
+                // Another control makes it another lane. An earlier selection of
+                // points is not one of these.
+                let next = self.next + 1;
                 let own = self.own.get_mut(&i);
                 let lane = own.and_then(|o| o.lanes.iter_mut().find(|l| l.id == id));
-                if let Some(lane) = lane {
-                    lane.what = what;
+                if let Some(lane) = lane.filter(|l| l.what != what) {
+                    (lane.id, lane.what) = (next, what);
+                    self.next = next;
                 }
             }
             Do::Only(what) => self.put(i, &[what]),
@@ -234,14 +277,14 @@ impl Lanes {
         i: usize,
         sight: &Sight,
         marked: Option<Range<u64>>,
-    ) -> (Option<Do>, bool) {
+    ) -> (Option<Do>, Option<Ask>, bool) {
         let lanes = self.shown(i);
         if lanes.is_empty() {
-            return (None, false);
+            return (None, None, false);
         }
         let size = vec2(sight.width, self.high(i));
         let (area, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-        let mut act = None;
+        let (mut act, mut ask) = (None, None);
         let mut top = area.top();
         for (n, lane) in lanes.iter().enumerate() {
             let row = Rect::from_min_size(pos2(area.left(), top), vec2(area.width(), lane.high));
@@ -250,15 +293,21 @@ impl Lanes {
                 continue;
             }
             let [head, body] = row.split_left_right_at_x(sight.left).into();
-            let trace = sight.riding.trace(sight.doc, i, lane.what, &self.sums);
+            let trace = sight.riding.trace(sight.drawn, i, lane.what, &self.sums);
             paint(ui, body, sight, i, trace.as_ref(), marked.as_ref());
+            if let Some(trace) = &trace {
+                let own = (i, lane.id, lane.what);
+                let hand = self.hand.as_ref();
+                let did = lane_edit::show(ui, body, sight, own, trace, marked.as_ref(), hand);
+                ask = did.or(ask);
+            }
             let own = ui.push_id(("lane", i, lane.id), |ui| {
                 controls(ui, head, sight, i, (lane, n, area.top()), &self.sums)
             });
             act = own.inner.or(act);
         }
         let at = ui.input(|i| i.pointer.latest_pos());
-        (act, at.is_some_and(|p| area.y_range().contains(p.y)))
+        (act, ask, at.is_some_and(|p| area.y_range().contains(p.y)))
     }
 }
 /// The name in a menu, orange if the control has automation.
@@ -439,7 +488,11 @@ fn paint(
     let white = Stroke::new(1_f32, C::WHITE);
     p.vline((sight.x)(sight.cursor), lane.y_range(), white);
 }
-fn height(lane: Rect, part: f32) -> f32 {
+/// The other way round.
+pub(super) fn part_at(lane: Rect, y: f32) -> f32 {
+    (lane.bottom() - RIM_ROOM - y) / (lane.height() - 2. * RIM_ROOM)
+}
+pub(super) fn height(lane: Rect, part: f32) -> f32 {
     lane.bottom() - RIM_ROOM - part * (lane.height() - 2. * RIM_ROOM)
 }
 /// The curve in a lane, and its points if they are far enough apart. The work
@@ -495,6 +548,41 @@ fn drawn(
     (line, dots)
 }
 impl Studio {
+    pub(super) fn answer_lane(&mut self, i: usize, ask: Ask) {
+        match ask {
+            Ask::Hold(hand) => self.auto_lanes.hand = Some(hand),
+            Ask::Done(hand) => {
+                self.auto_lanes.hand = None;
+                if let Err(e) = self.edit_lane(&hand) {
+                    self.status = format!("Error · {e}");
+                }
+            }
+            Ask::Select(lane, at) => {
+                self.choose_lane(i);
+                self.span = Some(tools::Span::new(i, at).in_lane(Some(lane)));
+                self.drag = Some(tools::Drag::Select);
+            }
+            Ask::Between(lane, from, to) => {
+                self.choose_lane(i);
+                let range = from..to.unwrap_or(self.end).max(from);
+                let span = tools::Span::over(i..=i, &range).in_lane(Some(lane));
+                if let Err(e) = self.mark(span) {
+                    self.status = format!("Error · {e}");
+                }
+            }
+            Ask::Say(why) => self.status = why,
+            // The window does these, as on a track.
+            Ask::Seek(_) | Ask::Zoom(..) => {}
+        }
+    }
+    /// As a press on the track itself.
+    pub(super) fn choose_lane(&mut self, i: usize) {
+        self.paste_target = Some(i);
+        self.board.pick(i);
+        self.editors.edit.let_go();
+        self.selection = None;
+        self.span = None;
+    }
     pub(super) fn do_lanes(&mut self, i: usize, act: Do) {
         let drawn = self.span.as_ref().map(tools::Span::range);
         let drawn = drawn.filter(|r| !r.is_empty());
@@ -506,6 +594,29 @@ impl Studio {
         if let Err(e) = self.auto_lanes.act(doc, i, act, within) {
             self.status = e.into();
         }
+        // What is selected now is in the lane that is turned, and stays there.
+        if let (Do::Turn(id, what), Some(span)) = (act, &self.span)
+            && (span.lane(), *span.tracks().start()) == (Some(id), i)
+            && !self.lane_shown(Some(span))
+        {
+            let lane = self.auto_lanes.newest(i, what);
+            self.span = self.span.take().map(|s| s.in_lane(lane));
+        }
+        // Once its lane is closed the range is one of the track, for good. So is
+        // the one that Zoom Toggle brings back.
+        if !self.lane_shown(self.span.as_ref()) {
+            self.span = self.span.take().map(|s| s.in_lane(None));
+        }
+        if !self.lane_shown(self.zooming.toggle.span()) {
+            self.zooming.toggle.leave_lane();
+        }
+    }
+    /// Whether the lane that this was made in is there, if it was made in one.
+    pub(super) fn lane_shown(&self, span: Option<&tools::Span>) -> bool {
+        span.is_none_or(|span| {
+            let what = |lane| self.auto_lanes.what(*span.tracks().start(), lane);
+            span.lane().is_none_or(|lane| what(lane).is_some())
+        })
     }
 }
 

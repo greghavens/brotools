@@ -220,19 +220,33 @@ pub(super) struct Span {
     /// Where the drag began. The other end moves with the mouse.
     anchor: (usize, u64),
     head: (usize, u64),
+    /// The lane of automation it was made in. It belongs to the selection, so
+    /// that nothing can bring back one without the other.
+    lane: Option<u64>,
 }
 impl Span {
     pub fn new(track: usize, at: u64) -> Self {
         Self {
             anchor: (track, at),
             head: (track, at),
+            lane: None,
         }
     }
     pub fn over(tracks: std::ops::RangeInclusive<usize>, range: &std::ops::Range<u64>) -> Self {
         Self {
             anchor: (*tracks.start(), range.start),
             head: (*tracks.end(), range.end),
+            lane: None,
         }
+    }
+    pub fn in_lane(self, lane: Option<u64>) -> Self {
+        Self { lane, ..self }
+    }
+    /// The lane whose points it selects. Over more than one track, or without
+    /// a length, it selects none.
+    pub fn lane(&self) -> Option<u64> {
+        let own = self.anchor.0 == self.head.0 && self.anchor.1 != self.head.1;
+        self.lane.filter(|_| own)
     }
     pub fn extend(&mut self, track: usize, at: u64) {
         self.head = (track, at);
@@ -255,6 +269,7 @@ impl Span {
         Some(Self {
             anchor: fit(self.anchor),
             head: fit(self.head),
+            lane: self.lane,
         })
     }
     /// The same selection once tracks have other places, or none. Which end moves
@@ -268,6 +283,7 @@ impl Span {
         Some(Self {
             anchor: (place(own.anchor.0)?, own.anchor.1),
             head: (place(own.head.0)?, own.head.1),
+            lane: own.lane,
         })
     }
 }
@@ -613,6 +629,8 @@ pub(super) mod tests {
                     studio.track_dialog(ctx);
                 } else if studio.editing.dialog.is_some() {
                     studio.edit_dialog(ctx);
+                } else if studio.clip_list.dialog.is_some() {
+                    studio.clip_list_dialog(ctx);
                 } else {
                     studio.times_window(ctx);
                     studio.midi_ops_window(ctx);

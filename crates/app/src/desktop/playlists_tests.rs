@@ -459,8 +459,8 @@ fn playlists_aside_have_no_strip_no_block_and_no_clip_to_go_to() -> Result<()> {
     // The clip that shows is found, not the one that lies ahead of it.
     let two = track(&w.studio, "two");
     let spots = |s: &Studio| {
-        let all = tracks::listed(doc(s)).into_values();
-        all.map(|r| r.spot).collect::<Vec<_>>()
+        let all = doc(s).clip_list().into_values();
+        all.map(|r| r.spots.first().copied()).collect::<Vec<_>>()
     };
     assert_eq!(spots(&w.studio), [Some((two, 0))]);
     fresh(&mut w.studio, "two");
@@ -518,6 +518,17 @@ fn a_recording_of_a_pair_aside_keeps_both_sides() -> Result<()> {
     // Both tracks are pairs, and only the first plays: a side of one file each.
     let next = w.studio.doc.as_mut().unwrap();
     let mut clip = next.tracks[0].clips[0].clone();
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: next.sample_rate,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let wide = w.studio.path.with_file_name("Wide.wav");
+    let mut writer = hound::WavWriter::create(&wide, spec)?;
+    (0..clip.frames * 2).try_for_each(|n| writer.write_sample((n % 2) as i16))?;
+    writer.finalize()?;
+    (clip.media, clip.sha256, clip.offset) = ("Wide.wav".into(), None, 0);
     let blank = next.tracks[1].clone();
     next.tracks.clear();
     for (group, name) in [(1, "Room"), (2, "Hall")] {
@@ -542,9 +553,9 @@ fn a_recording_of_a_pair_aside_keeps_both_sides() -> Result<()> {
     next.mark_tracks();
     fresh(&mut w.studio, "Room · L");
     let own = doc(&w.studio);
-    let rows = tracks::listed(own).into_values().collect::<Vec<_>>();
-    assert!(rows.len() == 1 && rows[0].spot.is_none());
-    let held = tracks::whole(own, rows[0].lane, rows[0].clip);
+    let rows = own.clip_list().into_values().collect::<Vec<_>>();
+    assert!(rows.len() == 1 && rows[0].spots.is_empty() && rows[0].is_used());
+    let held = rows[0].clip.clone().into_owned();
     assert_eq!(held.props.channel, None);
     let hall = track(&w.studio, "Hall · L");
     let mut next = own.clone();

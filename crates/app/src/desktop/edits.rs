@@ -1566,6 +1566,9 @@ impl Studio {
             let last = self.editing.last.clone();
             let last = last.filter(|k| *k.span.tracks().end() < tracks);
             let last = last.ok_or("there is no earlier selection")?;
+            if !self.lane_shown(Some(&last.span)) {
+                return Err("the automation lane of that selection is closed".into());
+            }
             let Kept { span, made, .. } = last;
             let Some((t, c)) = last.clip else {
                 self.editing.made = made.then(|| span.clone());
@@ -1656,6 +1659,9 @@ impl Studio {
         };
         let mut span = tools::Span::new(first, range.start);
         span.extend(last, range.end);
+        if span.tracks() == now.tracks() {
+            span = span.in_lane(now.lane());
+        }
         self.reveal = Some(if how == Select::ExtendDown {
             last
         } else {
@@ -1689,7 +1695,7 @@ impl Studio {
             && span.range().is_empty()
         {
             let at = self.cursor..self.cursor;
-            let to = tools::Span::over(span.tracks(), &at);
+            let to = tools::Span::over(span.tracks(), &at).in_lane(span.lane());
             self.zooming.toggle.carry_point(span, &to);
             self.span = Some(to);
         }

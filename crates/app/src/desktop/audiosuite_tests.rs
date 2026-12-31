@@ -220,6 +220,22 @@ fn a_render_without_a_selection_says_so() {
     assert_eq!(rig.studio.history.done(), 0);
 }
 #[test]
+fn a_render_leaves_the_clips_beside_a_lane_alone() {
+    let mut rig = Rig::new("trim");
+    rig.select(0..20_000);
+    rig.studio.span = rig.studio.span.take().map(|s| s.in_lane(Some(1)));
+    let (before, files) = (rig.studio.doc.clone(), rig.files());
+    rig.render();
+    let shown = rig.frame(vec![]);
+    assert!(shown.iter().any(|w| w.0.contains(lane_edit::CLIPS)));
+    assert_eq!((&rig.studio.doc, rig.files()), (&before, files));
+    assert_eq!(rig.studio.history.done(), 0);
+    // On the track it renders.
+    rig.select(0..20_000);
+    rig.render();
+    assert_ne!(rig.studio.doc, before);
+}
+#[test]
 fn edits_made_meanwhile_are_not_lost() {
     let mut rig = Rig::new("trim");
     rig.studio.selection = Some((0, 0));

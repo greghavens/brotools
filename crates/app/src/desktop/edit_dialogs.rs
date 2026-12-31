@@ -151,14 +151,14 @@ pub(super) fn read_length(
 }
 
 /// A place in a dialog, as top, left, height and width.
-fn at(ui: &egui::Ui, top: f32, left: f32, high: f32, wide: f32) -> Rect {
+pub(super) fn at(ui: &egui::Ui, top: f32, left: f32, high: f32, wide: f32) -> Rect {
     Rect::from_min_size(ui.max_rect().min + vec2(left, top), vec2(wide, high))
 }
-fn sized(ui: &mut egui::Ui, high: f32, wide: f32, add: impl FnOnce(&mut egui::Ui)) {
+pub(super) fn sized(ui: &mut egui::Ui, high: f32, wide: f32, add: impl FnOnce(&mut egui::Ui)) {
     let (r, _) = ui.allocate_exact_size(vec2(wide, high), egui::Sense::hover());
     ui.scope_builder(egui::UiBuilder::new().max_rect(r), add);
 }
-fn label(ui: &egui::Ui, place: Rect, align: Align2, name: &str) {
+pub(super) fn label(ui: &egui::Ui, place: Rect, align: Align2, name: &str) {
     let x = match align.x() {
         egui::Align::Min => place.left(),
         egui::Align::Center => place.center().x,
@@ -167,7 +167,7 @@ fn label(ui: &egui::Ui, place: Rect, align: Align2, name: &str) {
     text(ui, pos2(x, place.center().y), align, 11., HEAD, name);
 }
 /// The button on the right is the one that Enter presses.
-fn press(ui: &mut egui::Ui, place: Rect, name: &str, main: bool) -> bool {
+pub(super) fn press(ui: &mut egui::Ui, place: Rect, name: &str, main: bool) -> bool {
     let face = if main { PICKED } else { FACE };
     let button = egui::Button::new(RichText::new(name).size(11.)).fill(face);
     ui.put(place, button).clicked()
@@ -175,6 +175,10 @@ fn press(ui: &mut egui::Ui, place: Rect, name: &str, main: bool) -> bool {
 
 impl Studio {
     fn open_edit(&mut self, dialog: Dialog) {
+        if self.in_lane() {
+            self.status = format!("Error · {}", lane_edit::CLIPS);
+            return;
+        }
         match self.area() {
             Ok(_) => self.editing.dialog = Some(dialog),
             Err(e) => self.status = format!("Error · {e}"),
@@ -190,7 +194,7 @@ impl Studio {
                 let all = clipboard::Holds::Notes.reach(doc, span.tracks());
                 self.ranged() && !all.is_empty()
             });
-        match notes {
+        match notes && !self.in_lane() {
             true => self.editing.dialog = Some(Dialog::Repeat(1)),
             false => self.open_edit(Dialog::Repeat(1)),
         }
@@ -232,6 +236,9 @@ impl Studio {
     /// One name for every selected clip or clip group, in order.
     pub(super) fn ask_names(&mut self) {
         let list = || -> Result<Vec<_>> {
+            if self.in_lane() {
+                return Err(lane_edit::CLIPS.into());
+            }
             let area = self.area()?;
             let doc = self.doc.as_ref().ok_or("open a session")?;
             let (mut left, mut seen) = (Vec::new(), Clips::new());
@@ -524,7 +531,7 @@ impl Studio {
     }
 }
 /// Give the keyboard to the first field of a dialog that just opened.
-fn first(ui: &egui::Ui, edit: &egui::Response) {
+pub(super) fn first(ui: &egui::Ui, edit: &egui::Response) {
     if ui.memory(|m| m.focused().is_none()) && !ui.input(|i| i.key_pressed(Key::Enter)) {
         edit.request_focus();
     }

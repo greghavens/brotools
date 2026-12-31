@@ -1,4 +1,5 @@
 //! Automation modes, and faders that are moved while the session plays.
+pub(super) mod breakpoints;
 use super::{
     GainPoint, Pan, PanPoint, Result, Send, Session, Track,
     automation::{Curve, MAX_GAIN, MutePoint, Points, along, edges, mute_at, valid_pans},
@@ -579,13 +580,13 @@ pub fn write_pan(old: &Path, now: &Path, side: PanSide, ride: &PanRide, back: u6
     let other = one_side(now, side.other()).map(|line| thinned(line, &old.1));
     Ok((now.0, join(side, &all, other.as_deref())))
 }
+/// So near to a side of the field, all the way there is something else.
+const END: f32 = 1. - 1e-5;
 /// Without the points that change nothing. They are there for the other side,
 /// which may be elsewhere by now. Those of `old` stay in any case.
 fn thinned(line: Vec<Held>, old: &[PanPoint]) -> Vec<Held> {
-    // How far off a point may be, and how near to a side of the field, where
-    // all the way is something else.
+    // How far off a point may be.
     const SLACK: f64 = 5e-7;
-    const END: f32 = 1. - 1e-5;
     let mut old = old.iter().map(|p| p.frame).peekable();
     let mut out = Vec::<Held>::with_capacity(line.len());
     // What was left out since the last one that stays: whether all of it is as

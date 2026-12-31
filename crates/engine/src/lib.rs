@@ -35,6 +35,7 @@ pub use import_data::{
 };
 pub use import_media::Fetched;
 mod loose;
+pub use loose::{LATEST, Laying, Listed, Plan, Row, Seat};
 pub mod midi;
 pub mod midi_heard;
 pub mod midi_take;
@@ -116,7 +117,9 @@ pub use wav::{
 };
 pub use writing::{
     Automated, AutomationMode, MuteRide, Mutes, PanRide, PanSide, Path as PanPath, Ride, Still,
-    Volume, level_at, muted_at, pan_at, write, write_mutes, write_pan,
+    Volume,
+    breakpoints::{PointEdit, edit_pan, edit_volume},
+    level_at, muted_at, pan_at, write, write_mutes, write_pan,
 };
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -158,7 +161,7 @@ pub struct Session {
     /// Outputs beside the stereo master.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<HardwareOutput>,
-    /// Clips of the Clip List that were never on a track.
+    /// Clips of the Clip List that are on no track.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub loose: Vec<Clip>,
 }

@@ -22,7 +22,7 @@ pub(super) struct Board {
     pub typed: (String, f64),
     /// The clip without a track that was chosen in the Clip List, and whether
     /// the list still has to show it.
-    pub sought: Option<(super::tracks::Row, bool)>,
+    pub sought: Option<(brotools_engine::Row, bool)>,
     /// A track name that is being dragged.
     pub drag: Option<usize>,
 }
@@ -660,7 +660,9 @@ impl Studio {
             return Ok(());
         }
         self.solo.update(&next);
+        next.mark_clips();
         self.doc = Some(next);
+        self.edits += 1;
         self.history.record(before);
         self.recovery.changed();
         self.mix();

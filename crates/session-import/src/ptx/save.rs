@@ -4,7 +4,9 @@ use super::{
     Clock, Placed, Position,
     clips::{self, Changes, Heard, Unit, Written},
     desk::level,
-    document, lanes, markers, marks,
+    document, lanes,
+    listed::List,
+    markers, marks,
     mixer::{Feed, Mixer, Strip},
     names,
     order::{self, Arranged, Order},
@@ -949,7 +951,7 @@ pub(super) fn with_refused(mut lost: Vec<Lost>, refused: &[Lost]) -> Vec<Lost> {
 }
 
 /// Edits that a reopened session does not show.
-pub(super) fn unwritten(now: &Session, reopened: &Session, was: Was) -> Vec<Lost> {
+pub(super) fn unwritten(now: &Session, (reopened, list): (&Session, &List), was: Was) -> Vec<Lost> {
     let before = was.opened;
     let kept = kept_links(now, reopened, was);
     let mut out = Vec::new();
@@ -994,7 +996,7 @@ pub(super) fn unwritten(now: &Session, reopened: &Session, was: Was) -> Vec<Lost
     if now.outputs != reopened.outputs {
         out.push("Outputs".into());
     }
-    if now.loose != reopened.loose {
+    if !now.loose.iter().all(|c| list.holds(c)) {
         out.push("Clips without a track".into());
     }
     let mut left = (0..reopened.tracks.len()).collect::<BTreeSet<_>>();

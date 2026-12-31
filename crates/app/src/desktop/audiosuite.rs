@@ -281,6 +281,9 @@ impl Studio {
         done
     }
     fn begin_audiosuite(&mut self, own: &Suite, preview: bool) -> Result<()> {
+        if !preview && self.in_lane() {
+            return Err(lane_edit::CLIPS.into());
+        }
         self.commit_pending_mix();
         let target = self.audiosuite_target()?;
         let allow = self.allowed();
