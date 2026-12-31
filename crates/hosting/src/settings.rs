@@ -27,7 +27,8 @@
 //! - **open**: a first helper has told the controls and the state. That is the truth.
 //!   If it could not say its state, that is the trouble.
 //! - **hand over**: before another is prepared, the owner is asked for its last word with
-//!   an ordinary request. Whoever prepares the next waits for that, with a limit.
+//!   an ordinary request. Whoever prepares the next waits for that, with a limit. If the
+//!   owner is closing it waits for its end, as what it says there is the last word.
 //! - **renew** (`reserve`): the owner is replaced at this moment, whether it has answered
 //!   or not. The next generation gets a copy of the truth, its *base*. From here until
 //!   `heard` nobody owns the insert, and the truth is what it was.
@@ -222,6 +223,8 @@ pub(crate) struct Ledger {
     /// The last generation that was reserved.
     top: u64,
     owner: Option<u64>,
+    /// It was told to end.
+    closing: bool,
     coming: Option<u64>,
     /// All that play, also beside the owner.
     plays: BTreeSet<u64>,
@@ -318,6 +321,13 @@ impl Ledger {
     pub fn owner(&self) -> Option<u64> {
         self.owner
     }
+    /// This one is told to end. If it owns the insert its last word is still to come.
+    pub fn close(&mut self, own: u64) {
+        self.closing |= self.owner == Some(own);
+    }
+    pub fn is_closing(&self) -> bool {
+        self.closing && self.owner.is_some()
+    }
     pub fn base(&self) -> Base {
         Base {
             generation: 0,
@@ -368,7 +378,7 @@ impl Ledger {
         }
         // It is asked all that is still open, whoever was asked before.
         (self.owner, self.coming, self.sent) = (Some(own), None, 0);
-        self.handing = false;
+        (self.handing, self.closing) = (false, false);
         self.renew(knobs);
         if self.trouble.is_some() && self.trouble != self.regretted {
             self.regretted.clone_from(&self.trouble);
