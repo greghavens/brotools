@@ -79,6 +79,14 @@
   <li><p><kbd>Ctrl+.</kbd> (<kbd>Command+.</kbd> on a Mac) cancels a running take. Its audio is deleted and the session stays as it was.</p></li>
   <li><p>With no session open, <strong>Record</strong> asks for a file name and records the input chosen in <strong>Audio I/O</strong> until you press <kbd>Space</kbd>.</p></li>
 </ul>
+<h2 id="destructive-record">Destructive record</h2>
+<p>Record over a part of a recording and keep one clip. Choose <strong>Options → Destructive Record</strong>, or right-click <strong>Record</strong> in the transport and choose <strong>Destructive</strong>. A “D” appears on the button. It takes the place of Loop Record, QuickPunch and TrackPunch.</p>
+<ul>
+  <li><p>Start the take inside a clip on an armed audio track. The clip then plays a new file with the old recording and the take in it. If you record past the end of the clip, it gets longer.</p></li>
+  <li><p>The old file is kept, so <strong>Undo</strong> brings the old recording back. The take is also kept in a file of its own. Other clips from the old file stay as they are.</p></li>
+  <li><p>The gain of the clip counts for the take too. A fade that the take reaches is removed.</p></li>
+  <li><p>Where no clip lies, or one that is muted, locked or in a clip group, you get an ordinary take.</p></li>
+</ul>
 <h2 id="loop-record">Loop record</h2>
 <p>Choose <strong>Options → Loop Record</strong>, or right-click <strong>Record</strong> in the transport and choose <strong>Loop</strong>. Select at least one second, arm your tracks and record. The selection repeats, and every pass is a new take, until you stop.</p>
 <p>The latest take plays on the track. Earlier takes land in muted lanes beside it, ready for a comp. If you stop in the first half of a pass, that pass is left out unless it is the only one. One <strong>Undo</strong> removes them all.</p>
@@ -174,6 +182,7 @@
     <nav class="toc" aria-label="On this page">
       <p>On this page</p>
       <a href="#record-a-take">Record a take</a>
+      <a href="#destructive-record">Destructive record</a>
       <a href="#loop-record">Loop record</a>
       <a href="#quickpunch">QuickPunch</a>
       <a href="#trackpunch">TrackPunch</a>

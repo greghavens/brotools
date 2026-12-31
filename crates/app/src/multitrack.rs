@@ -582,7 +582,7 @@ struct File {
 /// Where each take ended up, or why it did not.
 type Written = Vec<std::result::Result<Kept, String>>;
 /// A recording, and the open file itself, since another one may get its name.
-type Kept = (PathBuf, Option<std::fs::File>);
+pub(crate) type Kept = (PathBuf, Option<std::fs::File>);
 
 /// A track with all of its files, or why it has no take.
 type Take = (usize, std::result::Result<Vec<Kept>, String>);
@@ -650,7 +650,7 @@ fn write(
 }
 
 /// Give the file its name, or a free one beside it.
-fn settle(mut temp: tempfile::NamedTempFile, path: &Path, reserved: &Reserved) -> Kept {
+pub(crate) fn settle(mut temp: tempfile::NamedTempFile, path: &Path, reserved: &Reserved) -> Kept {
     let folder = path.parent().and_then(|p| p.canonicalize().ok());
     let barred = |target: &Path| {
         let whole = folder.as_ref().zip(target.file_name());
