@@ -1,9 +1,15 @@
 //! A plug-in for the tests: half the level, and whatever `BROTOOLS_TEST_PLUGIN`
 //! asks for. It checks that it is called as CLAP demands.
-use clack_extensions::{audio_ports::*, latency::*, params::*, thread_check::*};
-use clack_plugin::{events::event_types::ParamValueEvent, prelude::*, utils::Cookie};
+use clack_extensions::{audio_ports::*, latency::*, params::*, state::*, thread_check::*};
+use clack_plugin::{
+    events::event_types::ParamValueEvent,
+    prelude::*,
+    stream::{InputStream, OutputStream},
+    utils::Cookie,
+};
 use std::{
     collections::VecDeque,
+    io::{Read, Write},
     sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
 };
 
@@ -24,6 +30,8 @@ struct Shared<'a> {
     /// 65,536 is all of it.
     level: AtomicU32,
     called: AtomicBool,
+    /// What it has learnt by itself. No control shows it.
+    learnt: AtomicU32,
 }
 impl Shared<'_> {
     /// Whether this is the main thread, or else the audio thread.
@@ -103,10 +111,45 @@ impl PluginAudioProcessorParams for Audible<'_> {
     }
 }
 impl<'a> PluginShared<'a> for Shared<'a> {}
-struct Main<'a>(&'a Shared<'a>);
+struct Main<'a>(&'a Shared<'a>, HostMainThreadHandle<'a>);
 impl<'a> PluginMainThread<'a, Shared<'a>> for Main<'a> {
     fn on_main_thread(&self) {
         self.0.called.store(self.0.is_on(true), Relaxed);
+        if asked("learn") && self.0.learnt.swap(3, Relaxed) != 3 {
+            let own = self.1.get_extension::<HostState>().unwrap();
+            own.mark_dirty(&self.1);
+        }
+    }
+}
+/// The level and what it has learnt, with a mark ahead of them.
+impl PluginStateImpl for Main<'_> {
+    fn save(&self, output: &mut OutputStream) -> Result<(), PluginError> {
+        if !self.0.is_on(true) || asked("full") {
+            return Err(PluginError::Message("not now"));
+        }
+        if asked("huge") {
+            // It does not care whether that goes well.
+            while output.write_all(&[1; 1 << 16]).is_ok() {}
+            return Ok(());
+        }
+        let numbers = [&self.0.level, &self.0.learnt].map(|n| n.load(Relaxed).to_le_bytes());
+        output.write_all(b"gain")?;
+        // Piece by piece, as many do.
+        for byte in numbers.concat() {
+            output.write_all(&[byte])?;
+        }
+        Ok(())
+    }
+    fn load(&self, input: &mut InputStream) -> Result<(), PluginError> {
+        let mut all = vec![];
+        input.read_to_end(&mut all)?;
+        let own = all.strip_prefix(b"gain").filter(|_| self.0.is_on(true));
+        let (Some([level, learnt]), 12) = (own.map(|own| own.as_chunks::<4>().0), all.len()) else {
+            return Err(PluginError::Message("this is of somebody else"));
+        };
+        self.0.level.store(u32::from_le_bytes(*level), Relaxed);
+        self.0.learnt.store(u32::from_le_bytes(*learnt), Relaxed);
+        Ok(())
     }
 }
 impl PluginLatencyImpl for Main<'_> {
@@ -152,10 +195,21 @@ impl Plugin for Gain {
         all.register::<PluginLatency>()
             .register::<PluginAudioPorts>()
             .register::<PluginParams>();
+        if !asked("forgets") {
+            all.register::<PluginState>();
+        }
     }
 }
 impl DefaultPluginFactory for Gain {
     fn get_descriptor() -> PluginDescriptor {
+        // What happens as it is looked into goes by the name of its file.
+        let file = std::env::args().next_back().unwrap_or_default();
+        if file.ends_with("crash.clap") {
+            std::process::abort();
+        }
+        while file.ends_with("hang.clap") {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
         PluginDescriptor::new("org.brotools.test.gain", "Test\nGain")
             .with_vendor("Bro Tools")
             .with_version("1.2")
@@ -172,13 +226,14 @@ impl DefaultPluginFactory for Gain {
             late: AtomicU32::new(if asked("late") { 64 } else { 0 }),
             level: AtomicU32::new(32_768),
             called: AtomicBool::new(false),
+            learnt: AtomicU32::new(0),
         })
     }
     fn new_main_thread<'a>(
-        _: HostMainThreadHandle<'a>,
+        host: HostMainThreadHandle<'a>,
         shared: &'a Shared<'a>,
     ) -> Result<Main<'a>, PluginError> {
-        Ok(Main(shared))
+        Ok(Main(shared, host))
     }
 }
 struct Audible<'a> {
