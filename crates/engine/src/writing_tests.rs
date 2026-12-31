@@ -2488,3 +2488,51 @@ fn a_side_that_leaves_the_edge_keeps_its_points() -> Result<()> {
     }
     Ok(())
 }
+/// Next to the edge as anywhere: a point that changes nothing goes away with the
+/// one on the other side, and so does not come back or stand in the way.
+#[test]
+fn a_spare_point_beside_the_edge_goes_along() -> Result<()> {
+    use breakpoints::{PointEdit, edit_pan};
+    for sign in [1., -1.] {
+        let point = |(frame, by): (u64, f32)| PanPoint {
+            frame,
+            left: 0.,
+            right: Some(sign * (1. - by)),
+            step: false,
+        };
+        let own = Pan {
+            left: 0.,
+            right: Some(0.),
+            center: 0.,
+        };
+        let path = (
+            own,
+            [(0, 0.), (48_000, 0.5), (96_000, 1.)].map(point).into(),
+        );
+        let frames =
+            |path: &(Pan, Arc<[PanPoint]>)| path.1.iter().map(|p| p.frame).collect::<Vec<_>>();
+        let gone = edit_pan(&path, PanSide::Left, &PointEdit::Remove { frame: 48_000 })?;
+        assert_eq!(frames(&gone), [0, 96_000], "{sign}");
+        let nudge = |from, by| PointEdit::Nudge {
+            from,
+            to: from + 1,
+            by,
+        };
+        let away = edit_pan(&path, PanSide::Left, &nudge(48_000, 100))?;
+        assert_eq!(frames(&away), [0, 48_100, 96_000], "{sign}");
+        let back = edit_pan(&away, PanSide::Left, &nudge(48_100, -100))?;
+        assert_eq!(frames(&back), [0, 48_000, 96_000], "{sign}");
+        let right = |path: &(Pan, Arc<[PanPoint]>), frame| {
+            let pan = pan_at(Some(path.0), &path.1, frame).unwrap();
+            pan.right.unwrap()
+        };
+        for done in [&gone, &away, &back] {
+            for frame in 0..96_100 {
+                let (was, is) = (right(&path, frame), right(done, frame));
+                assert!((was - is).abs() < 1e-6, "{sign} {frame} {was} {is}");
+                assert_eq!(was.abs() == 1., is.abs() == 1., "{sign} {frame}");
+            }
+        }
+    }
+    Ok(())
+}
