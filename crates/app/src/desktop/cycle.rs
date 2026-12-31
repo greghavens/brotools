@@ -14,6 +14,10 @@ impl Cycle {
             self.range = r;
         }
     }
+    /// Whether it is a part of the session that somebody has chosen.
+    pub fn kept(&self, end: u64) -> bool {
+        !self.range.is_empty() && self.range != (0..end)
+    }
     pub fn active(&self) -> Option<Range<u64>> {
         self.enabled.then(|| self.range.clone())
     }
