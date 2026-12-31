@@ -1137,7 +1137,10 @@ impl<'a> Import<'a> {
             }
         }
         self.doc.tracks[target] = self.merge(i, t, false)?;
-        Ok(())
+        match self.what.main {
+            MainPlaylist::Replace => self.doc.renew_note_clips(target),
+            _ => Ok(()),
+        }
     }
     /// Change only the controls of a strip that were asked for. All others keep
     /// every bit of what they are.
