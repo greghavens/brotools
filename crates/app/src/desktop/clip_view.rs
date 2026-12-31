@@ -142,6 +142,8 @@ pub(super) struct Shows {
     pub transparent: bool,
     pub gain_line: bool,
     pub gain_info: bool,
+    /// How far its pitch is shifted.
+    pub processed: bool,
     /// Everything appears on the right side of a stereo clip too.
     pub all_channels: bool,
 }
@@ -155,6 +157,7 @@ impl Default for Shows {
             transparent: true,
             gain_line: false,
             gain_info: true,
+            processed: true,
             all_channels: false,
         }
     }
@@ -164,7 +167,8 @@ impl Studio {
         let show = &mut self.clip_show;
         ui.checkbox(&mut show.name, "Name");
         ui.checkbox(&mut show.sync, "Sync Point");
-        menus::later(ui, &["Processing State", "Rating"]);
+        ui.checkbox(&mut show.processed, "Processing State");
+        menus::later(ui, &["Rating"]);
         ui.checkbox(&mut show.shadows, "Overlap Shadows");
         ui.checkbox(&mut show.transparent, "Transparency");
         ui.checkbox(&mut show.gain_line, "Clip Gain Line");
@@ -267,6 +271,9 @@ impl Look<'_> {
         let single = part.height() < 28.;
         let lower = part.bottom() - 1.;
         let marks = marks(clip);
+        // The pitch shift, in semitones.
+        let cents = Some(clip.cents()).filter(|c| *c != 0 && self.show.processed);
+        let pitch = cents.map(|c| format!("{:+.2}", f64::from(c) / 100.));
         // The name of a clip group comes first there.
         let group = caption(p, clip, self.lane, &|frame| self.sight.x(frame));
         let group = group.filter(|g| self.show.name && g.0.intersects(part));
@@ -274,7 +281,7 @@ impl Look<'_> {
             .as_ref()
             .map_or(part.left() + 1., |g| g.0.right() + 2.);
         let corner = corner.max(part.left() + 1.);
-        let below = self.show.gain_info || !marks.is_empty() || group.is_some();
+        let below = self.show.gain_info || !marks.is_empty() || pitch.is_some() || group.is_some();
         let floor = if below && !single { lower - 13. } else { lower };
         // A clip group carries one name for all of its clips.
         let alone = clip.props.groups.iter().all(|g| g.pass.is_some());
@@ -316,8 +323,11 @@ impl Look<'_> {
             left = place.right() + 2.;
         }
         let mut right = part.right() - 2.;
-        for (mark, icon) in marks {
-            let label = write(if icon { String::new() } else { mark.into() });
+        let marks = marks
+            .into_iter()
+            .map(|(mark, icon)| (mark.to_owned(), mark, icon));
+        for (text, mark, icon) in marks.chain(pitch.map(|text| (text, "", false))) {
+            let label = write(if icon { String::new() } else { text });
             let wide = if icon { 14. } else { label.size().x + 6. };
             if right - wide < left {
                 break;
