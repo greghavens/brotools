@@ -33,6 +33,7 @@ mod inputs;
 mod keylive;
 mod keypad;
 mod keytake;
+mod lane_clip;
 mod lane_edit;
 mod lanes;
 mod live;
@@ -1196,7 +1197,7 @@ impl Studio {
         moved
     }
     fn run(&mut self, a: Action) -> Result<()> {
-        if self.in_lane() && self.is_for_clips(&a) {
+        if self.in_lane() && !self.is_for_points(&a) && self.is_for_clips(&a) {
             return Err(lane_edit::CLIPS.into());
         }
         self.carry_out(a)
@@ -1266,6 +1267,9 @@ impl Studio {
             }
         } else {
             self.commit_pending_mix();
+        }
+        if self.is_for_points(&a) {
+            return self.edit_curve(&a);
         }
         match a {
             Action::DuplicateTake(i) | Action::ChooseTake(i) | Action::CompTake(i) => {
@@ -2213,6 +2217,14 @@ impl Studio {
                 i.events.iter().find_map(|event| match event {
                     egui::Event::Copy => Some(Action::Copy(false)),
                     egui::Event::Cut => Some(Action::Copy(true)),
+                    // With the guide's Start key it goes into the lane that is
+                    // selected.
+                    egui::Event::Paste(_)
+                        if edit_menus::START.is_some_and(|k| i.modifiers.contains(k)) =>
+                    {
+                        let how = special::Special::ToCurrent;
+                        Some(edits::Command::Special(how).into())
+                    }
                     egui::Event::Paste(_) => Some(Action::Paste),
                     _ => None,
                 })
