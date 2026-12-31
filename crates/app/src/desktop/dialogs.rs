@@ -27,6 +27,8 @@ pub(super) struct Fresh {
     from: Option<PathBuf>,
     group: String,
     shelf: templates::Shelf,
+    /// The changes of the open session may go for this one.
+    discard: bool,
     error: String,
 }
 const RATES: [(u32, &str); 6] = [
@@ -166,6 +168,7 @@ impl Studio {
             from: None,
             group: shelf.keys().next().cloned().unwrap_or_default(),
             shelf,
+            discard: false,
             error: String::new(),
         }));
     }
@@ -184,6 +187,7 @@ impl Studio {
                 fresh.shelf.entry("Opened".into()).or_default().push(one);
             }
             fresh.from = Some(template);
+            fresh.discard = self.workspace.discard;
         }
     }
     pub(super) fn new_tracks(&mut self) {
@@ -232,7 +236,7 @@ impl Studio {
         if self.tape.live.is_some() {
             return Err(live::BUSY.into());
         }
-        if self.dirty() {
+        if self.dirty() && !self.workspace.discard {
             return Err("save changes to the open session first".into());
         }
         let name = templates::file_name(&fresh.name)?;
@@ -526,7 +530,10 @@ impl Studio {
         }
         let result = match &mut dialog {
             Dialog::Session(fresh) => {
-                if let Err(e) = self.create(fresh) {
+                self.workspace.discard = fresh.discard;
+                let made = self.create(fresh);
+                self.workspace.discard = false;
+                if let Err(e) = made {
                     fresh.error = e.to_string();
                     self.dialog = Some(dialog);
                 }
@@ -704,6 +711,7 @@ mod tests {
 
     fn fresh(dir: &tempfile::TempDir, name: &str) -> Fresh {
         Fresh {
+            discard: false,
             name: name.into(),
             folder: dir.path().into(),
             rate: 96_000,
