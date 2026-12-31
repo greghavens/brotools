@@ -198,14 +198,17 @@ impl Studio {
         let Some(last) = doc.tracks.len().checked_sub(1) else {
             return;
         };
+        let lane = self.chosen_lane();
         let one = self.selection.map(|s| s.0).or(self.paste_target);
+        let one = lane.map(|l| l.0).or(one);
         let (from, to) = one.filter(|&t| t <= last).map_or((0, last), |t| (t, t));
         let mut span = tools::Span::new(from, 0);
         span.extend(to, self.end);
         self.picked();
         self.selection = None;
         self.editing.made = None;
-        self.span = Some(span);
+        // In a lane it is all of its points.
+        self.span = Some(span.in_lane(lane.map(|l| l.1)));
     }
     fn create(&mut self, fresh: &Fresh) -> Result<()> {
         if self.tape.live.is_some() {
