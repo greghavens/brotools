@@ -262,6 +262,7 @@ fn a_frozen_track_without_controllers_is_no_obstacle() -> Result<()> {
         d.tracks[3].frozen = Some(Box::new(Frozen {
             made: 1,
             lead: 0,
+            shift: 0,
             inserts: 0,
             clips: vec![],
         }));
@@ -501,6 +502,7 @@ fn a_frozen_instrument_keeps_its_notes() -> Result<()> {
         d.tracks[3].frozen = Some(Box::new(Frozen {
             made: 1,
             lead: 0,
+            shift: 0,
             inserts: 0,
             clips: vec![],
         }));

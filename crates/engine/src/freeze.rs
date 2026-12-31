@@ -15,12 +15,19 @@ pub struct Frozen {
     /// How far ahead of the session the audio begins. The clips are that much later.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub lead: u64,
+    /// How much further than that offsets had what went into it ahead of the timeline.
+    /// Below zero if something else sounded even earlier.
+    #[serde(default, skip_serializing_if = "is_even")]
+    pub shift: i64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clips: Vec<Clip>,
 }
 
 fn is_zero(frames: &u64) -> bool {
     *frames == 0
+}
+fn is_even(shift: &i64) -> bool {
+    *shift == 0
 }
 impl Track {
     /// The clips on the timeline and those of the frozen audio.
@@ -98,13 +105,12 @@ impl Session {
         if self.tracks.iter().all(|t| t.frozen.is_none()) {
             return Ok(Cow::Borrowed(self));
         }
-        let arrive =
-            routing::arrivals(&self.tracks, self.sample_rate, self.grouping.uncompensated)?;
+        let ways = routing::arrivals(&self.tracks, self.sample_rate, self.grouping.uncompensated)?;
         // A lane nobody hears holds nothing up.
         let asleep = takes::asleep(&self.tracks);
         let mut doc = self.clone();
         doc.minimum_frames = Some(self.end()?);
-        for ((track, arrive), asleep) in doc.tracks.iter_mut().zip(arrive).zip(asleep) {
+        for ((track, way), asleep) in doc.tracks.iter_mut().zip(ways).zip(asleep) {
             let Some(frozen) = track.frozen.take() else {
                 continue;
             };
@@ -121,7 +127,15 @@ impl Session {
             let lag = delays::Lag::of(track, 0, self.sample_rate, self.grouping.uncompensated);
             // The strip has to wait for what comes ahead of the session.
             track.routing.lead = usize::try_from(frozen.lead)?;
-            track.routing.printed = (arrive + late - lag.printed).max(track.routing.lead);
+            // A file can say anything. All offsets on the way together may be long.
+            let later = usize::try_from(frozen.shift.max(0))?;
+            let least = track.routing.lead.checked_add(later);
+            let least = least.ok_or("timeline overflow")?;
+            plugins::check_storage(least as f64 * size_of::<Frame>() as f64)?;
+            // What is read earlier loses its start, so only what is never heard may go.
+            let kept = (way.pushed - track.routing.lead as i64).min(0);
+            track.routing.shift = frozen.shift.max(kept);
+            track.routing.printed = (way.arrive + late - lag.printed).max(least);
             if let Some(midi) = &mut track.midi {
                 // The tempo stays, the notes are in the audio.
                 midi.hush();
@@ -199,6 +213,9 @@ impl Session {
             return Err("select a track first".into());
         }
         let root = parent(project).canonicalize()?.join(FOLDER);
+        let heard = self.heard()?;
+        let off = self.grouping.uncompensated;
+        let ways = routing::arrivals(&heard.tracks, self.sample_rate, off)?;
         let made = self.render(project, pool, &jobs, &root, "freeze", (reserved, watch))?;
         let mut doc = self.clone();
         for (n, (job, (clips, lead))) in jobs.iter().zip(made.clips).enumerate() {
@@ -206,6 +223,10 @@ impl Session {
                 made: stamp + n as u64,
                 inserts: job.inserts,
                 lead,
+                shift: match clips.is_empty() {
+                    true => 0,
+                    false => ways[job.track].ahead as i64 - lead as i64,
+                },
                 clips,
             }));
         }

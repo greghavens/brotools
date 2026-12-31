@@ -1,8 +1,8 @@
 //! Freezing, committing and bouncing tracks through the public session API.
 use brotools_engine::{
-    AutomationMode, Bounce, Cancelled, Commit, CommitSource, Depth, Duplicate, FadeShape, Format,
-    GainPoint, Group, History, MediaPool, Moves, NewFile, Pan, Reserved, Result, Send, Session,
-    Take, Track, Watch,
+    AutomationMode, Bounce, Cancelled, Commit, CommitSource, DelayProps, Depth, Duplicate,
+    FadeShape, Format, GainPoint, Group, History, MediaPool, Moves, NewFile, Pan, Reserved, Result,
+    Send, Session, Take, Track, Watch,
     midi::{Event, MidiTrack},
     plugins::{Insert, spec},
 };
@@ -1871,4 +1871,47 @@ fn a_bypass_that_opens_later_is_heard_behind_a_part_that_is_frozen() -> Result<(
     hall.moves = shut.moves;
     b.doc.tracks[0].inserts = vec![with("moddelay", &echo), hall];
     b.stays_the_same(&[(0, Some(0))], 8.)
+}
+/// Offsets and noise that starts ahead of the session move the audio of a bus against
+/// the clock. A loop still comes round where it does without freezing.
+#[test]
+fn a_loop_over_a_frozen_bus_comes_round_in_time() -> Result<()> {
+    const LOOP: std::ops::Range<u64> = 20_000..23_000;
+    for (offset, noise) in [(100, false), (0, true)] {
+        let mut b = Bench::new(48_000, &[("A", 1)])?;
+        b.doc.tracks[0].clips[0].start = 40;
+        b.doc.tracks[0].routing.output = Some("Bus".into());
+        let mut bus = Track::auxiliary("Bus".into());
+        if noise {
+            b.doc.tracks[0].inserts = vec![Insert::new("limiter")];
+            bus.inserts = vec![with("tape", &[("noise", -60.)])];
+        }
+        b.doc.tracks.push(bus);
+        for (track, offset) in [(0, -offset), (1, offset)] {
+            let to = DelayProps {
+                offset,
+                ..Default::default()
+            };
+            b.doc.set_delay(track, to)?;
+        }
+        let heard = |b: &Bench| -> Result<Vec<Frame>> {
+            let mut p = b.doc.prepare(&b.project)?;
+            let late = p.latency();
+            p.set_loop(Some(LOOP))?;
+            p.approach(LOOP.start - 5_000);
+            let mut out = vec![[0.; 2]; 14_500 + late];
+            p.play();
+            out.chunks_mut(500).for_each(|part| p.render(part));
+            Ok(out.split_off(late))
+        };
+        let live = heard(&b)?;
+        b.freeze(&[(1, None)])?;
+        let frozen = heard(&b)?;
+        for (n, (a, b)) in live.iter().zip(&frozen).enumerate() {
+            // A plug-in that is live still rings for a few frames after a jump.
+            let rings = noise && (n < 8 || n >= 8_000 && (n - 8_000) % 3_000 < 8);
+            assert!(rings || (a[0] - b[0]).abs() < 0.03, "{a:?} {b:?} at {n}");
+        }
+    }
+    Ok(())
 }

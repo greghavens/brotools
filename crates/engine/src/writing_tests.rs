@@ -1989,6 +1989,7 @@ fn a_send_is_found_behind_a_track_that_is_off_and_a_frozen_bus() -> Result<()> {
     ice.frozen = Some(Box::new(crate::freeze::Frozen {
         made: 1,
         lead: 0,
+        shift: 0,
         inserts: 0,
         clips: vec![],
     }));

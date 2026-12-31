@@ -107,6 +107,7 @@ mod tests {
         doc.tracks[0].frozen = Some(Box::new(crate::Frozen {
             made: 1,
             lead: 0,
+            shift: 0,
             inserts: 1,
             clips: vec![],
         }));
