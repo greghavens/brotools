@@ -346,7 +346,12 @@ impl Studio {
                     ui.close();
                     self.turn_event_list();
                 }
-                later(ui, &["Score Editor"]);
+                let shown = self.editors.open.iter().any(|e| e.sheet.is_some());
+                let score = egui::Button::new("Score Editor").selected(shown);
+                if ui.add_enabled(midi.is_some(), score).clicked() {
+                    ui.close();
+                    midi.into_iter().for_each(|t| self.open_score_editor(t));
+                }
                 let transport = egui::Button::new("Transport");
                 if ui.add(transport.selected(self.floats.transport)).clicked() {
                     ui.close();
