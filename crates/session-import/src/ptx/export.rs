@@ -15,7 +15,7 @@ use std::{
 };
 
 /// Made by the generator of the tests, never by another program.
-const SKELETON: &[u8] = include_bytes!("skeleton.ptx");
+const SKELETON: &[u8] = include_bytes!("skeleton.dat");
 /// Recordings that it lists. They are as long as it says, and silent.
 pub(super) const BLANKS: [(&str, u16); 2] = [("Blank mono.wav", 1), ("Blank stereo.wav", 2)];
 pub(super) const BLANK: u32 = 480;

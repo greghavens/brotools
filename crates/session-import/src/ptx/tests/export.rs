@@ -53,7 +53,7 @@ fn skeleton() -> Vec<u8> {
 
 #[test]
 fn a_session_becomes_a_new_pro_tools_session() {
-    let kept = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ptx/skeleton.ptx");
+    let kept = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ptx/skeleton.dat");
     assert!(fs::read(kept).unwrap() == skeleton());
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("Own");
