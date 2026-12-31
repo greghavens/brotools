@@ -16,6 +16,8 @@ pub(super) const CLIPS: &str =
 const NEAR: f32 = 6.;
 /// Holding the keys for it, a control moves by this much of the way.
 const FINE: f32 = 0.1;
+/// Mutes are written with their buttons.
+pub(super) const MUTES: &str = "Press Mute in touch, latch or write mode to change this automation";
 pub(super) const TAKEN: &str = "This automation is being written";
 const THERE: &str = "There is an automation point here already";
 const THERE_TOO: &str = "Another track of the group has a point here already";
@@ -208,7 +210,9 @@ impl Hand {
         let Some(&PointEdit::Add { frame, .. }) = self.edits.first() else {
             return false;
         };
-        let knob = self.what.knob();
+        let Some(knob) = self.what.knob() else {
+            return false;
+        };
         let mut others = self.others(doc).0.into_iter();
         others.any(|i| doc.has_point(i, knob, frame))
     }
@@ -221,8 +225,9 @@ impl Hand {
         let mut next = doc.clone();
         let (others, frozen) = self.others(doc);
         let mut apart = 0;
+        let knob = self.what.knob().ok_or(MUTES)?;
         for edit in &self.edits {
-            apart = next.edit_points(self.track, &others, self.what.knob(), edit)?;
+            apart = next.edit_points(self.track, &others, knob, edit)?;
         }
         Ok((next, apart + frozen))
     }
@@ -315,7 +320,8 @@ pub(super) fn show(
             let level = beside.and_then(value);
             // The grid can be where a point is that the mouse is not near to.
             let frame = (sight.snap)(frame, held);
-            if sight.doc.has_point(i, what.knob(), frame) {
+            let knob = what.knob();
+            if knob.is_some_and(|knob| sight.doc.has_point(i, knob, frame)) {
                 return Some(Ask::Say(THERE.into()));
             }
             let part = beside.map_or_else(|| trace.at(frame), |f| trace.at(f));
@@ -398,6 +404,9 @@ fn refused(
     if records {
         return Some(live::BUSY);
     }
+    if what.knob().is_none() {
+        return Some(MUTES);
+    }
     if doc.tracks[i].frozen.is_some() {
         return Some("Unfreeze the track to edit its automation");
     }
@@ -470,6 +479,7 @@ impl Studio {
                 Command::Loop(..) | Command::Unloop(_) | Command::Rename(_) => true,
                 Command::ClearGain | Command::Sync | Command::Unsync => true,
                 Command::Quantize | Command::ToMain => true,
+                Command::SeparateAt(_) | Command::SeparateBeats(_) => true,
                 // Of what a MIDI Editor has, only its notes are meant.
                 Command::Notes(change) => {
                     !in_editor() || change.both().is_some_and(|(own, sound, _)| sound && !own)
