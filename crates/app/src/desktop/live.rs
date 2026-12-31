@@ -422,6 +422,7 @@ fn backing(doc: &Session, armed: &BTreeSet<usize>) -> Result<Session> {
 pub(super) fn still(insert: &mut Insert) {
     if insert.plugin == "signal" {
         insert.params.insert("level".into(), -95.);
+        insert.moves.remove("level");
     }
 }
 /// The same if something plays around the take. The tracks are heard as they
@@ -763,7 +764,7 @@ impl Studio {
         }
     }
     /// Whether this begins a take when nothing runs, or changes how one would.
-    fn records(&self, a: &Action) -> bool {
+    pub(super) fn records(&self, a: &Action) -> bool {
         let idle = self.playback.is_none() || self.paused;
         match a {
             Action::Record | Action::Wait => true,
@@ -814,8 +815,8 @@ impl Studio {
     /// Where a take begins now, the range it covers if one is selected, and
     /// whether it goes over that again and again.
     pub(super) fn place(&self) -> Place {
-        let range = self.span.as_ref().map(tools::Span::range);
-        let range = range.filter(|r| !r.is_empty() && !self.tape.mode.punches());
+        let range = self.time_range();
+        let range = range.filter(|_| !self.tape.mode.punches());
         let round = self.goes_round();
         let looped = self.tape.mode == Mode::Loop || round.is_some();
         let range = range.or(round);
@@ -874,7 +875,7 @@ impl Studio {
         let count = counted.frames;
         // The files hold what comes before the first pass too.
         let ahead = count.saturating_add(before);
-        let end = length.map_or(u64::MAX, |n| start + n);
+        let end = length.map_or(u64::MAX, |n| start.saturating_add(n));
         let until = if after > 0 { end } else { u64::MAX };
         let mut rest = match quick {
             // They play until they are punched.
@@ -1112,6 +1113,9 @@ impl Studio {
             if self.dialog_open() && ctx.input_mut(record_key) {
                 self.refuse_take(&Action::Record);
             }
+            if self.asked() {
+                keypad::claim_beside_dialog(ctx);
+            }
             return;
         };
         let typing = ctx.wants_keyboard_input();
@@ -1123,6 +1127,9 @@ impl Studio {
             }
         } else if !typing && ctx.input_mut(play_key) {
             live.stop();
+        }
+        if self.asked() {
+            keypad::claim_beside_dialog(ctx);
         }
     }
     /// Follows the running take and places it once its files are written.

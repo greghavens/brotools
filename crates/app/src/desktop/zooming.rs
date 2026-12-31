@@ -168,7 +168,7 @@ impl Studio {
             }
             Look::Plain => self.zooming.tall = 1.,
             Look::Selection => {
-                let range = self.span.as_ref().map(tools::Span::range);
+                let range = self.time_range();
                 let range = range.or_else(|| Some(self.area().ok()?.span().range()));
                 let Some(range) = range.filter(|r| !r.is_empty()) else {
                     self.status = "Select a range or a clip to zoom to".into();

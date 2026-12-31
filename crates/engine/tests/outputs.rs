@@ -351,3 +351,82 @@ fn an_output_is_not_the_track_with_its_name() -> Result<()> {
     assert!(output.is(&output.clone()) && doc.tracks[0].is(&heard.tracks[0]));
     Ok(())
 }
+/// A send that stays shut carries nothing into the master, and one that opens
+/// behind the end does.
+#[test]
+fn files_have_no_tail_of_what_a_muted_send_holds_back() -> Result<()> {
+    use brotools_engine::MutePoint;
+    let (_dir, path, mut doc) = session()?;
+    let mut echo = Insert::new("moddelay");
+    let params = brotools_engine::plugins::spec("moddelay").unwrap().params;
+    for (id, value) in [("l_feedback", 90.), ("l_mix", 100.)] {
+        echo.set(params.iter().find(|p| p.id == id).unwrap(), value);
+    }
+    doc.tracks.push(Track::auxiliary("Room".into()));
+    doc.tracks[0].inserts = vec![echo];
+    doc.tracks[0].routing.output = Some("Cans".into());
+    doc.tracks[0].routing.sends = vec![send("Room", 1., false)];
+    let end = doc.prepare(&path)?.end();
+    let length = |doc: &Session, name: &str| -> Result<u64> {
+        let file = path.with_file_name(name);
+        doc.prepare(&path)?.bounce(&file)?;
+        Ok(hound::WavReader::open(&file)?.duration().into())
+    };
+    let open = length(&doc, "open.wav")?;
+    assert!(open > end + 48_000, "{open}");
+    let mut shut = doc.clone();
+    shut.tracks[0].routing.sends[0].mute = true;
+    let short = length(&shut, "shut.wav")?;
+    assert!(short < end + 4_800, "{short} {end}");
+    // Playback can still have it opened.
+    assert!(shut.prepare(&path)?.tail() > 48_000);
+    let mutes = |points: &[(u64, bool)]| {
+        let point = |&(frame, mute): &(u64, bool)| MutePoint { frame, mute };
+        points.iter().map(point).collect()
+    };
+    let send = &mut doc.tracks[0].routing.sends[0];
+    send.mute_points = mutes(&[(0, false), (100, true)]);
+    assert_eq!(length(&doc, "closes.wav")?, short);
+    let send = &mut doc.tracks[0].routing.sends[0];
+    send.mute_points = mutes(&[(0, true), (end + 4_800, false)]);
+    assert_eq!(length(&doc, "opens.wav")?, open);
+    // The same for the fader of the strip it goes to, and by hand.
+    doc.tracks[0].routing.sends[0].mute_points = Default::default();
+    let room = doc.tracks.len() - 1;
+    doc.tracks[room].mute = true;
+    assert_eq!(length(&doc, "room.wav")?, short);
+    let player = doc.prepare(&path)?;
+    doc.tracks[room].mute = false;
+    assert!(player.mixer().set(room, &doc.tracks[room]));
+    let file = path.with_file_name("by hand.wav");
+    player.bounce(&file)?;
+    let heard = u64::from(hound::WavReader::open(&file)?.duration());
+    assert_eq!(heard, open);
+    // Whoever turns something else leaves what is shut as it is.
+    let player = shut.prepare(&path)?;
+    shut.tracks[1].balance = 0.5;
+    assert!(player.mixer().set(1, &shut.tracks[1]));
+    let file = path.with_file_name("beside.wav");
+    player.bounce(&file)?;
+    let heard = u64::from(hound::WavReader::open(&file)?.duration());
+    assert_eq!(heard, short);
+    // A curve that is changed counts as it is then.
+    let mut player = doc.prepare(&path)?;
+    let zero = brotools_engine::GainPoint {
+        frame: 0,
+        gain: 0.,
+        step: true,
+    };
+    let curves = |doc: &Session| -> Vec<_> {
+        let all = doc.tracks.iter().map(|t| t.gain_points.clone());
+        // The output has a strip of its own behind them.
+        all.chain([Default::default()]).collect()
+    };
+    doc.tracks[room].gain_points = [zero, brotools_engine::GainPoint { frame: 1, ..zero }].into();
+    assert!(player.turn_over(&mut brotools_engine::Curves::new(curves(&doc))));
+    let file = path.with_file_name("curve.wav");
+    player.bounce(&file)?;
+    let heard = u64::from(hound::WavReader::open(&file)?.duration());
+    assert_eq!(heard, short);
+    Ok(())
+}

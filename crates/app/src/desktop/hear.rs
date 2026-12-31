@@ -349,8 +349,9 @@ impl Ears {
         }
     }
     /// Sets the controls of plug-ins as they are in the session. Effects on notes
-    /// have none, so strips are made anew for them.
-    pub fn rewire(&mut self, doc: &Session) {
+    /// have none, so strips are made anew for them. What moves by itself is where
+    /// it is at this frame.
+    pub fn rewire(&mut self, doc: &Session, frame: u64) {
         let Some(sound) = &mut self.sound else { return };
         let mut all = sound.reached.clone();
         // Others may not even have the same plug-ins.
@@ -362,14 +363,26 @@ impl Ears {
                     self.unmade = None;
                     continue;
                 }
-                made.inserts.clone_from(&t.inserts);
+                let now = t.inserts.iter().map(|n| t.insert_at(n, frame).into_owned());
+                made.inserts = now.collect();
                 let live = sound.live.controls.get(i).into_iter().flatten();
-                for (insert, live) in t.inserts.iter().zip(live) {
+                for (insert, live) in made.inserts.iter().zip(live) {
                     if let Some(live) = live {
                         live.update(insert);
                     }
                 }
             }
+        }
+    }
+    /// Has plug-ins that move by themselves go along with the cursor.
+    fn ride(&mut self, doc: &Session, frame: u64) {
+        let moves = |i: &usize| doc.tracks.get(*i).is_some_and(|t| t.has_moving_plugins());
+        if self
+            .sound
+            .as_ref()
+            .is_some_and(|s| s.reached.iter().any(moves))
+        {
+            self.rewire(doc, frame);
         }
     }
     /// Stays the same for as long as the strips do.
@@ -518,6 +531,18 @@ fn spot(o: &brotools_engine::HardwareOutput) -> audio_io::Pick {
         stereo: o.stereo,
     }
 }
+/// What these tracks sound through, with the plug-ins as they are at the cursor.
+/// The first note may come before anybody could tell them.
+fn bare(doc: &Session, heard: &BTreeSet<usize>, frame: u64) -> (Session, BTreeSet<usize>) {
+    let (mut made, reached) = doc.stripped(heard);
+    for (own, track) in made.tracks.iter_mut().zip(&doc.tracks) {
+        for (own, insert) in own.inserts.iter_mut().zip(&track.inserts) {
+            *own = track.insert_at(insert, frame).into_owned();
+        }
+    }
+    (made, reached)
+}
+
 impl Studio {
     fn route(&self, rate: u32) -> Route {
         Route {
@@ -585,7 +610,7 @@ impl Studio {
             && (old.way, &old.tracks, &old.routes) == (way, &ready, &routes)
         {
             if old.stale {
-                let new = doc.stripped(&ready);
+                let new = bare(doc, &ready, self.cursor);
                 // Tracks that changed places can look the same.
                 let mut both = new.0.tracks.iter().zip(&old.made.tracks);
                 old.stale = new.0 != old.made || !both.all(|(a, b)| a.is(b));
@@ -601,7 +626,7 @@ impl Studio {
                 return Ok(());
             }
         }
-        let (made, reached) = made.unwrap_or_else(|| doc.stripped(&ready));
+        let (made, reached) = made.unwrap_or_else(|| bare(doc, &ready, self.cursor));
         // The last ones are still fading. The next poll comes back to this, and
         // until then nobody has to let go of what stays the same.
         if !out.keeps_up()[1] {
@@ -609,7 +634,7 @@ impl Studio {
                 old.right = old.same((&made, &reached), (way, &routes));
                 old.open(&routes, on);
                 self.ears.level(&self.riding.staged(doc), &self.solo);
-                self.ears.rewire(doc);
+                self.ears.rewire(doc, self.cursor);
             }
             return Ok(());
         }
@@ -624,7 +649,7 @@ impl Studio {
                     old.open(&routes, on);
                 }
                 self.ears.level(&self.riding.staged(doc), &self.solo);
-                self.ears.rewire(doc);
+                self.ears.rewire(doc, self.cursor);
                 self.ears.unmade = Some(Unmade {
                     request: (way, ready, routes),
                     when: Instant::now(),
@@ -660,7 +685,7 @@ impl Studio {
         // Solos are in place before the first block.
         let last = self.ears.sound.replace(sound);
         self.ears.level(&self.riding.staged(doc), &self.solo);
-        self.ears.rewire(doc);
+        self.ears.rewire(doc, self.cursor);
         let (_, out) = self.ears.out.as_mut().ok_or("no output")?;
         let sent = out.tune(strips, routes, gates, way);
         let set = out.set;
@@ -842,6 +867,9 @@ impl Studio {
             ear.sweep();
         }
         self.listen(ctx);
+        if let Some(doc) = &self.doc {
+            self.ears.ride(doc, self.cursor);
+        }
         let quiet = self.ears.quiet.is_none_or(|q| q.elapsed() > REST);
         let idle = self.ears.ear.is_none() && !self.sounds() && self.thru_tracks().is_empty();
         if idle && quiet {

@@ -97,7 +97,7 @@ impl What {
             Self::Mute | Self::SendMute(_) => return None,
         })
     }
-    fn attribute(self) -> Attribute {
+    pub fn attribute(self) -> Attribute {
         match self {
             Self::Volume => Attribute::Volume,
             Self::Pan(_) => Attribute::Pan,
@@ -143,6 +143,19 @@ impl What {
             }
         }
     }
+    /// Whether an automation lane of this track can show it.
+    pub fn has_lane(self, track: &Track) -> bool {
+        Self::lanes(track).contains(&self)
+    }
+    /// Whether some lane of this track is of the same kind, for any of its sends.
+    pub fn has_kind(self, track: &Track) -> bool {
+        let same = |other: &Self| match (self, *other) {
+            (Self::Send(_), Self::Send(_)) | (Self::SendMute(_), Self::SendMute(_)) => true,
+            (Self::SendPan(_, a), Self::SendPan(_, b)) => a == b,
+            (a, b) => a == b,
+        };
+        Self::lanes(track).iter().any(same)
+    }
     pub fn is_there(self, track: &Track) -> bool {
         self.line(track).is_some()
     }
@@ -175,6 +188,23 @@ impl What {
     pub fn is_automated(self, track: &Track, within: Option<&Range<u64>>, sums: &Sums) -> bool {
         self.line(track)
             .is_some_and(|line| line.moves(&sums.of(&line), within))
+    }
+    pub fn is_level(self) -> bool {
+        self.side().is_none() && !self.is_mute()
+    }
+    /// The value at a height of its lane, from 0 to 1.
+    pub fn value_at(self, part: f32) -> f32 {
+        match self.is_level() {
+            true => mix::gain_at(part),
+            false => 1. - 2. * part,
+        }
+    }
+    /// A value in words.
+    pub fn reads(self, value: f32) -> String {
+        match self.is_level() {
+            true => format!("{} dB", mix::written(value)),
+            false => tracks::pan_text(value),
+        }
     }
     fn side(self) -> Option<PanSide> {
         match self {
@@ -314,6 +344,13 @@ impl Line {
             Self::Volume((_, points)) => points.len(),
             Self::Pan(_, (_, points)) => points.len(),
             Self::Mute((_, points)) => points.len(),
+        }
+    }
+    fn is_shared(&self) -> bool {
+        match self {
+            Self::Volume((_, points)) => Arc::strong_count(points) > 1,
+            Self::Pan(_, (_, points)) => Arc::strong_count(points) > 1,
+            Self::Mute((_, points)) => Arc::strong_count(points) > 1,
         }
     }
     fn frame(&self, n: usize) -> u64 {
@@ -460,6 +497,10 @@ impl Sum {
 #[derive(Default)]
 pub(super) struct Sums(RefCell<BTreeMap<usize, (Line, Rc<Sum>)>>);
 impl Sums {
+    /// Lets go of points that nothing else has any more.
+    pub fn tidy(&mut self) {
+        self.0.get_mut().retain(|_, (held, _)| held.is_shared());
+    }
     fn of(&self, line: &Line) -> Rc<Sum> {
         let place = match line {
             Line::Volume((_, points)) => points.as_ptr() as usize,
@@ -479,11 +520,7 @@ impl Sums {
         {
             return sum.clone();
         }
-        all.retain(|_, (held, _)| match held {
-            Line::Volume((_, points)) => Arc::strong_count(points) > 1,
-            Line::Pan(_, (_, points)) => Arc::strong_count(points) > 1,
-            Line::Mute((_, points)) => Arc::strong_count(points) > 1,
-        });
+        all.retain(|_, (held, _)| held.is_shared());
         let sum = Rc::new(Sum::new(line));
         all.insert(place, (line.clone(), sum.clone()));
         sum
@@ -911,6 +948,17 @@ impl Riding {
         let line = self.line(doc, i, what)?;
         let sum = sums.of(&line);
         Some(Trace(line, sum))
+    }
+    /// The value that its automation has here, also while that is off.
+    pub fn value(&self, doc: &Session, i: usize, what: What, at: u64) -> Option<f32> {
+        self.line(doc, i, what)?.at(at).map(|at| match at {
+            At::Level(v) | At::Pan(_, v) => v,
+            At::Mute(on) => f32::from(u8::from(!on)),
+        })
+    }
+    /// A hand is on it, or was and the session does not have that yet.
+    pub fn is_written_by_hand(&self, i: usize, what: What) -> bool {
+        self.holds.iter().any(|h| h.is(i, what))
     }
     /// Where it stands, in words.
     pub fn reads(&self, doc: &Session, i: usize, what: What, at: u64) -> Option<String> {
@@ -1604,7 +1652,7 @@ impl Studio {
         }
     }
     /// Notes all that the transport went through since the last time.
-    fn advance(&mut self) {
+    pub(super) fn advance(&mut self) {
         let Some((now, taken, over)) = self.hear_holds() else {
             return;
         };
@@ -2217,15 +2265,16 @@ impl Studio {
             let sends = &t.routing.sends;
             let own = [t.gain_points.is_empty(), t.pan_points.is_empty()];
             let own = own.contains(&false) || !t.mute_points.is_empty();
-            own || sends.iter().any(|s| {
-                let still = s.gain_points.is_empty() && s.pan_points.is_empty();
-                !still || !s.mute_points.is_empty()
-            })
+            own || t.inserts.iter().any(|i| i.is_ridden())
+                || sends.iter().any(|s| {
+                    let still = s.gain_points.is_empty() && s.pan_points.is_empty();
+                    !still || !s.mute_points.is_empty()
+                })
         };
         let mut pairs = before.tracks.iter().zip(&next.tracks);
         let heard = pairs.any(|(a, b)| a.is_automation_off() != b.is_automation_off() && moves(a));
         if heard {
-            let choice = (self.selection, self.span.clone(), self.paste_target);
+            let choice = self.choice();
             self.editing.carry = true;
             self.riding.leaving = own;
             let done = self.refresh(next, self.path.clone(), self.pool.clone());
@@ -2235,10 +2284,7 @@ impl Studio {
                 self.riding = kept;
                 return Err(e);
             }
-            (self.selection, self.span, self.paste_target) = choice;
-            if let Some(track) = self.selection.map(|s| s.0).or(self.paste_target) {
-                self.board.pick(track);
-            }
+            self.choose_back(choice);
         } else {
             self.doc = Some(next);
             self.recovery.changed();
@@ -2271,6 +2317,9 @@ fn new(track: usize, what: What, level: At, at: u64) -> Hold {
     }
 }
 
+#[cfg(test)]
+#[path = "moving_tests.rs"]
+mod moving;
 #[cfg(test)]
 #[path = "mute_tests.rs"]
 mod mutes;

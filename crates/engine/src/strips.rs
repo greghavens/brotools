@@ -134,6 +134,8 @@ impl Session {
                 midi: midi.map(|m| m.bare(&track.name, keys)),
                 ..Track::auxiliary(track.name.clone())
             };
+            // Who plays by hand is told where the controls are.
+            strip.inserts.iter_mut().for_each(|i| i.moves.clear());
             strip.props.mark = track.props.mark;
             strip.routing.frozen = track.frozen.is_some();
             if !reached.contains(&i) || strip.routing.frozen {

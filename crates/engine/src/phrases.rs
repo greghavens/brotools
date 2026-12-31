@@ -262,6 +262,7 @@ impl Moves {
             Self::All => matches!(e.status >> 4, 0xa | 0xb | 0xd | 0xe),
             Self::Volume => e.status >> 4 == 0xb && number(7),
             Self::Pan => e.status >> 4 == 0xb && number(10),
+            Self::Plugins => false,
         }
     }
 }

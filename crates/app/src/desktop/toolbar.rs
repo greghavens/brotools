@@ -324,10 +324,7 @@ impl Studio {
             NUMBER,
             &read(self.cursor),
         );
-        let range = self
-            .span
-            .as_ref()
-            .map_or(self.cursor..self.cursor, tools::Span::range);
+        let range = self.rolled();
         let length = rulers::show_length(self.units, range.start, range.end, &bars);
         for (n, (name, value)) in [
             ("Start", read(range.start)),
@@ -556,10 +553,7 @@ impl Studio {
         let doc = self.doc.as_ref().unwrap_or(&empty);
         let bars = Bars::new(doc, &self.score);
         let read = |frame| rulers::show(self.units, frame, &bars);
-        let range = self
-            .span
-            .as_ref()
-            .map_or(self.cursor..self.cursor, tools::Span::range);
+        let range = self.rolled();
         let length = rulers::show_length(self.units, range.start, range.end, &bars);
         let none = rulers::show_length(self.units, 0, 0, &bars);
         let rolls = [rolls::NAMES[0], rolls::NAMES[1], "Fade-in"];

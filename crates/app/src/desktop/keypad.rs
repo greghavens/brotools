@@ -1,0 +1,476 @@
+//! The numeric keypad: transport and record functions, and memory locations.
+//!
+//! Every window hands over the keys of the keypad that were pressed in it, and
+//! `run_pads` does them once a frame. A field that is written in keeps them,
+//! and Step Input comes first.
+use super::*;
+use brotools_surface::Button;
+use egui::Key;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Pad {
+    Digit(u8),
+    Point,
+    Enter,
+}
+/// What the keys mean, as `start` places them.
+const PADS: [(Key, Pad); 12] = [
+    (Key::F20, Pad::Digit(0)),
+    (Key::F21, Pad::Digit(1)),
+    (Key::F22, Pad::Digit(2)),
+    (Key::F23, Pad::Digit(3)),
+    (Key::F24, Pad::Digit(4)),
+    (Key::F25, Pad::Digit(5)),
+    (Key::F26, Pad::Digit(6)),
+    (Key::F27, Pad::Digit(7)),
+    (Key::F28, Pad::Digit(8)),
+    (Key::F29, Pad::Digit(9)),
+    (Key::F30, Pad::Point),
+    (Key::F31, Pad::Enter),
+];
+const DIGITS: [Key; 10] = [
+    Key::Num0,
+    Key::Num1,
+    Key::Num2,
+    Key::Num3,
+    Key::Num4,
+    Key::Num5,
+    Key::Num6,
+    Key::Num7,
+    Key::Num8,
+    Key::Num9,
+];
+/// Numeric Keypad Mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Mode {
+    Classic,
+    #[default]
+    Transport,
+}
+impl Mode {
+    pub const ALL: [(Self, &str); 2] = [(Self::Classic, "classic"), (Self::Transport, "transport")];
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Choices {
+    pub mode: Mode,
+    /// Enter plays and 0 stops.
+    pub apart: bool,
+}
+#[derive(Default)]
+pub(super) struct Keypad {
+    pub choices: Choices,
+    /// The number of a location as far as it is typed, and when that was.
+    typed: Option<(String, f64)>,
+    /// A dialog was open as this frame began, or as the key at hand went down.
+    /// What answers it is not for us, and it holds back a recording until the next
+    /// frame. So was a take, which can land before its keys are heard.
+    held: Held,
+}
+/// How long a number waits for its next key.
+const REST: f64 = 2.;
+
+/// The key of the keypad that went down here. With Num Lock off the keys are
+/// arrows and the like, and stay that.
+fn pad(event: &egui::Event) -> Option<(Pad, bool)> {
+    let egui::Event::Key {
+        key,
+        physical_key: Some(place),
+        pressed: true,
+        repeat,
+        modifiers,
+    } = event
+    else {
+        return None;
+    };
+    let pad = PADS.iter().find(|p| p.0 == *place)?.1;
+    let means = match pad {
+        Pad::Digit(n) => *key == DIGITS[usize::from(n)],
+        // Which can be a comma.
+        Pad::Point => *key != Key::Delete,
+        Pad::Enter => true,
+    };
+    (means && modifiers.is_none()).then_some((pad, *repeat))
+}
+fn pressed_id() -> egui::Id {
+    egui::Id::new("keys of the keypad")
+}
+/// What held the session as a key went down.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct Held {
+    asked: bool,
+    took: bool,
+}
+impl Held {
+    fn or(self, other: Self) -> Self {
+        Self {
+            asked: self.asked || other.asked,
+            took: self.took || other.took,
+        }
+    }
+}
+fn held_id() -> egui::Id {
+    egui::Id::new("what holds the session")
+}
+/// Keys that went down as something got the focus, with their text. What it is
+/// shows once it has been drawn with that, so they come again in the next pass.
+type Unsure = Vec<(egui::Event, Held)>;
+fn unsure_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::new("keys for a new focus").with(ctx.viewport_id())
+}
+/// Those that come again in this pass, with what held the session as they went
+/// down.
+fn again_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::new("keys that come again").with(ctx.viewport_id())
+}
+fn focus_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::new("focus as the pass began").with(ctx.viewport_id())
+}
+/// What had the keys as the pass began, and what has them now.
+fn focus(ctx: &egui::Context) -> [Option<egui::Id>; 2] {
+    // The closures hold the lock, so the places are found first.
+    let id = focus_id(ctx);
+    let before = ctx.data(|d| d.get_temp(id)).flatten();
+    [before, ctx.memory(|m| m.focused())]
+}
+/// A button has no use for digits. A number that can be dragged is a field from
+/// the first time on that it is drawn with the focus.
+fn is_field(ctx: &egui::Context, id: egui::Id) -> bool {
+    egui::TextEdit::load_state(ctx, id).is_some()
+}
+/// Whether a field in this window is written in. Ask once it is drawn.
+pub(super) fn is_typed_in(ctx: &egui::Context) -> bool {
+    let mut all = focus(ctx).into_iter().flatten();
+    all.any(|id| is_field(ctx, id))
+}
+/// Something got the focus in this pass or gets it in the next one, and may be a
+/// field.
+pub(super) fn is_unsure(ctx: &egui::Context) -> bool {
+    let [before, now] = focus(ctx);
+    let turns = |e: &egui::Event| {
+        let egui::Event::Key { key, pressed, .. } = e else {
+            return false;
+        };
+        let around = [
+            Key::Tab,
+            Key::ArrowLeft,
+            Key::ArrowRight,
+            Key::ArrowUp,
+            Key::ArrowDown,
+        ];
+        *pressed && (*key == Key::Tab || now.is_some() && around.contains(key))
+    };
+    let turns = ctx.input(|i| i.events.iter().any(turns));
+    (turns || now.is_some() && now != before) && !is_typed_in(ctx)
+}
+/// Notes in every window what has the keys as a pass begins. Enter takes them
+/// away from a field, and is not meant for anything else.
+pub(super) fn note_typing(ctx: &egui::Context) {
+    let note = |ctx: &egui::Context| {
+        let (id, now) = (focus_id(ctx), ctx.memory(|m| m.focused()));
+        let (unsure, again) = (unsure_id(ctx), again_id(ctx));
+        let last = ctx.data_mut(|d| {
+            d.insert_temp(id, now);
+            // Those of a pass that never came to it.
+            d.remove_temp::<Unsure>(again);
+            let last = d.remove_temp::<Unsure>(unsure)?;
+            d.insert_temp(again, last.clone());
+            Some(last)
+        });
+        if let Some(last) = last {
+            let events = last.into_iter().map(|e| e.0);
+            ctx.input_mut(|i| drop(i.events.splice(0..0, events)));
+        }
+    };
+    ctx.on_begin_pass("typing", std::sync::Arc::new(note));
+}
+/// Takes out the text that comes with the keys of the keypad, where no field
+/// has them. Whatever takes the key after this must not find it typed as well.
+pub(super) fn untype(ctx: &egui::Context) {
+    ctx.input_mut(|i| {
+        let mut after = false;
+        i.events.retain(|e| {
+            let typed = after && matches!(e, egui::Event::Text(_));
+            after = pad(e).is_some();
+            !typed
+        });
+    });
+}
+/// Takes the keys of the keypad out of this window, for `run_pads`. A key that
+/// is held down counts once.
+pub(super) fn claim(ctx: &egui::Context) {
+    take(ctx, true);
+}
+/// The same where a dialog is open, which keeps Enter.
+pub(super) fn claim_beside_dialog(ctx: &egui::Context) {
+    take(ctx, false);
+}
+/// What held the session as each key went down. Those that come again are ahead of
+/// all others, in their order.
+struct Guards {
+    now: Held,
+    again: std::iter::Peekable<std::vec::IntoIter<(egui::Event, Held)>>,
+}
+impl Guards {
+    fn new(ctx: &egui::Context) -> Self {
+        let again = again_id(ctx);
+        let (now, again) = ctx.data(|d| (d.get_temp(held_id()), d.get_temp::<Unsure>(again)));
+        Self {
+            now: now.unwrap_or_default(),
+            again: again.unwrap_or_default().into_iter().peekable(),
+        }
+    }
+    fn of(&mut self, event: &egui::Event) -> Held {
+        // Some of them can have been taken by others.
+        let mut rest = self.again.clone();
+        match rest.find(|e| e.0 == *event) {
+            Some((_, held)) => {
+                self.again = rest;
+                self.now.or(held)
+            }
+            None => self.now,
+        }
+    }
+}
+/// Takes these keys and those of the keypad out of this pass, with the text that
+/// follows them, and brings them again in the next one. All of them at once, as
+/// they keep their order. To be asked while `is_unsure`.
+pub(super) fn wait(ctx: &egui::Context, own: impl Fn(&egui::Event) -> bool) {
+    let mut guards = Guards::new(ctx);
+    let mut events = vec![];
+    ctx.input_mut(|i| {
+        let mut after = false;
+        i.events.retain(|e| {
+            // Enter presses a button, or ends what is typed.
+            let key = own(e) || pad(e).is_some_and(|p| p.0 != Pad::Enter);
+            let taken = key || after && matches!(e, egui::Event::Text(_));
+            after = key;
+            if taken {
+                events.push((e.clone(), guards.of(e)));
+            }
+            !taken
+        });
+    });
+    if !events.is_empty() {
+        let place = unsure_id(ctx);
+        ctx.data_mut(|d| {
+            d.get_temp_mut_or_default::<Unsure>(place).extend(events);
+        });
+        ctx.request_repaint();
+    }
+}
+fn take(ctx: &egui::Context, enter: bool) {
+    if is_typed_in(ctx) {
+        return;
+    }
+    let [before, now] = focus(ctx);
+    if is_unsure(ctx) {
+        wait(ctx, |_| false);
+        return;
+    }
+    // A button that has the focus is pressed with it.
+    let enter = enter && before.is_none() && now.is_none();
+    let mut guards = Guards::new(ctx);
+    let mut new = vec![];
+    untype(ctx);
+    ctx.input_mut(|i| {
+        i.events.retain(|e| match pad(e) {
+            Some((Pad::Enter, _)) if !enter => true,
+            Some((pad, repeat)) => {
+                if !repeat {
+                    new.push((pad, guards.of(e)));
+                }
+                false
+            }
+            None => true,
+        });
+    });
+    if !new.is_empty() {
+        ctx.data_mut(|d| {
+            d.get_temp_mut_or_default::<Vec<(Pad, Held)>>(pressed_id())
+                .extend(new);
+        });
+    }
+}
+
+impl Studio {
+    /// Notes what holds the session as a frame begins, which may be over by
+    /// the time the keys are heard.
+    pub(super) fn note_pads(&mut self, ctx: &egui::Context) {
+        self.keypad.held = Held {
+            asked: self.dialog_open(),
+            took: self.tape.live.is_some(),
+        };
+        ctx.data_mut(|d| d.insert_temp(held_id(), self.keypad.held));
+    }
+    fn records_now(&self) -> bool {
+        self.recording.is_some() || self.tape.live.is_some()
+    }
+    /// Does what the keys of the keypad ask for, from all windows. `free` is
+    /// false while a dialog or a recording holds the session. Returns whether
+    /// one of them stops a recording then.
+    pub(super) fn run_pads(&mut self, ctx: &egui::Context, free: bool) -> bool {
+        let all = ctx.data_mut(|d| d.remove_temp::<Vec<(Pad, Held)>>(pressed_id()));
+        let now = ctx.input(|i| i.time);
+        let mut stop = false;
+        let begun = self.keypad.held;
+        for (pad, held) in all.unwrap_or_default() {
+            self.keypad.held = begun.or(held);
+            stop |= self.run_pad(pad, now, free);
+        }
+        self.keypad.held = begun;
+        stop
+    }
+    fn run_pad(&mut self, pad: Pad, now: f64, free: bool) -> bool {
+        let Choices { mode, apart } = self.keypad.choices;
+        let typed = self.keypad.typed.take();
+        // Also where it leads nowhere, or its digits would do something else.
+        let typed = typed.filter(|t| now - t.1 <= REST).map(|t| t.0);
+        match (mode, pad, typed) {
+            (Mode::Classic, Pad::Digit(n), typed) => {
+                self.keep_typing(typed.unwrap_or_default(), n, now);
+            }
+            (Mode::Transport, Pad::Digit(n), Some(typed)) => self.keep_typing(typed, n, now),
+            (Mode::Transport, Pad::Digit(n), None) => return self.transport_key(n, free),
+            (_, Pad::Point, Some(typed)) if !typed.is_empty() => {
+                self.recall_number(&typed, free);
+            }
+            (Mode::Transport, Pad::Point, _) => {
+                self.keypad.typed = Some((String::new(), now));
+            }
+            (Mode::Classic, Pad::Point, _) => {}
+            // A number was begun, and is given up.
+            (_, Pad::Enter, Some(typed)) if !typed.is_empty() => {}
+            (Mode::Transport, Pad::Enter, None) if apart => self.play_key(free),
+            (_, Pad::Enter, _) => {
+                if free && !self.keypad.held.asked {
+                    self.drop_marker();
+                }
+            }
+        }
+        false
+    }
+    fn keep_typing(&mut self, mut typed: String, digit: u8, now: f64) {
+        typed.push(char::from(b'0' + digit));
+        self.keypad.typed = Some((typed, now));
+    }
+    fn recall_number(&mut self, typed: &str, free: bool) {
+        if !free || self.records_now() {
+            let why = match self.records_now() {
+                true => live::BUSY,
+                false => live::DIALOG,
+            };
+            self.status = format!("Error · {why}");
+            return;
+        }
+        let Some(doc) = &self.doc else { return };
+        let number = typed.parse::<u32>().ok();
+        let found = doc.locations.iter().find(|l| Some(l.number) == number);
+        match found.cloned() {
+            Some(location) => self.recall(&location),
+            None => self.status = format!("There is no memory location {typed}"),
+        }
+    }
+    /// Enter where it plays. It never stops.
+    fn play_key(&mut self, free: bool) {
+        let plays = self.playback.is_some() && !self.paused;
+        let held = self.records_now() || self.keypad.held.took || self.keypad.held.asked;
+        if !plays && !held && !self.waiting() {
+            self.window_key(Action::Play, free);
+        }
+    }
+    /// Whether this would begin a recording in the frame that a dialog ends in.
+    fn refuse_pad(&mut self, a: &Action) -> bool {
+        let refused = self.keypad.held.asked && !self.records_now() && self.records(a);
+        if refused {
+            self.status = format!("Error · {}", live::DIALOG);
+        }
+        refused || self.refuse_take(a)
+    }
+    /// A digit in Transport mode. Returns whether it stops a recording.
+    fn transport_key(&mut self, digit: u8, free: bool) -> bool {
+        let records = self.records_now();
+        match digit {
+            // It was meant for the take that has landed since.
+            0 | 3 if self.keypad.held.took && !records => return false,
+            0 if self.keypad.choices.apart && !records => {
+                if free {
+                    self.stop_key();
+                }
+                return false;
+            }
+            0 if self.refuse_pad(&Action::Play) => return false,
+            0 => return self.window_key(Action::Play, free),
+            3 if self.refuse_pad(&Action::Record) => return false,
+            // At once, like F12.
+            3 => return self.window_key(Action::Record, free),
+            _ if !free => {}
+            1 | 2 => self.action(Action::Seek(self.nudged(self.cursor, digit == 2))),
+            4 if !records => self.button(Button::Loop),
+            5 if !records => self.turn_mode(live::Mode::Loop),
+            6 if !records => self.turn_mode(live::Mode::Quick),
+            7 => self.turn_click(),
+            // It would turn Wait for Note off.
+            8 if self.tape.wait.on && self.refuse_pad(&Action::Wait) => {}
+            8 => self.turn_count(),
+            9 => self.turn_merge(),
+            _ => {}
+        }
+        false
+    }
+    /// The Stop button.
+    fn stop_key(&mut self) {
+        self.tape.ready = false;
+        self.quiet_auditions();
+        if self.playback.is_some() || self.aside || self.waiting() {
+            self.action(Action::Stop);
+        }
+    }
+    fn turn_mode(&mut self, mode: live::Mode) {
+        self.tape.mode = match self.tape.mode == mode {
+            true => live::Mode::Normal,
+            false => mode,
+        };
+    }
+}
+
+/// Its part of the Operation page.
+pub(super) fn page(ui: &mut egui::Ui, all: Rect, own: &mut Choices) {
+    let at =
+        |top: f32, left: f32, w: f32| Rect::from_min_size(all.min + vec2(left, top), vec2(w, 20.));
+    let head = at(98., 14., 200.).left_center();
+    let ink = C::from_gray(225);
+    skin::text(
+        ui,
+        head,
+        Align2::LEFT_CENTER,
+        11.,
+        ink,
+        "Numeric Keypad Mode",
+    );
+    for (n, (mode, name)) in [
+        (Some(Mode::Classic), "Classic"),
+        (Some(Mode::Transport), "Transport"),
+        (None, "Shuttle"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let place = at(98., 150. + n as f32 * 100., 96.);
+        ui.put(place, |ui: &mut egui::Ui| {
+            let on = mode == Some(own.mode);
+            let press = ui.add_enabled(mode.is_some(), egui::RadioButton::new(on, name));
+            if let Some(mode) = mode.filter(|_| press.clicked()) {
+                own.mode = mode;
+            }
+            press.on_disabled_hover_text("Not available yet")
+        });
+    }
+    ui.add_enabled_ui(own.mode == Mode::Transport, |ui| {
+        let name = "Use Separate Play and Stop Keys";
+        preferences::check(ui, at(122., 14., 400.), &mut own.apart, name);
+    });
+}
+
+#[cfg(test)]
+#[path = "keypad_tests.rs"]
+pub(super) mod tests;

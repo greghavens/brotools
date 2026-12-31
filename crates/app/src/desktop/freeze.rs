@@ -544,7 +544,7 @@ impl Studio {
         }
         let commit = &mut self.freezer.commit;
         (commit.tracks, commit.up_to) = (tracks, up_to);
-        self.freezer.edit &= self.span.as_ref().is_some_and(|s| !s.range().is_empty());
+        self.freezer.edit &= self.time_range().is_some();
         self.freezer.open = Some(Dialog::Commit);
     }
     fn ask_bounce(&mut self, tracks: BTreeSet<usize>) {
@@ -695,8 +695,7 @@ impl Studio {
         };
         let mut cancel = ctx.input(|i| i.key_pressed(Button::Escape));
         let mut ok = ctx.input(|i| i.key_pressed(Button::Enter));
-        let range = self.span.as_ref().map(tools::Span::range);
-        let range = range.filter(|r| !r.is_empty());
+        let range = self.time_range();
         let rate = self.doc.as_ref().map_or(0, |d| d.sample_rate);
         let doc = self.doc.as_ref();
         let aside = doc.is_some_and(|d| d.have_aside(&self.freezer.commit.tracks, false));

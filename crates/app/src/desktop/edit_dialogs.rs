@@ -175,13 +175,17 @@ pub(super) fn press(ui: &mut egui::Ui, place: Rect, name: &str, main: bool) -> b
 
 impl Studio {
     fn open_edit(&mut self, dialog: Dialog) {
+        if self.in_lane() {
+            self.status = format!("Error · {}", lane_edit::CLIPS);
+            return;
+        }
         match self.area() {
             Ok(_) => self.editing.dialog = Some(dialog),
             Err(e) => self.status = format!("Error · {e}"),
         }
     }
     pub(super) fn ask_repeat(&mut self) {
-        // Notes repeat too.
+        // Notes repeat too, and points in a lane.
         let notes = self
             .doc
             .as_ref()
@@ -190,7 +194,7 @@ impl Studio {
                 let all = clipboard::Holds::Notes.reach(doc, span.tracks());
                 self.ranged() && !all.is_empty()
             });
-        match notes {
+        match self.chosen_lane().is_some() && self.ranged() || notes && !self.in_lane() {
             true => self.editing.dialog = Some(Dialog::Repeat(1)),
             false => self.open_edit(Dialog::Repeat(1)),
         }
@@ -232,6 +236,9 @@ impl Studio {
     /// One name for every selected clip or clip group, in order.
     pub(super) fn ask_names(&mut self) {
         let list = || -> Result<Vec<_>> {
+            if self.in_lane() {
+                return Err(lane_edit::CLIPS.into());
+            }
             let area = self.area()?;
             let doc = self.doc.as_ref().ok_or("open a session")?;
             let (mut left, mut seen) = (Vec::new(), Clips::new());

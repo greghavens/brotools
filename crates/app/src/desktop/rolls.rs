@@ -84,10 +84,8 @@ fn read(units: Units, n: usize, at: u64, text: &str, bars: &Bars) -> Option<u64>
 impl Studio {
     /// The selection, or the cursor by itself.
     pub(super) fn rolled(&self) -> std::ops::Range<u64> {
-        let span = self.span.as_ref().map(tools::Span::range);
         // An empty one stays behind when the cursor moves.
-        let span = span.filter(|range| !range.is_empty());
-        span.unwrap_or(self.cursor..self.cursor)
+        self.time_range().unwrap_or(self.cursor..self.cursor)
     }
     /// Sets the pre-roll or the post-roll from the cursor.
     pub(super) fn point_rolls(&mut self) {

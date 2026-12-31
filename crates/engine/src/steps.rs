@@ -1,5 +1,5 @@
 //! Names for undo steps, read from what changed between two states.
-use crate::{Clip, Session, Track};
+use crate::{Clip, Session, Track, plugins::Insert};
 
 /// What one edit did, and to which track when it was only one.
 pub(crate) fn name(before: &Session, after: &Session) -> String {
@@ -67,7 +67,7 @@ pub(crate) fn name(before: &Session, after: &Session) -> String {
         None => {}
     }
     type Differs = fn(&Track, &Track) -> bool;
-    let fields: [(&str, Differs); 16] = [
+    let fields: [(&str, Differs); 17] = [
         ("Rename Track", |a, b| a.name != b.name),
         ("Volume", |a, b| a.gain != b.gain),
         ("Pan", |a, b| a.balance != b.balance || a.pan != b.pan),
@@ -75,7 +75,16 @@ pub(crate) fn name(before: &Session, after: &Session) -> String {
         ("Volume Automation", |a, b| a.gain_points != b.gain_points),
         ("Mute Automation", |a, b| a.mute_points != b.mute_points),
         ("Pan Automation", |a, b| a.pan_points != b.pan_points),
-        ("Inserts", |a, b| a.inserts != b.inserts),
+        ("Inserts", |a, b| bare(a) != bare(b)),
+        ("Plug-In Automation", |a, b| {
+            let moves = |t: &Track| {
+                t.inserts
+                    .iter()
+                    .map(|i| i.moves.clone())
+                    .collect::<Vec<_>>()
+            };
+            bare(a) == bare(b) && moves(a) != moves(b)
+        }),
         ("Routing", |a, b| a.routing != b.routing),
         ("MIDI", |a, b| a.midi != b.midi),
         ("Make Active or Inactive", |a, b| {
@@ -183,4 +192,12 @@ fn clip(a: &Clip, b: &Clip) -> &'static str {
         }
     }
     "Edit Clips"
+}
+/// The plug-ins without what moves in them.
+fn bare(track: &Track) -> Vec<Insert> {
+    let bare = |i: &Insert| Insert {
+        moves: Default::default(),
+        ..i.clone()
+    };
+    track.inserts.iter().map(bare).collect()
 }

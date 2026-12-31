@@ -1102,3 +1102,64 @@ fn copied_automation_takes_the_place_of_copied_notes() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn a_paste_of_all_automation_tells_what_it_leaves_out() -> Result<()> {
+    use brotools_engine::plugins::Insert;
+    let trim = |moves: bool| {
+        let mut trim = Insert::new("trim");
+        if moves {
+            let points = gains(&[(0, 0.4), (10_000, 0.7)]);
+            trim.moves.insert("gain".into(), points);
+        }
+        trim
+    };
+    for fill in [false, true] {
+        for has in [false, true] {
+            let mut w = window()?;
+            set(&mut w, |doc| {
+                doc.tracks[0].inserts = vec![trim(true)];
+                if has {
+                    doc.tracks[1].inserts = vec![trim(false)];
+                }
+            })?;
+            w.mark(0..12_000, (0, 0));
+            w.studio.copy_special(Moves::All, true)?;
+            w.mark(0..12_000, (1, 1));
+            w.studio.run(do_(Special::Paste { fill }))?;
+            let track = &w.studio.doc.as_ref().unwrap().tracks[1];
+            assert!(!track.gain_points.is_empty());
+            assert_eq!(track.inserts.iter().any(|i| i.is_ridden()), has);
+            let told = w.studio.status.contains("left out for plug-ins");
+            assert_eq!(told, !has, "{}", w.studio.status);
+        }
+    }
+    Ok(())
+}
+/// Also where all of it is left out, so that nothing changes.
+#[test]
+fn a_paste_of_nothing_tells_why() -> Result<()> {
+    use brotools_engine::plugins::Insert;
+    for fill in [false, true] {
+        let mut w = window()?;
+        set(&mut w, |doc| {
+            for track in &mut doc.tracks[..2] {
+                track.gain_points = Default::default();
+                track.pan_points = Default::default();
+            }
+            let mut trim = Insert::new("trim");
+            let points = gains(&[(0, 0.4), (10_000, 0.7)]);
+            trim.moves.insert("gain".into(), points);
+            doc.tracks[0].inserts = vec![trim];
+        })?;
+        w.mark(0..12_000, (0, 0));
+        w.studio.copy_special(Moves::All, true)?;
+        w.mark(0..12_000, (1, 1));
+        let steps = w.studio.history.done();
+        w.studio.run(do_(Special::Paste { fill }))?;
+        assert_eq!(w.studio.history.done(), steps);
+        let told = &w.studio.status;
+        assert!(told.starts_with("Nothing pasted"), "{told}");
+        assert!(told.contains("left out for plug-ins"), "{told}");
+    }
+    Ok(())
+}

@@ -248,6 +248,17 @@ impl Studio {
         if self.doc.is_none() {
             return;
         }
+        if what == What::Clips {
+            // What was selected in a lane is its points.
+            match self.nudge_points(later, by) {
+                Ok(false) => {}
+                Ok(true) => return,
+                Err(e) => {
+                    self.status = format!("Error · {e}");
+                    return;
+                }
+            }
+        }
         let command = match what {
             What::Clips => {
                 let clips = self.area().is_ok_and(|a| !a.clips.is_empty());
@@ -285,13 +296,14 @@ impl Studio {
         still.then(|| clips.iter().map(|c| c.0).collect())
     }
     /// Move the selection or one end of it, or the insertion point.
-    fn nudge_range(&mut self, what: What, later: bool, by: Value) -> Result<()> {
+    pub(super) fn nudge_range(&mut self, what: What, later: bool, by: Value) -> Result<()> {
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let bars = Bars::new(doc, &self.score);
         let off = "the nudge leaves the session";
         let go = |at| by.from(at, later, &bars).ok_or(off);
         let point = self.paste_target.unwrap_or(0);
         let (range, tracks) = match (&self.span, self.area()) {
+            // Its very ends, also behind the end of the session.
             (Some(span), _) => (span.range(), span.tracks()),
             (None, Ok(area)) => (area.range.clone(), area.span().tracks()),
             (None, Err(_)) => (self.cursor..self.cursor, point..=point),
@@ -308,7 +320,8 @@ impl Studio {
         if to.start > to.end {
             return Err("the selection ends there".into());
         }
-        self.mark(tools::Span::over(tracks, &to))?;
+        let lane = self.span.as_ref().and_then(tools::Span::lane);
+        self.mark(tools::Span::over(tracks, &to).in_lane(lane))?;
         self.picked();
         Ok(())
     }

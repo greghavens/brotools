@@ -961,3 +961,108 @@ fn the_page_keeps_the_keyboard_from_the_selected_track() -> Result<()> {
     assert_eq!(w.studio.follows(), Some(2));
     Ok(())
 }
+#[test]
+fn step_input_has_the_keypad_beside_a_button_with_the_focus() -> Result<()> {
+    let mut w = window()?;
+    let ctx = egui::Context::default();
+    prepare(&ctx);
+    let studio = &mut w.studio;
+    studio.arm(0, arm::Press::Record(arm::Reach::One));
+    studio.editing.midi_ops.open = true;
+    studio.editing.midi_ops.page = midi_ops::Page::Step;
+    let steps = &mut studio.editing.steps;
+    (steps.on, steps.keypad, steps.note) = (true, true, 1);
+    let mut time = 1.;
+    let mut frame = |studio: &mut Studio, events| {
+        time += 0.1;
+        keypad::tests::frame(&ctx, studio, time, events);
+    };
+    let tab = egui::Event::Key {
+        key: egui::Key::Tab,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Default::default(),
+    };
+    for _ in 0..2 {
+        frame(studio, vec![]);
+    }
+    // Also in the very frame in which the button gets the focus.
+    frame(studio, vec![tab.clone(), keypad::tests::key('3')]);
+    let button = ctx.memory(|m| m.focused()).expect("a button");
+    assert!(egui::TextEdit::load_state(&ctx, button).is_none());
+    // What has it shows in the next one.
+    frame(studio, vec![]);
+    assert!(studio.editing.steps.tuplet.0);
+    frame(studio, vec![]);
+    frame(studio, vec![keypad::tests::key('3')]);
+    assert!(!studio.editing.steps.tuplet.0);
+    // The row of numbers waits for a new focus in the same way.
+    let three = egui::Event::Key {
+        key: egui::Key::Num3,
+        physical_key: Some(egui::Key::Num3),
+        pressed: true,
+        repeat: false,
+        modifiers: Default::default(),
+    };
+    let text = egui::Event::Text("3".into());
+    ctx.memory_mut(|m| m.surrender_focus(button));
+    frame(studio, vec![]);
+    frame(studio, vec![tab, three, text]);
+    assert_eq!(ctx.memory(|m| m.focused()), Some(button));
+    assert!(!studio.editing.steps.tuplet.0, "it waits");
+    frame(studio, vec![]);
+    assert!(studio.editing.steps.tuplet.0);
+    let at = studio.cursor;
+    frame(studio, vec![keypad::tests::key('0')]);
+    frame(studio, vec![]);
+    assert!(studio.tape.live.is_none() && studio.playback.is_none());
+    assert!(!studio.status.starts_with("Error"), "{}", studio.status);
+    assert_eq!(studio.cursor, at);
+    Ok(())
+}
+#[test]
+fn step_input_comes_before_the_transport_on_the_keypad() -> Result<()> {
+    let mut w = window()?;
+    let ctx = egui::Context::default();
+    let studio = &mut w.studio;
+    studio.editing.midi_ops.open = true;
+    studio.editing.midi_ops.page = midi_ops::Page::Step;
+    studio.click.on = false;
+    let steps = &mut studio.editing.steps;
+    (steps.on, steps.keypad, steps.note) = (true, true, 1);
+    let mut time = 1.;
+    let mut press = |studio: &mut Studio, name| {
+        time += 0.1;
+        keypad::tests::frame(&ctx, studio, time, vec![keypad::tests::key(name)]);
+    };
+    press(studio, '5');
+    press(studio, '7');
+    assert_eq!(studio.editing.steps.note, 32);
+    press(studio, '.');
+    assert!(studio.editing.steps.dotted);
+    assert!(studio.tape.mode == live::Mode::Normal && !studio.click.on);
+    let (at, places) = (studio.cursor, studio.doc.as_ref().unwrap().locations.len());
+    press(studio, 'E');
+    assert!(studio.cursor > at, "a step");
+    assert_eq!(studio.doc.as_ref().unwrap().locations.len(), places);
+    // It has no use for this one.
+    let merge = studio.inputs.take.merge;
+    press(studio, '9');
+    assert_ne!(studio.inputs.take.merge, merge);
+    // Nor is one of them typed as part of a clip's name.
+    studio.board.focus = focus::Focus::Clips;
+    let input = egui::RawInput {
+        time: Some(5.),
+        events: vec![keypad::tests::key('4'), egui::Event::Text("4".into())],
+        ..Default::default()
+    };
+    let mut own = eframe::Frame::_new_kittest();
+    let _ = ctx.run(input, |ctx| eframe::App::update(studio, ctx, &mut own));
+    assert!(studio.editing.steps.note != 32 && studio.board.typed.0.is_empty());
+    studio.board.focus = focus::Focus::Off;
+    studio.editing.steps.keypad = false;
+    press(studio, '7');
+    assert!(studio.click.on);
+    Ok(())
+}

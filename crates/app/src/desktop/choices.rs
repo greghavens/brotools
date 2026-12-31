@@ -16,6 +16,8 @@ struct Choice {
 struct Key {
     selection: Option<(usize, usize)>,
     span: Option<tools::Span>,
+    /// The lane in use was taken away, and nothing was chosen since.
+    lost: bool,
     made: Option<tools::Span>,
     target: Option<usize>,
     /// The insertion point, unless the session plays.
@@ -44,6 +46,7 @@ impl Studio {
         Key {
             selection: self.selection,
             span: self.span.clone(),
+            lost: self.lost_lane(),
             made: self.editing.made.clone(),
             target: self.paste_target,
             cursor: still.then_some(self.cursor),
@@ -60,6 +63,7 @@ impl Studio {
         if self.editors.away {
             return;
         }
+        self.settle_use();
         let key = self.choice_key();
         let before = self.choices.now.clone();
         if key != before.key {
@@ -105,9 +109,9 @@ impl Studio {
             || pairs.any(|(a, b)| a.clips != b.clips || events(a) != events(b));
         let done = self.history.done();
         let step = done.checked_sub(usize::from(!back));
-        let step = step
-            .filter(|_| apart)
-            .and_then(|i| self.choices.steps.get(i));
+        let step = step.and_then(|i| self.choices.steps.get(i));
+        // One that took the lane in use away has to do with it, whatever it was.
+        let step = step.filter(|s| apart || s[0].key.lost != s[1].key.lost);
         step.map(|s| Recalled(s[usize::from(!back)].clone()))
     }
     /// The history went to another step. Without a selection of its own, the
@@ -127,13 +131,20 @@ impl Studio {
         };
         let in_view = |s: &tools::Span| s.within(|t| t < tracks && board::seen(&doc, t));
         self.selection = key.selection.filter(there);
-        self.span = key.span.as_ref().and_then(in_view);
+        // Without its lane, a range of points would become one of clips.
+        let shown = key.span.as_ref().filter(|s| self.lane_shown(Some(s)));
+        self.span = shown.and_then(in_view);
         self.editing.made = key.made.as_ref().and_then(in_view);
-        // A track alone is let go, as by any other edit.
-        let any = self.selection.is_some() || self.span.is_some();
+        // The track stays in use, as with any other edit.
         self.paste_target = key.target;
-        let seen = |t: &usize| any && *t < tracks && board::seen(&doc, *t);
+        let seen = |t: &usize| *t < tracks && board::seen(&doc, *t);
         self.paste_target = self.paste_target.filter(seen);
+        let lane = key.span.as_ref().and_then(tools::Span::lane);
+        if key.lost || lane.is_some() && self.span.is_none() {
+            self.lose_lane();
+        } else {
+            self.auto_lanes.lost = false;
+        }
         let still = self.playback.is_none() || self.paused;
         if let Some(cursor) = key.cursor.filter(|_| still) {
             self.cursor = cursor.min(self.end);

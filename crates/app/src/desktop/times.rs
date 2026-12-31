@@ -415,9 +415,8 @@ impl Studio {
         };
         let Some(doc) = &self.doc else { return };
         let bars = Bars::new(doc, &self.score);
-        let span = self.span.as_ref().map(|s| s.range());
         let clip = || Some(self.area().ok()?.range);
-        let range = span.filter(|r| !r.is_empty()).or_else(clip);
+        let range = self.time_range().or_else(clip);
         window.follow(
             doc,
             &bars,
@@ -451,7 +450,7 @@ impl Studio {
             return;
         };
         let bars = Bars::new(doc, &self.score);
-        let at = self.span.as_ref().map_or(self.cursor, |s| s.range().start);
+        let at = self.rolled().start;
         let number = bars.number(bars.place(at).0);
         self.editing.dialog = Some(edit_dialogs::Dialog::Number(number, number));
     }
@@ -467,7 +466,8 @@ impl Studio {
         {
             window.next = Some(bar + 1);
             let at = Bars::new(doc, &self.score).first(bar + 1);
-            (self.span, self.selection) = (None, None);
+            self.span = self.point_in_lane(at);
+            self.selection = None;
             // The cursor goes no further than the session does.
             let at = at.min(self.end);
             self.editing.times = Some(window);

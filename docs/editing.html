@@ -75,7 +75,7 @@
 <p>With <strong>Options &rsaquo; Automation Follows Edit</strong> on, volume, pan and send automation goes along when you cut, copy, paste, move, repeat or delete clips and notes. Turn it off to leave automation in place. The button below the tools is blue when it is on and orange when it is off. Trimming and separating never move automation. Automation of a send stays out of a paste when the other track does not have that send, and the status line says so.</p>
 <h2 id="nudge">Nudge</h2>
 <p>Nudging moves clips by an exact amount, also while the session plays. Choose the amount from the <strong>Nudge</strong> menu below the grid: bars and notes, milliseconds, frames of timecode or samples. It uses the main time scale, or one of its own when <strong>Follow Main Time Scale</strong> is off.</p>
-<p>Select clips and press <kbd>+</kbd> or <kbd>-</kbd> on the number pad to move them later or earlier. With a range selected, the range moves along with the clips that lie wholly inside it. Hold a key to nudge something else:</p>
+<p>Select clips and press <kbd>+</kbd> or <kbd>-</kbd> on the number pad to move them later or earlier. With a range selected, the range moves along with the clips that lie wholly inside it. A range you selected in an <a href="mixing.html#edit-automation-in-lanes">automation lane</a> moves its points instead. Hold a key to nudge something else:</p>
 <ul>
 <li><kbd>Shift</kbd>: only the selection</li>
 <li><kbd>Alt</kbd>: trim the start of the clips</li>
@@ -213,7 +213,7 @@
 <li><strong>Zoom Toggle Follows Edit Selection</strong>: when you select on another track, that track becomes the high one. Several tracks that share the window stay as they are.</li>
 </ul>
 <h2 id="clipboard">Clipboard</h2>
-<p>Select a clip or a range. Use <kbd>Ctrl</kbd> or <kbd>Command</kbd> together with <kbd>C</kbd> to copy, <kbd>X</kbd> to cut, <kbd>V</kbd> to paste at the cursor, or <kbd>D</kbd> to duplicate immediately after the event. Click an empty part of another audio lane to redirect a paste.</p>
+<p>Select a clip or a range. Use <kbd>Ctrl</kbd> or <kbd>Command</kbd> together with <kbd>C</kbd> to copy, <kbd>X</kbd> to cut, <kbd>V</kbd> to paste at the cursor, or <kbd>D</kbd> to duplicate immediately after the event. Click an empty part of another audio lane to redirect a paste. With a range selected in an <a href="mixing.html#copy-automation-in-lanes">automation lane</a>, the same keys work on its automation.</p>
 <p>The clipboard holds a project-local reference to the source with trims, fades, mute and gain. Overlapping clips sum. Split stereo pairs transfer together in left/right order.</p>
 <p>Opening another session or saving to a new location clears the clipboard.</p>
 <h2 id="clip-mute-and-stereo-edits">Clip mute and stereo edits</h2>

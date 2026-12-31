@@ -314,7 +314,8 @@ fn a_paste_says_that_a_send_is_missing() -> Result<()> {
         w.studio.span = Some(tools::Span::new(track, 8_000));
         run(&mut w, Action::Paste);
         assert!(w.studio.status.starts_with("Pasted"), "{}", w.studio.status);
-        assert_eq!(w.studio.status.ends_with(SHORT), short);
+        let told = w.studio.status.ends_with("for sends missing here");
+        assert_eq!(told, short);
     }
     Ok(())
 }
@@ -480,6 +481,7 @@ fn too_many_pieces_are_refused_before_they_are_laid_out() -> Result<()> {
     assert!(was == before);
     // Tracks without any automation have nothing to lay.
     was.tracks[0].gain_points = Default::default();
-    assert!(!area(&was)?.lay(&mut was, &targets, 100, 999)?);
+    let missing = area(&was)?.lay(&mut was, &targets, 100, 999)?;
+    assert_eq!(missing, Default::default());
     Ok(())
 }

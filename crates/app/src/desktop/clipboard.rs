@@ -1,7 +1,7 @@
 //! Session-local clipboard. Save As can rebase paths, so only keep references
 //! inside the document whose root supplied them.
 use super::*;
-use brotools_engine::{Automation, Beats, Clip, Clips, Close, Kind, Moves, Paste, Phrase};
+use brotools_engine::{Automation, Beats, Clip, Clips, Close, Kind, Missing, Moves, Paste, Phrase};
 use std::{collections::BTreeSet, ops::Range};
 
 pub(super) enum Audio {
@@ -20,6 +20,8 @@ pub(super) enum Audio {
     },
     /// Automation without its clips.
     Curves(special::Curves),
+    /// The points of one automation lane.
+    Points(lane_clip::Points),
 }
 /// The automation of a track in pieces, and where each one begins.
 type Curves = Vec<(u64, Automation)>;
@@ -41,8 +43,8 @@ pub(super) struct Pasted {
     /// Selects the same again, if any selection does.
     pub span: Option<tools::Span>,
     pub clips: Clips,
-    /// Automation of sends that are missing there was left out.
-    pub short: bool,
+    /// What there was no place for its automation.
+    pub missing: Missing,
 }
 /// What a track holds. Each kind goes to tracks of its own.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -360,17 +362,17 @@ fn curves(
 }
 /// Put copied automation on these tracks, for as long as it is and no longer
 /// than this range, and as many copies as told, each this far behind the last.
-/// Returns whether any was for sends they do not have.
+/// Returns what they had no place for.
 fn lay(
     doc: &mut Session,
     tracks: impl IntoIterator<Item = usize>,
     curves: &[Curves],
     range: &Range<u64>,
     (times, step): (u64, u64),
-) -> Result<bool> {
+) -> Result<Missing> {
     let pieces = || curves.iter().flatten().map(|p| &p.1);
     if pieces().all(Automation::is_empty) {
-        return Ok(false);
+        return Ok(Missing::default());
     }
     Automation::fits(pieces(), times)?;
     // A side of a pair that has none counts too, or it would take the other's.
@@ -388,9 +390,10 @@ fn lay(
             }
         }
     }
-    let short = rows.iter().any(|(i, _, new)| new.misses(&doc.tracks[*i]));
+    let missing = rows.iter().map(|(i, _, new)| new.missing(&doc.tracks[*i]));
+    let missing = missing.fold(Missing::default(), |all, own| all | own);
     doc.paste_pieces(&rows)?;
-    Ok(short)
+    Ok(missing)
 }
 
 impl Audio {
@@ -504,7 +507,7 @@ impl Audio {
         match self {
             Self::Range { tunes, .. } => !tunes.rows.is_empty(),
             Self::Curves(all) => all.steers(),
-            Self::Clip(..) => false,
+            Self::Clip(..) | Self::Points(_) => false,
         }
     }
     /// The track for each row of notes, from this one on.
@@ -573,10 +576,10 @@ impl Audio {
         if !notes.is_empty() {
             doc.paste_once(&notes, range.clone(), how)?;
         }
-        let mut short = false;
+        let mut missing = Missing::default();
         if follow {
             let rows = targets.iter().copied().chain(notes.iter().map(|n| n.0));
-            short = match beats {
+            missing = match beats {
                 None => lay(doc, rows, curves, &range, (1, 0))?,
                 Some(beats) => {
                     let fit = |(at, new): &(u64, Automation)| {
@@ -591,7 +594,7 @@ impl Audio {
         Ok(Pasted {
             span: again(doc, &audio, &own, range),
             clips,
-            short,
+            missing,
         })
     }
     /// Refuses more copies of the automation than one edit may make.
@@ -608,7 +611,13 @@ impl Audio {
         }
     }
     /// Lay copies of the automation of audio alone, from this position on.
-    pub fn lay(&self, doc: &mut Session, targets: &[usize], at: u64, times: u32) -> Result<bool> {
+    pub fn lay(
+        &self,
+        doc: &mut Session,
+        targets: &[usize],
+        at: u64,
+        times: u32,
+    ) -> Result<Missing> {
         match self {
             Self::Range { curves, frames, .. } => {
                 let copies = (times.into(), *frames);
@@ -620,7 +629,7 @@ impl Audio {
                     copies,
                 )
             }
-            _ => Ok(false),
+            _ => Ok(Missing::default()),
         }
     }
     /// The same on tracks that are known to fit.
@@ -654,7 +663,7 @@ impl Audio {
         old: Range<u64>,
         shuffle: bool,
         follow: bool,
-    ) -> Result<((usize, usize), Clips, bool)> {
+    ) -> Result<((usize, usize), Clips, Missing)> {
         let at = old.start;
         let Self::Clip(clips, curves) = self else {
             return Err("copy a clip first".into());
@@ -703,7 +712,10 @@ impl Audio {
             made.insert((i, doc.tracks[i].clips.len()));
             doc.tracks[i].clips.push(clip);
         }
-        let short = follow && lay(doc, tracks, curves, &(at..u64::MAX), (1, 0))?;
-        Ok((selected, made, short))
+        let missing = match follow {
+            true => lay(doc, tracks, curves, &(at..u64::MAX), (1, 0))?,
+            false => Missing::default(),
+        };
+        Ok((selected, made, missing))
     }
 }

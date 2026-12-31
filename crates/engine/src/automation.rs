@@ -511,6 +511,13 @@ impl From<Lane> for Path {
     }
 }
 impl Path {
+    /// Where a gain reaches zero for good, if nothing older fades.
+    pub fn silent_from(&self) -> u64 {
+        let knots = self.now.knots.iter().rev();
+        let silent = knots.take_while(|k| k.spot == [[0.; 2]; 2]);
+        let from = silent.last().filter(|_| !self.fades());
+        from.map_or(u64::MAX, |k| k.frame)
+    }
     pub fn lane(&self) -> &Lane {
         &self.now
     }
