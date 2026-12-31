@@ -2761,3 +2761,52 @@ fn a_clip_of_the_list_is_heard_while_a_tried_note_rings() -> Result<()> {
     assert!(room.studio.editors.ringing.is_empty());
     Ok(())
 }
+
+/// A room with two long clips in the list, the second of a file that is not there.
+fn two_listed() -> Result<(Room, [brotools_engine::Row; 2])> {
+    let mut room = Room::new()?;
+    let mut doc = room.studio.doc.clone().unwrap();
+    let mut long = doc.tracks[0].clips[0].clone();
+    long.props.name = Some("Long".into());
+    let mut gone = long.clone();
+    gone.props.name = Some("Gone".into());
+    (gone.media, gone.sha256) = ("gone.wav".into(), None);
+    let rows = [long.row(), gone.row()];
+    doc.loose = vec![long, gone];
+    room.studio.arrange("", |d| {
+        *d = doc;
+        Ok(())
+    })?;
+    Ok((room, rows))
+}
+fn retired(room: &Room) -> bool {
+    let all = room.studio.editors.ringing.iter();
+    all.fold(true, |all, (p, _)| all && p.ctrl.retire.load(Relaxed))
+}
+#[test]
+fn a_clip_that_cannot_be_heard_leaves_the_other_playing() -> Result<()> {
+    let (mut room, [long, gone]) = two_listed()?;
+    room.studio.hear_listed(&long);
+    room.step(4);
+    room.studio.hear_listed(&gone);
+    assert!(room.studio.status.starts_with("Error"));
+    assert!(!retired(&room));
+    // It still belongs to its row, and ends there.
+    room.studio.status.clear();
+    room.studio.hear_listed(&long);
+    assert!(room.studio.status.is_empty() && retired(&room));
+    Ok(())
+}
+#[test]
+fn a_clip_of_the_list_ends_with_its_session() -> Result<()> {
+    let (mut room, [long, _]) = two_listed()?;
+    room.studio.hear_listed(&long);
+    room.step(4);
+    assert!(!retired(&room));
+    // The saved session comes back, at the same place.
+    let (doc, path) = (room.studio.doc.clone().unwrap(), room.studio.path.clone());
+    room.studio.editing.replaces = true;
+    room.studio.take_up(doc, path, MediaPool::default())?;
+    assert!(retired(&room));
+    Ok(())
+}
