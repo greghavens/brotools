@@ -1,8 +1,10 @@
 //! What plug-ins may ask of Bro Tools, and the main thread that makes them.
-use super::{audio::Clap, load, parts};
+use super::{audio::Clap, load};
 use brotools_hosting::{
     Result,
-    wire::{BLOCK, KNOBS, Kind, Knob, LATEST},
+    clap::parts,
+    helper::Opening,
+    wire::{BLOCK, KNOBS, Kind, Knob, LATEST, STATE, Saved},
 };
 use clack_extensions::{
     audio_ports::{
@@ -15,6 +17,7 @@ use clack_extensions::{
         HostParams, HostParamsImplMainThread, HostParamsImplShared, ParamClearFlags,
         ParamInfoBuffer, ParamInfoFlags, ParamRescanFlags, PluginParams,
     },
+    state::{HostState, HostStateImpl, PluginState},
     thread_check::{HostThreadCheck, HostThreadCheckImpl},
 };
 use clack_host::{
@@ -25,6 +28,7 @@ use clack_host::{
 };
 use std::{
     ffi::CString,
+    io::Write,
     path::Path,
     sync::{
         Arc, OnceLock,
@@ -41,6 +45,8 @@ const LOOK: Duration = Duration::from_millis(5);
 const PORTS: u32 = 32;
 const CHANNELS: u32 = 64;
 
+pub(super) const ENDED: &str = "the main thread of the helper has ended";
+
 /// What a plug-in has asked for, from any thread.
 #[derive(Default)]
 pub(super) struct Wishes {
@@ -48,6 +54,8 @@ pub(super) struct Wishes {
     call: AtomicBool,
     /// To be stopped and started again, as something about it changes.
     pub restart: AtomicBool,
+    /// Its state is another one than it has said.
+    pub changed: AtomicBool,
     main: OnceLock<ThreadId>,
     pub audio: OnceLock<ThreadId>,
 }
@@ -84,6 +92,11 @@ impl HostLatencyImpl for Own<'_> {
     // It may only change while the plug-in is stopped, and is read again then.
     fn changed(&self) {}
 }
+impl HostStateImpl for Own<'_> {
+    fn mark_dirty(&self) {
+        self.0.0.changed.store(true, Relaxed);
+    }
+}
 impl HostAudioPortsImpl for Own<'_> {
     fn is_rescan_flag_supported(&self, flag: AudioPortRescanFlags) -> bool {
         flag == AudioPortRescanFlags::NAMES
@@ -114,7 +127,8 @@ impl HostHandlers for Tools {
             .register::<HostThreadCheck>()
             .register::<HostLatency>()
             .register::<HostAudioPorts>()
-            .register::<HostParams>();
+            .register::<HostParams>()
+            .register::<HostState>();
     }
 }
 pub(super) type Stopped = StoppedPluginAudioProcessor<Tools>;
@@ -141,14 +155,37 @@ pub(super) fn turn(id: u32, value: f64) -> Option<ParamValueEvent> {
         value,
     ))
 }
+/// How to open one, for another thread.
+pub(super) struct Whole {
+    name: String,
+    rate: u32,
+    state: Option<Vec<u8>>,
+    values: Vec<(u32, f64)>,
+}
+/// Takes what a plug-in writes, up to the most that a state may have.
+#[derive(Default)]
+struct Limited {
+    all: Vec<u8>,
+    full: bool,
+}
+impl Write for Limited {
+    fn write(&mut self, part: &[u8]) -> std::io::Result<usize> {
+        self.full |= part.len() > STATE - self.all.len();
+        if self.full {
+            return Err(std::io::ErrorKind::StorageFull.into());
+        }
+        self.all.extend(part);
+        Ok(part.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 /// What the audio thread asks of the main one.
 pub(super) enum Word {
-    Open(
-        String,
-        u32,
-        Vec<(u32, f64)>,
-        SyncSender<Result<(Ready, Arc<Wishes>)>>,
-    ),
+    Open(Whole, SyncSender<Result<(Ready, Arc<Wishes>)>>),
+    Save(SyncSender<Saved>),
+    Load(Vec<u8>, SyncSender<Result<()>>),
     /// Stop it here, start it again and give it back.
     Again(Stopped, SyncSender<Result<Ready>>),
     Close(Stopped),
@@ -157,12 +194,16 @@ pub(super) enum Word {
 #[derive(Clone)]
 pub struct Door(pub(super) Sender<Word>);
 impl Door {
-    pub fn open(&self, name: &str, rate: u32, values: &[(u32, f64)]) -> Result<Clap> {
+    pub fn open(&self, how: Opening) -> Result<Clap> {
         let (answer, answered) = sync_channel(1);
-        let ended = "the main thread of the helper has ended";
-        let word = Word::Open(name.into(), rate, values.into(), answer);
-        self.0.send(word).map_err(|_| ended)?;
-        let (ready, wishes) = answered.recv().map_err(|_| ended)??;
+        let whole = Whole {
+            name: how.name.into(),
+            rate: how.rate,
+            state: how.state.map(Into::into),
+            values: how.values.into(),
+        };
+        self.0.send(Word::Open(whole, answer)).map_err(|_| ENDED)?;
+        let (ready, wishes) = answered.recv().map_err(|_| ENDED)??;
         Clap::new(ready, wishes, self.0.clone())
     }
 }
@@ -183,8 +224,8 @@ impl Main {
         let mut own: Option<One> = None;
         loop {
             match self.0.recv_timeout(LOOK) {
-                Ok(Word::Open(name, rate, values, answer)) => {
-                    let made = One::open(&name, rate, &values).map(|(one, ready)| {
+                Ok(Word::Open(whole, answer)) => {
+                    let made = One::open(&whole).map(|(one, ready)| {
                         let wishes = one.wishes.clone();
                         own = Some(one);
                         (ready, wishes)
@@ -197,6 +238,14 @@ impl Main {
                         one.instance.deactivate(audio);
                         one.ready()
                     }));
+                }
+                Ok(Word::Save(answer)) => {
+                    let saved = own.as_mut().map_or(Saved::Nothing, One::save);
+                    let _ = answer.send(saved);
+                }
+                Ok(Word::Load(state, answer)) => {
+                    let one = own.as_mut().ok_or("there is no plug-in".into());
+                    let _ = answer.send(one.and_then(|one| one.load(&state)));
                 }
                 Ok(Word::Close(audio)) => {
                     if let Some(mut one) = own.take() {
@@ -215,8 +264,8 @@ impl Main {
     }
 }
 impl One {
-    fn open(name: &str, rate: u32, values: &[(u32, f64)]) -> Result<(Self, Ready)> {
-        let (id, file) = parts(name).ok_or("this names no plug-in")?;
+    fn open(how: &Whole) -> Result<(Self, Ready)> {
+        let (id, file) = parts(&how.name).ok_or("this names no plug-in")?;
         let entry = load(Path::new(file))?;
         let id = CString::new(id)?;
         let version = env!("CARGO_PKG_VERSION");
@@ -230,11 +279,34 @@ impl One {
         let mut own = Self {
             instance,
             wishes,
-            rate,
+            rate: how.rate,
         };
-        own.set(values);
+        if let Some(state) = &how.state {
+            own.load(state)?;
+        }
+        own.set(&how.values);
         let ready = own.ready()?;
         Ok((own, ready))
+    }
+    fn save(&mut self) -> Saved {
+        let plugin = self.instance.plugin_handle();
+        let Some(state) = plugin.get_extension::<PluginState>() else {
+            return Saved::Nothing;
+        };
+        let mut all = Limited::default();
+        match state.save(&plugin, &mut all) {
+            // Whatever the plug-in makes of it, a part is of no use.
+            _ if all.full => Saved::Failed("the state is too large".into()),
+            Ok(()) => Saved::State(all.all.into()),
+            Err(e) => Saved::Failed(e.to_string()),
+        }
+    }
+    /// If it cannot take back its state, going on would soon replace it by another.
+    fn load(&mut self, mut state: &[u8]) -> Result<()> {
+        let plugin = self.instance.plugin_handle();
+        let own = plugin.get_extension::<PluginState>();
+        let own = own.ok_or("the plug-in takes back no state")?;
+        Ok(own.load(&plugin, &mut state)?)
     }
     /// Sets controls before it starts, as its delay can depend on them.
     fn set(&mut self, values: &[(u32, f64)]) {
