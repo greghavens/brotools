@@ -3177,14 +3177,14 @@ impl Studio {
                 if pointer.is_some_and(|p| row.y_range().contains(p.y)) {
                     under = Some(i);
                 }
-                let touch = ui.interact(
-                    lane,
-                    ui.id().with(("lane", i)),
-                    egui::Sense::click_and_drag(),
-                );
-                let track = &doc.tracks[i];
                 // The curve that the track shows has the mouse.
                 let covered = self.auto_lanes.view(i).is_some();
+                let sense = match covered {
+                    true => egui::Sense::hover(),
+                    false => egui::Sense::click_and_drag(),
+                };
+                let touch = ui.interact(lane, ui.id().with(("lane", i)), sense);
+                let track = &doc.tracks[i];
                 let mut noted = covered;
                 if track.midi.is_some() {
                     let quiet = silent || self.solo.hides(i, track);
