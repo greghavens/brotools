@@ -1,9 +1,15 @@
-//! The helper process. Bro Tools starts it and speaks with it over its pipes.
-//! With `--list FILE` it tells instead what plug-ins a file has, or why it cannot be
-//! opened.
-use brotools_hosting::{Result, clap::Told, helper};
-use brotools_plugin_native::{Main, keep_output, list};
-use std::{io::Write, path::PathBuf, process::ExitCode, thread, time::Duration};
+//! The helper process, which loads one CLAP plug-in. Bro Tools starts it and speaks with
+//! it, see `link`. With `--list FILE` it tells instead what plug-ins a file has, or why
+//! it cannot be opened.
+//!
+//! A plug-in is made, asked and ended on the main thread, which `Main::serve` keeps. Its
+//! audio runs on the thread that speaks with Bro Tools.
+mod audio;
+mod host;
+mod load;
+
+use brotools_hosting::{Result, Unit, helper, link};
+use std::{path::PathBuf, process::ExitCode, thread, time::Duration};
 
 /// The longest that looking into one file may take.
 const ALONE: Duration = Duration::from_secs(60);
@@ -18,8 +24,10 @@ fn main() -> ExitCode {
     }
 }
 fn run() -> Result<()> {
-    // Before any code of a plug-in can print something.
-    let mut out = keep_output()?;
+    // Before any code of a plug-in can read or print something.
+    let to = link::join()?;
+    #[cfg(unix)]
+    rustix::stdio::dup2_stdin(std::fs::File::open("/dev/null")?)?;
     let mut args = std::env::args_os().skip(1);
     if let Some(what) = args.next() {
         let file = args.next().filter(|_| what == "--list");
@@ -30,15 +38,10 @@ fn run() -> Result<()> {
             thread::sleep(ALONE);
             std::process::abort()
         });
-        let (told, end) = match list(&file) {
-            Ok(all) => (Told::Found(all), Ok(())),
-            Err(e) => (Told::Refused(e.to_string()), Err(e)),
-        };
-        out.write_all(&serde_json::to_vec(&told)?)?;
-        out.flush()?;
-        return end;
+        return helper::tell(to, || load::list(&file));
     }
-    let (main, door) = Main::new();
+    let from = to.try_clone()?;
+    let (main, door) = host::Main::new();
     let talk = thread::Builder::new().name("audio".into()).spawn(move || {
         // It ends with Bro Tools, even while a plug-in hangs.
         let gone = || {
@@ -46,10 +49,9 @@ fn run() -> Result<()> {
             thread::sleep(Duration::from_secs(1));
             std::process::exit(0)
         };
-        let open = move |how: helper::Opening| -> Result<Box<dyn brotools_hosting::Unit>> {
-            Ok(Box::new(door.open(how)?))
-        };
-        helper::serve(std::io::stdin(), out, gone, open)
+        let open =
+            move |how: helper::Opening| -> Result<Box<dyn Unit>> { Ok(Box::new(door.open(how)?)) };
+        helper::serve(from, to, gone, open)
     })?;
     main.serve();
     talk.join().map_err(|_| "the audio thread has failed")?

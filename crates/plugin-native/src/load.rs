@@ -1,15 +1,8 @@
-//! Loads CLAP plug-ins, in the helper process and nowhere else. See
-//! `private/notes/ARCHITECTURE.md` for why this takes unsafe code.
+//! Opens the files of CLAP plug-ins. See `private/notes/ARCHITECTURE.md` for why this
+//! takes unsafe code.
 //!
-//! A plug-in is made, asked and ended on the main thread, which `Main::serve`
-//! keeps. Its audio runs on the thread that speaks with Bro Tools.
-mod audio;
-mod host;
-mod output;
-pub use audio::Clap;
-pub use host::{Door, Main};
-pub use output::keep_output;
-
+//! None of it can be called from another crate: it is part of the helper program alone,
+//! which runs one plug-in and has nothing to lose.
 use brotools_hosting::{
     Result,
     clap::{Found, LONG, MOST},
@@ -17,23 +10,24 @@ use brotools_hosting::{
 use clack_host::prelude::PluginEntry;
 use std::{ffi::CStr, path::Path};
 
-fn load(file: &Path) -> Result<PluginEntry> {
+pub(crate) fn load(file: &Path) -> Result<PluginEntry> {
     // On a Mac it is a folder, and elsewhere a file.
     let there = std::fs::metadata(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let bundle = cfg!(target_os = "macos") && there.is_dir();
     if !there.is_file() && !bundle {
         return Err(format!("{} is no plug-in", file.display()).into());
     }
-    // SAFETY: nothing can prove that a file keeps to the CLAP interface, and
-    // opening it already runs its code. So this happens only in a process of its
-    // own that has nothing to lose: Bro Tools goes on without it. The file was
-    // chosen by the user, or lies in a folder for CLAP plug-ins.
+    // SAFETY: the file has to be a library for this system that keeps to the CLAP
+    // interface, and nothing can prove that. Opening it already runs its code. So
+    // this happens only in the helper, a process of its own that has nothing to
+    // lose: Bro Tools goes on without it. The file was chosen by the user, or lies in
+    // a folder for CLAP plug-ins, and `scan` has looked at its header.
     #[allow(unsafe_code)]
     let entry = unsafe { PluginEntry::load(file) };
     entry.map_err(|e| format!("{}: {e}", file.display()).into())
 }
 /// What a file has. Runs its code.
-pub fn list(file: &Path) -> Result<Vec<Found>> {
+pub(crate) fn list(file: &Path) -> Result<Vec<Found>> {
     let entry = load(file)?;
     let factory = entry.get_plugin_factory();
     let factory = factory.ok_or("the file has no plug-ins")?;

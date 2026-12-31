@@ -23,15 +23,12 @@ crate-type=["cdylib"]
 brotools-hosting={path="../hosting"}
 clack-host="0.2"
 clack-extensions={version="0.2",features=["clack-host","audio-ports","latency","log","params","state","tail","thread-check"]}
-serde_json="1"
 
 [target.'cfg(unix)'.dependencies]
 rustix={version="1",features=["stdio"]}
 
-[target.'cfg(windows)'.dependencies]
-windows-sys={version="0.61",features=["Win32_Foundation","Win32_System_Console"]}
-
 [dev-dependencies]
+serde_json="1"
 brotools-engine={path="../engine"}
 clack-plugin="0.2"
 hound="3.5"
