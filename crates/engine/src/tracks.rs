@@ -66,6 +66,9 @@ pub struct TrackProps {
     /// It has Elastic Audio, of this kind.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub elastic: Option<elastic::Elastic>,
+    /// Where it stands in an output that is wider than stereo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub surround: Option<Box<surround::Surround>>,
     #[serde(skip)]
     pub mark: Mark,
 }
