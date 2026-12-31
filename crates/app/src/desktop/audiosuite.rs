@@ -243,6 +243,7 @@ impl Studio {
         self.suites.open.push(Suite::new(id, plugin.id));
     }
     pub(super) fn quiet_audiosuite(&mut self) {
+        self.workspace.void();
         if let Some(play) = self.suites.quiet() {
             self.editors.ringing.push((play, Instant::now()));
         }
