@@ -1,6 +1,7 @@
 //! What a session keeps of a plug-in of somebody else. It is the same whether the
 //! plug-in is on this computer or not.
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
+use sha2::{Digest, Sha256};
 use std::{collections::HashSet, fmt, sync::Arc};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -26,6 +27,41 @@ pub struct Foreign {
     /// What it wants to be given back, byte for byte.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<State>,
+}
+/// Settings of such a plug-in in a file of their own. All of it has to be there. A
+/// plug-in without a state has none by name.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    pub version: u32,
+    pub format: String,
+    pub id: String,
+    /// Its name, for people who read the file.
+    pub plugin: String,
+    pub values: Values,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub state: Option<State>,
+}
+impl Foreign {
+    pub fn settings(&self) -> Settings {
+        Settings {
+            version: 1,
+            format: self.format.clone(),
+            id: self.id.clone(),
+            plugin: self.name.clone(),
+            values: self.values.clone(),
+            state: self.state.clone(),
+        }
+    }
+    /// The same text for no other kind of plug-in, fit for the name of a folder.
+    pub fn key(&self) -> String {
+        let mut hash = Sha256::new();
+        for part in [&self.format, &self.id] {
+            hash.update((part.len() as u64).to_le_bytes());
+            hash.update(part);
+        }
+        hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    }
 }
 fn is_zero(n: &u64) -> bool {
     *n == 0

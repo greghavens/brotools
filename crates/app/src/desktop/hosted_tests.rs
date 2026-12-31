@@ -862,3 +862,136 @@ fn a_save_has_what_was_said_by_one_that_is_gone_since() -> Result<()> {
     assert!(desk.studio.dirty());
     Ok(())
 }
+/// Settings of a plug-in go through files, and the steps of the drum machine play.
+#[test]
+fn settings_have_files_and_drums_have_steps() -> Result<()> {
+    use brotools_engine::{
+        Track, midi,
+        plugins::{CHOICE, Sequence},
+    };
+    use host_presets::Ask;
+    let (mut desk, plugs) = Desk::hosting(&["test/learn/1000000"])?;
+    let dir = tempfile::tempdir()?;
+    desk.studio.rack.shelf = presets::Shelf::at(dir.path());
+    let steps = desk.studio.history.done();
+    let turn = |desk: &mut Desk, to: f64| {
+        let mut insert = desk.studio.doc.as_ref().unwrap().tracks[0].inserts[0].clone();
+        insert.foreign.as_mut().unwrap().values.insert(LEVEL, to);
+        desk.studio.edit_insert(0, 0, insert);
+        desk.studio.rest_mix();
+    };
+    desk.opened(&plugs, 0);
+    turn(&mut desk, 0.75);
+    desk.studio.open_rack_at(0, 0);
+    let ask = |desk: &mut Desk, name: Option<&str>, ask: Ask| {
+        let mut rack = desk.studio.rack.open[0].clone();
+        rack.question = name.map(|typed| plugins::Question::Name {
+            typed: typed.into(),
+            error: String::new(),
+        });
+        desk.studio.status.clear();
+        desk.studio.answer_hosted(&mut rack, ask).unwrap();
+        desk.studio.rack.open[0] = rack;
+        while desk.studio.rack.wanted.is_some() {
+            let studio = &mut desk.studio;
+            let _ = desk
+                .ctx
+                .run(Default::default(), |ctx| studio.poll_hosted(ctx));
+            thread::sleep(Duration::from_millis(2));
+        }
+        let own = &desk.studio.rack.open[0].question;
+        let error = match own {
+            Some(plugins::Question::Name { error, .. }) => error.clone(),
+            _ => String::new(),
+        };
+        format!("{}{error}", desk.studio.status)
+    };
+    assert_eq!(
+        ask(&mut desk, Some("Loud"), Ask::SaveAs(None)),
+        "Saved Loud"
+    );
+    // A file that is there is never replaced unasked.
+    let told = ask(&mut desk, Some("Loud"), Ask::SaveAs(None));
+    assert!(told.contains("exist already"), "{told}");
+    turn(&mut desk, 0.25);
+    ask(&mut desk, None, Ask::Compare);
+    desk.opened(&plugs, 0);
+    assert_eq!(desk.kept(0).values.get(LEVEL), Some(0.75));
+    ask(&mut desk, None, Ask::Compare);
+    desk.opened(&plugs, 0);
+    assert_eq!(desk.kept(0).values.get(LEVEL), Some(0.25));
+    ask(&mut desk, None, Ask::Step(1));
+    assert_eq!(desk.kept(0).values, Default::default());
+    desk.opened(&plugs, 0);
+    ask(&mut desk, None, Ask::Step(1));
+    assert_eq!(desk.kept(0).values.get(LEVEL), Some(0.75));
+    while desk.studio.history.done() > steps {
+        desk.studio.run(Action::Undo(false))?;
+    }
+    let back = desk.kept(0).values.get(LEVEL);
+    assert!(back.is_none_or(|v| v == 0.5), "{back:?}");
+    // A damaged one is refused by its name.
+    desk.opened(&plugs, 0);
+    let folder = std::fs::read_dir(dir.path().join("Settings/Hosted"))?;
+    let folder = folder.flatten().next().unwrap().path();
+    std::fs::write(folder.join("Broken.bropreset"), "{\"version\": 1, \"format")?;
+    let broken = Ask::Take(Some(folder.join("Broken.bropreset")));
+    let told = ask(&mut desk, None, broken);
+    assert_eq!(told, "Error · the settings file “Broken” is damaged");
+
+    let mut drums = Track::auxiliary("Drums".into());
+    drums.routing.auxiliary = false;
+    drums.inserts = vec![Insert::new("drums")];
+    let mut own = Sequence {
+        on: true,
+        ..Sequence::default()
+    };
+    // The second pattern has its kick on every other beat.
+    own.set(1, 0, 0, 127);
+    own.set(1, 0, 8, 60);
+    drums.inserts[0].sequence = Some(Box::new(own));
+    let event = |tick, status, data: &[u8]| midi::Event {
+        tick,
+        status,
+        meta: None,
+        data: data.to_vec(),
+        was: None,
+    };
+    let end = midi::Event {
+        meta: Some(0x2f),
+        ..event(1_920, 0xff, &[])
+    };
+    drums.midi = Some(midi::MidiTrack {
+        patch: Default::default(),
+        format: 1,
+        ppq: 480,
+        events: vec![
+            event(0, 0x90, &[CHOICE + 1, 100]),
+            event(1_920, 0x80, &[CHOICE + 1, 0]),
+            end,
+        ]
+        .into(),
+    });
+    let mut doc = desk.studio.doc.clone().unwrap();
+    doc.tracks = vec![drums];
+    let text = serde_json::to_string(&doc)?;
+    assert_eq!(serde_json::from_str::<Session>(&text)?, doc);
+    let out = dir.path().join("Beat.wav");
+    doc.prepare(&desk.studio.path)?.bounce(&out)?;
+    let all = hound::WavReader::open(out)?.into_samples::<f32>();
+    let all = all.collect::<std::result::Result<Vec<_>, _>>()?;
+    let all = all.as_chunks::<2>().0;
+    // At 120 beats a minute, a beat is half a second.
+    let loud = |second: f32| {
+        let from = (second * RATE as f32) as usize;
+        let all = all[from..from + 2_000].iter();
+        all.map(|f| f[0].abs()).fold(0., f32::max)
+    };
+    let (first, soft) = (loud(0.), loud(1.));
+    assert!(
+        first > 0.1 && soft > 0.01 && soft < first / 2.,
+        "{first} {soft}"
+    );
+    assert!(loud(0.5) < first / 5. && loud(1.6) < soft);
+    Ok(())
+}
