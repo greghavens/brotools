@@ -1,7 +1,7 @@
 use super::super::{hear::tests::Room, tools::tests::Window};
 use super::*;
 use board::Do;
-use brotools_engine::Group;
+use brotools_engine::{CommitSource, Group};
 use egui::Event;
 
 fn doc(studio: &Studio) -> &Session {
@@ -226,7 +226,7 @@ fn the_selector_lists_the_playlists_ahead_of_its_commands() -> Result<()> {
         Do::Playlist(Act::Show(0)),
         Do::Playlist(NEW),
         Do::Playlist(COPY),
-        Do::Rename,
+        Do::Playlist(Act::Rename),
         Do::Playlist(Act::Unused),
     ];
     for ((_, place), ask) in texts.iter().zip(asks) {
@@ -239,6 +239,271 @@ fn the_selector_lists_the_playlists_ahead_of_its_commands() -> Result<()> {
         frame(vec![Event::PointerMoved(place.center())]);
         frame(vec![button(true)]);
         assert_eq!(frame(vec![button(false)]).0, Some(ask));
+    }
+    Ok(())
+}
+
+/// Every text that a window of its own shows.
+fn texts(studio: &mut Studio, show: impl Fn(&mut Studio, &egui::Context)) -> Vec<String> {
+    let ctx = egui::Context::default();
+    let mut out = Vec::new();
+    for _ in 0..3 {
+        out = ctx.run(Default::default(), |ctx| show(studio, ctx)).shapes;
+    }
+    let mut found = Vec::new();
+    let mut open = out.into_iter().map(|s| s.shape).collect::<Vec<_>>();
+    while let Some(shape) = open.pop() {
+        match shape {
+            egui::Shape::Text(t) => found.push(t.galley.text().to_owned()),
+            egui::Shape::Vec(more) => open.extend(more),
+            _ => {}
+        }
+    }
+    found
+}
+fn track(studio: &Studio, name: &str) -> usize {
+    let tracks = &doc(studio).tracks;
+    let own = tracks.iter().position(|t| t.name == name);
+    own.unwrap_or_else(|| panic!("no track {name}"))
+}
+/// Another empty playlist on this track, by its selector.
+fn fresh(studio: &mut Studio, name: &str) {
+    let act = Act::Fresh {
+        copy: false,
+        every: false,
+    };
+    studio.track_do_on(track(studio, name), Do::Playlist(act));
+    assert!(!studio.status.starts_with("Error"), "{}", studio.status);
+}
+
+#[test]
+fn the_selector_works_on_its_own_track_whatever_is_selected() -> Result<()> {
+    let mut w = Window::new()?;
+    for name in ["one", "two"] {
+        fresh(&mut w.studio, name);
+    }
+    let (one, two) = (track(&w.studio, "one.01"), track(&w.studio, "two.01"));
+    let both = BTreeSet::from([one, two]);
+    w.studio.choose(both.clone());
+    let press = |w: &mut Window, act| w.studio.track_do_on(two, Do::Playlist(act));
+    press(&mut w, Act::Unused);
+    let said = texts(&mut w.studio, |s, ctx| s.track_dialog(ctx));
+    assert!(said.contains(&"Select the playlists of two.01 to delete:".into()));
+    assert!(said.contains(&"two".into()) && !said.contains(&"one".into()));
+    let Some(board::Dialog::Unused(unused)) = &mut w.studio.board.dialog else {
+        panic!("no dialog");
+    };
+    unused.click(0, Modifiers::NONE);
+    w.frame(key(Key::Enter, Modifiers::NONE));
+    let count = |s: &Studio, i| doc(s).playlists(i).len();
+    assert_eq!(rows(&w.studio), ["one.01", "two.01"]);
+    let (one, two) = (track(&w.studio, "one.01"), track(&w.studio, "two.01"));
+    assert_eq!([one, two].map(|i| count(&w.studio, i)), [2, 1]);
+    assert_eq!(w.studio.chosen(), BTreeSet::from([one, two]));
+    // So do the other commands of the menu.
+    fresh(&mut w.studio, "two.01");
+    assert_eq!(rows(&w.studio), ["one.01", "two.02"]);
+    show(&mut w.studio, two, "two.01");
+    assert_eq!(rows(&w.studio), ["one.01", "two.01"]);
+    for (act, wanted) in [
+        (NEW, "Name the playlist of two.01:"),
+        (Act::Rename, "Name the track:"),
+    ] {
+        w.studio.track_do_on(two, Do::Playlist(act));
+        let said = texts(&mut w.studio, |s, ctx| s.track_dialog(ctx));
+        assert!(said.contains(&wanted.into()), "{said:?}");
+        assert!(!said.contains(&"one.01".into()));
+        w.studio.board.dialog = None;
+    }
+    assert_eq!(w.studio.chosen(), BTreeSet::from([one, two]));
+    Ok(())
+}
+
+#[test]
+fn nothing_is_deleted_once_the_playlists_are_others() -> Result<()> {
+    let mut w = Window::new()?;
+    fresh(&mut w.studio, "two");
+    let ask = |w: &mut Window| {
+        let two = track(&w.studio, "two.01");
+        w.studio.track_do_on(two, Do::Playlist(Act::Unused));
+        match w.studio.board.dialog.take() {
+            Some(board::Dialog::Unused(mut unused)) => {
+                unused.click(0, Modifiers::NONE);
+                unused
+            }
+            _ => panic!("no dialog"),
+        }
+    };
+    type Change = fn(&mut Studio) -> Result<()>;
+    let changes: [Change; 3] = [
+        // The other one shows by now, or there is one more, or another name.
+        |s| s.playlist_act(Act::Step(true), Some(track(s, "two.01"))),
+        |s| {
+            fresh(s, "two.01");
+            Ok(())
+        },
+        |s| {
+            let names = [(track(s, "two.01"), "three".into())].into();
+            s.rework("Renamed", |d, _, _| {
+                d.rename_tracks(&names)?;
+                Ok(BTreeSet::new())
+            })
+        },
+    ];
+    for change in changes {
+        let unused = ask(&mut w);
+        change(&mut w.studio)?;
+        let (before, steps) = (doc(&w.studio).clone(), w.studio.history.done());
+        assert!(w.studio.delete_unused(&unused).is_err());
+        assert_eq!(doc(&w.studio), &before);
+        assert_eq!(w.studio.history.done(), steps);
+        w.studio.action(Action::Undo(false));
+    }
+    // A track that only has another place still is the one that was asked about.
+    let unused = ask(&mut w);
+    let two = track(&w.studio, "two.01");
+    w.studio.rework("Moved", |d, _, _| {
+        d.move_tracks(&BTreeSet::from([two]), 0, None)
+    })?;
+    w.studio.delete_unused(&unused)?;
+    assert_eq!(doc(&w.studio).tracks.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn a_selection_outlasts_a_switch_with_both_ends() -> Result<()> {
+    let mut w = Window::new()?;
+    // Drawn from the lower track to the upper one, and from right to left.
+    let mut span = tools::Span::new(1, 9_000);
+    span.extend(0, 2_000);
+    w.studio.pick(0);
+    w.studio.span = Some(span.clone());
+    fresh(&mut w.studio, "one");
+    let now = w.studio.span.clone().unwrap();
+    let two = track(&w.studio, "two");
+    assert_eq!((now.tracks(), now.range()), (0..=two, 2_000..9_000));
+    assert_eq!(now.head(), (0, 2_000));
+    assert_eq!(w.studio.chosen(), BTreeSet::from([0]));
+    // A place without a length, and time that was drawn along the ruler, down to
+    // the last lane there is, with no track chosen.
+    w.studio.span = Some(tools::Span::new(two, 5_000));
+    show(&mut w.studio, 0, "one");
+    assert_eq!(w.studio.span, Some(tools::Span::new(two, 5_000)));
+    fresh(&mut w.studio, "two");
+    let last = doc(&w.studio).tracks.len() - 1;
+    assert!(doc(&w.studio).is_aside(last));
+    w.studio.choose(BTreeSet::new());
+    let mut span = tools::Span::new(0, 100);
+    span.extend(last, 700);
+    w.studio.span = Some(span);
+    show(&mut w.studio, 0, "one.01");
+    let two = track(&w.studio, "two.01");
+    let now = w.studio.span.clone().unwrap();
+    assert_eq!((now.tracks(), now.head()), (0..=two, (two, 700)));
+    assert!(w.studio.chosen().is_empty());
+    // A clip of a track that does not switch stays selected itself.
+    show(&mut w.studio, two, "two");
+    w.studio.pick_clip(two, 0);
+    show(&mut w.studio, 0, "one");
+    assert_eq!(w.studio.selection, Some((two, 0)));
+    assert_eq!((&w.studio.span, w.studio.chosen()), (&None, [two].into()));
+    Ok(())
+}
+
+#[test]
+fn moved_and_copied_tracks_are_chosen_without_their_playlists() -> Result<()> {
+    let mut w = Window::new()?;
+    fresh(&mut w.studio, "one");
+    w.studio.pick(0);
+    w.studio.track_do(Do::Duplicate);
+    w.frame(key(Key::Enter, Modifiers::NONE));
+    let copy = track(&w.studio, "one.01.dup1");
+    assert_eq!(doc(&w.studio).playlists(copy).len(), 2);
+    assert_eq!(w.studio.chosen(), BTreeSet::from([copy]));
+    let end = doc(&w.studio).tracks.len();
+    w.studio.rework("Moved", |d, _, _| {
+        d.move_tracks(&BTreeSet::from([copy]), end, None)
+    })?;
+    let copy = track(&w.studio, "one.01.dup1");
+    assert_eq!(w.studio.chosen(), BTreeSet::from([copy]));
+    assert_eq!(w.studio.reveal, Some(copy));
+    // The next command finds only what it can work on.
+    w.frame(key(Key::ArrowDown, Modifiers::SHIFT));
+    assert_eq!(w.studio.status, "Changed the playlist");
+    assert!(rows(&w.studio).contains(&"one.dup1"));
+    // Even a stray choice does not count.
+    w.studio.board.chosen = (0..end).collect();
+    w.studio.paste_target = Some(0);
+    let all = doc(&w.studio).rows().collect::<BTreeSet<_>>();
+    assert_eq!(w.studio.chosen(), all);
+    Ok(())
+}
+
+#[test]
+fn playlists_aside_have_no_strip_no_block_and_no_clip_to_go_to() -> Result<()> {
+    let mut w = Window::new()?;
+    // Both tracks play the same recording.
+    let next = w.studio.doc.as_mut().unwrap();
+    next.tracks[1].clips = next.tracks[0].clips.clone();
+    w.studio.rework("In a folder", |d, _, _| {
+        d.move_to_new_folder(&BTreeSet::from([0]), "Band", false, false)?;
+        Ok(BTreeSet::new())
+    })?;
+    fresh(&mut w.studio, "one");
+    let one = track(&w.studio, "one.01");
+    assert_eq!(board::inside(doc(&w.studio), 0), [one]);
+    // The clip that shows is found, not the one that lies ahead of it.
+    let two = track(&w.studio, "two");
+    let spots = |s: &Studio| {
+        let all = tracks::listed(doc(s)).into_values();
+        all.map(|r| r.0).collect::<Vec<_>>()
+    };
+    assert_eq!(spots(&w.studio), [Some((two, 0))]);
+    fresh(&mut w.studio, "two");
+    // Nothing shows it any more, and it can still be placed.
+    assert_eq!(spots(&w.studio), [None]);
+    w.studio.open_routes(routes::Page::Bus);
+    let said = texts(&mut w.studio, |s, ctx| s.routing_window(ctx));
+    let strips = said.iter().filter(|t| t.ends_with("  AUDIO")).cloned();
+    let mut strips = strips.collect::<Vec<_>>();
+    strips.sort();
+    assert_eq!(strips, ["01  AUDIO", "02  AUDIO", "03  AUDIO"]);
+    assert!(!said.contains(&"one".into()) && said.contains(&"one.01".into()));
+    Ok(())
+}
+
+#[test]
+fn whatever_deletes_playlists_says_so_first() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.rework("In a folder", |d, _, _| {
+        d.move_to_new_folder(&BTreeSet::from([0]), "Band", false, false)?;
+        Ok(BTreeSet::new())
+    })?;
+    let own = "Their alternate playlists are deleted with them.".to_owned();
+    let members = "Delete Member Tracks also deletes their alternate playlists.".to_owned();
+    let commit = "The alternate playlists of the source tracks are deleted with them.".to_owned();
+    let asked = |w: &mut Window, name: &str| {
+        w.studio.pick(track(&w.studio, name));
+        w.studio.track_do(Do::Delete);
+        let said = texts(&mut w.studio, |s, ctx| s.track_dialog(ctx));
+        w.studio.board.dialog = None;
+        [said.contains(&own), said.contains(&members)]
+    };
+    assert_eq!(asked(&mut w, "Band"), [false; 2]);
+    fresh(&mut w.studio, "one");
+    assert_eq!(asked(&mut w, "Band"), [false, true]);
+    assert_eq!(asked(&mut w, "one.01"), [true, false]);
+    assert_eq!(asked(&mut w, "two"), [false; 2]);
+    for (name, source, says) in [
+        ("one.01", CommitSource::Delete, true),
+        ("one.01", CommitSource::Mute, false),
+        ("two", CommitSource::Delete, false),
+    ] {
+        w.studio.pick(track(&w.studio, name));
+        w.studio.track_do(Do::Render(freeze::Press::Commit));
+        w.studio.freezer.source(source);
+        let said = texts(&mut w.studio, |s, ctx| s.freezer_window(ctx));
+        assert_eq!(said.contains(&commit), says, "{name} {source:?}");
     }
     Ok(())
 }
