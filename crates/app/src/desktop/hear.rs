@@ -324,7 +324,7 @@ impl Ears {
         all.retain(|i| sound.holds(*i));
         for i in all {
             if let (Some(t), Some(made)) = (doc.tracks.get(i), sound.made.tracks.get_mut(i)) {
-                if made.midi.is_some() && !on_notes(t).eq(on_notes(made)) {
+                if made.midi.is_some() && !same_notes(t, made) {
                     sound.lose(i);
                     self.unmade = None;
                     continue;
@@ -425,6 +425,10 @@ impl Ears {
 fn on_notes(track: &brotools_engine::Track) -> impl Iterator<Item = &Insert> {
     let role = |i: &&Insert| spec(&i.plugin).is_some_and(|s| s.role == Role::Notes);
     track.inserts.iter().filter(role)
+}
+fn same_notes(a: &brotools_engine::Track, b: &brotools_engine::Track) -> bool {
+    let mut pairs = on_notes(a).zip(on_notes(b));
+    on_notes(a).count() == on_notes(b).count() && pairs.all(|(a, b)| a.is_alike(b))
 }
 /// Every track with an input, so that arming one opens nothing anew.
 fn all(doc: &Session) -> Vec<Listen> {
