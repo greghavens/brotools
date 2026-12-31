@@ -5,6 +5,7 @@
 //! shorter. The level there changes by less than 0.001, but by more beside hard
 //! left and right, where the pan law is steep and long pieces miss it most.
 use super::*;
+use automation::{along, edges};
 use midi::Score;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -388,6 +389,9 @@ impl Thin {
 }
 
 pub(super) trait Point: Copy {
+    /// Whether 1 and -1 are the ends of a field, which are left and reached at
+    /// a frame that can be heard.
+    const FIELD: bool;
     fn frame(self) -> u64;
     fn step(self) -> bool;
     fn spot(self) -> [f32; 2];
@@ -396,6 +400,7 @@ pub(super) trait Point: Copy {
     fn slack(self, share: f64) -> f64;
 }
 impl Point for GainPoint {
+    const FIELD: bool = false;
     fn frame(self) -> u64 {
         self.frame
     }
@@ -415,6 +420,7 @@ impl Point for GainPoint {
 }
 /// It always holds, so nothing lies between two of them.
 impl Point for MutePoint {
+    const FIELD: bool = false;
     fn frame(self) -> u64 {
         self.frame
     }
@@ -435,6 +441,7 @@ impl Point for MutePoint {
     }
 }
 impl Point for PanPoint {
+    const FIELD: bool = true;
     fn frame(self) -> u64 {
         self.frame
     }
@@ -469,10 +476,73 @@ fn value<P: Point>(points: &[P], frame: u64) -> Option<P> {
     if left.frame() == frame {
         return Some(left);
     }
-    let t = (frame - left.frame()) as f64 / (right.frame() - left.frame()) as f64;
+    Some(left.with(frame, on_ramp(&left, right, frame), false))
+}
+/// Between two points, rounded as playback does it.
+fn on_ramp<P: Point>(left: &P, right: &P, frame: u64) -> [f32; 2] {
+    let part = (frame - left.frame(), right.frame() - left.frame());
     let (a, b) = (left.spot(), right.spot());
-    let mix = |n: usize| ((1. - t) * f64::from(a[n]) + t * f64::from(b[n])) as f32;
-    Some(left.with(frame, [mix(0), mix(1)], false))
+    [0, 1].map(|n| along(a[n], b[n], part))
+}
+/// The points that a part of a ramp needs between its new ends, so that it
+/// leaves and reaches the ends of the field at the same frames as before. The
+/// new ends are rounded, and that alone could move these frames far. `from` and
+/// `to` may not have another point between them.
+pub(super) fn guards<P: Point>(points: &[P], from: u64, to: u64) -> Vec<P> {
+    let next = points.partition_point(|p| p.frame() <= from);
+    let ramp = next.checked_sub(1).map(|n| points[n]);
+    let ramp = ramp.filter(|p| P::FIELD && !p.step()).zip(points.get(next));
+    let Some((left, right)) = ramp.filter(|r| r.1.frame() >= to && from < to) else {
+        return vec![];
+    };
+    let at = |frame| match frame == right.frame() {
+        true => right.spot(),
+        false => on_ramp(&left, right, frame),
+    };
+    let (a, b) = (left.spot(), right.spot());
+    let turns = |n: usize| {
+        let all = edges(a[n], b[n], right.frame() - left.frame());
+        all.map(|t| t.map(|t| left.frame() + t))
+    };
+    let turns = [turns(0), turns(1)];
+    let mut frames = BTreeSet::from([from, to]);
+    loop {
+        let all = frames.iter().copied().collect::<Vec<_>>();
+        let mut lost = Vec::new();
+        for w in all.windows(2) {
+            let inside = |t: &u64| w[0] < *t && *t <= w[1];
+            let (x, y) = (at(w[0]), at(w[1]));
+            for (n, own) in turns.iter().enumerate() {
+                let old = own.map(|t| t.filter(inside));
+                let new = edges(x[n], y[n], w[1] - w[0]);
+                if new.map(|t| t.map(|t| w[0] + t)) != old {
+                    lost.extend(old.into_iter().flatten().flat_map(|t| [t - 1, t]));
+                }
+            }
+        }
+        let count = frames.len();
+        frames.extend(lost);
+        if frames.len() == count {
+            break;
+        }
+    }
+    let inner = frames.into_iter().filter(|&f| from < f && f < to);
+    inner.map(|f| left.with(f, at(f), false)).collect()
+}
+/// Adds the curve from the last point there up to this frame, with one there.
+fn lead_to<P: Point>(out: &mut Vec<P>, points: &[P], to: u64) {
+    if let Some(last) = out.last().map(|p| p.frame()) {
+        out.extend(guards(points, last, to));
+    }
+    out.extend(value(points, to));
+}
+/// Adds the curve from this frame up to the next point.
+fn lead_from<P: Point>(out: &mut Vec<P>, points: &[P], from: u64) {
+    out.extend(value(points, from));
+    let next = points.partition_point(|p| p.frame() <= from);
+    if let Some(next) = points.get(next) {
+        out.extend(guards(points, from, next.frame()));
+    }
 }
 /// Remove those of the points made at these frames that change nothing.
 fn tidy<P: Point>(points: &mut Vec<P>, made: &[u64]) {
@@ -496,18 +566,21 @@ fn tidy<P: Point>(points: &mut Vec<P>, made: &[u64]) {
     *points = out;
 }
 pub(super) fn part<P: Point>(points: &[P], range: &Range<u64>) -> Vec<P> {
+    let last = range.end - 1;
     let mut out = Vec::new();
-    out.extend(value(points, range.start));
     let inside = |p: &&P| range.start < p.frame() && p.frame() < range.end;
-    out.extend(points.iter().filter(inside));
+    let mut inner = points.iter().filter(inside).copied().peekable();
+    match inner.peek() {
+        Some(_) => lead_from(&mut out, points, range.start),
+        None => out.extend(value(points, range.start)),
+    }
+    out.extend(inner);
+    if out.last().is_some_and(|p| p.frame() < last) {
+        lead_to(&mut out, points, last);
+        tidy(&mut out, &[last]);
+    }
     out.iter_mut()
         .for_each(|p| *p = p.with(p.frame() - range.start, p.spot(), p.step()));
-    let last = range.end - 1;
-    if out.last().is_some_and(|p| p.frame() < last - range.start) {
-        let end = value(points, last);
-        out.extend(end.map(|p| p.with(last - range.start, p.spot(), p.step())));
-        tidy(&mut out, &[last - range.start]);
-    }
     out
 }
 /// Put these points in place of what is in each of the ranges, which come one
@@ -522,16 +595,20 @@ pub(super) fn woven<P: Point>(points: &[P], pieces: &[(Range<u64>, Vec<P>)], res
     let (mut at, mut past) = (0, 0);
     for (n, (range, new)) in pieces.iter().enumerate() {
         if at < range.start {
+            let next = points.partition_point(|p| p.frame() < range.start);
+            let between = points.get(past..next).unwrap_or_default();
             if n > 0 {
-                out.extend(value(points, at));
+                match between.is_empty() {
+                    true => out.extend(value(points, at)),
+                    false => lead_from(&mut out, points, at),
+                }
                 made.push(at);
             }
-            let next = points.partition_point(|p| p.frame() < range.start);
-            out.extend(points.get(past..next).unwrap_or_default());
+            out.extend(between);
             let edge = range.start - 1;
             made.push(edge);
             if out.last().is_none_or(|p| p.frame() < edge) {
-                out.extend(value(points, edge));
+                lead_to(&mut out, points, edge);
             }
         }
         let last = range.end - 1;
@@ -546,7 +623,7 @@ pub(super) fn woven<P: Point>(points: &[P], pieces: &[(Range<u64>, Vec<P>)], res
         past = points.partition_point(|p| p.frame() <= at);
     }
     if !pieces.is_empty() {
-        out.extend(value(points, at));
+        lead_from(&mut out, points, at);
         made.push(at);
     }
     out.extend(&points[past..]);
@@ -559,8 +636,8 @@ pub(super) fn woven<P: Point>(points: &[P], pieces: &[(Range<u64>, Vec<P>)], res
 pub(super) fn cleared<P: Point>(points: &[P], range: &Range<u64>) -> Vec<P> {
     let mut out = Vec::<P>::with_capacity(points.len() + 2);
     out.extend(points.iter().filter(|p| p.frame() < range.start));
-    out.extend(value(points, range.start));
-    out.extend(value(points, range.end));
+    lead_to(&mut out, points, range.start);
+    lead_from(&mut out, points, range.end);
     out.extend(points.iter().filter(|p| p.frame() > range.end));
     let mut made = vec![range.start, range.end];
     made.retain(|f| points.binary_search_by_key(f, |p| p.frame()).is_err());
@@ -576,11 +653,14 @@ fn closed<P: Point>(points: &[P], range: &Range<u64>) -> Vec<P> {
     if let Some(edge) = range.start.checked_sub(1)
         && out.last().is_none_or(|p| p.frame() < edge)
     {
-        out.extend(value(points, edge));
+        lead_to(&mut out, points, edge);
         made.push(edge);
     }
-    let after = value(points, range.end).into_iter();
-    let after = after.chain(points.iter().filter(|p| p.frame() > range.end).copied());
+    let mut after = Vec::new();
+    lead_from(&mut after, points, range.end);
+    let after = after
+        .into_iter()
+        .chain(points.iter().filter(|p| p.frame() > range.end).copied());
     out.extend(after.map(|p| p.with(p.frame() - length, p.spot(), p.step())));
     tidy(&mut out, &made);
     out
@@ -598,11 +678,16 @@ fn opened<P: Point>(points: &[P], at: u64, frames: u64) -> Result<Vec<P>> {
             out.pop();
         } else {
             made.push(edge);
+            let last = out.last().map_or(0, |p| p.frame());
+            out.extend(guards(points, last, edge));
         }
         out.push(held.with(edge, held.spot(), true));
     }
-    let after = value(points, at).into_iter();
-    let after = after.chain(points.iter().filter(|p| p.frame() > at).copied());
+    let mut after = Vec::new();
+    lead_from(&mut after, points, at);
+    let after = after
+        .into_iter()
+        .chain(points.iter().filter(|p| p.frame() > at).copied());
     for p in after {
         let frame = p.frame().checked_add(frames);
         let frame = frame.ok_or("no time left to insert")?;
