@@ -55,7 +55,10 @@ pub(super) enum Ask {
     Between(u64, u64, Option<u64>),
     /// Puts the insertion point into this lane here.
     Seek(u64, u64),
-    Zoom(u64, f32),
+    /// Looks closer, or from further away, in this lane here.
+    Zoom(u64, u64, f32),
+    /// A press in this lane that only looks at it.
+    Look(u64),
     /// A press in this lane that edits nothing, and why if that has a reason.
     Touch(u64, Option<String>),
 }
@@ -303,9 +306,9 @@ pub(super) fn show(
     let zone = find(at, held);
     match zone {
         Zone::Zoom if clicked => {
-            return Some(Ask::Zoom(frame, if held.alt { 0.5 } else { 2. }));
+            return Some(Ask::Zoom(id, frame, if held.alt { 0.5 } else { 2. }));
         }
-        Zone::Zoom => return None,
+        Zone::Zoom => return Some(Ask::Look(id)),
         Zone::Nothing => return Some(Ask::Touch(id, None)),
         Zone::Select if touch.double_clicked() => {
             return Some(match between(sight, i, trace, frame) {
@@ -502,13 +505,14 @@ impl Studio {
         self.auto_lanes.lost = self.lost_lane();
     }
     /// A press in this lane, whatever it does there. The insertion point stays
-    /// where the cursor is. `trims` is a range that goes on to be the selection.
-    pub(super) fn work_in_lane(&mut self, i: usize, lane: u64, trims: Option<&Range<u64>>) {
+    /// where the cursor is. If `keeps` is the range that is selected it goes on to
+    /// be the selection.
+    pub(super) fn work_in_lane(&mut self, i: usize, lane: u64, keeps: Option<&Range<u64>>) {
         if self.chosen_lane().is_some_and(|l| (l.0, l.1) == (i, lane)) {
             return;
         }
         let range = self.span.as_ref().map(tools::Span::range);
-        let range = range.filter(|r| trims == Some(r));
+        let range = range.filter(|r| keeps == Some(r));
         let range = range.unwrap_or(self.cursor..self.cursor);
         self.choose_lane(i);
         self.span = Some(tools::Span::over(i..=i, &range).in_lane(Some(lane)));
@@ -626,6 +630,13 @@ impl Studio {
         self.status = told;
         Ok(true)
     }
+    /// A press that looks closer. A range that is marked on this track stays, and
+    /// is one of points from then on.
+    pub(super) fn look_in_lane(&mut self, i: usize, lane: u64) {
+        let own = self.span.as_ref().filter(|s| s.tracks().contains(&i));
+        let range = own.map(tools::Span::range).filter(|r| !r.is_empty());
+        self.work_in_lane(i, lane, range.as_ref());
+    }
     pub(super) fn edit_lane(&mut self, hand: &Hand) -> Result<()> {
         if hand.edits.is_empty() {
             return Ok(());
@@ -657,15 +668,12 @@ impl Studio {
         if next == before {
             return Ok(false);
         }
-        let choice = (self.selection, self.span.clone(), self.paste_target);
+        let choice = self.choice();
         self.editing.carry = true;
         let done = self.refresh(next, self.path.clone(), self.pool.clone());
         self.editing.carry = false;
         done?;
-        (self.selection, self.span, self.paste_target) = choice;
-        if let Some(track) = self.selection.map(|s| s.0).or(self.paste_target) {
-            self.board.pick(track);
-        }
+        self.choose_back(choice);
         self.history.record(before);
         Ok(true)
     }
