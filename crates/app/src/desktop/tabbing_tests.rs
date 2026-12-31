@@ -51,19 +51,24 @@ fn event(key: Key, modifiers: Modifiers) -> Event {
         modifiers,
     }
 }
-fn tab(w: &mut Window, modifiers: Modifiers) {
-    w.frame(vec![event(Key::Tab, modifiers)]);
-    settle(w);
-}
-/// Down and up again, or the next one counts as held.
-fn toggle(w: &mut Window) {
-    let held = Modifiers::COMMAND | Modifiers::ALT;
-    w.frame(vec![event(TOGGLE, held)]);
-    let mut up = event(TOGGLE, held);
+/// The key goes up again. Without this the next one counts as held, and on a Mac
+/// Tab is also the key for the button.
+fn up(key: Key, modifiers: Modifiers) -> Event {
+    let mut up = event(key, modifiers);
     if let Event::Key { pressed, .. } = &mut up {
         *pressed = false;
     }
-    w.frame(vec![up]);
+    up
+}
+fn tab(w: &mut Window, modifiers: Modifiers) {
+    w.frame(vec![event(Key::Tab, modifiers)]);
+    w.frame(vec![up(Key::Tab, modifiers)]);
+    settle(w);
+}
+fn toggle(w: &mut Window) {
+    let held = Modifiers::COMMAND | Modifiers::ALT;
+    w.frame(vec![event(TOGGLE, held)]);
+    w.frame(vec![up(TOGGLE, held)]);
 }
 /// Until nothing is looked through any more.
 pub(in crate::desktop) fn search(w: &mut Window) {
@@ -199,20 +204,18 @@ fn a_cursor_put_elsewhere_meanwhile_stays_there() -> Result<()> {
 fn a_press_counts_as_the_button_was_when_it_came() -> Result<()> {
     let mut w = window()?;
     let one = || event(Key::Tab, Modifiers::NONE);
-    let button = || event(TOGGLE, Modifiers::COMMAND | Modifiers::ALT);
+    let both = Modifiers::COMMAND | Modifiers::ALT;
+    let button = || event(TOGGLE, both);
+    let lifted = || up(Key::Tab, Modifiers::NONE);
     // With a recording that has to be searched first, and once it is known.
     for known in [false, true] {
         w.studio.tab_to_transients(true);
         place(&mut w, 0, (0, 0));
-        w.quick(vec![one(), button()]);
+        w.quick(vec![one(), lifted(), button()]);
         assert_eq!(w.studio.tabbing.work.is_none(), known);
         settle(&mut w);
         assert!(!w.studio.tabbing.on);
-        let mut up = button();
-        if let Event::Key { pressed, .. } = &mut up {
-            *pressed = false;
-        }
-        w.frame(vec![up]);
+        w.frame(vec![up(TOGGLE, both)]);
         near(w.studio.cursor, 10_000);
         assert_ne!(w.studio.cursor, 0);
     }
@@ -220,7 +223,14 @@ fn a_press_counts_as_the_button_was_when_it_came() -> Result<()> {
     let mut w = window()?;
     w.studio.tab_to_transients(true);
     let back = event(Key::Tab, BACK | Modifiers::SHIFT);
-    w.quick(vec![one(), button(), one(), back]);
+    w.quick(vec![
+        one(),
+        lifted(),
+        button(),
+        up(TOGGLE, both),
+        one(),
+        back,
+    ]);
     settle(&mut w);
     assert_eq!(range(&w), 0..48_000);
     Ok(())
@@ -361,12 +371,14 @@ fn the_keys_for_the_button_work_in_order_and_once() -> Result<()> {
     let one = || event(Key::Tab, Modifiers::NONE);
     // To the end of the clip, and with the button on back to the last drum.
     let back = event(Key::Tab, BACK);
-    w.quick(vec![one(), held(false), held(true), back]);
+    let lifted = up(Key::Tab, Modifiers::NONE);
+    w.quick(vec![one(), lifted, held(false), held(true), back]);
     settle(&mut w);
     assert!(w.studio.tabbing.on);
     near(w.studio.cursor, 40_000);
     // Not over the mixer.
     w.studio.view = mix::View::Mix;
+    w.frame(vec![up(TOGGLE, both)]);
     w.frame(vec![held(false)]);
     assert!(w.studio.tabbing.on);
     Ok(())
