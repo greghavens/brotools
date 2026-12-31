@@ -9,12 +9,15 @@ chmod +x "$image"
 test "$("$image" --version)" = "Bro Tools $version"
 (cd "$work" && "$image" --appimage-extract > /dev/null)
 root=$work/squashfs-root
+# It says why it cannot open a file, so it runs here.
+("$root/usr/bin/brotools-plugin-helper" --list "$work/none.clap" 2> /dev/null || true) | grep -q refused
 test -f "$root/usr/share/mime/packages/brotools.xml"
 test -f "$root/$(sed -n 's/^Icon=//p' "$root/brotools.desktop").png"
 if [ "${3:-}" = window ]; then
   printf 'pcm.!default { type null }\nctl.!default { type null }\n' > "$work/silent.conf"
   mkdir "$work/state"
   env -u WAYLAND_DISPLAY ALSA_CONFIG_PATH="$work/silent.conf" XDG_STATE_HOME="$work/state" \
+    BROTOOLS_CLAP_FOLDERS= \
     LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 1300x800x24' bash -euc '
     "$1" &
     pid=$!
