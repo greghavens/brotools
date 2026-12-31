@@ -22,7 +22,7 @@ crate-type=["cdylib"]
 [dependencies]
 brotools-hosting={path="../hosting"}
 clack-host="0.2"
-clack-extensions={version="0.2",features=["clack-host","audio-ports","latency","log","thread-check"]}
+clack-extensions={version="0.2",features=["clack-host","audio-ports","latency","log","params","thread-check"]}
 serde={version="1",features=["derive"]}
 serde_json="1"
 
