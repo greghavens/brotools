@@ -69,6 +69,8 @@ pub(super) struct Ports {
     pub output: Box<OpenOut>,
     pub input: Box<OpenEar>,
 }
+/// A track, the levels of its strip and those of its sends.
+type Levels = (usize, [[f32; 2]; 2], Vec<[f32; 2]>);
 /// The strips that inputs are heard through.
 struct Sound {
     /// Tracks that are heard, or armed and about to be.
@@ -365,7 +367,7 @@ impl Ears {
     /// The levels of the strips in use since the last call, ahead of the fader and
     /// behind it, and those of their sends. Nothing stays there for later, whether
     /// or not it is shown.
-    fn levels(&self) -> Vec<(usize, [[f32; 2]; 2], Vec<[f32; 2]>)> {
+    fn levels(&self) -> Vec<Levels> {
         let Some(sound) = &self.sound else {
             return vec![];
         };
