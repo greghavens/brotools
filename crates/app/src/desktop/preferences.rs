@@ -141,6 +141,7 @@ impl Preferences {
             _ => {}
         }
         self.usual.read(&saved);
+        brotools_engine::hold_recordings(self.usual.cache << 20);
         zoom.read(&saved["editing"]["zoom_toggle"]);
     }
     /// Writes one setting, or those named of a group. The others stay as another running Bro Tools may
@@ -253,6 +254,7 @@ impl Studio {
                 self.keep_preference(page, name, new);
             }
         }
+        brotools_engine::hold_recordings(self.preferences.usual.cache << 20);
         if now.zoom != was.zoom {
             self.zooming.toggle.choices = now.zoom;
             let mut new = now.zoom.written();
