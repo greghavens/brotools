@@ -395,7 +395,7 @@ fn files_have_no_tail_of_what_a_muted_send_holds_back() -> Result<()> {
     let room = doc.tracks.len() - 1;
     doc.tracks[room].mute = true;
     assert_eq!(length(&doc, "room.wav")?, short);
-    let mut player = doc.prepare(&path)?;
+    let player = doc.prepare(&path)?;
     doc.tracks[room].mute = false;
     assert!(player.mixer().set(room, &doc.tracks[room]));
     let file = path.with_file_name("by hand.wav");
