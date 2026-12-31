@@ -2,10 +2,12 @@
 use super::host::{ENDED, Ports, Ready, Stopped, Tools, Wishes, Word, turn};
 use brotools_hosting::{
     Frame, Result, Unit,
-    wire::{BLOCK, Knob, Saved},
+    helper::News,
+    wire::{BLOCK, Knob, Saved, accepted},
 };
 use clack_extensions::tail::{PluginTail, TailLength};
 use clack_host::{
+    events::event_types::ParamValueEvent,
     prelude::*,
     process::{
         StartedPluginAudioProcessor,
@@ -20,6 +22,10 @@ use std::{
     },
     thread,
 };
+
+/// So many blocks that fail one after the other are the end of it, which is a sixth of
+/// a second. One that fails now and then goes on.
+const FAILS: u32 = 64;
 
 /// Every channel of every port.
 struct Buffers {
@@ -37,7 +43,7 @@ impl Buffers {
         }
     }
 }
-pub struct Clap {
+pub(super) struct Clap {
     /// None only while it is with the main thread, or once it could not start.
     audio: Option<StartedPluginAudioProcessor<Tools>>,
     input: Buffers,
@@ -47,6 +53,10 @@ pub struct Clap {
     /// Frames so far. Goes on over a reset, as it may only ever grow.
     time: u64,
     knobs: Vec<Knob>,
+    omitted: u32,
+    /// Blocks that have failed, up to the last.
+    fails: u32,
+    news: Vec<News>,
     /// What is set with the next block.
     events: EventBuffer,
     said: EventBuffer,
@@ -66,6 +76,9 @@ impl Clap {
             tail: 0,
             time: 0,
             knobs: ready.knobs,
+            omitted: ready.omitted,
+            fails: 0,
+            news: vec![],
             events: EventBuffer::new(),
             said: EventBuffer::new(),
             saved: None,
@@ -78,12 +91,8 @@ impl Clap {
     fn start(&mut self, audio: Stopped) -> Result<()> {
         match audio.start_processing() {
             Ok(audio) => {
-                let plugin = self.audio.insert(audio).plugin_handle();
-                let tail = plugin.get_extension::<PluginTail>();
-                self.tail = tail.map_or(0, |t| match t.get(&plugin) {
-                    TailLength::Infinite => u32::MAX,
-                    length => length.to_raw(),
-                });
+                self.audio = Some(audio);
+                self.tail = self.rings();
                 Ok(())
             }
             Err(e) => {
@@ -92,6 +101,37 @@ impl Clap {
                 Err(why.into())
             }
         }
+    }
+    /// How long it rings on by now. It may only be asked here.
+    fn rings(&mut self) -> u32 {
+        let Some(audio) = &mut self.audio else {
+            return 0;
+        };
+        let plugin = audio.plugin_handle();
+        let tail = plugin.get_extension::<PluginTail>();
+        tail.map_or(0, |t| match t.get(&plugin) {
+            TailLength::Infinite => u32::MAX,
+            length => length.to_raw(),
+        })
+    }
+    /// Takes the controls as they are by now. If only their places are others, the
+    /// plug-in has moved them.
+    fn renew(&mut self, knobs: Vec<Knob>) {
+        let moved = knobs.iter().filter_map(|new| {
+            let old = self.knobs.iter().find(|k| k.id == new.id)?;
+            (old.now != new.now).then_some(News::Moved(new.id, new.now))
+        });
+        let moved = moved.collect::<Vec<_>>();
+        for (old, new) in self.knobs.iter_mut().zip(&knobs) {
+            if old.id == new.id {
+                old.now = new.now;
+            }
+        }
+        if self.knobs != knobs {
+            self.knobs.clone_from(&knobs);
+            self.news.push(News::Knobs(knobs));
+        }
+        self.news.extend(moved);
     }
     /// Stops it and starts it again, as it has asked for.
     fn restart(&mut self) -> Result<()> {
@@ -103,7 +143,14 @@ impl Clap {
         self.input = Buffers::new(&ready.ports[0]);
         self.output = Buffers::new(&ready.ports[1]);
         self.latency = ready.latency;
-        self.start(ready.audio)
+        self.omitted = ready.omitted;
+        self.renew(ready.knobs);
+        let tail = self.tail;
+        self.start(ready.audio)?;
+        if self.tail != tail {
+            self.news.push(News::Tail(self.tail));
+        }
+        Ok(())
     }
     fn process(&mut self, audio: &mut [Frame; BLOCK]) -> Result<()> {
         let plugin = self.audio.as_mut().ok_or("it has stopped")?;
@@ -147,16 +194,30 @@ impl Clap {
             }
         }));
         self.said.clear();
-        plugin.process(
+        let done = plugin.process(
             &input,
             &mut output,
             &InputEvents::from_buffer(&self.events),
             &mut OutputEvents::from_buffer(&mut self.said),
             Some(self.time),
             None,
-        )?;
+        );
+        // It has had them, whatever came of it, and the time has passed.
         self.events.clear();
         self.time += BLOCK as u64;
+        // What it says of its controls counts in any case.
+        for event in &self.said {
+            let Some(event) = event.as_event::<ParamValueEvent>() else {
+                continue;
+            };
+            let id = event.param_id().map(|id| id.get());
+            let knob = self.knobs.iter_mut().find(|k| Some(k.id) == id);
+            if let Some(knob) = knob.filter(|k| k.now != event.value()) {
+                knob.now = event.value().clamp(knob.least, knob.most);
+                self.news.push(News::Moved(knob.id, knob.now));
+            }
+        }
+        done?;
         match &self.output.all[self.output.main][..] {
             [one] => audio.iter_mut().zip(one).for_each(|(f, x)| *f = [*x; 2]),
             [left, right, ..] => {
@@ -179,22 +240,40 @@ impl Unit for Clap {
     fn knobs(&self) -> Vec<Knob> {
         self.knobs.clone()
     }
+    fn omitted(&self) -> u32 {
+        self.omitted
+    }
     fn set(&mut self, id: u32, value: f64) {
-        if let Some(event) = turn(id, value) {
-            self.events.push(&event);
+        // By the list as it is now, which Bro Tools may not have seen yet.
+        for (id, value) in accepted(&self.knobs, &[(id, value)]) {
+            if let Some(event) = turn(id, value) {
+                self.events.push(&event);
+            }
+            let knob = self.knobs.iter_mut().find(|k| k.id == id);
+            knob.into_iter().for_each(|k| k.now = value);
         }
     }
-    fn run(&mut self, audio: &mut [Frame; BLOCK]) {
-        let done = match self.wishes.restart.load(Relaxed) {
-            true => self.restart(),
-            false => Ok(()),
-        };
-        if let Err(e) = done.and_then(|()| self.process(audio)) {
-            eprintln!("brotools-plugin-helper: {e}");
-            // Bro Tools plays the dry signal in place of what is no number, and
-            // tells that something is wrong.
-            audio.fill([f32::NAN; 2]);
+    fn run(&mut self, audio: &mut [Frame; BLOCK]) -> Result<()> {
+        if self.wishes.restart.load(Relaxed) {
+            self.restart()?;
         }
+        if let Err(e) = self.process(audio) {
+            self.fails += 1;
+            if self.fails >= FAILS {
+                return Err(format!("it fails all the time: {e}").into());
+            }
+            eprintln!("brotools-plugin-helper: {e}");
+            // Bro Tools plays the dry signal in place of what is no number.
+            audio.fill([f32::NAN; 2]);
+            return Ok(());
+        }
+        self.fails = 0;
+        let tail = self.rings();
+        if tail != self.tail {
+            self.tail = tail;
+            self.news.push(News::Tail(tail));
+        }
+        Ok(())
     }
     fn reset(&mut self) {
         if let Some(audio) = &mut self.audio {
@@ -216,14 +295,15 @@ impl Unit for Clap {
         self.saved = None;
         Some(saved)
     }
-    fn changed(&mut self) -> bool {
-        self.wishes.changed.swap(false, Relaxed)
-    }
-    fn load(&mut self, state: &[u8]) -> Result<()> {
-        let (answer, answered) = sync_channel(1);
-        let word = Word::Load(state.into(), answer);
-        self.main.send(word).map_err(|_| ENDED)?;
-        answered.recv().map_err(|_| ENDED)?
+    fn news(&mut self) -> Vec<News> {
+        if self.wishes.changed.swap(false, Relaxed) {
+            self.news.push(News::State);
+        }
+        if let Some((knobs, omitted)) = self.wishes.take_knobs() {
+            self.omitted = omitted;
+            self.renew(knobs);
+        }
+        std::mem::take(&mut self.news)
     }
 }
 impl Drop for Clap {
