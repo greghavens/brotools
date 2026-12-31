@@ -656,7 +656,7 @@ fn every_copy_has_what_was_said_last() {
         let old = room
             .plugs
             .pin(&copy)
-            .fetch(&mut copy, Duration::ZERO, &|| Ok(()));
+            .fetch(&mut copy, Duration::from_secs(1), &|| Ok(()));
         assert_eq!((old, level(&copy)), (vec![], learnt.to_vec()));
     }
     let mut copy = before.clone();
