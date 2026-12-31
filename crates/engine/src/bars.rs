@@ -393,6 +393,10 @@ impl Session {
         let all = 0..self.tracks.len();
         all.filter(|&i| goes(&self.tracks[i])).collect()
     }
+    fn with_sounds(&self, tracks: &BTreeSet<usize>) -> BTreeSet<usize> {
+        let sounds = |i: &&usize| self.tracks[**i].midi.is_none();
+        tracks.iter().filter(sounds).copied().collect()
+    }
     /// Refuse if a clip that moves is locked, or part of the session would
     /// stay behind.
     fn free_from(&self, tracks: &BTreeSet<usize>, at: u64) -> Result<()> {
@@ -411,7 +415,9 @@ impl Session {
         }
         self.free_from(tracks, at)?;
         // Playlists that are not showing stay in time with the song.
-        self.on_all_lanes(|doc| doc.make_room(tracks, at, length).map(drop))?;
+        // Clips of notes have gone with their notes.
+        let sounds = self.with_sounds(tracks);
+        self.on_all_lanes(|doc| doc.make_room(&sounds, at, length).map(drop))?;
         self.open_automation(tracks, at, length)?;
         if samples {
             let late = |frame: &mut u64| -> Result<()> {
@@ -442,7 +448,8 @@ impl Session {
             return Ok(());
         }
         self.free_from(tracks, range.end)?;
-        self.on_all_lanes(|doc| doc.clear_range(tracks, range.clone(), true).map(drop))?;
+        let sounds = self.with_sounds(tracks);
+        self.on_all_lanes(|doc| doc.clear_range(&sounds, range.clone(), true).map(drop))?;
         self.close_automation(tracks, range.clone())?;
         if samples {
             let place = |frame: u64| match frame < range.end {
