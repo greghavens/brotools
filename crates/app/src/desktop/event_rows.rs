@@ -139,9 +139,9 @@ impl Table {
     pub fn tick(&self, row: usize) -> Option<u64> {
         Some(self.events[self.rows.get(row)?.at].tick)
     }
-    /// The first line at a frame or behind it, or else the last one.
-    pub fn near(&self, frame: u64, bars: &Bars) -> Option<usize> {
-        let before = |r: &Row| bars.frame(self.events[r.at].tick) < frame;
+    /// The first line at a tick or behind it, or else the last one.
+    pub fn near(&self, tick: u64) -> Option<usize> {
+        let before = |r: &Row| self.events[r.at].tick < tick;
         let at = self.rows.partition_point(before);
         Some(at.min(self.rows.len().checked_sub(1)?))
     }
@@ -172,9 +172,12 @@ pub(super) const NOTE: [Field; 5] = [
     Field::Long,
 ];
 /// What can be typed in a line. Nothing, where no command writes such events.
-pub(super) fn fields(event: &Event, note: Option<&Note>) -> &'static [Field] {
-    match kind(event) {
-        Some(Kind::Note) if note.is_some_and(|n| n.off.is_some()) => &NOTE,
+/// A note has to last for anything else about it to be written.
+pub(super) fn fields(events: &[Event], at: usize, note: Option<&Note>) -> &'static [Field] {
+    let off = note.and_then(|n| n.off).and_then(|off| events.get(off));
+    match kind(&events[at]) {
+        Some(Kind::Note) if off.is_some_and(|off| off.tick > events[at].tick) => &NOTE,
+        Some(Kind::Note) if off.is_some() => &[Field::Long],
         Some(Kind::Bend | Kind::Mono | Kind::Control(_)) => &[Field::Start, Field::Value],
         _ => &[],
     }
@@ -217,26 +220,34 @@ pub(super) fn read_place(units: Units, text: &str, bars: &Bars) -> Result<u64> {
     }
     Ok(bars.tick(frame))
 }
+/// The time scale of a value, and whether notes show their ends instead of
+/// their lengths. What is typed is read as it was when the field opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct How {
+    pub units: Units,
+    pub ends: bool,
+}
 /// How the end of a note is written, by its length or by its place.
-pub(super) fn show_long(units: Units, ends: bool, span: (u64, u64), bars: &Bars) -> String {
-    let (tick, length) = span;
+pub(super) fn show_long(how: How, (tick, length): (u64, u64), bars: &Bars) -> String {
     let end = tick.saturating_add(length);
-    match ends {
-        true => show_place(units, end, bars),
-        false => rulers::show_length(units, bars.frame(tick), bars.frame(end), bars),
+    match how.units {
+        units if how.ends => show_place(units, end, bars),
+        Units::Bars => bars.length_ticks(tick, end),
+        units => rulers::show_length(units, bars.frame(tick), bars.frame(end), bars),
     }
 }
 /// The length of a note from this tick that is written like this.
-pub(super) fn read_long(
-    units: Units,
-    ends: bool,
-    text: &str,
-    tick: u64,
-    bars: &Bars,
-) -> Result<u64> {
-    let end = match ends {
-        true => read_place(units, text, bars)?,
-        false => {
+pub(super) fn read_long(how: How, text: &str, tick: u64, bars: &Bars) -> Result<u64> {
+    let end = match how.units {
+        units if how.ends => read_place(units, text, bars)?,
+        Units::Bars => {
+            let parts = text.split('|').map(|p| p.trim().parse::<u64>().ok());
+            let parts = parts.collect::<Option<Vec<_>>>().filter(|p| p.len() < 4);
+            let mut parts = parts.ok_or("type a length as bars|beats|ticks")?;
+            parts.resize(3, 0);
+            bars.on_ticks(tick, [parts[0], parts[1], parts[2]])
+        }
+        units => {
             let from = bars.frame(tick);
             let long = edit_dialogs::read_length(units, text, from, true, bars);
             let to = long.and_then(|l| from.checked_add(l));
@@ -309,15 +320,15 @@ pub(super) fn show_note(
     field: Field,
     note: &NoteEdit,
     release: u8,
-    (units, ends): (Units, bool),
+    how: How,
     bars: &Bars,
 ) -> String {
     match field {
-        Field::Start => show_place(units, note.tick, bars),
+        Field::Start => show_place(how.units, note.tick, bars),
         Field::Key => midi_ops::key_name(note.key),
         Field::Attack | Field::Value => note.velocity.to_string(),
         Field::Release => release.to_string(),
-        Field::Long => show_long(units, ends, (note.tick, note.length), bars),
+        Field::Long => show_long(how, (note.tick, note.length), bars),
     }
 }
 
@@ -355,6 +366,66 @@ mod tests {
         let events = &doc.tracks[0].midi.as_ref().unwrap().events;
         Table::new(events, &score.notes[0], filter)
     }
+    const LENGTH: How = How {
+        units: Units::Bars,
+        ends: false,
+    };
+    const END: How = How {
+        ends: true,
+        ..LENGTH
+    };
+    #[test]
+    fn every_length_in_ticks_is_read_back_in_any_meter() {
+        for ppq in [1, 7, 479, 481, 959, 960] {
+            let meter = |tick: u64, beats: u8, unit: u8| Event {
+                meta: Some(0x58),
+                ..event(tick, &[0xff, beats, unit, 24, 8])
+            };
+            let q = u64::from(ppq);
+            // The second one cuts a bar short.
+            let doc = session(
+                ppq,
+                vec![meter(0, 3, 2), meter(5 * q, 7, 3), meter(12 * q, 4, 2)],
+            );
+            let score = Score::compile(&doc).unwrap();
+            let bars = Bars::new(&doc, &score);
+            for from in [0, 1, q / 2, 2 * q + 1, 5 * q, 9 * q] {
+                for length in (1..q * 20).step_by((q as usize * 20 / 400).max(1)) {
+                    for how in [LENGTH, END] {
+                        let text = show_long(how, (from, length), &bars);
+                        let read = read_long(how, &text, from, &bars).unwrap();
+                        assert_eq!(read, length, "{ppq} {from} {text} {how:?}");
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn a_length_in_beats_is_exact_where_ticks_are_finer_than_frames() {
+        // A thousand beats a minute, more than five ticks to a frame.
+        let tempo = Event {
+            meta: Some(0x51),
+            ..event(0, &[0xff, 0x00, 0xea, 0x60])
+        };
+        let doc = session(16_000, vec![tempo]);
+        let score = Score::compile(&doc).unwrap();
+        let bars = Bars::new(&doc, &score);
+        for from in 0..12 {
+            assert_eq!(read_long(LENGTH, "0|1|0", from, &bars).unwrap(), 16_000);
+            assert_eq!(show_long(LENGTH, (from, 16_000), &bars), "0|1|000");
+            assert_eq!(show_long(LENGTH, (from, 15_999), &bars), "0|0|959");
+        }
+    }
+    #[test]
+    fn a_note_without_a_length_can_only_be_given_one() {
+        for off in [[0x80, 60, 0], [0x90, 60, 0]] {
+            let doc = session(480, vec![event(5, &[0x90, 60, 9]), event(5, &off)]);
+            let score = Score::compile(&doc).unwrap();
+            let events = &doc.tracks[0].midi.as_ref().unwrap().events;
+            let note = &score.notes[0][0];
+            assert_eq!(fields(events, note.on, Some(note)), [Field::Long]);
+        }
+    }
     #[test]
     fn a_note_is_one_line_and_nothing_else_is_left_out() {
         let doc = session(
@@ -388,7 +459,7 @@ mod tests {
         let score = Score::compile(&doc).unwrap();
         let typed = |r: &Row| {
             let note = r.note.map(|n| &score.notes[0][n]);
-            fields(&events[r.at], note).len()
+            fields(events, r.at, note).len()
         };
         let typed: Vec<_> = all.rows.iter().map(typed).collect();
         assert_eq!(typed, [0, 5, 0, 2, 0, 0, 2, 2, 0, 0]);
@@ -444,8 +515,9 @@ mod tests {
                     for length in [1, 30, 481, 2_000] {
                         let span = (tick, length);
                         for ends in [false, true] {
-                            let text = show_long(units, ends, span, &bars);
-                            let read = read_long(units, ends, &text, tick, &bars).unwrap();
+                            let how = How { units, ends };
+                            let text = show_long(how, span, &bars);
+                            let read = read_long(how, &text, tick, &bars).unwrap();
                             assert_eq!(read, length, "{ppq} {tick} {text}");
                         }
                     }
@@ -465,11 +537,11 @@ mod tests {
             assert!(read_place(Units::Bars, text, &bars).is_err(), "{text}");
         }
         for text in ["", "0|0|0", "x", "-1", "0|0|0|1"] {
-            assert!(read_long(Units::Bars, false, text, 480, &bars).is_err());
+            assert!(read_long(LENGTH, text, 480, &bars).is_err());
         }
         // It would end where it begins, or ahead of that.
         for text in ["1|2|0", "1|1|0"] {
-            assert!(read_long(Units::Bars, true, text, 480, &bars).is_err());
+            assert!(read_long(END, text, 480, &bars).is_err());
         }
         assert_eq!(read_key("c#3").unwrap(), 61);
         assert_eq!(read_key(" 127").unwrap(), 127);
