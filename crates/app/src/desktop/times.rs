@@ -4,38 +4,64 @@ use brotools_engine::{Along, Meter, Reach, Realign, Shifts};
 use edits::Command;
 use rulers::{Bars, Units};
 
-/// A place on a time scale, to drag or to type in. One that nobody edits keeps what its text
-/// leaves out. What cannot be read changes nothing, and `error` tells of it.
+/// What is typed into the field of a place. It stays for as long as it cannot be read.
+pub(super) struct Typing {
+    /// The scale and the text that it began with.
+    units: Units,
+    first: String,
+    text: String,
+    /// The field was left with it.
+    wrong: bool,
+}
+impl Typing {
+    pub fn told(&self) -> Option<String> {
+        let told = || format!("{} is no place on the time scale", self.text);
+        self.wrong.then(told)
+    }
+}
+/// A place on the main time scale, to drag or to type in. One that nobody edits keeps what
+/// its text leaves out.
 pub(super) fn place_field(
     ui: &mut egui::Ui,
     place: &mut u64,
-    speed: f64,
-    show: impl Fn(u64) -> String,
-    read: impl Fn(&str) -> Option<u64>,
-    error: &mut String,
+    typing: &mut Option<Typing>,
+    (units, speed): (Units, f64),
+    show: impl Fn(Units, u64) -> String,
+    read: impl Fn(Units, &str) -> Option<u64>,
 ) {
-    let shown = show(*place);
-    let wrong = std::cell::RefCell::new(None);
-    let field = egui::DragValue::new(place)
-        .speed(speed)
-        .update_while_editing(false)
-        .custom_formatter(|at, _| show(at as u64))
-        .custom_parser(|text| {
-            let text = text.trim();
-            if text == shown {
-                return None;
-            }
-            let at = read(text);
-            *wrong.borrow_mut() = Some(match at {
-                Some(_) => String::new(),
-                None => format!("{text} is no place on the main time scale"),
-            });
-            at.map(|at| at as f64)
+    let id = ui.next_auto_id();
+    if typing.is_none() && ui.memory(|m| m.has_focus(id)) {
+        let first = show(units, *place);
+        *typing = Some(Typing {
+            units,
+            text: first.clone(),
+            first,
+            wrong: false,
         });
-    ui.add(field);
-    if let Some(told) = wrong.into_inner() {
-        *error = told;
     }
+    let Some(own) = typing else {
+        let field = egui::DragValue::new(place).speed(speed);
+        ui.add(field.custom_formatter(|at, _| show(units, at as u64)));
+        return;
+    };
+    let least = ui.spacing().interact_size;
+    let field = egui::TextEdit::singleline(&mut own.text)
+        .id(id)
+        .clip_text(false)
+        .min_size(least)
+        .desired_width(least.x);
+    own.wrong = !ui.add(field).has_focus();
+    if !own.wrong {
+        return;
+    }
+    let text = own.text.trim();
+    if text != own.first {
+        let Some(at) = read(own.units, text) else {
+            return;
+        };
+        *place = at;
+    }
+    *typing = None;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
