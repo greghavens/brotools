@@ -32,8 +32,7 @@ fn between(from: u64, to: u64) -> Result<i64> {
 impl Session {
     /// Where the session ends. What frozen tracks hold counts as well.
     pub fn end(&self) -> Result<u64> {
-        let clips = self.tracks.iter().flat_map(Track::recordings);
-        let last = clips.map(|c| c.span().end).max().unwrap_or(0);
+        let last = self.tracks.iter().map(Track::last).max().unwrap_or(0);
         let least = self.minimum_frames.unwrap_or(0);
         Ok(last.max(least).max(Score::compile(self)?.end))
     }

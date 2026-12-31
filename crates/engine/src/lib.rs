@@ -19,6 +19,8 @@ pub use mixdown::{MOST_SOURCES, MixSource, Mixdown};
 mod consolidate;
 mod crossfade;
 pub use crossfade::FadeShape;
+mod delays;
+pub use delays::{DelayProps, Timing, Waits, delay_limit};
 mod editor;
 mod folders;
 mod follow;
@@ -443,7 +445,8 @@ impl Session {
         if player.graph.is_none() {
             let heard = own.heard()?;
             let tracks = &heard.played()?.tracks;
-            (player.graph, _) = routing::Graph::compile(tracks, true, self.sample_rate)?;
+            let off = self.grouping.uncompensated;
+            (player.graph, _) = routing::Graph::compile(tracks, true, self.sample_rate, off)?;
         }
         if let Some(graph) = &mut player.graph {
             graph.direct_capture = false;
@@ -500,7 +503,12 @@ impl Session {
             player.score = midi::Score::compile(self)?;
             return Ok(player);
         }
-        let (mut graph, controls) = routing::Graph::compile(&self.tracks, false, self.sample_rate)?;
+        let (mut graph, controls) = routing::Graph::compile(
+            &self.tracks,
+            false,
+            self.sample_rate,
+            self.grouping.uncompensated,
+        )?;
         if let Some(graph) = &mut graph {
             graph.place_outputs(&self.outputs);
         }
@@ -557,7 +565,8 @@ impl Session {
                     .map_or(audio.len(), |r| r.len().min(audio.len()));
                 let stop = validate_region(t, c, length as u64)?;
                 // A group or loop may go on in silence after its last clip.
-                end = end.max(stop).max(c.span().end);
+                let last = stop.max(c.span().end);
+                end = end.max(last.saturating_sub(t.routing.lead as u64));
                 for part in layers.audible(n) {
                     regions.push(Region {
                         source: Source::Audio(audio.clone(), right.clone()),
@@ -590,6 +599,7 @@ impl Session {
             routing::fits(end, graph.latency, self.sample_rate)?;
         }
         let mut player = Player {
+            early: 0,
             graph,
             controls,
             monitor: None,
@@ -716,7 +726,12 @@ impl Session {
         heard.check_strips()?;
         let heard = heard.played()?;
         let end = self.end()?;
-        routing::Graph::check(&heard.tracks, self.sample_rate, end)?;
+        routing::Graph::check(
+            &heard.tracks,
+            self.sample_rate,
+            end,
+            self.grouping.uncompensated,
+        )?;
         let score = midi::Score::compile(&heard)?;
         let scales = score.scales(&heard)?;
         heard.beats(&score, end)?;
@@ -836,6 +851,8 @@ struct Region {
     channel: Option<usize>,
 }
 pub struct Player {
+    /// Frames to render ahead of the session.
+    early: u64,
     graph: Option<routing::Graph>,
     controls: plugins::Controls,
     monitor: Option<Vec<automation::Trims>>,
@@ -1782,7 +1799,7 @@ impl Player {
         if self.processed() {
             // Tails and envelopes depend on everything before the range, and
             // the output trails the timeline by the plug-in latency.
-            let late = self.latency() as u64;
+            let late = self.latency() as u64 - self.early;
             let moved = |at: u64| at.checked_add(late).ok_or("this lies too far out");
             let (start, end) = (moved(range.start)?, moved(range.end)?);
             self.seek(0);

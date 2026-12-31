@@ -12,14 +12,27 @@ pub struct Frozen {
     pub made: u64,
     /// How many inserts, from the top, the audio already went through.
     pub inserts: usize,
+    /// How far ahead of the session the audio begins. The clips are that much later.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub lead: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clips: Vec<Clip>,
 }
 
+fn is_zero(frames: &u64) -> bool {
+    *frames == 0
+}
 impl Track {
     /// The clips on the timeline and those of the frozen audio.
     pub(super) fn recordings(&self) -> impl Iterator<Item = &Clip> {
         self.clips.iter().chain(self.heard_frozen())
+    }
+    /// Where the last of these ends. Frozen audio can have a start ahead of the session.
+    pub(super) fn last(&self) -> u64 {
+        let end = |clips: &[Clip]| clips.iter().map(|c| c.span().end).max().unwrap_or(0);
+        let own = end(&self.clips).saturating_sub(self.routing.lead as u64);
+        let lead = self.frozen.as_ref().map_or(0, |f| f.lead);
+        own.max(end(self.heard_frozen()).saturating_sub(lead))
     }
     fn heard_frozen(&self) -> &[Clip] {
         self.frozen.as_ref().map_or(&[], |f| &f.clips)
@@ -81,7 +94,8 @@ impl Session {
         if self.tracks.iter().all(|t| t.frozen.is_none()) {
             return Ok(Cow::Borrowed(self));
         }
-        let arrive = routing::arrivals(&self.tracks, self.sample_rate)?;
+        let arrive =
+            routing::arrivals(&self.tracks, self.sample_rate, self.grouping.uncompensated)?;
         // A lane nobody hears holds nothing up.
         let asleep = takes::asleep(&self.tracks);
         let mut doc = self.clone();
@@ -99,7 +113,11 @@ impl Session {
             // An unavailable plug-in keeps its slot and passes the audio on.
             slots.fill(plugins::Insert::standing_in(Default::default()));
             track.clips = frozen.clips;
-            (track.routing.frozen, track.routing.printed) = (true, arrive + late);
+            (track.routing.frozen, track.routing.spent) = (true, late);
+            let lag = delays::Lag::of(track, 0, self.sample_rate, self.grouping.uncompensated);
+            // The strip has to wait for what comes ahead of the session.
+            track.routing.lead = usize::try_from(frozen.lead)?;
+            track.routing.printed = (arrive + late - lag.printed).max(track.routing.lead);
             if let Some(midi) = &mut track.midi {
                 // The tempo stays, the notes are in the audio.
                 midi.hush();
@@ -179,10 +197,11 @@ impl Session {
         let root = parent(project).canonicalize()?.join(FOLDER);
         let made = self.render(project, pool, &jobs, &root, "freeze", (reserved, watch))?;
         let mut doc = self.clone();
-        for (n, (job, clips)) in jobs.iter().zip(made.clips).enumerate() {
+        for (n, (job, (clips, lead))) in jobs.iter().zip(made.clips).enumerate() {
             doc.tracks[job.track].frozen = Some(Box::new(Frozen {
                 made: stamp + n as u64,
                 inserts: job.inserts,
+                lead,
                 clips,
             }));
         }
