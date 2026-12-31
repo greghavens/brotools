@@ -48,6 +48,10 @@ pub struct TrackProps {
     /// A MIDI track shows its clips, which take the edits, and not its notes.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub note_clips: bool,
+    /// Where its notes ended before clips reached further. It ends there again without
+    /// them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notes_end: Option<u64>,
     /// The keyboard and channel that a MIDI track records.
     #[serde(skip_serializing_if = "midi_heard::Listen::is_all")]
     pub listen: midi_heard::Listen,
@@ -221,6 +225,7 @@ impl TrackProps {
                 comments: self.comments.clone(),
                 delay: self.delay,
                 note_clips: self.note_clips,
+                notes_end: self.notes_end,
                 listen: self.listen.clone(),
                 mark: self.mark,
                 input_only: self.input_only,
@@ -368,7 +373,12 @@ impl Session {
     /// and with the faders and mutes of VCA masters and folders applied. Hand
     /// these tracks to the live mixer.
     pub fn heard(&self) -> Result<Cow<'_, Self>> {
-        self.heard_tracks().map(Self::with_outputs)
+        // Muted clips of notes first, as what they take away is on the sheet.
+        let doc = match self.hushed()? {
+            Cow::Borrowed(doc) => doc.heard_tracks()?,
+            Cow::Owned(doc) => Cow::Owned(doc.heard_tracks()?.into_owned()),
+        };
+        Ok(Self::with_outputs(doc))
     }
     fn heard_tracks(&self) -> Result<Cow<'_, Self>> {
         let shut = takes::shut(&self.tracks);
