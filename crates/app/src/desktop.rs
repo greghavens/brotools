@@ -342,6 +342,8 @@ struct Studio {
     /// Clips on their way from the Clip List to a track.
     held_clips: clip_list::Held,
     clip_list: clip_list::Bin,
+    /// How often the session was replaced or edited.
+    edits: u64,
     show: tracks::Show,
     mixer_show: mix::Show,
     units: rulers::Units,
@@ -848,6 +850,7 @@ impl Studio {
         if self.tape.live.is_some() {
             return Err(live::BUSY.into());
         }
+        doc.mark_clips();
         let steady = std::mem::take(&mut self.editing.steady);
         let carry = std::mem::take(&mut self.editing.carry);
         let replaces = std::mem::take(&mut self.editing.replaces) || self.path != path;
@@ -879,6 +882,7 @@ impl Studio {
                 self.rack.follow(&solo::Solo::places(old, &doc), old, &doc);
             }
             self.doc = Some(doc);
+            self.edits += 1;
             self.recovery.changed();
             return Ok(());
         }
@@ -976,6 +980,7 @@ impl Studio {
         self.end = end;
         self.cycle.resize(end);
         self.doc = Some(doc.clone());
+        self.edits += 1;
         // The old one plays on meanwhile.
         let next = carry.then(|| self.successor(&doc));
         // Once it is over it moves no more, so where it got to is read after.
@@ -3501,6 +3506,7 @@ impl Studio {
         self.clipboard = None;
         self.path = path;
         self.doc = Some(next);
+        self.edits += 1;
         self.history = History::default();
         self.status = "Saved new project · Undo history reset for new media paths".into();
         self.tell_loose();
