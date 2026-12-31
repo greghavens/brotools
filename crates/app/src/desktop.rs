@@ -475,16 +475,35 @@ fn clip_members(session: &Session, index: usize, clip: usize) -> Result<Vec<usiz
     Ok(vec![index, other])
 }
 
+/// A clip as a drag would leave it, or none where it cannot go. One that is ahead
+/// of the session is shown at its start.
+fn shifted(clip: &brotools_engine::Clip, by: i128) -> Option<brotools_engine::Clip> {
+    let start = (i128::from(clip.start) + by).max(0);
+    let end = start + i128::from(clip.frames);
+    // One that is too late already may come back.
+    let latest = i128::from(brotools_engine::LATEST);
+    let start = u64::try_from(start).ok()?;
+    (end <= latest || by <= 0).then(|| brotools_engine::Clip {
+        start,
+        ..clip.clone()
+    })
+}
 /// The outline of a clip as a drag would leave it, with its ramps.
 fn ghost(p: &egui::Painter, row: Rect, clip: &brotools_engine::Clip, x: impl Fn(u64) -> f32) {
-    let end = clip.start + clip.frames;
+    let end = clip.start.saturating_add(clip.frames);
     let shape = Rect::from_x_y_ranges(x(clip.start)..=x(end), row.y_range()).shrink2(vec2(0., 1.));
     let line = Stroke::new(2_f32, C::WHITE);
     p.rect_stroke(shape, 4., line, egui::StrokeKind::Inside);
     if let Some(f) = clip.fades {
         let top = |at| pos2(x(at), shape.top());
         if f.fade_in > 0 && f.first == clip.offset {
-            p.line_segment([shape.left_bottom(), top(clip.start + f.fade_in)], line);
+            p.line_segment(
+                [
+                    shape.left_bottom(),
+                    top(clip.start.saturating_add(f.fade_in)),
+                ],
+                line,
+            );
         }
         if f.fade_out > 0 && f.end == clip.offset + clip.frames {
             p.line_segment([top(end - f.fade_out), shape.right_bottom()], line);
@@ -831,17 +850,35 @@ impl Studio {
         self.status = if back { "Undone" } else { "Redone" }.into();
         Ok(())
     }
-    /// Take over an edited session, unless the edit reached a frozen track.
+    /// Take over an edited session, unless the edit reached a frozen track or went
+    /// beyond the latest time.
     fn refresh(&mut self, doc: Session, path: PathBuf, pool: MediaPool) -> Result<()> {
+        self.replace(doc, path, pool, true)
+    }
+    /// The same with what was just recorded, which is kept wherever it lies.
+    fn keep_take(&mut self, doc: Session) -> Result<()> {
+        self.replace(doc, self.path.clone(), self.pool.clone(), false)
+    }
+    fn replace(&mut self, doc: Session, path: PathBuf, pool: MediaPool, bound: bool) -> Result<()> {
         if let Some(old) = self.doc.as_ref().filter(|_| self.path == path)
             && let Err(e) = old.check_frozen(&doc)
         {
             self.editing.steady = Default::default();
             return Err(e);
         }
-        self.take_up(doc, path, pool)
+        self.take_in(doc, path, pool, bound)
     }
-    fn take_up(&mut self, mut doc: Session, path: PathBuf, mut pool: MediaPool) -> Result<()> {
+    /// Another session, or an earlier state of this one.
+    fn take_up(&mut self, doc: Session, path: PathBuf, pool: MediaPool) -> Result<()> {
+        self.take_in(doc, path, pool, false)
+    }
+    fn take_in(
+        &mut self,
+        mut doc: Session,
+        path: PathBuf,
+        mut pool: MediaPool,
+        bound: bool,
+    ) -> Result<()> {
         if self.tape.live.is_some() {
             return Err(live::BUSY.into());
         }
@@ -881,6 +918,9 @@ impl Studio {
         }
         let plan = doc.audition(&path, &mut pool)?;
         let end = plan.end();
+        if let Some(old) = self.doc.as_ref().filter(|_| bound && self.path == path) {
+            old.check_latest(&doc, [self.end, end])?;
+        }
         let score = plan.into_score();
         let peaks = waves::load(&doc, &path, &pool)?;
         let carry = carry && !self.paused && self.playback.is_some();
@@ -2408,7 +2448,7 @@ impl Studio {
             existing.tracks.append(&mut next.tracks);
             next = existing;
         }
-        self.refresh(next, project, self.pool.clone())?;
+        self.replace(next, project, self.pool.clone(), false)?;
         if let Some(previous) = before {
             self.history.record(previous);
         }
@@ -3238,12 +3278,13 @@ impl Studio {
                         p.vline(x(to), row.y_range(), Stroke::new(2_f32, C::WHITE));
                         // All that is selected with it goes along.
                         let own = edits::picked(doc, (i, clip)).unwrap_or_default();
-                        for (t, c) in own {
-                            let mut ghost = doc.tracks[t].clips[c].clone();
-                            let by = to as i64 - from as i64;
-                            ghost.start = ghost.start.saturating_add_signed(by);
-                            ghosts.push((t, ghost));
-                        }
+                        let by = i128::from(to) - i128::from(from);
+                        let moved = |(t, c): (usize, usize)| {
+                            Some((t, shifted(&doc.tracks[t].clips[c], by)?))
+                        };
+                        // What cannot be dropped has no outline.
+                        let moved = own.into_iter().map(moved).collect::<Option<Vec<_>>>();
+                        ghosts.extend(moved.unwrap_or_default());
                         if touch.drag_stopped() {
                             self.drag = None;
                             action = Some(Action::Move(i, clip, to));
@@ -3333,7 +3374,7 @@ impl Studio {
             for (t, clip) in &ghosts {
                 if let Some((_, row)) = rows.iter().find(|row| row.0 == *t) {
                     let whole = Rect::from_x_y_ranges(
-                        x(clip.start)..=x(clip.start + clip.frames),
+                        x(clip.start)..=x(clip.start.saturating_add(clip.frames)),
                         row.y_range(),
                     );
                     // Its full height, also where a part of the track is out of sight.
@@ -3970,6 +4011,9 @@ impl Studio {
     }
 }
 
+#[cfg(test)]
+#[path = "desktop/latest_tests.rs"]
+mod latest_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
