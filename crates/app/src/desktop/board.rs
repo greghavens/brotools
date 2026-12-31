@@ -95,6 +95,7 @@ pub(super) enum Do {
     Coalesce,
     /// Mute these sends, or have all of them back.
     MuteSends(Bank),
+    ClearClips,
 }
 /// Which sends of a track, by their columns.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -468,6 +469,7 @@ impl Studio {
                 }
                 self.mute_sends(&tracks, slots, mutes.contains(&false))?;
             }
+            Do::ClearClips => self.meters.darken(),
             Do::Render(press) => {
                 let first = some()?.first().copied();
                 self.press_render(first.ok_or("select a track first")?, press);
@@ -932,6 +934,8 @@ impl Studio {
         ui.separator();
         self.render_menu(ui);
         p.item(ui, open, "Create Click Track", "", Do::Click);
+        let name = "Clear All Clip Indicators";
+        p.item(ui, open, name, "Alt+C", Do::ClearClips);
         let vca = all(Kind::Vca);
         p.item(ui, vca, "Coalesce VCA Master Automation", "", Do::Coalesce);
         for (name, only) in [("Input Only", true), ("Auto Input", false)] {
@@ -1008,6 +1012,7 @@ impl Studio {
             (shift, Key::Q, Do::MuteSends(Bank::All)),
             (shift, Key::Num4, Do::MuteSends(Bank::First)),
             (shift, Key::Num5, Do::MuteSends(Bank::Second)),
+            (alt, Key::C, Do::ClearClips),
         ];
         let hit = ctx.input_mut(|i| {
             let at = i.events.iter().position(|e| {
