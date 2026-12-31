@@ -620,12 +620,16 @@ pub fn trim(old: &Volume, by: &Ride, back: u64) -> Result<Volume> {
             if moves(old) && moves(&(1., by.clone())) {
                 (1..PARTS).for_each(|n| {
                     let at = a + (frame - a) * n / PARTS;
-                    ride.note(at, level(at).min(MAX_GAIN));
+                    ride.note(at, level(at));
                 });
             }
         }
-        ride.note(frame, level(frame).min(MAX_GAIN));
+        ride.note(frame, level(frame));
         before = Some(frame);
+    }
+    // The fader and its points can each take this much.
+    if ride.lines().iter().any(|l| l.1 > MAX_GAIN * MAX_GAIN) {
+        return Err("this change is louder than the automation can be".into());
     }
     write(old, &ride, 1)
 }
