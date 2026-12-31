@@ -188,11 +188,11 @@ impl Usual {
                 check(ui, place, &mut self.tips, "Show Tool Tips");
             }
             Page::Operation => {
-                head(ui, 170., "Record");
+                head(ui, 186., "Record");
                 let word = "Latch Record Enable Buttons";
-                check(ui, at(194., 14., 20., 420.), &mut self.latch, word);
-                head(ui, 264., "Scrub/Shuttle");
-                let place = at(286., 14., 20., 420.);
+                check(ui, at(208., 14., 20., 420.), &mut self.latch, word);
+                head(ui, 284., "Scrub/Shuttle");
+                let place = at(306., 14., 20., 420.);
                 check(ui, place, &mut self.scrubs, scrub::FOLLOWS);
             }
             Page::Editing => {
