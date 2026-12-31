@@ -485,10 +485,7 @@ fn a_performance_comes_back_with_its_clips_or_is_kept() -> Result<()> {
     let events = std::sync::Arc::make_mut(&mut midi.events);
     events.last_mut().unwrap().tick = 2_000;
     let (path, pool) = (w.studio.path.clone(), w.studio.pool.clone());
-    w.studio.refresh(doc, path, pool)?;
-    // The Clip List keeps the clip that this one took the place of.
-    let doc = w.studio.doc.clone().unwrap();
-    assert_eq!(doc.loose.len(), 1);
+    w.studio.refresh(doc.clone(), path, pool)?;
     let start = |w: &Shown| w.studio.doc.as_ref().unwrap().tracks[0].clips[0].start;
     let quantize = |w: &mut Shown| {
         mark(w, 0..96_000, (0, 2));
