@@ -56,12 +56,7 @@ impl Source {
         self.tracks.iter().all(|(id, own)| {
             let track = |t: &&brotools_engine::Track| t.props.mark.id() == Some(*id);
             let now = doc.tracks.iter().find(track);
-            now.is_some_and(|t| {
-                heard(t, &self.range)
-                    .into_iter()
-                    .map(|h| h.0)
-                    .eq(own.iter().cloned())
-            })
+            now.is_some_and(|t| playing(t, &self.range) == *own)
         })
     }
 }
@@ -92,7 +87,8 @@ struct Found {
 }
 pub(super) struct Detective {
     mode: Mode,
-    /// The beats that were cut at last, for as long as the same plays there.
+    /// The beats that were cut at last, with all tracks that were. They count on
+    /// each for as long as the same plays there.
     cut: Option<(Source, Triggers)>,
     /// What Conform has to say.
     note: String,
@@ -208,6 +204,11 @@ fn heard(track: &brotools_engine::Track, range: &Range<u64>) -> Vec<(Stretch, us
         }
     }
     out
+}
+
+/// The same without the clips.
+fn playing(track: &brotools_engine::Track, range: &Range<u64>) -> Vec<Stretch> {
+    heard(track, range).into_iter().map(|h| h.0).collect()
 }
 
 impl Studio {
@@ -429,13 +430,18 @@ impl Studio {
     /// How far each selected clip goes to the bar and beat that it stands for.
     fn conform(&self, d: &Detective) -> Result<brotools_engine::ClipMoves> {
         let area = self.work()?;
-        let mut passage = self.passage(d, area.range.clone())?;
+        let plain = self.passage(d, area.range.clone())?;
         let clips = area.whole()?;
         let doc = self.doc.as_ref().ok_or("open a session")?;
-        let cut = d.cut.as_ref();
-        if let Some((_, beats)) = cut.filter(|c| self.aims(&c.0, &area) && c.0.holds(doc)) {
-            passage = beats.pinned(&passage)?;
-        }
+        let cut = d.cut.as_ref().filter(|c| self.aims(&c.0, &area));
+        let was_cut = |t: usize| {
+            let track = &doc.tracks[t];
+            let own = cut.zip(track.props.mark.id());
+            let own = own.and_then(|(cut, id)| cut.0.tracks.get(&id));
+            own.is_some_and(|own| playing(track, &area.range) == *own)
+        };
+        let (cut_ones, others): (brotools_engine::Clips, brotools_engine::Clips) =
+            clips.iter().partition(|c| was_cut(c.0));
         let bars = Bars::new(doc, &self.score);
         let how = brotools_engine::Conform {
             strength: d.strength.unwrap_or(100),
@@ -444,7 +450,36 @@ impl Studio {
         };
         // Places count the ticks of the counters, as those of the bars do.
         let frame = |p: brotools_engine::Place| bars.at([p.bar, p.beat.into(), p.tick.into()]);
-        doc.conform_moves(clips, &passage, &how, frame)
+        let mut moves = brotools_engine::ClipMoves::new();
+        if !others.is_empty() {
+            moves = doc.conform_moves(&others, &plain, &how, frame)?;
+        }
+        if let Some((_, beats)) = cut.filter(|_| !cut_ones.is_empty()) {
+            let passage = beats.pinned(&plain)?;
+            moves.extend(doc.conform_moves(&cut_ones, &passage, &how, frame)?);
+        }
+        Ok(moves)
+    }
+    /// The selected tracks were cut at these beats.
+    pub(super) fn keep_beats(&mut self, beats: &Triggers) {
+        let (Ok(area), Some(doc)) = (self.work(), &self.doc) else {
+            return;
+        };
+        let own = |t: usize| {
+            let track = &doc.tracks[t];
+            Some((track.props.mark.id()?, playing(track, &area.range)))
+        };
+        let tracks = doc.linked(area.tracks).into_iter().filter_map(own);
+        let tracks = tracks.collect();
+        if let Some(d) = &mut self.editing.detective {
+            let source = Source {
+                path: self.path.clone(),
+                range: area.range,
+                how: d.how,
+                tracks,
+            };
+            d.cut = Some((source, beats.clone()));
+        }
     }
     /// Opens the question which bar and beat a line stands for.
     pub(super) fn ask_trigger(&mut self, at: u64) {
@@ -512,11 +547,7 @@ impl Studio {
             ctx.request_repaint();
         }
         let act = match press {
-            Some(Press::Separate) => {
-                let cut = d.found.as_ref();
-                d.cut = cut.map(|f| (f.source.clone(), f.all.clone()));
-                d.cuts(self)
-            }
+            Some(Press::Separate) => d.cuts(self),
             Some(Press::Conform) => match self.conform(&d) {
                 Ok(moves) => Some(Action::Command(Command::Conform(moves))),
                 Err(e) => {
@@ -772,7 +803,9 @@ impl Detective {
         let beats = self.shown.iter().map(|l| l.at);
         let cuts: BTreeMap<_, _> =
             brotools_engine::beat_cuts(beats, range, studio.frames_of(self.pad));
-        (!self.shown.is_empty()).then_some(Action::Command(Command::SeparateBeats(cuts)))
+        let beats = &self.found.as_ref()?.all;
+        (!self.shown.is_empty())
+            .then(|| Action::Command(Command::SeparateBeats(cuts, beats.clone())))
     }
     fn face(&mut self, ui: &mut egui::Ui) -> Option<Press> {
         let mut press = None;
