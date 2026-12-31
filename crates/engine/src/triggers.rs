@@ -38,6 +38,41 @@ impl Triggers {
         all.dedup_by_key(|t| t.at);
         Self { all }
     }
+    /// Takes in those of another analysis that show. Of any this near to each other
+    /// the first stays, or with `unique` the one that was here before.
+    /// Bars and beats that were typed for the same beat have to agree.
+    pub fn collect(&mut self, from: &Self, shown: &[Line], near: u64, unique: bool) -> Result<()> {
+        let there = self.all.iter().map(|t| t.at).collect::<Vec<_>>();
+        let close = |at: u64| {
+            let n = there.partition_point(|t| *t < at);
+            let both = there[n.saturating_sub(1)..].iter().take(2);
+            both.into_iter().any(|t| t.abs_diff(at) <= near)
+        };
+        let shows = |at: u64| shown.binary_search_by_key(&at, |l| l.at).is_ok();
+        let new = from.all.iter().filter(|t| shows(t.at));
+        let new = new.filter(|t| !unique || !close(t.at));
+        let mut all = self.all.clone();
+        all.extend(new.map(|t| Trigger { kept: true, ..*t }));
+        all.sort_by_key(|t| t.at);
+        let mut agree = true;
+        all.dedup_by(|next, last| {
+            let gone = next.at - last.at <= near;
+            if gone {
+                agree &= last.set.zip(next.set).is_none_or(|(a, b)| a == b);
+                last.set = last.set.or(next.set);
+            }
+            gone
+        });
+        if !agree {
+            return Err("one beat has a different bar and beat here than in the collection".into());
+        }
+        self.all = all;
+        Ok(())
+    }
+    /// The frames of all of them.
+    pub fn places(&self) -> impl Iterator<Item = u64> + '_ {
+        self.all.iter().map(|t| t.at)
+    }
     pub fn is_empty(&self) -> bool {
         self.all.is_empty()
     }

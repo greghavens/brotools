@@ -101,6 +101,22 @@ struct Cut {
     tracks: BTreeMap<u64, BTreeSet<Piece>>,
     beats: Triggers,
 }
+/// Beats collected from one track after the other.
+struct Collection {
+    path: PathBuf,
+    range: Range<u64>,
+    beats: Triggers,
+    /// The analysis that each came with, the first one being 0.
+    passes: BTreeMap<u64, usize>,
+}
+/// The lines of each analysis in a collection.
+const INKS: [C; 5] = [
+    C::from_rgb(120, 190, 255),
+    C::from_rgb(255, 190, 90),
+    C::from_rgb(150, 230, 130),
+    C::from_rgb(240, 130, 200),
+    C::from_rgb(230, 230, 110),
+];
 struct Found {
     source: Source,
     all: Triggers,
@@ -112,6 +128,9 @@ pub(super) struct Detective {
     cut: Option<Cut>,
     /// What Conform and Smooth have to say, each for itself.
     notes: [String; 2],
+    /// The collection shows in place of what was found last.
+    collects: bool,
+    collected: Option<Collection>,
     strength: Option<u8>,
     exclude: Option<u8>,
     /// Of these notes, by so much.
@@ -157,6 +176,8 @@ impl Default for Detective {
             mode: Mode::default(),
             cut: None,
             notes: Default::default(),
+            collects: false,
+            collected: None,
             strength: Some(100),
             exclude: None,
             swing: None,
@@ -194,6 +215,10 @@ enum Press {
     Separate,
     Conform,
     Smooth,
+    /// Put the beats that were found into the collection, all or only new ones.
+    Collect(bool),
+    /// Empty it.
+    Forget,
     /// Go to the next beat, or the one before.
     Next(bool),
     /// The beat was tapped, at this second.
@@ -384,9 +409,14 @@ impl Studio {
         let mut tracks = BTreeSet::new();
         // More or other tracks can be selected by now, as long as the range is
         // the same.
-        if let (Some(found), Some(doc), Some(area)) = (&d.found, doc, area)
+        let from = match (d.collects, &d.collected, &d.found) {
+            (true, Some(own), _) => Some((&own.path, &own.range)),
+            (false, _, Some(found)) => Some((&found.source.path, &found.source.range)),
+            _ => None,
+        };
+        if let (Some(from), Some(doc), Some(area)) = (from, doc, area)
             && d.mode == Mode::Separate
-            && self.aims(&found.source, &area)
+            && from == (&self.path, &area.range)
         {
             match self.passage(d, area.range) {
                 Ok(passage) => {
@@ -505,6 +535,40 @@ impl Studio {
             });
         }
     }
+    /// Adds the beats that show in Normal to the collection.
+    fn collect_beats(&self, d: &mut Detective, unique: bool) -> Result<()> {
+        let found = d.found.as_ref().ok_or("Analyze a track in Normal first")?;
+        let source = &found.source;
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let fits = self.aims(source, &self.work()?) && source.how == d.how;
+        if !fits || !source.holds(doc) {
+            return Err(CHANGED.into());
+        }
+        let passage = self.passage(d, source.range.clone())?;
+        let shown = found.all.lines(&passage, d.sensitivity, d.down_to)?;
+        if shown.is_empty() {
+            return Err("No beats show in Normal. Raise Sensitivity there.".into());
+        }
+        let same = |c: &&Collection| (&c.path, &c.range) == (&source.path, &source.range);
+        let old = d.collected.as_ref().filter(same);
+        let mut beats = old.map_or_else(Default::default, |c| c.beats.clone());
+        beats.collect(&found.all, &shown, self.frames_of(20), unique)?;
+        beats.pinned(&passage)?;
+        let pass = |at| old.and_then(|c| c.passes.get(&at)).copied();
+        // New ones get a color that none of the others has.
+        let used = beats.places().filter_map(pass).collect::<BTreeSet<_>>();
+        let free = (0..).find(|n| !used.contains(n)).unwrap_or(0);
+        let passes = beats.places().map(|at| (at, pass(at).unwrap_or(free)));
+        let new = Collection {
+            path: source.path.clone(),
+            range: source.range.clone(),
+            passes: passes.collect(),
+            beats,
+        };
+        (d.collected, d.made) = (Some(new), None);
+        d.draw();
+        Ok(())
+    }
     /// Opens the question which bar and beat a line stands for.
     pub(super) fn ask_trigger(&mut self, at: u64) {
         let (Some(doc), Some(d)) = (&self.doc, &self.editing.detective) else {
@@ -558,6 +622,12 @@ impl Studio {
             Some(Press::Capture) => self.capture(&mut d),
             Some(Press::Analyze) => self.analyze(&mut d),
             Some(Press::Tap(at)) => self.tap(&mut d, at),
+            Some(Press::Collect(unique)) => self.collect_beats(&mut d, unique),
+            Some(Press::Forget) => {
+                (d.collected, d.made) = (None, None);
+                d.draw();
+                Ok(())
+            }
             _ => Ok(()),
         };
         match done {
@@ -647,6 +717,10 @@ impl Detective {
     /// Works out anew what shows.
     fn draw(&mut self) {
         let lines = match (&self.made, &self.found) {
+            (Some((passage, ..)), _) if self.collects => match &self.collected {
+                Some(own) => own.beats.lines(passage, 100, Pulse::SubBeat),
+                None => Ok(vec![]),
+            },
             (Some((passage, sensitivity, down_to)), Some(found)) => {
                 found.all.lines(passage, *sensitivity, *down_to)
             }
@@ -670,7 +744,11 @@ impl Detective {
     /// The mouse on a track. As long as lines show, whoever grabs within the
     /// selection has hold of them and not of the clips.
     pub fn touch(&mut self, track: usize, hand: &Hand) -> Handled {
-        let Some(range) = self.found.as_ref().map(|f| f.source.range.clone()) else {
+        let range = match self.collects {
+            true => self.collected.as_ref().map(|c| c.range.clone()),
+            false => self.found.as_ref().map(|f| f.source.range.clone()),
+        };
+        let Some(range) = range else {
             return Handled::No;
         };
         let ends = self.drag.is_some() && hand.touch.drag_stopped();
@@ -680,6 +758,17 @@ impl Detective {
         }
         let ctx = &hand.touch.ctx;
         let within = |at: egui::Pos2| range.contains(&(hand.frame)(at.x)) && (hand.grabs)(at);
+        if self.collects {
+            // What was collected is corrected on its own track, in Normal.
+            let at = match hand.touch.drag_started() {
+                true => ctx.input(|i| i.pointer.press_origin()),
+                false => hand.touch.interact_pointer_pos(),
+            };
+            return match at.or(hand.touch.hover_pos()).is_some_and(within) {
+                true => Handled::Yes,
+                false => Handled::No,
+            };
+        }
         let under = |at: egui::Pos2| {
             let near = nearest(&self.shown, (hand.frame)(at.x));
             near.filter(|l| ((hand.x)(*l) - at.x).abs() <= 4.)
@@ -809,9 +898,11 @@ impl Detective {
                 .iter()
                 .find(|(p, ..)| *p == line.pulse)
                 .map_or(1., |p| p.2);
-            let ink = match self.chosen == Some(line.at) {
-                true => ACCENT,
-                false => C::WHITE,
+            let own = self.collected.as_ref().filter(|_| self.collects);
+            let ink = match own.and_then(|c| c.passes.get(&line.at)) {
+                _ if self.chosen == Some(line.at) => ACCENT,
+                Some(pass) => INKS[pass % INKS.len()],
+                None => C::WHITE,
             };
             let p = p.with_clip_rect(p.clip_rect().intersect(lane));
             p.vline(x, lane.y_range(), Stroke::new(wide, ink));
@@ -828,13 +919,16 @@ impl Detective {
     /// Cuts at the beats that show. A setting can have changed in this very
     /// frame.
     fn cuts(&self, studio: &Studio) -> Option<Action> {
-        let range = &self.found.as_ref()?.source.range;
+        // Only for the selection as it is now.
+        self.made.as_ref()?;
+        let (range, all) = match self.collects {
+            true => self.collected.as_ref().map(|c| (&c.range, &c.beats))?,
+            false => self.found.as_ref().map(|f| (&f.source.range, &f.all))?,
+        };
         let beats = self.shown.iter().map(|l| l.at);
         let cuts: BTreeMap<_, _> =
             brotools_engine::beat_cuts(beats, range, studio.frames_of(self.pad));
-        let beats = &self.found.as_ref()?.all;
-        (!self.shown.is_empty())
-            .then(|| Action::Command(Command::SeparateBeats(cuts, beats.clone())))
+        (!self.shown.is_empty()).then(|| Action::Command(Command::SeparateBeats(cuts, all.clone())))
     }
     fn face(&mut self, ui: &mut egui::Ui) -> Option<Press> {
         let mut press = None;
@@ -1007,7 +1101,38 @@ impl Detective {
     }
     fn detection(&mut self, ui: &mut egui::Ui) -> Option<Press> {
         let mut press = None;
-        ui.strong("Detection");
+        ui.horizontal(|ui| {
+            ui.strong("Detection");
+            let names = [(false, "Normal"), (true, "Collection")];
+            let was = self.collects;
+            egui::ComboBox::from_id_salt("detection")
+                .width(96.)
+                .selected_text(names[usize::from(was)].1)
+                .show_ui(ui, |ui| {
+                    for (own, name) in names {
+                        ui.selectable_value(&mut self.collects, own, name);
+                    }
+                });
+            if self.collects != was {
+                (self.made, self.drag, self.chosen) = (None, None, None);
+                self.draw();
+            }
+        });
+        if self.collects {
+            ui.horizontal(|ui| {
+                let found = self.job.is_none() && self.found.is_some();
+                for (name, on, own) in [
+                    ("Add Unique", found, Press::Collect(true)),
+                    ("Add All", found, Press::Collect(false)),
+                    ("Clear All", self.collected.is_some(), Press::Forget),
+                ] {
+                    if ui.add_enabled(on, egui::Button::new(name)).clicked() {
+                        press = Some(own);
+                    }
+                }
+            });
+            return self.cutting(ui).or(press);
+        }
         ui.horizontal(|ui| {
             let name = EMPHASES
                 .iter()
@@ -1033,6 +1158,11 @@ impl Detective {
                 ui.radio_value(&mut self.down_to, pulse, name);
             }
         });
+        self.cutting(ui).or(press)
+    }
+    /// What both kinds of detection end with.
+    fn cutting(&mut self, ui: &mut egui::Ui) -> Option<Press> {
+        let mut press = None;
         ui.horizontal(|ui| {
             let label = ui.label("Trigger Pad");
             ui.add(
