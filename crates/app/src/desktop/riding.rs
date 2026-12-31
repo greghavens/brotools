@@ -2258,6 +2258,8 @@ impl Studio {
         self.advance();
         let at = self.riding.place.map_or(self.cursor, |p| p.0);
         (self.riding.place, self.riding.first) = (None, None);
+        // Their turns are written, and the next pass counts from none again.
+        self.riding.loops.clear();
         let held = !self.riding.holds.is_empty();
         if held {
             // Nobody has heard these up to there.
