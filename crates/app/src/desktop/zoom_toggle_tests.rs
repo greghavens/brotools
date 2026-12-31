@@ -175,6 +175,7 @@ fn preferences_take_effect_with_ok_only() {
         marker: true,
         disarms: false,
         mutes: false,
+        scripts: false,
         follows: false,
         keypad: Default::default(),
         monitor: false,

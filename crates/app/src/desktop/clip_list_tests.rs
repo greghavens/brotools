@@ -218,7 +218,7 @@ fn a_clip_goes_only_where_it_fits() -> Result<()> {
     })?;
     let to = at(&w, 0.2, 0);
     drag(&mut w, "Anna", to)?;
-    assert!(w.studio.status.contains("holds no audio clips"));
+    assert!(w.studio.status.contains("does not show clips of this kind"));
     assert!(w.clips(0).is_empty());
     Ok(())
 }

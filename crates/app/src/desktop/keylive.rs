@@ -384,16 +384,17 @@ impl Studio {
     }
     /// Record Enable of a track of notes while a take runs. False if this is
     /// not one, or if the buttons do more than that now.
-    pub(super) fn arm_live(&mut self, i: usize, how: arm::Press) -> bool {
+    /// None if this is not about such a track.
+    pub(super) fn arm_live(&mut self, i: usize, how: arm::Press) -> Option<Result<()>> {
         let (Some(doc), Some(live)) = (&self.doc, &self.tape.live) else {
-            return false;
+            return None;
         };
         let one = matches!(
             how,
             arm::Press::Record(arm::Reach::One | arm::Reach::Picked)
         );
         if !one || !arm::playable(doc, i) || live.by_track().is_some() {
-            return false;
+            return None;
         }
         let before = self.arm.clone();
         let picked = self.chosen();
@@ -401,11 +402,11 @@ impl Studio {
         let done = self.arm.press(doc, i, &picked.collect(), how, false);
         // Audio tracks stay as they are until the take is over.
         self.arm.on = before.on.clone();
-        if let Err(e) = done.and_then(|()| self.follow_buttons()) {
+        let done = done.and_then(|()| self.follow_buttons());
+        if done.is_err() {
             self.arm = before;
-            self.status = format!("Error · {e}");
         }
-        true
+        Some(done)
     }
     /// Arms the next or the last track of notes in place of this one.
     pub(super) fn pass_arming(&mut self, back: bool) {
