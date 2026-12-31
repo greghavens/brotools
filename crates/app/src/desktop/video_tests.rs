@@ -53,13 +53,13 @@ fn a_movie_is_read_cut_and_shown_where_the_cursor_is() -> Result<()> {
     std::fs::write(&path, movie(50))?;
     let own = movie::open(&path)?;
     assert_eq!((own.size, own.pace, own.count), ([4, 2], [25, 1], 50));
-    let shown = Reader::new(own.clone())?.picture(7)?;
+    let shown = Reader::new(own.clone(), Arc::default())?.picture(7)?;
     assert_eq!(
         (shown.size, &shown.pixels[..4]),
         ([4, 2], &[7, 10, 20, 255][..])
     );
     let wav = dir.path().join("Scene.wav");
-    own.write_sound(&wav)?;
+    own.write_sound(48_000, std::fs::File::create(&wav)?, &Arc::default())?;
     let heard = hound::WavReader::open(&wav)?.into_samples::<i16>();
     assert_eq!(heard.map_while(|x| x.ok()).nth(30_000), Some(30_000));
     // A damaged one is refused by its name, and never more than that.
@@ -72,7 +72,7 @@ fn a_movie_is_read_cut_and_shown_where_the_cursor_is() -> Result<()> {
     std::fs::write(&path, &whole)?;
 
     let mut w = Window::new()?;
-    w.studio.take_video(&own, Place::Start, false);
+    w.studio.take_video(Box::new(own), Place::Start, false);
     assert_eq!(w.studio.end, 96_000);
     // 30 frames in the session, and 25 in the movie.
     assert!(w.studio.uneven_words().is_some());
@@ -98,8 +98,8 @@ fn a_movie_is_read_cut_and_shown_where_the_cursor_is() -> Result<()> {
     let since = Instant::now();
     loop {
         w.studio.follow_picture(&w.ctx);
-        if let Some(((_, n), _)) = &w.studio.videos.shown {
-            assert_eq!(*n, 27);
+        if let Some(shown) = &w.studio.videos.shown {
+            assert_eq!(shown.which.1, 27);
             break;
         }
         assert!(since.elapsed() < Duration::from_secs(20));
