@@ -584,25 +584,13 @@ impl Studio {
             beats: d.beats,
             unit: d.unit,
         };
-        // One that begins at the end stays.
-        let bars = Bars::new(doc, &self.score);
-        let end = passage.range().end;
-        let (was, next) = (bars.signature(end.saturating_sub(1)), bars.signature(end));
-        let after = match was == next {
-            true => meter,
-            false => Meter {
-                beats: next.0,
-                unit: u8::try_from(next.1)?,
-            },
-        };
-        let meters = [meter, after];
         if doc.tracks.iter().any(|t| t.midi.is_some()) {
-            let ask = edit_dialogs::Dialog::Realign(marks, meters, true);
+            let ask = edit_dialogs::Dialog::Realign(marks, meter, true);
             self.editing.dialog = Some(ask);
             return Ok(None);
         }
         Ok(Some(Action::Command(Command::MarkBeats(
-            marks, meters, true,
+            marks, meter, true,
         ))))
     }
     /// Opens the question which bar and beat a line stands for.
