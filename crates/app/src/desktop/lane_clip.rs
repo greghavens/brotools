@@ -120,6 +120,9 @@ impl Studio {
         let span = self.span.as_ref();
         let own = self.chosen_lane().zip(span.map(tools::Span::range));
         let ((track, _, what), range) = own.ok_or("click in an automation lane first")?;
+        if what.is_plugin() {
+            return Err("the clipboard does not hold plug-in automation of a lane yet".into());
+        }
         Ok((track, what, range))
     }
     /// The tracks that an edit of this lane changes, and how many of the group

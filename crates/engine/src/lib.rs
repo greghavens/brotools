@@ -71,6 +71,7 @@ pub use safe::Part;
 mod schedule;
 mod silence;
 pub use silence::{Naming, Quiet, Silence, Strip};
+mod smooth;
 mod sound;
 pub use sound::Sound;
 mod start;
@@ -127,7 +128,7 @@ pub use writing::{
     Automated, AutomationMode, MuteRide, Mutes, PanRide, PanSide, Path as PanPath, Ride, Still,
     Volume,
     breakpoints::pieces::{CurveOf, Piece},
-    breakpoints::{PointEdit, edit_pan, edit_volume},
+    breakpoints::{PointEdit, edit_pan, edit_spots, edit_volume},
     level_at, muted_at, pan_at, write, write_mutes, write_pan,
 };
 

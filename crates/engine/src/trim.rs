@@ -296,7 +296,7 @@ impl Session {
 
 impl Clip {
     /// Fades at the edge that moves go with it.
-    fn widen(&mut self, starts: bool, by: u64) {
+    pub(super) fn widen(&mut self, starts: bool, by: u64) {
         let (first, end) = (self.offset, self.offset + self.frames);
         self.frames += by;
         if starts {
