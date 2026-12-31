@@ -30,7 +30,7 @@ pub(super) enum Dialog {
         place: String,
     },
     /// New beats from Beat Detective, and whether notes stay on their samples.
-    Realign(Vec<(u64, Place)>, [Meter; 2], bool),
+    Realign(Vec<(u64, Place)>, Meter, bool),
 }
 impl Dialog {
     fn title(&self) -> &'static str {
@@ -503,7 +503,7 @@ impl Studio {
             Dialog::Grid(ms) => Command::SeparateOnGrid(ms),
             Dialog::Transients(ms) => return self.separate_at_transients(ms),
             Dialog::Unloop => Command::Unloop(Unloop::Remove),
-            Dialog::Realign(marks, meters, stay) => Command::MarkBeats(marks, meters, stay),
+            Dialog::Realign(marks, meter, stay) => Command::MarkBeats(marks, meter, stay),
             Dialog::Shift(mut shift) => {
                 if let Err(e) = shift.settle(&bars) {
                     self.status = format!("Error · {e}");
