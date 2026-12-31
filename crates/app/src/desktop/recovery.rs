@@ -41,8 +41,6 @@ struct Snapshot {
     digest: String,
     /// What a Pro Tools session needs to find back to its file.
     beside: Vec<(PathBuf, String)>,
-    /// The plug-ins that did not say their state for it.
-    silent: Vec<String>,
 }
 impl Snapshot {
     fn write(dir: &Path, doc: &Session, from: &Path, file: Option<&Original>) -> Result<Self> {
@@ -67,7 +65,6 @@ impl Snapshot {
             path,
             digest,
             beside,
-            silent: vec![],
         })
     }
     fn retire(&self) -> Result<()> {
@@ -85,23 +82,57 @@ impl Snapshot {
         Ok(())
     }
 }
+type Job = thread::JoinHandle<std::result::Result<Snapshot, String>>;
 #[derive(Default)]
 pub(super) struct Recovery {
     due: Option<Instant>,
-    job: Option<thread::JoinHandle<std::result::Result<Snapshot, String>>>,
+    job: Option<Job>,
     last: Option<Snapshot>,
     pending: Vec<Snapshot>,
+    /// Those of a session that needs none any more, still being written.
+    retiring: Vec<Job>,
+    /// The window closes once these are gone.
+    closes: bool,
+    /// How often in a row only a plug-in has changed.
+    alone: u32,
     pub(super) error: Option<String>,
     pub(super) cleanup_error: Option<String>,
 }
 impl Recovery {
     pub(super) fn changed(&mut self) {
+        self.alone = 0;
         // Do not postpone indefinitely during continuous edits.
         self.within(DELAY);
     }
     /// A plug-in has another state, which it can have again and again.
     pub(super) fn changed_by_itself(&mut self) {
-        self.within(DELAY * 10);
+        // From half a minute up to a quarter of an hour, or a plug-in that never rests
+        // would have the session written all the time.
+        self.within(DELAY * 10 * (1 << self.alone.min(5)));
+    }
+    /// Those that nobody needs any more are removed once they are there. Returns whether
+    /// any is still to come.
+    fn drain(&mut self) -> bool {
+        let (done, rest) = std::mem::take(&mut self.retiring)
+            .into_iter()
+            .partition::<Vec<_>, _>(|j| j.is_finished());
+        self.retiring = rest;
+        let any = !done.is_empty();
+        let made = done.into_iter().filter_map(|j| j.join().ok()?.ok());
+        self.pending.extend(made);
+        if any {
+            self.retry_cleanup();
+        }
+        !self.retiring.is_empty()
+    }
+    /// Whether closing has to wait for the last autosave. The window closes by itself
+    /// then.
+    pub(super) fn close_later(&mut self, ctx: &egui::Context) -> bool {
+        self.closes = self.drain();
+        if self.closes {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+        self.closes
     }
     fn within(&mut self, time: Duration) {
         let due = Instant::now() + time;
@@ -134,11 +165,17 @@ impl Recovery {
         !self.pending.is_empty()
     }
     pub(super) fn clean(&mut self) {
-        self.due = None;
-        self.error = self
-            .finish()
-            .err()
-            .map(|e| format!("Autosave worker failed · {e}"));
+        (self.due, self.alone, self.error) = (None, 0, None);
+        // One that is still being written can wait for a plug-in, and nobody waits
+        // for that.
+        match self.job.take() {
+            Some(job) if !job.is_finished() => self.retiring.push(job),
+            job => {
+                self.job = job;
+                let failed = self.finish().err();
+                self.error = failed.map(|e| format!("Autosave worker failed · {e}"));
+            }
+        }
         if let Some(copy) = self.last.take() {
             self.pending.push(copy);
         }
@@ -149,22 +186,20 @@ impl Recovery {
         mut doc: Session,
         from: PathBuf,
         file: Option<Original>,
-        plugs: Option<brotools_hosting::Plugs>,
+        capture: hosts::Capture,
     ) -> Result<()> {
         let dir = root()?;
         self.job = Some(
             thread::Builder::new()
                 .name("session-autosave".into())
                 .spawn(move || {
-                    let plugs = plugs.filter(|p| p.plays(&doc));
-                    let silent = plugs.map(|p| p.fetch(&mut doc, hosts::WAIT));
+                    capture.note(&mut doc, "Autosaved");
                     let made = Snapshot::write(&dir, &doc, &from, file.as_ref());
-                    let mut made = made.map_err(|e| e.to_string())?;
-                    made.silent = silent.unwrap_or_default();
-                    Ok(made)
+                    made.map_err(|e| e.to_string())
                 })?,
         );
         self.due = None;
+        self.alone += 1;
         Ok(())
     }
 }
@@ -198,6 +233,11 @@ impl Studio {
         Ok(Snapshot::write(dir, doc, &self.path, self.original.as_ref())?.path)
     }
     pub(super) fn poll_recovery(&mut self, ctx: &egui::Context) {
+        if self.recovery.drain() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        } else if std::mem::take(&mut self.recovery.closes) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         if let Some(job) = &self.recovery.job {
             if !job.is_finished() {
                 ctx.request_repaint_after(Duration::from_millis(150));
@@ -206,11 +246,6 @@ impl Studio {
             if let Err(e) = self.recovery.finish() {
                 self.recovery.error = Some(format!("Autosave failed · {e}"));
                 self.recovery.due = Some(Instant::now() + Duration::from_secs(15));
-            }
-            let last = self.recovery.last.as_mut();
-            let silent = last.map(|l| std::mem::take(&mut l.silent));
-            if let Some(words) = silent.and_then(|s| hosts::silent(&s)) {
-                self.status = format!("Autosaved · {words}");
             }
             self.recovery.retry_cleanup();
             ctx.request_repaint();
@@ -225,12 +260,10 @@ impl Studio {
             self.recovery.clean();
         } else if let Some(doc) = &self.doc {
             let file = self.original.clone();
-            if let Err(e) = self.recovery.start(
-                doc.clone(),
-                self.path.clone(),
-                file,
-                self.hosts.plugs().cloned(),
-            ) {
+            if let Err(e) =
+                self.recovery
+                    .start(doc.clone(), self.path.clone(), file, self.hosts.capture())
+            {
                 self.recovery.error = Some(format!("Autosave unavailable · {e}"));
                 self.recovery.due = Some(Instant::now() + Duration::from_secs(15));
             }
@@ -253,7 +286,6 @@ mod tests {
                 digest: file_sha256(&path)?,
                 path: path.clone(),
                 beside: vec![],
-                silent: vec![],
             }],
             ..Default::default()
         };
@@ -287,7 +319,11 @@ mod tests {
         studio.saved = studio.doc.clone();
         studio.run(Action::Open(owned.clone()))?;
         assert!(owned.exists() && studio.recovery.due.is_some());
-        studio.recovery.job = Some(thread::spawn(|| Err("write failed".into())));
+        let failed = thread::spawn(|| Err("write failed".into()));
+        while !failed.is_finished() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        studio.recovery.job = Some(failed);
         studio.recovery.clean();
         assert!(
             studio
@@ -304,5 +340,48 @@ mod tests {
         other.retire()?;
         assert_eq!(fs::read_to_string(preserved)?, "edited externally");
         Ok(())
+    }
+    #[test]
+    fn one_that_is_still_written_holds_nobody_up_and_leaves_nothing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Project.brotools");
+        let mut studio = Studio::default();
+        studio.add_midi(None)?;
+        let own = Snapshot::write(dir.path(), studio.doc.as_ref().unwrap(), &path, None)?;
+        let file = own.path.clone();
+        studio.recovery.job = Some(thread::spawn(move || {
+            thread::sleep(Duration::from_millis(600));
+            Ok(own)
+        }));
+        let since = Instant::now();
+        studio.recovery.clean();
+        assert!(since.elapsed() < Duration::from_millis(300));
+        let ctx = egui::Context::default();
+        assert!(studio.recovery.close_later(&ctx) && file.exists());
+        while studio.recovery.drain() {
+            assert!(since.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!file.exists() && !studio.recovery.needs_cleanup());
+        Ok(())
+    }
+    #[test]
+    fn a_plug_in_that_never_rests_is_saved_more_and_more_seldom() {
+        let mut own = Recovery::default();
+        let left = |own: &Recovery| own.due.unwrap() - Instant::now();
+        let mut last = Duration::ZERO;
+        for _ in 0..5 {
+            own.changed_by_itself();
+            assert!(left(&own) > last);
+            last = left(&own);
+            (own.due, own.alone) = (None, own.alone + 1);
+        }
+        assert!(last > Duration::from_secs(400));
+        // An edit is still saved as soon as any.
+        own.changed_by_itself();
+        own.changed();
+        assert!(left(&own) <= DELAY);
+        own.changed_by_itself();
+        assert!(left(&own) <= DELAY);
     }
 }
