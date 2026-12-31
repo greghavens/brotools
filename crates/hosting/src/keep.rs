@@ -723,11 +723,7 @@ impl Keeper {
     fn prepare(&mut self) {
         self.settle();
         let until = Instant::now() + HAND;
-        let owned = self.settings.with(|l| {
-            l.tries(self.place);
-            l.owner().is_some()
-        });
-        let request = owned.then(|| self.settings.ask(until)).flatten();
+        let request = self.settings.prepare(self.place);
         self.prep = Prep::Asks(request, until);
     }
     /// Whatever was on its way is not wanted any more.
@@ -765,7 +761,8 @@ impl Keeper {
             Prep::Asks(request, until) => {
                 let late = Instant::now() >= *until;
                 let waits = request.as_ref().is_some_and(|r| r.answer().is_none());
-                let waits = waits || self.settings.with(|l| l.is_closing());
+                let more = |l: &mut Ledger| waits && l.is_heard() || l.is_closing();
+                let waits = self.settings.with(more);
                 if waits && !late {
                     return Came::Nothing;
                 }
