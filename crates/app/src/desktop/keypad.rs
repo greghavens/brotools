@@ -539,7 +539,7 @@ impl Studio {
             _ if !free => {}
             1 | 2 => {
                 let at = self.whence();
-                self.wind_to(at, self.nudged(at, digit == 2));
+                self.wind_to(at, self.nudged(at, digit == 2), digit == 2);
             }
             4 if !records => self.button(Button::Loop),
             5 if !records => self.turn_mode(live::Mode::Loop),
