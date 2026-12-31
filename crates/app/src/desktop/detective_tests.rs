@@ -827,10 +827,10 @@ fn the_bars_of_the_session_go_by_the_beats() -> Result<()> {
         let was = heard(&w);
         assert!(w.studio.beat_marks(&d)?.is_none());
         let asked = w.studio.editing.dialog.take();
-        let Some(edit_dialogs::Dialog::Realign(marks, meters, true)) = asked else {
+        let Some(edit_dialogs::Dialog::Realign(marks, meter, true)) = asked else {
             panic!("it asks about the notes");
         };
-        let command = Command::MarkBeats(marks, meters, stay);
+        let command = Command::MarkBeats(marks, meter, stay);
         w.studio.run(Action::Command(command))?;
         let now = w.studio.doc.clone().unwrap();
         let bars = Bars::new(&now, &w.studio.score);
