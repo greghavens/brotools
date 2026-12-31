@@ -50,7 +50,8 @@ impl Studio {
     }
 
     fn deliver(&mut self, stems: bool, selection: bool) -> Result<()> {
-        let doc = self.doc.clone().ok_or("open a project first")?;
+        let mut doc = self.doc.clone().ok_or("open a project first")?;
+        let plugs = self.hosts.plugs().cloned();
         let project = self.path.clone();
         let mut pool = self.pool.clone();
         let range = if selection {
@@ -78,6 +79,9 @@ impl Studio {
         };
         self.collection = Some(thread::Builder::new().name("offline-render".into()).spawn(
             move || {
+                if let Some(plugs) = plugs.filter(|p| p.plays(&doc)) {
+                    plugs.fetch(&mut doc, hosts::WAIT);
+                }
                 if stems {
                     doc.print_stems(&project, &dest, range, &mut pool)
                         .map_err(|e| e.to_string())
@@ -86,7 +90,7 @@ impl Studio {
                         dest.set_extension("wav");
                     }
                     let range = range.ok_or("missing selection")?;
-                    doc.compile(&project, &mut pool)
+                    doc.printer(&project, &mut pool)
                         .and_then(|p| p.bounce_range(&dest, range))
                         .map_err(|e| e.to_string())?;
                     Ok(dest)
