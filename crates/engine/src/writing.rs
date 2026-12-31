@@ -241,6 +241,10 @@ impl MuteRide {
             _ => self.moves.push((self.last, on)),
         }
     }
+    /// What was noted behind this frame, or where it turned last, is not over yet.
+    pub fn back_to(&mut self, frame: u64) {
+        self.last = self.last.min(frame.max(self.turned()));
+    }
     /// Goes on from the last one as if it began there.
     pub fn restart(&mut self) {
         let on = self.moves.last().is_some_and(|m| m.1);
