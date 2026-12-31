@@ -56,6 +56,7 @@ mod mix;
 mod names;
 mod notes;
 mod nudge;
+mod overwrite;
 mod palette;
 mod paths;
 mod picker;
