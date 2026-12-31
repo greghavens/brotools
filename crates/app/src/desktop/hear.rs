@@ -3,6 +3,7 @@
 //! time. Playback and takes start and stop without closing anything, so that
 //! nobody who plays loses the sound.
 use super::*;
+use brotools_engine::plugins::Use;
 use brotools_engine::plugins::{Insert, Live, Role, spec};
 use listen::Ear;
 use multitrack::{Armed, Inputs, Multitrack};
@@ -575,8 +576,10 @@ impl Studio {
             }
             return Ok(());
         }
-        let mut strips = match made.live_strips(&self.path, &mut self.pool, &ready, overdub::CHUNK)
-        {
+        self.pool.how = Use::Play;
+        let strips = made.live_strips(&self.path, &mut self.pool, &ready, overdub::CHUNK);
+        self.pool.how = Use::Look;
+        let mut strips = match strips {
             Ok(strips) => strips,
             Err(e) => {
                 // Those in use go on for as much as they are still right for.
