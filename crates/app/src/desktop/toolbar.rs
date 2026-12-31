@@ -690,7 +690,8 @@ impl Studio {
                     if bar {
                         winds.push((place, forward, press.id));
                     }
-                    if since.is_none() {
+                    if since.is_none_or(|time| time <= 0.) {
+                        // Let go, or pressed anew.
                         ui.data_mut(|d| d.remove::<bool>(press.id.with(SPENT)));
                     }
                     let spent_press = ui.data(|d| d.get_temp(press.id.with(SPENT)));
@@ -701,7 +702,7 @@ impl Studio {
                     }
                     if presses > 0 {
                         let to = (0..presses).fold(from, |at, _| self.nudged(at, forward));
-                        wind = Some((from, to, press.id));
+                        wind = Some((from, to, forward, press.id));
                     } else if long {
                         // Ten times the normal speed for as long as it is held.
                         let step = (spent * 10. * f64::from(rate)) as u64;
@@ -712,7 +713,7 @@ impl Studio {
                             false => at.saturating_sub(step),
                         };
                         ui.data_mut(|d| d.insert_temp(name, to));
-                        wind = Some((at, to, press.id));
+                        wind = Some((at, to, forward, press.id));
                     }
                     if held {
                         ui.ctx().request_repaint();
@@ -727,11 +728,11 @@ impl Studio {
             found.map(|w| (w.1, w.2))
         });
         let clicks: Vec<_> = clicks.collect();
-        if let Some((_, last)) = clicks.last() {
+        if let Some((forward, last)) = clicks.last() {
             let to = clicks
                 .iter()
                 .fold(from, |at, (to, _)| self.nudged(at, *to).min(self.end));
-            wind = Some((from, to, *last));
+            wind = Some((from, to, *forward, *last));
         }
         let place = spot(0.);
         let (words, on) = (self.online_words(), self.sync.online);
@@ -866,24 +867,26 @@ impl Studio {
         }
         if let Some(action) = act {
             self.action(action);
-        } else if let Some((at, to, button)) = wind
-            && !self.wind_to(at, to)
+        } else if let Some((at, to, forward, button)) = wind
+            && !self.wind_to(at, to, forward)
         {
             ui.data_mut(|d| d.insert_temp(button.with(SPENT), true));
         }
     }
     /// Winds from one place to another. A loop that plays is not left: at its edge playback
     /// goes on, and the wind is over. Returns whether it can go on.
-    pub(super) fn wind_to(&mut self, at: u64, to: u64) -> bool {
-        let playing = self.playback.is_some() && !self.paused;
+    pub(super) fn wind_to(&mut self, at: u64, to: u64, forward: bool) -> bool {
+        // What follows timecode plays without the loop.
+        let playing = self.playback.is_some() && !self.paused && !self.sync.leads();
         // Dynamic Transport can play outside its loop, and winds there as well.
         let inside = |r: &std::ops::Range<u64>| !self.dynamic.on || r.contains(&at);
         let looped = self.prepared.0.as_ref().filter(|r| playing && inside(r));
-        let Some(start) = looped.filter(|r| !r.contains(&to)).map(|r| r.start) else {
+        let over = |r: &&std::ops::Range<u64>| !r.contains(&to) || !forward && to == r.start;
+        let Some(start) = looped.filter(over).map(|r| r.start) else {
             self.action(Action::Seek(to));
             return true;
         };
-        if start != at && (start > at) == (to > at) {
+        if start != at && (start > at) == forward {
             self.action(Action::Seek(start));
         }
         false
