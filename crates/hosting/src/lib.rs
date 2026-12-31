@@ -17,7 +17,7 @@ mod settings;
 mod units;
 pub mod wire;
 pub use keep::{Helper, Hosting, LEAD, State, Status};
-pub use plugs::{Plugs, Told};
+pub use plugs::{Pinned, Plugs, Told};
 pub use units::{LEVEL, Unit};
 /// The left and the right sample.
 pub type Frame = [f32; 2];
