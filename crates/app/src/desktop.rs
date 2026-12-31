@@ -82,6 +82,8 @@ mod rolls;
 mod routes;
 mod rulers;
 mod score_editor;
+mod scripts;
+pub(crate) use scripts::send as send_script;
 mod scrolling;
 mod scrub;
 mod sends;
@@ -95,6 +97,7 @@ mod start;
 mod step_input;
 mod strip;
 mod surfaces;
+mod surround;
 mod sync;
 mod tabbing;
 mod templates;
@@ -109,6 +112,7 @@ mod usual;
 mod wait;
 mod waves;
 mod window;
+mod wire;
 mod workspace;
 mod zoom_toggle;
 mod zooming;
@@ -173,6 +177,7 @@ pub fn launch(path: Option<PathBuf>) -> Result<()> {
             studio
                 .preferences
                 .load(zoom, &mut studio.inputs.thru_off, keypad);
+            studio.follow_scripts(&cc.egui_ctx);
             if let Some(p) = path {
                 studio.action(Action::Open(p));
             } else if recovery::available() {
@@ -294,6 +299,7 @@ struct Studio {
     view: mix::View,
     meters: mix::Meters,
     delays: delay_view::Delays,
+    scripts: scripts::Scripts,
     mode: tools::Mode,
     tool: tools::Tool,
     scrub: Option<scrub::Scrub>,
@@ -368,6 +374,7 @@ struct Studio {
     palette: palette::Palette,
     setup: session_setup::Setup,
     hardware: hardware::Hardware,
+    surround: surround::Window,
     scrolling: scrolling::Scrolling,
     usage: usage::Usage,
     workspace: workspace::Workspace,
@@ -861,9 +868,22 @@ impl Studio {
         let names = names.collect::<Vec<_>>().join(", ");
         self.status = format!("Error · {names} can only be heard after the recording");
     }
-    fn travel(&mut self, done: usize) -> Result<()> {
+    /// One operation back, or on. Returns whether there was one.
+    fn step(&mut self, redo: bool) -> Result<bool> {
+        // This can close a pass, which is an operation then.
+        self.break_rides();
+        let done = self.history.done();
+        let to = if redo {
+            Some(done + 1)
+        } else {
+            done.checked_sub(1)
+        };
+        to.map_or(Ok(false), |to| self.travel(to))
+    }
+    /// Returns whether it went anywhere.
+    fn travel(&mut self, done: usize) -> Result<bool> {
         let Some(mut doc) = self.doc.clone() else {
-            return Ok(());
+            return Ok(false);
         };
         self.note_choice();
         self.rack.open.iter_mut().for_each(|r| r.hosted.forget());
@@ -889,7 +909,7 @@ impl Studio {
             }
         }
         if self.history.done() == from {
-            return Ok(());
+            return Ok(false);
         }
         self.rack.plan = Some(trail);
         if let Err(err) = self.take_up(doc.clone(), self.path.clone(), self.pool.clone()) {
@@ -914,7 +934,7 @@ impl Studio {
         self.status = if back { "Undone" } else { "Redone" }.into();
         // Only now, as the steps are counted on the way.
         self.limit_undo();
-        Ok(())
+        Ok(true)
     }
     /// Take over an edited session, unless the edit reached a frozen track or went
     /// beyond the latest time.
@@ -1023,6 +1043,7 @@ impl Studio {
                 self.choices = Default::default();
                 self.auto_lanes.lost = false;
                 self.groove_clipboard(None);
+                self.surround.forget();
                 self.riding.forget();
                 self.overtake();
                 // Also if it is read from the same place again.
@@ -1111,6 +1132,7 @@ impl Studio {
             _ => {
                 self.solo.reset();
                 self.solo.update(&doc);
+                self.surround.forget();
                 self.riding.forget();
                 self.arm.reset();
                 self.tape.ready = false;
@@ -1446,7 +1468,7 @@ impl Studio {
                 // What is held right now belongs to it.
                 self.commit_pending_mix();
                 if let Some(doc) = &self.doc
-                    && self.hosts.ask(doc, &self.path, &a)?
+                    && self.hosts.ask(doc, &self.path, &a, self.scripts.quiet)?
                 {
                     self.status = "Waiting for the plug-ins to save their settings".into();
                     return Ok(());
@@ -1770,16 +1792,7 @@ impl Studio {
                 self.settle_point();
             }
             Action::Undo(redo) => {
-                self.break_rides();
-                let done = self.history.done();
-                let to = if redo {
-                    Some(done + 1)
-                } else {
-                    done.checked_sub(1)
-                };
-                if let Some(to) = to {
-                    self.travel(to)?;
-                }
+                self.step(redo)?;
             }
             Action::Recall(done) => {
                 self.break_rides();
@@ -2091,8 +2104,18 @@ impl Studio {
     }
     /// The session as the solo and input buttons leave it.
     fn player(&mut self, doc: &Session) -> Result<Player> {
+        // On all of its channels or on two, by what the device has at this rate.
+        let wide = doc.outputs.iter().any(|o| o.wide.is_some());
+        let there = match wide {
+            true => Some(self.open_out(doc.sample_rate)?.channels),
+            false => None,
+        };
+        self.surround.made = there;
+        let there = there.and_then(|n| u16::try_from(n).ok());
         let player = self.sounding(|own| -> Result<Player> {
-            let mut player = doc.metered(&own.path, &mut own.pool)?;
+            let shown = doc.for_width(there);
+            let mut player = shown.metered(&own.path, &mut own.pool)?;
+            own.surround.strips = doc.channel_strips()?;
             own.add_keys(doc, &mut player);
             Ok(player)
         })?;
@@ -2258,6 +2281,7 @@ impl Studio {
         other.extend((0..strips).filter(|&i| live.is_some_and(|l| l.punched(i))));
         self.meters.listen(mixer, strips, &other);
         self.meters.listen_sends(mixer, self.doc.as_ref(), &other);
+        self.surround.listen(mixer);
         self.hear_load();
         // Once it is over or lost, the cursor read after that is where.
         let how = |p: &Playback| (p.failed(), p.ctrl.done.load(Acquire));
@@ -4151,6 +4175,7 @@ impl eframe::App for Studio {
         self.follow_warps(ctx);
         self.poll_hosts(ctx);
         self.poll_audiosuite(ctx);
+        self.answer_scripts();
         let played = self.inputs.hear();
         let [first, played] = self.part_played(played);
         self.editing.steps.hear(played);
@@ -4512,6 +4537,7 @@ impl Studio {
             || self.workspace.asks()
             || self.editing.strip.as_ref().is_some_and(strip::Window::asks)
             || self.locations.is_some()
+            || self.solo.fader
             || self.routes.is_some()
             || self.setup_open
             || self.gain_editor.is_some()
@@ -4523,6 +4549,12 @@ impl Studio {
     /// The same with the dialogs that leave the session free.
     pub(super) fn dialog_open(&self) -> bool {
         self.asked() || self.editors.spot.is_some() || self.rack.asks() || self.setup.asks()
+    }
+    /// A dialog, a drag or a held control has the session, so nothing else may change it
+    /// now.
+    fn occupied(&self) -> bool {
+        let moves = self.held || self.drag.is_some() || self.turning.is_some();
+        self.dialog_open() || moves || self.holding() || self.editors.edit.dragging()
     }
     /// Decide on a request to close. Comes last, so that an edit made in the
     /// same frame counts.

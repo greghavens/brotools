@@ -460,6 +460,10 @@ impl Ears {
     pub fn peak(&self) -> Option<[f32; 2]> {
         self.out.as_ref().map(|o| o.1.take_peak())
     }
+    /// How many channels the open output has.
+    pub fn channels(&self) -> Option<usize> {
+        self.out.as_ref().map(|o| o.1.channels)
+    }
     /// How much of its time the open output takes, in thousandths.
     pub fn load(&self) -> Option<u64> {
         self.out.as_ref().map(|o| o.1.take_load())
@@ -548,6 +552,11 @@ fn missing(doc: &Session, tracks: &[usize], io: &audio_io::Setup) -> String {
 fn unmixed(e: &dyn std::error::Error) -> String {
     format!("Error · inputs are not heard as they are mixed: {e}")
 }
+/// The last channel of one that is wider than stereo.
+fn last_of(o: &brotools_engine::HardwareOutput) -> Option<u16> {
+    let wide = o.wide?.speakers().len() as u16;
+    Some(o.first.saturating_add(wide - 1))
+}
 /// The channels that it plays on.
 fn spot(o: &brotools_engine::HardwareOutput) -> audio_io::Pick {
     audio_io::Pick {
@@ -578,7 +587,8 @@ impl Studio {
                 .doc
                 .iter()
                 .flat_map(|d| &d.outputs)
-                .map(|o| spot(o).last())
+                // The pair that it is folded down to, if the device has no more.
+                .flat_map(|o| last_of(o).into_iter().chain([spot(o).last()]))
                 .collect(),
         }
     }
@@ -822,6 +832,15 @@ impl Studio {
             self.status = format!("Error · inputs do not hear their key tracks: {e}");
         }
     }
+    /// Opens the output for a player that was just made. One of a surround session is
+    /// for so many channels, and the device can have come back with others.
+    fn open_made(&mut self, rate: u32) -> Result<()> {
+        let there = self.open_out(rate)?.channels;
+        match self.surround.made.is_some_and(|made| made != there) {
+            true => Err("the interface has other channels now. Try again".into()),
+            false => Ok(()),
+        }
+    }
     /// Plays from the next block on. Inputs heard meanwhile go on.
     /// A count-off comes first.
     pub(super) fn start_after(
@@ -830,6 +849,7 @@ impl Studio {
         last: Option<&mut Playback>,
         count: stage::Count,
     ) -> Result<Playback> {
+        self.open_made(player.sample_rate())?;
         let out = self.open_out(player.sample_rate())?;
         match last {
             Some(last) => out.follow(player, last),
@@ -847,7 +867,7 @@ impl Studio {
         heard: &BTreeSet<usize>,
         around: multitrack::Around,
     ) -> Result<(Multitrack, Playback)> {
-        self.open_out(player.sample_rate())?;
+        self.open_made(player.sample_rate())?;
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let (want, list) = (self.want(doc.sample_rate), all(doc));
         let mut on = self.arm.only().clone();

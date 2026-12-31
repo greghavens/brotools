@@ -6,7 +6,7 @@ use std::{borrow::Cow, collections::BTreeSet};
 /// Most of them in one session.
 pub const MOST_OUTPUTS: usize = 64;
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct HardwareOutput {
     /// Shares its names with the buses.
@@ -16,6 +16,12 @@ pub struct HardwareOutput {
     /// It has the next channel too. Otherwise it plays the average of both sides.
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub stereo: bool,
+    /// It has this many more channels, and all that plays into it stands among them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wide: Option<surround::Layout>,
+    /// Its device has all of those channels. Otherwise it plays on two.
+    #[serde(skip)]
+    pub apart: bool,
 }
 fn yes() -> bool {
     true
@@ -51,7 +57,12 @@ impl Session {
             return doc;
         }
         let mut doc = doc.into_owned();
+        let count = doc.tracks.len();
         for i in reached {
+            if let Some(layout) = doc.outputs[i].wide {
+                doc.widen_output(i, layout, count);
+                continue;
+            }
             let mut strip = Track::auxiliary(doc.outputs[i].name.clone());
             strip.routing.exit = Some(i);
             doc.tracks.push(strip);
@@ -69,7 +80,8 @@ impl Session {
             let odd = o.name.is_empty()
                 || o.name.trim() != o.name
                 || o.name.eq_ignore_ascii_case("master");
-            if odd || taken || o.first.checked_add(1).is_none() || !names.insert(&o.name) {
+            let last = o.wide.map_or(1, |w| w.speakers().len() as u16 - 1);
+            if odd || taken || o.first.checked_add(last).is_none() || !names.insert(&o.name) {
                 return Err(format!("invalid or taken output name {:?}", o.name).into());
             }
         }
@@ -132,18 +144,23 @@ impl Graph {
         rate: u32,
     ) -> Result<()> {
         let output = how.output(all);
+        // One that is wider plays it on its front pair, or folded down.
+        let wide = |i: &usize| all.get(*i).is_some_and(|o| o.wide.is_some() && o.apart);
+        let apart = output.filter(wide);
+        let output = apart.map(|i| i + surround::PAIRS).or(output);
         let exit = self.exits.iter().position(|e| Some(e.output) == output);
         if exit.is_some() || how.path.as_deref() == Some(Listen::MASTER) {
-            let path = listen::Path::new(exit, &self.waits, rate)?;
+            let mut path = listen::Path::new(exit, &self.waits, rate)?;
+            let all = self.exits.iter().enumerate();
+            let rest = all.filter(|(n, e)| Some(*n) != exit && surround::is_part(e.output, apart));
+            path.rest = rest.map(|(n, _)| n).collect();
             self.listen = Some(Box::new(path));
         }
         Ok(())
     }
     pub(super) fn place_outputs(&mut self, all: &[HardwareOutput]) {
         for exit in &mut self.exits {
-            exit.place = all
-                .get(exit.output)
-                .map_or((0, true), |o| (o.first, o.stereo));
+            exit.place = surround::place(exit.output, all);
         }
     }
 }

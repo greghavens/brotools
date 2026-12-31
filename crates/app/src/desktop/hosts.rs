@@ -44,6 +44,9 @@ struct Asking {
     base: Session,
     path: PathBuf,
     then: Action,
+    /// A script waits for the outcome. If nobody else does, it asks no questions.
+    told: bool,
+    quiet: bool,
 }
 /// The one revision that a save writes.
 pub(super) struct Captured {
@@ -273,12 +276,16 @@ impl Hosts {
         }
     }
     /// A save waits for the plug-ins, and the window has to stay for it.
+    /// Whether a script waits for the save that was asked for last.
+    pub fn is_told(&self) -> bool {
+        self.asking.back().is_some_and(|a| a.told)
+    }
     pub fn is_asking(&self) -> bool {
         !self.asking.is_empty()
     }
     /// Asks the plug-ins for their states before this is done. Returns whether it has
     /// to wait for that.
-    pub fn ask(&mut self, doc: &Session, path: &Path, then: &Action) -> Result<bool> {
+    pub fn ask(&mut self, doc: &Session, path: &Path, then: &Action, script: bool) -> Result<bool> {
         let quiet = self.plugs.as_ref().is_none_or(|p| p.is_quiet(doc));
         if quiet && self.asking.is_empty() {
             return Ok(false);
@@ -293,6 +300,9 @@ impl Hosts {
             what && a.base == *doc && arm::alike(&a.base, doc)
         };
         if self.asking.back().is_some_and(same) {
+            if let Some(last) = self.asking.back_mut() {
+                (last.told, last.quiet) = (last.told | script, last.quiet & script);
+            }
             return Ok(true);
         }
         let (capture, mut copy) = (self.capture(doc), doc.clone());
@@ -305,6 +315,8 @@ impl Hosts {
             base: doc.clone(),
             path: path.to_owned(),
             then: then.clone(),
+            told: script,
+            quiet: script,
         });
         Ok(true)
     }
@@ -649,28 +661,47 @@ impl Studio {
             return;
         };
         ctx.request_repaint();
-        let Ok((doc, silent)) = asking.worker.join() else {
-            self.status = "Error · The session was not saved, as the plug-ins could not be \
-                           asked"
-                .into();
-            return;
-        };
+        let told = asking.told;
+        let earlier = self.unwritten.take();
+        let done = self.write_asked(asking);
+        if told {
+            // The window saved this too, so the question is for the user. Nothing is
+            // written yet, which is all that the script hears.
+            let asks = self.unwritten.as_ref().map(protools::Unwritten::says);
+            let done = done.as_ref().map(drop).map_err(ToString::to_string);
+            self.end_script(done.and_then(|()| asks.map_or(Ok(()), Err)));
+        }
+        self.unwritten = self.unwritten.take().or(earlier);
+        if let Err(e) = done {
+            self.status = format!("Error · {e}");
+        }
+    }
+    /// The save itself, now that the plug-ins have answered.
+    fn write_asked(&mut self, asking: Asking) -> Result<()> {
+        let joined = asking.worker.join();
+        let (doc, silent) =
+            joined.map_err(|_| "The session was not saved, as the plug-ins could not be asked")?;
         if asking.path != self.path {
-            self.status = "Error · The session was saved elsewhere meanwhile. Save it once more \
-                           if you want this too"
-                .into();
-            return;
+            return Err(
+                "The session was saved elsewhere meanwhile. Save it once more if you want this too"
+                    .into(),
+            );
         }
         self.status.clear();
         self.hosts.captured = Some(Captured {
             base: asking.base,
             doc,
         });
-        self.action(asking.then);
+        self.note_choice();
+        self.scripts.quiet = asking.quiet;
+        let done = self.run(asking.then);
+        self.scripts.quiet = false;
         self.hosts.captured = None;
-        let done = !self.status.is_empty() && !self.status.starts_with("Error");
-        if let Some(words) = silent_words(&silent).filter(|_| done) {
+        self.note_choice();
+        done?;
+        if let Some(words) = silent_words(&silent).filter(|_| !self.status.is_empty()) {
             self.status = format!("{} · {words}", self.status);
         }
+        Ok(())
     }
 }

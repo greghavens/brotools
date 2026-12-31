@@ -783,7 +783,7 @@ pub(super) fn claim(folder: &Path, name: &str, reserved: &Reserved) -> Result<[P
     Ok(paths)
 }
 /// A name that a user chose for files.
-pub(super) fn base(name: &str) -> Result<&str> {
+pub fn base(name: &str) -> Result<&str> {
     let base = name.trim();
     let odd = |c: char| c.is_control() || r#"\/:*?"<>|"#.contains(c);
     if base.is_empty() || base.starts_with('.') || base.contains(odd) {

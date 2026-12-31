@@ -352,6 +352,14 @@ impl Studio {
                     ui.close();
                     midi.into_iter().for_each(|t| self.open_score_editor(t));
                 }
+                let shown = egui::Button::new("Surround").selected(self.surround.open);
+                if ui.add_enabled(open, shown).clicked() {
+                    ui.close();
+                    match self.surround.open {
+                        true => self.surround.open = false,
+                        false => self.open_surround(),
+                    }
+                }
                 let transport = egui::Button::new("Transport");
                 if ui.add(transport.selected(self.floats.transport)).clicked() {
                     ui.close();
