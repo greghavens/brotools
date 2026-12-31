@@ -704,10 +704,10 @@ impl Keeper {
                 }
             }
         };
-        // The last answers are on their way.
+        // The last answers are on their way, also from one that has ended by now.
         let wait = |long: Duration, done: &dyn Fn() -> bool| {
             let until = Instant::now() + long;
-            while !done() && Instant::now() < until && line.runs() {
+            while !done() && Instant::now() < until {
                 thread::sleep(Duration::from_millis(1));
             }
         };
@@ -731,8 +731,9 @@ impl Keeper {
             }
             End::As(state) => {
                 status.set(*state);
-                // Why is on its way as well.
-                wait(Duration::from_millis(50), &|| reader.is_finished());
+                // Why is on its way as well. One that hangs says nothing.
+                let long = if *state == State::Hung { 0 } else { 500 };
+                wait(Duration::from_millis(long), &|| reader.is_finished());
                 stop.store(RESTS, Relaxed);
             }
         }

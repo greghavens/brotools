@@ -742,3 +742,22 @@ fn values_of_a_session_are_held_to_the_controls() -> Result<()> {
     assert!(told.err().unwrap().to_string().contains("9000 controls"));
     Ok(())
 }
+#[test]
+fn a_helper_that_has_ended_was_heard_to_its_last_word() -> Result<()> {
+    let mut room = Room::new(1);
+    let most = brotools_hosting::wire::STATE;
+    let hosting = Hosting::open(helper(), &format!("test/large/{most}"), RATE)?;
+    for level in [0.75, 0.125, 0.25] {
+        let mut player = room.player(&hosting);
+        hosting.set(LEVEL, level)?;
+        let mut out = vec![];
+        play(&mut player, &mut out, 6_000, 2.);
+        drop(player);
+        // All of it arrives, although the helper is gone by the time it is read.
+        hosting.fetch(Duration::from_secs(10))?;
+        let state = kept(&hosting).state.unwrap();
+        assert_eq!(state.0.len(), most);
+        assert_eq!(state.0[..8], level.to_le_bytes());
+    }
+    Ok(())
+}
