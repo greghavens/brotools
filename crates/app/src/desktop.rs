@@ -2243,10 +2243,15 @@ impl Studio {
             self.settle_point();
         }
     }
+    /// The transport starts out from here, wherever an older stop ends.
+    fn set_out_from(&mut self, frame: u64) {
+        self.landing = None;
+        self.cursor = frame;
+    }
     /// The insertion and the marker.
     fn go_to_zero(&mut self) {
-        self.landing = None;
-        (self.cursor, self.dynamic.at) = (0, 0);
+        self.set_out_from(0);
+        self.dynamic.at = 0;
         self.settle_point();
     }
     /// End playback for a take, which begins where the cursor is now.

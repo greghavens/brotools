@@ -131,7 +131,11 @@ impl Sends {
             let (had, has) = (was.routing.sends.len(), now.routing.sends.len());
             if view.slot >= had {
                 // The free slot, which shows a send that was added there.
-                view.slot = had.min(has);
+                let slot = had.min(has);
+                let what = u8::try_from(slot).ok().map(What::Send);
+                // One that was there before has only moved, and the free slot with it.
+                let moved = what.and_then(|w| w.after(now, was)).is_some();
+                view.slot = if moved { has } else { slot };
                 return true;
             }
             let what = u8::try_from(view.slot).ok().map(What::Send);

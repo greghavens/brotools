@@ -708,7 +708,7 @@ impl Studio {
             return;
         }
         self.quiet_auditions();
-        self.cursor = at;
+        self.set_out_from(at);
         self.settle_point();
         self.sync.follow = Follow::Runs;
         let done = if self.tape.ready {
