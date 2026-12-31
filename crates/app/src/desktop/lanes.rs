@@ -200,10 +200,11 @@ pub(super) fn show(ui: &mut egui::Ui, area: Rect, lane: &mut Lane, sight: &Sight
         });
         near.min_by(|a, b| a.1.total_cmp(&b.1)).map(|n| n.0)
     };
-    // Beyond the last tick there is no place to edit.
-    if touch.contains_pointer() && now.is_some_and(|at| (sight.tick)(at.x) > Bars::LAST) {
+    // Beyond the last tick there is no place to edit. The lane is still drawn.
+    let beyond = now.is_some_and(|at| (sight.tick)(at.x) > Bars::LAST);
+    let beyond = beyond && touch.contains_pointer();
+    if beyond {
         lane.pull = None;
-        return did;
     }
     let start = m.ctrl && !m.command;
     let kit = if sight.kit == Kit::Smart && start {
@@ -222,6 +223,7 @@ pub(super) fn show(ui: &mut egui::Ui, area: Rect, lane: &mut Lane, sight: &Sight
     };
     if let Some(at) = touch.hover_pos()
         && lane.pull.is_none()
+        && !beyond
     {
         use egui::CursorIcon as I;
         ui.ctx().set_cursor_icon(match way(at) {
@@ -233,6 +235,7 @@ pub(super) fn show(ui: &mut egui::Ui, area: Rect, lane: &mut Lane, sight: &Sight
     }
     if touch.drag_started_by(egui::PointerButton::Primary)
         && let Some(from) = origin
+        && !beyond
     {
         lane.pull = Some(Pull {
             way: way(from),
@@ -243,6 +246,7 @@ pub(super) fn show(ui: &mut egui::Ui, area: Rect, lane: &mut Lane, sight: &Sight
     }
     if touch.clicked()
         && let Some(at) = touch.interact_pointer_pos()
+        && !beyond
     {
         click(
             lane,
