@@ -11,7 +11,7 @@ use std::os::unix::{
     net::{UnixListener as Listener, UnixStream as Stream},
 };
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Write},
     path::Path,
     sync::{
         atomic::AtomicU8,
@@ -162,8 +162,13 @@ fn listen(file: &Path) -> Result<(Listener, Option<String>)> {
         if !old.file_type().is_socket() {
             return Err(format!("{} is in the way", file.display()).into());
         }
-        // Left behind by an owner that did not end well.
-        std::fs::remove_file(file)?;
+        match Stream::connect(file) {
+            // It knows nothing of the lock.
+            Ok(_) => return Err("another running Bro Tools answers scripts already".into()),
+            // Left behind by an owner that did not end well.
+            Err(e) if e.kind() == ErrorKind::ConnectionRefused => std::fs::remove_file(file)?,
+            Err(e) => return Err(format!("{}: {e}", file.display()).into()),
+        }
     }
     let listener = Listener::bind(file)?;
     std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))?;
@@ -195,11 +200,12 @@ fn connect(file: &Path) -> Result<Stream> {
 /// Whoever is there has to say in a moment that it is Bro Tools.
 fn greet(stream: Stream, secret: Value) -> Result<Stream> {
     tell(&stream, &json!({"hello": secret}))?;
-    stream.set_read_timeout(Some(HELLO))?;
-    let mut said = String::new();
+    stream.set_read_timeout(Some(TURN))?;
+    let until = Some(Instant::now() + HELLO);
     // Nothing else comes before the first command.
-    BufReader::new((&stream).take(LINE as u64)).read_line(&mut said)?;
-    let said: Value = serde_json::from_str(&said).map_err(|_| "it gave no answer")?;
+    let said = read(&mut BufReader::new(&stream), &AtomicBool::new(false), until)?;
+    let said = said.ok_or("it gave no answer")?;
+    let said: Value = serde_json::from_slice(&said).map_err(|_| "it gave no answer")?;
     if said["hello"] != NAME || said["version"] != VERSION {
         return Err("something else answered".into());
     }
@@ -228,15 +234,26 @@ fn read(
         if halt.load(Relaxed) {
             return Ok(None);
         }
-        let room = (LINE + 1).saturating_sub(line.len()) as u64;
-        match from.by_ref().take(room).read_until(b'\n', &mut line) {
-            Ok(_) if line.len() > LINE => return Err("a line is too long".into()),
-            Ok(0) if line.is_empty() => return Ok(None),
-            Ok(_) => return Ok(Some(line)),
+        // Piece by piece, so that nobody can hold this up with a byte now and then.
+        let more = match from.fill_buf() {
+            Ok(more) => more,
             // What has come so far stays in the line.
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => continue,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => return Err(e.into()),
+        };
+        if more.is_empty() {
+            return Ok(Some(line).filter(|l| !l.is_empty()));
+        }
+        let end = more.iter().position(|b| *b == b'\n');
+        let count = end.map_or(more.len(), |n| n + 1);
+        line.extend_from_slice(&more[..count]);
+        from.consume(count);
+        if line.len() > LINE {
+            return Err("a line is too long".into());
+        }
+        if end.is_some() {
+            return Ok(Some(line));
         }
     }
 }
