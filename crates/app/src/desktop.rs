@@ -16,6 +16,7 @@ mod clipboard;
 mod count;
 mod curves;
 mod cycle;
+mod delay_view;
 mod detective;
 mod devices;
 mod dialogs;
@@ -277,6 +278,7 @@ struct Studio {
     nudge: nudge::Nudge,
     view: mix::View,
     meters: mix::Meters,
+    delays: delay_view::Delays,
     mode: tools::Mode,
     tool: tools::Tool,
     span: Option<tools::Span>,
