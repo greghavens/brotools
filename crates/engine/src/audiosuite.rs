@@ -485,6 +485,7 @@ fn lone(name: String) -> Track {
 fn heard(track: &Track, range: &Range<u64>, only: Option<usize>) -> Result<Vec<Clip>> {
     let mut out = Vec::new();
     let clips = track.clips.iter().enumerate();
+    let clips = clips.filter(|(_, c)| !c.holds_notes());
     for (_, clip) in clips.filter(|(n, _)| only.is_none_or(|o| o == *n)) {
         if let Some(mut part) = takes::portion(clip, range.clone())? {
             part.start -= range.start;
@@ -1285,5 +1286,6 @@ fn attach(clip: &mut Clip, file: PathBuf, project: &Path) -> Result<()> {
     clip.muted = false;
     // The channel it played is all there is in the new file.
     clip.props.channel = None;
+    clip.props.warp = None;
     Ok(())
 }

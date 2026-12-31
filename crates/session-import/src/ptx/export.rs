@@ -200,6 +200,7 @@ pub fn export(
     (project, pool): (&Path, &MediaPool),
     to: &Path,
 ) -> Result<Export> {
+    let session = &session.without_note_clips();
     match to.symlink_metadata() {
         Ok(_) => return Err(taken(to)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

@@ -346,6 +346,8 @@ impl Original {
     }
     fn write(&self, session: &Session, repair: bool) -> Result<Rewritten> {
         let picked = self.audio.is_some();
+        // The file gets the notes of a track, and nothing of the clips they lie in.
+        let session = &session.without_note_clips();
         let last = match (&self.last, &self.disk) {
             (Some(last), _) => Before::Known(last),
             (None, Some(disk)) if disk != &self.raw => Before::File(disk),

@@ -149,6 +149,9 @@ pub(super) enum Ask {
     SendMeters(bool),
     Roll,
     Curve,
+    /// The kind of Elastic Audio of the track, and whether warp markers show.
+    Elastic(Option<brotools_engine::Elastic>),
+    Warps(bool),
     /// Shows a control on the track itself, or its clips alone again.
     View(Option<riding::What>),
     Routes,
@@ -175,6 +178,8 @@ pub(super) struct Look<'a> {
     pub loops: bool,
     /// The control that it shows over its clips.
     pub view: Option<riding::What>,
+    /// It shows its warp markers.
+    pub warps: bool,
 }
 
 /// A pop-up field with small text and a triangle.
@@ -377,6 +382,26 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
                 }
             }
             ui.separator();
+            if audio {
+                let mut on = look.warps;
+                let button = egui::Checkbox::new(&mut on, "Warp");
+                if ui
+                    .add_enabled(own.props.elastic.is_some(), button)
+                    .clicked()
+                {
+                    ask = Some(Ask::Warps(on));
+                }
+                ui.menu_button("Elastic Audio", |ui| {
+                    let kinds = brotools_engine::Elastic::ALL.map(|(how, name)| (Some(how), name));
+                    for (how, name) in [(None, "None")].into_iter().chain(kinds) {
+                        if ui.radio(own.props.elastic == how, name).clicked() {
+                            ask = Some(Ask::Elastic(how));
+                            ui.close();
+                        }
+                    }
+                });
+                ui.separator();
+            }
             if ui.button("Volume automation…").clicked() {
                 ask = Some(Ask::Curve);
             }
