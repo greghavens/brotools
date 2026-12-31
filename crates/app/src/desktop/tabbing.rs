@@ -347,6 +347,8 @@ impl Studio {
     /// ends.
     pub(super) fn go_to(&mut self, steps: &[Step], mut marks: Vec<u64>) -> Result<()> {
         marks.sort_unstable();
+        // On the same track it stays in its lane.
+        let lane = self.chosen_lane().map(|l| l.1);
         let mut span = match (&self.span, self.selection) {
             (Some(span), _) if !span.range().is_empty() => span.clone(),
             (None, Some(_)) => self.area()?.span(),
@@ -375,7 +377,7 @@ impl Studio {
                 span = tools::Span::over(span.tracks(), &(to..to));
             }
         }
-        self.mark(span)?;
+        self.mark(span.in_lane(lane))?;
         self.picked();
         Ok(())
     }
