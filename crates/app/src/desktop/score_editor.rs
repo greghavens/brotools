@@ -603,7 +603,9 @@ impl View<'_> {
                 }
                 let voices = pages.engraved(stave, bar);
                 for (n, pieces) in voices.iter().enumerate() {
-                    let way = (voices.len() > 1).then_some(n == 0);
+                    // With two voices the stems of each go their own way.
+                    let first = voices.first().filter(|_| voices.len() > 1);
+                    let way = first.map(|own| (n == 0, own.as_slice()));
                     self.bar(&pen, (stave, low, bar), (pieces, way), chosen, &mut heads);
                 }
                 let end = self.edges[bar - first + 1];
@@ -667,11 +669,12 @@ impl View<'_> {
         &self,
         pen: &Pen,
         (stave, low, bar): (&Stave, f32, usize),
-        // With two voices the stems of each go their own way.
-        (pieces, way): (&[Piece], Option<bool>),
+        // Whether it is the first of two voices, and that one.
+        (pieces, two): (&[Piece], Option<(bool, &[Piece])>),
         chosen: &BTreeSet<Id>,
         heads: &mut HashMap<Id, Pos2>,
     ) {
+        let way = two.map(|t| t.0);
         let long = self.pages.bars[bar].time.long as f32;
         let lowest = stave.clef.lowest();
         let place = |step: i32| low - (step - lowest) as f32 * SPACE / 2.;
@@ -693,7 +696,15 @@ impl View<'_> {
         let mut stems = Vec::<(f32, f32, f32)>::new();
         for (piece, up) in pieces.iter().zip(&ways) {
             let up = *up;
-            let x = x_of(piece.at);
+            let mut x = x_of(piece.at);
+            // Heads of the second voice stand beside those of the first that they would meet.
+            if let Some((false, first)) = two {
+                let own = first.iter().filter(|p| p.at == piece.at);
+                let mut own = own.flat_map(|p| &p.heads);
+                if own.any(|h| piece.heads.iter().any(|o| (o.step - h.step).abs() == 1)) {
+                    x += (HEAD_WIDE + 0.1) * SPACE;
+                }
+            }
             if piece.heads.is_empty() {
                 stems.push((x, 0., 0.));
                 // The first voice tells how the bar goes on.
