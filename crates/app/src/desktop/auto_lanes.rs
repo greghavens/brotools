@@ -153,6 +153,8 @@ impl Lanes {
         self.own.clear();
         self.views.clear();
         self.before.clear();
+        // The window of the tracks, which tidies them, need not be shown.
+        self.sums = Default::default();
     }
     /// The tracks have moved to other places, or are gone, and so have sends.
     pub fn follow(
