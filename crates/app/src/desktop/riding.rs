@@ -1608,6 +1608,18 @@ impl Studio {
         let trimmed = group.iter().copied();
         let trimmed = trimmed.filter(|&n| self.riding.trims(doc, n, what));
         let trimmed = trimmed.collect::<BTreeSet<_>>();
+        for &n in &trimmed {
+            let hold = self.riding.open(n, what);
+            let below = hold.and_then(|h| self.riding.below(doc, h));
+            let below = below.or_else(|| self.riding.line(doc, n, what));
+            if let (Some(Line::Volume(line)), Some(At::Level(by))) =
+                (below, what.rest(&moved.tracks[n]))
+                && peak(&line) * by > MOST * MOST
+            {
+                let name = &doc.tracks[n].name;
+                return Err(format!("{name} cannot be that loud with its automation").into());
+            }
+        }
         for &n in &group {
             // It is still played, but takes no more moves.
             if self.riding.leaves(doc, n, what) {
@@ -1936,8 +1948,20 @@ impl Studio {
                 let (trims, hands): (Vec<_>, _) = hands
                     .into_iter()
                     .partition(|h| matches!(h.level, At::Trim(_)));
-                if !trims.is_empty() {
+                if trims.iter().any(|h| h.waits.is_empty()) {
                     self.overtake();
+                }
+                // A move that nobody has heard yet begins another change there.
+                for held in trims.into_iter().filter(|h| !h.waits.is_empty()) {
+                    let still = new(held.track, held.what, At::Trim(1.), range.start);
+                    self.riding.holds.push(Hold {
+                        level: held.level,
+                        waits: held.waits,
+                        hands: held.hands,
+                        fresh: true,
+                        moved: true,
+                        ..still
+                    });
                 }
                 for held in hands {
                     let mut hold = new(held.track, held.what, held.heard, range.start);
@@ -2301,9 +2325,9 @@ impl Studio {
         if self.ridden().is_none() && !self.riding.waits() {
             return;
         }
-        self.fold_trims();
         let Some(from) = self.doc.clone() else { return };
         self.riding.tails = Some(vec![]);
+        self.fold_trims();
         match goes_on {
             true => self.follow_ride(),
             false => {
@@ -2633,19 +2657,32 @@ impl Studio {
         Ok(())
     }
 }
-/// A volume that is this many times as loud, as far as a fader goes.
+/// The most that a fader takes, and each of its points.
+const MOST: f32 = 4.;
+/// How loud a volume gets.
+fn peak((gain, points): &Volume) -> f32 {
+    let most = points.iter().map(|p| p.gain).reduce(f32::max);
+    gain * most.unwrap_or(1.)
+}
+/// A volume that is this many times as loud. Its points take what is too much for the
+/// fader.
 fn trimmed((gain, points): Volume, by: f32) -> Volume {
-    const MOST: f32 = 4.;
     let own = gain * by;
-    let peak = points.iter().map(|p| p.gain).fold(0., f32::max);
-    if points.is_empty() {
-        return (own.min(MOST), points);
-    }
-    if own <= MOST && own * peak <= MOST {
+    if own <= MOST {
         return (own, points);
     }
-    let scaled = points.iter().map(|p| GainPoint {
-        gain: (p.gain * own / MOST).min(1.),
+    let still = [GainPoint {
+        frame: 0,
+        gain: 1.,
+        step: true,
+    }];
+    let all = if points.is_empty() {
+        &still[..]
+    } else {
+        &points
+    };
+    let scaled = all.iter().map(|p| GainPoint {
+        gain: (p.gain * own / MOST).min(MOST),
         ..*p
     });
     (MOST, scaled.collect())
