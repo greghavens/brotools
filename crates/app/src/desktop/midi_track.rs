@@ -50,6 +50,7 @@ impl Strip<'_> {
             rows: &rows,
             x: &|tick| (self.x)(self.bars.frame(tick)),
             tick: &|x| self.bars.tick((self.frame)(x)),
+            room: None,
             tracks: &[self.track],
             pencil: &[self.track],
             kit: match self.tool {
