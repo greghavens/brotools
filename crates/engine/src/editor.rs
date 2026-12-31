@@ -272,6 +272,9 @@ struct Cached {
 #[derive(Default, Clone)]
 pub struct MediaPool {
     files: HashMap<(PathBuf, u32), Cached>,
+    /// Where the plug-ins of others come from, and what players are made for.
+    pub hosts: Option<Arc<dyn plugins::Hosts>>,
+    pub how: plugins::Use,
 }
 impl MediaPool {
     /// Evict obsolete media before an import. Undoable edits keep their original
