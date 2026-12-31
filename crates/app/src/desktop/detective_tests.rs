@@ -973,3 +973,126 @@ fn beats_are_collected_from_one_track_after_the_other() -> Result<()> {
     assert_eq!(starts(&w, 0).len(), wanted.len() + 1);
     Ok(())
 }
+/// One second is taken for a bar of 4/4, so its sounds lie at 800, 1600 and 3200 of
+/// 3840 ticks, and the 16th notes beside them at 720, 1680 and 3120.
+#[test]
+fn a_groove_is_taken_kept_and_given_to_notes_and_clips() -> Result<()> {
+    use brotools_engine::{Feel, midi};
+    let mut w = window()?;
+    let dir = tempfile::tempdir()?;
+    w.studio.rack.shelf = presets::Shelf::at(dir.path());
+    select(&mut w, 0..48_000, (0, 0));
+    let mut d = Detective {
+        mode: Mode::Groove,
+        ..all()
+    };
+    w.studio.analyze(&mut d)?;
+    wait(&w, &mut d);
+    let ask = |w: &mut Window, d: &mut Detective, keep| {
+        d.extract = Some(grooves::Extract {
+            comment: "Late".into(),
+            name: "Shuffle".into(),
+            error: String::new(),
+        });
+        w.studio.keep_extract(d, keep);
+        d.extract.take().map_or_else(String::new, |e| e.error)
+    };
+    assert_eq!(ask(&mut w, &mut d, grooves::Keep::Clipboard), "");
+    assert_eq!(ask(&mut w, &mut d, grooves::Keep::Disk), "");
+    // What is there is never replaced, and what is damaged is refused by its name.
+    assert!(ask(&mut w, &mut d, grooves::Keep::Disk).contains("exists already"));
+    let file = dir.path().join("Grooves/Shuffle.brogroove");
+    let groove = w.studio.editing.groove.clone().unwrap();
+    assert_eq!(grooves::read(&file)?, *groove);
+    std::fs::write(&file, "{\"version\":1}")?;
+    let told = grooves::read(&file).unwrap_err().to_string();
+    assert_eq!(told, "the groove template “Shuffle”: it is damaged");
+    assert_eq!(
+        (groove.about(), groove.hits.len()),
+        ("1 bar of 4/4".into(), 16)
+    );
+    for (line, offset) in [(3, 80), (7, -80), (13, 80)] {
+        let own = groove.hits[line].offset;
+        assert!((own - offset).abs() <= 8, "{own} beside {offset}");
+    }
+
+    // A note near the fourth 16th goes where the sound was, and as loud.
+    let mut keys = brotools_engine::Track::auxiliary("Keys".into());
+    keys.routing.auxiliary = false;
+    let mut sheet = midi::MidiTrack::empty(960, "Keys");
+    let events = Arc::make_mut(&mut sheet.events);
+    let end = events.pop().unwrap();
+    for (tick, status, level) in [(730, 0x90, 20), (900, 0x80, 0)] {
+        events.push(midi::Event {
+            tick,
+            status,
+            meta: None,
+            data: vec![60, level],
+            was: None,
+        });
+    }
+    events.push(midi::Event { tick: 3_840, ..end });
+    keys.midi = Some(sheet);
+    let (path, pool) = (w.studio.path.clone(), w.studio.pool.clone());
+    let mut next = doc(&mut w).clone();
+    next.tracks.push(keys);
+    w.studio.refresh(next, path, pool)?;
+    let track = doc(&mut w).tracks.len() - 1;
+    let before = doc(&mut w).clone();
+    select(&mut w, 0..96_000, (track, track));
+    let mut how = match midi_ops::Settings::only(true, false, brotools_engine::midi::Grid::Quarter)
+    {
+        midi_ops::Change::Quantize(how) => how,
+        other => panic!("{other:?}"),
+    };
+    let feel = Feel {
+        timing: Some(100),
+        velocity: Some(100),
+        ..Feel::default()
+    };
+    how.groove = Some((groove.clone(), feel));
+    let steps = w.studio.history.done();
+    let quantize = Command::Notes(midi_ops::Change::Quantize(how));
+    w.studio.action(Action::Command(quantize));
+    let events = &doc(&mut w).tracks[track].midi.as_ref().unwrap().events;
+    let on = events.iter().find(|e| e.status == 0x90).unwrap();
+    assert_eq!(
+        on.tick as i32,
+        720 + groove.hits[3].offset,
+        "{}",
+        w.studio.status
+    );
+    let on = events.iter().find(|e| e.status == 0x90).unwrap();
+    assert_eq!(on.data[1], groove.hits[3].velocity);
+    assert_eq!(w.studio.history.done(), steps + 1);
+    w.studio.run(Action::Undo(false))?;
+    assert_eq!(*doc(&mut w), before);
+
+    // Clips that were cut at these beats lie as they do, in the tempo of the session.
+    select(&mut w, 0..48_000, (0, 0));
+    w.studio.follow_beats(&mut d);
+    let cut = d.cuts(&w.studio).unwrap();
+    w.studio.editing.detective = Some(d);
+    w.studio.action(cut);
+    let mut d = w.studio.editing.detective.take().unwrap();
+    (d.mode, d.grooves) = (Mode::Conform, true);
+    d.groove = Some(grooves::Chosen {
+        name: grooves::CLIPBOARD.into(),
+        groove: groove.clone(),
+    });
+    let moves = w.studio.conform(&d)?;
+    w.studio.action(Action::Command(Command::Conform(moves)));
+    let wanted = [3, 7, 13].map(|line: i32| {
+        let tick = line * 240 + groove.hits[line as usize].offset;
+        u64::try_from(tick).unwrap() * 25
+    });
+    for wanted in wanted {
+        let all = starts(&w, 0);
+        assert!(
+            all.contains(&wanted),
+            "{wanted} {all:?} {}",
+            w.studio.status
+        );
+    }
+    Ok(())
+}
