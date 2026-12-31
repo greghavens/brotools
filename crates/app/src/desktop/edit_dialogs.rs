@@ -194,7 +194,7 @@ impl Studio {
                 let all = clipboard::Holds::Notes.reach(doc, span.tracks());
                 self.ranged() && !all.is_empty()
             });
-        match self.chosen_lane().is_some() || notes && !self.in_lane() {
+        match self.chosen_lane().is_some() && self.ranged() || notes && !self.in_lane() {
             true => self.editing.dialog = Some(Dialog::Repeat(1)),
             false => self.open_edit(Dialog::Repeat(1)),
         }
