@@ -1,8 +1,8 @@
 //! The audio of one plug-in, on the thread that speaks with Bro Tools.
-use super::host::{Ports, Ready, Stopped, Tools, Wishes, Word, turn};
+use super::host::{ENDED, Ports, Ready, Stopped, Tools, Wishes, Word, turn};
 use brotools_hosting::{
     Frame, Result, Unit,
-    wire::{BLOCK, Knob},
+    wire::{BLOCK, Knob, Saved},
 };
 use clack_host::{
     prelude::*,
@@ -15,7 +15,7 @@ use std::{
     sync::{
         Arc,
         atomic::Ordering::Relaxed,
-        mpsc::{Sender, sync_channel},
+        mpsc::{Receiver, Sender, TryRecvError, sync_channel},
     },
     thread,
 };
@@ -48,6 +48,8 @@ pub struct Clap {
     /// What is set with the next block.
     events: EventBuffer,
     said: EventBuffer,
+    /// Its state, once the main thread has it.
+    saved: Option<Receiver<Saved>>,
     wishes: Arc<Wishes>,
     main: Sender<Word>,
 }
@@ -63,6 +65,7 @@ impl Clap {
             knobs: ready.knobs,
             events: EventBuffer::new(),
             said: EventBuffer::new(),
+            saved: None,
             wishes,
             main,
         };
@@ -87,9 +90,8 @@ impl Clap {
         let audio = self.audio.take().ok_or("it has stopped")?;
         let (answer, answered) = sync_channel(1);
         let word = Word::Again(audio.stop_processing(), answer);
-        let ended = "the main thread of the helper has ended";
-        self.main.send(word).map_err(|_| ended)?;
-        let ready = answered.recv().map_err(|_| ended)??;
+        self.main.send(word).map_err(|_| ENDED)?;
+        let ready = answered.recv().map_err(|_| ENDED)??;
         self.input = Buffers::new(&ready.ports[0]);
         self.output = Buffers::new(&ready.ports[1]);
         self.latency = ready.latency;
@@ -187,6 +189,30 @@ impl Unit for Clap {
         if let Some(audio) = &mut self.audio {
             audio.reset();
         }
+    }
+    fn save(&mut self) {
+        let (answer, answered) = sync_channel(1);
+        // If it has ended, `saved` tells.
+        let _ = self.main.send(Word::Save(answer));
+        self.saved = Some(answered);
+    }
+    fn saved(&mut self) -> Option<Saved> {
+        let saved = match self.saved.as_ref()?.try_recv() {
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Saved::Failed(ENDED.into()),
+            Ok(saved) => saved,
+        };
+        self.saved = None;
+        Some(saved)
+    }
+    fn changed(&mut self) -> bool {
+        self.wishes.changed.swap(false, Relaxed)
+    }
+    fn load(&mut self, state: &[u8]) -> Result<()> {
+        let (answer, answered) = sync_channel(1);
+        let word = Word::Load(state.into(), answer);
+        self.main.send(word).map_err(|_| ENDED)?;
+        answered.recv().map_err(|_| ENDED)?
     }
 }
 impl Drop for Clap {
