@@ -219,7 +219,7 @@ impl Studio {
                 "Thinned automation"
             }
             // It goes through the lanes and never gets here.
-            Special::ToCurrent => return Err("select a range in an automation lane first".into()),
+            Special::ToCurrent => return Err("click in an automation lane first".into()),
             Special::Merge => {
                 let held = self.clipboard.as_ref().ok_or("copy notes first")?;
                 if let clipboard::Audio::Curves(held) = held {
