@@ -1,4 +1,5 @@
 use super::*;
+use disk::Media;
 use std::{
     collections::{BTreeSet, HashSet, VecDeque},
     sync::atomic::{
@@ -332,10 +333,28 @@ impl Stamp {
 /// of the right side if that is another one.
 type Tile = (u64, u64, usize, Option<usize>, Option<PathBuf>);
 /// A tile, and the right side's samples it was made from.
-type Held = (
-    std::sync::Weak<Vec<Frame>>,
-    Option<std::sync::Weak<Vec<Frame>>>,
-);
+type Held = (std::sync::Weak<Vec<Frame>>, Option<std::sync::Weak<()>>);
+/// Held as long as it is short enough and there is room, and whether it has two
+/// channels.
+fn load(
+    path: &Path,
+    hz: u32,
+    expected: Option<&str>,
+    [left, most]: [u64; 2],
+    cache: &Arc<disk::Cache>,
+) -> Result<(Media, bool)> {
+    // What is wrong with a file is told by whoever decodes it.
+    let layout = wav::layout(path).ok().flatten().filter(|l| {
+        let fits = l.spec.sample_rate == hz && matches!(l.spec.channels, 1 | 2);
+        fits && disk::size(l.frames) > left.min(most)
+    });
+    if let Some(layout) = layout {
+        let wide = layout.spec.channels == 2;
+        return Ok((disk::Recording::open(path, layout, expected, cache)?, wide));
+    }
+    let (audio, wide) = decode(path, hz, expected)?;
+    Ok((Media::held(Arc::new(audio)), wide))
+}
 #[derive(Clone)]
 struct Cached {
     digest: Option<String>,
@@ -343,11 +362,14 @@ struct Cached {
     stamp: Stamp,
     /// The file has two channels of its own.
     wide: bool,
-    audio: Arc<Vec<Frame>>,
+    audio: Media,
     summary: std::sync::OnceLock<Arc<sound::Summary>>,
 }
 #[derive(Default, Clone)]
 pub struct MediaPool {
+    /// Bytes for recordings that are held, if it is not what `hold_recordings` said.
+    pub limit: Option<u64>,
+    cache: Arc<disk::Cache>,
     files: HashMap<(PathBuf, u32), Cached>,
     /// Where the plug-ins of others come from, and what players are made for.
     pub hosts: Option<Arc<dyn plugins::Hosts>>,
@@ -402,7 +424,7 @@ impl MediaPool {
             tiles: HashMap::new(),
             stamp,
             wide,
-            audio: Arc::new(audio),
+            audio: Media::held(Arc::new(audio)),
             summary: Default::default(),
         };
         self.files.insert((path, rate), new);
@@ -415,9 +437,34 @@ impl MediaPool {
         expected: Option<&str>,
         audition: bool,
     ) -> Result<Arc<Vec<Frame>>> {
+        self.open(path, hz, expected, audition)?.whole()
+    }
+    /// Memory that is left for recordings, and the most that one of them may take.
+    fn left(&self) -> [u64; 2] {
+        let limit = self.limit.unwrap_or_else(disk::limit);
+        let held = self.files.values().map(|f| f.audio.size()).sum();
+        [limit.saturating_sub(held), limit / 16]
+    }
+    /// The same, which stays on the disk if it is too long to be held.
+    pub(super) fn open(
+        &mut self,
+        path: PathBuf,
+        hz: u32,
+        expected: Option<&str>,
+        audition: bool,
+    ) -> Result<Media> {
         use std::collections::hash_map::Entry;
         let stamp = Stamp::read(&path)?;
-        match self.files.entry((path, hz)) {
+        let key = (path, hz);
+        let left = match self.files.get(&key) {
+            // It stays where it is.
+            Some(own) if own.audio.is_held() => [u64::MAX; 2],
+            Some(_) => [0; 2],
+            None => self.left(),
+        };
+        let cache = &self.cache;
+        let load = |path: &Path, expected| load(path, hz, expected, left, cache);
+        match self.files.entry(key) {
             Entry::Occupied(mut e) => {
                 let bound = expected.is_some() && expected == e.get().digest.as_deref();
                 if bound {
@@ -442,19 +489,27 @@ impl MediaPool {
                         )
                     };
                     let (fresh, _) =
-                        decode(path, hz, expected).map_err(|err| changed(err.to_string()))?;
-                    if fresh.as_slice() != e.get().audio.as_slice()
+                        load(path, expected).map_err(|err| changed(err.to_string()))?;
+                    if !fresh.sounds_like(&e.get().audio)?
                         || Stamp::read(path).map_err(|err| changed(err.to_string()))? != stamp
                     {
                         return Err(changed("different samples or unstable source".into()).into());
                     }
-                    e.get_mut().stamp = stamp;
-                    e.get_mut().digest = expected.map(str::to_owned);
+                    let own = e.get_mut();
+                    if !own.audio.is_held() {
+                        // It is read from the file as that is now.
+                        own.audio = Media {
+                            mark: own.audio.mark.clone(),
+                            ..fresh
+                        };
+                    }
+                    own.stamp = stamp;
+                    own.digest = expected.map(str::to_owned);
                 }
                 Ok(e.get().audio.clone())
             }
             Entry::Vacant(e) => {
-                let (data, wide) = decode(&e.key().0, hz, expected)
+                let (data, wide) = load(&e.key().0, expected)
                     .map_err(|err| format!("{}: {err}", e.key().0.display()))?;
                 if stamp != Stamp::read(&e.key().0)? {
                     return Err(
@@ -466,7 +521,7 @@ impl MediaPool {
                     tiles: HashMap::new(),
                     stamp,
                     wide,
-                    audio: Arc::new(data),
+                    audio: data,
                     summary: Default::default(),
                 })
                 .audio
@@ -483,7 +538,7 @@ impl MediaPool {
             .files
             .get(&(path.canonicalize()?, rate))
             .ok_or("source not present in open project cache")?;
-        if cached.audio.as_slice() != frames {
+        if cached.audio.whole()?.as_slice() != frames {
             return Err(format!("media changed since opening: {}", path.display()).into());
         }
         Ok(())
@@ -496,7 +551,7 @@ impl MediaPool {
             Ok(self.files.get(&key).ok_or("unprepared media")?)
         };
         let of = |from: &Cached, side| {
-            let summary = || Arc::new(sound::Summary::new(&from.audio));
+            let summary = || from.audio.summary();
             Sound::new(&from.audio, from.summary.get_or_init(summary), clip, side)
         };
         let left = entry(&clip.media)?;
@@ -565,7 +620,7 @@ impl MediaPool {
             return Ok(tile);
         }
         let audio = &self.files.get(&key).ok_or("unprepared media")?.audio;
-        let tile = peaks(audio, clip, bins, side)?;
+        let tile = peaks(&audio.whole()?, clip, bins, side)?;
         self.hold(key, range, tile)
     }
     fn held(&self, key: &(PathBuf, u32), range: &Tile) -> Option<Arc<Vec<Frame>>> {
@@ -578,9 +633,9 @@ impl MediaPool {
         };
         tile.upgrade().filter(|_| same)
     }
-    fn right(&self, hz: u32, range: &Tile) -> Option<&Arc<Vec<Frame>>> {
+    fn right(&self, hz: u32, range: &Tile) -> Option<&Arc<()>> {
         let key = (range.4.clone()?, hz);
-        Some(&self.files.get(&key)?.audio)
+        Some(&self.files.get(&key)?.audio.mark)
     }
     fn hold(
         &mut self,
@@ -622,7 +677,7 @@ impl MediaPool {
         let of = |media: &Path, side| {
             let key = (parent(path).join(media).canonicalize()?, hz);
             let audio = &self.files.get(&key).ok_or("unprepared media")?.audio;
-            peaks(audio, clip, bins, side)
+            peaks(&audio.whole()?, clip, bins, side)
         };
         match &clip.right {
             Some(right) => Ok(widest(
