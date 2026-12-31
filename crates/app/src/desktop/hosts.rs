@@ -79,6 +79,10 @@ impl Capture {
         let stop = || stop().map_err(|e| e.to_string().into());
         self.pins.fetch(doc, WAIT, &stop)
     }
+    /// Whether all of them have answered.
+    pub fn answers(&self, doc: &mut Session) -> bool {
+        self.fetch(doc, &|| Ok(())).is_empty()
+    }
     /// For a document. One that does not answer is in it with its last known state,
     /// and the window says so.
     pub fn note(&self, doc: &mut Session, what: &str) {
