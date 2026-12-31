@@ -309,6 +309,60 @@ fn a_selection_sets_the_range_and_a_second_take_replaces_only_that() -> Result<(
     Ok(())
 }
 #[test]
+fn a_destructive_take_goes_into_a_new_file_with_the_old_recording() -> Result<()> {
+    let mut desk = Desk::new()?;
+    // One mono track, and a stereo one with a file for each side.
+    desk.studio.doc.as_mut().unwrap().split_stereo = true;
+    desk.arm(&[1, 3]);
+    desk.record()?;
+    desk.step(80);
+    desk.studio.run(Action::Stop)?;
+    desk.land();
+    // Moved, so that the second take differs from what lies there.
+    for track in [1, 3] {
+        desk.studio.doc.as_mut().unwrap().tracks[track].clips[0].start = 3000;
+    }
+    let first = [1, 3].map(|t| desk.clips(t)[0].clone());
+    let old = first.each_ref().map(|c| desk.audio(c));
+    let mut span = tools::Span::new(1, 5000);
+    span.extend(1, 9000);
+    desk.studio.span = Some(span);
+    desk.studio.tape.mode = live::Mode::Destructive;
+    desk.record()?;
+    desk.land();
+    assert_eq!(desk.studio.status, "Recorded 2 tracks");
+    for (n, track) in [1, 3].into_iter().enumerate() {
+        let [clip] = desk.clips(track) else {
+            panic!("one clip")
+        };
+        let place = |c: &Clip| (c.start, c.offset, c.frames);
+        assert_eq!(place(clip), place(&first[n]));
+        assert!(clip.media != first[n].media);
+        assert_eq!(clip.right.is_some(), track == 3);
+        let now = desk.audio(clip);
+        assert!(now[..2000] == old[n][..2000] && now[6000..] == old[n][6000..]);
+        assert!(now[2000..6000] != old[n][2000..6000]);
+        assert!(desk.audio(&first[n]) == old[n]);
+    }
+    let music = desk.music[5500..9000].iter().map(|m| m[0]);
+    let now = desk.audio(&desk.clips(1)[0]);
+    assert!(now[2500..6000].iter().copied().eq(music));
+    desk.studio.run(Action::Undo(false))?;
+    assert_eq!([1, 3].map(|t| desk.clips(t)[0].clone()), first);
+    // Past the end it makes the clip longer.
+    let end = first[0].start + first[0].frames;
+    let mut span = tools::Span::new(1, end - 1000);
+    span.extend(1, end + 2000);
+    desk.studio.span = Some(span);
+    desk.record()?;
+    desk.land();
+    let [clip] = desk.clips(1) else {
+        panic!("one clip")
+    };
+    assert_eq!((clip.start, clip.frames), (3000, first[0].frames + 2000));
+    Ok(())
+}
+#[test]
 fn a_locked_clip_stays_under_the_take() -> Result<()> {
     let mut desk = Desk::new()?;
     desk.arm(&[1]);
