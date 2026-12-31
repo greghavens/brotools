@@ -221,6 +221,9 @@ fn scan(folder: PathBuf, sought: Option<Sought>, stop: &AtomicBool, out: &mpsc::
     let mut told = String::new();
     let mut left = vec![(folder, 0)];
     'all: while let Some((folder, depth)) = left.pop() {
+        if stop.load(Relaxed) {
+            return;
+        }
         let all = match std::fs::read_dir(&folder) {
             Ok(all) => all,
             Err(e) if depth == 0 => {
@@ -230,7 +233,7 @@ fn scan(folder: PathBuf, sought: Option<Sought>, stop: &AtomicBool, out: &mpsc::
             // Folders of others are passed over.
             Err(_) => continue,
         };
-        for one in all.flatten() {
+        for one in all {
             visits += 1;
             if stop.load(Relaxed) {
                 return;
@@ -239,6 +242,7 @@ fn scan(folder: PathBuf, sought: Option<Sought>, stop: &AtomicBool, out: &mpsc::
                 told = format!("Only {count} files are listed. Choose a smaller folder.");
                 break 'all;
             }
+            let Ok(one) = one else { continue };
             let path = one.path();
             let link = one.file_type().is_ok_and(|t| t.is_symlink());
             if one.file_name().to_string_lossy().starts_with('.') {
@@ -347,8 +351,8 @@ impl<T> Drop for Job<T> {
     }
 }
 type Outline = Vec<[f32; 2]>;
-/// A session with nothing but one file, and all of its sound.
-type Loaded = std::result::Result<(Session, PathBuf, MediaPool), String>;
+/// What plays one file, and for how many seconds.
+type Loaded = std::result::Result<(Player, f64), String>;
 
 #[derive(Default)]
 pub(super) struct Workspace {
@@ -370,7 +374,9 @@ pub(super) struct Workspace {
     waves: HashMap<PathBuf, Option<Outline>>,
     /// One is drawn after the other.
     wave: Option<(PathBuf, Job<Option<Outline>>)>,
-    /// A file on its way to be heard, and the one that was asked for since.
+    /// A file on its way to be heard, and the one that was asked for since. There is
+    /// never another one on its way, also while the window is closed. One that was
+    /// told to stop is no longer heard.
     load: Option<(PathBuf, Job<Loaded>)>,
     next: Option<PathBuf>,
     heard: Option<(PathBuf, Arc<Control>)>,
@@ -387,6 +393,13 @@ enum Ask {
     Take(Vec<PathBuf>),
 }
 impl Workspace {
+    /// Whatever is on its way to be heard comes too late.
+    pub fn void(&mut self) {
+        self.next = None;
+        if let Some((_, job)) = &self.load {
+            job.stop.store(true, Relaxed);
+        }
+    }
     pub fn asks(&self) -> bool {
         self.leaving.is_some()
     }
@@ -462,7 +475,7 @@ impl Workspace {
         });
     }
     fn busy(&self) -> bool {
-        self.scan.is_some() || self.finding.is_some() || self.wave.is_some() || self.load.is_some()
+        self.scan.is_some() || self.finding.is_some() || self.wave.is_some()
     }
     /// Every audio file that comes along with this one.
     fn along(&self, n: usize) -> Vec<PathBuf> {
@@ -622,7 +635,7 @@ impl Workspace {
             for n in seen {
                 let own = &self.rows[n];
                 let on = self.chosen.contains(&own.path);
-                let (all, press) = row(ui, ("file", n), on);
+                let (all, press) = row(ui, ("file", &own.path), on);
                 press.widget_info(|| {
                     egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, &own.name)
                 });
@@ -632,7 +645,7 @@ impl Workspace {
                 }
                 if let Kind::Audio(_) = own.kind {
                     let sign = Rect::from_min_size(all.min, vec2(16., 16.));
-                    let id = ui.id().with(("hear", n));
+                    let id = ui.id().with(("hear", &own.path));
                     let hear = ui.interact(sign, id, egui::Sense::click());
                     hear.widget_info(|| {
                         let name = format!("Preview {}", own.name);
@@ -663,7 +676,8 @@ impl Workspace {
                         None => {}
                     }
                 }
-                if press.double_clicked() {
+                // Both clicks were on this one, wherever it lay.
+                if press.double_clicked() && self.anchor.as_ref() == Some(&own.path) {
                     match own.kind {
                         Kind::Folder => go = Some(own.path.clone()),
                         Kind::Session(_) => ask = Some(Ask::Open(own.path.clone())),
@@ -754,16 +768,19 @@ impl Studio {
         let own = &mut self.workspace;
         own.open = false;
         (own.scan, own.finding, own.wave) = (None, None, None);
-        (own.load, own.next, own.area) = (None, None, None);
+        own.area = None;
         self.hush_file();
     }
     /// It lies in the main window, as files are dragged from it to the tracks.
     pub(super) fn workspace_window(&mut self, ctx: &egui::Context, free: bool) {
+        self.follow_file();
+        if self.workspace.load.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
         if !self.workspace.open {
             return;
         }
         self.workspace.follow();
-        self.follow_file();
         let playing = self.file_heard().map(Path::to_owned);
         let session = self.path.parent().filter(|p| p.is_absolute());
         let session = session.map(Path::to_owned);
@@ -875,16 +892,23 @@ impl Studio {
         let sounds = !ctrl.done.load(Relaxed) && !ctrl.retire.load(Relaxed);
         sounds.then_some(path.as_path())
     }
-    fn hush_file(&mut self) {
+    pub(super) fn hush_file(&mut self) {
+        self.workspace.void();
         if let Some((_, ctrl)) = self.workspace.heard.take() {
             ctrl.retire.store(true, Relaxed);
         }
     }
     /// Plays a file by itself, or ends that.
     fn hear_file(&mut self, path: PathBuf) {
-        self.workspace.next = None;
         if self.file_heard() == Some(&path) {
             return self.hush_file();
+        }
+        let own = &self.workspace;
+        let coming = own.load.as_ref().filter(|(_, job)| !job.stop.load(Relaxed));
+        let same = coming.is_some_and(|l| l.0 == path) || own.next.as_ref() == Some(&path);
+        self.workspace.void();
+        if same {
+            return;
         }
         if self.workspace.load.is_some() {
             // One after the other is read.
@@ -892,18 +916,19 @@ impl Studio {
             return;
         }
         let file = path.clone();
-        let job = Job::new(move |_, out| {
+        let job = Job::new(move |stop, out| {
             let load = || -> Result<_> {
                 let project = file.with_extension("brotools");
                 let mut one = Session::stems(&project, std::slice::from_ref(&file))?;
-                let clip = one.tracks.remove(0).clips.remove(0);
-                if clip.frames > LONGEST {
-                    return Err("this file is too long to be played here".into());
-                }
-                let one = clip_list::alone(&one, &project, &clip)?;
+                let mut clip = one.tracks.remove(0).clips.remove(0);
                 let mut pool = MediaPool::default();
-                one.audition(&project, &mut pool)?;
-                Ok((one, project, pool))
+                let read = pool.read(&file, LONGEST, &|| stop.load(Relaxed))?;
+                let (rate, frames, digest) = read;
+                one.sample_rate = rate;
+                (clip.frames, clip.sha256) = (frames, Some(digest));
+                let one = clip_list::alone(&one, &project, &clip)?;
+                let player = one.audition(&project, &mut pool)?;
+                Ok((player, frames as f64 / f64::from(rate)))
             };
             let _ = out.send(load().map_err(|e| e.to_string()));
         });
@@ -922,28 +947,24 @@ impl Studio {
             Err(mpsc::TryRecvError::Empty) => return,
             Err(_) => Err("the file could not be read".into()),
         };
-        let path = path.clone();
+        let (path, late) = (path.clone(), job.stop.load(Relaxed));
         self.workspace.load = None;
         if let Some(next) = self.workspace.next.take() {
             return self.hear_file(next);
         }
-        let done = loaded
-            .map_err(Into::into)
-            .and_then(|loaded| self.play_file(&path, loaded));
+        if late {
+            return;
+        }
+        let done = loaded.map_err(Into::into);
+        let done = done.and_then(|(player, length)| self.play_alone(player, length));
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         self.status = match done {
-            Ok(()) => format!("Playing {name}"),
+            Ok(ctrl) => {
+                self.workspace.heard = ctrl.map(|ctrl| (path.clone(), ctrl));
+                format!("Playing {name}")
+            }
             Err(e) => format!("Error · {name}: {e}"),
         };
-    }
-    fn play_file(
-        &mut self,
-        path: &Path,
-        (one, project, mut pool): (Session, PathBuf, MediaPool),
-    ) -> Result<()> {
-        let play = self.play_alone(&one, &project, &mut pool)?;
-        self.workspace.heard = play.map(|ctrl| (path.to_owned(), ctrl));
-        Ok(())
     }
 }
 
