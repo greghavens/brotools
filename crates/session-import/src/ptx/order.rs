@@ -749,9 +749,13 @@ const HEIGHTS: [u16; 5] = [23, 43, 61, 79, 97];
 /// it means is not known, so the track in such a row has to stay in it. The second is 43
 /// or 61, the latter with 53 tracks, so it is taken for a height.
 pub(super) fn held_rows(c: &Container) -> Result<BTreeSet<usize>> {
+    held_in(c, &c.blocks)
+}
+/// Those that something in these blocks may name.
+pub(super) fn held_in(c: &Container, blocks: &[Block]) -> Result<BTreeSet<usize>> {
     let count = c.top(0x2624)?.ok_or_else(unknown)?.children.len();
     let mut out = BTreeSet::new();
-    let mut next = c.blocks.iter().collect::<Vec<_>>();
+    let mut next = blocks.iter().collect::<Vec<_>>();
     while let Some(block) = next.pop() {
         if block.kind != 0x2580 {
             // Plug-ins have settings of their own form.
