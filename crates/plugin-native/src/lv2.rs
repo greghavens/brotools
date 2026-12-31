@@ -1,0 +1,413 @@
+//! LV2 plug-ins, in safe code on top of `lv2c`. They are made, started, asked and ended on
+//! the main thread, by way of `Word::Call`. Their audio runs on the thread that speaks
+//! with Bro Tools, which waits for the main one wherever both may not go on at once.
+use super::{
+    host::{ENDED, Word},
+    lv2c::{Instance, Memory, Property, check, find},
+    vst3::there,
+};
+use brotools_hosting::{
+    Frame, Result, Unit,
+    clap::{Found, LONG, LV2, parts_of},
+    helper::Opening,
+    lv2::{self, Kind, Plugin},
+    wire::{self, BLOCK, KNOBS, Knob, LATEST, STATE, Saved, accepted},
+};
+use std::{
+    collections::BTreeSet,
+    path::Path,
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        mpsc::{Receiver, Sender, TryRecvError, sync_channel},
+    },
+};
+
+/// Ahead of a state, with its version. Then come the length of the rest and its number,
+/// how many controls and values there are, and these.
+const HEAD: &[u8; 4] = b"LV2\x01";
+/// How long one is heard that rings on without telling for how long.
+const RINGS: u32 = 10;
+
+/// What a bundle has. Runs the code of those that can be played.
+pub(super) fn list(bundle: &Path) -> Result<Vec<Found>> {
+    let all = lv2::read(bundle)?.into_iter();
+    // One that cannot be named later is left out.
+    let all = all.filter(|p| p.uri.len() <= LONG && !p.uri.contains(char::is_control));
+    let all = all.map(|p| {
+        let opens = || find(&p.library, &p.uri).err().map(|e| e.to_string());
+        let not = p.not.or_else(opens);
+        Found {
+            id: p.uri,
+            name: p.name,
+            vendor: p.vendor,
+            version: p.version,
+            instrument: p.instrument,
+            not: not.map(|n| n.chars().take(2 * LONG).collect()),
+        }
+    });
+    Ok(all.collect())
+}
+
+fn put(to: &mut Vec<u8>, part: &[u8]) {
+    to.extend((part.len() as u32).to_le_bytes());
+    to.extend(part);
+}
+fn take<'a>(from: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let (long, rest) = from.split_first_chunk::<4>()?;
+    let (own, rest) = rest.split_at_checked(u32::from_le_bytes(*long) as usize)?;
+    *from = rest;
+    Some(own)
+}
+/// The controls by their symbols, and what the plug-in has said.
+type State = (Vec<(String, f32)>, Vec<Property>);
+fn write((controls, own): &State) -> Vec<u8> {
+    let counts = [controls.len(), own.len()].map(|n| (n as u32).to_le_bytes());
+    let mut all = counts.concat();
+    for (symbol, value) in controls {
+        put(&mut all, symbol.as_bytes());
+        put(&mut all, &value.to_le_bytes());
+    }
+    for (key, kind, flags, bytes) in own {
+        put(&mut all, key.as_bytes());
+        put(&mut all, kind.as_bytes());
+        put(&mut all, &flags.to_le_bytes());
+        put(&mut all, bytes);
+    }
+    let long = (all.len() as u32).to_le_bytes();
+    let mark = lv2::number(&all).to_le_bytes();
+    [&HEAD[..], &long, &mark, &all].concat()
+}
+/// None unless all of it is there and makes sense.
+fn read(all: &[u8]) -> Option<State> {
+    let next = |all: &mut &[u8]| {
+        let (own, rest) = all.split_first_chunk::<4>()?;
+        *all = rest;
+        Some(u32::from_le_bytes(*own))
+    };
+    let mut all = all.strip_prefix(HEAD)?;
+    let (long, mark) = (next(&mut all)?, next(&mut all)?);
+    if (long as usize, mark) != (all.len(), lv2::number(all)) {
+        return None;
+    }
+    let (controls, own) = (next(&mut all)?, next(&mut all)?);
+    let text = |all: &mut &[u8]| String::from_utf8(take(all)?.into()).ok();
+    let four = |all: &mut &[u8]| take(all)?.try_into().ok();
+    let mut state = State::default();
+    let mut seen = BTreeSet::new();
+    for _ in 0..controls {
+        let one = (text(&mut all)?, f32::from_le_bytes(four(&mut all)?));
+        if !one.1.is_finite() || !seen.insert(one.0.clone()) {
+            return None;
+        }
+        state.0.push(one);
+    }
+    seen.clear();
+    for _ in 0..own {
+        let names = (text(&mut all)?, text(&mut all)?);
+        let flags = u32::from_le_bytes(four(&mut all)?);
+        let one = (names.0, names.1, flags, take(&mut all)?.into());
+        if check(&one).is_err() || !seen.insert(one.0.clone()) {
+            return None;
+        }
+        state.1.push(one);
+    }
+    all.is_empty().then_some(state)
+}
+
+/// A plug-in that was made. Each step is taken back once, and only if it was taken, on
+/// the main thread.
+struct Core {
+    instance: Instance,
+    active: Mutex<bool>,
+}
+impl Core {
+    fn active(&self) -> MutexGuard<'_, bool> {
+        self.active.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// From the beginning, whatever it did before.
+    fn start(&self) {
+        self.stop();
+        self.instance.activate();
+        *self.active() = true;
+    }
+    fn stop(&self) {
+        if std::mem::take(&mut *self.active()) {
+            self.instance.deactivate();
+        }
+    }
+}
+impl Drop for Core {
+    fn drop(&mut self) {
+        self.stop();
+        self.instance.end();
+    }
+}
+
+/// The audio of one plug-in.
+struct Audio {
+    /// None only once it ends, which it does on the main thread.
+    core: Option<Arc<Core>>,
+    main: Sender<Word>,
+    plugin: Plugin,
+    /// What each port leads to.
+    ports: Vec<Memory>,
+    /// The ports for the track, in and out.
+    ways: [Vec<usize>; 2],
+    latency: u32,
+    tail: u32,
+    knobs: Vec<Knob>,
+    omitted: u32,
+    saved: Option<Receiver<Saved>>,
+    /// Why it cannot go on.
+    broken: Option<String>,
+}
+/// The controls that a hand can move, and how many make no sense.
+fn knobs(plugin: &Plugin, rate: u32) -> (Vec<Knob>, u32) {
+    let all = plugin.ports.iter();
+    let own = all.filter(|p| p.kind == Kind::Control && p.input);
+    let count = own.clone().count();
+    let own = own.map(|port| {
+        let rate = if port.rated { f64::from(rate) } else { 1. };
+        let mut knob = Knob {
+            id: port.id,
+            name: port.name.clone(),
+            group: String::new(),
+            least: port.least * rate,
+            most: port.most * rate,
+            start: port.start * rate,
+            now: 0.,
+            kind: wire::Kind {
+                steps: port.steps,
+                automated: true,
+                hidden: port.hidden,
+                shows: false,
+            },
+        };
+        if knob.least <= knob.most {
+            knob.start = knob.start.clamp(knob.least, knob.most);
+            knob.now = knob.start;
+        }
+        knob
+    });
+    let own = own.filter(Knob::is_sound).take(KNOBS).collect::<Vec<_>>();
+    let omitted = count - own.len();
+    (own, omitted as u32)
+}
+/// Opens one, for the thread of the audio.
+pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
+    let (id, file) = parts_of(LV2, how.name).ok_or("this names no plug-in")?;
+    let (id, file) = (id.to_owned(), file.to_owned());
+    let state = match how.state {
+        None => State::default(),
+        Some(state) => read(state).ok_or("its state is damaged or not one of LV2")?,
+    };
+    let (rate, (controls, own)) = (how.rate, state);
+    let made = there(&main, move || -> Result<_> {
+        let bundle = Path::new(&file);
+        let all = lv2::read(bundle)?;
+        let plugin = all.into_iter().find(|p| p.uri == id);
+        let plugin = plugin.ok_or("the bundle has no such plug-in")?;
+        if let Some(why) = plugin.not {
+            return Err(why.into());
+        }
+        let found = find(&plugin.library, &id)?;
+        let core = Core {
+            instance: Instance::make(found, rate, BLOCK, bundle)?,
+            active: Mutex::new(false),
+        };
+        if !own.is_empty() {
+            core.instance.restore(&own)?;
+        }
+        Ok((Arc::new(core), plugin))
+    })?;
+    let (core, plugin) = made?;
+    let (all, omitted) = knobs(&plugin, rate);
+    let memory = |port: &lv2::Port| match port.kind {
+        Kind::Audio | Kind::Voltage => Memory::new(BLOCK * 4),
+        Kind::Control => Memory::new(8),
+        Kind::Events(room) => Memory::events(room, port.input),
+    };
+    let mut unit = Audio {
+        core: Some(core),
+        main,
+        ports: plugin.ports.iter().map(memory).collect(),
+        ways: [plugin.main(true), plugin.main(false)],
+        latency: 0,
+        tail: if plugin.rings { rate * RINGS } else { 0 },
+        plugin,
+        knobs: all,
+        omitted,
+        saved: None,
+        broken: None,
+    };
+    unit.begin(&controls, how.values)?;
+    Ok(Box::new(unit))
+}
+impl Audio {
+    /// Where a control is by now.
+    fn port(&self, id: u32) -> Option<usize> {
+        let mut all = self.plugin.ports.iter();
+        all.position(|p| p.id == id && p.input && p.kind == Kind::Control)
+    }
+    fn core(&self) -> Arc<Core> {
+        self.core.clone().expect("it has not ended")
+    }
+    fn begin(&mut self, controls: &[(String, f32)], values: &[(u32, f64)]) -> Result<()> {
+        // Those that no hand can move stand where they start too.
+        for (port, memory) in self.plugin.ports.iter().zip(&mut self.ports) {
+            if port.kind == Kind::Control {
+                memory.floats()[0] = port.start as f32;
+            }
+        }
+        let own = self.knobs.iter().map(|k| (k.id, k.now)).collect::<Vec<_>>();
+        let kept = controls.iter().filter_map(|(symbol, value)| {
+            let port = self.plugin.ports.iter().find(|p| p.symbol == *symbol);
+            Some((port?.id, f64::from(*value)))
+        });
+        let kept = kept.collect::<Vec<_>>();
+        for &(id, value) in own.iter().chain(&kept).chain(values) {
+            self.set(id, value);
+        }
+        let core = self.core();
+        for (n, (port, memory)) in self.plugin.ports.iter().zip(&mut self.ports).enumerate() {
+            let there = port.kind != Kind::Events(0);
+            core.instance.connect(n as u32, there.then_some(memory));
+        }
+        self.start()?;
+        // It says how late it is once it has run, which it always does for a whole block.
+        if self.plugin.ports.iter().any(|p| p.latency && !p.input) {
+            self.quiet();
+            self.core().instance.run(BLOCK);
+            self.latency = self.late()?;
+            self.start()?;
+        }
+        Ok(())
+    }
+    fn start(&self) -> Result<()> {
+        let core = self.core();
+        there(&self.main, move || core.start())
+    }
+    fn late(&mut self) -> Result<u32> {
+        let ports = self.plugin.ports.iter().zip(&mut self.ports);
+        let mut own = ports.filter(|(p, _)| p.latency && !p.input && p.kind == Kind::Control);
+        let Some((_, memory)) = own.next() else {
+            return Ok(0);
+        };
+        let late = memory.floats()[0].round();
+        match (0. ..=LATEST as f32).contains(&late) {
+            true => Ok(late as u32),
+            false => Err(format!("a delay of {late} frames makes no sense").into()),
+        }
+    }
+    /// Empties all but the controls.
+    fn quiet(&mut self) {
+        for (port, memory) in self.plugin.ports.iter().zip(&mut self.ports) {
+            match port.kind {
+                Kind::Audio | Kind::Voltage => memory.floats().fill(0.),
+                Kind::Events(_) => memory.no_events(),
+                Kind::Control => {}
+            }
+        }
+    }
+}
+impl Unit for Audio {
+    fn latency(&self) -> u32 {
+        self.latency
+    }
+    fn tail(&self) -> u32 {
+        self.tail
+    }
+    fn knobs(&self) -> Vec<Knob> {
+        self.knobs.clone()
+    }
+    fn omitted(&self) -> u32 {
+        self.omitted
+    }
+    fn set(&mut self, id: u32, value: f64) {
+        for (id, value) in accepted(&self.knobs, &[(id, value)]) {
+            let knob = self.knobs.iter_mut().find(|k| k.id == id);
+            knob.into_iter().for_each(|k| k.now = value);
+            if let Some(n) = self.port(id) {
+                self.ports[n].floats()[0] = value as f32;
+            }
+        }
+    }
+    fn run(&mut self, audio: &mut [Frame; BLOCK]) -> Result<()> {
+        if let Some(why) = self.broken.take() {
+            return Err(why.into());
+        }
+        self.quiet();
+        match self.ways[0][..] {
+            [left, right] => {
+                for (side, n) in [left, right].into_iter().enumerate() {
+                    let to = self.ports[n].floats().iter_mut();
+                    to.zip(&*audio).for_each(|(x, frame)| *x = frame[side]);
+                }
+            }
+            _ => {
+                let to = self.ports[self.ways[0][0]].floats().iter_mut();
+                to.zip(&*audio).for_each(|(x, f)| *x = (f[0] + f[1]) / 2.);
+            }
+        }
+        self.core().instance.run(BLOCK);
+        let sides = match self.ways[1][..] {
+            [left, right] => [left, right],
+            _ => [self.ways[1][0]; 2],
+        };
+        for (side, n) in sides.into_iter().enumerate() {
+            let from = self.ports[n].floats().iter();
+            from.zip(&mut *audio).for_each(|(x, f)| f[side] = *x);
+        }
+        self.latency = self.late()?;
+        Ok(())
+    }
+    fn reset(&mut self) {
+        // The next block tells.
+        self.broken = self.start().err().map(|e| e.to_string());
+    }
+    fn save(&mut self) {
+        let (answer, answered) = sync_channel(1);
+        let core = self.core();
+        let own = self.knobs.iter().filter_map(|k| {
+            let port = self.port(k.id)?;
+            Some((self.plugin.ports[port].symbol.clone(), k.now as f32))
+        });
+        let own = own.collect::<Vec<_>>();
+        // It may say its state while it runs.
+        let call = Box::new(move || {
+            let saved = core.instance.save(STATE).map(|all| write(&(own, all)));
+            let _ = answer.send(match saved {
+                Ok(all) if all.len() <= STATE => Saved::State(all.into()),
+                Ok(_) => Saved::Failed("its state is too large".into()),
+                Err(e) => Saved::Failed(e.to_string()),
+            });
+        });
+        // If it has ended, `saved` tells.
+        let _ = self.main.send(Word::Call(call));
+        self.saved = Some(answered);
+    }
+    fn saved(&mut self) -> Option<Saved> {
+        let saved = match self.saved.as_ref()?.try_recv() {
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Saved::Failed(ENDED.into()),
+            Ok(saved) => saved,
+        };
+        self.saved = None;
+        Some(saved)
+    }
+}
+impl Drop for Audio {
+    fn drop(&mut self) {
+        // It ends on the main thread, behind all that was sent before, and its ports lead
+        // somewhere until then. If that thread is gone there is no place where it could.
+        let all = (self.core.take(), std::mem::take(&mut self.ports));
+        let end = Box::new(move || {
+            let (core, ports) = all;
+            drop(core);
+            drop(ports);
+        });
+        if let Err(e) = self.main.send(Word::Call(end)) {
+            std::mem::forget(e);
+        }
+    }
+}

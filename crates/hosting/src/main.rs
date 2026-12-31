@@ -29,6 +29,7 @@ fn list(file: &str) -> Result<Vec<Found>> {
         vendor: "Bro Tools".into(),
         version: "1".into(),
         instrument: false,
+        not: None,
     };
     match what {
         b"crash" => std::process::abort(),

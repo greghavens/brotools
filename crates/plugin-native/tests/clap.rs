@@ -181,6 +181,7 @@ fn a_file_tells_what_it_has() -> Result<()> {
         vendor: "Bro Tools".into(),
         version: "1.2".into(),
         instrument: false,
+        not: None,
     };
     assert_eq!(told(plugin())?, Told::Found(vec![gain]));
     let dir = tempfile::tempdir()?;

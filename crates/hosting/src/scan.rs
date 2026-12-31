@@ -1,4 +1,4 @@
-//! Finds the CLAP and VST3 plug-ins of this computer. A helper process of its own looks into
+//! Finds the CLAP, VST3 and LV2 plug-ins of this computer. A helper process of its own looks into
 //! each file, so a bad one ends neither Bro Tools nor the search. What was found is
 //! kept on disk, and a file that crashed or hung is left alone from then on.
 //!
@@ -7,7 +7,7 @@
 pub use super::clap::Found;
 use super::{
     Helper, Result,
-    clap::{CLAP, LONG, MOST, System, Told, VST3, fits, format, name, program},
+    clap::{CLAP, LONG, LV2, MOST, System, Told, VST3, fits, format, name, program},
     keep::Line,
     link,
     wire::{Answer, Inbox, TEXT, greeted},
@@ -49,7 +49,7 @@ fn standard(system: System, var: impl Fn(&str) -> Option<OsString>) -> Vec<PathB
         Some(PathBuf::from(base).join(rest))
     };
     let library = |format| format!("Library/Audio/Plug-Ins/{format}");
-    let own = ["CLAP", "VST3"].map(|format| {
+    let own = ["CLAP", "VST3", "LV2"].map(|format| {
         let small = format.to_lowercase();
         match system {
             System::Linux => [
@@ -68,11 +68,25 @@ fn standard(system: System, var: impl Fn(&str) -> Option<OsString>) -> Vec<PathB
     });
     // What the user names comes first. The place where a program was started
     // decides nothing.
-    let named = var("CLAP_PATH").unwrap_or_default();
-    let named = std::env::split_paths(&named).filter(|p| p.is_absolute());
-    let local = (system == System::Linux).then(|| "/usr/local/lib/vst3".into());
-    let own = own.into_iter().flatten().flatten().chain(local);
-    named.chain(own).collect()
+    let named = ["CLAP_PATH", "LV2_PATH"].map(|name| {
+        let named = var(name).unwrap_or_default();
+        let named = std::env::split_paths(&named).filter(|p| p.is_absolute());
+        named.collect::<Vec<_>>()
+    });
+    // Others that are usual for some of them.
+    let more = match system {
+        System::Linux => [
+            "/usr/local/lib/vst3",
+            "/usr/lib64/lv2",
+            "/usr/local/lib/lv2",
+        ]
+        .map(|p| Some(p.into()))
+        .to_vec(),
+        System::Windows => vec![at("APPDATA", "LV2")],
+        System::Mac => vec![],
+    };
+    let own = own.into_iter().flatten().chain(more).flatten();
+    named.into_iter().flatten().chain(own).collect()
 }
 /// The folders for plug-ins on this computer, there or not.
 pub fn folders() -> Vec<PathBuf> {
@@ -137,7 +151,8 @@ impl Walk {
                     .is_some_and(|e| e.eq_ignore_ascii_case(end))
             };
             let vst3 = is(VST3);
-            let bundle = there.is_dir() && (vst3 || is(CLAP) && System::HERE == System::Mac);
+            let bundle =
+                there.is_dir() && (vst3 || is(LV2) || is(CLAP) && System::HERE == System::Mac);
             // Only on Windows VST3 has files without a folder of their own.
             let file = there.is_file() && (is(CLAP) || vst3 && System::HERE == System::Windows);
             if bundle || file {
@@ -791,7 +806,8 @@ mod tests {
         };
         let all = |system| standard(system, var);
         let paths = |all: &[&str]| all.iter().map(PathBuf::from).collect::<Vec<_>>();
-        let [library, other] = ["CLAP", "VST3"].map(|f| format!("/Library/Audio/Plug-Ins/{f}"));
+        let [library, other, last] =
+            ["CLAP", "VST3", "LV2"].map(|f| format!("/Library/Audio/Plug-Ins/{f}"));
         assert_eq!(
             all(System::Linux),
             paths(&[
@@ -799,7 +815,11 @@ mod tests {
                 "/usr/lib/clap",
                 "/home/a/.vst3",
                 "/usr/lib/vst3",
-                "/usr/local/lib/vst3"
+                "/home/a/.lv2",
+                "/usr/lib/lv2",
+                "/usr/local/lib/vst3",
+                "/usr/lib64/lv2",
+                "/usr/local/lib/lv2"
             ])
         );
         assert_eq!(
@@ -808,7 +828,9 @@ mod tests {
                 &format!("/home/a{library}"),
                 &library,
                 &format!("/home/a{other}"),
-                &other
+                &other,
+                &format!("/home/a{last}"),
+                &last
             ])
         );
         assert_eq!(
@@ -817,7 +839,9 @@ mod tests {
                 "/local/Programs/Common/CLAP",
                 "/common/CLAP",
                 "/local/Programs/Common/VST3",
-                "/common/VST3"
+                "/common/VST3",
+                "/local/Programs/Common/LV2",
+                "/common/LV2"
             ])
         );
         // What is not set is left out, and nothing is relative.
@@ -832,7 +856,10 @@ mod tests {
             here.join("b"),
             "/usr/lib/clap".into(),
             "/usr/lib/vst3".into(),
+            "/usr/lib/lv2".into(),
             "/usr/local/lib/vst3".into(),
+            "/usr/lib64/lv2".into(),
+            "/usr/local/lib/lv2".into(),
         ];
         assert_eq!(all, wanted);
     }
