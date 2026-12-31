@@ -23,6 +23,8 @@ pub(super) type Place = (u64, Option<Range<u64>>, bool);
 pub(super) enum Mode {
     #[default]
     Normal,
+    /// A take goes into the recording that lies there.
+    Destructive,
     /// Pass after pass over the selection until stopped.
     Loop,
     /// The Record button records in and out while the session plays.
@@ -31,8 +33,9 @@ pub(super) enum Mode {
     Track,
 }
 impl Mode {
-    pub const ALL: [(Self, &str); 4] = [
+    pub const ALL: [(Self, &str); 5] = [
         (Self::Normal, "Normal"),
+        (Self::Destructive, "Destructive"),
         (Self::Loop, "Loop"),
         (Self::Quick, "QuickPunch"),
         (Self::Track, "TrackPunch"),
@@ -41,6 +44,7 @@ impl Mode {
     pub fn letter(self) -> &'static str {
         match self {
             Self::Normal => "",
+            Self::Destructive => "D",
             Self::Loop => "L",
             Self::Quick => "P",
             Self::Track => "T",
@@ -158,10 +162,12 @@ pub(super) struct Live {
     button: Option<bool>,
     /// The tracks have buttons for that too.
     by_track: bool,
+    /// The clips that hold the take, if it is destructive.
+    woven: overwrite::Woven,
     /// What ended a pass that holds no punch.
     trouble: String,
     pass: u32,
-    written: Option<thread::JoinHandle<(Written, Option<String>)>>,
+    written: Option<thread::JoinHandle<(Written, Option<String>, overwrite::Woven)>>,
 }
 impl Live {
     /// What the player of a take is to know of an insert that was changed.
@@ -1006,6 +1012,7 @@ impl Studio {
             home: false,
             button: quick.then_some(at_once),
             by_track: self.tape.mode == Mode::Track,
+            woven: Default::default(),
             trouble: String::new(),
             pass: 1,
             written: None,
@@ -1197,22 +1204,41 @@ impl Studio {
             let idle = live.lanes.iter().filter(|l| !l.punches.any());
             let idle = idle.filter(|_| live.button.is_some()).map(|l| l.track);
             let idle = idle.collect::<BTreeSet<_>>();
+            let doc = self.doc.as_ref();
+            let doc = doc.filter(|_| self.tape.mode == Mode::Destructive);
+            let old = doc.map_or_else(Default::default, |d| {
+                let tracks = live.lanes.iter().map(|l| l.track).collect();
+                overwrite::under(d, &tracks, live.start)
+            });
+            let reserved =
+                doc.map_or_else(Default::default, |d| self.history.reserved(&self.path, d));
             let early = (take.empty() || cancelled).then(|| take.trouble());
             live.written = Some(thread::spawn(move || {
                 let Reel::Audio(take) = take else {
-                    return ((vec![], vec![]), early.filter(|_| !cancelled));
+                    return (
+                        (vec![], vec![]),
+                        early.filter(|_| !cancelled),
+                        Default::default(),
+                    );
                 };
                 if cancelled {
                     let left = take.cancel().into_iter().map(|e| (0, e));
-                    return ((vec![], left.collect()), None);
+                    return ((vec![], left.collect()), None, Default::default());
                 }
                 let done = take.finish_without(&idle);
                 let place = |take: TrackTake| {
                     let clips = clips(&take, &project).map_err(|e| e.to_string());
                     (take, clips)
                 };
-                let takes = done.takes.into_iter().map(place).collect();
-                ((takes, done.errors), done.lapsed)
+                let takes = done.takes.into_iter().map(place).collect::<Vec<_>>();
+                let weave = |(take, clips): &Placed| {
+                    let old = old.get(&take.track)?;
+                    let new = clips.as_ref().ok()?.first()?;
+                    let one = overwrite::weave(old, new, take, &project, &reserved);
+                    Some((take.track, (old.clone(), one.map_err(|e| e.to_string()))))
+                };
+                let woven = takes.iter().filter_map(weave).collect();
+                ((takes, done.errors), done.lapsed, woven)
             }));
         }
         if live.written.as_ref().is_some_and(|w| w.is_finished()) {
@@ -1221,10 +1247,13 @@ impl Studio {
                 p.let_go = true;
             }
             let written = live.as_mut().and_then(|l| l.written.take());
-            let written = written.map(|w| w.join());
+            let mut written = written.map(|w| w.join());
+            if let Some((live, Ok(done))) = live.as_mut().zip(written.as_mut()) {
+                live.woven = std::mem::take(&mut done.2);
+            }
             // It may have ended before its start even with a punch asked for.
             let mut lapsed = false;
-            if let Some((live, Ok((_, why)))) = live.as_mut().zip(written.as_ref())
+            if let Some((live, Ok((_, why, _)))) = live.as_mut().zip(written.as_ref())
                 && !live.cancelled
             {
                 lapsed = why.is_some();
@@ -1350,7 +1379,28 @@ impl Studio {
                     None => split(&mut new, whole),
                 };
                 let length = u64::from(before.sample_rate) * FADE / 1000;
-                let placed = lay(&mut next, &new)
+                // What goes into an old recording is no clip of its own.
+                let mut inside = BTreeSet::new();
+                for &(track, _) in &new {
+                    let group = before.linked([track]);
+                    let Some(woven) = live.map(|l| &l.woven).filter(|w| w.contains_key(&track))
+                    else {
+                        continue;
+                    };
+                    if group.first() != Some(&track) {
+                        continue;
+                    }
+                    match overwrite::put(&mut next, &group, woven, &new) {
+                        Ok(()) => inside.extend(group),
+                        Err(e) => {
+                            let name = &before.tracks[track].name;
+                            notes.push(format!("{name}: the take is a clip of its own, {e}"));
+                        }
+                    }
+                }
+                let single = new.iter().filter(|(t, _)| !inside.contains(t));
+                let single = single.cloned().collect::<Vec<_>>();
+                let placed = lay(&mut next, &single)
                     .map(|()| {
                         if punches.is_some() {
                             soften(&mut next, &new, &files, length);
