@@ -46,6 +46,9 @@ pub struct ClipProps {
     /// What the last Ungroup took away, for Regroup.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ungrouped: Vec<ClipGroup>,
+    /// What it was stretched from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warp: Option<Box<elastic::Warp>>,
     #[serde(skip)]
     pub mark: ClipMark,
 }
