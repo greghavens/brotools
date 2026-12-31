@@ -23,6 +23,7 @@ mod edits;
 mod entry;
 mod event_list;
 mod event_rows;
+mod event_typing;
 mod faces;
 mod floats;
 mod focus;
