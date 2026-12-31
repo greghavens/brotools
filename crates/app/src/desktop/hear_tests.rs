@@ -2724,3 +2724,40 @@ fn a_device_opens_again_only_for_channels_it_was_not_asked_for() -> Result<()> {
     assert_eq!(opened(&[("Cans", 4)])?.0, 3);
     Ok(())
 }
+
+#[test]
+fn a_clip_of_the_list_is_heard_while_a_tried_note_rings() -> Result<()> {
+    let mut room = Room::new()?;
+    let synth = instrument(&mut room, 480)?;
+    let doc = room.studio.doc.as_mut().unwrap();
+    // Short enough to be over soon.
+    let mut clip = doc.tracks[0].clips[0].clone();
+    clip.frames = 2_000;
+    clip.props.name = Some("Short".into());
+    let row = clip.row();
+    doc.loose = vec![clip];
+    room.studio.hear_listed(&row);
+    assert_eq!(room.studio.status, "Playing Short");
+    assert!(room.step(4).iter().any(|x| *x != 0.));
+    for _ in 0..400 {
+        room.step(1);
+        room.studio.editors.sweep();
+    }
+    assert!(room.studio.editors.ringing.is_empty());
+    // The note that rings now is not the clip.
+    room.studio.sound_note(synth, 60, 100);
+    room.step(4);
+    room.studio.status.clear();
+    room.studio.hear_listed(&row);
+    assert_eq!(room.studio.status, "Playing Short");
+    // Asked again while it plays, it ends.
+    room.studio.status.clear();
+    room.studio.hear_listed(&row);
+    assert!(room.studio.status.is_empty());
+    for _ in 0..400 {
+        room.step(1);
+        room.studio.editors.sweep();
+    }
+    assert!(room.studio.editors.ringing.is_empty());
+    Ok(())
+}
