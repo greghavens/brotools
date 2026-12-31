@@ -32,7 +32,7 @@ fn document_with(change: impl Fn(&mut Vec<Vec<u8>>)) -> Vec<u8> {
     one_sided(&sending(&document(&all, 0xc5), false))
 }
 /// Mono strips have no panner for a right side.
-fn one_sided(raw: &[u8]) -> Vec<u8> {
+pub(super) fn one_sided(raw: &[u8]) -> Vec<u8> {
     let mut tree = super::super::tree::Document::read(raw).unwrap();
     let rows = tree.table(0x2624).unwrap().nodes();
     for (row, _) in rows.zip(strips(raw)).filter(|(_, s)| s.mono) {

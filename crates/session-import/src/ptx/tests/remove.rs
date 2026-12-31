@@ -879,14 +879,20 @@ fn a_track_with_several_playlists_stays() {
     let mut now = first.clone();
     delete(&mut now, &["Mono", "Wide", "Bass", "Hall"]);
     let out = original.rewrite(&now).unwrap();
-    assert_eq!(out.missing, ["Mono: removed track"]);
+    assert_eq!(
+        out.missing,
+        ["Mono: removed track", "Old take: removed track"]
+    );
     // The others go, and those that are left still have their playlists.
     let gone = check::order::shortened(&raw, &out.bytes);
     assert_eq!(gone, ["Bass", "Wide", "Hall"]);
     let mut now = first.clone();
     delete(&mut now, &["Mono"]);
     let out = original.rewrite(&now).unwrap();
-    assert_eq!(out.missing, ["Mono: removed track"]);
+    assert_eq!(
+        out.missing,
+        ["Mono: removed track", "Old take: removed track"]
+    );
     assert!(out.bytes == raw);
 }
 /// Makes the strip in this row one of a VCA master, which is no track here.

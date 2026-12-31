@@ -872,3 +872,39 @@ fn smoothing_fills_the_gaps_between_conformed_clips() -> Result<()> {
     }
     Ok(())
 }
+/// Each track is analyzed by itself, and all are cut at the beats of both.
+#[test]
+fn beats_are_collected_from_one_track_after_the_other() -> Result<()> {
+    let mut w = window()?;
+    select(&mut w, 0..48_000, (0, 0));
+    let mut d = analyzed(&w);
+    let first = d.shown.iter().map(|l| l.at).collect::<Vec<_>>();
+    w.studio.collect_beats(&mut d, false)?;
+    select(&mut w, 0..48_000, (1, 1));
+    w.studio.analyze(&mut d)?;
+    wait(&w, &mut d);
+    let second = d.shown.iter().map(|l| l.at).collect::<Vec<_>>();
+    let close = |all: &[u64], at: u64| all.iter().any(|a| a.abs_diff(at) <= 960);
+    w.studio.collect_beats(&mut d, true)?;
+    d.collects = true;
+    select(&mut w, 0..48_000, (0, 1));
+    w.studio.follow_beats(&mut d);
+    // All of the first, with only what is new on the second.
+    let new = second.iter().copied().filter(|at| !close(&first, *at));
+    let mut wanted = first.iter().copied().chain(new).collect::<Vec<_>>();
+    wanted.sort_unstable();
+    assert!(wanted.len() > first.len() && wanted.len() < first.len() + second.len());
+    let shown = d.shown.iter().map(|l| l.at).collect::<Vec<_>>();
+    assert_eq!(shown, wanted);
+    let passes = &d.collected.as_ref().unwrap().passes;
+    assert!(
+        shown
+            .iter()
+            .all(|at| passes[at] == usize::from(!first.contains(at)))
+    );
+    let cut = d.cuts(&w.studio).unwrap();
+    w.studio.action(cut);
+    assert_eq!(starts(&w, 0), starts(&w, 1));
+    assert_eq!(starts(&w, 0).len(), wanted.len() + 1);
+    Ok(())
+}

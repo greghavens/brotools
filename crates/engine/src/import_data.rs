@@ -1103,6 +1103,7 @@ impl<'a> Import<'a> {
                 pan: t.pan,
             }),
             safe: from.props.automation.safe,
+            trim: from.props.automation.trim,
         };
         t.clips = self.clips(i);
         t.midi.clone_from(&from.midi);

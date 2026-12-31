@@ -438,6 +438,17 @@ impl Session {
         Ok(destination.join(name))
     }
 }
+/// Gives a complete folder its place in one step that cannot replace anything, or fails.
+pub fn publish_folder(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        Ok(renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?)
+    }
+    // Windows refuses a folder that is there.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fs::rename(from, to)
+}
 /// Gives a complete folder its place in one step. What is there stays.
 fn appear(from: &Path, to: &Path) -> Result<()> {
     let taken = || Err("choose a new project folder".into());

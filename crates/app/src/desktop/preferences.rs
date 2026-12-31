@@ -52,6 +52,7 @@ pub(super) enum Page {
     Operation,
     #[default]
     Editing,
+    Mixing,
     Metering,
     Midi,
 }
@@ -228,7 +229,7 @@ pub(super) fn face(ui: &mut egui::Ui, page: &mut Page, draft: &mut Draft) -> Opt
         ("Display", None),
         ("Operation", Some(Page::Operation)),
         ("Editing", Some(Page::Editing)),
-        ("Mixing", None),
+        ("Mixing", Some(Page::Mixing)),
         ("Metering", Some(Page::Metering)),
         ("Processing", None),
         ("MIDI", Some(Page::Midi)),
@@ -259,6 +260,20 @@ pub(super) fn face(ui: &mut egui::Ui, page: &mut Page, draft: &mut Draft) -> Opt
             text(ui, head, Align2::LEFT_CENTER, 11., HEAD, "Automation");
             let name = "Double-Click Selects Automation Breakpoints";
             check(ui, at(252., 152., 20., 380.), &mut draft.points, name);
+        }
+        Page::Mixing => {
+            let head = at(40., 14., 16., 300.).left_center();
+            let name = "Coalesce Trim Automation";
+            text(ui, head, Align2::LEFT_CENTER, 11., HEAD, name);
+            let all = [
+                ("After Every Pass", true),
+                ("On Exiting Trim Mode", false),
+                ("Manually", false),
+            ];
+            for (n, (name, on)) in all.into_iter().enumerate() {
+                let place = at(64. + 22. * n as f32, 14., 20., 300.);
+                ui.add_enabled_ui(on, |ui| ui.put(place, egui::RadioButton::new(on, name)));
+            }
         }
         Page::Metering => {
             let head = at(40., 14., 16., 200.).left_center();

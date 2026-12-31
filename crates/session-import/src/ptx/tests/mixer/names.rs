@@ -32,6 +32,19 @@ pub(in super::super) fn four() -> Vec<Vec<u8>> {
     let [mono, wide, keys] = sources(vec![PLAIN_FEED], vec![PLAIN_FEED]);
     listed(&[mono, wide, hall, keys])
 }
+/// Tables of a mono and a stereo track that play into the main output, and nothing else.
+pub(in super::super) fn two(names: [&str; 2]) -> Vec<Vec<u8>> {
+    let mono = Feed {
+        pans: &[0],
+        ..PLAIN_FEED
+    };
+    let [mut mono, mut wide, _] = sources(vec![mono], vec![PLAIN_FEED]);
+    [mono.name, wide.name] = names;
+    let mut all = listed(&[mono, wide]);
+    all[0] = list(0x2603, &[path("Main", 100, &[1, 2], true)]);
+    all[1] = list(0x1018, &[]);
+    all
+}
 fn desk(strips: &[Strip]) -> Desk {
     desk_of(listed(strips))
 }

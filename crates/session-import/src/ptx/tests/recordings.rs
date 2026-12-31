@@ -278,7 +278,14 @@ pub(super) fn survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
 }
 
 /// A record as real sessions have it, with the parts that vary in it.
-fn record(number: u32, kind: [u8; 2], frames: u64, maker: &str, time: u32, flag: u8) -> Vec<u8> {
+pub(super) fn record(
+    number: u32,
+    kind: [u8; 2],
+    frames: u64,
+    maker: &str,
+    time: u32,
+    flag: u8,
+) -> Vec<u8> {
     padded(number, kind, frames, maker, time, flag, 32)
 }
 /// The same with this many zeros in the block that has only those.
@@ -344,7 +351,7 @@ fn padded(
     block(0x1003, 9, &body.concat())
 }
 /// A clip that was cut from its recording.
-fn part(name: &str, offset: u32, frames: u32, media: u32, channel: u32) -> Vec<u8> {
+pub(super) fn part(name: &str, offset: u32, frames: u32, media: u32, channel: u32) -> Vec<u8> {
     let mut core = text(name);
     core.extend([1, 0x40, 0x40, 0x44, 8]);
     [offset, frames, offset, offset]

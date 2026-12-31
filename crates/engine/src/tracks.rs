@@ -205,6 +205,7 @@ impl TrackProps {
                     mode: self.automation.mode,
                     still: None,
                     safe: self.automation.safe,
+                    trim: self.automation.trim,
                 },
                 ..Self::default()
             }
