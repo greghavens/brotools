@@ -22,6 +22,8 @@ pub use crossfade::FadeShape;
 mod delays;
 pub use delays::{DelayProps, Timing, Waits, delay_limit};
 mod editor;
+mod elastic;
+pub use elastic::{Elastic, Warp, WarpEdit, WarpMark};
 mod folders;
 mod follow;
 pub use follow::Moved;
