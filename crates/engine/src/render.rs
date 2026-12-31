@@ -770,11 +770,14 @@ pub(super) fn labeled(base: &str, labels: [&str; 2], number: usize) -> Result<St
     };
     let number = format!("_{number}");
     let [first, second] = labels;
-    // Two separators, and something of each label.
-    let taken = base.len() + 2 + number.len();
-    let room = LONGEST_NAME.checked_sub(taken).filter(|r| *r >= 16);
+    // Each label that there is has a separator, and keeps its first character.
+    let least = |l: &str| l.chars().next().map_or(0, char::len_utf8);
+    let lines = labels.iter().filter(|l| !l.is_empty()).count();
+    let room = LONGEST_NAME.checked_sub(base.len() + lines + number.len());
+    let room = room.filter(|r| *r >= least(first) + least(second));
     let room = room.ok_or(LONG)?;
-    let first = cut(first, room.saturating_sub(second.len()).max(room / 2));
+    let most = room.saturating_sub(second.len()).max(room / 2);
+    let first = cut(first, most.clamp(least(first), room - least(second)));
     let second = cut(second, room - first.len());
     let labels = [first, second].into_iter().filter(|l| !l.is_empty());
     let labels = labels.map(|l| format!("_{l}")).collect::<String>();
@@ -833,38 +836,46 @@ struct Id {
 /// What tells a file from others while nobody has it open: when it was made, and
 /// where the disk has it, if the system says so.
 type Mark = (Option<SystemTime>, Option<(u64, u64)>);
-fn mark(now: &std::fs::Metadata) -> Mark {
+fn mark(now: &std::fs::Metadata, file: &File) -> Mark {
     #[cfg(unix)]
     let place = Some({
         use std::os::unix::fs::MetadataExt;
         (now.dev(), now.ino())
     });
-    #[cfg(not(unix))]
-    let place = None;
+    #[cfg(windows)]
+    let place = winapi_util::file::information(file)
+        .ok()
+        .map(|i| (i.volume_serial_number(), i.file_index()));
+    #[cfg(not(windows))]
+    let _ = file;
     (now.created().ok(), place)
 }
 impl Id {
-    fn closed(now: &std::fs::Metadata) -> Result<Self> {
+    fn closed(now: &std::fs::Metadata, file: &File) -> Result<Self> {
         Ok(Self {
             handle: None,
-            mark: mark(now),
+            mark: mark(now, file),
             length: now.len(),
             changed: now.modified()?,
         })
     }
     fn of(file: File) -> Result<Self> {
         let now = file.metadata()?;
+        let own = Self::closed(&now, &file)?;
         Ok(Self {
             handle: Some(same_file::Handle::from_file(file)?),
-            ..Self::closed(&now)?
+            ..own
         })
     }
     /// The same file, and nobody has written to it.
     fn is(&self, path: &Path) -> Result<bool> {
         let now = path.symlink_metadata()?;
+        let own = mark(&now, &File::open(path)?);
+        // Without a place on the disk it could be any other.
         let same = now.is_file()
+            && own.1.is_some()
             && (now.len(), now.modified()?) == (self.length, self.changed)
-            && mark(&now) == self.mark;
+            && own == self.mark;
         Ok(same
             && match &self.handle {
                 Some(own) => same_file::Handle::from_path(path)? == *own,
@@ -917,8 +928,9 @@ impl NewFile {
         path: PathBuf,
     ) -> std::result::Result<Self, tempfile::PathPersistError> {
         // Moving changes none of it.
-        let now = file.metadata().ok();
-        let id = now.and_then(|now| Id::closed(&now).ok()).map(Arc::new);
+        let own = File::open(&file).ok();
+        let id = own.and_then(|own| Id::closed(&own.metadata().ok()?, &own).ok());
+        let id = id.map(Arc::new);
         file.persist_noclobber(&path)?;
         Ok(Self {
             path,
