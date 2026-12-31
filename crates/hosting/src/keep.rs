@@ -4,7 +4,7 @@ use super::{
     far::{Back, Far, ROOM},
     helper::LAST,
     link::{self, Stream},
-    settings::{Base, FAREWELL, Heard, Last, Ledger, Request, Settings, lock},
+    settings::{Base, FAREWELL, Heard, Last, Ledger, Request, Settings, Truth, lock},
     wire::{Answer, Ask, BLOCK, Block, Inbox, Knob, Saved, VERSION, greeted},
 };
 use brotools_engine::plugins::{
@@ -47,9 +47,10 @@ const EDITS: usize = 1024;
 /// than this while something plays.
 const REST: Duration = Duration::from_millis(300);
 const PAUSE: Duration = Duration::from_secs(2);
-/// How often one is prepared again as something was edited meanwhile. Then what is edited
-/// reaches it while it plays, as any edit does.
+/// How often one is prepared again at once as something was edited meanwhile. Then it is
+/// told, and the next one is prepared once nobody has edited anything for a moment.
 const AGAIN: u32 = 3;
+const CALM: Duration = Duration::from_millis(100);
 /// Blocks a plug-in has to be back in, one of which it takes to fill it.
 pub const LEAD: usize = 12;
 
@@ -684,6 +685,8 @@ enum Prep {
     Asks(Option<Request>, Instant),
     /// It is started with this base, for so many times now.
     Comes(Base, Receiver<Result<Ready>>, u32),
+    /// This generation is prepared again once the number of edits stays the same.
+    Edited(u64, u64, Instant),
 }
 /// What has come of it.
 enum Came {
@@ -729,9 +732,12 @@ impl Keeper {
     }
     /// Whatever was on its way is not wanted any more.
     fn settle(&mut self) {
-        if let Prep::Comes(base, ..) = std::mem::replace(&mut self.prep, Prep::Rests) {
-            self.settings.with(|l| l.abandon(base.generation));
-        }
+        let own = match std::mem::replace(&mut self.prep, Prep::Rests) {
+            Prep::Comes(base, ..) => base.generation,
+            Prep::Edited(own, ..) => own,
+            Prep::Rests | Prep::Asks(..) => return,
+        };
+        self.settings.with(|l| l.abandon(own));
     }
     fn launch(&mut self, base: Base, times: u32) -> Came {
         let (helper, id, rate) = (self.helper.clone(), self.id.clone(), self.rate);
@@ -758,13 +764,12 @@ impl Keeper {
             Prep::Rests => Came::Nothing,
             Prep::Asks(request, until) => {
                 let late = Instant::now() >= *until;
-                let outcome = request.as_ref().map(Request::outcome);
-                if !late && matches!(outcome, Some(None)) {
+                let waits = request.as_ref().is_some_and(|r| r.answer().is_none());
+                if waits && !late {
                     return Came::Nothing;
                 }
                 // An answer that says why not is the trouble already.
-                let silent = matches!(outcome, Some(None))
-                    .then(|| "the plug-in did not say its state in time".to_owned());
+                let silent = waits.then(|| "the plug-in did not say its state in time".to_owned());
                 let base = self.settings.with(|l| l.reserve(silent));
                 let ready = lock(&self.spare).ready.take();
                 match ready {
@@ -781,6 +786,16 @@ impl Keeper {
                         self.launch(base, 1)
                     }
                 }
+            }
+            Prep::Edited(own, edits, since) => {
+                let (own, now) = (*own, self.settings.edits());
+                if now != *edits {
+                    self.prep = Prep::Edited(own, now, Instant::now());
+                } else if since.elapsed() >= CALM {
+                    let base = self.settings.with(|l| l.again(own));
+                    return self.launch(base, 1);
+                }
+                Came::Nothing
             }
             Prep::Comes(base, next, times) => {
                 let made = match next.try_recv() {
@@ -806,16 +821,24 @@ impl Keeper {
             return Came::Late;
         }
         let knobs = std::mem::take(&mut ready.knobs);
-        let heard = |l: &mut Ledger| match l.heard(&base, knobs, times >= AGAIN) {
-            Heard::Stale => Some(l.reserve(None)),
+        let heard = |l: &mut Ledger| match l.heard(&base, knobs) {
+            Heard::Stale if times < AGAIN => Some(l.again(base.generation)),
+            Heard::Stale => Some(base.clone()),
             _ => {
                 l.rests(self.place);
                 None
             }
         };
         match self.settings.with(heard) {
-            Some(base) => self.launch(base, times + 1),
             None => Came::Next(Box::new(ready)),
+            Some(base) if times < AGAIN => self.launch(base, times + 1),
+            // Whatever played until now goes on, and nothing plays that does not fit.
+            Some(base) => {
+                let why = "its settings changed again and again while it was opened";
+                self.status.fail(why);
+                self.prep = Prep::Edited(base.generation, self.settings.edits(), Instant::now());
+                Came::Nothing
+            }
         }
     }
     /// Keeps a helper running for as long as somebody plays it.
@@ -1070,10 +1093,17 @@ impl Hosting {
         let until = Instant::now() + wait;
         let late = "the plug-in does not say its state in time";
         let request = self.ask(until).ok_or(late)?;
-        request.wait(until, &|| Ok(()))
+        match &request.wait(until, &|| Ok(())).ok_or(late)?.wrong {
+            Some(why) => Err(why.clone().into()),
+            None => Ok(()),
+        }
     }
     pub(crate) fn ask(&self, until: Instant) -> Option<Request> {
         self.settings.ask(until)
+    }
+    /// What is known now, for whoever waits no longer.
+    pub(crate) fn answer(&self, until: Instant) -> Option<Truth> {
+        self.settings.answer(until)
     }
     /// Whether nobody could have anything to say, and nothing is wrong. Does not wait.
     pub(crate) fn is_quiet(&self) -> bool {
