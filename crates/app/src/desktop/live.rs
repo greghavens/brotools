@@ -1348,7 +1348,7 @@ impl Studio {
                         }
                     })
                     .and_then(|()| next.add_takes(&earlier))
-                    .and_then(|()| self.refresh(next, self.path.clone(), self.pool.clone()));
+                    .and_then(|()| self.keep_take(next));
                 match placed {
                     Ok(()) if new.is_empty() => {}
                     Ok(()) => {
