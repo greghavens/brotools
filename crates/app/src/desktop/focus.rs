@@ -16,7 +16,7 @@ pub(super) enum Focus {
 }
 
 /// The place of a clip on the tracks, or the file of one that is on none.
-type Listed = std::result::Result<(usize, usize), tracks::Row>;
+type Listed = std::result::Result<(usize, usize), brotools_engine::Row>;
 
 /// What a single key does.
 #[derive(Clone, Copy, Debug)]
@@ -262,7 +262,7 @@ impl Studio {
         let mut found: Option<(String, Listed)> = None;
         for (t, track) in doc.tracks.iter().enumerate() {
             for (c, clip) in track.clips.iter().enumerate() {
-                let name = tracks::title(clip).to_lowercase();
+                let name = clip_list::title(clip).to_lowercase();
                 let first = found.as_ref().is_none_or(|f| name < f.0);
                 if name.starts_with(&word) && first && board::seen(doc, t) {
                     found = Some((name, Ok((t, c))));
@@ -270,16 +270,16 @@ impl Studio {
             }
         }
         for clip in &doc.loose {
-            let name = tracks::title(clip).to_lowercase();
+            let name = clip_list::title(clip).to_lowercase();
             if name.starts_with(&word) && found.as_ref().is_none_or(|f| name < f.0) {
-                found = Some((name, Err(tracks::row_of(clip))));
+                found = Some((name, Err(clip.row())));
             }
         }
         if let Some((_, Err(row))) = found {
             self.picked();
             self.selection = None;
             self.board.sought = Some((row, true));
-            self.status = tracks::LOOSE.into();
+            self.status = clip_list::LOOSE.into();
         } else if let Some((_, Ok((t, c)))) = found {
             let start = doc.tracks[t].clips[c].start;
             self.picked();
