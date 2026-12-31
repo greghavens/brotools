@@ -78,30 +78,21 @@ fn trim_changes_the_curve_that_is_there() -> Result<()> {
     assert_eq!(room.studio.history.done(), done + 1);
     room.studio.run(Action::Undo(false))?;
     assert_eq!(doc(&room).tracks[0].gain_points, ramp);
-    // A loop has one change over all of its turns.
-    room.studio.preferences.trims = preferences::Coalesce::Manually;
+    // Every turn of a loop is a pass, and the next one has it below.
     room.studio.cycle.recall(Some(8_000..24_000));
     room.play()?;
-    room.step(4);
     pull(&mut room, 0, 0.5);
-    room.step(4);
     release(&mut room);
-    for _ in 0..80 {
+    room.step(2);
+    while room.studio.cursor < 20_000 {
         room.step(1);
     }
-    room.studio.run(Action::Stop)?;
-    // By hand it stays apart until it is asked for, and is heard all the same.
-    let track = &doc(&room).tracks[0];
-    assert_eq!(track.gain_points, ramp);
-    assert!(track.has_trims());
-    let played = doc(&room).heard()?.tracks[0].clone();
-    room.studio.board.pick(0);
-    room.studio.track_do_on(0, board::Do::CoalesceTrim);
-    let track = &doc(&room).tracks[0];
-    assert!(!track.has_trims() && track.gain_points != ramp);
-    for at in [2_000, 9_500, 12_000, 40_000] {
-        near(track.level_at(at), played.level_at(at));
+    while room.studio.cursor > 12_000 {
+        room.step(1);
     }
+    near(shown(&room, 0), 1.);
+    room.studio.run(Action::Stop)?;
+    assert_eq!(doc(&room).tracks[0].level_at(40_000), old.level_at(40_000));
     Ok(())
 }
 #[test]
