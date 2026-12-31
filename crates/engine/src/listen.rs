@@ -111,9 +111,8 @@ pub(super) struct Path {
     begun: bool,
 }
 impl Path {
-    pub fn new(exit: Option<usize>, late: &[usize], latency: usize, rate: u32) -> Result<Self> {
-        let waits = late.iter().map(|l| latency.saturating_sub(*l));
-        let frames = waits.clone().sum::<usize>() as f64;
+    pub fn new(exit: Option<usize>, waits: &[usize], rate: u32) -> Result<Self> {
+        let frames = waits.iter().sum::<usize>() as f64;
         plugins::check_storage(frames * size_of::<Frame>() as f64)?;
         let tap = |late| Tap {
             pad: Pad::new(late),
@@ -126,11 +125,11 @@ impl Path {
         };
         let said = || Said {
             now: Listened::default(),
-            on: vec![false; late.len()],
+            on: vec![false; waits.len()],
         };
         Ok(Self {
             exit,
-            taps: waits.map(tap).collect(),
+            taps: waits.iter().copied().map(tap).collect(),
             sums: [[[0.; 2]; TILE]; 2],
             said: said(),
             next: [said(), said()],
