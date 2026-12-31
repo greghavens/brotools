@@ -90,6 +90,8 @@ pub(super) enum Do {
     Render(freeze::Press),
     Restore,
     Scroll,
+    /// Show the events of a MIDI track as a list.
+    Events,
     NewFolder,
     /// Into the folder with this number, or out of all of them.
     Into(Option<u32>),
@@ -252,6 +254,9 @@ pub(super) fn menu(ui: &mut egui::Ui, track: &Track, folders: &Folders) -> Optio
     };
     p.item(ui, true, active, "", Do::Active(props.inactive));
     p.item(ui, true, "Scroll Into View", "", Do::Scroll);
+    if track.midi.is_some() {
+        p.item(ui, true, "Open in MIDI Event List", "Alt+=", Do::Events);
+    }
     ui.menu_button("Move To", |ui| {
         p.item(ui, true, "New Folder…", "", Do::NewFolder);
         let inside = props.within.is_some();
@@ -459,6 +464,9 @@ impl Studio {
     }
     /// The same on a track that may not be among the chosen ones.
     pub(super) fn track_do_on(&mut self, i: usize, what: Do) {
+        if what == Do::Events {
+            return self.open_event_list(Some(i));
+        }
         if let Do::Playlist(act) = what {
             // For this track alone, whatever is selected, and that stays selected.
             if let Err(e) = self.playlist_act(act, Some(i)) {
@@ -621,6 +629,7 @@ impl Studio {
                 })?;
             }
             Do::Scroll => self.reveal = some()?.first().copied(),
+            Do::Events => self.open_event_list(None),
             Do::NewFolder => {
                 some()?;
                 let output = |n: &String| doc.outputs.iter().any(|o| o.name == *n);

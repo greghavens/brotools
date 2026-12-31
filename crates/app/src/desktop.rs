@@ -22,6 +22,9 @@ mod edit_dialogs;
 mod edit_menus;
 mod edits;
 mod entry;
+mod event_list;
+mod event_rows;
+mod event_typing;
 mod faces;
 mod floats;
 mod focus;
@@ -269,6 +272,7 @@ struct Studio {
     clipboard: Option<clipboard::Audio>,
     paste_target: Option<usize>,
     editors: midi_editor::Editors,
+    event_list: event_list::EventList,
     suites: audiosuite::Suites,
     tempo: Option<tempo::Editor>,
     synth: Option<notes::SynthEditor>,
@@ -909,6 +913,9 @@ impl Studio {
                 self.auto_lanes.lost = false;
                 self.riding.forget();
                 self.overtake();
+                // Also if it is read from the same place again.
+                self.event_list.renew();
+                self.editors.mark = None;
                 self.clip_list.forget();
                 self.held_clips.clear();
                 self.board.sought = None;
@@ -993,6 +1000,10 @@ impl Studio {
             }
         }
         doc.mark_tracks();
+        if !self.score.same_clock(&score) {
+            // Its tick is at another place now.
+            self.editors.mark = None;
+        }
         self.score = score;
         self.peaks = peaks;
         self.pool = pool;
@@ -1557,6 +1568,8 @@ impl Studio {
                 self.transport_status = "Stopped".into();
             }
             Action::Seek(frame) => {
+                // Whoever knows the exact tick says so afterwards.
+                self.editors.mark = None;
                 self.cursor = frame.min(self.end);
                 let halted = self.paused || self.aside;
                 let part = self.part.take().is_some() && self.playback.is_some();
@@ -2191,6 +2204,10 @@ impl Studio {
             }
             if pressed(Modifiers::ALT, Key::Num7) {
                 self.universe.open ^= true;
+                return;
+            }
+            if pressed(Modifiers::ALT, Key::Equals) {
+                self.turn_event_list();
                 return;
             }
             if pressed(all | Modifiers::ALT, Key::M) {
@@ -3771,6 +3788,7 @@ impl eframe::App for Studio {
             self.hear_load();
             stop |= self.floats(ctx, false);
             stop |= self.midi_editors(ctx, false);
+            stop |= self.event_list_window(ctx, false);
             stop |= self.audiosuites(ctx, false);
             stop |= self.surfaces(ctx, false);
             keypad::claim(ctx);
@@ -3993,6 +4011,7 @@ impl eframe::App for Studio {
         let mut stop = self.floats(ctx, free) && self.tape.live.is_some();
         let live = self.tape.live.is_some();
         stop |= self.midi_editors(ctx, free) && live;
+        stop |= self.event_list_window(ctx, free) && live;
         stop |= self.audiosuites(ctx, free) && live;
         stop |= self.surfaces(ctx, free && !self.asked());
         let free = free && !self.asked();

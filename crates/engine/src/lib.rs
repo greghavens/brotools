@@ -79,6 +79,9 @@ mod beat_detective;
 pub use beat_detective::{Heard, Passage, Pulse, beat_cuts, beats_later, beats_of};
 mod song;
 pub use bars::{Reach, Realign, Shifts};
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub use song::SONGS_COMPARED;
 pub use song::{Beat, Meter, Place, Song};
 pub use stretch::{Automation, Beats, Missing, Moves, Thin};
 pub use strips::{Cuts, Handle, Strips};
@@ -143,7 +146,7 @@ pub struct Session {
     pub bit_depth: Depth,
     /// The tempo map, unless it is on MIDI tracks alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub song: Option<Box<Song>>,
+    pub song: Option<Arc<Song>>,
     /// How much higher the bars are numbered than they are counted.
     #[serde(default, skip_serializing_if = "start::is_zero")]
     pub bar_offset: i64,

@@ -39,23 +39,25 @@ pub(super) fn show(
             .frame(egui::Frame::NONE.fill(LIST))
             .show(ctx, |ui| add(ui));
         keypad::claim(ctx);
-        // Letters typed into a field are not commands.
         let typing = ctx.wants_keyboard_input();
         ctx.input_mut(|i| {
-            let key = tape_key(i);
-            let key = if key.is_some() {
-                key
-            } else if typing {
-                None
-            } else if live::play_key(i) {
-                Some(Action::Play)
-            } else {
-                let undo = struck(i, egui::Key::Z).filter(|m| m.command);
-                undo.map(|held| Action::Undo(held.shift))
-            };
+            let key = session_key(i, typing);
             (!i.viewport().close_requested(), key)
         })
     })
+}
+/// The keys that every such window has for the session. Letters typed into a
+/// field are not commands.
+pub(super) fn session_key(i: &mut egui::InputState, typing: bool) -> Option<Action> {
+    let key = tape_key(i);
+    if key.is_some() || typing {
+        key
+    } else if live::play_key(i) {
+        Some(Action::Play)
+    } else {
+        let undo = struck(i, egui::Key::Z).filter(|m| m.command);
+        undo.map(|held| Action::Undo(held.shift))
+    }
 }
 /// The keys for recording, which every window of its own hears, also while
 /// something is typed.

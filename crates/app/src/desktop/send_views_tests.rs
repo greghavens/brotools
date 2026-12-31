@@ -696,7 +696,7 @@ fn the_buttons_have_meters_unless_the_preference_says_no() -> Result<()> {
             file: w.studio.preferences.file.clone(),
             ..Default::default()
         };
-        read.load(&mut Default::default(), &mut false);
+        read.load(&mut Default::default(), &mut false, &mut Default::default());
         assert_eq!(read.bare_sends, !on);
     }
     Ok(())
