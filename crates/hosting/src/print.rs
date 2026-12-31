@@ -1,83 +1,103 @@
 //! Plays a plug-in into files. Nothing hurries here: every block is waited for, and
 //! where one does not come, the file fails and says why.
 use super::{
-    Frame, Helper,
-    keep::{Ear, Ready, Settings, seconds, start},
-    wire::{Answer, Ask, BLOCK, Block},
+    Frame, Helper, Result as Done,
+    keep::{Ear, Line, Ready, seconds, start},
+    settings::{Settings, lock},
+    wire::{Answer, Ask, BLOCK, Block, Saved},
 };
-use brotools_engine::plugins::{Absent, Foreign, Host, Hosted, Outside};
+use brotools_engine::{
+    Watch,
+    plugins::{Absent, Foreign, Host, Hosted, Outside, Place},
+};
 use std::{
     sync::{
-        Arc, Mutex, OnceLock, PoisonError,
-        mpsc::{Receiver, RecvTimeoutError, sync_channel},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU32, Ordering::Relaxed},
+        mpsc::{Receiver, sync_channel},
     },
+    thread,
     time::{Duration, Instant},
 };
 
-/// How long one block may take.
+/// How long one block may take, from before it is written until it is back.
 const PATIENCE: Duration = Duration::from_secs(10);
 
 /// It is opened once somebody needs it, since a file seldom needs all plug-ins of
 /// a session.
 pub(crate) struct Print {
     helper: Helper,
-    /// What the helper opens, or why there is nothing.
-    name: Result<String, String>,
+    /// What the helper opens, or why there is nothing. Asked once, as it can take a
+    /// while.
+    name: Box<dyn Fn() -> Result<String, String> + Send + Sync>,
     /// The plug-in and its track, for whoever reads what went wrong.
     label: String,
     rate: u32,
-    first: bool,
-    settings: Arc<Settings>,
+    settings: Settings,
+    watch: Option<Arc<Watch>>,
     open: OnceLock<Result<Open, String>>,
+    /// The longest tail in frames that any of its helpers has told.
+    tail: Arc<AtomicU32>,
 }
 struct Open {
+    name: String,
     latency: u32,
-    tail: f64,
     spare: Mutex<Option<Ready>>,
 }
 impl Print {
     pub fn hosted(
         helper: Helper,
-        name: Result<String, String>,
+        name: impl Fn() -> Result<String, String> + Send + Sync + 'static,
         kept: &Foreign,
-        track: &str,
-        rate: u32,
+        place: &Place,
     ) -> Hosted {
         Hosted(Arc::new(Self {
             helper,
-            name,
-            label: format!("{} on {track}", kept.name),
-            rate,
-            first: kept.state.is_none(),
-            settings: Settings::of(kept),
+            name: Box::new(name),
+            label: format!("{} on {}", kept.name, place.track),
+            rate: place.rate,
+            settings: Settings::of_kept(kept),
+            watch: place.watch.cloned(),
             open: OnceLock::new(),
+            tail: Arc::default(),
         }))
     }
-    fn begin(&self, first: bool) -> Result<Ready, String> {
-        let name = self.name.as_ref().map_err(|why| self.tell(why))?;
-        let ready = start(&self.helper, name, self.rate, &self.settings, first);
-        ready.map_err(|e| self.tell(&format!("cannot be opened: {e}")))
+    fn begin(&self, name: &str, first: bool) -> Result<Ready, String> {
+        let stop = || match &self.watch {
+            Some(watch) => watch.go_on().map_err(|e| e.to_string().into()),
+            None => Ok(()),
+        };
+        let ready = start(&self.helper, name, self.rate, &self.settings, first, &stop);
+        let ready = ready.map_err(|e| self.tell(&format!("cannot be opened: {e}")))?;
+        self.tail.fetch_max(ready.tail, Relaxed);
+        Ok(ready)
     }
     fn tell(&self, why: &str) -> String {
         format!("{} {why}", self.label)
     }
     fn open(&self) -> &Result<Open, String> {
         self.open.get_or_init(|| {
-            let ready = self.begin(self.first)?;
+            let name = (self.name)().map_err(|why| self.tell(&why))?;
+            let mut ready = self.begin(&name, self.settings.state().0.is_none())?;
+            // Each place that plays into the file begins with the same.
+            match ready.saved.take() {
+                Some(Saved::Failed(why)) => return Err(self.tell(&why)),
+                Some(saved) => self.settings.begin(saved),
+                None => {}
+            }
             Ok(Open {
+                name,
                 latency: ready.latency,
-                tail: seconds(ready.tail, self.rate),
                 spare: Mutex::new(Some(ready)),
             })
         })
     }
     fn prepare(&self) -> Result<Near, String> {
         let open = self.open().as_ref().map_err(Clone::clone)?;
-        let spare = open.spare.lock().unwrap_or_else(PoisonError::into_inner);
-        let spare = { spare }.take();
+        let spare = lock(&open.spare).take();
         let ready = match spare {
             Some(ready) => ready,
-            None => self.begin(false)?,
+            None => self.begin(&open.name, false)?,
         };
         if ready.latency != open.latency {
             return Err(self.tell("has another delay each time"));
@@ -85,10 +105,22 @@ impl Print {
         let (say, answers) = sync_channel(4);
         let ear = ready.play.send(Ear::Straight(say));
         ear.map_err(|_| self.tell("crashed"))?;
+        let guard = Arc::new(Guard {
+            line: ready.line.clone(),
+            until: Mutex::new(None),
+            watch: self.watch.clone(),
+        });
+        let failed = |e: &dyn ToString| self.tell(&e.to_string());
+        let ask = ready.line.stream().map_err(|e| failed(&e))?;
+        Guard::watch(&guard).map_err(|e| failed(&e))?;
         Ok(Near {
-            ready,
+            _ready: ready,
+            guard,
+            ask,
             answers,
             label: self.label.clone(),
+            tail: self.tail.clone(),
+            known: self.tail.load(Relaxed),
             fill: Block {
                 number: 0,
                 ..Block::default()
@@ -106,7 +138,7 @@ impl Host for Print {
         open.map_or(0, |o| BLOCK + o.latency as usize)
     }
     fn tail(&self) -> f64 {
-        self.open().as_ref().map_or(0., |o| o.tail)
+        seconds(self.tail.load(Relaxed), self.rate)
     }
     fn start(&self, rate: u32) -> Box<dyn Outside> {
         if rate != self.rate {
@@ -118,10 +150,44 @@ impl Host for Print {
         }
     }
 }
+/// Cuts the way to a helper that takes too long, or once nobody wants the file any
+/// more. Whoever waits for it then hears that it is gone.
+struct Guard {
+    line: Arc<Line>,
+    until: Mutex<Option<Instant>>,
+    watch: Option<Arc<Watch>>,
+}
+impl Guard {
+    fn watch(own: &Arc<Self>) -> Done<()> {
+        let own = Arc::downgrade(own);
+        let guard = thread::Builder::new().name("plug-in guard".into());
+        guard.spawn(move || {
+            while let Some(own) = own.upgrade() {
+                if own.is_late() || own.is_cancelled() {
+                    return own.line.cut();
+                }
+                drop(own);
+                thread::sleep(Duration::from_millis(20));
+            }
+        })?;
+        Ok(())
+    }
+    fn is_late(&self) -> bool {
+        lock(&self.until).is_some_and(|t| Instant::now() >= t)
+    }
+    fn is_cancelled(&self) -> bool {
+        self.watch.as_ref().is_some_and(|w| w.go_on().is_err())
+    }
+}
 struct Near {
-    ready: Ready,
+    _ready: Ready,
+    guard: Arc<Guard>,
+    ask: super::link::Stream,
     answers: Receiver<Answer>,
     label: String,
+    /// See `Print`, and what of that the end of the file goes by.
+    tail: Arc<AtomicU32>,
+    known: u32,
     fill: Block,
     at: usize,
     /// What came back for the block before.
@@ -129,29 +195,42 @@ struct Near {
     failed: Option<String>,
 }
 impl Near {
-    fn exchange(&mut self) -> Result<[Frame; BLOCK], &'static str> {
-        const CRASHED: &str = "crashed";
-        let ask = self.ready.ask.as_mut().ok_or(CRASHED)?;
-        Ask::Audio(self.fill).write(ask).map_err(|_| CRASHED)?;
-        let since = Instant::now();
+    fn exchange(&mut self) -> Result<[Frame; BLOCK], String> {
+        *lock(&self.guard.until) = Some(Instant::now() + PATIENCE);
+        let made = self.pass();
+        let late = self.guard.is_late();
+        *lock(&self.guard.until) = None;
+        made.map_err(|why| match (self.guard.is_cancelled(), late) {
+            (true, _) => "was cancelled".into(),
+            (_, true) => "does not answer".into(),
+            _ => why,
+        })
+    }
+    fn pass(&mut self) -> Result<[Frame; BLOCK], String> {
+        let gone = || "crashed".to_owned();
+        let sent = Ask::Audio(self.fill).write(&mut self.ask);
         loop {
-            let left = PATIENCE.saturating_sub(since.elapsed());
-            return match self.answers.recv_timeout(left) {
-                Ok(Answer::Saved(..)) => continue,
-                Ok(Answer::Audio(block)) => {
-                    let own = (self.fill.number, self.fill.turn);
-                    if (block.number, block.turn) != own {
-                        return Err("answers what nobody asked");
+            // One that has refused to go on said why before it left.
+            let answer = self.answers.recv().map_err(|_| gone())?;
+            return match answer {
+                Answer::Tail(tail) => {
+                    self.tail.fetch_max(tail, Relaxed);
+                    continue;
+                }
+                Answer::Saved(..) | Answer::Moved(..) | Answer::Knobs(_) => continue,
+                Answer::Audio(block) => {
+                    sent.map_err(|_| gone())?;
+                    if (block.number, block.turn) != (self.fill.number, self.fill.turn) {
+                        return Err("answers what nobody asked".into());
                     }
                     match block.audio.iter().flatten().all(|x| x.is_finite()) {
                         true => Ok(block.audio),
-                        false => Err("returned no audio"),
+                        false => Err("returned no audio".into()),
                     }
                 }
-                Ok(Answer::Latency(_)) => Err("changed its delay. Try again"),
-                Ok(_) => Err("answers what nobody asked"),
-                Err(RecvTimeoutError::Timeout) => Err("does not answer"),
-                Err(RecvTimeoutError::Disconnected) => Err(CRASHED),
+                Answer::Latency(_) => Err("changed its delay. Try again".into()),
+                Answer::Refused(why) => Err(format!("failed: {why}")),
+                _ => Err("answers what nobody asked".into()),
             };
         }
     }
@@ -183,5 +262,8 @@ impl Outside for Near {
     }
     fn failed(&self) -> Option<String> {
         self.failed.clone()
+    }
+    fn rings_longer(&self) -> bool {
+        self.tail.load(Relaxed) > self.known
     }
 }
