@@ -27,7 +27,13 @@ mod grouping;
 pub use grouping::{Attribute, Control, Group, Grouping};
 mod groups;
 pub use groups::{ClipGroup, LoopTo, Origin, Pass, Unloop};
+mod import_data;
+mod import_media;
 mod keys;
+pub use import_data::{
+    Destination, Imported, MainPlaylist, SessionData, SessionRow, TimeMap, TrackData, Width,
+};
+pub use import_media::Fetched;
 mod loose;
 pub mod midi;
 pub mod midi_heard;
