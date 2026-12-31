@@ -1,5 +1,8 @@
 //! Playback through real helper processes that crash, hang and are late.
-use brotools_engine::{MediaPool, Player, Session};
+use brotools_engine::{
+    MediaPool, Player, Session,
+    plugins::{Foreign, State as PluginState},
+};
 use brotools_hosting::{
     Frame, Helper, Hosting, LEVEL, Result, State, Status,
     wire::{BLOCK, Block},
@@ -380,6 +383,7 @@ fn a_helper_ends_with_bro_tools_even_if_it_hangs() -> Result<()> {
             version: VERSION,
             rate: RATE,
             id: id.into(),
+            state: None,
             values: vec![],
         };
         open.write(&mut ask)?;
@@ -428,4 +432,117 @@ fn until_played(player: &mut Player, out: &mut Vec<Frame>, status: &Status) {
         let more = out.len() + 2_000;
         play(player, out, more, 2.);
     }
+}
+/// Where a plug-in is as loud as this, of what was heard from there on.
+fn as_loud(out: &[Frame], music: &[Frame], late: usize, from: usize, part: f32) -> usize {
+    let all = out[from..].iter().zip(&music[from - late..]);
+    let near = |(x, m): &(&Frame, &Frame)| (0..2).all(|c| (x[c] - m[c] * part).abs() < 1e-5);
+    all.filter(near).count()
+}
+fn kept(hosting: &Hosting) -> Foreign {
+    let mut kept = Foreign {
+        format: "test".into(),
+        id: "learn".into(),
+        name: "Learn".into(),
+        ..Foreign::default()
+    };
+    hosting.keep_in(&mut kept);
+    kept
+}
+fn state(level: f64) -> Option<PluginState> {
+    Some(PluginState(level.to_le_bytes().into()))
+}
+#[test]
+fn what_a_plug_in_learns_survives_its_crash_and_the_session() -> Result<()> {
+    let mut room = Room::new(3);
+    // It changes by itself at block 50, and crashes 150 later.
+    let hosting = Hosting::open(helper(), "test/learn/50/150", RATE)?;
+    assert_eq!(kept(&hosting).state, state(0.5));
+    let mut player = room.player(&hosting);
+    let (late, status) = (player.latency(), hosting.statuses()[0].clone());
+    let mut out = vec![];
+    until_played(&mut player, &mut out, &status);
+    let from = out.len();
+    play(&mut player, &mut out, 24_000, 4.);
+    let again = as_loud(&out, &room.music, late, from, 0.25);
+    assert!(again > 6_000, "{again}");
+    // It starts with the new state each time, so it learns and crashes no more.
+    assert_eq!(status.restarts(), 1);
+    assert_eq!(kept(&hosting).state, state(0.25));
+    // The one that waited since before has it too.
+    drop(player);
+    let mut player = room.player(&hosting);
+    let mut out = vec![];
+    play(&mut player, &mut out, 24_000, 4.);
+    assert!(as_loud(&out, &room.music, late, late, 0.25) > 12_000);
+    assert_eq!(as_loud(&out, &room.music, late, late, 0.5), 0);
+    // Through a session, and into a new one. The control counts more.
+    let mut own = kept(&hosting);
+    let text = serde_json::to_string(&own)?;
+    assert_eq!(serde_json::from_str::<Foreign>(&text)?, own);
+    for (values, part) in [(None, 0.25), (Some((LEVEL, 0.75)), 0.75)] {
+        own.values = values.into_iter().collect();
+        let hosting = Hosting::open_kept(helper(), "test/learn/50/150", RATE, &own)?;
+        let mut again = own.clone();
+        hosting.keep_in(&mut again);
+        assert_eq!(again, own, "it is kept unchanged");
+        let mut player = room.player(&hosting);
+        let mut out = vec![];
+        play(&mut player, &mut out, 24_000, 4.);
+        assert!(as_loud(&out, &room.music, late, late, part) > 12_000);
+        assert_eq!(hosting.statuses()[0].restarts(), 0);
+    }
+    Ok(())
+}
+#[test]
+fn a_state_is_fetched_from_one_that_plays() -> Result<()> {
+    let wait = Duration::from_secs(10);
+    let mut room = Room::new(2);
+    let hosting = Hosting::open(helper(), "test/learn/1000000", RATE)?;
+    // Nothing plays, so what it said is all there is.
+    hosting.fetch(wait)?;
+    let mut player = room.player(&hosting);
+    hosting.set(LEVEL, 0.75)?;
+    let mut out = vec![];
+    play(&mut player, &mut out, 8_000, 2.);
+    hosting.fetch(wait)?;
+    assert_eq!(kept(&hosting).state, state(0.75));
+    assert_eq!(kept(&hosting).values, [(LEVEL, 0.75)].into());
+    drop(player);
+    // The largest there may be, one that is larger, and one without any.
+    let most = brotools_hosting::wire::STATE;
+    let hosting = Hosting::open(helper(), &format!("test/large/{most}"), RATE)?;
+    let own = kept(&hosting);
+    assert_eq!(own.state.as_ref().unwrap().0.len(), most);
+    let mut player = room.player(&hosting);
+    let mut out = vec![];
+    play(&mut player, &mut out, 8_000, 2.);
+    hosting.fetch(wait)?;
+    assert_eq!(kept(&hosting), own);
+    drop(player);
+    Hosting::open_kept(helper(), &format!("test/large/{most}"), RATE, &own)?;
+    let hosting = Hosting::open(helper(), &format!("test/large/{}", most + 1), RATE)?;
+    assert_eq!(kept(&hosting).state, None);
+    let mut player = room.player(&hosting);
+    play(&mut player, &mut out, 2_000, 2.);
+    let why = hosting.fetch(wait).unwrap_err().to_string();
+    assert!(why.contains("too large"), "{why}");
+    drop(player);
+    let hosting = Hosting::open(helper(), "test/half", RATE)?;
+    assert_eq!(kept(&hosting).state, None);
+    // One that takes no state is not opened as if it had none.
+    assert!(Hosting::open_kept(helper(), "test/half", RATE, &own).is_err());
+    Ok(())
+}
+#[test]
+fn a_plug_in_that_hangs_does_not_hold_up_who_asks() -> Result<()> {
+    let mut room = Room::new(2);
+    let hosting = Hosting::open(helper(), "test/hang/20", RATE)?;
+    let mut player = room.player(&hosting);
+    let mut out = vec![];
+    play(&mut player, &mut out, 8_000, 1.);
+    let since = Instant::now();
+    assert!(hosting.fetch(Duration::from_millis(200)).is_err());
+    assert!(since.elapsed() < Duration::from_secs(1));
+    Ok(())
 }
