@@ -3,6 +3,8 @@ set -euo pipefail
 work=$(mktemp -d)
 trap 'echo "Kept test files in $work"' EXIT
 export XDG_STATE_HOME="$work/state"
+# Opens no plug-in of this computer.
+export BROTOOLS_CLAP_FOLDERS=
 python3 - "$work" <<'PY'
 import sys, wave, json,struct
 from pathlib import Path
