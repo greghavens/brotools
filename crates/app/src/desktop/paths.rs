@@ -90,6 +90,10 @@ fn count(o: &HardwareOutput) -> u16 {
     let stereo = 1 + u16::from(o.stereo);
     o.wide.map_or(stereo, |w| w.speakers().len() as u16)
 }
+/// Whether any of its channels is one of these.
+fn covers(o: &HardwareOutput, p: Pick) -> bool {
+    p.first < o.first.saturating_add(count(o)) && o.first <= p.last()
+}
 fn meet(a: Pick, b: Pick) -> bool {
     a.first <= b.last() && b.first <= a.last()
 }
@@ -143,7 +147,7 @@ impl Outputs {
             stereo: true,
         };
         let free = |p: &Pick| {
-            let used = self.rows.iter().any(|(_, o)| meet(*p, place(o)));
+            let used = self.rows.iter().any(|(_, o)| covers(o, *p));
             !used && !meet(*p, main)
         };
         let Some(at) = (0..u16::MAX / 2).map(pair).find(free) else {
@@ -171,8 +175,13 @@ impl Outputs {
             .partition::<Vec<_>, _>(|(was, _)| used(*was));
         self.chosen = None;
         let mut pairs = vec![];
-        for at in Pick::all(wide, false).filter(|p| p.stereo && !meet(*p, main)) {
-            let same = |(_, o): &(_, HardwareOutput)| place(o) == at;
+        // A wide one that stays has all of its channels to itself.
+        let rows = kept.iter().map(|(_, o): &(_, HardwareOutput)| o);
+        let whole = rows.filter(|o| o.wide.is_some()).cloned();
+        let whole = whole.collect::<Vec<_>>();
+        let free = |p: &Pick| p.stereo && !meet(*p, main) && !whole.iter().any(|o| covers(o, *p));
+        for at in Pick::all(wide, false).filter(free) {
+            let same = |(_, o): &(_, HardwareOutput)| place(o) == at && o.wide.is_none();
             let was = match kept.iter().position(same) {
                 Some(i) => kept.remove(i).0,
                 None => spare.iter().find(|r| same(r)).and_then(|r| r.0),
@@ -269,6 +278,18 @@ impl Outputs {
         for o in self.rows.iter().map(|(_, o)| o).filter(far) {
             let text = format!("{}: this interface has no output {}", o.name, place(o));
             ui.colored_label(C::LIGHT_RED, text);
+        }
+        let lacks = |o: &&HardwareOutput| {
+            let last = o.first.saturating_add(count(o));
+            o.wide.is_some() && there.is_some_and(|n| place(o).last() < n && last > n)
+        };
+        for o in self.rows.iter().map(|(_, o)| o).filter(lacks) {
+            let text = format!(
+                "{}: this interface has fewer channels, so it plays folded down to outputs {}",
+                o.name,
+                place(o)
+            );
+            ui.colored_label(DIM, text);
         }
     }
     fn row(&mut self, ui: &mut egui::Ui, row: Rect, i: usize, columns: u16) {
