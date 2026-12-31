@@ -77,6 +77,7 @@ pub use restore::Performed;
 mod safe;
 pub use safe::Part;
 mod schedule;
+mod scrub;
 mod silence;
 pub use silence::{Naming, Quiet, Silence, Strip};
 mod smooth;
@@ -110,6 +111,7 @@ mod thru;
 pub use takes::Take;
 pub mod timecode;
 mod tracks;
+pub use scrub::{Aim, MOST as MOST_SHUTTLE};
 pub use tracks::{Duplicate, Folder, InputOnly, Kind, Mark, TrackProps, Vca};
 mod transients;
 pub use transients::{Emphasis, Recorded, Transient, apart};
@@ -632,6 +634,8 @@ impl Session {
             until: None,
             whole: false,
             stamp: pool.stamp(),
+            reader: None,
+            reach: 0,
         };
         player.foresee();
         Ok(player)
@@ -896,6 +900,9 @@ pub struct Player {
     whole: bool,
     /// What the plug-ins of others were when it was made, see `plugins::Hosts::stamp`.
     stamp: u64,
+    /// A hand moves it, no further than to here.
+    reader: Option<Box<scrub::Reader>>,
+    reach: u64,
 }
 /// So many marks of a strip are remembered. Whoever sets a new one looks first,
 /// so no more than two are ever new.
@@ -1464,6 +1471,11 @@ impl Player {
     }
     /// The same with live inputs on its buses. Those go on after the end.
     pub fn render_with(&mut self, out: &mut [Frame], live: &[&Feed]) {
+        if let Some(reader) = &self.reader {
+            // Faders and mutes are those of where the hand is.
+            let last = self.end.saturating_sub(out.len() as u64 + 1);
+            self.pos = reader.at().min(last);
+        }
         // Delays stand still while it is paused.
         if self.mix(out, live) {
             self.since = self.since.saturating_add(out.len() as u64);
@@ -1652,7 +1664,16 @@ impl Player {
         }
         let out = &mut *master;
         let next = self.pos + out.len() as u64;
-        for r in self.schedule.candidates(&self.regions, self.pos, next) {
+        let mut heard = self.pos..next;
+        if let (Some(reader), Some(graph)) = (&mut self.reader, &mut self.graph) {
+            let how = (&self.regions[..], &self.schedule);
+            reader.fill(how, &mut graph.buffers, out.len(), (self.rate, self.reach));
+            heard = 0..0;
+        }
+        for r in self
+            .schedule
+            .candidates(&self.regions, heard.start, heard.end)
+        {
             let first = r.start.max(self.pos);
             let last = r.stop.min(next);
             if first >= last {
