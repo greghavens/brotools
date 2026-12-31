@@ -102,14 +102,14 @@ impl Recorded {
     }
     /// All transients of the recording, in order. This goes through every
     /// sample, so it is nothing for the audio thread or a window.
-    pub fn transients(&self, rate: u32) -> Vec<Transient> {
-        find(
-            &self.audio.part(0..self.audio.len()),
+    pub fn transients(&self, rate: u32) -> Result<Vec<Transient>> {
+        Ok(find(
+            &self.audio.part(0..self.audio.len())?,
             self.side,
             rate,
             Emphasis::Full,
             &GO_ON,
-        )
+        ))
     }
     /// The same within a part of it. A sound that began right before the part
     /// counts as beginning with it, if it can still be heard there. Once `stop`
@@ -120,13 +120,13 @@ impl Recorded {
         rate: u32,
         how: Emphasis,
         stop: &AtomicBool,
-    ) -> Vec<Transient> {
+    ) -> Result<Vec<Transient>> {
         let long = self.audio.len();
         let place = |at: u64| usize::try_from(at).unwrap_or(long).min(long);
         let (from, to) = (place(range.start), place(range.end));
         // What went before tells whether a sound begins here or goes on.
         let lead = from.saturating_sub(rate as usize / 10);
-        let part = &*self.audio.part(lead..to.max(lead));
+        let part = &*self.audio.part(lead..to.max(lead))?;
         let (begin, near) = (from - lead, u64::from(rate) / APART);
         let hop = (rate / STEPS).max(2) as usize;
         // What is heard first, and what went before it.
@@ -200,7 +200,7 @@ impl Recorded {
         let first = all.first().map_or(begin as u64, |t| t.at + near + 1);
         all.extend(rest.into_iter().filter(|t| t.at >= first));
         all.iter_mut().for_each(|t| t.at += lead as u64);
-        all
+        Ok(all)
     }
 }
 
@@ -658,7 +658,7 @@ mod tests {
             side: None,
         };
         let of = |range: Range<u64>, how| {
-            let all = whole.transients_in(&range, RATE, how, &GO_ON);
+            let all = whole.transients_in(&range, RATE, how, &GO_ON).unwrap();
             all.iter().map(|t| t.at).collect::<Vec<_>>()
         };
         for how in [Emphasis::Full, Emphasis::Low] {
@@ -683,13 +683,15 @@ mod tests {
                 audio: disk::Media::held(Arc::new(audio)),
                 side: None,
             };
-            let found = own.transients_in(&(20_240..48_000), RATE, how, &GO_ON);
+            let found = own
+                .transients_in(&(20_240..48_000), RATE, how, &GO_ON)
+                .unwrap();
             close(&found.iter().map(|t| t.at).collect::<Vec<_>>(), &[40_000]);
-            let whole = own.transients_in(&(0..48_000), RATE, how, &GO_ON);
+            let whole = own.transients_in(&(0..48_000), RATE, how, &GO_ON).unwrap();
             assert_eq!(whole.len(), 2);
             // One that nobody waits for any more finds nothing.
             let stop = AtomicBool::new(true);
-            let none = own.transients_in(&(0..48_000), RATE, how, &stop);
+            let none = own.transients_in(&(0..48_000), RATE, how, &stop).unwrap();
             assert!(none.is_empty());
             assert!(measure(&own.audio.whole().unwrap(), None, 48, None, &stop).is_empty());
         }
@@ -709,7 +711,9 @@ mod tests {
                 side: None,
             };
             let range = from as u64..48_000;
-            let found = own.transients_in(&range, RATE, Emphasis::Full, &GO_ON);
+            let found = own
+                .transients_in(&range, RATE, Emphasis::Full, &GO_ON)
+                .unwrap();
             same(
                 &found.iter().map(|t| t.at).collect::<Vec<_>>(),
                 &[from + next],
@@ -726,7 +730,9 @@ mod tests {
             side: None,
         };
         for how in [Emphasis::Full, Emphasis::Low] {
-            let found = own.transients_in(&(20_000..48_000), RATE, how, &GO_ON);
+            let found = own
+                .transients_in(&(20_000..48_000), RATE, how, &GO_ON)
+                .unwrap();
             assert_eq!((found.len(), found[0].at), (1, 20_000), "{how:?}");
         }
     }
