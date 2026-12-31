@@ -81,6 +81,8 @@ impl Source {
 struct Ready {
     made: Fetched,
     notes: Vec<String>,
+    /// The list was there to be read before a key answers it.
+    shown: bool,
 }
 pub(super) struct Window {
     source: Source,
@@ -103,6 +105,19 @@ pub(super) struct Window {
     job: Option<(Job, Arc<Watch>)>,
     ready: Option<Ready>,
     error: String,
+}
+/// A key that goes down now. One that is still held began something else.
+fn struck(ctx: &egui::Context, key: Key) -> bool {
+    ctx.input(|i| {
+        i.events.iter().any(|e| {
+            matches!(e, egui::Event::Key { key: k, pressed: true, repeat: false, .. } if *k == key)
+        })
+    })
+}
+/// Remove copies that nothing came of. Returns what is wrong if some stay.
+fn drop_copies(made: &Fetched) -> String {
+    let left = discard(&made.files, "".into()).to_string();
+    left.trim_start_matches(". ").to_owned()
 }
 fn track_names(doc: &Session) -> Vec<String> {
     doc.tracks.iter().map(|t| t.name.clone()).collect()
@@ -601,7 +616,16 @@ impl Window {
                         continue;
                     };
                     let mut on = self.what.data.contains(data);
-                    if ui.checkbox(&mut on, *name).changed() {
+                    let part = matches!(data, TrackData::PluginSettings | TrackData::SideChain);
+                    let able = !part || self.what.data.contains(&TrackData::Plugins);
+                    if !able {
+                        // They have nowhere to go without the plug-ins.
+                        on = false;
+                        self.what.data.remove(data);
+                    }
+                    let check = ui.add_enabled(able, egui::Checkbox::new(&mut on, *name));
+                    let why = "These come along only with Plugin Assignments";
+                    if check.on_disabled_hover_text(why).changed() {
                         match on {
                             true => self.what.data.insert(*data),
                             false => self.what.data.remove(data),
@@ -611,8 +635,8 @@ impl Window {
                 ui.end_row();
             }
         });
-        let mut ok = ui.input(|i| i.key_pressed(Key::Enter));
-        let mut done = ui.input(|i| i.key_pressed(Key::Escape));
+        let mut ok = struck(ui.ctx(), Key::Enter);
+        let mut done = struck(ui.ctx(), Key::Escape);
         dialogs::buttons(ui, "OK", &mut ok, &mut done);
         if done && let Some(before) = self.choosing.take() {
             self.what.data = before;
@@ -719,6 +743,16 @@ impl Studio {
     pub(super) fn fetching(&self) -> bool {
         self.session_data.as_ref().is_some_and(|w| w.job.is_some())
     }
+    /// The dialog goes, and what it copied with it. Returns whether nothing is left.
+    pub(super) fn drop_session_data(&mut self) -> bool {
+        let ready = self.session_data.take().and_then(|mut w| w.ready.take());
+        let left = ready.map_or(String::new(), |ready| drop_copies(&ready.made));
+        if left.is_empty() {
+            return true;
+        }
+        self.status = format!("Error · {left}");
+        false
+    }
     /// See whether it can be done at all, and then look for the recordings.
     fn fetch_session_data(&mut self, w: &mut Window) -> Result<()> {
         let doc = self.doc.as_ref().ok_or("open a session")?;
@@ -764,7 +798,11 @@ impl Studio {
         let gone = made.missing.iter();
         notes.extend(gone.map(|(path, why)| format!("{}: {why}", path.display())));
         notes.extend(w.source.left_out.iter().cloned());
-        let ready = Ready { made, notes };
+        let ready = Ready {
+            made,
+            notes,
+            shown: false,
+        };
         if !ready.notes.is_empty() {
             w.ready = Some(ready);
             return Ok(false);
@@ -804,17 +842,6 @@ impl Studio {
         let Some(mut w) = self.session_data.take() else {
             return;
         };
-        if w.job.as_ref().is_some_and(|(job, _)| job.is_finished())
-            && let Some((job, _)) = w.job.take()
-        {
-            let made = job.join().map_err(|_| "the worker failed".to_owned());
-            let made = made.and_then(|m| m).map_err(Into::into);
-            match made.and_then(|made| self.weigh_session_data(&mut w, made)) {
-                Ok(true) => return,
-                Ok(false) => {}
-                Err(e) => w.error = e.to_string(),
-            }
-        }
         let mut close = false;
         if let Some((_, watch)) = &w.job {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -823,11 +850,15 @@ impl Studio {
                 ui.heading("Import Session Data");
                 ui.label("Reading the audio files of the source session");
                 ui.add(egui::ProgressBar::new(watch.share()));
-                let escaped = ui.input(|i| i.key_pressed(Key::Escape));
-                if ui.button("Cancel").clicked() || escaped {
+                if ui.button("Cancel").clicked() || struck(ctx, Key::Escape) {
                     watch.cancel();
                 }
             });
+            // Whatever was pressed in this frame counts before the end of the work.
+            match self.finish_fetching(&mut w) {
+                Ok(done) => close = done,
+                Err(e) => w.error = e.to_string(),
+            }
         } else if w.ready.is_some() {
             close = self.confirm_session_data(ctx, &mut w);
         } else if w.choosing.is_some() {
@@ -842,13 +873,26 @@ impl Studio {
             self.session_data = Some(w);
         }
     }
+    /// Take what the worker found, unless it was given up meanwhile. Returns
+    /// whether the import is done.
+    fn finish_fetching(&mut self, w: &mut Window) -> Result<bool> {
+        let Some((job, watch)) = w.job.take_if(|(job, _)| job.is_finished()) else {
+            return Ok(false);
+        };
+        let made = job.join().map_err(|_| "the worker failed")??;
+        if let Err(e) = watch.go_on() {
+            return Err(discard(&made.files, e));
+        }
+        self.weigh_session_data(w, made)
+    }
     /// What will not be as it is in the source. Returns whether it is over.
     fn confirm_session_data(&mut self, ctx: &egui::Context, w: &mut Window) -> bool {
-        let Some(ready) = w.ready.take() else {
+        let Some(mut ready) = w.ready.take() else {
             return false;
         };
-        let mut ok = ctx.input(|i| i.key_pressed(Key::Enter));
-        let mut back = ctx.input(|i| i.key_pressed(Key::Escape));
+        let read = std::mem::replace(&mut ready.shown, true);
+        let mut ok = read && struck(ctx, Key::Enter);
+        let mut back = struck(ctx, Key::Escape);
         egui::Modal::new("session data notes".into()).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 100.).clamp(420., 720.));
             ui.heading("Not everything comes across");
@@ -864,8 +908,7 @@ impl Studio {
         });
         if back {
             // The copies are of no use without the import.
-            let gone = discard(&ready.made.files, "".into()).to_string();
-            w.error = gone.trim_start_matches(". ").to_owned();
+            w.error = drop_copies(&ready.made);
         } else if ok {
             match self.import_session_data(w, &ready) {
                 Ok(()) => return true,
@@ -883,7 +926,7 @@ impl Studio {
         let menu = egui::Popup::is_any_open(ctx);
         // A field that is typed in takes these keys for itself.
         let free = !menu && !ctx.wants_keyboard_input();
-        let pressed = |key| free && ctx.input(|i| i.key_pressed(key));
+        let pressed = |key| free && struck(ctx, key);
         let (mut ok, mut cancel) = (pressed(Key::Enter), pressed(Key::Escape));
         let room = ctx.content_rect().size() - vec2(60., 60.);
         let size = SIZE.min(room.max(vec2(700., 300.)));
