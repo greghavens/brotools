@@ -158,13 +158,15 @@ fn collect(
     let clips = session.tracks.iter_mut().flat_map(|t| &mut t.clips);
     for ((media, sha256), (copy, hash)) in clips.flat_map(|c| c.files_mut()).zip(copies) {
         *sha256 = hash.map(Into::into);
-        let from = home.join(&*media).canonicalize()?;
+        let named = home.join(&*media);
+        let from = named.canonicalize()?;
         if let Some(to) = done.get(&from) {
             media.clone_from(to);
             continue;
         }
-        let stem = from.file_stem().unwrap_or_default().to_string_lossy();
-        let ending = from.extension().unwrap_or_default().to_string_lossy();
+        // The name is the one it goes by here, wherever a link leads.
+        let stem = named.file_stem().unwrap_or_default().to_string_lossy();
+        let ending = named.extension().unwrap_or_default().to_string_lossy();
         let mut all = (1..).map(|n| match n {
             1 => format!("{stem}.{ending}"),
             n => format!("{stem}-{n:02}.{ending}"),
@@ -172,7 +174,9 @@ fn collect(
         let name = all.find(|n| names.insert(n.to_lowercase()));
         let name = name.ok_or("no free file name")?;
         match staged.get(copy) {
-            Some(first) => drop(fs::copy(first, audio.join(&name))?),
+            Some(first) => {
+                fs::copy(first, audio.join(&name))?;
+            }
             None => fs::rename(folder.join(copy), audio.join(&name))?,
         }
         staged.insert(copy.to_owned(), audio.join(&name));
@@ -196,8 +200,10 @@ pub fn export(
     (project, pool): (&Path, &MediaPool),
     to: &Path,
 ) -> Result<Export> {
-    if to.symlink_metadata().is_ok() {
-        return Err(taken(to));
+    match to.symlink_metadata() {
+        Ok(_) => return Err(taken(to)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
     let name = to.file_name().ok_or("choose a name")?;
     let parent = to.parent().filter(|p| !p.as_os_str().is_empty());
