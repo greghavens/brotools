@@ -280,6 +280,7 @@ impl Session {
         next.loose.extend(clips.iter().cloned());
         // Also of those that are there already the files must be the same.
         assets::listed(&next)?;
+        next.check_tracks()?;
         let new = clips.into_iter().filter(|c| known.insert(c.row()));
         self.loose.extend(new);
         Ok(())
