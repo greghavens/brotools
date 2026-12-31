@@ -4,6 +4,40 @@ use brotools_engine::{Along, Meter, Reach, Realign, Shifts};
 use edits::Command;
 use rulers::{Bars, Units};
 
+/// A place on a time scale, to drag or to type in. One that nobody edits keeps what its text
+/// leaves out. What cannot be read changes nothing, and `error` tells of it.
+pub(super) fn place_field(
+    ui: &mut egui::Ui,
+    place: &mut u64,
+    speed: f64,
+    show: impl Fn(u64) -> String,
+    read: impl Fn(&str) -> Option<u64>,
+    error: &mut String,
+) {
+    let shown = show(*place);
+    let wrong = std::cell::RefCell::new(None);
+    let field = egui::DragValue::new(place)
+        .speed(speed)
+        .update_while_editing(false)
+        .custom_formatter(|at, _| show(at as u64))
+        .custom_parser(|text| {
+            let text = text.trim();
+            if text == shown {
+                return None;
+            }
+            let at = read(text);
+            *wrong.borrow_mut() = Some(match at {
+                Some(_) => String::new(),
+                None => format!("{text} is no place on the main time scale"),
+            });
+            at.map(|at| at as f64)
+        });
+    ui.add(field);
+    if let Some(told) = wrong.into_inner() {
+        *error = told;
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum To {
     Selection,
