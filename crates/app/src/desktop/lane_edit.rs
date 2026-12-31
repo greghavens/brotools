@@ -218,10 +218,13 @@ impl Hand {
         let Some(&PointEdit::Add { frame, .. }) = self.edits.first() else {
             return false;
         };
+        let mut others = self.others(doc).0.into_iter();
+        if self.what.is_plugin() {
+            return others.any(|i| self.what.has_plug_point(&doc.tracks[i], frame));
+        }
         let Some(knob) = self.what.knob() else {
             return false;
         };
-        let mut others = self.others(doc).0.into_iter();
         others.any(|i| doc.has_point(i, knob, frame))
     }
     /// The session with what it does so far, and how many tracks of the group
@@ -234,15 +237,8 @@ impl Hand {
         let (others, frozen) = self.others(doc);
         let mut apart = 0;
         if self.what.is_plugin() {
-            let others = others.into_iter().filter(|&i| {
-                let alike = self.what.is_alike(&doc.tracks[self.track], &doc.tracks[i]);
-                apart += usize::from(!alike);
-                alike
-            });
-            for i in others.chain([self.track]).collect::<Vec<_>>() {
-                for edit in &self.edits {
-                    self.what.edit_plug(&mut next.tracks[i], edit)?;
-                }
+            for edit in &self.edits {
+                apart = self.what.edit_plugs(&mut next, self.track, &others, edit)?;
             }
             return Ok((next, apart + frozen));
         }
@@ -370,7 +366,8 @@ pub(super) fn show(
             // The grid can be where a point is that the mouse is not near to.
             let frame = (sight.snap)(frame, held);
             let knob = what.knob();
-            if knob.is_some_and(|knob| sight.doc.has_point(i, knob, frame)) {
+            let plug = what.has_plug_point(&sight.doc.tracks[i], frame);
+            if plug || knob.is_some_and(|knob| sight.doc.has_point(i, knob, frame)) {
                 return say(THERE);
             }
             let part = beside.map_or_else(|| trace.at(frame), |f| trace.at(f));
