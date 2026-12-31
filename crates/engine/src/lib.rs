@@ -109,6 +109,7 @@ pub use wav::{
 pub use writing::{
     Automated, AutomationMode, MuteRide, Mutes, PanRide, PanSide, Path as PanPath, Ride, Still,
     Volume,
+    breakpoints::pieces::{Piece, Playlist},
     breakpoints::{PointEdit, edit_pan, edit_volume},
     level_at, muted_at, pan_at, write, write_mutes, write_pan,
 };
