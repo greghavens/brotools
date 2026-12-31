@@ -242,6 +242,19 @@ impl Span {
     pub fn in_lane(self, lane: Option<u64>) -> Self {
         Self { lane, ..self }
     }
+    /// One of the track itself from now on. In a lane it could go on behind the
+    /// end of the session.
+    pub fn leave_lane(self, end: u64) -> Self {
+        let within = |(track, at): (usize, u64)| (track, at.min(end));
+        match self.lane {
+            Some(_) => Self {
+                anchor: within(self.anchor),
+                head: within(self.head),
+                lane: None,
+            },
+            None => self,
+        }
+    }
     /// The lane whose points it selects, or in which the insertion point is.
     /// Over more than one track there is none.
     pub fn lane(&self) -> Option<u64> {
