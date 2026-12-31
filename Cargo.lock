@@ -488,6 +488,7 @@ dependencies = [
  "clack-extensions",
  "clack-host",
  "clack-plugin",
+ "hound",
  "rustix 1.1.7",
  "serde_json",
  "tempfile",

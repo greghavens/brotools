@@ -4,6 +4,7 @@ use brotools_hosting::{
     Frame, Result, Unit,
     wire::{BLOCK, Knob, Saved},
 };
+use clack_extensions::tail::{PluginTail, TailLength};
 use clack_host::{
     prelude::*,
     process::{
@@ -42,6 +43,7 @@ pub struct Clap {
     input: Buffers,
     output: Buffers,
     latency: u32,
+    tail: u32,
     /// Frames so far. Goes on over a reset, as it may only ever grow.
     time: u64,
     knobs: Vec<Knob>,
@@ -61,6 +63,7 @@ impl Clap {
             input: Buffers::new(&ready.ports[0]),
             output: Buffers::new(&ready.ports[1]),
             latency: ready.latency,
+            tail: 0,
             time: 0,
             knobs: ready.knobs,
             events: EventBuffer::new(),
@@ -75,7 +78,12 @@ impl Clap {
     fn start(&mut self, audio: Stopped) -> Result<()> {
         match audio.start_processing() {
             Ok(audio) => {
-                self.audio = Some(audio);
+                let plugin = self.audio.insert(audio).plugin_handle();
+                let tail = plugin.get_extension::<PluginTail>();
+                self.tail = tail.map_or(0, |t| match t.get(&plugin) {
+                    TailLength::Infinite => u32::MAX,
+                    length => length.to_raw(),
+                });
                 Ok(())
             }
             Err(e) => {
@@ -164,6 +172,9 @@ impl Clap {
 impl Unit for Clap {
     fn latency(&self) -> u32 {
         self.latency
+    }
+    fn tail(&self) -> u32 {
+        self.tail
     }
     fn knobs(&self) -> Vec<Knob> {
         self.knobs.clone()
