@@ -596,6 +596,7 @@ impl Session {
             routing::fits(end, graph.latency, self.sample_rate)?;
         }
         let mut player = Player {
+            early: 0,
             graph,
             controls,
             monitor: None,
@@ -840,6 +841,8 @@ struct Region {
     channel: Option<usize>,
 }
 pub struct Player {
+    /// Frames to render ahead of the session.
+    early: u64,
     graph: Option<routing::Graph>,
     controls: plugins::Controls,
     monitor: Option<Vec<automation::Trims>>,
@@ -1786,7 +1789,7 @@ impl Player {
         if self.processed() {
             // Tails and envelopes depend on everything before the range, and
             // the output trails the timeline by the plug-in latency.
-            let late = self.latency() as u64;
+            let late = self.latency() as u64 - self.early;
             let moved = |at: u64| at.checked_add(late).ok_or("this lies too far out");
             let (start, end) = (moved(range.start)?, moved(range.end)?);
             self.seek(0);
