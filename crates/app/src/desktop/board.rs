@@ -65,6 +65,8 @@ pub(super) struct Choice {
     clip: Option<(usize, usize)>,
     target: Option<usize>,
     chosen: BTreeSet<usize>,
+    /// The lane in use was gone, and nothing was chosen since.
+    lost: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Do {
@@ -447,12 +449,7 @@ impl Studio {
     }
     /// The same on a track that may not be among the chosen ones.
     pub(super) fn track_do_on(&mut self, i: usize, what: Do) {
-        let before = Choice {
-            span: self.span.clone(),
-            clip: self.selection,
-            target: self.paste_target,
-            chosen: self.board.chosen.clone(),
-        };
+        let before = self.choice();
         if !self.chosen().contains(&i) {
             self.pick(i);
         }
@@ -477,10 +474,25 @@ impl Studio {
     /// Nothing came of a command that chose its track first.
     pub(super) fn choose_again(&mut self) {
         if let Some(old) = self.board.before.take() {
-            (self.span, self.selection) = (old.span, old.clip);
-            (self.paste_target, self.board.chosen) = (old.target, old.chosen);
-            self.settle_use();
+            self.choose_back(old);
         }
+    }
+    /// All that is chosen, to put it back after something that needs another
+    /// choice for a moment, or that lets go of it.
+    pub(super) fn choice(&self) -> Choice {
+        Choice {
+            span: self.span.clone(),
+            clip: self.selection,
+            target: self.paste_target,
+            chosen: self.board.chosen.clone(),
+            lost: self.lost_lane(),
+        }
+    }
+    pub(super) fn choose_back(&mut self, old: Choice) {
+        (self.span, self.selection) = (old.span, old.clip);
+        (self.paste_target, self.board.chosen) = (old.target, old.chosen);
+        self.auto_lanes.lost = old.lost;
+        self.settle_use();
     }
     fn track_command(&mut self, what: Do) -> Result<()> {
         let doc = self.doc.as_ref().ok_or("open a session")?;
