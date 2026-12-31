@@ -7,7 +7,7 @@ pub(super) fn name(clip: &Clip) -> String {
     let group = clip.props.groups.iter().find(|g| g.pass.is_none());
     match group.filter(|g| !g.name.is_empty()) {
         Some(group) => group.name.clone(),
-        None => tracks::title(clip),
+        None => clip_list::title(clip),
     }
 }
 /// Clips from the back to the front.
