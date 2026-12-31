@@ -450,7 +450,10 @@ fn playlists_aside_have_no_strip_no_block_and_no_clip_to_go_to() -> Result<()> {
         d.move_to_new_folder(&BTreeSet::from([0]), "Band", false, false)?;
         Ok(BTreeSet::new())
     })?;
+    let ink = |s: &Studio| tracks::color(doc(s), track(s, "two"));
+    let before = ink(&w.studio);
     fresh(&mut w.studio, "one");
+    assert_eq!(ink(&w.studio), before);
     let one = track(&w.studio, "one.01");
     assert_eq!(board::inside(doc(&w.studio), 0), [one]);
     // The clip that shows is found, not the one that lies ahead of it.
