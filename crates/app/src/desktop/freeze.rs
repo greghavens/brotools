@@ -216,7 +216,7 @@ pub(super) fn button(ui: &mut egui::Ui, place: Rect, doc: &Session, i: usize) ->
         _ => LABEL.gamma_multiply(0.45),
     };
     icons::mark(ui, place, "freeze", ink);
-    let held = ui.input(|i| i.modifiers);
+    let held = window::click_keys(ui);
     press
         .clicked()
         .then_some(Ask::Track(Do::Render(match (held.alt, held.shift) {
@@ -254,7 +254,7 @@ pub(super) fn insert_menu(press: &egui::Response, track: &Track, n: usize) -> Op
             .on_hover_text("Hold Alt to commit all tracks up to this insert")
             .clicked()
         {
-            let all = ui.input(|i| i.modifiers.alt);
+            let all = window::click_keys(ui).alt;
             ask = Some(Ask::Track(Do::Render(Press::CommitUpTo(n, all))));
             ui.close();
         }
@@ -642,7 +642,7 @@ impl Studio {
             .widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, GLOBAL));
         let mut want = None;
         if press.clicked() {
-            let held = ui.input(|i| i.modifiers);
+            let held = window::click_keys(ui);
             want = match (held.alt, held.shift, held.command) {
                 (true, true, _) => {
                     self.press_render(0, Press::Selected);
