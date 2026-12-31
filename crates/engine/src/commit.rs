@@ -101,7 +101,7 @@ impl Track {
     }
     /// Its clips are this much later than their sound was. That part of the offset is
     /// in their places now, and what no offset brings into the session goes.
-    fn take_lead(&mut self, lead: u64, on: bool) -> Result<()> {
+    fn take_lead(&mut self, lead: u64, on: bool, led: bool) -> Result<()> {
         if lead == 0 {
             return Ok(());
         }
@@ -123,7 +123,8 @@ impl Track {
         let moves = |s: &Send| {
             !(s.gain_points.is_empty() && s.mute_points.is_empty() && s.pan_points.is_empty())
         };
-        let still = self.gain_points.is_empty()
+        let still = !led
+            && self.gain_points.is_empty()
             && self.mute_points.is_empty()
             && self.pan_points.is_empty()
             && !self.has_moving_plugins()
@@ -222,7 +223,6 @@ impl Session {
             let name = tries.find(|n| !names.contains(n)).ok_or("no name left")?;
             names.insert(name.clone());
             let mut new = source.committed(name, options, job.inserts, clips);
-            new.take_lead(lead, self.is_compensated())?;
             if shut[i] {
                 // A lane that is not chosen is silent, and stays so without the
                 // others. A mute alone would let its sends sound.
@@ -245,6 +245,11 @@ impl Session {
             if options.volume || options.pan || !options.groups {
                 new.props.over.clear();
             }
+            // Masters that it keeps move it as well, and so do mutes of its folders.
+            let ridden = self.masters(i).iter().any(|&m| self.tracks[m].is_ridden());
+            let switched = self.switchers(i).iter().any(|&n| n != i);
+            let led = options.groups && ridden || switched;
+            new.take_lead(lead, self.is_compensated(), led)?;
             doc.tracks.push(new);
             let near = if options.after_last { last } else { i };
             anchors.push(self.sides(near).last().copied().unwrap_or(near));
