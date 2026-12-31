@@ -258,12 +258,18 @@ impl Studio {
             let mut doc = Session::load(&self.path)?;
             // The tracks are the saved ones, whatever they are called now. If
             // another program wrote the file since, all of them are new.
-            let saved = self.saved.clone().filter(|s| *s == doc);
+            let same = self
+                .disk
+                .as_ref()
+                .map_or_else(|| self.saved.as_ref() == Some(&doc), |d| *d == doc);
+            let saved = self.saved.clone().filter(|_| same);
             let known = saved.is_some();
+            let read = doc.clone();
             doc = saved.unwrap_or(doc);
             doc.mark_tracks();
             self.editing.replaces = true;
             self.take_up(doc, self.path.clone(), MediaPool::default())?;
+            self.disk = Some(read).filter(|r| self.doc.as_ref() != Some(r));
             known
         };
         if !known {
