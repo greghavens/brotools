@@ -29,7 +29,7 @@ fn playback_follows_a_code_from_its_place_until_it_stops() -> Result<()> {
     let all = stream(rate, hour + 2, since, 0..16);
     room.studio.sync.fake = all.clone();
     room.studio.poll_sync(&ctx, true);
-    assert!(room.studio.sync.runs, "{}", room.studio.status);
+    assert!(room.studio.follows_code(), "{}", room.studio.status);
     let place = room.studio.cursor as f64 / f64::from(hz);
     // It is made ready a quarter of a second ahead: 80 + 150 + 250 ms.
     assert!((0.47..0.6).contains(&place), "{place}");
@@ -70,9 +70,9 @@ fn playback_follows_a_code_from_its_place_until_it_stops() -> Result<()> {
     assert_eq!(whole, [2, 4, 6, 8]);
 
     // Without any more of it playback goes on for eight frames, and ends then.
-    let late = Instant::now() - Duration::from_millis(400);
+    let late = Instant::now() - Duration::from_millis(500);
     let chase = room.studio.sync.chase.as_mut().unwrap();
-    chase.last = late;
+    chase.at = late;
     room.studio.poll_sync(&ctx, true);
     assert!(room.studio.playback.is_none() && room.studio.sync.online);
     Ok(())

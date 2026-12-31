@@ -144,45 +144,66 @@ fn placed(rate: Rate, code: &Code, hz: u32) -> Option<f64> {
     let [from, to] = [frame, frame + u64::from(by)].map(|f| rate.sample_of(f, hz) as f64);
     Some(from + (to - from) * f64::from(code.quarters) / 4.)
 }
+/// Samples from midnight to midnight, as the code counts.
+fn day(rate: Rate, hz: u32) -> f64 {
+    rate.sample_of(rate.day(), hz) as f64
+}
 
-/// Where the code is, as far as it was heard.
+/// Where the code is, by two places at least that belong together.
 struct Chase {
+    /// When it was here last. Only whole places count.
     at: Instant,
     place: f64,
-    /// Any part of it.
-    last: Instant,
-    /// Places one after the other that belong together.
     good: u32,
-    /// It went on somewhere else.
+    /// It may go on elsewhere: a place that does not belong to the others.
+    other: Option<(Instant, f64)>,
+    /// It does.
     jumped: bool,
 }
 impl Chase {
     fn now(&self, at: Instant, hz: u32) -> f64 {
-        let hz = f64::from(hz);
-        let after = at.saturating_duration_since(self.at).as_secs_f64();
-        self.place + after * hz - self.at.saturating_duration_since(at).as_secs_f64() * hz
+        ahead((self.at, self.place), at, hz)
     }
-    fn hear(own: &mut Option<Self>, place: f64, at: Instant, hz: u32) {
-        let near = f64::from(hz) / 25.;
-        match own {
-            Some(chase) if (place - chase.now(at, hz)).abs() < near => {
-                // No message comes exactly in time.
-                let now = chase.now(at, hz);
-                chase.place = now + (place - now) / 4.;
-                (chase.at, chase.last) = (at, at);
-                chase.good += 1;
-            }
-            _ => {
-                *own = Some(Self {
-                    at,
-                    place,
-                    last: at,
-                    good: 1,
-                    jumped: true,
-                });
-            }
+    fn hear(own: &mut Option<Self>, place: f64, at: Instant, (rate, hz): (Rate, u32)) {
+        let day = day(rate, hz);
+        // Midnight is not a jump.
+        let fit = |from: (Instant, f64)| {
+            let wanted = ahead(from, at, hz);
+            let place = place + ((wanted - place) / day).round() * day;
+            let near = (place - wanted).abs() < f64::from(hz) / 25.;
+            near.then_some((wanted, place))
+        };
+        let Some(chase) = own else {
+            *own = Some(Self {
+                at,
+                place,
+                good: 1,
+                other: None,
+                jumped: false,
+            });
+            return;
+        };
+        if let Some((wanted, place)) = fit((chase.at, chase.place)) {
+            // No message comes exactly in time.
+            (chase.at, chase.place) = (at, wanted + (place - wanted) / 4.);
+            (chase.good, chase.other) = (chase.good + 1, None);
+        } else if let Some((_, place)) = chase.other.and_then(fit) {
+            *chase = Self {
+                at,
+                place,
+                good: 2,
+                other: None,
+                jumped: true,
+            };
+        } else {
+            chase.other = Some((at, place));
         }
     }
+}
+fn ahead((from, place): (Instant, f64), at: Instant, hz: u32) -> f64 {
+    let on = at.saturating_duration_since(from).as_secs_f64();
+    let back = from.saturating_duration_since(at).as_secs_f64();
+    place + (on - back) * f64::from(hz)
 }
 
 /// What plays, for the thread that tells others where it is.
@@ -196,6 +217,8 @@ struct Source {
 struct Board {
     source: Option<Source>,
     errors: Vec<String>,
+    /// A port is there again after something was lost, so all has to be told anew.
+    anew: bool,
 }
 enum Say {
     /// To those that hear the code.
@@ -237,6 +260,8 @@ impl Drop for Worker {
 }
 /// One port that is opened again and again until it is there.
 struct Port<T> {
+    /// Something did not get through.
+    lost: bool,
     open: Option<T>,
     next: Instant,
     error: Option<String>,
@@ -244,6 +269,7 @@ struct Port<T> {
 impl<T> Port<T> {
     fn new() -> Self {
         Self {
+            lost: false,
             open: None,
             next: Instant::now(),
             error: None,
@@ -265,8 +291,10 @@ impl<T> Port<T> {
 impl Port<Output> {
     fn send(&mut self, message: &[u8]) {
         if let Some(Err(e)) = self.open.as_mut().map(|own| own.send(message)) {
-            (self.open, self.error) = (None, Some(e));
+            (self.open, self.error, self.lost) = (None, Some(e), true);
         }
+        // Until it is there, too.
+        self.lost |= self.open.is_none();
     }
 }
 fn run(
@@ -307,6 +335,9 @@ fn run(
             let mut board = board.lock().unwrap_or_else(PoisonError::into_inner);
             let errors = [&input.error, &code.error, &machines.error];
             board.errors = errors.into_iter().flatten().cloned().collect();
+            for port in [&mut code, &mut machines] {
+                board.anew |= port.open.is_some() && std::mem::take(&mut port.lost);
+            }
             board.source.clone()
         };
         let mut rest = Duration::from_millis(10);
@@ -383,6 +414,14 @@ impl Generator {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Follow {
+    /// Until the code is there.
+    #[default]
+    Waits,
+    /// What plays or records was started by the code.
+    Runs,
+}
 /// What others were told last.
 #[derive(Clone, Copy, Default, PartialEq)]
 struct Told {
@@ -399,8 +438,11 @@ pub(super) struct Sync {
     chase: Option<Chase>,
     /// It follows the code.
     pub online: bool,
-    /// What plays was started by the code.
-    runs: bool,
+    follow: Follow,
+    /// The code stands still here, and the cursor goes there once nothing plays.
+    still: Option<f64>,
+    /// Playback went on elsewhere, which others have yet to hear.
+    pub jumped: bool,
     /// What happens to the transport right now is done by this, and not by a hand.
     own: bool,
     /// The take that begins right now follows the code, and has nothing ahead of it.
@@ -432,7 +474,7 @@ impl Sync {
     }
     /// What plays follows the code, so it neither loops nor waits for anything.
     pub fn leads(&self) -> bool {
-        self.runs || self.takes
+        self.follow == Follow::Runs || self.takes
     }
     fn heard(&mut self) -> Vec<Message> {
         let new = self.worker.as_ref();
@@ -442,58 +484,70 @@ impl Sync {
         let new = [std::mem::take(&mut self.fake), new].concat();
         new
     }
-    fn say(&self, what: Say) {
-        if let Some(worker) = &self.worker {
-            // One that does not keep up hears the next one.
-            let _ = worker.say.try_send(what);
+    /// Returns whether it is on its way.
+    fn say(&self, what: Say) -> bool {
+        let worker = self.worker.as_ref();
+        worker.is_none_or(|w| w.say.try_send(what).is_ok())
+    }
+    /// Any hand on the transport takes it offline, also while it waits for the code. What
+    /// plays goes on.
+    pub fn hand(&mut self) {
+        if !self.own {
+            self.online = false;
+            self.forget();
         }
+    }
+    /// Nothing that was heard counts any more.
+    fn forget(&mut self) {
+        (self.chase, self.still) = (None, None);
+        (self.follow, self.reader) = (Follow::Waits, Reader::default());
     }
     /// The code has been gone for longer than playback goes on without it.
     fn silent(&self, now: Instant, rate: Rate) -> bool {
+        let runs = self.follow == Follow::Runs;
         let Some(chase) = &self.chase else {
-            return true;
+            return !(runs && self.setup.freewheel == Freewheel::Jam);
         };
-        let (_, by) = kind(rate);
+        // A place takes two frames to be told, and one may be missed.
         let frames = match self.setup.freewheel {
-            Freewheel::Jam if self.runs => return false,
-            Freewheel::Frames(n) if self.runs => f64::from(n.max(4)),
-            _ => 2.,
+            Freewheel::Jam if runs => return false,
+            Freewheel::Frames(n) if runs => 2. + f64::from(n.max(4)),
+            _ => 4.,
         };
-        let each = f64::from(by) / f64::from(rate.count());
-        now.saturating_duration_since(chase.last).as_secs_f64() > frames * each
+        let each = f64::from(kind(rate).1) / f64::from(rate.count());
+        now.saturating_duration_since(chase.at).as_secs_f64() > frames * each
     }
 }
 
 impl Studio {
     /// Online or not. Going offline ends what the code has started.
     pub(super) fn turn_online(&mut self) {
-        if self.sync.online {
-            self.sync.online = false;
-            if std::mem::take(&mut self.sync.runs) {
-                self.action(Action::Stop);
-            }
-            return;
-        }
-        if !self.sync.setup.hears() {
-            self.status = "Error · choose an MTC Reader Port in Setup > Peripherals".into();
-            return;
-        }
-        if self.tape.live.is_none() && self.playback.is_some() {
+        let was = self.sync.online;
+        if was && self.sync.follow == Follow::Runs
+            || !was && self.tape.live.is_none() && self.playback.is_some()
+        {
             self.action(Action::Stop);
         }
-        (self.sync.chase, self.sync.online) = (None, true);
+        self.sync.forget();
+        self.sync.online = !was && self.sync.setup.hears();
         self.sync.trouble.clear();
+        if !was && !self.sync.online {
+            self.status = "Error · choose an MTC Reader Port in Setup > Peripherals".into();
+        }
     }
-    /// A hand on the transport takes it offline.
     pub(super) fn heed_hand(&mut self, a: &Action) {
-        let hand = matches!(
+        if matches!(
             a,
-            Action::Play | Action::Pause | Action::Stop | Action::Home | Action::Record
-        );
-        // One that moves it elsewhere, too.
-        let hand = hand || self.sync.runs && matches!(a, Action::Seek(_));
-        if hand && !self.sync.own {
-            (self.sync.online, self.sync.runs) = (false, false);
+            Action::Play
+                | Action::Pause
+                | Action::Stop
+                | Action::Home
+                | Action::Record
+                | Action::Cancel
+                | Action::Seek(_)
+                | Action::Place(_)
+        ) {
+            self.sync.hand();
         }
     }
     pub(super) fn sync_keys(&mut self, ctx: &egui::Context) -> bool {
@@ -518,7 +572,7 @@ impl Studio {
     fn online_place(&self, place: f64) -> Option<f64> {
         let doc = self.doc.as_ref()?;
         let (hz, code) = (doc.sample_rate, doc.timecode);
-        let day = f64::from(hz) * 86_400.;
+        let day = day(code.rate, hz);
         let frame = code.rate.sample_of(1_000, hz) as f64 / 1_000.;
         let at = place - code.origin(hz) as f64 + f64::from(self.sync.setup.offset) * frame;
         // Past midnight, unless it is nearer to the time before the start.
@@ -546,16 +600,14 @@ impl Studio {
             };
             match what {
                 Heard::Quarter(own) => {
-                    if let Some(chase) = &mut self.sync.chase {
-                        chase.last = chase.last.max(at);
-                    }
                     let Some(own) = own.filter(|_| self.sync.online) else {
                         continue;
                     };
                     match placed(code.rate, &own, hz) {
                         Some(place) => {
                             self.sync.trouble.clear();
-                            Chase::hear(&mut self.sync.chase, place, at, hz);
+                            let clock = (code.rate, hz);
+                            Chase::hear(&mut self.sync.chase, place, at, clock);
                         }
                         None => {
                             let name = ["24", "25", "29.97 drop", "30"][usize::from(own.kind)];
@@ -564,19 +616,23 @@ impl Studio {
                         }
                     }
                 }
-                Heard::Still(own) => {
-                    self.sync.chase = None;
-                    let idle = self.playback.is_none() && self.tape.live.is_none();
-                    let place = placed(code.rate, &own, hz).filter(|_| self.sync.online && idle);
-                    if let Some(at) = place.and_then(|p| self.online_place(p)) {
-                        self.by_code(|s| s.action(Action::Seek(at.max(0.) as u64)));
+                Heard::Still(own) if self.sync.online => {
+                    if let Some(place) = placed(code.rate, &own, hz) {
+                        (self.sync.chase, self.sync.still) = (None, Some(place));
+                        if self.sync.follow == Follow::Runs {
+                            self.stop_by_code();
+                        }
                     }
                 }
+                Heard::Still(_) => {}
                 Heard::Machine(id, what) => {
                     let ours = id == ALL || [ALL, id].contains(&self.sync.setup.remote_id);
-                    if self.sync.setup.remote && ours && free {
+                    // An end always counts, and nothing else while a dialog is open.
+                    let ends = matches!(what, Machine::Stop | Machine::RecordEnd);
+                    if self.sync.setup.remote && ours && (free || ends) {
                         self.do_for_machine(what, code, hz);
                         self.sync.told = self.standing_for_others();
+                        self.sync.jumped = false;
                     }
                 }
             }
@@ -585,25 +641,46 @@ impl Studio {
             self.chase(now, code.rate, hz, free);
             ctx.request_repaint_after(Duration::from_millis(15));
         }
-        self.tell_others();
+        self.tell_others(ctx);
+    }
+    fn stop_by_code(&mut self) {
+        self.by_code(|s| s.action(Action::Stop));
+        self.sync.follow = Follow::Waits;
     }
     fn chase(&mut self, now: Instant, rate: Rate, hz: u32, free: bool) {
         let busy = self.tape.live.is_some() || self.recording.is_some();
-        if self.playback.is_none() && !busy {
-            self.sync.runs = false;
+        let idle = self.playback.is_none() && !busy;
+        if idle {
+            self.sync.follow = Follow::Waits;
         }
-        let silent = self.sync.silent(now, rate);
-        let jumped = self.sync.chase.as_ref().is_some_and(|c| c.jumped);
-        if self.sync.runs && (silent || jumped) {
-            self.by_code(|s| s.action(Action::Stop));
-            self.sync.runs = false;
-            return;
+        let runs = self.sync.follow == Follow::Runs;
+        if self.sync.silent(now, rate) {
+            // What is left of the old place must not start anything later.
+            self.sync.chase = None;
+            if runs {
+                self.sync.reader = Reader::default();
+                self.stop_by_code();
+            }
         }
-        let Some(chase) = &mut self.sync.chase else {
+        if let Some(chase) = self.sync.chase.as_mut().filter(|c| c.jumped) {
+            chase.jumped = false;
+            if runs {
+                // It starts again from the new place.
+                return self.stop_by_code();
+            }
+        }
+        let Some(chase) = self.sync.chase.as_ref().filter(|c| c.good >= 2) else {
+            if let Some(place) = self.sync.still.filter(|_| idle && free)
+                && let Some(at) = self.online_place(place)
+            {
+                self.sync.still = None;
+                self.by_code(|s| s.action(Action::Seek(at.max(0.) as u64)));
+            }
             return;
         };
-        let (here, good) = (chase.now(now, hz), chase.good);
-        if self.sync.runs {
+        let here = chase.now(now, hz);
+        self.sync.still = None;
+        if runs {
             let heard = self.playback.as_ref();
             let heard = heard.and_then(|p| p.ctrl.heard_at(now, hz));
             if let Some((heard, place)) = heard.zip(self.online_place(here)) {
@@ -611,11 +688,9 @@ impl Studio {
             }
             return;
         }
-        // Two that belong together, or a single wrong one would do.
-        if silent || good < 2 || busy || !free || self.playback.is_some() {
+        if !idle || !free {
             return;
         }
-        chase.jumped = false;
         let ahead = if self.tape.ready { SOON } else { AHEAD };
         let place = self.online_place(here + ahead.as_secs_f64() * f64::from(hz));
         let Some(at) = place.filter(|at| *at >= 0.) else {
@@ -628,10 +703,11 @@ impl Studio {
         self.quiet_auditions();
         self.cursor = at;
         self.settle_point();
-        self.sync.runs = true;
+        self.sync.follow = Follow::Runs;
         let done = if self.tape.ready {
             self.sync.takes = true;
-            let done = self.record();
+            // The code has begun it, and no note has to.
+            let done = self.begin_recording(true, None);
             self.sync.takes = false;
             done
         } else {
@@ -641,7 +717,9 @@ impl Studio {
             })
         };
         if let Err(e) = done {
-            (self.sync.online, self.sync.runs) = (false, false);
+            self.sync.online = false;
+            self.sync.forget();
+            self.tape.ready = false;
             self.status = format!("Error · {e}");
         }
     }
@@ -649,21 +727,37 @@ impl Studio {
     fn do_for_machine(&mut self, what: Machine, code: Timecode, hz: u32) {
         let plays = self.playback.is_some() && !self.paused;
         let records = self.tape.live.is_some();
+        // For punches these say how the button is to be.
+        let button = |down| {
+            let live = self.tape.live.as_ref();
+            live.is_some_and(|l| l.standing()[1] && l.button() != down)
+        };
+        let punches = self.tape.live.as_ref().is_some_and(live::Live::punches);
         match what {
-            Machine::Stop if plays || records || self.aside => self.action(Action::Stop),
+            Machine::Record if punches && button(true) => self.action(Action::Record),
+            Machine::RecordEnd if punches && button(false) => self.action(Action::Record),
+            Machine::Record | Machine::RecordEnd if punches => {}
+            Machine::Stop => {
+                self.sync.hand();
+                self.quiet_auditions();
+                self.action(Action::Stop);
+                self.tape.ready = false;
+                if let Err(e) = self.finish_take() {
+                    self.status = format!("Error · {e}");
+                }
+            }
             Machine::Play | Machine::Deferred if !plays => self.action(Action::Play),
-            Machine::Record if !records || self.tape.mode.punches() => {
-                self.action(Action::Record);
-            }
-            Machine::RecordEnd if records && self.tape.mode.punches() => {
-                self.action(Action::Record);
-            }
+            Machine::Record if !records => self.action(Action::Record),
             Machine::RecordEnd if records => self.action(Action::Stop),
             Machine::Pause if plays && !records => self.action(Action::Pause),
             Machine::Locate([h, m, s, f]) if !records => {
-                let (_, by) = kind(code.rate);
-                let frame = code.rate.frame([h, m, s, f * by]);
-                let place = frame.map(|f| code.rate.sample_of(f, hz) as f64);
+                let own = Code {
+                    label: [h, m, s, f],
+                    kind: kind(code.rate).0,
+                    quarters: 0,
+                    still: true,
+                };
+                let place = placed(code.rate, &own, hz);
                 if let Some(at) = place.and_then(|p| self.online_place(p)) {
                     self.action(Action::Seek(at.max(0.) as u64));
                 }
@@ -672,17 +766,20 @@ impl Studio {
         }
     }
     fn standing_for_others(&self) -> Told {
+        let plays = self.playback.is_some() && !self.paused;
+        let live = self.tape.live.as_ref().map(live::Live::standing);
         Told {
-            plays: self.playback.is_some() && !self.paused,
-            records: self.tape.live.is_some(),
+            plays: plays && live.is_none_or(|l| l[1]),
+            records: live.is_some_and(|l| l[0]),
             cursor: self.cursor,
         }
     }
-    /// Sends what the transport did since the last time.
-    fn tell_others(&mut self) {
-        let (now, was) = (self.standing_for_others(), self.sync.told);
-        let Some(doc) = self.doc.as_ref().filter(|_| self.sync.worker.is_some()) else {
-            self.sync.told = now;
+    /// Sends what the transport did since the last time. What finds no room is still owed,
+    /// and goes out by how things stand then.
+    fn tell_others(&mut self, ctx: &egui::Context) {
+        let now = self.standing_for_others();
+        let Some((worker, doc)) = self.sync.worker.as_ref().zip(self.doc.as_ref()) else {
+            (self.sync.told, self.sync.jumped) = (now, false);
             return;
         };
         let (code, hz) = (doc.timecode, doc.sample_rate);
@@ -694,41 +791,61 @@ impl Studio {
             master_id: id,
             ..
         } = self.sync.setup;
-        if let Some(worker) = &self.sync.worker {
+        let anew = {
+            let mut board = worker.board();
             let own = self.playback.as_ref().filter(|_| generates && now.plays);
-            worker.board().source = own.map(|p| Source {
+            board.source = own.map(|p| Source {
                 ctrl: p.ctrl.clone(),
                 code,
                 hz,
             });
+            std::mem::take(&mut board.anew)
+        };
+        if anew {
+            self.sync.told = Told {
+                plays: !now.plays,
+                records: !now.records,
+                cursor: self.sync.told.cursor,
+            };
+            self.sync.jumped = true;
         }
-        let machine = |what| self.sync.say(Say::Machine(command(id, what, kind)));
-        let moved = now.cursor != was.cursor && !now.plays;
-        if generates && (moved || was.plays && !now.plays) {
-            self.sync.say(Say::Code(full(label, kind)));
+        let machine = |what| !master || self.sync.say(Say::Machine(command(id, what, kind)));
+        let mut told = self.sync.told;
+        let mut jumped = self.sync.jumped;
+        let mut tell = || {
+            if told.records && !now.records {
+                machine(Machine::RecordEnd).then_some(())?;
+                told.records = false;
+            }
+            if told.plays && !now.plays {
+                machine(Machine::Stop).then_some(())?;
+                told.plays = false;
+            }
+            if jumped || !told.plays && (now.plays || now.cursor != told.cursor) {
+                // Running code goes there by itself.
+                let still = generates && !now.plays;
+                (!still || self.sync.say(Say::Code(full(label, kind)))).then_some(())?;
+                machine(Machine::Locate(label)).then_some(())?;
+                (told.cursor, jumped) = (now.cursor, false);
+            }
+            if now.plays && !told.plays {
+                machine(Machine::Deferred).then_some(())?;
+                told.plays = true;
+            }
+            if now.records && !told.records {
+                machine(Machine::Record).then_some(())?;
+                told.records = true;
+            }
+            Some(())
+        };
+        if tell().is_none() {
+            ctx.request_repaint_after(Duration::from_millis(50));
         }
-        if master {
-            if was.records && !now.records {
-                machine(Machine::RecordEnd);
-            }
-            if was.plays && !now.plays {
-                machine(Machine::Stop);
-            }
-            if moved || now.plays && !was.plays {
-                machine(Machine::Locate(label));
-            }
-            if now.plays && !was.plays {
-                machine(Machine::Deferred);
-            }
-            if now.records && !was.records {
-                machine(Machine::Record);
-            }
-        }
-        self.sync.told = now;
+        (self.sync.told, self.sync.jumped) = (told, jumped);
     }
     /// What the Online button says.
     pub(super) fn online_words(&self) -> String {
-        match (&self.sync.trouble, self.sync.online, self.sync.runs) {
+        match (&self.sync.trouble, self.sync.online, self.follows_code()) {
             (_, false, _) => "Online · follow external timecode · Ctrl+J".into(),
             (e, ..) if !e.is_empty() => format!("Online · {e}"),
             (_, _, false) => {
@@ -741,7 +858,7 @@ impl Studio {
         }
     }
     pub(super) fn follows_code(&self) -> bool {
-        self.sync.runs
+        self.sync.follow == Follow::Runs
     }
     /// The Synchronization page of the Peripherals window.
     pub(super) fn sync_page(&mut self, ui: &mut egui::Ui, names: &Names) {
@@ -802,11 +919,11 @@ impl Studio {
     }
     fn take_setup(&mut self, ui: &mut egui::Ui, own: Setup) {
         if own != self.sync.setup {
+            if own.reader != self.sync.setup.reader && self.sync.online {
+                self.turn_online();
+            }
             self.sync.setup = own;
             self.sync.trouble.clear();
-            if !self.sync.setup.hears() {
-                self.sync.online = false;
-            }
             self.sync.connect(ui.ctx());
             let file = self.sync.file.as_ref();
             let saved = file.map(|f| surfaces::keep(f, &self.sync.setup.written()));
