@@ -142,6 +142,7 @@ fn fit(keys: impl Iterator<Item = u8> + Clone, lane: Rect) -> Rows {
     Rows {
         high: (lane.height() - 2.) / keys.len() as f32,
         top: lane.top() + 1.,
+        staff: None,
         keys,
     }
 }
