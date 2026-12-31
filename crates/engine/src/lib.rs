@@ -106,7 +106,7 @@ mod thru;
 pub use takes::Take;
 pub mod timecode;
 mod tracks;
-pub use tracks::{Duplicate, Folder, Kind, Mark, TrackProps, Vca};
+pub use tracks::{Duplicate, Folder, InputOnly, Kind, Mark, TrackProps, Vca};
 mod transients;
 pub use transients::{Emphasis, Recorded, Transient, apart};
 mod triggers;
