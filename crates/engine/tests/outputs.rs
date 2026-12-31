@@ -390,5 +390,17 @@ fn files_have_no_tail_of_what_a_muted_send_holds_back() -> Result<()> {
     let send = &mut doc.tracks[0].routing.sends[0];
     send.mute_points = mutes(&[(0, true), (end + 4_800, false)]);
     assert_eq!(length(&doc, "opens.wav")?, open);
+    // The same for the fader of the strip it goes to, and by hand.
+    doc.tracks[0].routing.sends[0].mute_points = Default::default();
+    let room = doc.tracks.len() - 1;
+    doc.tracks[room].mute = true;
+    assert_eq!(length(&doc, "room.wav")?, short);
+    let mut player = doc.prepare(&path)?;
+    doc.tracks[room].mute = false;
+    assert!(player.mixer().set(room, &doc.tracks[room]));
+    let file = path.with_file_name("by hand.wav");
+    player.bounce(&file)?;
+    let heard = u64::from(hound::WavReader::open(&file)?.duration());
+    assert_eq!(heard, open);
     Ok(())
 }
