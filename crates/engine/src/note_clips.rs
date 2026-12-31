@@ -123,9 +123,11 @@ struct Shown {
 }
 /// What these clips show, in time. A note that would outlast the next one of its key is
 /// cut there, as a sheet cannot say that. Its clip keeps it whole.
-fn project(score: &Score, clips: &[Clip]) -> Result<Vec<Shown>> {
+/// Playback leaves out what is muted, which then cuts nothing either.
+fn project(score: &Score, clips: &[Clip], plays: bool) -> Result<Vec<Shown>> {
     let mut out = Vec::new();
-    for (c, part) in heard_ticks(score, clips)? {
+    let parts = heard_ticks(score, clips)?.into_iter();
+    for (c, part) in parts.filter(|p| !plays || !clips[p.0].muted) {
         let Some(notes) = &clips[c].props.notes else {
             continue;
         };
@@ -268,7 +270,8 @@ impl Session {
                 _ => false,
             });
             let shown = was.is_some_and(|o| o.props.note_clips) == track.props.note_clips;
-            if placed && written && shown && same_clock {
+            let told = track.props.sheet_rules;
+            if placed && written && shown && same_clock && !told {
                 continue;
             }
             let mut clips = track.clips.clone();
@@ -287,16 +290,14 @@ impl Session {
                 }
             }
             // Only what shows its clips can have had its clips edited.
-            let clips_rule = written && !placed && track.props.note_clips;
+            let told = track.props.sheet_rules;
+            let clips_rule = !told && written && !placed && track.props.note_clips;
             let bare = clips.is_empty() && !track.props.note_clips;
             self.tracks[t].clips = clips;
+            self.tracks[t].props.sheet_rules = false;
             if clips_rule {
                 self.write_sheet(&score, t)?;
                 continue;
-            }
-            if !written {
-                // Where the track ends was decided with its notes.
-                self.tracks[t].props.notes_end = None;
             }
             if bare {
                 continue;
@@ -307,7 +308,7 @@ impl Session {
     }
     /// The sheet of a track as its clips have it. Tempo, meter and marks stay.
     fn write_sheet(&mut self, score: &Score, t: usize) -> Result<()> {
-        let shown = project(score, &self.tracks[t].clips)?;
+        let shown = project(score, &self.tracks[t].clips, false)?;
         self.put_shown(t, shown)
     }
     fn put_shown(&mut self, t: usize, shown: Vec<Shown>) -> Result<()> {
@@ -361,7 +362,7 @@ impl Session {
         let ppq = track.midi.as_ref().ok_or("not a MIDI track")?.ppq;
         let parts = heard_ticks(score, &track.clips)?;
         let mut known = BTreeMap::<_, Vec<Shown>>::new();
-        for shown in project(score, &track.clips)? {
+        for shown in project(score, &track.clips, false)? {
             let at = (shown.from.0, shown.item.event.tick);
             known.entry(at).or_default().push(shown);
         }
@@ -448,6 +449,55 @@ impl Session {
         self.tracks[t].clips = clips;
         Ok(())
     }
+    /// Time was taken out here, or put in ahead of what follows, which goes where
+    /// `place` says. The windows go along with the notes, and are cut where time was.
+    pub(super) fn carry_windows(
+        &mut self,
+        ticks: &Range<u64>,
+        place: impl Fn(u64) -> Result<u64>,
+    ) -> Result<()> {
+        let score = Score::compile(self)?;
+        for track in self.tracks.iter_mut().filter(|t| t.midi.is_some()) {
+            if let Some(end) = track.props.notes_end.as_mut().filter(|e| **e > ticks.start) {
+                *end = place((*end).max(ticks.end))?;
+            }
+            if track.clips.is_empty() {
+                continue;
+            }
+            track.props.sheet_rules = true;
+            for clip in std::mem::take(&mut track.clips) {
+                let Some(notes) = clip.props.notes.clone() else {
+                    track.clips.push(clip);
+                    continue;
+                };
+                let (from, to) = (notes.tick, notes.tick + notes.ticks);
+                let ahead = from..to.min(ticks.start);
+                let behind = from.max(ticks.end)..to;
+                for (part, moves) in [(ahead, false), (behind, true)] {
+                    if part.is_empty() {
+                        continue;
+                    }
+                    let mut new = notes.clone();
+                    let into = part.start - from;
+                    new.skip += i64::try_from(into)?;
+                    (new.tick, new.ticks) = (part.start, part.end - part.start);
+                    if moves {
+                        new.tick = place(part.start)?;
+                        new.ticks = place(part.end)?.saturating_sub(new.tick);
+                    }
+                    let mut clip = clip.clone();
+                    // Its place in frames follows from the ticks, in the tempo to come.
+                    let by = score.frame_at_tick(part.start)? - score.frame_at_tick(from)?;
+                    clip.start += by;
+                    clip.offset += by;
+                    new.seen = (clip.start, clip.offset, clip.frames);
+                    clip.props.notes = Some(new);
+                    track.clips.push(clip);
+                }
+            }
+        }
+        Ok(())
+    }
     /// After the notes of a track were replaced, clips are made anew for what it has.
     pub(super) fn renew_note_clips(&mut self, t: usize) -> Result<()> {
         if self.tracks[t].midi.is_none() {
@@ -473,10 +523,7 @@ impl Session {
         let score = Score::compile(self)?;
         let mut doc = self.clone();
         for t in (0..self.tracks.len()).filter(|&t| muted(&self.tracks[t])) {
-            let clips = &self.tracks[t].clips;
-            let mut shown = project(&score, clips)?;
-            shown.retain(|s| !clips[s.from.0].muted);
-            doc.put_shown(t, shown)?;
+            doc.put_shown(t, project(&score, &self.tracks[t].clips, true)?)?;
             // They have had their say. The end stays, however little is left.
             doc.tracks[t].clips.clear();
             doc.tracks[t].props.notes_end = None;
@@ -500,6 +547,7 @@ impl Session {
         for t in &mut doc.tracks {
             t.clips.retain(|c| !c.holds_notes());
             (t.props.note_clips, t.props.notes_end) = (false, None);
+            t.props.sheet_rules = false;
         }
         doc.loose.retain(|c| !c.holds_notes());
         doc
