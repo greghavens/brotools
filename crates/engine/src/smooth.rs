@@ -196,8 +196,11 @@ impl Session {
                 if long > 0 {
                     crossfade::edge(clip, starts, long, shape)?;
                 }
-                let fits = |f: &Fades| f.fade_in.saturating_add(f.fade_out) <= f.end - f.first;
-                if long > 0 && !clip.fades.as_ref().is_none_or(fits) {
+                let fits = |f: &Fades| {
+                    let room = f.end.checked_sub(f.first).filter(|room| *room > 0);
+                    room.is_some_and(|room| f.fade_in.saturating_add(f.fade_out) <= room)
+                };
+                if !clip.fades.as_ref().is_none_or(fits) {
                     return Err(format!("{name} is too short for its fades").into());
                 }
             }
