@@ -165,8 +165,7 @@ pub struct Sound {
     pub key: u8,
     pub id: usize,
 }
-/// One line of rhythm: chords end together, and with the next one unless they may
-/// overlap.
+/// Sounds in their order. They end with the next chord unless they may overlap.
 pub fn settle(sounds: &mut [Sound], overlap: bool) {
     sounds.sort_by_key(|s| (s.start, s.key));
     if overlap {
@@ -178,8 +177,7 @@ pub fn settle(sounds: &mut [Sound], overlap: bool) {
         let start = sounds[last - 1].start;
         let first = sounds[..last].partition_point(|s| s.start < start);
         let chord = &mut sounds[first..last];
-        let end = chord.iter().map(|s| s.end).max().unwrap_or(start).min(next);
-        chord.iter_mut().for_each(|s| s.end = end);
+        chord.iter_mut().for_each(|s| s.end = s.end.min(next));
         (next, last) = (start, first);
     }
 }
@@ -234,19 +232,30 @@ impl Spans {
     }
 }
 /// Two voices for sounds that were settled: a key that is struck again while it sounds
-/// goes to the second one. Those that are the same in all are one there, and `twins`
+/// goes to the second one, and so do those of a chord that are not as long as its highest
+/// key. Those that are the same in all are one there, and `twins`
 /// tells the others of each.
 pub fn voices(sounds: Vec<Sound>, twins: &mut HashMap<usize, Vec<usize>>) -> [Spans; 2] {
     let mut out = [Vec::<Sound>::new(), Vec::new()];
     let mut last = [[None::<usize>; 256]; 2];
-    for s in sounds {
+    // The beginning of a chord, and the end of its highest key.
+    let mut chord = (i64::MIN, 0);
+    for n in 0..sounds.len() {
+        let s = sounds[n];
+        if s.start != chord.0 {
+            let own = sounds[n..].iter().take_while(|o| o.start == s.start);
+            chord = (s.start, own.last().map_or(s.end, |o| o.end));
+        }
+        let own = usize::from(s.end != chord.1);
         let key = usize::from(s.key);
         let held = |v: usize, out: &[Vec<Sound>; 2]| last[v][key].map(|n| out[v][n]);
         let same = (0..2).filter_map(|v| held(v, &out));
         let same = same
             .into_iter()
             .find(|h| (h.start, h.end) == (s.start, s.end));
-        let free = (0..2).find(|v| held(*v, &out).is_none_or(|h| h.end <= s.start));
+        let free = [own, 1 - own]
+            .into_iter()
+            .find(|v| held(*v, &out).is_none_or(|h| h.end <= s.start));
         // A third one ends the first, unless both begin together.
         let first = held(0, &out).filter(|h| free.is_none() && h.start == s.start);
         if let Some(own) = same.or(first) {
@@ -615,6 +624,26 @@ mod tests {
 
     /// A bar of notes gets its values, rests, ties, accidentals and beams, and the next
     /// one goes on with what was tied.
+    #[test]
+    fn a_short_and_a_long_note_that_begin_together_keep_their_values() {
+        let note = |start, end, key, id| Sound {
+            start,
+            end,
+            key,
+            id,
+        };
+        let mut all = vec![
+            note(0, 48, 36, 0),
+            note(0, 24, 48, 1),
+            note(96, 144, 50, 2),
+            note(96, 144, 53, 3),
+        ];
+        settle(&mut all, false);
+        let [first, second] = voices(all, &mut HashMap::new());
+        let ends = |v: &Spans| v.all().iter().map(|s| (s.id, s.end)).collect::<Vec<_>>();
+        assert_eq!(ends(&first), [(1, 24), (2, 144), (3, 144)]);
+        assert_eq!(ends(&second), [(0, 48)]);
+    }
     #[test]
     fn a_bar_is_written_with_its_values_rests_ties_and_accidentals() {
         let sound = |(start, end, key): (i64, i64, u8)| Sound {
