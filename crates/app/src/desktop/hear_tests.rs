@@ -2419,6 +2419,60 @@ fn a_pass_without_a_punch_ends_where_the_output_got() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_pass_that_loses_its_input_ends_where_the_output_got() -> Result<()> {
+    // With a punch and without one. Home and a cancel go where they always do.
+    for (punched, how) in [
+        (false, None),
+        (true, None),
+        (false, Some(Action::Home)),
+        (false, Some(Action::Cancel)),
+    ] {
+        let mut room = Room::new()?;
+        room.press(1, arm::Press::Record);
+        room.studio.preferences.follows = true;
+        room.studio.tape.mode = live::Mode::Quick;
+        room.studio.cursor = 2000;
+        room.play()?;
+        room.step(12);
+        if punched {
+            room.studio.press_record()?;
+            room.step(4);
+        }
+        let ctrl = room.studio.playback.as_ref().unwrap().ctrl.clone();
+        let mut input = room.hardware.input.borrow_mut().take().unwrap();
+        input.push(&[f32::NAN; 4 * BLOCK], Instant::now(), Duration::ZERO);
+        if let Some(how) = &how {
+            room.studio.run(how.clone())?;
+        }
+        // Blocks go on until the output hears of the end, which is only after
+        // the take is put away.
+        ctrl.command.store(0, SeqCst);
+        let since = Instant::now();
+        while room.studio.tape.live.is_some() {
+            assert!(since.elapsed() < Duration::from_secs(20));
+            room.studio.poll_live(&room.ctx);
+            ctrl.command.store(0, SeqCst);
+            ask(&ctrl, false);
+            room.stall(1);
+            thread::sleep(Duration::from_millis(1));
+        }
+        let seen = room.studio.cursor;
+        room.stall(2);
+        ask(&ctrl, true);
+        room.step(2);
+        let at = room.studio.cursor;
+        match how {
+            None => {
+                assert!(at > seen, "{punched}: {seen}");
+                assert_eq!([at, room.studio.dynamic.at], [ctrl.reached(); 2]);
+            }
+            Some(Action::Home) => assert_eq!([at, room.studio.dynamic.at], [0; 2]),
+            _ => assert_eq!(at, 2000),
+        }
+    }
+    Ok(())
+}
+#[test]
 fn a_step_right_after_a_pause_goes_from_where_that_is() -> Result<()> {
     use brotools_surface::{Button, Event};
     let (mut room, at) = paused_late()?;
