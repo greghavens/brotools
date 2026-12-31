@@ -3,6 +3,7 @@
 //! the same on every track.
 use super::*;
 use crate::stretch::{FULL, MOST, Point};
+use std::collections::{BTreeMap, btree_map::Entry};
 
 /// One curve of a track, which an automation lane can show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,6 +129,7 @@ impl Piece {
     }
 }
 impl Point for Held {
+    const FIELD: bool = false;
     fn frame(self) -> u64 {
         self.0.0
     }
@@ -144,6 +146,32 @@ impl Point for Held {
         share
     }
 }
+/// A point of one side of a pan.
+#[derive(Clone, Copy)]
+pub(super) struct Placed(pub Held);
+impl Point for Placed {
+    const FIELD: bool = true;
+    fn frame(self) -> u64 {
+        self.0.frame()
+    }
+    fn step(self) -> bool {
+        self.0.step()
+    }
+    fn spot(self) -> [f32; 2] {
+        self.0.spot()
+    }
+    fn with(self, frame: u64, spot: [f32; 2], step: bool) -> Self {
+        Self(self.0.with(frame, spot, step))
+    }
+    fn slack(self, share: f64) -> f64 {
+        share
+    }
+}
+/// The points of a pan for an edit that has to keep its hard ends.
+pub(super) fn placed(line: &[Held], edit: impl FnOnce(&[Placed]) -> Vec<Placed>) -> Vec<Held> {
+    let line = line.iter().map(|&p| Placed(p)).collect::<Vec<_>>();
+    edit(&line).into_iter().map(|p| p.0).collect()
+}
 impl Own {
     /// Its points with the values that are seen.
     fn seen(&self) -> Vec<Held> {
@@ -154,7 +182,7 @@ impl Own {
             }
             Self::Side(_, (_, points)) if points.is_empty() => vec![],
             Self::Side(side, path) => one_side(path, *side).unwrap_or_default(),
-            Self::Switch((_, points)) => {
+            Self::Switch((_, points), _) => {
                 let on = |mute| f32::from(u8::from(mute));
                 let point = |p: &MutePoint| ((p.frame, [on(p.mute); 2]), true);
                 points.iter().map(point).collect()
@@ -218,8 +246,17 @@ impl Session {
         Ok((!points.is_empty()).then(|| Piece {
             home,
             frames: range.end - range.start,
-            points: stretch::part(&points, range),
+            points: match own {
+                Own::Side(..) => placed(&points, |p| stretch::part(p, range)),
+                _ => stretch::part(&points, range),
+            },
         }))
+    }
+    /// The frame of the last point of a curve, which can lie behind the end of
+    /// the session.
+    pub fn last_point(&self, track: usize, curve: Playlist) -> Option<u64> {
+        let own = self.tracks.get(track).and_then(|t| Own::of(t, curve));
+        own?.frames().last().copied()
     }
     /// Takes the points in this range away. With `cut` new ones at its ends keep
     /// the curve on both sides as it was. Otherwise it then goes straight from
@@ -275,18 +312,32 @@ impl Session {
                 .checked_mul(piece.points.len() as u64 + 3);
             left = size.and_then(|n| left.checked_sub(n)).ok_or(FULL)?;
         }
-        let mut done = Vec::new();
-        for &(i, curve, piece) in rows {
-            let track = self.tracks.get(i).ok_or("unknown track")?;
+        // Both sides of a pan are kept in the same points, so each row goes on
+        // from what the ones before it have made.
+        let mut done = BTreeMap::<usize, Track>::new();
+        for (n, &(i, curve, piece)) in rows.iter().enumerate() {
+            if rows[..n].iter().any(|r| (r.0, r.1) == (i, curve)) {
+                return Err("two pieces are for the same automation".into());
+            }
+            let track = match done.entry(i) {
+                Entry::Occupied(own) => own.into_mut(),
+                Entry::Vacant(own) => {
+                    own.insert(self.tracks.get(i).ok_or("unknown track")?.clone())
+                }
+            };
             let own = Own::of(track, curve).ok_or("this track has no such control")?;
             if curve.part() != piece.home.part {
                 return Err("this automation is of another kind".into());
             }
-            let new = stretch::tiles(&piece.points, piece.frames, length);
-            done.push((i, curve, own.laid(range.clone(), new)?));
+            let all = |p: &[Placed]| stretch::tiles(p, piece.frames, length);
+            let new = match own {
+                Own::Side(..) => placed(&piece.points, all),
+                _ => stretch::tiles(&piece.points, piece.frames, length),
+            };
+            own.laid(range.clone(), new)?.put(track, curve);
         }
-        for (i, curve, own) in done {
-            own.put(&mut self.tracks[i], curve);
+        for (i, track) in done {
+            self.tracks[i] = track;
         }
         Ok(())
     }
@@ -559,6 +610,192 @@ mod tests {
             let own = piece(&doc, curve(n), 0..50);
             assert_eq!(own.place(&doc.tracks[0]), Some(curve(n)));
             assert_eq!(own.place(&doc.tracks[1]), there.map(curve));
+        }
+        Ok(())
+    }
+    /// A mono strip, a stereo strip and a send, each with this ramp on its left
+    /// or only side. The right side of the others goes the other way.
+    fn ramped(from: f32, to: f32) -> Session {
+        let pan = |right| Pan {
+            left: from,
+            right,
+            center: 0.,
+        };
+        let ramp = |wide: bool| {
+            let point = |frame, left: f32| PanPoint {
+                frame,
+                left,
+                right: wide.then_some(-left),
+                step: false,
+            };
+            [point(0, from), point(1_000, to)].into()
+        };
+        let mut all = vec![Track::blank("Mono"), Track::blank("Wide")];
+        (all[0].pan, all[0].pan_points) = (Some(pan(None)), ramp(false));
+        (all[1].pan, all[1].pan_points) = (Some(pan(Some(-from))), ramp(true));
+        for track in &mut all {
+            track.routing.sends.push(Send {
+                bus: "Room".into(),
+                pan: track.pan,
+                pan_points: track.pan_points.clone(),
+                ..Send::default()
+            });
+        }
+        session(all)
+    }
+    /// For each frame, which sides of which pans are all the way over.
+    fn hard(doc: &Session, i: usize) -> Vec<[bool; 4]> {
+        let track = &doc.tracks[i];
+        let send = &track.routing.sends[0];
+        let over = |frame| {
+            let all = [track.place_at(frame), send.place_at(frame)];
+            let [a, b] = all.map(|p| {
+                let p = p.unwrap();
+                [p.left, p.right.unwrap_or(0.)].map(|at| at.abs() == 1.)
+            });
+            [a[0], a[1], b[0], b[1]]
+        };
+        (0..1_100).map(over).collect()
+    }
+    #[test]
+    fn a_pan_is_hard_over_for_as_long_as_before_around_an_edit() -> Result<()> {
+        // Just inside of the ends, as near as rounding can tell.
+        let near = 1. - f32::EPSILON / 2.;
+        let nearer = [near, 1. - 3. * f32::EPSILON / 2., 0.999, 0.];
+        let ramps = nearer.map(|at| [(1., at), (at, 1.), (-1., -at), (-at, -1.)]);
+        for (from, to) in ramps.into_iter().flatten().chain([(-1., 1.), (1., -1.)]) {
+            let old = ramped(from, to);
+            for i in 0..2 {
+                let before = hard(&old, i);
+                let curves = [Control::Left, Control::SendLeft(0)].map(Playlist::from);
+                for range in [601..700, 100..200, 480..520, 900..1_000] {
+                    let same = |new: &Session, what: &str| {
+                        let all = hard(new, i).into_iter().zip(&before).enumerate();
+                        let mut all = all.filter(|(f, _)| !range.contains(&(*f as u64)));
+                        let odd = all.find(|(_, (a, b))| a != *b);
+                        assert!(odd.is_none(), "{what} {range:?} {from} {to}: {odd:?}");
+                    };
+                    let mut other = ramped(0.5, 0.25);
+                    let mut paste = old.clone();
+                    let mut cut = old.clone();
+                    for curve in curves {
+                        let piece = other.copy_curve(i, curve, &(0..99))?.unwrap();
+                        paste.paste_curves(&[(i, curve, &piece)], &range)?;
+                        cut.clear_curve(&[i].into(), curve, &range, true)?;
+                        // The copy is over at the same frames too.
+                        let piece = old.copy_curve(i, curve, &range)?.unwrap();
+                        other.paste_curves(&[(i, curve, &piece)], &range)?;
+                    }
+                    same(&paste, "paste");
+                    same(&cut, "cut");
+                    let inside = |all: Vec<[bool; 4]>| {
+                        let all = &all[range.start as usize..range.end as usize];
+                        all.iter().map(|o| [o[0], o[2]]).collect::<Vec<_>>()
+                    };
+                    assert_eq!(inside(hard(&other, i)), inside(before.clone()));
+                    // With the mouse, and with clips.
+                    let (mut trim, mut add) = (old.clone(), old.clone());
+                    for control in [Control::Left, Control::SendLeft(0)] {
+                        let edit = PointEdit::Trim {
+                            range: range.clone(),
+                            by: 0.1,
+                            anchors: true,
+                        };
+                        trim.edit_points(i, &BTreeSet::new(), control, &edit)?;
+                        let edit = PointEdit::Add {
+                            frame: range.start,
+                            at: None,
+                        };
+                        add.edit_points(i, &BTreeSet::new(), control, &edit)?;
+                    }
+                    same(&trim, "trim");
+                    same(&add, "add");
+                    assert_eq!(hard(&add, i), before);
+                    let all = crate::Moves::Pan;
+                    let held = ramped(0.5, 0.25).copy_automation(i, 0..99, all)?;
+                    let mut laid = old.clone();
+                    laid.paste_automation(&[(i, &held)], range.clone())?;
+                    same(&laid, "paste with clips");
+                    let mut cleared = old.clone();
+                    cleared.clear_automation(&[i].into(), range.clone(), all)?;
+                    same(&cleared, "clear with clips");
+                    let held = old.copy_automation(i, range.clone(), all)?;
+                    let mut there = ramped(0.5, 0.25);
+                    there.paste_automation(&[(i, &held)], range.clone())?;
+                    let part = |all: Vec<[bool; 4]>| {
+                        all[range.start as usize..range.end as usize].to_vec()
+                    };
+                    assert_eq!(part(hard(&there, i)), part(before.clone()));
+                }
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn both_sides_of_a_pan_are_pasted_in_one_go() -> Result<()> {
+        let old = ramped(-1., 0.5);
+        let from = ramped(0.25, 0.75);
+        for [left, right] in [
+            [Control::Left, Control::Right],
+            [Control::SendLeft(0), Control::SendRight(0)],
+        ] {
+            let [left, right] = [left, right].map(Playlist::from);
+            let a = from.copy_curve(1, left, &(0..100))?.unwrap();
+            let b = from.copy_curve(1, right, &(0..100))?.unwrap();
+            for rows in [
+                [(1, left, &a), (1, right, &b)],
+                [(1, right, &b), (1, left, &a)],
+            ] {
+                let mut new = old.clone();
+                new.paste_curves(&rows, &(300..400))?;
+                let at = |doc: &Session, f| match left.slot() {
+                    None => doc.tracks[1].place_at(f).unwrap(),
+                    Some(n) => doc.tracks[1].routing.sends[n].place_at(f).unwrap(),
+                };
+                for f in 300..400 {
+                    near(at(&new, f).left, at(&from, f - 300).left);
+                    near(
+                        at(&new, f).right.unwrap(),
+                        at(&from, f - 300).right.unwrap(),
+                    );
+                }
+            }
+            let mut new = old.clone();
+            let twice = [(1, left, &a), (1, left, &a)];
+            assert!(new.paste_curves(&twice, &(300..400)).is_err());
+            // One that cannot go there leaves all as it was.
+            let wrong = [(1, left, &a), (1, Playlist::Mute, &a)];
+            assert!(new.paste_curves(&wrong, &(300..400)).is_err());
+            assert_eq!(new, old);
+        }
+        Ok(())
+    }
+    #[test]
+    fn a_button_that_counts_stays_when_the_last_mute_points_go() -> Result<()> {
+        for off in [false, true] {
+            let points: std::sync::Arc<[_]> = [(0, false), (100, true)]
+                .map(|(frame, mute)| MutePoint { frame, mute })
+                .into();
+            let mut own = Track::blank("Mute");
+            own.mute_points = points.clone();
+            own.routing.sends.push(Send {
+                bus: "Room".into(),
+                gain: 1.,
+                mute_points: points,
+                ..Send::default()
+            });
+            let mut doc = session(vec![own]);
+            if off {
+                doc.set_automation(0, AutomationMode::Off, 200)?;
+                assert!(doc.tracks[0].mute && doc.tracks[0].routing.sends[0].mute);
+            }
+            for curve in [Playlist::Mute, Playlist::SendMute(0)] {
+                doc.clear_curve(&one(), curve, &(0..900), false)?;
+            }
+            let track = &doc.tracks[0];
+            let send = &track.routing.sends[0];
+            assert!(track.mute_points.is_empty() && send.mute_points.is_empty());
+            assert_eq!((track.mute, send.mute), (off, off));
         }
         Ok(())
     }
