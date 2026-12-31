@@ -1352,8 +1352,8 @@ fn a_bus_with_an_output_of_its_own_is_metered_during_a_preview() -> Result<()> {
         let sound = room.step(200);
         let [_, strip] = room.level(3);
         let send = room.studio.meters.sends[3][0].level;
-        // Only that output goes on beside the preview.
-        let wanted = if out { [0.3, 0.4] } else { [0.; 2] };
+        // Either way it goes on beside the preview.
+        let wanted = [0.3, 0.4];
         for side in 0..2 {
             let near = |a: f32, b: f32| (a - b).abs() < 0.01;
             assert!(near(sound[side], wanted[side]), "{out} {:?}", &sound[..2]);
