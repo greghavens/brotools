@@ -1263,6 +1263,83 @@ fn winding_stops_at_both_ends() {
     }
 }
 #[test]
+fn a_wind_ends_at_the_edge_of_a_loop_that_plays() -> Result<()> {
+    const LOOP: std::ops::Range<u64> = 10_000..30_000;
+    let ways = WINDS.map(Some).into_iter().chain([None]);
+    for (way, forward) in ways.flat_map(|w| [(w, false), (w, true)]) {
+        let told = format!("{:?} {forward}", way.map(|w| w.0));
+        let mut room = hear::tests::Room::new()?;
+        room.studio.cycle.recall(Some(LOOP));
+        room.studio.run(Action::Seek(20_000))?;
+        room.play()?;
+        room.step(3);
+        let mut bar = Bar::new(1920.);
+        bar.studio = std::mem::take(&mut room.studio);
+        // Without a place on the screen it is the button of a surface.
+        let at = way.map(|(_, view, places)| {
+            bar.studio.view = view;
+            places[usize::from(forward)]
+        });
+        bar.frame(at.map(Event::PointerMoved).into_iter().collect());
+        let turn = |bar: &mut Bar, down| match at {
+            Some(at) => _ = bar.button(at, PointerButton::Primary, down),
+            None => {
+                let button = match forward {
+                    true => brotools_surface::Button::Forward,
+                    false => brotools_surface::Button::Rewind,
+                };
+                let event = brotools_surface::Event::Button { button, down };
+                bar.studio.heed(0, event, true);
+                // Until it is no tap any more.
+                std::thread::sleep(std::time::Duration::from_millis(401));
+            }
+        };
+        let hold = |bar: &mut Bar| {
+            if at.is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                bar.studio.wind(&egui::Context::default(), true);
+            }
+            bar.wait(1)
+        };
+        let mut goes_on = |bar: &mut Bar| {
+            let last = bar.studio.cursor;
+            for _ in 0..60 {
+                assert_eq!(hold(bar), last, "{told}");
+            }
+            std::mem::swap(&mut room.studio, &mut bar.studio);
+            room.step(4);
+            std::mem::swap(&mut room.studio, &mut bar.studio);
+            let now = bar.wait(1);
+            // It can have gone round by then.
+            assert!(LOOP.contains(&now) && now != last, "{told} {last} {now}");
+            assert!(bar.studio.playback.is_some());
+        };
+        // A whole second leads out of the loop at once.
+        bar.studio.units = rulers::Units::Minutes;
+        let before = bar.studio.cursor;
+        turn(&mut bar, true);
+        let first = bar.wait(1);
+        assert_eq!(first, if forward { before } else { LOOP.start }, "{told}");
+        goes_on(&mut bar);
+        turn(&mut bar, false);
+        // A frame does not, and then the button is held.
+        bar.studio.run(Action::Seek(15_000))?;
+        bar.studio.units = rulers::Units::Timecode;
+        turn(&mut bar, true);
+        let mut last = bar.wait(1);
+        assert!(last != 15_000 && (last > 15_000) == forward, "{told}");
+        for _ in 0..60 {
+            let now = hold(&mut bar);
+            let on = if forward { now >= last } else { now <= last };
+            assert!(on && LOOP.contains(&now), "{told} {last} {now}");
+            last = now;
+        }
+        assert!(forward || last == LOOP.start, "{told} {last}");
+        goes_on(&mut bar);
+    }
+    Ok(())
+}
+#[test]
 fn alt_and_a_click_on_play_pauses_and_stop_ends_a_pause() -> Result<()> {
     let mut room = hear::tests::Room::new()?;
     let mut bar = Bar::new(1920.);
