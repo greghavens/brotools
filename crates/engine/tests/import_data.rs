@@ -423,6 +423,70 @@ fn pairs_and_takes_stay_together() -> Result<()> {
 }
 
 #[test]
+fn playlists_that_do_not_show_stay_with_their_track() -> Result<()> {
+    for wide in [false, true] {
+        let main = |name: &str| {
+            let mut all = takes(name, wide, 1, 0);
+            all.truncate(if wide { 2 } else { 1 });
+            for t in &mut all {
+                t.take = t.take.filter(|_| wide);
+            }
+            all
+        };
+        let mut two = two(main("Vox"), main("Vox"))?;
+        let sides = two.here.tracks.len();
+        two.there.new_playlists(&[0].into(), None, false)?;
+        for t in &mut two.there.tracks[..sides] {
+            t.clips = vec![clip("B.wav", 700, 0, 50)];
+        }
+        two.there.bind_media(&two.path(false))?;
+        let start = two.here.clone();
+        let mut what = every(&two.there);
+        assert_eq!((what.to.len(), two.there.playlists(0).len()), (1, 2));
+        let clips = |doc: &Session, i: usize| {
+            let start = |i: usize| doc.tracks[i].clips.first().map(|c| c.start);
+            let all = doc.playlists(i).into_iter();
+            all.map(|l| (l.aside, start(l.lane))).collect::<Vec<_>>()
+        };
+        assert_eq!(clips(&two.there, 0), [(true, Some(0)), (false, Some(700))]);
+        let done = two.import(&what, false)?;
+        let new = *done.tracks.first().unwrap();
+        assert_eq!(clips(&two.here, new), clips(&two.there, 0));
+        assert_eq!(two.here.rows().count(), 2 * sides);
+
+        // They join those of a track that is here, behind its own.
+        two.here = start.clone();
+        two.here.new_playlists(&[0].into(), None, false)?;
+        what.to = vec![Destination::Track(0)];
+        two.import(&what, false)?;
+        let wanted = [(true, Some(0)), (false, Some(700)), (true, Some(0))];
+        assert_eq!(clips(&two.here, 0), wanted);
+        assert_eq!(two.here.rows().count(), sides);
+        let again: Session = serde_json::from_str(&serde_json::to_string(&two.here)?)?;
+        assert_eq!(again, two.here);
+
+        // Not asked for, or with a playlist that stays behind.
+        for (data, main) in [
+            (TrackData::Pan, MainPlaylist::Replace),
+            (TrackData::Alternates, MainPlaylist::Leave),
+        ] {
+            two.here = start.clone();
+            let mut less = SessionData {
+                data: [data, TrackData::Volume].into(),
+                main,
+                ..what.clone()
+            };
+            two.import(&less, false)?;
+            assert_eq!(two.here.tracks.len(), sides);
+            less.to = vec![Destination::New];
+            two.import(&less, false)?;
+            assert_eq!(two.here.tracks.len(), 2 * sides);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn buses_and_outputs_that_are_not_here_are_named() -> Result<()> {
     let mut lead = track("Lead", vec![]);
     lead.routing.sends = vec![send("Far", 0.1), send("Verb", 0.2), send("Phones", 0.3)];
