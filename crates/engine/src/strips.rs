@@ -568,6 +568,7 @@ impl Strips {
         player.clear_outputs(out.len());
         let glide = (player.rate / 200).max(1);
         player.draw_sends(Some(glide));
+        player.aim_solo();
         let (Some(graph), Some(trims)) = (&mut player.graph, &mut player.monitor) else {
             return;
         };
