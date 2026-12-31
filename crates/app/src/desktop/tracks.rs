@@ -247,7 +247,7 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
     );
     let press = name(ui, place, track, look.picked);
     if press.clicked() {
-        ask = Some(Ask::Pick(window::click_keys(ui)));
+        ask = Some(Ask::Pick(window::click_keys(&press)));
     } else if press.drag_started() {
         ask = Some(Ask::Drag);
     }
@@ -255,8 +255,9 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
     let sounds = !matches!(kind, Kind::Folder | Kind::Vca);
     let sizes = |ui: &mut egui::Ui, ask: &mut Option<Ask>| {
         for (name, size) in HEIGHTS {
-            if ui.selectable_label(high == size, name).clicked() {
-                *ask = Some(match window::click_keys(ui).alt {
+            let press = ui.selectable_label(high == size, name);
+            if press.clicked() {
+                *ask = Some(match window::click_keys(&press).alt {
                     true => Ask::Every(size),
                     false => Ask::High(size),
                 });
@@ -437,7 +438,6 @@ pub(super) fn disclosure(ui: &mut egui::Ui, place: Rect, track: &Track, i: usize
 }
 /// What clicks, drags and the menu on a track's name ask for.
 pub(super) fn named(
-    ui: &egui::Ui,
     press: &egui::Response,
     track: &Track,
     folders: &board::Folders,
@@ -446,7 +446,7 @@ pub(super) fn named(
     if press.double_clicked() {
         ask = Some(Ask::Track(board::Do::Rename));
     } else if press.clicked() {
-        ask = Some(Ask::Pick(window::click_keys(ui)));
+        ask = Some(Ask::Pick(window::click_keys(press)));
     } else if press.drag_started() {
         ask = Some(Ask::Drag);
     }
@@ -517,8 +517,6 @@ pub(super) fn switches(
     if record.is_positive() {
         ask = arm::buttons(ui, [record, input], track, lamp).map(Ask::Arm);
     }
-    let held = window::click_keys(ui);
-    let (alt, command) = (held.alt, held.command);
     let yellow = C::from_rgb(232, 196, 60);
     let safely = ui.ctx().format_modifiers(egui::Modifiers::COMMAND);
     let all = ui.ctx().format_modifiers(egui::Modifiers::ALT);
@@ -532,7 +530,8 @@ pub(super) fn switches(
     };
     label(ui, solo_at, ink, "S");
     if press.clicked() {
-        ask = Some(Ask::Solo(match (command, alt) {
+        let held = window::click_keys(&press);
+        ask = Some(Ask::Solo(match (held.command, held.alt) {
             (true, _) => solo::Press::Safe,
             (_, true) => solo::Press::Every,
             _ => solo::Press::Toggle,
@@ -541,7 +540,7 @@ pub(super) fn switches(
     let orange = C::from_rgb(226, 128, 38);
     let press = key(ui, mute, Key::new("Mute", "Mute").lit(track.mute, orange));
     label(ui, mute, if track.mute { C::BLACK } else { LABEL }, "M");
-    if press.clicked() && alt {
+    if press.clicked() && window::click_keys(&press).alt {
         ask = Some(Ask::MuteAll(!track.mute));
     } else if press.clicked() {
         let mut next = track.clone();
@@ -593,7 +592,7 @@ pub(super) fn insert(ui: &mut egui::Ui, place: Rect, track: &Track, n: usize) ->
         "{title}\nCtrl-click to bypass · Shift-click for another window"
     ));
     if press.clicked() {
-        let held = window::click_keys(ui);
+        let held = window::click_keys(&press);
         ask = Some(if held.command {
             let mut next = track.clone();
             next.inserts[n].bypass = !now.bypass;
@@ -633,7 +632,7 @@ pub(super) fn send(
     if !look.open {
         icons::mark(ui, selector, "dropdown-small", LABEL);
     }
-    let held = window::click_keys(ui);
+    let held = window::click_keys(&press);
     if press.clicked() && held.command {
         return Some(Ask::Expand {
             slot: n,
@@ -680,6 +679,7 @@ pub(super) fn send(
             }
             false => fitted(ui, room, 10., ink, &now.bus),
         }
+        let held = window::click_keys(&press);
         // Control-click on a Mac. Elsewhere that is the Windows key, which the
         // toolkit does not tell of.
         if press.clicked() && held.ctrl && !held.command {
@@ -866,7 +866,7 @@ impl Studio {
                     });
                     if eye.clicked() {
                         use board::Do;
-                        let held = window::click_keys(ui);
+                        let held = window::click_keys(&eye);
                         asked = Some(match (held.alt, held.shift) {
                             (true, true) => (i, Ask::Track(Do::ShowOnly)),
                             (true, _) if shows => (i, Ask::Track(Do::HideAll)),
@@ -903,7 +903,7 @@ impl Studio {
                     press.widget_info(|| {
                         egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, &t.name)
                     });
-                    if let Some(ask) = named(ui, &press, t, &folders) {
+                    if let Some(ask) = named(&press, t, &folders) {
                         asked = Some((i, ask));
                     }
                 }
