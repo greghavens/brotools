@@ -189,9 +189,12 @@ impl Meters {
         }
     }
     /// The same as `feed` for what the input of a track sends.
-    pub fn feed_sends(&mut self, i: usize, levels: Vec<[f32; 2]>) {
-        let own = self.sends.get_mut(i).into_iter().flatten();
-        own.zip(levels).for_each(|(send, new)| send.hear(new, 1.));
+    pub fn feed_sends(&mut self, i: usize, levels: Vec<(usize, [f32; 2])>) {
+        for (n, new) in levels {
+            if let Some(send) = self.sends.get_mut(i).and_then(|s| s.get_mut(n)) {
+                send.hear(new, 1.);
+            }
+        }
     }
     /// Levels and lights go along with their sends. `places` has the new place of
     /// each track.
@@ -431,18 +434,16 @@ impl Studio {
                     if let Some(ask) = ask {
                         asked = Some((i, ask));
                     }
-                    if clear {
-                        dark = Some(i);
-                    }
+                    dark = clear.map(|alt| (i, alt)).or(dark);
                 }
             });
         self.drop_tracks(ui, view, &rows, true);
         if !ui.input(|i| i.pointer.primary_down()) {
             self.board.drag = None;
         }
-        if dark.is_some() && window::click_keys(ui).alt {
+        if dark.is_some_and(|(_, alt)| alt) {
             self.meters.darken();
-        } else if let Some(meter) = dark.and_then(|i| self.meters.strips.get_mut(i)) {
+        } else if let Some(meter) = dark.and_then(|(i, _)| self.meters.strips.get_mut(i)) {
             (meter.clipped, meter.peak) = (false, 0.);
         }
         if let Some((i, ask)) = asked {
@@ -462,8 +463,9 @@ impl Studio {
             ctx.stop_dragging();
         }
         // A hand on a control surface does not keep what the mouse has let go.
-        if tools::let_go(ctx) {
-            self.sends.loosen();
+        let free = tools::let_go(ctx);
+        self.sends.end_frame(free);
+        if free {
             // A send may be held in a window of its own.
             if !self.sends.holding() {
                 self.turning = None;
@@ -484,10 +486,11 @@ impl Studio {
     /// Escape gives up a send that is dragged, before any control hears of it.
     /// The one under the mouse may not be drawn any more.
     pub(super) fn heed_escape(&mut self, ctx: &egui::Context) {
-        if tools::gives_up(ctx) {
+        let given = tools::gives_up(ctx);
+        if given.old {
             self.give_up_send();
-            self.sends.overtake_main();
         }
+        self.sends.give_up(given);
     }
     /// Carries out what a control under the mouse asked for, unless its drag was
     /// overtaken.
@@ -502,10 +505,13 @@ impl Studio {
         match ask {
             Ask::Touch(what) => self.touch(i, what),
             Ask::Hold {
-                touched,
+                mut touched,
                 origin,
                 ask,
             } => {
+                if self.sends.refuses() {
+                    touched.clear();
+                }
                 if !self.sends.grip(!touched.is_empty(), origin) {
                     return;
                 }
@@ -809,8 +815,14 @@ struct Strip<'a> {
     sends: std::ops::Range<usize>,
     rack: sends::views::Rack<'a>,
 }
-/// One channel from top to bottom. Also tells whether to put out the light.
-fn strip(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Strip) -> (Option<Ask>, bool) {
+/// One channel from top to bottom. Also tells whether to put out the light, and
+/// whether all others too.
+fn strip(
+    ui: &mut egui::Ui,
+    area: Rect,
+    track: &Track,
+    look: &Strip,
+) -> (Option<Ask>, Option<bool>) {
     let mut ask = None;
     let left = area.left();
     let (wide, narrow) = (area.width(), look.show.narrow);
@@ -936,7 +948,7 @@ fn strip(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Strip) -> (Option<
     )
     .or(ask);
     let mut gain = track.gain;
-    let mut dark = false;
+    let mut dark = None;
     if look.show.faders {
         let (cap, meter) = if narrow { (20., 19.) } else { (30., 40.) };
         if !folder {
@@ -967,12 +979,13 @@ fn strip(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Strip) -> (Option<
         let shown = written(look.meter.peak);
         let ink = if look.meter.clipped { RED } else { NUMBER };
         text(ui, peak.center(), Align2::CENTER_CENTER, 10., ink, &shown);
-        dark |= touch.on_hover_text("Peak level · click to clear").clicked();
+        let touch = touch.on_hover_text("Peak level · click to clear");
+        dark = cleared(&touch).or(dark);
     }
     let kind = at(y + foot + 20., wide - 22., 15., 16.);
     icons::mark(ui, kind, tracks::art(track), LABEL);
     let press = tracks::name(ui, at(y + foot + 39., 3., 15., part), track, look.picked);
-    ask = tracks::named(ui, &press, track, look.folders).or(ask);
+    ask = tracks::named(&press, track, look.folders).or(ask);
     if !look.doc.is_active(look.track) {
         ui.painter().rect_filled(area, 0., BAR.gamma_multiply(0.55));
     }
@@ -1053,7 +1066,7 @@ pub(super) fn dial(ui: &mut egui::Ui, at: Rect, name: &str, value: &mut f32) -> 
     let touch = ui.interact(at, ui.id().with(name), egui::Sense::click_and_drag());
     let on = ui.is_enabled();
     touch.widget_info(|| egui::WidgetInfo::slider(on, f64::from(*value), name));
-    if touch.double_clicked() || touch.clicked() && window::click_keys(ui).alt {
+    if touch.double_clicked() || touch.clicked() && window::click_keys(&touch).alt {
         *value = 0.;
     } else if touch.dragged() {
         let moved = touch.drag_delta();
@@ -1103,7 +1116,7 @@ pub(super) fn fader(ui: &mut egui::Ui, area: Rect, gain: &mut f32) -> bool {
     let slot = Rect::from_center_size(area.center(), vec2(4., area.height() - thick));
     let y = |gain: f32| slot.bottom() - throw(gain) * slot.height();
     let held = ui.id().with("hold");
-    if touch.double_clicked() || touch.clicked() && window::click_keys(ui).alt {
+    if touch.double_clicked() || touch.clicked() && window::click_keys(&touch).alt {
         *gain = 1.;
     } else if touch.drag_started()
         && let Some(from) = ui.input(|i| i.pointer.press_origin())
@@ -1159,13 +1172,17 @@ pub(super) fn fader(ui: &mut egui::Ui, area: Rect, gain: &mut f32) -> bool {
     p.hline(cap.x_range(), cap.center().y, Stroke::new(2_f32, C::WHITE));
     holds
 }
-/// Returns whether the clip light was clicked.
+/// If this was clicked to put out a light, whether with Alt for all of them.
+fn cleared(touch: &egui::Response) -> Option<bool> {
+    touch.clicked().then(|| window::click_keys(touch).alt)
+}
+/// Returns whether Alt was held if the clip light was clicked.
 pub(super) fn show_meter(
     ui: &mut egui::Ui,
     area: Rect,
     bars: [f32; 2],
     clipped: [bool; 2],
-) -> bool {
+) -> Option<bool> {
     let touch = ui.interact(area, ui.id().with("meter"), egui::Sense::click());
     let p = ui.painter_at(area);
     let scale = |level: f32| (1. + decibels(level) / FLOOR).clamp(0., 1.);
@@ -1214,7 +1231,7 @@ pub(super) fn show_meter(
             }
         }
     }
-    touch.on_hover_text("Click to clear").clicked()
+    cleared(&touch.on_hover_text("Click to clear"))
 }
 
 #[cfg(test)]
