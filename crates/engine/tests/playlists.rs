@@ -711,7 +711,7 @@ fn damaged_playlists_are_refused_everywhere() -> Result<()> {
     let (kick, right) = (b.doc.playlists(0)[0].lane, left + 1);
     assert_eq!(whole.tracks[right].name, "Two · R");
     type Damage<'a> = (&'a str, usize, fn(&mut Track));
-    let damages: [Damage; 14] = [
+    let damages: [Damage; 15] = [
         ("one side shows", right, |t| t.props.aside = false),
         ("two numbers", right, |t| t.props.playlist = Some(9)),
         ("no number", kick, |t| t.props.playlist = None),
@@ -720,6 +720,7 @@ fn damaged_playlists_are_refused_everywhere() -> Result<()> {
         ("main aside", 0, |t| t.props.aside = true),
         ("main without number", 0, |t| t.props.playlist = None),
         ("another shape", kick, |t| t.take.as_mut().unwrap().side = 1),
+        ("a side twice", right, |t| t.take.as_mut().unwrap().side = 1),
         ("plug-ins", kick, |t| t.inserts.push(Insert::new("gate"))),
         ("a group", kick, |t| _ = t.props.groups.insert(1)),
         ("a fader", kick, |t| t.gain = 0.5),
