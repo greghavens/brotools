@@ -588,6 +588,7 @@ impl Session {
             turns: 0,
             ahead: false,
             until: None,
+            whole: false,
         };
         player.foresee();
         Ok(player)
@@ -840,6 +841,8 @@ pub struct Player {
     ahead: bool,
     /// The end was moved here, away from that of the session.
     until: Option<u64>,
+    /// What it plays goes into a file with all that rings on.
+    whole: bool,
 }
 /// So many marks of a strip are remembered. Whoever sets a new one looks first,
 /// so no more than two are ever new.
@@ -1123,6 +1126,14 @@ impl Player {
         match self.graph.as_ref().and_then(|g| g.failed()) {
             Some(why) => Err(why.into()),
             None => Ok(()),
+        }
+    }
+    /// An error if there would be more to write by now than there was at the start.
+    fn rung_out(&self) -> Result<()> {
+        let longer = |g: &routing::Graph| g.rings_longer();
+        match self.whole && self.graph.as_ref().is_some_and(longer) {
+            true => Err(render::Longer.into()),
+            false => Ok(()),
         }
     }
     fn processed(&self) -> bool {
@@ -1705,7 +1716,7 @@ impl Player {
                 }
                 at += len as u64;
             }
-            return Ok(());
+            return self.rung_out();
         }
         self.seek(range.start);
         self.play();
@@ -1718,10 +1729,12 @@ impl Player {
         }
         Ok(())
     }
-    /// The whole session, including delay and reverb tails after its end.
+    /// The whole session, including delay and reverb tails after its end. With plug-ins
+    /// of others use `Session::bounce_file`.
     pub fn bounce(mut self, path: &Path) -> Result<()> {
         // Settle live controls first, since they decide how long tails last.
         self.silence();
+        self.whole = true;
         let end = self.end + self.master_tail();
         self.write(path, 0..end)
     }
