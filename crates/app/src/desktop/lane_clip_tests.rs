@@ -885,3 +885,154 @@ fn a_paste_goes_to_the_cursor_that_is_shown() -> Result<()> {
     }
     Ok(())
 }
+/// Two tracks in a group, each with points for a send of its own, and two more in
+/// no group. The first ones send to Room and to Hall.
+fn sending() -> Result<(Window, [usize; 2], Vec<usize>)> {
+    let mut w = window(&[])?;
+    w.studio.rewire(mix::Wire::Unsend(1, 0))?;
+    w.studio.rewire(mix::Wire::Send(1, "Hall".into()))?;
+    let new = copies(&mut w)?;
+    let mut old = (0..doc(&w).tracks.len()).filter(|i| !new.contains(i));
+    let old = [old.next().unwrap(), old.next().unwrap()];
+    let session = w.studio.doc.as_mut().unwrap();
+    let mut band = Group::new(1, "Band");
+    (band.edit, band.edit_on, band.mix, band.mix_on) = (true, true, false, false);
+    session.grouping.groups.push(band);
+    for i in old {
+        session.tracks[i].props.groups.insert(1);
+    }
+    send_curve(&mut w, old[0], 1.);
+    send_curve(&mut w, old[1], 0.5);
+    Ok((w, old, new))
+}
+#[test]
+fn a_chosen_track_without_the_control_refuses_the_paste() -> Result<()> {
+    // The lane it was copied from is that of either track.
+    for lead in 0..2 {
+        for without in 0..2 {
+            let (mut w, old, new) = sending()?;
+            let what = What::Send(0);
+            w.studio.do_lanes(old[lead], auto_lanes::Do::Only(what));
+            choose(&mut w, old[lead], what, 0..5_000);
+            act(&mut w, Action::Copy(false));
+            // The one that is left has what the other row is for.
+            let session = w.studio.doc.as_mut().unwrap();
+            session.tracks[new[without]].routing.sends.clear();
+            let bus = ["Room", "Hall"][lead];
+            session.tracks[new[1 - without]].routing.sends[0].bus = bus.into();
+            let both = tools::Span::over(new[0]..=new[1], &(20_000..21_000));
+            w.studio.mark(both.clone())?;
+            refused(&mut w, Action::Paste, "does not fit");
+            refused(&mut w, fill(), "does not fit");
+            // Neither does a single row skip a track that was chosen.
+            w.studio.doc.as_mut().unwrap().grouping.groups[0].edit_on = false;
+            choose(&mut w, old[lead], what, 0..5_000);
+            act(&mut w, Action::Copy(false));
+            w.studio.mark(both)?;
+            refused(&mut w, Action::Paste, "does not fit");
+        }
+    }
+    // One that only goes along in its group is left out.
+    let (mut w, old, _) = sending()?;
+    let session = w.studio.doc.as_mut().unwrap();
+    session.tracks[old[1]].routing.sends.clear();
+    let bare = doc(&w).tracks[old[1]].clone();
+    w.studio
+        .do_lanes(old[0], auto_lanes::Do::Only(What::Send(0)));
+    for a in [
+        Action::Copy(false),
+        Action::Paste,
+        Action::Duplicate,
+        Command::Repeat(2).into(),
+        Action::Copy(true),
+        Action::Paste,
+    ] {
+        choose(&mut w, old[0], What::Send(0), 0..5_000);
+        let copies = matches!(a, Action::Copy(false));
+        act(&mut w, a);
+        assert!(!w.studio.status.starts_with("Error"), "{}", w.studio.status);
+        assert!(copies || w.studio.status.contains("1 track of the group"));
+        assert_eq!(doc(&w).tracks[old[1]], bare);
+    }
+    Ok(())
+}
+#[test]
+fn a_paste_does_not_select_the_slot_of_another_track() -> Result<()> {
+    let (mut w, old, new) = sending()?;
+    let what = What::Send(0);
+    // The lane that is copied is empty, and the other one goes to Hall.
+    let session = w.studio.doc.as_mut().unwrap();
+    session.tracks[old[0]].routing.sends[0].gain_points = Default::default();
+    w.studio.do_lanes(old[0], auto_lanes::Do::Only(what));
+    choose(&mut w, old[0], what, 0..5_000);
+    act(&mut w, Action::Copy(false));
+    // In the other group Hall is the second send of the track that follows, and
+    // the second one of the first track goes elsewhere and has automation.
+    let hall = |points: &[(u64, f32)]| Send {
+        bus: "Hall".into(),
+        gain: 1.,
+        gain_points: points
+            .iter()
+            .map(|&(frame, gain)| GainPoint {
+                frame,
+                gain,
+                step: false,
+            })
+            .collect(),
+        ..Send::default()
+    };
+    let mut next = doc(&w).clone();
+    let mut band = Group::new(2, "Other");
+    (band.edit, band.edit_on, band.mix, band.mix_on) = (true, true, false, false);
+    next.grouping.groups.push(band);
+    for &i in &new {
+        next.tracks[i].props.groups.insert(2);
+    }
+    let own = [(0, 0.9), (20_000, 0.3), (30_000, 0.6)];
+    next.tracks[new[0]].routing.sends = vec![
+        Send {
+            bus: "Room".into(),
+            ..hall(&[])
+        },
+        Send {
+            bus: "Room".into(),
+            ..hall(&own)
+        },
+    ];
+    next.tracks[new[1]].routing.sends = vec![
+        Send {
+            bus: "Room".into(),
+            ..hall(&[])
+        },
+        hall(&[]),
+    ];
+    w.studio.put_curves(next)?;
+    for i in 0..2u8 {
+        w.studio
+            .do_lanes(new[0], auto_lanes::Do::Only(What::Send(i)));
+        w.studio.do_lanes(new[0], auto_lanes::Do::All);
+        let before = doc(&w).tracks[new[0]].clone();
+        choose(&mut w, new[0], What::Send(i), 18_000..19_000);
+        let (lane, span) = (w.studio.chosen_lane(), w.studio.span.clone());
+        act(&mut w, Action::Paste);
+        fine(&w, "Pasted automation");
+        near(
+            doc(&w).tracks[new[1]].routing.sends[1].level_at(18_000),
+            0.5,
+        );
+        // Nothing went into this lane, so what is selected there stays.
+        assert_eq!((w.studio.chosen_lane(), &w.studio.span), (lane, &span));
+        assert_eq!(doc(&w).tracks[new[0]], before);
+        act(&mut w, Action::Undo(false));
+    }
+    // Copies of an empty lane still go on behind each other in it.
+    choose(&mut w, old[0], what, 0..5_000);
+    act(&mut w, Action::Duplicate);
+    fine(&w, "Duplicated automation");
+    assert_eq!(
+        w.studio.chosen_lane().map(|l| (l.0, l.2)),
+        Some((old[0], what))
+    );
+    assert_eq!(w.studio.span.as_ref().unwrap().range(), 5_000..10_000);
+    Ok(())
+}
