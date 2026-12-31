@@ -3,7 +3,7 @@
 //! points it was made with, so what was written since goes along by hand.
 use super::*;
 use brotools_engine::{
-    GainPoint, PointEdit,
+    GainPoint, PointEdit, edit_spots,
     plugins::{BYPASS, Insert, Param, Paths, spec},
 };
 
@@ -67,6 +67,22 @@ impl What {
             Self::Plugin(slot, place) => param(track, slot, place),
             _ => None,
         }
+    }
+    /// The same control after an edit of the session, on the track `i` until then.
+    pub(in crate::desktop) fn moved(
+        self,
+        trail: Option<&plugins::Trail>,
+        i: usize,
+        old: &Track,
+        new: &Track,
+    ) -> Option<Self> {
+        let (Self::Plugin(slot, place), Some(trail)) = (self, trail) else {
+            return self.after(old, new);
+        };
+        let (_, to) = trail.insert(i, slot.into())?;
+        let same = old.inserts.get(usize::from(slot))?.plugin == new.inserts.get(to)?.plugin;
+        let own = Self::Plugin(u8::try_from(to).ok()?, place);
+        (same && own.plug_line(new).is_some()).then_some(own)
     }
     /// Those that are enabled for automation, which their points tell.
     pub(super) fn plugs(track: &Track) -> impl Iterator<Item = Self> + '_ {
@@ -132,86 +148,62 @@ impl What {
         let insert = &mut track.inserts[usize::from(slot)];
         insert.moves.insert(id_of(p).into(), points);
     }
-    /// Changes the points of a control as a lane asks for it.
-    pub(in crate::desktop) fn edit_plug(self, track: &mut Track, edit: &PointEdit) -> Result<()> {
-        let gone = || "this automation point is gone";
+    /// Whether this control has a point at exactly this frame.
+    pub(in crate::desktop) fn has_plug_point(self, track: &Track, frame: u64) -> bool {
         let line = self.plug_line(track);
-        let Some(Line::Spot(own)) = line else {
-            return Err("this track has no such control".into());
+        matches!(line, Some(Line::Spot(own)) if own.points.iter().any(|p| p.frame == frame))
+    }
+    /// Changes the points of a control as a lane asks for it, on this track and on
+    /// others that have the points. Each keeps its distance in value, and none goes
+    /// further in time than all can. Returns how many of the others have no part.
+    pub(in crate::desktop) fn edit_plugs(
+        self,
+        doc: &mut Session,
+        lead: usize,
+        others: &BTreeSet<usize>,
+        edit: &PointEdit,
+    ) -> Result<usize> {
+        let own = |doc: &Session, i: usize| match self.plug_line(&doc.tracks[i]) {
+            Some(Line::Spot(own)) => Some(own),
+            _ => None,
         };
-        let mut all = own.points.to_vec();
-        let find = |all: &[GainPoint], frame| all.iter().position(|p| p.frame == frame);
-        let point = |frame, gain: f32| GainPoint {
-            frame,
-            gain: gain.clamp(0., 1.),
-            step: own.switch,
+        let takes = |line: &Spots| match *edit {
+            PointEdit::Move { from: frame, .. } | PointEdit::Remove { frame } => {
+                line.points.iter().any(|p| p.frame == frame)
+            }
+            PointEdit::Nudge { from, to, .. } => {
+                line.points.iter().any(|p| (from..=to).contains(&p.frame))
+            }
+            _ => true,
         };
-        let put = |all: &mut Vec<GainPoint>, new: GainPoint| {
-            let n = all.partition_point(|p| p.frame < new.frame);
-            if all.get(n).is_none_or(|p| p.frame != new.frame) {
-                all.insert(n, new);
-            }
-        };
-        match *edit {
-            PointEdit::Add { frame, at } => {
-                put(&mut all, point(frame, at.unwrap_or(own.at(frame))));
-            }
-            PointEdit::Move { from, to, at } => {
-                let n = find(&all, from).ok_or_else(gone)?;
-                let low = n.checked_sub(1).map_or(0, |k| all[k].frame + 1);
-                let high = all.get(n + 1).map_or(u64::MAX - 1, |p| p.frame - 1);
-                all[n].frame = to.clamp(low, high);
-                all[n].gain = at.clamp(0., 1.);
-            }
-            PointEdit::Remove { frame } => {
-                let n = find(&all, frame).ok_or_else(gone)?;
-                all.remove(n);
-            }
-            PointEdit::Trim {
-                ref range,
-                by,
-                anchors,
-            } => {
-                if range.is_empty() {
-                    return Err("select a range to trim its automation".into());
-                }
-                let last = range.end - 1;
-                let ends = [range.start, last].map(|f| point(f, own.at(f)));
-                if anchors {
-                    let before = range.start.checked_sub(1);
-                    let edges = before.into_iter().chain([range.end]);
-                    let edges = edges.map(|f| point(f, own.at(f))).collect::<Vec<_>>();
-                    edges.into_iter().for_each(|p| put(&mut all, p));
-                }
-                ends.into_iter().for_each(|p| put(&mut all, p));
-                for p in all.iter_mut().filter(|p| range.contains(&p.frame)) {
-                    p.gain = (p.gain + by).clamp(0., 1.);
-                }
-            }
-            PointEdit::Nudge { from, to, by } => {
-                let (own, rest): (Vec<_>, Vec<_>) =
-                    all.iter().partition(|p| (from..=to).contains(&p.frame));
-                if own.is_empty() {
-                    return Err("there are no automation points in the selection".into());
-                }
-                all = rest;
-                let span = (all.partition_point(|p| p.frame < from), own.len());
-                for mut p in own {
-                    p.frame = p
-                        .frame
-                        .checked_add_signed(by)
-                        .ok_or("it leaves the session")?;
-                    let n = all.partition_point(|q| q.frame < p.frame);
-                    let meets = all.get(n).is_some_and(|q| q.frame == p.frame);
-                    if meets || !(span.0..=span.0 + span.1).contains(&n) {
-                        return Err("another automation point is in the way".into());
-                    }
-                    all.insert(n, p);
-                }
-            }
+        let first = own(doc, lead).ok_or("this track has no such control")?;
+        let mut all = vec![(lead, first.clone())];
+        for &i in others {
+            let same = self.is_alike(&doc.tracks[lead], &doc.tracks[i]);
+            let line = own(doc, i).filter(|line| same && takes(line));
+            all.extend(line.map(|line| (i, line)));
         }
-        self.plug_give(track, all.into());
-        Ok(())
+        let apart = others.len() + 1 - all.len();
+        for (i, line) in &all {
+            let own = match *edit {
+                PointEdit::Move { from, to, at } => PointEdit::Move {
+                    from,
+                    to: all.iter().fold(to, |to, (_, line)| line.within(from, to)),
+                    at: line.beside(&first, from, at),
+                },
+                PointEdit::Add {
+                    frame,
+                    at: Some(at),
+                } => PointEdit::Add {
+                    frame,
+                    at: Some(line.beside(&first, frame, at)),
+                },
+                ref edit => edit.clone(),
+            };
+            let points = edit_spots(&line.points, line.rest, line.switch, &own)?;
+            self.plug_give(&mut doc.tracks[*i], points);
+        }
+        Ok(apart)
     }
 }
 /// A control of a plug-in with the points that move it.
@@ -228,6 +220,17 @@ impl Spots {
             false => level_at((1., &self.points), frame),
         }
     }
+    /// The value that goes with this one of the lead, as far off as they are.
+    fn beside(&self, lead: &Self, frame: u64, at: f32) -> f32 {
+        (self.at(frame) + at - lead.at(frame)).clamp(0., 1.)
+    }
+    /// How far the point that is here can go to that place.
+    fn within(&self, from: u64, to: u64) -> u64 {
+        let n = self.points.partition_point(|p| p.frame < from);
+        let low = n.checked_sub(1).map_or(0, |n| self.points[n].frame + 1);
+        let high = self.points.get(n + 1).map_or(u64::MAX, |p| p.frame - 1);
+        to.clamp(low, high)
+    }
     pub fn write(&self, ride: &Ride, back: u64) -> Result<Self> {
         let first = [GainPoint {
             frame: 0,
@@ -240,9 +243,12 @@ impl Spots {
         };
         let back = if self.switch { 1 } else { back };
         let (own, points) = write(&(1., base), ride, back)?;
+        // Only what is written now goes in steps, with the frame ahead of it.
+        let new = ride.first().map_or(0, |f| f.0.saturating_sub(1));
+        let new = new..=ride.last().map_or(0, |l| l.0);
         let tidy = |p: &GainPoint| GainPoint {
             gain: (p.gain * own).clamp(0., 1.),
-            step: p.step || self.switch,
+            step: p.step || self.switch && new.contains(&p.frame),
             ..*p
         };
         Ok(Self {
@@ -258,6 +264,9 @@ pub(super) fn made(doc: &Session) -> Made {
     doc.tracks.iter().map(own).collect()
 }
 impl Riding {
+    pub fn holds_plugins(&self) -> bool {
+        self.holds.iter().any(|h| h.what.is_plugin())
+    }
     /// Whether the window has to lead some of them, as the player has other points.
     pub fn leads(&self, doc: &Session) -> bool {
         let held = |h: &Hold| h.what.is_plugin();
@@ -269,13 +278,18 @@ impl Riding {
     }
     /// A plug-in as the player should have it now. Controls whose points it does
     /// not know stand where they are at this frame.
-    pub fn insert_now(&self, doc: &Session, i: usize, slot: usize, at: u64) -> Option<Insert> {
-        let track = doc.tracks.get(i)?;
-        let mut own = track.insert_heard(track.inserts.get(slot)?).into_owned();
+    pub fn insert_now(&self, doc: &Session, i: usize, slot: usize, at: u64) -> Insert {
+        let track = &doc.tracks[i];
+        let mut own = track.insert_heard(&track.inserts[slot]).into_owned();
+        if track.inserts[slot].moves.is_empty() {
+            return own;
+        }
         let made = self.made.get(i).and_then(|t| t.get(slot));
         let mut out = track.clone();
         for (what, ..) in choices(track, slot).into_iter().filter(|c| c.2) {
-            let (_, p) = what.plug(track)?;
+            let Some((_, p)) = what.plug(track) else {
+                continue;
+            };
             let id = id_of(p);
             let Some(Line::Spot(line)) = self.line(doc, i, what) else {
                 continue;
@@ -293,7 +307,7 @@ impl Riding {
             own = out.inserts[slot].clone();
             own.moves.remove(id);
         }
-        Some(own)
+        own
     }
 }
 impl Studio {
@@ -334,34 +348,20 @@ impl Studio {
         }
         Ok(())
     }
-    /// Turns controls of a plug-in that are enabled for automation, as a hand on
-    /// them does. Returns the settings that are left to be set as before.
-    pub(in crate::desktop) fn turn_plugs(
-        &mut self,
-        i: usize,
-        slot: usize,
-        next: &Insert,
-    ) -> Insert {
-        let mut rest = next.clone();
-        let Some(doc) = &self.doc else { return rest };
-        let mut shown = doc.tracks[i].clone();
+    /// Turns a plug-in to these settings, as a hand on its window does. All that one
+    /// gesture moves is one step.
+    pub(in crate::desktop) fn turn_plugs(&mut self, i: usize, slot: usize, next: &Insert) {
+        self.begin_gesture();
+        let Some(doc) = &self.doc else { return };
+        let now = &doc.tracks[i];
+        let mut shown = now.clone();
         if let Some(own) = self.riding.insert_shown(doc, i, slot, self.cursor) {
             shown.inserts[slot] = own;
         }
-        let was = doc.tracks[i].clone();
         let all = turned(&shown, slot, next);
-        for &(what, spot) in &all {
-            if let Err(e) = self.turn_control(i, what, spot) {
-                self.status = format!("Error · {e}");
-            }
-        }
-        if !all.is_empty() {
-            self.update_inserts();
-            self.mix();
-        }
-        // What is enabled is turned above, and is no part of the other settings.
-        let now = self.doc.as_ref().map_or(&was, |d| &d.tracks[i]);
-        for (what, _, on) in choices(&was, slot) {
+        // What is enabled goes the way of a fader, and the rest is set.
+        let mut rest = next.clone();
+        for (what, _, on) in choices(now, slot) {
             let (true, Some((insert, p))) = (on, what.plug(now)) else {
                 continue;
             };
@@ -374,7 +374,18 @@ impl Studio {
             }
         }
         rest.moves.clone_from(&now.inserts[slot].moves);
-        rest
+        if rest != now.inserts[slot] {
+            self.edit_insert(i, slot, rest);
+        }
+        for &(what, spot) in &all {
+            if let Err(e) = self.turn_control(i, what, spot) {
+                self.status = format!("Error · {e}");
+            }
+        }
+        if !all.is_empty() {
+            self.update_inserts();
+            self.mix();
+        }
     }
 }
 impl Riding {
