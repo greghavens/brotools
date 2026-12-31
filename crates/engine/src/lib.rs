@@ -35,7 +35,9 @@ pub use import_data::{
 };
 pub use import_media::Fetched;
 mod latest;
+mod listen;
 mod loose;
+pub use listen::{Listen, SoloMode};
 pub use loose::{LATEST, Laying, Listed, Plan, Row, Seat};
 pub mod midi;
 pub mod midi_heard;
@@ -441,6 +443,7 @@ impl Session {
         if let Some(graph) = &mut player.graph {
             graph.direct_capture = false;
             graph.metered = true;
+            graph.listen_to(&self.grouping.listen, &self.outputs, self.sample_rate)?;
         }
         Ok(player)
     }
@@ -1463,6 +1466,7 @@ impl Player {
         let processed = self.processed();
         // Nothing may be copied that has to be noted.
         let bare = self.graph.as_ref().is_none_or(|g| g.exits.is_empty());
+        let bare = bare && self.graph.as_ref().is_none_or(|g| g.listen.is_none());
         let plain = live.is_empty() && self.tap.is_none() && bare;
         let mut offset = 0;
         let boundary = self.repeat.as_ref().map_or(self.end, |r| r.end);
