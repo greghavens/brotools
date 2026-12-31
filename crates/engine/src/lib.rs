@@ -1479,7 +1479,7 @@ impl Player {
     /// The same with live inputs on its buses. Those go on after the end.
     pub fn render_with(&mut self, out: &mut [Frame], live: &[&Feed]) {
         if let Some(reader) = &self.reader {
-            // Faders and mutes are those of where the hand is.
+            // It never comes to the end, wherever the hand is.
             let last = self.end.saturating_sub(out.len() as u64 + 1);
             self.pos = reader.at().min(last);
         }
@@ -1587,6 +1587,7 @@ impl Player {
                             automation::Moving {
                                 curves: &self.curves,
                                 fades: &self.fades,
+                                places: None,
                                 now: self.clock + advanced as u64,
                                 length,
                             },
@@ -1770,6 +1771,7 @@ impl Player {
         }
         let entry = self.entry();
         let length = self.fade_length();
+        let tile = master.len();
         if let Some(graph) = &mut self.graph
             && !graph.direct_capture
         {
@@ -1781,6 +1783,7 @@ impl Player {
                 automation::Moving {
                     curves: &self.curves,
                     fades: &self.fades,
+                    places: self.reader.as_ref().map(|r| r.frames(tile)),
                     now: self.clock + tile_offset as u64,
                     length,
                 },
