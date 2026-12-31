@@ -79,6 +79,8 @@ impl Shape {
         }
     }
 }
+/// Most parts of a pattern in one stroke. In 64ths it can go on for hours.
+const MOST_EDGES: usize = 1 << 21;
 /// The same number for the same place, so that a stroke keeps its shape
 /// while it is drawn.
 fn noise(n: u64) -> f32 {
@@ -160,10 +162,16 @@ impl Value {
         u64::try_from((n + d / 2) / d).unwrap_or(u64::MAX).max(1)
     }
     /// Where the grid divides a stroke: its first tick, every line inside and
-    /// the next one behind it, so that a part never changes as it grows.
-    pub fn edges(self, stroke: &std::ops::RangeInclusive<u64>, bars: &Bars) -> Vec<u64> {
+    /// the next one behind it, so that a part never changes as it grows. None if
+    /// there are more than anybody draws, as when the view has jumped far away.
+    pub fn edges(self, stroke: &std::ops::RangeInclusive<u64>, bars: &Bars) -> Option<Vec<u64>> {
         let mut out = vec![*stroke.start()];
         let mut bar = bars.measure(*stroke.start());
+        let (n, d) = self.size(bars.ppq(), &bar);
+        let long = u128::from(stroke.end().saturating_sub(*stroke.start()));
+        if self.part != 0 && long * d / n > MOST_EDGES as u128 {
+            return None;
+        }
         loop {
             let (n, d) = self.size(bars.ppq(), &bar);
             let along = u128::from(stroke.start().saturating_sub(bar.start));
@@ -174,17 +182,22 @@ impl Value {
                 if out.last().is_none_or(|last| line > *last) {
                     out.push(line);
                     if line > *stroke.end() {
-                        return out;
+                        return Some(out);
+                    }
+                    if out.len() > MOST_EDGES {
+                        return None;
                     }
                 }
                 if line == bar.end {
                     break;
                 }
             }
-            if bar.end == u64::MAX {
-                return out;
+            let next = bars.measure(bar.end);
+            // Bars that are too far away to be told apart do not go on.
+            if next.start <= bar.start {
+                return Some(out);
             }
-            bar = bars.measure(bar.end);
+            bar = next;
         }
     }
     /// The nearest line of the grid, which begins again with every bar.
@@ -220,12 +233,12 @@ impl Value {
                     out.push(line);
                 }
             }
-            if bar.end == u64::MAX {
+            // Very long views skip the bars nobody could tell apart.
+            let next = bars.measure(bar.end.max(bar.start.saturating_add(least)));
+            if next.start <= bar.start {
                 break;
             }
-            // Very long views skip the bars nobody could tell apart.
-            let next = bar.end.max(bar.start.saturating_add(least));
-            bar = bars.measure(next);
+            bar = next;
         }
         out
     }
@@ -1182,12 +1195,33 @@ mod tests {
                 < 1_000
         );
     }
+    /// The view can jump far away while a stroke is drawn.
+    #[test]
+    fn a_stroke_across_the_whole_timeline_is_refused_at_once() {
+        for meter in [None, Some((3, 2)), Some((1, 7))] {
+            let doc = session(meter);
+            let score = Score::compile(&doc).unwrap();
+            let bars = Bars::new(&doc, &score);
+            for end in [1 << 40, 1 << 60, u64::MAX] {
+                assert_eq!(Value::new(16).edges(&(480..=end), &bars), None, "{end}");
+                // The line behind a place is found wherever that is.
+                let place = Value::new(16).edges(&(end..=end), &bars).unwrap();
+                assert!(place.len() <= 2 && place[0] == end);
+            }
+            assert!(
+                Value::new(16)
+                    .lines(u64::MAX - 9_000..u64::MAX, 1, &bars)
+                    .len()
+                    < 4_097
+            );
+        }
+    }
     #[test]
     fn a_stroke_is_divided_by_the_bars_it_crosses() {
         let doc = session(Some((3, 2)));
         let score = Score::compile(&doc).unwrap();
         let bars = Bars::new(&doc, &score);
-        let edges = |v: u8, stroke| Value::new(v).edges(&stroke, &bars);
+        let edges = |v: u8, stroke| Value::new(v).edges(&stroke, &bars).unwrap();
         assert_eq!(edges(0, 0..=3_000), [0, 1_440, 2_880, 4_320]);
         assert_eq!(edges(0, 100..=1_440), [100, 1_440, 2_880]);
         assert_eq!(edges(2, 1_000..=2_900), [1_000, 1_440, 2_400, 2_880, 3_840]);
