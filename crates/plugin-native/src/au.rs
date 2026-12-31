@@ -141,17 +141,26 @@ impl Core {
             match self.unit.begin(self.rate, channels) {
                 Ok(()) => {
                     *self.begun() = true;
-                    return Ok(channels);
+                    if self.unit.plays(self.rate, channels) {
+                        return Ok(channels);
+                    }
+                    // Only a unit that has stopped can be told of other channels.
+                    self.stop()?;
+                    let other = "it plays in another format than it was told";
+                    why = why.or(Some(other.into()));
                 }
                 Err(e) => why = why.or(Some(e)),
             }
         }
         Err(why.unwrap_or_else(|| "it does not start".into()))
     }
-    fn stop(&self) {
-        if std::mem::take(&mut *self.begun()) {
-            self.unit.stop();
+    fn stop(&self) -> Result<()> {
+        let mut begun = self.begun();
+        if *begun {
+            self.unit.stop()?;
+            *begun = false;
         }
+        Ok(())
     }
     /// Its delay and how long it rings on.
     fn figures(&self) -> Result<[u32; 2]> {
@@ -175,7 +184,10 @@ impl Core {
 }
 impl Drop for Core {
     fn drop(&mut self) {
-        self.stop();
+        // It ends in any case.
+        if let Err(e) = self.stop() {
+            eprintln!("brotools-plugin-helper: {e}");
+        }
         self.unit.end();
     }
 }
