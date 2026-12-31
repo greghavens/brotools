@@ -6,8 +6,8 @@ use std::collections::BTreeSet;
 pub(super) struct Editor {
     draft: Vec<Location>,
     error: String,
-    /// What was typed last is no place. It is told before anything is saved.
-    typed: String,
+    /// What is typed into the start and the end of each.
+    typed: Vec<[Option<times::Typing>; 2]>,
 }
 impl Editor {
     fn insert(&mut self, start: u64, end: Option<u64>) {
@@ -38,7 +38,7 @@ impl Studio {
             self.locations = Some(Editor {
                 draft: doc.locations.clone(),
                 error: String::new(),
-                typed: String::new(),
+                typed: vec![],
             });
         }
     }
@@ -47,7 +47,7 @@ impl Studio {
         let mut editor = Editor {
             draft: doc.locations.clone(),
             error: String::new(),
-            typed: String::new(),
+            typed: vec![],
         };
         let frame = self
             .playback
@@ -115,15 +115,25 @@ impl Studio {
         let empty = blank();
         let bars = rulers::Bars::new(self.doc.as_ref().unwrap_or(&empty), &self.score);
         let units = self.units;
-        let show = |at| rulers::show(units, at, &bars);
+        // Bars cannot tell places ahead of the first one apart.
+        let show = |units, at| match units {
+            rulers::Units::Bars if at < bars.frame(0) => format!("{at} samples"),
+            _ => rulers::show(units, at, &bars),
+        };
+        let read = |units, text: &str| match text.strip_suffix("samples") {
+            Some(at) => at.trim().parse().ok(),
+            None => rulers::read(units, text, &bars),
+        };
         let speed = match units {
             rulers::Units::Samples => 1.,
             _ => f64::from(bars.rate()) / 1000.,
         };
-        let field = |ui: &mut egui::Ui, at: &mut u64, typed: &mut String| {
-            let read = |text: &str| rulers::read(units, text, &bars);
-            times::place_field(ui, at, speed, show, read, typed);
+        let field = |ui: &mut egui::Ui, at: &mut u64, typed: &mut Option<times::Typing>| {
+            times::place_field(ui, at, typed, (units, speed), show, read);
         };
+        editor
+            .typed
+            .resize_with(editor.draft.len(), Default::default);
         let mut apply = false;
         let mut go = None;
         let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
@@ -146,16 +156,17 @@ impl Studio {
             egui::ScrollArea::vertical()
                 .max_height((ctx.content_rect().height() - 230.).max(160.))
                 .show(ui, |ui| {
-                    for (i, l) in editor.draft.iter_mut().enumerate() {
+                    let rows = editor.draft.iter_mut().zip(&mut editor.typed);
+                    for (i, (l, typed)) in rows.enumerate() {
                         ui.push_id(i, |ui| {
                             ui.horizontal(|ui| {
                                 ui.colored_label(ACCENT, format!("#{}", l.number));
                                 ui.add(egui::TextEdit::singleline(&mut l.name).desired_width(160.));
                                 ui.label("Start");
-                                field(ui, &mut l.start, &mut editor.typed);
+                                field(ui, &mut l.start, &mut typed[0]);
                                 if let Some(end) = &mut l.end {
                                     ui.label("End");
-                                    field(ui, end, &mut editor.typed);
+                                    field(ui, end, &mut typed[1]);
                                 }
                                 if ui.button("Go").clicked() {
                                     go = Some(l.clone());
@@ -177,7 +188,7 @@ impl Studio {
                         ui.horizontal(|ui| {
                             ui.colored_label(DIM, "MIDI");
                             ui.label(&cue.name);
-                            ui.monospace(show(cue.frame));
+                            ui.monospace(event_rows::show_place(units, cue.tick, &bars));
                             if ui.button("Go").clicked() {
                                 go = Some(Location {
                                     number: 0,
@@ -193,23 +204,22 @@ impl Studio {
                 });
             if let Some(i) = remove {
                 editor.draft.remove(i);
+                editor.typed.remove(i);
             }
             ui.horizontal(|ui| {
                 apply |= ui.button("Apply").clicked();
                 cancel |= ui.button("Cancel").clicked();
-                let told = match editor.typed.is_empty() {
-                    true => &editor.error,
-                    false => &editor.typed,
-                };
-                ui.colored_label(C::LIGHT_RED, told);
+                let wrong = editor.typed.iter().flatten().flatten().next();
+                // What cannot be read has to be put right first.
+                apply &= wrong.is_none();
+                let told = wrong.map_or(Some(editor.error.clone()), times::Typing::told);
+                ui.colored_label(C::LIGHT_RED, told.unwrap_or_default());
             });
         });
         if cancel {
             return;
         }
-        if apply && !editor.typed.is_empty() {
-            editor.error = std::mem::take(&mut editor.typed);
-        } else if apply {
+        if apply {
             let done = Location::validate(&editor.draft);
             match done.and_then(|()| self.commit_locations(editor.draft.clone())) {
                 Ok(()) => {
@@ -237,7 +247,7 @@ mod tests {
         let mut editor = Editor {
             draft: studio.doc.as_ref().unwrap().locations.clone(),
             error: String::new(),
-            typed: String::new(),
+            typed: vec![],
         };
         editor.insert(1000, Some(4000));
         let range = editor.draft[1].clone();
@@ -338,7 +348,17 @@ mod tests {
             words(&mut studio, &ctx, vec![egui::Event::Text("x".into())]);
             click(&mut studio, &ctx, "Apply");
             assert!(studio.locations.is_some(), "{units:?}");
-            click(&mut studio, &ctx, &from);
+            click(&mut studio, &ctx, "Apply");
+            assert!(studio.locations.is_some(), "{units:?}");
+            click(&mut studio, &ctx, "x");
+            let all = egui::Event::Key {
+                key: egui::Key::A,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            };
+            words(&mut studio, &ctx, vec![all]);
             words(&mut studio, &ctx, vec![egui::Event::Text(typed.into())]);
             click(&mut studio, &ctx, "Apply");
             let own = &studio.doc.as_ref().unwrap().locations[0];
