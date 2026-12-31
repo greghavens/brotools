@@ -49,7 +49,12 @@ impl Session {
         }
         let direct = player.graph.is_none();
         if direct {
-            (player.graph, _) = routing::Graph::compile(&doc.tracks, true, self.sample_rate)?;
+            (player.graph, _) = routing::Graph::compile(
+                &doc.tracks,
+                true,
+                self.sample_rate,
+                self.grouping.uncompensated,
+            )?;
         }
         let inputs = player
             .graph
@@ -95,10 +100,26 @@ impl Session {
             let graph = player.graph.as_ref().ok_or("missing stem graph")?;
             inputs
                 .iter()
-                .map(|&i| graph.late[i] as u64)
+                .map(|&i| (graph.late[i] as u64, graph.offsets[i]))
                 .collect::<Vec<_>>()
         };
-        let last = range.end + late.iter().max().copied().unwrap_or(0);
+        // One that is put earlier or later leaves that much sooner or later.
+        let shift =
+            |at: u64, (late, offset): (u64, i64)| (at + late).saturating_add_signed(-offset);
+        let last = late
+            .iter()
+            .map(|&l| shift(range.end, l))
+            .max()
+            .unwrap_or(range.end);
+        for (writer, &(_, offset)) in writers.iter_mut().zip(&late) {
+            // Nothing has come through yet.
+            let still = u64::try_from(offset)
+                .unwrap_or(0)
+                .saturating_sub(range.start);
+            for _ in 0..2 * still.min(range.end - range.start) {
+                writer.write_sample(0f32)?;
+            }
+        }
         let mut first = if processed { 0 } else { range.start };
         player.seek(first);
         player.play();
@@ -115,8 +136,9 @@ impl Session {
             let graph = player.graph.as_ref().ok_or("missing stem graph")?;
             let feeds = writers.iter_mut().zip(&inputs).zip(&late);
             for (slot, ((writer, &index), &late)) in feeds.enumerate() {
-                let from = (range.start + late).max(first);
-                let to = (range.end + late).min(first + count as u64);
+                let from = shift(range.start, late).max(late.0).max(first);
+                let to = shift(range.end, late).min(first + count as u64);
+                let late = late.0;
                 if from >= to {
                     continue;
                 }
