@@ -1556,6 +1556,115 @@ fn goes_on(room: &mut Room, tries: [Tried; 2]) -> Result<()> {
     assert_eq!(at(room), 16_000);
     Ok(())
 }
+/// What stands in the way of the transport while something is tried.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Before {
+    Stopped,
+    Playing,
+    Paused,
+}
+/// The ways in which something is heard beside the transport.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Aside {
+    /// Goes round until it is told to end.
+    Preview,
+    Note,
+    /// Ends by itself, as a clip does that is heard from a list.
+    Once,
+}
+/// All that is heard before, during and after that. The bus that the input comes
+/// through is silent without `live`.
+fn beside(live: bool, before: Before, what: Aside) -> Result<Vec<f32>> {
+    let mut room = Room::new()?;
+    let synth = instrument(&mut room, 480)?;
+    let mut doc = room.studio.doc.clone().ok_or("no session")?;
+    let mut bus = Track::auxiliary("Group".into());
+    bus.gain = if live { 0.5 } else { 0. };
+    doc.tracks.push(bus);
+    doc.tracks[2].routing.output = Some("Group".into());
+    // All of it together stays below the limit of the output.
+    for clip in doc.tracks[..2].iter_mut().flat_map(|t| &mut t.clips) {
+        clip.gain = 0.2;
+    }
+    doc.tracks[synth].gain = 0.2;
+    let studio = &mut room.studio;
+    studio.refresh(doc, studio.path.clone(), studio.pool.clone())?;
+    room.press(2, arm::Press::Input);
+    room.step(20);
+    let mut out = vec![];
+    let mut hear = |room: &mut Room, blocks: usize| {
+        (0..blocks).for_each(|_| out.extend(room.step(1)));
+    };
+    if before != Before::Stopped {
+        room.play()?;
+        hear(&mut room, 20);
+    }
+    if before == Before::Paused {
+        room.studio.run(Action::Pause)?;
+        hear(&mut room, 20);
+    }
+    match what {
+        Aside::Note => room.studio.sound_note(synth, 60, 100),
+        Aside::Preview => {
+            let verb = brotools_engine::plugins::spec("verb").ok_or("no plug-in")?;
+            room.studio.open_audiosuite(verb);
+            room.studio.selection = Some((0, 0));
+            room.studio.preview_first(false)?;
+            let since = Instant::now();
+            while room.studio.suites.busy() {
+                assert!(since.elapsed() < Duration::from_secs(60));
+                thread::sleep(Duration::from_millis(5));
+                room.studio.poll_audiosuite(&room.ctx);
+            }
+            assert!(room.studio.suites.previews(), "{}", room.studio.status);
+        }
+        Aside::Once => {
+            let path = room.studio.path.clone();
+            let wav = path.with_file_name("Backing.wav");
+            let mut one = Session::stems(&path, &[wav])?;
+            one.tracks[0].clips[0].frames = 4_000;
+            one.tracks[0].gain = 0.2;
+            one.tracks[0].routing.output = Some("Way".into());
+            one.tracks.push(Track::auxiliary("Way".into()));
+            let player = one.audition(&path, &mut room.studio.pool)?;
+            assert!(player.takes_live());
+            let play = room.studio.start_audition(player)?;
+            room.studio.editors.ringing.push((play, Instant::now()));
+        }
+    }
+    hear(&mut room, 60);
+    if what == Aside::Preview {
+        room.studio.quiet_audiosuite();
+    }
+    hear(&mut room, 200);
+    let over = |p: &(Playback, Instant)| p.0.ctrl.done.load(Relaxed);
+    assert!(room.studio.editors.ringing.iter().all(over), "{what:?}");
+    room.play()?;
+    hear(&mut room, 20);
+    room.studio.run(Action::Stop)?;
+    hear(&mut room, 20);
+    Ok(out)
+}
+/// The bus of an input is no bus of what is only tried, which must not take it.
+#[test]
+fn an_input_on_a_bus_goes_on_beside_what_is_tried() -> Result<()> {
+    for before in [Before::Stopped, Before::Playing, Before::Paused] {
+        for what in [Aside::Preview, Aside::Note, Aside::Once] {
+            let (with, without) = (beside(true, before, what)?, beside(false, before, what)?);
+            assert_eq!(with.len(), without.len());
+            assert!(without.iter().any(|x| *x != 0.), "{before:?} {what:?}");
+            // Every sample of it, also while others come in and go.
+            for (n, (a, b)) in with.iter().zip(&without).enumerate() {
+                let (own, wanted) = (a - b, [0.15, 0.2][n % 2]);
+                let at = n / 2 / BLOCK;
+                let near = (own - wanted).abs() < 1e-4;
+                assert!(a.abs() < 1. && b.abs() < 1.);
+                assert!(near, "{before:?} {what:?}: {own} in block {at}");
+            }
+        }
+    }
+    Ok(())
+}
 /// Plays from there for a while.
 fn begun(follows: bool, from: u64) -> Result<Room> {
     let mut room = Room::new()?;
