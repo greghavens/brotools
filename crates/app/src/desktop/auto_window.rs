@@ -81,11 +81,15 @@ impl Bar {
         }
     }
 }
+impl What {
+    fn part(self) -> Part {
+        self.slot().map_or(Part::Output, Part::Send)
+    }
+}
 impl Riding {
     /// What keeps this control from being written in every mode.
     pub fn bar(&self, doc: &Session, i: usize, what: What) -> Option<Bar> {
-        let part = what.slot().map_or(Part::Output, Part::Send);
-        if doc.tracks[i].is_safe(part) {
+        if doc.tracks[i].is_safe(what.part()) {
             Some(Bar::Safe)
         } else if self.writing.suspended {
             Some(Bar::Suspended)
@@ -106,7 +110,7 @@ impl Studio {
     pub(super) fn set_writing(&mut self, next: Writing) {
         self.advance();
         self.riding.writing = next;
-        self.hold_back();
+        self.hold_back(|riding, doc, i, what| riding.bar(doc, i, what).is_some());
         self.ready_writes();
     }
     /// Keeps a part of a track from being written, or lets it be.
@@ -114,7 +118,7 @@ impl Studio {
         if self.tape.live.is_some() {
             return Err(live::BUSY.into());
         }
-        self.advance();
+        self.hold_back(|_, _, n, what| (n, what.part()) == (i, part));
         self.commit_pending_mix();
         let before = self.doc.clone().ok_or("open a session")?;
         let mut next = before.clone();
@@ -124,7 +128,7 @@ impl Studio {
         }
         self.doc = Some(next);
         self.recovery.changed();
-        // The session has all of what is held by now.
+        // Write mode can have begun once more.
         self.riding.let_barred_go(self.doc.as_ref());
         self.mix();
         self.ready_writes();
