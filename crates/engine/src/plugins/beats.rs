@@ -65,6 +65,7 @@ pub fn sequenced(
     let Some(own) = drums.and_then(|i| i.sequence.as_ref()).filter(|s| s.on) else {
         return Ok(notes);
     };
+    let clock = score.timing(0);
     let mut out = Vec::with_capacity(notes.len());
     for note in notes {
         let chosen = note.key.checked_sub(CHOICE).filter(|n| *n < PATTERNS);
@@ -75,31 +76,42 @@ pub fn sequenced(
         let Some(rows) = own.patterns.get(&chosen).filter(|_| note.stop > note.start) else {
             continue;
         };
-        let from = score.tick_at_frame(note.start)?;
-        let at = |n: u64| score.frame_at_tick(from + n * u64::from(score.ppq()) / 4);
-        let mut start = note.start;
-        for n in 0.. {
-            let next = at(n + 1)?;
-            for (pad, row) in rows {
-                let level = row[(n % STEPS as u64) as usize];
-                if level == 0 {
-                    continue;
+        // Only steps with a hit are looked at, and each hit costs of the room.
+        let hits = |step: usize| {
+            let all = rows.iter().map(move |(pad, row)| (*pad, row[step]));
+            all.filter(|hit| hit.1 > 0).collect::<Vec<_>>()
+        };
+        let steps = (0..STEPS).map(|step| (step as i128, hits(step)));
+        let steps = steps.filter(|s| !s.1.is_empty()).collect::<Vec<_>>();
+        if steps.is_empty() {
+            continue;
+        }
+        // A step has as many quarters of a tick as a quarter note has ticks.
+        let from = clock.place(note.start, 4)?;
+        let at = |n: i128| -> Result<u64> {
+            let frame = clock.frame_at(from + n * i128::from(score.ppq()), 4)?;
+            Ok(frame.unwrap_or(0).max(note.start))
+        };
+        'held: for round in 0.. {
+            for (step, hits) in &steps {
+                let n = round * STEPS as i128 + step;
+                let start = if n == 0 { note.start } else { at(n)? };
+                if start >= note.stop {
+                    break 'held;
                 }
-                *room = room
-                    .checked_sub(1)
-                    .ok_or("the drum patterns make too many notes")?;
-                out.push(Note {
-                    key: FIRST + pad,
-                    velocity: level,
-                    start,
-                    stop: next.clamp(start + 1, note.stop.max(start + 1)),
-                    ..note.clone()
-                });
+                let stop = at(n + 1)?.min(note.stop);
+                let left = room.checked_sub(hits.len());
+                *room = left.ok_or("the drum patterns make too many notes")?;
+                for &(pad, velocity) in hits.iter().filter(|_| stop > start) {
+                    out.push(Note {
+                        key: FIRST + pad,
+                        velocity,
+                        start,
+                        stop,
+                        ..note.clone()
+                    });
+                }
             }
-            if next >= note.stop {
-                break;
-            }
-            start = next;
         }
     }
     Ok(out)
