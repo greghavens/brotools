@@ -37,6 +37,8 @@ pub(super) enum Hand {
 /// The hands on one control. Those that cannot tell when they let go do so by
 /// themselves.
 type Hands = BTreeMap<Hand, Option<Instant>>;
+/// Why a control stayed where its automation has it, if it did.
+pub(super) type Kept = Option<String>;
 
 /// A control of a track that can be written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1543,7 +1545,7 @@ impl Studio {
         }
     }
     /// Move a fader and its group to what the mixer shows as `goal`.
-    pub(super) fn turn_volume(&mut self, i: usize, goal: f32) -> Result<()> {
+    pub(super) fn turn_volume(&mut self, i: usize, goal: f32) -> Result<Kept> {
         self.turn_control(i, What::Volume, goal)
     }
     /// Move a pan and its group. Both have as many sides.
@@ -1558,17 +1560,17 @@ impl Studio {
     /// Move a balance, which nothing writes, and the pans of its group.
     pub(super) fn turn_balance(&mut self, i: usize, goal: f32) -> Result<()> {
         self.turn_control(i, What::Pan(PanSide::Left), goal)
+            .map(drop)
     }
-    pub(super) fn turn_control(&mut self, i: usize, what: What, goal: f32) -> Result<()> {
+    pub(super) fn turn_control(&mut self, i: usize, what: What, goal: f32) -> Result<Kept> {
         if !self.is_loose(i, what) {
-            self.tell_kept(i, what);
-            return Ok(());
+            return Ok(Some(self.tell_kept(i, what)));
         }
         self.touch(i, what);
         let at = self.now();
         let begun = self.begun();
         let Some(doc) = &mut self.doc else {
-            return Ok(());
+            return Ok(None);
         };
         // The group moves from where its controls are now.
         let before = doc.clone();
@@ -1682,10 +1684,7 @@ impl Studio {
             let holds = self.riding.holds.iter_mut().filter(own);
             holds.for_each(|h| h.grouped = true);
         }
-        if let Some(n) = kept {
-            self.tell_kept(n, what);
-        }
-        Ok(())
+        Ok(kept.map(|n| self.tell_kept(n, what)))
     }
     /// A group was moved. What was simply set goes into one step with what the
     /// others write, also if that begins later. Returns whether it did.
@@ -1709,8 +1708,11 @@ impl Studio {
         }
         true
     }
-    fn tell_kept(&mut self, i: usize, what: What) {
-        let Some(doc) = &self.doc else { return };
+    /// Says so in the status line, and to who asked.
+    fn tell_kept(&mut self, i: usize, what: What) -> String {
+        let Some(doc) = &self.doc else {
+            return String::new();
+        };
         let how = match (&self.tape.live, self.riding.bar(doc, i, what)) {
             (Some(_), _) => "It cannot be written during a recording",
             (_, Some(bar)) => bar.why(),
@@ -1727,6 +1729,7 @@ impl Studio {
         };
         let name = &doc.tracks[i].name;
         self.status = format!("{name} follows its {what} automation · {how}");
+        self.status.clone()
     }
     /// Once in every frame of the window: go along with the transport, and let
     /// the session have what was moved.
@@ -2049,7 +2052,7 @@ impl Studio {
         &mut self,
         on: bool,
         set: impl Fn(&mut Session) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<Kept> {
         let at = self.now();
         // Before anything was heard it is an edit of the button.
         let writes = self.rides() && self.begun();
@@ -2175,10 +2178,7 @@ impl Studio {
             holds.for_each(|h| h.grouped = true);
         }
         self.mix();
-        if let Some((i, what)) = kept {
-            self.tell_kept(i, what);
-        }
-        Ok(())
+        Ok(kept.map(|(i, what)| self.tell_kept(i, what)))
     }
     /// The stream jumps, or a track goes into write mode. Such tracks are heard
     /// from there on as they will be written.
