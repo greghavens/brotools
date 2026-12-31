@@ -2,7 +2,8 @@
 //! key of the keypad can be told from the same one in the number row.
 use super::*;
 use eframe::UserEvent;
-use std::sync::Mutex;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::{Mutex, atomic::AtomicBool};
 use winit::{
     application::ApplicationHandler,
     event::{DeviceEvent, DeviceId, StartCause, WindowEvent},
@@ -40,8 +41,34 @@ fn place(code: KeyCode) -> PhysicalKey {
         false => PhysicalKey::Code(code),
     }
 }
-/// The window with the keys of the keypad marked.
-struct Marked<A>(A);
+/// A window was destroyed by somebody else, which only happens under X11. winit cannot be
+/// asked anything about it any more.
+static LOST: AtomicBool = AtomicBool::new(false);
+/// Whether a window was lost since the last frame. One that eframe has closed itself is
+/// destroyed as well, but is not among its windows any more.
+pub(super) fn any_lost(ctx: &egui::Context) -> bool {
+    let closes = |i: &egui::InputState| {
+        let mut all = i.raw.viewports.iter();
+        all.any(|(id, own)| *id != egui::ViewportId::ROOT && own.close_requested())
+    };
+    LOST.load(Relaxed) && ctx.input(closes)
+}
+/// A frame without them has passed.
+pub(super) fn forget_lost() {
+    LOST.store(false, Relaxed);
+}
+/// Whether winit panicked because a window is gone, and not because the whole connection is,
+/// or for a fault of our own.
+pub(super) fn was_lost(why: &(dyn std::any::Any + Send)) -> bool {
+    let told = why.downcast_ref::<String>();
+    told.is_some_and(|t| {
+        let gone = ["error_kind: Window", "error_kind: Drawable"];
+        t.contains("X11(X11Error") && gone.iter().any(|kind| t.contains(kind))
+    })
+}
+/// The window with the keys of the keypad marked, and the number of the main one, which is
+/// there first. Last, how often in a row a window was gone while eframe drew.
+struct Marked<A>(A, Option<WindowId>, u8);
 impl<A: ApplicationHandler<UserEvent>> ApplicationHandler<UserEvent> for Marked<A> {
     fn window_event(&mut self, on: &ActiveEventLoop, id: WindowId, mut event: WindowEvent) {
         if let WindowEvent::KeyboardInput { event, .. } = &mut event
@@ -49,7 +76,26 @@ impl<A: ApplicationHandler<UserEvent>> ApplicationHandler<UserEvent> for Marked<
         {
             event.physical_key = place(code);
         }
-        self.0.window_event(on, id, event);
+        let main = *self.1.get_or_insert(id) == id;
+        if matches!(event, WindowEvent::Destroyed) {
+            if main {
+                // Nothing can be shown any more. What is not saved is kept on the way out.
+                return on.exit();
+            }
+            // eframe takes no notice of it. As one that is to close it is left out of the
+            // next frame, and is let go of with that.
+            LOST.store(true, Relaxed);
+            event = WindowEvent::CloseRequested;
+        }
+        let drawn = matches!(event, WindowEvent::RedrawRequested);
+        let done = catch_unwind(AssertUnwindSafe(|| self.0.window_event(on, id, event)));
+        match done {
+            Ok(()) if drawn => self.2 = 0,
+            Ok(()) => {}
+            // The word that it was destroyed is on its way, and comes before the next frame.
+            Err(why) if was_lost(&*why) && self.2 < 8 => self.2 += 1,
+            Err(why) => resume_unwind(why),
+        }
     }
     fn new_events(&mut self, on: &ActiveEventLoop, cause: StartCause) {
         self.0.new_events(on, cause);
@@ -116,7 +162,11 @@ pub(super) fn run(options: eframe::NativeOptions, app: eframe::AppCreator<'_>) -
         app(cc)
     });
     let window = eframe::create_native("Bro Tools", options, app, &events);
-    events.run_app(&mut Marked(window)).map_err(told)?;
+    // What Xlib has to say about a window that is gone comes late, and winit would panic with
+    // it over the next thing it does. OpenGL has its own ear for such errors.
+    #[cfg(target_os = "linux")]
+    winit::platform::x11::register_xlib_error_hook(Box::new(|_, _| true));
+    events.run_app(&mut Marked(window, None, 0)).map_err(told)?;
     let why = REASON.0.lock().ok().and_then(|mut kept| kept.take());
     match why {
         Some(why) => Err(why.into()),
