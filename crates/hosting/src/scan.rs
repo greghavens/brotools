@@ -145,9 +145,11 @@ impl Walk {
         }
     }
 }
-/// Does this on a thread of its own, and waits no longer than this for it.
+/// Does this on a thread of its own, and waits no longer than this for it, or until `stop`
+/// says why not to.
 fn within<T: Send + 'static>(
     time: Duration,
+    stop: &dyn Fn() -> Result<()>,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T> {
     let (say, said) = sync_channel(1);
@@ -155,8 +157,16 @@ fn within<T: Send + 'static>(
     thread.spawn(move || {
         let _ = say.send(work());
     })?;
-    let late = |_| "the drive does not answer".into();
-    said.recv_timeout(time).map_err(late)
+    let until = Instant::now() + time;
+    loop {
+        stop()?;
+        let left = until.saturating_duration_since(Instant::now());
+        match said.recv_timeout(left.min(Duration::from_millis(20))) {
+            Ok(made) => return Ok(made),
+            Err(RecvTimeoutError::Timeout) if !left.is_zero() => {}
+            Err(_) => return Err("the drive does not answer".into()),
+        }
+    }
 }
 
 /// What a file is known by.
@@ -253,9 +263,9 @@ fn inspect(path: &Path) -> Result<(Identity, bool)> {
     let sha256 = hex(&Sha256::digest(serde_json::to_vec(&all)?));
     Ok((Identity { size, sha256 }, own))
 }
-fn inspect_soon(path: &Path) -> Result<(Identity, bool)> {
+fn inspect_soon(path: &Path, stop: &dyn Fn() -> Result<()>) -> Result<(Identity, bool)> {
     let path = path.to_path_buf();
-    within(READS, move || inspect(&path))?
+    within(READS, stop, move || inspect(&path))?
 }
 
 /// What came of looking into a file.
@@ -313,8 +323,9 @@ pub struct Placed {
 impl Placed {
     /// What a helper opens it by. An error if the file is another one by now, which
     /// nobody has looked into. Reads all of it.
-    pub fn name(&self) -> Result<String> {
-        match inspect_soon(&self.file)?.0 == self.own {
+    /// `stop` can end that.
+    pub fn name(&self, stop: &dyn Fn() -> Result<()>) -> Result<String> {
+        match inspect_soon(&self.file, stop)?.0 == self.own {
             true => name(&self.id, &self.file),
             false => Err("has changed on this computer. Look for plug-ins again".into()),
         }
@@ -339,11 +350,22 @@ impl List {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        let head = serde_json::from_slice::<Head>(&bytes);
-        if head.as_ref().is_ok_and(|h| h.version > VERSION) {
-            return Err("the list of plug-ins is of a newer Bro Tools".into());
+        if bytes.len() > STORE {
+            // It may well be a whole one, with files in it that are not to be opened.
+            return Err("the list of plug-ins is too large to be read".into());
         }
-        Ok(serde_json::from_slice(&bytes).ok())
+        if let Ok(list) = serde_json::from_slice::<Self>(&bytes)
+            && list.version == VERSION
+        {
+            return Ok(Some(list));
+        }
+        match serde_json::from_slice::<Head>(&bytes) {
+            Ok(head) if head.version > VERSION => {
+                Err("the list of plug-ins is of a newer Bro Tools".into())
+            }
+            // One from before, or none at all.
+            _ => Ok(None),
+        }
     }
     /// In one step, so that a crash leaves the old or the new one.
     fn save(&self, store: &Path) -> Result<()> {
@@ -433,6 +455,27 @@ impl Drop for Turn {
         let _ = self.0.unlock();
     }
 }
+/// A list that cannot be read is kept under a name that nothing has yet. Without a list
+/// there is nothing to do.
+fn put_aside(store: &Path) -> Result<()> {
+    if fs::symlink_metadata(store).is_err_and(|e| e.kind() == ErrorKind::NotFound) {
+        return Ok(());
+    }
+    let own = store.file_name().ok_or("the list needs a name")?;
+    for n in 1..1000 {
+        let mut name = own.to_owned();
+        name.push(format!(".damaged-{n}"));
+        let place = store.with_file_name(name);
+        // Linking fails if there is one, and the list itself stays until it has worked.
+        match fs::hard_link(store, &place) {
+            Ok(()) => return Ok(fs::remove_file(store)?),
+            Err(_) if fs::symlink_metadata(&place).is_ok() => {}
+            // Not every drive has links.
+            Err(_) => return Ok(fs::rename(store, place)?),
+        }
+    }
+    Err("there are too many damaged lists of plug-ins".into())
+}
 /// What is known, and what this scan has seen of it.
 struct Known {
     all: BTreeMap<String, Entry>,
@@ -443,7 +486,8 @@ struct Known {
     cut: bool,
 }
 impl Known {
-    fn new(old: List, walk: &Walk) -> Self {
+    /// `gone` are the entries that are not there any more.
+    fn new(old: List, walk: &Walk, gone: &BTreeSet<String>) -> Self {
         let order = walk.files.iter().map(|f| f.1.clone()).collect::<Vec<_>>();
         let there = order.iter().collect::<BTreeSet<_>>();
         let mut all = BTreeMap::new();
@@ -452,8 +496,7 @@ impl Known {
             if !there.contains(&entry.place) {
                 // Bad ones are remembered when they are gone, and all others for as
                 // long as nobody knows that they are.
-                let gone = fs::symlink_metadata(&entry.file);
-                let gone = gone.is_err_and(|e| e.kind() == ErrorKind::NotFound);
+                let gone = gone.contains(&entry.place);
                 if gone && !entry.outcome.is_bad() {
                     continue;
                 }
@@ -497,24 +540,37 @@ impl Scan<'_> {
         let old = match List::read(self.store)? {
             Some(old) => old,
             None => {
-                let mut name = self.store.file_name().unwrap_or_default().to_owned();
-                name.push(".damaged");
-                // Without a list there is nothing to put aside.
-                let _ = fs::rename(self.store, self.store.with_file_name(name));
+                put_aside(self.store)?;
                 List::default()
             }
         };
         let folders = self.folders.to_vec();
-        let walk = within(READS, move || {
-            let mut walk = Walk::default();
-            folders.iter().for_each(|f| walk.folder(f, 0));
-            walk
-        })?;
-        let mut known = Known::new(old, &walk);
-        let asked = match which {
-            Which::Again(one) => Some(key(&one.canonicalize()?)),
+        let known = old
+            .entries
+            .iter()
+            .map(|e| (e.place.clone(), e.file.clone()));
+        let known = known.collect::<Vec<_>>();
+        let one = match which {
+            Which::Again(one) => Some(one.to_path_buf()),
             _ => None,
         };
+        // Everything that asks a drive is in here, or one that has gone away would keep
+        // the lock for ever.
+        let (walk, gone, asked) = within(READS, &|| Ok(()), move || {
+            let mut walk = Walk::default();
+            folders.iter().for_each(|f| walk.folder(f, 0));
+            let there = walk.files.iter().map(|f| &f.1).collect::<BTreeSet<_>>();
+            let missing = |file: &String| {
+                let there = fs::symlink_metadata(file);
+                there.is_err_and(|e| e.kind() == ErrorKind::NotFound)
+            };
+            let gone = known.into_iter().filter(|k| !there.contains(&k.0));
+            let gone = gone.filter(|k| missing(&k.1)).map(|k| k.0);
+            let gone = gone.collect::<BTreeSet<_>>();
+            (walk, gone, one.map(|one| one.canonicalize()))
+        })?;
+        let asked = asked.transpose()?.map(|one| key(&one));
+        let mut known = Known::new(old, &walk, &gone);
         for (n, (file, place)) in walk.files.iter().enumerate() {
             if !each(file, n, walk.files.len()) {
                 known.cut = true;
@@ -563,7 +619,7 @@ impl Scan<'_> {
                 Outcome::Refused(why),
             ),
         };
-        let (own, fits) = match inspect_soon(file) {
+        let (own, fits) = match inspect_soon(file, &|| Ok(())) {
             Ok(own) => own,
             Err(e) => return Ok(unread(e.to_string())),
         };
@@ -583,7 +639,7 @@ impl Scan<'_> {
         };
         // Whatever came of it belongs to what was read before only if that is still
         // there.
-        match inspect_soon(file) {
+        match inspect_soon(file, &|| Ok(())) {
             Ok((now, _)) if now == own => Ok(entry(own, outcome)),
             Ok(_) => Ok(unread("it changed while it was looked into".into())),
             Err(e) => Ok(unread(e.to_string())),
@@ -692,10 +748,10 @@ mod tests {
         let inside = bundle.join("Contents/MacOS");
         fs::create_dir_all(&inside).unwrap();
         fs::write(inside.join("A"), "one").unwrap();
-        fs::write(inside.join("../Info.plist"), "two").unwrap();
+        fs::write(inside.join("../Info.plist"), "<dict/>").unwrap();
         let own = || inspect(&bundle).unwrap();
         let first = own();
-        assert_eq!((first.0.size, first.1), (6, false));
+        assert_eq!((first.0.size, first.1), (10, false));
         assert_eq!(first, own());
         fs::write(inside.join("A"), "One").unwrap();
         let second = own();
@@ -718,7 +774,7 @@ mod tests {
     #[test]
     fn a_drive_that_does_not_answer_ends_nothing_else() {
         let since = Instant::now();
-        let slow = within(Duration::from_millis(50), || {
+        let slow = within(Duration::from_millis(50), &|| Ok(()), || {
             thread::sleep(Duration::from_secs(5));
         });
         assert!(slow.is_err() && since.elapsed() < Duration::from_secs(2));
@@ -730,7 +786,9 @@ mod tests {
         let pipe = dir.path().join("a.clap");
         let made = std::process::Command::new("mkfifo").arg(&pipe).status();
         assert!(made.unwrap().success());
-        let told = within(Duration::from_secs(5), move || open(&pipe).map(|_| ()));
+        let told = within(Duration::from_secs(5), &|| Ok(()), move || {
+            open(&pipe).map(|_| ())
+        });
         assert!(told.unwrap().unwrap_err().to_string().contains("no file"));
     }
     #[test]
