@@ -196,6 +196,10 @@ impl Counted {
 impl Studio {
     /// What passes before the session plays from `at`.
     pub(super) fn count_in(&mut self, doc: &Session, at: u64) -> stage::Count {
+        if self.sync.takes {
+            // The code is not kept waiting.
+            return Default::default();
+        }
         let bars = Bars::new(doc, &self.score);
         let (beats, frames) = self.count.beats(at, self.click.records, &bars);
         let mut own = counting(doc, &bars, at, frames);
@@ -219,7 +223,11 @@ impl Studio {
                 None
             }
         });
-        stage::Count { frames, player }
+        stage::Count {
+            frames,
+            player,
+            due: None,
+        }
     }
     fn clicker(&mut self, doc: &Session, own: Session) -> Result<Player> {
         let player = self.sounding(|s| own.metered(&s.path, &mut s.pool))?;

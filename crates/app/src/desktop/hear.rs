@@ -832,6 +832,15 @@ impl Studio {
             self.status = format!("Error · inputs do not hear their key tracks: {e}");
         }
     }
+    /// Opens the output for a player that was just made. One of a surround session is
+    /// for so many channels, and the device can have come back with others.
+    fn open_made(&mut self, rate: u32) -> Result<()> {
+        let there = self.open_out(rate)?.channels;
+        match self.surround.made.is_some_and(|made| made != there) {
+            true => Err("the interface has other channels now. Try again".into()),
+            false => Ok(()),
+        }
+    }
     /// Plays from the next block on. Inputs heard meanwhile go on.
     /// A count-off comes first.
     pub(super) fn start_after(
@@ -840,6 +849,7 @@ impl Studio {
         last: Option<&mut Playback>,
         count: stage::Count,
     ) -> Result<Playback> {
+        self.open_made(player.sample_rate())?;
         let out = self.open_out(player.sample_rate())?;
         match last {
             Some(last) => out.follow(player, last),
@@ -857,7 +867,7 @@ impl Studio {
         heard: &BTreeSet<usize>,
         around: multitrack::Around,
     ) -> Result<(Multitrack, Playback)> {
-        self.open_out(player.sample_rate())?;
+        self.open_made(player.sample_rate())?;
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let (want, list) = (self.want(doc.sample_rate), all(doc));
         let mut on = self.arm.only().clone();

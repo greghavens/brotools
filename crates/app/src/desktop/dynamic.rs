@@ -108,6 +108,7 @@ impl Studio {
     /// The loop for playback from here. The marker can be behind it, and then it plays on.
     pub(super) fn looped(&self, from: u64) -> Option<Range<u64>> {
         let own = self.cycle.active();
+        let own = own.filter(|_| !self.sync.leads());
         own.filter(|r| !self.dynamic.on || from < r.end)
     }
     /// Puts the insertion there. Playback goes on, and comes back to that.
@@ -148,6 +149,7 @@ impl Studio {
         if self.prepared.0 == new && new.is_none_or(|r| r.contains(&at)) {
             return Ok(false);
         }
+        self.sync.jumped = true;
         self.play_marker(false).map(|()| true)
     }
     /// Plays from the marker, in place of whatever played or was in a pause. The insertion

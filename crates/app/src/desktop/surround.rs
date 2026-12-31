@@ -24,8 +24,14 @@ pub(super) struct Window {
     /// The strips of each output while it plays, a pair of channels in each.
     pub strips: BTreeMap<usize, Vec<usize>>,
     levels: BTreeMap<usize, Vec<f32>>,
+    /// How many channels the last player was made for, if that matters.
+    pub made: Option<usize>,
 }
 impl Window {
+    /// Another session has other tracks, also where they have the same marks.
+    pub fn forget(&mut self) {
+        (self.track, self.draft) = (None, None);
+    }
     pub fn listen(&mut self, mixer: Option<&brotools_engine::Mixer>) {
         for (output, strips) in &self.strips {
             let levels = self.levels.entry(*output).or_default();
@@ -50,6 +56,7 @@ impl Studio {
     pub(super) fn surround_window(&mut self, ctx: &egui::Context, free: bool) -> Option<Action> {
         if !self.surround.open || self.doc.is_none() {
             self.surround.open = false;
+            self.surround.forget();
             return None;
         }
         let shell = window::Shell {
@@ -134,6 +141,7 @@ impl Window {
         let all = (0..doc.outputs.len()).filter_map(wide).collect::<Vec<_>>();
         let chosen = all.iter().find(|o| o.0 == self.output).or(all.first());
         let Some(&(output, layout)) = chosen else {
+            self.forget();
             ui.label("No output is wider than stereo yet. Choose 5.1, 7.1 or 7.1.4 as the format of a path on the Output page of Setup → I/O.");
             return (None, false);
         };
@@ -211,7 +219,7 @@ impl Window {
             .iter()
             .find(|t| self.track.is_some() && id(**t) == self.track);
         let Some(&t) = known.or(tracks.first()) else {
-            (self.track, self.draft) = (None, None);
+            self.forget();
             ui.label("No track plays into this output.");
             return None;
         };
@@ -225,13 +233,14 @@ impl Window {
                     ui.selectable_value(&mut self.track, id(*t), &doc.tracks[*t].name);
                 }
             });
+        // Without its track, or a place there, what was begun is over.
+        let draft = self.draft.take().filter(|d| d.0 == own_id);
         let now = doc.tracks[t].props.surround.as_deref();
         let Some(now) = now else {
             ui.label("This track plays on the front pair.");
             let place = ui.button("Place It");
             return place.clicked().then(|| (own_id, Surround::default()));
         };
-        let draft = self.draft.take().filter(|d| d.0 == own_id);
         let mut own = draft.map_or_else(|| now.clone(), |d| d.1);
         let mut at = own.at(cursor);
         let (pad, touch) = ui.allocate_exact_size(vec2(130., 130.), egui::Sense::click_and_drag());

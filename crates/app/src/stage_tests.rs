@@ -1279,6 +1279,7 @@ fn a_change_reaches_a_count_off_with_one_block() -> Result<()> {
     let mut muted = Session::stems(&files[0], &files[1..])?.tracks.remove(0);
     muted.mute = true;
     let count = Count {
+        due: None,
         frames: 20_000,
         player: Some(sound),
     };
@@ -1480,6 +1481,7 @@ fn clicks_of_a_count_off_reach_their_output_in_time() -> Result<()> {
     let late = music.latency();
     assert!(late > 0 && late % 100 != 0, "{late}");
     let count = Count {
+        due: None,
         frames: 9600,
         player: Some(click),
     };
