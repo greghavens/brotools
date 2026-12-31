@@ -176,7 +176,7 @@ impl Hand {
                 }
                 let old = sight.riding.value(sight.doc, self.track, self.what, frame);
                 let Some(at) = level.or(old) else { return };
-                self.reads = self.what.reads(at);
+                self.reads = self.what.reads(&sight.doc.tracks[self.track], at);
                 let from = frame;
                 self.edits.push(PointEdit::Move { from, to, at });
             }
@@ -191,7 +191,7 @@ impl Hand {
                 self.reads = match is_level {
                     true if now <= 0. => "-∞ dB".into(),
                     true => format!("{:+.1} dB", 20. * by.log10()),
-                    false => self.what.reads(now),
+                    false => self.what.reads(&sight.doc.tracks[self.track], now),
                 };
                 self.edits.push(PointEdit::Trim {
                     range: range.clone(),
@@ -233,6 +233,19 @@ impl Hand {
         let mut next = doc.clone();
         let (others, frozen) = self.others(doc);
         let mut apart = 0;
+        if self.what.is_plugin() {
+            let others = others.into_iter().filter(|&i| {
+                let alike = self.what.is_alike(&doc.tracks[self.track], &doc.tracks[i]);
+                apart += usize::from(!alike);
+                alike
+            });
+            for i in others.chain([self.track]).collect::<Vec<_>>() {
+                for edit in &self.edits {
+                    self.what.edit_plug(&mut next.tracks[i], edit)?;
+                }
+            }
+            return Ok((next, apart + frozen));
+        }
         let knob = self.what.knob().ok_or(MUTES)?;
         for edit in &self.edits {
             apart = next.edit_points(self.track, &others, knob, edit)?;
@@ -437,7 +450,7 @@ fn refused(
     i: usize,
     what: What,
 ) -> Option<&'static str> {
-    if what.knob().is_none() && !records {
+    if what.knob().is_none() && !what.is_plugin() && !records {
         return Some(MUTES);
     }
     held_by(doc, riding, records, i, what)
