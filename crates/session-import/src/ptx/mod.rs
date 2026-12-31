@@ -1041,6 +1041,8 @@ pub(super) struct Earlier<'a> {
     pub next: u64,
     /// The document is made here, and all of it is known.
     pub ours: bool,
+    /// Made where a save begins.
+    pub(in crate::ptx) budget: Option<&'a recordings::Budget>,
 }
 impl<'a> From<Before<'a>> for Earlier<'a> {
     fn from(last: Before<'a>) -> Self {
@@ -1052,6 +1054,7 @@ impl<'a> From<Before<'a>> for Earlier<'a> {
             folded: false,
             next: 0,
             ours: false,
+            budget: None,
         }
     }
 }
@@ -1073,6 +1076,7 @@ fn write_edits(
         folded,
         next,
         ours,
+        budget,
     } = earlier;
     let doc = Document::decode(raw)?;
     let shown = |doc: &Document| assemble(doc, folder, chosen, Place::Keep(project));
@@ -1133,6 +1137,7 @@ fn write_edits(
         known: Default::default(),
         limits: recordings::Limits {
             ours,
+            budget,
             ..Default::default()
         },
     };
@@ -1157,6 +1162,7 @@ fn write_edits(
     };
     let write = |now: &Session, order: &Order, first: bool| -> Result<Written> {
         // Later the tracks in question have their last saved clips.
+        shelf.limits.back.set(!first);
         let (locked, doubtful) = match first {
             true => (&locked, &doubtful[..]),
             false => (&none, &[][..]),
@@ -1236,10 +1242,19 @@ fn write_edits(
                 (lost, undone) = judge(&read, &again, stuck.is_some());
                 (bytes, parted) = (new, read.0);
             }
-            // The first result stays, with all that it takes out of the file named.
+            // Without the recordings that are in the way, or the first result stays, with
+            // all that it takes out of the file named.
             Err(e) => {
-                undone = save::unwritten(last, (&parted, &list), known);
-                undone = save::with_refused(undone, &refused);
+                match write(&save::without_files(held.clone(), &gone), &wish, false) {
+                    Ok((new, read, again, stuck)) => {
+                        (lost, undone) = judge(&read, &again, stuck.is_some());
+                        (bytes, parted) = (new, read.0);
+                    }
+                    Err(_) => {
+                        undone = save::unwritten(last, (&parted, &list), known);
+                        undone = save::with_refused(undone, &refused);
+                    }
+                }
                 let files = gone.iter().map(|f| f.file_name().unwrap_or_default());
                 let files = files.map(|f| f.to_string_lossy()).collect::<Vec<_>>();
                 let files = match files.is_empty() {
@@ -1255,16 +1270,28 @@ fn write_edits(
             }
         }
         // All tracks share some limits, so a new edit can take the place of a saved
-        // one, in any attempt. Then no new edit of clips goes in.
-        let worst = save::clips_undone(&lost, &undone);
-        if shelf.limits.met.get() && worst > 0 {
-            let calm = save::without_new_clips(&held, last, &before.session, &gone);
-            if let Ok((new, read, again, stuck)) = write(&calm, &wish, false)
-                && let (less, still) = judge(&read, &again, stuck.is_some())
-                && save::clips_undone(&less, &still) < worst
-            {
-                (lost, undone) = (less, still);
-                (bytes, parted) = (new, read.0);
+        // one, in any attempt. Then no new edit of clips goes in. Only recordings that
+        // turn out to be gone are left out of what was saved.
+        let mut calm = save::without_new_clips(&held, last, &before.session);
+        if shelf.limits.met.get() && save::clips_undone(&lost, &parted, &calm) > 0 {
+            for _ in 0..2 {
+                let round = write(&calm, &wish, false);
+                let lacks = match &round {
+                    Ok(round) => round.2.iter().filter_map(|l| l.file.clone()).collect(),
+                    Err(_) => gone.clone(),
+                };
+                calm = save::without_files(calm, &lacks);
+                let left = save::clips_undone(&lost, &parted, &calm);
+                if let Ok((new, read, again, stuck)) = round
+                    && let (less, still) = judge(&read, &again, stuck.is_some())
+                    && save::clips_undone(&less, &read.0, &calm) < left
+                {
+                    (lost, undone) = (less, still);
+                    (bytes, parted) = (new, read.0);
+                }
+                if lacks.is_empty() || save::clips_undone(&lost, &parted, &calm) == 0 {
+                    break;
+                }
             }
             hint.get_or_insert(
                 "The new edits of clips need more than one save can hold. Undo some of them \
@@ -1272,6 +1299,10 @@ fn write_edits(
                     .into(),
             );
         }
+    }
+    if ours {
+        // Those that the session lacks are the ones that the document was made with.
+        lost.retain(|l| !save::is_removed(l));
     }
     // Tracks of an own document are none that the user knows.
     let why = match ours {
