@@ -245,6 +245,8 @@ type Prepared = (
     Option<String>,
     Option<u32>,
     Option<audio_io::Pick>,
+    // See `hosts::Hosts::stamp`.
+    u64,
 );
 #[derive(Default)]
 struct Studio {
@@ -276,6 +278,8 @@ struct Studio {
     gain_editor: Option<automation::GainEditor>,
     doc: Option<Session>,
     saved: Option<Session>,
+    /// The file as it was read, if that is not `saved`. Its plug-ins got numbers since.
+    disk: Option<Session>,
     /// Opened from another format and never saved as a Bro Tools project.
     unsaved: bool,
     /// The Pro Tools file this session came from and is saved to.
@@ -855,11 +859,17 @@ impl Studio {
         if self.tape.live.is_some() {
             return Err(live::BUSY.into());
         }
-        self.hosts.equip(&mut pool);
-        self.hosts.settle(&mut doc);
         let steady = std::mem::take(&mut self.editing.steady);
         let carry = std::mem::take(&mut self.editing.carry);
         let replaces = std::mem::take(&mut self.editing.replaces) || self.path != path;
+        if replaces && self.hosts.is_asking() {
+            return Err("wait until the session is saved".into());
+        }
+        let plugs = self.hosts.next(replaces);
+        hosts::Hosts::equip(plugs.as_ref(), &mut pool);
+        if let Some(plugs) = &plugs {
+            plugs.settle(&mut doc, self.doc.as_ref().filter(|_| !replaces));
+        }
         // An edit that leaves the clips alone leaves those of the last trim too.
         let alike = |old: &Session| {
             let clips = |d: &Session| d.tracks.iter().map(|t| t.clips.len()).collect::<Vec<_>>();
@@ -895,10 +905,11 @@ impl Studio {
             let peaks = waves::load(&doc, &path, &pool)?;
             Ok((plan.end(), plan.into_score(), peaks))
         });
-        // The plug-ins have followed the new session, and now go back.
+        // The plug-ins have followed the edited session, and now go back.
         let (end, score, peaks) = made.inspect_err(|_| self.hosts.follow(self.doc.as_ref()))?;
         let carry = carry && !self.paused && self.playback.is_some();
         // Nothing can fail from here on.
+        self.hosts.install(plugs);
         match replaces {
             true => {
                 self.riding.forget();
@@ -1335,6 +1346,7 @@ impl Studio {
                 let mut note = String::new();
                 let mut left_out = Vec::new();
                 let original;
+                let mut read = None;
                 if foreign {
                     let opened = open_foreign(&p)?;
                     original = opened.original;
@@ -1350,6 +1362,7 @@ impl Studio {
                     self.take_up(found.session, found.project, MediaPool::default())?;
                 } else {
                     let doc = Session::load(&p)?;
+                    read = Some(doc.clone());
                     original = None;
                     self.editing.replaces = true;
                     self.take_up(doc, p.clone(), MediaPool::default())?;
@@ -1375,6 +1388,9 @@ impl Studio {
                 self.playback_warning.clear();
                 self.transport_status.clear();
                 self.saved = if snapshot { None } else { self.doc.clone() };
+                self.disk = read
+                    .filter(|_| !snapshot)
+                    .filter(|r| self.doc.as_ref() != Some(r));
                 if !snapshot {
                     self.recovery.clean();
                 }
@@ -1466,6 +1482,7 @@ impl Studio {
                     && !self.unsaved
                     && let Some(old) = &self.saved
                 {
+                    let old = self.disk.as_ref().unwrap_or(old);
                     let backup = doc.save_revision(&self.path, old, &mut self.pool)?;
                     self.status = format!("Saved · Previous version in {}", backup.display());
                     self.tell_loose();
@@ -1492,6 +1509,7 @@ impl Studio {
                     self.save_native(next, path)?;
                 }
                 self.saved = self.doc.clone();
+                self.disk = None;
                 self.unsaved = false;
                 self.recovery.clean();
             }
@@ -1860,6 +1878,7 @@ impl Studio {
             self.io.output.clone(),
             self.io.block,
             self.io.output_pick,
+            self.hosts.stamp(),
         )
     }
     /// Whether the input of a track is heard in place of its recording.
@@ -4035,6 +4054,11 @@ impl Studio {
             self.confirm_close = true;
         } else if !self.confirm_close {
             self.recovery.clean();
+            if self.recovery.close_later(ctx) && !self.allow_close {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.status = "Closing once the last autosave is written".into();
+                return;
+            }
             if self.recovery.needs_cleanup() && !self.allow_close {
                 self.close_cleanup_failed = true;
                 self.confirm_close = true;
