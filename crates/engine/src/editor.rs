@@ -275,6 +275,8 @@ pub struct MediaPool {
     /// Where the plug-ins of others come from, and what players are made for.
     pub hosts: Option<Arc<dyn plugins::Hosts>>,
     pub how: plugins::Use,
+    /// Whoever waits for a file can give up on the plug-ins with this.
+    pub watch: Option<Arc<Watch>>,
 }
 impl MediaPool {
     /// Evict obsolete media before an import. Undoable edits keep their original
