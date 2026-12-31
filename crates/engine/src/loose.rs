@@ -1,6 +1,6 @@
 //! Clips that belong to the session without being on a track.
 use super::*;
-use std::{borrow::Cow, collections::BTreeSet, ops::Range};
+use std::{borrow::Cow, collections::BTreeSet};
 
 /// What a clip in the Clip List is: the same part of the same recordings under
 /// the same name. All that the list does goes by this.
@@ -93,6 +93,7 @@ impl Clip {
         out.props.groups.clear();
         out.props.ungrouped.clear();
         (out.props.lock, out.props.layer, out.props.moved) = Default::default();
+        out.props.mark = Default::default();
         out
     }
     /// Plays both sides of a stereo sound, with this many channels in its file.
@@ -105,16 +106,6 @@ impl Clip {
             _ => 1,
         };
         Ok(self.is_wide_of(channels))
-    }
-    /// The recordings, and where their beginning would be on the timeline. Parts
-    /// that were cut or trimmed out of a clip where it is have the same.
-    fn source(&self) -> (&Path, Option<&Path>, Option<u8>, i128) {
-        (
-            &self.media,
-            self.right.as_ref().map(|r| r.media.as_path()),
-            self.props.channel,
-            i128::from(self.start) - i128::from(self.offset),
-        )
     }
 }
 
@@ -148,10 +139,11 @@ impl Session {
                 *stacked.entry((c.start, c.frames)).or_default() += 1;
             }
             for (j, (a, b)) in left.iter().zip(right).enumerate() {
-                // Of several in one place, sides that say they are of different
-                // recordings are not taken for one sound.
+                // Sides that say they are of different sounds are not one, and of
+                // several in one place they have to say that they are.
                 let alone = stacked[&(a.start, a.frames)] == 1;
-                if let Some(whole) = a.with_side(b).filter(|w| alone || !w.is_mixed()) {
+                let one = |w: &Clip| w.right.is_none() || w.sides_agree().unwrap_or(alone);
+                if let Some(whole) = a.with_side(b).filter(one) {
                     joined.insert((l, j), Some((r, whole)));
                     joined.insert((r, j), None);
                 }
@@ -184,41 +176,10 @@ impl Session {
         }
         out
     }
-    /// A number for all that the Clip List and a drop on tracks go by. Another
-    /// state of the session has another one, but for rare chance.
-    pub fn list_state(&self) -> u64 {
-        use std::hash::{DefaultHasher, Hash, Hasher};
-        let mut hash = DefaultHasher::new();
-        let mut add = |c: &Clip| {
-            let p = &c.props;
-            let part = (c.start, c.offset, c.frames, c.gain.to_bits(), p.channel);
-            let more = (p.lock.edit, p.lock.time, p.layer, p.sync, p.color);
-            let line = (p.line.as_ptr() as usize, p.line.len());
-            (part, more, line, &p.name).hash(&mut hash);
-            for (media, _) in c.files() {
-                media.as_os_str().hash(&mut hash);
-            }
-        };
-        self.loose.iter().for_each(&mut add);
-        for t in &self.tracks {
-            t.clips.iter().for_each(&mut add);
-        }
-        for t in &self.tracks {
-            let p = &t.props;
-            let folder = p.folder.map(|f| (f.id, f.closed));
-            let take = t.take.map(|t| (t.group, t.lane, t.side));
-            let width = t.pan.map(|p| p.right.is_some());
-            let kind = (t.routing.auxiliary, t.midi.is_some(), p.vca.is_some());
-            let place = (p.mark.id(), p.hidden, folder, p.within, take);
-            let frozen = t.frozen.as_ref().map(|f| f.made);
-            (t.clips.len(), &t.name, place, kind, width, frozen).hash(&mut hash);
-        }
-        self.sample_rate.hash(&mut hash);
-        hash.finish()
-    }
     /// Clips that an edit took off their tracks stay in the list, unless they are
-    /// still in it. What is cut, trimmed or renamed where it is was not taken off.
-    /// `before` is the session ahead of that edit.
+    /// still in it. Their marks tell what was cut, trimmed, moved or renamed and is
+    /// still there as that. Where they do not, the clip is kept. `before` is the
+    /// session ahead of that edit.
     pub fn keep_listed(&mut self, before: &Self) {
         let (old, new) = (&before.tracks, &self.tracks);
         let same = |(a, b): (&Track, &Track)| a.clips == b.clips;
@@ -232,82 +193,63 @@ impl Session {
         if gone.is_empty() {
             return;
         }
-        let places = self.places_since(before).unwrap_or_else(|| {
-            let same = |(i, t): (usize, &Track)| {
-                let is = |n: &usize| new.get(*n).is_some_and(|n| n.name == t.name);
-                Some(i).filter(is).or_else(|| (0..new.len()).find(is))
-            };
-            old.iter().enumerate().map(same).collect()
-        });
-        // Clip by clip: which of a track are as they were, and what became of others.
-        let mut stays = BTreeSet::new();
-        for (i, place) in places.into_iter().enumerate() {
-            let Some(track) = place.map(|n| &new[n]) else {
-                continue;
-            };
-            let mut free = HashMap::<_, Vec<usize>>::new();
-            for (j, c) in old[i].clips.iter().enumerate().rev() {
-                free.entry((c.start, c.row())).or_default().push(j);
-            }
-            let mut changed = HashMap::<_, Vec<Range<u64>>>::new();
-            for c in &track.clips {
-                match free.get_mut(&(c.start, c.row())).and_then(Vec::pop) {
-                    Some(j) => _ = stays.insert((i, j)),
-                    None => {
-                        let part = c.offset..c.offset.saturating_add(c.frames);
-                        changed.entry(c.source()).or_default().push(part);
-                    }
-                }
-            }
-            for j in free.into_values().flatten() {
-                let c = &old[i].clips[j];
-                let end = c.offset.saturating_add(c.frames);
-                let parts = changed.get(&c.source()).into_iter().flatten();
-                if parts.into_iter().any(|p| p.start < end && c.offset < p.end) {
-                    stays.insert((i, j));
-                }
-            }
+        let mut became = HashMap::<_, Vec<&Clip>>::new();
+        for clip in new.iter().flat_map(|t| &t.clips) {
+            became.entry(clip.props.mark.id()).or_default().push(clip);
         }
+        let there = |&(i, j): &(usize, usize)| {
+            let clip = &old[i].clips[j];
+            let id = clip.props.mark.id();
+            let all = id.and_then(|_| became.get(&id)).into_iter().flatten();
+            // Another recording in its place is another clip.
+            let source = |c: &Clip| (c.media.clone(), c.right.clone(), c.props.channel);
+            all.into_iter().any(|c| {
+                let end = |c: &Clip| c.offset.saturating_add(c.frames);
+                source(c) == source(clip) && c.offset < end(clip) && clip.offset < end(c)
+            })
+        };
         let gone = gone.into_iter().map(|(_, had)| had);
-        let gone = gone.filter(|had| !had.spots.iter().all(|s| stays.contains(s)));
+        let gone = gone.filter(|had| !had.spots.iter().all(there));
         let gone = gone.map(|had| had.clip.off_track()).collect::<Vec<_>>();
         self.loose.extend(gone);
     }
     /// Gives the clips of these rows other names, wherever they are. All of them
     /// are found before any changes. Returns what the rows are then.
     pub fn rename_listed(&mut self, named: &BTreeMap<Row, String>) -> Result<BTreeSet<Row>> {
+        /// The clips of a row, wherever they are.
+        type Place = (Vec<(usize, usize)>, Vec<usize>);
+        let place = |l: &Listed| -> Place { (l.spots.clone(), l.loose.clone()) };
         let list = self.clip_list();
-        let (mut out, mut edits) = (BTreeSet::new(), Vec::new());
+        let mut next = self.clone();
+        let mut wanted = Vec::new();
         for (row, name) in named {
             let name = name.trim();
             if name.is_empty() {
                 return Err("type a name for the clip".into());
             }
             let listed = list.get(row).ok_or("this clip is no longer in the list")?;
-            if name != row.name {
-                for &(i, j) in &listed.spots {
-                    self.tracks[i].thawed()?;
-                    self.tracks[i].clips[j].editable()?;
-                }
-                edits.push((name.to_owned(), listed.spots.clone(), listed.loose.clone()));
+            wanted.push(place(listed));
+            if name == row.name {
+                continue;
             }
-            out.insert(Row {
-                name: name.into(),
-                ..row.clone()
-            });
-        }
-        let mut others = list.keys().filter(|r| !named.contains_key(*r));
-        if out.len() < named.len() || others.any(|r| out.contains(r)) {
-            return Err("clips of the same audio need different names".into());
-        }
-        for (name, spots, loose) in edits {
-            for (i, j) in spots {
-                self.tracks[i].clips[j].props.name = Some(name.clone());
+            for &(i, j) in &listed.spots {
+                self.tracks[i].thawed()?;
+                self.tracks[i].clips[j].editable()?;
+                next.tracks[i].clips[j].props.name = Some(name.into());
             }
-            for n in loose {
-                self.loose[n].props.name = Some(name.clone());
+            for &n in &listed.loose {
+                next.loose[n].props.name = Some(name.into());
             }
         }
+        // No row may have become one with another, or two.
+        let made = next.clip_list();
+        let made = made.iter().map(|(row, l)| (place(l), row.clone()));
+        let made = made.collect::<BTreeMap<_, _>>();
+        if made.len() != list.len() || !list.values().all(|l| made.contains_key(&place(l))) {
+            return Err("with these names, clips could not be told apart".into());
+        }
+        let out = wanted.iter().map(|p| made[p].clone()).collect();
+        *self = next;
         Ok(out)
     }
     /// Takes these rows off the list. Their recordings stay on the disk, and
@@ -568,6 +510,35 @@ impl Session {
             seats.push(Seat { at, frames, parts });
         }
         Ok(Plan { seats, how })
+    }
+    /// The session with these tracks alone, and nothing on the side.
+    fn only(&self, tracks: &BTreeSet<usize>) -> Self {
+        Self {
+            tracks: tracks.iter().map(|&i| self.tracks[i].clone()).collect(),
+            locations: vec![],
+            loose: vec![],
+            minimum_frames: self.minimum_frames,
+            version: self.version,
+            sample_rate: self.sample_rate,
+            grouping: self.grouping.clone(),
+            timecode: self.timecode,
+            pan_depth: self.pan_depth,
+            bit_depth: self.bit_depth,
+            song: self.song.clone(),
+            bar_offset: self.bar_offset,
+            split_stereo: self.split_stereo,
+            container: self.container,
+            outputs: self.outputs.clone(),
+        }
+    }
+    /// Whether a plan can be done, tried on a copy of the tracks that it touches.
+    pub fn try_plan(&self, plan: &Plan) -> Result<()> {
+        let tracks = plan.tracks();
+        let mut own = plan.clone();
+        for (track, _) in own.seats.iter_mut().flat_map(|s| &mut s.parts) {
+            *track = tracks.range(..*track).count();
+        }
+        self.only(&tracks).lay(&own)
     }
     /// Does what was planned for this very session, all of it or nothing.
     pub fn lay(&mut self, plan: &Plan) -> Result<()> {
