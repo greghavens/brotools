@@ -1,5 +1,6 @@
 //! Track inserts. Processors are original designs identified by a Bro Tools id.
 //! A compatibility identity records which Pro Tools plug-in an insert stands for.
+mod beats;
 mod catalog;
 mod dynamics;
 mod eq;
@@ -20,6 +21,8 @@ mod synth;
 mod tools;
 mod vintage;
 use super::{Frame, Result, routing::TILE};
+pub(crate) use beats::sequenced;
+pub use beats::{CHOICE, PATTERNS, Row, STEPS, Sequence};
 use catalog::PLAIN;
 pub use catalog::{CATALOG, Param, Role, Spec, for_identity, spec};
 pub(super) use feed::{Act, Cues, beats, cues};
@@ -87,6 +90,9 @@ pub struct Insert {
     /// Sound file a convolution plays through, relative to the session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub impulse: Option<Impulse>,
+    /// The patterns of the drum machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<Box<Sequence>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compatibility: Option<Identity>,
     /// Original settings, kept byte for byte in hexadecimal until understood.
@@ -219,6 +225,13 @@ impl Insert {
         }
         if self.impulse.is_some() && !spec.impulse {
             return Err(format!("{} on {track} takes no sound file", spec.name).into());
+        }
+        if self
+            .sequence
+            .as_ref()
+            .is_some_and(|s| spec.id != "drums" || !s.is_sound())
+        {
+            return Err(format!("invalid patterns of {} on {track}", spec.name).into());
         }
         self.check_moves(track)?;
         for (id, value) in &self.params {
