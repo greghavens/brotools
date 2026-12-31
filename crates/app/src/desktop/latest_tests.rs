@@ -135,7 +135,8 @@ fn the_outline_of_a_drag_never_leaves_the_timeline() -> Result<()> {
     let start = |clip: &_, by| shifted(clip, by).map(|c| c.start);
     let latest = i128::from(LATEST);
     assert_eq!(start(&clip, 500), Some(500));
-    assert_eq!(start(&clip, -500), Some(0));
+    // As one of several, it would be ahead of the session.
+    assert_eq!(start(&clip, -500), None);
     assert_eq!(start(&clip, latest - 48_000), Some(LATEST - 48_000));
     assert_eq!(start(&clip, latest - 47_999), None);
     assert_eq!(start(&clip, i128::from(u64::MAX)), None);
@@ -145,7 +146,10 @@ fn the_outline_of_a_drag_never_leaves_the_timeline() -> Result<()> {
         assert_eq!(start(&clip, 0), Some(far));
         assert_eq!(start(&clip, -5), Some(far - 5));
         assert_eq!(start(&clip, 5), None);
-        assert_eq!(start(&clip, -i128::from(far)), Some(0));
+        // No single move goes that far, and the outline does not promise one.
+        let least = i128::from(i64::MIN);
+        assert_eq!(start(&clip, least), far.checked_sub(1 << 63));
+        assert_eq!(start(&clip, least - 1), None);
     }
     // With the mouse, in a session that ends there.
     let mut w = window(u64::MAX - 48_000)?;
