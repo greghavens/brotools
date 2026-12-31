@@ -13,6 +13,7 @@ mod click;
 mod clip_list;
 mod clip_view;
 mod clipboard;
+mod collaboration;
 mod count;
 mod curves;
 mod cycle;
@@ -380,6 +381,7 @@ struct Studio {
     exporting: Option<export_ptx::Exporting>,
     surfaces: surfaces::Surfaces,
     sync: sync::Sync,
+    shared: collaboration::Collaboration,
     inputs: inputs::Inputs,
     zoom: f32,
     zooming: zooming::Zooming,
@@ -4463,6 +4465,7 @@ impl eframe::App for Studio {
             });
         self.settle_drag(ctx);
         self.workspace_window(ctx, free && !self.taken());
+        self.collaborate(ctx, free && !self.taken());
         self.poll_recovery(ctx);
         // A take or a dialog can have begun since, and holds the session. The
         // faders of a surface go on working through a take on armed tracks.
