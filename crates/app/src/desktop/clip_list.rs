@@ -111,6 +111,8 @@ type Outline = std::result::Result<Vec<Seat>, String>;
 #[derive(Default)]
 pub(super) struct Held {
     pub clips: Vec<(Clip, bool)>,
+    /// They are files that the session does not have yet.
+    pub files: bool,
     from: Revision,
     /// Where they would go, for one place of the mouse.
     outline: Option<(Goal, Outline)>,
@@ -468,7 +470,7 @@ fn outline(doc: &Session, clips: &[(Clip, bool)], goal: Goal) -> Result<Vec<Seat
     Ok(seats)
 }
 /// A session with nothing but this clip, at its beginning.
-fn alone(doc: &Session, project: &Path, clip: &Clip) -> Result<Session> {
+pub(super) fn alone(doc: &Session, project: &Path, clip: &Clip) -> Result<Session> {
     let mut one = Session {
         sample_rate: doc.sample_rate,
         pan_depth: doc.pan_depth,
@@ -526,6 +528,7 @@ impl Studio {
         let with_width = |c: Clip| Ok((c.off_track(), c.is_wide(&self.path)?));
         Ok(Held {
             clips: clips.into_iter().map(with_width).collect::<Result<_>>()?,
+            files: false,
             from: self.revision(),
             outline: None,
         })
@@ -547,6 +550,17 @@ impl Studio {
     }
     /// Every recording the session uses. Click one to go to it.
     pub(super) fn clip_list(&mut self, ui: &mut egui::Ui) {
+        // Files from the Workspace come to the list where they are let go.
+        let whole = ui.max_rect();
+        let let_go = ui.input(zooming::released).map(|r| r.0);
+        if self.held_clips.files
+            && let_go.is_some_and(|at| whole.contains(at) && !self.workspace.covers(at))
+        {
+            let held = std::mem::take(&mut self.held_clips);
+            if let Err(e) = self.list_files(&held) {
+                self.status = format!("Error · {e}");
+            }
+        }
         let name = match self.clip_list.find.as_str() {
             "" => "CLIPS".into(),
             find => format!("CLIPS “{find}”"),
@@ -728,31 +742,52 @@ impl Studio {
             Err(e) => self.status = format!("Error · {e}"),
         }
     }
-    fn try_listed(&mut self, row: &Row) -> Result<()> {
+    fn may_hear(&self) -> Result<()> {
         if self.recording.is_some() || self.tape.live.is_some() {
             return Err(live::BUSY.into());
         }
         if self.playback.is_some() && !self.paused {
             return Err("stop playback to hear a clip from the list".into());
         }
+        Ok(())
+    }
+    fn try_listed(&mut self, row: &Row) -> Result<()> {
+        self.may_hear()?;
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let list = doc.clip_list();
         let clip = &list.get(row).ok_or("this clip is gone")?.clip;
         let one = alone(doc, &self.path, clip)?;
-        let length = clip.frames as f64 / f64::from(one.sample_rate);
         drop(list);
-        let player = one.audition(&self.path, &mut self.pool)?;
+        let path = self.path.clone();
+        let mut pool = std::mem::take(&mut self.pool);
+        let play = self.play_alone(&one, &path, &mut pool);
+        self.pool = pool;
+        self.clip_list.heard = play?.map(|ctrl| (row.clone(), ctrl));
+        Ok(())
+    }
+    /// Plays a session made by `alone`, in place of all that is heard beside the
+    /// transport.
+    pub(super) fn play_alone(
+        &mut self,
+        one: &Session,
+        path: &Path,
+        pool: &mut MediaPool,
+    ) -> Result<Option<Arc<Control>>> {
+        self.may_hear()?;
+        let player = one.audition(path, pool)?;
         self.quiet_auditions();
         self.clip_list.heard = None;
         if self.deaf() {
-            return Ok(());
+            return Ok(None);
         }
+        let frames = one.tracks.iter().flat_map(|t| &t.clips).map(|c| c.frames);
+        let length = frames.max().unwrap_or(0) as f64 / f64::from(one.sample_rate);
         let play = self.start_audition(player)?;
-        self.clip_list.heard = Some((row.clone(), play.ctrl.clone()));
+        let ctrl = play.ctrl.clone();
         // It is swept away some seconds after it should be over.
         let over = Instant::now() + Duration::from_secs_f64(length);
         self.editors.ringing.push((play, over));
-        Ok(())
+        Ok(Some(ctrl))
     }
     pub(super) fn clip_list_do(&mut self, what: Do) {
         if self.doc.is_none() {
@@ -1003,7 +1038,7 @@ impl Studio {
         to: (f32, u64, f64),
     ) {
         self.check_held(ui.ctx());
-        if self.held_clips.is_empty() || !lanes.contains(at) {
+        if self.held_clips.is_empty() || !lanes.contains(at) || self.workspace.covers(at) {
             // `settle_drag` forgets clips that are let go anywhere else.
             return;
         }
@@ -1092,6 +1127,7 @@ impl Studio {
         let let_go = ui.input(zooming::released);
         if let Some((at, _)) = let_go
             && view.contains(at)
+            && !self.workspace.covers(at)
             && !self.held_clips.is_empty()
         {
             let held = std::mem::take(&mut self.held_clips);
@@ -1111,6 +1147,47 @@ impl Studio {
             self.status = format!("Error · {e}");
         }
     }
+    /// New files with what tells them from others, as Import has it.
+    fn bound(&self, held: &Held) -> Result<Held> {
+        let mut clips = held.clips.clone();
+        if held.files {
+            let mut one = Session {
+                loose: clips.iter().map(|c| c.0.clone()).collect(),
+                ..blank()
+            };
+            one.bind_media(&self.path)?;
+            for (own, new) in clips.iter_mut().zip(one.loose) {
+                own.0 = new;
+            }
+        }
+        Ok(Held {
+            clips,
+            files: held.files,
+            from: held.from,
+            outline: None,
+        })
+    }
+    /// New files come to the list alone.
+    pub(super) fn list_files(&mut self, held: &Held) -> Result<()> {
+        self.may_change_list()?;
+        if !self.is_current(held) {
+            return Err(CHANGED.into());
+        }
+        let clips = self.bound(held)?.clips;
+        let done = match clips.len() {
+            1 => "Imported 1 file to the Clip List".into(),
+            n => format!("Imported {n} files to the Clip List"),
+        };
+        self.arrange(&done, |doc| {
+            // One that is listed already stays the only one.
+            for (clip, _) in clips {
+                if !doc.clip_list().contains_key(&clip.row()) {
+                    doc.loose.push(clip);
+                }
+            }
+            Ok(())
+        })
+    }
     /// Put clips on this track and those below it, or on new ones after all others.
     pub(super) fn put_listed(&mut self, held: &Held, onto: Option<usize>, at: u64) -> Result<()> {
         self.may_change_list()?;
@@ -1122,6 +1199,8 @@ impl Studio {
                 return Err(format!("the audio file of {} was changed", title(clip)).into());
             }
         }
+        let bound = self.bound(held)?;
+        let held = &bound;
         let how = self.laying(onto);
         let done = match &held.clips[..] {
             [(clip, _)] => format!("Placed {}", title(clip)),
