@@ -402,5 +402,31 @@ fn files_have_no_tail_of_what_a_muted_send_holds_back() -> Result<()> {
     player.bounce(&file)?;
     let heard = u64::from(hound::WavReader::open(&file)?.duration());
     assert_eq!(heard, open);
+    // Whoever turns something else leaves what is shut as it is.
+    let mut player = shut.prepare(&path)?;
+    shut.tracks[1].balance = 0.5;
+    assert!(player.mixer().set(1, &shut.tracks[1]));
+    let file = path.with_file_name("beside.wav");
+    player.bounce(&file)?;
+    let heard = u64::from(hound::WavReader::open(&file)?.duration());
+    assert_eq!(heard, short);
+    // A curve that is changed counts as it is then.
+    let mut player = doc.prepare(&path)?;
+    let zero = brotools_engine::GainPoint {
+        frame: 0,
+        gain: 0.,
+        step: true,
+    };
+    let curves = |doc: &Session| -> Vec<_> {
+        let all = doc.tracks.iter().map(|t| t.gain_points.clone());
+        // The output has a strip of its own behind them.
+        all.chain([Default::default()]).collect()
+    };
+    doc.tracks[room].gain_points = [zero, brotools_engine::GainPoint { frame: 1, ..zero }].into();
+    assert!(player.turn_over(&mut brotools_engine::Curves::new(curves(&doc))));
+    let file = path.with_file_name("curve.wav");
+    player.bounce(&file)?;
+    let heard = u64::from(hound::WavReader::open(&file)?.duration());
+    assert_eq!(heard, short);
     Ok(())
 }
