@@ -47,6 +47,8 @@ mod phrases;
 mod picking;
 pub use phrases::{Close, Paste, Phrase};
 pub use picking::{Criteria, Pick, Split};
+mod playlists;
+pub use playlists::Playlist;
 pub mod plugins;
 mod ranges;
 pub use pan::{Pan, PanDepth};
@@ -109,7 +111,7 @@ pub use wav::{
 pub use writing::{
     Automated, AutomationMode, MuteRide, Mutes, PanRide, PanSide, Path as PanPath, Ride, Still,
     Volume,
-    breakpoints::pieces::{Piece, Playlist},
+    breakpoints::pieces::{CurveOf, Piece},
     breakpoints::{PointEdit, edit_pan, edit_volume},
     level_at, muted_at, pan_at, write, write_mutes, write_pan,
 };
@@ -603,7 +605,7 @@ impl Session {
     }
     /// Everything about strips and clips that shows without their files.
     fn check_strips(&self) -> Result<()> {
-        takes::validate(&self.tracks)?;
+        takes::validate_lanes(&self.tracks)?;
         for t in &self.tracks {
             if !(-1.0..=1.0).contains(&t.balance) || !t.gain.is_finite() {
                 return Err("invalid mixer settings".into());
@@ -1128,8 +1130,18 @@ impl Player {
     }
     fn tail_of(&mut self, beside: bool) -> u64 {
         let rate = f64::from(self.rate);
-        let graph = self.graph.as_mut().filter(|g| g.processed);
-        graph.map_or(0, |g| (g.tail(beside) * rate).ceil() as u64)
+        let shut = (!beside).then_some(self.end);
+        let mut graph = self.graph.as_mut().filter(|g| g.processed);
+        if let Some(g) = graph.as_mut().filter(|_| !beside) {
+            // A file ends by the levels and curves as they are now.
+            let (mixer, curves) = (&self.mixer, &self.curves);
+            let strip = |i: usize| match mixer.read(i)[0] == [0.; 2] {
+                true => 0,
+                false => routing::silent_from(&curves[i]),
+            };
+            g.see_shut(strip, |n| mixer.send(n)[0] == [0.; 2]);
+        }
+        graph.map_or(0, |g| (g.tail(beside, shut) * rate).ceil() as u64)
     }
     /// Work out ahead of playback how long what moves in plug-ins rings on.
     fn foresee(&mut self) {

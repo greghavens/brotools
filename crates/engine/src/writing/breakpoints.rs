@@ -2,7 +2,7 @@
 pub(crate) mod pieces;
 use super::*;
 use crate::{Control, stretch};
-use pieces::{Placed, Playlist, placed};
+use pieces::{CurveOf, Placed, placed};
 use std::ops::Range;
 
 /// One change to the points of a volume or of one side of a pan. Levels are
@@ -523,21 +523,21 @@ enum Own {
     Switch(Mutes, bool),
 }
 impl Own {
-    fn of(track: &Track, curve: Playlist) -> Option<Self> {
+    fn of(track: &Track, curve: CurveOf) -> Option<Self> {
         let send = |n: u8| track.routing.sends.get(usize::from(n));
         let side = |path: Option<Path>, side: PanSide| {
             let path = path.filter(|p| side.of(p.0).is_some())?;
             Some(Self::Side(side, path))
         };
         let control = match curve {
-            Playlist::Mute => {
+            CurveOf::Mute => {
                 return Some(Self::Switch(track.mutes(), track.is_automation_off()));
             }
-            Playlist::SendMute(n) => {
+            CurveOf::SendMute(n) => {
                 let send = send(n)?;
                 return Some(Self::Switch(send.mutes(), send.is_automation_off()));
             }
-            Playlist::Control(control) => control,
+            CurveOf::Control(control) => control,
         };
         match control {
             Control::Volume => Some(Self::Level(track.volume())),
@@ -585,7 +585,7 @@ impl Own {
         let frames = self.frames();
         Some(room(&frames, frames.binary_search(&frame).ok()?))
     }
-    fn put(self, track: &mut Track, curve: Playlist) {
+    fn put(self, track: &mut Track, curve: CurveOf) {
         let send = curve.slot().and_then(|n| track.routing.sends.get_mut(n));
         match (self, send) {
             (Self::Level(own), None) => (track.gain, track.gain_points) = own,

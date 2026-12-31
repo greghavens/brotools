@@ -410,7 +410,8 @@ impl Session {
             return Ok(());
         }
         self.free_from(tracks, at)?;
-        self.make_room(tracks, at, length)?;
+        // Playlists that are not showing stay in time with the song.
+        self.on_all_lanes(|doc| doc.make_room(tracks, at, length).map(drop))?;
         self.open_automation(tracks, at, length)?;
         if samples {
             let late = |frame: &mut u64| -> Result<()> {
@@ -441,7 +442,7 @@ impl Session {
             return Ok(());
         }
         self.free_from(tracks, range.end)?;
-        self.clear_range(tracks, range.clone(), true)?;
+        self.on_all_lanes(|doc| doc.clear_range(tracks, range.clone(), true).map(drop))?;
         self.close_automation(tracks, range.clone())?;
         if samples {
             let place = |frame: u64| match frame < range.end {

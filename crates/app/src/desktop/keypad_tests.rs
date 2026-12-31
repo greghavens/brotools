@@ -699,3 +699,84 @@ fn a_key_of_the_keypad_is_no_part_of_a_name() -> Result<()> {
     }
     Ok(())
 }
+/// What held the session then says nothing of a key that is new.
+#[test]
+fn a_new_key_beside_one_that_comes_again_answers_for_itself() {
+    let ctx = egui::Context::default();
+    prepare(&ctx);
+    let pass = |took, events| {
+        let held = Held { asked: false, took };
+        ctx.data_mut(|d| d.insert_temp(held_id(), held));
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = (ui.button("Play"), ui.button("Stop"));
+            });
+            claim(ctx);
+        });
+        let all = ctx.data_mut(|d| d.remove_temp::<Vec<(Pad, Held)>>(pressed_id()));
+        let all = all.unwrap_or_default().into_iter();
+        all.map(|(pad, held)| (pad, held.took)).collect::<Vec<_>>()
+    };
+    let tab = || event(Key::Tab, Key::Tab, false);
+    assert_eq!(pass(false, vec![]), []);
+    assert_eq!(pass(true, vec![tab(), key('3')]), []);
+    // It waits once more, and the new one with it.
+    assert_eq!(pass(false, vec![tab(), key('0')]), []);
+    let both = [(Pad::Digit(3), true), (Pad::Digit(0), false)];
+    // From one button to the next takes another pass.
+    let soon = |first| {
+        let mut all = pass(false, first);
+        for _ in 0..3 {
+            all.extend(pass(false, vec![]));
+        }
+        all
+    };
+    // They go up, or the next ones would count as held.
+    let up = |name| {
+        let mut up = key(name);
+        if let egui::Event::Key { pressed, .. } = &mut up {
+            *pressed = false;
+        }
+        up
+    };
+    assert_eq!(soon(vec![up('3'), up('0')]), both);
+    assert_eq!(pass(true, vec![tab(), key('3')]), []);
+    let soon = |first| {
+        let mut all = pass(false, first);
+        for _ in 0..3 {
+            all.extend(pass(false, vec![]));
+        }
+        all
+    };
+    assert_eq!(soon(vec![key('0')]), both);
+}
+/// Whoever asks first for its own keys.
+#[test]
+fn keys_that_wait_keep_their_order() {
+    let ctx = egui::Context::default();
+    prepare(&ctx);
+    let pass = |events| {
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| drop(ui.button("Play")));
+            if is_unsure(ctx) {
+                let three = |e: &egui::Event| matches!(pad(e), Some((Pad::Digit(3), _)));
+                wait(ctx, three);
+            }
+            claim(ctx);
+        });
+        pressed(&ctx)
+    };
+    assert_eq!(pass(vec![]), []);
+    let tab = event(Key::Tab, Key::Tab, false);
+    assert_eq!(pass(vec![tab, key('9'), key('3'), key('1')]), []);
+    let all = [9, 3, 1].map(Pad::Digit);
+    assert_eq!(pass(vec![]), all);
+}

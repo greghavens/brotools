@@ -988,7 +988,7 @@ fn step_input_has_the_keypad_beside_a_button_with_the_focus() -> Result<()> {
         frame(studio, vec![]);
     }
     // Also in the very frame in which the button gets the focus.
-    frame(studio, vec![tab, keypad::tests::key('3')]);
+    frame(studio, vec![tab.clone(), keypad::tests::key('3')]);
     let button = ctx.memory(|m| m.focused()).expect("a button");
     assert!(egui::TextEdit::load_state(&ctx, button).is_none());
     // What has it shows in the next one.
@@ -997,6 +997,22 @@ fn step_input_has_the_keypad_beside_a_button_with_the_focus() -> Result<()> {
     frame(studio, vec![]);
     frame(studio, vec![keypad::tests::key('3')]);
     assert!(!studio.editing.steps.tuplet.0);
+    // The row of numbers waits for a new focus in the same way.
+    let three = egui::Event::Key {
+        key: egui::Key::Num3,
+        physical_key: Some(egui::Key::Num3),
+        pressed: true,
+        repeat: false,
+        modifiers: Default::default(),
+    };
+    let text = egui::Event::Text("3".into());
+    ctx.memory_mut(|m| m.surrender_focus(button));
+    frame(studio, vec![]);
+    frame(studio, vec![tab, three, text]);
+    assert_eq!(ctx.memory(|m| m.focused()), Some(button));
+    assert!(!studio.editing.steps.tuplet.0, "it waits");
+    frame(studio, vec![]);
+    assert!(studio.editing.steps.tuplet.0);
     let at = studio.cursor;
     frame(studio, vec![keypad::tests::key('0')]);
     frame(studio, vec![]);

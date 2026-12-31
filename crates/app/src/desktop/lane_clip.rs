@@ -3,7 +3,7 @@
 //! copied goes to the same curve of the track it is pasted on, or with "To
 //! Current Automation Type" into the lane that is selected.
 use super::*;
-use brotools_engine::{Kind, Piece, Playlist};
+use brotools_engine::{CurveOf, Kind, Piece};
 use edits::Command;
 use lane_edit::{held_by, others};
 use riding::What;
@@ -320,20 +320,20 @@ impl Studio {
     }
 }
 impl What {
-    pub fn playlist(self) -> Playlist {
+    pub fn playlist(self) -> CurveOf {
         match (self, self.knob()) {
-            (_, Some(knob)) => Playlist::Control(knob),
-            (Self::SendMute(n), None) => Playlist::SendMute(n),
-            (_, None) => Playlist::Mute,
+            (_, Some(knob)) => CurveOf::Control(knob),
+            (Self::SendMute(n), None) => CurveOf::SendMute(n),
+            (_, None) => CurveOf::Mute,
         }
     }
 }
-impl From<Playlist> for What {
-    fn from(curve: Playlist) -> Self {
+impl From<CurveOf> for What {
+    fn from(curve: CurveOf) -> Self {
         match curve {
-            Playlist::Control(knob) => Self::of(knob),
-            Playlist::Mute => Self::Mute,
-            Playlist::SendMute(n) => Self::SendMute(n),
+            CurveOf::Control(knob) => Self::of(knob),
+            CurveOf::Mute => Self::Mute,
+            CurveOf::SendMute(n) => Self::SendMute(n),
         }
     }
 }

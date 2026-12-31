@@ -124,7 +124,7 @@ fn moves_drawn_on_resting_controls_are_saved() {
 /// As the commands in an automation lane do it.
 #[test]
 fn stretches_that_were_cut_pasted_and_deleted_are_saved() {
-    use brotools_engine::{Control, PanSide, Playlist};
+    use brotools_engine::{Control, CurveOf, PanSide};
     let volumes: &[(u64, i32)] = &[(0, 0), (20_000, -200), (40_000, -20), (70_000, -100)];
     let mut desk = Desk::new(&sources(
         vec![Feed {
@@ -144,14 +144,14 @@ fn stretches_that_were_cut_pasted_and_deleted_are_saved() {
     let doc = &mut desk.now;
     let range = 10_000..30_000;
     let level = doc.copy_curve(mono, volume, &range).unwrap().unwrap();
-    let mute = doc.copy_curve(mono, Playlist::Mute, &(3_000..7_000));
+    let mute = doc.copy_curve(mono, CurveOf::Mute, &(3_000..7_000));
     let mute = mute.unwrap().unwrap();
     doc.clear_curve(&one, volume, &range, true).unwrap();
     doc.clear_curve(&one, left, &(30_000..50_000), false)
         .unwrap();
     let rows = [(mono, volume, &level), (wide, volume, &level)];
     doc.paste_curves(&rows, &(80_000..120_000)).unwrap();
-    doc.paste_curves(&[(mono, Playlist::Mute, &mute)], &(20_000..24_000))
+    doc.paste_curves(&[(mono, CurveOf::Mute, &mute)], &(20_000..24_000))
         .unwrap();
     let (_, again) = desk.kept();
     for name in ["Mono", "Wide"] {
