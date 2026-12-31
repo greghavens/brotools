@@ -96,8 +96,9 @@ enum Order {
     Say(What),
     /// These tracks, each over this post.
     Post(Vec<(Asked, Option<PostId>)>),
-    /// These posts, each over what the track was like here, or as one apart.
-    Load(Vec<(PostId, Option<PostId>, bool)>),
+    /// These posts, each over what the track was like here, or as one apart. And whether
+    /// nobody asked for it.
+    Load(Vec<(PostId, Option<PostId>, bool)>, bool),
 }
 enum Made {
     Said,
@@ -106,7 +107,7 @@ enum Made {
         track: String,
         id: PostId,
     },
-    Fetched(Arrived),
+    Fetched(Arrived, bool),
     Refused(PostId, Refused),
     Wrong(String),
 }
@@ -143,7 +144,7 @@ pub(super) struct Collaboration {
     reader: Option<Reader>,
     orders: Vec<Order>,
     job: Option<Job>,
-    fetched: Vec<Arrived>,
+    fetched: Vec<(Arrived, bool)>,
     /// What this session is to the others is no part of undo: it stays what it is,
     /// whatever state of the session comes back. By the marks of the tracks.
     member: Option<Member>,
@@ -332,13 +333,13 @@ impl Studio {
             let news = board.tracks.iter().filter_map(|(track, own)| {
                 let gone = shared.gone.contains(track) || changed.contains(track);
                 let base = here.get(track).and_then(|u| doc.stake(u)?.base.clone());
-                let new = !gone && own.missing == 0 && is_new(board, own, base.as_ref(), member);
+                let new = !gone && own.missing == 0 && is_new(own, base.as_ref(), member);
                 let id = own.latest.clone().filter(|id| new && !rests(id))?;
                 Some((id, base, false))
             });
             let news = news.collect::<Vec<_>>();
             if !news.is_empty() {
-                self.shared.orders.push(Order::Load(news));
+                self.shared.orders.push(Order::Load(news, true));
             }
         }
     }
@@ -377,12 +378,12 @@ impl Studio {
         let title = match &order {
             Order::Say(_) => "Posting",
             Order::Post(_) => "Posting tracks",
-            Order::Load(_) => "Loading tracks",
+            Order::Load(..) => "Loading tracks",
         };
         let board = self.shared.board.as_deref();
         let latest = |track: &str| board?.tracks.get(track)?.latest.clone();
         let (mut posts, mut loads, mut stale) = (Vec::new(), Vec::new(), 0);
-        let mut said = None;
+        let (mut said, mut alone) = (None, false);
         match order {
             Order::Say(what) => said = Some(what),
             Order::Post(all) => {
@@ -397,7 +398,8 @@ impl Studio {
                     }
                 }
             }
-            Order::Load(all) => {
+            Order::Load(all, by_itself) => {
+                alone = by_itself;
                 let here = doc.shared_tracks();
                 for (id, from, apart) in all {
                     let version = board.and_then(|b| b.version(&id));
@@ -446,13 +448,16 @@ impl Studio {
             }
             for (id, version, from, apart) in loads {
                 made.push(match doc.fetch_track(&project, &version) {
-                    Ok(tracks) => Made::Fetched(Arrived {
-                        id,
-                        version,
-                        tracks,
-                        from,
-                        apart,
-                    }),
+                    Ok(tracks) => Made::Fetched(
+                        Arrived {
+                            id,
+                            version,
+                            tracks,
+                            from,
+                            apart,
+                        },
+                        alone,
+                    ),
                     Err(why) => Made::Refused(id, why),
                 });
             }
@@ -498,7 +503,7 @@ impl Studio {
                     self.recovery.changed();
                     self.note_stakes(&track);
                 }
-                Made::Fetched(own) => self.shared.fetched.push(own),
+                Made::Fetched(own, alone) => self.shared.fetched.push((own, alone)),
                 Made::Refused(id, why) => {
                     wrong.push(why.why().to_owned());
                     self.shared.refuse(id, why);
@@ -517,6 +522,17 @@ impl Studio {
     fn put_fetched(&mut self) {
         self.commit_pending_mix();
         let mut all = std::mem::take(&mut self.shared.fetched);
+        // The board can say something else of these tracks by now.
+        let board = self.shared.board.as_deref();
+        let count = all.len();
+        all.retain(|(one, alone)| {
+            let own = board.and_then(|b| b.tracks.get(&one.version.track));
+            one.apart || own.is_some_and(|o| is_settled(o, one.from.as_ref(), *alone))
+        });
+        if all.len() < count {
+            self.status = "Error · a track waits for a post that is not here yet".into();
+        }
+        let mut all = all.into_iter().map(|(one, _)| one).collect::<Vec<_>>();
         let Some(before) = self.doc.clone() else {
             return;
         };
@@ -711,7 +727,7 @@ impl Studio {
                         let changed = unit.is_some() && known.is_some_and(|k| k.contains(track));
                         let asked = unit.and_then(|u| self.asked_of(u));
                         // One of its own that is on its way is not older than what is there.
-                        let settled = base.as_ref().is_none_or(|b| board.posts.contains_key(b));
+                        let settled = is_settled(own, base.as_ref(), false);
                         let newer = settled && base != own.latest;
                         let mine = own.owner.as_ref().is_none_or(|o| *o == member.id);
                         ui.label(match (unit.is_some(), changed, newer) {
@@ -743,7 +759,7 @@ impl Studio {
                         if ui.add_enabled(may, egui::Button::new(name)).clicked()
                             && let Some(id) = own.latest.clone()
                         {
-                            act = Some(Act::Order(Order::Load(vec![(id, base, apart)])));
+                            act = Some(Act::Order(Order::Load(vec![(id, base, apart)], false)));
                         }
                         ui.end_row();
                         // They came to nothing, and are all still there.
@@ -756,7 +772,10 @@ impl Studio {
                             ui.label("");
                             ui.label("");
                             if ui.button("Load as New Track").clicked() {
-                                act = Some(Act::Order(Order::Load(vec![(id.clone(), None, true)])));
+                                act = Some(Act::Order(Order::Load(
+                                    vec![(id.clone(), None, true)],
+                                    false,
+                                )));
                             }
                             ui.end_row();
                         }
@@ -771,7 +790,7 @@ impl Studio {
             }
             let all = egui::Button::new("Load All");
             if ui.add_enabled(idle && !load.is_empty(), all).clicked() {
-                act = Some(Act::Order(Order::Load(std::mem::take(&mut load))));
+                act = Some(Act::Order(Order::Load(std::mem::take(&mut load), false)));
             }
             ui.checkbox(&mut posts, "Post by Itself");
             ui.checkbox(&mut loads, "Load by Itself");
@@ -841,12 +860,17 @@ impl Studio {
         act
     }
 }
-/// Whether another one has posted what is not here. Only once the post that the track is
-/// like has settled can another one be newer.
-fn is_new(board: &Board, own: &Standing, base: Option<&PostId>, member: &Member) -> bool {
+/// Whether it is known what became of the post that the track here is like. Nothing goes
+/// over one by itself unless it was the latest in its turn.
+fn is_settled(own: &Standing, base: Option<&PostId>, alone: bool) -> bool {
+    base.is_none_or(|b| own.won.contains(b) || !alone && own.lost.contains(b))
+}
+/// Whether another one has posted what is not here.
+fn is_new(own: &Standing, base: Option<&PostId>, member: &Member) -> bool {
     let by = |id: &PostId| id.author != member.id;
-    let settled = base.is_none_or(|b| board.posts.contains_key(b) && !own.lost.contains(b));
-    settled && own.latest.as_ref().is_some_and(by) && base != own.latest.as_ref()
+    is_settled(own, base, true)
+        && own.latest.as_ref().is_some_and(by)
+        && base != own.latest.as_ref()
 }
 enum Act {
     Share,
