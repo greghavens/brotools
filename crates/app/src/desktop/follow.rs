@@ -8,6 +8,8 @@ use std::{
 };
 
 pub(super) const NAME: &str = "Automation Follows Edit";
+/// Stands between what was done and what was left out.
+pub(super) const APART: &str = " · ";
 /// What to say of automation that there was no place for.
 pub(super) fn left_out(missing: Missing) -> &'static str {
     match (missing.sends, missing.plugins) {

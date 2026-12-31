@@ -991,6 +991,8 @@ fn step_input_has_the_keypad_beside_a_button_with_the_focus() -> Result<()> {
     frame(studio, vec![tab, keypad::tests::key('3')]);
     let button = ctx.memory(|m| m.focused()).expect("a button");
     assert!(egui::TextEdit::load_state(&ctx, button).is_none());
+    // What has it shows in the next one.
+    frame(studio, vec![]);
     assert!(studio.editing.steps.tuplet.0);
     frame(studio, vec![]);
     frame(studio, vec![keypad::tests::key('3')]);

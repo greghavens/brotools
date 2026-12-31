@@ -821,39 +821,70 @@ impl Slot {
             )
         });
         let mixes = mixes.collect::<Vec<_>>();
-        let mut known: Option<(Vec<f32>, [f64; 2])> = None;
-        // Until when anything is left inside, and the longest that it can ring.
-        let (mut reach, mut most) = (0f64, 0f64);
+        // The settings, those with all let out, and how long either rings.
+        let mut known: Option<(Vec<f32>, Vec<f32>, [f64; 2])> = None;
+        // Controls glide, so what is shut or turned down is there for a while.
+        let glide = u64::from(rate / 4);
+        // Until when anything is left inside.
+        let mut reach = 0f64;
         let (mut heard, mut open) = (0f64, false);
+        // When it was last let out, and last not bypassed.
+        let mut last_two = [None::<u64>; 2];
         for frame in self.lines.moments(first..=last, input) {
             self.lines.read(frame, self.spec.params, &mut set, &mut on);
-            let same = known.as_ref().filter(|k| k.0 == set[..]).map(|k| k.1);
+            let same = known.as_ref().filter(|k| k.0 == set[..]).map(|k| k.2);
+            // Whether what is inside rings in another way from here on.
+            let mut turns = false;
             let [own, full] = same.unwrap_or_else(|| {
                 self.process.set(&set);
                 let own = self.process.tail();
-                let mut wide = set.clone();
+                let mut wide = set.to_vec();
                 mixes.iter().for_each(|&(n, most)| wide[n] = most);
                 self.process.set(&wide);
-                [own, own.max(self.process.tail())]
+                let full = own.max(self.process.tail());
+                if let Some((_, old, [_, was])) = &known {
+                    // Two that make up for each other still count, such as a longer
+                    // line that takes less of it back.
+                    turns = *was != full;
+                    let mut one = old.clone();
+                    for n in 0..one.len() {
+                        if !turns && old[n] != wide[n] {
+                            one[n] = wide[n];
+                            self.process.set(&one);
+                            turns = self.process.tail() != *was;
+                            one[n] = old[n];
+                        }
+                    }
+                }
+                known = Some((set.to_vec(), wide, [own, full]));
+                [own, full]
             });
-            if same.is_none() {
-                known = Some((set.to_vec(), [own, full]));
-            }
             let behind = |frame: u64| frame.saturating_sub(input) as f64 / f64::from(rate);
             let at = behind(frame);
             if open {
                 // Controls glide, so what is shut here is still heard for a while.
-                heard = heard.max(behind(frame + u64::from(rate / 4)).min(reach));
+                heard = heard.max(behind(frame + glide).min(reach));
             }
-            // A longer line has what is older, and a longer decay goes on with
-            // what is left.
-            if at <= reach || at < full {
-                if full > most {
-                    reach = reach.max(at + full);
-                }
-                (reach, most) = (reach.max(full), most.max(full));
+            // What is left goes on as it is set now, however short that is. While
+            // it glides there, some still goes the way it did.
+            if at <= reach && turns {
+                let more = if at > 0. { behind(input + glide) } else { 0. };
+                reach = reach.max(at + full + more);
+            }
+            if at < full {
+                reach = reach.max(full);
             }
             open = on && own > 0. && at <= reach;
+            for (last, now) in last_two.iter_mut().zip([own > 0., on]) {
+                *last = if now { Some(frame) } else { *last };
+            }
+            // One opens as the other shuts.
+            let both = last_two
+                .iter()
+                .all(|t| t.is_some_and(|t| t + glide >= frame));
+            if both && at <= reach {
+                heard = heard.max(behind(frame + glide).min(reach));
+            }
         }
         if open {
             heard = heard.max(reach);
