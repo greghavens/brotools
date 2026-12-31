@@ -38,6 +38,10 @@ pub struct Routing {
     /// Frames of its frozen audio from ahead of the session.
     #[serde(skip)]
     pub(super) lead: usize,
+    /// How much later than on the timeline frozen audio is read, which its strip then
+    /// does not wait for. A loop so comes round with it where it did with its source.
+    #[serde(skip)]
+    pub(super) shift: i64,
     /// It is no track but this output of the session. Only set for playback.
     #[serde(skip)]
     pub(super) exit: Option<usize>,
@@ -552,8 +556,9 @@ pub fn fits(end: u64, latency: usize, rate: u32) -> Result<()> {
     Ok(())
 }
 
-/// How late the sound reaches each of these tracks, ahead of its inserts.
-pub fn arrivals(tracks: &[Track], rate: u32, off: bool) -> Result<Vec<usize>> {
+/// How late the sound reaches each of these tracks, ahead of its inserts, and how far
+/// offsets have it ahead of where it is on the timeline. The furthest counts.
+pub fn arrivals(tracks: &[Track], rate: u32, off: bool) -> Result<Vec<(usize, usize)>> {
     let mut keys = 0;
     let plan = |(t, asleep): (&Track, bool)| match asleep {
         true => Ok(Plan::default()),
@@ -570,17 +575,25 @@ pub fn arrivals(tracks: &[Track], rate: u32, off: bool) -> Result<Vec<usize>> {
             let found = tracks
                 .iter()
                 .position(|t| t.routing.auxiliary && t.name == *bus);
-            edges.extend(found.map(|to| (i, to)));
+            edges.extend(found.map(|to| (i, to, true)));
         }
         for (key, ..) in &plans[i].keys {
             let found = tracks.iter().position(|t| t.answers_to(key));
-            edges.extend(found.map(|from| (from, i)));
+            edges.extend(found.map(|from| (from, i, false)));
         }
     }
     let mut arrive = vec![0usize; tracks.len()];
+    let plays = |t: &Track| t.midi.is_some() || t.recordings().next().is_some();
+    let sounds = |t: &Track| (!t.routing.auxiliary && plays(t)).then_some(0);
+    let mut ahead = tracks.iter().map(sounds).collect::<Vec<Option<i64>>>();
     for _ in 0..=tracks.len() {
         let mut settled = true;
-        for &(from, to) in &edges {
+        for &(from, to, heard) in &edges {
+            // A key input is not heard.
+            let early = ahead[from].map(|a| a - lags[from].offset);
+            if heard && ahead[to] < early {
+                (ahead[to], settled) = (early, false);
+            }
             let leaves = lags[from].leaves(arrive[from] + lags[from].told);
             let late = later(arrive[to], leaves);
             if arrive[to] < late {
@@ -588,7 +601,8 @@ pub fn arrivals(tracks: &[Track], rate: u32, off: bool) -> Result<Vec<usize>> {
             }
         }
         if settled {
-            return Ok(arrive);
+            let ahead = ahead.iter().map(|a| a.map_or(0, |a| a.max(0) as usize));
+            return Ok(arrive.into_iter().zip(ahead).collect());
         }
     }
     Err("feedback cycle in auxiliary outputs, sends or key inputs".into())
@@ -834,11 +848,16 @@ impl Graph {
         timing.tracks = held.collect();
         // Automation of a send counts from the audio that it comes with.
         let due = |i: usize, e: &Edge| late[i] + wait(arrive[e.target], leaves[i]);
+        // What frozen audio is read later by does not wait again.
+        let enters = |i: usize, arrive: usize| {
+            let own = &tracks[i].routing;
+            wait(arrive + lags[i].printed - own.lead, own.shift)
+        };
         // Add up every delay line before allocating the first one.
         let mut frames = 0f64;
         for (i, node) in nodes.iter().enumerate() {
             if !node.auxiliary {
-                frames += (arrive[i] + lags[i].printed - tracks[i].routing.lead) as f64;
+                frames += enters(i, arrive[i]) as f64;
             }
             if !tracks[i].gain_points.is_empty() {
                 frames += late[i] as f64;
@@ -882,7 +901,7 @@ impl Graph {
             node.over = lags[i].over as f64 / f64::from(rate);
             node.offset = lags[i].offset as f64 / f64::from(rate);
             if !node.auxiliary {
-                node.entry = Pad::new(arrive[i] + lags[i].printed - tracks[i].routing.lead);
+                node.entry = Pad::new(enters(i, arrive[i]));
             }
             if !tracks[i].gain_points.is_empty() {
                 node.level = Pad::new(late);
