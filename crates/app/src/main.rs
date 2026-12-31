@@ -235,6 +235,10 @@ struct Control {
     /// What it goes on from, and whether it has done so.
     prior: Option<std::sync::Weak<Self>>,
     begun: AtomicBool,
+    /// When its last block began, by `nanos`, the frame that is heard this much later.
+    beat: [AtomicU64; 3],
+    /// How often that was written, twice each time, so that nobody takes half of it.
+    beats: AtomicU64,
     /// The turns that it goes on counting from.
     inherited: AtomicU64,
     /// Reads what its player needs from a frame on.
@@ -249,7 +253,36 @@ struct Moment {
     /// How often the loop came round in between.
     turns: u64,
 }
+/// Since the first time that anybody asked, which is ahead of any callback, as every
+/// stream begins with that. Never zero.
+fn nanos(at: Instant) -> u64 {
+    static FIRST: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let first = FIRST.get_or_init(Instant::now);
+    at.saturating_duration_since(*first).as_nanos() as u64 + 1
+}
 impl Control {
+    fn beats(&self, own: [u64; 3]) {
+        let count = self.beats.load(Relaxed);
+        self.beats.store(count + 1, Relaxed);
+        std::sync::atomic::fence(Release);
+        for (to, own) in self.beat.iter().zip(own) {
+            to.store(own, Relaxed);
+        }
+        self.beats.store(count + 2, Release);
+    }
+    /// The frame that is heard at this moment, below zero ahead of the first. None before
+    /// the first block, in a pause and behind the end.
+    fn heard_at(&self, at: Instant, rate: u32) -> Option<f64> {
+        let [began, frame, late] = (0..100).find_map(|_| {
+            let count = self.beats.load(Acquire);
+            let own = self.beat.each_ref().map(|n| n.load(Relaxed));
+            std::sync::atomic::fence(Acquire);
+            let whole = count.is_multiple_of(2) && self.beats.load(Relaxed) == count;
+            whole.then_some(own)
+        })?;
+        let since = nanos(at) as f64 - began as f64 - late as f64;
+        (began > 0).then(|| frame as i64 as f64 + since / 1e9 * f64::from(rate))
+    }
     /// Has everything there that sounds after a jump to this frame. Call it ahead of
     /// that, and never in the callback.
     fn prepare(&self, frame: u64) {
@@ -566,6 +599,8 @@ struct Renderer {
     share: [f32; 2],
     /// When its take lets the inputs in, if not all the time.
     cue: Option<stage::Cue>,
+    /// When its first frame is to be heard, if that matters.
+    due: Option<Instant>,
     /// Frames of a count-off before the player starts.
     wait: u64,
     /// Where the pass began, and what its player counted then.
@@ -605,6 +640,7 @@ impl Renderer {
             fed: false,
             share: [0.; 2],
             cue: None,
+            due: None,
             wait: 0,
             began,
             start: began,
@@ -613,6 +649,7 @@ impl Renderer {
     }
     fn count(&mut self, count: stage::Count) {
         self.wait = count.frames;
+        self.due = count.due;
         self.clicks = count.player.map(|player| {
             let late = self.player.latency().saturating_sub(player.latency());
             Box::new(Clicks::new(player, late as u64))
@@ -711,6 +748,8 @@ impl Renderer {
             clock.playing(count, now, time.playback.duration_since(time.callback));
         }
         if commands != [0; 2] {
+            // Whatever is asked for now takes the place of a start in time.
+            self.due = None;
             self.change();
             self.drain_until = None;
         }
@@ -729,6 +768,29 @@ impl Renderer {
         if commands != [0; 2] && !(commands == [PLAY, 0] && was) {
             self.begins();
         }
+        let late = time.playback.duration_since(time.callback);
+        let rate = f64::from(self.player.sample_rate());
+        let late = late + Duration::from_secs_f64(self.player.latency() as f64 / rate);
+        if let Some(due) = self.due.take() {
+            // Whatever the device needs to start, its first frame comes in time, or
+            // those that are too late are left out.
+            let heard = now + late;
+            self.wait = (due.saturating_duration_since(heard).as_secs_f64() * rate) as u64;
+            self.ctrl.waits.store(self.wait, Relaxed);
+            let gone = (heard.saturating_duration_since(due).as_secs_f64() * rate) as u64;
+            if gone > 0 {
+                self.player
+                    .seek(self.player.position().saturating_add(gone));
+                self.player.play();
+                self.begins();
+            }
+        }
+        let frame = self.player.position() as i64 - self.wait as i64;
+        // What rings on behind the end, or a pause, has no place of its own.
+        let runs = self.playing && !self.retiring && self.player.position() < self.player.end();
+        let began = if runs { nanos(now) } else { 0 };
+        self.ctrl
+            .beats([began, frame as u64, late.as_nanos() as u64]);
         self.start = (self.player.position(), self.player.turns());
         if self.wait > 0 && (self.retiring || !self.playing) {
             self.wait = 0;

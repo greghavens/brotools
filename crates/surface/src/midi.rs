@@ -257,6 +257,46 @@ impl Port for Open {
     }
 }
 
+type Tell = Box<dyn FnMut(Instant, &[u8]) + Send>;
+/// An input that hears time code too, which all others leave out.
+pub(crate) struct Taken {
+    _input: MidiInputConnection<Tell>,
+    /// Last, so the port has closed before another can take it.
+    _claim: Claim,
+}
+pub(crate) type Said = MidiOutputConnection;
+pub(crate) fn hear(
+    name: &str,
+    tell: impl FnMut(Instant, &[u8]) + Send + 'static,
+) -> Result<Taken, String> {
+    let turn = turn_soon()?;
+    let mut from = input()?;
+    from.ignore(Ignore::ActiveSense);
+    let (all, names) = inputs(&from, Inputs::look);
+    drop(turn);
+    let at = names.iter().position(|n| n == name);
+    let at = at.ok_or_else(|| format!("{name} is not there"))?;
+    let claim = Claim::new(&all.listed[at], "for timecode")?;
+    let tell: Tell = Box::new(tell);
+    let arrive = |_, bytes: &[u8], tell: &mut Tell| {
+        tell(Instant::now(), bytes);
+    };
+    let input = from.connect(&all.ports[at], "in", arrive, tell);
+    Ok(Taken {
+        _input: input.map_err(|e| e.to_string())?,
+        _claim: claim,
+    })
+}
+pub(crate) fn say(name: &str) -> Result<Said, String> {
+    let turn = turn_soon()?;
+    let to = output()?;
+    let (all, names) = outputs(&to);
+    drop(turn);
+    let at = names.iter().position(|n| n == name);
+    let at = at.ok_or_else(|| format!("{name} is not there"))?;
+    to.connect(&all.ports[at], "out").map_err(|e| e.to_string())
+}
+
 /// The same ports for keyboards. They need no output.
 #[derive(Default)]
 pub struct MidiKeys;

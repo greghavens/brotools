@@ -49,7 +49,7 @@ impl Mode {
         }
     }
     /// Whether a pass is recorded in the background for punches.
-    fn punches(self) -> bool {
+    pub(super) fn punches(self) -> bool {
         matches!(self, Self::Quick | Self::Track)
     }
 }
@@ -231,6 +231,16 @@ impl Live {
     pub fn by_track(&self) -> Option<BTreeSet<usize>> {
         let open = self.by_track && self.stopping.is_none();
         open.then(|| self.lanes.iter().map(|l| l.track).collect())
+    }
+    /// Its Record button punches, and does not end it.
+    pub fn punches(&self) -> bool {
+        self.button.is_some()
+    }
+    /// Whether it records right now, and whether it still plays, as others are told.
+    pub fn standing(&self) -> [bool; 2] {
+        let on = self.stopping.is_none();
+        let records = self.button.unwrap_or(!self.counting && self.within());
+        [on && records, on]
     }
     /// The Record button is down, whether or not a track records.
     /// Record begins or ends a punch in it.
@@ -712,6 +722,7 @@ fn went_down(i: &mut egui::InputState, held: egui::Modifiers, own: egui::Key) ->
 impl Studio {
     /// The Record button of the transport.
     pub(super) fn press_record(&mut self) -> Result<()> {
+        self.sync.hand();
         if self.tape.live.is_some() {
             return self.press_live();
         } else if !self.tape.ready && self.dialog_open() {
@@ -823,6 +834,10 @@ impl Studio {
     /// Where a take begins now, the range it covers if one is selected, and
     /// whether it goes over that again and again.
     pub(super) fn place(&self) -> Place {
+        if self.sync.takes {
+            // From where the code is, whatever is selected.
+            return (self.cursor, None, false);
+        }
         let range = self.time_range();
         let range = range.filter(|_| !self.tape.mode.punches());
         let round = self.goes_round();
@@ -864,9 +879,10 @@ impl Studio {
         if cycle && range.as_ref().is_some_and(short) {
             return Err("a loop to record in lasts at least a tenth of a second".into());
         }
-        let [before, after] = self.rolls.active();
+        let online = self.sync.takes;
+        let [before, after] = if online { [0; 2] } else { self.rolls.active() };
         // The Play Start Marker takes the place of the pre-roll.
-        let before = match self.dynamic.on && !quick && self.dynamic.at < start {
+        let before = match self.dynamic.on && !online && !quick && self.dynamic.at < start {
             true => start - self.dynamic.at,
             false => before,
         };
@@ -1122,6 +1138,7 @@ impl Studio {
     }
     /// The keys that end a take work ahead of any dialog.
     pub(super) fn stop_keys(&mut self, ctx: &egui::Context) {
+        let sync = &mut self.sync;
         let Some(live) = &mut self.tape.live else {
             if self.waiting() && ctx.input_mut(cancel_key) {
                 self.give_up_wait();
@@ -1136,12 +1153,15 @@ impl Studio {
         };
         let typing = ctx.wants_keyboard_input();
         if ctx.input_mut(cancel_key) {
+            sync.hand();
             live.cancel();
         } else if ctx.input_mut(record_key) {
+            sync.hand();
             if let Err(e) = self.press_live() {
                 self.status = format!("Error · {e}");
             }
         } else if !typing && ctx.input_mut(play_key) {
+            sync.hand();
             live.stop();
         }
         if self.asked() {
