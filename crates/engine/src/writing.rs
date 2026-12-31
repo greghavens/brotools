@@ -53,6 +53,13 @@ pub struct Automated {
     /// No mode writes the volume, the pan or the mute.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub safe: bool,
+    /// What is written of levels goes into their trims, which change them by that
+    /// much.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub trim: bool,
+    /// Changes the volume over time, until that takes it over.
+    #[serde(skip_serializing_if = "<[GainPoint]>::is_empty")]
+    pub trims: Points,
 }
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
 #[serde(deny_unknown_fields)]
