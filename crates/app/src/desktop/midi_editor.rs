@@ -59,6 +59,10 @@ pub(super) enum Source {
     Window(u64),
 }
 impl Editors {
+    pub fn fresh_id(&mut self) -> u64 {
+        self.next += 1;
+        self.next - 1
+    }
     /// Fade out what still sounds and forget what is over.
     pub fn hush(&mut self) {
         self.sweep();
@@ -234,9 +238,22 @@ pub(super) struct Editor {
     turned: u64,
     /// Where time was taken hold of on the ruler.
     ruled: Option<u64>,
-    hover: Option<(u64, u8)>,
+    pub hover: Option<(u64, u8)>,
+    /// It shows pages with staves, as the Score Editor.
+    pub sheet: Option<Box<score_editor::Sheet>>,
 }
 impl Editor {
+    /// How large the pages of a score are.
+    pub fn scale(&self) -> f32 {
+        (self.wide / 45.).clamp(0.4, 5.)
+    }
+    pub fn magnify(&mut self, by: f32) {
+        self.wide = (self.scale() * by).clamp(0.4, 5.) * 45.;
+    }
+    /// Whether the view goes along with playback.
+    pub fn follows(&self) -> bool {
+        matches!(self.scrolling, Scrolling::Page | Scrolling::Continuous)
+    }
     pub(super) fn new(id: u64, track: usize) -> Self {
         Self {
             id,
@@ -273,6 +290,7 @@ impl Editor {
             turned: 0,
             ruled: None,
             hover: None,
+            sheet: None,
         }
     }
     /// The pencil only writes on tracks in view.
@@ -303,6 +321,7 @@ impl Editor {
 enum Ask {
     Operations,
     Events,
+    Score,
     Twin,
     Target,
     Command(Do),
@@ -497,6 +516,10 @@ impl Studio {
         let name = match self.editors.next {
             0 | 1 => "MIDI Editor".to_owned(),
             _ => format!("MIDI Editor {}", ed.id + 1),
+        };
+        let name = match ed.sheet {
+            Some(_) => "Score Editor".to_owned(),
+            None => name,
         };
         let mut builder = egui::ViewportBuilder::default()
             .with_title(&name)
@@ -709,7 +732,16 @@ impl Studio {
             self.midi_tracks(ui, place, ed);
             body.min.x = place.right() + 4.;
         }
-        self.midi_body(ui, body, ed, &mut asked);
+        if ed.sheet.is_some() {
+            let any = !ed.hand.chosen.is_empty();
+            let holds = self.editors.held.is_some();
+            let mut menu = |ui: &mut egui::Ui, ed: &mut Editor| {
+                notes_menu(ui, ed, any, holds, &mut asked);
+            };
+            self.score_body(ui, body, ed, &mut menu);
+        } else {
+            self.midi_body(ui, body, ed, &mut asked);
+        }
         let mut hand = std::mem::take(&mut ed.hand);
         self.spot_note(ui.ctx(), Some(ed.id), &mut hand);
         ed.hand = hand;
@@ -722,6 +754,12 @@ impl Studio {
                 let mut twin = ed.twin(id);
                 (twin.grid, twin.entry) = (ed.grid, ed.entry);
                 self.editors.open.push(twin);
+            }
+            // The Score Editor shows its own tracks.
+            Some(Ask::Target) if ed.sheet.is_some() => {}
+            Some(Ask::Score) => {
+                let shown = ed.pencil.first().copied();
+                shown.into_iter().for_each(|t| self.open_score_editor(t));
             }
             Some(Ask::Target) => {
                 ed.target = !ed.target;
@@ -1021,6 +1059,7 @@ impl Studio {
         let rows = Rows {
             top: notes.top() - ed.top * ed.high,
             high: ed.high,
+            staff: None,
             keys,
         };
         let p = ui.painter_at(notes);
@@ -1662,7 +1701,9 @@ impl Studio {
         let press = key(
             ui,
             place,
-            Key::new("Target", help).lit(ed.target, RED.gamma_multiply(0.75)),
+            Key::new("Target", help)
+                .lit(ed.target, RED.gamma_multiply(0.75))
+                .enabled(ed.sheet.is_none()),
         );
         for size in [6., 3.] {
             let line = Stroke::new(1.2_f32, C::WHITE);
@@ -2205,7 +2246,11 @@ fn notes_menu(ui: &mut egui::Ui, ed: &mut Editor, any: bool, holds: bool, asked:
         *asked = Some(Ask::Twin);
         ui.close();
     }
-    ui.add_enabled(false, egui::Button::new("Open In Score Editor"));
+    let score = egui::Button::new("Open In Score Editor");
+    if ui.add_enabled(ed.sheet.is_none(), score).clicked() {
+        *asked = Some(Ask::Score);
+        ui.close();
+    }
     if ui.button("Open In MIDI Event List").clicked() {
         *asked = Some(Ask::Events);
         ui.close();
