@@ -149,6 +149,17 @@ impl Toggle {
             inside.span = None;
         }
     }
+    /// The selection that comes back.
+    pub fn span(&self) -> Option<&tools::Span> {
+        let span = self.inside.as_ref()?.span.as_ref();
+        span.map(|(span, _)| span)
+    }
+    /// Its lane is gone, so it is one of the track.
+    pub fn leave_lane(&mut self) {
+        if let Some((span, _)) = self.inside.as_mut().and_then(|i| i.span.as_mut()) {
+            *span = span.clone().in_lane(None);
+        }
+    }
     /// The transport took the insertion point along, which selects nothing.
     pub fn carry_point(&mut self, from: &tools::Span, to: &tools::Span) {
         if let Some((_, point)) = self.inside.as_mut().and_then(|i| i.span.as_mut())
@@ -302,8 +313,14 @@ impl Studio {
         }
         self.show_view(inside.view);
         self.reveal = self.selected_rows().first().copied();
-        // Only if nothing else has been selected since.
-        if let Some((span, point)) = inside.span
+        // Only if nothing else has been selected since. An edit may have closed its
+        // lane.
+        let span = inside.span.map(|(span, point)| {
+            let shown = self.lane_shown(Some(&span));
+            let lane = span.lane().filter(|_| shown);
+            (span.in_lane(lane), point)
+        });
+        if let Some((span, point)) = span
             && self.selection.is_none()
             && self.span.as_ref() == Some(&point)
             && let Err(e) = self.mark(span)
