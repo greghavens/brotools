@@ -2,6 +2,7 @@
 //! its edits into. That is a generated one with a mono and a stereo audio track and
 //! nothing else of note, whose tracks go again.
 use super::{
+    newcomers,
     original::{Original, publish},
     recordings, tree,
 };
@@ -193,10 +194,6 @@ fn collect(
     Ok(())
 }
 
-/// How the tracks of the document begin that an export starts from. They go again, as
-/// far as others take their places. No track of a user is called like this.
-const TRACK: &str = "Blank \u{2020} ";
-
 /// Write the session into a hidden folder next to `to`, which must not exist. All that a
 /// Pro Tools session of ours cannot hold is named.
 pub fn export(
@@ -303,10 +300,14 @@ pub fn export(
     let project = path.with_extension("brotools");
     let raw = skeleton(depths, rate)?;
     let out = Original::blank(&path, raw, &project).rewrite(&now)?;
-    let blank = |name: &str| name.starts_with(TRACK);
-    missing.extend(out.missing.into_iter().filter(|line| !blank(line)));
-    if out.reopened.tracks.iter().any(|t| blank(&t.name)) {
-        missing.push("No audio track goes along, so the new session has an empty one".into());
+    missing.extend(out.missing);
+    // Those that the document was made with go, as far as others take their places.
+    let own = |t: &&brotools_engine::Track| newcomers::is_new(t);
+    let all = &out.reopened.tracks;
+    match all.iter().filter(own).count() {
+        n if n == all.len() => {}
+        0 => missing.push("No audio track goes along, so the new session has an empty one".into()),
+        _ => missing.push("The new session has an empty track beside yours".into()),
     }
     publish(&path, |f| Ok(f.write_all(&out.bytes)?), || Ok(()))?;
     // Nobody gets a file that we cannot read ourselves.
