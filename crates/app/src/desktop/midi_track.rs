@@ -12,6 +12,8 @@ pub(super) struct Strip<'a> {
     pub track: usize,
     /// The curve over it has the mouse.
     pub covered: bool,
+    /// Its clips show in place of the notes.
+    pub clips: bool,
     pub lane: Rect,
     pub color: C,
     pub tool: tools::Tool,
@@ -65,6 +67,10 @@ impl Strip<'_> {
             velocity: self.entry.velocity,
         };
         let p = ui.painter_at(self.lane);
+        if self.clips {
+            // The clips draw what they hold.
+            return false;
+        }
         if notes.is_empty() {
             let at = self.lane.left_center() + vec2(10., 0.);
             let words = "No notes yet";
@@ -340,7 +346,7 @@ impl Studio {
     /// Every track that can hold notes.
     pub(super) fn instruments(&self) -> Vec<usize> {
         let tracks = self.doc.iter().flat_map(|d| d.tracks.iter().enumerate());
-        let own = tracks.filter(|(_, t)| t.midi.is_some());
+        let own = tracks.filter(|(_, t)| t.midi.is_some() && !t.shows_note_clips());
         own.map(|(i, _)| i).collect()
     }
 }
