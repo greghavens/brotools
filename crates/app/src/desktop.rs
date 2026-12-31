@@ -2112,6 +2112,12 @@ impl Studio {
                 self.open_routes(routes::Page::Bus);
                 return;
             }
+            // Input monitoring has the same key without Alt, and takes both.
+            let held = ctx.input(|i| window::struck(i, egui::Key::I));
+            let both = egui::Modifiers::ALT | egui::Modifiers::SHIFT;
+            if held.is_some_and(|m| m.matches_exact(both)) {
+                return self.ask_session_data();
+            }
             if self.arm_keys(ctx) {
                 return;
             }
@@ -2123,9 +2129,6 @@ impl Studio {
             };
             if pressed(all | Modifiers::SHIFT, Key::I) {
                 return self.import(false);
-            }
-            if pressed(Modifiers::SHIFT | Modifiers::ALT, Key::I) {
-                return self.ask_session_data();
             }
             if pressed(all, Key::I) {
                 return self.ask_beat();
