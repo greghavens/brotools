@@ -15,6 +15,8 @@ pub(super) enum Special {
     /// Add copied notes and controllers to those that are there.
     Merge,
     Thin,
+    /// Put what was copied in a lane into the one that is selected.
+    ToCurrent,
 }
 /// Automation and controllers of a stretch, by track.
 pub(super) struct Curves {
@@ -216,6 +218,8 @@ impl Studio {
                 doc.thin_automation(&tracks, range, Moves::All, Thin::default())?;
                 "Thinned automation"
             }
+            // It goes through the lanes and never gets here.
+            Special::ToCurrent => return Err("select a range in an automation lane first".into()),
             Special::Merge => {
                 let held = self.clipboard.as_ref().ok_or("copy notes first")?;
                 if let clipboard::Audio::Curves(held) = held {
