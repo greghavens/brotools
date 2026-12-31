@@ -3,7 +3,7 @@
 //! copied goes to the same curve of the track it is pasted on, or with "To
 //! Current Automation Type" into the lane that is selected.
 use super::*;
-use brotools_engine::{Piece, Playlist};
+use brotools_engine::{Kind, Piece, Playlist};
 use edits::Command;
 use lane_edit::{held_by, others};
 use riding::What;
@@ -25,16 +25,22 @@ pub(super) struct Points {
     lead: usize,
 }
 /// The tracks that take part in an edit of such a curve on these, in their
-/// order: with their groups, and only those that have a lane of this kind. Also
-/// how many of them have none. Copying and pasting go by the same list, so that
-/// what was cut fits its place again.
+/// order and with their groups. Those that only follow need a lane of this kind.
+/// The ones that were chosen stay in any case, so that each gets the row that is
+/// meant for it, and only basic folders have no part in anything. Also how many
+/// are left out. Copying and pasting go by the same list, so that what was cut
+/// fits its place again.
 fn taking_part(doc: &Session, tracks: &BTreeSet<usize>, what: What) -> (BTreeSet<usize>, usize) {
     let mut all = tracks.clone();
     for &i in tracks {
         all.extend(doc.point_followers(i, what.attribute(), false));
     }
     let count = all.len();
-    all.retain(|&i| what.has_kind(&doc.tracks[i]));
+    all.retain(|&i| {
+        let track = &doc.tracks[i];
+        let own = tracks.contains(&i) && track.kind() != Kind::Folder;
+        own || what.has_kind(track)
+    });
     let left = count - all.len();
     (all, left)
 }
@@ -184,7 +190,8 @@ impl Studio {
             1 => "Duplicated automation",
             _ => "Repeated automation",
         };
-        self.lay_points(&made, &BTreeSet::from([track]), None, &to, done)
+        // Its own place is known, as it is where it came from.
+        self.lay_points(&made, &BTreeSet::from([track]), Some(what), &to, done)
     }
     /// On the same curve of the tracks that are selected, whatever lane is.
     fn paste_points(&mut self, fill: bool) -> Result<()> {
@@ -275,26 +282,33 @@ impl Studio {
                 _ => apart += 1,
             }
         }
+        // A slot of one track means nothing on another, so these two stay together.
         let own = rows.iter().find(|r| tracks.contains(&r.0));
-        let &(first, what, _) = own
-            .or(rows.first())
-            .ok_or("there is nothing to paste on this track")?;
+        let own = own.map(|r| (r.0, r.1));
+        let any = own.or(rows.first().map(|r| (r.0, r.1)));
+        let (first, what) = any.ok_or("there is nothing to paste on this track")?;
         let name = what.name(&doc.tracks[first]);
         let rows = rows.iter().map(|r| (r.0, r.1.playlist(), r.2));
         let mut next = doc.clone();
         next.paste_curves(&rows.collect::<Vec<_>>(), range)?;
         self.put_curves(next)?;
-        self.show_laid(tracks, what, range)?;
+        // Without a row of its own the lane that is selected still tells where
+        // copies of it or a paste into it went. Any other paste changed nothing
+        // there.
+        let lane = self.chosen_lane().map(|l| (l.0, l.2));
+        let lane = lane.filter(|l| into == Some(l.1));
+        if let Some((track, what)) = own.or(lane) {
+            self.show_laid(track, what, range)?;
+        }
         self.status = format!("{done} · {name}{}", lane_edit::apart(apart));
         Ok(())
     }
-    /// Selects what was pasted, if a lane was selected and one shows it. A range
-    /// on the track itself stays there.
-    fn show_laid(&mut self, tracks: &BTreeSet<usize>, what: What, at: &Range<u64>) -> Result<()> {
+    /// Selects what was pasted into this curve of this track, if a lane was
+    /// selected and one shows it. A range on the track itself stays there.
+    fn show_laid(&mut self, track: usize, what: What, at: &Range<u64>) -> Result<()> {
         let Some((own, lane, shows)) = self.chosen_lane() else {
             return Ok(());
         };
-        let track = tracks.first().copied().unwrap_or(own);
         let same = (own, shows) == (track, what);
         let lane = same.then_some(lane);
         let lane = lane.or_else(|| self.auto_lanes.id(track, what));
