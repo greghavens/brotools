@@ -72,6 +72,8 @@ pub(super) enum LaneDid {
     /// Move one controller event, or remove it.
     Point(usize, Option<(u64, u16)>),
     Seek(u64),
+    /// A stroke turns more often than can be drawn.
+    TooLong,
     /// Notes chosen by their stalk or by time.
     Choose(BTreeSet<Id>, Option<Range<u64>>),
     Remove,
@@ -250,6 +252,7 @@ pub(super) fn show(ui: &mut egui::Ui, area: Rect, lane: &mut Lane, sight: &Sight
     }
     let mut edits = Edits::new();
     let mut drawn: Option<Drawn> = None;
+    let mut long = false;
     let mut held: Option<(usize, (u64, u16))> = None;
     // The toolkit ends a drag on Escape as if the button had been let go.
     if tools::escaped(ui.ctx()) {
@@ -298,8 +301,10 @@ pub(super) fn show(ui: &mut egui::Ui, area: Rect, lane: &mut Lane, sight: &Sight
             }
             (Way::Draw, What::Velocity) => {
                 let reach = reach(&pull.path);
-                let edges = edges(sight, &reach);
-                for p in points.iter().filter(|p| reach.contains(&p.1)) {
+                let turns = edges(sight, &reach);
+                long = turns.is_none();
+                let edges = turns.unwrap_or_default();
+                for p in points.iter().filter(|p| !long && reach.contains(&p.1)) {
                     let id = p.3;
                     let only = &sight.hand.chosen;
                     if !only.is_empty() && !only.contains(&id) {
@@ -356,10 +361,16 @@ pub(super) fn show(ui: &mut egui::Ui, area: Rect, lane: &mut Lane, sight: &Sight
                     drawn = Some((range, moved));
                 }
             }
-            (Way::Draw, What::Values(..)) => drawn = Some(strokes(sight, &pull.path)),
+            (Way::Draw, What::Values(..)) => {
+                drawn = strokes(sight, &pull.path);
+                long = drawn.is_none();
+            }
             _ => {}
         }
         if touch.drag_stopped() {
+            if long {
+                did.push(LaneDid::TooLong);
+            }
             if !edits.is_empty() {
                 did.push(LaneDid::Edit(std::mem::take(&mut edits)));
             }
@@ -526,10 +537,10 @@ fn reach(path: &[(u64, f32)]) -> std::ops::RangeInclusive<u64> {
     let ticks = path.iter().map(|p| p.0);
     ticks.clone().min().unwrap_or(0)..=ticks.max().unwrap_or(0)
 }
-/// Where a pattern turns. Other strokes do not turn.
-fn edges(sight: &Sight, reach: &std::ops::RangeInclusive<u64>) -> Vec<u64> {
+/// Where a pattern turns, unless that is too often. Other strokes do not turn.
+fn edges(sight: &Sight, reach: &std::ops::RangeInclusive<u64>) -> Option<Vec<u64>> {
     match sight.shape {
-        Shape::Free | Shape::Line => vec![],
+        Shape::Free | Shape::Line => Some(vec![]),
         _ => sight.grid.edges(reach, sight.bars),
     }
 }
@@ -545,13 +556,13 @@ fn stroke(sight: &Sight, path: &[(u64, f32)], edges: &[u64], tick: u64) -> f32 {
     part.map_or(last.1, |w| Shape::Line.value(w[0], w[1], &[], tick))
 }
 /// A stroke as steps close enough for the ear, without repeats.
-fn strokes(sight: &Sight, path: &[(u64, f32)]) -> Drawn {
+fn strokes(sight: &Sight, path: &[(u64, f32)]) -> Option<Drawn> {
     let reach = reach(path);
     let ppq = sight.doc.tracks.iter().find_map(|t| t.midi.as_ref());
     // Ten milliseconds at 120 beats, or coarser on very long strokes.
     let fine = ppq.map_or(10, |m| u64::from(m.ppq) / 50).max(1);
     let step = fine.max((reach.end() - reach.start()) / 20_000);
-    let edges = edges(sight, &reach);
+    let edges = edges(sight, &reach)?;
     let mut turns = edges.iter().copied().peekable();
     let mut out: Vec<(u64, u16)> = Vec::new();
     let mut at = *reach.start();
@@ -568,7 +579,7 @@ fn strokes(sight: &Sight, path: &[(u64, f32)]) -> Drawn {
         let turn = turns.peek().copied().unwrap_or(u64::MAX);
         at = at.saturating_add(step).min(turn).min(*reach.end());
     }
-    (*reach.start()..reach.end().saturating_add(1), out)
+    Some((*reach.start()..reach.end().saturating_add(1), out))
 }
 
 fn header(ui: &mut egui::Ui, area: Rect, lane: &Lane, sight: &Sight, did: &mut Vec<LaneDid>) {
