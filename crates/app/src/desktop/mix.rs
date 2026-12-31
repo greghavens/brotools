@@ -167,45 +167,48 @@ impl Meters {
             }
             meter.peak = fresh[1].into_iter().fold(meter.peak, f32::max);
         }
-        self.sends.resize(count, vec![]);
-        for (i, sends) in self.sends.iter_mut().enumerate() {
-            let Some(mixer) = mixer else {
-                sends.iter_mut().for_each(|s| s.hear([0.; 2], 0.9));
-                continue;
-            };
-            let mut there = 0;
-            for (n, fresh) in mixer.take_send_peaks(i).enumerate() {
-                if n == sends.len() {
-                    sends.push(SendMeter::default());
-                }
-                let heard = if other.contains(&i) { [0.; 2] } else { fresh };
-                sends[n].hear(heard, 0.9);
-                there = n + 1;
+    }
+    /// The same for the sends that the session has. What the mixer does not know,
+    /// as in a take, is silent, and so is what `other` tracks play.
+    pub fn listen_sends(
+        &mut self,
+        mixer: Option<&brotools_engine::Mixer>,
+        doc: Option<&Session>,
+        other: &BTreeSet<usize>,
+    ) {
+        let tracks = doc.map_or(&[][..], |d| &d.tracks);
+        self.sends.resize(tracks.len(), vec![]);
+        for (i, (sends, track)) in self.sends.iter_mut().zip(tracks).enumerate() {
+            sends.resize(track.routing.sends.len(), SendMeter::default());
+            let fresh = mixer.map(|m| m.take_send_peaks(i));
+            let mut fresh = fresh.into_iter().flatten();
+            for meter in sends {
+                let heard = fresh.next().filter(|_| !other.contains(&i));
+                meter.hear(heard.unwrap_or_default(), 0.9);
             }
-            sends.truncate(there);
         }
     }
     /// The same as `feed` for what the input of a track sends.
-    pub fn feed_sends(&mut self, i: usize, levels: impl Iterator<Item = [f32; 2]>) {
-        let Some(sends) = self.sends.get_mut(i) else {
-            return;
-        };
-        for (n, new) in levels.enumerate() {
-            // Without playback nothing else has told of them.
-            if n == sends.len() {
-                sends.push(SendMeter::default());
-            }
-            sends[n].hear(new, 1.);
-        }
+    pub fn feed_sends(&mut self, i: usize, levels: Vec<[f32; 2]>) {
+        let own = self.sends.get_mut(i).into_iter().flatten();
+        own.zip(levels).for_each(|(send, new)| send.hear(new, 1.));
     }
-    /// Lights belong to sends that may have moved or gone.
-    pub fn follow_sends(&mut self, old: &Session, new: &Session) {
-        let both = old.tracks.iter().zip(&new.tracks);
-        for (sends, (old, new)) in self.sends.iter_mut().zip(both) {
-            let mut both = old.routing.sends.iter().zip(&new.routing.sends);
-            if both.any(|(a, b)| a.mark.id() != b.mark.id()) {
-                sends.clear();
-            }
+    /// Levels and lights go along with their sends. `places` has the new place of
+    /// each track.
+    pub fn follow_sends(&mut self, places: &[Option<usize>], old: &Session, new: &Session) {
+        let was = std::mem::take(&mut self.sends);
+        self.sends = vec![vec![]; new.tracks.len()];
+        for ((meters, old), to) in was.iter().zip(&old.tracks).zip(places) {
+            let Some((to, new)) = to.and_then(|n| Some((n, new.tracks.get(n)?))) else {
+                continue;
+            };
+            let own = |send: &BusSend| {
+                let id = send.mark.id()?;
+                let mut all = old.routing.sends.iter();
+                meters.get(all.position(|s| s.mark.id() == Some(id))?)
+            };
+            let sends = new.routing.sends.iter();
+            self.sends[to] = sends.map(|s| own(s).copied().unwrap_or_default()).collect();
         }
     }
     /// Track > Clear All Clip Indicators.
@@ -437,7 +440,7 @@ impl Studio {
         if !ui.input(|i| i.pointer.primary_down()) {
             self.board.drag = None;
         }
-        if dark.is_some() && ui.input(|i| i.modifiers.alt) {
+        if dark.is_some() && window::click_keys(ui).alt {
             self.meters.darken();
         } else if let Some(meter) = dark.and_then(|i| self.meters.strips.get_mut(i)) {
             (meter.clipped, meter.peak) = (false, 0.);
@@ -454,7 +457,8 @@ impl Studio {
     pub(super) fn release_faders(&mut self, ctx: &egui::Context) {
         // A button that is only pressed is no drag, and its click still counts.
         self.held = ctx.dragged_id().is_some();
-        if std::mem::take(&mut self.overtaken) {
+        // Another drag may begin in the frame in which that one ends.
+        if std::mem::take(&mut self.overtaken) && !tools::let_go(ctx) {
             ctx.stop_dragging();
         }
         // A hand on a control surface does not keep what the mouse has let go.
@@ -464,6 +468,9 @@ impl Studio {
             if !self.sends.holding() {
                 self.turning = None;
             }
+            self.let_go(|hand, _| hand == riding::Hand::Window);
+        } else if self.sends.gone() {
+            // The button is still down, but no hand is on the send any more.
             self.let_go(|hand, _| hand == riding::Hand::Window);
         }
     }
@@ -1046,7 +1053,7 @@ pub(super) fn dial(ui: &mut egui::Ui, at: Rect, name: &str, value: &mut f32) -> 
     let touch = ui.interact(at, ui.id().with(name), egui::Sense::click_and_drag());
     let on = ui.is_enabled();
     touch.widget_info(|| egui::WidgetInfo::slider(on, f64::from(*value), name));
-    if touch.double_clicked() || touch.clicked() && ui.input(|i| i.modifiers.alt) {
+    if touch.double_clicked() || touch.clicked() && window::click_keys(ui).alt {
         *value = 0.;
     } else if touch.dragged() {
         let moved = touch.drag_delta();
@@ -1096,7 +1103,7 @@ pub(super) fn fader(ui: &mut egui::Ui, area: Rect, gain: &mut f32) -> bool {
     let slot = Rect::from_center_size(area.center(), vec2(4., area.height() - thick));
     let y = |gain: f32| slot.bottom() - throw(gain) * slot.height();
     let held = ui.id().with("hold");
-    if touch.double_clicked() || touch.clicked() && ui.input(|i| i.modifiers.alt) {
+    if touch.double_clicked() || touch.clicked() && window::click_keys(ui).alt {
         *gain = 1.;
     } else if touch.drag_started()
         && let Some(from) = ui.input(|i| i.pointer.press_origin())
