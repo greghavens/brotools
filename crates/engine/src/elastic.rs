@@ -67,6 +67,9 @@ fn is_unshifted(cents: &i32) -> bool {
 }
 /// Two octaves, up or down.
 pub const MOST_CENTS: i32 = 2_400;
+pub(super) fn is_shift(cents: i32) -> bool {
+    (-MOST_CENTS..=MOST_CENTS).contains(&cents)
+}
 impl Clip {
     /// How much higher it sounds than its recording, in hundredths of a semitone.
     pub fn cents(&self) -> i32 {
@@ -189,7 +192,7 @@ fn plan(sides: &[&Clip], edit: WarpEdit, how: Elastic, length: u64, more: u64) -
         WarpEdit::Clear => 0,
         _ => clip.cents(),
     };
-    if cents.abs() > MOST_CENTS {
+    if !is_shift(cents) {
         return Err("the pitch goes up or down by two octaves at most".into());
     }
     if cents != 0 && how == Elastic::Varispeed {
@@ -706,6 +709,8 @@ fn shift(
     watch: &Watch,
 ) -> Result<Vec<Vec<Frame>>> {
     let long = (length as f64 * 2f64.powf(f64::from(cents) / 1200.)).round();
+    // Something is always left of what is not empty.
+    let long = long.max(length.min(1) as f64);
     let speed = long / (length as f64).max(1.);
     // All of it is stretched now, also ahead of the first marker and behind the last.
     let ends = [0, length as i64].map(|at| (map.source(at as f64).round() as i64, at));
