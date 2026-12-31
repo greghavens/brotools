@@ -661,3 +661,183 @@ fn a_mute_is_written_on_what_the_keys_of_a_playing_track_hear() -> Result<()> {
     assert!(room.studio.playback.is_some());
     Ok(())
 }
+/// A compressor on the track that is heard, keyed by the first one.
+fn keyed(doc: &mut Session) {
+    let mut comp = brotools_engine::plugins::Insert::new("comp");
+    let spec = brotools_engine::plugins::spec("comp").unwrap();
+    for (id, value) in [("threshold", -60.), ("ratio", 10.), ("release", 5.)] {
+        let param = spec.params.iter().find(|p| p.id == id).unwrap();
+        comp.set(param, value);
+    }
+    comp.key = Some("Backing".into());
+    doc.tracks[1].inserts = vec![comp];
+    // The key is heard ahead of this fader.
+    doc.tracks[0].gain = 0.;
+}
+/// The second change comes before the player has taken the first.
+#[test]
+fn a_mute_reaches_keys_when_another_follows_at_once() -> Result<()> {
+    let mut room = Room::new()?;
+    change(&mut room, |doc| {
+        keyed(doc);
+        let keys = &mut doc.tracks[2];
+        keys.routing.auxiliary = true;
+        keys.input = None;
+    })?;
+    for i in [0, 2] {
+        mode(&mut room, i, LATCH);
+    }
+    room.play()?;
+    let quiet = peak(&room.step(20));
+    press(&mut room, 0);
+    press(&mut room, 2);
+    let loud = peak(&room.step(40));
+    assert!(quiet > 0. && loud > 2. * quiet, "{quiet} {loud}");
+    // Once it was taken, nothing is brought again.
+    press(&mut room, 2);
+    assert_eq!(room.studio.riding.owed.len(), 1);
+    assert!(!room.studio.riding.owed[0].1.gates.contains(&0));
+    press(&mut room, 0);
+    press(&mut room, 2);
+    let again = peak(&room.step(20));
+    assert!(again < 1.5 * quiet, "{quiet} {again}");
+    Ok(())
+}
+/// The player takes the press late, and the loop comes round before the window
+/// looks again.
+#[test]
+fn a_press_that_is_taken_late_in_a_loop_is_written_as_the_next_turn_plays() -> Result<()> {
+    for looks in [0, 4] {
+        let mut room = Room::new()?;
+        change(&mut room, |doc| {
+            doc.tracks[1].mute = true;
+            doc.tracks[0].mute_points = switches(&[(0, false), (23_900, false)]);
+        })?;
+        mode(&mut room, 0, TOUCH);
+        room.studio.cycle.recall(Some(0..24_000));
+        room.play()?;
+        while room.studio.now() < 4_000 {
+            room.step(1);
+        }
+        let from = room.studio.now();
+        press(&mut room, 0);
+        let wait = room.studio.ears.change();
+        assert!(peak(&room.step(looks)) > 0.001 || looks == 0);
+        assert!(peak(&room.stall(8 - looks)) > 0.001);
+        drop(wait);
+        assert_eq!(peak(&room.stall(2)), 0.);
+        // Round, and up to just ahead of the press. Then right behind it.
+        let blocks = (24_000 / 256) - 10;
+        room.stall(blocks);
+        assert!(peak(&room.stall(1)) > 0.001);
+        room.stall(3);
+        assert_eq!(peak(&room.stall(1)), 0.);
+        room.studio.run(Action::Stop)?;
+        let track = &doc(&room).tracks[0];
+        assert!(!track.mute_at(from - 1) && track.mute_at(from), "{track:?}");
+        assert!(track.mute_at(23_899) && !track.mute_at(23_900));
+    }
+    Ok(())
+}
+#[test]
+fn a_take_that_is_chosen_ahead_of_the_first_sound_keeps_its_mutes() -> Result<()> {
+    let old = switches(&[(0, false), (6_000, true), (9_000, false)]);
+    for pauses in [false, true] {
+        let mut room = takes([true, false], [false, true])?;
+        change(&mut room, |doc| {
+            doc.tracks[0].mute_points = old.clone();
+            doc.tracks[0].props.automation.mode = AutomationMode::Write;
+        })?;
+        room.play()?;
+        if pauses {
+            room.step(4);
+            room.studio.run(Action::Pause)?;
+            room.step(4);
+        } else {
+            // As a count-off does.
+            let play = room.studio.playback.as_ref().unwrap();
+            play.ctrl.waits.store(1_000, Relaxed);
+            assert!(!room.studio.rides());
+        }
+        press(&mut room, 0);
+        assert!(doc(&room).chosen()[0]);
+        match pauses {
+            true => room.studio.run(Action::Pause)?,
+            false => {
+                let play = room.studio.playback.as_ref().unwrap();
+                play.ctrl.waits.store(0, Relaxed);
+            }
+        }
+        while room.studio.cursor < 12_000 {
+            room.step(1);
+        }
+        room.studio.run(Action::Stop)?;
+        assert_eq!(doc(&room).tracks[0].mute_points, old, "{pauses}");
+    }
+    Ok(())
+}
+#[test]
+fn presses_in_one_block_are_steps_of_their_own() -> Result<()> {
+    let mut room = Room::new()?;
+    for i in [0, 1] {
+        mode(&mut room, i, LATCH);
+    }
+    room.play()?;
+    room.step(8);
+    let steps = room.studio.history.done();
+    press(&mut room, 0);
+    press(&mut room, 1);
+    sounds(&mut room, 0, false);
+    sounds(&mut room, 1, false);
+    room.studio.run(Action::Stop)?;
+    let written = |room: &Room| [0, 1].map(|i| doc(room).tracks[i].is_switched());
+    assert_eq!(written(&room), [true, true]);
+    assert_eq!(room.studio.history.done(), steps + 2);
+    room.studio.run(Action::Undo(false))?;
+    assert_eq!(written(&room), [true, false]);
+    room.studio.run(Action::Undo(false))?;
+    assert_eq!(written(&room), [false, false]);
+    // The two tracks of a group are one press.
+    change(&mut room, |doc| {
+        doc.grouping.groups.push(Group::new(1, "Both"));
+        for track in &mut doc.tracks[..2] {
+            track.props.groups.insert(1);
+        }
+    })?;
+    room.play()?;
+    room.step(8);
+    let steps = room.studio.history.done();
+    press(&mut room, 0);
+    room.step(8);
+    room.studio.run(Action::Stop)?;
+    assert_eq!(written(&room), [true, true]);
+    assert_eq!(room.studio.history.done(), steps + 1);
+    Ok(())
+}
+/// The same for one that ends a mute, which the window has followed meanwhile.
+#[test]
+fn a_second_press_that_is_taken_late_in_a_loop_counts_from_where_it_was_made() -> Result<()> {
+    let mut room = Room::new()?;
+    change(&mut room, |doc| {
+        doc.tracks[1].mute = true;
+        doc.tracks[0].mute_points = switches(&[(0, false), (23_900, false)]);
+    })?;
+    mode(&mut room, 0, TOUCH);
+    room.studio.cycle.recall(Some(0..24_000));
+    room.play()?;
+    room.step(8);
+    press(&mut room, 0);
+    sounds(&mut room, 0, false);
+    let from = room.studio.now();
+    press(&mut room, 0);
+    let wait = room.studio.ears.change();
+    assert_eq!(peak(&room.step(4)), 0.);
+    drop(wait);
+    room.stall(2);
+    assert!(peak(&room.stall(1)) > 0.001);
+    room.stall(24_000 / 256);
+    room.studio.run(Action::Stop)?;
+    let track = &doc(&room).tracks[0];
+    assert!(track.mute_at(from - 1) && !track.mute_at(from), "{track:?}");
+    Ok(())
+}
