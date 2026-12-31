@@ -215,13 +215,23 @@ fn a_helper_that_does_not_start_blames_no_file() -> Result<()> {
     assert_eq!(List::load(&room.store()), before);
     room.helper.env.pop();
     // A list that is damaged is made anew, and put aside.
-    for damaged in ["", "{", r#"{"version":1,"entries":7}"#] {
+    let all = ["", "{", r#"{"version":1,"entries":7}"#];
+    for (n, damaged) in all.into_iter().enumerate() {
         fs::write(room.store(), damaged)?;
         assert_eq!(List::load(&room.store()), List::default());
         assert_eq!(room.scan(Which::New).1, ["a.clap"]);
-        let aside = room.dir.path().join("list.json.damaged");
+        // Each has a name of its own, so none replaces the one before.
+        let aside = room.dir.path().join(format!("list.json.damaged-{}", n + 1));
         assert_eq!(fs::read_to_string(aside)?, damaged);
     }
+    // One that is too large to be read may be whole, and has files to be left alone.
+    let whole = room.scan(Which::New).0;
+    let large = fs::File::options().write(true).open(room.store())?;
+    large.set_len((256 << 20) + 1)?;
+    let e = room.try_scan(Which::New, |_, _, _| true).unwrap_err();
+    assert!(e.to_string().contains("too large"), "{e}");
+    assert_eq!(fs::metadata(room.store())?.len(), (256 << 20) + 1);
+    drop((large, whole));
     // One of a newer Bro Tools, or that cannot be read, stays as it is.
     let newer = r#"{"version":99,"what":"nobody knows"}"#;
     fs::write(room.store(), newer)?;
@@ -245,10 +255,19 @@ fn a_session_finds_its_plug_in_wherever_it_is() -> Result<()> {
         ..Foreign::default()
     };
     let place = list.place(&kept).unwrap();
-    assert_eq!(place.name()?, name("org.a", &a)?);
+    assert_eq!(place.name(&|| Ok(()))?, name("org.a", &a)?);
+    // Whoever has given up does not wait until all of it is read.
+    let told = place.name(&|| Err("enough".into())).unwrap_err();
+    assert_eq!(told.to_string(), "enough");
     // Another file in its place is not opened under its name.
     room.put("a.clap", "crash");
-    assert!(place.name().unwrap_err().to_string().contains("changed"));
+    assert!(
+        place
+            .name(&|| Ok(()))
+            .unwrap_err()
+            .to_string()
+            .contains("changed")
+    );
     kept.format = "vst3".into();
     assert_eq!(list.place(&kept), None);
     (kept.format, kept.id) = ("clap".into(), "org.b".into());
@@ -302,7 +321,10 @@ fn the_first_folder_comes_first() -> Result<()> {
     for list in [list, List::load(&room.store())] {
         let files = list.found().map(|f| f.1.to_path_buf()).collect::<Vec<_>>();
         assert_eq!(files, [z.clone(), a.clone()]);
-        assert_eq!(list.place(&kept).unwrap().name()?, name("org.a", &z)?);
+        assert_eq!(
+            list.place(&kept).unwrap().name(&|| Ok(()))?,
+            name("org.a", &z)?
+        );
     }
     Ok(())
 }
@@ -321,7 +343,7 @@ fn a_scan_that_stops_early_forgets_nothing_and_vouches_for_nothing() -> Result<(
         id: "org.b".into(),
         ..Foreign::default()
     };
-    assert!(list.place(&kept).unwrap().name().is_err());
+    assert!(list.place(&kept).unwrap().name(&|| Ok(())).is_err());
     // One that cannot be read keeps what was known, and is not offered.
     #[cfg(unix)]
     {
