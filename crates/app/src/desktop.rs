@@ -34,6 +34,7 @@ mod focus;
 mod follow;
 mod freeze;
 mod gain_commands;
+mod grooves;
 mod groups;
 mod hear;
 mod host_presets;
@@ -988,6 +989,7 @@ impl Studio {
                 // is from the same file.
                 self.choices = Default::default();
                 self.auto_lanes.lost = false;
+                self.editing.groove = None;
                 self.riding.forget();
                 self.overtake();
                 // Also if it is read from the same place again.
