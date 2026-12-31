@@ -4,7 +4,7 @@ pub(super) type Job = thread::JoinHandle<std::result::Result<PathBuf, String>>;
 
 impl Studio {
     fn collect(&mut self, from_disk: bool, relink: bool) -> Result<()> {
-        let (doc, path) = if from_disk {
+        let (mut doc, path) = if from_disk {
             let Some(path) = FileDialog::new()
                 .add_filter("Native session", &["brotools", "json"])
                 .pick_file()
@@ -38,9 +38,14 @@ impl Studio {
             return Ok(());
         };
         let pool = (!from_disk).then(|| self.pool.clone());
+        let capture = (!from_disk).then(|| self.hosts.capture());
         let job = thread::Builder::new()
             .name("media-collection".into())
             .spawn(move || {
+                // What is on the disk stays as it was written.
+                if let Some(capture) = capture {
+                    capture.note(&mut doc, "Collected");
+                }
                 doc.collect_with_pool(&path, &dest, search.as_deref(), pool.as_ref())
                     .map_err(|e| e.to_string())
             })?;
@@ -51,7 +56,7 @@ impl Studio {
 
     fn deliver(&mut self, stems: bool, selection: bool) -> Result<()> {
         let mut doc = self.doc.clone().ok_or("open a project first")?;
-        let plugs = self.hosts.plugs().cloned();
+        let capture = self.hosts.capture();
         let project = self.path.clone();
         let mut pool = self.pool.clone();
         let range = if selection {
@@ -79,9 +84,7 @@ impl Studio {
         };
         self.collection = Some(thread::Builder::new().name("offline-render".into()).spawn(
             move || {
-                if let Some(plugs) = plugs.filter(|p| p.plays(&doc)) {
-                    plugs.fetch(&mut doc, hosts::WAIT);
-                }
+                capture.insist(&mut doc).map_err(|e| e.to_string())?;
                 if stems {
                     doc.print_stems(&project, &dest, range, &mut pool)
                         .map_err(|e| e.to_string())
@@ -90,8 +93,7 @@ impl Studio {
                         dest.set_extension("wav");
                     }
                     let range = range.ok_or("missing selection")?;
-                    doc.printer(&project, &mut pool)
-                        .and_then(|p| p.bounce_range(&dest, range))
+                    doc.bounce_file(&project, &mut pool, &dest, Some(range))
                         .map_err(|e| e.to_string())?;
                     Ok(dest)
                 }
