@@ -695,7 +695,7 @@ impl Sheet {
         Ok(())
     }
     /// Puts the events back into the track.
-    fn write(mut self, doc: &mut Session, track: usize) -> Result<Vec<Held>> {
+    pub fn write(mut self, doc: &mut Session, track: usize) -> Result<Vec<Held>> {
         let last = self.events.last().map_or(0, |(e, _)| e.tick);
         self.end.tick = self.end.tick.max(last);
         let mut left = BTreeSet::new();
