@@ -317,6 +317,8 @@ impl EventList {
     fn forget(&mut self) {
         self.others.clear();
         (self.anchor, self.head, self.played) = (None, None, None);
+        // Another press on the same line is a first one again.
+        self.click = None;
         self.dragging = false;
         self.turns += 1;
     }
@@ -1682,10 +1684,8 @@ impl Studio {
         } else if held.shift {
             self.reach_events(track, row);
             self.event_list.dragging = true;
-        } else if twice && self.event_list.entry.is_none() {
-            if let Some(field) = field {
-                self.type_event(track, row, field);
-            }
+        } else if let Some(field) = field.filter(|_| twice && self.event_list.entry.is_none()) {
+            self.type_event(track, row, field);
         } else {
             self.choose_event(track, own, Some(tick));
             self.event_list.dragging = true;
