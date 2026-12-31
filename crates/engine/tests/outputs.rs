@@ -441,7 +441,7 @@ fn soloed_tracks_play_into_the_path_of_afl_and_pfl() -> Result<()> {
     let heard = |doc: &Session, on: bool| -> Result<Vec<Vec<Frame>>> {
         let mut p = doc.metered(&path, &mut MediaPool::default())?;
         p.open_outputs(256);
-        p.mixer().listen(&doc.grouping.listen, |i| on && i == 0);
+        p.mixer().listen(&doc.grouping.listen, on, |i| i == 0);
         let late = p.latency();
         assert!(late > 0);
         p.play();
