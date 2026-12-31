@@ -38,6 +38,7 @@ pub(super) fn show(
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(LIST))
             .show(ctx, |ui| add(ui));
+        keypad::claim(ctx);
         // Letters typed into a field are not commands.
         let typing = ctx.wants_keyboard_input();
         ctx.input_mut(|i| {
@@ -200,7 +201,11 @@ pub(super) fn scrolled(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
         .max_height(room)
         // It grows again with its window.
         .min_scrolled_height(room)
-        .show(ui, add);
+        .show(ui, |ui| {
+            // A line of a menu never breaks, however narrow its window is.
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            add(ui)
+        });
 }
 /// A lettered button at an exact place.
 pub(super) fn plate(ui: &mut egui::Ui, at: Rect, face: Key<'_>, word: &str) -> egui::Response {

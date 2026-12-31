@@ -1,7 +1,8 @@
 //! Automation modes, and faders that are moved while the session plays.
+pub(super) mod breakpoints;
 use super::{
     GainPoint, Pan, PanPoint, Result, Send, Session, Track,
-    automation::{Curve, MAX_GAIN, Points, along, edges, valid_pans},
+    automation::{Curve, MAX_GAIN, MutePoint, Points, along, edges, mute_at, valid_pans},
     grouping::Attribute,
 };
 use serde::{Deserialize, Serialize};
@@ -214,6 +215,89 @@ impl PanRide {
         self.ride.last().map(|l| l.0)
     }
 }
+/// What a mute did while it was written: every change, and how far it went.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MuteRide {
+    /// The first is where it began. Each one differs from the one before it.
+    moves: Vec<(u64, bool)>,
+    last: u64,
+}
+impl MuteRide {
+    pub fn new(frame: u64, on: bool) -> Self {
+        Self {
+            moves: vec![(frame, on)],
+            last: frame,
+        }
+    }
+    /// It is like this from this frame on. Of several for one frame the last one
+    /// counts, and nothing changes the past.
+    pub fn note(&mut self, frame: u64, on: bool) {
+        self.last = self.last.max(frame);
+        if self.moves.len() > 1 {
+            self.moves.pop_if(|m| m.0 == self.last);
+        }
+        match self.moves.last_mut() {
+            Some(m) if m.0 == self.last => m.1 = on,
+            Some(m) if m.1 == on => {}
+            _ => self.moves.push((self.last, on)),
+        }
+    }
+    /// What was noted behind this frame, or where it turned last, is not over yet.
+    pub fn back_to(&mut self, frame: u64) {
+        self.last = self.last.min(frame.max(self.turned()));
+    }
+    /// Goes on from the last one as if it began there.
+    pub fn restart(&mut self) {
+        let on = self.moves.last().is_some_and(|m| m.1);
+        *self = Self::new(self.last, on);
+    }
+    pub fn last(&self) -> u64 {
+        self.last
+    }
+    /// Where it became what it is now.
+    pub fn turned(&self) -> u64 {
+        self.moves.last().map_or(self.last, |m| m.0)
+    }
+}
+/// The mute of a track or a send: its button and the points that move it instead.
+pub type Mutes = (bool, Arc<[MutePoint]>);
+/// Whether it is muted at this frame.
+pub fn muted_at((button, points): (bool, &[MutePoint]), frame: u64) -> bool {
+    match points.is_empty() {
+        true => button,
+        false => mute_at(points, frame),
+    }
+}
+/// Put what a mute did into its points. Ahead of it and behind it all is as it was.
+/// One that changed nothing leaves a mute without points to its button.
+pub fn write_mutes((button, old): &Mutes, ride: &MuteRide) -> Result<Mutes> {
+    let was = |frame| muted_at((*button, old), frame);
+    let from = ride.moves[0].0;
+    let rest = ride.last.checked_add(1).ok_or("position overflow")?;
+    let same = |&(_, on): &(u64, bool)| on == *button;
+    if old.is_empty() && ride.moves.iter().all(same) {
+        return Ok((*button, old.clone()));
+    }
+    let lead = old.iter().take_while(|p| p.frame < from);
+    let mut out = lead.copied().collect::<Vec<_>>();
+    // The first point also covers everything ahead of it.
+    if out.is_empty() && from > 0 {
+        out.push(MutePoint {
+            frame: 0,
+            mute: was(0),
+        });
+    }
+    let back = (rest, was(rest));
+    for (frame, mute) in ride.moves.iter().copied().chain([back]) {
+        if out.last().is_none_or(|p| p.mute != mute) {
+            out.push(MutePoint { frame, mute });
+        }
+    }
+    // One right behind the moves is there already, unless it changed nothing.
+    let end = out.last().map_or(0, |p| p.frame);
+    out.extend(old.iter().filter(|p| p.frame >= rest && p.frame > end));
+    Ok((*button, out.into()))
+}
 /// Both values of a control at a frame. Those with one value have it twice.
 type Knot = (u64, [f32; 2]);
 /// A point of an old curve, and whether it is held until the next one.
@@ -311,6 +395,29 @@ macro_rules! controls {
             pub fn is_ridden(&self) -> bool {
                 !self.is_automation_off() && !self.gain_points.is_empty()
             }
+            /// It is muted and opened by automation, and not by its button.
+            pub fn is_switched(&self) -> bool {
+                !self.is_automation_off() && !self.mute_points.is_empty()
+            }
+            /// Muted all the time.
+            pub fn stays_mute(&self) -> bool {
+                self.mute && !self.is_switched()
+            }
+            /// Whether it is muted at this frame, by its button or by automation.
+            pub fn mute_at(&self, frame: u64) -> bool {
+                match self.is_switched() {
+                    true => mute_at(&self.mute_points, frame),
+                    false => self.mute,
+                }
+            }
+            /// Its button with the points that move it.
+            pub fn mutes(&self) -> Mutes {
+                (self.mute, self.mute_points.clone())
+            }
+            /// Take the mute automation away, with the button like this.
+            pub fn stand_mute(&mut self, on: bool) {
+                (self.mute, self.mute_points) = (on, Default::default());
+            }
             /// The pan moves by itself. While automation is off it rests, and can be set.
             pub fn is_panned(&self) -> bool {
                 !self.is_automation_off() && !self.pan_points.is_empty()
@@ -353,16 +460,18 @@ impl Track {
         self.props.automation.mode = AutomationMode::Read;
         (self.gain, self.pan) = (still.gain, still.pan);
         (self.gain_points, self.pan_points) = Default::default();
+        self.mute_points = Default::default();
         self.inserts.iter_mut().for_each(|i| i.moves.clear());
         for send in &mut self.routing.sends {
             (send.gain_points, send.pan_points) = Default::default();
+            send.mute_points = Default::default();
             if let Some(still) = send.still.take() {
                 send.hold(still.gain);
                 send.pan = still.pan;
             }
         }
     }
-    fn set_mode(&mut self, mode: AutomationMode, frame: u64) {
+    pub(super) fn set_mode(&mut self, mode: AutomationMode, frame: u64) {
         let own = &mut self.props.automation;
         let was = std::mem::replace(&mut own.mode, mode);
         if was == mode {
@@ -372,7 +481,14 @@ impl Track {
             // Everything stays where it is right now.
             let pan = pan_at(self.pan, &self.pan_points, frame);
             let gain = self.gain * Curve::new(&self.gain_points, frame).sample();
+            // The buttons count while the points do not.
+            let muted = |button: bool, points: &[MutePoint]| match points.is_empty() {
+                true => button,
+                false => mute_at(points, frame),
+            };
+            self.mute = muted(self.mute, &self.mute_points);
             for send in &mut self.routing.sends {
+                send.mute = muted(send.mute, &send.mute_points);
                 let gain = send.gain * Curve::new(&send.gain_points, frame).sample();
                 send.still = Some(Still {
                     gain,
@@ -469,13 +585,13 @@ pub fn write_pan(old: &Path, now: &Path, side: PanSide, ride: &PanRide, back: u6
     let other = one_side(now, side.other()).map(|line| thinned(line, &old.1));
     Ok((now.0, join(side, &all, other.as_deref())))
 }
+/// So near to a side of the field, all the way there is something else.
+const END: f32 = 1. - 1e-5;
 /// Without the points that change nothing. They are there for the other side,
 /// which may be elsewhere by now. Those of `old` stay in any case.
 fn thinned(line: Vec<Held>, old: &[PanPoint]) -> Vec<Held> {
-    // How far off a point may be, and how near to a side of the field, where
-    // all the way is something else.
+    // How far off a point may be.
     const SLACK: f64 = 5e-7;
-    const END: f32 = 1. - 1e-5;
     let mut old = old.iter().map(|p| p.frame).peekable();
     let mut out = Vec::<Held>::with_capacity(line.len());
     // What was left out since the last one that stays: whether all of it is as
@@ -743,8 +859,15 @@ impl Session {
     /// session is, for controls that stop there.
     pub fn set_automation(&mut self, track: usize, mode: AutomationMode, frame: u64) -> Result<()> {
         self.tracks.get(track).ok_or("unknown track")?;
+        // A mute that is where a move left it does not choose between takes.
+        let shut = crate::takes::shut(&self.tracks);
+        crate::takes::remember(&mut self.tracks);
         for i in self.followers(track, Attribute::AutomationMode) {
+            let button = self.tracks[i].mute;
             self.tracks[i].set_mode(mode, frame);
+            if shut[i] {
+                self.tracks[i].mute = button;
+            }
         }
         Ok(())
     }

@@ -312,9 +312,11 @@ impl StepInput {
     fn keys(&mut self, ctx: &egui::Context) -> Vec<Press> {
         let mut presses = vec![];
         // A field that is written in has the keys.
-        if ctx.memory(|m| m.focused().is_some()) && self.learning.is_none() {
+        if keypad::is_typed_in(ctx) && self.learning.is_none() {
             return presses;
         }
+        // A button with the focus is pressed with Enter.
+        let button = ctx.memory(|m| m.focused().is_some());
         let hit = |key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
         if let Some((n, new)) = self.learning.take() {
             if hit(Key::Enter) {
@@ -331,6 +333,7 @@ impl StepInput {
         if !self.keypad || !self.on {
             return presses;
         }
+        keypad::untype(ctx);
         for (note, key) in NOTES.into_iter().zip(DIGITS) {
             if hit(key) {
                 self.note = note;
@@ -338,7 +341,7 @@ impl StepInput {
         }
         self.dotted ^= hit(Key::Period);
         self.tuplet.0 ^= hit(Key::Num3);
-        while hit(Key::Enter) {
+        while !button && hit(Key::Enter) {
             presses.push(Press::Next);
         }
         while hit(Key::Num0) {

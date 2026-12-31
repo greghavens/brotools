@@ -56,6 +56,8 @@ pub(super) type Added = BTreeMap<PathBuf, (usize, String)>;
 pub(super) type Refused = Vec<(PathBuf, &'static str)>;
 /// The files next to a session, and what is known of them.
 pub(super) struct Shelf<'a> {
+    /// The session can have mutes that move in its volumes.
+    pub folded: bool,
     /// What media paths are relative to.
     pub home: &'a Path,
     /// By name in small letters.

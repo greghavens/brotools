@@ -73,7 +73,7 @@ impl Pair {
     }
 }
 fn plain(t: &Track) -> bool {
-    let still = t.gain_points.is_empty() && t.pan_points.is_empty();
+    let still = t.gain_points.is_empty() && t.pan_points.is_empty() && t.mute_points.is_empty();
     t.gain == 1. && !t.mute && still && t.routing.sends.is_empty()
 }
 fn title(left: &Track) -> &str {
@@ -134,7 +134,8 @@ impl Session {
                     .iter()
                     .zip(&r.clips)
                     .all(|(l, r)| l.joined(r).is_some());
-            let mixed = (l.gain, l.mute, &l.gain_points) == (r.gain, r.mute, &r.gain_points);
+            let mixed = (l.gain, l.mute, &l.gain_points, &l.mute_points)
+                == (r.gain, r.mute, &r.gain_points, &r.mute_points);
             let wide = (l.balance, r.balance) == (-1., 1.)
                 && [l, r].iter().all(|t| {
                     t.pan.is_none()

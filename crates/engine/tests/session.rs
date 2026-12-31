@@ -1703,6 +1703,7 @@ fn pans_and_sends_move_over_time() -> Result<()> {
     doc.tracks[0].gain = 0.;
     doc.tracks.push(Track::auxiliary("Bus".into()));
     doc.tracks[0].routing.sends = vec![Send {
+        mute_points: Default::default(),
         mark: Default::default(),
         bus: "Bus".into(),
         gain: 0.5,
@@ -2140,6 +2141,8 @@ fn undo_steps_are_named_and_reached_in_any_order() -> Result<()> {
         split_stereo: false,
         bar_offset: 0,
         container: Default::default(),
+        outputs: vec![],
+        loose: vec![],
         version: 1,
         locations: vec![],
         minimum_frames: None,
@@ -2207,6 +2210,8 @@ fn clearing_the_middle_of_a_clip_is_not_called_an_addition() -> Result<()> {
         split_stereo: false,
         bar_offset: 0,
         container: Default::default(),
+        outputs: vec![],
+        loose: vec![],
         version: 1,
         locations: vec![],
         minimum_frames: None,

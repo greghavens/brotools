@@ -7,7 +7,7 @@ use super::{
     settings, spend,
 };
 use brotools_engine::{
-    GainPoint, Pan, PanPoint, Result, Send, Track,
+    GainPoint, MutePoint, Pan, PanPoint, Result, Send, Track,
     plugins::{Identity, Insert, spec},
 };
 use serde_json::json;
@@ -117,14 +117,8 @@ pub(super) fn frame(at: Position, clock: &Clock) -> Result<u64> {
     }
 }
 
-/// Volume and mute breakpoints as one absolute gain curve.
-fn curve(
-    volumes: &Lane,
-    mutes: &Lane,
-    clock: &Clock,
-    budget: &mut usize,
-    fader: i32,
-) -> Result<Vec<GainPoint>> {
+/// Volume breakpoints as an absolute gain curve.
+fn curve(volumes: &Lane, clock: &Clock, budget: &mut usize) -> Result<Vec<GainPoint>> {
     let mut line = Vec::<(u64, f32)>::new();
     let mut from = 0;
     // Where the ramp into the last point began.
@@ -166,71 +160,71 @@ fn curve(
         line.push((at, level(v)));
         (origin, from) = ((before, from), v);
     }
-    let point = |frame, gain, step| GainPoint { frame, gain, step };
-    let value = |at: u64| {
-        let after = line.partition_point(|p| p.0 <= at);
-        match (after.checked_sub(1).map(|n| line[n]), line.get(after)) {
-            (Some((a, x)), Some(&(b, y))) => {
-                let part = (at - a) as f32 / (b - a) as f32;
-                x + (y - x) * part
-            }
-            (Some((_, x)), None) => x,
-            (None, Some(&(_, y))) => y,
-            (None, None) => level(fader),
-        }
+    let point = |(frame, gain)| GainPoint {
+        frame,
+        gain,
+        step: false,
     };
-    let mut gates = Vec::<(u64, bool)>::new();
-    for &(at, v) in &mutes.points {
-        let at = frame(at, clock)?;
-        while gates.last().is_some_and(|g| g.0 >= at) {
-            gates.pop();
-        }
-        if gates.last().is_none_or(|g| g.1 != (v != 0)) {
-            gates.push((at, v != 0));
-        }
-    }
-    if gates.is_empty() {
-        gates.push((0, false));
-    }
-    // The first value also covers everything ahead of it.
-    gates[0].0 = 0;
-    let mut out = Vec::<GainPoint>::new();
-    for (n, &(from, muted)) in gates.iter().enumerate() {
-        let until = gates.get(n + 1).map_or(u64::MAX, |g| g.0);
-        if muted {
-            out.push(point(from, 0., true));
-            continue;
-        }
-        spend(budget, 2)?;
-        let start = GainPoint {
-            frame: from,
-            gain: value(from),
-            step: false,
-        };
-        out.push(start);
-        let first = line.partition_point(|p| p.0 <= from);
-        let last = line.partition_point(|p| p.0 < until).max(first);
-        out.extend(line[first..last].iter().map(|&(at, v)| point(at, v, false)));
-        if until != u64::MAX && out.last().is_some_and(|p| p.frame < until - 1) {
-            out.push(GainPoint {
-                frame: until - 1,
-                gain: value(until - 1),
-                step: false,
-            });
-        }
-    }
-    Ok(out)
+    Ok(line.into_iter().map(point).collect())
 }
 
-/// Volume and mute of a strip or send as a fixed gain and a curve on top.
+/// Volume of a strip or send as a fixed gain or a curve.
 fn gains(feed: &Feed, clock: &Clock, budget: &mut usize) -> Result<(f32, Vec<GainPoint>)> {
-    if !feed.volumes.moves() && !feed.mutes.moves() {
+    if !feed.volumes.moves() {
         return Ok((level(feed.volume), vec![]));
     }
-    let still = Lane::default();
-    let moving = |lane| if Lane::moves(lane) { lane } else { &still };
-    let (volumes, mutes) = (moving(&feed.volumes), moving(&feed.mutes));
-    Ok((1., curve(volumes, mutes, clock, budget, feed.volume)?))
+    Ok((1., curve(&feed.volumes, clock, budget)?))
+}
+/// The button and the moves of a mute. The button only counts for live inputs then.
+/// Says with a warning if points run backwards, which this program never writes.
+fn mutes(
+    feed: &Feed,
+    clock: &Clock,
+    name: &str,
+    warnings: &mut Warnings,
+    budget: &mut usize,
+) -> Result<(bool, Arc<[MutePoint]>)> {
+    let mut out = Vec::<MutePoint>::new();
+    if !feed.mutes.moves() {
+        return Ok((feed.mute, out.into()));
+    }
+    spend(budget, feed.mutes.points.len())?;
+    let (mut before, mut backwards) = (None, false);
+    for &(at, v) in &feed.mutes.points {
+        let (frame, mute) = (frame(at, clock)?, v != 0);
+        // Places that differ can be the same frame, so they are compared as stored.
+        backwards |= match (before.replace(at), at) {
+            (Some(Position::Ticks(a)), Position::Ticks(b)) => a > b,
+            (Some(Position::Samples(a)), Position::Samples(b)) => a > b,
+            (Some(a), _) => self::frame(a, clock)? > frame,
+            (None, _) => false,
+        };
+        // The last one of several at one place counts.
+        while out.last().is_some_and(|p| p.frame >= frame) {
+            out.pop();
+        }
+        if out.last().is_none_or(|p| p.mute != mute) {
+            out.push(MutePoint { frame, mute });
+        }
+    }
+    if backwards {
+        warnings.push(json!({"track":name,"mute_automation_runs_backwards":true}));
+    }
+    // The first value counts ahead of the first point, also if that is a jump.
+    let first = feed.mutes.points[0].1 != 0;
+    if !backwards && out.first().is_some_and(|p| p.frame > 0 && p.mute != first) {
+        let anchor = MutePoint {
+            frame: 0,
+            mute: first,
+        };
+        out.insert(0, anchor);
+    }
+    // All of the moves can lie ahead of the session.
+    // One that differs from the button stays, as live inputs follow the button.
+    if matches!(out[..], [one] if one.mute == feed.mute) {
+        out.clear();
+    }
+    Ok((feed.mute, out.into()))
 }
 /// Position of a panner in the engine's range.
 fn spot(at: i32) -> f32 {
@@ -554,7 +548,7 @@ impl Desk<'_> {
         track.balance = 0.;
         track.pan = pan(main);
         track.props.inactive = !strip.active;
-        track.mute = main.mute && !main.mutes.moves();
+        (track.mute, track.mute_points) = mutes(main, clock, &strip.name, warnings, budget)?;
         let (gain, drawn) = gains(main, clock, budget)?;
         track.gain = gain;
         track.gain_points = drawn.into();
@@ -604,6 +598,7 @@ impl Desk<'_> {
             };
             let (gain, drawn) = gains(feed, clock, budget)?;
             let drawn: Arc<[GainPoint]> = drawn.into();
+            let (mute, mute_points) = mutes(feed, clock, &strip.name, warnings, budget)?;
             let mut reached = false;
             for path in &feed.to {
                 for target in self.follow(path, false) {
@@ -615,10 +610,11 @@ impl Desk<'_> {
                     let along = feed.follows && feed.post && carried && target.fit == Fit::Same;
                     let own_path = !along && target.fit == Fit::Same;
                     track.routing.sends.push(Send {
+                        mute_points: mute_points.clone(),
                         mark: Default::default(),
                         bus,
                         gain,
-                        mute: feed.mute && !feed.mutes.moves(),
+                        mute,
                         gain_points: drawn.clone(),
                         pan_points: if own_path {
                             drift.clone()
@@ -749,7 +745,8 @@ pub(super) fn build(
             origin: *own,
             pans,
         });
-        let moved = track.gain != 1. || track.mute || !track.gain_points.is_empty();
+        let drawn = !track.gain_points.is_empty() || !track.mute_points.is_empty();
+        let moved = track.gain != 1. || track.mute || drawn;
         if strip.kind == Kind::Master && !inserts.is_empty() && moved {
             // Master fader inserts sit behind the fader, ours ahead of it.
             let mut rack = Track::auxiliary(desk.names.claim(&format!("{} inserts", track.name)));
@@ -778,19 +775,26 @@ pub(super) fn build(
         out.push(Track::auxiliary(name));
     }
     out.append(&mut desk.picking);
+    for i in untangle(&mut out, warnings) {
+        // Silence is safer than sending a loop to the speakers. Moves can open the
+        // mute, and without an output it would play into the master.
+        out[i].mute = true;
+        out[i].routing.output = Some(desk.sink());
+    }
     if let Some(name) = desk.sink.take() {
         let mut sink = Track::auxiliary(name);
         sink.mute = true;
         out.push(sink);
     }
-    untangle(&mut out, warnings);
     desk.report(warnings);
     Ok((out, homes))
 }
 
 /// The engine runs strips in order, so a loop through buses has to open
-/// somewhere. Only connections that are part of a loop are candidates.
-fn untangle(tracks: &mut [Track], warnings: &mut Warnings) {
+/// somewhere. Only connections that are part of a loop are candidates. Returns the
+/// tracks that lost their output.
+fn untangle(tracks: &mut [Track], warnings: &mut Warnings) -> Vec<usize> {
+    let mut cut = Vec::new();
     let index = tracks
         .iter()
         .enumerate()
@@ -819,14 +823,15 @@ fn untangle(tracks: &mut [Track], warnings: &mut Warnings) {
                 found = next;
             }
         }
-        let Some((i, kind, n)) = found else { return };
+        let Some((i, kind, n)) = found else {
+            return cut;
+        };
         let track = &mut tracks[i];
         warnings.push(match kind {
             0 => json!({"track":track.name,"feedback_send":track.routing.sends.remove(n).bus}),
             1 => json!({"track":track.name,"feedback_key":track.inserts[n].key.take()}),
             _ => {
-                // Silence is safer than sending a loop to the speakers.
-                track.mute = true;
+                cut.push(i);
                 json!({"track":track.name,"feedback_output":track.routing.output.take()})
             }
         });

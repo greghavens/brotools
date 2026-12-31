@@ -127,7 +127,9 @@ impl Studio {
         };
         let in_view = |s: &tools::Span| s.within(|t| t < tracks && board::seen(&doc, t));
         self.selection = key.selection.filter(there);
-        self.span = key.span.as_ref().and_then(in_view);
+        // Without its lane, a range of points would become one of clips.
+        let shown = key.span.as_ref().filter(|s| self.lane_shown(Some(s)));
+        self.span = shown.and_then(in_view);
         self.editing.made = key.made.as_ref().and_then(in_view);
         // A track alone is let go, as by any other edit.
         let any = self.selection.is_some() || self.span.is_some();

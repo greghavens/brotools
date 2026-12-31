@@ -14,7 +14,7 @@ use std::{
 /// Which automation an edit is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Moves {
-    /// Volume and pan, of the sends too, and what moves in plug-ins.
+    /// Volume, pan and mute, of the sends too, and what moves in plug-ins.
     All,
     Volume,
     /// Of the sends too.
@@ -32,6 +32,9 @@ impl Moves {
     fn plugins(self) -> bool {
         matches!(self, Self::All | Self::Plugins)
     }
+    fn mute(self) -> bool {
+        self == Self::All
+    }
     fn sends(self) -> [bool; 2] {
         [self == Self::All, self.pan()]
     }
@@ -42,19 +45,18 @@ pub struct Automation {
     pub frames: u64,
     volume: Vec<GainPoint>,
     pan: Vec<PanPoint>,
+    mute: Vec<MutePoint>,
     /// By the bus they go to, and which of the sends there it is.
     sends: Vec<Lanes>,
     /// By the plug-in, which of those in the chain it is, and the control.
     plugins: Vec<Knob>,
 }
 type Knob = (String, usize, String, Vec<GainPoint>);
-type Lanes = (String, usize, Vec<GainPoint>, Vec<PanPoint>);
+type Lanes = (String, usize, Vec<GainPoint>, Vec<PanPoint>, Vec<MutePoint>);
 impl Automation {
     pub fn is_empty(&self) -> bool {
-        self.volume.is_empty()
-            && self.pan.is_empty()
-            && self.sends.is_empty()
-            && self.plugins.is_empty()
+        let own = self.volume.is_empty() && self.pan.is_empty() && self.mute.is_empty();
+        own && self.sends.is_empty() && self.plugins.is_empty()
     }
 }
 
@@ -201,8 +203,9 @@ impl<'a> Fit<'a> {
         {
             return Ok(old.clone());
         }
-        let send = |(bus, nth, gains, pans): &Lanes| {
-            Ok((bus.clone(), *nth, self.points(gains)?, self.points(pans)?))
+        let send = |(bus, nth, gains, pans, mutes): &Lanes| {
+            let moves = (self.points(gains)?, self.points(pans)?);
+            Ok((bus.clone(), *nth, moves.0, moves.1, self.points(mutes)?))
         };
         let knob = |(plugin, nth, id, points): &Knob| {
             Ok((plugin.clone(), *nth, id.clone(), self.points(points)?))
@@ -212,6 +215,7 @@ impl<'a> Fit<'a> {
             frames,
             volume: self.points(&old.volume)?,
             pan: self.points(&old.pan)?,
+            mute: self.points(&old.mute)?,
             sends: old.sends.iter().map(send).collect::<Result<_>>()?,
         })
     }
@@ -251,18 +255,21 @@ impl Automation {
     }
     /// How many points one copy can take.
     fn size(&self) -> u64 {
-        let sends = self.sends.iter().map(|s| s.2.len() + s.3.len() + 2);
+        let sends = self.sends.iter();
+        let sends = sends.map(|s| s.2.len() + s.3.len() + s.4.len() + 3);
         let plugins = self.plugins.iter().map(|k| k.3.len() + 1);
-        let own = self.volume.len() + self.pan.len() + 2;
+        let own = self.volume.len() + self.pan.len() + self.mute.len() + 3;
         (own + sends.sum::<usize>() + plugins.sum::<usize>()) as u64
     }
     fn append(&mut self, new: &Self) {
         let at = self.frames;
         follow_on(&mut self.volume, at, &new.volume, new.frames);
         follow_on(&mut self.pan, at, &new.pan, new.frames);
+        follow_on(&mut self.mute, at, &new.mute, new.frames);
         for (all, new_lane) in self.sends.iter_mut().zip(&new.sends) {
             follow_on(&mut all.2, at, &new_lane.2, new.frames);
             follow_on(&mut all.3, at, &new_lane.3, new.frames);
+            follow_on(&mut all.4, at, &new_lane.4, new.frames);
         }
         for (all, new_lane) in self.plugins.iter_mut().zip(&new.plugins) {
             follow_on(&mut all.3, at, &new_lane.3, new.frames);
@@ -327,7 +334,7 @@ pub(super) fn repeated(
     let mut out = parts
         .iter()
         .map(|(i, old)| {
-            let bare = |s: &Lanes| (s.0.clone(), s.1, vec![], vec![]);
+            let bare = |s: &Lanes| (s.0.clone(), s.1, vec![], vec![], vec![]);
             let sends = old.sends.iter().map(bare).collect();
             let bare = |k: &Knob| (k.0.clone(), k.1, k.2.clone(), vec![]);
             let plugins = old.plugins.iter().map(bare).collect();
@@ -404,6 +411,27 @@ impl Point for GainPoint {
     fn slack(self, share: f64) -> f64 {
         // Below -40 dB nobody hears the difference.
         share * f64::from(self.gain.max(0.01))
+    }
+}
+/// It always holds, so nothing lies between two of them.
+impl Point for MutePoint {
+    fn frame(self) -> u64 {
+        self.frame
+    }
+    fn step(self) -> bool {
+        true
+    }
+    fn spot(self) -> [f32; 2] {
+        [f32::from(u8::from(self.mute)), 0.]
+    }
+    fn with(self, frame: u64, [mute, _]: [f32; 2], _: bool) -> Self {
+        Self {
+            frame,
+            mute: mute > 0.5,
+        }
+    }
+    fn slack(self, _: f64) -> f64 {
+        0.
     }
 }
 impl Point for PanPoint {
@@ -646,15 +674,28 @@ impl Track {
     pub(super) fn rides(&self) -> bool {
         let mut sends = self.routing.sends.iter();
         let own = !(self.gain_points.is_empty() && self.pan_points.is_empty());
-        own || sends.any(|s| !(s.gain_points.is_empty() && s.pan_points.is_empty()))
-            || self.inserts.iter().any(plugins::Insert::is_ridden)
+        let own = own || !self.mute_points.is_empty();
+        own || self.inserts.iter().any(plugins::Insert::is_ridden)
+            || sends.any(|s| {
+                let moves = !(s.gain_points.is_empty() && s.pan_points.is_empty());
+                moves || !s.mute_points.is_empty()
+            })
     }
     fn lanes(
         &mut self,
         what: Moves,
         gain: &mut impl FnMut(&[GainPoint]) -> Result<Vec<GainPoint>>,
         pan: &mut impl FnMut(&[PanPoint]) -> Result<Vec<PanPoint>>,
+        mute: &mut impl FnMut(&[MutePoint]) -> Result<Vec<MutePoint>>,
     ) -> Result<()> {
+        if what.mute() {
+            let sends = self.routing.sends.iter_mut().map(|s| &mut s.mute_points);
+            for points in std::iter::once(&mut self.mute_points).chain(sends) {
+                if !points.is_empty() {
+                    *points = mute(points)?.into();
+                }
+            }
+        }
         let [send_gain, send_pan] = what.sends();
         let sends = self.routing.sends.iter_mut();
         let sends = sends.map(|s| (&mut s.gain_points, &mut s.pan_points, send_gain, send_pan));
@@ -730,15 +771,21 @@ impl Session {
         if what.pan() {
             out.pan = part(&track.pan_points, &range);
         }
+        if what.mute() {
+            out.mute = part(&track.mute_points, &range);
+        }
         let [gain, pan] = what.sends();
         for (n, send) in track.routing.sends.iter().enumerate() {
             let gains = if gain { &*send.gain_points } else { &[] };
             let pans = if pan { &*send.pan_points } else { &[] };
-            if !(gains.is_empty() && pans.is_empty()) {
+            let mutes = if what.mute() { &*send.mute_points } else { &[] };
+            if !(gains.is_empty() && pans.is_empty() && mutes.is_empty()) {
                 let parts = (part(gains, &range), part(pans, &range));
+                let mutes = part(mutes, &range);
                 let bus = send.bus.clone();
                 let nth = track.routing.sends[..n].iter().filter(|s| s.bus == bus);
-                out.sends.push((bus.clone(), nth.count(), parts.0, parts.1));
+                out.sends
+                    .push((bus.clone(), nth.count(), parts.0, parts.1, mutes));
             }
         }
         for (n, insert) in track.inserts.iter().enumerate().filter(|_| what.plugins()) {
@@ -816,6 +863,8 @@ impl Session {
             if let Some(pan) = t.pan {
                 fill(&mut t.pan_points, all, |new| &new.pan, still(pan));
             }
+            let button = |mute| MutePoint { frame: 0, mute };
+            fill(&mut t.mute_points, all, |new| &new.mute, button(t.mute));
             let mut nth = BTreeMap::new();
             for send in t.routing.sends.iter_mut() {
                 let count = nth.entry(send.bus.clone()).or_insert(0);
@@ -840,6 +889,13 @@ impl Session {
                 if let Some(pan) = send.pan {
                     fill(&mut send.pan_points, all, pans, still(pan));
                 }
+                let mutes = |new: &'_ Automation| lane(new).map(|n| new.sends[n].4.clone());
+                fill(
+                    &mut send.mute_points,
+                    all,
+                    |new| mutes(new).unwrap_or_default(),
+                    button(send.mute),
+                );
             }
             let knobs = all.iter().flat_map(|(_, new)| &new.plugins);
             let places = knobs.filter_map(|k| Some(((t.slot_for(k)?, k.2.clone()), k)));
@@ -874,9 +930,12 @@ impl Session {
             return Err("select a range first".into());
         }
         self.moved(tracks, |_, t| {
-            t.lanes(what, &mut |p| Ok(cleared(p, &range)), &mut |p| {
-                Ok(cleared(p, &range))
-            })
+            t.lanes(
+                what,
+                &mut |p| Ok(cleared(p, &range)),
+                &mut |p| Ok(cleared(p, &range)),
+                &mut |p| Ok(cleared(p, &range)),
+            )
         })
     }
     /// Take this time out of the automation, as closing a gap does with clips.
@@ -890,9 +949,12 @@ impl Session {
         }
         self.moved(tracks, |_, t| {
             t.thawed()?;
-            t.lanes(Moves::All, &mut |p| Ok(closed(p, &range)), &mut |p| {
-                Ok(closed(p, &range))
-            })
+            t.lanes(
+                Moves::All,
+                &mut |p| Ok(closed(p, &range)),
+                &mut |p| Ok(closed(p, &range)),
+                &mut |p| Ok(closed(p, &range)),
+            )
         })
     }
     /// Move the automation from here on later.
@@ -908,9 +970,12 @@ impl Session {
         }
         self.moved(tracks, |_, t| {
             t.thawed()?;
-            t.lanes(Moves::All, &mut |p| opened(p, at, frames), &mut |p| {
-                opened(p, at, frames)
-            })
+            t.lanes(
+                Moves::All,
+                &mut |p| opened(p, at, frames),
+                &mut |p| opened(p, at, frames),
+                &mut |p| opened(p, at, frames),
+            )
         })
     }
     /// Move the automation of these stretches of tracks. Each side of a pair is
@@ -923,9 +988,12 @@ impl Session {
             if t.rides() && all.iter().any(|m| m.1 != 0) {
                 t.thawed()?;
             }
-            t.lanes(Moves::All, &mut |p| carried(p, all), &mut |p| {
-                carried(p, all)
-            })
+            t.lanes(
+                Moves::All,
+                &mut |p| carried(p, all),
+                &mut |p| carried(p, all),
+                &mut |p| carried(p, all),
+            )
         })
     }
     /// Remove points of dense automation that hardly change it.
@@ -942,9 +1010,12 @@ impl Session {
         let share = degree.slack();
         self.moved(tracks, |_, t| {
             let before = t.inserts.clone();
-            t.lanes(what, &mut |p| Ok(thinned(p, &range, share)), &mut |p| {
-                Ok(thinned(p, &range, share))
-            })?;
+            t.lanes(
+                what,
+                &mut |p| Ok(thinned(p, &range, share)),
+                &mut |p| Ok(thinned(p, &range, share)),
+                &mut |p| Ok(thinned(p, &range, share)),
+            )?;
             // Near where a switch turns, the least difference is all there is.
             for (own, old) in t.inserts.iter_mut().zip(&before) {
                 own.keep_switches(old);

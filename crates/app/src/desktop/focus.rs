@@ -15,6 +15,9 @@ pub(super) enum Focus {
     Groups,
 }
 
+/// The place of a clip on the tracks, or the file of one that is on none.
+type Listed = std::result::Result<(usize, usize), tracks::Row>;
+
 /// What a single key does.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Press {
@@ -203,7 +206,11 @@ impl Studio {
                 return self.nudge_selection(nudge::What::Clips, later, by);
             }
             Press::Edit(back) => {
-                if let Err(e) = self.next_edit(back) {
+                let step = tabbing::Step {
+                    back,
+                    extend: false,
+                };
+                if let Err(e) = self.edits().and_then(|at| self.go_to(&[step], at)) {
                     self.status = format!("Error · {e}");
                 }
                 return;
@@ -252,53 +259,34 @@ impl Studio {
         *last = now;
         let word = word.clone();
         let Some(doc) = &self.doc else { return };
-        let mut found: Option<(String, (usize, usize))> = None;
+        let mut found: Option<(String, Listed)> = None;
         for (t, track) in doc.tracks.iter().enumerate() {
             for (c, clip) in track.clips.iter().enumerate() {
                 let name = tracks::title(clip).to_lowercase();
                 let first = found.as_ref().is_none_or(|f| name < f.0);
                 if name.starts_with(&word) && first && board::seen(doc, t) {
-                    found = Some((name, (t, c)));
+                    found = Some((name, Ok((t, c))));
                 }
             }
         }
-        if let Some((_, (t, c))) = found {
+        for clip in &doc.loose {
+            let name = tracks::title(clip).to_lowercase();
+            if name.starts_with(&word) && found.as_ref().is_none_or(|f| name < f.0) {
+                found = Some((name, Err(tracks::row_of(clip))));
+            }
+        }
+        if let Some((_, Err(row))) = found {
+            self.picked();
+            self.selection = None;
+            self.board.sought = Some((row, true));
+            self.status = tracks::LOOSE.into();
+        } else if let Some((_, Ok((t, c)))) = found {
             let start = doc.tracks[t].clips[c].start;
             self.picked();
             self.pick_clip(t, c);
             self.reveal = Some(t);
             self.action(Action::Seek(start));
         }
-    }
-    /// Move the insertion point to the nearest start, end or sync point of a
-    /// clip on its tracks.
-    fn next_edit(&mut self, back: bool) -> Result<()> {
-        let rows = self.under_cursor()?;
-        let doc = self.doc.as_ref().ok_or("open a session")?;
-        let own = match &self.span {
-            Some(span) => span.tracks(),
-            None => {
-                let one = self.selection.map(|s| s.0).or(self.paste_target);
-                let one = one.ok_or("click in an audio track first")?;
-                one..=one
-            }
-        };
-        let range = self.span.as_ref().map(tools::Span::range);
-        let from = match range.filter(|r| !r.is_empty()) {
-            Some(range) if !back => range.end,
-            Some(range) => range.start,
-            None => self.cursor,
-        };
-        let clips = rows.iter().flat_map(|&t| &doc.tracks[t].clips);
-        let marks = clips.flat_map(|c| [Some(c.start), Some(c.start + c.frames), c.sync_point()]);
-        let marks = marks.flatten();
-        let to = match back {
-            true => marks.filter(|&m| m < from).max().unwrap_or(0),
-            false => marks.filter(|&m| m > from).min().unwrap_or(from),
-        };
-        self.mark(tools::Span::over(own, &(to..to)))?;
-        self.picked();
-        Ok(())
     }
 }
 

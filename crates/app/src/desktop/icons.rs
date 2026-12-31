@@ -49,6 +49,8 @@ marks![
     "note-whole",
     "online",
     "open-mix-window",
+    "pan-inverse",
+    "pan-link",
     "play",
     "play-loop",
     "playlists-follow-edit",

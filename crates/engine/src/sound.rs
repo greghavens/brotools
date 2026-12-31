@@ -93,6 +93,13 @@ impl Sound {
             side,
         })
     }
+    /// All of its recording, to search it for transients.
+    pub fn source(&self) -> transients::Recorded {
+        transients::Recorded {
+            audio: self.audio.clone(),
+            side: self.side,
+        }
+    }
     /// With the number of frames there are.
     fn measure(&self, frames: Range<usize>) -> (Measure, usize) {
         let at = |n: usize| self.part.start.saturating_add(n).min(self.part.end);

@@ -366,6 +366,8 @@ impl AudioSuite {
             song: None,
             split_stereo: false,
             container: Default::default(),
+            outputs: vec![],
+            loose: vec![],
             bar_offset: 0,
             version: doc.version,
             locations: vec![],
@@ -435,6 +437,7 @@ fn after(bus: &mut Track, clips: &mut [Clip], span: &Range<u64>, printed: bool) 
                 pan: None,
                 gain_points: Arc::default(),
                 pan_points: Arc::default(),
+                mute_points: Arc::default(),
                 still: None,
             });
         }
@@ -1039,6 +1042,8 @@ impl<'a> Work<'a> {
             song: None,
             split_stereo: false,
             container: Default::default(),
+            outputs: vec![],
+            loose: vec![],
             bar_offset: 0,
             version: self.doc.version,
             locations: vec![],

@@ -222,6 +222,8 @@ fn describe_mixer(v: &Value) -> Option<String> {
         format!("{track}: {n} inactive inserts opened bypassed")
     } else if let Some(n) = count("plugin_automation") {
         format!("{track}: automation of {n} plug-in controls not applied")
+    } else if v.get("mute_automation_runs_backwards").is_some() {
+        format!("{track}: points of its mute automation run backwards, so some were left out")
     } else if let Some(bus) = v["feedback_send"].as_str() {
         format!("{track}: the send to {bus} made a feedback loop and was left out")
     } else if let Some(key) = v["feedback_key"].as_str() {
@@ -794,6 +796,7 @@ fn track(name: String, balance: f32, clips: Vec<Clip>) -> Track {
         take: None,
         routing: Default::default(),
         gain_points: Default::default(),
+        mute_points: Default::default(),
         input: None,
         origin: None,
         pan_points: Default::default(),
@@ -1022,6 +1025,8 @@ pub(super) struct Earlier<'a> {
     pub most: usize,
     /// Puts wrong track numbers in strips right. Only the user can decide that.
     pub repair: bool,
+    /// The volumes of these sessions can have mutes that move in them.
+    pub folded: bool,
 }
 impl<'a> From<Before<'a>> for Earlier<'a> {
     fn from(last: Before<'a>) -> Self {
@@ -1030,6 +1035,7 @@ impl<'a> From<Before<'a>> for Earlier<'a> {
             disk: None,
             most: container::MAX_BYTES as usize,
             repair: false,
+            folded: false,
         }
     }
 }
@@ -1047,6 +1053,7 @@ pub(super) fn save(
         disk,
         most,
         repair,
+        folded,
     } = earlier;
     let doc = Document::decode(raw)?;
     let shown = |doc: &Document| assemble(doc, folder, chosen, Place::Keep(project));
@@ -1088,6 +1095,7 @@ pub(super) fn save(
     let clock = Clock::new(doc.rate, &doc.tempos);
     let from = (&before.homes, before.lanes.as_slice());
     let shelf = recordings::Shelf {
+        folded,
         home: project.parent().unwrap_or(Path::new("")),
         local: local_audio(folder)?,
         times: disk.map_or(Ok(Default::default()), recordings::times)?,
@@ -1107,6 +1115,13 @@ pub(super) fn save(
         &shelf.held,
     );
     let none = BTreeSet::new();
+    let was = save::Was {
+        opened: &before.session,
+        last: match last {
+            Before::Known(last) => Some(last),
+            _ => None,
+        },
+    };
     let write = |now: &Session, order: &Order, first: bool| -> Result<Written> {
         // Later the tracks in question have their last saved clips.
         let (locked, doubtful) = match first {
@@ -1125,11 +1140,11 @@ pub(super) fn save(
         refused.extend_from_slice(doubtful);
         let mut reopened = again(&bytes)?;
         unnamed(&mut refused, &reopened);
-        save::settle(&mut reopened, now, &before.session, &refused);
+        save::settle(&mut reopened, now, was, &refused);
         Ok((bytes, reopened, refused, stuck))
     };
     let (mut bytes, mut parted, mut refused, mut why) = write(now, &Order::of(now), true)?;
-    let mut lost = save::with_refused(save::unwritten(now, &parted, &before.session), &refused);
+    let mut lost = save::with_refused(save::unwritten(now, &parted, was), &refused);
     let mut undone = vec![];
     let held;
     let last = match last {
@@ -1163,8 +1178,12 @@ pub(super) fn save(
             .filter(|l| l.file.is_some() && !refused.contains(l));
         refused.extend(files.cloned().collect::<Vec<_>>());
         unnamed(&mut refused, &parted);
-        lost = save::with_refused(save::unwritten(now, &parted, &before.session), &refused);
-        undone = save::with_refused(save::unwritten(last, &parted, &before.session), &again);
+        lost = save::with_refused(save::unwritten(now, &parted, was), &refused);
+        let known = save::Was {
+            last: Some(last),
+            ..was
+        };
+        undone = save::with_refused(save::unwritten(last, &parted, known), &again);
         // Not even the last order can be written any more. The tracks that are
         // left need not show that.
         if stuck.is_some() && undone.contains(&order) && !lost.contains(&order) {
@@ -1384,6 +1403,8 @@ fn assemble(doc: &Document, folder: &Path, chosen: bool, place: Place) -> Result
         split_stereo: false,
         bar_offset: 0,
         container: Default::default(),
+        outputs: vec![],
+        loose: vec![],
         version: 1,
         locations: locations(doc, &clock, &mut warnings),
         minimum_frames: None,

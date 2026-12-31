@@ -2994,5 +2994,33 @@
     "width": 60,
     "height": 60,
     "sha256": "aafbcf031903d5442203a08991e3eb02c55ce8f3cdcf09bc3fa7ccb0413e76a8"
+  },
+  {
+    "file": "toolbar/pan-inverse.svg",
+    "purpose": "Vector toolbar icon for pan-inverse",
+    "width": 12,
+    "height": 12,
+    "sha256": "6259b1c3d887be542efecbf93bb505c67e5f2f163831b2a9c84a7124496c00fd"
+  },
+  {
+    "file": "toolbar/pan-inverse.png",
+    "purpose": "Raster toolbar icon for pan-inverse",
+    "width": 48,
+    "height": 48,
+    "sha256": "f6ae5307693bc2acd2a7d280453b3f4858bbb9c1d2488d550907d9270678f487"
+  },
+  {
+    "file": "toolbar/pan-link.svg",
+    "purpose": "Vector toolbar icon for pan-link",
+    "width": 12,
+    "height": 12,
+    "sha256": "7b7e5d18c367f77c3defab1b325fafbcbea72975a001cb665c2bb9af8585db65"
+  },
+  {
+    "file": "toolbar/pan-link.png",
+    "purpose": "Raster toolbar icon for pan-link",
+    "width": 48,
+    "height": 48,
+    "sha256": "fa231baf0a3ed846be951b4a626f105bf12a46183b82b78c77948972def0bf92"
   }
 ]

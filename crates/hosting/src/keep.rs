@@ -1,0 +1,654 @@
+//! Starts helpers, watches them, and starts them again.
+use super::{
+    Result,
+    far::{Back, Far, ROOM},
+    wire::{Answer, Ask, BLOCK, Block, VERSION, greeted},
+};
+use brotools_engine::plugins::{Host, Hosted, Insert, Outside};
+use rtrb::{Consumer, Producer, RingBuffer};
+use std::{
+    collections::VecDeque,
+    ffi::OsString,
+    path::PathBuf,
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed},
+        mpsc::{SyncSender, sync_channel},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+/// How long a helper may take to be ready.
+const READY: Duration = Duration::from_secs(10);
+/// How long one may owe any block before it counts as hung.
+const HUNG: Duration = Duration::from_secs(2);
+/// How long the threads of one that has ended may still take.
+const LEAVE: Duration = Duration::from_secs(2);
+/// One that fails more often than this within that time stays off.
+const TRIES: usize = 3;
+const WITHIN: Duration = Duration::from_secs(60);
+/// How often the threads look for work. They are not woken, as the callback
+/// would have to call the system for that.
+const LOOK: Duration = Duration::from_micros(500);
+/// Blocks a plug-in has to be back in, one of which it takes to fill it.
+pub const LEAD: usize = 12;
+
+/// How a helper is started.
+#[derive(Clone, Debug)]
+pub struct Helper {
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+    pub env: Vec<(OsString, OsString)>,
+}
+impl Helper {
+    pub fn new(program: impl Into<PathBuf>) -> Self {
+        Self {
+            program: program.into(),
+            args: vec![],
+            env: vec![],
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum State {
+    Running,
+    /// It ended by itself or made no sense, and is started again.
+    Crashed,
+    /// It did not answer, was ended, and is started again.
+    Hung,
+    /// It failed too often, or cannot be started. It stays off until asked for.
+    Off,
+    /// It wants another delay, for which playback has to be prepared again.
+    Changed,
+}
+/// What a plug-in is up to. Anyone may read it at any time.
+#[derive(Debug, Default)]
+pub struct Status {
+    state: AtomicU8,
+    pub(crate) missed: AtomicU64,
+    restarts: AtomicU32,
+    /// The block that the callback fills.
+    pub(crate) now: AtomicU64,
+    /// Nobody plays it any more.
+    pub(crate) gone: AtomicBool,
+    again: AtomicBool,
+}
+impl Status {
+    pub fn state(&self) -> State {
+        let all = [State::Running, State::Crashed, State::Hung, State::Off];
+        let state = all.get(usize::from(self.state.load(Relaxed)));
+        state.copied().unwrap_or(State::Changed)
+    }
+    fn set(&self, state: State) {
+        self.state.store(state as u8, Relaxed);
+    }
+    /// Blocks in whose place the unprocessed signal was heard.
+    pub fn missed(&self) -> u64 {
+        self.missed.load(Relaxed)
+    }
+    pub fn restarts(&self) -> u32 {
+        self.restarts.load(Relaxed)
+    }
+    /// Starts one that is off once more.
+    pub fn retry(&self) {
+        self.again.store(true, Relaxed);
+    }
+    /// What is wrong, or was.
+    pub fn told(&self) -> Option<String> {
+        let missed = self.missed();
+        let why = match self.state() {
+            State::Running if missed == 0 => return None,
+            State::Running => "The plug-in was late",
+            State::Crashed => "The plug-in crashed and is started again",
+            State::Hung => "The plug-in did not answer and is started again",
+            State::Off => "The plug-in is off, as it failed too often",
+            State::Changed => "The plug-in changed its delay. Start playback again to hear it",
+        };
+        let frames = missed.saturating_mul(BLOCK as u64);
+        Some(format!("{why} · {frames} frames were heard without it"))
+    }
+}
+
+/// The threads' ends of the rings.
+struct Ends {
+    to: Consumer<Block>,
+    from: Producer<Back>,
+}
+impl Ends {
+    /// Drops what cannot be back in time any more, and nothing else.
+    fn catch_up(&mut self, now: u64) {
+        while let Ok(block) = self.to.peek()
+            && block.number.saturating_add(LEAD as u64) <= now
+        {
+            let _ = self.to.pop();
+        }
+    }
+}
+/// A block that a helper was sent.
+struct Sent {
+    number: u64,
+    turn: u32,
+    /// See `Back`.
+    from: u64,
+    at: Instant,
+}
+/// What a helper has not answered yet, in order. The callback never sees it.
+#[derive(Default)]
+struct Owed(Mutex<VecDeque<Sent>>);
+impl Owed {
+    fn all(&self) -> MutexGuard<'_, VecDeque<Sent>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Notes one that is sent next, unless too many are on their way.
+    fn add(&self, sent: Sent) -> bool {
+        let mut all = self.all();
+        let room = all.len() < ROOM;
+        if room {
+            all.push_back(sent);
+        }
+        room
+    }
+    /// The next answer, if it is to what was asked first.
+    fn settle(&self, block: Block) -> Option<Back> {
+        let sent = self.all().pop_front()?;
+        let fits = (sent.number, sent.turn) == (block.number, block.turn);
+        fits.then_some(Back {
+            block,
+            from: sent.from,
+        })
+    }
+    /// How long the oldest has been waited for.
+    fn age(&self) -> Duration {
+        let all = self.all();
+        all.front().map_or(Duration::ZERO, |s| s.at.elapsed())
+    }
+}
+type Reader = JoinHandle<Option<Producer<Back>>>;
+/// A helper that is ready.
+struct Ready {
+    child: Child,
+    ask: Option<ChildStdin>,
+    latency: u32,
+    /// Lets the reader go on to the audio.
+    play: SyncSender<(Producer<Back>, Arc<Owed>, Arc<AtomicBool>)>,
+    reader: Option<Reader>,
+}
+impl Drop for Ready {
+    fn drop(&mut self) {
+        // It ends by itself once nobody asks any more, but not if it hangs.
+        self.ask = None;
+        let since = Instant::now();
+        while since.elapsed() < Duration::from_millis(300) {
+            if !matches!(self.child.try_wait(), Ok(None)) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+fn start(helper: &Helper, id: &str, rate: u32) -> Result<Ready> {
+    let mut command = Command::new(&helper.program);
+    command.args(&helper.args).envs(helper.env.iter().cloned());
+    command.stdin(Stdio::piped()).stdout(Stdio::piped());
+    command.stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        // It opens no console.
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("cannot start {}: {e}", helper.program.display()))?;
+    let (ask, answer) = (child.stdin.take(), child.stdout.take());
+    let (say, ready) = sync_channel(1);
+    let (play, begin) = sync_channel(1);
+    let mut started = Ready {
+        child,
+        ask,
+        latency: 0,
+        play,
+        reader: None,
+    };
+    let mut answer = answer.ok_or("no pipe from the helper")?;
+    let read = move || {
+        let first = greeted(&mut answer).and_then(|()| Answer::read(&mut answer));
+        say.send(first).ok()?;
+        let (from, owed, changed) = begin.recv().ok()?;
+        Some(hear(&mut answer, from, &owed, &changed))
+    };
+    let reader = thread::Builder::new().name("plug-in answers".into());
+    started.reader = Some(reader.spawn(read)?);
+    let open = Ask::Open {
+        version: VERSION,
+        rate,
+        id: id.into(),
+    };
+    // One that has ended already says why, if it could.
+    let asked = open.write(started.ask.as_mut().ok_or("no pipe to the helper")?);
+    match ready.recv_timeout(READY) {
+        Ok(Ok(Answer::Ready { version, latency })) if version == VERSION => {
+            asked?;
+            started.latency = latency;
+            Ok(started)
+        }
+        Ok(Ok(Answer::Ready { version, .. })) => {
+            Err(format!("the helper speaks version {version}, not {VERSION}").into())
+        }
+        Ok(Ok(Answer::Refused(why))) => Err(why.into()),
+        Ok(Ok(_)) => Err("the helper answers what nobody asked".into()),
+        Ok(Err(e)) => Err(format!("the plug-in failed as it was opened: {e}").into()),
+        Err(_) => {
+            // It is of no use to ask it to leave.
+            let _ = started.child.kill();
+            Err("the plug-in does not open in time".into())
+        }
+    }
+}
+/// Passes on what comes back, until nothing does or it makes no sense.
+fn hear(
+    answer: &mut impl std::io::Read,
+    mut from: Producer<Back>,
+    owed: &Owed,
+    changed: &AtomicBool,
+) -> Producer<Back> {
+    loop {
+        match Answer::read(answer) {
+            Ok(Answer::Audio(block)) => {
+                let Some(back) = owed.settle(block) else {
+                    return from;
+                };
+                // One with a sample that is no number counts as missing. Without
+                // room it is too late anyway.
+                if block.audio.iter().flatten().all(|x| x.is_finite()) {
+                    let _ = from.push(back);
+                }
+            }
+            Ok(Answer::Latency(_)) => {
+                changed.store(true, Relaxed);
+                // Audio from here on would be in another place than was prepared
+                // for. The keeper ends the helper, and with it this.
+                while Answer::read(answer).is_ok() {}
+                return from;
+            }
+            _ => return from,
+        }
+    }
+}
+/// Passes on what the callback has, until told to stop.
+fn say(
+    mut ask: ChildStdin,
+    mut to: Consumer<Block>,
+    owed: &Owed,
+    stop: &AtomicBool,
+) -> Consumer<Block> {
+    // The first without a gap, and the one that would go on from there.
+    let mut run = None;
+    while !stop.load(Relaxed) {
+        let Ok(block) = to.pop() else {
+            thread::sleep(LOOK);
+            continue;
+        };
+        // One that hangs is not sent more than it can take. That is late then.
+        let (number, turn) = (block.number, block.turn);
+        let from = match run {
+            Some((from, next)) if next == (number, turn) => from,
+            _ => number,
+        };
+        let at = Instant::now();
+        if !owed.add(Sent {
+            number,
+            turn,
+            from,
+            at,
+        }) {
+            continue;
+        }
+        run = Some((from, (number.wrapping_add(1), turn)));
+        if Ask::Audio(block).write(&mut ask).is_err() {
+            break;
+        }
+    }
+    to
+}
+/// Waits a while for a thread, and leaves it alone if it does not end.
+fn join<T>(thread: JoinHandle<T>) -> Option<T> {
+    let since = Instant::now();
+    while !thread.is_finished() {
+        if since.elapsed() > LEAVE {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    thread.join().ok()
+}
+/// Serves one helper until it fails or is no longer wanted. The rings come back
+/// unless a thread is stuck with them.
+fn serve(mut ready: Ready, ends: Ends, status: &Status) -> (State, Option<Ends>) {
+    let owed = Arc::<Owed>::default();
+    let (stop, changed) = (Arc::<AtomicBool>::default(), Arc::<AtomicBool>::default());
+    let (Some(ask), Some(reader)) = (ready.ask.take(), ready.reader.take()) else {
+        return (State::Off, None);
+    };
+    let Ends { to, from } = ends;
+    if ready
+        .play
+        .send((from, owed.clone(), changed.clone()))
+        .is_err()
+    {
+        return (State::Off, None);
+    }
+    let writer = {
+        let (owed, stop) = (owed.clone(), stop.clone());
+        let writer = thread::Builder::new().name("plug-in asks".into());
+        writer.spawn(move || say(ask, to, &owed, &stop))
+    };
+    let Ok(writer) = writer else {
+        return (State::Off, None);
+    };
+    let end = loop {
+        thread::sleep(Duration::from_millis(2));
+        if status.gone.load(Relaxed) {
+            break State::Running;
+        }
+        if changed.load(Relaxed) {
+            break State::Changed;
+        }
+        let ended = !matches!(ready.child.try_wait(), Ok(None));
+        if ended || reader.is_finished() || writer.is_finished() {
+            break State::Crashed;
+        }
+        if owed.age() > HUNG {
+            break State::Hung;
+        }
+    };
+    status.set(end);
+    stop.store(true, Relaxed);
+    // Both threads can be at a pipe that only its end lets go of.
+    if end != State::Running {
+        let _ = ready.child.kill();
+    }
+    let to = join(writer);
+    drop(ready);
+    let from = join(reader).flatten();
+    let ends = to.zip(from).map(|(to, from)| Ends { to, from });
+    (end, ends)
+}
+struct Keeper {
+    helper: Helper,
+    id: String,
+    rate: u32,
+    latency: u32,
+    status: Arc<Status>,
+}
+impl Keeper {
+    /// Keeps a helper running for as long as somebody plays it.
+    fn run(self, mut ready: Option<Ready>, mut ends: Ends) {
+        let status = &*self.status;
+        let mut failed: Vec<Instant> = vec![];
+        loop {
+            let next = match ready.take() {
+                Some(ready) => Ok(ready),
+                None => start(&self.helper, &self.id, self.rate),
+            };
+            if let Ok(next) = next {
+                if next.latency != self.latency {
+                    return status.set(State::Changed);
+                }
+                ends.catch_up(status.now.load(Relaxed));
+                status.set(State::Running);
+                let (end, back) = serve(next, ends, status);
+                let Some(back) = back else {
+                    return status.set(State::Off);
+                };
+                ends = back;
+                if matches!(end, State::Changed | State::Running) {
+                    return;
+                }
+            }
+            failed.retain(|t| t.elapsed() < WITHIN);
+            failed.push(Instant::now());
+            if failed.len() > TRIES {
+                status.set(State::Off);
+                while !status.again.swap(false, Relaxed) {
+                    if status.gone.load(Relaxed) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                failed.clear();
+            }
+            if status.gone.load(Relaxed) {
+                return;
+            }
+            status.restarts.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// One that waits, so that playback can begin at once.
+struct Spare<T> {
+    ready: Option<T>,
+    /// The next is being started.
+    coming: bool,
+}
+impl<T> Spare<T> {
+    /// The one that waits, and whether another has to be started.
+    fn take(&mut self) -> (Option<T>, bool) {
+        (
+            self.ready.take(),
+            !std::mem::replace(&mut self.coming, true),
+        )
+    }
+    fn came(&mut self, ready: Option<T>) {
+        (self.ready, self.coming) = (ready, false);
+    }
+}
+fn came<T>(spare: &Mutex<Spare<T>>, ready: Option<T>) {
+    let mut spare = spare.lock().unwrap_or_else(PoisonError::into_inner);
+    spare.came(ready);
+}
+/// A plug-in that was opened, with the delay it said it has. Each place that
+/// plays it gets a helper of its own.
+pub struct Hosting {
+    helper: Helper,
+    id: String,
+    rate: u32,
+    latency: u32,
+    spare: Arc<Mutex<Spare<Ready>>>,
+    all: Mutex<Vec<Arc<Status>>>,
+}
+impl Hosting {
+    /// Takes as long as the plug-in takes to open, but not forever.
+    pub fn open(helper: Helper, id: &str, rate: u32) -> Result<Arc<Self>> {
+        let ready = start(&helper, id, rate)?;
+        Ok(Arc::new(Self {
+            helper,
+            id: id.into(),
+            rate,
+            latency: ready.latency,
+            spare: Arc::new(Mutex::new(Spare {
+                ready: Some(ready),
+                coming: false,
+            })),
+            all: Mutex::default(),
+        }))
+    }
+    /// The insert that plays it.
+    pub fn insert(self: &Arc<Self>) -> Insert {
+        Insert {
+            outside: Some(Hosted(self.clone())),
+            ..Insert::new("outside")
+        }
+    }
+    /// One for each place where it plays now, the oldest first.
+    pub fn statuses(&self) -> Vec<Arc<Status>> {
+        let mut all = self.all.lock().unwrap_or_else(PoisonError::into_inner);
+        all.retain(|s| !s.gone.load(Relaxed));
+        all.clone()
+    }
+}
+impl Hosting {
+    /// Starts the next one that waits. Without it the next to play starts late.
+    fn refill(&self) {
+        let (helper, id, rate) = (self.helper.clone(), self.id.clone(), self.rate);
+        let spare = Arc::downgrade(&self.spare);
+        let thread = thread::Builder::new().name("plug-in spare".into());
+        let begun = thread.spawn(move || {
+            let ready = start(&helper, &id, rate).ok();
+            if let Some(spare) = spare.upgrade() {
+                came(&spare, ready);
+            }
+        });
+        if begun.is_err() {
+            came(&self.spare, None);
+        }
+    }
+}
+impl Host for Hosting {
+    fn latency(&self) -> usize {
+        LEAD * BLOCK + self.latency as usize
+    }
+    fn start(&self, rate: u32) -> Box<dyn Outside> {
+        let (to, asks) = RingBuffer::new(ROOM);
+        let (answers, from) = RingBuffer::new(ROOM);
+        let status = Arc::<Status>::default();
+        let mut all = self.all.lock().unwrap_or_else(PoisonError::into_inner);
+        all.retain(|s| !s.gone.load(Relaxed));
+        all.push(status.clone());
+        drop(all);
+        let far = Far::new(to, from, status.clone(), LEAD, self.latency());
+        // One for another rate is of no use here.
+        let (ready, refill) = if rate == self.rate {
+            let spare = self.spare.lock();
+            spare.unwrap_or_else(PoisonError::into_inner).take()
+        } else {
+            (None, false)
+        };
+        if refill {
+            self.refill();
+        }
+        let keeper = Keeper {
+            helper: self.helper.clone(),
+            id: self.id.clone(),
+            rate,
+            latency: self.latency,
+            status: status.clone(),
+        };
+        let ends = Ends {
+            to: asks,
+            from: answers,
+        };
+        let thread = thread::Builder::new().name("plug-in keeper".into());
+        if thread.spawn(move || keeper.run(ready, ends)).is_err() {
+            status.set(State::Off);
+        }
+        Box::new(far)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block(number: u64, turn: u32) -> Block {
+        Block {
+            number,
+            turn,
+            ..Block::default()
+        }
+    }
+    /// How many of these answers are passed on, to blocks 0 to 3 of turn 0, and
+    /// whether another delay was told.
+    fn passed(answers: &[Answer]) -> (usize, bool) {
+        let owed = Owed::default();
+        for number in 0..4 {
+            let at = Instant::now();
+            assert!(owed.add(Sent {
+                number,
+                turn: 0,
+                from: 0,
+                at
+            }));
+        }
+        let mut all = vec![];
+        for answer in answers {
+            answer.write(&mut all).unwrap();
+        }
+        let (from, back) = RingBuffer::new(ROOM);
+        let changed = AtomicBool::default();
+        hear(&mut &all[..], from, &owed, &changed);
+        (back.slots(), changed.load(Relaxed))
+    }
+    fn heard(blocks: &[Block]) -> usize {
+        let all = blocks.iter().map(|b| Answer::Audio(*b));
+        passed(&all.collect::<Vec<_>>()).0
+    }
+    #[test]
+    fn no_audio_is_taken_behind_another_delay() {
+        let audio = |n| Answer::Audio(block(n, 0));
+        assert_eq!(passed(&[audio(0), audio(1)]), (2, false));
+        let all = [audio(0), Answer::Latency(77), audio(1), audio(2)];
+        assert_eq!(passed(&all), (1, true));
+        assert_eq!(passed(&[Answer::Latency(77), audio(0)]), (0, true));
+    }
+    #[test]
+    fn only_what_was_asked_is_an_answer() {
+        assert_eq!(heard(&[0, 1, 2, 3].map(|n| block(n, 0))), 4);
+        // Twice the same, one ahead, another turn, and more than was asked.
+        assert_eq!(heard(&[0, 0, 1].map(|n| block(n, 0))), 1);
+        assert_eq!(heard(&[0, 2, 3].map(|n| block(n, 0))), 1);
+        assert_eq!(heard(&[block(0, 0), block(1, 1), block(2, 0)]), 1);
+        assert_eq!(heard(&[0, 1, 2, 3, 4, 5].map(|n| block(n, 0))), 4);
+    }
+    #[test]
+    fn the_oldest_says_how_long_it_is_owed() {
+        let (owed, now) = (Owed::default(), Instant::now());
+        assert_eq!(owed.age(), Duration::ZERO);
+        for (number, ago) in [(0, 9), (1, 5), (2, 0)] {
+            assert!(owed.add(Sent {
+                number,
+                turn: 0,
+                from: 0,
+                at: now.checked_sub(Duration::from_secs(ago)).unwrap(),
+            }));
+        }
+        assert!(owed.age() >= Duration::from_secs(9));
+        // An answer to the first leaves the second, which waits long enough too.
+        assert!(owed.settle(block(0, 0)).is_some());
+        let age = owed.age();
+        assert!(age > HUNG && age < Duration::from_secs(8), "{age:?}");
+    }
+    #[test]
+    fn only_what_is_too_late_is_dropped_at_a_start() {
+        let lead = LEAD as u64;
+        for (now, first) in [(0, 0), (2, 0), (lead - 1, 0), (lead, 1), (lead + 3, 4)] {
+            let (mut to, asks) = RingBuffer::new(ROOM);
+            let (from, _back) = RingBuffer::new(ROOM);
+            (0..10).for_each(|n| to.push(block(n, 0)).unwrap());
+            let mut ends = Ends { to: asks, from };
+            ends.catch_up(now);
+            assert_eq!(ends.to.pop().unwrap().number, first, "{now}");
+        }
+    }
+    #[test]
+    fn only_one_spare_is_started_at_a_time() {
+        let mut spare = Spare {
+            ready: Some(1),
+            coming: false,
+        };
+        assert_eq!(spare.take(), (Some(1), true));
+        assert_eq!(spare.take(), (None, false));
+        assert_eq!(spare.take(), (None, false));
+        // After one that could not be started, the next is tried again.
+        spare.came(None);
+        assert_eq!(spare.take(), (None, true));
+        spare.came(Some(2));
+        assert_eq!(spare.take(), (Some(2), true));
+    }
+}

@@ -601,10 +601,20 @@ impl Session {
     pub fn rebase(&self, from: &Path, to: &Path) -> Result<Self> {
         let root = parent(to).canonicalize()?;
         let mut session = self.clone();
+        let mut loose = std::mem::take(&mut session.loose);
         for (media, _) in assets::references(&mut session) {
             let full = parent(from).join(&*media).canonicalize()?;
             *media = portable_path(&full, &root);
         }
+        // What only the Clip List uses is not heard. It may be missing, and then
+        // still says where it was.
+        let old = std::path::absolute(parent(from))?;
+        for (media, _) in loose.iter_mut().flat_map(|c| c.files_mut()) {
+            let full = old.join(&*media);
+            let full = full.canonicalize().unwrap_or(full);
+            *media = portable_path(&full, &root);
+        }
+        session.loose = loose;
         Ok(session)
     }
     /// Save the current edits even when the media drive is disconnected.

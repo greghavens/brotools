@@ -201,10 +201,12 @@ impl Track {
         let own = |frame: u64| frame > 0 && frame < of;
         let gains = |all: &[GainPoint]| all.iter().any(|p| own(p.frame));
         let pans = |all: &[PanPoint]| all.iter().any(|p| own(p.frame));
+        let mutes = |all: &[crate::MutePoint]| all.iter().any(|p| own(p.frame));
         let mut sends = self.routing.sends.iter();
         gains(&self.gain_points)
             || pans(&self.pan_points)
-            || sends.any(|s| gains(&s.gain_points) || pans(&s.pan_points))
+            || mutes(&self.mute_points)
+            || sends.any(|s| gains(&s.gain_points) || pans(&s.pan_points) || mutes(&s.mute_points))
             || self
                 .inserts
                 .iter()

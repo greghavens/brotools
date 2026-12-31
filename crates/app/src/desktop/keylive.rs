@@ -420,6 +420,13 @@ impl Studio {
         self.inputs.take.merge_button(ui, place, looped);
         self.follow_merge();
     }
+    /// The same without the button, which is off in Loop Record.
+    pub(super) fn turn_merge(&mut self) {
+        if self.tape.mode != live::Mode::Loop {
+            self.inputs.take.merge ^= true;
+            self.follow_merge();
+        }
+    }
     pub(super) fn follow_merge(&mut self) {
         if let Some(live) = &mut self.tape.live {
             let take = &self.inputs.take;

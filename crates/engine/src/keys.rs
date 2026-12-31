@@ -36,6 +36,7 @@ impl Session {
     fn upstream(&self, sources: &BTreeSet<usize>) -> BTreeSet<usize> {
         let mut into = BTreeMap::<&str, Vec<usize>>::new();
         let places = self.tracks.iter().enumerate();
+        let places = places.filter(|(_, t)| t.routing.exit.is_none());
         let places = places.map(|(i, t)| (t.name.as_str(), i));
         let places = places.collect::<BTreeMap<_, _>>();
         // What goes to a frozen bus is in its audio already.
@@ -119,7 +120,7 @@ impl Session {
         let whole = player.latency();
         let late = |&i: &usize| (i, Pad::new(whole.saturating_sub(graph.late[i])));
         let pads = sources.iter().map(late).collect();
-        own.tap = Some(Feed::new(doc.tracks.len(), sources, most));
+        own.tap = Some(Feed::new(&doc.tracks, sources, most));
         player.keys = Some(Box::new(Keys {
             player: own,
             pads,
@@ -164,6 +165,9 @@ impl Keys {
     pub fn change_sends(&mut self, new: &mut [([usize; 2], [Lane; 2])], heard: bool) {
         self.player.change_sends(new, heard);
     }
+    pub fn change_gates(&mut self, new: &mut [(usize, Lane)], heard: bool) {
+        self.player.change_gates(new, heard);
+    }
     pub fn change_curve(&mut self, i: usize, new: &mut Points, heard: bool) {
         self.player.change_curve(i, new, heard);
     }
@@ -206,7 +210,11 @@ impl Player {
         let tap = keys.player.tap.as_mut()?;
         if runs {
             for (i, pad) in keys.pads.iter_mut().filter(|p| !p.1.is_empty()) {
-                for x in tap.part(*i, 0, count).into_iter().flatten() {
+                for x in tap
+                    .part(crate::routing::Address::Track(*i), 0, count)
+                    .into_iter()
+                    .flatten()
+                {
                     *x = pad.step(*x);
                 }
             }

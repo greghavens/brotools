@@ -189,6 +189,14 @@ impl Racks {
             error: String::new(),
         });
     }
+    #[cfg(test)]
+    pub fn pretend_deletion(&mut self) {
+        self.show(0, 0);
+        self.open[0].question = Some(Question::Delete {
+            preset: Preset::pretend(),
+            error: String::new(),
+        });
+    }
     /// Whether one of the windows asks for a name or an answer.
     pub fn asks(&self) -> bool {
         self.open.iter().any(|r| r.question.is_some())
@@ -357,7 +365,7 @@ impl Studio {
     }
     /// Something outside the main window holds a control.
     pub(super) fn holding(&self) -> bool {
-        self.surfaces.holding() || self.rack.holding()
+        self.surfaces.holding() || self.rack.holding() || self.sends.holding()
     }
     pub(super) fn update_inserts(&mut self) {
         let Some(doc) = &self.doc else { return };
@@ -1519,6 +1527,8 @@ mod tests {
             split_stereo: false,
             bar_offset: 0,
             container: Default::default(),
+            outputs: vec![],
+            loose: vec![],
             version: 1,
             sample_rate: 48_000,
             locations: vec![],
@@ -1578,6 +1588,8 @@ mod tests {
                 split_stereo: false,
                 bar_offset: 0,
                 container: Default::default(),
+                outputs: vec![],
+                loose: vec![],
             };
             let path = dir.path().join("Song").join("Song.brotools");
             studio.refresh(doc, path, MediaPool::default())?;

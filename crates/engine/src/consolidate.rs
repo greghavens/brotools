@@ -55,6 +55,8 @@ impl Session {
                     split_stereo: false,
                     bar_offset: 0,
                     container: Default::default(),
+                    outputs: vec![],
+                    loose: vec![],
                 };
                 // Listen first, since two equal channels go into a mono file.
                 let mut stereo = false;
