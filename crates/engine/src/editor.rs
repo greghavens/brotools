@@ -145,16 +145,15 @@ impl Mixer {
             self.2.clone(),
         )
     }
-    /// Has these strips play into the AFL/PFL path, if it was prepared with one.
-    pub fn listen(&self, how: &crate::Listen, on: impl Fn(usize) -> bool) {
+    /// Has these strips play into the AFL/PFL path, if it was prepared with one. While
+    /// it is `active` its usual sound is silent, also without any of these.
+    pub fn listen(&self, how: &crate::Listen, active: bool, on: impl Fn(usize) -> bool) {
         use crate::SoloMode::{Pfl, Sip};
-        let mut any = false;
+        let active = active && how.mode() != Sip;
         for (i, own) in self.2.on.iter().enumerate() {
-            let on = how.mode() != Sip && on(i);
-            own.store(on, Relaxed);
-            any |= on;
+            own.store(active && on(i), Relaxed);
         }
-        let bits = u64::from(any) | u64::from(how.mode() == Pfl) << 1;
+        let bits = u64::from(active) | u64::from(how.mode() == Pfl) << 1;
         let gain = u64::from(how.gain().to_bits()) << 32;
         self.2.how.store(gain | bits, Relaxed);
     }
