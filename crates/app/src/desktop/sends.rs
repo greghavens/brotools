@@ -29,6 +29,9 @@ pub(super) struct Sends {
     held: bool,
     /// What it moved is gone. It moves nothing more until it is let go.
     spent: bool,
+    /// The same for a button that went down after the last one was let go, all in
+    /// one frame.
+    refused: bool,
     /// Where the pan stood when the button went down.
     origin: Option<Pan>,
     /// How the two sides of each send go together.
@@ -44,6 +47,7 @@ pub(super) struct Sends {
 struct Grip {
     held: bool,
     spent: bool,
+    refused: bool,
     origin: Option<Pan>,
 }
 /// The marks of a track and of its send. A copy of a track has sends with the
@@ -153,7 +157,7 @@ impl Sends {
     /// A button went down on a send in the main window, where its pan is this.
     /// Returns false if what it moved is gone.
     pub fn grip(&mut self, holds: bool, pan: Option<Pan>) -> bool {
-        if !self.main.spent && holds {
+        if !self.main.spent && holds && !self.main.refused {
             self.main.held = true;
             self.main.origin = self.main.origin.or(pan);
         }
@@ -161,16 +165,26 @@ impl Sends {
     }
     /// Escape came while a button was down there. A send that was only just taken
     /// hold of is not held after that either.
-    pub fn overtake_main(&mut self) {
-        self.main.spent = true;
+    pub fn give_up(&mut self, given: tools::GivenUp) {
+        self.main.spent |= given.old;
+        self.main.refused = given.new;
     }
     /// What the main window held is gone, though the button is still down.
     pub fn gone(&self) -> bool {
         self.main.held && self.main.spent
     }
-    /// The main window holds nothing any more.
-    pub fn loosen(&mut self) {
-        self.main = Grip::default();
+    /// Whether Escape came after the press of this frame, which holds nothing then.
+    pub fn refuses(&self) -> bool {
+        self.main.refused
+    }
+    /// At the end of a frame. Once the main window has `let_go` it holds nothing any
+    /// more. A button that Escape followed stays without effect until it is up.
+    pub fn end_frame(&mut self, let_go: bool) {
+        let refused = std::mem::take(&mut self.main.refused);
+        if let_go {
+            self.main = Grip::default();
+        }
+        self.main.spent |= refused;
     }
 }
 
@@ -511,6 +525,8 @@ impl Studio {
         if !down {
             (self.sends.spent, self.sends.origin) = (false, None);
         }
+        // Escape came after the button went down.
+        self.sends.spent |= std::mem::take(&mut self.sends.refused);
         pressed
     }
     /// Returns whether a button is down in it.
@@ -553,12 +569,13 @@ impl Studio {
         };
         let spent = self.sends.spent;
         let (mut wish, mut touched) = (None, Vec::new());
-        let (mut down, mut escapes, mut alt) = (false, false, false);
+        let (mut down, mut alt) = (false, false);
+        let mut given = tools::GivenUp::default();
         let mut released = false;
         let mut area = Rect::NOTHING;
         let (stays, key) = window::show(ctx, &shell, |ui| {
             down = !tools::let_go(ui.ctx());
-            escapes = tools::gives_up(ui.ctx());
+            given = tools::gives_up(ui.ctx());
             (alt, released) = ui.input(|i| (i.modifiers.alt, i.pointer.any_released()));
             // Another drag may begin in the frame in which that one ends.
             if spent && down {
@@ -577,7 +594,12 @@ impl Studio {
         if down && self.sends.origin.is_none() {
             self.sends.origin = origin;
         }
-        if escapes && (down || released) {
+        // A button that Escape followed holds nothing. What was clicked before counts.
+        self.sends.refused |= given.new;
+        if given.new {
+            touched.clear();
+        }
+        if given.old && (down || released) {
             // Escape came first, also when the button is up again by now.
             self.give_up_send();
             self.sends.spent = true;
