@@ -108,7 +108,6 @@ struct Collection {
     beats: Triggers,
     /// The analysis that each came with, the first one being 0.
     passes: BTreeMap<u64, usize>,
-    count: usize,
 }
 /// The lines of each analysis in a collection.
 const INKS: [C; 5] = [
@@ -540,6 +539,11 @@ impl Studio {
     fn collect_beats(&self, d: &mut Detective, unique: bool) -> Result<()> {
         let found = d.found.as_ref().ok_or("Analyze a track in Normal first")?;
         let source = &found.source;
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let fits = self.aims(source, &self.work()?) && source.how == d.how;
+        if !fits || !source.holds(doc) {
+            return Err(CHANGED.into());
+        }
         let passage = self.passage(d, source.range.clone())?;
         let shown = found.all.lines(&passage, d.sensitivity, d.down_to)?;
         if shown.is_empty() {
@@ -548,20 +552,21 @@ impl Studio {
         let same = |c: &&Collection| (&c.path, &c.range) == (&source.path, &source.range);
         let old = d.collected.as_ref().filter(same);
         let mut beats = old.map_or_else(Default::default, |c| c.beats.clone());
-        beats.collect(&found.all, &shown, self.frames_of(20), unique);
-        // Bars and beats that were typed on several tracks have to agree.
+        beats.collect(&found.all, &shown, self.frames_of(20), unique)?;
         beats.pinned(&passage)?;
-        let count = old.map_or(0, |c| c.count);
         let pass = |at| old.and_then(|c| c.passes.get(&at)).copied();
-        let passes = beats.places().map(|at| (at, pass(at).unwrap_or(count)));
+        // New ones get a color that none of the others has.
+        let used = beats.places().filter_map(pass).collect::<BTreeSet<_>>();
+        let free = (0..).find(|n| !used.contains(n)).unwrap_or(0);
+        let passes = beats.places().map(|at| (at, pass(at).unwrap_or(free)));
         let new = Collection {
             path: source.path.clone(),
             range: source.range.clone(),
             passes: passes.collect(),
-            count: count + 1,
             beats,
         };
         (d.collected, d.made) = (Some(new), None);
+        d.draw();
         Ok(())
     }
     /// Opens the question which bar and beat a line stands for.
@@ -739,9 +744,11 @@ impl Detective {
     /// The mouse on a track. As long as lines show, whoever grabs within the
     /// selection has hold of them and not of the clips.
     pub fn touch(&mut self, track: usize, hand: &Hand) -> Handled {
-        // What was collected is corrected on its own track, in Normal.
-        let found = self.found.as_ref().filter(|_| !self.collects);
-        let Some(range) = found.map(|f| f.source.range.clone()) else {
+        let range = match self.collects {
+            true => self.collected.as_ref().map(|c| c.range.clone()),
+            false => self.found.as_ref().map(|f| f.source.range.clone()),
+        };
+        let Some(range) = range else {
             return Handled::No;
         };
         let ends = self.drag.is_some() && hand.touch.drag_stopped();
@@ -751,6 +758,17 @@ impl Detective {
         }
         let ctx = &hand.touch.ctx;
         let within = |at: egui::Pos2| range.contains(&(hand.frame)(at.x)) && (hand.grabs)(at);
+        if self.collects {
+            // What was collected is corrected on its own track, in Normal.
+            let at = match hand.touch.drag_started() {
+                true => ctx.input(|i| i.pointer.press_origin()),
+                false => hand.touch.interact_pointer_pos(),
+            };
+            return match at.or(hand.touch.hover_pos()).is_some_and(within) {
+                true => Handled::Yes,
+                false => Handled::No,
+            };
+        }
         let under = |at: egui::Pos2| {
             let near = nearest(&self.shown, (hand.frame)(at.x));
             near.filter(|l| ((hand.x)(*l) - at.x).abs() <= 4.)
@@ -901,6 +919,8 @@ impl Detective {
     /// Cuts at the beats that show. A setting can have changed in this very
     /// frame.
     fn cuts(&self, studio: &Studio) -> Option<Action> {
+        // Only for the selection as it is now.
+        self.made.as_ref()?;
         let (range, all) = match self.collects {
             true => self.collected.as_ref().map(|c| (&c.range, &c.beats))?,
             false => self.found.as_ref().map(|f| (&f.source.range, &f.all))?,
