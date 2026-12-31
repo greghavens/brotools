@@ -149,6 +149,7 @@ impl Studio {
         if self.prepared.0 == new && new.is_none_or(|r| r.contains(&at)) {
             return Ok(false);
         }
+        self.sync.jumped = true;
         self.play_marker(false).map(|()| true)
     }
     /// Plays from the marker, in place of whatever played or was in a pause. The insertion
