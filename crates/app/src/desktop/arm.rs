@@ -198,11 +198,12 @@ impl Arm {
                     return Err("the track is record safe".into());
                 }
                 let alone = on && stopped && self.single && reach == Reach::One;
-                let new = match (alone, on) {
+                let mut new = match (alone, on) {
                     (true, _) => keys.clone(),
                     (_, true) => &self.keys | &keys,
                     _ => &self.keys - &keys,
                 };
+                new.retain(|n| !self.safe.contains(n));
                 if on && new.len() > MOST_KEYS {
                     return Err(format!("up to {MOST_KEYS} MIDI tracks can record together").into());
                 }
