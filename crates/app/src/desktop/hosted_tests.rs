@@ -1,6 +1,7 @@
 //! Takes while plug-ins in helper processes fail. This program is the helper.
 use super::*;
-use brotools_hosting::{Helper, Hosting};
+use brotools_engine::plugins::{Foreign, Insert, State as Kept};
+use brotools_hosting::{Helper, Hosting, LEVEL, Plugs, State};
 
 const ASKED: &str = "BROTOOLS_TEST_HELPER";
 
@@ -8,12 +9,15 @@ const ASKED: &str = "BROTOOLS_TEST_HELPER";
 #[test]
 fn helper() {
     if std::env::var_os(ASKED).is_some() {
-        let gone = || std::process::exit(0);
+        let gone = || {
+            thread::sleep(Duration::from_secs(1));
+            std::process::exit(0)
+        };
         let done = brotools_hosting::helper::run(std::io::stdin(), std::io::stdout(), gone);
         std::process::exit(i32::from(done.is_err()));
     }
 }
-fn open(id: &str) -> Result<Arc<Hosting>> {
+fn program() -> Result<Helper> {
     let mut helper = Helper::new(std::env::current_exe()?);
     let path = module_path!().split_once("::").ok_or("no path")?.1;
     helper.args = vec![
@@ -23,7 +27,10 @@ fn open(id: &str) -> Result<Arc<Hosting>> {
         "--test-threads=1".into(),
     ];
     helper.env = vec![(ASKED.into(), "1".into())];
-    Ok(Hosting::open(helper, id, RATE).map_err(|e| e.to_string())?)
+    Ok(helper)
+}
+fn open(id: &str) -> Result<Arc<Hosting>> {
+    Ok(Hosting::open(program()?, id, RATE).map_err(|e| e.to_string())?)
 }
 /// Samples each take must reach, however slow the computer is.
 const LONG: u64 = 30_000;
@@ -109,5 +116,349 @@ fn a_take_goes_on_whatever_a_plug_in_does() -> Result<()> {
             assert!(desk.audio(&clip).into_iter().eq(wanted), "{id} {i}");
         }
     }
+    Ok(())
+}
+
+fn echo(id: &str) -> Insert {
+    Insert {
+        foreign: Some(Foreign {
+            format: "test".into(),
+            id: id.into(),
+            name: "Echo".into(),
+            ..Foreign::default()
+        }),
+        ..Insert::default()
+    }
+}
+impl Desk {
+    /// With these plug-ins on the backing track and those that follow.
+    fn hosting(ids: &[&str]) -> Result<(Self, Plugs)> {
+        let mut desk = Self::new()?;
+        let plugs = Plugs::for_tests(program()?);
+        desk.studio.hosts.for_tests(plugs.clone());
+        for (track, id) in ids.iter().enumerate() {
+            let wire = mix::Wire::Found(track, Box::new(echo(id)));
+            desk.studio.rewire(wire)?;
+        }
+        Ok((desk, plugs))
+    }
+    fn look(&mut self) {
+        let studio = &mut self.studio;
+        let _ = self
+            .ctx
+            .run(Default::default(), |ctx| studio.poll_hosts(ctx));
+    }
+    /// Plays, if anything does, until this holds.
+    fn until(&mut self, what: &str, done: impl Fn(&Studio) -> bool) {
+        let since = Instant::now();
+        while !done(&self.studio) {
+            assert!(since.elapsed() < LIMIT, "{what}: {}", self.studio.status);
+            self.turn();
+            self.poll();
+            self.look();
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    fn kept(&self, track: usize) -> &Foreign {
+        let track = &self.studio.doc.as_ref().unwrap().tracks[track];
+        track.inserts[0].foreign.as_ref().unwrap()
+    }
+    fn opened(&mut self, plugs: &Plugs, track: usize) -> Arc<Hosting> {
+        let instance = self.kept(track).instance;
+        self.until("opened", |_| plugs.hosting(instance).is_some());
+        self.look();
+        plugs.hosting(instance).unwrap()
+    }
+}
+fn level(x: f64) -> Option<Kept> {
+    Some(Kept(x.to_le_bytes().into()))
+}
+
+#[test]
+fn a_plug_in_that_opens_late_joins_what_plays() -> Result<()> {
+    let (mut desk, plugs) = Desk::hosting(&["test/half"])?;
+    // It is not open yet, and nobody waits for it.
+    desk.studio.run(Action::Play)?;
+    let hosting = desk.opened(&plugs, 0);
+    let at = desk.studio.cursor;
+    desk.until("plays", |_| !hosting.statuses().is_empty());
+    assert!(desk.studio.playback.is_some() && desk.studio.cursor >= at);
+    desk.until("goes on", |s| s.cursor > at + 5_000);
+    assert_eq!(hosting.statuses().last().unwrap().state(), State::Running);
+    desk.studio.run(Action::Stop)?;
+    // An edit prepares the session again, which starts no helper.
+    let before = hosting.statuses().len();
+    desk.studio.rewire(mix::Wire::Insert(1, "trim"))?;
+    assert!(hosting.statuses().len() <= before);
+    // Undo takes it away, and redo brings it back with all it had.
+    let kept = desk.kept(0).clone();
+    desk.studio.run(Action::Undo(false))?;
+    desk.studio.run(Action::Undo(false))?;
+    assert!(
+        desk.studio.doc.as_ref().unwrap().tracks[0]
+            .inserts
+            .is_empty()
+    );
+    desk.look();
+    assert!(plugs.hosting(kept.instance).is_none());
+    desk.studio.run(Action::Undo(true))?;
+    assert_eq!(desk.kept(0).instance, kept.instance);
+    desk.opened(&plugs, 0);
+    Ok(())
+}
+#[test]
+fn a_take_goes_through_the_plug_ins_of_the_session() -> Result<()> {
+    let (mut desk, plugs) = Desk::hosting(&["test/half", "test/half", "test/half"])?;
+    let all = [0, 2].map(|i| desk.opened(&plugs, i));
+    desk.arm(&[2]);
+    desk.studio.cursor = 5000;
+    desk.record()?;
+    desk.until("both play", |_| {
+        all.iter().all(|h| !h.statuses().is_empty())
+    });
+    desk.step(60);
+    desk.studio.run(Action::Stop)?;
+    desk.land();
+    assert_eq!(desk.studio.status, "Recorded 1 track");
+    // The input is recorded as it came.
+    let clip = desk.clips(2)[0].clone();
+    let wanted = (0..clip.frames).map(|n| signal(3, (clip.offset + n) as usize));
+    assert!(desk.audio(&clip).into_iter().eq(wanted));
+    Ok(())
+}
+#[test]
+fn a_save_has_the_state_of_what_plays() -> Result<()> {
+    let (mut desk, plugs) = Desk::hosting(&["test/learn/1000000"])?;
+    let hosting = desk.opened(&plugs, 0);
+    assert_eq!(desk.kept(0).state, level(0.5));
+    desk.studio.run(Action::Play)?;
+    desk.until("plays", |s| s.cursor > 5_000);
+    let mut insert = desk.studio.doc.as_ref().unwrap().tracks[0].inserts[0].clone();
+    let own = insert.foreign.as_mut().unwrap();
+    own.values.insert(LEVEL, 0.75);
+    desk.studio.edit_insert(0, 0, insert);
+    assert_eq!(hosting.values(), [(LEVEL, 0.75)]);
+    desk.until("goes on", |s| s.cursor > 10_000);
+    let since = Instant::now();
+    desk.studio.run(Action::Save(false))?;
+    assert!(since.elapsed() < Duration::from_millis(500));
+    assert!(desk.studio.dirty(), "{}", desk.studio.status);
+    desk.until("saved", |s| !s.dirty());
+    assert!(desk.studio.status.starts_with("Saved · "));
+    let saved = Session::load(&desk.studio.path)?;
+    let kept = saved.tracks[0].inserts[0].foreign.as_ref().unwrap();
+    assert_eq!(kept.state, level(0.75));
+    // Opened again, it has all of it, and nothing has changed.
+    desk.studio.run(Action::Stop)?;
+    let path = desk.studio.path.clone();
+    desk.studio.run(Action::Open(path))?;
+    desk.opened(&plugs, 0);
+    assert!(!desk.studio.dirty());
+    assert_eq!(desk.kept(0).state, level(0.75));
+    Ok(())
+}
+#[test]
+fn a_save_goes_on_without_one_that_is_off() -> Result<()> {
+    let (mut desk, plugs) = Desk::hosting(&["test/crash/3"])?;
+    let hosting = desk.opened(&plugs, 0);
+    desk.studio.run(Action::Play)?;
+    // It crashes again and again, until it stays off.
+    desk.until("is off", |_| {
+        hosting
+            .statuses()
+            .last()
+            .is_some_and(|s| s.state() == State::Off)
+    });
+    desk.look();
+    assert!(
+        desk.studio
+            .hosts
+            .words()
+            .any(|w| w.contains("Echo on Backing"))
+    );
+    desk.studio.run(Action::Save(false))?;
+    let since = Instant::now();
+    desk.until("saved", |s| !s.dirty());
+    assert!(since.elapsed() < Duration::from_secs(10));
+    let told = &desk.studio.status;
+    assert!(told.contains("Echo on Backing did not answer"), "{told}");
+    assert!(told.contains("last known state"), "{told}");
+    Ok(())
+}
+#[test]
+fn a_control_moves_with_its_group_and_undo_moves_it_back() -> Result<()> {
+    let (mut desk, plugs) = Desk::hosting(&["test/half"])?;
+    let hosting = desk.opened(&plugs, 0);
+    let press = egui::Event::PointerButton {
+        pos: pos2(60., 116.),
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Default::default(),
+    };
+    // The sliders are drawn, and a click on one is an edit of the insert.
+    let mut insert = desk.studio.doc.as_ref().unwrap().tracks[0].inserts[0].clone();
+    let ctx = egui::Context::default();
+    let mut seen = String::new();
+    for y in 0..40 {
+        let place = pos2(30., 20. + 5. * y as f32);
+        let click = |pressed| match press.clone() {
+            egui::Event::PointerButton {
+                button, modifiers, ..
+            } => egui::Event::PointerButton {
+                pos: place,
+                button,
+                pressed,
+                modifiers,
+            },
+            other => other,
+        };
+        for events in [
+            vec![egui::Event::PointerMoved(place)],
+            vec![click(true)],
+            vec![click(false)],
+        ] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(453., 260.))),
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                let panel = egui::CentralPanel::default().frame(egui::Frame::NONE);
+                panel.show(ctx, |ui| hosts::sliders(ui, &mut insert, Some(&plugs)));
+            });
+            for shape in out.shapes {
+                if let egui::Shape::Text(text) = shape.shape {
+                    seen += text.galley.text();
+                }
+            }
+        }
+    }
+    assert!(seen.contains("Echo") && seen.contains("Level"), "{seen}");
+    let moved = insert.foreign.as_ref().unwrap().values[&LEVEL];
+    assert!(moved < 0.2, "{moved}");
+    desk.studio.edit_insert(0, 0, insert);
+    assert_eq!(hosting.values(), [(LEVEL, moved)]);
+    desk.studio.commit_pending_mix();
+    desk.studio.run(Action::Undo(false))?;
+    assert_eq!(hosting.values(), [(LEVEL, 0.5)]);
+    desk.studio.run(Action::Undo(true))?;
+    assert_eq!(hosting.values(), [(LEVEL, moved)]);
+    assert_eq!(desk.kept(0).values, [(LEVEL, moved)].into());
+    Ok(())
+}
+#[test]
+fn a_freeze_fails_with_the_plug_in_and_changes_nothing() -> Result<()> {
+    for (id, works) in [("test/half", true), ("test/crash/5", false)] {
+        let (mut desk, plugs) = Desk::hosting(&[id])?;
+        desk.opened(&plugs, 0);
+        let before = desk.studio.doc.clone();
+        desk.studio.press_render(0, freeze::Press::Toggle);
+        let since = Instant::now();
+        while desk.studio.rendering() {
+            assert!(since.elapsed() < LIMIT);
+            let studio = &mut desk.studio;
+            let _ = desk
+                .ctx
+                .run(Default::default(), |ctx| studio.freezer_window(ctx));
+            thread::sleep(Duration::from_millis(5));
+        }
+        let told = &desk.studio.status;
+        assert_eq!(told.contains("Echo on Backing crashed"), !works, "{told}");
+        assert_eq!(desk.studio.doc == before, !works);
+        let frozen = &desk.studio.doc.as_ref().unwrap().tracks[0].frozen;
+        assert_eq!(frozen.is_some(), works);
+    }
+    Ok(())
+}
+#[test]
+fn found_effects_are_offered_and_a_search_holds_nothing_up() -> Result<()> {
+    let mut desk = Desk::new()?;
+    let store = desk.dir.path().join("Plug-ins.json");
+    let plug = |id: &str, instrument: bool| {
+        format!(
+            r#"{{"id":"{id}","name":"{id} name","vendor":"Maker","version":"1","instrument":{instrument}}}"#
+        )
+    };
+    let entry = |file: &str, outcome: String| {
+        format!(r#"{{"file":"{file}","size":1,"sha256":"","here":true,"outcome":{outcome}}}"#)
+    };
+    let found = format!(
+        r#"{{"found":[{},{}]}}"#,
+        plug("effect", false),
+        plug("synth", true)
+    );
+    let all = [
+        entry("/a.clap", found),
+        entry("/b.clap", r#""crashed""#.into()),
+    ];
+    let list = format!(
+        r#"{{"version":1,"entries":[{}],"cut":false}}"#,
+        all.join(",")
+    );
+    std::fs::write(&store, list)?;
+    // The only folder is one of this test, and the helper is not there.
+    let folder = desk.dir.path().join("CLAP");
+    std::fs::create_dir(&folder)?;
+    let nobody = Helper::new(desk.dir.path().join("nobody"));
+    desk.studio.hosts.set(nobody, vec![folder], store);
+    desk.look();
+    let mut chosen = None;
+    let mut seen = String::new();
+    let mut at = None;
+    for _ in 0..6 {
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let mut rounds = vec![vec![]];
+        if let Some(at) = at {
+            rounds = vec![
+                vec![egui::Event::PointerMoved(at)],
+                vec![press(at, true)],
+                vec![press(at, false)],
+            ];
+        }
+        for events in rounds {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(600., 400.))),
+                events,
+                ..Default::default()
+            };
+            let out = desk.ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    chosen = hosts::menu(ui).or(chosen.take());
+                });
+            });
+            for shape in &out.shapes {
+                if let egui::Shape::Text(text) = &shape.shape {
+                    let words = text.galley.text();
+                    seen += words;
+                    if words == "Maker" || words == "effect name" {
+                        at = Some(text.pos + text.galley.size() / 2.);
+                    }
+                }
+            }
+        }
+        if chosen.is_some() {
+            break;
+        }
+    }
+    assert!(
+        !seen.contains("synth") && seen.contains("Try Failed Again (1)"),
+        "{seen}"
+    );
+    let chosen = chosen.ok_or("nothing was chosen")?;
+    assert_eq!(chosen.foreign.as_ref().unwrap().id, "effect");
+    desk.studio.rewire(mix::Wire::Found(0, Box::new(chosen)))?;
+    assert_ne!(desk.kept(0).instance, 0);
+    // The search runs beside the window, and an empty folder has nothing.
+    desk.studio
+        .hosts
+        .search(brotools_hosting::scan::Which::New)?;
+    let since = Instant::now();
+    desk.look();
+    assert!(since.elapsed() < Duration::from_secs(1));
     Ok(())
 }
