@@ -956,14 +956,16 @@ pub struct History {
     most: Option<usize>,
 }
 impl History {
-    /// Keeps so many operations from now on, 128 at most.
-    pub fn limit(&mut self, most: usize) {
+    /// Keeps so many operations from now on, 128 at most. Returns how many of
+    /// the oldest are gone. Going through the history can exceed it for a while.
+    pub fn limit(&mut self, most: usize) -> usize {
         self.most = Some(most.clamp(1, 128));
         let over = self.undo.len().saturating_sub(self.most());
         if over > 0 {
             self.undo.drain(..over);
             self.revision += 1;
         }
+        over
     }
     fn most(&self) -> usize {
         self.most.unwrap_or(128)
