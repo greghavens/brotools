@@ -1,6 +1,5 @@
 //! A VST3 plug-in for the tests: it is 32 frames late, and its one control says how loud.
 //! It is made of the same tables as the host, see `com`.
-#![allow(unsafe_code)]
 #[path = "../src/com.rs"]
 #[allow(dead_code, unused_unsafe)]
 mod com;
@@ -17,13 +16,30 @@ const EFFECT: Iid = iid([0x42726F54, 0x6F6F6C73, 0x54657374, 0x44696D31]);
 const KNOBS: Iid = iid([0x42726F54, 0x6F6F6C73, 0x54657374, 0x44696D32]);
 const LATE: usize = 32;
 
+/// Counted for whoever gets it.
+trait Given {
+    fn given(self) -> This;
+}
+impl<G: Give> Given for Ours<G> {
+    fn given(self) -> This {
+        let this = self.this();
+        std::mem::forget(self);
+        this
+    }
+}
 struct Maker;
+// SAFETY: only our own host calls it, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn about(_: This, _: *mut FactoryInfo) -> i32 {
     NO
 }
+// SAFETY: only our own host calls it, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn count(_: This) -> i32 {
     2
 }
+// SAFETY: only our own host calls it, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn class(_: This, n: i32, to: *mut Class) -> i32 {
     let (id, category) = match n {
         0 => (EFFECT, "Audio Module Class"),
@@ -40,6 +56,8 @@ unsafe extern "system" fn class(_: This, n: i32, to: *mut Class) -> i32 {
     unsafe { to.write(own) };
     OK
 }
+// SAFETY: only our own host calls it, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn make(_: This, id: *const Iid, _: *const Iid, to: *mut This) -> i32 {
     let own = match unsafe { *id } {
         EFFECT => {
@@ -72,22 +90,34 @@ struct Effect {
     level: Arc<AtomicU64>,
     sound: Ours<Sound>,
 }
+// SAFETY: only our own host calls it, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn good(_: This) -> i32 {
     OK
 }
+// SAFETY: only our own host calls it, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn begin(_: This, _: This) -> i32 {
     OK
 }
+// SAFETY: only our own host calls it, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn controller(_: This, to: *mut Iid) -> i32 {
     unsafe { to.write(KNOBS) };
     OK
 }
+// SAFETY: only our own host calls it, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn mode(_: This, _: i32) -> i32 {
     OK
 }
+// SAFETY: only our own host calls it, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn how_many(_: This, media: i32, _: i32) -> i32 {
     i32::from(media == 0)
 }
+// SAFETY: only our own host calls it, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn bus(_: This, media: i32, way: i32, _: i32, to: *mut Bus) -> i32 {
     let own = Bus {
         media,
@@ -100,15 +130,23 @@ unsafe extern "system" fn bus(_: This, media: i32, way: i32, _: i32, to: *mut Bu
     unsafe { to.write(own) };
     OK
 }
+// SAFETY: only our own host calls it, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn routing(_: This, _: This, _: This) -> i32 {
     NO
 }
+// SAFETY: only our own host calls it, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn open_bus(_: This, _: i32, _: i32, _: i32, _: u8) -> i32 {
     OK
 }
+// SAFETY: only our own host calls it, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn switch(_: This, _: u8) -> i32 {
     OK
 }
+// SAFETY: only our own host calls it, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe fn read_level(from: This) -> Option<u64> {
     let mut all = [0u8; 8];
     let mut done = 0;
@@ -118,6 +156,8 @@ unsafe fn read_level(from: This) -> Option<u64> {
     }
     (done == 8).then(|| u64::from_le_bytes(all))
 }
+// SAFETY: only our own host calls it, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn load(this: This, from: This) -> i32 {
     let Some(level) = (unsafe { read_level(from) }) else {
         return NO;
@@ -125,6 +165,8 @@ unsafe extern "system" fn load(this: This, from: This) -> i32 {
     unsafe { own::<Effect>(this) }.level.store(level, Relaxed);
     OK
 }
+// SAFETY: only our own host calls it, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn save(this: This, to: This) -> i32 {
     let level = unsafe { own::<Effect>(this) }.level.load(Relaxed);
     let mut all = level.to_le_bytes();
@@ -158,22 +200,34 @@ struct Sound {
     level: Arc<AtomicU64>,
     line: Mutex<Vec<[f32; 2]>>,
 }
+// SAFETY: only our own host calls it, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn arrange(_: This, _: *mut u64, i: i32, _: *mut u64, o: i32) -> i32 {
     if (i, o) == (1, 1) { OK } else { NO }
 }
+// SAFETY: only our own host calls it, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn arrangement(_: This, _: i32, _: i32, to: *mut u64) -> i32 {
     unsafe { to.write(3) };
     OK
 }
+// SAFETY: only our own host calls it, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn can(_: This, sample: i32) -> i32 {
     sample
 }
+// SAFETY: only our own host calls it, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn latency(_: This) -> u32 {
     LATE as u32
 }
+// SAFETY: only our own host calls it, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn setup(_: This, how: *mut Setup) -> i32 {
     i32::from(unsafe { (*how).rate } != 48_000.)
 }
+// SAFETY: only our own host calls it, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn process(this: This, data: *mut Data) -> i32 {
     unsafe {
         let own = own::<Sound>(this);
@@ -200,6 +254,8 @@ unsafe extern "system" fn process(this: This, data: *mut Data) -> i32 {
     }
     OK
 }
+// SAFETY: only our own host calls it, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn tail(_: This) -> u32 {
     0
 }
@@ -219,18 +275,26 @@ impl Give for Sound {
 }
 
 struct Knobs(AtomicU64);
+// SAFETY: only our own host calls it, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn hear(this: This, from: This) -> i32 {
     if let Some(level) = unsafe { read_level(from) } {
         unsafe { own::<Knobs>(this) }.0.store(level, Relaxed);
     }
     OK
 }
+// SAFETY: only our own host calls it, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn no_state(_: This, _: This) -> i32 {
     NO
 }
+// SAFETY: only our own host calls it, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn one(_: This) -> i32 {
     1
 }
+// SAFETY: only our own host calls it, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn info(_: This, _: i32, to: *mut Info) -> i32 {
     let mut title = [0; 128];
     for (to, x) in title.iter_mut().zip("Level".encode_utf16()) {
@@ -249,23 +313,35 @@ unsafe extern "system" fn info(_: This, _: i32, to: *mut Info) -> i32 {
     unsafe { to.write(own) };
     OK
 }
+// SAFETY: only our own host calls it, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn text(_: This, _: u32, _: f64, _: *mut u16) -> i32 {
     NO
 }
+// SAFETY: only our own host calls it, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn parse(_: This, _: u32, _: *mut u16, _: *mut f64) -> i32 {
     NO
 }
+// SAFETY: only our own host calls it, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn same(_: This, _: u32, value: f64) -> f64 {
     value
 }
+// SAFETY: only our own host calls it, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn value(this: This, _: u32) -> f64 {
     f64::from_bits(unsafe { own::<Knobs>(this) }.0.load(Relaxed))
 }
+// SAFETY: only our own host calls it, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn set(this: This, _: u32, value: f64) -> i32 {
     let own = unsafe { own::<Knobs>(this) };
     own.0.store(value.to_bits(), Relaxed);
     OK
 }
+// SAFETY: only our own host calls it, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn view(_: This, _: *const std::ffi::c_char) -> This {
     std::ptr::null_mut()
 }
@@ -291,14 +367,20 @@ impl Give for Knobs {
     };
 }
 
+// SAFETY: a library of its own, which has this name once.
+#[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn ModuleEntry(_: *mut c_void) -> bool {
     true
 }
+// SAFETY: a library of its own, which has this name once.
+#[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn bundleEntry(_: *mut c_void) -> bool {
     true
 }
+// SAFETY: a library of its own, which has this name once.
+#[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "system" fn GetPluginFactory() -> This {
     Ours::new(Maker).given()
