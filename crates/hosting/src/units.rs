@@ -11,6 +11,10 @@ pub trait Unit: Send {
     fn latency(&self) -> u32 {
         0
     }
+    /// Frames of sound after the input stops. `u32::MAX` is forever.
+    fn tail(&self) -> u32 {
+        0
+    }
     /// All its controls.
     fn knobs(&self) -> Vec<Knob> {
         vec![]
@@ -63,6 +67,7 @@ struct Test {
     /// It is as large as this, if it says its state.
     state: Option<usize>,
     changed: bool,
+    tail: u32,
 }
 /// The only control of a plug-in for tests.
 pub const LEVEL: u32 = 5;
@@ -75,6 +80,7 @@ impl Unit for Test {
             least: 0.,
             most: 1.,
             start: 0.5,
+            now: self.level,
             kind: Kind {
                 automated: true,
                 ..Kind::default()
@@ -88,6 +94,9 @@ impl Unit for Test {
     }
     fn latency(&self) -> u32 {
         self.latency
+    }
+    fn tail(&self) -> u32 {
+        self.tail
     }
     fn run(&mut self, audio: &mut [Frame; BLOCK]) {
         if let At::Drag(time) = self.at
@@ -172,7 +181,7 @@ pub fn open(id: &str) -> Result<Box<dyn Unit>> {
         "nonsense" => at = At::Nonsense,
         "shift" => at = At::Shift(u32::try_from(number(1))?),
         "learn" => at = At::Learn(number(1)),
-        "large" => {}
+        "large" | "ring" => {}
         // Before it says that it is ready.
         "stillborn" => std::process::abort(),
         "asleep" => loop {
@@ -197,5 +206,10 @@ pub fn open(id: &str) -> Result<Box<dyn Unit>> {
             _ => None,
         },
         changed: what == "large",
+        tail: if what == "ring" {
+            u32::try_from(number(0))?
+        } else {
+            0
+        },
     }))
 }
