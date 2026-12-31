@@ -16,7 +16,7 @@ const HEADER: egui::Vec2 = vec2(453., 84.);
 /// plug-in takes.
 #[derive(Default)]
 pub(super) struct Racks {
-    open: Vec<Rack>,
+    pub open: Vec<Rack>,
     target: Option<u64>,
     next: u64,
     /// The pointer holds a control in one of them.
@@ -25,6 +25,8 @@ pub(super) struct Racks {
     pub plan: Option<Trail>,
     /// Copied settings of a plug-in of somebody else.
     pub hosted: Option<Foreign>,
+    /// One that is asked for its settings.
+    pub wanted: Option<host_presets::Wanted>,
     /// The operations counted when a held control and when timed listening
     /// in one window began. Each stays one step to undo.
     gesture: Option<u64>,
@@ -139,7 +141,7 @@ fn moved(old: &[Insert], new: &[Insert]) -> Chain {
 }
 #[derive(Clone, Default)]
 pub(super) struct Rack {
-    id: u64,
+    pub id: u64,
     pub track: usize,
     pub slot: usize,
     /// The settings of a plug-in of somebody else.
@@ -609,6 +611,7 @@ impl Studio {
         if let Some(doc) = &self.doc {
             self.rack.part(doc);
         }
+        self.poll_hosted(ctx);
         let ids = self.rack.open.iter().map(|r| r.id).collect::<Vec<_>>();
         let mut pressed = None;
         for id in ids {
@@ -813,7 +816,7 @@ impl Studio {
         let foreign = foreign.is_some_and(|i| i.foreign.is_some());
         let wish = match wish {
             // The answer to the question for a name.
-            Wish::SaveAs if foreign => Wish::Hosted(host_presets::Ask::SaveAs),
+            Wish::SaveAs if foreign => Wish::Hosted(host_presets::Ask::SaveAs(None)),
             wish => wish,
         };
         match wish {
@@ -1170,7 +1173,7 @@ impl Look<'_> {
             wish = Some(asked);
         }
         if let Some(own) = &insert.foreign {
-            self.rack.hosted.follow(self.rack.track, slot, own);
+            self.rack.hosted.follow(own);
             let root = self.shelf.root();
             let ask = host_presets::header(ui, all, root, own, &self.rack.hosted, self.copied);
             wish = ask.map(Wish::Hosted).or(wish);
