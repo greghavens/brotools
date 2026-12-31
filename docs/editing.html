@@ -69,6 +69,7 @@
 <p class="lead">Move, trim, fade and mark.</p>
 <h2 id="edit-grid-and-clipboard">Edit modes</h2>
 <p>Four buttons above the tracks set how clips move.</p>
+<figure class="shot"><img src="img/edit-modes-966.webp" srcset="img/edit-modes-966.webp 966w" sizes="(max-width: 860px) 92vw, 720px" width="966" height="166" alt="The Edit modes with Grid on, the zoom buttons and the edit tools with the Smart Tool on." loading="lazy"></figure>
 <ul>
   <li><p><strong>Shuffle</strong> (<kbd>F1</kbd>) closes the gap after Cut or Delete, and moves what follows later when you paste, duplicate or repeat. Pasting into a selection replaces it, and what follows slides to fit. A clip that overlaps another cannot be deleted in this mode.</p></li>
   <li><p><strong>Slip</strong> (<kbd>F2</kbd>) moves clips freely.</p></li>
@@ -120,9 +121,11 @@
 <p>Start, End and Length show the selected range. <kbd>Delete</kbd> clears it, <kbd>B</kbd> separates the clips at both ends, and Cut, Copy, Paste and Duplicate work on all its tracks. A pasted range replaces what it lands on. <strong>Loop selection</strong> plays it round and round.</p>
 <h2 id="toolbar">Toolbar</h2>
 <p>Ctrl-drag a group of controls to move it to another place in the toolbar (Command on a Mac). Press <kbd>Esc</kbd> while dragging to leave it where it was. The round button in the upper right corner, or a right-click between the controls, opens a menu that hides and shows the Zoom Controls, the Quantize Controls and the Transport. Modes, tools, counters and the grid are always there.</p>
+<figure class="shot"><img src="img/toolbar-menu-1420.webp" srcset="img/toolbar-menu-1000.webp 1000w, img/toolbar-menu-1420.webp 1420w" sizes="(max-width: 860px) 92vw, 720px" width="1420" height="780" alt="The menu of the toolbar with Zoom Controls, Quantize Controls and Transport ticked." loading="lazy"></figure>
 <p>The toolbar of the <a href="midi.html">MIDI Editor</a> works the same way. Bro Tools remembers both arrangements. All MIDI Editor windows share one.</p>
 <h2 id="workspace">Workspace</h2>
 <p>Choose Window &gt; Workspace, or press Alt+; (Option+; on a Mac), to browse the audio files and sessions on your drives. Double-click a folder to go into it, and click the name of a column to sort by it.</p>
+<figure class="shot"><img src="img/workspace-1760.webp" srcset="img/workspace-1000.webp 1000w, img/workspace-1760.webp 1760w" sizes="(max-width: 860px) 92vw, 720px" width="1760" height="700" alt="The Workspace with the audio files of a session, their waveforms, lengths and formats." loading="lazy"></figure>
 <p>To search the folder and everything below it, choose a column and how it is to match, type what you look for and press Enter. A length is typed as <kbd>1:30</kbd>, a sample rate as <kbd>48</kbd> or <kbd>48000</kbd>, and a date as <kbd>2026-12</kbd>.</p>
 <p>Click the triangle beside a waveform to hear the file, and again to stop. Drag files onto a track, below the tracks for new ones, or onto the Clip List. They stay where they are on the disk, as with Import. Their sample rate must be that of the session. Double-click a session to open it. If the open one has changes, Bro Tools asks first.</p>
 <h2 id="clip-list">Clip List</h2>
@@ -140,6 +143,7 @@
 <p><strong>Timeline Drop Order</strong> in the menu of the list says where several clips go: Top to Bottom gives each a track of its own, Left to Right puts one after the other on the same track. If one of them cannot go where it would land, none is placed.</p>
 <h3>The menu of the list</h3>
 <p>The round button at the head of the list opens its menu.</p>
+<figure class="shot"><img src="img/clip-list-1000.webp" srcset="img/clip-list-1000.webp 1000w" sizes="(max-width: 860px) 92vw, 720px" width="1000" height="690" alt="The Clip List with its menu open." loading="lazy"></figure>
 <ul>
   <li><strong>Select</strong> picks all clips, those that no track has, the same without whole files, or those whose files are missing.</li>
   <li><strong>Find…</strong> shows only names with the text you type. <strong>Clear Find</strong> shows all again.</li>
@@ -231,6 +235,7 @@
 <p>To use the beats of one track on others, such as a bass drum for a whole kit, analyze it by itself. Then add the other tracks to the selection without changing its start or end, and click <strong>Separate</strong>.</p>
 <h2 id="clip-gain">Clip gain</h2>
 <p>Clip gain belongs to the clip and goes wherever the clip goes. Select one or more clips, or a range inside them. <strong>View → Clip</strong> shows the gain as a value and as a line.</p>
+<figure class="shot"><img src="img/clip-gain-1092.webp" srcset="img/clip-gain-1092.webp 1092w" sizes="(max-width: 860px) 92vw, 720px" width="1092" height="376" alt="Two vocal clips with their clip gain lines." loading="lazy"></figure>
 <ul>
 <li><strong>Edit → Cut Special</strong>, <strong>Copy Special</strong> and <strong>Clear Special</strong> have Clip Gain. Copy it from one clip, click where it should go in another, and choose <strong>Paste</strong>.</li>
 <li><strong>Clip → Clip Gain → Bypass/Unbypass</strong> plays a clip at 0 dB and keeps its settings. <strong>Render Clip Gain</strong> writes them into a new audio file.</li>
@@ -246,6 +251,7 @@
 <li><strong>Varispeed</strong> changes the pitch with the speed, like a tape.</li>
 </ul>
 <p>The track then shows <strong>Warp</strong>, which you can turn off in the same menu. Thin lines stand where sounds begin, thick ones with a foot are warp markers. With the Grabber, or the Smart Tool where it grabs clips:</p>
+<figure class="shot"><img src="img/elastic-audio-1092.webp" srcset="img/elastic-audio-1092.webp 1092w" sizes="(max-width: 860px) 92vw, 720px" width="1092" height="390" alt="A kick track in Warp view. One hit was dragged later: its line is now a warp marker, and the audio around it is stretched." loading="lazy"></figure>
 <ul>
 <li>Drag a line. The audio on both sides is stretched up to the next warp marker or the end of the clip, and all else stays. A thin line becomes a warp marker.</li>
 <li>Double-click to add a warp marker that holds a place still.</li>
@@ -260,6 +266,7 @@
 <h2 id="playlists">Playlists</h2>
 <p>A track can hold any number of playlists. Each one has its own clips and fades. The fader, plug-ins, sends and automation belong to the track and stay as they are when you change the playlist.</p>
 <p>Click the <strong>Playlist selector</strong>, the arrow on an audio track in the Edit window. It is blue once a track has several playlists.</p>
+<figure class="shot"><img src="img/playlists-1440.webp" srcset="img/playlists-1000.webp 1000w, img/playlists-1440.webp 1440w" sizes="(max-width: 860px) 92vw, 720px" width="1440" height="660" alt="The Playlist selector of a vocal track with three playlists." loading="lazy"></figure>
 <ul>
 <li>Choose a playlist by its name to show it. Playback goes on, and the time you selected stays selected.</li>
 <li><strong>New…</strong> shows an empty playlist, for example for the next take.</li>
@@ -305,10 +312,12 @@
 <p>Mismatched clip placement blocks linked edits until the session has matching channel rows.</p>
 <h2 id="crossfades">Crossfades</h2>
 <p>Overlap two clips on a track, select one and put the cursor in the overlap. Use <strong>Fades</strong>, or <kbd>X</kbd> for equal power and <kbd>Shift X</kbd> for linear while all three <a href="#keyboard-focus">Keyboard Focus</a> buttons are off. With the commands on, <kbd>F</kbd> is equal power and <kbd>X</kbd> cuts. With a list on, the letters search or switch groups. Add <kbd>Alt</kbd> to process every overlap on the selected track in one undo step.</p>
+<figure class="shot"><img src="img/crossfade-1092.webp" srcset="img/crossfade-1092.webp 1092w" sizes="(max-width: 860px) 92vw, 720px" width="1092" height="376" alt="An equal-power crossfade between two guitar clips." loading="lazy"></figure>
 <p>Crossfades replace the two inner ramps and keep the outer fades and source positions.</p>
 <p>One-frame, nested and three-way overlaps are rejected. Reduce an overlapping outer ramp before retrying.</p>
 <h2 id="markers-and-memory-locations">Markers and memory locations</h2>
 <p>Press <kbd>M</kbd> at the cursor or during playback to drop a numbered marker. Press <kbd>L</kbd> or choose <strong>Cues</strong> to rename markers, enter comments or edit sample positions.</p>
+<figure class="shot"><img src="img/memory-locations-1200.webp" srcset="img/memory-locations-1000.webp 1000w, img/memory-locations-1200.webp 1200w" sizes="(max-width: 860px) 92vw, 720px" width="1200" height="730" alt="The Memory locations window with the five parts of a song." loading="lazy"></figure>
 <p>With Loop enabled choose <strong>+ From loop</strong> to save the range. <strong>Go</strong> commits the list, recalls the cursor, and enables the saved range if present.</p>
 <p>Recalling a range stops playback. Use <strong>Apply</strong> to commit the list without seeking.</p>
 <p>MIDI markers are read-only in this window. A marker dropped during playback uses the most recent device cursor reported to the editor.</p>
