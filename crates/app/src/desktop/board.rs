@@ -649,7 +649,9 @@ impl Studio {
             return Ok(());
         }
         self.solo.update(&next);
+        next.mark_clips();
         self.doc = Some(next);
+        self.edits += 1;
         self.history.record(before);
         self.recovery.changed();
         self.mix();
