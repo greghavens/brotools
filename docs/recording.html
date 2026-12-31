@@ -73,7 +73,8 @@
 <p>Settings are local to the running instance.</p></li>
   <li><p>On each track you want to record, choose the input in its <strong>I/O</strong> section, then press its <strong>Record Enable</strong> button. Mono tracks take one input, stereo tracks a pair. Every armed track records at once, each to its own file.</p></li>
   <li><p>Press <strong>Record</strong> in the transport, then <strong>Play</strong>. <kbd>F12</kbd> or <kbd>Ctrl+Space</kbd> (<kbd>Command+Space</kbd> on a Mac) starts recording at once. <kbd>Space</kbd> or <strong>Stop</strong> ends the take, and the cursor goes back to where it began, unless <strong>Insertion Follows Playback</strong> is on. While a dialog is open, no recording starts. Close it first.</p>
-<p>Recording starts at the cursor and runs until you stop it. With a range selected, it covers exactly that range, also after a pause within it.</p></li>
+<p>Recording starts at the cursor and runs until you stop it. With a range selected, it covers exactly that range, also after a pause within it.</p>
+<figure class="shot"><img src="img/record-take-2000.webp" srcset="img/record-take-1000.webp 1000w, img/record-take-2000.webp 2000w" sizes="(max-width: 860px) 92vw, 720px" width="2072" height="1130" alt="A vocal take growing in red during recording, with the armed track and the Record button lit and the rest of the song playing." loading="lazy"></figure></li>
   <li><p>While stopped, armed tracks let you hear and meter their inputs. During ordinary playback they play their recordings. Press <strong>Input Monitor</strong> on a track to hear only its input at all times, armed or not. The sound of an input does not break off when playback or a take starts or stops.</p>
 <p>The button is green while it is on. <kbd>Alt</kbd>-click (<kbd>Option</kbd>-click on a Mac) turns it on all tracks, with <kbd>Shift</kbd> as well on the selected ones. <strong>Track → Set Record Tracks to Input Only</strong> and <strong>Set Record Tracks to Auto Input</strong> set it on all armed tracks. A Bro Tools session keeps it. On opening, the status names the tracks whose inputs are heard, so turn your speakers down if a microphone is near.</p>
 <p><strong>Setup → Preferences… → Operation</strong> can turn it off when you disarm a track while stopped, and can keep armed tracks silent while stopped.</p></li>
@@ -96,11 +97,13 @@
 <h2 id="loop-record">Loop record</h2>
 <p>Choose <strong>Options → Loop Record</strong>, or right-click <strong>Record</strong> in the transport and choose <strong>Loop</strong>. Select at least one second, arm your tracks and record. The selection repeats, and every pass is a new take, until you stop.</p>
 <p>The latest take plays on the track. Earlier takes land in muted lanes beside it, ready for a comp. If you stop in the first half of a pass, that pass is left out unless it is the only one. One <strong>Undo</strong> removes them all.</p>
+<figure class="shot"><img src="img/loop-record-1814.webp" srcset="img/loop-record-1000.webp 1000w, img/loop-record-1814.webp 1814w" sizes="(max-width: 860px) 92vw, 720px" width="1814" height="1139" alt="Four passes of a loop recording of two bars: the last one on the vocal track, and the earlier ones in muted lanes below." loading="lazy"></figure>
 <h2 id="quickpunch">QuickPunch</h2>
 <p>Punch in and out while the session plays. Choose <strong>Options → QuickPunch</strong>, or right-click <strong>Record</strong> in the transport and choose <strong>QuickPunch</strong>. A “P” appears on the button.</p>
 <ul>
   <li><p>Arm your tracks and press <strong>Play</strong>. They play their recordings, and <strong>Record</strong> flashes.</p></li>
-  <li><p>Press <strong>Record</strong> or <kbd>F12</kbd> to punch in, and again to punch out. While punched in you hear the inputs, and after it the recordings again. One pass holds up to 200 punches.</p></li>
+  <li><p>Press <strong>Record</strong> or <kbd>F12</kbd> to punch in, and again to punch out. While punched in you hear the inputs, and after it the recordings again. One pass holds up to 200 punches.</p>
+<figure class="shot"><img src="img/quickpunch-2000.webp" srcset="img/quickpunch-1000.webp 1000w, img/quickpunch-2000.webp 2000w" sizes="(max-width: 860px) 92vw, 720px" width="2072" height="900" alt="A QuickPunch pass: two punches in red within a vocal clip, and the P on the lit Record button." loading="lazy"></figure></li>
   <li><p><kbd>Space</kbd> ends the pass. Each punch becomes a clip with a 10 ms crossfade before and after it, where there is audio to fade into. One <strong>Undo</strong> removes them all.</p></li>
   <li><p>The whole pass is recorded in the background, so you can trim a clip outwards to recover an early or late punch. A pass without a punch leaves no file.</p></li>
 </ul>
@@ -108,7 +111,8 @@
 <h2 id="trackpunch">TrackPunch</h2>
 <p>Punch each track in and out by itself. Choose <strong>Options → TrackPunch</strong>, press <kbd>Ctrl+Shift+T</kbd> (<kbd>Command+Shift+T</kbd> on a Mac), or right-click <strong>Record</strong> in the transport and choose <strong>TrackPunch</strong>. A “T” appears on the button.</p>
 <ul>
-  <li><p>Before the pass, make each track ready: right-click its <strong>Record Enable</strong> button and choose <strong>TrackPunch Enable</strong>. On a Mac you can <kbd>Control</kbd>-click it. The button turns blue. A plain click makes the track ready and arms it too, and the button flashes blue and red.</p></li>
+  <li><p>Before the pass, make each track ready: right-click its <strong>Record Enable</strong> button and choose <strong>TrackPunch Enable</strong>. On a Mac you can <kbd>Control</kbd>-click it. The button turns blue. A plain click makes the track ready and arms it too, and the button flashes blue and red.</p>
+<figure class="shot"><img src="img/trackpunch-1440.webp" srcset="img/trackpunch-1000.webp 1000w, img/trackpunch-1440.webp 1440w" sizes="(max-width: 860px) 92vw, 720px" width="1440" height="700" alt="The TrackPunch Enable menu of a Record Enable button, and the blue Record button with its T." loading="lazy"></figure></li>
   <li><p>Press <strong>Record</strong>, then <strong>Play</strong>. Armed tracks record from the start. The others play their recordings.</p></li>
   <li><p>Click <strong>Record Enable</strong> on a track to punch it in, and again to punch it out. A track that is recording has a solid red button. <strong>Record</strong> or <kbd>F12</kbd> punches all armed tracks out or in together.</p></li>
 </ul>
@@ -118,7 +122,8 @@
 <ul>
   <li><p>Press <strong>Pre-roll</strong> or <strong>Post-roll</strong> in the transport to turn one of them on. <strong>Options → Pre/Post-Roll</strong> or <kbd>Ctrl+K</kbd> (<kbd>Command+K</kbd> on a Mac) turns on both, or turns both off.</p></li>
   <li><p>Click the amount beside the button and type a length in the units of the main counter. <kbd>/</kbd> goes on to the other amount, <kbd>Enter</kbd> ends typing and <kbd>Esc</kbd> keeps the old amount.</p></li>
-  <li><p>Two flags in the ruler show where they begin and end. Drag one to change it. Hold <kbd>Alt</kbd> (<kbd>Option</kbd> on a Mac) to give both the same length.</p></li>
+  <li><p>Two flags in the ruler show where they begin and end. Drag one to change it. Hold <kbd>Alt</kbd> (<kbd>Option</kbd> on a Mac) to give both the same length.</p>
+<figure class="shot"><img src="img/pre-post-roll-2000.webp" srcset="img/pre-post-roll-1000.webp 1000w, img/pre-post-roll-2000.webp 2000w" sizes="(max-width: 860px) 92vw, 720px" width="2072" height="560" alt="Pre-roll and post-roll lit in the transport, and their two green flags in the ruler around the selection." loading="lazy"></figure></li>
   <li><p>With the Selector, <kbd>Alt</kbd>-click a track before or after the selection to set an amount and turn it on. <kbd>Alt</kbd>-click inside the selection, nearer its start or its end, to turn that one off and set it to zero.</p></li>
 </ul>
 <p>The recording covers the selection only. Without a selection it starts at the cursor, after the pre-roll, and has no post-roll. Loop Record plays the pre-roll before the first pass and has no post-roll. A QuickPunch or TrackPunch pass begins earlier by the pre-roll, unless it begins inside a punch.</p>
@@ -127,7 +132,8 @@
 <p>Play to a metronome that follows the meter and tempo of the session.</p>
 <ul>
   <li><p>Choose <strong>Track → Create Click Track</strong>. It adds a small Aux Input track with <strong>Bro Click</strong> on it. Open the plug-in to pick one of five sounds and the levels of accents and beats.</p></li>
-  <li><p>Click <strong>Metronome Click</strong> in the MIDI controls of the transport, or choose <strong>Options → Click</strong>, to turn all clicks on or off.</p></li>
+  <li><p>Click <strong>Metronome Click</strong> in the MIDI controls of the transport, or choose <strong>Options → Click</strong>, to turn all clicks on or off.</p>
+<figure class="shot"><img src="img/transport-click-1440.webp" srcset="img/transport-click-1000.webp 1000w, img/transport-click-1440.webp 1440w" sizes="(max-width: 860px) 92vw, 720px" width="1440" height="470" alt="The Transport window with its MIDI controls. Count Off and Metronome Click are lit." loading="lazy"></figure></li>
   <li><p>Double-click it, or choose <strong>Setup → Click/Countoff…</strong>, to hear the click <strong>During Play and Record</strong>, <strong>Only During Record</strong> or <strong>Only During Countoff</strong>.</p></li>
   <li><p>On a frozen track, clicks that are part of the frozen audio always play with it. These settings change only a <strong>Bro Click</strong> that is not frozen.</p></li>
 </ul>
@@ -135,7 +141,8 @@
 <p>Give yourself some bars before the session starts to play or record. You hear it from the <a href="#click">click</a> track. Without one the count is silent. The transport shows how many beats are left.</p>
 <ul>
   <li><p>Click <strong>Count Off</strong> in the MIDI controls of the transport to turn it on or off.</p></li>
-  <li><p>Double-click it, or choose <strong>Setup → Click/Countoff…</strong>, to set 1 to 99 bars. Turn on <strong>Only During Record</strong> to have <strong>Play</strong> alone start at once.</p></li>
+  <li><p>Double-click it, or choose <strong>Setup → Click/Countoff…</strong>, to set 1 to 99 bars. Turn on <strong>Only During Record</strong> to have <strong>Play</strong> alone start at once.</p>
+<figure class="shot"><img src="img/click-countoff-1440.webp" srcset="img/click-countoff-1000.webp 1000w, img/click-countoff-1440.webp 1440w" sizes="(max-width: 860px) 92vw, 720px" width="1440" height="560" alt="The Click/Countoff Options with the click during play and record, and a count-off of two bars." loading="lazy"></figure></li>
 </ul>
 <p>The bars have the meter and the tempo of the place where playback starts. A pre-roll follows the count. Loop Record counts once, before the first pass.</p>
 <p>When you record, you hear the inputs of the tracks being recorded during the count. Armed tracks that are not recording, as before a punch or in ordinary playback, need <strong>Input Monitor</strong> on for that.</p>
@@ -157,11 +164,13 @@
 <p>Keep the shared file with the project.</p>
 <h2 id="midi-keyboards">MIDI keyboards</h2>
 <p>Choose <strong>Setup → MIDI → Input Devices…</strong> and tick the keyboards you want to play. Several can be on at once, and Bro Tools remembers them. A keyboard that you unplug lets go of its notes, and it is found again when you plug it back in. If a cable is out for less than a quarter of a second, that can go unnoticed. If a note still sounds then, untick the keyboard, click <strong>OK</strong>, and tick it again.</p>
+<figure class="shot"><img src="img/midi-input-1440.webp" srcset="img/midi-input-1000.webp 1000w, img/midi-input-1440.webp 1440w" sizes="(max-width: 860px) 92vw, 720px" width="1440" height="420" alt="The MIDI Input Enable window with a keyboard ticked." loading="lazy"></figure>
 <p>Two keyboards of the same model are called, for example, Keys and Keys #2. If you unplug one of them, Bro Tools may not be able to tell which one comes back. It does not guess. The window asks you to choose the keyboard again. Untick it, click <strong>OK</strong>, open the window again and tick it. If you unplugged both, do this with both. This also applies if the second one was only connected and never ticked.</p>
 <p>A MIDI port serves either a keyboard or a control surface. One that is set up in <strong>Setup → Peripherals…</strong> cannot be ticked here.</p>
 <h2 id="midi-thru">Hear what you play</h2>
 <p>An instrument track with <strong>Record Enable</strong> on plays what comes in on the keyboard and channel chosen in its <strong>I/O</strong> section, through its own instrument, effects and fader. You hear it at any time: stopped, during playback and while you record. If two armed tracks listen to the same keyboard, you hear both.</p>
 <p>To hear a track without arming it, press <strong>Input Monitor</strong> on it. The notes recorded on the track go on playing. An armed track that is also monitored plays each note once.</p>
+<figure class="shot"><img src="img/input-monitor-1440.webp" srcset="img/input-monitor-1000.webp 1000w, img/input-monitor-1440.webp 1440w" sizes="(max-width: 860px) 92vw, 720px" width="1440" height="374" alt="An armed instrument track with its green Input Monitor button on." loading="lazy"></figure>
 <p>To hear whichever track you select, choose <strong>Setup → Preferences…</strong>, open the <strong>MIDI</strong> page and tick <strong>MIDI Input Monitoring Follows Selected Track</strong>. <strong>Input Monitor</strong> then has a weak light on the selected instrument track. If several are selected, the topmost one plays. While <strong>Step Input</strong> is on and its page is open, only tracks you armed or monitored yourself play. The option is off at first, and Bro Tools remembers it.</p>
 <p>Turn <strong>Options → MIDI Thru</strong> off if your keyboard makes its own sound and you do not want to hear both. Bro Tools remembers it.</p>
 <p>Stopping, pausing or moving the cursor during playback ends all notes and pedals, even if you still hold them. So does changing the plug-ins of the track. If you disarm a track, a held note goes on as long as you still hear the track because of <strong>Input Monitor</strong> or because it is selected. It ends once none of these is left. Play the key again to hear it. <a href="midi.html#input-quantize">Input Quantize</a> changes what is recorded, not what you hear while you play.</p>
@@ -170,7 +179,8 @@
   <li><p>Switch your keyboard on in <strong>Setup → MIDI → Input Devices…</strong>.</p></li>
   <li><p>On each instrument track you want to record, choose what it listens to in its <strong>I/O</strong> section: <strong>All</strong>, or one keyboard with all channels or a single one. An input that another track uses too is bold.</p></li>
   <li><p>Press <strong>Record Enable</strong> on the track. You can do that during playback. Up to 32 instrument tracks can be armed together. <kbd>Ctrl</kbd>+<kbd>Up</kbd> and <kbd>Ctrl</kbd>+<kbd>Down</kbd> (<kbd>Command</kbd> on a Mac) arm the previous or next one instead.</p></li>
-  <li><p>Press <strong>Record</strong>, then <strong>Play</strong>, as for audio. Audio and MIDI tracks can record in the same take.</p></li>
+  <li><p>Press <strong>Record</strong>, then <strong>Play</strong>, as for audio. Audio and MIDI tracks can record in the same take.</p>
+<figure class="shot"><img src="img/record-midi-2000.webp" srcset="img/record-midi-1000.webp 1000w, img/record-midi-2000.webp 2000w" sizes="(max-width: 860px) 92vw, 720px" width="2072" height="560" alt="Notes that were just recorded from a keyboard on an armed instrument track." loading="lazy"></figure></li>
 </ol>
 <p>A take replaces the notes and controllers in its range. Turn on <strong>MIDI Merge</strong> in the Transport window to add to them. Right-click the button to choose how long a pedal, wheel or other controller you moved counts: <strong>Latch</strong> keeps it until the take ends, <strong>Latch Until Next Event</strong> until the next value on the track. In Loop Record the last pass in which you played a note stays, and MIDI Merge is off.</p>
 <p>To build up a part round by round, turn on <strong>Loop Playback</strong> and <strong>MIDI Merge</strong> in the normal record mode and arm only instrument tracks. Without MIDI Merge, each round replaces the one before. You can arm another instrument track while the take runs. It records from there, and one that you disarm keeps what it has. In QuickPunch and TrackPunch, instrument tracks punch in and out together with the audio tracks.</p>
@@ -178,6 +188,7 @@
 <p>To correct the timing as you record, use <a href="midi.html#input-quantize">Input Quantize</a>.</p>
 <h2 id="timecode">Follow timecode, and lead others</h2>
 <p>Everything here is off until you choose a port. Open <strong>Setup → Peripherals…</strong>.</p>
+<figure class="shot"><img src="img/timecode-1280.webp" srcset="img/timecode-1000.webp 1000w, img/timecode-1280.webp 1280w" sizes="(max-width: 860px) 92vw, 720px" width="1280" height="580" alt="The Synchronization page of Peripherals with the ports for timecode, freewheel and the timecode offset." loading="lazy"></figure>
 <ul>
   <li>On <strong>Synchronization</strong>, choose the <strong>MTC Reader Port</strong>, the MIDI input that receives MIDI Time Code. Then press <strong>Online</strong> in the transport, <kbd>Ctrl+J</kbd> or <kbd>Alt+Space</kbd> (<kbd>Command+J</kbd> or <kbd>Option+Space</kbd> on a Mac). The button blinks until the code arrives. Playback then starts where the code is, counted from the session start, and stops when the code does. Any hand on the transport, or a click in the timeline, takes it offline, also while it waits.</li>
   <li>The timecode rate in <strong>Setup → Session</strong> has to count as the code does. If not, the button says so when you point at it.</li>
@@ -189,6 +200,7 @@
 </ul>
 <h2 id="digidesign-desks">Digidesign desks</h2>
 <p>Choose your desk in <strong>Setup → Peripherals…</strong> on <strong>MIDI Controllers</strong>. The text below it says how it is connected and what to set. None of these has been tried with the real desk yet, so tell us how yours does.</p>
+<figure class="shot"><img src="img/desks-1280.webp" srcset="img/desks-1000.webp 1000w, img/desks-1280.webp 1280w" sizes="(max-width: 860px) 92vw, 720px" width="1280" height="640" alt="The MIDI Controllers page of Peripherals with a Digidesign D-Command through a bridge." loading="lazy"></figure>
 <ul>
   <li><strong>Command 8</strong> works by itself over USB, or in its stand-alone mode.</li>
   <li><strong>003</strong> works by itself in its MIDI mode: faders, knobs, mute, solo and transport. That mode moves no faders and lights nothing.</li>
