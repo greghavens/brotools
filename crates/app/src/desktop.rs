@@ -871,6 +871,7 @@ impl Studio {
                 let places = solo::Solo::places(old, &doc);
                 self.riding.follow(&places);
                 self.sends.follow(&places, old, &doc);
+                self.meters.follow_sends(&places, old, &doc);
             }
             if let Some(old) = self.doc.as_ref().filter(|_| self.rack.plan.is_some()) {
                 self.rack.follow(&solo::Solo::places(old, &doc), old, &doc);
@@ -942,7 +943,7 @@ impl Studio {
                 self.riding.follow(&places);
                 self.counted.follow(&self.rack.follow(&places, old, &doc));
                 self.sends.follow(&places, old, &doc);
-                self.meters.follow_sends(old, &doc);
+                self.meters.follow_sends(&places, old, &doc);
                 // A session that was read again still has the same tracks.
                 for (old, place) in old.tracks.iter().zip(places.iter().copied()) {
                     if let Some(new) = place.and_then(|n| doc.tracks.get_mut(n)) {
@@ -2003,6 +2004,7 @@ impl Studio {
         let live = self.tape.live.as_ref();
         other.extend((0..strips).filter(|&i| live.is_some_and(|l| l.punched(i))));
         self.meters.listen(mixer, strips, &other);
+        self.meters.listen_sends(mixer, self.doc.as_ref(), &other);
         self.hear_load();
         // Once it is over or lost, the cursor read after that is where.
         let how = |p: &Playback| (p.failed(), p.ctrl.done.load(Acquire));
