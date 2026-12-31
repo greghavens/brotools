@@ -168,6 +168,16 @@ pub(crate) fn fits(
         _ => Ok(false),
     }
 }
+/// Whether a file is a library for this computer.
+pub(crate) fn is_here(file: &Path) -> Result<bool> {
+    // Whoever opens a pipe waits for the other end.
+    if !std::fs::metadata(file)?.is_file() {
+        return Ok(false);
+    }
+    let mut file = std::fs::File::open(file)?;
+    let long = file.metadata()?.len();
+    fits(&mut file, long, System::HERE, cfg!(target_arch = "aarch64"))
+}
 /// The program of a bundle, which its Info.plist names, or else its own name. One for
 /// VST3 has a folder for each system, and goes by its own name on all but a Mac.
 pub fn program(bundle: &Path) -> Result<PathBuf> {
