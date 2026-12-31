@@ -46,6 +46,13 @@ impl Clip {
         let mut out = self.clone();
         out.media.clone_from(&right.media);
         out.sha256.clone_from(&right.sha256);
+        if let (Some(own), Some(other)) = (&mut out.props.warp, &right.props.warp) {
+            if own.right.is_some() || own.media == other.media && own.sha256 != other.sha256 {
+                return None;
+            }
+            own.media.clone_from(&other.media);
+            own.sha256.clone_from(&other.sha256);
+        }
         if self.right.is_some() || self.props.channel.is_some() || out != *right {
             return None;
         }
@@ -58,6 +65,15 @@ impl Clip {
             out.right = Some(Side {
                 media: right.media.clone(),
                 sha256: right.sha256.clone(),
+            });
+        }
+        // What a stretched one was made from has two sides then as well.
+        if let (Some(own), Some(other)) = (&mut out.props.warp, &right.props.warp)
+            && own.media != other.media
+        {
+            own.right = Some(Side {
+                media: other.media.clone(),
+                sha256: other.sha256.clone(),
             });
         }
         Some(out)
@@ -99,6 +115,11 @@ impl Clip {
             right.right = None;
             right.media = side.media;
             right.sha256 = side.sha256;
+        }
+        if let Some(side) = left.props.warp.as_mut().and_then(|w| w.right.take())
+            && let Some(warp) = &mut right.props.warp
+        {
+            (warp.media, warp.sha256, warp.right) = (side.media, side.sha256, None);
         }
         [left, right]
     }
