@@ -45,7 +45,10 @@
 //! - **crash**: the owner is gone without a last answer. That is the trouble.
 //! - **switched off** (`rests`): nobody tries to start it any more. All open requests fail
 //!   with the trouble.
-//! - **late reply**: whatever comes from a generation that does not own the insert changes
+//! - **given back**: a successor that is given up before it was heard leaves nobody who owns
+//!   the insert. If the one it replaced was told to end, that owns it again (`back`), and
+//!   its last word counts, also if it was said meanwhile.
+//! - **late reply**: whatever else comes from a generation that does not own the insert changes
 //!   nothing: no state, no control, no list, no trouble, no request.
 //! - **request** (`ask`): is answered once the owner's state was taken over for it, or once
 //!   the owner has failed to say it, by name. Between two owners it waits, and goes to the
@@ -195,6 +198,20 @@ fn put(kept: &mut Foreign, moves: &[(u32, Move)], set: &Values, state: Option<&A
     }
     any
 }
+/// The last owner, which was replaced while no successor is heard yet, and what it has said
+/// since then.
+#[derive(Debug, Default)]
+struct Parted {
+    own: u64,
+    /// It was told to end.
+    closing: bool,
+    /// It has said its last.
+    ended: bool,
+    knobs: Option<Vec<Knob>>,
+    /// The last of each control, with the edit it had seen.
+    moved: Vec<(u32, f64, u64)>,
+    saved: Option<Saved>,
+}
 #[derive(Debug, Default)]
 pub(crate) struct Ledger {
     state: Option<Arc<[u8]>>,
@@ -220,6 +237,7 @@ pub(crate) struct Ledger {
     /// Somebody who played was replaced or has crashed, and no successor is heard yet.
     /// Nobody could say what has changed since then.
     handing: bool,
+    parted: Option<Parted>,
     /// The last generation that was reserved.
     top: u64,
     owner: Option<u64>,
@@ -337,6 +355,37 @@ impl Ledger {
     /// This one is told to end. If it owns the insert its last word is still to come.
     pub fn close(&mut self, own: u64) {
         self.closing |= self.owner == Some(own);
+        if let Some(parted) = self.parted(own) {
+            parted.closing = true;
+            self.back();
+        }
+    }
+    fn parted(&mut self, own: u64) -> Option<&mut Parted> {
+        self.parted.as_mut().filter(|p| p.own == own)
+    }
+    /// Without a successor the last owner has the last word, if it was told to end. One
+    /// that goes on is replaced by another, see `is_orphan`.
+    fn back(&mut self) {
+        if self.owner.is_some() || self.coming.is_some() {
+            return;
+        }
+        let Some(parted) = self.parted.take_if(|p| p.closing) else {
+            return;
+        };
+        let own = parted.own;
+        (self.owner, self.closing, self.handing) = (Some(own), true, false);
+        if let Some(knobs) = parted.knobs {
+            self.rescanned(own, knobs);
+        }
+        for (id, value, seen) in parted.moved {
+            self.moved(own, id, value, seen);
+        }
+        if let Some(saved) = parted.saved {
+            self.saved(own, 0, saved);
+        }
+        if parted.ended {
+            self.owner = None;
+        }
     }
     pub fn is_closing(&self) -> bool {
         self.closing && self.owner.is_some()
@@ -358,8 +407,15 @@ impl Ledger {
     /// any more. `silent` says why it was not heard to its end.
     pub fn reserve(&mut self, silent: Option<String>) -> Base {
         self.handing |= !self.plays.is_empty();
-        if self.owner.take().is_some() && silent.is_some() {
-            self.trouble = silent;
+        if let Some(own) = self.owner.take() {
+            self.parted = Some(Parted {
+                own,
+                closing: self.closing,
+                ..Parted::default()
+            });
+            if silent.is_some() {
+                self.trouble = silent;
+            }
         }
         self.top += 1;
         self.coming = Some(self.top);
@@ -391,7 +447,7 @@ impl Ledger {
         }
         // It is asked all that is still open, whoever was asked before.
         (self.owner, self.coming, self.sent) = (Some(own), None, 0);
-        (self.handing, self.closing) = (false, false);
+        (self.handing, self.closing, self.parted) = (false, false, None);
         self.renew(knobs);
         if self.trouble.is_some() && self.trouble != self.regretted {
             self.regretted.clone_from(&self.trouble);
@@ -402,6 +458,7 @@ impl Ledger {
     /// It was reserved, and never plays.
     pub fn abandon(&mut self, own: u64) {
         self.coming.take_if(|c| *c == own);
+        self.back();
         self.settle();
     }
     /// It is gone, and nobody has closed it.
@@ -416,6 +473,12 @@ impl Ledger {
     fn end(&mut self, own: u64, last: Last) {
         self.plays.remove(&own);
         self.coming.take_if(|c| *c == own);
+        if let Some(parted) = self.parted(own) {
+            match last {
+                Last::Said => parted.ended = true,
+                Last::Silent(_) => self.parted = None,
+            }
+        }
         if self.owner.take_if(|o| *o == own).is_some()
             && let Last::Silent(why) = last
         {
@@ -446,6 +509,9 @@ impl Ledger {
     /// was there before, which can be large, and whether anybody listened.
     pub fn saved(&mut self, own: u64, number: u64, saved: Saved) -> (bool, Option<Arc<[u8]>>) {
         if self.owner != Some(own) {
+            if let Some(parted) = self.parted(own) {
+                parted.saved = Some(saved);
+            }
             return (false, None);
         }
         let mut old = None;
@@ -471,11 +537,17 @@ impl Ledger {
     pub fn rescanned(&mut self, own: u64, knobs: Vec<Knob>) {
         if self.owner == Some(own) {
             self.renew(knobs);
+        } else if let Some(parted) = self.parted(own) {
+            parted.knobs = Some(knobs);
         }
     }
     /// The plug-in has moved a control. It had all edits up to `seen` by then, and those
     /// behind that are still on their way to it.
     pub fn moved(&mut self, own: u64, id: u32, value: f64, seen: u64) {
+        if let Some(parted) = self.parted(own) {
+            parted.moved.retain(|m| m.0 != id);
+            parted.moved.push((id, value, seen));
+        }
         let Some(knob) = self.knob(id).filter(|_| self.owner == Some(own)) else {
             return;
         };
