@@ -429,17 +429,24 @@ impl Pages {
         // Many staves make a page longer rather than disappear.
         self.size.y = self.size.y.max(MARGIN * 2. + head + deep);
     }
-    /// The voices of a staff in a bar. There is only a second one where it has notes.
+    /// The voices of a staff in a bar: those that have notes, or one with a rest.
     fn engraved(&self, stave: &Stave, bar: usize) -> Vec<Vec<Piece>> {
         let own = &self.bars[bar];
         let (look, end) = (&stave.look, own.at + i64::from(own.time.long));
         let sharps = notation::transposed(own.sharps, look.transpose);
         let all = stave.voices.iter().map(|v| v.within(own.at, end));
-        let all = all.enumerate().filter(|(n, s)| *n == 0 || !s.is_empty());
-        let all = all.map(|(_, sounds)| {
-            notation::engrave(&sounds, own.time, look.group(), sharps, look.transpose)
+        let mut all = all.filter(|s| !s.is_empty()).collect::<Vec<_>>();
+        if all.is_empty() {
+            all.push(vec![]);
+        }
+        let all = all.iter().map(|sounds| {
+            notation::engrave(sounds, own.time, look.group(), sharps, look.transpose)
         });
-        all.collect()
+        let mut all = all.collect::<Vec<_>>();
+        if all.len() > 1 {
+            notation::signs(&mut all, sharps, look.transpose);
+        }
+        all
     }
     /// The left edges of the bars of a system, and where the last one ends.
     fn edges(&self, system: &System) -> Vec<f32> {
@@ -603,10 +610,8 @@ impl View<'_> {
                 }
                 let voices = pages.engraved(stave, bar);
                 for (n, pieces) in voices.iter().enumerate() {
-                    // With two voices the stems of each go their own way.
-                    let first = voices.first().filter(|_| voices.len() > 1);
-                    let way = first.map(|own| (n == 0, own.as_slice()));
-                    self.bar(&pen, (stave, low, bar), (pieces, way), chosen, &mut heads);
+                    let other = voices.get(1 - n).map(|v| (n == 0, v.as_slice()));
+                    self.bar(&pen, (stave, low, bar), (pieces, other), chosen, &mut heads);
                 }
                 let end = self.edges[bar - first + 1];
                 let closes = pages.seen.ended && bar + 1 == pages.bars.len();
@@ -669,7 +674,8 @@ impl View<'_> {
         &self,
         pen: &Pen,
         (stave, low, bar): (&Stave, f32, usize),
-        // Whether it is the first of two voices, and that one.
+        // With two voices, whether it is the first, and the other one. The stems of each
+        // go their own way.
         (pieces, two): (&[Piece], Option<(bool, &[Piece])>),
         chosen: &BTreeSet<Id>,
         heads: &mut HashMap<Id, Pos2>,
@@ -697,19 +703,21 @@ impl View<'_> {
         for (piece, up) in pieces.iter().zip(&ways) {
             let up = *up;
             let mut x = x_of(piece.at);
-            // Heads of the second voice stand beside those of the first that they would meet.
-            if let Some((false, first)) = two {
-                let own = first.iter().filter(|p| p.at == piece.at);
-                let mut own = own.flat_map(|p| &p.heads);
-                if own.any(|h| piece.heads.iter().any(|o| (o.step - h.step).abs() == 1)) {
-                    x += (HEAD_WIDE + 0.1) * SPACE;
-                }
-            }
             if piece.heads.is_empty() {
                 stems.push((x, 0., 0.));
-                // The first voice tells how the bar goes on.
-                if way == Some(false) {
-                    continue;
+                let end = piece.at + piece.long;
+                let beside = two.into_iter().flat_map(|t| t.1);
+                let beside = beside.filter(|p| p.at < end && p.at + p.long > piece.at);
+                let steps = beside.flat_map(|p| p.heads.iter().map(|h| place(h.step)));
+                let mut y = low - 2. * SPACE;
+                // Off the notes of the other voice. Where both rest, the first one tells it.
+                match way {
+                    Some(true) => y = steps.fold(y, |y, at| y.min(at - 2.5 * SPACE)),
+                    Some(false) => match steps.reduce(f32::max) {
+                        Some(at) => y = (y + 2. * SPACE).max(at + 2.5 * SPACE),
+                        None => continue,
+                    },
+                    None => {}
                 }
                 let whole = pieces.len() == 1;
                 let x = if whole {
@@ -717,13 +725,44 @@ impl View<'_> {
                 } else {
                     x
                 };
-                pen.to(self.spot(x, low - 2. * SPACE)).rest(piece.base);
+                pen.to(self.spot(x, y)).rest(piece.base);
                 if piece.dotted {
-                    pen.to(self.spot(x, low - 2. * SPACE)).dot((1.7, 0.5), 0.18);
+                    pen.to(self.spot(x, y)).dot((1.7, 0.5), 0.18);
                 }
                 continue;
             }
             let (first, last) = (piece.heads[0].step, piece.heads[piece.heads.len() - 1].step);
+            // Heads that would meet stand beside each other, from the stem on.
+            let columns = columns(piece);
+            let widest = |all: &[f32]| all.iter().copied().fold(0., f32::max);
+            let far = widest(&columns);
+            let (mut before, mut behind) = if up { (0., far) } else { (far, 0.) };
+            let base = x;
+            let mut signs = [-100; 4];
+            let mate = two.and_then(|(_, other)| other.iter().find(|p| p.at == piece.at));
+            if let Some(mate) = mate.filter(|m| !m.heads.is_empty()) {
+                let other = widest(&self::columns(mate));
+                let near =
+                    |h: &notation::Head| mate.heads.iter().any(|o| (o.step - h.step).abs() < 2);
+                // The second voice gives way with all of its columns.
+                if piece.heads.iter().any(near) {
+                    let aside = far + other + (HEAD_WIDE + 0.1) * SPACE;
+                    before = 0.;
+                    match up {
+                        true => behind = aside,
+                        false => x += aside,
+                    }
+                } else {
+                    before = if up { other } else { far };
+                }
+                // Its signs stand beside those of the first.
+                if !up {
+                    let first = mate.heads.iter().filter(|h| h.sign.is_some());
+                    first.for_each(|h| {
+                        sign_column(&mut signs, h.step);
+                    });
+                }
+            }
             // Lines above and below the staff.
             let under = (first..lowest - 1).rev().map(|s| s + 1);
             let over = lowest + 9..=last;
@@ -731,18 +770,6 @@ impl View<'_> {
                 let own = pen.to(self.spot(x, place(step)));
                 own.line((-0.35, 0.), (HEAD_WIDE + 0.35, 0.), 0.12);
             }
-            // Heads that would meet stand beside each other, from the stem on.
-            let mut taken = [-100; 6];
-            let columns = piece.heads.iter().map(|head| {
-                let free = taken.iter().position(|s| head.step - *s > 1);
-                let column = free.unwrap_or(0);
-                taken[column] = head.step;
-                column as f32 * HEAD_WIDE * SPACE
-            });
-            let columns = columns.collect::<Vec<_>>();
-            let far = columns.iter().copied().fold(0., f32::max);
-            let (before, behind) = if up { (0., far) } else { (far, 0.) };
-            let mut signs = [-100; 4];
             for (head, column) in piece.heads.iter().zip(columns) {
                 let shift = if up { column } else { -column };
                 let twins = stave.twins.get(&head.id).into_iter().flatten();
@@ -756,10 +783,8 @@ impl View<'_> {
                     heads.extend(ids.map(|id| (id, at)));
                 }
                 if let Some(alter) = head.sign {
-                    let free = signs.iter().position(|s| head.step - *s >= 6);
-                    let column = free.unwrap_or(0);
-                    signs[column] = head.step;
-                    let x = x - before - (1.25 + 1.05 * column as f32) * SPACE;
+                    let column = sign_column(&mut signs, head.step);
+                    let x = base - before - (1.25 + 1.05 * column as f32) * SPACE;
                     own.to(self.spot(x, place(head.step))).sign(alter);
                 }
                 if piece.dotted {
@@ -1257,6 +1282,24 @@ impl Studio {
             Err(e) => format!("Error · {}: {e}", path.display()),
         };
     }
+}
+/// How far each head of a chord stands beside the stem.
+fn columns(piece: &Piece) -> Vec<f32> {
+    let mut taken = [-100; 6];
+    let columns = piece.heads.iter().map(|head| {
+        let free = taken.iter().position(|s| head.step - *s > 1);
+        let column = free.unwrap_or(0);
+        taken[column] = head.step;
+        column as f32 * HEAD_WIDE * SPACE
+    });
+    columns.collect()
+}
+/// The column of a sign where it meets none of the others.
+fn sign_column(taken: &mut [i32; 4], step: i32) -> usize {
+    let free = taken.iter().position(|s| (step - *s).abs() >= 6);
+    let column = free.unwrap_or(0);
+    taken[column] = step;
+    column
 }
 fn look_rows(ui: &mut egui::Ui, own: &mut Look) {
     egui::ComboBox::from_label("Clef")
