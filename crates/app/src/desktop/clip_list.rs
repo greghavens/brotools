@@ -37,7 +37,8 @@ struct Shown {
     row: Row,
     /// Its name with all that tells it from others.
     label: String,
-    tail: Tail,
+    /// The letters of it where others go on in another way.
+    places: Vec<usize>,
     /// What fits in a column of this width.
     short: RefCell<Option<(f32, String)>>,
     /// Where it is on tracks.
@@ -247,8 +248,8 @@ impl Bin {
             let both = left.filter(|_| right != Some(None));
             let full = |f: (u64, u16)| row.offset == 0 && row.frames == f.0;
             rows.push(Shown {
-                label: String::new(),
-                tail: Tail::default(),
+                label: row.name.clone(),
+                places: vec![],
                 short: RefCell::default(),
                 used: listed.is_used(),
                 spots: listed.spots,
@@ -259,6 +260,7 @@ impl Bin {
             });
         }
         name_apart(&mut rows, doc.sample_rate);
+        mark_places(&mut rows);
         rows.retain(|shown| {
             shown.row.name.to_lowercase().contains(&view.find)
                 && (!self.hide_whole || !shown.whole)
@@ -394,104 +396,59 @@ impl Shown {
         self.row.right.is_some() || two
     }
 }
-/// What stands behind the name of a row.
-#[derive(Default)]
-struct Tail {
-    side: &'static str,
-    folder: String,
-    /// What of it others do not have.
-    place: String,
-    /// Where the part begins and ends, and whether another one differs there.
-    times: Option<[(String, bool); 2]>,
-}
-impl Tail {
-    fn all(&self) -> String {
-        let times = self.times.as_ref();
-        let times = times.map(|[from, to]| format!(" ({}–{})", from.0, to.0));
-        self.side.to_owned() + &self.folder + &times.unwrap_or_default()
-    }
-    /// The times that tell it from other parts.
-    fn apart(&self) -> String {
-        let times = match &self.times {
-            Some([(from, true), (to, true)]) => format!(" ({from}–{to})"),
-            Some([(from, true), _]) => format!(" ({from}…)"),
-            Some([_, (to, true)]) => format!(" (…{to})"),
-            _ => String::new(),
-        };
-        self.side.to_owned() + &times
-    }
-}
 /// Rows of one name also show the folder, where they are of different recordings,
 /// and otherwise which part of it they are.
 fn name_apart(rows: &mut [Shown], rate: u32) {
-    type Source = (PathBuf, Option<PathBuf>);
-    let folders = |(left, right): &Source| {
-        let folders = std::iter::once(left)
-            .chain(right)
-            .filter_map(|m| m.parent());
-        let mut folders = folders
-            .map(|f| f.display().to_string())
-            .filter(|f| !f.is_empty())
-            .collect::<Vec<_>>();
-        folders.dedup();
-        folders.join(" + ")
-    };
-    let source = |row: &Row| (row.media.clone(), row.right.clone());
-    let end = |row: &Row| row.offset.saturating_add(row.frames);
-    type Parts = HashMap<u64, HashSet<u64>>;
-    let mut same = HashMap::<_, (HashSet<_>, HashMap<_, Parts>)>::new();
+    let mut same = HashMap::<_, (HashSet<_>, HashMap<_, usize>)>::new();
     for Shown { row, .. } in &*rows {
+        let source = (row.media.clone(), row.right.clone());
         let named = same.entry(row.name.clone()).or_default();
-        named.0.insert(source(row));
-        let parts = named.1.entry((source(row), row.channel)).or_default();
-        parts.entry(row.offset).or_default().insert(end(row));
+        named.0.insert(source.clone());
+        *named.1.entry((source, row.channel)).or_default() += 1;
     }
     for shown in rows {
         let row = &shown.row;
         let (files, parts) = &same[&row.name];
-        shown.tail.side = match row.channel {
-            None => "",
-            Some(0) => ".L",
-            Some(_) => ".R",
-        };
-        let own = folders(&source(row));
-        if files.len() > 1 && !own.is_empty() {
-            let slash = std::path::MAIN_SEPARATOR;
-            let steps = own.split(slash).collect::<Vec<_>>();
-            // How much the folders of all begin and end with.
-            let mut shared = None;
-            for other in files.iter().map(folders).filter(|f| *f != own) {
-                let other = other.split(slash).collect::<Vec<_>>();
-                let same = |(a, b): &(&&str, &&str)| a == b;
-                let start = steps.iter().zip(&other).take_while(same).count();
-                let ends = steps[start..].iter().rev().zip(other.iter().rev());
-                let end = ends.take_while(same).count();
-                let (first, last) = shared.unwrap_or((start, end));
-                shared = Some((start.min(first), end.min(last)));
-            }
-            if let Some((start, end)) = shared {
-                let own = steps[start..steps.len() - end].join(&slash.to_string());
-                let whole = own.is_empty() || start + end == 0;
-                shown.tail.place = match whole {
-                    true => format!(" ({})", steps.join(&slash.to_string())),
-                    false => format!(" (…{own}…)"),
-                };
-            }
-            shown.tail.folder = format!(" ({own})");
+        if let Some(side) = row.channel {
+            shown.label += if side == 0 { ".L" } else { ".R" };
         }
-        let parts = &parts[&(source(row), row.channel)];
-        let ends = parts
-            .values()
-            .filter(|ends| ends.contains(&end(row)))
-            .count();
-        let to = parts[&row.offset].len() > 1;
-        // An end that no other part has is enough by itself.
-        let differ = [parts.len() > 1 && !(to && ends == 1), to];
-        if differ.contains(&true) && !shown.whole {
-            let [from, to] = [row.offset, end(row)].map(|at| rulers::minutes(at, rate));
-            shown.tail.times = Some([(from, differ[0]), (to, differ[1])]);
+        if files.len() > 1 {
+            let folders = std::iter::once(&row.media).chain(&row.right);
+            let folders = folders.filter_map(|m| m.parent());
+            let mut folders = folders
+                .map(|f| f.display().to_string())
+                .filter(|f| !f.is_empty())
+                .collect::<Vec<_>>();
+            folders.dedup();
+            if !folders.is_empty() {
+                shown.label += &format!(" ({})", folders.join(" + "));
+            }
         }
-        shown.label = row.name.clone() + &shown.tail.all();
+        let source = (row.media.clone(), row.right.clone());
+        if parts[&(source, row.channel)] > 1 && !shown.whole {
+            let end = row.offset.saturating_add(row.frames);
+            let [from, to] = [row.offset, end].map(|at| rulers::minutes(at, rate));
+            shown.label += &format!(" ({from}–{to})");
+        }
+    }
+}
+/// Finds where each label parts from any other one: in the order of the alphabet, those
+/// before it and those behind it.
+fn mark_places(rows: &mut [Shown]) {
+    let mut order = (0..rows.len()).collect::<Vec<_>>();
+    order.sort_by(|a, b| rows[*a].label.cmp(&rows[*b].label));
+    for _ in 0..2 {
+        let (mut open, mut last) = (Vec::new(), None::<usize>);
+        for &n in &order {
+            if let Some(last) = last.replace(n) {
+                let both = rows[last].label.chars().zip(rows[n].label.chars());
+                let same = both.take_while(|(a, b)| a == b).count();
+                open.retain(|at| *at < same);
+                open.push(same);
+            }
+            rows[n].places.extend(&open);
+        }
+        order.reverse();
     }
 }
 /// Clips for new tracks: one for each, or all of a width together.
@@ -556,45 +513,50 @@ pub(super) fn alone(doc: &Session, project: &Path, clip: &Clip) -> Result<Sessio
     one.lay_clip(project, clip, 0, 0, (false, false))?;
     Ok(one)
 }
-/// The most of a name that fits with what tells it from others. It loses its middle, and
-/// some of it always stays.
-fn shortened(name: &str, tail: &Tail, fits: &dyn Fn(&str) -> bool) -> String {
-    let all = name.to_owned() + &tail.all();
-    if fits(&all) {
-        return all;
+/// The most of a label that fits. Its beginning stays, and every word or time that tells
+/// it from another one, or only the letter that does if there is no room for more.
+fn shortened(label: &str, places: &[usize], fits: &dyn Fn(&str) -> bool) -> String {
+    if fits(label) {
+        return label.into();
     }
-    let letters = name.chars().collect::<Vec<_>>();
-    let cut = |keep: usize| {
-        if keep >= letters.len() {
-            return name.to_owned();
+    let letters = label.chars().collect::<Vec<_>>();
+    let word = |n: &usize| letters[*n].is_alphanumeric() || ".:".contains(letters[*n]);
+    let text = |stays: &[bool], first: usize| {
+        let shows = |n: usize| n < first || stays.get(n).is_none_or(|s| *s);
+        let mut out = String::new();
+        for (n, letter) in letters.iter().enumerate() {
+            // A gap of one letter would take as much room.
+            match shows(n) || (n == 0 || shows(n - 1)) && shows(n + 1) {
+                true => out.push(*letter),
+                false if out.ends_with('…') => {}
+                false => out.push('…'),
+            }
         }
-        let end = &letters[letters.len() - keep / 2..];
-        let text = letters[..keep.div_ceil(2)].iter().chain(&['…']).chain(end);
-        text.collect::<String>()
+        out
     };
-    let apart = tail.apart();
-    let placed = format!("{}{}{}", tail.side, tail.place, &apart[tail.side.len()..]);
-    // Times without the space and the brackets take less.
-    let bare = apart
-        .replace([' ', '(', ')'], "")
-        .replacen(tail.side, "", 1);
-    let bare = format!("{} {bare}", tail.side);
-    let tails = [&placed, &apart, &bare, tail.side];
-    // Rather a shorter name than one that could be another's.
-    let end = tails
-        .into_iter()
-        .find(|t| fits(&(cut(1) + t)))
-        .unwrap_or("");
-    // The most letters that fit.
+    let places = places.iter().copied().filter(|at| *at < letters.len());
+    let places = places.collect::<BTreeSet<_>>();
+    let mut stays = vec![false; letters.len()];
+    places.iter().for_each(|at| stays[*at] = true);
+    // Whole words, the last ones first, as long as some of the name is left.
+    for &at in places.iter().rev() {
+        let mut more = stays.clone();
+        let before = (0..at).rev().take_while(word);
+        let behind = (at + 1..letters.len()).take_while(word);
+        before.chain(behind).for_each(|n| more[n] = true);
+        if fits(&text(&more, 3)) {
+            stays = more;
+        }
+    }
     let (mut low, mut high) = (1, letters.len() + 1);
     while high - low > 1 {
         let middle = (low + high) / 2;
-        match fits(&(cut(middle) + end)) {
+        match fits(&text(&stays, middle)) {
             true => low = middle,
             false => high = middle,
         }
     }
-    cut(low) + end
+    text(&stays, low)
 }
 /// The name of a row. Whole files are bold, and those that are missing slant.
 fn name_row(ui: &egui::Ui, at: Rect, ink: C, shown: &Shown, offline: bool) {
@@ -615,7 +577,7 @@ fn name_row(ui: &egui::Ui, at: Rect, ink: C, shown: &Shown, offline: bool) {
     let mut short = shown.short.borrow_mut();
     if short.as_ref().is_none_or(|s| s.0 != room) {
         let fits = |text: &str| lay(text, f32::INFINITY).size().x <= room;
-        *short = Some((room, shortened(&shown.row.name, &shown.tail, &fits)));
+        *short = Some((room, shortened(&shown.label, &shown.places, &fits)));
     }
     let galley = lay(short.as_ref().map_or("", |s| &s.1), room);
     let place = pos2(at.left(), at.center().y - galley.size().y / 2.);
