@@ -112,7 +112,8 @@ impl Session {
         let mut own = doc.plan_heard(path, pool, true, &files, player.end)?;
         own.stamp = stamp;
         if own.graph.is_none() {
-            own.graph = routing::Graph::compile(&doc.tracks, true, own.rate)?.0;
+            own.graph =
+                routing::Graph::compile(&doc.tracks, true, own.rate, doc.grouping.uncompensated)?.0;
         }
         own.regions.retain(|r| kept.contains(&r.track));
         own.schedule = schedule::Schedule::compile(&own.regions);
