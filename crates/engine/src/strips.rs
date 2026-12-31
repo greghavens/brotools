@@ -446,7 +446,8 @@ impl Strips {
         self.player.look();
         let next = self.player.seen.iter_mut().flat_map(|s| &mut s.next);
         for (i, next) in next.enumerate() {
-            if self.tracks.contains(&i) && !open(i) {
+            // As it was read above. It can have turned since.
+            if self.tracks.contains(&i) && !self.open[1][i] {
                 *next = shut(*next);
             }
         }
@@ -563,16 +564,15 @@ impl Strips {
         };
         graph.aim();
         for (i, trim) in trims.iter_mut().enumerate() {
-            let closed = || self.tracks.contains(&i) && !open(i);
+            // One look for the levels and for what is shown of them.
+            let open = match &player.seen {
+                Some(_) => self.open[0][i],
+                None => !self.tracks.contains(&i) || open(i),
+            };
             if let Some(shown) = &mut graph.shown {
-                // The gate that the levels below were read with.
-                let open = match &player.seen {
-                    Some(_) => self.open[0][i],
-                    None => !closed(),
-                };
                 shown.strips[i] = open && !self.shut[i];
             }
-            let mut levels = levels(&player.mixer, player.seen.as_deref(), i, closed);
+            let mut levels = levels(&player.mixer, player.seen.as_deref(), i, || !open);
             if self.shut[i] {
                 levels = shut(levels);
             }
