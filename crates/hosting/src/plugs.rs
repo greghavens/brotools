@@ -26,8 +26,8 @@ use std::{
 /// playback would never come to rest.
 const CHANGES: usize = 3;
 const WITHIN: Duration = Duration::from_secs(60);
-/// How long it is told that one was late.
-const TELLS: Duration = Duration::from_secs(10);
+/// How long it is told that something went wrong and is over.
+const TELLS: Duration = Duration::from_secs(20);
 
 enum What {
     /// The one from before plays on meanwhile, if there is one.
@@ -45,9 +45,12 @@ struct Entry {
     turn: u64,
     /// When it was opened again for another delay.
     changes: Vec<Instant>,
-    /// Blocks that were missed where it plays now, and when that grew last.
-    missed: u64,
-    late: Option<Instant>,
+    /// `Plugs::stamp` when it was opened. A player with an older one is without it.
+    since: u64,
+    /// `Hosting::faults` when somebody looked last.
+    faults: (u64, u64),
+    /// What went wrong since then, and is still told for a while.
+    notes: Vec<(String, Instant)>,
 }
 impl Entry {
     fn is_for(&self, kept: &Foreign, rate: u32) -> bool {
@@ -72,7 +75,8 @@ struct Inner {
     /// opened again or are gone for now.
     before: Mutex<BTreeMap<u64, BTreeMap<u32, f64>>>,
     turns: AtomicU64,
-    /// Changes with everything that a player would have to be made anew for.
+    /// Goes up with everything that a player would have to be made anew for. The upper
+    /// half tells sessions apart.
     stamp: AtomicU64,
     /// One was opened, or could not be.
     news: AtomicBool,
@@ -85,10 +89,8 @@ pub struct Plugs(Arc<Inner>);
 pub struct Told {
     /// Some play from now on, or have another delay, once playback is prepared again.
     pub anew: bool,
-    /// Which could not be opened, or not as the session has them. Only told along
-    /// with `anew`.
-    pub words: Vec<String>,
-    /// Which do not play right now although they should, or were late.
+    /// Which are not heard right now although they should be, and what went wrong a
+    /// short time ago, by insert.
     pub now: Vec<String>,
 }
 /// Has the delay of one, and plays nothing.
@@ -108,6 +110,9 @@ impl Host for Quiet {
 fn held(track: &Track) -> usize {
     track.frozen.as_ref().map_or(0, |f| f.inserts)
 }
+/// See `Plugs::finder`.
+pub(crate) type Finder =
+    Box<dyn Fn(&dyn Fn() -> super::Result<()>) -> Result<String, String> + Send + Sync>;
 /// Every insert with such a plug-in that is not in frozen audio. Only these are
 /// played, moved, asked and written to.
 fn alive(tracks: &mut [Track]) -> impl Iterator<Item = (&str, &mut Foreign)> {
@@ -177,7 +182,7 @@ impl Plugs {
             all: Mutex::default(),
             before: Mutex::default(),
             turns: AtomicU64::new(0),
-            stamp: AtomicU64::new(RandomState::new().hash_one(0)),
+            stamp: AtomicU64::new((RandomState::new().hash_one(0) | 1) << 32),
             news: AtomicBool::new(false),
         }))
     }
@@ -190,9 +195,9 @@ impl Plugs {
     pub fn stamp(&self) -> u64 {
         self.0.stamp.load(Relaxed)
     }
-    fn tell(&self) {
-        self.0.stamp.fetch_add(1, Relaxed);
+    fn tell(&self) -> u64 {
         self.0.news.store(true, Relaxed);
+        self.0.stamp.fetch_add(1, Relaxed) + 1
     }
     /// What the last scan has found.
     pub fn list(&self) -> Arc<List> {
@@ -214,11 +219,9 @@ impl Plugs {
         }
     }
     /// What finds the file of a plug-in, and makes sure that it still is the one that
-    /// was looked into. That reads all of it, so the window does not wait for it.
-    fn finder(
-        &self,
-        kept: &Foreign,
-    ) -> impl Fn() -> Result<String, String> + Send + Sync + 'static {
+    /// was looked into. That reads all of it, so the window does not wait for it. It can be
+    /// told to stop.
+    fn finder(&self, kept: &Foreign) -> Finder {
         enum How {
             Is(String),
             Not(&'static str),
@@ -233,11 +236,11 @@ impl Plugs {
                 .place(kept)
                 .map_or(How::Not("is not on this computer"), How::At)
         };
-        move || match &how {
+        Box::new(move |stop| match &how {
             How::Is(name) => Ok(name.clone()),
             How::Not(why) => Err((*why).into()),
-            How::At(placed) => placed.name().map_err(|e| e.to_string()),
-        }
+            How::At(placed) => placed.name(stop).map_err(|e| e.to_string()),
+        })
     }
     /// Has a thread open what the session has, for as long as nobody wants another in
     /// its place.
@@ -257,8 +260,9 @@ impl Plugs {
             what: What::Opening(hosting),
             turn,
             changes: changes.unwrap_or_default(),
-            missed: 0,
-            late: None,
+            since: 0,
+            faults: (0, 0),
+            notes: vec![],
         };
         all.insert(kept.instance, entry);
         let (own, instance) = (Arc::downgrade(&self.0), kept.instance);
@@ -279,7 +283,7 @@ impl Plugs {
                 let before = lock(&inner.0.before).get(&instance).cloned();
                 // It takes a while, and the session may close.
                 drop(inner);
-                let made = find().and_then(|name| {
+                let made = find(&|| Ok(())).and_then(|name| {
                     let before = before.unwrap_or_default();
                     let made = Hosting::open_again(helper.clone(), &name, rate, &want, before);
                     made.map_err(|e| format!("cannot be opened: {e}"))
@@ -292,25 +296,30 @@ impl Plugs {
                 let entry = all.get_mut(&instance).filter(|e| e.turn == turn);
                 let Some(entry) = entry else { return };
                 if let Ok(hosting) = &made {
-                    if entry.want.state != want.state {
-                        // Only one that is opened anew takes another state.
+                    // Only one that is opened anew takes another state, or lets go of a
+                    // control that it was opened with.
+                    let same = entry.want.state == want.state;
+                    if !same || !hosting.follow(&entry.want.values) {
                         continue;
                     }
-                    hosting.follow(&entry.want.values);
+                    if let Some(left) = hosting.left_out() {
+                        entry.notes.push((left, Instant::now()));
+                    }
                 }
                 entry.what = match made {
                     Ok(hosting) => What::Open(hosting),
                     Err(why) => What::Failed(why),
                 };
-                drop(all);
-                return inner.tell();
+                // Under the lock, so that nobody sees the one without the other.
+                entry.since = inner.tell();
+                return;
             }
         });
         if let Err(e) = begun
             && let Some(entry) = all.get_mut(&instance)
         {
             entry.what = What::Failed(e.to_string());
-            self.tell();
+            entry.since = self.tell();
         }
     }
     /// The one that plays this, if it is open. Whoever wants to know more asks
@@ -366,13 +375,16 @@ impl Plugs {
         number(doc, old);
         self.follow(doc);
     }
-    /// Sets the controls as the session has them.
+    /// Sets the controls as the session has them. If that takes more than edits, the
+    /// plug-in is opened again with what the session has.
     pub fn follow(&self, doc: &Session) {
+        let rate = doc.sample_rate;
         for (_, kept) in seen(&doc.tracks) {
-            if let Some(hosting) = self.own(kept, doc.sample_rate) {
-                hosting.follow(&kept.values);
+            let own = self.own(kept, rate);
+            if own.is_some_and(|h| !h.follow(&kept.values)) {
+                self.open(&mut lock(&self.0.all), kept, rate);
             }
-            self.want(kept, doc.sample_rate);
+            self.want(kept, rate);
         }
     }
     /// Where a control of this stands now.
@@ -397,43 +409,62 @@ impl Plugs {
         }
         any
     }
-    /// Whether any plug-in of this session may have another state than it has said, or
-    /// could not say it.
-    pub fn may_say_more(&self, doc: &Session) -> bool {
-        seen(&doc.tracks).any(|(_, kept)| {
+    /// Whether nobody has anything to say beyond what `note` writes. Does not wait.
+    pub fn is_quiet(&self, doc: &Session) -> bool {
+        seen(&doc.tracks).all(|(_, kept)| {
             let own = self.own(kept, doc.sample_rate);
-            own.is_some_and(|h| h.may_say_more())
+            own.is_none_or(|h| h.is_quiet())
         })
     }
-    /// Asks all that play, or have just ended, for their states, and writes these into
-    /// the session. Takes this long at most, so it is not for the thread of the window.
-    /// Returns those that did not say it. Of them the session has the last that is
-    /// known.
-    pub fn fetch(&self, doc: &mut Session, wait: Duration) -> Vec<String> {
+    /// Asks for the states of all that play, or have just ended, and writes what is known
+    /// by then into this session or copy, also of those that nobody plays any more. Takes
+    /// this long at most, so it is not for the thread of the window. `stop` can end it
+    /// earlier. Returns those whose state may be an old one, by plug-in and track.
+    pub fn fetch(
+        &self,
+        doc: &mut Session,
+        wait: Duration,
+        stop: &dyn Fn() -> super::Result<()>,
+    ) -> Vec<String> {
         let until = Instant::now() + wait;
-        let rate = doc.sample_rate;
         let mut asked = vec![];
-        let mut silent = vec![];
         for (track, kept) in seen(&doc.tracks) {
-            if let Some(hosting) = self.own(kept, rate) {
+            let own = self.own(kept, doc.sample_rate);
+            if let Some(hosting) = own.filter(|h| !h.is_quiet()) {
                 let label = format!("{} on {track}", kept.name);
-                match hosting.ask() {
-                    Ok(ask) => asked.push((hosting, ask, label)),
-                    Err(_) => silent.push(label),
-                }
+                asked.push((hosting.ask(until), label));
             }
         }
-        for (hosting, ask, label) in asked {
-            if hosting.wait(ask, until).is_err() {
-                silent.push(label);
-            }
-        }
+        let old = asked.into_iter().filter(|(request, _)| {
+            let request = request.as_ref();
+            request.is_none_or(|r| r.wait(until, stop).is_err())
+        });
+        let old = old.map(|(_, label)| label).collect();
         self.note(doc);
-        silent
+        old
     }
-    /// To be asked again and again. Opens anew what has another delay by now, lets go
-    /// of what the session has no more, and tells of the rest.
-    pub fn poll(&self, doc: &mut Session) -> Told {
+    /// The user goes on with what is known of all these, although it may be old.
+    pub fn accept(&self, doc: &Session) {
+        for (_, kept) in seen(&doc.tracks) {
+            if let Some(hosting) = self.own(kept, doc.sample_rate) {
+                hosting.accept();
+            }
+        }
+    }
+    /// Those that a player with this stamp is without, although they are open by now.
+    pub fn missing(&self, doc: &Session, stamp: u64) -> Vec<String> {
+        let all = lock(&self.0.all);
+        let missing = seen(&doc.tracks).filter(|(_, kept)| {
+            let entry = all.get(&kept.instance);
+            entry.is_some_and(|e| matches!(e.what, What::Open(_)) && e.since > stamp)
+        });
+        let tell = |(track, kept): (&str, &Foreign)| format!("{} on {track}", kept.name);
+        missing.map(tell).collect()
+    }
+    /// To be asked again and again, whatever goes on. Opens anew what has another delay by
+    /// now, lets go of what the session has no more, and tells of each insert that is not
+    /// heard as it should be. Changes nothing in the session.
+    pub fn poll(&self, doc: &Session) -> Told {
         let mut told = Told {
             anew: self.0.news.swap(false, Relaxed),
             ..Told::default()
@@ -441,45 +472,67 @@ impl Plugs {
         let rate = doc.sample_rate;
         let now = Instant::now();
         let mut all = lock(&self.0.all);
-        for (track, kept) in alive(&mut doc.tracks) {
+        for (track, kept) in seen(&doc.tracks) {
             let Some(entry) = all.get_mut(&kept.instance) else {
                 continue;
             };
             let label = format!("{} on {track}", kept.name);
-            match &entry.what {
-                What::Failed(why) if told.anew => told.words.push(format!("{label} {why}")),
-                What::Open(hosting) if hosting.is_outdated() => {
-                    hosting.note(kept);
-                    entry.changes.retain(|t| t.elapsed() < WITHIN);
-                    entry.changes.push(now);
-                    if entry.changes.len() > CHANGES {
-                        let why = "changes its delay again and again, so it stays off";
-                        entry.what = What::Failed(why.into());
-                        entry.changes.clear();
-                        self.tell();
-                    } else {
-                        self.open(&mut all, kept, rate);
-                    }
+            let mut tell = |why: &str| told.now.push(format!("{label}: {why}"));
+            let hosting = match &entry.what {
+                What::Failed(why) => {
+                    tell(&format!("The plug-in {why}"));
+                    continue;
                 }
-                What::Open(hosting) => {
-                    hosting.tend();
-                    if let Some(why) = hosting.left_out().filter(|_| told.anew) {
-                        told.words.push(format!("{label}: {why}"));
-                    }
-                    let states = hosting.statuses();
-                    let bad = states.iter().find(|s| s.state() != State::Running);
-                    let missed = states.iter().map(|s| s.missed()).sum();
-                    if missed > entry.missed {
-                        entry.late = Some(now);
-                    }
-                    entry.missed = missed;
-                    let late = entry.late.is_some_and(|t| t.elapsed() < TELLS);
-                    let late = states.iter().filter(|_| late).max_by_key(|s| s.missed());
-                    if let Some(why) = bad.or(late).and_then(|s| s.told()) {
-                        told.now.push(format!("{label}: {why}"));
-                    }
+                What::Opening(old) => {
+                    tell("The plug-in is being opened");
+                    old.clone()
                 }
-                _ => {}
+                What::Open(hosting) => Some(hosting.clone()),
+            };
+            let Some(hosting) = hosting else { continue };
+            let states = hosting.statuses();
+            let bad = states.iter().filter(|s| s.state() != State::Running);
+            let bad = bad.filter_map(|s| s.told()).collect::<Vec<_>>();
+            // Every fault is told, also if whoever had it is well again or gone.
+            let (missed, times, why) = hosting.faults();
+            let old = std::mem::replace(&mut entry.faults, (missed, times));
+            if times > old.1 && bad.is_empty() {
+                let why = format!("The plug-in has failed: {why}");
+                entry.notes.push((why, now));
+            }
+            if missed > old.0 {
+                let frames = (missed - old.0) * crate::wire::BLOCK as u64;
+                let late = "The plug-in was late";
+                entry.notes.retain(|n| !n.0.starts_with(late));
+                let why = format!("{late} · {frames} frames were heard without it");
+                entry.notes.push((why, now));
+            }
+            for why in hosting.take_regrets() {
+                let why = format!("The plug-in went on with its last known settings, as {why}");
+                entry.notes.push((why, now));
+            }
+            entry.notes.retain(|n| n.1.elapsed() < TELLS);
+            bad.iter().for_each(|why| tell(why));
+            entry.notes.iter().for_each(|n| tell(&n.0));
+            if !matches!(entry.what, What::Open(_)) {
+                continue;
+            }
+            if !hosting.is_outdated() {
+                hosting.tend();
+                continue;
+            }
+            // Whatever it has said by now is what the next one begins with.
+            let mut want = kept.clone();
+            hosting.note(&mut want);
+            entry.changes.retain(|t| t.elapsed() < WITHIN);
+            entry.changes.push(now);
+            if entry.changes.len() > CHANGES {
+                let why = "changes its delay again and again, so it stays off";
+                entry.what = What::Failed(why.into());
+                entry.changes.clear();
+                entry.since = self.tell();
+            } else {
+                self.open(&mut all, &want, rate);
             }
         }
         let inserts = doc.tracks.iter().flat_map(|t| &t.inserts);
@@ -495,6 +548,9 @@ impl Plugs {
     }
 }
 impl Hosts for Plugs {
+    fn stamp(&self) -> u64 {
+        Self::stamp(self)
+    }
     fn host(&self, kept: &Foreign, place: &Place) -> Hosted {
         let Place {
             track, rate, how, ..
