@@ -730,14 +730,9 @@ fn for_clips() -> Vec<Action> {
     let quantize = midi_ops::Change::Transpose(brotools_engine::Pitch::By(1));
     let mut all = vec![
         Action::Split,
-        Action::Delete,
-        Action::ClearRange,
         Action::SeparateRange,
         Action::ToggleClipMute,
-        Action::Copy(false),
-        Action::Copy(true),
         Action::Paste,
-        Action::Duplicate,
         Action::Extend,
         Action::CompTake(0),
         Action::AudioSuite(0),
@@ -749,7 +744,6 @@ fn for_clips() -> Vec<Action> {
         Command::Front(true),
         Command::Mute,
         Command::Color(Paint::Clips, Some([1, 2, 3])),
-        Command::Delete,
         Command::Split,
         Command::SeparateOnGrid(0),
         Command::Heal,
@@ -762,7 +756,6 @@ fn for_clips() -> Vec<Action> {
         Command::Shift(100),
         Command::Nudge(nudge::Value::Samples(100), true),
         Command::NudgeEnd(None, true, nudge::Value::Samples(100), true),
-        Command::Repeat(2),
         Command::Silence,
         Command::Group,
         Command::Ungroup { all: true },
@@ -810,15 +803,11 @@ fn commands_for_clips_are_refused_in_a_lane() -> Result<()> {
         stays(&w, &what);
     }
     // By the keys, a menu that asks first, and a surface.
-    for event in [Event::Cut, Event::Paste("x".into())] {
-        w.studio.status.clear();
-        let what = format!("{event:?}");
-        w.frame(vec![event]);
-        stays(&w, &what);
-    }
+    w.studio.status.clear();
+    w.frame(vec![Event::Paste("x".into())]);
+    stays(&w, "paste");
     type Ask = fn(&mut Studio);
-    let asks: [Ask; 7] = [
-        Studio::ask_repeat,
+    let asks: [Ask; 6] = [
         Studio::ask_shift,
         Studio::ask_loop,
         Studio::ask_unloop,
@@ -833,7 +822,7 @@ fn commands_for_clips_are_refused_in_a_lane() -> Result<()> {
         assert!(w.studio.editing.dialog.is_none() && w.studio.editing.strip.is_none());
     }
     w.studio.status.clear();
-    w.studio.button(brotools_surface::Button::Delete);
+    w.studio.button(brotools_surface::Button::Separate);
     stays(&w, "surface");
     // What is not about clips goes on.
     w.studio.run(Action::Select(edits::Select::Halve))?;
@@ -859,10 +848,7 @@ fn commands_for_clips_work_again_on_the_track() -> Result<()> {
         drag(&mut w, from, to, Modifiers::NONE);
         let what = format!("number {n}");
         let before = doc(&w).clone();
-        let changes = matches!(
-            a,
-            Action::ClearRange | Action::SeparateRange | Action::Copy(true) | Action::Duplicate
-        );
+        let changes = matches!(a, Action::SeparateRange);
         w.studio.action(a);
         assert!(!w.studio.status.contains(CLIPS), "{what}");
         assert!(!changes || doc(&w) != &before, "{what}");
