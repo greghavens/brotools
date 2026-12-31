@@ -666,7 +666,7 @@ impl Session {
             return Err("tempo must fit a positive 24-bit microsecond count".into());
         }
         let mut next = self.clone();
-        if let Some(song) = &mut next.song {
+        if let Some(song) = next.song.as_mut().map(Arc::make_mut) {
             song.spread.retain(|t| *t != tick);
             let events = &mut song.events;
             events.retain(|e| !(e.tick == tick && e.meta == Some(0x51)));

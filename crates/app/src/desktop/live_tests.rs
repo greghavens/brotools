@@ -2982,7 +2982,7 @@ fn paced(desk: &mut Desk, ppq: u16, [first, then]: [u32; 2]) -> Result<()> {
     };
     let studio = &mut desk.studio;
     let mut doc = studio.doc.clone().unwrap();
-    doc.song = Some(Box::new(brotools_engine::Song {
+    doc.song = Some(std::sync::Arc::new(brotools_engine::Song {
         ppq,
         start: 0,
         events: vec![tempo(0, first), tempo(4 * u64::from(ppq), then)],
@@ -3126,7 +3126,7 @@ fn a_count_off_has_no_beat_of_the_bar_behind_it() -> Result<()> {
     let studio = &mut desk.studio;
     let mut doc = studio.doc.clone().unwrap();
     // A bar of 3/32 lasts 37.5 ticks, and a beat 12000 frames.
-    let song = doc.song.as_mut().unwrap();
+    let song = Arc::make_mut(doc.song.as_mut().unwrap());
     song.ppq = 100;
     song.events[1].tick = 400;
     let mut meter = song.events[0].clone();

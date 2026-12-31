@@ -1424,7 +1424,7 @@ fn instrument(room: &mut Room, ppq: u16) -> Result<usize> {
         start: 0,
         spread: vec![],
     };
-    doc.song = Some(Box::new(song));
+    doc.song = Some(std::sync::Arc::new(song));
     Ok(doc.tracks.len() - 1)
 }
 #[test]
