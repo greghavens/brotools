@@ -52,6 +52,29 @@ impl Write for Listening<'_> {
         Ok(())
     }
 }
+/// A plug-in rings on for longer than was known when the end was set. The next try
+/// knows it.
+#[derive(Debug)]
+pub(super) struct Longer;
+impl std::fmt::Display for Longer {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a plug-in rings on for longer each time")
+    }
+}
+impl std::error::Error for Longer {}
+/// Does this until the end of what plug-ins let ring is known. They stay the same all
+/// the while, so they have to be in place before.
+pub(super) fn whole<T>(watch: Option<&Watch>, mut work: impl FnMut() -> Result<T>) -> Result<T> {
+    for _ in 0..4 {
+        match work() {
+            Err(e) if e.is::<Longer>() => {}
+            // Whatever went wrong then came of that.
+            Err(e) => return Err(watch.and_then(|w| w.go_on().err()).unwrap_or(e)),
+            done => return done,
+        }
+    }
+    work()
+}
 /// The render was stopped on request.
 #[derive(Debug)]
 pub struct Cancelled;
@@ -477,7 +500,18 @@ impl Session {
         root: &Path,
         progress: impl Fn(f32) -> Result<()>,
     ) -> Result<Vec<Piece>> {
-        let doc = self.hosted(pool, plugins::Use::Print).alone(job)?;
+        let own = self.hosted(pool, plugins::Use::Print);
+        whole(None, || own.track_once(project, pool, job, root, &progress))
+    }
+    fn track_once(
+        &self,
+        project: &Path,
+        pool: &mut MediaPool,
+        job: &Job,
+        root: &Path,
+        progress: &impl Fn(f32) -> Result<()>,
+    ) -> Result<Vec<Piece>> {
+        let doc = self.alone(job)?;
         let spans = doc.spans(job)?;
         let track = &doc.tracks[job.track];
         let mut tape = Tape {
@@ -496,8 +530,10 @@ impl Session {
         if tape.spans.is_empty() && !tape.loose {
             return Ok(vec![]);
         }
+        progress(0.)?;
         let mut player = doc.audition(project, pool)?;
         player.silence();
+        player.whole = job.range.is_none();
         let end = match &job.range {
             Some(range) => range.end,
             None => player.end() + player.tail(),
