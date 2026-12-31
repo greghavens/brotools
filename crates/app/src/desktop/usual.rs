@@ -47,6 +47,8 @@ pub(super) struct Usual {
     pub follow_pan: bool,
     pub lights: Lights,
     pub f11: bool,
+    /// The insertion goes to where scrubbing stops.
+    pub scrubs: bool,
 }
 impl Default for Usual {
     fn default() -> Self {
@@ -60,6 +62,7 @@ impl Default for Usual {
             follow_pan: true,
             lights: Lights::default(),
             f11: true,
+            scrubs: true,
         }
     }
 }
@@ -68,7 +71,7 @@ fn named<T: Copy + PartialEq>(all: &[(T, &'static str)], own: T) -> &'static str
 }
 impl Usual {
     /// The page and the name of each setting in the file.
-    pub fn written(&self) -> [(&'static str, &'static str, Value); 11] {
+    pub fn written(&self) -> [(&'static str, &'static str, Value); 12] {
         let shape = |n: usize| named(&SHAPES, self.fades[n]).into();
         let lights = named(&Lights::ALL, self.lights).into();
         [
@@ -91,6 +94,11 @@ impl Usual {
             ),
             ("metering", "clip_indication", lights),
             ("midi", "f11_for_wait_for_note", self.f11.into()),
+            (
+                "operation",
+                "edit_insertion_follows_scrub_shuttle",
+                self.scrubs.into(),
+            ),
         ]
     }
     /// What cannot be read stays as it is.
@@ -107,6 +115,7 @@ impl Usual {
             pan,
             lights,
             f11,
+            scrubs,
         ] = self.written().map(|(page, name, _)| &saved[page][name]);
         for (own, value) in [
             (&mut self.tips, tips),
@@ -114,6 +123,7 @@ impl Usual {
             (&mut self.quiet_sends, quiet),
             (&mut self.follow_pan, pan),
             (&mut self.f11, f11),
+            (&mut self.scrubs, scrubs),
         ] {
             *own = value.as_bool().unwrap_or(*own);
         }
@@ -181,6 +191,9 @@ impl Usual {
                 head(ui, 170., "Record");
                 let word = "Latch Record Enable Buttons";
                 check(ui, at(194., 14., 20., 420.), &mut self.latch, word);
+                head(ui, 264., "Scrub/Shuttle");
+                let place = at(286., 14., 20., 420.);
+                check(ui, place, &mut self.scrubs, scrub::FOLLOWS);
             }
             Page::Editing => {
                 head(ui, 284., "Default Fade Settings");
