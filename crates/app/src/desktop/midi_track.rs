@@ -10,6 +10,8 @@ pub(super) struct Strip<'a> {
     pub score: &'a Score,
     pub bars: &'a Bars<'a>,
     pub track: usize,
+    /// The curve over it has the mouse.
+    pub covered: bool,
     pub lane: Rect,
     pub color: C,
     pub tool: tools::Tool,
@@ -81,7 +83,7 @@ impl Strip<'_> {
         };
         pane.paint(&p, hand, &shade, &|_, _| String::new());
         // What plays on a frozen track is not what could be edited.
-        if self.doc.tracks[self.track].frozen.is_some() {
+        if self.covered || self.doc.tracks[self.track].frozen.is_some() {
             return false;
         }
         // Such a click sets the pre-roll or the post-roll, and chooses no notes.

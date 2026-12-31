@@ -45,6 +45,8 @@ pub(super) enum Press {
         later: bool,
         far: bool,
     },
+    /// The last view of the tracks in use, or of all.
+    Views(bool),
     /// A key of this mode that has no command yet. It does nothing, rather
     /// than what it does without the focus.
     None,
@@ -145,11 +147,17 @@ impl Studio {
             let find = |e: &egui::Event| match e {
                 egui::Event::Key {
                     key,
+                    physical_key,
                     pressed: true,
                     repeat,
                     modifiers,
-                    ..
                 } => {
+                    // That of the keypad nudges.
+                    if *key == Key::Minus && *physical_key == Some(Key::Minus) {
+                        let all = modifiers.matches_exact(held | Modifiers::ALT);
+                        let hit = all || modifiers.matches_exact(held);
+                        return hit.then_some((Press::Views(all), *repeat));
+                    }
                     let shift = modifiers.shift;
                     let with = match shift {
                         true => held | Modifiers::SHIFT,
@@ -191,6 +199,15 @@ impl Studio {
             Press::Separate => self.separation(),
             Press::Zoom(factor) => return self.look(zooming::Look::Closer(factor)),
             Press::Preset(n) => return self.look(zooming::Look::Preset(n)),
+            Press::Views(all) => {
+                let count = self.doc.as_ref().map_or(0, |d| d.tracks.len());
+                let tracks = match all {
+                    true => (0..count).collect(),
+                    false => self.chosen(),
+                };
+                let turn = |i| self.do_lanes(i, auto_lanes::Do::LastView);
+                return tracks.into_iter().for_each(turn);
+            }
             Press::ZoomToggle => return self.look(zooming::Look::Toggle),
             Press::Follow => return self.follow_playback(!self.preferences.follows),
             Press::Show(start) => {

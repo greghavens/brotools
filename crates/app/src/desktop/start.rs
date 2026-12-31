@@ -11,9 +11,9 @@ use winit::{
     window::WindowId,
 };
 
-/// 0 to 9, the point and Enter of the keypad, each with the place it is given
+/// 0 to 9, the point, Enter and Minus of the keypad, each with the place it is given
 /// for the window. egui has one name for both keys otherwise.
-const PLACES: [(KeyCode, KeyCode); 12] = [
+const PLACES: [(KeyCode, KeyCode); 13] = [
     (KeyCode::Numpad0, KeyCode::F20),
     (KeyCode::Numpad1, KeyCode::F21),
     (KeyCode::Numpad2, KeyCode::F22),
@@ -26,6 +26,7 @@ const PLACES: [(KeyCode, KeyCode); 12] = [
     (KeyCode::Numpad9, KeyCode::F29),
     (KeyCode::NumpadDecimal, KeyCode::F30),
     (KeyCode::NumpadEnter, KeyCode::F31),
+    (KeyCode::NumpadSubtract, KeyCode::F32),
 ];
 /// Where the window sees a key. Only the place changes, so it types as before.
 fn place(code: KeyCode) -> PhysicalKey {

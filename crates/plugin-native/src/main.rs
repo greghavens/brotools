@@ -1,4 +1,4 @@
-//! The helper process, which loads one CLAP or VST3 plug-in. Bro Tools starts it and speaks with
+//! The helper process, which loads one CLAP, VST3 or LV2 plug-in. Bro Tools starts it and speaks with
 //! it, see `link`. With `--list FILE` it tells instead what plug-ins a file has, or why
 //! it cannot be opened.
 //!
@@ -8,11 +8,13 @@ mod audio;
 mod com;
 mod host;
 mod load;
+mod lv2;
+mod lv2c;
 mod vst3;
 
 use brotools_hosting::{
     Result, Unit,
-    clap::{VST3, format, parts_of},
+    clap::{LV2, VST3, format, parts_of},
     helper, link,
 };
 use std::{path::PathBuf, process::ExitCode, thread, time::Duration};
@@ -44,9 +46,10 @@ fn run() -> Result<()> {
             thread::sleep(ALONE);
             std::process::abort()
         });
-        return helper::tell(to, || match format(&file) == VST3 {
-            true => vst3::list(&file),
-            false => load::list(&file),
+        return helper::tell(to, || match format(&file) {
+            VST3 => vst3::list(&file),
+            LV2 => lv2::list(&file),
+            _ => load::list(&file),
         });
     }
     let from = to.try_clone()?;
@@ -59,10 +62,14 @@ fn run() -> Result<()> {
             std::process::exit(0)
         };
         let open = move |how: helper::Opening| -> Result<Box<dyn Unit>> {
-            match parts_of(VST3, how.name) {
-                Some(_) => vst3::open(&how, door.0.clone()),
-                None => Ok(Box::new(door.open(how)?)),
+            let is = |format| parts_of(format, how.name).is_some();
+            if is(VST3) {
+                return vst3::open(&how, door.0.clone());
             }
+            if is(LV2) {
+                return lv2::open(&how, door.0.clone());
+            }
+            Ok(Box::new(door.open(how)?))
         };
         helper::serve(from, to, gone, open)
     })?;

@@ -7,7 +7,7 @@ use brotools_engine::{
 };
 use brotools_hosting::{
     Helper, Pinned, Plugs,
-    clap::{VST3, format},
+    clap::{CLAP, format},
     scan::{self, List, Outcome, Scan, Which},
 };
 use std::collections::VecDeque;
@@ -403,12 +403,14 @@ pub(super) fn menu(ui: &mut egui::Ui) -> Option<Insert> {
                         } else {
                             &found.name
                         };
-                        // Many are there in both formats.
-                        let press = match format(file) == VST3 {
-                            true => ui.button(format!("{name} (VST3)")),
-                            false => ui.button(name),
+                        // Many are there in several formats.
+                        let text = match format(file) {
+                            CLAP => name.clone(),
+                            other => format!("{name} ({})", other.to_uppercase()),
                         };
-                        if press.clicked() {
+                        let press = ui.add_enabled(found.not.is_none(), egui::Button::new(text));
+                        let why = found.not.as_deref().unwrap_or_default();
+                        if press.on_disabled_hover_text(why).clicked() {
                             chosen = Some(fresh(found, file));
                             ui.close();
                         }

@@ -3141,6 +3141,7 @@ impl Studio {
                         .get(i)
                         .map_or([0.; 2], |m| m.level[usize::from(!self.meters.ahead)]),
                     loops: self.cycle.enabled,
+                    view: self.auto_lanes.view(i),
                 };
                 let ask = ui
                     .push_id(("track", i), |ui| {
@@ -3177,13 +3178,15 @@ impl Studio {
                 if pointer.is_some_and(|p| row.y_range().contains(p.y)) {
                     under = Some(i);
                 }
-                let touch = ui.interact(
-                    lane,
-                    ui.id().with(("lane", i)),
-                    egui::Sense::click_and_drag(),
-                );
+                // The curve that the track shows has the mouse.
+                let covered = self.auto_lanes.view(i).is_some();
+                let sense = match covered {
+                    true => egui::Sense::hover(),
+                    false => egui::Sense::click_and_drag(),
+                };
+                let touch = ui.interact(lane, ui.id().with(("lane", i)), sense);
                 let track = &doc.tracks[i];
-                let mut noted = false;
+                let mut noted = covered;
                 if track.midi.is_some() {
                     let quiet = silent || self.solo.hides(i, track);
                     let strip = midi_track::Strip {
@@ -3192,6 +3195,7 @@ impl Studio {
                         bars: &bars,
                         track: i,
                         lane,
+                        covered,
                         color: if quiet { C::from_gray(119) } else { color },
                         tool: self.tool,
                         shape: self.editors.shape,
@@ -3203,7 +3207,7 @@ impl Studio {
                     };
                     let editors = &mut self.editors;
                     let (hand, on) = (&mut editors.edit, &mut self.paste_target);
-                    noted = strip.show(ui, &touch, hand, &mut notes_did, on);
+                    noted |= strip.show(ui, &touch, hand, &mut notes_did, on);
                 }
                 if track.props.folder.is_some() {
                     board::overview(&p, doc, i, lane, x);
@@ -3234,6 +3238,7 @@ impl Studio {
                 };
                 if let Some(detective) = &mut self.editing.detective
                     && self.drag.is_none()
+                    && !covered
                 {
                     let tool = self.tool;
                     let hand = detective::Hand {
@@ -3403,6 +3408,14 @@ impl Studio {
                     p.rect_stroke(rect, 1., Stroke::new(1_f32, edge), egui::StrokeKind::Inside);
                 }
                 clip_view::groups(&p, shown, self.clip_show.name, lane, x);
+                if self.auto_lanes.view(i).is_some() {
+                    let range = self.span.as_ref().map(tools::Span::range);
+                    let range = range.filter(|r| !r.is_empty() && marked.contains(&i));
+                    let ask = self
+                        .auto_lanes
+                        .show_view(ui, i, lane, &beside, range.as_ref());
+                    lane_touched = ask.map(|ask| (i, ask)).or(lane_touched.take());
+                }
                 if let Some(strip) = &self.editing.strip {
                     strip.show(&p, i, lane, x);
                 }
