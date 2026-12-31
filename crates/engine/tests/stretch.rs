@@ -223,6 +223,7 @@ fn frozen_tracks_keep_their_automation_in_use() -> Result<()> {
     doc.tracks[0].frozen = Some(Box::new(Frozen {
         made: 1,
         lead: 0,
+        shift: 0,
         inserts: 0,
         clips: vec![],
     }));
