@@ -265,6 +265,10 @@ impl Strips {
     pub fn count(&self) -> usize {
         self.player.curves.len()
     }
+    /// See `Player::ready`.
+    pub fn ready(&self) -> bool {
+        self.player.ready()
+    }
     /// Frames between an input and what is heard of it.
     pub fn latency(&self) -> usize {
         self.player.latency()
