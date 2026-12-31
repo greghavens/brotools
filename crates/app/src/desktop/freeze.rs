@@ -113,6 +113,7 @@ impl Default for Freezer {
                 folder: PathBuf::new(),
                 format: Format::Interleaved,
                 depth: Depth::Int24,
+                stems: false,
             },
             sources: vec![],
             offered: vec![],
@@ -963,6 +964,8 @@ impl Freezer {
         });
         self.location(ui);
         ui.add_space(4.);
+        ui.checkbox(&mut self.mix.stems, "Stems: One File per Track")
+            .on_hover_text("Writes each track that plays or sends into a source by itself");
         ui.checkbox(&mut self.import, "Import After Bounce");
         offline(ui);
         finish(ui, "Bounce", ok, cancel);

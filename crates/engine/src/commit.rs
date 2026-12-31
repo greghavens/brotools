@@ -359,7 +359,7 @@ impl Session {
                 let (rate, depth) = (self.sample_rate, options.depth);
                 let file = piece.copy(&options.folder, rate, mode, depth, watch)?;
                 file.as_file().sync_all()?;
-                ready.push((file, path.clone(), halved));
+                ready.push((file.into_temp_path(), path.clone(), halved));
             }
         }
         watch.reach(1.)?;

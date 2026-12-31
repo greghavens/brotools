@@ -1,4 +1,4 @@
-//! What Bro Tools has to know of CLAP, VST3 and LV2 plug-ins without loading one: how they are
+//! What Bro Tools has to know of CLAP, VST3, LV2 and Audio Unit plug-ins without loading one: how they are
 //! named, what they tell, and which files can be some for this system.
 use super::{Result, lv2, plist};
 use serde::{Deserialize, Serialize};
@@ -11,8 +11,11 @@ use std::{
 pub const CLAP: &str = "clap";
 pub const VST3: &str = "vst3";
 pub const LV2: &str = "lv2";
+pub const AU: &str = "au";
+/// What the bundles of Audio Units end with.
+pub const COMPONENT: &str = "component";
 /// All that can be opened.
-pub const FORMATS: [&str; 3] = [CLAP, VST3, LV2];
+pub const FORMATS: [&str; 4] = [CLAP, VST3, LV2, AU];
 /// The most plug-ins that are read from one file.
 pub const MOST: usize = 1024;
 /// The longest name of anything, in characters.
@@ -23,6 +26,7 @@ pub fn format(file: &Path) -> &'static str {
     match file.extension() {
         Some(e) if e.eq_ignore_ascii_case(VST3) => VST3,
         Some(e) if e.eq_ignore_ascii_case(LV2) => LV2,
+        Some(e) if e.eq_ignore_ascii_case(COMPONENT) => AU,
         _ => CLAP,
     }
 }

@@ -1,4 +1,4 @@
-//! Finds the CLAP, VST3 and LV2 plug-ins of this computer. A helper process of its own looks into
+//! Finds the CLAP, VST3, LV2 and Audio Unit plug-ins of this computer. A helper process of its own looks into
 //! each file, so a bad one ends neither Bro Tools nor the search. What was found is
 //! kept on disk, and a file that crashed or hung is left alone from then on.
 //!
@@ -7,7 +7,7 @@
 pub use super::clap::Found;
 use super::{
     Helper, Result,
-    clap::{CLAP, LONG, LV2, MOST, System, Told, VST3, fits, format, name, program},
+    clap::{AU, CLAP, COMPONENT, LONG, LV2, MOST, System, Told, VST3, fits, format, name, program},
     keep::Line,
     link,
     wire::{Answer, Inbox, TEXT, greeted},
@@ -83,7 +83,12 @@ fn standard(system: System, var: impl Fn(&str) -> Option<OsString>) -> Vec<PathB
         .map(|p| Some(p.into()))
         .to_vec(),
         System::Windows => vec![at("APPDATA", "LV2")],
-        System::Mac => vec![],
+        System::Mac => vec![
+            at("HOME", &library("Components")),
+            Some(Path::new("/").join(library("Components"))),
+            // Those of Apple.
+            Some("/System/Library/Components".into()),
+        ],
     };
     let own = own.into_iter().flatten().chain(more).flatten();
     named.into_iter().flatten().chain(own).collect()
@@ -151,8 +156,8 @@ impl Walk {
                     .is_some_and(|e| e.eq_ignore_ascii_case(end))
             };
             let vst3 = is(VST3);
-            let bundle =
-                there.is_dir() && (vst3 || is(LV2) || is(CLAP) && System::HERE == System::Mac);
+            let mac = System::HERE == System::Mac && (is(CLAP) || is(COMPONENT));
+            let bundle = there.is_dir() && (vst3 || is(LV2) || mac);
             // Only on Windows VST3 has files without a folder of their own.
             let file = there.is_file() && (is(CLAP) || vst3 && System::HERE == System::Windows);
             if bundle || file {
@@ -257,8 +262,13 @@ fn inspect(path: &Path) -> Result<(Identity, bool)> {
         let sha256 = hash(&mut file, long)?;
         return Ok((Identity { size: long, sha256 }, fits));
     }
-    let main = program(path)?.canonicalize()?;
-    let (mut size, mut all, mut own) = (0u64, vec![], None);
+    let main = match program(path) {
+        // The system keeps its own programs in another place, and they always fit.
+        Err(_) if format(path) == AU && path.canonicalize()?.starts_with("/System") => None,
+        main => Some(main?.canonicalize()?),
+    };
+    let (mut size, mut all) = (0u64, vec![]);
+    let mut own = main.is_none().then_some(true);
     let mut folders = vec![(path.to_path_buf(), String::new())];
     let mut seen = BTreeSet::new();
     while let Some((folder, inside)) = folders.pop() {
@@ -279,7 +289,10 @@ fn inspect(path: &Path) -> Result<(Identity, bool)> {
                 folders.push((place, name));
             } else if there.is_file() {
                 let (mut file, long) = open(&place)?;
-                if place.canonicalize()? == main {
+                if main
+                    .as_ref()
+                    .is_some_and(|m| place.canonicalize().is_ok_and(|p| p == *m))
+                {
                     own = Some(fits(&mut file, long, System::HERE, arm)?);
                 }
                 size = size.saturating_add(long);
@@ -830,7 +843,10 @@ mod tests {
                 &format!("/home/a{other}"),
                 &other,
                 &format!("/home/a{last}"),
-                &last
+                &last,
+                "/home/a/Library/Audio/Plug-Ins/Components",
+                "/Library/Audio/Plug-Ins/Components",
+                "/System/Library/Components"
             ])
         );
         assert_eq!(

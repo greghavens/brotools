@@ -789,18 +789,48 @@ pub(super) fn base(name: &str) -> Result<&str> {
     if base.is_empty() || base.starts_with('.') || base.contains(odd) {
         return Err("this name cannot be used for a file".into());
     }
+    if base.len() > LONGEST_NAME {
+        return Err(LONG.into());
+    }
     Ok(base)
 }
-/// Put finished files in their places, all of them or none. Each one tells
+const LONG: &str = "this name is too long for a file";
+/// Bytes of a file name, with room for the longest ending.
+const LONGEST_NAME: usize = 255 - ".L.wav".len();
+/// The chosen name with what the file is of and its number. What it is of is cut
+/// short where the whole would be too long.
+pub(super) fn labeled(base: &str, labels: [&str; 2], number: usize) -> Result<String> {
+    let cut = |text: &str, most: usize| {
+        let ends = text.char_indices().map(|(at, c)| at + c.len_utf8());
+        let end = ends.take_while(|end| *end <= most).last();
+        text[..end.unwrap_or(0)].trim_end().to_owned()
+    };
+    let number = format!("_{number}");
+    let [first, second] = labels;
+    // Each label that there is has a separator, and keeps its first character.
+    let least = |l: &str| l.chars().next().map_or(0, char::len_utf8);
+    let lines = labels.iter().filter(|l| !l.is_empty()).count();
+    let room = LONGEST_NAME.checked_sub(base.len() + lines + number.len());
+    let room = room.filter(|r| *r >= least(first) + least(second));
+    let room = room.ok_or(LONG)?;
+    let most = room.saturating_sub(second.len()).max(room / 2);
+    let first = cut(first, most.clamp(least(first), room - least(second)));
+    let second = cut(second, room - first.len());
+    let labels = [first, second].into_iter().filter(|l| !l.is_empty());
+    let labels = labels.map(|l| format!("_{l}")).collect::<String>();
+    Ok(format!("{base}{labels}{number}"))
+}
+/// Put finished files in their places, all of them or none. They can be many, so
+/// none is open meanwhile. Each one tells
 /// whether the next is the right side of the same sound.
 pub(super) fn publish_all(
-    ready: Vec<(tempfile::NamedTempFile, PathBuf, bool)>,
+    ready: Vec<(tempfile::TempPath, PathBuf, bool)>,
     watch: &Watch,
 ) -> Result<Vec<NewFile>> {
     let mut files = Vec::new();
     for (file, path, halved) in ready {
         let made = watch.go_on().and_then(|()| {
-            let made = NewFile::publish(file, path.clone());
+            let made = NewFile::publish_closed(file, path.clone());
             Ok(made.map_err(|e| format!("{}: {}", path.display(), e.error))?)
         });
         match made {
@@ -832,28 +862,65 @@ pub struct NewFile {
     /// The next file made with it is the right side of the same sound.
     pub(super) halved: bool,
 }
-/// Kept open, so that no other file can get the same identity.
+/// Kept open where it can be, so that no other file can get the same identity.
 #[derive(Debug)]
 struct Id {
-    handle: same_file::Handle,
+    handle: Option<same_file::Handle>,
+    mark: Mark,
     length: u64,
     changed: SystemTime,
 }
+/// What tells a file from others while nobody has it open: when it was made, and
+/// where the disk has it, if the system says so.
+type Mark = (Option<SystemTime>, Option<(u64, u64)>);
+fn mark(now: &std::fs::Metadata, path: &Path) -> Mark {
+    #[cfg(unix)]
+    let place = Some({
+        use std::os::unix::fs::MetadataExt;
+        (now.dev(), now.ino())
+    });
+    #[cfg(windows)]
+    let place = File::open(path)
+        .and_then(winapi_util::file::information)
+        .ok()
+        .map(|i| (i.volume_serial_number(), i.file_index()));
+    #[cfg(not(windows))]
+    let _ = path;
+    (now.created().ok(), place)
+}
 impl Id {
-    fn of(file: File) -> Result<Self> {
-        let now = file.metadata()?;
+    fn closed(now: &std::fs::Metadata, path: &Path) -> Result<Self> {
         Ok(Self {
-            handle: same_file::Handle::from_file(file)?,
+            handle: None,
+            mark: mark(now, path),
             length: now.len(),
             changed: now.modified()?,
+        })
+    }
+    fn of(file: File, path: &Path) -> Result<Self> {
+        let now = file.metadata()?;
+        let own = Self::closed(&now, path)?;
+        Ok(Self {
+            handle: Some(same_file::Handle::from_file(file)?),
+            ..own
         })
     }
     /// The same file, and nobody has written to it.
     fn is(&self, path: &Path) -> Result<bool> {
         let now = path.symlink_metadata()?;
-        Ok(now.is_file()
+        if !now.is_file() {
+            return Ok(false);
+        }
+        let own = mark(&now, path);
+        // Without a place on the disk it could be any other.
+        let same = own.1.is_some()
             && (now.len(), now.modified()?) == (self.length, self.changed)
-            && same_file::Handle::from_path(path)? == self.handle)
+            && own == self.mark;
+        Ok(same
+            && match &self.handle {
+                Some(own) => same_file::Handle::from_path(path)? == *own,
+                None => true,
+            })
     }
 }
 impl std::ops::Deref for NewFile {
@@ -875,7 +942,7 @@ impl PartialEq<PathBuf> for NewFile {
 impl NewFile {
     /// A file that was just made there, still open.
     pub fn made(path: PathBuf, file: Option<File>) -> Self {
-        let id = file.and_then(|f| Id::of(f).ok()).map(Arc::new);
+        let id = file.and_then(|f| Id::of(f, &path).ok()).map(Arc::new);
         Self {
             path,
             id,
@@ -888,7 +955,23 @@ impl NewFile {
         path: PathBuf,
     ) -> std::result::Result<Self, tempfile::PersistError> {
         let file = file.persist_noclobber(&path)?;
-        let id = Id::of(file).ok().map(Arc::new);
+        let id = Id::of(file, &path).ok().map(Arc::new);
+        Ok(Self {
+            path,
+            id,
+            halved: false,
+        })
+    }
+    /// The same with one that is closed, and stays so.
+    fn publish_closed(
+        file: tempfile::TempPath,
+        path: PathBuf,
+    ) -> std::result::Result<Self, tempfile::PathPersistError> {
+        // Moving changes none of it.
+        let now = file.metadata().ok();
+        let id = now.and_then(|now| Id::closed(&now, &file).ok());
+        let id = id.map(Arc::new);
+        file.persist_noclobber(&path)?;
         Ok(Self {
             path,
             id,
