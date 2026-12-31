@@ -602,8 +602,22 @@ impl Session {
         let root = parent(to).canonicalize()?;
         let mut session = self.clone();
         let mut loose = std::mem::take(&mut session.loose);
+        // Neither are inactive tracks, unless another one has the same file.
+        let mut heard = self.clone();
+        heard.loose.clear();
+        let mut n = 0;
+        heard.tracks.retain(|_| {
+            n += 1;
+            self.is_active(n - 1)
+        });
+        let heard = assets::sources(&heard).map(|(media, _)| media.to_owned());
+        let heard = heard.collect::<HashSet<_>>();
         for (media, _) in assets::references(&mut session) {
-            let full = parent(from).join(&*media).canonicalize()?;
+            let full = parent(from).join(&*media);
+            let full = match full.canonicalize() {
+                Err(_) if !heard.contains(media) => std::path::absolute(&full)?,
+                full => full?,
+            };
             *media = portable_path(&full, &root);
         }
         // What only the Clip List uses is not heard. It may be missing, and then
