@@ -70,39 +70,45 @@ pub(super) struct Shelf<'a> {
     pub held: BTreeSet<PathBuf>,
     /// What was found out about files. All attempts of a save share it.
     pub known: Known,
-    pub limits: Limits,
+    pub limits: Limits<'a>,
 }
-/// What all attempts of a save share.
-pub(super) struct Limits {
+/// What all attempts to write a session share.
+#[derive(Default)]
+pub(super) struct Limits<'a> {
     /// Whether one of them met a limit that all tracks share.
     pub met: Cell<bool>,
-    /// How many there can still be.
-    pub left: Cell<usize>,
+    /// It is a way back to what was saved before.
+    pub back: Cell<bool>,
+    pub budget: Option<&'a Budget>,
     /// All of the document is known, so that rows of tracks can go and move.
     pub ours: bool,
 }
-impl Default for Limits {
-    fn default() -> Self {
-        Self {
-            met: Cell::new(false),
-            left: Cell::new(2 * ATTEMPTS),
-            ours: false,
-        }
+/// The attempts that are left for a whole save. Every one goes through the whole
+/// session, and there are sessions in which most tracks have to be tried one by one.
+pub(super) struct Budget(Cell<usize>);
+impl Budget {
+    pub fn new() -> Self {
+        Self(Cell::new(2 * ATTEMPTS + RESERVE))
     }
 }
-/// Every attempt goes through the whole session, so there is a limit for sessions
-/// in which most tracks have to be tried one by one.
+/// The most for one search, and for one on the way back.
 const ATTEMPTS: usize = 64;
-/// Those that are left for a later write of the same save in any case, which brings
-/// back what was saved before.
-const LEAST: usize = 16;
-impl Limits {
-    /// How many attempts the next search can take.
-    pub fn attempts(&self) -> usize {
-        self.left.get().clamp(LEAST, ATTEMPTS)
+const BACK: usize = 16;
+/// What only ways back can take.
+const RESERVE: usize = 6 * BACK;
+impl Limits<'_> {
+    pub fn most(&self) -> usize {
+        if self.back.get() { BACK } else { ATTEMPTS }
     }
-    pub fn tried(&self) {
-        self.left.set(self.left.get().saturating_sub(1));
+    /// Takes one more attempt, if there is any.
+    pub fn take(&self) -> bool {
+        let Some(Budget(left)) = self.budget else {
+            return true;
+        };
+        let least = if self.back.get() { 0 } else { RESERVE };
+        let more = left.get() > least;
+        left.set(left.get() - usize::from(more));
+        more
     }
 }
 impl Shelf<'_> {
