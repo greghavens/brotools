@@ -623,7 +623,7 @@ fn a_state_is_whole_right_behind_the_end_of_playback() -> Result<()> {
     let mut player = room.player(&hosting);
     let mut out = vec![];
     until_ready(&player);
-    play(&mut player, &mut out, 32 * BLOCK, 2.);
+    play(&mut player, &mut out, 48 * BLOCK, 2.);
     drop(player);
     assert!(hosting.statuses().is_empty());
     hosting.fetch(Duration::from_secs(10))?;
