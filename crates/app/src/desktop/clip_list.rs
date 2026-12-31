@@ -515,7 +515,7 @@ pub(super) fn alone(doc: &Session, project: &Path, clip: &Clip) -> Result<Sessio
 }
 /// The most of a label that fits. Its beginning stays, and every word or time that tells
 /// it from another one, or only the letter that does if there is no room for more.
-fn shortened(label: &str, places: &[usize], fits: &dyn Fn(&str) -> bool) -> String {
+pub(super) fn shortened(label: &str, places: &[usize], fits: &dyn Fn(&str) -> bool) -> String {
     if fits(label) {
         return label.into();
     }
