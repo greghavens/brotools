@@ -226,7 +226,10 @@ impl Session {
             let id = clip.props.mark.id();
             let all = id.and_then(|_| became.get(&id)).into_iter().flatten();
             // Another recording in its place is another clip.
-            let source = |c: &Clip| (c.media.clone(), c.right.clone(), c.props.channel);
+            let source = |c: &Clip| {
+                let notes = c.props.notes.as_ref().map(|n| n.identity());
+                (c.media.clone(), c.right.clone(), c.props.channel, notes)
+            };
             all.into_iter().any(|c| {
                 let end = |c: &Clip| c.offset.saturating_add(c.frames);
                 source(c) == source(clip) && c.offset < end(clip) && clip.offset < end(c)
