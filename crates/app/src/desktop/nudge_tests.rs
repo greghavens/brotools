@@ -17,7 +17,8 @@ fn plus(w: &mut Window, held: Modifiers) {
     press(w, Key::Plus, Some(Key::Plus), held);
 }
 fn minus(w: &mut Window, held: Modifiers) {
-    press(w, Key::Minus, Some(Key::Minus), held);
+    // The place that start.rs gives the one of the keypad.
+    press(w, Key::Minus, Some(Key::F32), held);
 }
 /// With 1 000 samples as the value, and the first clip 10 000 in.
 fn window() -> Result<Window> {

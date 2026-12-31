@@ -80,6 +80,8 @@ enum Mode {
     Separate,
     /// The session's bars and tempos go by the beats.
     Mark,
+    /// The feel of the beats becomes a template.
+    Groove,
     Conform,
     Smooth,
 }
@@ -133,6 +135,15 @@ pub(super) struct Detective {
     /// The collection shows in place of what was found last.
     collects: bool,
     collected: Option<Collection>,
+    /// Clips go to the beats of a template, or with none to the bars and beats.
+    grooves: bool,
+    pub groove: Option<grooves::Chosen>,
+    timing: Option<u16>,
+    /// To the bars and beats first.
+    pre: bool,
+    info: bool,
+    /// The question what becomes of a template.
+    extract: Option<grooves::Extract>,
     strength: Option<u8>,
     exclude: Option<u8>,
     /// Of these notes, by so much.
@@ -180,6 +191,12 @@ impl Default for Detective {
             notes: Default::default(),
             collects: false,
             collected: None,
+            grooves: false,
+            groove: None,
+            timing: Some(100),
+            pre: false,
+            info: false,
+            extract: None,
             strength: Some(100),
             exclude: None,
             swing: None,
@@ -216,6 +233,8 @@ enum Press {
     Analyze,
     Separate,
     Generate,
+    /// Ask what becomes of the template of these beats.
+    Extract,
     Conform,
     Smooth,
     /// Put the beats that were found into the collection, all or only new ones.
@@ -418,7 +437,7 @@ impl Studio {
             _ => None,
         };
         if let (Some(from), Some(doc), Some(area)) = (from, doc, area)
-            && matches!(d.mode, Mode::Separate | Mode::Mark)
+            && matches!(d.mode, Mode::Separate | Mode::Mark | Mode::Groove)
             && from == (&self.path, &area.range)
         {
             match self.passage(d, area.range) {
@@ -508,13 +527,21 @@ impl Studio {
         };
         // Places count the ticks of the counters, as those of the bars do.
         let frame = |p: brotools_engine::Place| bars.at([p.bar, p.beat.into(), p.tick.into()]);
+        let to = |clips: &brotools_engine::Clips, passage: &Passage| match &d.groove {
+            Some(own) if d.grooves => {
+                let groove = (&*own.groove, d.timing);
+                doc.groove_moves(clips, passage, d.pre.then_some(&how), groove, frame)
+            }
+            _ if d.grooves => Err("choose a groove template".into()),
+            _ => doc.conform_moves(clips, passage, &how, frame),
+        };
         let mut moves = brotools_engine::ClipMoves::new();
         if !others.is_empty() {
-            moves = doc.conform_moves(&others, &plain, &how, frame)?;
+            moves = to(&others, &plain)?;
         }
         if let Some(cut) = cut.filter(|_| !cut_ones.is_empty()) {
             let passage = cut.beats.pinned(&plain)?;
-            moves.extend(doc.conform_moves(&cut_ones, &passage, &how, frame)?);
+            moves.extend(to(&cut_ones, &passage)?);
         }
         Ok(moves)
     }
@@ -593,6 +620,36 @@ impl Studio {
             marks, meter, true,
         ))))
     }
+    /// The template of the beats that show.
+    fn groove_of(&self, d: &Detective, comment: &str) -> Result<brotools_engine::Groove> {
+        let (Some((passage, ..)), Some(all)) = (&d.made, d.beats_shown()) else {
+            return Err(CHANGED.into());
+        };
+        let meter = Meter {
+            beats: d.beats,
+            unit: d.unit,
+        };
+        all.groove(passage, &d.shown, meter, comment)
+    }
+    /// Does what was answered about a new template.
+    fn keep_extract(&mut self, d: &mut Detective, keep: grooves::Keep) {
+        let Some(mut asked) = d.extract.take() else {
+            return;
+        };
+        let name = match keep {
+            grooves::Keep::Cancel => return,
+            grooves::Keep::Clipboard => None,
+            grooves::Keep::Disk => Some(asked.name.clone()),
+        };
+        let done = self.groove_of(d, &asked.comment);
+        if let Err(e) = done.and_then(|groove| self.keep_groove(groove, name.as_deref())) {
+            asked.error = e.to_string();
+            d.extract = Some(asked);
+        } else if name.is_none() {
+            // The window is not among what is being edited while it answers.
+            grooves::replaced(&mut d.groove);
+        }
+    }
     /// Opens the question which bar and beat a line stands for.
     pub(super) fn ask_trigger(&mut self, at: u64) {
         let (Some(doc), Some(d)) = (&self.doc, &self.editing.detective) else {
@@ -632,7 +689,8 @@ impl Studio {
         let Some(mut d) = self.editing.detective.take() else {
             return (None, None);
         };
-        let mut press = None;
+        self.offer_grooves(ctx);
+        let (mut press, mut keep) = (None, None);
         let shell = window::Shell {
             id: egui::Id::new(NAME),
             title: NAME,
@@ -641,12 +699,18 @@ impl Studio {
         };
         let (open, key) = window::show(ctx, &shell, |ui| {
             ui.add_enabled_ui(free, |ui| press = d.face(ui).or(press));
+            if let Some(asked) = d.extract.as_mut().filter(|_| free) {
+                keep = asked.show(ui.ctx()).or(keep);
+            }
         });
         let done = match press {
             Some(Press::Capture) => self.capture(&mut d),
             Some(Press::Analyze) => self.analyze(&mut d),
             Some(Press::Tap(at)) => self.tap(&mut d, at),
             Some(Press::Collect(unique)) => self.collect_beats(&mut d, unique),
+            Some(Press::Extract) => self.groove_of(&d, "").map(|_| {
+                d.extract = Some(grooves::Extract::default());
+            }),
             Some(Press::Forget) => {
                 (d.collected, d.made) = (None, None);
                 d.draw();
@@ -658,6 +722,9 @@ impl Studio {
             Err(e) => d.told().clone_from(&e.to_string()),
             Ok(()) if press.is_some() => d.told().clear(),
             Ok(()) => {}
+        }
+        if let Some(keep) = keep {
+            self.keep_extract(&mut d, keep);
         }
         let new = self.follow_beats(&mut d);
         if let Some(Press::Next(back)) = press {
@@ -740,7 +807,7 @@ impl Detective {
     /// Where the operation that is chosen puts its words.
     fn told(&mut self) -> &mut String {
         match self.mode {
-            Mode::Separate | Mode::Mark => &mut self.message,
+            Mode::Separate | Mode::Mark | Mode::Groove => &mut self.message,
             Mode::Conform => &mut self.notes[0],
             Mode::Smooth => &mut self.notes[1],
         }
@@ -987,7 +1054,7 @@ impl Detective {
                 ui.separator();
                 ui.vertical(|ui| {
                     let new = match self.mode {
-                        Mode::Separate | Mode::Mark => self.detection(ui),
+                        Mode::Separate | Mode::Mark | Mode::Groove => self.detection(ui),
                         Mode::Conform => self.conforming(ui),
                         Mode::Smooth => self.smoothing(ui),
                     };
@@ -1023,6 +1090,7 @@ impl Detective {
         for mode in MODES {
             let own = match mode {
                 "Bar|Beat Marker Generation" => Some(Mode::Mark),
+                "Groove Template Extraction" => Some(Mode::Groove),
                 "Clip Separation" => Some(Mode::Separate),
                 "Clip Conform" => Some(Mode::Conform),
                 "Edit Smoothing" => Some(Mode::Smooth),
@@ -1085,11 +1153,14 @@ impl Detective {
     fn conforming(&mut self, ui: &mut egui::Ui) -> Option<Press> {
         ui.strong("Conform");
         egui::ComboBox::from_id_salt("conform")
-            .selected_text("Standard")
+            .selected_text(if self.grooves { "Groove" } else { "Standard" })
             .show_ui(ui, |ui| {
-                _ = ui.selectable_label(true, "Standard");
-                menus::later(ui, &["Groove"]);
+                ui.selectable_value(&mut self.grooves, false, "Standard");
+                ui.selectable_value(&mut self.grooves, true, "Groove");
             });
+        if self.grooves {
+            return self.groove_conforming(ui);
+        }
         for (name, value, first) in [
             ("Strength", &mut self.strength, 100),
             ("Exclude Within", &mut self.exclude, 10),
@@ -1117,6 +1188,34 @@ impl Detective {
             }
         });
         ui.button("Conform").clicked().then_some(Press::Conform)
+    }
+    fn groove_conforming(&mut self, ui: &mut egui::Ui) -> Option<Press> {
+        let name = self.groove.as_ref().map(|g| g.name.clone());
+        egui::ComboBox::from_id_salt("groove template")
+            .width(170.)
+            .selected_text(name.unwrap_or_else(|| "Groove Template".into()))
+            .show_ui(ui, |ui| {
+                if let Some(refused) = grooves::menu(ui, &mut self.groove) {
+                    self.notes[0] = refused;
+                }
+            });
+        ui.checkbox(&mut self.info, "Show Info");
+        ui.horizontal(|ui| {
+            let mut on = self.timing.is_some();
+            if ui.checkbox(&mut on, "Timing").changed() {
+                self.timing = on.then_some(100);
+            }
+            if let Some(timing) = &mut self.timing {
+                ui.add(egui::Slider::new(timing, 0..=200).suffix("%"));
+            }
+        });
+        ui.checkbox(&mut self.pre, "Pre-Process Using Standard Conform");
+        let ready = ui.add_enabled(self.groove.is_some(), egui::Button::new("Conform"));
+        if let Some(own) = self.groove.as_ref().filter(|_| self.info) {
+            let words = format!("{}\n{}", own.groove.about(), own.groove.comment);
+            ui.label(RichText::new(words.trim_end()).size(11.));
+        }
+        ready.clicked().then_some(Press::Conform)
     }
     fn smoothing(&mut self, ui: &mut egui::Ui) -> Option<Press> {
         ui.strong("Smoothing");
@@ -1204,6 +1303,11 @@ impl Detective {
         let mut press = None;
         let ready = self.job.is_none() && !self.shown.is_empty();
         ui.horizontal(|ui| {
+            if self.mode == Mode::Groove {
+                let button = ui.add_enabled(ready, egui::Button::new("Extract"));
+                press = button.clicked().then_some(Press::Extract);
+                return;
+            }
             if self.mode == Mode::Mark {
                 let button = ui.add_enabled(ready, egui::Button::new("Generate"));
                 press = button.clicked().then_some(Press::Generate);

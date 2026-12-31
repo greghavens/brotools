@@ -173,6 +173,8 @@ fn preferences_take_effect_with_ok_only() {
     let ctx = egui::Context::default();
     let mut draft = preferences::Draft {
         marker: true,
+        disarms: false,
+        mutes: false,
         follows: false,
         keypad: Default::default(),
         monitor: false,

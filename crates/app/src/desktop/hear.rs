@@ -878,6 +878,9 @@ impl Studio {
     }
     /// Keeps recordings silent on tracks in Input Only, and their inputs open.
     pub(super) fn poll_ears(&mut self, ctx: &egui::Context) {
+        if self.doc.as_mut().is_some_and(|d| self.arm.keep(d)) {
+            self.recovery.changed();
+        }
         if self.ears.only != *self.arm.only() {
             self.ears.only = self.arm.only().clone();
             if let Some(live) = &self.tape.live {
@@ -974,7 +977,8 @@ impl Studio {
         let hears = |i: &usize| {
             let taken = live.is_some_and(|t| t.takes_over(*i));
             let cued = live.is_some_and(|t| t.cued(*i));
-            self.arm.only().contains(i) || taken || cued || stopped && self.arm.has(*i)
+            let armed = stopped && !self.preferences.mutes && self.arm.has(*i);
+            self.arm.only().contains(i) || taken || cued || armed
         };
         let keys = self.thru_tracks().into_iter().map(|k| k.0);
         let inputs = list.iter().map(|l| l.track).filter(hears);
