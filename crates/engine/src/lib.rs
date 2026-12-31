@@ -28,6 +28,7 @@ pub use grouping::{Attribute, Control, Group, Grouping};
 mod groups;
 pub use groups::{ClipGroup, LoopTo, Origin, Pass, Unloop};
 mod keys;
+mod latest;
 mod loose;
 pub use loose::{LATEST, Laying, Listed, Plan, Row, Seat};
 pub mod midi;

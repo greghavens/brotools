@@ -486,7 +486,7 @@ impl Studio {
             }
         };
         if next != before {
-            if let Err(e) = self.refresh(next, self.path.clone(), self.pool.clone()) {
+            if let Err(e) = self.keep_take(next) {
                 told[1].push(e.to_string());
                 return (0, told);
             }
