@@ -894,6 +894,10 @@ impl Studio {
         // Nothing can fail from here on.
         match replaces {
             true => {
+                // What was chosen belongs to the session before, even if this one
+                // is from the same file.
+                self.choices = Default::default();
+                self.auto_lanes.lost = false;
                 self.riding.forget();
                 self.overtake();
             }
@@ -1205,6 +1209,7 @@ impl Studio {
         moved
     }
     fn run(&mut self, a: Action) -> Result<()> {
+        self.settle_use();
         if self.in_lane() && !self.is_for_points(&a) && self.is_for_clips(&a) {
             return Err(lane_edit::CLIPS.into());
         }
@@ -1723,7 +1728,7 @@ impl Studio {
                     held.map_or(*span.tracks().start(), |h| h.upper(&before, span))
                 };
                 let goal = match &self.span {
-                    Some(span) => Some((upper(span), span.range())),
+                    Some(span) => Some((upper(span), self.paste_place())),
                     None => {
                         let chosen = self.selection.map(|(i, _)| i).or(self.paste_target);
                         chosen.map(|i| (i, self.cursor..self.cursor))
