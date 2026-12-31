@@ -54,7 +54,7 @@ pub(super) struct Lag {
     /// How late frozen audio has to sound for what was not told of its inserts.
     pub printed: usize,
     pub offset: i64,
-    /// Frames it can sound beyond what the others wait for.
+    /// Frames it sounds ahead of its fader beyond what the others wait for.
     pub over: usize,
 }
 impl Lag {
@@ -77,7 +77,7 @@ impl Lag {
             told: told(all) - told(spent),
             printed: spent - told(spent),
             offset,
-            over: all - told(all) + usize::try_from(offset).unwrap_or(0),
+            over: all - told(all),
         }
     }
     /// When its sound is due elsewhere, for one that is this late.
