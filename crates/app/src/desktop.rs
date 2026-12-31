@@ -3627,7 +3627,7 @@ impl eframe::App for Studio {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.mark_blocked();
         // Before anything is polled, which can end what holds the session.
-        self.note_pads();
+        self.note_pads(ctx);
         self.poll_collection(ctx);
         self.poll_scan(ctx);
         self.poll_tabs(ctx);

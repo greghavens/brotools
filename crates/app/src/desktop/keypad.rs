@@ -61,11 +61,10 @@ pub(super) struct Keypad {
     pub choices: Choices,
     /// The number of a location as far as it is typed, and when that was.
     typed: Option<(String, f64)>,
-    /// A dialog was open as this frame began. What answers it is not for us,
-    /// and it holds back a recording until the next frame.
-    asked: bool,
-    /// So was a take, which can land before its keys are heard.
-    took: bool,
+    /// A dialog was open as this frame began, or as the key at hand went down.
+    /// What answers it is not for us, and it holds back a recording until the next
+    /// frame. So was a take, which can land before its keys are heard.
+    held: Held,
 }
 /// How long a number waits for its next key.
 const REST: f64 = 2.;
@@ -95,15 +94,36 @@ fn pad(event: &egui::Event) -> Option<(Pad, bool)> {
 fn pressed_id() -> egui::Id {
     egui::Id::new("keys of the keypad")
 }
-/// Digits that were pressed as this got the focus. What it is shows once it has
-/// been drawn with that.
+/// What held the session as a key went down.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct Held {
+    asked: bool,
+    took: bool,
+}
+impl Held {
+    fn or(self, other: Self) -> Self {
+        Self {
+            asked: self.asked || other.asked,
+            took: self.took || other.took,
+        }
+    }
+}
+fn held_id() -> egui::Id {
+    egui::Id::new("what holds the session")
+}
+/// Keys that went down as something got the focus, with their text. What it is
+/// shows once it has been drawn with that, so they come again in the next pass.
 #[derive(Clone, Default)]
 struct Unsure {
-    on: Option<egui::Id>,
-    pads: Vec<Pad>,
+    events: Vec<egui::Event>,
+    held: Held,
 }
 fn unsure_id(ctx: &egui::Context) -> egui::Id {
     egui::Id::new("keys for a new focus").with(ctx.viewport_id())
+}
+/// What held the session when those went down that come again in this pass.
+fn again_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::new("keys that come again").with(ctx.viewport_id())
 }
 fn focus_id(ctx: &egui::Context) -> egui::Id {
     egui::Id::new("focus as the pass began").with(ctx.viewport_id())
@@ -125,12 +145,41 @@ pub(super) fn is_typed_in(ctx: &egui::Context) -> bool {
     let mut all = focus(ctx).into_iter().flatten();
     all.any(|id| is_field(ctx, id))
 }
+/// Something got the focus in this pass or gets it in the next one, and may be a
+/// field.
+pub(super) fn is_unsure(ctx: &egui::Context) -> bool {
+    let [before, now] = focus(ctx);
+    let turns = |e: &egui::Event| {
+        let egui::Event::Key { key, pressed, .. } = e else {
+            return false;
+        };
+        let around = [
+            Key::Tab,
+            Key::ArrowLeft,
+            Key::ArrowRight,
+            Key::ArrowUp,
+            Key::ArrowDown,
+        ];
+        *pressed && (*key == Key::Tab || now.is_some() && around.contains(key))
+    };
+    let turns = ctx.input(|i| i.events.iter().any(turns));
+    (turns || now.is_some() && now != before) && !is_typed_in(ctx)
+}
 /// Notes in every window what has the keys as a pass begins. Enter takes them
 /// away from a field, and is not meant for anything else.
 pub(super) fn note_typing(ctx: &egui::Context) {
     let note = |ctx: &egui::Context| {
         let (id, now) = (focus_id(ctx), ctx.memory(|m| m.focused()));
-        ctx.data_mut(|d| d.insert_temp(id, now));
+        let (unsure, again) = (unsure_id(ctx), again_id(ctx));
+        let last = ctx.data_mut(|d| {
+            d.insert_temp(id, now);
+            let last = d.remove_temp::<Unsure>(unsure)?;
+            d.insert_temp(again, last.held);
+            Some(last)
+        });
+        if let Some(last) = last {
+            ctx.input_mut(|i| drop(i.events.splice(0..0, last.events)));
+        }
     };
     ctx.on_begin_pass("typing", std::sync::Arc::new(note));
 }
@@ -156,41 +205,58 @@ pub(super) fn claim_beside_dialog(ctx: &egui::Context) {
     take(ctx, false);
 }
 fn take(ctx: &egui::Context, enter: bool) {
-    let place = unsure_id(ctx);
-    let last = ctx.data_mut(|d| d.remove_temp::<Unsure>(place));
-    let last = last.filter(|last| last.on.is_some_and(|id| !is_field(ctx, id)));
-    let mut new = last.map_or_else(Vec::new, |last| last.pads);
+    let (place, again) = (unsure_id(ctx), again_id(ctx));
+    let held = ctx.data_mut(|d| {
+        let again = d.remove_temp::<Held>(again).unwrap_or_default();
+        d.get_temp::<Held>(held_id()).unwrap_or_default().or(again)
+    });
+    if is_typed_in(ctx) {
+        return;
+    }
     let [before, now] = focus(ctx);
-    let mut unsure = vec![];
-    if !is_typed_in(ctx) {
-        let fresh = now.is_some() && now != before;
-        // A button that has the focus is pressed with it.
-        let enter = enter && before.is_none() && now.is_none();
-        untype(ctx);
+    if is_unsure(ctx) {
+        let mut events = vec![];
         ctx.input_mut(|i| {
-            i.events.retain(|e| match pad(e) {
-                Some((Pad::Enter, _)) if !enter => true,
-                Some((pad, repeat)) => {
-                    if !repeat {
-                        match fresh {
-                            true => unsure.push(pad),
-                            false => new.push(pad),
-                        }
-                    }
-                    false
+            let mut after = false;
+            i.events.retain(|e| {
+                let own = match pad(e) {
+                    // It presses a button, or ends what is typed.
+                    Some((Pad::Enter, _)) => false,
+                    Some(_) => true,
+                    None => after && matches!(e, egui::Event::Text(_)),
+                };
+                after = own && pad(e).is_some();
+                if own {
+                    events.push(e.clone());
                 }
-                None => true,
+                !own
             });
         });
+        if !events.is_empty() {
+            ctx.data_mut(|d| d.insert_temp(place, Unsure { events, held }));
+            ctx.request_repaint();
+        }
+        return;
     }
-    if !unsure.is_empty() {
-        let (on, pads) = (now, unsure);
-        ctx.data_mut(|d| d.insert_temp(place, Unsure { on, pads }));
-        ctx.request_repaint();
-    }
+    // A button that has the focus is pressed with it.
+    let enter = enter && before.is_none() && now.is_none();
+    let mut new = vec![];
+    untype(ctx);
+    ctx.input_mut(|i| {
+        i.events.retain(|e| match pad(e) {
+            Some((Pad::Enter, _)) if !enter => true,
+            Some((pad, repeat)) => {
+                if !repeat {
+                    new.push((pad, held));
+                }
+                false
+            }
+            None => true,
+        });
+    });
     if !new.is_empty() {
         ctx.data_mut(|d| {
-            d.get_temp_mut_or_default::<Vec<Pad>>(pressed_id())
+            d.get_temp_mut_or_default::<Vec<(Pad, Held)>>(pressed_id())
                 .extend(new);
         });
     }
@@ -199,9 +265,12 @@ fn take(ctx: &egui::Context, enter: bool) {
 impl Studio {
     /// Notes what holds the session as a frame begins, which may be over by
     /// the time the keys are heard.
-    pub(super) fn note_pads(&mut self) {
-        self.keypad.asked = self.dialog_open();
-        self.keypad.took = self.tape.live.is_some();
+    pub(super) fn note_pads(&mut self, ctx: &egui::Context) {
+        self.keypad.held = Held {
+            asked: self.dialog_open(),
+            took: self.tape.live.is_some(),
+        };
+        ctx.data_mut(|d| d.insert_temp(held_id(), self.keypad.held));
     }
     fn records_now(&self) -> bool {
         self.recording.is_some() || self.tape.live.is_some()
@@ -210,12 +279,15 @@ impl Studio {
     /// false while a dialog or a recording holds the session. Returns whether
     /// one of them stops a recording then.
     pub(super) fn run_pads(&mut self, ctx: &egui::Context, free: bool) -> bool {
-        let all = ctx.data_mut(|d| d.remove_temp::<Vec<Pad>>(pressed_id()));
+        let all = ctx.data_mut(|d| d.remove_temp::<Vec<(Pad, Held)>>(pressed_id()));
         let now = ctx.input(|i| i.time);
         let mut stop = false;
-        for pad in all.unwrap_or_default() {
+        let begun = self.keypad.held;
+        for (pad, held) in all.unwrap_or_default() {
+            self.keypad.held = begun.or(held);
             stop |= self.run_pad(pad, now, free);
         }
+        self.keypad.held = begun;
         stop
     }
     fn run_pad(&mut self, pad: Pad, now: f64, free: bool) -> bool {
@@ -240,7 +312,7 @@ impl Studio {
             (_, Pad::Enter, Some(typed)) if !typed.is_empty() => {}
             (Mode::Transport, Pad::Enter, None) if apart => self.play_key(free),
             (_, Pad::Enter, _) => {
-                if free && !self.keypad.asked {
+                if free && !self.keypad.held.asked {
                     self.drop_marker();
                 }
             }
@@ -271,14 +343,14 @@ impl Studio {
     /// Enter where it plays. It never stops.
     fn play_key(&mut self, free: bool) {
         let plays = self.playback.is_some() && !self.paused;
-        let held = self.records_now() || self.keypad.took || self.keypad.asked;
+        let held = self.records_now() || self.keypad.held.took || self.keypad.held.asked;
         if !plays && !held && !self.waiting() {
             self.window_key(Action::Play, free);
         }
     }
     /// Whether this would begin a recording in the frame that a dialog ends in.
     fn refuse_pad(&mut self, a: &Action) -> bool {
-        let refused = self.keypad.asked && !self.records_now() && self.records(a);
+        let refused = self.keypad.held.asked && !self.records_now() && self.records(a);
         if refused {
             self.status = format!("Error · {}", live::DIALOG);
         }
@@ -289,7 +361,7 @@ impl Studio {
         let records = self.records_now();
         match digit {
             // It was meant for the take that has landed since.
-            0 | 3 if self.keypad.took && !records => return false,
+            0 | 3 if self.keypad.held.took && !records => return false,
             0 if self.keypad.choices.apart && !records => {
                 if free {
                     self.stop_key();
