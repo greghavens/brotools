@@ -51,7 +51,7 @@ pub(super) struct Meters {
     ppq: u64,
     all: Arc<[Meter]>,
     /// What they were read from.
-    song: Option<Box<brotools_engine::Song>>,
+    song: Option<Arc<brotools_engine::Song>>,
     tracks: Vec<(u16, Arc<Vec<brotools_engine::midi::Event>>)>,
 }
 #[cfg(test)]
@@ -102,7 +102,12 @@ impl Meters {
             now.next()
                 .is_some_and(|m| m.ppq == *ppq && Arc::ptr_eq(&m.events, events))
         };
-        self.song == doc.song && self.tracks.iter().all(same) && now.next().is_none()
+        // An edit of the tempo map makes another one, and all else shares it.
+        let song = match (&self.song, &doc.song) {
+            (Some(own), Some(now)) => Arc::ptr_eq(own, now),
+            (own, now) => own.is_none() && now.is_none(),
+        };
+        song && self.tracks.iter().all(same) && now.next().is_none()
     }
 }
 impl<'a> Bars<'a> {
@@ -764,7 +769,7 @@ mod tests {
             let mut doc = session(&[(0, 4, 2), (ppq * 4, 3, 2)]);
             let track = doc.tracks[0].midi.as_ref().unwrap();
             let events = track.events.iter().filter(|e| e.meta == Some(0x58));
-            doc.song = Some(Box::new(brotools_engine::Song {
+            doc.song = Some(Arc::new(brotools_engine::Song {
                 ppq: track.ppq,
                 start,
                 events: events.cloned().collect(),
