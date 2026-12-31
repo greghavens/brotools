@@ -46,7 +46,9 @@ pub use loose::{LATEST, Laying, Listed, Plan, Row, Seat};
 pub mod midi;
 pub mod midi_heard;
 pub mod midi_take;
+mod note_clips;
 mod notes;
+pub use note_clips::NoteClip;
 pub use notes::{Controller, NoteChange, NoteWrite, Past, Release};
 mod naming;
 mod outputs;
@@ -557,7 +559,8 @@ impl Session {
                 });
             }
             let layers = clips::Layers::new(&t.clips);
-            for (n, c) in t.clips.iter().enumerate() {
+            let sounds = t.clips.iter().enumerate();
+            for (n, c) in sounds.filter(|(_, c)| !c.holds_notes()) {
                 let audio = open(&c.media)?;
                 let right = c.right.as_ref().map(|r| open(&r.media)).transpose()?;
                 let length = right
@@ -704,7 +707,9 @@ impl Session {
             return Ok(Default::default());
         }
         let inserts = &self.tracks[track].inserts;
-        let notes = plugins::perform(inserts, &score.notes[track], scales, room)?;
+        let heard = self.hush_clips(track, &score.notes[track]);
+        let heard = heard.as_ref().unwrap_or(&score.notes[track]);
+        let notes = plugins::perform(inserts, heard, scales, room)?;
         let notes = plugins::sequenced(inserts, notes, score, room)?;
         if inserts.iter().any(plugins::Insert::plays) {
             return Ok((vec![], plugins::cues(self, track, &notes, score)?));
