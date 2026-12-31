@@ -890,6 +890,8 @@ pub(super) struct Riding {
     /// The last marks of presses that others followed before they were heard. Each
     /// of them is a step of its own.
     bounds: Vec<u64>,
+    /// Streams that brought another loop, each with the loop before it.
+    pub loops: Vec<(Arc<Control>, Option<Range<u64>>)>,
     /// Whose controls are being moved.
     pub hand: Hand,
 }
@@ -915,7 +917,17 @@ impl Riding {
         if !goes_on {
             (self.place, self.first, self.spent) = (None, None, false);
             self.bounds.clear();
+            self.loops.clear();
         }
+    }
+    /// The loop in which this turn was played, given that of the last stream. Until
+    /// another one has begun, that is the loop of the one before.
+    fn loop_of(&self, turn: u64, last: &Option<Range<u64>>) -> Option<Range<u64>> {
+        let before = self.loops.iter().find(|(ctrl, _)| {
+            let begun = ctrl.begun.load(std::sync::atomic::Ordering::Acquire);
+            !begun || turn < ctrl.inherited.load(Relaxed)
+        });
+        before.map_or(last, |l| &l.1).clone()
     }
     /// Playback starts anew, and does not go on after a pause.
     pub fn start_over(&mut self) {
@@ -1924,9 +1936,7 @@ impl Studio {
         }
         let (_, before) = *self.riding.place.get_or_insert((now.began, 0));
         let mut changed = false;
-        if now.turns > before
-            && let Some(range) = self.prepared.0.clone()
-        {
+        if now.turns > before {
             // The hands stay on for the turns nobody looked at. Those are alike
             // but for the first and the last, and where something begins.
             let mut turns = BTreeSet::from([before, now.turns - 1]);
@@ -1939,6 +1949,10 @@ impl Studio {
                 }
             }
             for turn in turns {
+                let Some(range) = self.riding.loop_of(turn, &self.prepared.0) else {
+                    continue;
+                };
+                changed = true;
                 self.begin_holds(&taken, turn, &now);
                 let end = range.end.saturating_sub(1).max(range.start);
                 // A mute may have met the next one in this turn.
@@ -1988,7 +2002,6 @@ impl Studio {
                     self.riding.holds.push(hold);
                 }
             }
-            changed = true;
         }
         changed |= self.begin_holds(&taken, now.turns, &now);
         self.riding.streams.drain(..over);
@@ -2245,6 +2258,8 @@ impl Studio {
         self.advance();
         let at = self.riding.place.map_or(self.cursor, |p| p.0);
         (self.riding.place, self.riding.first) = (None, None);
+        // Their turns are written, and the next pass counts from none again.
+        self.riding.loops.clear();
         let held = !self.riding.holds.is_empty();
         if held {
             // Nobody has heard these up to there.
