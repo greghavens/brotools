@@ -908,6 +908,10 @@ impl Riding {
     pub fn settle(&mut self) {
         self.holds.iter_mut().for_each(|h| h.stood = None);
     }
+    /// This is barred, and the stream has yet to let go of it.
+    fn leaves(&self, doc: &Session, i: usize, what: What) -> bool {
+        self.letting && self.open(i, what).is_some() && self.bar(doc, i, what).is_some()
+    }
     /// Takes the hands off all controls that may not be written any more. The
     /// session has what was written of them.
     pub fn let_barred_go(&mut self, doc: Option<&Session>) {
@@ -1306,7 +1310,8 @@ impl Studio {
     fn is_loose(&self, i: usize, what: What) -> bool {
         let Some(doc) = &self.doc else { return false };
         let writes = self.rides() && self.riding.may_write(doc, i, what);
-        writes || self.riding.open(i, what).is_some() || !what.moves(&doc.tracks[i])
+        let held = self.riding.open(i, what).is_some() && !self.riding.leaves(doc, i, what);
+        writes || held || !what.moves(&doc.tracks[i])
     }
     /// A hand is on this control, which moves its group too.
     pub(super) fn touch(&mut self, i: usize, what: What) {
@@ -1442,6 +1447,10 @@ impl Studio {
         let group = doc.followers(i, what.attribute());
         let writes = group.iter().any(|&n| self.riding.open(n, what).is_some());
         for &n in &group {
+            // It is still played, but takes no more moves.
+            if self.riding.leaves(doc, n, what) {
+                continue;
+            }
             let track = &mut doc.tracks[n];
             let Some(level) = what.rest(&moved.tracks[n]) else {
                 if what.slot().is_some() {
