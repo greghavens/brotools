@@ -456,6 +456,29 @@ fn a_stroke_ends_when_playback_jumps_the_view() -> Result<()> {
     }
     Ok(())
 }
+/// Only the editing stops there.
+#[test]
+fn a_lane_is_drawn_beyond_the_last_tick() {
+    let mut rig = Rig::new(&[note(60, 0, 3840)]);
+    control(&mut rig, 0, &[(480, 64)]);
+    rig.ed.lanes = vec![Lane::new(What::Values(0, Controller::Number(1), 0))];
+    rig.frame(vec![]);
+    let within = pos2(rig.x(960), rig.value(0.5));
+    let mut lines = |at: Pos2| {
+        rig.ed.from = u64::MAX as f64;
+        rig.frame(vec![Event::PointerMoved(at)]);
+        rig.ed.from = u64::MAX as f64;
+        let all = rig.frame(vec![]).shapes.into_iter();
+        let value = |s: &egui::Shape| match s {
+            egui::Shape::LineSegment { stroke, .. } => stroke.width == 1.5,
+            _ => false,
+        };
+        all.filter(|s| value(&s.shape)).count()
+    };
+    let away = lines(pos2(5., 5.));
+    assert!(away > 0);
+    assert_eq!(lines(within), away);
+}
 /// An older session can reach further than ticks do.
 #[test]
 fn nothing_is_put_beyond_the_last_tick() {
