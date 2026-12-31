@@ -210,7 +210,8 @@ impl Session {
     }
     /// Frames of the recording behind the end of a clip.
     fn after(&self, project: &Path, pool: &mut MediaPool, clip: &Clip) -> Result<u64> {
-        let mut length = u64::MAX;
+        // Notes can follow behind the last one for as long as there is room.
+        let mut length = Clip::OPEN;
         for (media, sha256) in clip.files() {
             let audio = self.recording(project, pool, media, sha256)?;
             length = length.min(audio.len() as u64);
@@ -321,6 +322,7 @@ fn mends(a: &Clip, b: &Clip) -> bool {
     a.end() <= b.start
         && place(a) == place(b)
         && a.files().eq(b.files())
+        && note_clips::mends(a, b)
         && (a.gain, a.muted, a.fades) == (b.gain, b.muted, b.fades)
         && a.props.line == b.props.line
         && a.props.bypassed == b.props.bypassed
