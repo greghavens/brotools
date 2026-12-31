@@ -172,7 +172,7 @@ impl Room {
     fn news(&mut self) -> Told {
         let since = Instant::now();
         loop {
-            let told = self.plugs.poll(&mut self.doc);
+            let told = self.plugs.poll(&self.doc);
             if told.anew {
                 return told;
             }
@@ -304,7 +304,7 @@ fn a_player_to_listen_to_writes_no_file() -> Result<()> {
             assert!(player.bounce(&file).is_err() && !file.exists());
         }
         if how == Use::Look {
-            assert_eq!(room.news().words, Vec::<String>::new());
+            assert_eq!(room.news().now, Vec::<String>::new());
         }
     }
     Ok(())
@@ -356,7 +356,7 @@ fn an_open_session_plays_its_plug_ins_and_follows_undo() {
     assert_eq!(kept(&room.doc, 0).values, [(LEVEL, 0.5)].into());
     // Once it is gone from the session, it ends.
     room.doc.tracks[0].inserts.clear();
-    room.plugs.poll(&mut room.doc);
+    room.plugs.poll(&room.doc);
     assert!(room.plugs.hosting(instance).is_none());
 }
 #[test]
@@ -407,7 +407,9 @@ fn the_state_is_fetched_from_what_plays() {
     // The one that hangs is told, and does not hold up the other.
     let since = Instant::now();
     let mut doc = room.doc.clone();
-    let silent = room.plugs.fetch(&mut doc, Duration::from_millis(500));
+    let silent = room
+        .plugs
+        .fetch(&mut doc, Duration::from_millis(500), &|| Ok(()));
     assert!(since.elapsed() < Duration::from_secs(2));
     assert_eq!(silent, ["Echo on Two"]);
     let state = PluginState(0.75f64.to_le_bytes().into());
@@ -415,9 +417,11 @@ fn the_state_is_fetched_from_what_plays() {
     // Right behind the end of playback there is still something to wait for, and
     // later it is still known that one never answered.
     drop(player);
-    assert!(room.plugs.may_say_more(&room.doc));
+    assert!(!room.plugs.is_quiet(&room.doc));
     for _ in 0..2 {
-        let silent = room.plugs.fetch(&mut doc, Duration::from_secs(10));
+        let silent = room
+            .plugs
+            .fetch(&mut doc, Duration::from_secs(10), &|| Ok(()));
         assert_eq!(silent, ["Echo on Two"]);
     }
 }
@@ -432,6 +436,11 @@ fn what_it_learned_last_goes_on_in_the_next_player() {
     play(&mut player, 62 * 128);
     drop(player);
     let mut player = room.player();
+    let since = Instant::now();
+    while !player.ready() {
+        assert!(since.elapsed() < Duration::from_secs(5), "never ready");
+        thread::sleep(Duration::from_millis(5));
+    }
     let late = player.latency();
     let out = play(&mut player, 16_000);
     let music = music();
@@ -440,9 +449,9 @@ fn what_it_learned_last_goes_on_in_the_next_player() {
         all.filter(|(x, m)| (x[0] - m[0] * part).abs() < 1e-5)
             .count()
     };
-    // It begins at once with what was known, and has the rest a moment later.
-    assert!(part(0.5) < 8_000, "{}", part(0.5));
-    assert!(part(0.25) > 6_000, "{}", part(0.25));
+    // What was known before is not heard at all.
+    assert_eq!(part(0.5), 0);
+    assert!(part(0.25) > 12_000, "{}", part(0.25));
 }
 #[test]
 fn one_that_changes_its_delay_again_and_again_stays_off() {
@@ -461,24 +470,26 @@ fn one_that_changes_its_delay_again_and_again_stays_off() {
         assert!(players < 10);
         let told = room.news();
         assert_ne!(room.plugs.stamp(), stamp);
-        if !told.words.is_empty() {
+        if room.plugs.hosting(instance).is_none() && !told.now[0].contains("being opened") {
             break told;
         }
     };
     assert_eq!(players, 4);
-    assert!(told.words[0].contains("changes its delay again and again"));
+    assert!(told.now[0].contains("changes its delay again and again"));
     assert!(room.plugs.hosting(instance).is_none());
     drop(first);
     // Until somebody asks.
     room.plugs.retry();
     room.doc.audition(&room.path, &mut room.pool).unwrap();
     room.news();
-    // One that cannot be opened is told once.
+    // One that cannot be opened stays on show.
     let mut room = Room::new(&["test/none"]);
     room.doc.audition(&room.path, &mut room.pool).unwrap();
     let told = room.news();
-    assert!(told.words[0].starts_with("Echo on One cannot be opened"));
-    assert_eq!(room.plugs.poll(&mut room.doc), Told::default());
+    let why = "Echo on One: The plug-in cannot be opened";
+    assert!(told.now[0].starts_with(why), "{told:?}");
+    let told = room.plugs.poll(&room.doc);
+    assert!(!told.anew && told.now[0].starts_with(why));
 }
 #[test]
 fn a_tail_that_grows_while_it_plays_is_in_the_file() -> Result<()> {
@@ -528,7 +539,8 @@ fn another_session_has_plug_ins_of_its_own() {
     room.plugs.follow(&room.doc);
     play(&mut player, 2_000);
     let mut now = room.doc.clone();
-    room.plugs.fetch(&mut now, Duration::from_secs(10));
+    room.plugs
+        .fetch(&mut now, Duration::from_secs(10), &|| Ok(()));
     // The other file was saved from this one, so its numbers are the same.
     let mut other = now.clone();
     let own = other.tracks[0].inserts[0].foreign.as_mut().unwrap();
@@ -606,6 +618,102 @@ fn a_late_plug_in_is_told_for_a_while() {
     room.news();
     let mut player = room.player();
     play(&mut player, 24_000);
-    let told = room.plugs.poll(&mut room.doc);
+    let told = room.plugs.poll(&room.doc);
     assert!(told.now[0].starts_with("Echo on One: The plug-in was late"));
+}
+
+#[test]
+fn every_copy_has_what_was_said_last() {
+    let mut room = Room::new(&["test/learn/60"]);
+    room.doc.audition(&room.path, &mut room.pool).unwrap();
+    room.news();
+    let before = room.doc.clone();
+    let mut player = room.player();
+    play(&mut player, 62 * 128);
+    // Another takes over at this moment, and the first one is asked all the same.
+    let next = room.player();
+    drop(player);
+    let level = |doc: &Session| kept(doc, 0).state.clone().unwrap().0.to_vec();
+    let learnt = 0.25f64.to_le_bytes();
+    let mut first = before.clone();
+    let wait = Duration::from_secs(10);
+    let old = room.plugs.fetch(&mut first, wait, &|| Ok(()));
+    assert_eq!((old, level(&first)), (vec![], learnt.to_vec()));
+    drop(next);
+    let since = Instant::now();
+    while !room.plugs.is_quiet(&room.doc) {
+        assert!(since.elapsed() < wait);
+        thread::sleep(Duration::from_millis(5));
+    }
+    // Nobody plays it any more, and whoever reads takes nothing from the others.
+    for _ in 0..3 {
+        let mut copy = before.clone();
+        let old = room.plugs.fetch(&mut copy, Duration::ZERO, &|| Ok(()));
+        assert_eq!((old, level(&copy)), (vec![], learnt.to_vec()));
+    }
+    let mut copy = before.clone();
+    assert!(room.plugs.note(&mut copy) && !room.plugs.note(&mut copy));
+}
+#[test]
+fn undo_while_it_opens_opens_it_again() {
+    let mut room = Room::new(&["test/half"]);
+    room.doc.tracks[1].mute = true;
+    let own = room.doc.tracks[0].inserts[0].foreign.as_mut().unwrap();
+    own.values.insert(LEVEL, 0.125);
+    room.doc.audition(&room.path, &mut room.pool).unwrap();
+    // The one that opens begins with a control that the session does not set any more.
+    let own = room.doc.tracks[0].inserts[0].foreign.as_mut().unwrap();
+    own.values = [].into();
+    room.plugs.follow(&room.doc);
+    // It may have been open by then, and is opened again in either case.
+    let instance = kept(&room.doc, 0).instance;
+    let since = Instant::now();
+    while let Some(why) = room.plugs.trouble(instance) {
+        assert!(since.elapsed() < Duration::from_secs(30), "{why}");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let hosting = room.plugs.hosting(instance).unwrap();
+    assert!(hosting.values().is_empty());
+    let mut player = room.player();
+    while !player.ready() {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let late = player.latency();
+    let out = play(&mut player, 12_000);
+    let music = music();
+    let all = out[late..]
+        .iter()
+        .zip(&music)
+        .filter(|(x, m)| (x[0] - m[0] / 2.).abs() < 1e-5);
+    assert!(all.count() > 9_000);
+}
+#[test]
+fn waiting_for_a_state_ends_when_told() {
+    let mut room = Room::new(&["test/hang/5"]);
+    room.doc.audition(&room.path, &mut room.pool).unwrap();
+    room.news();
+    let mut player = room.player();
+    play(&mut player, 3_000);
+    let since = Instant::now();
+    let stop = || match since.elapsed() < Duration::from_millis(200) {
+        true => Ok(()),
+        false => Err("enough".into()),
+    };
+    let mut copy = room.doc.clone();
+    let old = room.plugs.fetch(&mut copy, Duration::from_secs(30), &stop);
+    assert_eq!(old, ["Echo on One"]);
+    assert!(since.elapsed() < Duration::from_secs(1));
+}
+#[test]
+fn a_player_from_before_is_without_what_opens_later() {
+    let mut room = Room::new(&["test/half"]);
+    let player = room.player();
+    room.news();
+    assert_eq!(
+        room.plugs.missing(&room.doc, player.stamp()),
+        ["Echo on One"]
+    );
+    let next = room.player();
+    assert!(next.stamp() > player.stamp());
+    assert!(room.plugs.missing(&room.doc, next.stamp()).is_empty());
 }
