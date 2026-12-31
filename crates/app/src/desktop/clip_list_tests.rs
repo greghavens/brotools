@@ -124,11 +124,11 @@ fn at(w: &Window, second: f32, track: usize) -> Pos2 {
     w.at(second / 2., track, 0.7)
 }
 fn names(w: &Window) -> Vec<String> {
-    doc(w).clip_list().into_keys().map(|r| r.0).collect()
+    doc(w).clip_list().into_keys().map(|r| r.name).collect()
 }
 fn chosen(w: &Window) -> Vec<&str> {
     let all = w.studio.clip_list.chosen.iter();
-    all.map(|r| r.0.as_str()).collect()
+    all.map(|r| r.name.as_str()).collect()
 }
 
 #[test]
@@ -246,7 +246,11 @@ fn a_frozen_track_takes_no_clip() -> Result<()> {
     assert_eq!(doc(&w), &held);
     // Nor does the clip on it get another name.
     let row = held.loose[2].row();
-    assert!(w.studio.rename_listed(vec![(row, "Dora".into())]).is_err());
+    assert!(
+        w.studio
+            .rename_listed(vec![(row.clone(), "Dora".into())])
+            .is_err()
+    );
     assert_eq!(doc(&w), &held);
     Ok(())
 }
@@ -311,13 +315,15 @@ fn several_clips_go_to_the_tracks_below() -> Result<()> {
     w.studio.run(Action::Undo(false))?;
     let before = doc(&w).clone();
     // There is one track too few for these, so none is placed.
-    click(&mut w, "Anna", Modifiers::NONE)?;
+    click(&mut w, "Bert", Modifiers::NONE)?;
     click(&mut w, "Cleo", Modifiers::COMMAND)?;
-    let to = at(&w, 0.2, 0);
-    drag(&mut w, "Anna", to)?;
+    let to = at(&w, 0.2, 1);
+    drag(&mut w, "Bert", to)?;
     assert!(w.studio.status.contains("not enough tracks"));
     assert_eq!(doc(&w), &before);
     // On one track they follow each other, and make room together.
+    click(&mut w, "Anna", Modifiers::NONE)?;
+    click(&mut w, "Cleo", Modifiers::COMMAND)?;
     w.studio.clip_list.in_a_row = true;
     let to = at(&w, 0., 0);
     drag(&mut w, "Anna", to)?;
@@ -369,20 +375,44 @@ fn a_deleted_clip_stays_in_the_list() -> Result<()> {
     Ok(())
 }
 #[test]
-fn part_of_a_clip_and_another_name_leave_nothing_behind() -> Result<()> {
+fn a_cut_or_another_name_leaves_nothing_behind_but_a_deleted_part() -> Result<()> {
     let mut w = Window::new()?;
     w.studio.cursor = 12_000;
     w.studio.selection = Some((0, 0));
     w.studio.run(Action::Split)?;
-    w.studio.selection = Some((0, 0));
-    w.studio.run(Action::Delete)?;
-    assert_eq!(w.clips(0).len(), 1);
     assert!(doc(&w).loose.is_empty());
+    assert_eq!(names(&w), ["one", "one", "two"]);
     let named = vec![((1, 0), "Second".to_owned())];
     w.studio
         .run(Action::Command(edits::Command::Rename(named)))?;
     assert!(doc(&w).loose.is_empty());
-    assert_eq!(names(&w), ["Second", "one"]);
+    assert_eq!(names(&w), ["Second", "one", "one"]);
+    // Both parts are clips of their own, also when both go at once.
+    let parts = [(0, 12_000), (12_000, 36_000)];
+    let loose = |w: &Window| {
+        let all = doc(w).loose.iter().map(|c| (c.offset, c.frames));
+        all.collect::<Vec<_>>()
+    };
+    w.studio.selection = Some((0, 1));
+    w.studio.run(Action::Delete)?;
+    assert_eq!(loose(&w), parts[1..]);
+    w.studio.run(Action::Undo(false))?;
+    w.studio.span = Some(tools::Span::over(0..=0, &(0..48_000)));
+    w.studio.run(Action::ClearRange)?;
+    assert_eq!(loose(&w), parts);
+    // A trim takes nothing off either.
+    w.studio.run(Action::Undo(false))?;
+    w.studio
+        .run(Action::Edge(0, 1, tools::Zone::TrimEnd, 30_000))?;
+    assert!(doc(&w).loose.is_empty(), "{:?}", loose(&w));
+    // Each is dragged and heard as what it is.
+    w.list = true;
+    w.frame(vec![]);
+    w.frame(vec![]);
+    let to = w.at(0.1, 1, 0.7);
+    take(&mut w, "one (0:00.000–0:00.250)", to)?;
+    let held = &w.studio.held_clips.clips[0].0;
+    assert_eq!((held.offset, held.frames), (0, 12_000));
     Ok(())
 }
 #[test]
@@ -441,9 +471,9 @@ fn the_menu_selects_finds_sorts_and_shows() -> Result<()> {
         assert_eq!(chosen(&w), rows, "{what:?}");
     }
     let shown = |w: &mut Window| {
-        let doc = w.studio.doc.as_ref().unwrap();
-        let rows = w.studio.clip_list.shown(&w.studio.path, doc);
-        rows.into_iter().map(|r| r.0.0).collect::<Vec<_>>()
+        w.studio.sync_list();
+        let rows = w.studio.clip_list.rows.iter();
+        rows.map(|r| r.row.name.clone()).collect::<Vec<_>>()
     };
     w.studio.clip_list_do(Do::Find);
     w.frame(vec![]);
@@ -553,6 +583,477 @@ fn a_track_without_a_width_takes_both() -> Result<()> {
         let to = at(&w, 0.2, track);
         drag(&mut w, name, to)?;
         assert_eq!(w.clips(track).len(), 1, "{}", w.studio.status);
+    }
+    Ok(())
+}
+
+#[test]
+fn one_of_two_names_for_a_place_is_kept() -> Result<()> {
+    let mut w = Window::new()?;
+    // The same part of one recording, at one time, on two tracks.
+    w.studio.arrange("", |d| {
+        d.tracks[1].clips = d.tracks[0].clips.clone();
+        for (t, name) in d.tracks.iter_mut().zip(["Vocal", "Guide"]) {
+            t.clips[0].props.name = Some(name.into());
+        }
+        Ok(())
+    })?;
+    w.studio.selection = Some((0, 0));
+    w.studio.run(Action::Delete)?;
+    assert_eq!(names(&w), ["Guide", "Vocal"]);
+    w.studio.run(Action::Undo(false))?;
+    // Nor do two of them on one track stand in for each other.
+    w.studio.arrange("", |d| {
+        let vocal = d.tracks[0].clips[0].clone();
+        d.tracks[1].clips.push(vocal);
+        d.tracks[0].clips.clear();
+        Ok(())
+    })?;
+    w.studio.selection = Some((1, 1));
+    w.studio.run(Action::Delete)?;
+    assert_eq!(names(&w), ["Guide", "Vocal"]);
+    Ok(())
+}
+#[test]
+fn stacked_sides_are_paired_as_edits_pair_them() -> Result<()> {
+    let w = Window::new()?;
+    let mut d = doc(&w).clone();
+    let clip = |file: &str, layer| {
+        let mut clip = d.tracks[0].clips[0].clone();
+        clip.media = file.into();
+        clip.sha256 = None;
+        clip.props.layer = layer;
+        clip
+    };
+    let sides = |a: &str, b: &str, layers: [i32; 2]| vec![clip(a, layers[0]), clip(b, layers[1])];
+    let left = sides("A.L.wav", "B.L.wav", [1, 2]);
+    let right = sides("A.R.wav", "B.R.wav", [1, 2]);
+    let turned = sides("B.R.wav", "A.R.wav", [2, 1]);
+    let level = sides("B.R.wav", "A.R.wav", [1, 2]);
+    for (n, t) in d.tracks.iter_mut().enumerate() {
+        t.take = Some(Take {
+            group: 9,
+            lane: 0,
+            side: 1 + n as u8,
+        });
+    }
+    let apart = ["A.L", "A.R", "B.L", "B.R"];
+    for (right, rows) in [
+        (right, &["A (Stereo)", "B (Stereo)"][..]),
+        // Not the same clips in the same order.
+        (turned, &apart),
+        // The order says one thing, and the names another.
+        (level, &apart),
+    ] {
+        (d.tracks[0].clips, d.tracks[1].clips) = (left.clone(), right);
+        let names = d.clip_list().into_keys().map(|r| r.name);
+        assert_eq!(names.collect::<Vec<_>>(), rows);
+    }
+    Ok(())
+}
+/// Adds mono tracks to a window.
+fn more(w: &mut Window, count: usize) -> Result<()> {
+    w.studio.rework("", |d, _, _| {
+        let names = (0..count).map(|n| (format!("More {n}"), false));
+        let new = dialogs::audio_tracks(d, &names.collect::<Vec<_>>());
+        d.tracks.extend(new);
+        Ok([0].into())
+    })
+}
+#[test]
+fn no_clip_of_a_drop_goes_on_to_another_track() -> Result<()> {
+    let mut w = listed()?;
+    more(&mut w, 1)?;
+    w.studio.arrange("", |d| {
+        d.tracks[1].pan = wide(0., false);
+        Ok(())
+    })?;
+    // On the second of three mono tracks lies a locked clip.
+    let to = at(&w, 0.2, 1);
+    drag(&mut w, "Cleo", to)?;
+    let start = w.clips(1)[0].0;
+    w.studio.arrange("", |d| {
+        d.toggle_edit_lock(&[(1, 0)].into())?;
+        Ok(())
+    })?;
+    let locked = doc(&w).clone();
+    click(&mut w, "Anna", Modifiers::NONE)?;
+    click(&mut w, "Cleo", Modifiers::COMMAND)?;
+    let to = at(&w, 0.3, 0);
+    drag(&mut w, "Anna", to)?;
+    assert!(w.studio.status.contains("locked"), "{}", w.studio.status);
+    assert_eq!(doc(&w), &locked);
+    // Shuffle has no room beside it either.
+    w.studio.mode = tools::Mode::Shuffle;
+    click(&mut w, "Anna", Modifiers::NONE)?;
+    let to = w.at((start as f32 / 48_000. + 0.01) / 2., 1, 0.7);
+    drag(&mut w, "Anna", to)?;
+    assert!(w.studio.status.starts_with("Error"), "{}", w.studio.status);
+    assert_eq!(doc(&w), &locked);
+    w.studio.mode = tools::Mode::Slip;
+    // An unfit track stops them just the same.
+    w.studio.arrange("", |d| {
+        d.tracks[1].clips.clear();
+        d.tracks[1].pan = wide(0., true);
+        Ok(())
+    })?;
+    let unfit = doc(&w).clone();
+    click(&mut w, "Anna", Modifiers::NONE)?;
+    click(&mut w, "Cleo", Modifiers::COMMAND)?;
+    let to = at(&w, 0.3, 0);
+    drag(&mut w, "Anna", to)?;
+    assert!(
+        w.studio.status.ends_with("stereo track"),
+        "{}",
+        w.studio.status
+    );
+    assert_eq!(doc(&w), &unfit);
+    Ok(())
+}
+#[test]
+fn a_hidden_side_takes_no_clip() -> Result<()> {
+    let mut w = listed()?;
+    w.studio.rework("", |d, _, _| {
+        for (n, t) in d.tracks.iter_mut().enumerate() {
+            t.pan = None;
+            t.take = Some(Take {
+                group: 9,
+                lane: 0,
+                side: 1 + n as u8,
+            });
+        }
+        d.tracks[1].props.hidden = true;
+        Ok([0].into())
+    })?;
+    let before = doc(&w).clone();
+    let to = at(&w, 0.2, 0);
+    for mode in [tools::Mode::Slip, tools::Mode::Shuffle] {
+        w.studio.mode = mode;
+        drag(&mut w, "Bert", to)?;
+        assert!(w.studio.status.contains("is hidden"), "{}", w.studio.status);
+        assert_eq!(doc(&w), &before);
+    }
+    w.studio.arrange("", |d| {
+        d.tracks[1].props.hidden = false;
+        Ok(())
+    })?;
+    drag(&mut w, "Bert", to)?;
+    assert_eq!((w.clips(0).len(), w.clips(1).len()), (1, 1));
+    Ok(())
+}
+#[test]
+fn a_drop_belongs_to_the_session_it_began_in() -> Result<()> {
+    let mut w = listed()?;
+    // The clip that is held goes away with its edit.
+    w.studio.arrange("", |d| {
+        let mut clip = d.loose[0].clone();
+        clip.props.name = Some("Dora".into());
+        d.loose.push(clip);
+        Ok(())
+    })?;
+    w.frame(vec![]);
+    let to = at(&w, 0.6, 0);
+    take(&mut w, "Dora", to)?;
+    w.studio.run(Action::Undo(false))?;
+    let before = doc(&w).clone();
+    w.frame(button(to, false, Modifiers::NONE));
+    w.frame(vec![]);
+    assert_eq!(doc(&w), &before);
+    assert!(w.studio.status.contains(CHANGED), "{}", w.studio.status);
+    // The tracks change places while Spot asks.
+    w.studio.mode = tools::Mode::Spot;
+    drag(&mut w, "Anna", to)?;
+    assert!(w.studio.clip_list.dialog.is_some());
+    w.studio.rework("", |d, _, _| {
+        d.tracks.swap(0, 1);
+        Ok([0].into())
+    })?;
+    let swapped = doc(&w).clone();
+    w.frame(key(Key::Enter));
+    assert_eq!(doc(&w), &swapped);
+    assert!(w.studio.status.contains(CHANGED), "{}", w.studio.status);
+    // Another session closes the question, and takes nothing over.
+    let to = at(&w, 0.6, 0);
+    drag(&mut w, "Bert", to)?;
+    assert!(w.studio.clip_list.dialog.is_some());
+    click_only(&mut w)?;
+    w.studio.clip_list.find = "a".into();
+    let path = w.studio.path.with_file_name("other.brotools");
+    doc(&w).save_new(&path)?;
+    w.studio.saved = w.studio.doc.clone();
+    w.studio.run(Action::Open(path))?;
+    let bin = &w.studio.clip_list;
+    assert!(bin.dialog.is_none() && bin.chosen.is_empty() && bin.find.is_empty());
+    assert!(bin.anchor.is_none() && w.studio.board.sought.is_none());
+    Ok(())
+}
+/// Chooses the first row, whatever is asked meanwhile.
+fn click_only(w: &mut Window) -> Result<()> {
+    let row = doc(w).loose[0].row();
+    w.studio.clip_list.chosen = [row.clone()].into();
+    w.studio.clip_list.anchor = Some(row.clone());
+    w.studio.board.sought = Some((row, false));
+    Ok(())
+}
+#[test]
+fn a_time_beyond_every_timeline_is_refused() -> Result<()> {
+    let mut w = listed()?;
+    w.studio.mode = tools::Mode::Spot;
+    w.studio.units = rulers::Units::Samples;
+    let before = doc(&w).clone();
+    let latest = brotools_engine::LATEST;
+    for (time, fits) in [
+        (1_000_000_000_000_000_000, false),
+        (latest - 23_999, false),
+        (latest - 24_000, true),
+    ] {
+        let to = at(&w, 0.6, 0);
+        drag(&mut w, "Anna", to)?;
+        let Some(Dialog::Spot { typed, .. }) = &mut w.studio.clip_list.dialog else {
+            panic!("no question")
+        };
+        *typed = time.to_string();
+        w.frame(key(Key::Enter));
+        assert_eq!(doc(&w) != &before, fits, "{}", w.studio.status);
+    }
+    // All of it can be drawn.
+    w.studio.show.samples = true;
+    w.studio.show.timecode = true;
+    w.studio.zoom = 1.;
+    w.frame(vec![]);
+    // Nothing makes room that would push others past the end.
+    w.studio.mode = tools::Mode::Shuffle;
+    let held = w.studio.grip(vec![before.loose[0].clone()])?;
+    let far = doc(&w).clone();
+    assert!(w.studio.put_listed(&held, Some(0), 0).is_err());
+    assert_eq!(doc(&w), &far);
+    Ok(())
+}
+#[test]
+fn names_can_be_exchanged() -> Result<()> {
+    let mut w = listed()?;
+    // Two parts of one recording, so only the length tells them apart.
+    let before = doc(&w).clone();
+    let [anna, _, cleo] = [0, 1, 2].map(|n| before.loose[n].row());
+    let to = |a: &str, b: &str| vec![(anna.clone(), a.into()), (cleo.clone(), b.into())];
+    w.studio.rename_listed(to("Cleo", "Anna"))?;
+    let of = |w: &Window, n: usize| doc(w).loose[n].listed_name();
+    assert_eq!((of(&w, 0), of(&w, 2)), ("Cleo".into(), "Anna".into()));
+    assert_eq!(chosen(&w), ["Anna", "Cleo"]);
+    w.studio.run(Action::Undo(false))?;
+    // A name that is on its way through the other one stays its own.
+    w.studio.rename_listed(to("Cleo", "Dora"))?;
+    assert_eq!((of(&w, 0), of(&w, 2)), ("Cleo".into(), "Dora".into()));
+    w.studio.run(Action::Undo(false))?;
+    // One clip under two names cannot get only one of them.
+    w.studio.arrange("", |d| {
+        d.loose[2].frames = d.loose[0].frames;
+        Ok(())
+    })?;
+    let alike = doc(&w).clone();
+    let [anna, cleo] = [0, 2].map(|n| alike.loose[n].row());
+    for named in [
+        vec![(anna.clone(), "Cleo".into())],
+        vec![(anna, "Dora".into()), (cleo, "Dora".into())],
+    ] {
+        assert!(w.studio.rename_listed(named).is_err());
+        assert_eq!(doc(&w), &alike);
+    }
+    Ok(())
+}
+#[test]
+fn commands_leave_alone_what_does_not_show() -> Result<()> {
+    let mut w = listed()?;
+    w.studio.clip_list_do(Do::All);
+    assert_eq!(chosen(&w).len(), 3);
+    // What went out of sight is not selected when it comes back.
+    w.studio.clip_list.find = "Bert".into();
+    w.frame(vec![]);
+    w.studio.clip_list.find.clear();
+    w.frame(vec![]);
+    assert_eq!(chosen(&w), ["Bert"]);
+    w.studio.clip_list_do(Do::All);
+    w.studio.clip_list.find = "Bert".into();
+    w.studio.clear_listed(false)?;
+    assert_eq!(names(&w), ["Anna", "Cleo"]);
+    // Nor are they chosen again once they show.
+    w.studio.clip_list_do(Do::ClearFind);
+    assert!(w.studio.listed_rows().is_empty());
+    // The same for a clip that is selected on its track.
+    let to = at(&w, 0.2, 0);
+    w.frame(vec![]);
+    drag(&mut w, "Anna", to)?;
+    w.studio.picked();
+    w.studio.selection = Some((0, 0));
+    let on = |w: &mut Window| w.studio.listed_rows().len();
+    assert_eq!(on(&mut w), 1);
+    w.studio.clip_list.find = "Cleo".into();
+    assert_eq!(on(&mut w), 0);
+    Ok(())
+}
+#[test]
+fn a_lane_out_of_whose_track_is_scrolled_takes_no_clip() -> Result<()> {
+    let mut w = listed()?;
+    let before = doc(&w).clone();
+    // The track is above the view, and its lanes fill the rest.
+    let ctx = egui::Context::default();
+    let area = Rect::from_min_size(pos2(200., 100.), vec2(800., 300.));
+    for (end, tracks) in [(350., 2), (150., 3)] {
+        w.studio.held_clips = w.studio.grip(vec![before.loose[0].clone()])?;
+        let let_go = egui::RawInput {
+            events: button(pos2(400., 200.), false, Modifiers::NONE),
+            ..Default::default()
+        };
+        let _ = ctx.run(Default::default(), |_| {});
+        let _ = ctx.run(let_go, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let at = pos2(400., 200.);
+                w.studio
+                    .drop_clip(ui, area, (&[], end), at, (400., 0, 0.01));
+            });
+        });
+        assert_eq!(doc(&w).tracks.len(), tracks, "{}", w.studio.status);
+    }
+    Ok(())
+}
+#[test]
+fn the_outline_is_where_the_clips_go() -> Result<()> {
+    let mut w = listed()?;
+    more(&mut w, 1)?;
+    w.studio.arrange("", |d| {
+        d.tracks[1].pan = wide(0., false);
+        Ok(())
+    })?;
+    // Bert takes two of the three mono tracks, and Cleo the last one.
+    let to = at(&w, 0.3, 0);
+    click(&mut w, "Bert", Modifiers::NONE)?;
+    click(&mut w, "Cleo", Modifiers::COMMAND)?;
+    for mode in [tools::Mode::Slip, tools::Mode::Shuffle] {
+        w.studio.mode = mode;
+        take(&mut w, "Bert", to)?;
+        let outline = w.studio.clip_list.outline.clone().ok_or("no outline")?.1?;
+        let seats = outline
+            .iter()
+            .flat_map(|s| s.parts.iter().map(|p| (p.0, s.at, s.frames)));
+        let seats = seats.collect::<Vec<_>>();
+        w.frame(button(to, false, Modifiers::NONE));
+        w.frame(vec![]);
+        let laid = (0..3).flat_map(|t| w.clips(t).into_iter().map(move |c| (t, c.0, c.2)));
+        assert_eq!(seats, laid.collect::<Vec<_>>(), "{}", w.studio.status);
+        assert_eq!(seats.len(), 3);
+        w.studio.run(Action::Undo(false))?;
+    }
+    // Where nothing can go, that shows before the button comes up.
+    let to = at(&w, 0.3, 2);
+    take(&mut w, "Bert", to)?;
+    let outline = &w.studio.clip_list.outline.as_ref().ok_or("no outline")?.1;
+    assert!(outline.as_ref().is_err_and(|e| e.ends_with("mono track")));
+    w.frame(key(Key::Escape));
+    assert!(w.studio.held_clips.is_empty());
+    Ok(())
+}
+#[test]
+fn spot_asks_on_the_track_list_too() -> Result<()> {
+    let mut w = listed()?;
+    let before = doc(&w).clone();
+    let ctx = egui::Context::default();
+    let drop = |w: &mut Window| -> Result<()> {
+        w.studio.held_clips = w.studio.grip(vec![before.loose[0].clone()])?;
+        let let_go = egui::RawInput {
+            events: button(pos2(40., 40.), false, Modifiers::NONE),
+            ..Default::default()
+        };
+        let _ = ctx.run(let_go, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| w.studio.track_list(ui));
+        });
+        Ok(())
+    };
+    w.studio.mode = tools::Mode::Spot;
+    w.studio.units = rulers::Units::Samples;
+    drop(&mut w)?;
+    assert_eq!(doc(&w), &before);
+    let Some(Dialog::Spot {
+        typed, onto: None, ..
+    }) = &w.studio.clip_list.dialog
+    else {
+        panic!("no question")
+    };
+    assert_eq!(typed, "0");
+    w.frame(key(Key::Escape));
+    assert_eq!(doc(&w), &before);
+    w.studio.mode = tools::Mode::Slip;
+    drop(&mut w)?;
+    assert_eq!(w.clips(2), [(0, 0, 24_000)], "{}", w.studio.status);
+    Ok(())
+}
+#[test]
+fn a_file_is_offline_as_soon_as_that_is_asked() -> Result<()> {
+    let mut w = listed()?;
+    let file = w.studio.path.with_file_name("both.wav");
+    let away = file.with_extension("away");
+    w.frame(vec![]);
+    std::fs::rename(&file, &away)?;
+    w.studio.clip_list_do(Do::Offline);
+    assert_eq!(chosen(&w), ["Bert"]);
+    std::fs::rename(&away, &file)?;
+    // Another program was in front, where the drive was connected.
+    let offline = |w: &Window| {
+        let rows = w.studio.clip_list.rows.iter();
+        rows.filter(|s| s.channels.is_none()).count()
+    };
+    assert_eq!(offline(&w), 1);
+    w.frame(vec![Event::WindowFocused(true)]);
+    assert_eq!(offline(&w), 0);
+    // Either side of a stereo clip can be missing.
+    w.studio.arrange("", |d| {
+        d.loose[0].right = Some(Side {
+            media: "gone.wav".into(),
+            sha256: None,
+        });
+        Ok(())
+    })?;
+    w.frame(vec![]);
+    assert_eq!(offline(&w), 1);
+    Ok(())
+}
+#[test]
+fn a_long_list_is_not_made_anew_for_every_picture() -> Result<()> {
+    let mut w = Window::new()?;
+    const MANY: u64 = 10_000;
+    let clip = doc(&w).tracks[0].clips[0].clone();
+    for coincident in [false, true] {
+        let mut d = doc(&w).clone();
+        for (n, t) in d.tracks.iter_mut().enumerate() {
+            t.take = Some(Take {
+                group: 9,
+                lane: 0,
+                side: 1 + n as u8,
+            });
+            let part = |k| {
+                let mut clip = clip.clone();
+                clip.props.name = Some(format!("Part {k}"));
+                clip.frames = 100;
+                clip.offset = k;
+                clip.start = if coincident { 0 } else { k * 100 };
+                clip
+            };
+            t.clips = (0..MANY).map(part).collect();
+        }
+        let since = Instant::now();
+        assert_eq!(d.clip_list().len(), MANY as usize);
+        let whole = since.elapsed();
+        w.studio.doc = Some(d);
+        w.studio.sync_list();
+        let rows = w.studio.clip_list.rows.clone();
+        let since = Instant::now();
+        for _ in 0..10 {
+            w.studio.sync_list();
+        }
+        let each = since.elapsed() / 10;
+        assert!(Rc::ptr_eq(&rows, &w.studio.clip_list.rows));
+        println!("{coincident}: made in {whole:?}, looked at in {each:?}");
+        // Comparing each side with all others would take 100 million steps.
+        assert!(whole.as_secs() < 5, "{whole:?}");
     }
     Ok(())
 }
