@@ -2,11 +2,10 @@
 //! its edits into. That is a generated one with a mono and a stereo audio track and
 //! nothing else of note, whose tracks go again.
 use super::{
-    exactly, local_audio,
     original::{Original, publish},
-    tree,
+    recordings, tree,
 };
-use brotools_engine::{Clip, Kind, Pan, Result, Session, inspect_wav};
+use brotools_engine::{Clip, Kind, MediaPool, Pan, Result, Session, file_sha256, inspect_wav};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -14,12 +13,32 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Made by the generator of the tests, never by another program.
-const SKELETON: &[u8] = include_bytes!("skeleton.dat");
-/// Recordings that it lists. They are as long as it says, and silent.
-pub(super) const BLANKS: [(&str, u16); 2] = [("Blank mono.wav", 1), ("Blank stereo.wav", 2)];
+/// Made by the generator of the tests, never by another program. Each has recordings of
+/// some depths to go by: the first bit stands for 16 bits, the next for 24, the last for
+/// 32 bit float.
+pub(super) const SKELETONS: [&[u8]; 7] = [
+    include_bytes!("skeleton-1.dat"),
+    include_bytes!("skeleton-2.dat"),
+    include_bytes!("skeleton-3.dat"),
+    include_bytes!("skeleton-4.dat"),
+    include_bytes!("skeleton-5.dat"),
+    include_bytes!("skeleton-6.dat"),
+    include_bytes!("skeleton-7.dat"),
+];
+pub(super) const DEPTHS: [u16; 3] = [16, 24, 32];
 pub(super) const BLANK: u32 = 480;
 const RATE: u32 = 48_000;
+/// The recordings that a skeleton lists, with their channels and depths. They are as long
+/// as it says, and silent.
+pub(super) fn blanks(depths: usize) -> Vec<(String, u16, u16)> {
+    let own = DEPTHS.into_iter().enumerate();
+    let own = own.filter(|(n, _)| depths & (1 << n) != 0);
+    own.flat_map(|(_, bits)| {
+        [("mono", 1), ("stereo", 2)]
+            .map(|(width, channels)| (format!("Blank {width} {bits}.wav"), channels, bits))
+    })
+    .collect()
+}
 
 /// A finished session in a hidden folder, until it is known whether it is wanted.
 pub struct Export {
@@ -32,11 +51,18 @@ impl Export {
     /// Gives it its name. What is there stays. Returns the session file.
     pub fn finish(self) -> Result<PathBuf> {
         let name = self.to.file_name().ok_or("choose a name")?;
-        if self.to.symlink_metadata().is_ok() {
-            return Err(taken(&self.to));
+        // Only one that did not exist is made, and nothing else is ever in it.
+        fs::create_dir(&self.to).map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => taken(&self.to),
+            _ => format!("{}: {e}", self.to.display()).into(),
+        })?;
+        let file = Path::new(name).with_added_extension("ptx");
+        let from = self.stage.path().join("Session");
+        for part in [Path::new("Audio Files"), &file] {
+            fs::rename(from.join(part), self.to.join(part))
+                .map_err(|e| format!("{} is not complete: {e}", self.to.display()))?;
         }
-        fs::rename(self.stage.path().join("Session"), &self.to)?;
-        Ok(self.to.join(name).with_added_extension("ptx"))
+        Ok(self.to.join(file))
     }
 }
 fn taken(to: &Path) -> Box<dyn std::error::Error> {
@@ -44,11 +70,12 @@ fn taken(to: &Path) -> Box<dyn std::error::Error> {
 }
 
 /// The skeleton at another sample rate.
-fn skeleton(rate: u32) -> Result<Vec<u8>> {
+fn skeleton(depths: usize, rate: u32) -> Result<Vec<u8>> {
+    let own = SKELETONS[depths - 1];
     if rate == RATE {
-        return Ok(SKELETON.to_vec());
+        return Ok(own.to_vec());
     }
-    let mut tree = tree::Document::read(SKELETON)?;
+    let mut tree = tree::Document::read(own)?;
     let format = tree.table(0x1028)?.flat()?;
     format[2..6].copy_from_slice(&rate.to_le_bytes());
     for record in tree.table(0x1004)?.nodes().filter(|n| n.kind == 0x1003) {
@@ -56,35 +83,85 @@ fn skeleton(rate: u32) -> Result<Vec<u8>> {
     }
     tree.write()
 }
-/// A silent recording with 16 bits.
-fn silence(channels: u16, rate: u32) -> Vec<u8> {
-    let size = BLANK * u32::from(channels) * 2;
+/// A silent recording.
+fn silence(channels: u16, bits: u16, rate: u32) -> Vec<u8> {
+    let frame = channels * bits / 8;
+    let size = BLANK * u32::from(frame);
     let mut out = b"RIFF".to_vec();
     out.extend((36 + size).to_le_bytes());
-    out.extend(b"WAVEfmt \x10\0\0\0\x01\0");
+    out.extend(b"WAVEfmt \x10\0\0\0");
+    out.extend((if bits == 32 { 3u16 } else { 1 }).to_le_bytes());
     out.extend(channels.to_le_bytes());
     out.extend(rate.to_le_bytes());
-    out.extend((rate * u32::from(channels) * 2).to_le_bytes());
-    out.extend((channels * 2).to_le_bytes());
-    out.extend(b"\x10\0data");
+    out.extend((rate * u32::from(frame)).to_le_bytes());
+    out.extend(frame.to_le_bytes());
+    out.extend(bits.to_le_bytes());
+    out.extend(b"data");
     out.extend(size.to_le_bytes());
     out.resize(44 + size as usize, 0);
     out
 }
 
-/// Copies every recording of the session next to the new file, each under a name of its
-/// own. Those that are gone are named with the reason.
-fn collect(session: &mut Session, project: &Path, audio: &Path) -> Result<Vec<String>> {
+/// Takes the clips out whose recordings cannot come along, and names each of those.
+fn part_with(
+    session: &mut Session,
+    missing: &mut Vec<String>,
+    mut why: impl FnMut(&Path, Option<&str>) -> Result<Option<String>>,
+) -> Result<()> {
+    let mut known = BTreeMap::<PathBuf, Option<String>>::new();
+    let mut named = BTreeSet::new();
+    for track in &mut session.tracks {
+        for (media, sha256) in track.clips.iter().flat_map(Clip::files) {
+            if !known.contains_key(media) {
+                known.insert(media.to_owned(), why(media, sha256)?);
+            }
+            if let Some(Some(why)) = known.get(media) {
+                named.insert(format!(
+                    "{}: its clips of {}, {why}",
+                    track.name,
+                    media.display()
+                ));
+            }
+        }
+        let fine = |c: &Clip| c.files().all(|(m, _)| matches!(known.get(m), Some(None)));
+        track.clips.retain(fine);
+    }
+    missing.extend(named);
+    Ok(())
+}
+/// Collects every recording of the session next to the new file, under names of their
+/// own. They are what the session plays, or this fails.
+fn collect(
+    session: &mut Session,
+    (project, pool): (&Path, &MediaPool),
+    (stage, audio): (&Path, &Path),
+) -> Result<()> {
+    if session.tracks.iter().all(|t| t.clips.is_empty()) {
+        return Ok(());
+    }
+    let folder = stage.join("Collected");
+    // Only the recordings matter here.
+    let mut plain = session.clone();
+    for t in &mut plain.tracks {
+        let clips = std::mem::take(&mut t.clips);
+        *t = super::track(t.name.clone(), 0., clips);
+    }
+    plain.loose.clear();
+    let made = plain.collect_with_pool(project, &folder, None, Some(pool))?;
+    let made = Session::load(&made)?;
     let home = project.parent().unwrap_or(Path::new(""));
-    let mut names = BLANKS
-        .map(|b| b.0.to_lowercase())
-        .into_iter()
-        .collect::<BTreeSet<_>>();
+    let mut names = blanks(7).into_iter().map(|b| b.0.to_lowercase());
+    let mut names = names.by_ref().collect::<BTreeSet<_>>();
     let mut done = BTreeMap::<PathBuf, PathBuf>::new();
-    let mut gone = Vec::new();
+    let copies = made
+        .tracks
+        .iter()
+        .flat_map(|t| &t.clips)
+        .flat_map(Clip::files);
     let clips = session.tracks.iter_mut().flat_map(|t| &mut t.clips);
-    for (media, _) in clips.flat_map(|c| c.files_mut()) {
-        if let Some(to) = done.get(media) {
+    for ((media, sha256), (copy, hash)) in clips.flat_map(|c| c.files_mut()).zip(copies) {
+        *sha256 = hash.map(Into::into);
+        if let Some(to) = done.get(copy) {
             media.clone_from(to);
             continue;
         }
@@ -97,24 +174,27 @@ fn collect(session: &mut Session, project: &Path, audio: &Path) -> Result<Vec<St
         });
         let name = all.find(|n| names.insert(n.to_lowercase()));
         let name = name.ok_or("no free file name")?;
-        let write = |file: &mut tempfile::NamedTempFile| {
-            crate::copy_recording(&from, file)?;
-            Ok(file
-                .as_file()
-                .set_modified(fs::metadata(&from)?.modified()?)?)
-        };
-        if let Err(e) = publish(&audio.join(&name), write, || Ok(())) {
-            gone.push(e.to_string());
-        }
+        fs::rename(folder.join(copy), audio.join(&name))?;
+        // The document holds the date of the recording.
+        let changed = fs::metadata(&from)?.modified()?;
+        fs::File::options()
+            .write(true)
+            .open(audio.join(&name))?
+            .set_modified(changed)?;
         let to = Path::new("Audio Files").join(name);
-        done.insert(std::mem::replace(media, to.clone()), to);
+        done.insert(copy.to_owned(), to.clone());
+        *media = to;
     }
-    Ok(gone)
+    Ok(())
 }
 
 /// Write the session into a hidden folder next to `to`, which must not exist. All that a
 /// Pro Tools session of ours cannot hold is named.
-pub fn export(session: &Session, project: &Path, to: &Path) -> Result<Export> {
+pub fn export(
+    session: &Session,
+    (project, pool): (&Path, &MediaPool),
+    to: &Path,
+) -> Result<Export> {
     if to.symlink_metadata().is_ok() {
         return Err(taken(to));
     }
@@ -127,14 +207,6 @@ pub fn export(session: &Session, project: &Path, to: &Path) -> Result<Export> {
     let audio = home.join("Audio Files");
     fs::create_dir_all(&audio)?;
     let rate = session.sample_rate;
-    for (name, channels) in BLANKS {
-        publish(
-            &audio.join(name),
-            |f| Ok(f.write_all(&silence(channels, rate))?),
-            || Ok(()),
-        )?;
-    }
-
     let (now, aside) = session.without_playlists()?;
     let mut now = now.into_owned();
     now.join_sides();
@@ -162,7 +234,38 @@ pub fn export(session: &Session, project: &Path, to: &Path) -> Result<Export> {
         missing.push(format!("{}: {what}", t.name));
         false
     });
-    missing.extend(collect(&mut now, project, &audio)?);
+    let own = project.parent().unwrap_or(Path::new(""));
+    part_with(&mut now, &mut missing, |media, sha256| {
+        let file = own.join(media);
+        Ok(match file.try_exists()? {
+            false => Some("which is missing".into()),
+            true if sha256.is_some_and(|s| file_sha256(&file).map_or(true, |f| f != s)) => {
+                Some("which was changed".into())
+            }
+            true => None,
+        })
+    })?;
+    collect(&mut now, (project, pool), (stage.path(), &audio))?;
+    part_with(&mut now, &mut missing, |media, _| {
+        let why = recordings::refusal(media, &home, rate)?;
+        Ok(why.map(|w| w.trim_start_matches("new recording, ").to_owned()))
+    })?;
+    let mut depths = 0;
+    for (media, _) in now
+        .tracks
+        .iter()
+        .flat_map(|t| &t.clips)
+        .flat_map(Clip::files)
+    {
+        let (spec, _) = inspect_wav(&home.join(media))?;
+        let n = DEPTHS.iter().position(|b| *b == spec.bits_per_sample);
+        depths |= 1 << n.ok_or("a recording has an unknown depth")?;
+    }
+    let depths = depths.max(1);
+    for (name, channels, bits) in blanks(depths) {
+        let silent = silence(channels, bits, rate);
+        publish(&audio.join(name), |f| Ok(f.write_all(&silent)?), || Ok(()))?;
+    }
     for t in &mut now.tracks {
         if let Some(bus) = t.routing.output.take() {
             missing.push(format!(
@@ -186,25 +289,21 @@ pub fn export(session: &Session, project: &Path, to: &Path) -> Result<Export> {
 
     let path = home.join(name).with_added_extension("ptx");
     let project = path.with_extension("brotools");
-    let raw = skeleton(rate)?;
-    let blank = super::open(&raw, &home, false, &project)?.0;
-    // These say how new recordings are made, which each program asks anew.
-    now.bit_depth = blank.bit_depth;
-    now.container = blank.container;
-    now.split_stereo = blank.split_stereo;
-    now.minimum_frames = blank.minimum_frames;
+    let raw = skeleton(depths, rate)?;
     let out = Original::new(&path, raw, None, &project).rewrite(&now)?;
     missing.extend(out.missing);
     publish(&path, |f| Ok(f.write_all(&out.bytes)?), || Ok(()))?;
     // Nobody gets a file that we cannot read ourselves.
     let opened = crate::open(&path, &Default::default())?;
-    let there = local_audio(&home)?;
-    let files = opened.session.tracks.iter().flat_map(|t| &t.clips);
-    for (media, _) in files.flat_map(|c| c.files()) {
-        let name = media.file_name().unwrap_or_default().to_string_lossy();
-        let all = there.get(&name.to_lowercase());
-        if exactly(all.map_or(&[][..], Vec::as_slice), &name).len() != 1 {
-            return Err(format!("{name} is not in the new session").into());
+    // Nothing goes along that the session does not use.
+    let clips = opened.session.tracks.iter().flat_map(|t| &t.clips);
+    let used = clips.flat_map(Clip::files).filter_map(|f| f.0.file_name());
+    let used = used.map(|n| n.to_owned()).collect::<BTreeSet<_>>();
+    let blank = blanks(depths);
+    for file in fs::read_dir(&audio)? {
+        let name = file?.file_name();
+        if !used.contains(&name) && !blank.iter().any(|b| name == *b.0) {
+            fs::remove_file(audio.join(name))?;
         }
     }
     Ok(Export {
