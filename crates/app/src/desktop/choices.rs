@@ -60,6 +60,7 @@ impl Studio {
         if self.editors.away {
             return;
         }
+        self.auto_lanes.lost = self.lost_lane();
         let key = self.choice_key();
         let before = self.choices.now.clone();
         if key != before.key {
@@ -131,11 +132,16 @@ impl Studio {
         let shown = key.span.as_ref().filter(|s| self.lane_shown(Some(s)));
         self.span = shown.and_then(in_view);
         self.editing.made = key.made.as_ref().and_then(in_view);
-        // A track alone is let go, as by any other edit.
-        let any = self.selection.is_some() || self.span.is_some();
+        // The track stays in use, as with any other edit.
         self.paste_target = key.target;
-        let seen = |t: &usize| any && *t < tracks && board::seen(&doc, *t);
+        let seen = |t: &usize| *t < tracks && board::seen(&doc, *t);
         self.paste_target = self.paste_target.filter(seen);
+        if key.span.as_ref().is_some_and(|s| s.lane().is_some())
+            && self.span.is_none()
+            && self.selection.is_none()
+        {
+            self.lose_lane();
+        }
         let still = self.playback.is_none() || self.paused;
         if let Some(cursor) = key.cursor.filter(|_| still) {
             self.cursor = cursor.min(self.end);
