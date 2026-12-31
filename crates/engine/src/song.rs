@@ -319,15 +319,10 @@ impl Session {
         self.identify(range, from, to, &[])
     }
     /// The same for beats in order, each at its frame, of which the first and
-    /// the last are the ends. The bars have the first of these meters up to the
-    /// last beat, and then the other. With `stay` notes are heard where they were,
-    /// to the closest tick, and get other bars and beats.
-    pub fn mark_beats(
-        &mut self,
-        marks: &[(u64, Place)],
-        [meter, after]: [Meter; 2],
-        stay: bool,
-    ) -> Result<()> {
+    /// the last are the ends. The bars have this meter up to the last beat, where
+    /// one that began there before still does. With `stay` notes are heard where
+    /// they were, to the closest tick, and get other bars and beats.
+    pub fn mark_beats(&mut self, marks: &[(u64, Place)], meter: Meter, stay: bool) -> Result<()> {
         let [first, between @ .., last] = marks else {
             return Err("there are too few beats for a tempo".into());
         };
@@ -336,24 +331,22 @@ impl Session {
             meter,
         };
         self.staged(|doc| {
-            doc.put_song(doc.gathered())?;
+            let song = doc.gathered();
+            doc.put_song(song.clone())?;
             let old = Score::compile(doc)?;
             let heard = doc.lasting(&(0..0))?;
+            let mut after = meter;
+            for (tick, own) in meters(&song) {
+                if old.frame_at_tick(tick)? == last.0 {
+                    after = own;
+                }
+            }
             let ends = (beat(first, meter), beat(last, after));
             doc.identify(first.0..last.0, ends.0, ends.1, between)?;
-            if !stay {
-                return Ok(());
+            if stay {
+                let new = Score::compile(doc)?;
+                doc.slide_ticks(0..0, held(&old, &new)?, true, false)?;
             }
-            let new = Score::compile(doc)?;
-            let start = new.frame_at_tick(0)?;
-            if old.notes.iter().flatten().any(|n| n.start < start) {
-                return Err("notes would lie ahead of the first bar".into());
-            }
-            let place = |tick| match old.frame_at_tick(tick)? {
-                early if early <= start => Ok(0),
-                frame => new.tick_at_frame(frame),
-            };
-            doc.slide_ticks(0..0, place, true, false)?;
             doc.sounds(&heard)
         })
     }
@@ -489,6 +482,35 @@ impl Session {
             Err("the other tempo changes cannot keep their places".into())
         })
     }
+}
+/// Where ticks of the old bars go in the new ones to be heard at the same time.
+/// Halfway between two ticks it is the later one, unless a note that begins
+/// there would then have no length.
+fn held<'a>(old: &'a Score, new: &'a Score) -> Result<impl Fn(u64) -> Result<u64> + 'a> {
+    let start = new.frame_at_tick(0)?;
+    let near = move |frame: u64| match frame <= start {
+        true => Ok(0),
+        false => new.tick_at_frame(frame),
+    };
+    let mut early = BTreeSet::new();
+    for n in old.notes.iter().flatten().filter(|n| n.start < n.stop) {
+        if n.start < start {
+            return Err("notes would lie ahead of the first bar".into());
+        }
+        let tick = near(n.start)?;
+        // Nothing that is heard before goes to the later tick, so all stay in order.
+        if tick == 0 || near(n.stop)? > tick || near(n.start - 1)? == tick {
+            continue;
+        }
+        let (last, next) = (new.frame_at_tick(tick - 1)?, new.frame_at_tick(tick)?);
+        if n.start.abs_diff(last) == n.start.abs_diff(next) {
+            early.insert(n.start);
+        }
+    }
+    Ok(move |tick| {
+        let frame = old.frame_at_tick(tick)?;
+        Ok(near(frame)? - u64::from(early.contains(&frame)))
+    })
 }
 fn is_sign(e: &Event) -> bool {
     e.status == 0xff && matches!(e.meta, Some(TEMPO | METER))
