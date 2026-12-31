@@ -460,9 +460,8 @@ impl Ptr<Component> {
         let mut bus = Bus::zero();
         (call!(self, bus, 0, way, n, &mut bus) == OK).then_some(bus)
     }
-    /// One that knows no other way always has it open.
     pub fn open_bus(&self, way: i32, n: i32, on: bool) -> bool {
-        matches!(call!(self, open_bus, 0, way, n, on.into()), OK | NOT_THERE)
+        call!(self, open_bus, 0, way, n, on.into()) == OK
     }
     pub fn activate(&self, on: bool) -> bool {
         matches!(call!(self, activate, on.into()), OK | NOT_THERE)
@@ -470,9 +469,11 @@ impl Ptr<Component> {
     pub fn load(&self, from: &Ours<Stream>) -> bool {
         call!(self, load, from.this()) == OK
     }
-    pub fn save(&self, most: usize) -> Result<Option<Vec<u8>>, Failed> {
+    /// Also whether it said that this has failed, which can mean that it has none.
+    pub fn save(&self, most: usize) -> Result<(Option<Vec<u8>>, bool), Failed> {
         let to = Stream::of(&[], most);
-        to.said(call!(self, save, to.this()))
+        let answer = call!(self, save, to.this());
+        Ok((to.said(answer)?, answer == NO))
     }
 }
 impl Ptr<Processor> {
