@@ -559,6 +559,7 @@ impl Studio {
     /// Play this beside the transport, which goes on later from where it was
     /// paused. The output has room for one of them.
     pub(super) fn start_audition(&mut self, player: Player) -> Result<Playback> {
+        self.workspace.void();
         self.lend_output();
         self.open_out(player.sample_rate())?.audition(player)
     }
