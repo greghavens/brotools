@@ -87,6 +87,12 @@ impl Lanes {
         let mut all = self.shown(i).iter();
         all.find(|l| l.id == id).map(|l| l.what)
     }
+    /// The lane that was made last, if it shows this.
+    fn newest(&self, i: usize, what: What) -> Option<u64> {
+        let mut all = self.shown(i).iter();
+        all.find(|l| (l.id, l.what) == (self.next, what))
+            .map(|l| l.id)
+    }
     #[cfg(test)]
     pub fn id(&self, i: usize, what: What) -> Option<u64> {
         let mut all = self.shown(i).iter();
@@ -202,10 +208,14 @@ impl Lanes {
                 }
             }
             Do::Turn(id, what) => {
+                // Another control makes it another lane. An earlier selection of
+                // points is not one of these.
+                let next = self.next + 1;
                 let own = self.own.get_mut(&i);
                 let lane = own.and_then(|o| o.lanes.iter_mut().find(|l| l.id == id));
-                if let Some(lane) = lane {
-                    lane.what = what;
+                if let Some(lane) = lane.filter(|l| l.what != what) {
+                    (lane.id, lane.what) = (next, what);
+                    self.next = next;
                 }
             }
             Do::Only(what) => self.put(i, &[what]),
@@ -584,9 +594,21 @@ impl Studio {
         if let Err(e) = self.auto_lanes.act(doc, i, act, within) {
             self.status = e.into();
         }
-        // Once its lane is closed the range is one of the track, for good.
+        // What is selected now is in the lane that is turned, and stays there.
+        if let (Do::Turn(id, what), Some(span)) = (act, &self.span)
+            && (span.lane(), *span.tracks().start()) == (Some(id), i)
+            && !self.lane_shown(Some(span))
+        {
+            let lane = self.auto_lanes.newest(i, what);
+            self.span = self.span.take().map(|s| s.in_lane(lane));
+        }
+        // Once its lane is closed the range is one of the track, for good. So is
+        // the one that Zoom Toggle brings back.
         if !self.lane_shown(self.span.as_ref()) {
             self.span = self.span.take().map(|s| s.in_lane(None));
+        }
+        if !self.lane_shown(self.zooming.toggle.span()) {
+            self.zooming.toggle.leave_lane();
         }
     }
     /// Whether the lane that this was made in is there, if it was made in one.
