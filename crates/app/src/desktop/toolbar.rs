@@ -732,7 +732,9 @@ impl Studio {
             let to = clicks
                 .iter()
                 .fold(from, |at, (to, _)| self.nudged(at, *to).min(self.end));
-            wind = Some((from, to, *forward, *last));
+            // Several at once go where all of them lead together.
+            let forward = if to == from { *forward } else { to > from };
+            wind = Some((from, to, forward, *last));
         }
         let place = spot(0.);
         let (words, on) = (self.online_words(), self.sync.online);
