@@ -100,6 +100,7 @@ impl Studio {
                     ui.checkbox(&mut show.io, "I/O");
                     ui.checkbox(&mut show.faders, "Meters and Faders");
                 });
+                ui.menu_button("Expanded Sends", |ui| self.expanded_menu(ui));
                 let narrow = egui::Button::new("Narrow Mix").selected(self.mixer_show.narrow);
                 if ui.add(narrow.shortcut_text("Ctrl+Alt+M")).clicked() {
                     ui.close();
