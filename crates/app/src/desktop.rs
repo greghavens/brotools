@@ -893,6 +893,9 @@ impl Studio {
             true => {
                 self.riding.forget();
                 self.overtake();
+                // Also if it is read from the same place again.
+                self.event_list.renew();
+                self.editors.mark = None;
             }
             false => self.carry_rides(&mut doc, carry),
         }
@@ -967,6 +970,10 @@ impl Studio {
             }
         }
         doc.mark_tracks();
+        if !self.score.same_clock(&score) {
+            // Its tick is at another place now.
+            self.editors.mark = None;
+        }
         self.score = score;
         self.peaks = peaks;
         self.pool = pool;
@@ -1517,6 +1524,8 @@ impl Studio {
                 self.transport_status = "Stopped".into();
             }
             Action::Seek(frame) => {
+                // Whoever knows the exact tick says so afterwards.
+                self.editors.mark = None;
                 self.cursor = frame.min(self.end);
                 let halted = self.paused || self.aside;
                 let part = self.part.take().is_some() && self.playback.is_some();
