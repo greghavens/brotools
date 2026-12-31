@@ -123,6 +123,18 @@ fn heard(out: &[Frame], music: &[Frame], late: usize) -> Vec<Heard> {
 fn count(all: &[Heard], what: Heard) -> usize {
     all.iter().filter(|h| **h == what).count()
 }
+/// Waits until all of it can be heard. Returns how long that took.
+fn until_ready(player: &Player) -> Duration {
+    let since = Instant::now();
+    while !player.ready() {
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "it is never ready"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    since.elapsed()
+}
 /// Waits for a state, while nobody plays.
 fn until(status: &Status, mut done: impl FnMut(&Status) -> bool) {
     let since = Instant::now();
@@ -528,6 +540,7 @@ fn what_a_plug_in_learns_survives_its_crash_and_the_session() -> Result<()> {
     // The one that waited since before has it too.
     drop(player);
     let mut player = room.player(&hosting);
+    until_ready(&player);
     let mut out = vec![];
     play(&mut player, &mut out, 24_000, 4.);
     assert!(as_loud(&out, &room.music, late, late, 0.25) > 12_000);
@@ -650,12 +663,18 @@ fn the_next_player_does_not_wait_for_the_state_of_the_last() -> Result<()> {
         thread::sleep(Duration::from_millis(500));
         let mut next = room.player(&hosting);
         let status = hosting.statuses().pop().unwrap();
+        // The one before is heard until the next has all that it said.
+        let before = hosting.statuses()[0].missed();
+        while !next.ready() {
+            play(&mut player, &mut out, 256, slow);
+        }
+        let gap = hosting.statuses()[0].missed() - before;
         let (late, mut out) = (next.latency(), vec![]);
         play(&mut next, &mut out, 40_000, slow);
         let all = heard(&out, &room.music, late);
         let missed = status.missed();
         assert_eq!(missed == 0, count(&all, Heard::Made) == all.len());
-        missed
+        missed + gap
     });
     Ok(())
 }
@@ -749,6 +768,7 @@ fn a_helper_that_has_ended_was_heard_to_its_last_word() -> Result<()> {
     let hosting = Hosting::open(helper(), &format!("test/large/{most}"), RATE)?;
     for level in [0.75, 0.125, 0.25] {
         let mut player = room.player(&hosting);
+        until_ready(&player);
         hosting.set(LEVEL, level)?;
         let mut out = vec![];
         play(&mut player, &mut out, 6_000, 2.);
