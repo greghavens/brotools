@@ -66,6 +66,7 @@ pub(super) fn list(file: &Path) -> Result<Vec<Found>> {
         vendor: text(&c.vendor),
         version: text(&c.version),
         instrument: c.kinds.split('|').any(|k| k == "Instrument"),
+        not: None,
     });
     Ok(all.collect())
 }
@@ -354,7 +355,7 @@ impl Drop for Core {
     }
 }
 /// Does this on the main thread, and waits for it.
-fn there<T: Send + 'static>(
+pub(super) fn there<T: Send + 'static>(
     main: &Sender<Word>,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T> {

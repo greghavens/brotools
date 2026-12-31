@@ -1,0 +1,364 @@
+//! What the files of an LV2 bundle say of its plug-ins, without loading one.
+use super::{
+    Result,
+    clap::{LONG, MOST, is_here},
+    turtle::{Facts, Term},
+};
+use std::{
+    collections::BTreeSet,
+    io::Read,
+    path::{Component, Path, PathBuf},
+};
+
+pub const CORE: &str = "http://lv2plug.in/ns/lv2core#";
+/// The features that every plug-in is given.
+pub const URID_MAP: &str = "http://lv2plug.in/ns/ext/urid#map";
+pub const URID_UNMAP: &str = "http://lv2plug.in/ns/ext/urid#unmap";
+pub const OPTIONS: &str = "http://lv2plug.in/ns/ext/options#options";
+pub const FIXED: &str = "http://lv2plug.in/ns/ext/buf-size#fixedBlockLength";
+/// Those that say how it is used, and hold here.
+pub const KEPT: [&str; 4] = [
+    "http://lv2plug.in/ns/lv2core#hardRTCapable",
+    "http://lv2plug.in/ns/lv2core#inPlaceBroken",
+    "http://lv2plug.in/ns/ext/buf-size#boundedBlockLength",
+    "http://lv2plug.in/ns/ext/buf-size#powerOf2BlockLength",
+];
+/// The most bytes in the files of one bundle, files, and ports of a plug-in.
+const BYTES: u64 = 16 << 20;
+const FILES: usize = 256;
+const PORTS: usize = 4096;
+/// The most room for events that a port can ask for, and all of them, in bytes.
+const EVENTS: usize = 1 << 20;
+const ROOM: usize = 16 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Audio,
+    Control,
+    /// Control at the rate of audio, which stays at zero here.
+    Voltage,
+    /// Events, with so much room. None ever come. Without room it is left alone.
+    Events(usize),
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Port {
+    pub kind: Kind,
+    pub input: bool,
+    pub symbol: String,
+    /// By which a control is known, see `number`.
+    pub id: u32,
+    pub name: String,
+    /// It is for the left side before it, or for the right one behind it.
+    pub side: i8,
+    /// It is beside the way of the track.
+    pub aside: bool,
+    /// It says how late the plug-in is.
+    pub latency: bool,
+    pub least: f64,
+    pub most: f64,
+    pub start: f64,
+    /// These three are times the sample rate.
+    pub rated: bool,
+    pub steps: bool,
+    pub hidden: bool,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Plugin {
+    pub uri: String,
+    pub name: String,
+    pub vendor: String,
+    pub version: String,
+    pub library: PathBuf,
+    pub instrument: bool,
+    /// It rings on for a time that nobody tells.
+    pub rings: bool,
+    pub ports: Vec<Port>,
+    /// Why it cannot be played here, if so.
+    pub not: Option<String>,
+}
+impl Plugin {
+    /// The one or two ports that the track goes through, the left one first.
+    pub fn main(&self, input: bool) -> Vec<usize> {
+        let all = self.ports.iter().enumerate();
+        let own = all.filter(|(_, p)| p.kind == Kind::Audio && p.input == input && !p.aside);
+        let mut own = own.map(|(n, p)| (p.side, n)).collect::<Vec<_>>();
+        own.sort_by_key(|p| p.0);
+        own.into_iter().map(|p| p.1).collect()
+    }
+}
+/// A number for these bytes. A control has that of its symbol, which stays the same from
+/// one version of a plug-in to the next. Its place among the ports does not.
+pub fn number(all: &[u8]) -> u32 {
+    let next = |n: u32, b: &u8| (n ^ u32::from(*b)).wrapping_mul(0x0100_0193);
+    all.iter().fold(0x811c_9dc5, next)
+}
+
+fn core(name: &str) -> String {
+    format!("{CORE}{name}")
+}
+struct Bundle {
+    folder: PathBuf,
+    facts: Facts,
+    read: BTreeSet<PathBuf>,
+    bytes: u64,
+}
+impl Bundle {
+    fn open(folder: &Path) -> Result<Self> {
+        let mut own = Self {
+            folder: folder.canonicalize()?,
+            facts: Facts::default(),
+            read: BTreeSet::new(),
+            bytes: 0,
+        };
+        own.file("manifest.ttl")?;
+        Ok(own)
+    }
+    /// A file in the folder, wherever links lead. None if that is anywhere else.
+    fn place(&self, name: &str) -> Option<PathBuf> {
+        let mut plain = vec![];
+        let mut rest = name.as_bytes();
+        while let [first, more @ ..] = rest {
+            rest = more;
+            plain.push(match (first, more) {
+                (b'%', [a, b, after @ ..]) => {
+                    rest = after;
+                    let two = [*a, *b];
+                    u8::from_str_radix(std::str::from_utf8(&two).ok()?, 16).ok()?
+                }
+                _ => *first,
+            });
+        }
+        let path = PathBuf::from(String::from_utf8(plain).ok()?);
+        let inside = |c: Component| matches!(c, Component::Normal(_) | Component::CurDir);
+        let fits = !path.as_os_str().is_empty() && path.components().all(inside);
+        let there = self.folder.join(path).canonicalize();
+        there.ok().filter(|p| fits && p.starts_with(&self.folder))
+    }
+    fn file(&mut self, name: &str) -> Result<()> {
+        let path = self
+            .place(name)
+            .ok_or("one of its files is not in the bundle")?;
+        if self.read.len() >= FILES || !self.read.insert(path.clone()) {
+            return Ok(());
+        }
+        // Whoever opens a pipe waits for the other end.
+        if !std::fs::metadata(&path)?.is_file() {
+            return Err(format!("{name} is no file").into());
+        }
+        let mut text = String::new();
+        let left = BYTES - self.bytes;
+        let file = std::fs::File::open(&path)?;
+        file.take(left + 1).read_to_string(&mut text)?;
+        self.bytes += text.len() as u64;
+        if self.bytes > BYTES {
+            return Err("its files are too large".into());
+        }
+        let read = self.facts.read(&text);
+        read.map_err(|e| format!("{name}, {e}").into())
+    }
+    fn library(&self, of: &Term) -> Option<PathBuf> {
+        let binary = core("binary");
+        let mut all = self.facts.of(of, &binary);
+        match all.next()? {
+            Term::Name(name) => self.place(name),
+            _ => None,
+        }
+    }
+}
+/// A library of the bundle for this computer, or else any, by which it is told that it is
+/// for another one.
+pub fn library(folder: &Path) -> Result<PathBuf> {
+    let own = Bundle::open(folder)?;
+    let all = own.facts.all_of(&core("Plugin"));
+    let all = all.iter().filter_map(|p| own.library(p));
+    let all = all.collect::<BTreeSet<_>>();
+    let here = all.iter().find(|p| is_here(p).unwrap_or(false));
+    let one = here.or(all.first()).ok_or("the bundle has no plug-ins")?;
+    Ok(one.clone())
+}
+/// All that the bundle has.
+pub fn read(folder: &Path) -> Result<Vec<Plugin>> {
+    let mut own = Bundle::open(folder)?;
+    let all = own.facts.all_of(&core("Plugin"));
+    let see = "http://www.w3.org/2000/01/rdf-schema#seeAlso";
+    for plugin in all.iter().take(MOST) {
+        let more = own.facts.of(plugin, see).cloned().collect::<Vec<_>>();
+        for file in more {
+            // What lies elsewhere is about something else.
+            if let Term::Name(file) = file
+                && !file.contains(':')
+            {
+                own.file(&file)?;
+            }
+        }
+    }
+    let known = all.iter().take(MOST).filter_map(|p| plugin(&own, p));
+    Ok(known.collect())
+}
+fn plugin(own: &Bundle, of: &Term) -> Option<Plugin> {
+    let Term::Name(uri) = of else { return None };
+    let facts = &own.facts;
+    let text = |of: &Term, what: &str| -> Option<String> {
+        let text = facts.text(of, what)?;
+        let plain = text.chars().map(|c| if c.is_control() { ' ' } else { c });
+        Some(plain.take(LONG).collect())
+    };
+    let doap = |name: &str| format!("http://usefulinc.com/ns/doap#{name}");
+    let maker = || {
+        let project = facts.of(of, "http://lv2plug.in/ns/lv2core#project");
+        let all = std::iter::once(of).chain(project);
+        let all = all.flat_map(|p| {
+            ["maintainer", "developer"].map(|w| facts.of(p, &doap(w)).next().cloned())
+        });
+        let name = "http://xmlns.com/foaf/0.1/name";
+        all.flatten().find_map(|m| text(&m, name))
+    };
+    let number = |what: &str| text(of, &core(what)).unwrap_or_else(|| "0".into());
+    let ports = ports(facts, of);
+    let needs = core("requiredFeature");
+    let needs = facts.of(of, &needs).filter_map(|t| match t {
+        Term::Name(name) => Some(&**name),
+        _ => None,
+    });
+    let needs = needs.collect::<Vec<_>>();
+    let offered = [URID_MAP, URID_UNMAP, OPTIONS, FIXED];
+    let missing = |n: &&&str| !offered.contains(n) && !KEPT.contains(n);
+    let missing = needs.iter().find(missing);
+    let is = |kind: &str| facts.is_a(of, &core(kind));
+    let library = own.library(of);
+    let here = library
+        .as_ref()
+        .is_some_and(|l| is_here(l).unwrap_or(false));
+    let mut made = Plugin {
+        uri: uri.to_string(),
+        name: text(of, &doap("name")).unwrap_or_default(),
+        vendor: maker().unwrap_or_default(),
+        version: format!("{}.{}", number("minorVersion"), number("microVersion")),
+        library: library.unwrap_or_default(),
+        instrument: is("InstrumentPlugin"),
+        rings: is("ReverbPlugin") || is("DelayPlugin"),
+        ports: vec![],
+        not: missing.map(|m| {
+            let m = m.chars().take(LONG).collect::<String>();
+            format!("it needs {m}, which Bro Tools does not offer")
+        }),
+    };
+    if !here {
+        made.not = Some("it has nothing for this computer".into());
+    }
+    match ports {
+        Ok(ports) => made.ports = ports,
+        Err(e) => made.not = made.not.or(Some(e.to_string())),
+    }
+    for (input, name) in [(true, "inputs"), (false, "outputs")] {
+        let count = made.main(input).len();
+        if made.not.is_none() && !(1..=2).contains(&count) {
+            made.not = Some(format!("it has {count} audio {name}, not one or two"));
+        }
+    }
+    Some(made)
+}
+fn ports(facts: &Facts, of: &Term) -> Result<Vec<Port>> {
+    let what = core("port");
+    let all = facts.of(of, &what).collect::<Vec<_>>();
+    if all.len() > PORTS {
+        return Err("it has too many ports".into());
+    }
+    let mut made = vec![None; all.len()];
+    let (mut symbols, mut ids, mut rooms) = (BTreeSet::new(), BTreeSet::new(), 0);
+    for port in all {
+        let number = |what: &str| facts.text(port, what)?.parse::<f64>().ok();
+        let index = facts.text(port, &core("index"));
+        let index = index.and_then(|n| n.parse::<usize>().ok());
+        let place = index.and_then(|n| made.get_mut(n));
+        let place = place.filter(|p| p.is_none());
+        let place = place.ok_or("its ports are not numbered one by one")?;
+        let named = |what: &str, name: &str| {
+            let mut all = facts.of(port, what);
+            all.any(|t| matches!(t, Term::Name(n) if **n == *name))
+        };
+        let property = core("portProperty");
+        let is = |name: &str| named(&property, &core(name));
+        let meant = core("designation");
+        let for_host = |name: &str| named(&meant, &core(name));
+        let room = number("http://lv2plug.in/ns/ext/resize-port#minimumSize");
+        let room = (room.unwrap_or(0.) as usize).max(1 << 16);
+        let a = |kind: &str| facts.is_a(port, kind);
+        let kinds = [
+            (core("AudioPort"), Kind::Audio),
+            (core("CVPort"), Kind::Voltage),
+            (core("ControlPort"), Kind::Control),
+            (
+                "http://lv2plug.in/ns/ext/atom#AtomPort".into(),
+                Kind::Events(room),
+            ),
+        ];
+        let kind = kinds.into_iter().find(|k| a(&k.0)).map(|k| k.1);
+        let (input, output) = (a(&core("InputPort")), a(&core("OutputPort")));
+        let symbol = facts.text(port, &core("symbol"));
+        let fits = |s: &String| !s.is_empty() && s.len() <= LONG;
+        let symbol = symbol.filter(fits).ok_or("a port has no symbol")?;
+        if !symbols.insert(symbol.clone()) {
+            return Err(format!("two of its ports are called {symbol}").into());
+        }
+        let optional = is("connectionOptional");
+        let kind = match kind {
+            // It is left alone, wherever it leads.
+            None | Some(Kind::Events(_)) if optional => Kind::Events(0),
+            Some(Kind::Events(room)) if room > EVENTS => {
+                return Err(format!("its port {symbol} asks for {room} bytes").into());
+            }
+            Some(kind) if input != output => kind,
+            _ => return Err(format!("nobody knows what its port {symbol} is for").into()),
+        };
+        if let Kind::Events(room) = kind {
+            rooms += room;
+        }
+        let id = self::number(symbol.as_bytes());
+        if kind == Kind::Control && input && !ids.insert(id) {
+            return Err(format!("its control {symbol} cannot be told from another").into());
+        }
+        let steps = ["toggled", "integer", "enumeration"].map(is);
+        let least = number(&core("minimum")).filter(|x| x.is_finite());
+        let most = number(&core("maximum")).filter(|x| x.is_finite());
+        let start = number(&core("default")).filter(|x| x.is_finite());
+        let least = least.unwrap_or(0f64.min(start.unwrap_or(0.)));
+        let most = most.unwrap_or(1f64.max(start.unwrap_or(0.)));
+        let props = "http://lv2plug.in/ns/ext/port-props#notOnGUI";
+        let group = |name: &str| format!("http://lv2plug.in/ns/ext/port-groups#{name}");
+        let (member, of) = (group("group"), group("sideChainOf"));
+        let mut groups = facts.of(port, &member);
+        let aside = groups.any(|g| facts.of(g, &of).next().is_some());
+        let [left, right] = ["left", "right"].map(|s| named(&meant, &group(s)));
+        let name = facts
+            .text(port, &core("name"))
+            .unwrap_or_else(|| symbol.clone());
+        *place = Some(Port {
+            kind,
+            input,
+            symbol,
+            id,
+            side: i8::from(right) - i8::from(left),
+            name: name
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(LONG)
+                .collect(),
+            aside: is("isSideChain") || aside,
+            latency: is("reportsLatency") || for_host("latency"),
+            least,
+            most,
+            start: start.unwrap_or(least),
+            rated: is("sampleRate"),
+            // What is counted out needs not be whole.
+            steps: steps[0] || steps[1],
+            hidden: named(&property, props) || for_host("enabled") || for_host("freeWheeling"),
+        });
+    }
+    if rooms > ROOM {
+        return Err(format!("its ports ask for {rooms} bytes").into());
+    }
+    made.into_iter()
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| "its ports have a gap".into())
+}
