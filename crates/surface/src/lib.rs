@@ -23,6 +23,7 @@ mod motor;
 mod osc;
 mod profile;
 mod surface;
+pub mod timecode;
 mod udp;
 mod wire;
 

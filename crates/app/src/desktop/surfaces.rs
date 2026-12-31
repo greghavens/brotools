@@ -170,7 +170,15 @@ fn connect(name: &str, main: u8, pairs: &[Pair], ctx: &egui::Context) -> Result<
 
 /// A list of ports that was asked for. A system can take its time.
 type Asked = Option<Receiver<std::result::Result<Names, String>>>;
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Page {
+    Sync,
+    Machines,
+    #[default]
+    Controllers,
+}
 struct Panel {
+    page: Page,
     profiles: Vec<Profile>,
     picked: usize,
     main: u8,
@@ -181,6 +189,7 @@ struct Panel {
 impl Panel {
     fn new() -> Self {
         let mut panel = Self {
+            page: Page::default(),
             profiles: built_in(),
             picked: 0,
             main: 0,
@@ -432,6 +441,7 @@ impl Studio {
                     self.action(Action::Record);
                     continue;
                 }
+                self.sync.hand();
                 if let Some(live) = &mut self.tape.live {
                     // At once, so that no Record after it punches in.
                     live.stop();
@@ -689,6 +699,7 @@ impl Studio {
     pub(super) fn button(&mut self, button: Button) {
         let playing = self.playback.is_some() && !self.paused;
         if button == Button::Stop {
+            self.sync.hand();
             self.quiet_auditions();
         }
         let action = match button {
@@ -855,6 +866,29 @@ impl Studio {
         egui::Modal::new("peripherals".into()).show(ctx, |ui| {
             ui.set_width(560.);
             ui.heading("Peripherals");
+            ui.horizontal(|ui| {
+                for (page, name) in [
+                    (Page::Sync, "Synchronization"),
+                    (Page::Machines, "Machine Control"),
+                    (Page::Controllers, "MIDI Controllers"),
+                ] {
+                    ui.selectable_value(&mut panel.page, page, name);
+                }
+            });
+            ui.separator();
+            match panel.page {
+                Page::Sync => self.sync_page(ui, &panel.names),
+                Page::Machines => self.machine_page(ui, &panel.names),
+                Page::Controllers => {}
+            }
+            if panel.page != Page::Controllers {
+                if !panel.error.is_empty() {
+                    ui.colored_label(C::LIGHT_RED, &panel.error);
+                }
+                ui.separator();
+                close |= ui.button("Close").clicked();
+                return;
+            }
             ui.label("Control surfaces");
             for (n, desk) in self.surfaces.desks.iter().enumerate() {
                 ui.horizontal(|ui| {

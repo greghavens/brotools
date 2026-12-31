@@ -552,6 +552,7 @@ impl Studio {
     }
     /// The Stop button.
     fn stop_key(&mut self) {
+        self.sync.hand();
         self.tape.ready = false;
         self.quiet_auditions();
         if self.playback.is_some() || self.aside || self.waiting() {

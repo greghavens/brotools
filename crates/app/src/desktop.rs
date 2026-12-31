@@ -95,6 +95,7 @@ mod start;
 mod step_input;
 mod strip;
 mod surfaces;
+mod sync;
 mod tabbing;
 mod templates;
 mod tempo;
@@ -160,6 +161,7 @@ pub fn launch(path: Option<PathBuf>) -> Result<()> {
             prepare(&cc.egui_ctx);
             let mut studio = Studio::default();
             studio.surfaces.load(&cc.egui_ctx);
+            studio.sync.load(&cc.egui_ctx);
             let surfaces = &studio.surfaces;
             let used = |name: &str| surfaces.user(name).is_some();
             studio.inputs.load(&cc.egui_ctx, used);
@@ -374,6 +376,7 @@ struct Studio {
     session_data: Option<Box<import_data::Window>>,
     exporting: Option<export_ptx::Exporting>,
     surfaces: surfaces::Surfaces,
+    sync: sync::Sync,
     inputs: inputs::Inputs,
     zoom: f32,
     zooming: zooming::Zooming,
@@ -1396,6 +1399,7 @@ impl Studio {
     }
     fn carry_out(&mut self, a: Action) -> Result<()> {
         self.catch_up();
+        self.heed_hand(&a);
         // Nothing moves the cursor under what is done now. A stop while nothing
         // plays still waits for where the last pause or stop was.
         let waits = matches!(a, Action::Stop) && self.playback.is_none();
@@ -1735,7 +1739,9 @@ impl Studio {
                     self.end_playback("Stopped");
                     self.cursor = to;
                     self.settle_point();
-                    return self.play_on();
+                    self.play_on(Default::default())?;
+                    self.sync.jumped = true;
+                    return Ok(());
                 }
                 if self.paused {
                     // What plays from there is settled once it goes on.
@@ -1753,6 +1759,7 @@ impl Studio {
                 if halted || self.playback.is_some() {
                     self.inputs.thru.hush();
                 }
+                self.sync.jumped = true;
                 if let Some(p) = &self.playback {
                     p.ctrl.prepare(self.cursor);
                     // What is written there is heard from its first frame on.
@@ -2102,7 +2109,7 @@ impl Studio {
     }
     /// Play from the cursor to the end of the session, whatever else the Play
     /// button would do now.
-    fn play_on(&mut self) -> Result<()> {
+    fn play_on(&mut self, count: stage::Count) -> Result<()> {
         let Some(doc) = self.doc.clone().filter(|_| self.cursor < self.end) else {
             return Ok(());
         };
@@ -2110,7 +2117,7 @@ impl Studio {
         self.riding.start_over();
         let mut player = self.player(&doc)?;
         player.seek(self.cursor);
-        self.roll(player, None, Default::default(), None)?;
+        self.roll(player, None, count, None)?;
         self.began = Some(self.cursor);
         self.scrolling.watch(true);
         Ok(())
@@ -2356,7 +2363,8 @@ impl Studio {
             // A 1 of the keypad is no 1 for what follows.
             keypad::claim(ctx);
             self.shuttle_keys(ctx);
-            if self.dynamic_keys(ctx)
+            if self.sync_keys(ctx)
+                || self.dynamic_keys(ctx)
                 || self.render_keys(ctx)
                 || self.tab_keys(ctx)
                 || self.focus_keys(ctx)
@@ -4148,6 +4156,8 @@ impl eframe::App for Studio {
         self.editing.steps.hear(played);
         self.editors.sweep();
         self.poll_scrub(ctx);
+        let free = !self.dialog_open();
+        self.poll_sync(ctx, free);
         if !self.editors.ringing.is_empty() {
             // Nothing else wakes an idle window to close the output.
             ctx.request_repaint_after(Duration::from_millis(100));
@@ -4459,6 +4469,7 @@ impl eframe::App for Studio {
         keypad::claim(ctx);
         stop |= self.run_pads(ctx, free) && live;
         if stop {
+            self.sync.hand();
             if let Some(live) = &mut self.tape.live {
                 live.stop();
             } else if let Err(e) = self.finish_take() {

@@ -172,6 +172,17 @@
 <p>To build up a part round by round, turn on <strong>Loop Playback</strong> and <strong>MIDI Merge</strong> in the normal record mode and arm only instrument tracks. Without MIDI Merge, each round replaces the one before. You can arm another instrument track while the take runs. It records from there, and one that you disarm keeps what it has. In QuickPunch and TrackPunch, instrument tracks punch in and out together with the audio tracks.</p>
 <p>A key that is down when the take starts begins there, and one that is still down when it ends stops there. Behind the take, pedals, wheels and sounds go back to what the track had. Notes that end before bar 1 are left out, and the status line tells you how many. One <strong>Undo</strong> removes the whole take.</p>
 <p>To correct the timing as you record, use <a href="midi.html#input-quantize">Input Quantize</a>.</p>
+<h2 id="timecode">Follow timecode, and lead others</h2>
+<p>Everything here is off until you choose a port. Open <strong>Setup → Peripherals…</strong>.</p>
+<ul>
+  <li>On <strong>Synchronization</strong>, choose the <strong>MTC Reader Port</strong>, the MIDI input that receives MIDI Time Code. Then press <strong>Online</strong> in the transport, <kbd>Ctrl+J</kbd> or <kbd>Alt+Space</kbd> (<kbd>Command+J</kbd> or <kbd>Option+Space</kbd> on a Mac). The button blinks until the code arrives. Playback then starts where the code is, counted from the session start, and stops when the code does. Any hand on the transport, or a click in the timeline, takes it offline, also while it waits.</li>
+  <li>The timecode rate in <strong>Setup → Session</strong> has to count as the code does. If not, the button says so when you point at it.</li>
+  <li><strong>Freewheel</strong> sets for how many frames playback goes on without code. <strong>Jam Sync</strong> goes on without end. <strong>External Timecode Offset</strong> moves the session later or earlier against the code.</li>
+  <li>Playback keeps the clock of your audio interface. Point at <strong>Online</strong> to see how far it has drifted from the code.</li>
+  <li><kbd>Ctrl+Alt+Space</kbd> (<kbd>Command+Option+Space</kbd> on a Mac) records on the armed tracks once the code arrives, from wherever the code is. Such a take can begin some hundredths of a second beside the code.</li>
+  <li>With an <strong>MTC Generator Port</strong> and <strong>Generate MTC</strong>, Bro Tools sends the code while it plays, and its place when you move the insertion.</li>
+  <li><strong>Machine Control</strong> sends play, stop, record and locate to other machines, or takes them from the MTC Reader Port. ID 127 stands for all machines.</li>
+</ul>
 <h2 id="takes-and-comping">Takes and comping</h2>
 <p>Open a host snapshot to bring in alternate playlists. Each alternate opens muted beside its main track. Stereo audio can be a matching pair of mono files with .L.wav and .R.wav endings. Check the mapping in Import.json.</p>
 <p>Open <strong>T</strong> in an audio track header. <strong>Duplicate as muted take</strong> makes an editable copy sharing the original recordings. <strong>Play this take exclusively in group</strong> unmutes that lane and mutes its siblings.</p>
@@ -194,6 +205,7 @@
       <a href="#wait-for-note">Wait for Note</a>
       <a href="#record-loop-passes">Record loop passes</a>
       <a href="#midi-keyboards">MIDI keyboards</a>
+      <a href="#timecode">Follow timecode</a>
       <a href="#takes-and-comping">Takes and comping</a>
     </nav>
   </div>

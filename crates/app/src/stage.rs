@@ -190,6 +190,8 @@ pub struct Count {
     pub frames: u64,
     /// Heard meanwhile, from the first of them on.
     pub player: Option<Player>,
+    /// When the first frame behind it is to be heard. The callback sets `frames` by that.
+    pub due: Option<Instant>,
 }
 impl From<u64> for Count {
     /// Without a sound.
@@ -197,6 +199,7 @@ impl From<u64> for Count {
         Self {
             frames,
             player: None,
+            due: None,
         }
     }
 }
@@ -881,6 +884,7 @@ impl Out {
         if self.failed() {
             return Err("the output device has stopped".into());
         }
+        nanos(Instant::now());
         player.stream()?;
         let halt = follows.as_ref().map(|last| last.halt.clone());
         // It goes on with what the last one has left of its count-off.
