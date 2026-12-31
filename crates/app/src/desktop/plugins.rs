@@ -1,7 +1,9 @@
 //! Plug-in windows. Knob moves reach a running player directly. Changes to the
 //! chain itself prepare the session again, which stops playback.
 use super::*;
-use brotools_engine::plugins::{CATALOG, Impulse, Insert, MAX_INSERTS, Param, Spec, spec};
+use brotools_engine::plugins::{
+    CATALOG, Foreign, Impulse, Insert, MAX_INSERTS, Param, Sequence, Spec, spec,
+};
 use faces::{Face, TALLEST};
 use presets::{Origin, Params, Preset, Shelf};
 use skin::*;
@@ -21,6 +23,8 @@ pub(super) struct Racks {
     held: bool,
     /// Where the next change puts things, when that is known.
     pub plan: Option<Trail>,
+    /// Copied settings of a plug-in of somebody else.
+    pub hosted: Option<Foreign>,
     /// The operations counted when a held control and when timed listening
     /// in one window began. Each stays one step to undo.
     gesture: Option<u64>,
@@ -134,20 +138,24 @@ fn moved(old: &[Insert], new: &[Insert]) -> Chain {
     map
 }
 #[derive(Clone, Default)]
-struct Rack {
+pub(super) struct Rack {
     id: u64,
-    track: usize,
-    slot: usize,
+    pub track: usize,
+    pub slot: usize,
+    /// The settings of a plug-in of somebody else.
+    pub hosted: host_presets::Hosted,
+    /// What it shows of the drum machine.
+    drums: drum_steps::Shown,
     /// Deepest recent gain reduction, falling back between updates.
     meter: f32,
     /// The running processor the meter belongs to.
     source: usize,
-    question: Option<Question>,
+    pub question: Option<Question>,
     browser: Option<Browser>,
     sound: sounds::Sound,
 }
 #[derive(Clone)]
-enum Question {
+pub(super) enum Question {
     Name {
         typed: String,
         error: String,
@@ -332,7 +340,7 @@ impl Racks {
     }
 }
 /// A change to the chain, as opposed to a change of one control.
-enum Change {
+pub(super) enum Change {
     /// A plug-in for the place after the last one.
     Add(&'static str),
     Replace(usize, &'static str),
@@ -344,9 +352,14 @@ enum Change {
     Sound(usize, Option<Impulse>),
     Structural(usize, &'static Param, f32),
     Settings(usize, Params),
+    /// The same plug-in of somebody else with other settings.
+    Hosted(usize, Box<Insert>),
+    /// The patterns of the drum machine.
+    Steps(usize, Box<Sequence>),
 }
 /// What was asked for in a plug-in window, besides moving its controls.
 enum Wish {
+    Hosted(host_presets::Ask),
     Track(usize),
     Slot(usize),
     Chain(Change),
@@ -417,8 +430,15 @@ impl Studio {
         }
     }
     /// Change the chain as one operation. Returns whether there was a change.
-    fn change_chain(&mut self, track: usize, change: Change) -> Result<bool> {
-        let before = self.reshape(track, change)?;
+    pub(super) fn change_chain(&mut self, track: usize, mut change: Change) -> Result<bool> {
+        if let Change::Found(_, new) = &mut change {
+            host_presets::begin(self.rack.shelf.root(), new)?;
+        }
+        // Another pattern is heard at once.
+        self.editing.carry = matches!(change, Change::Steps(..));
+        let before = self.reshape(track, change);
+        self.editing.carry = false;
+        let before = before?;
         let changed = before.is_some();
         if let Some(before) = before {
             self.history.record(before);
@@ -468,6 +488,8 @@ impl Studio {
                 list[i] = self.rack.shelf.fresh(id);
                 map[i] = None;
             }
+            Change::Hosted(i, new) => list[i] = *new,
+            Change::Steps(i, new) => list[i].sequence = Some(new),
             Change::Found(at, new) => match at {
                 Some(i) => {
                     list[i] = *new;
@@ -647,7 +669,16 @@ impl Studio {
         let inside = face.as_ref().map_or(bare, |f| f.size);
         let plugs = self.hosts.plugs().cloned();
         let files = s.is_some_and(|s| s.impulse);
-        let row = if files { sounds::HIGH } else { 0. };
+        let drums = s.is_some_and(|s| s.id == "drums");
+        let row = match (files, drums) {
+            (true, _) => sounds::HIGH,
+            (_, true) => drum_steps::BAR_HIGH,
+            _ => 0.,
+        };
+        let inside = match drums && rack.drums.steps {
+            true => vec2(drum_steps::WIDE, drum_steps::HIGH),
+            false => inside,
+        };
         let size = vec2(
             inside.x.max(HEADER.x),
             HEADER.y + row + inside.y.min(TALLEST),
@@ -670,6 +701,7 @@ impl Studio {
             shelf: &mut shelf,
             session: session.as_deref(),
             target: self.rack.target,
+            copied: self.rack.hosted.is_some(),
         };
         let mut next = insert.clone();
         let (mut wish, mut held, mut alt) = (None, false, false);
@@ -686,10 +718,18 @@ impl Studio {
                     let ask = sounds::row(ui, sound, known, &self.path, doc.sample_rate);
                     wish = ask.map(Wish::Sound).or(wish.take());
                 }
+                let mut steps = None;
+                if let Some(insert) = next.as_ref().filter(|_| drums) {
+                    steps = drum_steps::bar(ui, insert, &mut look.rack.drums);
+                }
                 let rest = egui::ScrollArea::vertical().auto_shrink(false);
                 let high = ui.available_height().min(inside.y);
                 rest.max_height(high).show(ui, |ui| {
                     wish = match (&face, s, next.as_mut()) {
+                        (_, _, Some(insert)) if drums && look.rack.drums.steps => {
+                            steps = drum_steps::grid(ui, insert, look.rack.drums).or(steps.take());
+                            None
+                        }
                         (Some(face), Some(s), Some(insert)) => {
                             let depth = look.rack.meter;
                             let settled = face.show(ui, s, insert, depth, doc.sample_rate);
@@ -707,6 +747,9 @@ impl Studio {
                     }
                     .or(wish.take());
                 });
+                let slot = look.rack.slot;
+                let steps = steps.map(|new| Wish::Chain(Change::Steps(slot, Box::new(new))));
+                wish = steps.or(wish.take());
                 wish = look.question(ui, wish.take());
                 wish = look.keys(ui).or(wish.take());
             });
@@ -765,7 +808,19 @@ impl Studio {
         session: Option<&Path>,
     ) -> Result<bool> {
         let (at, slot) = (rack.track, rack.slot);
+        let foreign = self.doc.as_ref().and_then(|d| d.tracks.get(at));
+        let foreign = foreign.and_then(|t| t.inserts.get(slot));
+        let foreign = foreign.is_some_and(|i| i.foreign.is_some());
+        let wish = match wish {
+            // The answer to the question for a name.
+            Wish::SaveAs if foreign => Wish::Hosted(host_presets::Ask::SaveAs),
+            wish => wish,
+        };
         match wish {
+            Wish::Hosted(ask) => {
+                self.answer_hosted(rack, ask)?;
+                return Ok(true);
+            }
             Wish::Track(track) => {
                 self.rack.turn(rack, track, 0);
                 return Ok(true);
@@ -993,6 +1048,8 @@ struct Look<'a> {
     shelf: &'a mut Shelf,
     session: Option<&'a Path>,
     target: Option<u64>,
+    /// Settings of a plug-in of somebody else were copied.
+    copied: bool,
 }
 /// Plug-ins by what they do, as the families come in the catalog.
 fn families(ui: &mut egui::Ui, picked: Option<&str>) -> Option<&'static str> {
@@ -1111,6 +1168,12 @@ impl Look<'_> {
         let Some(insert) = insert else { return wish };
         if let Some(asked) = self.settings(ui, all, insert) {
             wish = Some(asked);
+        }
+        if let Some(own) = &insert.foreign {
+            self.rack.hosted.follow(self.rack.track, slot, own);
+            let root = self.shelf.root();
+            let ask = host_presets::header(ui, all, root, own, &self.rack.hosted, self.copied);
+            wish = ask.map(Wish::Hosted).or(wish);
         }
         let known = riding::plugs::choices(track, slot);
         let any = known.iter().any(|c| c.2);
