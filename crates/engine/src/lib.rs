@@ -19,6 +19,8 @@ pub use mixdown::{MOST_SOURCES, MixSource, Mixdown};
 mod consolidate;
 mod crossfade;
 pub use crossfade::FadeShape;
+mod delays;
+pub use delays::{DelayProps, Timing, Waits, delay_limit};
 mod editor;
 mod folders;
 mod follow;
@@ -441,7 +443,8 @@ impl Session {
         if player.graph.is_none() {
             let heard = own.heard()?;
             let tracks = &heard.played()?.tracks;
-            (player.graph, _) = routing::Graph::compile(tracks, true, self.sample_rate)?;
+            let off = self.grouping.uncompensated;
+            (player.graph, _) = routing::Graph::compile(tracks, true, self.sample_rate, off)?;
         }
         if let Some(graph) = &mut player.graph {
             graph.direct_capture = false;
@@ -498,7 +501,12 @@ impl Session {
             player.score = midi::Score::compile(self)?;
             return Ok(player);
         }
-        let (mut graph, controls) = routing::Graph::compile(&self.tracks, false, self.sample_rate)?;
+        let (mut graph, controls) = routing::Graph::compile(
+            &self.tracks,
+            false,
+            self.sample_rate,
+            self.grouping.uncompensated,
+        )?;
         if let Some(graph) = &mut graph {
             graph.place_outputs(&self.outputs);
         }
@@ -713,7 +721,12 @@ impl Session {
         heard.check_strips()?;
         let heard = heard.played()?;
         let end = self.end()?;
-        routing::Graph::check(&heard.tracks, self.sample_rate, end)?;
+        routing::Graph::check(
+            &heard.tracks,
+            self.sample_rate,
+            end,
+            self.grouping.uncompensated,
+        )?;
         let score = midi::Score::compile(&heard)?;
         let scales = score.scales(&heard)?;
         heard.beats(&score, end)?;
