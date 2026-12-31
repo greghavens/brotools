@@ -583,17 +583,17 @@ impl Studio {
     /// The selected range, or the selected clip with all that belongs to it.
     pub(super) fn area(&self) -> Result<Area> {
         let doc = self.doc.as_ref().ok_or("open a session")?;
-        if let Some(span) = self.span.as_ref().filter(|s| !s.range().is_empty()) {
+        if let Some((span, range)) = self.span.as_ref().zip(self.time_range()) {
             let tracks = board::reach(doc, span.tracks());
             if tracks.is_empty() {
                 return Err("select a range on audio tracks".into());
             }
             let own = span.tracks().into_inner();
-            let clips = doc.clips_in(&tracks, &span.range());
+            let clips = doc.clips_in(&tracks, &range);
             return Ok(Area {
                 tracks,
                 own,
-                range: span.range(),
+                range,
                 hidden: hidden(doc, &clips)?,
                 clips,
             });
@@ -1666,8 +1666,11 @@ impl Studio {
         };
         let mut span = tools::Span::new(first, range.start);
         span.extend(last, range.end);
-        if span.tracks() == now.tracks() {
+        if now.lane().is_some() {
             span = span.in_lane(now.lane());
+            if span.tracks() != now.tracks() {
+                span = span.leave_lane(self.end);
+            }
         }
         self.reveal = Some(if how == Select::ExtendDown {
             last
