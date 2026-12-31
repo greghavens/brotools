@@ -201,6 +201,12 @@ pub struct Grouping {
     /// Members of a VCA master also follow their group. Off is the standard.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub led_follow: bool,
+    /// What Solo buttons do, and the AFL/PFL path.
+    #[serde(skip_serializing_if = "is_unused")]
+    pub listen: Listen,
+}
+fn is_unused(listen: &Listen) -> bool {
+    *listen == Listen::default()
 }
 impl Default for Grouping {
     fn default() -> Self {
@@ -210,6 +216,7 @@ impl Default for Grouping {
             globals: BTreeSet::from([Volume, Mute, Solo, AutomationMode]),
             suspended: false,
             led_follow: false,
+            listen: Listen::default(),
         }
     }
 }

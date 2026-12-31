@@ -1,7 +1,7 @@
 //! I/O Setup: outputs on one page, buses on the other. Everything that is done
 //! there commits as a single undo step.
 use super::*;
-use brotools_engine::{Pan, PanDepth, Send as BusSend, Track};
+use brotools_engine::{Listen, Pan, PanDepth, Send as BusSend, Track};
 
 /// Both sides where they came from.
 pub(super) fn wide(depth: PanDepth) -> Pan {
@@ -89,7 +89,10 @@ impl Studio {
                 .max_height(high)
                 .min_scrolled_height(high)
                 .show(ui, |ui| match editor.page {
-                    Page::Output => editor.outputs.grid(ui, main, wide),
+                    Page::Output => {
+                        editor.solo_path(ui);
+                        editor.outputs.grid(ui, main, wide);
+                    }
                     Page::Bus => editor.strips(ui),
                 });
             ui.separator();
@@ -134,6 +137,24 @@ impl Editor {
             name: String::new(),
             error: String::new(),
         }
+    }
+    /// Where soloed tracks go in the modes AFL and PFL.
+    fn solo_path(&mut self, ui: &mut egui::Ui) {
+        let path = &mut self.draft.grouping.listen.path;
+        let all = self.draft.outputs.iter().map(|o| o.name.clone());
+        let all = std::iter::once(Listen::MASTER.to_owned()).chain(all);
+        ui.horizontal(|ui| {
+            ui.label("AFL/PFL Path");
+            let shown = path.clone().unwrap_or_else(|| "None".into());
+            egui::ComboBox::from_id_salt("solo path")
+                .selected_text(shown)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(path, None, "None");
+                    for name in all {
+                        ui.selectable_value(path, Some(name.clone()), name);
+                    }
+                });
+        });
     }
     /// Has the draft take the outputs, or says why it cannot.
     fn settle(&mut self) -> bool {

@@ -152,7 +152,10 @@ impl Session {
             sample_rate: self.sample_rate,
             minimum_frames: None,
             locations: vec![],
-            grouping: Default::default(),
+            grouping: Box::new(super::Grouping {
+                listen: self.grouping.listen.clone(),
+                ..Default::default()
+            }),
             timecode: Default::default(),
             pan_depth: Default::default(),
             bit_depth: Default::default(),
@@ -565,6 +568,7 @@ impl Strips {
         player.clear_outputs(out.len());
         let glide = (player.rate / 200).max(1);
         player.draw_sends(Some(glide));
+        player.aim_solo();
         let (Some(graph), Some(trims)) = (&mut player.graph, &mut player.monitor) else {
             return;
         };

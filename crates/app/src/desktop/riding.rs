@@ -2424,6 +2424,7 @@ impl Studio {
         }
         let mut fits = true;
         let marks = self.riding.marked(doc);
+        self.solo.listen(doc, &play.mixer);
         for (i, level) in levels.iter().enumerate() {
             fits &= play.mixer.set(i, level);
             if let Some(&mark) = marks.get(&i) {
