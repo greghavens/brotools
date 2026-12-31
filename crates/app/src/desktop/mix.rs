@@ -13,7 +13,7 @@ const NARROW: f32 = 49.;
 /// Slots stand in groups of five, A-E and F-J.
 const BANK: usize = 5;
 const RACK: f32 = 107.;
-const PATHS: f32 = 51.;
+const PATHS: f32 = 54.;
 const MAIN: f32 = 519.;
 /// What the fader and its meter take of that.
 const THROW: f32 = 250.;
@@ -963,16 +963,16 @@ fn strip(
     }
     if look.show.io {
         ui.painter()
-            .rect_filled(at(y + 2., 3., 49., part), 2., SHADE);
+            .rect_filled(at(y + 2., 3., 52., part), 2., SHADE);
         head(ui, y, "I / O");
         if sounds {
-            let place = at(y + 14., 5., 17., slot);
+            let place = at(y + 17., 5., 17., slot);
             let choice = arm::source(ui, place, look.doc, look.track, look.arm.width);
             ask = choice.map(Ask::Source).or(ask);
-            ask = tracks::output(ui, at(y + 32., 5., 17., slot), track, look.rack.paths).or(ask);
+            ask = tracks::output(ui, at(y + 35., 5., 17., slot), track, look.rack.paths).or(ask);
         }
         if vca {
-            let place = at(y + 14., 5., 17., slot);
+            let place = at(y + 17., 5., 17., slot);
             let act = groups::assignment(ui, place, look.doc, look.track);
             ask = act.map(Ask::Track).or(ask);
         }
@@ -1297,7 +1297,11 @@ pub(super) fn show_meter(
             break;
         }
         p.text(
-            pos2(area.left() + 14., y(1. - mark as f32 / FLOOR).max(top + 3.)),
+            // The lowest one stands whole above the edge.
+            pos2(
+                area.left() + 14.,
+                y(1. - mark as f32 / FLOOR).clamp(top + 3., bottom - 3.),
+            ),
             Align2::RIGHT_CENTER,
             mark,
             FontId::proportional(8.),

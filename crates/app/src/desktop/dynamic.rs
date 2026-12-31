@@ -184,7 +184,7 @@ impl Studio {
         }
         (self.part, self.began) = (None, None);
         self.release("Stopped");
-        self.cursor = at;
+        self.set_out_from(at);
         if let Err(e) = self.roll(p, None, count, looped) {
             self.cursor = rest;
             return Err(e);

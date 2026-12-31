@@ -7,7 +7,7 @@ use brotools_engine::{
 use skin::*;
 use std::collections::BTreeMap;
 
-const SIZE: egui::Vec2 = vec2(620., 330.);
+const SIZE: egui::Vec2 = vec2(620., 360.);
 /// Channels as the panel of a mixer has them, whatever the order of the device is.
 const PANEL: [&str; 14] = [
     "L", "C", "R", "Ls", "Rs", "Lss", "Rss", "Lsr", "Rsr", "LFE", "Ltf", "Rtf", "Ltr", "Rtr",

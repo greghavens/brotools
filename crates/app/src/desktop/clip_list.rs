@@ -5,6 +5,7 @@ use brotools_engine::{Clip, Laying, Row, Seat};
 use egui::{Button, Key, RichText};
 use skin::*;
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
     rc::Rc,
@@ -34,7 +35,12 @@ pub(super) enum By {
 /// A row as it shows.
 struct Shown {
     row: Row,
+    /// Its name with all that tells it from others.
     label: String,
+    /// The letters of it where others go on in another way.
+    places: Vec<usize>,
+    /// What fits in a column of this width.
+    short: RefCell<Option<(f32, String)>>,
     /// Where it is on tracks.
     spots: Vec<(usize, usize)>,
     /// A track has it, be it on a playlist that does not show.
@@ -243,6 +249,8 @@ impl Bin {
             let full = |f: (u64, u16)| row.offset == 0 && row.frames == f.0;
             rows.push(Shown {
                 label: row.name.clone(),
+                places: vec![],
+                short: RefCell::default(),
                 used: listed.is_used(),
                 spots: listed.spots,
                 start: listed.clip.start,
@@ -252,6 +260,7 @@ impl Bin {
             });
         }
         name_apart(&mut rows, doc.sample_rate);
+        mark_places(&mut rows);
         rows.retain(|shown| {
             shown.row.name.to_lowercase().contains(&view.find)
                 && (!self.hide_whole || !shown.whole)
@@ -423,6 +432,25 @@ fn name_apart(rows: &mut [Shown], rate: u32) {
         }
     }
 }
+/// Finds where each label parts from any other one: in the order of the alphabet, those
+/// before it and those behind it.
+fn mark_places(rows: &mut [Shown]) {
+    let mut order = (0..rows.len()).collect::<Vec<_>>();
+    order.sort_by(|a, b| rows[*a].label.cmp(&rows[*b].label));
+    for _ in 0..2 {
+        let (mut open, mut last) = (Vec::new(), None::<usize>);
+        for &n in &order {
+            if let Some(last) = last.replace(n) {
+                let both = rows[last].label.chars().zip(rows[n].label.chars());
+                let same = both.take_while(|(a, b)| a == b).count();
+                open.retain(|at| *at < same);
+                open.push(same);
+            }
+            rows[n].places.extend(&open);
+        }
+        order.reverse();
+    }
+}
 /// Clips for new tracks: one for each, or all of a width together.
 fn sets(clips: &[(Clip, bool)], in_a_row: bool) -> Vec<Vec<(Clip, bool)>> {
     if !in_a_row {
@@ -485,21 +513,75 @@ pub(super) fn alone(doc: &Session, project: &Path, clip: &Clip) -> Result<Sessio
     one.lay_clip(project, clip, 0, 0, (false, false))?;
     Ok(one)
 }
+/// The most of a label that fits. Its beginning stays, and every word or time that tells
+/// it from another one, or only the letter that does if there is no room for more.
+fn shortened(label: &str, places: &[usize], fits: &dyn Fn(&str) -> bool) -> String {
+    if fits(label) {
+        return label.into();
+    }
+    let letters = label.chars().collect::<Vec<_>>();
+    let word = |n: &usize| letters[*n].is_alphanumeric() || ".:".contains(letters[*n]);
+    let text = |stays: &[bool], first: usize| {
+        let shows = |n: usize| n < first || stays.get(n).is_none_or(|s| *s);
+        let mut out = String::new();
+        for (n, letter) in letters.iter().enumerate() {
+            // A gap of one letter would take as much room.
+            match shows(n) || (n == 0 || shows(n - 1)) && shows(n + 1) {
+                true => out.push(*letter),
+                false if out.ends_with('…') => {}
+                false => out.push('…'),
+            }
+        }
+        out
+    };
+    let places = places.iter().copied().filter(|at| *at < letters.len());
+    let places = places.collect::<BTreeSet<_>>();
+    let mut stays = vec![false; letters.len()];
+    places.iter().for_each(|at| stays[*at] = true);
+    // Whole words, the last ones first, as long as some of the name is left.
+    for &at in places.iter().rev() {
+        let mut more = stays.clone();
+        let before = (0..at).rev().take_while(word);
+        let behind = (at + 1..letters.len()).take_while(word);
+        before.chain(behind).for_each(|n| more[n] = true);
+        if fits(&text(&more, 3)) {
+            stays = more;
+        }
+    }
+    let (mut low, mut high) = (1, letters.len() + 1);
+    while high - low > 1 {
+        let middle = (low + high) / 2;
+        match fits(&text(&stays, middle)) {
+            true => low = middle,
+            false => high = middle,
+        }
+    }
+    text(&stays, low)
+}
 /// The name of a row. Whole files are bold, and those that are missing slant.
-fn name_row(ui: &egui::Ui, at: Rect, ink: C, value: &str, whole: bool, offline: bool) {
+fn name_row(ui: &egui::Ui, at: Rect, ink: C, shown: &Shown, offline: bool) {
     let format = egui::TextFormat {
         font_id: egui::FontId::proportional(11.),
         color: ink,
         italics: offline,
         ..Default::default()
     };
-    let mut job = egui::text::LayoutJob::single_section(value.into(), format);
-    job.break_on_newline = false;
-    job.wrap = egui::text::TextWrapping::truncate_at_width(at.width() - 0.5);
     let p = ui.painter();
-    let galley = p.layout_job(job);
+    let lay = |text: &str, wide: f32| {
+        let mut job = egui::text::LayoutJob::single_section(text.into(), format.clone());
+        job.break_on_newline = false;
+        job.wrap = egui::text::TextWrapping::truncate_at_width(wide);
+        p.layout_job(job)
+    };
+    let room = at.width() - 0.5;
+    let mut short = shown.short.borrow_mut();
+    if short.as_ref().is_none_or(|s| s.0 != room) {
+        let fits = |text: &str| lay(text, f32::INFINITY).size().x <= room;
+        *short = Some((room, shortened(&shown.label, &shown.places, &fits)));
+    }
+    let galley = lay(short.as_ref().map_or("", |s| &s.1), room);
     let place = pos2(at.left(), at.center().y - galley.size().y / 2.);
-    if whole {
+    if shown.whole {
         // The font of the windows has no bold letters.
         p.galley(place + vec2(0.5, 0.), galley.clone(), ink);
     }
@@ -628,7 +710,7 @@ impl Studio {
                 let place = Rect::from_min_max(r.min + vec2(20., 0.), r.max);
                 let offline = shown.channels.is_none();
                 let ink = if offline { LABEL } else { C::WHITE };
-                name_row(ui, place, ink, &shown.label, shown.whole, offline);
+                name_row(ui, place, ink, shown, offline);
                 press.widget_info(|| {
                     egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, &shown.label)
                 });
