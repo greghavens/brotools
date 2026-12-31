@@ -871,7 +871,7 @@ impl Out {
     }
     fn take_on(
         &mut self,
-        player: Player,
+        mut player: Player,
         clock: Option<Arc<Clock>>,
         cue: Option<Cue>,
         follows: Option<Arc<Control>>,
@@ -880,6 +880,9 @@ impl Out {
     ) -> Result<Playback> {
         if self.failed() {
             return Err("the output device has stopped".into());
+        }
+        if !player.streams() {
+            player.stream()?;
         }
         let halt = follows.as_ref().map(|last| last.halt.clone());
         // It goes on with what the last one has left of its count-off.
