@@ -1070,10 +1070,13 @@ impl Studio {
         let playback = playback.inspect_err(|_| self.disarm_rides())?;
         let counting = playback.ctrl.waits.load(Relaxed) > 0;
         self.riding.begin(&playback, goes_on);
+        let stamp = playback.stamp;
         self.playback = Some(playback);
         self.paused = false;
         self.aside = false;
         self.prepared = self.setup();
+        // Another plug-in can be open by now, which this one is without.
+        self.prepared.4 = stamp;
         let told = if counting { count::TOLD } else { "Playing" };
         self.transport_status = told.into();
         self.playback_warning.clear();
@@ -1252,12 +1255,19 @@ impl Studio {
             self.give_up_wait();
             return Ok(());
         }
-        if matches!(a, Action::Save(_) | Action::RecoveryCopy)
-            && let Some(doc) = &self.doc
-            && self.hosts.ask(doc, &a)?
-        {
-            self.status = "Waiting for the plug-ins to save their settings".into();
-            return Ok(());
+        let mut captured = None;
+        if matches!(a, Action::Save(_) | Action::RecoveryCopy) {
+            captured = self.hosts.captured();
+            if captured.is_none() {
+                // What is held right now belongs to it.
+                self.commit_pending_mix();
+                if let Some(doc) = &self.doc
+                    && self.hosts.ask(doc, &self.path, &a)?
+                {
+                    self.status = "Waiting for the plug-ins to save their settings".into();
+                    return Ok(());
+                }
+            }
         }
         if matches!(a, Action::Wait) {
             self.turn_wait();
@@ -1477,48 +1487,12 @@ impl Studio {
                     }
                 );
             }
-            Action::Save(copy) => {
-                if self.original.is_some() {
-                    return self.save_pro_tools(copy);
-                }
-                let Some(doc) = &self.doc else { return Ok(()) };
-                if !copy
-                    && !self.unsaved
-                    && let Some(old) = &self.saved
-                {
-                    let old = self.disk.as_ref().unwrap_or(old);
-                    let backup = doc.save_revision(&self.path, old, &mut self.pool)?;
-                    self.status = format!("Saved · Previous version in {}", backup.display());
-                    self.tell_loose();
-                } else {
-                    let mut dialog =
-                        FileDialog::new().add_filter("Bro Tools session", &["brotools", "json"]);
-                    if self.unsaved
-                        && let (Some(folder), Some(name)) =
-                            (self.path.parent(), self.path.file_name())
-                    {
-                        dialog = dialog
-                            .set_directory(folder)
-                            .set_file_name(name.to_string_lossy());
-                    } else {
-                        dialog = dialog.set_file_name("Session.brotools");
-                    }
-                    let Some(mut path) = dialog.save_file() else {
-                        return Ok(());
-                    };
-                    if path.extension().is_none() {
-                        path.set_extension("brotools");
-                    }
-                    let next = doc.rebase(&self.path, &path)?;
-                    self.save_native(next, path)?;
-                }
-                self.saved = self.doc.clone();
-                self.disk = None;
-                self.unsaved = false;
-                self.recovery.clean();
-            }
+            Action::Save(copy) => self.save(copy, captured)?,
             Action::RecoveryCopy => {
-                let Some(doc) = &self.doc else { return Ok(()) };
+                let Some(mut doc) = captured.map(|c| c.doc).or_else(|| self.doc.clone()) else {
+                    return Ok(());
+                };
+                self.hosts.note(&mut doc);
                 if let Some(mut path) = FileDialog::new()
                     .set_title("Save edits without verifying or copying audio")
                     .add_filter("Bro Tools session", &["brotools"])
@@ -3567,6 +3541,90 @@ impl Studio {
 }
 impl Studio {
     /// Writes a new project and goes on in it.
+    /// Writes one revision of the session. Whatever was edited since that was captured
+    /// goes on being the open session, and stays unsaved.
+    fn save(&mut self, copy: bool, captured: Option<hosts::Captured>) -> Result<()> {
+        let Some(open) = self.doc.clone() else {
+            return Ok(());
+        };
+        let (doc, mut later) = match captured {
+            Some(own) if own.base == open => (own.doc, None),
+            Some(own) => (own.doc, Some(open)),
+            None => {
+                let mut doc = open;
+                self.hosts.note(&mut doc);
+                (doc, None)
+            }
+        };
+        if later.is_some() && self.original.is_some() {
+            // Its questions are about the session that is open.
+            return Err(
+                "the session was edited while the plug-ins said their settings, so nothing was \
+                 saved. Save it once more"
+                    .into(),
+            );
+        }
+        self.doc = Some(doc);
+        let made = self.write_session(copy, &mut later);
+        if let Some(mut later) = later {
+            self.hosts.note(&mut later);
+            self.doc = Some(later);
+            if self.dirty() {
+                self.recovery.changed();
+            }
+        }
+        made
+    }
+    /// The open session as it is. What was edited `later` follows it to another place.
+    fn write_session(&mut self, copy: bool, later: &mut Option<Session>) -> Result<()> {
+        if self.original.is_some() {
+            return self.save_pro_tools(copy);
+        }
+        let Some(doc) = &self.doc else { return Ok(()) };
+        if !copy
+            && !self.unsaved
+            && let Some(old) = &self.saved
+        {
+            let old = self.disk.as_ref().unwrap_or(old);
+            let backup = doc.save_revision(&self.path, old, &mut self.pool)?;
+            self.status = format!("Saved · Previous version in {}", backup.display());
+            self.tell_loose();
+        } else {
+            let mut dialog =
+                FileDialog::new().add_filter("Bro Tools session", &["brotools", "json"]);
+            if self.unsaved
+                && let (Some(folder), Some(name)) = (self.path.parent(), self.path.file_name())
+            {
+                dialog = dialog
+                    .set_directory(folder)
+                    .set_file_name(name.to_string_lossy());
+            } else {
+                dialog = dialog.set_file_name("Session.brotools");
+            }
+            let Some(mut path) = dialog.save_file() else {
+                return Ok(());
+            };
+            if path.extension().is_none() {
+                path.set_extension("brotools");
+            }
+            self.save_elsewhere(path, later)?;
+        }
+        self.saved = self.doc.clone();
+        self.disk = None;
+        self.unsaved = false;
+        self.recovery.clean();
+        Ok(())
+    }
+    fn save_elsewhere(&mut self, path: PathBuf, later: &mut Option<Session>) -> Result<()> {
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let next = doc.rebase(&self.path, &path)?;
+        // Both or none, as they have to be in the same place.
+        let moved = later.as_ref().map(|l| l.rebase(&self.path, &path));
+        let moved = moved.transpose()?;
+        self.save_native(next, path)?;
+        *later = moved;
+        Ok(())
+    }
     fn save_native(&mut self, next: Session, path: PathBuf) -> Result<()> {
         if !path
             .extension()
