@@ -1089,6 +1089,10 @@ impl Graph {
     pub fn failed(&self) -> Option<String> {
         self.racks.iter().find_map(Rack::failed)
     }
+    /// Whether a plug-in rings on for longer by now than was reckoned with.
+    pub fn rings_longer(&self) -> bool {
+        self.racks.iter().any(Rack::rings_longer)
+    }
     /// Whether anything moves by itself in a plug-in.
     pub fn moves(&self) -> bool {
         self.racks.iter().any(Rack::moves)
