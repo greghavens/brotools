@@ -596,7 +596,8 @@ pub fn arrivals(tracks: &[Track], rate: u32, off: bool) -> Result<Vec<Passage>> 
     let mut ahead = tracks.iter().map(sounds).collect::<Vec<Option<i64>>>();
     let ends = |(t, l): (&Track, &Lag)| match t.routing.exact {
         true => Some(i64::MAX / 2),
-        false => t.routing.output.is_none().then_some(l.offset),
+        // What is noted at a strip is ahead of its own offset.
+        false => (t.routing.output.is_none().then_some(l.offset)).max(t.routing.noted.map(|_| 0)),
     };
     let mut pushed = tracks.iter().zip(&lags).map(ends).collect::<Vec<_>>();
     for _ in 0..=tracks.len() {
