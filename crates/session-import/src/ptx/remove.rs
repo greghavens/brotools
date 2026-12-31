@@ -458,7 +458,7 @@ fn possible(c: &Container, doc: &Document, missing: &[usize]) -> Result<BTreeSet
 }
 
 /// The document without these strips, or an error if some list cannot do that.
-fn without(c: &Container, doc: &Document, gone: &BTreeSet<usize>) -> Result<Vec<u8>> {
+pub(super) fn without(c: &Container, doc: &Document, gone: &BTreeSet<usize>) -> Result<Vec<u8>> {
     let mixer = doc.mixer.as_ref().ok().and_then(|m| m.as_ref());
     let mixer = mixer.ok_or_else(unknown)?;
     let ids = mixer.strips.iter().map(|s| s.id).collect::<Vec<_>>();
