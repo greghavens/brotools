@@ -4,9 +4,15 @@ use super::*;
 use brotools_engine::{Pan, PanSide, Send as BusSend, Track};
 use riding::{Hand, What};
 use skin::*;
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 use tracks::Ask;
 use window::plate;
+
+#[path = "send_views.rs"]
+pub(super) mod views;
 
 const SIZE: egui::Vec2 = vec2(236., 360.);
 /// What stands above the controls.
@@ -27,8 +33,18 @@ pub(super) struct Sends {
     origin: Option<Pan>,
     /// How the two sides of each send go together.
     links: BTreeMap<Whose, Link>,
+    /// The slots whose controls stand in the racks of the main window.
+    expanded: BTreeSet<usize>,
+    main: Grip,
     #[cfg(test)]
     pub area: Option<Rect>,
+}
+/// The same for a send that is held in the main window.
+#[derive(Clone, Copy, Default)]
+struct Grip {
+    held: bool,
+    spent: bool,
+    origin: Option<Pan>,
 }
 /// The marks of a track and of its send. A copy of a track has sends with the
 /// same marks.
@@ -92,8 +108,11 @@ impl Sends {
     /// Another session begins.
     pub fn clear(&mut self) {
         let next = self.next;
+        self.overtake();
         *self = Self {
             next,
+            expanded: std::mem::take(&mut self.expanded),
+            main: self.main,
             ..Self::default()
         };
     }
@@ -129,6 +148,24 @@ impl Sends {
     /// again.
     pub fn overtake(&mut self) {
         self.spent |= self.held;
+        self.main.spent |= self.main.held;
+    }
+    /// A button went down on a send in the main window, where its pan is this.
+    /// Returns false if what it moved is gone.
+    pub fn grip(&mut self, holds: bool, pan: Option<Pan>) -> bool {
+        if !self.main.spent && holds {
+            self.main.held = true;
+            self.main.origin = self.main.origin.or(pan);
+        }
+        !self.main.spent
+    }
+    /// Escape came while a send was held there, whether or not it had moved.
+    pub fn overtake_main(&mut self) {
+        self.main.spent |= self.main.held;
+    }
+    /// The main window holds nothing any more.
+    pub fn loosen(&mut self) {
+        self.main = Grip::default();
     }
 }
 
@@ -226,15 +263,6 @@ impl Look<'_> {
             text(ui, middle, Align2::CENTER_CENTER, 11., LABEL, line);
             return wish;
         };
-        let pre = Key::new("Pre-fader", "Ahead of the fader and the mute of the track");
-        let pre = pre.lit(now.pre_fader, BLUE);
-        if plate(ui, at(179., 26., 24., 17.), pre, "Pre").clicked() {
-            let next = BusSend {
-                pre_fader: !now.pre_fader,
-                ..now.clone()
-            };
-            wish = Some(Wish::Do(Ask::Send(slot, next)));
-        }
         let follows = now.pan.is_none();
         let help = "Follow Main Pan: the pan of the track counts. \
             Switching it on removes the pan automation of this send. \
@@ -252,12 +280,7 @@ impl Look<'_> {
             let wire = mix::Wire::Change(usize::MAX, slot, next);
             wish = Some(Wish::Do(Ask::Wire(wire)));
         }
-        let shown = now.pan.or(self.track.pan).unwrap_or(Pan {
-            left: self.track.balance,
-            right: None,
-            center: 0.,
-        });
-        let both = shown.right.is_some() && !follows;
+        let both = !follows && placed(&now, self.track).right.is_some();
         for (x, name, help, on, next) in [
             (
                 190.,
@@ -298,6 +321,73 @@ impl Look<'_> {
             };
             icons::mark(ui, place, art, ink);
         }
+        let controls = Controls {
+            track: self.track,
+            slot,
+            now: &now,
+            link: Some(self.link),
+            origin: self.origin,
+        };
+        let side = |x: f32| (at(x + 4., 78., 40., 40.), Some(at(x, 122., 48., 16.)));
+        let places = Places {
+            fader: at(156., 74., 50., 278.),
+            level: Some(at(35., 200., 60., 17.)),
+            mute: at(41., 156., 48., 22.),
+            pre: (at(179., 26., 24., 17.), "Pre"),
+            knob: side(41.),
+            knobs: [side(12.), side(70.)],
+        };
+        let moved = controls.show(ui, &places, touched);
+        let below = all.min + vec2(65., 226.);
+        text(ui, below, Align2::CENTER_CENTER, 10., LABEL, "dB");
+        wish.or(moved.map(Wish::Do))
+    }
+}
+/// The pan that a send goes by.
+fn placed(send: &BusSend, track: &Track) -> Pan {
+    send.pan.or(track.pan).unwrap_or(Pan {
+        left: track.balance,
+        right: None,
+        center: 0.,
+    })
+}
+/// Where the controls of a send stand. The number below a knob and the level can
+/// be left out.
+struct Places {
+    fader: Rect,
+    level: Option<Rect>,
+    mute: Rect,
+    pre: (Rect, &'static str),
+    /// The only knob, or the left and the right one.
+    knob: (Rect, Option<Rect>),
+    knobs: [(Rect, Option<Rect>); 2],
+}
+/// The controls of a send, in whatever window they are.
+struct Controls<'a> {
+    /// As it is heard at this moment.
+    track: &'a Track,
+    slot: usize,
+    now: &'a BusSend,
+    link: Option<Link>,
+    /// Where the pan stood when the button went down.
+    origin: Option<Pan>,
+}
+impl Controls<'_> {
+    /// Also notes the controls that a button is down on.
+    fn show(&self, ui: &mut egui::Ui, places: &Places, touched: &mut Vec<What>) -> Option<Ask> {
+        let (now, slot) = (self.now, self.slot);
+        let mut ask = None;
+        let pre = Key::new("Pre-fader", "Ahead of the fader and the mute of the track");
+        let (place, word) = places.pre;
+        if plate(ui, place, pre.lit(now.pre_fader, BLUE), word).clicked() {
+            let next = BusSend {
+                pre_fader: !now.pre_fader,
+                ..now.clone()
+            };
+            ask = Some(Ask::Send(slot, next));
+        }
+        let follows = now.pan.is_none();
+        let shown = placed(now, self.track);
         let mut next = now.clone();
         let mut pan = shown;
         // What cannot be moved here still shows where it is.
@@ -308,58 +398,58 @@ impl Look<'_> {
                 (PanSide::Right, pan.right.as_mut()),
             ];
             let alone = shown.right.is_none();
-            for (n, (side, value)) in sides.into_iter().enumerate() {
+            for ((side, value), place) in sides.into_iter().zip(places.knobs) {
                 let Some(value) = value else { continue };
-                let x = if alone { 41. } else { 12. + 58. * n as f32 };
+                let (knob, field) = if alone { places.knob } else { place };
                 let name = match (alone, side) {
                     (true, _) => "Pan",
                     (_, PanSide::Left) => "Left pan",
                     (_, PanSide::Right) => "Right pan",
                 };
-                let held = mix::dial(ui, at(x + 4., 78., 40., 40.), name, value);
-                let field = at(x, 122., 48., 16.);
-                let typed = ui.put(field, tracks::pan_field(value));
-                if held || typed.is_pointer_button_down_on() {
+                let mut held = mix::dial(ui, knob, name, value);
+                if let Some(field) = field {
+                    let typed = ui.put(field, tracks::pan_field(value));
+                    held |= typed.is_pointer_button_down_on();
+                }
+                if held {
                     self.touch_pan(side, touched);
                 }
             }
         });
         if pan != shown {
-            let link = if both { self.link } else { Link::default() };
+            let both = !follows && shown.right.is_some();
+            let link = self.link.filter(|_| both).unwrap_or_default();
             link.join(self.origin.unwrap_or(shown), shown, &mut pan);
             next.pan = Some(pan);
         }
         let mute = Key::new("Mute send", "Mute").lit(now.mute, ORANGE);
-        if plate(ui, at(41., 156., 48., 22.), mute, "M").clicked() {
+        if plate(ui, places.mute, mute, "M").clicked() {
             let slots = slot..slot + 1;
             let (every, on) = (false, !now.mute);
-            wish = Some(Wish::Do(Ask::MuteSends { slots, every, on }));
+            ask = Some(Ask::MuteSends { slots, every, on });
         }
         ui.scope(|ui| {
             tracks::numbers(ui);
-            let field = at(35., 200., 60., 17.);
-            let typed = ui.put(field, mix::decibel_field(&mut next.gain));
-            let held = mix::fader(ui, at(156., 74., 50., 278.), &mut next.gain);
-            if (held || typed.is_pointer_button_down_on())
+            let typed = places
+                .level
+                .map(|at| ui.put(at, mix::decibel_field(&mut next.gain)));
+            let typed = typed.is_some_and(|t| t.is_pointer_button_down_on());
+            let held = mix::fader(ui, places.fader, &mut next.gain);
+            if (held || typed)
                 && let Ok(slot) = u8::try_from(slot)
             {
                 touched.push(What::Send(slot));
             }
         });
-        let below = all.min + vec2(65., 226.);
-        text(ui, below, Align2::CENTER_CENTER, 10., LABEL, "dB");
-        if wish.is_none() && next != now {
-            wish = Some(Wish::Do(Ask::Send(slot, next)));
-        }
-        wish
+        ask.or((next != *now).then_some(Ask::Send(slot, next)))
     }
     /// A linked side is held along with the one under the mouse.
     fn touch_pan(&self, side: PanSide, touched: &mut Vec<What>) {
-        let Ok(slot) = u8::try_from(self.view.slot) else {
+        let Ok(slot) = u8::try_from(self.slot) else {
             return;
         };
         touched.push(What::SendPan(slot, side));
-        if self.link.on {
+        if self.link.is_some_and(|l| l.on) {
             let other = match side {
                 PanSide::Left => PanSide::Right,
                 PanSide::Right => PanSide::Left,
