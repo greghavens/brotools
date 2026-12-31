@@ -787,3 +787,48 @@ fn tapping_along_finds_the_end() -> Result<()> {
     assert_eq!(d.end, "3|4|000");
     Ok(())
 }
+/// Clips that Beat Detective has cut go to the bars and beats they stand for.
+#[test]
+fn separated_clips_are_conformed_to_the_beats() -> Result<()> {
+    // The sounds are 10,000 frames apart, and a 16th note has 6,000.
+    let conformed = |change: fn(&mut Detective)| -> Result<Vec<u64>> {
+        let mut w = window()?;
+        select(&mut w, 0..48_000, (0, 1));
+        let mut d = analyzed(&w);
+        w.studio.action(d.cuts(&w.studio).unwrap());
+        let before = w.studio.doc.clone();
+        (d.mode, d.contains) = (Mode::Conform, 16);
+        change(&mut d);
+        let moves = w.studio.conform(&d)?;
+        w.studio.run(Action::Command(Command::Conform(moves)))?;
+        assert_eq!(starts(&w, 0), starts(&w, 1));
+        assert_eq!(w.studio.span.as_ref().unwrap().range(), 0..48_000);
+        let done = starts(&w, 0);
+        // One step, unless every clip has stayed.
+        if w.studio.doc != before {
+            w.studio.run(Action::Undo(false))?;
+        }
+        assert!(w.studio.doc == before);
+        Ok(done)
+    };
+    let check = |now: Vec<u64>, wanted: &[usize]| {
+        assert_eq!(now.len(), wanted.len(), "{now:?}");
+        now.iter().zip(wanted).for_each(|(n, w)| near(*n, *w));
+    };
+    check(conformed(|_| ())?, &[0, 12_000, 18_000, 30_000, 42_000]);
+    check(
+        conformed(|d| d.strength = Some(50))?,
+        &[0, 11_000, 19_000, 30_000, 41_000],
+    );
+    // All are within two thirds of half the way to the next line.
+    check(
+        conformed(|d| d.exclude = Some(70))?,
+        &[0, 10_000, 20_000, 30_000, 40_000],
+    );
+    // The second eighth of each beat comes where a triplet has its third.
+    check(
+        conformed(|d| d.swing = Some((8, 100)))?,
+        &[0, 6_000, 18_000, 30_000, 40_000],
+    );
+    Ok(())
+}
