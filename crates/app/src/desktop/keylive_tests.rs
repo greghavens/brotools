@@ -957,12 +957,12 @@ fn a_take_without_a_near_end_goes_on_until_stop() -> Result<()> {
     let mut room = Room::new()?;
     room.0.studio.rolls.on = [true, true];
     room.0.studio.rolls.amounts = [4_800, 4_800];
-    let range = 9_600..u64::MAX;
+    let range = 100..u64::MAX;
     room.0.studio.mark(tools::Span::over(KEYS..=KEYS, &range))?;
     room.0.record()?;
     room.step(80);
     let live = room.0.studio.tape.live.as_ref();
     let at = live.expect("the take goes on").at;
-    assert!((9_600..48_000).contains(&at), "{at}");
+    assert!((9_600..24_000).contains(&at), "{at}");
     room.stop()
 }
