@@ -1,7 +1,7 @@
 //! Where tracks and sends can go: the outputs of the session and its buses.
 use super::*;
 use audio_io::Pick;
-use brotools_engine::{HardwareOutput, MOST_OUTPUTS, Track};
+use brotools_engine::{HardwareOutput, Layout, MOST_OUTPUTS, Track};
 
 /// The grid shows no more than this, also of a wider device.
 const COLUMNS: u16 = 128;
@@ -85,6 +85,11 @@ fn place(o: &HardwareOutput) -> Pick {
         stereo: o.stereo,
     }
 }
+/// How many channels it has.
+fn count(o: &HardwareOutput) -> u16 {
+    let stereo = 1 + u16::from(o.stereo);
+    o.wide.map_or(stereo, |w| w.speakers().len() as u16)
+}
 fn meet(a: Pick, b: Pick) -> bool {
     a.first <= b.last() && b.first <= a.last()
 }
@@ -148,6 +153,7 @@ impl Outputs {
             name: self.fresh(draft, at),
             first: at.first,
             stereo: true,
+            ..Default::default()
         };
         self.chosen = Some(self.rows.len());
         self.rows.push((None, new));
@@ -187,6 +193,7 @@ impl Outputs {
                 name: self.fresh(draft, at),
                 first: at.first,
                 stereo: true,
+                ..Default::default()
             };
             self.rows.push((was, new));
         }
@@ -252,7 +259,7 @@ impl Outputs {
                 .on_hover_text("Its channels are chosen in Playback Engine");
             let format = egui::Label::new(kind(main.stereo));
             ui.put(part(row, NAME + 8., FORMAT), format);
-            cells(ui, row, main, columns, None);
+            cells(ui, row, (main, None), columns, None);
             for i in 0..self.rows.len() {
                 let row = line(ui, columns);
                 ui.push_id(i, |ui| self.row(ui, row, i, columns));
@@ -275,18 +282,29 @@ impl Outputs {
             egui::UiBuilder::new().max_rect(part(row, NAME + 8., FORMAT)),
             |ui| {
                 let list = egui::ComboBox::from_id_salt("format").width(FORMAT - 4.);
-                let list = list.selected_text(kind(own.stereo));
+                let list = list.selected_text(own.wide.map_or(kind(own.stereo), Layout::name));
                 let list = list.show_ui(ui, |ui| {
                     for stereo in [false, true] {
-                        ui.selectable_value(&mut own.stereo, stereo, kind(stereo));
+                        let on = own.wide.is_none() && own.stereo == stereo;
+                        if ui.selectable_label(on, kind(stereo)).clicked() {
+                            (own.wide, own.stereo) = (None, stereo);
+                        }
+                    }
+                    for (layout, name) in Layout::ALL {
+                        if ui
+                            .selectable_label(own.wide == Some(layout), name)
+                            .clicked()
+                        {
+                            (own.wide, own.stereo) = (Some(layout), true);
+                        }
                     }
                 });
                 touched |= list.response.clicked();
             },
         );
-        if let Some(n) = cells(ui, row, place(own), columns, Some(i)) {
+        if let Some(n) = cells(ui, row, (place(own), own.wide), columns, Some(i)) {
             // The right side of a pair needs a channel too.
-            own.first = n.min(columns - 1 - u16::from(own.stereo));
+            own.first = n.min(columns.saturating_sub(count(own)));
             touched = true;
         }
         if touched {
@@ -324,11 +342,20 @@ fn kind(stereo: bool) -> &'static str {
     }
 }
 /// The channels of a path, and the one that is clicked if it is one of the rows.
-fn cells(ui: &egui::Ui, row: Rect, at: Pick, columns: u16, of: Option<usize>) -> Option<u16> {
+fn cells(
+    ui: &egui::Ui,
+    row: Rect,
+    (at, wide): (Pick, Option<Layout>),
+    columns: u16,
+    of: Option<usize>,
+) -> Option<u16> {
     let mut clicked = None;
     for n in 0..columns {
         let place = cell(row, n);
-        let on = (at.first..=at.last()).contains(&n);
+        let last = wide.map_or(at.last(), |w| {
+            at.first.saturating_add(w.speakers().len() as u16 - 1)
+        });
+        let on = (at.first..=last).contains(&n);
         let fill = match (on, of) {
             (true, Some(_)) => ACCENT,
             (true, None) => DIM,
@@ -347,8 +374,11 @@ fn cells(ui: &egui::Ui, row: Rect, at: Pick, columns: u16, of: Option<usize>) ->
                 (true, true) => "L",
                 (true, false) => "R",
             };
+            let speaker = wide.map(|w| &w.speakers()[usize::from(n - at.first)]);
+            let side = speaker.map_or(side, |s| s.name);
+            let size = if side.len() > 1 { 8. } else { 11. };
             let middle = place.center();
-            skin::text(ui, middle, Align2::CENTER_CENTER, 11., C::BLACK, side);
+            skin::text(ui, middle, Align2::CENTER_CENTER, size, C::BLACK, side);
         }
         if of.is_some() {
             let press = ui.interact(place, ui.id().with(n), egui::Sense::click());
