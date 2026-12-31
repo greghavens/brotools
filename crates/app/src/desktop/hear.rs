@@ -982,7 +982,7 @@ impl Studio {
             .collect()
     }
     /// Lets keyboards play on what is ready for them, and on nothing else.
-    fn turn_thru(&self) {
+    fn turn_thru(&self) -> (Instant, Vec<brotools_engine::midi_heard::Listen>) {
         let out = self.ears.out.is_some();
         let sound = self.ears.sound.as_ref().filter(|_| out);
         let mut tracks = self.thru_tracks();
@@ -993,17 +993,18 @@ impl Studio {
             live: s.live.clone(),
             kept: s.kept.clone(),
         });
-        self.inputs.thru.turn(strips, tracks, self.cursor);
+        self.inputs.thru.turn(strips, tracks, self.cursor)
     }
     /// Keyboards play on nothing until the next poll, and what they held ends.
     /// A recording to a file of its own does not poll until it is over.
     pub(super) fn end_thru(&self) {
         self.inputs.thru.turn(None, vec![], self.cursor);
     }
-    /// Keyboards go where they belong at once, not only with the next poll.
-    pub(super) fn turn_keys(&mut self) {
+    /// Keyboards go where they belong at once, not only with the next poll. Returns which
+    /// have gone from a track that heard them, and when.
+    pub(super) fn turn_keys(&mut self) -> (Instant, Vec<brotools_engine::midi_heard::Listen>) {
         self.open_inputs();
-        self.turn_thru();
+        self.turn_thru()
     }
     /// The tracks whose inputs are to be heard.
     fn heard_now(&self, list: &[Listen]) -> BTreeSet<usize> {
