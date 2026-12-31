@@ -1,7 +1,8 @@
 //! Elastic Audio: clips that play a stretched copy of their recording. Warp markers
 //! hold moments of the recording at places of the copy, and what lies between two of
 //! them is stretched or squeezed to fit. The copy is a file of its own, made ahead of
-//! playback, and the recording is only ever read.
+//! playback, and the recording is only ever read. The pitch of a clip is shifted in the
+//! same pass: it is stretched further, and played that much faster.
 use super::*;
 use render::{NewFile, Watch};
 use std::collections::BTreeSet;
@@ -57,6 +58,29 @@ pub struct Warp {
     pub right: Option<Side>,
     /// In order. Ahead of the first and behind the last one nothing is stretched.
     pub marks: Vec<WarpMark>,
+    /// How much higher it sounds, in hundredths of a semitone.
+    #[serde(default, skip_serializing_if = "is_unshifted")]
+    pub cents: i32,
+}
+fn is_unshifted(cents: &i32) -> bool {
+    *cents == 0
+}
+/// Two octaves, up or down.
+pub const MOST_CENTS: i32 = 2_400;
+pub(super) fn is_shift(cents: i32) -> bool {
+    (-MOST_CENTS..=MOST_CENTS).contains(&cents)
+}
+impl Clip {
+    /// How much higher it sounds than its recording, in hundredths of a semitone.
+    pub fn cents(&self) -> i32 {
+        self.props.warp.as_ref().map_or(0, |w| w.cents)
+    }
+    /// How many frames of its recording it plays.
+    pub fn recorded(&self) -> f64 {
+        let marks = self.props.warp.as_ref().map_or(&[][..], |w| &w.marks);
+        let map = Map::of(marks);
+        map.source((self.offset + self.frames) as f64) - map.source(self.offset as f64)
+    }
 }
 impl Warp {
     /// Every recording it was made from.
@@ -82,7 +106,10 @@ pub enum WarpEdit {
     Move(u64, u64),
     /// The start, or the end, goes there, and all of the clip is stretched.
     Stretch(bool, u64),
-    /// No marker is left, and nothing is stretched.
+    /// It sounds so many hundredths of a semitone higher than its recording, and has
+    /// this many frames.
+    Tune(i32, u64),
+    /// No marker is left, and nothing is stretched or shifted.
     Clear,
     /// All of it is made again like this.
     How(Elastic),
@@ -160,6 +187,19 @@ fn plan(sides: &[&Clip], edit: WarpEdit, how: Elastic, length: u64, more: u64) -
         }
     }
     let marks = clip.props.warp.as_ref().map_or(&[][..], |w| &w.marks);
+    let cents = match edit {
+        WarpEdit::Tune(cents, _) => cents,
+        WarpEdit::Clear => 0,
+        _ => clip.cents(),
+    };
+    if !is_shift(cents) {
+        return Err("the pitch goes up or down by two octaves at most".into());
+    }
+    if cents != 0 && how == Elastic::Varispeed {
+        let why = "with Varispeed the pitch follows the length. Set the pitch to 0, \
+                   or choose another kind of Elastic Audio";
+        return Err(why.into());
+    }
     let old = Map::of(marks);
     let (first, last) = (clip.offset as i64, (clip.offset + clip.frames) as i64);
     let place = |at: u64| at as i64 - clip.start as i64 + first;
@@ -199,8 +239,14 @@ fn plan(sides: &[&Clip], edit: WarpEdit, how: Elastic, length: u64, more: u64) -
             let own = map.0.iter_mut().find(|m| m.1 == from);
             own.ok_or("this warp marker is gone")?.1 = to;
         }
-        WarpEdit::Stretch(ahead, to) => {
+        WarpEdit::Tune(_, frames) if frames == clip.frames => {}
+        WarpEdit::Stretch(..) | WarpEdit::Tune(..) => {
             let end = clip.start + clip.frames;
+            let (ahead, to) = match edit {
+                WarpEdit::Stretch(ahead, to) => (ahead, to),
+                WarpEdit::Tune(_, frames) => (false, clip.start.saturating_add(frames)),
+                _ => (false, end),
+            };
             let frames = match ahead {
                 true => end.checked_sub(to),
                 false => to.checked_sub(clip.start),
@@ -224,9 +270,13 @@ fn plan(sides: &[&Clip], edit: WarpEdit, how: Elastic, length: u64, more: u64) -
         WarpEdit::How(_) => {}
     }
     map.check()?;
+    if cents != 0 && map.0.is_empty() {
+        // It says where the file begins.
+        mark(&mut map, first);
+    }
     let stretched = !old.plain() || clip.props.warp.iter().any(|w| w.media != clip.media);
     let quiet = matches!(edit, WarpEdit::Add(_)) && stretched;
-    let plain = map.plain() && !quiet;
+    let plain = map.plain() && !quiet && cents == 0;
     // Where anything of a clip goes that is heard with a moment of the recording.
     let along = |at: i64| match edit {
         WarpEdit::Add(_) | WarpEdit::How(_) => at,
@@ -306,8 +356,9 @@ fn plan(sides: &[&Clip], edit: WarpEdit, how: Elastic, length: u64, more: u64) -
             sha256: side.sha256.clone(),
             right: side.right.clone(),
             marks: vec![],
+            cents,
         });
-        (warp.how, warp.marks) = (how, marks.clone());
+        (warp.how, warp.marks, warp.cents) = (how, marks.clone(), cents);
         (new.start, new.offset, new.frames) = (start, first, last - first);
         new.fades = side.fades.map(|f| {
             let [from, high, low, to] = ramps(&f).map(settle);
@@ -365,7 +416,7 @@ impl Session {
         let own = self.tracks.get(t).and_then(|t| t.clips.get(c));
         let own = own.ok_or("choose an audio clip")?;
         let place = |c: &Clip| (c.start, c.frames, c.offset, c.props.layer);
-        let marks = |c: &Clip| c.props.warp.as_ref().map(|w| w.marks.clone());
+        let marks = |c: &Clip| c.props.warp.as_ref().map(|w| (w.marks.clone(), w.cents));
         let mut all = vec![(t, c)];
         for other in self.linked([t]).into_iter().filter(|o| *o != t) {
             let mut clips = self.tracks[other].clips.iter();
@@ -471,7 +522,12 @@ impl Session {
                 h.sha256 = Some(found);
             }
             let audio = heard.iter().map(|h| h.audio.as_slice()).collect::<Vec<_>>();
-            let made = stretch(&audio, &map, usize::try_from(length)?, how, rate, watch)?;
+            let long = usize::try_from(length)?;
+            let cents = clips.first().map_or(0, Clip::cents);
+            let made = match cents {
+                0 => stretch(&audio, &map, long, how, rate, watch)?,
+                _ => shift(&audio, &map, long, (how, cents), rate, watch)?,
+            };
             for (h, audio) in heard.iter().zip(made) {
                 let file = write(h, &audio, rate, (reserved, watch))?;
                 let media = portable_path(&file.canonicalize()?, &root);
@@ -639,6 +695,67 @@ fn stretch(
                 *slot = get(side, map.source(at as f64).round() as i64);
             }
         }
+    }
+    Ok(out)
+}
+/// The same with another pitch. The sound is made longer by as much as it goes up, and
+/// then played that much faster.
+fn shift(
+    sides: &[&[Frame]],
+    map: &Map,
+    length: usize,
+    (how, cents): (Elastic, i32),
+    rate: u32,
+    watch: &Watch,
+) -> Result<Vec<Vec<Frame>>> {
+    let long = (length as f64 * 2f64.powf(f64::from(cents) / 1200.)).round();
+    // Something is always left of what is not empty.
+    let long = long.max(length.min(1) as f64);
+    let speed = long / (length as f64).max(1.);
+    // All of it is stretched now, also ahead of the first marker and behind the last.
+    let ends = [0, length as i64].map(|at| (map.source(at as f64).round() as i64, at));
+    let mut wide = map.0.clone();
+    wide.extend(ends);
+    wide.sort_unstable_by_key(|m| m.1);
+    wide.dedup_by_key(|m| m.1);
+    let place = |at: i64| (at as f64 * speed).round() as i64;
+    let mut wide = Map(wide.into_iter().map(|m| (m.0, place(m.1))).collect());
+    // Going down, two that are neighbors can meet.
+    wide.0.dedup_by_key(|m| m.1);
+    let made = stretch(sides, &wide, long as usize, how, rate, watch)?;
+    // Without what is too high for this speed.
+    const WINGS: f64 = 16.;
+    const FINE: f64 = 512.;
+    let cut = (1. / speed).min(1.);
+    let wing = WINGS / cut;
+    let kernel = (0..=(wing * FINE) as usize + 1).map(|n| {
+        let x = n as f64 / FINE;
+        let turn = std::f64::consts::PI * x * cut;
+        let sinc = if n == 0 { 1. } else { turn.sin() / turn };
+        let window = 0.5 + 0.5 * (std::f64::consts::PI * (x / wing).min(1.)).cos();
+        (sinc * window * cut) as f32
+    });
+    let kernel = kernel.collect::<Vec<_>>();
+    let mut out = Vec::with_capacity(made.len());
+    for side in &made {
+        let mut own = Vec::with_capacity(length);
+        for at in 0..length {
+            if at.is_multiple_of(1 << 14) {
+                watch.go_on()?;
+            }
+            let at = at as f64 * speed;
+            let first = (at - wing).ceil().max(0.) as usize;
+            let last = ((at + wing).floor() as usize + 1).min(side.len());
+            let mut sum = [0f32; 2];
+            for (i, frame) in (first..last).zip(&side[first.min(last)..last]) {
+                let far = (i as f64 - at).abs() * FINE;
+                let (n, part) = (far as usize, far.fract() as f32);
+                let weight = kernel[n] + (kernel[n + 1] - kernel[n]) * part;
+                sum = [sum[0] + frame[0] * weight, sum[1] + frame[1] * weight];
+            }
+            own.push(sum);
+        }
+        out.push(own);
     }
     Ok(out)
 }

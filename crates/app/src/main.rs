@@ -231,6 +231,8 @@ struct Control {
     beats: AtomicU64,
     /// The turns that it goes on counting from.
     inherited: AtomicU64,
+    /// Reads what its player needs from a frame on.
+    seeker: Option<Box<dyn Fn(u64) + Send + Sync>>,
 }
 /// Where a stream is, and how it got there.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -259,7 +261,7 @@ impl Control {
         self.beats.store(count + 2, Release);
     }
     /// The frame that is heard at this moment, below zero ahead of the first. None before
-    /// the first block.
+    /// the first block, in a pause and behind the end.
     fn heard_at(&self, at: Instant, rate: u32) -> Option<f64> {
         let [began, frame, late] = (0..100).find_map(|_| {
             let count = self.beats.load(Acquire);
@@ -270,6 +272,13 @@ impl Control {
         })?;
         let since = nanos(at) as f64 - began as f64 - late as f64;
         (began > 0).then(|| frame as i64 as f64 + since / 1e9 * f64::from(rate))
+    }
+    /// Has everything there that sounds after a jump to this frame. Call it ahead of
+    /// that, and never in the callback.
+    fn prepare(&self, frame: u64) {
+        if let Some(seeker) = &self.seeker {
+            seeker(frame);
+        }
     }
     /// None while a seek is on its way. Until it goes on from another one, that
     /// of the other.
@@ -729,6 +738,8 @@ impl Renderer {
             clock.playing(count, now, time.playback.duration_since(time.callback));
         }
         if commands != [0; 2] {
+            // Whatever is asked for now takes the place of a start in time.
+            self.due = None;
             self.change();
             self.drain_until = None;
         }
@@ -765,8 +776,11 @@ impl Renderer {
             }
         }
         let frame = self.player.position() as i64 - self.wait as i64;
+        // What rings on behind the end, or a pause, has no place of its own.
+        let runs = self.playing && !self.retiring && self.player.position() < self.player.end();
+        let began = if runs { nanos(now) } else { 0 };
         self.ctrl
-            .beats([nanos(now), frame as u64, late.as_nanos() as u64]);
+            .beats([began, frame as u64, late.as_nanos() as u64]);
         self.start = (self.player.position(), self.player.turns());
         if self.wait > 0 && (self.retiring || !self.playing) {
             self.wait = 0;
@@ -848,7 +862,12 @@ impl Renderer {
         }
         let live = if self.carries { live } else { &[] };
         self.fed |= !live.is_empty();
+        let at = self.player.position();
         self.player.render_with(frames, live);
+        let gaps = self.player.take_gaps();
+        if gaps > 0 {
+            self.ctrl.notices.lack(gaps, at);
+        }
         if let Some(cue) = self.cue.as_mut().filter(|_| self.playing) {
             cue.gone += frames.len() as u64;
         }
@@ -923,7 +942,11 @@ fn play(player: Player, id: Option<&String>) -> Result<()> {
             let cmd = match line.trim() {
                 "pause" => PAUSE,
                 "play" => PLAY,
-                "stop" => STOP,
+                "stop" => {
+                    // It goes back to the start.
+                    input.prepare(0);
+                    STOP
+                }
                 "quit" => {
                     input.done.store(true, Relaxed);
                     break;
@@ -933,7 +956,10 @@ fn play(player: Player, id: Option<&String>) -> Result<()> {
                     .and_then(|n| n.parse::<u64>().ok())
                     .filter(|n| *n < STOP - 1)
                 {
-                    Some(n) => n + 1,
+                    Some(n) => {
+                        input.prepare(n);
+                        n + 1
+                    }
                     None => {
                         eprintln!("invalid command");
                         continue;

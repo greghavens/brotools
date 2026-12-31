@@ -216,6 +216,7 @@ impl Player {
         keys.follow(self.graph.as_ref(), self.monitor.as_deref());
         keys.player.playing = runs;
         keys.player.render(&mut keys.spare[..count]);
+        self.lost.keys = keys.player.take_gaps() > 0 || keys.player.lost.lacked;
         let tap = keys.player.tap.as_mut()?;
         if runs {
             for (i, pad) in keys.pads.iter_mut().filter(|p| !p.1.is_empty()) {

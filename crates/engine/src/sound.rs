@@ -1,5 +1,6 @@
 //! What a recording looks like from any distance.
 use super::*;
+use disk::Media;
 use std::ops::Range;
 
 /// So many frames are measured as one, and as many of those as one again.
@@ -42,10 +43,26 @@ impl Measure {
 /// Made once for a recording. Any stretch of it can then be measured without
 /// going through all of its samples. Each level has longer blocks.
 pub(super) struct Summary(Vec<Vec<Measure>>);
+/// The first level of one, made piece by piece. Each piece but the last has whole blocks.
+#[derive(Default)]
+pub(super) struct Gathering(Vec<Measure>);
+impl Gathering {
+    pub fn add(&mut self, audio: &[Frame]) {
+        let blocks = audio.as_chunks::<BLOCK>().0.iter();
+        self.0.extend(blocks.map(|b| Measure::of(b)));
+    }
+    pub fn finish(self) -> Summary {
+        Summary::over(self.0)
+    }
+}
 impl Summary {
     pub fn new(audio: &[Frame]) -> Self {
-        let first = audio.as_chunks::<BLOCK>().0.iter();
-        let mut levels = vec![first.map(|b| Measure::of(b)).collect::<Vec<_>>()];
+        let mut all = Gathering::default();
+        all.add(audio);
+        all.finish()
+    }
+    fn over(first: Vec<Measure>) -> Self {
+        let mut levels = vec![first];
         while let Some(last) = levels.last().filter(|l| l.len() > BLOCK) {
             let next = last.as_chunks::<BLOCK>().0.iter();
             let next = next.map(|b| Measure::all(b)).collect();
@@ -67,7 +84,7 @@ impl Summary {
 
 /// One side of a clip as it was when it was loaded, for drawing it.
 pub struct Sound {
-    audio: Arc<Vec<Frame>>,
+    audio: Media,
     summary: Arc<Summary>,
     part: Range<usize>,
     /// Without one, both channels count.
@@ -75,7 +92,7 @@ pub struct Sound {
 }
 impl Sound {
     pub(super) fn new(
-        audio: &Arc<Vec<Frame>>,
+        audio: &Media,
         summary: &Arc<Summary>,
         clip: &Clip,
         side: Option<usize>,
@@ -100,6 +117,12 @@ impl Sound {
             side: self.side,
         }
     }
+    /// Drawing goes on without what cannot be read.
+    fn shown(&self, part: Range<usize>) -> std::borrow::Cow<'_, [Frame]> {
+        let count = part.len();
+        let own = self.audio.part(part);
+        own.unwrap_or_else(|_| vec![[0.; 2]; count].into())
+    }
     /// With the number of frames there are.
     fn measure(&self, frames: Range<usize>) -> (Measure, usize) {
         let at = |n: usize| self.part.start.saturating_add(n).min(self.part.end);
@@ -107,11 +130,15 @@ impl Sound {
         let count = part.len();
         let blocks = part.start.div_ceil(BLOCK)..part.end / BLOCK;
         if blocks.is_empty() {
-            return (Measure::of(&self.audio[part]), count);
+            return (Measure::of(&self.shown(part)), count);
         }
-        let all = Measure::of(&self.audio[part.start..blocks.start * BLOCK])
+        if !self.audio.is_held() {
+            // A few frames at the edges are not worth going to the disk for each point.
+            return (self.summary.blocks(0, blocks.clone()), blocks.len() * BLOCK);
+        }
+        let all = Measure::of(&self.shown(part.start..blocks.start * BLOCK))
             .and(&self.summary.blocks(0, blocks.clone()))
-            .and(&Measure::of(&self.audio[blocks.end * BLOCK..part.end]));
+            .and(&Measure::of(&self.shown(blocks.end * BLOCK..part.end)));
         (all, count)
     }
     /// The lowest and highest value between two frames of the clip.
@@ -157,7 +184,7 @@ mod tests {
             "frames": 290_000, "gain": 1.});
         let clip = serde_json::from_value::<Clip>(clip).unwrap();
         for side in [None, Some(0), Some(1)] {
-            let sound = Sound::new(&audio, &summary, &clip, side).unwrap();
+            let sound = Sound::new(&Media::held(audio.clone()), &summary, &clip, side).unwrap();
             let mut parts = vec![0..1, 0..290_000, 30..32, 31..95, 95..289_999, 7..7];
             parts.extend([
                 5_000..5_300,
@@ -194,7 +221,7 @@ mod tests {
         let clip = serde_json::json!({"media": "a.wav", "start": 0, "offset": 0,
             "frames": audio_len, "gain": 1.});
         let clip = serde_json::from_value::<Clip>(clip).unwrap();
-        let sound = Sound::new(&Arc::new(audio), &summary, &clip, None).unwrap();
+        let sound = Sound::new(&Media::held(Arc::new(audio)), &summary, &clip, None).unwrap();
         for part in [1 << 20..(1 << 20) + 64, (1 << 20) + 32..(1 << 20) + 64] {
             assert_eq!(sound.power(part), quiet);
         }
@@ -202,7 +229,7 @@ mod tests {
         // Far above full scale, as float files allow.
         let huge = Arc::new(vec![[2_f32.powi(62); 2]; audio_len]);
         let summary = Arc::new(Summary::new(&huge));
-        let sound = Sound::new(&huge, &summary, &clip, Some(0)).unwrap();
+        let sound = Sound::new(&Media::held(huge), &summary, &clip, Some(0)).unwrap();
         assert_eq!(sound.power(0..4_096), 2_f32.powi(62));
     }
     #[test]
@@ -213,7 +240,7 @@ mod tests {
             let clip = serde_json::json!({"media": "a.wav", "start": 0, "offset": offset,
                 "frames": frames, "gain": 1.});
             let clip = serde_json::from_value::<Clip>(clip).unwrap();
-            Sound::new(&audio, &summary, &clip, None).is_ok()
+            Sound::new(&Media::held(audio.clone()), &summary, &clip, None).is_ok()
         };
         assert!(made(0, 100) && made(99, 1));
         assert!(!made(0, 101) && !made(10, 0) && !made(u64::MAX, 2));

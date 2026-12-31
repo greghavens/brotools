@@ -9,6 +9,9 @@ pub(super) struct Notices {
     first: AtomicU64,
     changes: AtomicU64,
     denied: AtomicBool,
+    /// Recordings that were not read in time, and the first place of them.
+    gaps: AtomicU64,
+    lacked: AtomicU64,
 }
 
 impl Notices {
@@ -33,6 +36,11 @@ impl Notices {
         }
         true
     }
+    pub fn lack(&self, count: u64, frame: u64) {
+        let first = frame.saturating_add(1);
+        let _ = self.lacked.compare_exchange(0, first, Relaxed, Relaxed);
+        self.gaps.fetch_add(count, Release);
+    }
     // Only call from the control thread.
     pub fn summary(&self) -> String {
         let mut parts = Vec::new();
@@ -40,6 +48,13 @@ impl Notices {
         if count > 0 {
             let first = self.first.load(Relaxed).saturating_sub(1);
             parts.push(format!("{count} xrun(s), possible gap near frame {first}"));
+        }
+        let gaps = self.gaps.load(Acquire);
+        if gaps > 0 {
+            let first = self.lacked.load(Relaxed).saturating_sub(1);
+            parts.push(format!(
+                "the disk was too slow {gaps} time(s), silence near frame {first}"
+            ));
         }
         let changes = self.changes.load(Relaxed);
         if changes > 0 {
