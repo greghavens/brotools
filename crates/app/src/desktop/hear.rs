@@ -228,7 +228,7 @@ impl Sound {
                 *made = send.unmoved();
             }
         }
-        mixer.listen(&doc.grouping.listen, |i| ear.contains(&i));
+        mixer.listen(&doc.grouping.listen, solo.any(), |i| ear.contains(&i));
         fit
     }
     /// Lets out the tracks in `on` that still come by these routes.
