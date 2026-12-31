@@ -242,7 +242,7 @@ impl Studio {
     /// Send the cursor to a tick, whose frame this is. New notes go to that very
     /// tick for as long as the cursor stays there.
     pub(super) fn seek_exactly(&mut self, tick: u64, frame: u64) {
-        self.action(Action::Seek(frame));
+        self.action(Action::Place(frame));
         // A recording or a loop does not let it go anywhere.
         if self.cursor == frame.min(self.end) {
             self.editors.mark = Some((tick, self.cursor));
