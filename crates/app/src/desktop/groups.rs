@@ -96,9 +96,11 @@ pub(super) fn set_insert(doc: &mut Session, track: usize, slot: usize, next: Ins
         }
     }
     if let (Some(from), Some(to)) = (&old.foreign, &next.foreign) {
-        let known = from.values.keys().chain(to.values.keys());
-        let changed = known.filter(|k| from.values.get(k) != to.values.get(k));
-        let changed = changed.copied().collect::<BTreeSet<_>>();
+        let moved = to.values.all().iter();
+        let moved = moved.filter(|v| from.values.get(v.0) != Some(v.1));
+        let gone = from.values.all().iter().map(|v| v.0);
+        let gone = gone.filter(|id| to.values.get(*id).is_none());
+        let changed = moved.map(|v| v.0).chain(gone).collect::<Vec<_>>();
         if changed.is_empty() || from.id != to.id {
             return;
         }
@@ -111,11 +113,11 @@ pub(super) fn set_insert(doc: &mut Session, track: usize, slot: usize, next: Ins
             let Some(kept) = kept.filter(|k| (&k.format, &k.id) == (&to.format, &to.id)) else {
                 continue;
             };
-            for id in &changed {
+            for &id in &changed {
                 match to.values.get(id) {
-                    Some(value) => kept.values.insert(*id, *value),
+                    Some(value) => kept.values.insert(id, value),
                     None => kept.values.remove(id),
-                };
+                }
             }
         }
         return;
