@@ -2,7 +2,7 @@
 //! names begin with `test/`, and numbers follow.
 use super::{
     Frame, Result,
-    wire::{BLOCK, Kind, Knob},
+    wire::{BLOCK, Kind, Knob, STATE, Saved},
 };
 use std::{collections::VecDeque, thread, time::Duration};
 
@@ -19,6 +19,20 @@ pub trait Unit: Send {
     fn set(&mut self, _id: u32, _value: f64) {}
     fn run(&mut self, audio: &mut [Frame; BLOCK]);
     fn reset(&mut self) {}
+    /// Begins to say what it wants to be given back. `saved` has it later.
+    fn save(&mut self) {}
+    fn saved(&mut self) -> Option<Saved> {
+        Some(Saved::Nothing)
+    }
+    /// Whether it changed by itself since this was asked last.
+    fn changed(&mut self) -> bool {
+        false
+    }
+    /// Gives back what it has said once, before the next block. Sets its controls
+    /// too.
+    fn load(&mut self, _state: &[u8]) -> Result<()> {
+        Err("the plug-in takes back no state".into())
+    }
 }
 /// What happens at a block, counted from zero.
 enum At {
@@ -33,6 +47,9 @@ enum At {
     Nonsense,
     /// It wants to be this late from now on.
     Shift(u32),
+    /// It changes its level by itself, once and for all, and crashes this many
+    /// blocks later.
+    Learn(u64),
 }
 /// Halves the level, and fails as it is told to.
 struct Test {
@@ -43,6 +60,9 @@ struct Test {
     count: u64,
     /// What it multiplies by.
     level: f64,
+    /// It is as large as this, if it says its state.
+    state: Option<usize>,
+    changed: bool,
 }
 /// The only control of a plug-in for tests.
 pub const LEVEL: u32 = 5;
@@ -75,6 +95,12 @@ impl Unit for Test {
         {
             thread::sleep(time);
         }
+        if let At::Learn(more) = self.at
+            && more > 0
+            && self.count == self.when + more
+        {
+            std::process::abort();
+        }
         if self.count == self.when {
             match self.at {
                 At::Nothing | At::Drag(_) => {}
@@ -91,6 +117,7 @@ impl Unit for Test {
                     self.latency = late;
                     self.late.resize(late as usize, [0.; 2]);
                 }
+                At::Learn(_) => (self.level, self.changed) = (0.25, true),
             }
         }
         self.count += 1;
@@ -101,6 +128,27 @@ impl Unit for Test {
     }
     fn reset(&mut self) {
         self.late.iter_mut().for_each(|f| *f = [0.; 2]);
+    }
+    fn saved(&mut self) -> Option<Saved> {
+        let Some(size) = self.state else {
+            return Some(Saved::Nothing);
+        };
+        if size > STATE {
+            return Some(Saved::Failed("the state is too large".into()));
+        }
+        let mut all = vec![7; size.max(8)];
+        all[..8].copy_from_slice(&self.level.to_le_bytes());
+        Some(Saved::State(all.into()))
+    }
+    fn changed(&mut self) -> bool {
+        std::mem::take(&mut self.changed)
+    }
+    fn load(&mut self, state: &[u8]) -> Result<()> {
+        let level = state.first_chunk().filter(|_| self.state.is_some());
+        self.level = f64::from_le_bytes(*level.ok_or("the plug-in takes back no state")?);
+        // It has learnt already.
+        self.at = At::Nothing;
+        Ok(())
     }
 }
 pub fn open(id: &str) -> Result<Box<dyn Unit>> {
@@ -123,6 +171,8 @@ pub fn open(id: &str) -> Result<Box<dyn Unit>> {
         "drag" => at = At::Drag(Duration::from_millis(number(1))),
         "nonsense" => at = At::Nonsense,
         "shift" => at = At::Shift(u32::try_from(number(1))?),
+        "learn" => at = At::Learn(number(1)),
+        "large" => {}
         // Before it says that it is ready.
         "stillborn" => std::process::abort(),
         "asleep" => loop {
@@ -141,5 +191,11 @@ pub fn open(id: &str) -> Result<Box<dyn Unit>> {
         at,
         count: 0,
         level: 0.5,
+        state: match what {
+            "learn" => Some(8),
+            "large" => Some(usize::try_from(number(0))?),
+            _ => None,
+        },
+        changed: false,
     }))
 }
