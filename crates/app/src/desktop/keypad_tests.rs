@@ -699,3 +699,25 @@ fn a_key_of_the_keypad_is_no_part_of_a_name() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn command_and_4_open_and_close_the_automation_window() -> Result<()> {
+    let mut desk = Desk::new()?;
+    let held = |place, repeat| {
+        let mut key = event(Key::Num4, place, repeat);
+        if let egui::Event::Key { modifiers, .. } = &mut key {
+            *modifiers = egui::Modifiers::COMMAND;
+        }
+        vec![key]
+    };
+    desk.frame(held(Key::F24, false));
+    assert!(desk.room.studio.floats.automation);
+    // The 4 above the letters is another key, and one that is held counts once.
+    desk.frame(held(Key::Num4, false));
+    assert!(desk.room.studio.floats.automation);
+    desk.frame(held(Key::F24, false));
+    assert!(!desk.room.studio.floats.automation);
+    // Alone it does what the keypad does.
+    desk.press("4");
+    assert!(!desk.room.studio.floats.automation);
+    Ok(())
+}
