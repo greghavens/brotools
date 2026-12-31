@@ -401,6 +401,7 @@ fn a_frozen_track_shows_its_curve_and_keeps_it() -> Result<()> {
     w.studio.doc.as_mut().unwrap().tracks[0].frozen = Some(Box::new(brotools_engine::Frozen {
         made: 1,
         lead: 0,
+        shift: 0,
         inserts: 0,
         clips: vec![],
     }));
@@ -763,6 +764,7 @@ fn a_nudge_is_refused_where_an_edit_is() -> Result<()> {
     w.studio.doc.as_mut().unwrap().tracks[0].frozen = Some(Box::new(brotools_engine::Frozen {
         made: 1,
         lead: 0,
+        shift: 0,
         inserts: 0,
         clips: vec![],
     }));
