@@ -691,6 +691,7 @@ impl Session {
         }
         let inserts = &self.tracks[track].inserts;
         let notes = plugins::perform(inserts, &score.notes[track], scales, room)?;
+        let notes = plugins::sequenced(inserts, notes, score, room)?;
         if inserts.iter().any(plugins::Insert::plays) {
             return Ok((vec![], plugins::cues(self, track, &notes, score)?));
         }
