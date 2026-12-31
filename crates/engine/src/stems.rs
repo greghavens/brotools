@@ -15,9 +15,10 @@ impl Session {
         if destination.try_exists()? {
             return Err("choose a new stem directory".into());
         }
-        let mut player = self.compile(project, pool)?;
+        let own = self.hosted(pool, plugins::Use::Print);
+        let mut player = own.compile(project, pool)?;
         // What plays, not what the document says.
-        let heard = self.heard()?;
+        let heard = own.heard()?;
         let doc = heard.played()?;
         // Whole sessions include plug-in tails. A chosen range stays exact.
         let limit = player.end()
@@ -97,6 +98,7 @@ impl Session {
             } else {
                 player.render(&mut scratch[..count]);
             }
+            player.sound()?;
             let graph = player.graph.as_ref().ok_or("missing stem graph")?;
             let feeds = writers.iter_mut().zip(&inputs).zip(&late);
             for (slot, ((writer, &index), &late)) in feeds.enumerate() {
