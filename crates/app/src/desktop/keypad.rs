@@ -146,15 +146,24 @@ fn stroke(event: &egui::Event, locked: bool) -> Option<Stroke> {
     Some(if *repeat { Stroke::Again } else { own })
 }
 /// Takes them out of this window in the order in which they came. No other key of the
-/// session has been looked at by then, and whatever is taken here goes nowhere else.
+/// session has been looked at by then, and whatever is taken here goes nowhere else. Whether
+/// a lock really begins shows in this frame, so the keys behind that come again in the next.
 fn take_strokes(ctx: &egui::Context) {
     let mut locked = ctx.data(|d| d.get_temp(lock_id())).unwrap_or(false);
-    let mut new = vec![];
+    let (mut new, mut later) = (vec![], vec![]);
+    let (mut begins, mut guards) = (false, Guards::new(ctx));
     ctx.input_mut(|i| {
         i.events.retain(|e| {
+            if begins {
+                let key = matches!(e, egui::Event::Key { .. } | egui::Event::Text(_));
+                if key {
+                    later.push((e.clone(), guards.of(e)));
+                }
+                return !key;
+            }
             let own = stroke(e, locked);
             match own {
-                Some(Stroke::Digit(..)) => locked = true,
+                Some(Stroke::Digit(..)) => begins = !locked,
                 Some(Stroke::End) => locked = false,
                 _ => {}
             }
@@ -169,6 +178,17 @@ fn take_strokes(ctx: &egui::Context) {
                 .extend(new);
         });
     }
+    if !later.is_empty() {
+        let place = unsure_id(ctx);
+        ctx.data_mut(|d| {
+            d.get_temp_mut_or_default::<Unsure>(place).extend(later);
+        });
+        ctx.request_repaint();
+    }
+}
+/// Whether there is a lock, for the windows that look for its keys after this.
+pub(super) fn tell_lock(ctx: &egui::Context, locked: bool) {
+    ctx.data_mut(|d| d.insert_temp(lock_id(), locked));
 }
 /// Those of all windows since the last time.
 pub(super) fn strokes(ctx: &egui::Context) -> Vec<Stroke> {
@@ -405,11 +425,8 @@ impl Studio {
             asked: self.dialog_open(),
             took: self.tape.live.is_some(),
         };
-        let locked = self.locked().is_some();
-        ctx.data_mut(|d| {
-            d.insert_temp(held_id(), self.keypad.held);
-            d.insert_temp(lock_id(), locked);
-        });
+        ctx.data_mut(|d| d.insert_temp(held_id(), self.keypad.held));
+        tell_lock(ctx, self.locked().is_some());
     }
     fn records_now(&self) -> bool {
         self.recording.is_some() || self.tape.live.is_some()
