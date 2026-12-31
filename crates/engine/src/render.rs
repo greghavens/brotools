@@ -105,6 +105,8 @@ pub(super) struct Job {
     pub from_start: bool,
     /// Let only the sound tell where pieces begin.
     pub detect: bool,
+    /// In time, as its delay and offset come back where the file plays.
+    pub exact: bool,
 }
 impl Job {
     pub fn new(track: usize, inserts: usize) -> Self {
@@ -120,6 +122,7 @@ impl Job {
             whole: false,
             from_start: false,
             detect: false,
+            exact: true,
         }
     }
 }
@@ -368,10 +371,14 @@ impl Session {
         track.mute = line.mute;
         (track.gain, track.gain_points) = (line.gain, line.gain_points);
         // Folders, groups and masters have done their part.
-        *doc.grouping = Grouping::default();
+        *doc.grouping = Grouping {
+            uncompensated: self.grouping.uncompensated,
+            ..Grouping::default()
+        };
         for (i, t) in doc.tracks.iter_mut().enumerate() {
             *t.props = TrackProps {
                 inactive: !self.is_active(i),
+                delay: t.props.delay,
                 ..TrackProps::default()
             };
             if self.is_aside(i) {
@@ -389,6 +396,7 @@ impl Session {
         // The rendered lane is awake, the others sleep as they do in playback.
         doc.tracks[job.track].take = None;
         doc.tracks[job.track].routing.shut = false;
+        doc.tracks[job.track].routing.exact = job.exact;
         let asleep = takes::asleep(&doc.tracks);
         for (t, _) in doc.tracks.iter_mut().zip(asleep).filter(|(_, a)| *a) {
             t.inserts.clear();
