@@ -411,8 +411,10 @@ impl Session {
     }
     /// As `audition`, for a player whose strips report their levels.
     pub fn metered(&self, path: &Path, pool: &mut MediaPool) -> Result<Player> {
+        let stamp = pool.stamp();
         let own = self.hosted(pool, pool.how);
         let mut player = own.plan(path, pool, true)?;
+        player.stamp = stamp;
         if player.graph.is_none() {
             let heard = own.heard()?;
             let tracks = &heard.played()?.tracks;
@@ -425,8 +427,12 @@ impl Session {
         Ok(player)
     }
     fn plan(&self, path: &Path, pool: &mut MediaPool, audition: bool) -> Result<Player> {
+        // Read ahead of them. If one opens meanwhile the player is an old one already.
+        let stamp = pool.stamp();
         if let std::borrow::Cow::Owned(doc) = self.hosted(pool, pool.how) {
-            return doc.plan(path, pool, audition);
+            let mut player = doc.plan(path, pool, audition)?;
+            player.stamp = stamp;
+            return Ok(player);
         }
         if self.version != 1 || self.sample_rate == 0 {
             return Err("invalid version or rate".into());
@@ -589,6 +595,7 @@ impl Session {
             ahead: false,
             until: None,
             whole: false,
+            stamp: pool.stamp(),
         };
         player.foresee();
         Ok(player)
@@ -843,6 +850,8 @@ pub struct Player {
     until: Option<u64>,
     /// What it plays goes into a file with all that rings on.
     whole: bool,
+    /// What the plug-ins of others were when it was made, see `plugins::Hosts::stamp`.
+    stamp: u64,
 }
 /// So many marks of a strip are remembered. Whoever sets a new one looks first,
 /// so no more than two are ever new.
@@ -1127,6 +1136,17 @@ impl Player {
             Some(why) => Err(why.into()),
             None => Ok(()),
         }
+    }
+    /// The plug-ins of others that it was made with. Another number in the pool by now
+    /// means that it is to be made anew.
+    pub fn stamp(&self) -> u64 {
+        self.stamp
+    }
+    /// Whether all that it plays through can be heard by now. For the callback: whatever
+    /// plays goes on until then.
+    pub fn ready(&self) -> bool {
+        let own = self.graph.as_ref().is_none_or(|g| g.ready());
+        own && self.keys.as_ref().is_none_or(|k| k.player().ready())
     }
     /// An error if there would be more to write by now than there was at the start.
     fn rung_out(&self) -> Result<()> {
