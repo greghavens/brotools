@@ -1,7 +1,7 @@
 //! Real plug-ins in a real helper process. Both are built from this repository.
 use brotools_engine::plugins::{Foreign, State};
 use brotools_hosting::{
-    Helper, Hosting, Result,
+    Helper, Hosting, Plugs, Result,
     clap::{Found, Told, name},
     scan::{List, Outcome, Scan, Which},
     wire::{Answer, Ask, BLOCK, Block, Kind, Knob, Saved, VERSION, greeted},
@@ -203,6 +203,10 @@ fn controls_are_told_and_set() -> Result<()> {
         least: 0.,
         most,
         start,
+        now: match id {
+            7 => 1.,
+            _ => start,
+        },
         kind,
     };
     let [mut auto, mut steps, mut shows] = [Kind::default(); 3];
@@ -430,5 +434,69 @@ fn a_scan_outlives_what_it_finds() -> Result<()> {
     let before = kept.clone();
     hosting.keep_in(&mut kept);
     assert_eq!(kept, before);
+    Ok(())
+}
+#[test]
+fn a_file_has_the_real_plug_in_in_it_or_is_not_written() -> Result<()> {
+    use brotools_engine::{MediaPool, Session, plugins::Insert};
+    let dir = tempfile::tempdir()?;
+    let folder = dir.path().join("plug-ins");
+    std::fs::create_dir(&folder)?;
+    std::fs::copy(plugin(), folder.join("a.clap"))?;
+    let store = dir.path().join("list.json");
+    let mut helper = Helper::new(HELPER);
+    let scan = Scan {
+        helper: &helper,
+        folders: std::slice::from_ref(&folder),
+        store: &store,
+        limit: Duration::from_secs(20),
+    };
+    let list = scan.run(Which::New, |_, _, _| true)?;
+    let wav = dir.path().join("Voice.wav");
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: 48_000,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut file = hound::WavWriter::create(&wav, spec)?;
+    for x in (0..20_000).flat_map(|n| sample(0, n)) {
+        file.write_sample(x)?;
+    }
+    file.finalize()?;
+    let path = dir.path().join("Room.brotools");
+    let plain = |e: Box<dyn std::error::Error>| e.to_string();
+    let mut doc = Session::stems(&path, &[wav]).map_err(plain)?;
+    doc.tracks[0].inserts = vec![Insert {
+        foreign: Some(Foreign {
+            format: "clap".into(),
+            id: ID.into(),
+            name: "Gain".into(),
+            values: [(7, 0.25)].into(),
+            ..Foreign::default()
+        }),
+        ..Insert::default()
+    }];
+    for (what, why) in [("late", None), ("crash", Some("Gain on Voice crashed"))] {
+        helper.env = vec![(ASKED.into(), what.into())];
+        let mut pool = MediaPool::default();
+        pool.hosts = Some(std::sync::Arc::new(Plugs::new(
+            helper.clone(),
+            list.clone(),
+        )));
+        let out = dir.path().join(format!("{what}.wav"));
+        let made = doc.printer(&path, &mut pool).and_then(|p| p.bounce(&out));
+        assert_eq!(made.err().map(|e| e.to_string()).as_deref(), why);
+        assert_eq!(out.exists(), why.is_none());
+        if why.is_none() {
+            let all = hound::WavReader::open(&out)?.into_samples::<f32>();
+            let all = all.collect::<std::result::Result<Vec<_>, _>>()?;
+            for (n, x) in all.as_chunks::<2>().0.iter().take(20_000).enumerate() {
+                let wanted = sample(0, n).map(|x| x / 4.);
+                let near = (0..2).all(|c| (x[c] - wanted[c]).abs() < 1e-6);
+                assert!(near, "{n} {x:?}");
+            }
+        }
+    }
     Ok(())
 }
