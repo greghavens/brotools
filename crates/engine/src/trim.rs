@@ -24,7 +24,7 @@ pub enum Edge {
 }
 
 /// The part of a clip in this window. Fades at an edge follow it.
-fn trimmed(clip: &Clip, window: &Range<u64>) -> Result<Option<Clip>> {
+pub(super) fn trimmed(clip: &Clip, window: &Range<u64>) -> Result<Option<Clip>> {
     let Some(mut out) = takes::portion(clip, window.clone())? else {
         return Ok(None);
     };
@@ -296,7 +296,7 @@ impl Session {
 
 impl Clip {
     /// Fades at the edge that moves go with it.
-    fn widen(&mut self, starts: bool, by: u64) {
+    pub(super) fn widen(&mut self, starts: bool, by: u64) {
         let (first, end) = (self.offset, self.offset + self.frames);
         self.frames += by;
         if starts {
