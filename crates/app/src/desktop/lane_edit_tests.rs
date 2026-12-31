@@ -1462,3 +1462,6 @@ fn zoom_toggle_stays_in_a_clicked_or_turned_lane() -> Result<()> {
     assert!(!w.studio.in_lane());
     Ok(())
 }
+
+#[path = "lane_use_tests.rs"]
+mod lane_use;
