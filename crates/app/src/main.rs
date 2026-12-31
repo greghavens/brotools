@@ -734,6 +734,12 @@ impl Renderer {
         self.beside.restart(self.player.sample_rate());
         self.share[1] = self.share[0];
     }
+    /// Whether any of the next `count` frames may hold live inputs, also while they
+    /// fade from its buses.
+    fn holds_live(&self, count: usize) -> bool {
+        let soon = self.wait > 0 && self.wait < count as u64;
+        soon || self.carries || self.share[0] > 0.
+    }
     /// What the next `count` frames hold for the key inputs of live strips, and
     /// when those strips hear their inputs.
     fn beside(&mut self, count: usize) -> (Option<&brotools_engine::Feed>, Option<&stage::Cue>) {
