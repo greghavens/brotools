@@ -5,7 +5,7 @@ use brotools_engine::{Container, Depth, PanDepth};
 use edits::Command;
 use skin::*;
 
-pub(super) const SIZE: egui::Vec2 = vec2(647., 192.);
+pub(super) const SIZE: egui::Vec2 = vec2(647., 144.);
 
 pub(super) fn bits(depth: Depth) -> &'static str {
     match depth {
@@ -87,38 +87,45 @@ impl Studio {
         ui.painter().rect_filled(head, 0., BAR);
         let place = head.left_center() + vec2(8., 0.);
         text(ui, place, Align2::LEFT_CENTER, 11., HEAD, "Session Format");
-        let name = |ui: &egui::Ui, top: f32, left: f32, wide: f32, on: bool, word: &str| {
+        let name = |ui: &egui::Ui, top: f32, left: f32, wide: f32, word: &str| {
             let place = at(top, left, 16., wide).right_center();
-            let ink = if on {
-                LABEL
-            } else {
-                LABEL.gamma_multiply(0.45)
-            };
-            text(ui, place, Align2::RIGHT_CENTER, 10., ink, word);
+            text(ui, place, Align2::RIGHT_CENTER, 10., LABEL, word);
         };
 
+        let called = self.path.file_stem().unwrap_or_default();
+        let called = called.to_string_lossy().into_owned();
+        let end = doc.end().unwrap_or(self.end);
+        let length = rulers::minutes(end, doc.sample_rate);
         let hz = f64::from(doc.sample_rate) / 1000.;
         for (top, left, wide, spot, word, value) in [
-            (36., 0., 87., 91., "Sample Rate:", Some(format!("{hz} kHz"))),
-            (84., 0., 87., 91., "Clock Source:", None),
-            (108., 0., 87., 91., "System Delay:", None),
-            (84., 200., 93., 297., "Ch 1-2 Input:", None),
-            (60., 415., 110., 529., "Session Length:", None),
-            (84., 415., 110., 529., "Incoming Time:", None),
-            (132., 415., 110., 529., "Feet+Frames Rate:", None),
-            (156., 415., 110., 529., "Timecode 2 Rate:", None),
+            (36., 0., 87., 91., "Sample Rate:", format!("{hz} kHz")),
+            (108., 0., 87., 91., "Session Name:", called),
+            (60., 415., 110., 529., "Session Length:", length),
         ] {
-            name(ui, top, left, wide, value.is_some(), word);
-            let place = at(top, spot, 17., if left > 400. { 93. } else { 103. });
+            name(ui, top, left, wide, word);
+            let broad = word == "Session Name:";
+            let place = at(
+                top,
+                spot,
+                17.,
+                if broad {
+                    531.
+                } else if left > 400. {
+                    93.
+                } else {
+                    103.
+                },
+            );
             well(ui, place);
-            if let Some(value) = value {
-                let place = place.left_center() + vec2(5., 0.);
-                text(ui, place, Align2::LEFT_CENTER, 10., NUMBER, &value);
-            }
+            let font = FontId::proportional(10.);
+            let spot = place.left_center() + vec2(5., 0.);
+            // A long name ends with its well.
+            let inside = ui.painter().with_clip_rect(place);
+            inside.text(spot, Align2::LEFT_CENTER, value, font, NUMBER);
         }
 
         let mut act = None;
-        name(ui, 60., 0., 87., true, "Bit Depth:");
+        name(ui, 60., 0., 87., "Bit Depth:");
         let face = Key::new("Bit Depth", "What new recordings are written in");
         let press = window::plate(ui, at(60., 91., 17., 103.), face, bits(doc.bit_depth));
         window::choices(&press, |ui| {
@@ -130,7 +137,7 @@ impl Studio {
                 }
             }
         });
-        name(ui, 36., 200., 93., true, "Audio Format:");
+        name(ui, 36., 200., 93., "Audio Format:");
         let face = Key::new("Audio Format", "What new recordings are written as");
         let press = window::plate(ui, at(36., 297., 17., 103.), face, container(doc.container));
         window::choices(&press, |ui| {
@@ -142,7 +149,7 @@ impl Studio {
                 }
             }
         });
-        name(ui, 60., 200., 93., true, "Interleaved:");
+        name(ui, 60., 200., 93., "Interleaved:");
         let mut on = !doc.split_stereo;
         let told = "New stereo recordings hold both sides in one file";
         let tick = ui.put(
@@ -152,10 +159,10 @@ impl Studio {
         if tick.on_hover_text(told).changed() {
             act = Some(Command::Interleaved(on));
         }
-        name(ui, 132., 0., 87., true, "Pan Depth:");
+        name(ui, 84., 0., 87., "Pan Depth:");
         let face = Key::new("Pan Depth", "Level of a sound that is panned to the center");
         let show = |depth: PanDepth| format!("{:.1} dB", depth.decibels());
-        let press = window::plate(ui, at(132., 91., 17., 103.), face, &show(doc.pan_depth));
+        let press = window::plate(ui, at(84., 91., 17., 103.), face, &show(doc.pan_depth));
         window::choices(&press, |ui| {
             for depth in PanDepth::ALL {
                 let on = depth == doc.pan_depth;
@@ -165,10 +172,10 @@ impl Studio {
                 }
             }
         });
-        name(ui, 108., 415., 110., true, "Timecode Rate:");
+        name(ui, 84., 415., 110., "Timecode Rate:");
         let face = Key::new("Timecode Rate", "Frames per second of the session");
         let word = format!("{} fps", code.rate.name());
-        let press = window::plate(ui, at(108., 529., 17., 93.), face, &word);
+        let press = window::plate(ui, at(84., 529., 17., 93.), face, &word);
         window::choices(&press, |ui| {
             for (rate, name) in Rate::ALL {
                 let on = rate == code.rate;
@@ -181,7 +188,7 @@ impl Studio {
             }
         });
 
-        name(ui, 36., 415., 110., true, "Session Start:");
+        name(ui, 36., 415., 110., "Session Start:");
         let shown = code.rate.show(code.start);
         let typed = self.setup.typed.clone();
         let mut typed = typed.map_or(shown, |t| t.1);

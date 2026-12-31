@@ -76,11 +76,47 @@ pub struct Endpoint {
     pub input: bool,
     pub output: bool,
     pub width: Width,
+    pub offers: Offers,
+}
+/// What a device says it can do.
+#[derive(Default)]
+pub struct Offers {
+    input: Vec<SupportedStreamConfigRange>,
+    output: Vec<SupportedStreamConfigRange>,
+}
+const RATES: [u32; 6] = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000];
+impl Offers {
+    fn of(d: &cpal::Device) -> Self {
+        let input = d.supported_input_configs().into_iter().flatten();
+        let output = d.supported_output_configs().into_iter().flatten();
+        Self {
+            input: input.collect(),
+            output: output.collect(),
+        }
+    }
+    pub fn rates(&self) -> Vec<u32> {
+        let has = |rate: &u32| {
+            let mut all = self.input.iter().chain(&self.output);
+            all.any(|c| (c.min_sample_rate()..=c.max_sample_rate()).contains(rate))
+        };
+        RATES.into_iter().filter(has).collect()
+    }
+    /// The smallest and the largest buffer of each kind of stream that tells.
+    pub fn blocks(&self) -> BTreeSet<(u32, u32)> {
+        let all = self.input.iter().chain(&self.output);
+        let known = all.filter_map(|c| match *c.buffer_size() {
+            SupportedBufferSize::Range { min, max } => Some((min, max)),
+            SupportedBufferSize::Unknown => None,
+        });
+        known.collect()
+    }
 }
 pub struct Found {
     pub endpoints: Vec<Endpoint>,
     /// What the system would use when nothing is selected.
     pub defaults: Width,
+    /// What those offer.
+    pub usual: Offers,
     pub skipped: usize,
 }
 
@@ -93,6 +129,7 @@ pub struct Setup {
     pub output_pick: Option<Pick>,
     pub block: Option<u32>,
     pub defaults: Width,
+    pub usual: Offers,
     pub endpoints: Vec<Endpoint>,
     /// A scan has finished, so `defaults` and `endpoints` say what there is.
     pub scanned: bool,
@@ -137,6 +174,7 @@ fn endpoint(id: String, d: &cpal::Device) -> Endpoint {
         input: d.supports_input(),
         output: d.supports_output(),
         width: Width::of(d),
+        offers: Offers::of(d),
     }
 }
 
@@ -174,12 +212,17 @@ pub fn enumerate() -> ScanResult {
         Some(e) if entries.is_empty() => Err(e),
         _ => {
             let host = cpal::default_host();
+            let offers = |d: Option<cpal::Device>| d.map(|d| Offers::of(&d)).unwrap_or_default();
             let width = |d: Option<cpal::Device>| d.map_or(Width::default(), |d| Width::of(&d));
             Ok(Found {
                 endpoints: entries,
                 defaults: Width {
                     input: width(host.default_input_device()).input,
                     output: width(host.default_output_device()).output,
+                },
+                usual: Offers {
+                    input: offers(host.default_input_device()).input,
+                    output: offers(host.default_output_device()).output,
                 },
                 skipped,
             })
@@ -202,6 +245,44 @@ impl Setup {
             }
         };
         width.map(|w| if input { w.input } else { w.output })
+    }
+    fn offers(&self, input: bool) -> Option<&Offers> {
+        match if input { &self.input } else { &self.output } {
+            None => Some(&self.usual),
+            Some(id) => Some(&self.endpoints.iter().find(|e| e.id == *id)?.offers),
+        }
+    }
+    /// Whether streams of both selected devices open with this buffer. One that
+    /// is unknown, or that cannot run at this rate at all, has no say.
+    pub fn takes(&self, block: u32, rate: Option<u32>) -> bool {
+        let input = |rate, block| {
+            let all = self
+                .offers(true)
+                .into_iter()
+                .flat_map(|o| &o.input)
+                .copied();
+            choose_input(all, rate, block, self.input_pick, 0).is_some()
+        };
+        let output = |rate, block| {
+            let all = self
+                .offers(false)
+                .into_iter()
+                .flat_map(|o| &o.output)
+                .copied();
+            choose_output(all, rate, block, self.output_pick).is_some()
+        };
+        let fits = |rate: u32| {
+            (!input(rate, None) || input(rate, Some(block)))
+                && (!output(rate, None) || output(rate, Some(block)))
+        };
+        match rate {
+            Some(rate) => fits(rate),
+            None => {
+                let runs = |r: &u32| input(*r, None) || output(*r, None);
+                let mut rates = RATES.into_iter().filter(runs).peekable();
+                rates.peek().is_none() || rates.any(fits)
+            }
+        }
     }
     /// What to call the selected device in a message.
     pub fn called(&self, input: bool) -> String {
@@ -242,6 +323,7 @@ impl Setup {
                     self.status = format!("{count} endpoints · {skipped} IDs unavailable");
                     self.endpoints = found.endpoints;
                     self.defaults = found.defaults;
+                    self.usual = found.usual;
                     self.scanned = true;
                     self.scans += 1;
                 }

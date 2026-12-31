@@ -1215,7 +1215,8 @@ impl Studio {
                         return Err(format!("{name} is frozen. Unfreeze it to edit it.").into());
                     }
                     let old = &mut doc.tracks[t].clips[c];
-                    let new = tools::fade_to(old, zone, self.cursor)?;
+                    let mut new = tools::fade_to(old, zone, self.cursor)?;
+                    self.preferences.usual.shape(old, &mut new);
                     may_change(old, &new, self.editing.allow)?;
                     *old = new;
                 }
@@ -1231,7 +1232,7 @@ impl Studio {
                     }
                 }
                 for t in tracks {
-                    doc.tracks[t].crossfade(at, FadeShape::EqualPower)?;
+                    doc.tracks[t].crossfade(at, self.preferences.usual.fades[2])?;
                 }
                 "Crossfaded".into()
             }

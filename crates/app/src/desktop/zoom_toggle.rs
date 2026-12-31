@@ -6,7 +6,7 @@ use skin::*;
 use std::collections::{BTreeMap, BTreeSet};
 use zooming::View;
 
-pub(super) const SIZE: egui::Vec2 = vec2(560., 330.);
+pub(super) const SIZE: egui::Vec2 = vec2(560., 440.);
 /// The lowest that a track is when many share the window.
 const LEAST: f32 = tracks::HEIGHTS[0].1;
 

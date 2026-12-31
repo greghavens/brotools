@@ -977,6 +977,7 @@ fn a_new_send_starts_dark_in_the_place_of_one_that_clipped() -> Result<()> {
         let light = SendMeter {
             level: [1.; 2],
             clipped: true,
+            ..Default::default()
         };
         let shown = |room: &Room| {
             let all = room.studio.meters.sends[2].iter();
