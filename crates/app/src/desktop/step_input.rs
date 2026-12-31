@@ -71,8 +71,9 @@ pub(super) struct StepInput {
     /// When waits for a note began that nothing later has been heard of yet.
     /// The keys that were down then can still turn out to have gone up before.
     parted: Vec<Instant>,
-    /// The last of them that something later was heard of. A key from before
-    /// it that comes even later is not entered.
+    /// The last of them that something later was heard of, or when the keyboard was
+    /// taken from the selected track, if that was later. A key from before it that comes even later is not
+    /// entered.
     cut: Option<Instant>,
     /// When the last of what came since the last frame was played, also if the
     /// wait has kept it.
@@ -151,6 +152,10 @@ impl StepInput {
     #[cfg(test)]
     pub fn pretend_on(&mut self, on: bool) {
         self.on = on;
+    }
+    #[cfg(test)]
+    pub fn pretend_to(&mut self, track: u64) {
+        self.to = Some(track);
     }
     #[cfg(test)]
     pub fn pretend_shown(&mut self, shown: bool) {
@@ -410,6 +415,12 @@ impl Studio {
         if !std::mem::replace(&mut steps.shown, true) || steps.on != steps.had {
             steps.had = steps.on;
             self.turn_keys();
+            // What was played before that was heard on the selected track.
+            let taken = self.selected_keys().is_some();
+            let steps = &mut self.editing.steps;
+            if steps.on && taken {
+                steps.cut = steps.cut.max(Some(Instant::now()));
+            }
         }
         // The page may have chosen another destination just now.
         self.editing.steps.settle(self.cursor);
