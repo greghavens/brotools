@@ -66,6 +66,9 @@ pub struct TrackProps {
     /// It has Elastic Audio, of this kind.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub elastic: Option<elastic::Elastic>,
+    /// Others have this track too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared: Option<Box<shared::Stake>>,
     #[serde(skip)]
     pub mark: Mark,
 }
@@ -236,6 +239,7 @@ impl TrackProps {
                 listen: self.listen.clone(),
                 mark: self.mark,
                 input_only: self.input_only,
+                shared: self.shared.clone(),
                 chosen: self.chosen,
                 playlist: self.playlist,
                 automation: Automated {
