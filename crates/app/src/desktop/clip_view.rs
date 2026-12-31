@@ -193,36 +193,36 @@ pub(super) struct Look<'a> {
     pub time: &'a dyn Fn(u64) -> String,
 }
 impl Look<'_> {
-    /// Names, times, gain, locks and sync point. `rect` is the part of the
-    /// clip in view.
-    pub fn paint(
-        &self,
-        ui: &egui::Ui,
-        p: &egui::Painter,
-        clip: &Clip,
-        rect: Rect,
-        colors: (C, C),
-        sides: usize,
-    ) {
+    /// The sync point and the clip gain line. `rect` is the part of the clip in view.
+    pub fn paint(&self, p: &egui::Painter, clip: &Clip, rect: Rect, colors: (C, C), sides: usize) {
         if let Some(at) = clip.sync_point().filter(|_| self.show.sync) {
             let line = Stroke::new(1_f32, C::from_gray(190));
             p.vline(self.sight.x(at), rect.y_range(), line);
         }
+        // The row stands out a point above and below its clips. Notes have no clip gain.
+        if self.show.gain_line && rect.height() + 2. >= SMALL && !clip.holds_notes() {
+            for part in self.parts(rect, sides) {
+                self.gain_line(p, clip, part, colors);
+            }
+        }
+    }
+    fn parts(&self, rect: Rect, sides: usize) -> impl Iterator<Item = Rect> {
         let parts = if self.show.all_channels {
             sides.max(1)
         } else {
             1
         };
         let tall = rect.height() / parts as f32;
-        for n in 0..parts {
+        (0..parts).map(move |n| {
             let top = rect.top() + n as f32 * tall;
-            let part = Rect::from_x_y_ranges(rect.x_range(), top..=top + tall);
-            // The row stands out a point above and below its clips.
-            if self.show.gain_line && rect.height() + 2. >= SMALL {
-                self.gain_line(p, clip, part, colors);
-            }
+            Rect::from_x_y_ranges(rect.x_range(), top..=top + tall)
+        })
+    }
+    /// Name, times, gain and locks.
+    pub fn labels(&self, ui: &egui::Ui, p: &egui::Painter, clip: &Clip, rect: Rect, sides: usize) {
+        for part in self.parts(rect, sides) {
             if part.width() > 14. && part.height() > 20. {
-                self.labels(
+                self.label(
                     ui,
                     &p.with_clip_rect(part.intersect(p.clip_rect())),
                     clip,
@@ -264,7 +264,8 @@ impl Look<'_> {
             }
         }
     }
-    fn labels(&self, ui: &egui::Ui, p: &egui::Painter, clip: &Clip, part: Rect) {
+    fn label(&self, ui: &egui::Ui, p: &egui::Painter, clip: &Clip, part: Rect) {
+        let gains = self.show.gain_info && !clip.holds_notes();
         let plate = C::from_black_alpha(150);
         let write = |s: String| p.layout_no_wrap(s, FontId::proportional(10.), C::WHITE);
         // Gain and locks take the lower edge, or share the only line.
@@ -281,7 +282,7 @@ impl Look<'_> {
             .as_ref()
             .map_or(part.left() + 1., |g| g.0.right() + 2.);
         let corner = corner.max(part.left() + 1.);
-        let below = self.show.gain_info || !marks.is_empty() || pitch.is_some() || group.is_some();
+        let below = gains || !marks.is_empty() || pitch.is_some() || group.is_some();
         let floor = if below && !single { lower - 13. } else { lower };
         // A clip group carries one name for all of its clips.
         let alone = clip.props.groups.iter().all(|g| g.pass.is_some());
@@ -310,7 +311,7 @@ impl Look<'_> {
                 left = place.right() + 2.;
             }
         }
-        if self.show.gain_info && left + 13. <= part.right() {
+        if gains && left + 13. <= part.right() {
             let label = decibels(clip).map(write);
             let wide = label.as_ref().map_or(0., |l| l.size().x + 4.);
             let place = Rect::from_min_size(pos2(left, lower - 12.), vec2(13. + wide, 12.));
@@ -344,6 +345,22 @@ impl Look<'_> {
     }
 }
 
+/// What is left of a stretch beside those that lie on it.
+pub(super) fn uncovered(
+    whole: egui::Rangef,
+    above: impl Iterator<Item = egui::Rangef>,
+) -> Vec<egui::Rangef> {
+    let mut left = vec![whole];
+    for on in above {
+        let sides = |r: egui::Rangef| {
+            let before = egui::Rangef::new(r.min, r.max.min(on.min));
+            [before, egui::Rangef::new(r.min.max(on.max), r.max)]
+        };
+        left = left.into_iter().flat_map(sides).collect();
+        left.retain(|r| r.min < r.max);
+    }
+    left
+}
 /// The shadows that clips above cast to both sides on the clip in `on`.
 pub(super) fn shadows(p: &egui::Painter, above: impl Iterator<Item = Rect>, on: Rect) {
     const WIDE: f32 = 9.;
@@ -498,7 +515,8 @@ mod tests {
                     time: &|at| at.to_string(),
                 };
                 let (rect, p) = (look.lane, ctx.debug_painter());
-                look.paint(ui, &p, clip, rect, (C::RED, C::BLUE), sides);
+                look.paint(&p, clip, rect, (C::RED, C::BLUE), sides);
+                look.labels(ui, &p, clip, rect, sides);
                 let clips = std::slice::from_ref(clip);
                 groups(&p, clips, show.name, rect, |frame| sight.x(frame));
             });
