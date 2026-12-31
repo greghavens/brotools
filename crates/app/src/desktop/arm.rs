@@ -197,17 +197,19 @@ impl Arm {
                 if on && reach != Reach::Every && self.safe.contains(&i) {
                     return Err("the track is record safe".into());
                 }
-                if on && self.keys.union(&keys).count() > MOST_KEYS {
+                let alone = on && stopped && self.single && reach == Reach::One;
+                let new = match (alone, on) {
+                    (true, _) => keys.clone(),
+                    (_, true) => &self.keys | &keys,
+                    _ => &self.keys - &keys,
+                };
+                if on && new.len() > MOST_KEYS {
                     return Err(format!("up to {MOST_KEYS} MIDI tracks can record together").into());
                 }
                 tracks.retain(|n| !keys.contains(n));
-                if on && stopped && self.single && reach == Reach::One {
+                self.keys = new;
+                if alone {
                     self.on.clear();
-                    self.keys.clear();
-                }
-                match on {
-                    true => self.keys.extend(keys),
-                    false => self.keys.retain(|n| !keys.contains(n)),
                 }
                 (&mut self.on, on)
             }
@@ -571,9 +573,18 @@ impl Studio {
         }
         self.arm.single = !self.preferences.usual.latch && self.tape.live.is_none();
         let before = self.arm.clone();
-        if let Err(e) = self.arm.press(doc, i, &picked, how, stopped) {
+        let mut new = before.clone();
+        if let Err(e) = new.press(doc, i, &picked, how, stopped) {
             self.status = format!("Error · {e}");
+            return;
         }
+        let late = &(&new.on | &new.punch) - &before.punchable();
+        if new.single && self.waiting() && self.tape.mode == live::Mode::Track && !late.is_empty() {
+            // The others stay armed for the pass.
+            self.status = format!("Error · {LATE}");
+            return;
+        }
+        self.arm = new;
         if self.tape.mode == live::Mode::Track {
             let new = &self.arm.on - &before.on;
             self.arm.punch.extend(new);
