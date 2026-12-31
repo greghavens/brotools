@@ -1315,7 +1315,7 @@ impl Studio {
             self.ears.renew();
             self.cursor = back.unwrap_or(self.cursor).min(self.end);
             if home {
-                self.cursor = 0;
+                self.go_to_zero();
             }
             self.settle_point();
         }
