@@ -485,6 +485,41 @@ pub(super) fn alone(doc: &Session, project: &Path, clip: &Clip) -> Result<Sessio
     one.lay_clip(project, clip, 0, 0, (false, false))?;
     Ok(one)
 }
+/// A name that is too long loses its middle, as names of parts differ at their end. Of
+/// the times of a part the first one is enough to tell it.
+fn shortened(value: &str, fits: &dyn Fn(&str) -> bool) -> String {
+    if fits(value) {
+        return value.into();
+    }
+    let times = value.rsplit_once(" (").filter(|(_, t)| t.contains('–'));
+    let (name, end) = match times {
+        Some((name, times)) => {
+            let from = times.split('–').next().unwrap_or_default();
+            (name, format!(" ({from}…)"))
+        }
+        None => (value, String::new()),
+    };
+    let letters = name.chars().collect::<Vec<_>>();
+    let cut = |keep: usize| {
+        if keep >= letters.len() {
+            return format!("{name}{end}");
+        }
+        let (head, tail) = (keep.div_ceil(2), keep / 2);
+        let tail = &letters[letters.len() - tail..];
+        let text = letters[..head].iter().chain(&['…']).chain(tail);
+        text.collect::<String>() + &end
+    };
+    // The most letters that fit.
+    let (mut low, mut high) = (0, letters.len() + 1);
+    while high - low > 1 {
+        let middle = (low + high) / 2;
+        match fits(&cut(middle)) {
+            true => low = middle,
+            false => high = middle,
+        }
+    }
+    cut(low)
+}
 /// The name of a row. Whole files are bold, and those that are missing slant.
 fn name_row(ui: &egui::Ui, at: Rect, ink: C, value: &str, whole: bool, offline: bool) {
     let format = egui::TextFormat {
@@ -493,11 +528,14 @@ fn name_row(ui: &egui::Ui, at: Rect, ink: C, value: &str, whole: bool, offline: 
         italics: offline,
         ..Default::default()
     };
-    let mut job = egui::text::LayoutJob::single_section(value.into(), format);
-    job.break_on_newline = false;
-    job.wrap = egui::text::TextWrapping::truncate_at_width(at.width() - 0.5);
     let p = ui.painter();
-    let galley = p.layout_job(job);
+    let lay = |text: &str| {
+        let mut job = egui::text::LayoutJob::single_section(text.into(), format.clone());
+        job.break_on_newline = false;
+        p.layout_job(job)
+    };
+    let room = at.width() - 0.5;
+    let galley = lay(&shortened(value, &|text| lay(text).size().x <= room));
     let place = pos2(at.left(), at.center().y - galley.size().y / 2.);
     if whole {
         // The font of the windows has no bold letters.
