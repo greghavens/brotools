@@ -629,6 +629,8 @@ pub(super) mod tests {
                     studio.track_dialog(ctx);
                 } else if studio.editing.dialog.is_some() {
                     studio.edit_dialog(ctx);
+                } else if studio.clip_list.dialog.is_some() {
+                    studio.clip_list_dialog(ctx);
                 } else {
                     studio.times_window(ctx);
                     studio.midi_ops_window(ctx);

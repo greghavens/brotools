@@ -272,7 +272,7 @@ fn a_track_that_lost_its_place_is_not_a_new_one_of_that_name() {
     hall.origin = None;
     let lost = save::unwritten(
         &now,
-        &read,
+        (&read, &Default::default()),
         save::Was {
             opened: &before,
             last: None,

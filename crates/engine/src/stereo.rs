@@ -48,6 +48,36 @@ impl Clip {
         }
         Some(out)
     }
+    /// The sound of both sides of a linked pair, from what each has at one place.
+    pub(super) fn with_side(&self, right: &Self) -> Option<Self> {
+        if (self.props.channel, right.props.channel) != (Some(0), Some(1)) {
+            return self.joined(right);
+        }
+        let bare = |c: &Self| {
+            let mut c = c.clone();
+            c.props.channel = None;
+            c
+        };
+        bare(self)
+            .joined(&bare(right))
+            .filter(|c| c.right.is_none())
+    }
+    /// What the names of the files say about the sides: that they are left and right
+    /// of one sound, that they are not, or nothing.
+    pub fn sides_agree(&self) -> Option<bool> {
+        let stem = |p: &Path| p.with_extension("").to_string_lossy().into_owned();
+        let left = stem(&self.media);
+        let right = stem(&self.right.as_ref()?.media);
+        let part = |name: &str| {
+            let left = name.strip_suffix(".L").map(|n| (n.to_owned(), 0));
+            left.or_else(|| Some((name.strip_suffix(".R")?.to_owned(), 1)))
+        };
+        match (part(&left), part(&right)) {
+            (None, None) => None,
+            (Some((l, 0)), Some((r, 1))) => Some(l == r),
+            _ => Some(false),
+        }
+    }
     pub(super) fn halves(&self) -> [Self; 2] {
         let mut left = self.clone();
         let mut right = self.clone();

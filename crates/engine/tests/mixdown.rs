@@ -521,8 +521,8 @@ fn bounced_files_become_clips_that_can_be_laid_on_tracks() -> Result<()> {
             .is_err()
     );
     assert_eq!(laid, kept);
-    // On a linked pair each side gets its own side of the sound, and a mono
-    // recording goes to both.
+    // On a linked pair each side gets its own side of the sound. A mono
+    // recording is not as wide.
     let mut pair = doc.clone();
     for (i, side) in [(0, 1), (1, 2)] {
         pair.tracks[i].take = Some(Take {
@@ -542,18 +542,9 @@ fn bounced_files_become_clips_that_can_be_laid_on_tracks() -> Result<()> {
     play(&stereo, &path, 4_800, 256)?;
     let mut mono = clip.clone();
     mono.right = None;
-    pair.lay_clip(&path, &mono, 0, 0, (false, true))?;
-    let [left, right] = [0, 1].map(|i| {
-        let mut one = pair.clone();
-        one.tracks[1 - i].mute = true;
-        one
-    });
-    let [left, right] = [
-        play(&left, &path, 2_000, 256)?,
-        play(&right, &path, 2_000, 256)?,
-    ];
-    let loud = |all: &[Frame]| all.iter().any(|f| f[0].abs().max(f[1].abs()) > 0.01);
-    assert!(loud(&left[0]) && loud(&right[0]));
+    let empty = pair.clone();
+    assert!(pair.lay_clip(&path, &mono, 0, 0, (false, true)).is_err());
+    assert_eq!(pair, empty);
     // A clip without a length, or longer than its file, would never have been one.
     doc.loose[0].frames = 0;
     assert!(doc.prepare(&path).is_err());
@@ -714,5 +705,18 @@ fn files_that_only_the_list_uses_are_checked() -> Result<()> {
     assert!(heard.rebase(&path, &to).is_err());
     // It is no reason to refuse the rest.
     assert!(doc.prepare(&path).is_ok());
+    Ok(())
+}
+
+#[test]
+fn a_plan_for_a_track_that_is_gone_is_refused() -> Result<()> {
+    let (_dir, path, mut doc) = session()?;
+    let clip = doc.tracks[0].clips[0].clone();
+    let last = doc.tracks.len() - 1;
+    let held = [(clip.clone(), clip.is_wide(&path)?)];
+    let plan = doc.plan_drop(&held, last, 0, Default::default())?;
+    doc.try_plan(&plan)?;
+    doc.tracks.pop();
+    assert!(doc.try_plan(&plan).is_err());
     Ok(())
 }

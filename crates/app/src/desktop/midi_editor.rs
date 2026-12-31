@@ -348,6 +348,7 @@ impl Studio {
     pub(super) fn picked(&mut self) {
         self.editors.picks += 1;
         self.board.sought = None;
+        self.clip_list.chosen.clear();
     }
     /// Remember the window that notes were chosen in last.
     pub(super) fn note_turn(&mut self, ed: &mut Editor) {

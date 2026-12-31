@@ -29,6 +29,7 @@ mod groups;
 pub use groups::{ClipGroup, LoopTo, Origin, Pass, Unloop};
 mod keys;
 mod loose;
+pub use loose::{LATEST, Laying, Listed, Plan, Row, Seat};
 pub mod midi;
 pub mod midi_heard;
 pub mod midi_take;
@@ -154,7 +155,7 @@ pub struct Session {
     /// Outputs beside the stereo master.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<HardwareOutput>,
-    /// Clips of the Clip List that were never on a track.
+    /// Clips of the Clip List that are on no track.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub loose: Vec<Clip>,
 }
