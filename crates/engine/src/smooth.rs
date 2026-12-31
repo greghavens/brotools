@@ -136,7 +136,9 @@ impl Session {
             long = long.min(b.offset + (at - b.start)).min(room);
         }
         let long = if long < 2 { 0 } else { long };
-        if long == 0 && end == self.tracks[lane[0]].clips[join.from].end() {
+        let was = self.tracks[lane[0]].clips[join.from].end();
+        // Nothing is cut behind the selection, heard or not.
+        if long == 0 && end == was || was > range.end {
             return Ok(false);
         }
         for &t in lane {
@@ -180,17 +182,35 @@ impl Session {
                 } else if grows {
                     clip.widen(false, end - clip.end());
                 } else {
+                    let old = clip.offset + clip.frames;
                     clip.frames = end - clip.start;
+                    // Its fade-out comes along, as far as there is room.
+                    if let Some(f) = clip.fades.as_mut().filter(|f| f.end == old && long == 0) {
+                        f.end = clip.offset + clip.frames;
+                        let first = clip.offset.max(f.first + f.fade_in);
+                        let room = f.end.saturating_sub(first).min(end - range.start);
+                        f.fade_out = f.fade_out.min(room);
+                    }
                 }
-                if starts || grows {
-                    clip.props.sync = Some(beat);
-                }
+                clip.props.sync = Some(beat);
                 if long > 0 {
                     crossfade::edge(clip, starts, long, shape)?;
                 }
                 let fits = |f: &Fades| f.fade_in.saturating_add(f.fade_out) <= f.end - f.first;
                 if long > 0 && !clip.fades.as_ref().is_none_or(fits) {
                     return Err(format!("{name} is too short for its fades").into());
+                }
+            }
+            if long > 0 {
+                // Neither may be hidden while they fade.
+                let clips = &self.tracks[t].clips;
+                let layers = clips::Layers::new(clips);
+                for n in [join.from, join.to] {
+                    let mut parts = layers.audible(n).into_iter();
+                    if !parts.any(|p| p.start <= at - long && at <= p.end) {
+                        let name = clips[n].title();
+                        return Err(format!("another clip covers the fade of {name}").into());
+                    }
                 }
             }
         }
