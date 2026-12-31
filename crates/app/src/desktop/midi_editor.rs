@@ -240,6 +240,8 @@ pub(super) struct Editor {
     ruled: Option<u64>,
     pub hover: Option<(u64, u8)>,
     /// It shows pages with staves, as the Score Editor.
+    pub score: bool,
+    /// Those pages, unless they are being drawn.
     pub sheet: Option<Box<score_editor::Sheet>>,
 }
 impl Editor {
@@ -290,6 +292,7 @@ impl Editor {
             turned: 0,
             ruled: None,
             hover: None,
+            score: false,
             sheet: None,
         }
     }
@@ -517,9 +520,10 @@ impl Studio {
             0 | 1 => "MIDI Editor".to_owned(),
             _ => format!("MIDI Editor {}", ed.id + 1),
         };
-        let name = match ed.sheet {
-            Some(_) => "Score Editor".to_owned(),
-            None => name,
+        let name = if ed.score {
+            "Score Editor".into()
+        } else {
+            name
         };
         let mut builder = egui::ViewportBuilder::default()
             .with_title(&name)
@@ -732,7 +736,7 @@ impl Studio {
             self.midi_tracks(ui, place, ed);
             body.min.x = place.right() + 4.;
         }
-        if ed.sheet.is_some() {
+        if ed.score {
             let any = !ed.hand.chosen.is_empty();
             let holds = self.editors.held.is_some();
             let mut menu = |ui: &mut egui::Ui, ed: &mut Editor| {
@@ -756,7 +760,7 @@ impl Studio {
                 self.editors.open.push(twin);
             }
             // The Score Editor shows its own tracks.
-            Some(Ask::Target) if ed.sheet.is_some() => {}
+            Some(Ask::Target | Ask::Score) if ed.score => {}
             Some(Ask::Score) => {
                 let shown = ed.pencil.first().copied();
                 shown.into_iter().for_each(|t| self.open_score_editor(t));
@@ -1156,6 +1160,7 @@ impl Studio {
             kit: ed.kit,
             shape: ed.shape,
             snap: gridded.then_some(&nearest),
+            room: None,
             line: &|t| {
                 let edges = grid.edges(&(t..=t), &bars).unwrap_or_default();
                 edges.get(1).map_or(u64::MAX, |l| *l)
@@ -1703,7 +1708,7 @@ impl Studio {
             place,
             Key::new("Target", help)
                 .lit(ed.target, RED.gamma_multiply(0.75))
-                .enabled(ed.sheet.is_none()),
+                .enabled(!ed.score),
         );
         for size in [6., 3.] {
             let line = Stroke::new(1.2_f32, C::WHITE);
@@ -2247,7 +2252,7 @@ fn notes_menu(ui: &mut egui::Ui, ed: &mut Editor, any: bool, holds: bool, asked:
         ui.close();
     }
     let score = egui::Button::new("Open In Score Editor");
-    if ui.add_enabled(ed.sheet.is_none(), score).clicked() {
+    if ui.add_enabled(!ed.score, score).clicked() {
         *asked = Some(Ask::Score);
         ui.close();
     }
