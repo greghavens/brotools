@@ -145,6 +145,8 @@ pub(super) enum Ask {
     SendMeters(bool),
     Roll,
     Curve,
+    /// Shows a control on the track itself, or its clips alone again.
+    View(Option<riding::What>),
     Routes,
     High(f32),
     Every(f32),
@@ -167,6 +169,8 @@ pub(super) struct Look<'a> {
     pub rack: sends::views::Rack<'a>,
     pub level: [f32; 2],
     pub loops: bool,
+    /// The control that it shows over its clips.
+    pub view: Option<riding::What>,
 }
 
 /// A pop-up field with small text and a triangle.
@@ -340,18 +344,36 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
         let (name, other) = match track.midi {
             Some(_) => ("notes", Some("MIDI Editor")),
             None if audio => ("waveform", None),
-            None => ("volume", None),
+            None => ("no automation", None),
         };
         let place = at(40., 17., 17., 105.);
-        let press = field(ui, place, "Track View", name, true);
+        let shown = look
+            .view
+            .map(|what| what.name(&look.doc.tracks[look.track]));
+        let press = field(ui, place, "Track View", "", true);
+        let room = Rect::from_min_max(place.min, place.max - vec2(12., 0.));
+        let label = shown.as_deref().unwrap_or(name);
+        fitted(ui, room.shrink2(vec2(4., 0.)), 10., C::WHITE, label);
         icons::mark(ui, at(40., 110., 17., 10.), "dropdown", LABEL);
-        egui::Popup::menu(&press).show(|ui| {
+        window::choices(&press, |ui| {
             if let Some(other) = other
                 && ui.button(other).clicked()
             {
                 ask = Some(Ask::Roll);
             }
-            if ui.button("Volume automation").clicked() {
+            if ui.selectable_label(look.view.is_none(), name).clicked() {
+                ask = Some(Ask::View(None));
+            }
+            ui.separator();
+            let own = &look.doc.tracks[look.track];
+            for what in riding::What::lanes(own) {
+                let on = look.view == Some(what);
+                if ui.selectable_label(on, what.name(own)).clicked() {
+                    ask = Some(Ask::View(Some(what)));
+                }
+            }
+            ui.separator();
+            if ui.button("Volume automation…").clicked() {
                 ask = Some(Ask::Curve);
             }
         });
