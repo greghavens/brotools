@@ -150,9 +150,20 @@ impl Passage {
             None => 0.,
         };
         let mut best: Option<f64> = None;
-        // Up to the first one behind it that will do.
-        for n in 0..=16 {
-            let start = (first + f64::from(n)) * self.bar;
+        // The first bar from here on that will do as a whole.
+        let holds = |n: u64| reach((first + n as f64) * self.bar);
+        let far = (0..48).map(|n| 1_u64 << n).find(|n| holds(*n))?;
+        let (mut low, mut far) = (0, far);
+        while low < far {
+            let middle = low + (far - low) / 2;
+            match holds(middle) {
+                true => far = middle,
+                false => low = middle + 1,
+            }
+        }
+        // Its last lines ahead can do as well.
+        for n in [0, 1, far.saturating_sub(1), far] {
+            let start = (first + n as f64) * self.bar;
             for step in [self.step, self.beat] {
                 let lines = (0..).map(|n| f64::from(n) * step);
                 for line in lines.take_while(|l| *l < self.bar) {
@@ -162,9 +173,6 @@ impl Passage {
                         best = Some(line);
                     }
                 }
-            }
-            if best.is_some_and(|b| b >= own || start > own) {
-                break;
             }
         }
         best.map(|line| (line, [(line - own).abs(), self.step / 2.]))
