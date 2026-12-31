@@ -1694,6 +1694,14 @@ impl Studio {
         self.settle_point();
         Ok(())
     }
+    /// Where a paste goes: the range that is selected, or else the cursor, as it
+    /// is drawn. While the session plays that moves on from where it was put.
+    pub(super) fn paste_place(&self) -> Range<u64> {
+        let still = self.playback.is_none() || self.paused;
+        let range = self.span.as_ref().map(tools::Span::range);
+        let range = range.filter(|r| still || !r.is_empty());
+        range.unwrap_or(self.cursor..self.cursor)
+    }
     /// An empty selection is the insertion point, which is where the cursor
     /// is. While the session plays the cursor belongs to the playback.
     pub(super) fn settle_point(&mut self) {
