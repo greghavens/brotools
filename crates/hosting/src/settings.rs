@@ -329,7 +329,12 @@ impl Ledger {
         let count = self.set.all().len();
         self.set = accepted(&self.knobs, self.set.all()).into_iter().collect();
         // Some may only show something by now.
-        self.moves.retain(|m| self.set.get(m.0).is_some());
+        self.moves.retain_mut(|(id, own)| {
+            let now = self.set.get(*id);
+            // The new list can allow another value than the one it was moved to.
+            own.to = now.unwrap_or(own.to);
+            now.is_some()
+        });
         count - self.set.all().len()
     }
 
