@@ -188,15 +188,18 @@ pub(super) const fn note_beside(part: u32, dotted: bool, triplet: bool) -> Optio
 
 /// Paints a toolbar symbol in the middle of a place, shrunk if it must be.
 pub(super) fn mark(ui: &egui::Ui, at: egui::Rect, name: &'static str, tint: egui::Color32) {
+    mark_on(ui.painter(), at, name, tint);
+}
+pub(super) fn mark_on(p: &egui::Painter, at: egui::Rect, name: &'static str, tint: egui::Color32) {
     let Some((_, bytes)) = MARKS.iter().find(|(key, _)| *key == name) else {
         return;
     };
     // Some names exist in both sets of artwork.
     let id = egui::Id::new(("brotools-mark", name));
-    let ready = ui.ctx().data(|d| d.get_temp::<TextureHandle>(id));
+    let ready = p.ctx().data(|d| d.get_temp::<TextureHandle>(id));
     let Some(art) = ready.or_else(|| {
-        let art = load(ui.ctx(), name, bytes)?;
-        ui.ctx().data_mut(|d| d.insert_temp(id, art.clone()));
+        let art = load(p.ctx(), name, bytes)?;
+        p.ctx().data_mut(|d| d.insert_temp(id, art.clone()));
         Some(art)
     }) else {
         return;
@@ -205,7 +208,7 @@ pub(super) fn mark(ui: &egui::Ui, at: egui::Rect, name: &'static str, tint: egui
     let scale = (at.width() / size.x).min(at.height() / size.y).min(1.);
     let place = egui::Rect::from_center_size(at.center(), size * scale);
     let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.));
-    ui.painter().image(art.id(), place, uv, tint);
+    p.image(art.id(), place, uv, tint);
 }
 
 #[cfg(test)]
