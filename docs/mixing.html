@@ -86,7 +86,7 @@
   <li>Click the insert to open its controls as sliders. They move with their group, and undo takes them back.</li>
   <li>Each plug-in runs in a process of its own. If one crashes, playback and recording go on with the unprocessed sound, and the plug-in starts again with its settings.</li>
   <li>A file that crashed or hung during the search is left alone until it changes. <strong>Try Failed Again</strong> in the same menu looks into it once more.</li>
-  <li>Bounces, commits, freezes and stems wait for every plug-in. If one fails or is missing, no file is written, and the message names the plug-in and its track. Bypass it to go on without it.</li>
+  <li>Bounces, commits, freezes and stems wait for every plug-in. If one fails or is missing, no file is written, and the message names the plug-in and its track. Bypass it to go on without it. If a plug-in does not answer when its settings are asked for, the first try tells you so, and a second one goes on with the settings that are known.</li>
   <li>A session keeps the settings of a plug-in that is not on this computer.</li>
 </ul>
 <p>Bro Tools looks in <code>~/.clap</code> and <code>/usr/lib/clap</code> on Linux, <code>Common Files\CLAP</code> on Windows, <code>Library/Audio/Plug-Ins/CLAP</code> on a Mac, and the folders in <code>CLAP_PATH</code>.</p>
