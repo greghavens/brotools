@@ -71,6 +71,7 @@ pub use safe::Part;
 mod schedule;
 mod silence;
 pub use silence::{Naming, Quiet, Silence, Strip};
+mod smooth;
 mod sound;
 pub use sound::Sound;
 mod start;
