@@ -247,7 +247,7 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
     );
     let press = name(ui, place, track, look.picked);
     if press.clicked() {
-        ask = Some(Ask::Pick(ui.input(|i| i.modifiers)));
+        ask = Some(Ask::Pick(window::click_keys(ui)));
     } else if press.drag_started() {
         ask = Some(Ask::Drag);
     }
@@ -256,7 +256,7 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
     let sizes = |ui: &mut egui::Ui, ask: &mut Option<Ask>| {
         for (name, size) in HEIGHTS {
             if ui.selectable_label(high == size, name).clicked() {
-                *ask = Some(match ui.input(|i| i.modifiers.alt) {
+                *ask = Some(match window::click_keys(ui).alt {
                     true => Ask::Every(size),
                     false => Ask::High(size),
                 });
@@ -446,7 +446,7 @@ pub(super) fn named(
     if press.double_clicked() {
         ask = Some(Ask::Track(board::Do::Rename));
     } else if press.clicked() {
-        ask = Some(Ask::Pick(ui.input(|i| i.modifiers)));
+        ask = Some(Ask::Pick(window::click_keys(ui)));
     } else if press.drag_started() {
         ask = Some(Ask::Drag);
     }
@@ -517,7 +517,8 @@ pub(super) fn switches(
     if record.is_positive() {
         ask = arm::buttons(ui, [record, input], track, lamp).map(Ask::Arm);
     }
-    let (alt, command) = ui.input(|i| (i.modifiers.alt, i.modifiers.command));
+    let held = window::click_keys(ui);
+    let (alt, command) = (held.alt, held.command);
     let yellow = C::from_rgb(232, 196, 60);
     let safely = ui.ctx().format_modifiers(egui::Modifiers::COMMAND);
     let all = ui.ctx().format_modifiers(egui::Modifiers::ALT);
@@ -592,7 +593,7 @@ pub(super) fn insert(ui: &mut egui::Ui, place: Rect, track: &Track, n: usize) ->
         "{title}\nCtrl-click to bypass · Shift-click for another window"
     ));
     if press.clicked() {
-        let held = ui.input(|i| i.modifiers);
+        let held = window::click_keys(ui);
         ask = Some(if held.command {
             let mut next = track.clone();
             next.inserts[n].bypass = !now.bypass;
@@ -632,7 +633,7 @@ pub(super) fn send(
     if !look.open {
         icons::mark(ui, selector, "dropdown-small", LABEL);
     }
-    let held = ui.input(|i| i.modifiers);
+    let held = window::click_keys(ui);
     if press.clicked() && held.command {
         return Some(Ask::Expand {
             slot: n,
@@ -865,7 +866,8 @@ impl Studio {
                     });
                     if eye.clicked() {
                         use board::Do;
-                        asked = Some(match ui.input(|i| (i.modifiers.alt, i.modifiers.shift)) {
+                        let held = window::click_keys(ui);
+                        asked = Some(match (held.alt, held.shift) {
                             (true, true) => (i, Ask::Track(Do::ShowOnly)),
                             (true, _) if shows => (i, Ask::Track(Do::HideAll)),
                             (true, _) => (i, Ask::Track(Do::ShowAll)),
