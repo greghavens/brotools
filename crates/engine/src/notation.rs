@@ -1,7 +1,7 @@
 //! Notes as they are written on staves: which values, rests, ties, accidentals and
 //! beams a bar has, and how a session wants its score to look.
 use serde::{Deserialize, Serialize};
-use std::fmt::Write as _;
+use std::{collections::HashMap, fmt::Write as _};
 
 /// A whole note. Triplets down to 32nd notes and all plain values fit in.
 pub const WHOLE: u32 = 192;
@@ -65,15 +65,37 @@ impl Look {
     pub fn is_plain(&self) -> bool {
         *self == Self::default()
     }
-    /// What places and lengths are rounded to.
-    pub fn grid(&self) -> u32 {
+    /// What places and lengths are rounded to: in groups of triplets, and without them.
+    fn grids(&self) -> [u32; 2] {
         let part = match self.part {
             4 | 8 | 16 | 32 => u32::from(self.part),
             64 if !self.triplet => 64,
             _ => 16,
         };
         let plain = WHOLE / part;
-        if self.triplet { plain * 2 / 3 } else { plain }
+        [plain * 2 / 3, plain]
+    }
+    /// How long a group of three is, if there are any.
+    pub fn group(&self) -> Option<u32> {
+        self.triplet.then_some(self.grids()[0] * 3)
+    }
+    /// The grid at this place. Only whole groups have triplets in them.
+    fn grid(&self, off: u32, long: u32) -> (u32, u32) {
+        let [three, plain] = self.grids();
+        let first = self.group().map(|g| (off / g * g, g));
+        match first.filter(|(first, g)| first + g <= long) {
+            Some((first, _)) => (first, three),
+            None => (0, plain),
+        }
+    }
+    /// The nearest place in a bar of this length that can be written.
+    pub fn nearest(&self, off: u32, long: u32) -> u32 {
+        let (first, grid) = self.grid(off, long);
+        (first + (off - first + grid / 2) / grid * grid).min(long)
+    }
+    /// The next one behind a place.
+    pub fn next(&self, off: u32, long: u32) -> u32 {
+        (off + self.grid(off, long).1).min(long)
     }
 }
 /// What is on the pages beside the notes, and the pages themselves.
@@ -161,6 +183,85 @@ pub fn settle(sounds: &mut [Sound], overlap: bool) {
         (next, last) = (start, first);
     }
 }
+/// Sounds by their beginning, and the last end among those around each.
+#[derive(Default)]
+pub struct Spans {
+    all: Vec<Sound>,
+    most: Vec<i64>,
+}
+impl Spans {
+    fn new(all: Vec<Sound>) -> Self {
+        fn fill(all: &[Sound], most: &mut [i64]) -> i64 {
+            let middle = all.len() / 2;
+            let Some(own) = all.get(middle) else {
+                return i64::MIN;
+            };
+            let (left, right) = most.split_at_mut(middle);
+            let ends = fill(&all[..middle], left).max(fill(&all[middle + 1..], &mut right[1..]));
+            right[0] = ends.max(own.end);
+            right[0]
+        }
+        let mut most = vec![0; all.len()];
+        fill(&all, &mut most);
+        Self { all, most }
+    }
+    pub fn all(&self) -> &[Sound] {
+        &self.all
+    }
+    /// All that sound in this part, counted from its beginning.
+    pub fn within(&self, from: i64, to: i64) -> Vec<Sound> {
+        fn find(all: &[Sound], most: &[i64], (from, to): (i64, i64), out: &mut Vec<Sound>) {
+            let middle = all.len() / 2;
+            if most.get(middle).is_none_or(|m| *m <= from) {
+                return;
+            }
+            find(&all[..middle], &most[..middle], (from, to), out);
+            let own = all[middle];
+            if own.start < to {
+                if own.end > from {
+                    out.push(Sound {
+                        start: own.start - from,
+                        end: own.end - from,
+                        ..own
+                    });
+                }
+                find(&all[middle + 1..], &most[middle + 1..], (from, to), out);
+            }
+        }
+        let mut out = Vec::new();
+        find(&self.all, &self.most, (from, to), &mut out);
+        out
+    }
+}
+/// Two voices for sounds that were settled: a key that is struck again while it sounds
+/// goes to the second one. Those that are the same in all are one there, and `twins`
+/// tells the others of each.
+pub fn voices(sounds: Vec<Sound>, twins: &mut HashMap<usize, Vec<usize>>) -> [Spans; 2] {
+    let mut out = [Vec::<Sound>::new(), Vec::new()];
+    let mut last = [[None::<usize>; 256]; 2];
+    for s in sounds {
+        let key = usize::from(s.key);
+        let held = |v: usize, out: &[Vec<Sound>; 2]| last[v][key].map(|n| out[v][n]);
+        let same = (0..2).filter_map(|v| held(v, &out));
+        let same = same
+            .into_iter()
+            .find(|h| (h.start, h.end) == (s.start, s.end));
+        let free = (0..2).find(|v| held(*v, &out).is_none_or(|h| h.end <= s.start));
+        // A third one ends the first, unless both begin together.
+        let first = held(0, &out).filter(|h| free.is_none() && h.start == s.start);
+        if let Some(own) = same.or(first) {
+            twins.entry(own.id).or_default().push(s.id);
+            continue;
+        }
+        let voice = free.unwrap_or(0);
+        if let (None, Some(n)) = (free, last[0][key]) {
+            out[0][n].end = s.start;
+        }
+        last[voice][key] = Some(out[voice].len());
+        out[voice].push(s);
+    }
+    out.map(Spans::new)
+}
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Head {
     pub step: i32,
@@ -181,7 +282,8 @@ pub struct Piece {
     /// 1 is a whole note, 2 a half and so on.
     pub base: u8,
     pub dotted: bool,
-    pub triplet: bool,
+    /// The beginning of its group of triplets.
+    pub tuplet: Option<u32>,
     pub heads: Vec<Head>,
     /// All with one number share a beam.
     pub beam: Option<usize>,
@@ -193,8 +295,9 @@ pub struct Time {
     pub beat: u32,
 }
 impl Time {
-    /// `long` is another one where a bar is cut short.
+    /// `long` is another one where a bar is cut short. It is taken as whole 64th notes.
     pub fn new(beats: u8, unit: u32, long: u32) -> Self {
+        let long = (long.saturating_add(1) / 3 * 3).max(3);
         let one = WHOLE / unit.clamp(1, 64);
         let three = beats.is_multiple_of(3) && unit >= 8;
         Self {
@@ -217,29 +320,37 @@ const PLAIN: [(u32, u8, bool); 12] = [
     (6, 32, false),
     (3, 64, false),
 ];
-const TRIPLET: [(u32, u8, bool); 5] = [
-    (64, 2, false),
-    (32, 4, false),
-    (16, 8, false),
-    (8, 16, false),
-    (4, 32, false),
-];
-/// The values that fill a stretch: length, base, dot and whether it is of a triplet. What
-/// begins inside a beat ends with it at the latest.
-fn values(mut at: u32, end: u32, beat: u32, rest: bool) -> Vec<(u32, u8, bool, bool)> {
+/// The values that fill a stretch: length, base, dot and the group of triplets it is in.
+/// What begins inside a beat ends with it at the latest. Places are whole 64th notes, or
+/// within a `group`.
+fn values(
+    mut at: u32,
+    end: u32,
+    beat: u32,
+    rest: bool,
+    group: Option<u32>,
+) -> Vec<(u32, u8, bool, Option<u32>)> {
     let mut out = Vec::new();
     while at < end {
-        let (left, off) = (end - at, at % beat);
-        let near = left.min(beat - off);
-        let whole = off == 0 && left.is_multiple_of(3);
-        let room = if whole { left } else { near };
-        if !at.is_multiple_of(3) || !room.is_multiple_of(3) {
-            let own = TRIPLET.iter().find(|v| v.0 <= room);
-            let (long, base, _) = own.copied().unwrap_or((room, 64, false));
-            out.push((long, base, false, true));
-            at += long;
-            continue;
+        if let Some(group) = group {
+            let first = at / group * group;
+            let last = end.min(first + group);
+            if !at.is_multiple_of(3) || !last.is_multiple_of(3) {
+                // One or two of three, which are the next longer value.
+                let long = last - at;
+                let two = long > group / 3;
+                let whole = if two { long / 2 } else { long } * 3 / 2;
+                let base = (WHOLE / whole.max(3)) as u8;
+                out.push((long, if two { base / 2 } else { base }, false, Some(first)));
+                at = last;
+                continue;
+            }
         }
+        // Up to the group that the end is in.
+        let inside = group.filter(|_| !end.is_multiple_of(3));
+        let left = inside.map_or(end, |g| end / g * g) - at;
+        let off = at % beat;
+        let room = if off == 0 { left } else { left.min(beat - off) };
         let fits = |&&(long, _, dot): &&(u32, u8, bool)| {
             if long > room {
                 return false;
@@ -254,17 +365,24 @@ fn values(mut at: u32, end: u32, beat: u32, rest: bool) -> Vec<(u32, u8, bool, b
                 _ => at.is_multiple_of(plain),
             }
         };
+        let near = room.min(beat);
         let own = PLAIN.iter().find(fits);
         let own = own.or_else(|| PLAIN.iter().find(|v| v.0 <= near));
-        let (long, base, dot) = own.copied().unwrap_or((near, 64, false));
-        out.push((long, base, dot, false));
+        let (long, base, dot) = own.copied().unwrap_or((room, 64, false));
+        out.push((long, base, dot, None));
         at += long;
     }
     out
 }
 /// One bar of one staff. Places count from its beginning, and sounds may come from
-/// before it and go on after it.
-pub fn engrave(sounds: &[Sound], time: Time, sharps: i32, transpose: i8) -> Vec<Piece> {
+/// before it and go on after it. `group` is the length of a group of triplets.
+pub fn engrave(
+    sounds: &[Sound],
+    time: Time,
+    group: Option<u32>,
+    sharps: i32,
+    transpose: i8,
+) -> Vec<Piece> {
     let long = i64::from(time.long);
     let mut edges = vec![0, long];
     for s in sounds {
@@ -286,16 +404,16 @@ pub fn engrave(sounds: &[Sound], time: Time, sharps: i32, transpose: i8) -> Vec<
                 long: time.long,
                 base: 1,
                 dotted: false,
-                triplet: false,
+                tuplet: None,
                 heads: vec![],
                 beam: None,
             });
             break;
         }
         let mut at = from as u32;
-        let all = values(at, to as u32, time.beat, active.is_empty());
+        let all = values(at, to as u32, time.beat, active.is_empty(), group);
         let count = all.len();
-        for (n, (long, base, dotted, triplet)) in all.into_iter().enumerate() {
+        for (n, (long, base, dotted, tuplet)) in all.into_iter().enumerate() {
             let heads = active.iter().map(|s| {
                 let tied = n > 0 || s.start < from;
                 let (step, alter) = spell(i32::from(s.key) + i32::from(transpose), sharps);
@@ -317,13 +435,12 @@ pub fn engrave(sounds: &[Sound], time: Time, sharps: i32, transpose: i8) -> Vec<
             });
             let mut heads = heads.collect::<Vec<_>>();
             heads.sort_by_key(|h| h.step);
-            heads.dedup_by_key(|h| (h.step, h.key));
             out.push(Piece {
                 at,
                 long,
                 base,
                 dotted,
-                triplet,
+                tuplet,
                 heads,
                 beam: None,
             });
@@ -347,17 +464,22 @@ pub fn engrave(sounds: &[Sound], time: Time, sharps: i32, transpose: i8) -> Vec<
     out
 }
 
-/// A staff for another program: its name, its clef, its transposition and its bars.
+/// A staff for another program.
 pub struct Part {
     pub name: String,
     pub clef: Clef,
     pub transpose: i8,
-    pub bars: Vec<Vec<Piece>>,
 }
 /// Meter and signature of a bar.
 pub type Measure = (u8, u32, i32);
-/// The score as MusicXML, for programs that print and engrave.
-pub fn music_xml(setup: &ScoreSetup, parts: &[Part], bars: &[Measure]) -> String {
+/// The score as MusicXML, for programs that print and engrave. `engraved` gives the voices
+/// of a part in a bar.
+pub fn music_xml(
+    setup: &ScoreSetup,
+    parts: &[Part],
+    bars: &[Measure],
+    engraved: impl Fn(usize, usize) -> Vec<Vec<Piece>>,
+) -> String {
     let safe = |text: &str| {
         let text = text.replace('&', "&amp;").replace('<', "&lt;");
         text.replace(|c: char| c.is_control(), " ")
@@ -382,7 +504,7 @@ pub fn music_xml(setup: &ScoreSetup, parts: &[Part], bars: &[Measure]) -> String
     for (n, part) in parts.iter().enumerate() {
         let _ = writeln!(out, "<part id=\"P{n}\">");
         let mut last = None;
-        for (i, (pieces, bar)) in part.bars.iter().zip(bars).enumerate() {
+        for (i, bar) in bars.iter().enumerate() {
             let _ = writeln!(out, "<measure number=\"{}\">", i + 1);
             if last != Some(bar) {
                 let (sign, line) = match part.clef {
@@ -407,52 +529,77 @@ pub fn music_xml(setup: &ScoreSetup, parts: &[Part], bars: &[Measure]) -> String
                 last = Some(bar);
             }
             let sharps = transposed(bar.2, part.transpose);
-            for piece in pieces {
-                let name = match piece.base {
-                    1 => "whole",
-                    2 => "half",
-                    4 => "quarter",
-                    8 => "eighth",
-                    16 => "16th",
-                    32 => "32nd",
-                    _ => "64th",
-                };
-                let mut tail = format!("<type>{name}</type>");
-                if piece.dotted {
-                    tail += "<dot/>";
+            for (voice, pieces) in engraved(n, i).iter().enumerate() {
+                if voice > 0 {
+                    let long = pieces.iter().map(|p| p.long).sum::<u32>();
+                    let _ = writeln!(out, "<backup><duration>{long}</duration></backup>");
                 }
-                if piece.triplet {
-                    tail += "<time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification>";
-                }
-                let long = piece.long;
-                if piece.heads.is_empty() {
-                    let whole = piece.at == 0 && pieces.len() == 1;
-                    let rest = match whole {
-                        true => "<rest measure=\"yes\"/>",
-                        false => "<rest/>",
+                let voice = format!("<voice>{}</voice>", voice + 1);
+                for (at, piece) in pieces.iter().enumerate() {
+                    let name = match piece.base {
+                        1 => "whole",
+                        2 => "half",
+                        4 => "quarter",
+                        8 => "eighth",
+                        16 => "16th",
+                        32 => "32nd",
+                        _ => "64th",
                     };
-                    let tail = if whole { "" } else { &tail };
-                    let _ = writeln!(out, "<note>{rest}<duration>{long}</duration>{tail}</note>");
-                }
-                for (n, head) in piece.heads.iter().enumerate() {
-                    let written = i32::from(head.key) + i32::from(part.transpose);
-                    let (step, alter) = spell(written, sharps);
-                    let letter = ["C", "D", "E", "F", "G", "A", "B"][step.rem_euclid(7) as usize];
-                    let chord = if n > 0 { "<chord/>" } else { "" };
-                    let ties = [(head.tied, "stop"), (head.tie, "start")];
-                    let ties = ties.into_iter().filter(|t| t.0).map(|t| t.1);
-                    let tie = ties
-                        .clone()
-                        .map(|t| format!("<tie type=\"{t}\"/>"))
-                        .collect::<String>();
-                    let tied = ties
-                        .map(|t| format!("<tied type=\"{t}\"/>"))
-                        .collect::<String>();
-                    let _ = writeln!(
-                        out,
-                        "<note>{chord}<pitch><step>{letter}</step><alter>{alter}</alter><octave>{}</octave></pitch><duration>{long}</duration>{tie}{tail}<notations>{tied}</notations></note>",
-                        step.div_euclid(7) - 1
-                    );
+                    let mut tail = format!("{voice}<type>{name}</type>");
+                    if piece.dotted {
+                        tail += "<dot/>";
+                    }
+                    if piece.tuplet.is_some() {
+                        tail += "<time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification>";
+                    }
+                    let long = piece.long;
+                    let beside = |n: Option<usize>| {
+                        let own = n.and_then(|n| pieces.get(n)).map(|p| p.tuplet);
+                        own == Some(piece.tuplet)
+                    };
+                    let mut group = String::new();
+                    for (edge, on) in [
+                        ("start", !beside(at.checked_sub(1))),
+                        ("stop", !beside(Some(at + 1))),
+                    ] {
+                        if piece.tuplet.is_some() && on {
+                            let _ = write!(group, "<tuplet type=\"{edge}\"/>");
+                        }
+                    }
+                    if piece.heads.is_empty() {
+                        let whole = piece.at == 0 && pieces.len() == 1;
+                        let rest = match whole {
+                            true => "<rest measure=\"yes\"/>",
+                            false => "<rest/>",
+                        };
+                        let tail = if whole { &voice } else { &tail };
+                        let _ = writeln!(
+                            out,
+                            "<note>{rest}<duration>{long}</duration>{tail}<notations>{group}</notations></note>"
+                        );
+                    }
+                    for (n, head) in piece.heads.iter().enumerate() {
+                        let group = if n == 0 { group.as_str() } else { "" };
+                        let written = i32::from(head.key) + i32::from(part.transpose);
+                        let (step, alter) = spell(written, sharps);
+                        let letter =
+                            ["C", "D", "E", "F", "G", "A", "B"][step.rem_euclid(7) as usize];
+                        let chord = if n > 0 { "<chord/>" } else { "" };
+                        let ties = [(head.tied, "stop"), (head.tie, "start")];
+                        let ties = ties.into_iter().filter(|t| t.0).map(|t| t.1);
+                        let tie = ties
+                            .clone()
+                            .map(|t| format!("<tie type=\"{t}\"/>"))
+                            .collect::<String>();
+                        let tied = ties
+                            .map(|t| format!("<tied type=\"{t}\"/>"))
+                            .collect::<String>();
+                        let _ = writeln!(
+                            out,
+                            "<note>{chord}<pitch><step>{letter}</step><alter>{alter}</alter><octave>{}</octave></pitch><duration>{long}</duration>{tie}{tail}<notations>{tied}{group}</notations></note>",
+                            step.div_euclid(7) - 1
+                        );
+                    }
                 }
             }
             out += "</measure>\n";
@@ -487,7 +634,7 @@ mod tests {
         let mut all = all.map(sound);
         settle(&mut all, false);
         let time = Time::new(4, 4, WHOLE);
-        let bar = engrave(&all, time, 1, 0);
+        let bar = engrave(&all, time, None, 1, 0);
         let told = |bar: &[Piece]| {
             let each = bar.iter().map(|p| {
                 let heads = p.heads.iter().map(|h| (h.step, h.sign, h.tie));
@@ -514,7 +661,7 @@ mod tests {
             ..s
         });
         assert_eq!(
-            told(&engrave(&next, time, 1, 0)),
+            told(&engrave(&next, time, None, 1, 0)),
             [
                 (0, 8, false, vec![(39, None, false)]),
                 (24, 8, false, vec![]),
@@ -524,18 +671,18 @@ mod tests {
         );
         // Triplets, a dot, a transposed part and an empty bar in three eighths.
         let three = [(0, 16, 60), (16, 48, 62), (96, 168, 64)].map(sound);
-        let bar = engrave(&three, time, 0, 2);
-        let values = bar.iter().map(|p| (p.base, p.dotted, p.triplet));
+        let bar = engrave(&three, time, Some(48), 0, 2);
+        let values = bar.iter().map(|p| (p.base, p.dotted, p.tuplet));
         assert_eq!(
             values.take(4).collect::<Vec<_>>(),
             [
-                (8, false, true),
-                (4, false, true),
-                (4, false, false),
-                (4, true, false)
+                (8, false, Some(0)),
+                (4, false, Some(0)),
+                (4, false, None),
+                (4, true, None)
             ]
         );
         assert_eq!((bar[3].heads[0].step, bar[3].heads[0].sign), (38, Some(1)));
-        assert_eq!(engrave(&[], Time::new(3, 8, 72), 0, 0)[0].base, 1);
+        assert_eq!(engrave(&[], Time::new(3, 8, 72), None, 0, 0)[0].base, 1);
     }
 }
