@@ -184,6 +184,9 @@ pub struct Surround {
     /// Moves it over time, in a straight line from each to the next.
     #[serde(default, skip_serializing_if = "<[SurroundPoint]>::is_empty")]
     pub points: Arc<[SurroundPoint]>,
+    /// Only its part of the LFE is wanted, as the rest is in a file by itself.
+    #[serde(skip)]
+    pub bare: bool,
 }
 impl Default for Surround {
     fn default() -> Self {
@@ -198,6 +201,7 @@ impl Default for Surround {
             lfe: 0.,
             object: false,
             points: Default::default(),
+            bare: false,
         }
     }
 }
@@ -244,7 +248,9 @@ impl Surround {
         for p in self.points.windows(2) {
             let long = p[1].frame - p[0].frame;
             let count = if p[0].at == p[1].at { 1 } else { PIECES };
-            out.extend((0..count).map(|n| p[0].frame + long * n / count));
+            // Points can be as far apart as frames can be counted.
+            let part = |n| (u128::from(long) * u128::from(n) / u128::from(count)) as u64;
+            out.extend((0..count).map(|n| p[0].frame + part(n)));
         }
         out.extend(self.points.last().map(|p| p.frame));
         out.dedup();
@@ -263,19 +269,36 @@ fn to_side(right: bool) -> Option<Pan> {
         center: 0.,
     })
 }
-/// A track without the controls that the surround panner takes the place of.
-pub(super) fn unpan(t: &mut Track) {
-    (t.pan, t.balance) = (None, 0.);
-    t.pan_points = Default::default();
-    if let Some(still) = &mut t.props.automation.still {
-        still.pan = None;
+/// All of a track behind its fader, without its pan. What follows that goes on doing so.
+pub(super) fn whole(track: &Track, bus: String) -> Send {
+    let pan = match is_mono(track) {
+        true => to_side(false),
+        false => Some(Pan {
+            left: -1.,
+            right: Some(1.),
+            center: 0.,
+        }),
+    };
+    Send {
+        bus,
+        gain: 1.,
+        pan,
+        ..Default::default()
     }
+}
+/// Whether this exit is a pair of that output.
+pub(super) fn is_part(exit: usize, output: Option<usize>) -> bool {
+    (PAIRS..NOWHERE).contains(&exit) && Some(exit % PAIRS) == output
 }
 
 impl Session {
     /// A strip behind the tracks, with a name that nothing else has.
     fn behind(&mut self, like: &str) -> usize {
-        let taken = |name: &str| self.tracks.iter().any(|t| t.name == name);
+        // Outputs that are not strips yet will be some by the same names.
+        let taken = |name: &str| {
+            let mut outputs = self.outputs.iter();
+            self.tracks.iter().any(|t| t.name == name) || outputs.any(|o| o.name == name)
+        };
         let names = (1..).map(|n| format!("{} · {n}", like.trim()));
         let name = names.into_iter().find(|n| !taken(n)).unwrap_or_default();
         self.tracks.push(Track::auxiliary(name));
@@ -288,7 +311,11 @@ impl Session {
             let at = own.side(at, side);
             // Both sides are as loud in the LFE as one.
             let lfe = if side == 0. { own.lfe } else { own.lfe * 0.5 };
-            layout.gains(&at, own.center, lfe)
+            let mut all = layout.gains(&at, own.center, lfe);
+            for (n, gain) in all.iter_mut().enumerate() {
+                *gain *= f32::from(u8::from(!own.bare || n == LFE));
+            }
+            all
         };
         let still = gains(own.at(0));
         let moves = frames.iter().map(|f| gains(own.at(*f))).collect::<Vec<_>>();
@@ -355,7 +382,7 @@ impl Session {
         });
         let pairs = pairs.collect::<Vec<_>>();
         let plain = Surround::default();
-        let mut front = None;
+        let (mut front, mut sink) = (None, None);
         for t in 0..count {
             let track = &self.tracks[t];
             let sends = track.routing.sends.iter().any(|s| s.bus == name);
@@ -363,8 +390,14 @@ impl Session {
             let (own, mono) = (track.props.surround.clone(), is_mono(track));
             if let Some(own) = own.filter(|_| plays) {
                 let into = self.stand(layout, &pairs, &own, mono);
-                self.tracks[t].routing.output = Some(self.tracks[into].name.clone());
-                unpan(&mut self.tracks[t]);
+                let sink = *sink.get_or_insert_with(|| {
+                    let n = self.behind(&name);
+                    self.tracks[n].routing.exit = Some(NOWHERE);
+                    n
+                });
+                self.tracks[t].routing.output = Some(self.tracks[sink].name.clone());
+                let send = whole(&self.tracks[t], self.tracks[into].name.clone());
+                self.tracks[t].routing.sends.push(send);
             } else if plays || sends {
                 // What has no place plays on the front pair.
                 let into = *front.get_or_insert_with(|| self.stand(layout, &pairs, &plain, false));
