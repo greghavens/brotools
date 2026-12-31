@@ -1,7 +1,7 @@
 schema = 1
 name = "Digidesign 003 in MIDI mode"
 status = "unverified"
-note = "Switch the 003 to MIDI mode and recall preset A1. From the MIDI map printed in the 003 guide. The mode has no motors, lights or text."
+note = "Switch the 003 to MIDI mode and recall preset A1. From the MIDI map printed in the 003 guide. The mode has no motors, lights or text. The Digi 002 has no such mode: its guide knows only the stand-alone mixer, so it cannot be a controller here."
 protocol = "midi"
 units = 1
 strips = 8

@@ -4,3 +4,4 @@ status = "unverified"
 note = "ProControl, Control 24, C24, D-Command, Command 8 or 003. Needs Neyrinck V-Control Pro on Mac or Windows, set to Mackie Control. It also offers HUI."
 protocol = "mackie_control"
 units = 1
+ports = ["V-Control", "V-Control XT-2", "V-Control XT-3", "V-Control XT-4"]

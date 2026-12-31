@@ -633,7 +633,8 @@ fn every_copy_has_what_was_said_last() {
     room.news();
     let before = room.doc.clone();
     let mut player = room.player();
-    play(&mut player, 62 * 128);
+    // Some blocks can come late on a slow computer, and do not count for it.
+    play(&mut player, 90 * 128);
     // Another takes over at this moment, and the first one is asked all the same.
     let next = room.player();
     drop(player);

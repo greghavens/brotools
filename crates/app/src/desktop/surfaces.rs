@@ -226,7 +226,10 @@ impl Panel {
     fn seen(&mut self, asked: &mut Asked) {
         match asked.as_ref().map(Receiver::try_recv) {
             None | Some(Err(TryRecvError::Empty)) => return,
-            Some(Ok(Ok(names))) => self.names = names,
+            Some(Ok(Ok(names))) => {
+                self.names = names;
+                self.find();
+            }
             Some(Ok(Err(e))) => self.error = e,
             Some(Err(TryRecvError::Disconnected)) => {
                 self.error = "the MIDI system failed".into();
@@ -247,6 +250,25 @@ impl Panel {
         };
         self.main = profile.main;
         self.pairs = vec![fresh; usize::from(profile.units)];
+        self.find();
+    }
+    /// Fills in the ports that a program makes for its units, once they are there.
+    /// What was chosen stays.
+    fn find(&mut self) {
+        let Some(profile) = self.profiles.get(self.picked) else {
+            return;
+        };
+        for (unit, pair) in self.pairs.iter_mut().enumerate() {
+            let found = profile.find(unit, &self.names);
+            for (own, found) in [
+                (&mut pair.input, found.input),
+                (&mut pair.output, found.output),
+            ] {
+                if own.is_empty() {
+                    *own = found;
+                }
+            }
+        }
     }
 }
 
@@ -934,9 +956,13 @@ impl Studio {
                 if !network {
                     ui.horizontal(|ui| {
                         let mut units = panel.pairs.len();
+                        let before = units;
                         ui.label("Units");
                         ui.add(egui::DragValue::new(&mut units).range(1..=16));
                         panel.pairs.resize(units, Pair::default());
+                        if units != before {
+                            panel.find();
+                        }
                         panel.main = panel.main.min(units as u8 - 1);
                         let mut main = panel.main + 1;
                         ui.label("Transport on unit");
