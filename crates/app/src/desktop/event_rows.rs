@@ -218,7 +218,11 @@ pub(super) fn read_place(units: Units, text: &str, bars: &Bars) -> Result<u64> {
     if frame < bars.frame(0) {
         return Err("a note cannot begin ahead of the first bar".into());
     }
-    Ok(bars.tick(frame))
+    let tick = bars.tick(frame);
+    match bars.holds(tick) {
+        true => Ok(tick),
+        false => Err("this is too far away".into()),
+    }
 }
 /// The time scale of a value, and whether notes show their ends instead of
 /// their lengths. What is typed is read as it was when the field opened.
@@ -245,13 +249,17 @@ pub(super) fn read_long(how: How, text: &str, tick: u64, bars: &Bars) -> Result<
             let parts = parts.collect::<Option<Vec<_>>>().filter(|p| p.len() < 4);
             let mut parts = parts.ok_or("type a length as bars|beats|ticks")?;
             parts.resize(3, 0);
-            bars.on_ticks(tick, [parts[0], parts[1], parts[2]])
+            let to = bars.on_ticks(tick, [parts[0], parts[1], parts[2]]);
+            to.ok_or("this is too long")?
         }
         units => {
             let from = bars.frame(tick);
             let long = edit_dialogs::read_length(units, text, from, true, bars);
             let to = long.and_then(|l| from.checked_add(l));
-            bars.tick(to.ok_or("this is no length on the time scale")?)
+            let end = bars.tick(to.ok_or("this is no length on the time scale")?);
+            Some(end)
+                .filter(|t| bars.holds(*t))
+                .ok_or("this is too long")?
         }
     };
     let length = end.checked_sub(tick).filter(|l| *l > 0);

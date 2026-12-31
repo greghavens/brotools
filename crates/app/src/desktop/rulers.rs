@@ -4,6 +4,10 @@ use brotools_engine::{midi::Score, timecode::Timecode};
 
 /// Ticks in a quarter note on every counter, whatever the file uses.
 const TICKS: u64 = 960;
+/// The last tick and the last frame that anybody can type: hundreds of years, and
+/// far from where sums stop working.
+const LAST: u64 = 1 << 48;
+const LAST_FRAME: u64 = 1 << 53;
 /// Parts of a tick. The shortest beat is then whole at any resolution.
 const FINE: u128 = 128;
 
@@ -40,12 +44,12 @@ pub(super) struct Bars<'a> {
     pub code: Timecode,
     /// The number that the first bar has. Everything else counts from 1.
     first: i64,
-    pub meters: Vec<Meter>,
+    pub meters: Arc<[Meter]>,
 }
 /// The time signatures of a session. To find them, every event is looked at.
 pub(super) struct Meters {
     ppq: u64,
-    all: Vec<Meter>,
+    all: Arc<[Meter]>,
     /// What they were read from.
     song: Option<Box<brotools_engine::Song>>,
     tracks: Vec<(u16, Arc<Vec<brotools_engine::midi::Event>>)>,
@@ -86,7 +90,7 @@ impl Meters {
         let tracks = doc.tracks.iter().filter_map(|t| t.midi.as_ref());
         Self {
             ppq,
-            all: meters,
+            all: meters.into(),
             song: doc.song.clone(),
             tracks: tracks.map(|m| (m.ppq, m.events.clone())).collect(),
         }
@@ -249,7 +253,8 @@ impl<'a> Bars<'a> {
     /// The bar at a tick.
     fn bar(&self, tick: u64) -> u64 {
         let m = &self.meters[self.meters.partition_point(|m| m.tick <= tick).max(1) - 1];
-        m.bar + narrow((fine(tick) - fine(m.tick)) / m.length(self.ppq))
+        let past = narrow((fine(tick) - fine(m.tick)) / m.length(self.ppq));
+        m.bar.saturating_add(past)
     }
     /// The bar around a tick, from its first tick to the next bar's.
     pub fn measure(&self, tick: u64) -> std::ops::Range<u64> {
@@ -275,7 +280,17 @@ impl<'a> Bars<'a> {
         let rest = u128::from(rest) * u128::from(self.ppq) * FINE;
         // The first tick that is written like this.
         let at = self.edge(bar) + beats + rest.div_ceil(TICKS.into());
-        Some(narrow(at.div_ceil(FINE)))
+        u64::try_from(at.div_ceil(FINE))
+            .ok()
+            .filter(|t| self.holds(*t))
+    }
+    /// Whether a place can be worked with at all.
+    pub fn holds(&self, tick: u64) -> bool {
+        let frame = match self.score.has_clock() {
+            true => self.score.frame_at_tick(tick).ok(),
+            false => Some(self.frame(tick)),
+        };
+        tick <= LAST && frame.is_some_and(|f| f <= LAST_FRAME)
     }
     /// Whole beats and counter ticks in a distance under one signature.
     fn beats(&self, m: &Meter, distance: u128) -> (u64, u64) {
@@ -374,15 +389,17 @@ impl<'a> Bars<'a> {
     pub fn length_ticks(&self, from: u64, to: u64) -> String {
         self.behind_start().length(fine(from), fine(to.max(from)))
     }
-    /// The first tick that is this many bars, beats and ticks on.
-    pub fn on_ticks(&self, from: u64, [bars, beats, ticks]: [u64; 3]) -> u64 {
+    /// The first tick that is this many bars, beats and ticks on, unless that is
+    /// out of all bounds.
+    pub fn on_ticks(&self, from: u64, [bars, beats, ticks]: [u64; 3]) -> Option<u64> {
         let axis = self.behind_start();
         let (from, bar) = (fine(from), self.bar(from));
         let to = bar.saturating_add(bars);
         let (start, bar) = axis.along(to, from - axis.edge(bar));
         let beats = u128::from(beats) * axis.meter(bar).beat(self.ppq);
         let rest = u128::from(ticks) * u128::from(self.ppq) * FINE;
-        narrow((start + beats + rest.div_ceil(TICKS.into())).div_ceil(FINE))
+        let to = (start + beats + rest.div_ceil(TICKS.into())).div_ceil(FINE);
+        u64::try_from(to).ok().filter(|t| self.holds(*t))
     }
     /// The bars alone, with none ahead of the first.
     fn behind_start(&self) -> Axis<'_, 'a> {
@@ -468,7 +485,7 @@ impl Axis<'_, '_> {
         let (first, last) = (self.bar(from), self.bar(to));
         let into = from - self.edge(first);
         // The same place in a later bar, or the end of a shorter one.
-        let along = |bar| (self.edge(bar) + into).min(self.edge(bar + 1));
+        let along = |bar: u64| (self.edge(bar) + into).min(self.edge(bar.saturating_add(1)));
         let reached = if last > first && along(last) > to {
             last - 1
         } else {
@@ -476,7 +493,7 @@ impl Axis<'_, '_> {
         };
         let left = to.saturating_sub(along(reached));
         // A shorter bar passes the rest on to the one behind it.
-        let bar = reached + u64::from(along(reached) == self.edge(reached + 1));
+        let bar = reached + u64::from(along(reached) == self.edge(reached.saturating_add(1)));
         let (beats, ticks) = self.bars.beats(self.meter(bar), left);
         format!("{}|{beats}|{ticks:03}", reached - first)
     }
