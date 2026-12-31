@@ -185,7 +185,7 @@ pub fn launch(path: Option<PathBuf>) -> Result<()> {
             } else if recovery::available() {
                 studio.status = "Autosaves available · Media → Recover autosave…".into();
             }
-            Ok(Box::new(studio))
+            Ok(Box::new(recovery::Kept(studio)))
         }),
     )
 }
