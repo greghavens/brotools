@@ -154,6 +154,7 @@ impl Session {
             locations: vec![],
             grouping: Box::new(super::Grouping {
                 listen: self.grouping.listen.clone(),
+                uncompensated: self.grouping.uncompensated,
                 ..Default::default()
             }),
             timecode: Default::default(),
