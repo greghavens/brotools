@@ -18,6 +18,9 @@ pub(super) fn order(clips: &[Clip]) -> Vec<usize> {
 }
 /// The clip gain, unless a line changes it all along.
 fn decibels(clip: &Clip) -> Option<String> {
+    if clip.props.bypassed.is_some() {
+        return Some("bypassed".into());
+    }
     let still = clip.props.line.is_empty();
     still.then(|| match clip.gain.abs() {
         gain if gain < 1e-7 => "−∞ dB".into(),

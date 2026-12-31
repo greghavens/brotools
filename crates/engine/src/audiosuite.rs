@@ -1221,6 +1221,9 @@ fn rebase(new: &mut Clip, old: &Clip) -> Result<()> {
     };
     let props = &mut new.props;
     props.line = shifted(&props.line, by);
+    if let Some(old) = &mut props.bypassed {
+        old.line = shifted(&old.line, by);
+    }
     let sync = props.sync.map(|at| u64::try_from(i128::from(at) + by).ok());
     props.sync = sync.flatten();
     for group in props.groups.iter_mut().chain(&mut props.ungrouped) {

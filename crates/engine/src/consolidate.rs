@@ -37,40 +37,15 @@ impl Session {
             next.clear_range(&lanes, range.clone(), false)?;
             for &t in &lanes {
                 let track = &doc.tracks[t];
-                let mut lone = Track::auxiliary(track.name.clone());
-                lone.routing.auxiliary = false;
+                let mut lone = Track::blank(&track.name);
                 let clips = track.clips.iter().filter(|c| c.overlaps(&range));
                 lone.clips = clips.cloned().collect();
-                let lone = Session {
-                    version: doc.version,
-                    locations: vec![],
-                    minimum_frames: Some(range.end),
-                    sample_rate: doc.sample_rate,
-                    tracks: vec![lone],
-                    grouping: Default::default(),
-                    timecode: Default::default(),
-                    pan_depth: Default::default(),
-                    bit_depth: Default::default(),
-                    song: None,
-                    split_stereo: false,
-                    bar_offset: 0,
-                    container: Default::default(),
-                    outputs: vec![],
-                    loose: vec![],
-                };
-                // Listen first, since two equal channels go into a mono file.
-                let mut stereo = false;
-                let player = lone.audition(project, pool)?;
-                player.blocks_in(range.clone(), |_, frames| {
-                    stereo |= frames.iter().any(|x| x[0].to_bits() != x[1].to_bits());
-                    Ok(())
-                })?;
-                let file = lone.print(project, pool, &root, range.clone(), stereo, reserved)?;
-                let sha256 = file_sha256(&file);
+                let (file, sha256) =
+                    doc.print_range((project, &root), pool, lone, range.clone(), reserved)?;
                 files.push(file.clone());
                 next.tracks[t].clips.push(Clip {
                     muted: false,
-                    sha256: Some(sha256?),
+                    sha256: Some(sha256),
                     media: portable_path(&file, &root),
                     right: None,
                     start: range.start,
@@ -92,6 +67,48 @@ impl Session {
             return Err(e);
         }
         Ok(files)
+    }
+    /// Writes what one track plays by itself in this time into a new file.
+    pub(super) fn print_range(
+        &self,
+        (project, root): (&Path, &Path),
+        pool: &mut MediaPool,
+        lone: Track,
+        range: Range<u64>,
+        reserved: &Reserved,
+    ) -> Result<(PathBuf, String)> {
+        let lone = Session {
+            version: self.version,
+            locations: vec![],
+            minimum_frames: Some(range.end),
+            sample_rate: self.sample_rate,
+            tracks: vec![lone],
+            grouping: Default::default(),
+            timecode: Default::default(),
+            pan_depth: Default::default(),
+            bit_depth: Default::default(),
+            song: None,
+            split_stereo: false,
+            bar_offset: 0,
+            container: Default::default(),
+            outputs: vec![],
+            loose: vec![],
+        };
+        // Listen first, since two equal channels go into a mono file.
+        let mut stereo = false;
+        let player = lone.audition(project, pool)?;
+        player.blocks_in(range.clone(), |_, frames| {
+            stereo |= frames.iter().any(|x| x[0].to_bits() != x[1].to_bits());
+            Ok(())
+        })?;
+        let file = lone.print(project, pool, root, range, stereo, reserved)?;
+        match file_sha256(&file) {
+            Ok(sha256) => Ok((file, sha256)),
+            Err(e) => {
+                let _ = std::fs::remove_file(&file);
+                Err(e)
+            }
+        }
     }
     /// Writes under the first name that is free, after the only track here.
     fn print(

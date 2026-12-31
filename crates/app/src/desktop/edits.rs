@@ -38,6 +38,8 @@ pub(super) enum Command {
     SeparateOnGrid(u32),
     /// Cut all selected tracks here, each time with the beat that follows.
     SeparateBeats(BTreeMap<u64, Option<u64>>, brotools_engine::Triggers),
+    /// Fit the bars to these beats, in this meter. Notes can stay where they are heard.
+    MarkBeats(Vec<(u64, Place)>, Meter, bool),
     /// Take clips to the bars and beats that Beat Detective found for them.
     Conform(brotools_engine::ClipMoves),
     /// Fill the gaps between clips, and fade them over for so many frames.
@@ -70,6 +72,7 @@ pub(super) enum Command {
     /// A new name for each clip or clip group.
     Rename(Vec<((usize, usize), String)>),
     ClearGain,
+    Gain(gain_commands::Gain),
     Sync,
     Unsync,
     Quantize,
@@ -126,7 +129,7 @@ impl Command {
             | Self::Notes(_) => true,
             Self::Move(..) | Self::Snap(_) | Self::Quantize => true,
             Self::Fade(_) | Self::Crossfade => true,
-            Self::Rename(_) | Self::ClearGain | Self::Sync | Self::Unsync => true,
+            Self::Rename(_) | Self::ClearGain | Self::Gain(_) | Self::Sync | Self::Unsync => true,
             // It can only remove clips.
             Self::NudgeEnd(..) => true,
             Self::Trim(_) | Self::Nudge(..) => {
@@ -1100,6 +1103,11 @@ impl Studio {
                     ..Done::from("Separated at the beat triggers")
                 }
             }
+            Command::MarkBeats(marks, meter, stay) => {
+                doc.mark_beats(marks, *meter, *stay)?;
+                let status = format!("{} bar|beat markers made", marks.len());
+                status.as_str().into()
+            }
             Command::Conform(moves) => {
                 let area = self.work()?;
                 area.whole()?;
@@ -1376,8 +1384,15 @@ impl Studio {
                 "Renamed".into()
             }
             Command::ClearGain => {
-                doc.clear_clip_gain(self.work()?.whole()?)?;
-                "Cleared clip gain".into()
+                let (said, _) = self.change_gain(doc, pool, gain_commands::Gain::Clear)?;
+                said.as_str().into()
+            }
+            Command::Gain(how) => {
+                let (said, files) = self.change_gain(doc, pool, *how)?;
+                Done {
+                    files,
+                    ..said.as_str().into()
+                }
             }
             Command::Sync => {
                 doc.set_sync_point(&self.under_cursor()?, self.cursor)?;

@@ -106,8 +106,12 @@ impl Passage {
     pub fn range(&self) -> &Range<u64> {
         &self.range
     }
+    /// Both ends with their ticks.
+    pub(super) fn ends(&self) -> [(u64, f64); 2] {
+        [self.points[0], self.points[self.points.len() - 1]]
+    }
     /// What a frame stands for, exactly.
-    fn exact(&self, at: u64) -> f64 {
+    pub(super) fn exact(&self, at: u64) -> f64 {
         let next = self.points.partition_point(|p| p.0 <= at);
         let next = next.clamp(1, self.points.len() - 1);
         let (from, to) = (self.points[next - 1], self.points[next]);

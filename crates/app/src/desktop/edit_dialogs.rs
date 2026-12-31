@@ -1,6 +1,6 @@
 //! Dialogs that commands of the Edit and Clip menus open.
 use super::*;
-use brotools_engine::{Clips, FadeShape, LoopTo, Unloop};
+use brotools_engine::{Clips, FadeShape, LoopTo, Meter, Place, Unloop};
 use edits::Command;
 use egui::Key;
 use rulers::{Bars, Units};
@@ -29,6 +29,8 @@ pub(super) enum Dialog {
         at: u64,
         place: String,
     },
+    /// New beats from Beat Detective, and whether notes stay on their samples.
+    Realign(Vec<(u64, Place)>, Meter, bool),
 }
 impl Dialog {
     fn title(&self) -> &'static str {
@@ -44,6 +46,7 @@ impl Dialog {
             Self::Beat(_) => "Bar|Beat Markers",
             Self::Number(..) => "Renumber Bars",
             Self::Trigger { .. } => "Identify Trigger",
+            Self::Realign(..) => "Realign Session",
         }
     }
 }
@@ -441,6 +444,22 @@ impl Studio {
                     done |= press(ui, at(ui, 128., 144., 17., 78.), "Cancel", false);
                     ok |= press(ui, at(ui, 128., 229., 17., 78.), "OK", true);
                 }),
+                Dialog::Realign(_, _, stay) => sized(ui, 106., 300., |ui| {
+                    let place = at(ui, 8., 16., 17., 268.);
+                    label(
+                        ui,
+                        place,
+                        Align2::LEFT_CENTER,
+                        "MIDI and instrument tracks:",
+                    );
+                    let place = at(ui, 28., 16., 44., 268.);
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(place), |ui| {
+                        ui.radio_value(stay, true, "Preserve Sample Position (Don't Move)");
+                        ui.radio_value(stay, false, "Preserve Tick Position (Move)");
+                    });
+                    done |= press(ui, at(ui, 80., 124., 17., 78.), "Cancel", false);
+                    ok |= press(ui, at(ui, 80., 209., 17., 78.), "OK", true);
+                }),
                 Dialog::Unloop => sized(ui, 106., 346., |ui| {
                     let place = at(ui, 14., 16., 17., 316.);
                     label(
@@ -484,6 +503,7 @@ impl Studio {
             Dialog::Grid(ms) => Command::SeparateOnGrid(ms),
             Dialog::Transients(ms) => return self.separate_at_transients(ms),
             Dialog::Unloop => Command::Unloop(Unloop::Remove),
+            Dialog::Realign(marks, meter, stay) => Command::MarkBeats(marks, meter, stay),
             Dialog::Shift(mut shift) => {
                 if let Err(e) = shift.settle(&bars) {
                     self.status = format!("Error · {e}");
