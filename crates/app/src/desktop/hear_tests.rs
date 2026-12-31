@@ -1423,7 +1423,7 @@ fn instrument(room: &mut Room, ppq: u16) -> Result<usize> {
         start: 0,
         spread: vec![],
     };
-    doc.song = Some(Box::new(song));
+    doc.song = Some(std::sync::Arc::new(song));
     Ok(doc.tracks.len() - 1)
 }
 #[test]
@@ -1554,6 +1554,115 @@ fn goes_on(room: &mut Room, tries: [Tried; 2]) -> Result<()> {
     room.studio.run(Action::Seek(20_000))?;
     room.studio.run(Action::Play)?;
     assert_eq!(at(room), 16_000);
+    Ok(())
+}
+/// What stands in the way of the transport while something is tried.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Before {
+    Stopped,
+    Playing,
+    Paused,
+}
+/// The ways in which something is heard beside the transport.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Aside {
+    /// Goes round until it is told to end.
+    Preview,
+    Note,
+    /// Ends by itself, as a clip does that is heard from a list.
+    Once,
+}
+/// All that is heard before, during and after that. The bus that the input comes
+/// through is silent without `live`.
+fn beside(live: bool, before: Before, what: Aside) -> Result<Vec<f32>> {
+    let mut room = Room::new()?;
+    let synth = instrument(&mut room, 480)?;
+    let mut doc = room.studio.doc.clone().ok_or("no session")?;
+    let mut bus = Track::auxiliary("Group".into());
+    bus.gain = if live { 0.5 } else { 0. };
+    doc.tracks.push(bus);
+    doc.tracks[2].routing.output = Some("Group".into());
+    // All of it together stays below the limit of the output.
+    for clip in doc.tracks[..2].iter_mut().flat_map(|t| &mut t.clips) {
+        clip.gain = 0.2;
+    }
+    doc.tracks[synth].gain = 0.2;
+    let studio = &mut room.studio;
+    studio.refresh(doc, studio.path.clone(), studio.pool.clone())?;
+    room.press(2, arm::Press::Input);
+    room.step(20);
+    let mut out = vec![];
+    let mut hear = |room: &mut Room, blocks: usize| {
+        (0..blocks).for_each(|_| out.extend(room.step(1)));
+    };
+    if before != Before::Stopped {
+        room.play()?;
+        hear(&mut room, 20);
+    }
+    if before == Before::Paused {
+        room.studio.run(Action::Pause)?;
+        hear(&mut room, 20);
+    }
+    match what {
+        Aside::Note => room.studio.sound_note(synth, 60, 100),
+        Aside::Preview => {
+            let verb = brotools_engine::plugins::spec("verb").ok_or("no plug-in")?;
+            room.studio.open_audiosuite(verb);
+            room.studio.selection = Some((0, 0));
+            room.studio.preview_first(false)?;
+            let since = Instant::now();
+            while room.studio.suites.busy() {
+                assert!(since.elapsed() < Duration::from_secs(60));
+                thread::sleep(Duration::from_millis(5));
+                room.studio.poll_audiosuite(&room.ctx);
+            }
+            assert!(room.studio.suites.previews(), "{}", room.studio.status);
+        }
+        Aside::Once => {
+            let path = room.studio.path.clone();
+            let wav = path.with_file_name("Backing.wav");
+            let mut one = Session::stems(&path, &[wav])?;
+            one.tracks[0].clips[0].frames = 4_000;
+            one.tracks[0].gain = 0.2;
+            one.tracks[0].routing.output = Some("Way".into());
+            one.tracks.push(Track::auxiliary("Way".into()));
+            let player = one.audition(&path, &mut room.studio.pool)?;
+            assert!(player.takes_live());
+            let play = room.studio.start_audition(player)?;
+            room.studio.editors.ringing.push((play, Instant::now()));
+        }
+    }
+    hear(&mut room, 60);
+    if what == Aside::Preview {
+        room.studio.quiet_audiosuite();
+    }
+    hear(&mut room, 200);
+    let over = |p: &(Playback, Instant)| p.0.ctrl.done.load(Relaxed);
+    assert!(room.studio.editors.ringing.iter().all(over), "{what:?}");
+    room.play()?;
+    hear(&mut room, 20);
+    room.studio.run(Action::Stop)?;
+    hear(&mut room, 20);
+    Ok(out)
+}
+/// The bus of an input is no bus of what is only tried, which must not take it.
+#[test]
+fn an_input_on_a_bus_goes_on_beside_what_is_tried() -> Result<()> {
+    for before in [Before::Stopped, Before::Playing, Before::Paused] {
+        for what in [Aside::Preview, Aside::Note, Aside::Once] {
+            let (with, without) = (beside(true, before, what)?, beside(false, before, what)?);
+            assert_eq!(with.len(), without.len());
+            assert!(without.iter().any(|x| *x != 0.), "{before:?} {what:?}");
+            // Every sample of it, also while others come in and go.
+            for (n, (a, b)) in with.iter().zip(&without).enumerate() {
+                let (own, wanted) = (a - b, [0.15, 0.2][n % 2]);
+                let at = n / 2 / BLOCK;
+                let near = (own - wanted).abs() < 1e-4;
+                assert!(a.abs() < 1. && b.abs() < 1.);
+                assert!(near, "{before:?} {what:?}: {own} in block {at}");
+            }
+        }
+    }
     Ok(())
 }
 /// Plays from there for a while.
@@ -2721,5 +2830,91 @@ fn a_device_opens_again_only_for_channels_it_was_not_asked_for() -> Result<()> {
     assert_eq!(opened(&[("Phones", 2)])?, (2, String::new()));
     assert_eq!(opened(&[])?.0, 2);
     assert_eq!(opened(&[("Cans", 4)])?.0, 3);
+    Ok(())
+}
+
+#[test]
+fn a_clip_of_the_list_is_heard_while_a_tried_note_rings() -> Result<()> {
+    let mut room = Room::new()?;
+    let synth = instrument(&mut room, 480)?;
+    let doc = room.studio.doc.as_mut().unwrap();
+    // Short enough to be over soon.
+    let mut clip = doc.tracks[0].clips[0].clone();
+    clip.frames = 2_000;
+    clip.props.name = Some("Short".into());
+    let row = clip.row();
+    doc.loose = vec![clip];
+    room.studio.hear_listed(&row);
+    assert_eq!(room.studio.status, "Playing Short");
+    assert!(room.step(4).iter().any(|x| *x != 0.));
+    for _ in 0..400 {
+        room.step(1);
+        room.studio.editors.sweep();
+    }
+    assert!(room.studio.editors.ringing.is_empty());
+    // The note that rings now is not the clip.
+    room.studio.sound_note(synth, 60, 100);
+    room.step(4);
+    room.studio.status.clear();
+    room.studio.hear_listed(&row);
+    assert_eq!(room.studio.status, "Playing Short");
+    // Asked again while it plays, it ends.
+    room.studio.status.clear();
+    room.studio.hear_listed(&row);
+    assert!(room.studio.status.is_empty());
+    for _ in 0..400 {
+        room.step(1);
+        room.studio.editors.sweep();
+    }
+    assert!(room.studio.editors.ringing.is_empty());
+    Ok(())
+}
+
+/// A room with two long clips in the list, the second of a file that is not there.
+fn two_listed() -> Result<(Room, [brotools_engine::Row; 2])> {
+    let mut room = Room::new()?;
+    let mut doc = room.studio.doc.clone().unwrap();
+    let mut long = doc.tracks[0].clips[0].clone();
+    long.props.name = Some("Long".into());
+    let mut gone = long.clone();
+    gone.props.name = Some("Gone".into());
+    (gone.media, gone.sha256) = ("gone.wav".into(), None);
+    let rows = [long.row(), gone.row()];
+    doc.loose = vec![long, gone];
+    room.studio.arrange("", |d| {
+        *d = doc;
+        Ok(())
+    })?;
+    Ok((room, rows))
+}
+fn retired(room: &Room) -> bool {
+    let all = room.studio.editors.ringing.iter();
+    all.fold(true, |all, (p, _)| all && p.ctrl.retire.load(Relaxed))
+}
+#[test]
+fn a_clip_that_cannot_be_heard_leaves_the_other_playing() -> Result<()> {
+    let (mut room, [long, gone]) = two_listed()?;
+    room.studio.hear_listed(&long);
+    room.step(4);
+    room.studio.hear_listed(&gone);
+    assert!(room.studio.status.starts_with("Error"));
+    assert!(!retired(&room));
+    // It still belongs to its row, and ends there.
+    room.studio.status.clear();
+    room.studio.hear_listed(&long);
+    assert!(room.studio.status.is_empty() && retired(&room));
+    Ok(())
+}
+#[test]
+fn a_clip_of_the_list_ends_with_its_session() -> Result<()> {
+    let (mut room, [long, _]) = two_listed()?;
+    room.studio.hear_listed(&long);
+    room.step(4);
+    assert!(!retired(&room));
+    // The saved session comes back, at the same place.
+    let (doc, path) = (room.studio.doc.clone().unwrap(), room.studio.path.clone());
+    room.studio.editing.replaces = true;
+    room.studio.take_up(doc, path, MediaPool::default())?;
+    assert!(retired(&room));
     Ok(())
 }

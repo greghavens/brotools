@@ -724,8 +724,13 @@ impl Renderer {
             }
             self.fed = false;
         }
-        self.carries = goes_on && self.wait == 0 && self.player.takes_live();
+        self.carries = goes_on && self.wait == 0 && self.takes_live();
         cut
+    }
+    /// Whether the buses of the live inputs are in it too. What is only tried has
+    /// others, which know nothing of the inputs or of their key tracks.
+    fn takes_live(&self) -> bool {
+        !self.aside && self.player.takes_live()
     }
     /// At most this many frames before it changes from waiting to playing.
     fn run(&self) -> usize {
@@ -748,14 +753,23 @@ impl Renderer {
         };
         (keys, self.cue.as_ref())
     }
-    /// Notes in `taken` how much of the live inputs each frame holds, so that
-    /// their own buses can make up for the rest.
-    fn fill(
-        &mut self,
-        frames: &mut [[f32; 2]],
-        live: &[&brotools_engine::Feed],
-        taken: &mut [f32],
-    ) {
+    /// Notes in `taken` how much of the live inputs each frame of the next chunk
+    /// holds, so that their own buses can make up for the rest. Call it once ahead
+    /// of `fill`.
+    fn take(&mut self, taken: &mut [f32]) {
+        if self.wait > 0 {
+            return;
+        }
+        // Plug-ins may hold them back for a while after a seek.
+        let level = self.player.live_level();
+        for (n, taken) in taken.iter_mut().enumerate() {
+            let level = if self.carries { level(n) } else { 0. };
+            let old = self.transition.left(n);
+            self.share[0] = self.share[1] * old + level * (1. - old);
+            *taken += self.share[0];
+        }
+    }
+    fn fill(&mut self, frames: &mut [[f32; 2]], live: &[&brotools_engine::Feed]) {
         if self.wait > 0 {
             let count = frames.len() as u64;
             frames.fill([0.; 2]);
@@ -769,22 +783,14 @@ impl Renderer {
             self.wait = self.wait.saturating_sub(count);
             self.ctrl.waits.store(self.wait, Relaxed);
             // The next chunk is the first of the player.
-            self.carries = self.wait == 0 && self.player.takes_live();
+            self.carries = self.wait == 0 && self.takes_live();
             return;
         }
         let live = if self.carries { live } else { &[] };
         self.fed |= !live.is_empty();
-        // Plug-ins may hold them back for a while after a seek.
-        let level = self.player.live_level();
         self.player.render_with(frames, live);
         if let Some(cue) = self.cue.as_mut().filter(|_| self.playing) {
             cue.gone += frames.len() as u64;
-        }
-        for (n, taken) in taken.iter_mut().enumerate() {
-            let level = if self.carries { level(n) } else { 0. };
-            let old = self.transition.left(n);
-            self.share[0] = self.share[1] * old + level * (1. - old);
-            *taken += self.share[0];
         }
         self.transition.apply(frames);
         self.beside.apply(&mut self.player);

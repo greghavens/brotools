@@ -15,6 +15,8 @@ pub(super) enum Special {
     /// Add copied notes and controllers to those that are there.
     Merge,
     Thin,
+    /// Put what was copied in a lane into the one that is selected.
+    ToCurrent,
 }
 /// Automation and controllers of a stretch, by track.
 pub(super) struct Curves {
@@ -182,13 +184,11 @@ impl Studio {
     }
     /// The tracks that automation is pasted on, and where.
     fn landing(&self, doc: &Session) -> Result<(BTreeSet<usize>, u64)> {
-        let (tracks, at) = match &self.span {
-            Some(span) => (reach(doc, span.tracks()), span.range().start),
-            None => {
-                let own = self.selection.map(|s| s.0).or(self.paste_target);
-                (reach(doc, own), self.cursor)
-            }
+        let tracks = match &self.span {
+            Some(span) => reach(doc, span.tracks()),
+            None => reach(doc, self.selection.map(|s| s.0).or(self.paste_target)),
         };
+        let at = self.paste_place().start;
         match tracks.is_empty() {
             true => Err("click the target track first".into()),
             false => Ok((tracks, at)),
@@ -216,6 +216,8 @@ impl Studio {
                 doc.thin_automation(&tracks, range, Moves::All, Thin::default())?;
                 "Thinned automation"
             }
+            // It goes through the lanes and never gets here.
+            Special::ToCurrent => return Err("click in an automation lane first".into()),
             Special::Merge => {
                 let held = self.clipboard.as_ref().ok_or("copy notes first")?;
                 if let clipboard::Audio::Curves(held) = held {
@@ -226,7 +228,7 @@ impl Studio {
                     let track = track.or(self.selection.map(|s| s.0));
                     let track = track.or(self.paste_target);
                     let track = track.ok_or("click the target track first")?;
-                    let at = self.span.as_ref().map_or(self.cursor, |s| s.range().start);
+                    let at = self.paste_place().start;
                     let copies = held.tunes(doc, track)?;
                     if copies.is_empty() {
                         return Err("copy notes first".into());

@@ -26,6 +26,15 @@ pub struct TrackProps {
     /// if that is only the main one.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub chosen: bool,
+    /// The take lane is a playlist that is not showing. It has a name and clips, and
+    /// everything else is on the main lane.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub aside: bool,
+    /// Which playlist of the track this lane holds. Edit groups go by it.
+    /// The original has 0. Takes have none until an edit of playlists, and neither
+    /// does a track with just one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playlist: Option<u32>,
     /// Where grouped controls would be if they had no ends.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub over: Vec<(Control, f32)>,
@@ -53,7 +62,7 @@ impl PartialEq for Mark {
     }
 }
 impl Mark {
-    fn fresh() -> Self {
+    pub(super) fn fresh() -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self(std::num::NonZeroU64::new(next))
@@ -191,6 +200,7 @@ impl TrackProps {
                 listen: self.listen.clone(),
                 mark: self.mark,
                 chosen: self.chosen,
+                playlist: self.playlist,
                 automation: Automated {
                     mode: self.automation.mode,
                     still: None,
@@ -303,6 +313,17 @@ impl Session {
             }
         }
     }
+    /// Mark the clips on tracks that are new. An edit hands the mark of a clip on
+    /// to all that it makes of it, by moving, trimming, cutting or naming. Only
+    /// the first of those keeps it here, so the next edit can tell them apart.
+    pub fn mark_clips(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        for clip in self.tracks.iter_mut().flat_map(|t| &mut t.clips) {
+            if clip.props.mark.id().is_none_or(|id| !seen.insert(id)) {
+                clip.props.mark = crate::clips::ClipMark::fresh();
+            }
+        }
+    }
     /// Where each marked track of the session before is now. None if nothing
     /// tells, as nobody has marked these tracks.
     pub fn places_since(&self, before: &Self) -> Option<Vec<Option<usize>>> {
@@ -400,9 +421,12 @@ impl Session {
         track.gain_points = points;
         Ok(())
     }
-    /// Neither the track nor a folder around it was made inactive.
+    /// Neither the track nor a folder around it was made inactive. A playlist that
+    /// is not showing does not play either.
     pub fn is_active(&self, i: usize) -> bool {
-        !self.with_folders(i).any(|t| t.props.inactive)
+        !self
+            .with_folders(i)
+            .any(|t| t.props.inactive || t.props.aside)
     }
     /// Silent by its own mute, or by that of a basic folder or VCA master.
     pub fn is_muted(&self, i: usize) -> bool {
@@ -499,6 +523,7 @@ impl Session {
 
     /// Everything a saved document has to keep about folders, groups and VCAs.
     pub(super) fn check_tracks(&self) -> Result<()> {
+        takes::validate(&self.tracks)?;
         self.grouping.validate()?;
         self.check_outputs()?;
         let mut folders = BTreeSet::new();
@@ -600,8 +625,10 @@ impl Session {
         }
         Ok(out)
     }
-    pub(super) fn sides(&self, i: usize) -> BTreeSet<usize> {
-        let mut out = self.linked([i]);
+    /// The track and the other side of its pair, also of a playlist that is not
+    /// showing.
+    pub fn sides(&self, i: usize) -> BTreeSet<usize> {
+        let mut out = self.paired([i]);
         out.insert(i);
         out
     }
@@ -648,23 +675,34 @@ impl Session {
         }
         Ok(())
     }
-    /// Not hidden itself or by a folder. A closed folder does not count.
+    /// Not hidden itself or by a folder, and no playlist kept aside. A closed folder does not count.
     pub fn is_shown(&self, i: usize) -> bool {
-        !self.with_folders(i).any(|t| t.props.hidden)
+        !self
+            .with_folders(i)
+            .any(|t| t.props.hidden || t.props.aside)
     }
 
+    /// All that goes when these tracks are deleted.
+    pub(super) fn deleted(
+        &self,
+        tracks: &BTreeSet<usize>,
+        members: bool,
+    ) -> Result<BTreeSet<usize>> {
+        let mut gone = self.strips(tracks)?;
+        if members {
+            for i in gone.clone() {
+                gone.extend(self.members(i));
+            }
+            gone = self.strips(&gone)?;
+        }
+        Ok(gone)
+    }
     /// Remove tracks, and the members of folders or only the folders. Members
     /// of a VCA master keep the level it gave them.
     pub fn delete_tracks(&mut self, tracks: &BTreeSet<usize>, members: bool) -> Result<()> {
         self.staged(|doc| {
             let before = doc.clone();
-            let mut gone = doc.strips(tracks)?;
-            if members {
-                for i in gone.clone() {
-                    gone.extend(doc.members(i));
-                }
-                gone = doc.strips(&gone)?;
-            }
+            let gone = doc.deleted(tracks, members)?;
             for i in 0..doc.tracks.len() {
                 if gone.contains(&i) {
                     continue;
@@ -686,6 +724,8 @@ impl Session {
             doc.keep_conductor(&gone)?;
             // One of them may hold the only identity of a file that stays.
             let known = assets::listed(doc)?;
+            let takes = gone.iter().filter_map(|&i| Some(doc.tracks[i].take?.group));
+            let takes = takes.collect::<BTreeSet<_>>();
             let mut n = 0;
             doc.tracks.retain(|_| {
                 n += 1;
@@ -694,6 +734,7 @@ impl Session {
             for (media, sha256) in assets::references(doc) {
                 sha256.clone_from(&known[media]);
             }
+            doc.settle_takes(&takes);
             doc.arrange();
             doc.check_less(&before)
         })
@@ -702,7 +743,8 @@ impl Session {
     fn free_of(&self, gone: &BTreeSet<usize>) -> Result<()> {
         // Only auxiliaries are buses. Keys listen to any track.
         let gone_tracks = || gone.iter().map(|&i| &self.tracks[i]);
-        let names = gone_tracks().map(|t| &t.name).collect::<BTreeSet<_>>();
+        let rows = gone_tracks().filter(|t| !t.props.aside);
+        let names = rows.map(|t| &t.name).collect::<BTreeSet<_>>();
         let buses = gone_tracks().filter(|t| t.routing.auxiliary);
         let buses = buses.map(|t| &t.name).collect::<BTreeSet<_>>();
         for (i, t) in self.tracks.iter().enumerate() {
@@ -887,6 +929,7 @@ impl Session {
                 midi::Score::compile(doc)?;
             }
             let new = doc.weave(count, &anchors);
+            doc.tidy_playlists();
             doc.check_mix()?;
             Ok(new)
         })
@@ -912,7 +955,9 @@ impl Session {
             t.origin = None;
             t.props.mark = Mark::default();
             t.name = copy_name(&t.name, names);
-            renamed.insert(self.tracks[i].name.clone(), t.name.clone());
+            if !t.props.aside {
+                renamed.insert(self.tracks[i].name.clone(), t.name.clone());
+            }
             if t.routing.auxiliary {
                 buses.insert(self.tracks[i].name.clone(), t.name.clone());
             }
@@ -969,6 +1014,9 @@ impl Session {
                     t.mute = false;
                 }
                 t.props.chosen &= whole;
+                if !whole {
+                    t.props.playlist = None;
+                }
                 let group = *takes.entry(old.group).or_insert_with(|| {
                     take = take.saturating_add(1);
                     take - 1
@@ -1090,6 +1138,7 @@ impl Session {
                 for (t, side) in made.iter_mut().zip(["L", "R"]) {
                     t.name = free_name(&format!("{name}.{side}"), &mut names);
                     t.take = None;
+                    t.props.playlist = None;
                     t.origin = None;
                     t.props.mark = Mark::default();
                 }

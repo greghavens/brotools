@@ -9,6 +9,7 @@ mod beats;
 mod board;
 mod choices;
 mod click;
+mod clip_list;
 mod clip_view;
 mod clipboard;
 mod count;
@@ -21,6 +22,9 @@ mod edit_dialogs;
 mod edit_menus;
 mod edits;
 mod entry;
+mod event_list;
+mod event_rows;
+mod event_typing;
 mod faces;
 mod floats;
 mod focus;
@@ -34,6 +38,7 @@ mod inputs;
 mod keylive;
 mod keypad;
 mod keytake;
+mod lane_clip;
 mod lane_edit;
 mod lanes;
 mod live;
@@ -51,6 +56,7 @@ mod nudge;
 mod palette;
 mod paths;
 mod picker;
+mod playlists;
 mod plugins;
 mod preferences;
 mod preflight;
@@ -272,6 +278,7 @@ struct Studio {
     clipboard: Option<clipboard::Audio>,
     paste_target: Option<usize>,
     editors: midi_editor::Editors,
+    event_list: event_list::EventList,
     suites: audiosuite::Suites,
     tempo: Option<tempo::Editor>,
     synth: Option<notes::SynthEditor>,
@@ -352,8 +359,11 @@ struct Studio {
     close_cleanup_failed: bool,
     allow_close: bool,
     drag: Option<tools::Drag>,
-    /// A clip on its way from the Clip List to a track.
-    held_clip: Option<brotools_engine::Clip>,
+    /// Clips on their way from the Clip List to a track.
+    held_clips: clip_list::Held,
+    clip_list: clip_list::Bin,
+    /// How often the session was replaced or edited.
+    edits: u64,
     show: tracks::Show,
     mixer_show: mix::Show,
     units: rulers::Units,
@@ -846,12 +856,13 @@ impl Studio {
         Ok(())
     }
     /// Take over an edited session, unless the edit reached a frozen track.
-    fn refresh(&mut self, doc: Session, path: PathBuf, pool: MediaPool) -> Result<()> {
-        if let Some(old) = self.doc.as_ref().filter(|_| self.path == path)
-            && let Err(e) = old.check_frozen(&doc)
-        {
-            self.editing.steady = Default::default();
-            return Err(e);
+    fn refresh(&mut self, mut doc: Session, path: PathBuf, pool: MediaPool) -> Result<()> {
+        if let Some(old) = self.doc.as_ref().filter(|_| self.path == path) {
+            if let Err(e) = old.check_frozen(&doc) {
+                self.editing.steady = Default::default();
+                return Err(e);
+            }
+            doc.keep_listed(old);
         }
         self.take_up(doc, path, pool)
     }
@@ -859,6 +870,7 @@ impl Studio {
         if self.tape.live.is_some() {
             return Err(live::BUSY.into());
         }
+        doc.mark_clips();
         let steady = std::mem::take(&mut self.editing.steady);
         let carry = std::mem::take(&mut self.editing.carry);
         let replaces = std::mem::take(&mut self.editing.replaces) || self.path != path;
@@ -893,11 +905,13 @@ impl Studio {
                 let places = solo::Solo::places(old, &doc);
                 self.riding.follow(&places);
                 self.sends.follow(&places, old, &doc);
+                self.meters.follow_sends(&places, old, &doc);
             }
             if let Some(old) = self.doc.as_ref().filter(|_| self.rack.plan.is_some()) {
                 self.rack.follow(&solo::Solo::places(old, &doc), old, &doc);
             }
             self.doc = Some(doc);
+            self.edits += 1;
             self.recovery.changed();
             return Ok(());
         }
@@ -912,8 +926,18 @@ impl Studio {
         self.hosts.install(plugs);
         match replaces {
             true => {
+                // What was chosen belongs to the session before, even if this one
+                // is from the same file.
+                self.choices = Default::default();
+                self.auto_lanes.lost = false;
                 self.riding.forget();
                 self.overtake();
+                // Also if it is read from the same place again.
+                self.event_list.renew();
+                self.editors.mark = None;
+                self.clip_list.forget();
+                self.held_clips.clear();
+                self.board.sought = None;
             }
             false => self.carry_rides(&mut doc, carry),
         }
@@ -923,6 +947,9 @@ impl Studio {
             // Lights belong to tracks that may have moved.
             self.meters.clear();
         }
+        // The track in use stays, with its lane, wherever it is now. Clips are
+        // chosen again by the edits that keep them.
+        let mut stays = None;
         // Heights go along with their tracks.
         match self.doc.as_ref().filter(|_| self.path == path) {
             Some(old) => {
@@ -932,6 +959,7 @@ impl Studio {
                 self.heights = heights.filter_map(place).collect();
                 self.auto_lanes.follow(old, &doc, &places);
                 self.zooming.toggle.move_rows(&places);
+                stays = (!replaces).then(|| self.in_use(&doc, &places));
             }
             None => {
                 self.heights.clear();
@@ -968,6 +996,7 @@ impl Studio {
                 self.riding.follow(&places);
                 self.counted.follow(&self.rack.follow(&places, old, &doc));
                 self.sends.follow(&places, old, &doc);
+                self.meters.follow_sends(&places, old, &doc);
                 // A session that was read again still has the same tracks.
                 for (old, place) in old.tracks.iter().zip(places.iter().copied()) {
                     if let Some(new) = place.and_then(|n| doc.tracks.get_mut(n)) {
@@ -975,6 +1004,7 @@ impl Studio {
                     }
                 }
                 self.editors.follow(&places);
+                self.suites.follow_keys(old, &doc, &places);
             }
             _ => {
                 self.solo.reset();
@@ -989,6 +1019,10 @@ impl Studio {
             }
         }
         doc.mark_tracks();
+        if !self.score.same_clock(&score) {
+            // Its tick is at another place now.
+            self.editors.mark = None;
+        }
         self.score = score;
         self.peaks = peaks;
         self.pool = pool;
@@ -996,6 +1030,7 @@ impl Studio {
         self.end = end;
         self.cycle.resize(end);
         self.doc = Some(doc.clone());
+        self.edits += 1;
         // The old one plays on meanwhile.
         let next = carry.then(|| self.successor(&doc));
         // Once it is over it moves no more, so where it got to is read after.
@@ -1008,10 +1043,9 @@ impl Studio {
         self.recovery.changed();
         self.cursor = self.cursor.min(end);
         self.selection = None;
-        self.paste_target = None;
-        self.board.forget();
+        self.board.drag = None;
+        self.use_again(stays.unwrap_or_default());
         self.drag = None;
-        self.span = None;
         self.inspector = None;
         self.mix_before = None;
         // At the end there is nothing left to play.
@@ -1043,6 +1077,7 @@ impl Studio {
             self.interrupt("Stopped");
         }
         self.cursor = self.cursor.min(end);
+        self.settle_point();
         Ok(())
     }
     /// A player for the edited session that ends where the current one does.
@@ -1222,7 +1257,8 @@ impl Studio {
         moved
     }
     fn run(&mut self, a: Action) -> Result<()> {
-        if self.in_lane() && self.is_for_clips(&a) {
+        self.settle_use();
+        if self.in_lane() && !self.is_for_points(&a) && self.is_for_clips(&a) {
             return Err(lane_edit::CLIPS.into());
         }
         self.carry_out(a)
@@ -1306,6 +1342,9 @@ impl Studio {
             }
         } else {
             self.commit_pending_mix();
+        }
+        if self.is_for_points(&a) {
+            return self.edit_curve(&a);
         }
         match a {
             Action::DuplicateTake(i) | Action::ChooseTake(i) | Action::CompTake(i) => {
@@ -1538,6 +1577,8 @@ impl Studio {
                 self.transport_status = "Stopped".into();
             }
             Action::Seek(frame) => {
+                // Whoever knows the exact tick says so afterwards.
+                self.editors.mark = None;
                 self.cursor = frame.min(self.end);
                 let halted = self.paused || self.aside;
                 let part = self.part.take().is_some() && self.playback.is_some();
@@ -1724,7 +1765,7 @@ impl Studio {
                     held.map_or(*span.tracks().start(), |h| h.upper(&before, span))
                 };
                 let goal = match &self.span {
-                    Some(span) => Some((upper(span), span.range())),
+                    Some(span) => Some((upper(span), self.paste_place())),
                     None => {
                         let chosen = self.selection.map(|(i, _)| i).or(self.paste_target);
                         chosen.map(|i| (i, self.cursor..self.cursor))
@@ -2029,6 +2070,7 @@ impl Studio {
         let live = self.tape.live.as_ref();
         other.extend((0..strips).filter(|&i| live.is_some_and(|l| l.punched(i))));
         self.meters.listen(mixer, strips, &other);
+        self.meters.listen_sends(mixer, self.doc.as_ref(), &other);
         self.hear_load();
         // Once it is over or lost, the cursor read after that is where.
         let how = |p: &Playback| (p.failed(), p.ctrl.done.load(Acquire));
@@ -2087,9 +2129,20 @@ impl Studio {
             false => Action::Split,
         }
     }
+    /// The selection as a stretch of time, for all that play, record, render, show
+    /// or measure it. In a lane it can go on behind the end of the session, up to
+    /// the last point, but that is no time of the session.
+    fn time_range(&self) -> Option<std::ops::Range<u64>> {
+        let span = self.span.as_ref()?;
+        let mut range = span.range();
+        if span.lane().is_some() {
+            range.end = range.end.min(self.end);
+        }
+        (!range.is_empty()).then_some(range)
+    }
     /// The part of the selection that lies inside the session.
     fn loopable(&self) -> Option<std::ops::Range<u64>> {
-        let range = self.span.as_ref()?.range();
+        let range = self.time_range()?;
         let range = range.start..range.end.min(self.end);
         (!range.is_empty()).then_some(range)
     }
@@ -2166,6 +2219,10 @@ impl Studio {
                 self.universe.open ^= true;
                 return;
             }
+            if pressed(Modifiers::ALT, Key::Equals) {
+                self.turn_event_list();
+                return;
+            }
             if pressed(all | Modifiers::ALT, Key::M) {
                 self.mixer_show.narrow ^= true;
                 return;
@@ -2231,6 +2288,14 @@ impl Studio {
                 i.events.iter().find_map(|event| match event {
                     egui::Event::Copy => Some(Action::Copy(false)),
                     egui::Event::Cut => Some(Action::Copy(true)),
+                    // With the guide's Start key it goes into the lane that is
+                    // selected.
+                    egui::Event::Paste(_)
+                        if edit_menus::START.is_some_and(|k| i.modifiers.contains(k)) =>
+                    {
+                        let how = special::Special::ToCurrent;
+                        Some(edits::Command::Special(how).into())
+                    }
                     egui::Event::Paste(_) => Some(Action::Paste),
                     _ => None,
                 })
@@ -2473,6 +2538,7 @@ impl Studio {
         let rolled = self.rolled();
         let still = !rolled.is_empty() || self.stopped();
         let follows = self.follows();
+        let timed = self.time_range();
         let Some(doc) = &mut self.doc else {
             ui.add_space(ui.available_height() * 0.3);
             ui.vertical_centered(|ui| {
@@ -2520,9 +2586,8 @@ impl Studio {
             visible,
             hidden,
             cursor: self.cursor,
-            chosen: (self.selection, self.span.as_ref().map(tools::Span::range)),
+            chosen: (self.selection, timed.clone()),
         };
-        sight.chosen.1 = sight.chosen.1.filter(|c| !c.is_empty());
         sight.scroll = self.scrolling.follow(&sight);
         self.scroll = sight.scroll;
         let start = hidden * self.scroll;
@@ -2781,9 +2846,7 @@ impl Studio {
             }
         }
         let band = Rect::from_min_max(pos2(left, r.top()), r.max);
-        if let Some(range) = self.span.as_ref().map(tools::Span::range)
-            && !range.is_empty()
-        {
+        if let Some(range) = &timed {
             let (from, to) = (x(range.start).max(left), x(range.end).min(r.right()));
             if from < to {
                 let place = Rect::from_x_y_ranges(from..=to, r.y_range());
@@ -2833,8 +2896,14 @@ impl Studio {
             && pos.x >= left
         {
             self.editors.picks += 1;
-            self.span = None;
-            action = Some(Action::Seek(pointer_frame(pos.x)));
+            // The insertion point stays on its track, or in its lane.
+            let at = pointer_frame(pos.x);
+            let own = self.span.take().filter(|_| self.selection.is_none());
+            self.span = own.and_then(|s| {
+                let point = tools::Span::new(*s.tracks().start(), at.min(self.end));
+                Some(point.in_lane(Some(s.lane()?)))
+            });
+            action = Some(Action::Seek(at));
         }
         // Dragging along the ruler selects that time on every track.
         let last = doc.tracks.len().saturating_sub(1);
@@ -2921,6 +2990,8 @@ impl Studio {
         if let Some(top) = self.universe.jump() {
             pane = pane.vertical_scroll_offset(top);
         }
+        // Where the tracks end, in sight or not.
+        let mut bottom = r.bottom();
         let pane = pane.show(ui, |ui| {
             ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
             for i in (0..doc.tracks.len()).filter(|&i| board::seen(doc, i)) {
@@ -2947,6 +3018,7 @@ impl Studio {
                 // The lanes of a track belong to it, also when only they are in sight.
                 let mut whole = row;
                 whole.max.y += self.auto_lanes.high(i);
+                bottom = whole.max.y;
                 if ui.is_rect_visible(whole) {
                     drops.push((i, whole));
                 }
@@ -2986,7 +3058,13 @@ impl Studio {
                     track: i,
                     folders: &folders,
                     color,
-                    paths: &paths,
+                    rack: sends::views::Rack {
+                        track: i,
+                        paths: &paths,
+                        sends: &self.sends,
+                        levels: self.meters.sends.get(i).map_or(&[], |s| s),
+                        metered: !self.preferences.bare_sends,
+                    },
                     level: self
                         .meters
                         .strips
@@ -3427,10 +3505,10 @@ impl Studio {
         // It is let go where the button came up, wherever the mouse is by now. The
         // lanes below a track take no clips.
         let let_go = ui.input(|i| zooming::released(i).map(|r| r.0));
-        if let Some(at) = let_go.or(pointer).filter(|_| self.held_clip.is_some()) {
+        if let Some(at) = let_go.or(pointer).filter(|_| !self.held_clips.is_empty()) {
             let to = pointer_frame(at.x);
             let lanes = Rect::from_min_max(pos2(left, r.bottom()), pos2(r.right(), names.bottom()));
-            self.drop_clip(ui, lanes, &rows, at, (x(to), to, scale));
+            self.drop_clip(ui, lanes, (&rows, bottom), at, (x(to), to, scale));
         }
         self.drop_tracks(ui, names, &drops, false);
         if !ui.input(|i| i.pointer.primary_down()) {
@@ -3482,11 +3560,14 @@ impl Studio {
         }
         if let Some((i, ask)) = lane_touched {
             match ask {
-                lane_edit::Ask::Seek(at) => {
+                lane_edit::Ask::Seek(lane, at) => {
                     self.choose_lane(i);
+                    let point = tools::Span::new(i, at.min(self.end));
+                    self.span = Some(point.in_lane(Some(lane)));
                     action = Some(Action::Seek(at));
                 }
-                lane_edit::Ask::Zoom(at, by) => {
+                lane_edit::Ask::Zoom(lane, at, by) => {
+                    self.look_in_lane(i, lane);
                     let was = self.sight();
                     self.magnify(at, by);
                     self.keep_view(was);
@@ -3638,6 +3719,7 @@ impl Studio {
         self.clipboard = None;
         self.path = path;
         self.doc = Some(next);
+        self.edits += 1;
         self.history = History::default();
         self.status = "Saved new project · Undo history reset for new media paths".into();
         self.tell_loose();
@@ -3805,6 +3887,7 @@ impl eframe::App for Studio {
             self.hear_load();
             stop |= self.floats(ctx, false);
             stop |= self.midi_editors(ctx, false);
+            stop |= self.event_list_window(ctx, false);
             stop |= self.audiosuites(ctx, false);
             stop |= self.surfaces(ctx, false);
             keypad::claim(ctx);
@@ -3894,6 +3977,8 @@ impl eframe::App for Studio {
             self.track_dialog(ctx);
         } else if self.editing.dialog.is_some() {
             self.edit_dialog(ctx);
+        } else if self.clip_list.dialog.is_some() {
+            self.clip_list_dialog(ctx);
         } else if self.locations.is_some() {
             self.location_editor(ctx);
         } else if self.routes.is_some() {
@@ -4025,6 +4110,7 @@ impl eframe::App for Studio {
         let mut stop = self.floats(ctx, free) && self.tape.live.is_some();
         let live = self.tape.live.is_some();
         stop |= self.midi_editors(ctx, free) && live;
+        stop |= self.event_list_window(ctx, free) && live;
         stop |= self.audiosuites(ctx, free) && live;
         stop |= self.surfaces(ctx, free && !self.asked());
         let free = free && !self.asked();
@@ -4068,6 +4154,7 @@ impl Studio {
             || self.freezer.busy()
             || self.board.dialog.is_some()
             || self.editing.dialog.is_some()
+            || self.clip_list.dialog.is_some()
             || self.editing.strip.as_ref().is_some_and(strip::Window::asks)
             || self.locations.is_some()
             || self.routes.is_some()
@@ -4248,6 +4335,9 @@ mod tests {
         studio.run(Action::Copy(true))?;
         assert!(studio.doc.as_ref().unwrap().tracks[0].clips.is_empty());
         studio.run(Action::Paste)?;
+        // The Clip List kept it meanwhile.
+        doc.loose.clone_from(&studio.doc.as_ref().unwrap().loose);
+        assert_eq!(doc.loose.len(), 1);
         assert_eq!(studio.doc.as_ref(), Some(&doc));
         studio.run(Action::Duplicate)?;
         let mut after = doc.tracks[0].clips[0].clone();

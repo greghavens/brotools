@@ -884,7 +884,12 @@ fn a_take_that_is_chosen_in_a_pause_keeps_its_mutes_in_a_new_stream() -> Result<
     let old = switches(&[(0, false), (6_000, true), (9_000, false)]);
     for (lent, key) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut room = takes([true, false], [false, true])?;
-        change(&mut room, |doc| doc.tracks[0].mute_points = old.clone())?;
+        change(&mut room, |doc| {
+            doc.tracks[0].mute_points = old.clone();
+            // Only that take is heard, as the other one can stay open.
+            doc.tracks[1].gain = 0.;
+            doc.tracks[2..].iter_mut().for_each(|t| t.mute = true);
+        })?;
         room.play()?;
         room.step(4);
         room.studio.run(Action::Pause)?;
@@ -900,9 +905,16 @@ fn a_take_that_is_chosen_in_a_pause_keeps_its_mutes_in_a_new_stream() -> Result<
         }
         assert!(doc(&room).chosen()[0]);
         room.studio.run(Action::Pause)?;
+        let mut sounds = [false; 3];
         while room.studio.cursor < 12_000 {
-            room.step(1);
+            let heard = peak(&room.step(1)) > 0.001;
+            // Before the mute, in it, and behind it, but for the fades.
+            let parts = [2_000..5_500, 6_600..8_700, 9_600..12_000];
+            for (part, sounds) in parts.iter().zip(&mut sounds) {
+                *sounds |= heard && part.contains(&room.studio.cursor);
+            }
         }
+        assert_eq!(sounds, [true, false, true], "{lent} {key}");
         room.studio.run(Action::Stop)?;
         assert_eq!(doc(&room).tracks[0].mute_points, old, "{lent} {key}");
         // Playback that starts anew writes it as any other.

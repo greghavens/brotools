@@ -136,6 +136,17 @@ fn tracks(doc: &Session, rows: &[Row]) -> Vec<Track> {
     made
 }
 
+/// Audio tracks with these names or, where one is taken, with a number after it.
+/// The names go with whether the track is stereo.
+pub(super) fn audio_tracks(doc: &Session, named: &[(String, bool)]) -> Vec<Track> {
+    let row = |(name, stereo): &(String, bool)| Row {
+        stereo: *stereo,
+        name: Some(name.clone()),
+        ..Row::default()
+    };
+    tracks(doc, &named.iter().map(row).collect::<Vec<_>>())
+}
+
 impl Studio {
     pub(super) fn new_session(&mut self) {
         let folder = std::env::home_dir().unwrap_or_default();
@@ -198,14 +209,24 @@ impl Studio {
         let Some(last) = doc.tracks.len().checked_sub(1) else {
             return;
         };
+        if self.lost_lane() {
+            self.status =
+                "Error · the automation lane in use is gone. Click in a track or a lane first."
+                    .into();
+            return;
+        }
+        let lane = self.chosen_lane();
         let one = self.selection.map(|s| s.0).or(self.paste_target);
+        let one = lane.map(|l| l.0).or(one);
         let (from, to) = one.filter(|&t| t <= last).map_or((0, last), |t| (t, t));
+        // In a lane it is all of its points, and those of its group.
+        let end = lane.map_or(self.end, |(i, _, what)| self.points_end(doc, i, what));
         let mut span = tools::Span::new(from, 0);
-        span.extend(to, self.end);
+        span.extend(to, end);
         self.picked();
         self.selection = None;
         self.editing.made = None;
-        self.span = Some(span);
+        self.span = Some(span.in_lane(lane.map(|l| l.1)));
     }
     fn create(&mut self, fresh: &Fresh) -> Result<()> {
         if self.tape.live.is_some() {
@@ -252,6 +273,7 @@ impl Studio {
     pub(super) fn revert(&mut self) -> Result<()> {
         self.give_up_wait();
         self.commit_pending_mix();
+        let in_lane = self.in_lane() || self.lost_lane();
         let known = if self.original.is_some() {
             self.reopen_pro_tools()?
         } else {
@@ -281,6 +303,9 @@ impl Studio {
         self.editing = Default::default();
         self.forget_searches();
         self.recovery.clean();
+        if in_lane {
+            self.lose_lane();
+        }
         self.status = "Reverted to the saved session".into();
         Ok(())
     }
@@ -322,7 +347,7 @@ impl Studio {
         next.tracks.splice(at..at, made);
         self.refresh(next, self.path.clone(), self.pool.clone())?;
         self.history.record(before);
-        self.pick(at);
+        self.choose_made(BTreeSet::from([at]));
         self.reveal = Some(at);
         self.status = match count {
             1 => "Created 1 track".into(),
@@ -594,7 +619,7 @@ fn template_list(ui: &mut egui::Ui, fresh: &mut Fresh) {
 /// Tracks whose names begin with what was typed, in either case.
 fn matching(doc: &Session, typed: &str) -> Vec<(usize, String)> {
     let typed = typed.to_lowercase();
-    let all = doc.tracks.iter().enumerate();
+    let all = doc.rows().map(|i| (i, &doc.tracks[i]));
     all.filter(|(_, t)| t.name.to_lowercase().starts_with(&typed))
         .map(|(i, t)| (i, t.name.clone()))
         .collect()

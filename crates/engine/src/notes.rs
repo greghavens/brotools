@@ -4,7 +4,11 @@ use crate::{
     Result, Session,
     midi::{Event, MidiTrack, NoteEdit, Played, Score, first},
 };
-use std::{collections::BTreeMap, ops::Range, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+    sync::Arc,
+};
 
 /// The note to replace, if any, and what takes its place, if anything.
 pub type NoteChange = (Option<usize>, Option<NoteEdit>);
@@ -150,8 +154,8 @@ impl Session {
         let mut end = events[last].clone();
         let mut expected: BTreeMap<_, _> = notes.iter().map(|n| (n.on, n.off)).collect();
         // Every event has a number, so that notes can be told apart afterwards.
-        let mut touched = std::collections::BTreeSet::new();
-        let mut used = std::collections::BTreeSet::new();
+        let mut touched = BTreeSet::new();
+        let mut used = BTreeSet::new();
         let mut fresh = Vec::new();
         let mut written = Vec::new();
         for (n, &((old, new), ends, ref past)) in changes.iter().enumerate() {
@@ -281,7 +285,13 @@ impl Session {
     }
 
     /// Move one controller event, or remove it. Others at the same moment stay.
-    pub fn change_point(&mut self, track: usize, at: usize, to: Option<(u64, u16)>) -> Result<()> {
+    /// Returns its new place among the events, if it is still there.
+    pub fn change_point(
+        &mut self,
+        track: usize,
+        at: usize,
+        to: Option<(u64, u16)>,
+    ) -> Result<Option<usize>> {
         let midi = self.tracks.get(track).and_then(|t| t.midi.as_ref());
         let event = midi.and_then(|m| m.events.get(at));
         let event = event.ok_or("unknown controller event")?.clone();
@@ -293,20 +303,28 @@ impl Session {
         let mut next = self.clone();
         let midi = next.tracks[track].midi.as_mut().ok_or("not a MIDI track")?;
         let events = Arc::make_mut(&mut midi.events);
-        match made {
-            Some(new) if new.tick == event.tick => events[at] = new,
+        let place = match made {
+            Some(new) if new.tick == event.tick => {
+                events[at] = new;
+                Some(at)
+            }
             made => {
                 events.remove(at);
                 let mut end = events.pop().ok_or("missing end of track")?;
-                merge(events, made.into_iter().collect());
+                let place = made.map(|new| {
+                    let at = place_for(events, new.tick);
+                    events.insert(at, new);
+                    at
+                });
                 end.tick = end.tick.max(events.last().map_or(0, |e| e.tick));
                 events.push(end);
+                place
             }
-        }
+        };
         Score::compile(&next)?;
         self.check_frozen(&next)?;
         *self = next;
-        Ok(())
+        Ok(place)
     }
 
     /// Remove pressure, controllers, programs and bends in a range.
@@ -314,6 +332,24 @@ impl Session {
     pub fn clear_events(&mut self, track: usize, range: Range<u64>) -> Result<()> {
         let own = |e: &Event| range.contains(&e.tick) && (0xa0..0xf0).contains(&e.status);
         self.replace_events(track, own, |_| ())
+    }
+
+    /// Remove these pressures, controllers, programs and bends together. They
+    /// are given by their places among the events of the track.
+    pub fn remove_events(&mut self, track: usize, which: &BTreeSet<usize>) -> Result<()> {
+        let midi = self.tracks.get(track).and_then(|t| t.midi.as_ref());
+        let events = &midi.ok_or("not a MIDI track")?.events;
+        let own = |at: &usize| {
+            let event = events.get(*at);
+            event.is_some_and(|e| (0xa0..0xf0).contains(&e.status))
+        };
+        if !which.iter().all(own) {
+            return Err("choose controller events to remove".into());
+        }
+        // They are gone through once and in order.
+        let next = std::cell::Cell::new(0);
+        let leaves = |_: &Event| which.contains(&next.replace(next.get() + 1));
+        self.replace_events(track, leaves, |_| ())
     }
 
     /// Pressure, controllers, programs and bends in a range, for `add_events`.
@@ -357,6 +393,14 @@ impl Session {
     }
 }
 
+/// Where one more controller goes, by the rule of `merge`.
+fn place_for(events: &[Event], tick: u64) -> usize {
+    let from = events.partition_point(|e| e.tick < tick);
+    let behind = |e: &Event| e.tick > tick || pitch(e).is_some();
+    let past = events[from..].iter().position(behind);
+    past.map_or(events.len(), |n| from + n)
+}
+
 /// Put sorted events into others, ahead of notes at the same moment, so that
 /// those already sound with them, and behind the controllers there.
 fn merge(events: &mut Vec<Event>, made: Vec<Event>) {
@@ -377,7 +421,7 @@ fn merge(events: &mut Vec<Event>, made: Vec<Event>) {
 
 /// Where notes of one pitch meet, release the first before the next begins.
 /// Only events that were edited move.
-fn retrigger(group: &mut [(usize, Event)], touched: &std::collections::BTreeSet<usize>) {
+fn retrigger(group: &mut [(usize, Event)], touched: &BTreeSet<usize>) {
     if group.len() < 2 {
         return;
     }
@@ -536,7 +580,8 @@ mod tests {
             all.collect::<Vec<_>>()
         };
         let first = points(&doc)[0].0;
-        doc.change_point(0, first, Some((100, 99))).unwrap();
+        let place = doc.change_point(0, first, Some((100, 99))).unwrap();
+        assert_eq!(place, Some(first));
         assert_eq!(values(&doc), [(100, 99), (100, 20), (300, 30)]);
         doc.change_point(0, first + 1, Some((200, 21))).unwrap();
         assert_eq!(values(&doc), [(100, 99), (200, 21), (300, 30)]);
@@ -545,6 +590,63 @@ mod tests {
         let before = doc.clone();
         assert!(doc.change_point(0, first, Some((0, 128))).is_err());
         assert!(doc.change_point(0, 999, None).is_err());
+        assert_eq!(doc, before);
+    }
+    #[test]
+    fn a_moved_point_is_told_from_one_like_it() {
+        // The same value of the same controller behind a note, at one moment.
+        for kind in [
+            Controller::Number(7),
+            Controller::PitchBend,
+            Controller::Pressure,
+        ] {
+            let mut doc = session();
+            doc.edit_notes(0, &[(None, Some(note(60, 100, 100)))])
+                .unwrap();
+            let events = |d: &Session| d.tracks[0].midi.as_ref().unwrap().events.clone();
+            let mut all = events(&doc).to_vec();
+            let on = all.iter().position(|e| e.on()).unwrap();
+            all.insert(on + 1, kind.write(0, 100, 100));
+            let last = all.iter().rposition(|e| e.tick == 200).unwrap();
+            all.insert(last, kind.write(0, 200, 100));
+            doc.tracks[0].midi.as_mut().unwrap().events = Arc::new(all);
+            let from = doc.tracks[0].midi.as_ref().unwrap().points(kind, 0)[1].0;
+            let to = doc.change_point(0, from, Some((100, 100))).unwrap();
+            let now = events(&doc);
+            let to = to.unwrap();
+            assert!(now[to + 1].on() && now[to] == now[to + 2], "{kind:?}");
+            // What `merge` would have done.
+            let mut merged = now.to_vec();
+            let new = merged.remove(to);
+            merge(&mut merged, vec![new]);
+            assert_eq!(*now, merged);
+        }
+    }
+    #[test]
+    fn events_are_removed_by_their_places() {
+        let mut doc = session();
+        let wheel = Controller::Number(1);
+        doc.set_controller(0, wheel, 0, 0..500, &[(100, 1), (100, 2), (300, 3)])
+            .unwrap();
+        doc.edit_notes(0, &[(None, Some(note(60, 100, 100)))])
+            .unwrap();
+        let points = |d: &Session| d.tracks[0].midi.as_ref().unwrap().points(wheel, 0);
+        let all = points(&doc);
+        doc.remove_events(0, &BTreeSet::from([all[0].0, all[2].0]))
+            .unwrap();
+        assert_eq!(
+            doc.tracks[0].midi.as_ref().unwrap().values(wheel, 0),
+            [(100, 2)]
+        );
+        assert_eq!(read(&doc), [(60, 100, 100)]);
+        // Notes, the end of the track and what is not there are refused.
+        let before = doc.clone();
+        let count = doc.tracks[0].midi.as_ref().unwrap().events.len();
+        for at in 0..count + 1 {
+            let own = points(&doc).iter().any(|p| p.0 == at);
+            assert!(own || doc.remove_events(0, &BTreeSet::from([at])).is_err());
+        }
+        assert!(doc.remove_events(9, &BTreeSet::new()).is_err());
         assert_eq!(doc, before);
     }
     #[test]

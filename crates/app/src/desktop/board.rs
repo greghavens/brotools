@@ -22,16 +22,11 @@ pub(super) struct Board {
     pub typed: (String, f64),
     /// The clip without a track that was chosen in the Clip List, and whether
     /// the list still has to show it.
-    pub sought: Option<(super::tracks::Row, bool)>,
+    pub sought: Option<(brotools_engine::Row, bool)>,
     /// A track name that is being dragged.
     pub drag: Option<usize>,
 }
 impl Board {
-    /// Nothing is chosen, or by the one track that a click left.
-    pub fn forget(&mut self) {
-        self.chosen.clear();
-        self.drag = None;
-    }
     pub fn pick(&mut self, track: usize) {
         self.chosen = BTreeSet::from([track]);
     }
@@ -54,12 +49,24 @@ impl Board {
         });
     }
 }
+/// What an edit of the session leaves in use.
+#[derive(Default)]
+pub(super) struct InUse {
+    target: Option<usize>,
+    chosen: BTreeSet<usize>,
+    /// The selection or the insertion point in a lane.
+    span: Option<tools::Span>,
+    /// There was one, and its lane or its track is gone or out of sight.
+    lost: bool,
+}
 /// Everything that says what is selected.
 pub(super) struct Choice {
     span: Option<tools::Span>,
     clip: Option<(usize, usize)>,
     target: Option<usize>,
     chosen: BTreeSet<usize>,
+    /// The lane in use was gone, and nothing was chosen since.
+    lost: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Do {
@@ -83,6 +90,8 @@ pub(super) enum Do {
     Render(freeze::Press),
     Restore,
     Scroll,
+    /// Show the events of a MIDI track as a list.
+    Events,
     NewFolder,
     /// Into the folder with this number, or out of all of them.
     Into(Option<u32>),
@@ -95,6 +104,8 @@ pub(super) enum Do {
     Coalesce,
     /// Mute these sends, or have all of them back.
     MuteSends(Bank),
+    ClearClips,
+    Playlist(playlists::Act),
 }
 /// Which sends of a track, by their columns.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -126,6 +137,8 @@ pub(super) enum Dialog {
     Group(Box<groups::Draft>),
     Name(names::Naming),
     Batch(Box<BatchRename>),
+    Playlist(playlists::Naming),
+    Unused(playlists::Unused),
     Either(Box<Either>),
 }
 /// The session with the level of a VCA master kept in its members, and without.
@@ -241,6 +254,9 @@ pub(super) fn menu(ui: &mut egui::Ui, track: &Track, folders: &Folders) -> Optio
     };
     p.item(ui, true, active, "", Do::Active(props.inactive));
     p.item(ui, true, "Scroll Into View", "", Do::Scroll);
+    if track.midi.is_some() {
+        p.item(ui, true, "Open in MIDI Event List", "Alt+=", Do::Events);
+    }
     ui.menu_button("Move To", |ui| {
         p.item(ui, true, "New Folder…", "", Do::NewFolder);
         let inside = props.within.is_some();
@@ -284,7 +300,7 @@ pub(super) fn menu(ui: &mut egui::Ui, track: &Track, folders: &Folders) -> Optio
 /// The tracks in a folder whose clips show on its lane.
 pub(super) fn inside(doc: &Session, folder: usize) -> Vec<usize> {
     let mut all = Vec::from_iter(doc.members(folder));
-    all.retain(|&i| doc.tracks[i].kind() == Kind::Audio);
+    all.retain(|&i| doc.tracks[i].kind() == Kind::Audio && !doc.is_aside(i));
     all
 }
 /// Blocks for the clips of the tracks in a folder.
@@ -313,11 +329,14 @@ pub(super) fn overview(
 impl Studio {
     /// The chosen tracks, or the one that was picked by a click in its lane.
     pub(super) fn chosen(&self) -> BTreeSet<usize> {
-        let count = self.doc.as_ref().map_or(0, |d| d.tracks.len());
+        let Some(doc) = &self.doc else {
+            return BTreeSet::new();
+        };
+        let own = |i: &usize| *i < doc.tracks.len() && !doc.is_aside(*i);
         let one = self.paste_target.or(self.selection.map(|s| s.0));
-        match one.filter(|&i| i < count) {
+        match one.filter(own) {
             Some(i) if self.board.chosen.contains(&i) => {
-                self.board.chosen.range(..count).copied().collect()
+                self.board.chosen.iter().copied().filter(own).collect()
             }
             one => one.into_iter().collect(),
         }
@@ -329,7 +348,72 @@ impl Studio {
             self.selection = None;
         }
     }
-    pub(super) fn choose(&mut self, tracks: BTreeSet<usize>) {
+    /// The track, the chosen ones and the lane in use, as they are in this
+    /// session. The lanes have gone along with their tracks already.
+    pub(super) fn in_use(&self, doc: &Session, places: &[Option<usize>]) -> InUse {
+        let place = |i: usize| places.get(i).copied().flatten();
+        let target = self.paste_target.or(self.selection.map(|s| s.0));
+        let own = self.span.as_ref().filter(|_| self.selection.is_none());
+        let lane = own.and_then(|s| Some((s, s.lane()?)));
+        let span = lane.and_then(|(span, lane)| {
+            let i = place(*span.tracks().start())?;
+            self.lane_at(doc, i, lane)?;
+            Some(tools::Span::over(i..=i, &span.range()).in_lane(Some(lane)))
+        });
+        InUse {
+            target: target.and_then(place),
+            chosen: self
+                .board
+                .chosen
+                .iter()
+                .copied()
+                .filter_map(place)
+                .collect(),
+            lost: lane.is_some() && span.is_none(),
+            span,
+        }
+    }
+    pub(super) fn use_again(&mut self, own: InUse) {
+        if own.lost {
+            return self.lose_lane();
+        }
+        self.paste_target = own.target;
+        self.board.chosen = own.chosen;
+        self.span = own.span;
+    }
+    /// The lane in use is gone. Nothing takes its place, so that no command for
+    /// points gets to clips. Select All waits for something to be chosen.
+    pub(super) fn lose_lane(&mut self) {
+        self.choose(BTreeSet::new());
+        self.auto_lanes.lost = true;
+    }
+    /// Whether that is so, and nothing was chosen since.
+    pub(super) fn lost_lane(&self) -> bool {
+        let any = self.selection.is_some() || self.span.is_some() || self.paste_target.is_some();
+        self.auto_lanes.lost && !any
+    }
+    /// The insertion point at this place in the lane in use, if one is.
+    pub(super) fn point_in_lane(&self, at: u64) -> Option<tools::Span> {
+        let (track, lane, _) = self.chosen_lane()?;
+        Some(tools::Span::new(track, at.min(self.end)).in_lane(Some(lane)))
+    }
+    /// The tracks that an edit made or changed. A lane stays in use, and after
+    /// one that is gone nothing is.
+    pub(super) fn choose_made(&mut self, tracks: BTreeSet<usize>) {
+        if self.lost_lane() {
+            return;
+        }
+        let own = self.chosen_lane().and_then(|_| self.span.clone());
+        self.choose(tracks);
+        if let Some(span) = own {
+            self.paste_target = Some(*span.tracks().start());
+            self.span = Some(span);
+        }
+    }
+    /// Edits can hand over all lanes they moved or made. Playlists that are not
+    /// showing are never chosen.
+    pub(super) fn choose(&mut self, mut tracks: BTreeSet<usize>) {
+        tracks.retain(|&i| self.doc.as_ref().is_none_or(|d| !d.is_aside(i)));
         self.span = None;
         self.selection = None;
         self.paste_target = tracks.first().copied();
@@ -380,12 +464,17 @@ impl Studio {
     }
     /// The same on a track that may not be among the chosen ones.
     pub(super) fn track_do_on(&mut self, i: usize, what: Do) {
-        let before = Choice {
-            span: self.span.clone(),
-            clip: self.selection,
-            target: self.paste_target,
-            chosen: self.board.chosen.clone(),
-        };
+        if what == Do::Events {
+            return self.open_event_list(Some(i));
+        }
+        if let Do::Playlist(act) = what {
+            // For this track alone, whatever is selected, and that stays selected.
+            if let Err(e) = self.playlist_act(act, Some(i)) {
+                self.status = format!("Error · {e}");
+            }
+            return;
+        }
+        let before = self.choice();
         if !self.chosen().contains(&i) {
             self.pick(i);
         }
@@ -410,9 +499,25 @@ impl Studio {
     /// Nothing came of a command that chose its track first.
     pub(super) fn choose_again(&mut self) {
         if let Some(old) = self.board.before.take() {
-            (self.span, self.selection) = (old.span, old.clip);
-            (self.paste_target, self.board.chosen) = (old.target, old.chosen);
+            self.choose_back(old);
         }
+    }
+    /// All that is chosen, to put it back after something that needs another
+    /// choice for a moment, or that lets go of it.
+    pub(super) fn choice(&self) -> Choice {
+        Choice {
+            span: self.span.clone(),
+            clip: self.selection,
+            target: self.paste_target,
+            chosen: self.board.chosen.clone(),
+            lost: self.lost_lane(),
+        }
+    }
+    pub(super) fn choose_back(&mut self, old: Choice) {
+        (self.span, self.selection) = (old.span, old.clip);
+        (self.paste_target, self.board.chosen) = (old.target, old.chosen);
+        self.auto_lanes.lost = old.lost;
+        self.settle_use();
     }
     fn track_command(&mut self, what: Do) -> Result<()> {
         let doc = self.doc.as_ref().ok_or("open a session")?;
@@ -463,6 +568,8 @@ impl Studio {
                 }
                 self.mute_sends(&tracks, slots, mutes.contains(&false))?;
             }
+            Do::ClearClips => self.meters.darken(),
+            Do::Playlist(act) => self.playlist_act(act, None)?,
             Do::Render(press) => {
                 let first = some()?.first().copied();
                 self.press_render(first.ok_or("select a track first")?, press);
@@ -498,14 +605,13 @@ impl Studio {
                 self.hide(|d| d.show_only(&tracks))?;
             }
             Do::ShowAll | Do::HideAll => {
-                let all = (0..doc.tracks.len()).collect::<BTreeSet<_>>();
+                let all = doc.rows().collect::<BTreeSet<_>>();
                 if !all.is_empty() {
                     self.hide(|d| d.set_hidden(&all, what == Do::HideAll))?;
                 }
             }
             Do::Kind(kind, on) => {
-                let all = 0..doc.tracks.len();
-                let all = all.filter(|&i| doc.tracks[i].kind() == kind);
+                let all = doc.rows().filter(|&i| doc.tracks[i].kind() == kind);
                 let all = all.collect::<BTreeSet<_>>();
                 if all.is_empty() {
                     return Err("there is no track of this type".into());
@@ -523,6 +629,7 @@ impl Studio {
                 })?;
             }
             Do::Scroll => self.reveal = some()?.first().copied(),
+            Do::Events => self.open_event_list(None),
             Do::NewFolder => {
                 some()?;
                 let output = |n: &String| doc.outputs.iter().any(|o| o.name == *n);
@@ -624,8 +731,10 @@ impl Studio {
         }
         self.refresh(next, self.path.clone(), pool)?;
         self.history.record(before);
-        self.reveal = chosen.first().copied();
-        self.choose(chosen);
+        // Playlists that do not show are not there to go to.
+        let seen = |i: &&usize| self.doc.as_ref().is_none_or(|d| !d.is_aside(**i));
+        self.reveal = chosen.iter().find(seen).copied();
+        self.choose_made(chosen);
         self.status = done.into();
         Ok(())
     }
@@ -644,13 +753,16 @@ impl Studio {
             return Ok(());
         }
         self.solo.update(&next);
+        next.mark_clips();
         self.doc = Some(next);
+        self.edits += 1;
         self.history.record(before);
         self.recovery.changed();
         self.mix();
         // A clip that is out of sight is no longer selected.
         let shows = |s: &(usize, usize)| self.doc.as_ref().is_some_and(|d| seen(d, s.0));
         self.selection = self.selection.filter(shows);
+        self.settle_use();
         self.status = done.into();
         Ok(())
     }
@@ -757,8 +869,15 @@ impl Studio {
                         "Clips on them are removed from the session. No audio file is deleted.",
                     );
                 }
+                let own = doc.have_aside(&chosen, false);
+                if own {
+                    ui.label("Their alternate playlists are deleted with them.");
+                }
                 if *folders {
                     ui.label("Keep or delete the tracks in the selected folders?");
+                    if !own && doc.have_aside(&chosen, true) {
+                        ui.label("Delete Member Tracks also deletes their alternate playlists.");
+                    }
                     ui.separator();
                     ui.horizontal(|ui| {
                         done |= ui.button("Cancel").clicked();
@@ -798,6 +917,8 @@ impl Studio {
             Dialog::Group(draft) => draft.show(ui, doc, &mut ok, &mut done),
             Dialog::Name(naming) => naming.show(ui, doc, &mut ok, &mut done),
             Dialog::Batch(how) => names::batch(ui, how, &mut ok, &mut done),
+            Dialog::Playlist(naming) => naming.show(ui, &mut ok, &mut done),
+            Dialog::Unused(unused) => unused.show(ui, &mut ok, &mut done),
             Dialog::Either(e) => {
                 ui.set_width(360.);
                 ui.heading("Coalesce VCA Master Automation");
@@ -843,6 +964,8 @@ impl Studio {
             Dialog::Group(draft) => self.put_draft(draft),
             Dialog::Name(naming) => self.put_names(naming),
             Dialog::Batch(how) => self.put_batch(&chosen, how),
+            Dialog::Playlist(naming) => self.put_playlist(naming),
+            Dialog::Unused(unused) => self.delete_unused(unused),
             Dialog::Either(e) if self.doc.as_ref() != Some(&e.before) => {
                 Err("the session has changed. Try the edit again.".into())
             }
@@ -860,10 +983,16 @@ impl Studio {
             // What was typed can be put right.
             if matches!(
                 dialog,
-                Dialog::Group(_) | Dialog::Folder { .. } | Dialog::Name(_) | Dialog::Batch(_)
+                Dialog::Group(_)
+                    | Dialog::Folder { .. }
+                    | Dialog::Name(_)
+                    | Dialog::Batch(_)
+                    | Dialog::Playlist(_)
             ) {
-                if let Dialog::Name(naming) = &mut dialog {
-                    naming.again();
+                match &mut dialog {
+                    Dialog::Name(naming) => naming.again(),
+                    Dialog::Playlist(naming) => naming.again(),
+                    _ => {}
                 }
                 self.board.dialog = Some(dialog);
             } else {
@@ -927,6 +1056,8 @@ impl Studio {
         ui.separator();
         self.render_menu(ui);
         p.item(ui, open, "Create Click Track", "", Do::Click);
+        let name = "Clear All Clip Indicators";
+        p.item(ui, open, name, "Alt+C", Do::ClearClips);
         let vca = all(Kind::Vca);
         p.item(ui, vca, "Coalesce VCA Master Automation", "", Do::Coalesce);
         for (name, only) in [("Input Only", true), ("Auto Input", false)] {
@@ -994,7 +1125,8 @@ impl Studio {
     /// Returns whether a key was one of the Track menu.
     pub(super) fn track_shortcuts(&mut self, ctx: &egui::Context) -> bool {
         let (all, alt, shift) = (Modifiers::COMMAND, Modifiers::ALT, Modifiers::SHIFT);
-        let keys = [
+        let mut keys = playlists::keys();
+        keys.extend([
             (all | alt | shift, Key::N, Do::NewFolder),
             (all, Key::G, Do::Group(groups::Act::New)),
             (alt | shift, Key::D, Do::Duplicate),
@@ -1003,7 +1135,8 @@ impl Studio {
             (shift, Key::Q, Do::MuteSends(Bank::All)),
             (shift, Key::Num4, Do::MuteSends(Bank::First)),
             (shift, Key::Num5, Do::MuteSends(Bank::Second)),
-        ];
+            (alt, Key::C, Do::ClearClips),
+        ]);
         let hit = ctx.input_mut(|i| {
             let at = i.events.iter().position(|e| {
                 let egui::Event::Key {

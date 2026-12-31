@@ -18,6 +18,7 @@ const NEAR: f32 = 6.;
 const FINE: f32 = 0.1;
 /// Mutes are written with their buttons.
 pub(super) const MUTES: &str = "Press Mute in touch, latch or write mode to change this automation";
+pub(super) const FROZEN: &str = "Unfreeze the track to edit its automation";
 pub(super) const TAKEN: &str = "This automation is being written";
 const THERE: &str = "There is an automation point here already";
 const THERE_TOO: &str = "Another track of the group has a point here already";
@@ -52,9 +53,14 @@ pub(super) enum Ask {
     Select(u64, u64),
     /// From one point to the next one, or to the end of the session.
     Between(u64, u64, Option<u64>),
-    Seek(u64),
-    Zoom(u64, f32),
-    Say(String),
+    /// Puts the insertion point into this lane here.
+    Seek(u64, u64),
+    /// Looks closer, or from further away, in this lane here.
+    Zoom(u64, u64, f32),
+    /// A press in this lane that only looks at it.
+    Look(u64),
+    /// A press in this lane that edits nothing, and why if that has a reason.
+    Touch(u64, Option<String>),
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Zone {
@@ -195,14 +201,16 @@ impl Hand {
             }
         }
     }
-    /// The tracks that go along, and how many of the group are frozen.
+    /// The range that it trims.
+    pub fn trims(&self) -> Option<&Range<u64>> {
+        match &self.kind {
+            Kind::Trim { range, .. } => Some(range),
+            Kind::Point { .. } => None,
+        }
+    }
+    /// The tracks that go along, and how many of the group stay as they are.
     fn others(&self, doc: &Session) -> (BTreeSet<usize>, usize) {
-        let all = doc.point_followers(self.track, self.what.attribute(), self.alone);
-        let count = all.len();
-        let free = all.into_iter().filter(|&i| doc.tracks[i].frozen.is_none());
-        let free = free.collect::<BTreeSet<_>>();
-        let frozen = count - free.len();
-        (free, frozen)
+        others(doc, self.track, self.what, self.alone)
     }
     /// A new point that is given a value would move one that another track of
     /// the group has at the same place.
@@ -230,6 +238,32 @@ impl Hand {
             apart = next.edit_points(self.track, &others, knob, edit)?;
         }
         Ok((next, apart + frozen))
+    }
+}
+/// The tracks whose curve is edited with this one. The others of the group stay
+/// as they are, for they are frozen or have no such lane, and are counted.
+pub(super) fn others(
+    doc: &Session,
+    track: usize,
+    what: What,
+    alone: bool,
+) -> (BTreeSet<usize>, usize) {
+    let all = doc.point_followers(track, what.attribute(), alone);
+    let count = all.len();
+    let free = |&i: &usize| {
+        let track = &doc.tracks[i];
+        track.frozen.is_none() && what.has_lane(track)
+    };
+    let free = all.into_iter().filter(free).collect::<BTreeSet<_>>();
+    let left = count - free.len();
+    (free, left)
+}
+/// Tells of tracks that had no part in an edit of their group.
+pub(super) fn apart(count: usize) -> String {
+    match count {
+        0 => String::new(),
+        1 => " · 1 track of the group stays as it was".into(),
+        n => format!(" · {n} tracks of the group stay as they were"),
     }
 }
 /// What the mouse does in the part of a lane that shows the curve.
@@ -272,22 +306,24 @@ pub(super) fn show(
     let zone = find(at, held);
     match zone {
         Zone::Zoom if clicked => {
-            return Some(Ask::Zoom(frame, if held.alt { 0.5 } else { 2. }));
+            return Some(Ask::Zoom(id, frame, if held.alt { 0.5 } else { 2. }));
         }
-        Zone::Zoom | Zone::Nothing => return None,
+        Zone::Zoom => return Some(Ask::Look(id)),
+        Zone::Nothing => return Some(Ask::Touch(id, None)),
         Zone::Select if touch.double_clicked() => {
             return Some(match between(sight, i, trace, frame) {
                 Some((from, to)) => Ask::Between(id, from, to),
-                None => Ask::Seek((sight.snap)(frame, held)),
+                None => Ask::Seek(id, (sight.snap)(frame, held)),
             });
         }
-        Zone::Select if clicked => return Some(Ask::Seek((sight.snap)(frame, held))),
+        Zone::Select if clicked => return Some(Ask::Seek(id, (sight.snap)(frame, held))),
         Zone::Select => return Some(Ask::Select(id, (sight.snap)(frame, held))),
-        Zone::Trim if clicked => return None,
+        Zone::Trim if clicked => return Some(Ask::Touch(id, None)),
         _ => {}
     }
+    let say = |why: &str| Some(Ask::Touch(id, Some(why.into())));
     if let Some(why) = refusal(sight, i, what) {
-        return Some(Ask::Say(why.into()));
+        return say(why);
     }
     let start = |kind| Hand::new(sight, own, at, kind);
     let hold = |hand| pulled(ui, lane, sight, hand);
@@ -301,7 +337,7 @@ pub(super) fn show(
                     hand.edits = vec![PointEdit::Remove { frame }];
                     Some(Ask::Done(hand))
                 }
-                true => None,
+                true => Some(Ask::Touch(id, None)),
                 false => hold(hand),
             }
         }
@@ -311,7 +347,7 @@ pub(super) fn show(
             let beside = match (smart, held.alt, held.shift, held.command) {
                 (false, true, true, false) => Some(n),
                 (false, true, false, true) => Some(n.wrapping_sub(1)),
-                (_, true, ..) => return None,
+                (_, true, ..) => return Some(Ask::Touch(id, None)),
                 _ => None,
             };
             let last = trace.before(u64::MAX);
@@ -322,7 +358,7 @@ pub(super) fn show(
             let frame = (sight.snap)(frame, held);
             let knob = what.knob();
             if knob.is_some_and(|knob| sight.doc.has_point(i, knob, frame)) {
-                return Some(Ask::Say(THERE.into()));
+                return say(THERE);
             }
             let part = beside.map_or_else(|| trace.at(frame), |f| trace.at(f));
             let mut hand = start(Kind::Point { frame, part });
@@ -331,7 +367,7 @@ pub(super) fn show(
             hand.from.x = (sight.x)(frame);
             hand.edits = vec![PointEdit::Add { frame, at: level }];
             if (!clicked || level.is_some()) && hand.meets(sight.doc) {
-                return Some(Ask::Say(THERE_TOO.into()));
+                return say(THERE_TOO);
             }
             match clicked {
                 true => Some(Ask::Done(hand)),
@@ -344,11 +380,11 @@ pub(super) fn show(
             let clips = sight.doc.tracks[i].clips.iter().map(|c| c.span());
             let clip = || clips.rev().find(|s| s.contains(&frame));
             let Some(range) = chosen.or_else(clip) else {
-                return Some(Ask::Say("Select a range to trim its automation".into()));
+                return say("Select a range to trim its automation");
             };
             let part = trace.at(frame);
             if what.is_level() && what.value_at(part) <= 0. {
-                return Some(Ask::Say("The automation is all the way down here".into()));
+                return say("The automation is all the way down here");
             }
             hold(start(Kind::Trim { range, part }))
         }
@@ -401,14 +437,24 @@ fn refused(
     i: usize,
     what: What,
 ) -> Option<&'static str> {
+    if what.knob().is_none() && !records {
+        return Some(MUTES);
+    }
+    held_by(doc, riding, records, i, what)
+}
+/// Why nothing can change this curve now.
+pub(super) fn held_by(
+    doc: &Session,
+    riding: &riding::Riding,
+    records: bool,
+    i: usize,
+    what: What,
+) -> Option<&'static str> {
     if records {
         return Some(live::BUSY);
     }
-    if what.knob().is_none() {
-        return Some(MUTES);
-    }
     if doc.tracks[i].frozen.is_some() {
-        return Some("Unfreeze the track to edit its automation");
+        return Some(FROZEN);
     }
     is_taken(doc, riding, i, what).then_some(TAKEN)
 }
@@ -431,19 +477,55 @@ pub(super) fn tell(ui: &egui::Ui, reads: &str) {
     p.galley(place.min + vec2(4., 2.), text, ink);
 }
 impl Studio {
-    /// The lane in which the selection was made, while it is still that one.
+    /// The lane in which the selection was made or that was clicked last, while
+    /// it is still that one.
     pub(super) fn chosen_lane(&self) -> Option<(usize, u64, What)> {
         let span = self.span.as_ref().filter(|_| self.selection.is_none())?;
         let (track, lane) = (*span.tracks().start(), span.lane()?);
-        Some((track, lane, self.auto_lanes.what(track, lane)?))
+        let what = self.lane_at(self.doc.as_ref()?, track, lane)?;
+        Some((track, lane, what))
     }
-    /// Whether the selection is one of points, so that no clip is meant.
+    /// What this lane shows, if it can be seen: it is open, and its track is
+    /// neither hidden nor in a closed folder. No other lane is ever in use.
+    pub(super) fn lane_at(&self, doc: &Session, track: usize, lane: u64) -> Option<What> {
+        let own = doc.tracks.get(track).filter(|_| board::seen(doc, track))?;
+        let what = self.auto_lanes.what(track, lane)?;
+        what.is_there(own).then_some(what)
+    }
+    /// Decides what is in use, after everything that can change it and ahead of
+    /// every command: a clip that is picked, or a range or a point, which can be
+    /// one in a lane. A lane that cannot be seen is lost.
+    pub(super) fn settle_use(&mut self) {
+        let in_lane = self.span.as_ref().is_some_and(|s| s.lane().is_some());
+        if in_lane && self.selection.is_some() {
+            self.span = None;
+        } else if in_lane && self.chosen_lane().is_none() {
+            self.lose_lane();
+        }
+        self.auto_lanes.lost = self.lost_lane();
+    }
+    /// A press in this lane, whatever it does there. The insertion point stays
+    /// where the cursor is. If `keeps` is the range that is selected it goes on to
+    /// be the selection.
+    pub(super) fn work_in_lane(&mut self, i: usize, lane: u64, keeps: Option<&Range<u64>>) {
+        if self.chosen_lane().is_some_and(|l| (l.0, l.1) == (i, lane)) {
+            return;
+        }
+        let range = self.span.as_ref().map(tools::Span::range);
+        let range = range.filter(|r| keeps == Some(r));
+        let range = range.unwrap_or(self.cursor..self.cursor);
+        self.choose_lane(i);
+        self.span = Some(tools::Span::over(i..=i, &range).in_lane(Some(lane)));
+    }
+    /// Whether the selection or the insertion point is in a lane, so that no clip
+    /// is meant.
     pub(super) fn in_lane(&self) -> bool {
         let span = self.span.as_ref().filter(|_| self.selection.is_none());
         span.is_some_and(|s| s.lane().is_some())
     }
     /// Whether this would change or copy the clips or notes that are selected.
-    /// Every action and command is named, so that a new one has to decide.
+    /// Every action and command is named, so that a new one has to decide. Those
+    /// that `is_for_points` tells of are done with the points instead.
     pub(super) fn is_for_clips(&self, a: &Action) -> bool {
         use edits::{Command, Paint};
         use special::Special;
@@ -454,7 +536,9 @@ impl Studio {
         match a {
             Action::Edit(_) | Action::Split | Action::Crossfade { .. } => true,
             Action::Delete | Action::ClearRange | Action::SeparateRange => true,
-            Action::ToggleClipMute | Action::Copy(_) | Action::Paste => true,
+            Action::ToggleClipMute | Action::Copy(_) => true,
+            // Automation that was copied without its clips goes to the track.
+            Action::Paste => !self.holds_curves(),
             Action::Duplicate | Action::Extend | Action::CompTake(_) => true,
             Action::AudioSuite(_) => true,
             Action::Pick(..) => !in_editor(),
@@ -486,7 +570,7 @@ impl Studio {
                 }
                 Command::Special(Special::Merge) => true,
                 Command::Special(Special::Paste { .. }) => !self.holds_curves(),
-                Command::Special(Special::Clear(_) | Special::Thin) => false,
+                Command::Special(Special::Clear(_) | Special::Thin | Special::ToCurrent) => false,
                 Command::Color(Paint::Tracks, _) | Command::Move(..) => false,
                 Command::Clock(..) | Command::Depth(_) | Command::Bits(_) => false,
                 Command::Interleaved(_) | Command::Container(_) => false,
@@ -505,11 +589,15 @@ impl Studio {
         let (Some(doc), Some(span)) = (&self.doc, &self.span) else {
             return Ok(false);
         };
+        let range = span.range();
+        if range.is_empty() {
+            // The insertion point goes, and stays in its lane.
+            return Ok(false);
+        }
         let records = self.tape.live.is_some();
         if let Some(why) = refused(doc, &self.riding, records, track, what) {
             return Err(why.into());
         }
-        let range = span.range();
         let moved = self.nudge_by(doc, range.start, by, later)?;
         let to = |f: u64| {
             f.checked_add_signed(moved)
@@ -542,6 +630,13 @@ impl Studio {
         self.status = told;
         Ok(true)
     }
+    /// A press that looks closer. A range that is marked on this track stays, and
+    /// is one of points from then on.
+    pub(super) fn look_in_lane(&mut self, i: usize, lane: u64) {
+        let own = self.span.as_ref().filter(|s| s.tracks().contains(&i));
+        let range = own.map(tools::Span::range).filter(|r| !r.is_empty());
+        self.work_in_lane(i, lane, range.as_ref());
+    }
     pub(super) fn edit_lane(&mut self, hand: &Hand) -> Result<()> {
         if hand.edits.is_empty() {
             return Ok(());
@@ -554,32 +649,33 @@ impl Studio {
             return Err(TAKEN.into());
         }
         let (next, apart) = hand.applied(&before)?;
-        if next == before {
+        if !self.put_curves(next)? {
             return Ok(());
         }
-        // Playback goes on, and what is chosen stays.
-        let choice = (self.selection, self.span.clone(), self.paste_target);
-        self.editing.carry = true;
-        let done = self.refresh(next, self.path.clone(), self.pool.clone());
-        self.editing.carry = false;
-        done?;
-        (self.selection, self.span, self.paste_target) = choice;
-        if let Some(track) = self.selection.map(|s| s.0).or(self.paste_target) {
-            self.board.pick(track);
-        }
-        self.history.record(before);
         let name = self.doc.as_ref().and_then(|d| d.tracks.get(hand.track));
         let name = name.map_or_else(String::new, |t| hand.what.name(t));
         self.status = match hand.edits[..] {
             [PointEdit::Remove { .. }] => format!("Automation point removed · {name}"),
             _ => format!("Automation · {name} · {}", hand.reads),
         };
-        match apart {
-            0 => {}
-            1 => self.status += " · 1 track of the group stays as it was",
-            n => self.status += &format!(" · {n} tracks of the group stay as they were"),
-        }
+        self.status += &self::apart(apart);
         Ok(())
+    }
+    /// Takes over an edit of points in one step, unless it changes nothing.
+    /// Playback goes on, and what is chosen stays.
+    pub(super) fn put_curves(&mut self, next: Session) -> Result<bool> {
+        let before = self.doc.clone().ok_or("open a session")?;
+        if next == before {
+            return Ok(false);
+        }
+        let choice = self.choice();
+        self.editing.carry = true;
+        let done = self.refresh(next, self.path.clone(), self.pool.clone());
+        self.editing.carry = false;
+        done?;
+        self.choose_back(choice);
+        self.history.record(before);
+        Ok(true)
     }
 }
 

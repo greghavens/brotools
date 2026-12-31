@@ -812,7 +812,7 @@ fn a_pass_across_bar_one_sounds_like_one_from_there() {
         };
         let write = |start| {
             let (mut doc, rounds) = (session(), cut(start));
-            doc.song = Some(Box::new(Song {
+            doc.song = Some(std::sync::Arc::new(Song {
                 start: bar * 48,
                 ppq: 480,
                 events: vec![],

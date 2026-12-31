@@ -371,7 +371,7 @@ impl Session {
                 end.ok_or("the session would be too long")?;
             }
         }
-        if let Some(song) = &mut next.song {
+        if let Some(song) = next.song.as_mut().map(std::sync::Arc::make_mut) {
             late(&mut song.start)?;
         }
         for spot in &mut next.locations {

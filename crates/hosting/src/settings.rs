@@ -330,6 +330,7 @@ impl Ledger {
         self.tries.remove(&place);
         self.settle();
     }
+    #[cfg(test)]
     pub fn owner(&self) -> Option<u64> {
         self.owner
     }

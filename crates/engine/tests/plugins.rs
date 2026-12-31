@@ -2380,3 +2380,32 @@ fn a_control_without_a_number_never_reaches_a_file() -> Result<()> {
     assert_eq!(std::fs::read(&path)?, bytes);
     Ok(())
 }
+/// A gate can turn at any time, and everything goes by one reading of it.
+#[test]
+fn live_strips_ask_once_for_each_gate() -> Result<()> {
+    use std::cell::Cell;
+    let dir = tempfile::tempdir()?;
+    let (project, doc) = session(dir.path(), vec![("Voice", vec![0.; 9000])])?;
+    let heard = [0].into();
+    let mut pool = brotools_engine::MediaPool::default();
+    let bare = doc.stripped(&heard).0;
+    // Open for whoever asks first.
+    let asked = Cell::new(0);
+    let gate = |_: usize| asked.replace(asked.get() + 1) == 0;
+    for leads in [false, true] {
+        let mut strips = bare.live_strips(&project, &mut pool, &heard, 512)?;
+        strips.start(|_| true);
+        let mixer = strips.mixer();
+        let (mut out, mut buses) = ([[0.; 2]; 512], [[0.; 2]; 512]);
+        asked.set(0);
+        if leads {
+            strips.lead(gate);
+        }
+        let sing = |_: usize, _: usize, x: &mut [Frame]| x.fill([0.5; 2]);
+        strips.render(&mut out, &mut buses, None, gate, sing);
+        assert_eq!(asked.get(), 1, "{leads}");
+        // It sounds, and shows that it does.
+        assert!(out[511][0] > 0.4 && mixer.take_peaks(0)[1][0] > 0.4);
+    }
+    Ok(())
+}

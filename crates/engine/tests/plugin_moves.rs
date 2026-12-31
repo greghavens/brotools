@@ -707,3 +707,19 @@ fn an_echo_between_a_bypass_and_its_mix_is_whole() -> Result<()> {
     assert!(last > LONG + 23_000 && long > last, "{long} {last}");
     Ok(())
 }
+/// Each part of what came in is read once, however often the delay changes.
+#[test]
+fn a_delay_that_only_gets_shorter_adds_no_silence() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let step = |n: u64| (LONG as u64 + n * 9_600, 500. - n as f32 * 10.);
+    let mut all = vec![(0, 500.)];
+    all.extend((1..=40).map(step));
+    let mut echo = moved("moddelay", "l_delay", &all, true);
+    left_only(&mut echo, &[("l_mix", 100.), ("l_feedback", 0.)]);
+    let (path, doc) = click(dir.path(), vec![echo])?;
+    let long = ends_as_it_plays(&doc, &path)?;
+    let heard = play(&doc, &path, 0, LONG + 480_000, 512)?;
+    let last = heard.iter().rposition(|x| x[0].abs() > 1e-4).unwrap();
+    assert!(long > last && long < LONG + 36_000, "{long} {last}");
+    Ok(())
+}

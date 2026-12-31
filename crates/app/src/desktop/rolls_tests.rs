@@ -266,7 +266,7 @@ fn paced(studio: &mut Studio, [first, then]: [u32; 2]) -> Result<()> {
         was: None,
     };
     let doc = studio.doc.as_mut().unwrap();
-    doc.song = Some(Box::new(brotools_engine::Song {
+    doc.song = Some(std::sync::Arc::new(brotools_engine::Song {
         ppq: 480,
         start: 0,
         events: vec![tempo(0, first), tempo(1920, then)],
@@ -375,7 +375,7 @@ fn a_pre_roll_reaches_ahead_of_the_first_bar() -> Result<()> {
     let mut w = Window::new()?;
     paced(&mut w.studio, [500_000; 2])?;
     let doc = w.studio.doc.as_mut().unwrap();
-    doc.song.as_mut().unwrap().start = 144_000;
+    Arc::make_mut(doc.song.as_mut().unwrap()).start = 144_000;
     w.studio.score = brotools_engine::midi::Score::compile(doc)?;
     let bars = Bars::new(doc, &w.studio.score);
     for (text, wanted, shown) in [
@@ -401,7 +401,7 @@ fn bars_read_back_between_ticks_and_across_tempos() -> Result<()> {
         paced(&mut w.studio, pace)?;
         for start in [0, 7, 50_000, 144_000] {
             let doc = w.studio.doc.as_mut().unwrap();
-            doc.song.as_mut().unwrap().start = start;
+            Arc::make_mut(doc.song.as_mut().unwrap()).start = start;
             w.studio.score = brotools_engine::midi::Score::compile(doc)?;
             let bars = Bars::new(doc, &w.studio.score);
             for at in [96_000, 96_013, 96_025, 144_000, 200_001] {

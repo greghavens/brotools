@@ -286,7 +286,8 @@ fn a_lane_selects_and_places_the_cursor_as_its_track_does() -> Result<()> {
     assert!(span.range().end.abs_diff(28_800) < 200);
     let there = at(&w, 0.4, 0.8);
     click(&mut w, there, Modifiers::NONE);
-    assert!(w.studio.span.is_none() && w.studio.cursor.abs_diff(19_200) < 200);
+    assert!(!w.studio.ranged() && w.studio.cursor.abs_diff(19_200) < 200);
+    assert!(w.studio.in_lane());
     assert_eq!(
         (w.studio.paste_target, w.studio.history.done()),
         (Some(0), 0)
@@ -730,14 +731,9 @@ fn for_clips() -> Vec<Action> {
     let quantize = midi_ops::Change::Transpose(brotools_engine::Pitch::By(1));
     let mut all = vec![
         Action::Split,
-        Action::Delete,
-        Action::ClearRange,
         Action::SeparateRange,
         Action::ToggleClipMute,
-        Action::Copy(false),
-        Action::Copy(true),
         Action::Paste,
-        Action::Duplicate,
         Action::Extend,
         Action::CompTake(0),
         Action::AudioSuite(0),
@@ -749,7 +745,6 @@ fn for_clips() -> Vec<Action> {
         Command::Front(true),
         Command::Mute,
         Command::Color(Paint::Clips, Some([1, 2, 3])),
-        Command::Delete,
         Command::Split,
         Command::SeparateOnGrid(0),
         Command::Heal,
@@ -762,7 +757,6 @@ fn for_clips() -> Vec<Action> {
         Command::Shift(100),
         Command::Nudge(nudge::Value::Samples(100), true),
         Command::NudgeEnd(None, true, nudge::Value::Samples(100), true),
-        Command::Repeat(2),
         Command::Silence,
         Command::Group,
         Command::Ungroup { all: true },
@@ -810,15 +804,11 @@ fn commands_for_clips_are_refused_in_a_lane() -> Result<()> {
         stays(&w, &what);
     }
     // By the keys, a menu that asks first, and a surface.
-    for event in [Event::Cut, Event::Paste("x".into())] {
-        w.studio.status.clear();
-        let what = format!("{event:?}");
-        w.frame(vec![event]);
-        stays(&w, &what);
-    }
+    w.studio.status.clear();
+    w.frame(vec![Event::Paste("x".into())]);
+    stays(&w, "paste");
     type Ask = fn(&mut Studio);
-    let asks: [Ask; 7] = [
-        Studio::ask_repeat,
+    let asks: [Ask; 6] = [
         Studio::ask_shift,
         Studio::ask_loop,
         Studio::ask_unloop,
@@ -833,7 +823,7 @@ fn commands_for_clips_are_refused_in_a_lane() -> Result<()> {
         assert!(w.studio.editing.dialog.is_none() && w.studio.editing.strip.is_none());
     }
     w.studio.status.clear();
-    w.studio.button(brotools_surface::Button::Delete);
+    w.studio.button(brotools_surface::Button::Separate);
     stays(&w, "surface");
     // What is not about clips goes on.
     w.studio.run(Action::Select(edits::Select::Halve))?;
@@ -859,10 +849,7 @@ fn commands_for_clips_work_again_on_the_track() -> Result<()> {
         drag(&mut w, from, to, Modifiers::NONE);
         let what = format!("number {n}");
         let before = doc(&w).clone();
-        let changes = matches!(
-            a,
-            Action::ClearRange | Action::SeparateRange | Action::Copy(true) | Action::Duplicate
-        );
+        let changes = matches!(a, Action::SeparateRange);
         w.studio.action(a);
         assert!(!w.studio.status.contains(CLIPS), "{what}");
         assert!(!changes || doc(&w) != &before, "{what}");
@@ -1128,8 +1115,10 @@ fn zoom_toggle_does_not_bring_back_the_range_of_a_closed_lane() -> Result<()> {
         w.studio.mark(choice(&w, true))?;
         w.frame(vec![]);
         w.studio.toggle_zoom();
-        assert!(!w.studio.in_lane());
+        // The insertion point is in the lane as well, until that is closed.
+        assert!(w.studio.in_lane() && !w.studio.ranged());
         w.studio.do_lanes(0, auto_lanes::Do::Hide);
+        assert!(!w.studio.in_lane());
         if reopens {
             w.studio.do_lanes(0, auto_lanes::Do::Toggle);
         }
@@ -1163,4 +1152,335 @@ fn a_mute_is_not_edited_by_hand_in_its_lane() -> Result<()> {
 }
 fn choice_in(lane: Option<u64>) -> tools::Span {
     tools::Span::over(0..=0, &(12_000..36_000)).in_lane(lane)
+}
+/// With a click in the volume lane of the first track.
+fn clicked() -> Result<Window> {
+    let mut w = window(Tool::Select)?;
+    curve(&mut w, 0, &[(0, 1.), (24_000, 0.5), (40_000, 1.)]);
+    let there = at(&w, 0.4, 0.1);
+    click(&mut w, there, Modifiers::NONE);
+    assert!(w.studio.chosen_lane().is_some() && !w.studio.ranged());
+    assert!(w.studio.cursor.abs_diff(19_200) < 200);
+    Ok(w)
+}
+/// A place on the track above the lane.
+fn on_row(w: &Window, second: f32) -> Pos2 {
+    pos2(at(w, second, 0.5).x, lane().top() - MEDIUM / 4.)
+}
+fn key(w: &mut Window, key: egui::Key, modifiers: Modifiers) {
+    for pressed in [true, false] {
+        w.frame(vec![Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        }]);
+    }
+}
+fn clips(w: &Window) -> Vec<Vec<brotools_engine::Clip>> {
+    doc(w).tracks.iter().map(|t| t.clips.clone()).collect()
+}
+/// Select All and Delete, by the keys, change this and nothing else.
+fn deletes_points(w: &mut Window, points: bool) {
+    let (was, steps) = (clips(w), w.studio.history.done());
+    let curves = frames(w, 0);
+    assert_eq!(w.studio.in_lane(), points);
+    key(w, egui::Key::A, COMMAND);
+    assert!(w.studio.ranged());
+    key(w, egui::Key::Delete, Modifiers::NONE);
+    assert!(!w.studio.status.starts_with("Error"), "{}", w.studio.status);
+    assert_eq!(clips(w) == was, points);
+    assert_eq!(frames(w, 0).is_empty(), points && !curves.is_empty());
+    assert_eq!(w.studio.history.done(), steps + 1);
+}
+#[test]
+fn click_select_all_and_delete_take_the_points_and_no_clip() -> Result<()> {
+    let mut w = clicked()?;
+    let before = doc(&w).clone();
+    deletes_points(&mut w, true);
+    // Undo and redo stay in the lane as well.
+    w.studio.action(Action::Undo(false));
+    assert_eq!(doc(&w), &before);
+    assert!(w.studio.in_lane());
+    w.studio.action(Action::Undo(true));
+    assert!(frames(&w, 0).is_empty() && w.studio.in_lane());
+    // So does playback that has been and gone.
+    let mut w = clicked()?;
+    for a in [Action::Home, Action::Seek(9_000), Action::Stop] {
+        w.studio.action(a);
+        assert_eq!(
+            w.studio.span.as_ref().unwrap().range().start,
+            w.studio.cursor
+        );
+    }
+    deletes_points(&mut w, true);
+    Ok(())
+}
+#[test]
+fn a_click_alone_deletes_nothing() -> Result<()> {
+    let mut w = clicked()?;
+    let before = doc(&w).clone();
+    for a in [
+        Action::Delete,
+        Action::Copy(true),
+        Action::Copy(false),
+        Action::Duplicate,
+        Action::Split,
+        edits::Command::Delete.into(),
+        edits::Command::Repeat(1).into(),
+    ] {
+        w.studio.status.clear();
+        w.studio.action(a);
+        assert!(w.studio.status.starts_with("Error"), "{}", w.studio.status);
+        assert_eq!((doc(&w), w.studio.history.done()), (&before, 0));
+    }
+    w.studio.ask_repeat();
+    assert!(w.studio.editing.dialog.is_none());
+    Ok(())
+}
+#[test]
+fn a_paste_goes_where_the_lane_was_clicked() -> Result<()> {
+    let mut w = clicked()?;
+    let (a, b) = (at(&w, 0.45, 0.1), at(&w, 0.55, 0.1));
+    drag(&mut w, a, b, Modifiers::NONE);
+    w.studio.action(Action::Copy(false));
+    let was = clips(&w);
+    for to_current in [false, true] {
+        let there = at(&w, 0.1, 0.1);
+        click(&mut w, there, Modifiers::NONE);
+        let from = w.studio.cursor;
+        w.studio.action(match to_current {
+            true => edits::Command::Special(special::Special::ToCurrent).into(),
+            false => Action::Paste,
+        });
+        near(level(&w, 0, from + 2_400), 0.5);
+        assert!(w.studio.in_lane() && w.studio.span.as_ref().unwrap().range().start == from);
+        w.studio.action(Action::Undo(false));
+    }
+    // Clips are not pasted there, and are again after a click on the track.
+    let (a, b) = (on_row(&w, 0.1), on_row(&w, 0.2));
+    drag(&mut w, a, b, Modifiers::NONE);
+    w.studio.action(Action::Copy(false));
+    let there = at(&w, 0.6, 0.1);
+    click(&mut w, there, Modifiers::NONE);
+    w.studio.action(Action::Paste);
+    assert!(w.studio.status.contains(CLIPS) && clips(&w) == was);
+    let there = on_row(&w, 0.6);
+    click(&mut w, there, Modifiers::NONE);
+    w.studio.selection = None;
+    w.studio.action(Action::Paste);
+    assert!(!w.studio.status.starts_with("Error"), "{}", w.studio.status);
+    assert_ne!(clips(&w), was);
+    Ok(())
+}
+#[test]
+fn a_click_or_selection_elsewhere_leaves_the_lane() -> Result<()> {
+    type Way = fn(&mut Window);
+    let ways: [(&str, Way); 7] = [
+        ("click on the track", |w| {
+            let there = on_row(w, 0.4);
+            click(w, there, Modifiers::NONE);
+        }),
+        ("range on the track", |w| {
+            let (a, b) = (on_row(w, 0.2), on_row(w, 0.5));
+            drag(w, a, b, Modifiers::NONE);
+        }),
+        ("clip", |w| {
+            w.studio.tool = Tool::Grab;
+            let there = on_row(w, 0.4);
+            click(w, there, Modifiers::NONE);
+        }),
+        ("name of the track", |w| {
+            w.studio.click_name(0, Modifiers::NONE);
+        }),
+        ("escape", |w| key(w, egui::Key::Escape, Modifiers::NONE)),
+        ("lane closed", |w| {
+            w.studio.do_lanes(0, auto_lanes::Do::Hide);
+            // It does not come back with the lane.
+            w.studio.do_lanes(0, auto_lanes::Do::Toggle);
+        }),
+        ("all lanes closed", |w| {
+            w.studio.do_lanes(0, auto_lanes::Do::HideAll);
+        }),
+    ];
+    for (what, way) in ways {
+        let mut w = clicked()?;
+        way(&mut w);
+        w.frame(vec![]);
+        assert!(!w.studio.in_lane(), "{what}");
+        assert_eq!(w.studio.paste_target, Some(0), "{what}");
+        let all = w.studio.span.is_some();
+        deletes_points(&mut w, false);
+        assert!(all || !w.studio.in_lane(), "{what}");
+    }
+    Ok(())
+}
+#[test]
+fn a_command_works_again_after_a_click_on_the_track() -> Result<()> {
+    for (n, a) in for_clips().into_iter().enumerate() {
+        let mut w = clicked()?;
+        let there = on_row(&w, 0.4);
+        click(&mut w, there, Modifiers::NONE);
+        w.studio.status.clear();
+        w.studio.action(a);
+        assert!(!w.studio.status.contains(CLIPS), "number {n}");
+    }
+    Ok(())
+}
+#[test]
+fn the_arrows_leave_a_lane_and_tab_and_the_ruler_stay_in_it() -> Result<()> {
+    // Tab only goes along the track.
+    let mut w = clicked()?;
+    let step = |back, extend| tabbing::Step { back, extend };
+    w.studio.go_to(&[step(false, false)], vec![0, 30_000])?;
+    assert!(w.studio.in_lane() && w.studio.cursor == 30_000);
+    w.studio.go_to(&[step(true, true)], vec![0, 30_000])?;
+    assert!(w.studio.in_lane() && w.studio.ranged());
+    w.studio.go_to(&[step(false, false)], vec![0, 30_000])?;
+    deletes_points(&mut w, true);
+    // As does a click in the ruler, and a nudge.
+    let mut w = clicked()?;
+    let there = pos2(at(&w, 0.7, 0.).x, tracks::Show::default().rulers() / 2.);
+    click(&mut w, there, Modifiers::NONE);
+    assert!(w.studio.in_lane() && w.studio.cursor.abs_diff(33_600) < 200);
+    let from = w.studio.cursor;
+    let by = nudge::Value::Samples(100);
+    w.studio.nudge_selection(nudge::What::Clips, true, by);
+    assert_eq!(w.studio.cursor, from + 100);
+    assert_eq!(frames(&w, 0), [0, 24_000, 40_000]);
+    deletes_points(&mut w, true);
+    // Another track is not this lane, nor is this one after it.
+    let mut w = clicked()?;
+    w.studio.action(Action::Select(edits::Select::Down));
+    assert!(!w.studio.in_lane() && w.studio.paste_target == Some(1));
+    w.studio.action(Action::Select(edits::Select::Up));
+    assert!(!w.studio.in_lane() && w.studio.paste_target == Some(0));
+    let mut w = clicked()?;
+    w.studio.action(Action::Select(edits::Select::ExtendDown));
+    assert!(!w.studio.in_lane());
+    Ok(())
+}
+#[test]
+fn a_clicked_lane_that_is_turned_goes_on_with_the_new_control() -> Result<()> {
+    let mut w = clicked()?;
+    let (_, id, _) = w.studio.chosen_lane().unwrap();
+    w.studio.do_lanes(0, auto_lanes::Do::Turn(id, What::Mute));
+    let (track, new, what) = w.studio.chosen_lane().unwrap();
+    assert!((track, what) == (0, What::Mute) && new != id);
+    let before = doc(&w).clone();
+    // It has no points, and those of the volume are not meant.
+    w.studio.select_all();
+    w.studio.action(Action::Delete);
+    assert!(w.studio.status.starts_with("Error"));
+    assert_eq!(doc(&w), &before);
+    Ok(())
+}
+#[test]
+fn a_track_that_goes_takes_its_clicked_lane_along() -> Result<()> {
+    let mut w = clicked()?;
+    w.studio.hide(|d| d.set_hidden(&[0].into(), true))?;
+    w.frame(vec![]);
+    assert!(!w.studio.in_lane() && w.studio.chosen_lane().is_none());
+    w.studio.hide(|d| d.set_hidden(&[0].into(), false))?;
+    assert!(!w.studio.in_lane());
+    // Another track that is hidden changes nothing.
+    let mut w = clicked()?;
+    w.studio.hide(|d| d.set_hidden(&[1].into(), true))?;
+    assert!(w.studio.in_lane());
+    let mut w = clicked()?;
+    w.studio.rework("", |d, _, _| {
+        d.delete_tracks(&[0].into(), false)?;
+        Ok(Default::default())
+    })?;
+    w.frame(vec![]);
+    assert!(!w.studio.in_lane() && w.studio.chosen_lane().is_none());
+    // Opening another session, here the same file again.
+    let mut w = clicked()?;
+    w.studio.saved = w.studio.doc.clone();
+    w.studio.run(Action::Open(w.studio.path.clone()))?;
+    assert!(!w.studio.in_lane() && w.studio.span.is_none());
+    Ok(())
+}
+#[test]
+fn undo_and_restore_after_a_click_in_a_lane() -> Result<()> {
+    // An edit of a clip, then a click in the lane, then undo and redo: each
+    // goes back to what was selected at the time.
+    let mut w = window(Tool::Select)?;
+    let (a, b) = (on_row(&w, 0.2), on_row(&w, 0.4));
+    drag(&mut w, a, b, Modifiers::NONE);
+    w.studio.action(Action::SeparateRange);
+    w.frame(vec![]);
+    let there = at(&w, 0.6, 0.1);
+    click(&mut w, there, Modifiers::NONE);
+    assert!(w.studio.in_lane());
+    w.studio.action(Action::Undo(false));
+    assert!(!w.studio.in_lane() && w.studio.ranged());
+    // Restore brings the range on the track back, and not the lane.
+    click(&mut w, there, Modifiers::NONE);
+    w.frame(vec![]);
+    w.studio.reselect(edits::Select::Restore)?;
+    assert!(!w.studio.in_lane() && w.studio.ranged());
+    // A step made in the clicked lane does not bring a closed one back.
+    let mut w = clicked()?;
+    w.studio.select_all();
+    w.studio.action(Action::Delete);
+    w.studio.do_lanes(0, auto_lanes::Do::Hide);
+    w.studio.action(Action::Undo(false));
+    assert!(!w.studio.in_lane() && w.studio.chosen_lane().is_none());
+    w.studio.action(Action::Undo(true));
+    assert!(!w.studio.in_lane());
+    Ok(())
+}
+#[test]
+fn zoom_toggle_stays_in_a_clicked_or_turned_lane() -> Result<()> {
+    for collapse in [false, true] {
+        let mut w = clicked()?;
+        w.studio.zooming.toggle.choices.collapse = collapse;
+        w.studio.toggle_zoom();
+        w.frame(vec![]);
+        assert!(w.studio.in_lane());
+        w.studio.toggle_zoom();
+        w.frame(vec![]);
+        deletes_points(&mut w, true);
+    }
+    // The range that was collapsed goes along when its lane is turned.
+    let mut w = window(Tool::Select)?;
+    w.studio.zooming.toggle.choices.collapse = true;
+    w.studio.mark(choice(&w, true))?;
+    w.studio.toggle_zoom();
+    let (_, id, _) = w.studio.chosen_lane().unwrap();
+    w.studio.do_lanes(0, auto_lanes::Do::Turn(id, What::Mute));
+    w.studio.toggle_zoom();
+    assert_eq!(w.studio.chosen_lane().unwrap().2, What::Mute);
+    assert!(w.studio.ranged());
+    // On the track a point left by a collapsed range is one of the track.
+    let mut w = window(Tool::Select)?;
+    w.studio.zooming.toggle.choices.collapse = true;
+    w.studio.mark(choice(&w, false))?;
+    w.studio.toggle_zoom();
+    assert!(!w.studio.in_lane());
+    Ok(())
+}
+
+#[path = "lane_use_tests.rs"]
+mod lane_use;
+/// Automation stays with the track, and so does what is selected in it.
+#[test]
+fn a_selection_in_a_lane_outlasts_another_playlist() -> Result<()> {
+    let mut w = window(Tool::Select)?;
+    curve(&mut w, 0, &[(9_600, 1.), (24_000, 0.5), (40_000, 1.)]);
+    let (a, b) = (at(&w, 0.45, 0.1), at(&w, 0.55, 0.1));
+    drag(&mut w, a, b, Modifiers::NONE);
+    let was = w.studio.span.clone().unwrap();
+    assert!(was.lane().is_some());
+    let fresh = playlists::Act::Fresh {
+        copy: false,
+        every: false,
+    };
+    w.studio.track_do_on(0, board::Do::Playlist(fresh));
+    assert!(doc(&w).tracks[0].clips.is_empty(), "{}", w.studio.status);
+    assert_eq!(w.studio.span, Some(was));
+    assert!(w.studio.chosen_lane().is_some());
+    Ok(())
 }

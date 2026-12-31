@@ -15,7 +15,7 @@ const KEY: u8 = 0x59;
 const TEMPOS: Range<u32> = 60_000..1 << 24;
 
 /// Tempo and meter changes, and the frame that the first bar begins at.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Song {
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -27,6 +27,28 @@ pub struct Song {
     /// end on its sample.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spread: Vec<u64>,
+}
+#[cfg(debug_assertions)]
+thread_local! {
+    /// How often two tempo maps were compared event by event, for tests of what
+    /// must not do so. Two that are shared are the same without that.
+    #[doc(hidden)]
+    pub static SONGS_COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+impl PartialEq for Song {
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(debug_assertions)]
+        SONGS_COMPARED.set(SONGS_COMPARED.get() + 1);
+        let Self {
+            start,
+            ppq,
+            events,
+            spread,
+        } = self;
+        (start, ppq) == (&other.start, &other.ppq)
+            && *events == other.events
+            && *spread == other.spread
+    }
 }
 fn is_zero(n: &u64) -> bool {
     *n == 0
@@ -285,7 +307,7 @@ impl Session {
                 Arc::make_mut(&mut midi.events).retain(|e| !is_sign(e));
             }
         }
-        self.song = Some(Box::new(song));
+        self.song = Some(Arc::new(song));
         Score::compile(self).map(|_| ())
     }
     /// Say which bar and beat the ends of a range of audio are, or a lone spot

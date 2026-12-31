@@ -362,7 +362,7 @@ fn a_tap_is_heard_at_any_resolution() {
 #[test]
 fn notes_ahead_of_bar_one_are_counted() {
     let mut doc = plain(&[]);
-    doc.song = Some(Box::new(Song {
+    doc.song = Some(std::sync::Arc::new(Song {
         start: (1000 * T) as u64,
         ppq: 480,
         events: vec![],
@@ -798,7 +798,7 @@ fn a_gap_can_need_many_events() {
             meta: Some(0x51),
             ..event(0, &[0xff, 0, 3, 0xe8])
         };
-        doc.song = Some(Box::new(Song {
+        doc.song = Some(std::sync::Arc::new(Song {
             start: 0,
             ppq: 32_767,
             events: vec![tempo],
@@ -890,7 +890,7 @@ fn many_notes_without_an_end_are_closed_at_once() {
 fn a_key_struck_twice_ahead_of_bar_one_counts_twice() {
     for (off, want) in [(800, (0, 2)), (1100, (1, 1))] {
         let mut doc = plain(&[]);
-        doc.song = Some(Box::new(Song {
+        doc.song = Some(std::sync::Arc::new(Song {
             start: (1000 * T) as u64,
             ppq: 480,
             events: vec![],
@@ -1218,7 +1218,7 @@ fn any_take_fits_any_track() {
                 meta: Some(0x51),
                 ..event(0, &[0xff, 1, 0x86, 0xa0])
             };
-            doc.song = Some(Box::new(Song {
+            doc.song = Some(std::sync::Arc::new(Song {
                 start: 0,
                 ppq,
                 events: vec![tempo],

@@ -99,8 +99,27 @@
 <p>Ctrl-drag a group of controls to move it to another place in the toolbar (Command on a Mac). Press <kbd>Esc</kbd> while dragging to leave it where it was. The round button in the upper right corner, or a right-click between the controls, opens a menu that hides and shows the Zoom Controls, the Quantize Controls and the Transport. Modes, tools, counters and the grid are always there.</p>
 <p>The toolbar of the <a href="midi.html">MIDI Editor</a> works the same way. Bro Tools remembers both arrangements. All MIDI Editor windows share one.</p>
 <h2 id="clip-list">Clip List</h2>
-<p>The Clip List on the right names every recording in the session. Click a name to go to its first clip. Drag a name onto an audio track to put a copy of that clip there. An outline shows where it will land, and <kbd>Esc</kbd> gives up the drag.</p>
-<p>The clip replaces what is under it. In Shuffle mode it makes room at the nearest clip edge instead. On a linked stereo pair, each side gets its own side of the sound.</p>
+<p>The Clip List on the right names every recording in the session. Whole files are in bold, and those that cannot be found are dimmed and slanted. A clip stays in the list when you delete it from its track. Parts of one recording that share a name show which part they are.</p>
+<p>Click a name to go to its first clip. Hold <kbd>Shift</kbd> to select everything up to another name, or Ctrl to add and take away single ones (Command on a Mac). Alt-click a name to hear the clip by itself while playback is stopped, and again to end that.</p>
+<h3>Placing clips</h3>
+<p>Drag a name onto an audio track to put a copy of that clip there. All selected clips come along. An outline shows where each will land, and <kbd>Esc</kbd> gives up the drag. The outline turns red over a track that cannot take the clip.</p>
+<ul>
+  <li><strong>Slip</strong> puts the clip where you let go, in place of what is under it.</li>
+  <li><strong>Grid</strong> moves its start to the nearest grid line.</li>
+  <li><strong>Shuffle</strong> makes room at the nearest clip edge.</li>
+  <li><strong>Spot</strong> asks for the time.</li>
+</ul>
+<p>Mono clips go on mono tracks and stereo clips on stereo tracks. A stereo clip can also go on two mono tracks, one below the other. Let clips go below the last track to give them new tracks, or on the Track List to have them start with the session.</p>
+<p><strong>Timeline Drop Order</strong> in the menu of the list says where several clips go: Top to Bottom gives each a track of its own, Left to Right puts one after the other on the same track. If one of them cannot go where it would land, none is placed.</p>
+<h3>The menu of the list</h3>
+<p>The round button at the head of the list opens its menu.</p>
+<ul>
+  <li><strong>Select</strong> picks all clips, those that no track has, the same without whole files, or those whose files are missing.</li>
+  <li><strong>Find…</strong> shows only names with the text you type. <strong>Clear Find</strong> shows all again.</li>
+  <li><strong>Show</strong> hides whole files or parts of files, and <strong>Sort by</strong> sets the order.</li>
+  <li><strong>Clear…</strong> removes the selected clips from the list. Clips on tracks stay, and so do all audio files on the disk. Undo brings the clips back.</li>
+  <li><strong>Rename…</strong> asks for a new name for each selected clip. Clips on tracks change along with the list.</li>
+</ul>
 <h2 id="keyboard-focus">Keyboard Focus</h2>
 <p>The <strong>a–z</strong> buttons decide what the letters on your keyboard do. One of the three can be on at a time. Click its button, or press Ctrl+Alt+1 for the commands of the Edit window, Ctrl+Alt+2 for the Clip List or Ctrl+Alt+3 for the Groups List (Command+Option on a Mac).</p>
 <p>With the commands on, single keys edit:</p>
@@ -155,6 +174,21 @@
 <p><strong>Scroll Next</strong> shows the next line in the middle of the window, and <kbd>Alt</kbd>-click shows the one before. <strong>Show Trigger Time</strong> writes the bar and beat beside each line.</p>
 <p>If you do not know how long the selection is, type its start and the time signature. Then start playback and click <strong>Tap End B|B</strong> with the beat until the end stops changing.</p>
 <p>To use the beats of one track on others, such as a bass drum for a whole kit, analyze it by itself. Then add the other tracks to the selection without changing its start or end, and click <strong>Separate</strong>.</p>
+<h2 id="playlists">Playlists</h2>
+<p>A track can hold any number of playlists. Each one has its own clips and fades. The fader, plug-ins, sends and automation belong to the track and stay as they are when you change the playlist.</p>
+<p>Click the <strong>Playlist selector</strong>, the arrow on an audio track in the Edit window. It is blue once a track has several playlists.</p>
+<ul>
+<li>Choose a playlist by its name to show it. Playback goes on, and the time you selected stays selected.</li>
+<li><strong>New…</strong> shows an empty playlist, for example for the next take.</li>
+<li><strong>Duplicate…</strong> makes a copy to try something on, and keeps the original.</li>
+<li><strong>Rename…</strong> renames the track and the playlist that shows. They share one name.</li>
+<li><strong>Delete Unused…</strong> lists the playlists that are not showing. Pick several with <kbd>Shift</kbd> or <kbd>Ctrl</kbd> (<kbd>Command</kbd> on a Mac). This cannot be undone and clears the undo history. The audio files stay on disk.</li>
+</ul>
+<p>If you delete a track, its playlists go with it, and Undo brings them all back. Insert Time and Cut Time move the clips of all playlists, so that they stay in time with the song.</p>
+<p>New playlists are named after the track with a number: Kick, Kick.01, Kick.02. New recordings take the name of the playlist they are made on.</p>
+<p><kbd>Shift</kbd>+<kbd>Down</kbd> and <kbd>Shift</kbd>+<kbd>Up</kbd> show the next and the previous playlist of the selected tracks. On a Mac, <kbd>Control</kbd>+<kbd>\</kbd> makes a new playlist on the first selected track and <kbd>Command</kbd>+<kbd>Control</kbd>+<kbd>\</kbd> duplicates the one that shows. Add <kbd>Option</kbd> for every track, or <kbd>Option</kbd>+<kbd>Shift</kbd> for all selected tracks.</p>
+<p>Both sides of a stereo pair change together, and so do the tracks of an edit group that is on. A new playlist gets the same number on all of them. If you go back to Kick.01, every track of the group shows its own .01, and a track that joined later gets an empty one.</p>
+<p>All playlists are saved in the Bro Tools session and collected with it. When you save a Pro Tools session, the playlist that shows on each track goes into the file. Bro Tools lists the others before it saves and keeps them open. Save as a Bro Tools session to keep them all.</p>
 <h2 id="zoom">Zoom</h2>
 <p>The zoom buttons sit beside the edit modes. The outer two zoom out and in along the timeline. The one with the waveform makes every waveform higher or lower. Click for one step, or drag to zoom smoothly.</p>
 <ul>
@@ -179,7 +213,7 @@
 <li><strong>Zoom Toggle Follows Edit Selection</strong>: when you select on another track, that track becomes the high one. Several tracks that share the window stay as they are.</li>
 </ul>
 <h2 id="clipboard">Clipboard</h2>
-<p>Select a clip or a range. Use <kbd>Ctrl</kbd> or <kbd>Command</kbd> together with <kbd>C</kbd> to copy, <kbd>X</kbd> to cut, <kbd>V</kbd> to paste at the cursor, or <kbd>D</kbd> to duplicate immediately after the event. Click an empty part of another audio lane to redirect a paste.</p>
+<p>Select a clip or a range. Use <kbd>Ctrl</kbd> or <kbd>Command</kbd> together with <kbd>C</kbd> to copy, <kbd>X</kbd> to cut, <kbd>V</kbd> to paste at the cursor, or <kbd>D</kbd> to duplicate immediately after the event. Click an empty part of another audio lane to redirect a paste. With a range selected in an <a href="mixing.html#copy-automation-in-lanes">automation lane</a>, the same keys work on its automation.</p>
 <p>The clipboard holds a project-local reference to the source with trims, fades, mute and gain. Overlapping clips sum. Split stereo pairs transfer together in left/right order.</p>
 <p>Opening another session or saving to a new location clears the clipboard.</p>
 <h2 id="clip-mute-and-stereo-edits">Clip mute and stereo edits</h2>
@@ -207,6 +241,7 @@
       <a href="#keyboard-focus">Keyboard Focus</a>
       <a href="#tab">Tab to Transients</a>
       <a href="#beat-detective">Beat Detective</a>
+      <a href="#playlists">Playlists</a>
       <a href="#clipboard">Clipboard</a>
       <a href="#clip-mute-and-stereo-edits">Clip mute and stereo edits</a>
       <a href="#crossfades">Crossfades</a>

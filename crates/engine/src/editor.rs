@@ -32,6 +32,8 @@ struct Tap {
     pre: bool,
     level: AtomicU64,
     places: [AtomicU64; 2],
+    /// Loudest samples since the last look, behind its level and its place.
+    peaks: [AtomicU32; 2],
 }
 impl Tap {
     fn fits(&self, send: &Send) -> bool {
@@ -66,6 +68,7 @@ impl Mixer {
             pre: send.pre_fader,
             level: Default::default(),
             places: Default::default(),
+            peaks: Default::default(),
         };
         let strip = |(t, asleep): (&Track, bool)| {
             Arc::new(Strip {
@@ -215,6 +218,20 @@ impl Mixer {
         };
         let take = |p: &AtomicU32| f32::from_bits(p.swap(0, Relaxed));
         strip.peaks.each_ref().map(|p| p.each_ref().map(take))
+    }
+    /// The same for a send, by its number among all of them.
+    pub(super) fn meter_send(&self, n: usize, peak: Frame) {
+        let (strip, n) = self.1[n];
+        for (kept, peak) in self.0[strip].taps[n].peaks.iter().zip(peak) {
+            kept.fetch_max(peak.to_bits(), Relaxed);
+        }
+    }
+    /// The loudest samples that left through each send of a strip since the last
+    /// call.
+    pub fn take_send_peaks(&self, i: usize) -> impl Iterator<Item = Frame> + '_ {
+        let taps = self.0.get(i).into_iter().flat_map(|s| s.taps.iter());
+        let take = |p: &AtomicU32| f32::from_bits(p.swap(0, Relaxed));
+        taps.map(move |t| t.peaks.each_ref().map(take))
     }
     pub(super) fn read(&self, i: usize) -> automation::Levels {
         let strip = &self.0[i];

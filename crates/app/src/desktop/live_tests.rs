@@ -6,6 +6,8 @@ use multitrack::tests::{Rig, backing, signal, time};
 use stage::Stage;
 use std::{cell::RefCell, ops::Range, rc::Rc};
 
+#[path = "event_list_take_tests.rs"]
+mod event_list_take;
 #[path = "hosted_tests.rs"]
 mod hosted_tests;
 #[path = "keylive_tests.rs"]
@@ -391,6 +393,48 @@ fn a_running_take_keeps_the_session_together() -> Result<()> {
     assert_eq!(desk.studio.status, "Recorded 2 tracks");
     // Tracks stay armed for the next one.
     assert!(desk.studio.arm.has(1) && desk.studio.arm.has(2));
+    Ok(())
+}
+#[test]
+fn automation_in_lanes_is_not_edited_during_a_take() -> Result<()> {
+    let mut desk = Desk::new()?;
+    use edits::Command;
+    use riding::What;
+    use special::Special;
+    let mut next = desk.studio.doc.clone().unwrap();
+    let point = brotools_engine::GainPoint {
+        frame: 100,
+        gain: 0.5,
+        step: false,
+    };
+    next.tracks[0].gain_points = [point].into();
+    desk.studio.put_curves(next)?;
+    desk.studio.do_lanes(0, auto_lanes::Do::Only(What::Volume));
+    let lane = desk.studio.auto_lanes.id(0, What::Volume);
+    let span = tools::Span::over(0..=0, &(0..1_000)).in_lane(lane);
+    desk.studio.mark(span.clone())?;
+    desk.studio.run(Action::Copy(false))?;
+    desk.studio.span = None;
+    desk.arm(&[1]);
+    desk.record()?;
+    desk.step(20);
+    desk.studio.span = Some(span);
+    let doc = desk.studio.doc.clone();
+    for a in [
+        Action::Copy(true),
+        Action::Delete,
+        Action::ClearRange,
+        Action::Paste,
+        Action::Duplicate,
+        Command::Special(Special::Paste { fill: true }).into(),
+        Command::Special(Special::ToCurrent).into(),
+    ] {
+        let why = desk.studio.run(a).unwrap_err();
+        assert_eq!(why.to_string(), BUSY);
+        assert_eq!(desk.studio.doc, doc);
+    }
+    desk.studio.press_record()?;
+    desk.land();
     Ok(())
 }
 #[test]
@@ -1349,7 +1393,7 @@ fn punches_are_cut_from_one_background_recording() -> Result<()> {
     let mut clips = desk.clips(1).to_vec();
     clips.sort_by_key(|c| c.start);
     assert_eq!(clips.len(), 5);
-    let names = clips.iter().map(tracks::title).collect::<Vec<_>>();
+    let names = clips.iter().map(clip_list::title).collect::<Vec<_>>();
     assert_eq!(
         names,
         ["Kick_01", "Kick_02-01", "Kick_01", "Kick_02-02", "Kick_01"]
@@ -1394,7 +1438,7 @@ fn a_punch_is_cut_from_the_files_of_both_sides() -> Result<()> {
     assert_eq!(clips.len(), 1);
     let keys = clips[0].clone();
     assert_eq!(keys.start..keys.start + keys.frames, punched);
-    assert_eq!(tracks::title(&keys), "Keys_ L_R_01-01");
+    assert_eq!(clip_list::title(&keys), "Keys_ L_R_01-01");
     let right = keys.right.clone().unwrap();
     assert!(keys.media.ends_with("Keys_ L_R_01.L.wav"));
     assert!(right.media.ends_with("Keys_ L_R_01.R.wav"));
@@ -1582,7 +1626,11 @@ fn each_track_is_punched_by_its_own_button() -> Result<()> {
     assert_eq!(kick[..2], [(first, third), (fourth, fifth)]);
     assert_eq!(snare[0], (second, fifth));
     assert_eq!([kick[2].0, snare[1].0], [sixth; 2]);
-    let names = desk.clips(1).iter().map(tracks::title).collect::<Vec<_>>();
+    let names = desk
+        .clips(1)
+        .iter()
+        .map(clip_list::title)
+        .collect::<Vec<_>>();
     assert_eq!(names, ["Kick_01-01", "Kick_01-02", "Kick_01-03"]);
     // In time with the session, as the cable carries it.
     for clip in desk.clips(1) {
@@ -2980,7 +3028,7 @@ fn paced(desk: &mut Desk, ppq: u16, [first, then]: [u32; 2]) -> Result<()> {
     };
     let studio = &mut desk.studio;
     let mut doc = studio.doc.clone().unwrap();
-    doc.song = Some(Box::new(brotools_engine::Song {
+    doc.song = Some(std::sync::Arc::new(brotools_engine::Song {
         ppq,
         start: 0,
         events: vec![tempo(0, first), tempo(4 * u64::from(ppq), then)],
@@ -3124,7 +3172,7 @@ fn a_count_off_has_no_beat_of_the_bar_behind_it() -> Result<()> {
     let studio = &mut desk.studio;
     let mut doc = studio.doc.clone().unwrap();
     // A bar of 3/32 lasts 37.5 ticks, and a beat 12000 frames.
-    let song = doc.song.as_mut().unwrap();
+    let song = Arc::make_mut(doc.song.as_mut().unwrap());
     song.ppq = 100;
     song.events[1].tick = 400;
     let mut meter = song.events[0].clone();
@@ -5631,5 +5679,105 @@ fn tab_moves_the_selection_and_not_a_running_take() -> Result<()> {
         desk.land();
         assert_eq!(desk.studio.status, "Recorded 1 track");
     }
+    Ok(())
+}
+
+#[test]
+fn clips_wait_in_the_list_while_a_take_runs() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.arm(&[1]);
+    desk.record()?;
+    desk.step(20);
+    let before = desk.studio.doc.clone().unwrap();
+    let row = before.clip_list().into_keys().next().unwrap();
+    let clip = before.tracks[0].clips[0].clone();
+    let studio = &mut desk.studio;
+    let held = studio.grip(vec![clip])?;
+    for onto in [Some(0), None] {
+        assert!(studio.put_listed(&held, onto, 0).is_err());
+    }
+    assert!(studio.rename_listed(vec![(row, "New".into())]).is_err());
+    assert!(studio.clear_listed(true).is_err());
+    assert_eq!(studio.doc.as_ref(), Some(&before));
+    // The take goes on, and what it recorded stays when its clip is deleted.
+    assert!(studio.tape.live.is_some());
+    desk.step(20);
+    desk.studio.run(Action::Stop)?;
+    desk.land();
+    let recorded = desk.clips(1)[0].media.clone();
+    desk.studio.selection = Some((1, 0));
+    desk.studio.run(Action::Delete)?;
+    let loose = &desk.studio.doc.as_ref().unwrap().loose;
+    assert!(loose.iter().any(|c| c.media == recorded));
+    Ok(())
+}
+#[test]
+fn playback_goes_on_when_a_clip_is_placed() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.studio.action(Action::Play);
+    desk.step(20);
+    assert!(desk.studio.playback.is_some(), "{}", desk.studio.status);
+    let clip = desk.studio.doc.as_ref().unwrap().tracks[0].clips[0].clone();
+    desk.studio.mode = tools::Mode::Slip;
+    let at = u64::from(RATE) / 2;
+    let held = desk.studio.grip(vec![clip])?;
+    desk.studio.put_listed(&held, Some(0), at)?;
+    assert!(desk.studio.playback.is_some(), "{}", desk.studio.status);
+    assert!(desk.clips(0).iter().any(|c| c.start == at));
+    desk.step(20);
+    Ok(())
+}
+#[test]
+fn takes_go_to_the_playlist_that_shows() -> Result<()> {
+    use playlists::Act;
+    let mut desk = Desk::new()?;
+    let fresh = board::Do::Playlist(Act::Fresh {
+        copy: false,
+        every: false,
+    });
+    desk.arm(&[1]);
+    let take = |desk: &mut Desk| -> Result<()> {
+        desk.studio.cursor = 0;
+        desk.record()?;
+        desk.step(30);
+        // Nothing switches under a running take.
+        let before = desk.studio.doc.clone();
+        desk.studio.track_do_on(1, fresh);
+        assert_eq!(desk.studio.status, format!("Error · {BUSY}"));
+        assert_eq!(desk.studio.doc, before);
+        desk.studio.run(Action::Stop)?;
+        desk.land();
+        Ok(())
+    };
+    take(&mut desk)?;
+    let first = desk.clips(1).to_vec();
+    desk.studio.track_do_on(1, fresh);
+    // The track stays armed under its new name, which its files get.
+    assert!(desk.studio.arm.has(1) && desk.clips(1).is_empty());
+    take(&mut desk)?;
+    assert!(desk.clips(1)[0].media.ends_with("Kick.01_01.wav"));
+    let doc = desk.studio.doc.clone().unwrap();
+    let lane = doc.playlists(1)[0].lane;
+    assert_eq!(doc.tracks[lane].clips, first);
+    // The files of a playlist that is not showing keep their names.
+    let kept = desk.studio.history.media(&doc);
+    assert!(kept.filter(|f| f.0 == first[0].media).count() > 0);
+    // Passes of a loop are more playlists of the same track.
+    looped(&mut desk, 0..48000, 520)?;
+    let doc = desk.studio.doc.clone().unwrap();
+    let names = doc.playlists(1).into_iter().map(|p| (p.name, p.aside));
+    assert_eq!(
+        names.collect::<Vec<_>>(),
+        [
+            ("Kick".into(), true),
+            ("Kick.01".into(), false),
+            ("Kick.01 · Take 2".into(), false),
+            ("Kick.01 · Take 3".into(), false),
+        ]
+    );
+    desk.studio.run(Action::Undo(false))?;
+    desk.studio
+        .track_do_on(1, board::Do::Playlist(Act::Step(false)));
+    assert_eq!(desk.clips(1), first);
     Ok(())
 }

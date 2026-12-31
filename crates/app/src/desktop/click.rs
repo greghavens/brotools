@@ -129,7 +129,7 @@ fn counting(doc: &Session, bars: &Bars, at: u64, frames: u64) -> Option<Session>
         all.iter_mut().for_each(|insert| insert.settle(at));
     }
     let mut own = live.stripped(&tracks).0;
-    own.song = Some(Box::new(Song {
+    own.song = Some(std::sync::Arc::new(Song {
         start: 0,
         // Beats of any meter are whole ticks, so the last bar is no shorter.
         ppq: 1 << 14,

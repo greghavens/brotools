@@ -29,6 +29,7 @@ mod groups;
 pub use groups::{ClipGroup, LoopTo, Origin, Pass, Unloop};
 mod keys;
 mod loose;
+pub use loose::{LATEST, Laying, Listed, Plan, Row, Seat};
 pub mod midi;
 pub mod midi_heard;
 pub mod midi_take;
@@ -47,6 +48,8 @@ mod phrases;
 mod picking;
 pub use phrases::{Close, Paste, Phrase};
 pub use picking::{Criteria, Pick, Split};
+mod playlists;
+pub use playlists::Playlist;
 pub mod plugins;
 mod ranges;
 pub use pan::{Pan, PanDepth};
@@ -76,6 +79,9 @@ mod beat_detective;
 pub use beat_detective::{Heard, Passage, Pulse, beat_cuts, beats_later, beats_of};
 mod song;
 pub use bars::{Reach, Realign, Shifts};
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub use song::SONGS_COMPARED;
 pub use song::{Beat, Meter, Place, Song};
 pub use stretch::{Automation, Beats, Missing, Moves, Thin};
 pub use strips::{Cuts, Handle, Strips};
@@ -109,6 +115,7 @@ pub use wav::{
 pub use writing::{
     Automated, AutomationMode, MuteRide, Mutes, PanRide, PanSide, Path as PanPath, Ride, Still,
     Volume,
+    breakpoints::pieces::{CurveOf, Piece},
     breakpoints::{PointEdit, edit_pan, edit_volume},
     level_at, muted_at, pan_at, write, write_mutes, write_pan,
 };
@@ -139,7 +146,7 @@ pub struct Session {
     pub bit_depth: Depth,
     /// The tempo map, unless it is on MIDI tracks alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub song: Option<Box<Song>>,
+    pub song: Option<Arc<Song>>,
     /// How much higher the bars are numbered than they are counted.
     #[serde(default, skip_serializing_if = "start::is_zero")]
     pub bar_offset: i64,
@@ -152,7 +159,7 @@ pub struct Session {
     /// Outputs beside the stereo master.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<HardwareOutput>,
-    /// Clips of the Clip List that were never on a track.
+    /// Clips of the Clip List that are on no track.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub loose: Vec<Clip>,
 }
@@ -614,7 +621,7 @@ impl Session {
     }
     /// Everything about strips and clips that shows without their files.
     fn check_strips(&self) -> Result<()> {
-        takes::validate(&self.tracks)?;
+        takes::validate_lanes(&self.tracks)?;
         for t in &self.tracks {
             if !(-1.0..=1.0).contains(&t.balance) || !t.gain.is_finite() {
                 return Err("invalid mixer settings".into());
@@ -1169,8 +1176,18 @@ impl Player {
     }
     fn tail_of(&mut self, beside: bool) -> u64 {
         let rate = f64::from(self.rate);
-        let graph = self.graph.as_mut().filter(|g| g.processed);
-        graph.map_or(0, |g| (g.tail(beside) * rate).ceil() as u64)
+        let shut = (!beside).then_some(self.end);
+        let mut graph = self.graph.as_mut().filter(|g| g.processed);
+        if let Some(g) = graph.as_mut().filter(|_| !beside) {
+            // A file ends by the levels and curves as they are now.
+            let (mixer, curves) = (&self.mixer, &self.curves);
+            let strip = |i: usize| match mixer.read(i)[0] == [0.; 2] {
+                true => 0,
+                false => routing::silent_from(&curves[i]),
+            };
+            g.see_shut(strip, |n| mixer.send(n)[0] == [0.; 2]);
+        }
+        graph.map_or(0, |g| (g.tail(beside, shut) * rate).ceil() as u64)
     }
     /// Work out ahead of playback how long what moves in plug-ins rings on.
     fn foresee(&mut self) {

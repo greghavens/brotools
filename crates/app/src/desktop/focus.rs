@@ -15,9 +15,6 @@ pub(super) enum Focus {
     Groups,
 }
 
-/// The place of a clip on the tracks, or the file of one that is on none.
-type Listed = std::result::Result<(usize, usize), tracks::Row>;
-
 /// What a single key does.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Press {
@@ -158,7 +155,10 @@ impl Studio {
                         true => held | Modifiers::SHIFT,
                         false => held,
                     };
-                    let what = press(*key, shift).filter(|_| modifiers.matches_exact(with))?;
+                    // With Start it makes a playlist.
+                    let taken = *key == Key::Backslash && !held.is_none();
+                    let what = press(*key, shift).filter(|_| !taken)?;
+                    let what = modifiers.matches_exact(with).then_some(what)?;
                     Some((what, *repeat))
                 }
                 _ => None,
@@ -194,7 +194,7 @@ impl Studio {
             Press::ZoomToggle => return self.look(zooming::Look::Toggle),
             Press::Follow => return self.follow_playback(!self.preferences.follows),
             Press::Show(start) => {
-                let range = self.span.as_ref().map(tools::Span::range);
+                let range = self.time_range();
                 let range = range.or_else(|| Some(self.area().ok()?.span().range()));
                 let range = range.unwrap_or(self.cursor..self.cursor);
                 return self.magnify(if start { range.start } else { range.end }, 1.);
@@ -258,34 +258,11 @@ impl Studio {
         }
         *last = now;
         let word = word.clone();
-        let Some(doc) = &self.doc else { return };
-        let mut found: Option<(String, Listed)> = None;
-        for (t, track) in doc.tracks.iter().enumerate() {
-            for (c, clip) in track.clips.iter().enumerate() {
-                let name = tracks::title(clip).to_lowercase();
-                let first = found.as_ref().is_none_or(|f| name < f.0);
-                if name.starts_with(&word) && first && board::seen(doc, t) {
-                    found = Some((name, Ok((t, c))));
-                }
-            }
-        }
-        for clip in &doc.loose {
-            let name = tracks::title(clip).to_lowercase();
-            if name.starts_with(&word) && found.as_ref().is_none_or(|f| name < f.0) {
-                found = Some((name, Err(tracks::row_of(clip))));
-            }
-        }
-        if let Some((_, Err(row))) = found {
-            self.picked();
-            self.selection = None;
+        // Only what the list shows can be found in it, as if it was clicked.
+        self.sync_list();
+        if let Some(row) = self.clip_list.begins(&word) {
+            self.click_listed(&row);
             self.board.sought = Some((row, true));
-            self.status = tracks::LOOSE.into();
-        } else if let Some((_, Ok((t, c)))) = found {
-            let start = doc.tracks[t].clips[c].start;
-            self.picked();
-            self.pick_clip(t, c);
-            self.reveal = Some(t);
-            self.action(Action::Seek(start));
         }
     }
 }

@@ -4,8 +4,20 @@ use crate::{Clip, Session, Track, plugins::Insert};
 /// What one edit did, and to which track when it was only one.
 pub(crate) fn name(before: &Session, after: &Session) -> String {
     let (old, new) = (&before.tracks, &after.tracks);
-    if new.len() != old.len() {
-        let (more, count) = (new.len() > old.len(), new.len().abs_diff(old.len()));
+    let rows = |d: &Session| d.tracks.iter().filter(|t| !t.props.aside).count();
+    let (was, is) = (rows(before), rows(after));
+    let shows = |d: &Session| {
+        let tracks = d.tracks.iter().filter(|t| !t.props.aside);
+        tracks.map(|t| t.props.playlist).collect::<Vec<_>>()
+    };
+    if was == is && (old.len() != new.len() || shows(before) != shows(after)) {
+        return match new.len() > old.len() {
+            true => "New Playlist".into(),
+            false => "Change Playlist".into(),
+        };
+    }
+    if was != is {
+        let (more, count) = (is > was, is.abs_diff(was));
         let what = if more { "New Track" } else { "Delete Track" };
         return match count {
             1 => what.into(),
@@ -37,6 +49,9 @@ pub(crate) fn name(before: &Session, after: &Session) -> String {
     }
     if before.grouping != after.grouping {
         kinds.push("Groups");
+    }
+    if changed.is_empty() && before.loose != after.loose {
+        kinds.push("Clip List");
     }
     // Along with something else it only makes room for that.
     if changed.is_empty() && before.minimum_frames != after.minimum_frames {

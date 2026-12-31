@@ -29,14 +29,14 @@ impl Session {
         let names = inserts.filter_map(|i| i.key.as_ref());
         let names = names.collect::<BTreeSet<_>>();
         let tracks = self.tracks.iter().enumerate();
-        let found = tracks.filter(|(_, t)| names.contains(&t.name));
+        let found = tracks.filter(|(_, t)| names.iter().any(|n| t.answers_to(n)));
         found.map(|(i, _)| i).collect()
     }
     /// These and all tracks that can be heard in them.
     fn upstream(&self, sources: &BTreeSet<usize>) -> BTreeSet<usize> {
         let mut into = BTreeMap::<&str, Vec<usize>>::new();
         let places = self.tracks.iter().enumerate();
-        let places = places.filter(|(_, t)| t.routing.exit.is_none());
+        let places = places.filter(|(_, t)| t.routing.exit.is_none() && !t.props.aside);
         let places = places.map(|(i, t)| (t.name.as_str(), i));
         let places = places.collect::<BTreeMap<_, _>>();
         // What goes to a frozen bus is in its audio already.
@@ -290,4 +290,27 @@ mod tests {
         }
         Ok(())
     }
+}
+
+#[test]
+fn a_playlist_aside_stands_in_for_no_key_track() -> Result<()> {
+    use crate::{Track, plugins};
+    let keyed = |name: &str| {
+        let mut track = Track::blank(name);
+        let mut gate = plugins::Insert::new("gate");
+        gate.key = Some("Kick".into());
+        track.inserts = vec![gate];
+        track
+    };
+    let plain = r#"{"version":1,"sample_rate":48000,"tracks":[]}"#;
+    let mut doc: Session = serde_json::from_str(plain)?;
+    doc.tracks = vec![Track::blank("Kick"), keyed("Bass")];
+    doc.new_playlists(&BTreeSet::from([0]), None, false)?;
+    // The playlist aside is called Kick now. So is a track in an old session.
+    doc.tracks.insert(0, Track::blank("Kick"));
+    let bass = doc.tracks.iter().position(|t| t.name == "Bass").unwrap();
+    doc.tracks[bass].inserts[0].key = Some("Kick".into());
+    assert!(doc.is_aside(2));
+    assert_eq!(doc.upstream(&BTreeSet::from([bass])), [0, bass].into());
+    Ok(())
 }

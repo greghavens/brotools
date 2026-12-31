@@ -815,8 +815,8 @@ impl Studio {
     /// Where a take begins now, the range it covers if one is selected, and
     /// whether it goes over that again and again.
     pub(super) fn place(&self) -> Place {
-        let range = self.span.as_ref().map(tools::Span::range);
-        let range = range.filter(|r| !r.is_empty() && !self.tape.mode.punches());
+        let range = self.time_range();
+        let range = range.filter(|_| !self.tape.mode.punches());
         let round = self.goes_round();
         let looped = self.tape.mode == Mode::Loop || round.is_some();
         let range = range.or(round);
@@ -875,7 +875,7 @@ impl Studio {
         let count = counted.frames;
         // The files hold what comes before the first pass too.
         let ahead = count.saturating_add(before);
-        let end = length.map_or(u64::MAX, |n| start + n);
+        let end = length.map_or(u64::MAX, |n| start.saturating_add(n));
         let until = if after > 0 { end } else { u64::MAX };
         let mut rest = match quick {
             // They play until they are punched.

@@ -883,6 +883,16 @@ impl Slot {
         let mut known: Option<(Vec<f32>, Vec<f32>, [f64; 2])> = None;
         // Controls glide, so what is shut or turned down is there for a while.
         let glide = u64::from(rate / 4);
+        // A delay that takes nothing back holds what came in, and only once.
+        let backs = |p: &Param| p.id == "feedback" || p.id.ends_with("_feedback");
+        let backs = (0..set.len()).filter(|&n| backs(&self.spec.params[n]));
+        let backs = backs.collect::<Vec<_>>();
+        let once = |set: &[f32]| {
+            let delays = self.spec.family == "delay" && !backs.is_empty();
+            delays && backs.iter().all(|&n| set[n] == 0.)
+        };
+        // When it last took anything back.
+        let mut round = None::<u64>;
         // Until when anything is left inside.
         let mut reach = 0f64;
         let (mut heard, mut open) = (0f64, false);
@@ -925,12 +935,21 @@ impl Slot {
             }
             // What is left goes on as it is set now, however short that is. While
             // it glides there, some still goes the way it did.
-            if at <= reach && turns {
-                let more = if at > 0. { behind(input + glide) } else { 0. };
-                reach = reach.max(at + full + more);
-            }
-            if at < full {
-                reach = reach.max(full);
+            if once(&set) {
+                // The last of it was written then, and is read once more.
+                let wrote = round.map_or(0., |frame| behind(frame + glide).min(reach));
+                if at < wrote + full {
+                    reach = reach.max(wrote + full);
+                }
+            } else {
+                round = Some(frame);
+                if at <= reach && turns {
+                    let more = if at > 0. { behind(input + glide) } else { 0. };
+                    reach = reach.max(at + full + more);
+                }
+                if at < full {
+                    reach = reach.max(full);
+                }
             }
             open = on && own > 0. && at <= reach;
             for (last, now) in last_two.iter_mut().zip([own > 0., on]) {

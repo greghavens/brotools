@@ -116,9 +116,28 @@ pub(super) struct Meter {
     /// The loudest moment behind the fader since the lights were put out.
     peak: f32,
 }
+/// What leaves through a send.
+#[derive(Clone, Copy, Default)]
+pub(super) struct SendMeter {
+    pub level: [f32; 2],
+    pub clipped: bool,
+}
+impl SendMeter {
+    fn hear(&mut self, fresh: [f32; 2], fall: f32) {
+        for (bar, peak) in self.level.iter_mut().zip(fresh) {
+            *bar = (*bar * fall).max(peak);
+            if *bar < 1e-4 {
+                *bar = 0.;
+            }
+            self.clipped |= peak >= 1.;
+        }
+    }
+}
 #[derive(Default)]
 pub(super) struct Meters {
     pub strips: Vec<Meter>,
+    /// The sends of each of them.
+    pub sends: Vec<Vec<SendMeter>>,
     /// Show what arrives at the fader instead of what leaves it.
     pub ahead: bool,
     /// What is sent to the device, and which sides clipped there.
@@ -149,6 +168,61 @@ impl Meters {
             meter.peak = fresh[1].into_iter().fold(meter.peak, f32::max);
         }
     }
+    /// The same for the sends that the session has. What the mixer does not know,
+    /// as in a take, is silent, and so is what `other` tracks play.
+    pub fn listen_sends(
+        &mut self,
+        mixer: Option<&brotools_engine::Mixer>,
+        doc: Option<&Session>,
+        other: &BTreeSet<usize>,
+    ) {
+        let tracks = doc.map_or(&[][..], |d| &d.tracks);
+        self.sends.resize(tracks.len(), vec![]);
+        for (i, (sends, track)) in self.sends.iter_mut().zip(tracks).enumerate() {
+            sends.resize(track.routing.sends.len(), SendMeter::default());
+            let fresh = mixer.map(|m| m.take_send_peaks(i));
+            let mut fresh = fresh.into_iter().flatten();
+            for meter in sends {
+                let heard = fresh.next().filter(|_| !other.contains(&i));
+                meter.hear(heard.unwrap_or_default(), 0.9);
+            }
+        }
+    }
+    /// The same as `feed` for what the input of a track sends.
+    pub fn feed_sends(&mut self, i: usize, levels: Vec<(usize, [f32; 2])>) {
+        for (n, new) in levels {
+            if let Some(send) = self.sends.get_mut(i).and_then(|s| s.get_mut(n)) {
+                send.hear(new, 1.);
+            }
+        }
+    }
+    /// Levels and lights go along with their sends. `places` has the new place of
+    /// each track.
+    pub fn follow_sends(&mut self, places: &[Option<usize>], old: &Session, new: &Session) {
+        let was = std::mem::take(&mut self.sends);
+        self.sends = vec![vec![]; new.tracks.len()];
+        for ((meters, old), to) in was.iter().zip(&old.tracks).zip(places) {
+            let Some((to, new)) = to.and_then(|n| Some((n, new.tracks.get(n)?))) else {
+                continue;
+            };
+            let own = |send: &BusSend| {
+                let id = send.mark.id()?;
+                let mut all = old.routing.sends.iter();
+                meters.get(all.position(|s| s.mark.id() == Some(id))?)
+            };
+            let sends = new.routing.sends.iter();
+            self.sends[to] = sends.map(|s| own(s).copied().unwrap_or_default()).collect();
+        }
+    }
+    /// Track > Clear All Clip Indicators.
+    pub fn darken(&mut self) {
+        for meter in &mut self.strips {
+            (meter.clipped, meter.peak) = (false, 0.);
+        }
+        let sends = self.sends.iter_mut().flatten();
+        sends.for_each(|s| s.clipped = false);
+        self.output.1 = [false; 2];
+    }
     /// The loudest samples sent to the device, or none without an open one.
     pub fn hear(&mut self, fresh: Option<[f32; 2]>) {
         let (level, clipped) = &mut self.output;
@@ -176,6 +250,7 @@ impl Meters {
     /// A new stream starts with the lights off.
     pub fn clear(&mut self) {
         self.strips.clear();
+        self.sends.clear();
         self.output = Default::default();
     }
 }
@@ -297,8 +372,10 @@ impl Studio {
         let sends = banks(|t| t.routing.sends.len(), usize::MAX);
         let sends = Show::banks(show.sends, show.more_sends, sends);
         let paths = paths::Names::of(doc);
+        let slots = sends.start * BANK..sends.end * BANK;
         let high = COLOR
             + (inserts.len() + sends.len()) as f32 * RACK
+            + sends::views::extra(&self.sends, slots)
             + if show.io { PATHS } else { 0. }
             + if show.faders { MAIN } else { MAIN - THROW };
         let mut asked = None;
@@ -346,7 +423,13 @@ impl Studio {
                         show,
                         inserts: inserts.clone(),
                         sends: sends.clone(),
-                        paths: &paths,
+                        rack: sends::views::Rack {
+                            track: i,
+                            paths: &paths,
+                            sends: &self.sends,
+                            levels: self.meters.sends.get(i).map_or(&[], |s| s),
+                            metered: !self.preferences.bare_sends,
+                        },
                     };
                     let (ask, clear) = ui
                         .push_id(("strip", i), |ui| strip(ui, place, track, &look))
@@ -354,16 +437,16 @@ impl Studio {
                     if let Some(ask) = ask {
                         asked = Some((i, ask));
                     }
-                    if clear {
-                        dark = Some(i);
-                    }
+                    dark = clear.map(|alt| (i, alt)).or(dark);
                 }
             });
         self.drop_tracks(ui, view, &rows, true);
         if !ui.input(|i| i.pointer.primary_down()) {
             self.board.drag = None;
         }
-        if let Some(meter) = dark.and_then(|i| self.meters.strips.get_mut(i)) {
+        if dark.is_some_and(|(_, alt)| alt) {
+            self.meters.darken();
+        } else if let Some(meter) = dark.and_then(|(i, _)| self.meters.strips.get_mut(i)) {
             (meter.clipped, meter.peak) = (false, 0.);
         }
         if let Some((i, ask)) = asked {
@@ -378,15 +461,21 @@ impl Studio {
     pub(super) fn release_faders(&mut self, ctx: &egui::Context) {
         // A button that is only pressed is no drag, and its click still counts.
         self.held = ctx.dragged_id().is_some();
-        if std::mem::take(&mut self.overtaken) {
+        // Another drag may begin in the frame in which that one ends.
+        if std::mem::take(&mut self.overtaken) && !tools::let_go(ctx) {
             ctx.stop_dragging();
         }
         // A hand on a control surface does not keep what the mouse has let go.
-        if tools::let_go(ctx) {
+        let free = tools::let_go(ctx);
+        self.sends.end_frame(free);
+        if free {
             // A send may be held in a window of its own.
             if !self.sends.holding() {
                 self.turning = None;
             }
+            self.let_go(|hand, _| hand == riding::Hand::Window);
+        } else if self.sends.gone() {
+            // The button is still down, but no hand is on the send any more.
             self.let_go(|hand, _| hand == riding::Hand::Window);
         }
     }
@@ -400,14 +489,16 @@ impl Studio {
     /// Escape gives up a send that is dragged, before any control hears of it.
     /// The one under the mouse may not be drawn any more.
     pub(super) fn heed_escape(&mut self, ctx: &egui::Context) {
-        if tools::gives_up(ctx) {
+        let given = tools::gives_up(ctx);
+        if given.old {
             self.give_up_send();
         }
+        self.sends.give_up(given);
     }
     /// Carries out what a control under the mouse asked for, unless its drag was
     /// overtaken.
     pub(super) fn answer_mouse(&mut self, i: usize, ask: Ask) {
-        if !self.overtaken || !matches!(ask, Ask::Mix(_) | Ask::Send(..)) {
+        if !self.overtaken || !matches!(ask, Ask::Mix(_) | Ask::Send(..) | Ask::Hold { .. }) {
             self.answer(i, ask);
         }
     }
@@ -416,6 +507,33 @@ impl Studio {
         let Some(doc) = &mut self.doc else { return };
         match ask {
             Ask::Touch(what) => self.touch(i, what),
+            Ask::Hold {
+                mut touched,
+                origin,
+                ask,
+            } => {
+                if self.sends.refuses() {
+                    touched.clear();
+                }
+                if !self.sends.grip(!touched.is_empty(), origin) {
+                    return;
+                }
+                for what in touched {
+                    self.touch(i, what);
+                }
+                if let Some(ask) = ask {
+                    self.answer(i, *ask);
+                }
+            }
+            Ask::Expand { slot, bank } => self.flip_send(slot, bank),
+            Ask::ClearSend { every: true, .. } => self.meters.darken(),
+            Ask::ClearSend { slot, .. } => {
+                let own = self.meters.sends.get_mut(i);
+                if let Some(meter) = own.and_then(|s| s.get_mut(slot)) {
+                    meter.clipped = false;
+                }
+            }
+            Ask::SendMeters(on) => self.meter_sends(on),
             Ask::Automation(mode) => {
                 if let Err(e) = self.set_automation(i, mode) {
                     self.status = format!("Error · {e}");
@@ -484,7 +602,7 @@ impl Studio {
             }
             Ask::MuteSends { slots, every, on } => {
                 let tracks = match every {
-                    true => (0..doc.tracks.len()).collect(),
+                    true => doc.rows().collect(),
                     false => BTreeSet::from([i]),
                 };
                 if let Err(e) = self.mute_sends(&tracks, slots, on) {
@@ -510,7 +628,7 @@ impl Studio {
                 self.heights.insert(i, size);
             }
             Ask::Every(size) => {
-                self.heights = (0..doc.tracks.len()).map(|n| (n, size)).collect();
+                self.heights = doc.rows().map(|n| (n, size)).collect();
             }
             Ask::Pick(held) => self.click_name(i, held),
             Ask::Drag => self.board.drag = Some(i),
@@ -709,10 +827,16 @@ struct Strip<'a> {
     show: &'a Show,
     inserts: std::ops::Range<usize>,
     sends: std::ops::Range<usize>,
-    paths: &'a paths::Names,
+    rack: sends::views::Rack<'a>,
 }
-/// One channel from top to bottom. Also tells whether to put out the light.
-fn strip(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Strip) -> (Option<Ask>, bool) {
+/// One channel from top to bottom. Also tells whether to put out the light, and
+/// whether all others too.
+fn strip(
+    ui: &mut egui::Ui,
+    area: Rect,
+    track: &Track,
+    look: &Strip,
+) -> (Option<Ask>, Option<bool>) {
     let mut ask = None;
     let left = area.left();
     let (wide, narrow) = (area.width(), look.show.narrow);
@@ -766,16 +890,16 @@ fn strip(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Strip) -> (Option<
         y += RACK;
     }
     for bank in look.sends.clone() {
+        let slots = bank * BANK..(bank + 1) * BANK;
+        let high = RACK + sends::views::extra(look.rack.sends, slots.clone());
         ui.painter()
-            .rect_filled(at(y + 2., 3., 103., part), 2., SHADE);
+            .rect_filled(at(y + 2., 3., high - 4., part), 2., SHADE);
         head(ui, y, &names("SENDS", bank));
-        for n in 0..BANK {
-            let place = at(y + 16. + 18. * n as f32, 5., 17., slot);
-            if sounds {
-                ask = tracks::send(ui, place, track, bank * BANK + n, look.paths).or(ask);
-            }
+        if sounds {
+            let (first, bottom) = (at(y + 16., 5., 17., slot), area.top() + y + high);
+            ask = look.rack.show(ui, first, slots, bottom, track).or(ask);
         }
-        y += RACK;
+        y += high;
     }
     if look.show.io {
         ui.painter()
@@ -785,7 +909,7 @@ fn strip(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Strip) -> (Option<
             let place = at(y + 14., 5., 17., slot);
             let choice = arm::source(ui, place, look.doc, look.track, look.arm.width);
             ask = choice.map(Ask::Source).or(ask);
-            ask = tracks::output(ui, at(y + 32., 5., 17., slot), track, look.paths).or(ask);
+            ask = tracks::output(ui, at(y + 32., 5., 17., slot), track, look.rack.paths).or(ask);
         }
         if vca {
             let place = at(y + 14., 5., 17., slot);
@@ -838,7 +962,7 @@ fn strip(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Strip) -> (Option<
     )
     .or(ask);
     let mut gain = track.gain;
-    let mut dark = false;
+    let mut dark = None;
     if look.show.faders {
         let (cap, meter) = if narrow { (20., 19.) } else { (30., 40.) };
         if !folder {
@@ -848,6 +972,9 @@ fn strip(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Strip) -> (Option<
         let bars = look.meter.level[usize::from(!look.ahead)];
         let place = at(y + 218., 3. + cap, 234., meter);
         dark = show_meter(ui, place, bars, [look.meter.clipped; 2]);
+        if let Some(press) = ui.ctx().read_response(ui.id().with("meter")) {
+            ask = sends::views::meter_menu(&press, look.rack.metered).or(ask);
+        }
     }
     let row = at(y + foot, 5., 17., slot);
     ui.painter().rect_filled(row, 2., WELL);
@@ -866,12 +993,13 @@ fn strip(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Strip) -> (Option<
         let shown = written(look.meter.peak);
         let ink = if look.meter.clipped { RED } else { NUMBER };
         text(ui, peak.center(), Align2::CENTER_CENTER, 10., ink, &shown);
-        dark |= touch.on_hover_text("Peak level · click to clear").clicked();
+        let touch = touch.on_hover_text("Peak level · click to clear");
+        dark = cleared(&touch).or(dark);
     }
     let kind = at(y + foot + 20., wide - 22., 15., 16.);
     icons::mark(ui, kind, tracks::art(track), LABEL);
     let press = tracks::name(ui, at(y + foot + 39., 3., 15., part), track, look.picked);
-    ask = tracks::named(ui, &press, track, look.folders).or(ask);
+    ask = tracks::named(&press, track, look.folders).or(ask);
     if !look.doc.is_active(look.track) {
         ui.painter().rect_filled(area, 0., BAR.gamma_multiply(0.55));
     }
@@ -952,7 +1080,7 @@ pub(super) fn dial(ui: &mut egui::Ui, at: Rect, name: &str, value: &mut f32) -> 
     let touch = ui.interact(at, ui.id().with(name), egui::Sense::click_and_drag());
     let on = ui.is_enabled();
     touch.widget_info(|| egui::WidgetInfo::slider(on, f64::from(*value), name));
-    if touch.double_clicked() || touch.clicked() && ui.input(|i| i.modifiers.alt) {
+    if touch.double_clicked() || touch.clicked() && window::click_keys(&touch).alt {
         *value = 0.;
     } else if touch.dragged() {
         let moved = touch.drag_delta();
@@ -996,10 +1124,13 @@ pub(super) fn fader(ui: &mut egui::Ui, area: Rect, gain: &mut f32) -> bool {
     let touch = ui.interact(area, ui.id().with("fader"), egui::Sense::click_and_drag());
     let level = f64::from(decibels(*gain).max(-144.));
     touch.widget_info(|| egui::WidgetInfo::slider(true, level, "Volume"));
-    let slot = Rect::from_center_size(area.center(), vec2(4., area.height() - 34.));
+    // One in the rack of a strip has a small cap and no marks.
+    let small = area.height() < 100.;
+    let thick = if small { 20. } else { 34. };
+    let slot = Rect::from_center_size(area.center(), vec2(4., area.height() - thick));
     let y = |gain: f32| slot.bottom() - throw(gain) * slot.height();
     let held = ui.id().with("hold");
-    if touch.double_clicked() || touch.clicked() && ui.input(|i| i.modifiers.alt) {
+    if touch.double_clicked() || touch.clicked() && window::click_keys(&touch).alt {
         *gain = 1.;
     } else if touch.drag_started()
         && let Some(from) = ui.input(|i| i.pointer.press_origin())
@@ -1025,6 +1156,9 @@ pub(super) fn fader(ui: &mut egui::Ui, area: Rect, gain: &mut f32) -> bool {
     let p = ui.painter_at(area);
     for mark in [12i32, 6, 0, -5, -10, -15, -20, -30, -40, -60] {
         let at = y(10f32.powf(mark as f32 / 20.));
+        if small {
+            break;
+        }
         let ink = if mark == 0 { C::WHITE } else { LABEL };
         for side in [-9., 5.] {
             let x = slot.center().x + side;
@@ -1040,7 +1174,7 @@ pub(super) fn fader(ui: &mut egui::Ui, area: Rect, gain: &mut f32) -> bool {
     );
     let cap = Rect::from_center_size(
         pos2(slot.center().x, y(*gain)),
-        vec2(20f32.min(area.width() - 2.), 34.),
+        vec2(20f32.min(area.width() - 2.), thick),
     );
     p.rect_filled(cap.translate(vec2(1., 2.)), 3., C::from_black_alpha(110));
     let shade = |v: u8| C::from_gray(if lit { v.saturating_add(18) } else { v });
@@ -1052,13 +1186,17 @@ pub(super) fn fader(ui: &mut egui::Ui, area: Rect, gain: &mut f32) -> bool {
     p.hline(cap.x_range(), cap.center().y, Stroke::new(2_f32, C::WHITE));
     holds
 }
-/// Returns whether the clip light was clicked.
+/// If this was clicked to put out a light, whether with Alt for all of them.
+fn cleared(touch: &egui::Response) -> Option<bool> {
+    touch.clicked().then(|| window::click_keys(touch).alt)
+}
+/// Returns whether Alt was held if the clip light was clicked.
 pub(super) fn show_meter(
     ui: &mut egui::Ui,
     area: Rect,
     bars: [f32; 2],
     clipped: [bool; 2],
-) -> bool {
+) -> Option<bool> {
     let touch = ui.interact(area, ui.id().with("meter"), egui::Sense::click());
     let p = ui.painter_at(area);
     let scale = |level: f32| (1. + decibels(level) / FLOOR).clamp(0., 1.);
@@ -1066,7 +1204,10 @@ pub(super) fn show_meter(
     let y = |part: f32| bottom - part * (bottom - top);
     // A narrow strip has bars and no scale.
     let scaled = area.width() > 30.;
-    let (first, step) = if scaled { (17., 11.) } else { (1., 9.) };
+    // In a rack of sends it is narrower still.
+    let slim = ((area.width() - 1.) / 2.).min(9.);
+    let (first, step) = if scaled { (17., 11.) } else { (1., slim) };
+    let gap = if slim < 9. { 1. } else { 2. };
     for mark in [0i32, 3, 6, 10, 15, 20, 30, 40, 50, 60] {
         if !scaled {
             break;
@@ -1081,7 +1222,7 @@ pub(super) fn show_meter(
     }
     for (side, level) in bars.into_iter().enumerate() {
         let left = area.left() + first + side as f32 * step;
-        let column = left..=left + step - 2.;
+        let column = left..=left + step - gap;
         let light = Rect::from_x_y_ranges(column.clone(), area.top()..=area.top() + 6.);
         p.rect_filled(light, 1., if clipped[side] { RED } else { WELL });
         p.rect_filled(
@@ -1104,7 +1245,7 @@ pub(super) fn show_meter(
             }
         }
     }
-    touch.on_hover_text("Click to clear").clicked()
+    cleared(&touch.on_hover_text("Click to clear"))
 }
 
 #[cfg(test)]

@@ -80,6 +80,8 @@ pub(super) struct Lanes {
     sums: riding::Sums,
     /// What the mouse holds in one of them.
     pub hand: Option<Hand>,
+    /// An edit took the lane in use away, and nothing was chosen since.
+    pub lost: bool,
 }
 impl Lanes {
     /// What this lane shows, if it is there.
@@ -93,7 +95,7 @@ impl Lanes {
         all.find(|l| (l.id, l.what) == (self.next, what))
             .map(|l| l.id)
     }
-    #[cfg(test)]
+    /// The first lane that shows this.
     pub fn id(&self, i: usize, what: What) -> Option<u64> {
         let mut all = self.shown(i).iter();
         all.find(|l| l.what == what).map(|l| l.id)
@@ -118,6 +120,7 @@ impl Lanes {
     }
     pub fn clear(&mut self) {
         self.hand = None;
+        self.lost = false;
         self.own.clear();
     }
     /// The tracks have moved to other places, or are gone, and so have sends.
@@ -550,8 +553,12 @@ fn drawn(
 impl Studio {
     pub(super) fn answer_lane(&mut self, i: usize, ask: Ask) {
         match ask {
-            Ask::Hold(hand) => self.auto_lanes.hand = Some(hand),
+            Ask::Hold(hand) => {
+                self.work_in_lane(i, hand.lane, hand.trims());
+                self.auto_lanes.hand = Some(hand);
+            }
             Ask::Done(hand) => {
+                self.work_in_lane(i, hand.lane, hand.trims());
                 self.auto_lanes.hand = None;
                 if let Err(e) = self.edit_lane(&hand) {
                     self.status = format!("Error · {e}");
@@ -570,9 +577,15 @@ impl Studio {
                     self.status = format!("Error · {e}");
                 }
             }
-            Ask::Say(why) => self.status = why,
+            Ask::Touch(lane, why) => {
+                self.work_in_lane(i, lane, None);
+                if let Some(why) = why {
+                    self.status = why;
+                }
+            }
+            Ask::Look(lane) => self.look_in_lane(i, lane),
             // The window does these, as on a track.
-            Ask::Seek(_) | Ask::Zoom(..) => {}
+            Ask::Seek(..) | Ask::Zoom(..) => {}
         }
     }
     /// As a press on the track itself.
@@ -594,6 +607,7 @@ impl Studio {
         if let Err(e) = self.auto_lanes.act(doc, i, act, within) {
             self.status = e.into();
         }
+        let was = self.span.clone();
         // What is selected now is in the lane that is turned, and stays there.
         if let (Do::Turn(id, what), Some(span)) = (act, &self.span)
             && (span.lane(), *span.tracks().start()) == (Some(id), i)
@@ -605,18 +619,29 @@ impl Studio {
         // Once its lane is closed the range is one of the track, for good. So is
         // the one that Zoom Toggle brings back.
         if !self.lane_shown(self.span.as_ref()) {
-            self.span = self.span.take().map(|s| s.in_lane(None));
+            self.span = self.span.take().map(|s| s.leave_lane(self.end));
         }
-        if !self.lane_shown(self.zooming.toggle.span()) {
-            self.zooming.toggle.leave_lane();
+        // The point that Zoom Toggle left is still the same one.
+        if let Some((was, now)) = was.as_ref().zip(self.span.as_ref()) {
+            self.zooming.toggle.carry_point(was, now);
+        }
+        if let Some(kept) = self.zooming.toggle.span()
+            && !self.lane_shown(Some(kept))
+        {
+            let turned = match act {
+                Do::Turn(id, what) if kept.lane() == Some(id) => {
+                    self.auto_lanes.newest(*kept.tracks().start(), what)
+                }
+                _ => None,
+            };
+            self.zooming.toggle.move_lane(turned, self.end);
         }
     }
-    /// Whether the lane that this was made in is there, if it was made in one.
+    /// Whether the lane that this was made in can be seen, if it was made in one.
     pub(super) fn lane_shown(&self, span: Option<&tools::Span>) -> bool {
-        span.is_none_or(|span| {
-            let what = |lane| self.auto_lanes.what(*span.tracks().start(), lane);
-            span.lane().is_none_or(|lane| what(lane).is_some())
-        })
+        let own = span.and_then(|s| Some((*s.tracks().start(), s.lane()?)));
+        let there = |(i, lane)| self.lane_at(self.doc.as_ref()?, i, lane);
+        own.is_none_or(|own| there(own).is_some())
     }
 }
 

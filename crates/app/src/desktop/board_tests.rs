@@ -416,7 +416,14 @@ fn click_send(mute: bool, held: Modifiers) -> Option<tracks::Ask> {
             egui::Area::new("send".into())
                 .fixed_pos(Pos2::ZERO)
                 .show(ctx, |ui| {
-                    let new = tracks::send(ui, place, &track, 1, &Default::default());
+                    let new = tracks::send(
+                        ui,
+                        place,
+                        &track,
+                        1,
+                        &Default::default(),
+                        &Default::default(),
+                    );
                     // Resting on a control is no answer.
                     ask = new
                         .filter(|a| !matches!(a, tracks::Ask::Touch(_)))
@@ -711,14 +718,12 @@ fn hidden_tracks_in_a_folder_keep_their_audio() -> Result<()> {
     Ok(())
 }
 #[test]
-fn an_undo_lets_go_of_the_chosen_tracks() -> Result<()> {
+fn an_undo_keeps_the_chosen_tracks_and_a_click_does_not() -> Result<()> {
     let mut w = Window::new()?;
     w.studio.arrange("", |d| d.set_mute(0, true))?;
     w.studio.choose(set([0, 1]));
     undo(&mut w);
-    assert_eq!(w.studio.chosen(), set([]));
-    w.studio.paste_target = Some(0);
-    assert_eq!(w.studio.chosen(), set([0]));
+    assert_eq!(w.studio.chosen(), set([0, 1]));
     // Clicks in a lane choose its track alone.
     w.studio.choose(set([0, 1]));
     let at = w.at(0.5, 0, 0.7);

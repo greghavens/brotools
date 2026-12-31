@@ -86,10 +86,19 @@ impl Editors {
     }
     /// Where new material goes.
     pub fn insertion(&self, cursor: u64, bars: &Bars) -> u64 {
-        match self.mark {
-            Some((tick, at)) if at == cursor => tick,
-            _ => bars.tick(cursor),
-        }
+        self.exact(cursor, bars)
+            .unwrap_or_else(|| bars.tick(cursor))
+    }
+    /// The tick the cursor was sent to, if it still stands for that. It can be
+    /// behind the end of the session, where the cursor cannot go.
+    pub fn exact(&self, cursor: u64, bars: &Bars) -> Option<u64> {
+        let (tick, at) = self.mark?;
+        (at == cursor && bars.frame(tick) >= cursor).then_some(tick)
+    }
+    /// The exact tick is lost with any other move of the cursor, even if that
+    /// comes back later.
+    pub fn leave_mark(&mut self, cursor: u64) {
+        self.mark = self.mark.filter(|m| m.1 == cursor);
     }
     /// Tracks went to other places.
     pub fn follow(&mut self, places: &[Option<usize>]) {
@@ -293,6 +302,7 @@ impl Editor {
 /// What a window asks of the program around it.
 enum Ask {
     Operations,
+    Events,
     Twin,
     Target,
     Command(Do),
@@ -348,6 +358,7 @@ impl Studio {
     pub(super) fn picked(&mut self) {
         self.editors.picks += 1;
         self.board.sought = None;
+        self.clip_list.chosen.clear();
     }
     /// Remember the window that notes were chosen in last.
     pub(super) fn note_turn(&mut self, ed: &mut Editor) {
@@ -701,6 +712,7 @@ impl Studio {
         ed.hand = hand;
         match asked {
             Some(Ask::Operations) => self.operations(ui.ctx(), None),
+            Some(Ask::Events) => self.open_event_list(ed.pencil.first().copied()),
             Some(Ask::Twin) => {
                 let id = self.editors.next;
                 self.editors.next += 1;
@@ -1973,7 +1985,7 @@ fn list(set: &BTreeSet<usize>) -> Vec<usize> {
     set.iter().copied().collect()
 }
 /// A key by its name, as in C#3, or by its number.
-fn key_number(text: &str) -> Option<u8> {
+pub(super) fn key_number(text: &str) -> Option<u8> {
     let text = text.trim();
     if let Ok(n) = text.parse::<u8>() {
         return Some(n).filter(|n| *n < 128);
@@ -2173,13 +2185,12 @@ fn notes_menu(ui: &mut egui::Ui, ed: &mut Editor, any: bool, holds: bool, asked:
         *asked = Some(Ask::Twin);
         ui.close();
     }
-    for name in [
-        "Open In Score Editor",
-        "Open In MIDI Event List",
-        "Display Notation",
-    ] {
-        ui.add_enabled(false, egui::Button::new(name));
+    ui.add_enabled(false, egui::Button::new("Open In Score Editor"));
+    if ui.button("Open In MIDI Event List").clicked() {
+        *asked = Some(Ask::Events);
+        ui.close();
     }
+    ui.add_enabled(false, egui::Button::new("Display Notation"));
 }
 /// A scroll bar along the longer side of a place. Positions are parts of the
 /// whole. Returns where the view begins once it was moved.
