@@ -38,6 +38,73 @@ fn shown(room: &Room, i: usize) -> f32 {
 }
 
 #[test]
+fn trim_changes_the_curve_that_is_there() -> Result<()> {
+    let mut room = Room::new()?;
+    let ramp = points(&[(0, 1., false), (48_000, 0.5, false)]);
+    change(&mut room, |doc| doc.tracks[0].gain_points = ramp.clone())?;
+    let old = doc(&room).tracks[0].clone();
+    mode(&mut room, 0, AutomationMode::Touch);
+    room.studio.answer(0, tracks::Ask::Trim(true));
+    let done = room.studio.history.done();
+    room.play()?;
+    room.step(10);
+    // The fader shows the change alone.
+    assert_eq!(shown(&room, 0), 1.);
+    pull(&mut room, 0, 0.5);
+    let from = room.studio.cursor;
+    let is = heard(&mut room, 0);
+    near(is, 0.5 * old.level_at(room.studio.cursor));
+    near(shown(&room, 0), 0.5);
+    room.step(20);
+    let to = room.studio.cursor;
+    release(&mut room);
+    room.step(60);
+    assert_eq!(shown(&room, 0), 1.);
+    let is = heard(&mut room, 0);
+    near(is, old.level_at(room.studio.cursor));
+    room.studio.run(Action::Stop)?;
+    let track = doc(&room).tracks[0].clone();
+    for (at, by) in [
+        (from - 512, 1.),
+        (from + 2_000, 0.5),
+        (to - 512, 0.5),
+        (40_000, 1.),
+    ] {
+        near(track.level_at(at), by * old.level_at(at));
+    }
+    // It is saved with its mode, and is one step.
+    let text = serde_json::to_string(doc(&room))?;
+    assert_eq!(serde_json::from_str::<Session>(&text)?, *doc(&room));
+    assert_eq!(room.studio.history.done(), done + 1);
+    room.studio.run(Action::Undo(false))?;
+    assert_eq!(doc(&room).tracks[0].gain_points, ramp);
+    // A loop has one change over all of its turns.
+    room.studio.preferences.trims = preferences::Coalesce::Manually;
+    room.studio.cycle.recall(Some(8_000..24_000));
+    room.play()?;
+    room.step(4);
+    pull(&mut room, 0, 0.5);
+    room.step(4);
+    release(&mut room);
+    for _ in 0..80 {
+        room.step(1);
+    }
+    room.studio.run(Action::Stop)?;
+    // By hand it stays apart until it is asked for, and is heard all the same.
+    let track = &doc(&room).tracks[0];
+    assert_eq!(track.gain_points, ramp);
+    assert!(track.has_trims());
+    let played = doc(&room).heard()?.tracks[0].clone();
+    room.studio.board.pick(0);
+    room.studio.track_do_on(0, board::Do::CoalesceTrim);
+    let track = &doc(&room).tracks[0];
+    assert!(!track.has_trims() && track.gain_points != ramp);
+    for at in [2_000, 9_500, 12_000, 40_000] {
+        near(track.level_at(at), played.level_at(at));
+    }
+    Ok(())
+}
+#[test]
 fn touch_writes_while_the_fader_is_held() -> Result<()> {
     let mut room = Room::new()?;
     mode(&mut room, 0, AutomationMode::Touch);
