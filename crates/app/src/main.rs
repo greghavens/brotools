@@ -2,6 +2,7 @@ mod audio_io;
 mod desktop;
 mod listen;
 mod monitor;
+mod movie;
 mod multitrack;
 mod notices;
 mod overdub;
@@ -1031,6 +1032,7 @@ mod tests {
             container: Default::default(),
             outputs: vec![],
             loose: vec![],
+            video: None,
             sample_rate: 48000,
             version: 1,
             tracks: vec![],
@@ -1160,6 +1162,7 @@ mod tests {
             container: Default::default(),
             outputs: vec![],
             loose: vec![],
+            video: None,
             sample_rate: 48000,
             version: 1,
             tracks: vec![],
