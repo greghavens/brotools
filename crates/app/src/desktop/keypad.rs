@@ -104,6 +104,29 @@ fn pad(event: &egui::Event) -> Option<(Pad, bool)> {
 fn pressed_id() -> egui::Id {
     egui::Id::new("keys of the keypad")
 }
+/// The digit that went down here with the Start key, or `alone` without it. Takes it.
+pub(super) fn started(ctx: &egui::Context, start: egui::Modifiers, alone: bool) -> Option<u8> {
+    let digit = |event: &egui::Event| {
+        let egui::Event::Key {
+            physical_key: Some(place),
+            pressed: true,
+            modifiers,
+            ..
+        } = event
+        else {
+            return None;
+        };
+        let fits = modifiers.matches_exact(start) || alone && modifiers.is_none();
+        match PADS.iter().find(|p| p.0 == *place)?.1 {
+            Pad::Digit(n) if fits => Some(n),
+            _ => None,
+        }
+    };
+    ctx.input_mut(|i| {
+        let at = i.events.iter().position(|e| digit(e).is_some())?;
+        digit(&i.events.remove(at))
+    })
+}
 /// What held the session as a key went down.
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 struct Held {
