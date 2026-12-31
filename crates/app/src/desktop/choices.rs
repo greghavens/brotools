@@ -113,6 +113,18 @@ impl Studio {
         }
         (all.done, all.revision) = (done, revision);
     }
+    /// Forgets the oldest steps beyond the Levels of Undo, with their selections.
+    /// That is no edit.
+    pub(super) fn limit_undo(&mut self) {
+        let most = self.preferences.usual.undo.into();
+        let gone = self.history.limit(most);
+        if gone > 0 {
+            let all = &mut self.choices;
+            all.steps.drain(..gone.min(all.steps.len()));
+            all.done = all.done.saturating_sub(gone);
+            all.revision += 1;
+        }
+    }
     /// The selection to come back to when the history goes one step on, or back.
     /// An edit of levels or names has nothing to do with it.
     pub(super) fn step_choice(&self, back: bool, old: &Session, new: &Session) -> Option<Recalled> {
