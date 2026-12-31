@@ -662,10 +662,16 @@ impl Studio {
         };
         ctx.request_repaint();
         let told = asking.told;
+        let earlier = self.unwritten.take();
         let done = self.write_asked(asking);
         if told {
-            self.end_script(done.as_ref().map(drop).map_err(ToString::to_string));
+            // The window saved this too, so the question is for the user. Nothing is
+            // written yet, which is all that the script hears.
+            let asks = self.unwritten.as_ref().map(protools::Unwritten::says);
+            let done = done.as_ref().map(drop).map_err(ToString::to_string);
+            self.end_script(done.and_then(|()| asks.map_or(Ok(()), Err)));
         }
+        self.unwritten = self.unwritten.take().or(earlier);
         if let Err(e) = done {
             self.status = format!("Error · {e}");
         }
