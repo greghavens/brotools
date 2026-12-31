@@ -13,7 +13,9 @@ mod locations;
 mod ptx;
 mod smf;
 pub use ptx::{
-    PluginRef, inspect as inspect_ptx,
+    PluginRef,
+    export::{Export, export as export_pro_tools},
+    inspect as inspect_ptx,
     original::{Copies, Moved, Original, Rewritten, Strips},
     seconds::{Second, Seconds},
     stale::Stale,
