@@ -2960,24 +2960,26 @@ impl Studio {
                 C::from_gray(208),
             );
             let p = p.with_clip_rect(Rect::from_min_max(pos2(left, row.top()), row.max));
-            for (at, text) in marks {
+            for (n, (at, text)) in marks.iter().enumerate() {
                 let at = x(*at);
                 p.vline(at, row.y_range(), Stroke::new(1_f32, ink));
                 // What began ahead of the view would only show its last digit.
                 if at < left - 0.5 {
                     continue;
                 }
-                // A flag that stands on it moves the text aside.
-                let near = |f: &&Rect| f.left() < at + 9. && f.right() > at + 3.;
-                let flags = flags.iter().map(|f| &f.2).filter(|_| first && still);
-                let beside = flags.filter(near).map(|f| f.right() + 2.);
-                p.text(
-                    pos2(beside.fold(at + 3., f32::max), row.center().y),
-                    Align2::LEFT_CENTER,
-                    text,
-                    FontId::proportional(10.),
-                    ink,
-                );
+                let text = p.layout_no_wrap(text.clone(), FontId::proportional(10.), ink);
+                let wide = text.size().x;
+                // The flags that would stand on it move it aside, if there is room.
+                let mut to = at + 3.;
+                for flag in flags.iter().map(|f| f.2).filter(|_| first && still) {
+                    if flag.left() < to + wide && flag.right() > to {
+                        to = flag.right() + 2.;
+                    }
+                }
+                let next = marks.get(n + 1).map_or(row.right(), |m| x(m.0));
+                if to == at + 3. || to + wide < next {
+                    p.galley(pos2(to, row.center().y - text.size().y / 2.), text, ink);
+                }
             }
             row
         };
@@ -3589,11 +3591,10 @@ impl Studio {
                         .and_then(find)
                         .map(|h| (i, h.0));
                 }
-                let pairs = waves::overlaps(shown, &order, drawing.frames(lane));
-                let mut hidden = std::collections::HashMap::<_, Vec<_>>::new();
-                for &(above, below) in &pairs {
-                    hidden.entry(below).or_default().push(above);
-                }
+                let pairs = match self.waves.overlapped || self.clip_show.shadows {
+                    true => waves::overlaps(shown, &order, drawing.frames(lane)),
+                    false => Vec::new(),
+                };
                 let crossings = match self.waves.overlapped {
                     true => waves::crossings(shown, &pairs),
                     false => Default::default(),
@@ -3713,15 +3714,18 @@ impl Studio {
                         }
                     }
                 }
-                // Names and gain stand above the fades, but not above a clip that covers them.
-                for &j in &order {
+                // Names and gain stand above the fades. From the top layer down, each clip
+                // shows them where nothing covers it yet.
+                let mut covered = Vec::new();
+                for &j in order.iter().rev() {
                     let whole = place(&shown[j]).intersect(lane);
-                    let above = hidden.get(&j).into_iter().flatten();
-                    let above = above.map(|&k| place(&shown[k]).x_range());
-                    for part in clip_view::uncovered(whole.x_range(), above) {
-                        let part = Rect::from_x_y_ranges(part, whole.y_range());
-                        let p = p.with_clip_rect(part.intersect(whole.shrink(1.)));
-                        look.labels(ui, &p, &shown[j], whole, self.peaks[i][j].len());
+                    if !whole.is_positive() {
+                        continue;
+                    }
+                    for free in clip_view::cover(&mut covered, whole.x_range()) {
+                        let free = Rect::from_x_y_ranges(free, whole.y_range());
+                        let p = p.with_clip_rect(free.intersect(whole.shrink(1.)));
+                        look.labels(&p, &shown[j], whole, self.peaks[i][j].len());
                     }
                 }
                 clip_view::groups(&p, shown, self.clip_show.name, lane, x);
