@@ -950,6 +950,7 @@ impl Studio {
                     }
                 }
                 self.editors.follow(&places);
+                self.suites.follow_keys(old, &doc, &places);
             }
             _ => {
                 self.solo.reset();
