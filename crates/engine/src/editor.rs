@@ -952,8 +952,22 @@ pub struct History {
     /// The session as an edit found it, and with what the open one still did
     /// before that edit was made.
     found: Option<(Session, Session)>,
+    /// How many operations are kept, if fewer than usual.
+    most: Option<usize>,
 }
 impl History {
+    /// Keeps so many operations from now on, 128 at most.
+    pub fn limit(&mut self, most: usize) {
+        self.most = Some(most.clamp(1, 128));
+        let over = self.undo.len().saturating_sub(self.most());
+        if over > 0 {
+            self.undo.drain(..over);
+            self.revision += 1;
+        }
+    }
+    fn most(&self) -> usize {
+        self.most.unwrap_or(128)
+    }
     /// Every file the session or a step of its history plays.
     pub fn media<'a>(
         &'a self,
@@ -1028,7 +1042,7 @@ impl History {
     }
     /// The next operation pushes out the oldest.
     pub fn full(&self) -> bool {
-        self.undo.len() >= 128
+        self.undo.len() >= self.most()
     }
     /// Operations that can be undone.
     pub fn done(&self) -> usize {
