@@ -1737,7 +1737,9 @@ impl Studio {
                     self.end_playback("Stopped");
                     self.cursor = to;
                     self.settle_point();
-                    return self.play_on(Default::default());
+                    self.play_on(Default::default())?;
+                    self.sync.jumped = true;
+                    return Ok(());
                 }
                 if self.paused {
                     // What plays from there is settled once it goes on.
