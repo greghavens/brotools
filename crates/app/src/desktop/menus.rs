@@ -68,7 +68,12 @@ impl Studio {
                         ui.close();
                         self.import(true);
                     }
-                    later(ui, &["Session Data…", "Video…"]);
+                    let data = egui::Button::new("Session Data…").shortcut_text("Shift+Alt+I");
+                    if ui.add_enabled(open, data).clicked() {
+                        ui.close();
+                        self.ask_session_data();
+                    }
+                    later(ui, &["Video…"]);
                 });
                 self.midi_menu(ui);
                 self.media_menu(ui);

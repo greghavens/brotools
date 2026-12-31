@@ -29,6 +29,7 @@ mod freeze;
 mod groups;
 mod hear;
 mod icons;
+mod import_data;
 mod inputs;
 mod keylive;
 mod keytake;
@@ -324,6 +325,7 @@ struct Studio {
     usage: usage::Usage,
     universe: universe::Universe,
     dialog: Option<dialogs::Dialog>,
+    session_data: Option<Box<import_data::Window>>,
     surfaces: surfaces::Surfaces,
     inputs: inputs::Inputs,
     zoom: f32,
@@ -2120,6 +2122,9 @@ impl Studio {
             if pressed(all | Modifiers::SHIFT, Key::I) {
                 return self.import(false);
             }
+            if pressed(Modifiers::SHIFT | Modifiers::ALT, Key::I) {
+                return self.ask_session_data();
+            }
             if pressed(all, Key::I) {
                 return self.ask_beat();
             }
@@ -3736,6 +3741,8 @@ impl eframe::App for Studio {
             self.audiosuite_progress(ctx);
         } else if self.dialog.is_some() {
             self.dialog_window(ctx);
+        } else if self.session_data.is_some() {
+            self.session_data_window(ctx);
         } else if self.freezer.busy() {
             self.freezer_window(ctx);
         } else if self.board.dialog.is_some() {
@@ -3909,6 +3916,7 @@ impl Studio {
             || self.surfaces.is_open()
             || self.inputs.is_open()
             || self.dialog.is_some()
+            || self.session_data.is_some()
             || self.freezer.busy()
             || self.board.dialog.is_some()
             || self.editing.dialog.is_some()
@@ -3948,6 +3956,9 @@ impl Studio {
         } else if self.rendering() || self.suites.busy() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.status = "Render still running · cancel it or wait".into();
+        } else if self.fetching() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.status = "Import still running · cancel it or wait".into();
         } else if let Some(live) = &mut self.tape.live {
             // The window stays until the take is safe, and then asks as usual.
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
