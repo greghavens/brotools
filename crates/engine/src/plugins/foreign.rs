@@ -1,7 +1,7 @@
 //! What a session keeps of a plug-in of somebody else. It is the same whether the
 //! plug-in is on this computer or not.
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
-use std::{collections::BTreeMap, fmt, sync::Arc};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
+use std::{collections::HashSet, fmt, sync::Arc};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -20,9 +20,9 @@ pub struct Foreign {
     /// The version that was used last.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub version: String,
-    /// Where its controls stand that were set, by their numbers.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", with = "exact")]
-    pub values: BTreeMap<u32, f64>,
+    /// Where its controls stand that were set.
+    #[serde(default, skip_serializing_if = "Values::is_empty")]
+    pub values: Values,
     /// What it wants to be given back, byte for byte.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<State>,
@@ -71,20 +71,86 @@ impl<'de> Deserialize<'de> for State {
         from.deserialize_str(Text)
     }
 }
-/// Numbers as text, since a file gives every number back exactly only that way.
-mod exact {
-    use super::*;
-
-    pub fn serialize<S: Serializer>(all: &BTreeMap<u32, f64>, to: S) -> Result<S::Ok, S::Error> {
-        to.collect_map(all.iter().map(|(id, value)| (id, value.to_string())))
+/// Controls by their numbers, in the order in which they were set last. One can move
+/// others, as the choice of a program does, so they are set again in that order.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Values(Vec<(u32, f64)>);
+impl Values {
+    pub fn get(&self, id: u32) -> Option<f64> {
+        self.0.iter().find(|v| v.0 == id).map(|v| v.1)
     }
-    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<BTreeMap<u32, f64>, D::Error> {
-        let all = BTreeMap::<u32, String>::deserialize(from)?;
-        let number = |(id, text): (u32, String)| match text.parse::<f64>() {
-            Ok(value) if value.is_finite() => Ok((id, value)),
-            _ => Err(de::Error::custom("a control of a plug-in has no number")),
-        };
-        all.into_iter().map(number).collect()
+    /// Sets one, which makes it the last.
+    pub fn insert(&mut self, id: u32, value: f64) {
+        self.remove(id);
+        self.0.push((id, value));
+    }
+    /// Notes where one stood all the time. All that were set came later.
+    pub fn found(&mut self, id: u32, value: f64) {
+        if self.get(id).is_none() {
+            self.0.insert(0, (id, value));
+        }
+    }
+    /// Changes one without setting it anew, as the plug-in did that by itself.
+    pub fn moved(&mut self, id: u32, value: f64) -> bool {
+        let own = self.0.iter_mut().find(|v| v.0 == id);
+        let new = own.filter(|v| v.1 != value);
+        new.map(|v| v.1 = value).is_some()
+    }
+    pub fn remove(&mut self, id: u32) {
+        self.0.retain(|v| v.0 != id);
+    }
+    pub fn all(&self) -> &[(u32, f64)] {
+        &self.0
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    /// Whether a file gives each back as it is.
+    pub fn are_sound(&self) -> bool {
+        let mut seen = HashSet::new();
+        self.0.iter().all(|v| v.1.is_finite() && seen.insert(v.0))
+    }
+}
+impl FromIterator<(u32, f64)> for Values {
+    fn from_iter<T: IntoIterator<Item = (u32, f64)>>(all: T) -> Self {
+        Self(all.into_iter().collect())
+    }
+}
+impl<const N: usize> From<[(u32, f64); N]> for Values {
+    fn from(all: [(u32, f64); N]) -> Self {
+        Self(all.into())
+    }
+}
+/// The numbers are text, since a file gives every number back exactly only that way.
+impl Serialize for Values {
+    fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        if !self.are_sound() {
+            return Err(ser::Error::custom("a control of a plug-in has no number"));
+        }
+        to.collect_map(self.0.iter().map(|(id, value)| (id, value.to_string())))
+    }
+}
+impl<'de> Deserialize<'de> for Values {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        struct Map;
+        impl<'de> de::Visitor<'de> for Map {
+            type Value = Values;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("the controls of a plug-in")
+            }
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Values, A::Error> {
+                let mut all = Values::default();
+                while let Some((id, text)) = map.next_entry::<u32, String>()? {
+                    let wrong = || de::Error::custom("a control of a plug-in has no number");
+                    all.0.push((id, text.parse().map_err(|_| wrong())?));
+                }
+                match all.are_sound() {
+                    true => Ok(all),
+                    false => Err(de::Error::custom("a control of a plug-in has no number")),
+                }
+            }
+        }
+        from.deserialize_map(Map)
     }
 }
 
@@ -117,14 +183,37 @@ mod tests {
         let text = serde_json::to_vec_pretty(&own).unwrap();
         let back = serde_json::from_slice::<Foreign>(&text).unwrap();
         assert_eq!(back, own);
-        for (id, value) in &own.values {
-            assert_eq!(back.values[id].to_bits(), value.to_bits());
+        for (now, was) in back.values.all().iter().zip(own.values.all()) {
+            assert_eq!((now.0, now.1.to_bits()), (was.0, was.1.to_bits()));
         }
         // Read from a file it takes another way.
         assert_eq!(
             serde_json::from_reader::<_, Foreign>(&text[..]).unwrap(),
             own
         );
+    }
+    #[test]
+    fn controls_keep_the_order_in_which_they_were_set() {
+        let mut own = Values::from([(20, 1.), (7, 0.5)]);
+        own.insert(20, 2.);
+        own.insert(3, 0.);
+        assert!(own.moved(7, 0.75) && !own.moved(7, 0.75) && !own.moved(8, 1.));
+        own.found(9, 4.);
+        own.found(3, 4.);
+        let all = [(9, 4.), (7, 0.75), (20, 2.), (3, 0.)];
+        assert_eq!(own.all(), all);
+        let text = serde_json::to_string(&own).unwrap();
+        assert_eq!(text, r#"{"9":"4","7":"0.75","20":"2","3":"0"}"#);
+        assert_eq!(serde_json::from_str::<Values>(&text).unwrap(), own);
+    }
+    #[test]
+    fn what_could_not_be_read_again_is_not_written() {
+        for wrong in [f64::NAN, f64::INFINITY] {
+            let own = Values::from([(1, 0.), (2, wrong)]);
+            assert!(serde_json::to_string(&own).is_err());
+        }
+        assert!(serde_json::to_string(&Values::from([(1, 0.), (1, 1.)])).is_err());
+        assert!(serde_json::from_str::<Values>(r#"{"1":"0","1":"1"}"#).is_err());
     }
     #[test]
     fn a_damaged_state_is_refused() {
