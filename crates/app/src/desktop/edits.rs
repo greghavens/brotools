@@ -40,6 +40,8 @@ pub(super) enum Command {
     SeparateBeats(BTreeMap<u64, Option<u64>>, brotools_engine::Triggers),
     /// Take clips to the bars and beats that Beat Detective found for them.
     Conform(brotools_engine::ClipMoves),
+    /// Fill the gaps between clips, and fade them over for so many frames.
+    Smooth(Option<u64>),
     /// Cut each track at these places, which are its transients.
     SeparateAt(BTreeMap<usize, BTreeSet<u64>>),
     Heal,
@@ -1109,6 +1111,19 @@ impl Studio {
                 Done {
                     range: Some(area.range),
                     ..Done::from("Conformed to the bars and beats")
+                }
+            }
+            Command::Smooth(fade) => {
+                let area = self.work()?;
+                let range = area.range.clone();
+                let done = doc.smooth_clips(&self.path, pool, &area.tracks, area.range, *fade)?;
+                let status = match done {
+                    true => "Smoothed the edits",
+                    false => "There is nothing to smooth here",
+                };
+                Done {
+                    range: Some(range),
+                    ..Done::from(status)
                 }
             }
             Command::SeparateAt(cuts) => {
