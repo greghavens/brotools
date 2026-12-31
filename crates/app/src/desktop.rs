@@ -21,6 +21,8 @@ mod edit_dialogs;
 mod edit_menus;
 mod edits;
 mod entry;
+mod event_list;
+mod event_rows;
 mod faces;
 mod floats;
 mod focus;
@@ -261,6 +263,7 @@ struct Studio {
     clipboard: Option<clipboard::Audio>,
     paste_target: Option<usize>,
     editors: midi_editor::Editors,
+    event_list: event_list::EventList,
     suites: audiosuite::Suites,
     tempo: Option<tempo::Editor>,
     synth: Option<notes::SynthEditor>,
@@ -2137,6 +2140,10 @@ impl Studio {
                 self.universe.open ^= true;
                 return;
             }
+            if pressed(Modifiers::ALT, Key::Equals) {
+                self.turn_event_list();
+                return;
+            }
             if pressed(all | Modifiers::ALT, Key::M) {
                 self.mixer_show.narrow ^= true;
                 return;
@@ -3655,6 +3662,7 @@ impl eframe::App for Studio {
             self.hear_load();
             stop |= self.floats(ctx, false);
             stop |= self.midi_editors(ctx, false);
+            stop |= self.event_list_window(ctx, false);
             stop |= self.audiosuites(ctx, false);
             stop |= self.surfaces(ctx, false);
             if stop && let Err(e) = self.finish_take() {
@@ -3873,6 +3881,7 @@ impl eframe::App for Studio {
         let mut stop = self.floats(ctx, free) && self.tape.live.is_some();
         let live = self.tape.live.is_some();
         stop |= self.midi_editors(ctx, free) && live;
+        stop |= self.event_list_window(ctx, free) && live;
         stop |= self.audiosuites(ctx, free) && live;
         stop |= self.surfaces(ctx, free && !self.asked());
         if stop {
