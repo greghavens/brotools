@@ -1,7 +1,7 @@
 //! Devices as data. A profile names a protocol and the ways a device departs
 //! from it, in a TOML file anybody can edit.
 use crate::{
-    Button, Control, Map,
+    Button, Control, Map, Names, Pair,
     codec::{MOST_STRIPS, STRIPS},
     generic, osc,
 };
@@ -59,6 +59,10 @@ pub struct Profile {
     /// The others are extenders. Every HUI unit has its own.
     #[serde(default)]
     pub main: u8,
+    /// What the ports of each unit from the left are called, where a program on the
+    /// computer makes them and its guide names them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<String>,
     /// Whether the faders feel a hand. Without this a fader counts as held
     /// while it moves, and one with a motor only when it moves away from where
     /// it was sent.
@@ -116,6 +120,9 @@ impl Profile {
         if (self.mmc || !self.controls.is_empty()) && !midi {
             return Err("controls and mmc need the midi protocol".into());
         }
+        if !self.ports.is_empty() && network {
+            return Err("port names need a midi connection".into());
+        }
         if self.osc.is_some() != network {
             return Err("the osc protocol and an osc table need each other".into());
         }
@@ -126,6 +133,23 @@ impl Profile {
     }
     pub(crate) fn width(&self) -> usize {
         self.strips.map_or(STRIPS, usize::from)
+    }
+    /// The ports of a unit, as far as the system has some by the names that its
+    /// program gives them. A hyphen or a space more or less is no other name.
+    pub fn find(&self, unit: usize, names: &Names) -> Pair {
+        let plain = |name: &str| {
+            let letters = name.chars().filter(|c| !" -".contains(*c));
+            letters.collect::<String>().to_lowercase()
+        };
+        let wanted = self.ports.get(unit).map(|name| plain(name));
+        let one = |all: &[String]| {
+            let mut same = all.iter().filter(|n| Some(plain(n)) == wanted);
+            same.next().cloned().unwrap_or_default()
+        };
+        Pair {
+            input: one(&names.inputs),
+            output: one(&names.outputs),
+        }
     }
     /// An empty profile for controls the user teaches with [`crate::Learn`].
     pub fn learned(name: &str, strips: u8) -> Self {
@@ -138,6 +162,7 @@ impl Profile {
             units: 1,
             strips: Some(strips),
             main: 0,
+            ports: vec![],
             touch: false,
             motor: false,
             lcd_meters: false,
@@ -207,6 +232,12 @@ const FILES: &[&str] = &[
     include_str!("../profiles/avid-s3.toml"),
     include_str!("../profiles/avid-dock.toml"),
     include_str!("../profiles/v-control-pro.toml"),
+    include_str!("../profiles/digidesign-control-24-bridge.toml"),
+    include_str!("../profiles/digidesign-c24-bridge.toml"),
+    include_str!("../profiles/digidesign-procontrol-bridge.toml"),
+    include_str!("../profiles/digidesign-d-command-bridge.toml"),
+    include_str!("../profiles/digidesign-d-command-24-bridge.toml"),
+    include_str!("../profiles/digidesign-003-bridge.toml"),
     include_str!("../profiles/digidesign-command-8.toml"),
     include_str!("../profiles/digidesign-command-8-midi.toml"),
     include_str!("../profiles/digidesign-003-midi.toml"),
