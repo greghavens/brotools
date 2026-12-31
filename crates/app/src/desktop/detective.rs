@@ -92,6 +92,10 @@ struct Found {
 }
 pub(super) struct Detective {
     mode: Mode,
+    /// The beats that were cut at last, for as long as the same plays there.
+    cut: Option<(Source, Triggers)>,
+    /// What Conform has to say.
+    note: String,
     strength: Option<u8>,
     exclude: Option<u8>,
     /// Of these notes, by so much.
@@ -133,6 +137,8 @@ impl Default for Detective {
     fn default() -> Self {
         Self {
             mode: Mode::default(),
+            cut: None,
+            note: String::new(),
             strength: Some(100),
             exclude: None,
             swing: None,
@@ -327,10 +333,7 @@ impl Studio {
                 .is_none_or(|f| holds(&f.source, &mut f.seen));
         if !same {
             (d.job, d.found, d.drag) = (None, None, None);
-            // Conforming moves the audio itself, and needs no lines.
-            if d.mode == Mode::Separate {
-                d.message = CHANGED.into();
-            }
+            d.message = CHANGED.into();
         }
         let ready = |j: &mut Job| j.work.as_ref().is_some_and(|w| w.is_finished());
         if let Some(mut job) = d.job.take_if(ready) {
@@ -426,11 +429,13 @@ impl Studio {
     /// How far each selected clip goes to the bar and beat that it stands for.
     fn conform(&self, d: &Detective) -> Result<brotools_engine::ClipMoves> {
         let area = self.work()?;
-        let passage = self.passage(d, area.range)?;
-        if area.clips.is_empty() {
-            return Err("Select the clips to conform first".into());
-        }
+        let mut passage = self.passage(d, area.range.clone())?;
+        let clips = area.whole()?;
         let doc = self.doc.as_ref().ok_or("open a session")?;
+        let cut = d.cut.as_ref();
+        if let Some((_, beats)) = cut.filter(|c| self.aims(&c.0, &area) && c.0.holds(doc)) {
+            passage = beats.pinned(&passage)?;
+        }
         let bars = Bars::new(doc, &self.score);
         let how = brotools_engine::Conform {
             strength: d.strength.unwrap_or(100),
@@ -439,7 +444,7 @@ impl Studio {
         };
         // Places count the ticks of the counters, as those of the bars do.
         let frame = |p: brotools_engine::Place| bars.at([p.bar, p.beat.into(), p.tick.into()]);
-        doc.conform_moves(&area.clips, &passage, &how, frame)
+        doc.conform_moves(clips, &passage, &how, frame)
     }
     /// Opens the question which bar and beat a line stands for.
     pub(super) fn ask_trigger(&mut self, at: u64) {
@@ -497,8 +502,8 @@ impl Studio {
             _ => Ok(()),
         };
         match done {
-            Err(e) => d.message = e.to_string(),
-            Ok(()) if press.is_some() => d.message.clear(),
+            Err(e) => d.told().clone_from(&e.to_string()),
+            Ok(()) if press.is_some() => d.told().clear(),
             Ok(()) => {}
         }
         let new = self.follow_beats(&mut d);
@@ -507,11 +512,15 @@ impl Studio {
             ctx.request_repaint();
         }
         let act = match press {
-            Some(Press::Separate) => d.cuts(self),
+            Some(Press::Separate) => {
+                let cut = d.found.as_ref();
+                d.cut = cut.map(|f| (f.source.clone(), f.all.clone()));
+                d.cuts(self)
+            }
             Some(Press::Conform) => match self.conform(&d) {
                 Ok(moves) => Some(Action::Command(Command::Conform(moves))),
                 Err(e) => {
-                    d.message = e.to_string();
+                    d.note = e.to_string();
                     None
                 }
             },
@@ -568,6 +577,13 @@ fn nearest(lines: &[Line], at: u64) -> Option<u64> {
 }
 
 impl Detective {
+    /// Where the operation that is chosen puts its words.
+    fn told(&mut self) -> &mut String {
+        match self.mode {
+            Mode::Separate => &mut self.message,
+            Mode::Conform => &mut self.note,
+        }
+    }
     /// Works out anew what shows.
     fn draw(&mut self) {
         let lines = match (&self.made, &self.found) {
@@ -786,6 +802,7 @@ impl Detective {
             ui.add_space(4.);
             ui.horizontal(|ui| {
                 let busy = match self.job {
+                    _ if self.mode == Mode::Conform => &self.note,
                     Some(_) => "Analyzing…",
                     None => self
                         .fault
