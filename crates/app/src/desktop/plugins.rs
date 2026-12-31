@@ -29,7 +29,7 @@ pub(super) struct Racks {
 }
 /// Where every insert went, by its old track and place. An insert that is
 /// still the one it was, with the settings it had, keeps its file.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Trail(Vec<Option<(usize, Chain)>>);
 type Chain = Vec<Option<(usize, bool)>>;
 impl Trail {
@@ -250,14 +250,19 @@ impl Racks {
         (self.gesture, self.audition) = (None, None);
         self.shelf.clear();
     }
-    /// Windows and settings follow their inserts. Returns where those went.
-    pub fn follow(&mut self, places: &[Option<usize>], old: &Session, new: &Session) -> Trail {
-        (self.gesture, self.audition) = (None, None);
-        let trail = self.plan.take().unwrap_or_else(|| {
+    /// Works out where the inserts go, unless that is known, ahead of `follow`.
+    pub fn foresee(&mut self, places: &[Option<usize>], old: &Session, new: &Session) {
+        self.plan.get_or_insert_with(|| {
             let mut trail = Trail::new(old);
             trail.step(places, old, new);
             trail
         });
+    }
+    /// Windows and settings follow their inserts. Returns where those went.
+    pub fn follow(&mut self, places: &[Option<usize>], old: &Session, new: &Session) -> Trail {
+        (self.gesture, self.audition) = (None, None);
+        self.foresee(places, old, new);
+        let trail = self.plan.take().unwrap_or_default();
         self.open.retain_mut(|rack| {
             let Some(Some((track, chain))) = trail.0.get(rack.track) else {
                 return false;
@@ -378,46 +383,37 @@ impl Studio {
     }
     pub(super) fn update_inserts(&mut self) {
         let Some(doc) = &self.doc else { return };
-        let take = self.tape.live.as_ref();
-        if let Some(play) = &self.playback {
-            let all = &play.inserts;
-            for (i, (track, live)) in doc.tracks.iter().zip(all.iter()).enumerate() {
-                for (insert, live) in track.inserts.iter().zip(live) {
-                    let insert = &*track.insert_heard(insert);
-                    match (live, take) {
-                        (Some(live), Some(take)) => {
-                            live.update(&self.click.heard(&take.heard(i, insert)));
-                        }
-                        (Some(live), None) => live.update(&self.click.heard(insert)),
-                        _ => {}
-                    }
-                }
-            }
-        }
+        self.publish_inserts();
         if let Some((_, count)) = self.playback.as_ref().and_then(|p| p.count.as_ref()) {
             self.counted.wire(doc, &self.click, count);
         }
         self.ears.rewire(&self.riding.staged(doc), self.cursor);
         self.ears.retry();
         self.hosts.follow(self.doc.as_ref());
-        self.lead_inserts();
     }
-    /// Controls that are held, or were written since the player was made, stand
-    /// where they are now.
-    pub(super) fn lead_inserts(&mut self) {
+    /// Has the player hear each plug-in as it is by now, all at once. Controls that
+    /// are held, or were written since the player was made, stand where they are.
+    fn publish_inserts(&self) {
         let (Some(doc), Some(play)) = (&self.doc, &self.playback) else {
             return;
         };
-        if self.tape.live.is_some() || !self.riding.leads(doc) {
-            return;
-        }
-        for (i, live) in play.inserts.iter().enumerate().take(doc.tracks.len()) {
-            for (slot, live) in live.iter().enumerate() {
-                let own = self.riding.insert_now(doc, i, slot, self.cursor);
-                if let (Some(live), Some(own)) = (live, own) {
-                    live.update(&self.click.heard(&own));
-                }
+        let take = self.tape.live.as_ref();
+        for (i, (track, live)) in doc.tracks.iter().zip(play.inserts.iter()).enumerate() {
+            for (slot, (insert, live)) in track.inserts.iter().zip(live).enumerate() {
+                let Some(live) = live else { continue };
+                let heard = match take {
+                    Some(take) => take.heard(i, &track.insert_heard(insert)),
+                    None => self.riding.insert_now(doc, i, slot, self.cursor),
+                };
+                live.update(&self.click.heard(&heard));
             }
+        }
+    }
+    /// The same once a frame, while the window has to lead any of them.
+    pub(super) fn lead_inserts(&mut self) {
+        let leads = self.doc.as_ref().is_some_and(|d| self.riding.leads(d));
+        if leads && self.tape.live.is_none() {
+            self.publish_inserts();
         }
     }
     /// Change the chain as one operation. Returns whether there was a change.
@@ -505,9 +501,7 @@ impl Studio {
     /// Change controls without preparing the session again. The undo step
     /// closes when the pointer is released.
     pub(super) fn edit_insert(&mut self, track: usize, slot: usize, next: Insert) {
-        if self.rack.gesture.is_none() {
-            self.commit_pending_mix();
-        }
+        self.begin_gesture();
         let now = self.history.revision();
         // A control surface may have closed the step while the pointer is down.
         let goes_on = self.mix_before.is_none() && goes_on(self.rack.gesture, now);
@@ -515,6 +509,13 @@ impl Studio {
             self.rack.gesture = Some(now);
         }
         self.put_insert(track, slot, next, !goes_on);
+    }
+    /// Whatever else was set until now is a step of its own.
+    pub(super) fn begin_gesture(&mut self) {
+        if self.rack.gesture.is_none() {
+            self.commit_pending_mix();
+            self.rack.gesture = Some(self.history.revision());
+        }
     }
     fn put_insert(&mut self, track: usize, slot: usize, next: Insert, step: bool) {
         let Some(doc) = &mut self.doc else { return };
@@ -736,15 +737,8 @@ impl Studio {
             && *old != next
         {
             let last = std::mem::replace(&mut self.riding.hand, hand);
-            let rest = self.turn_plugs(rack.track, rack.slot, &next);
+            self.turn_plugs(rack.track, rack.slot, &next);
             self.riding.hand = last;
-            let now = self
-                .doc
-                .as_ref()
-                .and_then(|d| d.tracks[rack.track].inserts.get(rack.slot));
-            if now != Some(&rest) {
-                self.edit_insert(rack.track, rack.slot, rest);
-            }
         }
         if !held {
             self.let_go(|h, _| h == hand);
@@ -1122,6 +1116,7 @@ impl Look<'_> {
         let any = known.iter().any(|c| c.2);
         let help = "Plug-In Automation: choose the controls that are written";
         let face = Key::new("Automation", help).lit(any, RED);
+        let face = face.enabled(!known.is_empty());
         let press = plate(ui, at(20., 262., 17., 32.), face, "Auto");
         window::choices(&press, |ui| {
             for (name, on) in [("Enable All", true), ("Disable All", false)] {
