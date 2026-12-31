@@ -1,6 +1,9 @@
 //! The audio of one plug-in, on the thread that speaks with Bro Tools.
-use super::host::{Ports, Ready, Stopped, Tools, Wishes, Word};
-use brotools_hosting::{Frame, Result, Unit, wire::BLOCK};
+use super::host::{Ports, Ready, Stopped, Tools, Wishes, Word, turn};
+use brotools_hosting::{
+    Frame, Result, Unit,
+    wire::{BLOCK, Knob},
+};
 use clack_host::{
     prelude::*,
     process::{
@@ -41,7 +44,8 @@ pub struct Clap {
     latency: u32,
     /// Frames so far. Goes on over a reset, as it may only ever grow.
     time: u64,
-    /// There are none yet, but every plug-in gets a list of them.
+    knobs: Vec<Knob>,
+    /// What is set with the next block.
     events: EventBuffer,
     said: EventBuffer,
     wishes: Arc<Wishes>,
@@ -56,6 +60,7 @@ impl Clap {
             output: Buffers::new(&ready.ports[1]),
             latency: ready.latency,
             time: 0,
+            knobs: ready.knobs,
             events: EventBuffer::new(),
             said: EventBuffer::new(),
             wishes,
@@ -140,6 +145,7 @@ impl Clap {
             Some(self.time),
             None,
         )?;
+        self.events.clear();
         self.time += BLOCK as u64;
         match &self.output.all[self.output.main][..] {
             [one] => audio.iter_mut().zip(one).for_each(|(f, x)| *f = [*x; 2]),
@@ -156,6 +162,14 @@ impl Clap {
 impl Unit for Clap {
     fn latency(&self) -> u32 {
         self.latency
+    }
+    fn knobs(&self) -> Vec<Knob> {
+        self.knobs.clone()
+    }
+    fn set(&mut self, id: u32, value: f64) {
+        if let Some(event) = turn(id, value) {
+            self.events.push(&event);
+        }
     }
     fn run(&mut self, audio: &mut [Frame; BLOCK]) {
         let done = match self.wishes.restart.load(Relaxed) {
