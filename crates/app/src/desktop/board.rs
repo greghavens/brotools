@@ -342,8 +342,8 @@ impl Studio {
         let own = self.span.as_ref().filter(|_| self.selection.is_none());
         let lane = own.and_then(|s| Some((s, s.lane()?)));
         let span = lane.and_then(|(span, lane)| {
-            let i = place(*span.tracks().start()).filter(|&i| seen(doc, i))?;
-            self.auto_lanes.what(i, lane)?;
+            let i = place(*span.tracks().start())?;
+            self.lane_at(doc, i, lane)?;
             Some(tools::Span::over(i..=i, &span.range()).in_lane(Some(lane)))
         });
         InUse {
@@ -477,11 +477,9 @@ impl Studio {
     /// Nothing came of a command that chose its track first.
     pub(super) fn choose_again(&mut self) {
         if let Some(old) = self.board.before.take() {
-            // Its lane can have been closed meanwhile.
-            let shown = self.lane_shown(old.span.as_ref());
-            let lane = |s: tools::Span| if shown { s } else { s.in_lane(None) };
-            (self.span, self.selection) = (old.span.map(lane), old.clip);
+            (self.span, self.selection) = (old.span, old.clip);
             (self.paste_target, self.board.chosen) = (old.target, old.chosen);
+            self.settle_use();
         }
     }
     fn track_command(&mut self, what: Do) -> Result<()> {
@@ -721,12 +719,7 @@ impl Studio {
         // A clip that is out of sight is no longer selected.
         let shows = |s: &(usize, usize)| self.doc.as_ref().is_some_and(|d| seen(d, s.0));
         self.selection = self.selection.filter(shows);
-        // Nor are the points in a lane, and the lane is not in use any more.
-        if let Some((track, ..)) = self.chosen_lane()
-            && !self.doc.as_ref().is_some_and(|d| seen(d, track))
-        {
-            self.lose_lane();
-        }
+        self.settle_use();
         self.status = done.into();
         Ok(())
     }
