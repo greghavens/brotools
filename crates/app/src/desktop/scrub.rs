@@ -190,6 +190,7 @@ impl Studio {
                 (Stroke::End, Some(_)) => self.end_scrub(false),
                 _ => {}
             }
+            keypad::tell_lock(ctx, self.locked().is_some());
         }
     }
     /// The speed of the lock, if there is one.
