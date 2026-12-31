@@ -17,9 +17,10 @@ const PANEL: [&str; 14] = [
 pub(super) struct Window {
     pub open: bool,
     output: usize,
-    track: Option<usize>,
-    /// What is being changed, until the mouse lets go.
-    draft: Option<(usize, Surround)>,
+    /// The track by its mark, whatever its place is by now.
+    track: Option<u64>,
+    /// What is being changed on it, until the mouse lets go.
+    draft: Option<(u64, Surround)>,
     /// The strips of each output while it plays, a pair of channels in each.
     pub strips: BTreeMap<usize, Vec<usize>>,
     levels: BTreeMap<usize, Vec<f32>>,
@@ -44,10 +45,6 @@ impl Window {
 impl Studio {
     pub(super) fn open_surround(&mut self) {
         self.surround.open = true;
-        // What the device has decides how it is played.
-        if self.io.width(false).is_none() && self.tape.live.is_none() && self.recording.is_none() {
-            self.io.scan();
-        }
     }
     /// Returns a key meant for the session.
     pub(super) fn surround_window(&mut self, ctx: &egui::Context, free: bool) -> Option<Action> {
@@ -67,7 +64,7 @@ impl Studio {
             ui.add_enabled_ui(free, |ui| {
                 egui::Frame::NONE.inner_margin(8).show(ui, |ui| {
                     if let Some(doc) = &self.doc {
-                        (done, export) = own.face(ui, doc, self.cursor, self.io.width(false));
+                        (done, export) = own.face(ui, doc, self.cursor, self.ears.channels());
                     }
                 });
             });
@@ -76,8 +73,14 @@ impl Studio {
         let output = own.output;
         self.surround = own;
         let mut told = Ok(());
-        if let Some((t, new)) = done {
+        if let Some((id, new)) = done {
             told = self.arrange("Surround panner", |doc| {
+                let own = |t: &brotools_engine::Track| t.props.mark.id() == Some(id);
+                let t = doc
+                    .tracks
+                    .iter()
+                    .position(own)
+                    .ok_or("this track is gone")?;
                 for side in doc.linked([t]) {
                     doc.tracks[side].props.surround = Some(Box::new(new.clone()));
                 }
@@ -125,8 +128,8 @@ impl Window {
         ui: &mut egui::Ui,
         doc: &Session,
         cursor: u64,
-        device: Option<u16>,
-    ) -> (Option<(usize, Surround)>, bool) {
+        device: Option<usize>,
+    ) -> (Option<(u64, Surround)>, bool) {
         let wide = |i: usize| Some((i, doc.outputs.get(i)?.wide?));
         let all = (0..doc.outputs.len()).filter_map(wide).collect::<Vec<_>>();
         let chosen = all.iter().find(|o| o.0 == self.output).or(all.first());
@@ -150,11 +153,13 @@ impl Window {
                     });
                 self.meters(ui, output, layout);
                 let wide = layout.speakers().len();
-                let fits = device.is_some_and(|n| usize::from(own.first) + wide <= n.into());
-                let first = own.first + 1;
-                ui.label(match fits {
-                    true => format!("Plays on outputs {first} to {}", usize::from(first) + wide - 1),
-                    false => format!("Folded down to outputs {first} and {}", first + 1),
+                let first = usize::from(own.first);
+                ui.label(match device {
+                    Some(n) if first + wide <= n => {
+                        format!("Plays on outputs {} to {}", first + 1, first + wide)
+                    }
+                    Some(_) => format!("Folded down to outputs {} and {}", first + 1, first + 2),
+                    None => "How it plays shows once the interface is in use.".into(),
                 });
                 export = ui
                     .button("Export ADM BWF…")
@@ -193,7 +198,7 @@ impl Window {
         doc: &Session,
         output: usize,
         cursor: u64,
-    ) -> Option<(usize, Surround)> {
+    ) -> Option<(u64, Surround)> {
         let name = &doc.outputs[output].name;
         let plays = |t: &usize| {
             let own = doc.tracks[*t].routing.output.as_ref() == Some(name);
@@ -201,27 +206,32 @@ impl Window {
             own && doc.linked([*t]).first() == Some(t)
         };
         let tracks = (0..doc.tracks.len()).filter(plays).collect::<Vec<_>>();
-        self.track = self.track.filter(|t| tracks.contains(t));
-        let Some(t) = self.track.or(tracks.first().copied()) else {
+        let id = |t: usize| doc.tracks[t].props.mark.id();
+        let known = tracks
+            .iter()
+            .find(|t| self.track.is_some() && id(**t) == self.track);
+        let Some(&t) = known.or(tracks.first()) else {
+            (self.track, self.draft) = (None, None);
             ui.label("No track plays into this output.");
             return None;
         };
-        self.track = Some(t);
+        self.track = id(t);
+        let own_id = self.track?;
         egui::ComboBox::from_id_salt("surround track")
             .width(200.)
             .selected_text(&doc.tracks[t].name)
             .show_ui(ui, |ui| {
                 for t in &tracks {
-                    ui.selectable_value(&mut self.track, Some(*t), &doc.tracks[*t].name);
+                    ui.selectable_value(&mut self.track, id(*t), &doc.tracks[*t].name);
                 }
             });
         let now = doc.tracks[t].props.surround.as_deref();
         let Some(now) = now else {
             ui.label("This track plays on the front pair.");
             let place = ui.button("Place It");
-            return place.clicked().then(|| (t, Surround::default()));
+            return place.clicked().then(|| (own_id, Surround::default()));
         };
-        let draft = self.draft.take().filter(|d| d.0 == t);
+        let draft = self.draft.take().filter(|d| d.0 == own_id);
         let mut own = draft.map_or_else(|| now.clone(), |d| d.1);
         let mut at = own.at(cursor);
         let (pad, touch) = ui.allocate_exact_size(vec2(130., 130.), egui::Sense::click_and_drag());
@@ -287,9 +297,9 @@ impl Window {
             return None;
         }
         if settled {
-            return Some((t, own));
+            return Some((own_id, own));
         }
-        self.draft = Some((t, own));
+        self.draft = Some((own_id, own));
         None
     }
 }
