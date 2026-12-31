@@ -228,7 +228,8 @@ fn read(
 ) -> Result<Option<Vec<u8>>> {
     let mut line = Vec::new();
     loop {
-        if until.is_some_and(|until| Instant::now() > until) {
+        let late = || until.is_some_and(|until| Instant::now() > until);
+        if late() {
             return Err("no hello came".into());
         }
         if halt.load(Relaxed) {
@@ -242,6 +243,10 @@ fn read(
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => return Err(e.into()),
         };
+        // It can have come while this waited.
+        if late() {
+            return Err("no hello came".into());
+        }
         if more.is_empty() {
             return Ok(Some(line).filter(|l| !l.is_empty()));
         }
