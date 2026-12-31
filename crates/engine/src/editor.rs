@@ -279,6 +279,10 @@ pub struct MediaPool {
     pub watch: Option<Arc<Watch>>,
 }
 impl MediaPool {
+    /// See `plugins::Hosts::stamp`.
+    pub fn stamp(&self) -> u64 {
+        self.hosts.as_ref().map_or(0, |h| h.stamp())
+    }
     /// Evict obsolete media before an import. Undoable edits keep their original
     /// cache entries so a later undo cannot silently substitute a replacement.
     pub fn retain_referenced(&mut self, project: &Path, current: &Session, history: &History) {
