@@ -685,7 +685,13 @@ pub(super) fn unite(lost: Vec<Lost>, whole: &[(&Track, [Option<u64>; 2])]) -> Ve
     let states = states(&plain, &plain).map(|s| s.0);
     let mut out = Vec::<Lost>::new();
     for mut one in lost {
-        let whole_track = ["clip colors", "input", "name", "performance to restore"];
+        let whole_track = [
+            "clip colors",
+            "input",
+            "name",
+            "performance to restore",
+            "Automation Safe",
+        ];
         if (whole_track.contains(&one.what) || states.contains(&one.what))
             && let Some((Some(origin), _)) = one.track
             && let Some((track, _)) = whole.iter().find(|w| w.1.contains(&Some(origin)))
@@ -1146,6 +1152,8 @@ fn differences(a: &Track, b: &Track, was: Option<&Track>, out: &mut Vec<Lost>) {
     b.midi = b.midi.as_ref().map(unmarked);
     plain.clips = clips::uncolored(&a.clips);
     b.clips = clips::uncolored(&b.clips);
+    // Nothing is safe in a session that was read from the format.
+    let safe = plain.unguard() | b.unguard();
     let a = &plain;
     // Tracks made up on opening have no place in the file, so nothing of them is
     // rounded there.
@@ -1193,6 +1201,7 @@ fn differences(a: &Track, b: &Track, was: Option<&Track>, out: &mut Vec<Lost>) {
         ("output and sends", routed),
         ("plug-ins", a.inserts == b.inserts),
         ("clip colors", !painted),
+        ("Automation Safe", !safe),
         ("performance to restore", !changed),
     ]
     .into_iter()
