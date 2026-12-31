@@ -89,6 +89,19 @@ impl Session {
         reserved: &Reserved,
         watch: &Watch,
     ) -> Result<Vec<NewFile>> {
+        let own = self.hosted(pool, plugins::Use::Print);
+        render::whole(Some(watch), || {
+            own.mix_once(project, pool, options, reserved, watch)
+        })
+    }
+    fn mix_once(
+        &self,
+        project: &Path,
+        pool: &mut MediaPool,
+        options: &Mixdown,
+        reserved: &Reserved,
+        watch: &Watch,
+    ) -> Result<Vec<NewFile>> {
         let base = render::base(&options.name)?;
         let count = options.sources.len();
         if count == 0 || count > MOST_SOURCES {
@@ -128,6 +141,7 @@ impl Session {
         player.open_outputs(BLOCK);
         // Settle live controls first, since they decide how long tails last.
         player.silence();
+        player.whole = options.range.is_none();
         let beside = jobs.iter().any(|(from, ..)| from.is_some());
         let whole = 0..player.end + player.tail_of(beside);
         let range = options.range.clone().unwrap_or(whole);

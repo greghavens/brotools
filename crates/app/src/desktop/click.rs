@@ -222,7 +222,7 @@ impl Studio {
         stage::Count { frames, player }
     }
     fn clicker(&mut self, doc: &Session, own: Session) -> Result<Player> {
-        let player = own.metered(&self.path, &mut self.pool)?;
+        let player = self.sounding(|s| own.metered(&s.path, &mut s.pool))?;
         let levels = self.levels(doc)?;
         let clicks = clicking(doc);
         let strips = own.tracks.into_iter().zip(&doc.tracks).enumerate();

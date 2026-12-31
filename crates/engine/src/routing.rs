@@ -1113,6 +1113,18 @@ impl Graph {
     pub fn load(&mut self, strip: usize, files: impl Iterator<Item = Option<Arc<Vec<Frame>>>>) {
         self.racks[strip].load(files);
     }
+    /// Why this must not go into a file, if so.
+    pub fn failed(&self) -> Option<String> {
+        self.racks.iter().find_map(Rack::failed)
+    }
+    /// Whether all plug-ins can be heard by now.
+    pub fn ready(&self) -> bool {
+        self.racks.iter().all(Rack::ready)
+    }
+    /// Whether a plug-in rings on for longer by now than was reckoned with.
+    pub fn rings_longer(&self) -> bool {
+        self.racks.iter().any(Rack::rings_longer)
+    }
     /// Whether anything moves by itself in a plug-in.
     pub fn moves(&self) -> bool {
         self.racks.iter().any(Rack::moves)

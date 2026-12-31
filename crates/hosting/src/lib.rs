@@ -4,12 +4,21 @@
 //! The audio callback exchanges blocks with threads over rings and never waits.
 //! The threads speak with the helper over pipes, see `wire`. No code of a
 //! plug-in is loaded into Bro Tools itself.
+pub mod clap;
 mod far;
 pub mod helper;
 mod keep;
+pub mod link;
+mod plist;
+mod plugs;
+mod print;
+pub mod scan;
+mod settings;
 mod units;
 pub mod wire;
 pub use keep::{Helper, Hosting, LEAD, State, Status};
+pub use plugs::{Pinned, Plugs, Told};
+pub use units::{LEVEL, Unit};
 /// The left and the right sample.
 pub type Frame = [f32; 2];
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;

@@ -4,6 +4,8 @@ set -euo pipefail
 work=$(mktemp -d)
 trap 'echo "Kept test files in $work"' EXIT
 export XDG_STATE_HOME="$work/state"
+# Opens no plug-in of this computer.
+export BROTOOLS_CLAP_FOLDERS=
 python3 - "$work" <<'PY'
 import wave, sys
 with wave.open(sys.argv[1] + "/dialogue.wav", "wb") as out:

@@ -1,23 +1,139 @@
 //! What Bro Tools and a helper say to each other. Every message is its kind, the
-//! length of what follows, and that. A length that does not fit the kind ends
-//! the talk before anything is read or reserved for it.
+//! length of what follows, and that. A length that does not fit the kind ends the
+//! talk before anything is read or reserved for it, and what is too much for a
+//! message is an error of whoever wants to send it. Nothing is cut.
+//!
+//! What can be long, as the state of a plug-in, comes in parts. Others may come
+//! between two of them, so that audio never waits for it.
 use super::{Frame, Result};
-use std::io::{Read, Write};
+use std::{
+    collections::BTreeSet,
+    io::{Read, Write},
+    sync::Arc,
+};
 
 /// Both sides have to speak the same.
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 6;
 /// Frames in each block of audio.
 pub const BLOCK: usize = 128;
-/// The helper says this first. Whatever comes ahead of it is passed over, as a
-/// program may greet with something of its own.
+/// The helper says this first, once it is up and before it touches a plug-in.
 pub const GREETING: [u8; 8] = *b"\x00BTHELP\n";
-/// How much may come ahead of it.
-const NOISE: usize = 1 << 16;
 /// Longest text, in bytes.
 pub const TEXT: usize = 1024;
 /// Longest delay a plug-in may have, in frames.
 pub const LATEST: u32 = 1 << 20;
 const AUDIO: usize = 12 + BLOCK * 8;
+/// The most controls a plug-in may have.
+pub const KNOBS: usize = 8192;
+/// The longest name of one, in bytes. Longer ones are only shown shorter.
+pub const NAME: usize = 256;
+/// A control that is set: its number and its value.
+const SET: usize = 12;
+/// The same with the number of an edit.
+const EDIT: usize = SET + 8;
+/// The most that all controls take, with their names.
+const LIST: usize = KNOBS * (37 + 2 * (2 + NAME));
+/// The most that a plug-in may want to be given back, in bytes.
+pub const STATE: usize = 16 << 20;
+/// The most that is told of a file.
+pub const SAYS: usize = 4 << 20;
+/// The most of a long message that comes at once.
+pub const PART: usize = 16 << 10;
+/// What comes ahead of it: which one, whether it is the last, and its number.
+const HEAD: usize = 10;
+
+/// A control of a plug-in, as it tells of it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Knob {
+    /// Stays the same for as long as the plug-in has it.
+    pub id: u32,
+    pub name: String,
+    /// What it belongs to, with a slash between a group and one within it.
+    pub group: String,
+    pub least: f64,
+    pub most: f64,
+    /// Where it stands at first.
+    pub start: f64,
+    /// Where it stood when the plug-in had been opened.
+    pub now: f64,
+    pub kind: Kind,
+}
+/// What can be done with a control.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Kind {
+    /// It has whole numbers alone.
+    pub steps: bool,
+    pub automated: bool,
+    pub hidden: bool,
+    /// It only shows something.
+    pub shows: bool,
+}
+impl Kind {
+    fn bits(self) -> u8 {
+        let all = [self.steps, self.automated, self.hidden, self.shows];
+        let all = all.into_iter().enumerate();
+        all.map(|(n, on)| u8::from(on) << n).sum()
+    }
+    fn of(bits: u8) -> Result<Self> {
+        if bits > 15 {
+            return Err("a control is of an unknown kind".into());
+        }
+        let [steps, automated, hidden, shows] = [0, 1, 2, 3].map(|n| bits >> n & 1 == 1);
+        Ok(Self {
+            steps,
+            automated,
+            hidden,
+            shows,
+        })
+    }
+}
+impl Knob {
+    /// The least and the most that it can be set to.
+    fn range(&self) -> [f64; 2] {
+        match self.kind.steps {
+            true => [self.least.ceil(), self.most.floor()],
+            false => [self.least, self.most],
+        }
+    }
+    /// The value that it can have next to this one.
+    pub fn fits(&self, value: f64) -> f64 {
+        let value = if value.is_finite() { value } else { self.start };
+        let value = if self.kind.steps {
+            value.round()
+        } else {
+            value
+        };
+        let [least, most] = self.range();
+        value.clamp(least, most)
+    }
+    /// Whether its numbers make sense, and something can be set by its own.
+    pub fn is_sound(&self) -> bool {
+        let all = [self.least, self.most, self.start, self.now];
+        let [least, most] = self.range();
+        let whole = |x: f64| !self.kind.steps || x.fract() == 0.;
+        let place = |x: f64| (least..=most).contains(&x) && whole(x);
+        self.id != u32::MAX
+            && all.iter().all(|x| x.is_finite())
+            && least <= most
+            && place(self.start)
+            && place(self.now)
+    }
+}
+/// Whether each of these makes sense, and no two have the same number.
+pub fn are_sound(knobs: &[Knob]) -> bool {
+    let mut seen = BTreeSet::new();
+    knobs.len() <= KNOBS && knobs.iter().all(|k| k.is_sound() && seen.insert(k.id))
+}
+/// What of these values a plug-in with such controls takes, in the same order. It is
+/// the one rule for what is set, whether it comes from a hand or from a session.
+/// Those that nothing can be set by are left out.
+pub fn accepted(knobs: &[Knob], values: &[(u32, f64)]) -> Vec<(u32, f64)> {
+    let known = knobs.iter().filter(|k| !k.kind.shows);
+    let known = known.map(|k| (k.id, k));
+    let known = known.collect::<std::collections::HashMap<_, _>>();
+    let fit = |(id, value): &(u32, f64)| Some((*id, known.get(id)?.fits(*value)));
+    values.iter().filter_map(fit).collect()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Block {
@@ -40,8 +156,32 @@ impl Default for Block {
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ask {
-    Open { version: u16, rate: u32, id: String },
+    Open {
+        version: u16,
+        rate: u32,
+        id: String,
+        /// What it said earlier that it wants to be given back.
+        state: Option<Arc<[u8]>>,
+        /// Where its controls stand from the start, but for those that stand where
+        /// the plug-in has them.
+        values: Vec<(u32, f64)>,
+    },
     Audio(Block),
+    /// Counts from the next block on. The number of the edit comes last.
+    Set(u32, f64, u64),
+    /// What the plug-in wants to be given back is asked for, with this number.
+    Save(u64),
+    /// Nobody plays it any more. It says its state once more, and ends.
+    End,
+}
+/// What a plug-in wants to be given back when it is opened again.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Saved {
+    /// It has no more than its controls.
+    Nothing,
+    State(Arc<[u8]>),
+    /// It could not say, and this is why.
+    Failed(String),
 }
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
@@ -49,16 +189,34 @@ pub enum Answer {
     Ready {
         version: u16,
         latency: u32,
+        /// Frames of sound after the input stops. The largest number is forever.
+        tail: u32,
+        /// Controls that were left out, as they make no sense.
+        omitted: u32,
+        knobs: Vec<Knob>,
     },
+    /// It cannot be opened, or cannot go on, and this is why.
     Refused(String),
     Audio(Block),
-    /// The plug-in wants another delay, which takes a new start.
+    /// The plug-in wants another delay, which takes a new start. No audio follows.
     Latency(u32),
+    Tail(u32),
+    /// The plug-in has moved a control by itself, once it had all up to this edit.
+    Moved(u32, f64, u64),
+    /// Answers `Save` with its number, and all with a lower one. It is zero if the
+    /// plug-in changed by itself.
+    Saved(u64, Saved),
+    /// All controls anew, as they are others now.
+    Knobs(Vec<Knob>),
+    /// What a file has, see `clap::Told`.
+    Told(Arc<[u8]>),
+    /// The state is said, and the helper ends.
+    Done,
 }
 
 /// Writes a message at once, through a buffer that is used again.
 fn send(to: &mut impl Write, kind: u8, fill: impl FnOnce(&mut Vec<u8>)) -> Result<()> {
-    let mut all = Vec::with_capacity(5 + AUDIO);
+    let mut all = Vec::with_capacity(5 + AUDIO.max(HEAD + PART));
     all.extend([kind, 0, 0, 0, 0]);
     fill(&mut all);
     let length = u32::try_from(all.len() - 5)?;
@@ -72,8 +230,19 @@ fn put_audio(all: &mut Vec<u8>, block: &Block) {
     let samples = block.audio.iter().flatten();
     all.extend(samples.flat_map(|x| x.to_le_bytes()));
 }
-fn put_text(all: &mut Vec<u8>, text: &str) {
-    all.extend(&text.as_bytes()[..text.floor_char_boundary(TEXT)]);
+/// For whoever reads what went wrong, and only that.
+fn short(text: &str) -> &[u8] {
+    &text.as_bytes()[..text.floor_char_boundary(TEXT)]
+}
+/// A text that something follows, and that is only shown.
+fn put_name(all: &mut Vec<u8>, text: &str, most: usize) {
+    let text = &text.as_bytes()[..text.floor_char_boundary(most)];
+    all.extend((text.len() as u16).to_le_bytes());
+    all.extend(text);
+}
+fn put_value(all: &mut Vec<u8>, (id, value): (u32, f64)) {
+    all.extend(id.to_le_bytes());
+    all.extend(value.to_le_bytes());
 }
 /// Takes what a message holds from its front.
 struct Body(Vec<u8>);
@@ -104,12 +273,74 @@ impl Body {
         };
         for (n, x) in block.audio.iter_mut().flatten().enumerate() {
             *x = f32::from_le_bytes(self.part(12 + n * 4)?);
+            // So small that nobody hears it, and slow to reckon with.
+            if x.is_subnormal() {
+                *x = 0.;
+            }
         }
         Ok(block)
     }
     fn text(&self, at: usize) -> Result<String> {
         let text = self.0.get(at..).ok_or("a message is cut short")?;
         Ok(std::str::from_utf8(text)?.into())
+    }
+    /// A text and where it ends.
+    fn name(&self, at: usize, most: usize) -> Result<(String, usize)> {
+        let long = usize::from(u16::from_le_bytes(self.part(at)?));
+        let (from, to) = (at + 2, at + 2 + long);
+        let text = self.0.get(from..to).filter(|_| long <= most);
+        let text = std::str::from_utf8(text.ok_or("a name is cut short")?)?;
+        Ok((text.into(), to))
+    }
+    /// A state, if there is one, and where it ends.
+    fn state(&self, at: usize) -> Result<(Option<Arc<[u8]>>, usize)> {
+        match self.part(at)? {
+            [0] => Ok((None, at + 1)),
+            [1] => {
+                let long = usize::try_from(u32::from_le_bytes(self.part(at + 1)?))?;
+                let from = at + 5;
+                let to = from.checked_add(long).filter(|_| long <= STATE);
+                let state = to.and_then(|to| self.0.get(from..to));
+                let state = state.ok_or("a state is cut short")?;
+                Ok((Some(state.into()), from + long))
+            }
+            _ => Err("a message makes no sense".into()),
+        }
+    }
+    fn value(&self, at: usize) -> Result<(u32, f64)> {
+        let id = u32::from_le_bytes(self.part(at)?);
+        let value = f64::from_le_bytes(self.part(at + 4)?);
+        match value.is_finite() {
+            true => Ok((id, value)),
+            false => Err("a control is set to what is no number".into()),
+        }
+    }
+    fn knobs(&self, mut at: usize) -> Result<Vec<Knob>> {
+        let mut all = Vec::<Knob>::new();
+        while at < self.0.len() {
+            if all.len() == KNOBS {
+                return Err("a plug-in has too many controls".into());
+            }
+            let number = |n: usize| self.part(at + 5 + 8 * n).map(f64::from_le_bytes);
+            let (name, next) = self.name(at + 37, NAME)?;
+            let (group, next) = self.name(next, NAME)?;
+            let knob = Knob {
+                id: u32::from_le_bytes(self.part(at)?),
+                name,
+                group,
+                least: number(0)?,
+                most: number(1)?,
+                start: number(2)?,
+                now: number(3)?,
+                kind: Kind::of(self.part::<1>(at + 4)?[0])?,
+            };
+            all.push(knob);
+            at = next;
+        }
+        match are_sound(&all) {
+            true => Ok(all),
+            false => Err("a control has numbers that make no sense".into()),
+        }
     }
     fn latency(&self, at: usize) -> Result<u32> {
         let late = u32::from_le_bytes(self.part(at)?);
@@ -119,77 +350,266 @@ impl Body {
         }
     }
 }
+fn put_knobs(all: &mut Vec<u8>, knobs: &[Knob]) {
+    for knob in knobs {
+        all.extend(knob.id.to_le_bytes());
+        all.push(knob.kind.bits());
+        let numbers = [knob.least, knob.most, knob.start, knob.now];
+        all.extend(numbers.iter().flat_map(|x| x.to_le_bytes()));
+        put_name(all, &knob.name, NAME);
+        put_name(all, &knob.group, NAME);
+    }
+}
 impl Ask {
+    /// Whether it can be sent at all. Ask before starting a helper for it.
+    pub fn check(id: &str, state: Option<&[u8]>, values: usize) -> Result<()> {
+        if id.len() > TEXT {
+            return Err("the name of the plug-in and its file is too long".into());
+        }
+        if state.is_some_and(|s| s.len() > STATE) {
+            return Err("the state of the plug-in is too large".into());
+        }
+        if values > KNOBS {
+            return Err(format!("{values} controls are set, and {KNOBS} are the most").into());
+        }
+        Ok(())
+    }
     pub fn write(&self, to: &mut impl Write) -> Result<()> {
         match self {
-            Self::Open { version, rate, id } => send(to, 1, |all| {
-                all.extend(version.to_le_bytes());
-                all.extend(rate.to_le_bytes());
-                put_text(all, id);
-            }),
+            Self::Open {
+                version,
+                rate,
+                id,
+                state,
+                values,
+            } => {
+                Self::check(id, state.as_deref(), values.len())?;
+                send(to, 1, |all| {
+                    all.extend(version.to_le_bytes());
+                    all.extend(rate.to_le_bytes());
+                    put_name(all, id, TEXT);
+                    all.push(state.is_some().into());
+                    if let Some(state) = state {
+                        all.extend((state.len() as u32).to_le_bytes());
+                        all.extend(&**state);
+                    }
+                    values.iter().for_each(|v| put_value(all, *v));
+                })
+            }
             Self::Audio(block) => send(to, 2, |all| put_audio(all, block)),
+            Self::Set(id, value, edit) => send(to, 3, |all| {
+                put_value(all, (*id, *value));
+                all.extend(edit.to_le_bytes());
+            }),
+            Self::Save(number) => send(to, 4, |all| all.extend(number.to_le_bytes())),
+            Self::End => send(to, 5, |_| {}),
         }
     }
     pub fn read(from: &mut impl Read) -> Result<Self> {
         let fits = |kind, length| match kind {
-            1 => (6..=6 + TEXT).contains(&length),
+            1 => (9..=13 + TEXT + STATE + KNOBS * SET).contains(&length),
             2 => length == AUDIO,
+            3 => length == EDIT,
+            4 => length == 8,
+            5 => length == 0,
             _ => false,
         };
         let (kind, body) = Body::read(from, fits)?;
         Ok(match kind {
-            1 => Self::Open {
-                version: u16::from_le_bytes(body.part(0)?),
-                rate: u32::from_le_bytes(body.part(2)?),
-                id: body.text(6)?,
-            },
-            _ => Self::Audio(body.audio()?),
+            1 => {
+                let (id, end) = body.name(6, TEXT)?;
+                let (state, end) = body.state(end)?;
+                let rest = body.0.len() - end;
+                if !rest.is_multiple_of(SET) || rest / SET > KNOBS {
+                    return Err("a message has too many controls, or is cut short".into());
+                }
+                let values = (end..body.0.len()).step_by(SET);
+                Self::Open {
+                    version: u16::from_le_bytes(body.part(0)?),
+                    rate: u32::from_le_bytes(body.part(2)?),
+                    id,
+                    state,
+                    values: values.map(|at| body.value(at)).collect::<Result<_>>()?,
+                }
+            }
+            2 => Self::Audio(body.audio()?),
+            4 => Self::Save(u64::from_le_bytes(body.part(0)?)),
+            5 => Self::End,
+            _ => {
+                let (id, value) = body.value(0)?;
+                Self::Set(id, value, u64::from_le_bytes(body.part(SET)?))
+            }
         })
+    }
+}
+/// A long answer on its way.
+pub struct Long {
+    what: u8,
+    number: u64,
+    body: Arc<[u8]>,
+    at: usize,
+}
+/// The most that a long answer of this kind may have.
+fn most(what: u8) -> Option<usize> {
+    [STATE, TEXT, 0, LIST, SAYS].get(usize::from(what)).copied()
+}
+impl Long {
+    /// Writes its next part. Returns whether that was the last.
+    pub fn step(&mut self, to: &mut impl Write) -> Result<bool> {
+        let end = self.body.len().min(self.at + PART);
+        let last = end == self.body.len();
+        send(to, 5, |all| {
+            all.extend([self.what, last.into()]);
+            all.extend(self.number.to_le_bytes());
+            all.extend(&self.body[self.at..end]);
+        })?;
+        self.at = end;
+        Ok(last)
     }
 }
 impl Answer {
-    pub fn write(&self, to: &mut impl Write) -> Result<()> {
-        match self {
-            Self::Ready { version, latency } => send(to, 1, |all| {
-                all.extend(version.to_le_bytes());
-                all.extend(latency.to_le_bytes());
-            }),
-            Self::Refused(why) => send(to, 2, |all| put_text(all, why)),
-            Self::Audio(block) => send(to, 3, |all| put_audio(all, block)),
-            Self::Latency(late) => send(to, 4, |all| all.extend(late.to_le_bytes())),
-        }
-    }
-    pub fn read(from: &mut impl Read) -> Result<Self> {
-        let fits = |kind, length| match kind {
-            1 => length == 6,
-            2 => length <= TEXT,
-            3 => length == AUDIO,
-            4 => length == 4,
-            _ => false,
+    /// Those that can be long, to be written part by part.
+    pub fn long(&self) -> Result<Option<Long>> {
+        let (what, number, body): (_, _, Arc<[u8]>) = match self {
+            Self::Saved(number, Saved::State(state)) => (0, *number, state.clone()),
+            Self::Saved(number, Saved::Failed(why)) => (1, *number, short(why).into()),
+            Self::Saved(number, Saved::Nothing) => (2, *number, [].into()),
+            Self::Knobs(knobs) => {
+                if !are_sound(knobs) {
+                    return Err("the controls make no sense".into());
+                }
+                let mut all = vec![];
+                put_knobs(&mut all, knobs);
+                (3, 0, all.into())
+            }
+            Self::Told(all) => (4, 0, all.clone()),
+            _ => return Ok(None),
         };
-        let (kind, body) = Body::read(from, fits)?;
-        Ok(match kind {
-            1 => Self::Ready {
-                version: u16::from_le_bytes(body.part(0)?),
-                latency: body.latency(2)?,
-            },
-            2 => Self::Refused(body.text(0)?),
-            3 => Self::Audio(body.audio()?),
-            _ => Self::Latency(body.latency(0)?),
-        })
+        if most(what).is_none_or(|most| body.len() > most) {
+            return Err("an answer is too long".into());
+        }
+        Ok(Some(Long {
+            what,
+            number,
+            body,
+            at: 0,
+        }))
     }
-}
-/// Reads up to the end of the greeting.
-pub fn greeted(from: &mut impl Read) -> Result<()> {
-    let mut last = [0; GREETING.len()];
-    for _ in 0..NOISE {
-        last.rotate_left(1);
-        from.read_exact(&mut last[GREETING.len() - 1..])?;
-        if last == GREETING {
+    pub fn write(&self, to: &mut impl Write) -> Result<()> {
+        if let Some(mut long) = self.long()? {
+            while !long.step(to)? {}
             return Ok(());
         }
+        match self {
+            Self::Ready {
+                version,
+                latency,
+                tail,
+                omitted,
+                knobs,
+            } => {
+                if !are_sound(knobs) {
+                    return Err("the controls make no sense".into());
+                }
+                send(to, 1, |all| {
+                    all.extend(version.to_le_bytes());
+                    for n in [latency, tail, omitted] {
+                        all.extend(n.to_le_bytes());
+                    }
+                    put_knobs(all, knobs);
+                })
+            }
+            Self::Refused(why) => send(to, 2, |all| all.extend(short(why))),
+            Self::Audio(block) => send(to, 3, |all| put_audio(all, block)),
+            Self::Latency(late) => send(to, 4, |all| all.extend(late.to_le_bytes())),
+            Self::Tail(tail) => send(to, 6, |all| all.extend(tail.to_le_bytes())),
+            Self::Moved(id, value, edit) => send(to, 7, |all| {
+                put_value(all, (*id, *value));
+                all.extend(edit.to_le_bytes());
+            }),
+            _ => send(to, 8, |_| {}),
+        }
     }
-    Err("the helper does not greet".into())
+}
+/// Reads answers, and puts long ones together again.
+#[derive(Default)]
+pub struct Inbox(Option<(u8, u64, Vec<u8>)>);
+impl Inbox {
+    pub fn read(&mut self, from: &mut impl Read) -> Result<Answer> {
+        loop {
+            let fits = |kind, length| match kind {
+                1 => (14..=14 + LIST).contains(&length),
+                2 => length <= TEXT,
+                3 => length == AUDIO,
+                4 | 6 => length == 4,
+                5 => (HEAD..=HEAD + PART).contains(&length),
+                7 => length == EDIT,
+                8 => length == 0,
+                _ => false,
+            };
+            let (kind, body) = Body::read(from, fits)?;
+            return Ok(match kind {
+                1 => Answer::Ready {
+                    version: u16::from_le_bytes(body.part(0)?),
+                    latency: body.latency(2)?,
+                    tail: u32::from_le_bytes(body.part(6)?),
+                    omitted: u32::from_le_bytes(body.part(10)?),
+                    knobs: body.knobs(14)?,
+                },
+                2 => Answer::Refused(body.text(0)?),
+                3 => Answer::Audio(body.audio()?),
+                4 => Answer::Latency(body.latency(0)?),
+                6 => Answer::Tail(u32::from_le_bytes(body.part(0)?)),
+                7 => {
+                    let (id, value) = body.value(0)?;
+                    Answer::Moved(id, value, u64::from_le_bytes(body.part(SET)?))
+                }
+                8 => Answer::Done,
+                _ => match self.take(&body)? {
+                    Some(whole) => whole,
+                    None => continue,
+                },
+            });
+        }
+    }
+    /// Adds a part, and returns the whole if it was the last.
+    fn take(&mut self, body: &Body) -> Result<Option<Answer>> {
+        let [what, last] = body.part(0)?;
+        let number = u64::from_le_bytes(body.part(2)?);
+        let (_, _, all) = match &mut self.0 {
+            Some(old) if (old.0, old.1) == (what, number) => old,
+            Some(_) => return Err("two long answers are mixed up".into()),
+            None => self.0.insert((what, number, vec![])),
+        };
+        let part = &body.0[HEAD..];
+        if last > 1 || most(what).is_none_or(|most| all.len() + part.len() > most) {
+            return Err("a long answer makes no sense".into());
+        }
+        // Only the last may be short, or it would never come to an end.
+        if last == 0 && part.len() < PART {
+            return Err("a part of an answer is too short".into());
+        }
+        all.extend(part);
+        if last == 0 {
+            return Ok(None);
+        }
+        let all = self.0.take().map(|own| own.2).unwrap_or_default();
+        Ok(Some(match what {
+            0 => Answer::Saved(number, Saved::State(all.into())),
+            1 => Answer::Saved(number, Saved::Failed(Body(all).text(0)?)),
+            2 => Answer::Saved(number, Saved::Nothing),
+            3 => Answer::Knobs(Body(all).knobs(0)?),
+            _ => Answer::Told(all.into()),
+        }))
+    }
+}
+pub fn greeted(from: &mut impl Read) -> Result<()> {
+    let mut first = [0; GREETING.len()];
+    from.read_exact(&mut first)?;
+    match first == GREETING {
+        true => Ok(()),
+        false => Err("the helper does not greet".into()),
+    }
 }
 
 #[cfg(test)]
@@ -207,45 +627,225 @@ mod tests {
         }
         block
     }
+    fn knob(id: u32) -> Knob {
+        Knob {
+            id,
+            name: "Größe".into(),
+            group: "Amp/Low".into(),
+            least: -1.,
+            most: 4.,
+            start: 0.5,
+            now: 0.75,
+            kind: Kind {
+                automated: true,
+                ..Kind::default()
+            },
+        }
+    }
+    fn ready(knobs: Vec<Knob>) -> Answer {
+        Answer::Ready {
+            version: 9,
+            latency: LATEST,
+            tail: u32::MAX,
+            omitted: 3,
+            knobs,
+        }
+    }
+    fn open(id: &str, state: Option<usize>, values: usize) -> Ask {
+        Ask::Open {
+            version: VERSION,
+            rate: 48_000,
+            id: id.into(),
+            state: state.map(|n| vec![7; n].into()),
+            values: (0..values as u32).map(|n| (n, -0.25)).collect(),
+        }
+    }
+    #[test]
+    fn a_control_keeps_to_what_it_can_be() {
+        let mut own = knob(1);
+        let all = [-2., 0.6, 9., f64::NAN].map(|x| own.fits(x));
+        assert_eq!(all, [-1., 0.6, 4., 0.5]);
+        // In whole numbers between 0.5 and 2.5 there are one and two.
+        own.kind.steps = true;
+        (own.least, own.most, own.start, own.now) = (0.5, 2.5, 1., 2.);
+        assert!(own.is_sound());
+        assert_eq!([0., 1.4, 1.6, 9.].map(|x| own.fits(x)), [1., 1., 2., 2.]);
+        let with = |change: fn(&mut Knob)| {
+            let mut own = own.clone();
+            change(&mut own);
+            own
+        };
+        let wrong = [
+            with(|k| k.id = u32::MAX),
+            with(|k| (k.least, k.most) = (1.2, 1.8)),
+            with(|k| k.start = 1.5),
+            with(|k| k.now = 3.),
+            with(|k| k.least = f64::NAN),
+            with(|k| (k.least, k.most) = (2., 1.)),
+        ];
+        for wrong in wrong {
+            assert!(!wrong.is_sound(), "{wrong:?}");
+            assert!(ready(vec![wrong]).write(&mut vec![]).is_err());
+        }
+        assert!(are_sound(&[knob(1), knob(2)]) && !are_sound(&[knob(1), knob(1)]));
+        // A helper that does not keep to it is not listened to either.
+        let mut all = vec![];
+        ready(vec![knob(1), knob(2)]).write(&mut all).unwrap();
+        let second = 5 + 14 + (all.len() - 19) / 2;
+        for (at, byte) in [(second, 1), (19, 255), (23, 16)] {
+            let mut all = all.clone();
+            all[at] = byte;
+            if byte == 255 {
+                all[19..23].fill(255);
+            }
+            assert!(Inbox::default().read(&mut &all[..]).is_err(), "{at}");
+        }
+    }
+    #[test]
+    fn values_of_a_session_go_by_the_rule_for_a_hand() {
+        let mut shows = knob(3);
+        shows.kind.shows = true;
+        let mut steps = knob(4);
+        (steps.kind.steps, steps.start, steps.now) = (true, 1., 1.);
+        let knobs = [knob(2), shows, steps];
+        let values = [(4, 2.6), (9, 1.), (3, 1.), (2, 99.)];
+        assert_eq!(accepted(&knobs, &values), [(4, 3.), (2, 4.)]);
+    }
     #[test]
     fn what_is_said_is_understood() -> Result<()> {
-        let id = "ä".repeat(TEXT);
         let asks = [
-            Ask::Open {
-                version: VERSION,
-                rate: 48_000,
-                id: "test/half".into(),
-            },
+            open("test/half", None, 2),
+            open("", Some(3), 1),
+            open("a", Some(0), 0),
+            // As much as there may be of everything.
+            open(&"x".repeat(TEXT), Some(STATE), KNOBS),
             Ask::Audio(block()),
-        ];
-        let answers = [
-            Answer::Ready {
-                version: 9,
-                latency: LATEST,
-            },
-            Answer::Refused("no".into()),
-            Answer::Audio(block()),
-            Answer::Latency(3),
+            Ask::Set(3, 0.5, 9),
+            Ask::Save(u64::MAX),
+            Ask::End,
         ];
         let mut all = vec![];
         asks.iter().try_for_each(|a| a.write(&mut all))?;
         let mut from = &all[..];
         for a in &asks {
-            assert_eq!(Ask::read(&mut from)?, *a);
+            assert!(Ask::read(&mut from)? == *a);
         }
         assert!(from.is_empty());
+        let answers = [
+            ready((0..KNOBS as u32).map(knob).collect()),
+            Answer::Refused("no".into()),
+            Answer::Audio(block()),
+            Answer::Latency(3),
+            Answer::Tail(9),
+            Answer::Moved(4, -1.5, 7),
+            Answer::Saved(0, Saved::Nothing),
+            Answer::Saved(1, Saved::State([].into())),
+            Answer::Saved(2, Saved::State(vec![1; PART].into())),
+            Answer::Saved(u64::MAX, Saved::State(vec![9; STATE].into())),
+            Answer::Saved(3, Saved::Failed("full".into())),
+            Answer::Knobs(vec![knob(1), knob(2)]),
+            Answer::Told([1, 2].into()),
+            Answer::Done,
+        ];
         all.clear();
         answers.iter().try_for_each(|a| a.write(&mut all))?;
-        let mut from = &all[..];
+        let (mut from, mut inbox) = (&all[..], Inbox::default());
         for a in &answers {
-            assert_eq!(Answer::read(&mut from)?, *a);
+            assert!(inbox.read(&mut from)? == *a);
         }
-        // A long text is cut between two letters.
+        // Only what somebody reads who wonders what went wrong gets shorter.
         all.clear();
-        Answer::Refused(id.clone()).write(&mut all)?;
-        let read = Answer::read(&mut &all[..])?;
-        assert_eq!(read, Answer::Refused(id[..TEXT].into()));
+        Answer::Refused("ä".repeat(TEXT)).write(&mut all)?;
+        let read = Inbox::default().read(&mut &all[..])?;
+        assert_eq!(read, Answer::Refused("ä".repeat(TEXT / 2)));
         Ok(())
+    }
+    #[test]
+    fn too_much_is_an_error_before_anything_is_sent() {
+        for (id, state, values, why) in [
+            (TEXT + 1, None, 0, "too long"),
+            (1, Some(STATE + 1), 0, "too large"),
+            (1, None, KNOBS + 1, "are the most"),
+        ] {
+            let mut all = vec![];
+            let told = open(&"x".repeat(id), state, values).write(&mut all);
+            assert!(told.unwrap_err().to_string().contains(why));
+            assert!(all.is_empty());
+        }
+        let mut all = vec![];
+        let big = Answer::Saved(1, Saved::State(vec![0; STATE + 1].into()));
+        assert!(big.write(&mut all).is_err() && all.is_empty());
+        let many = (0..=KNOBS as u32).map(knob).collect();
+        assert!(ready(many).write(&mut all).is_err() && all.is_empty());
+        // One control more than there may be, hidden in the room for a state.
+        open("", None, KNOBS).write(&mut all).unwrap();
+        all.extend([0; SET]);
+        let length = (all.len() - 5) as u32;
+        all[1..5].copy_from_slice(&length.to_le_bytes());
+        let told = Ask::read(&mut &all[..]).unwrap_err().to_string();
+        assert!(told.contains("too many"), "{told}");
+    }
+    #[test]
+    fn audio_passes_between_the_parts_of_a_state() -> Result<()> {
+        let state = Answer::Saved(5, Saved::State(vec![3; PART * 3 + 1].into()));
+        let mut long = state.long()?.unwrap();
+        let mut all = vec![];
+        let mut parts = 1;
+        while !long.step(&mut all)? {
+            Answer::Audio(block()).write(&mut all)?;
+            parts += 1;
+        }
+        assert_eq!(parts, 4);
+        let (mut from, mut inbox) = (&all[..], Inbox::default());
+        for _ in 0..3 {
+            assert_eq!(inbox.read(&mut from)?, Answer::Audio(block()));
+        }
+        assert_eq!(inbox.read(&mut from)?, state);
+        // Another long one in between makes no sense, and neither does one that
+        // grows without an end.
+        let part = |what: u8, number: u64, last: u8, size: usize| {
+            let mut all = vec![];
+            send(&mut all, 5, |all| {
+                all.extend([what, last]);
+                all.extend(number.to_le_bytes());
+                all.resize(5 + HEAD + size, 0);
+            })
+            .unwrap();
+            all
+        };
+        for wrong in [
+            [part(0, 1, 0, PART), part(0, 2, 1, 1)].concat(),
+            [part(0, 1, 0, PART), part(3, 1, 1, 0)].concat(),
+            part(0, 1, 0, 1),
+            part(0, 1, 2, 1),
+            part(9, 1, 1, 0),
+            part(2, 1, 1, 1),
+            part(0, 1, 0, PART).repeat(STATE / PART + 1),
+        ] {
+            assert!(Inbox::default().read(&mut &wrong[..]).is_err());
+        }
+        Ok(())
+    }
+    #[test]
+    fn what_is_too_small_to_hear_is_silence() {
+        let mut small = block();
+        let tiny = f32::MIN_POSITIVE / 2.;
+        small.audio[0] = [tiny, -tiny];
+        small.audio[1] = [f32::MIN_POSITIVE, f32::NAN];
+        let mut all = vec![];
+        Ask::Audio(small).write(&mut all).unwrap();
+        let mut back = vec![];
+        Answer::Audio(small).write(&mut back).unwrap();
+        let there = Ask::read(&mut &all[..]).unwrap();
+        let here = Inbox::default().read(&mut &back[..]).unwrap();
+        let (Ask::Audio(there), Answer::Audio(here)) = (there, here) else {
+            panic!()
+        };
+        for block in [there, here] {
+            assert_eq!(block.audio[0], [0.; 2]);
+            assert_eq!(block.audio[1][0], f32::MIN_POSITIVE);
+            assert!(block.audio[1][1].is_nan());
+        }
     }
     #[test]
     fn nonsense_is_refused_before_it_is_read() {
@@ -254,22 +854,30 @@ mod tests {
             let head = [&[kind][..], &long].concat();
             assert!(Ask::read(&mut &head[..]).is_err());
             // Not for want of more bytes, but at once.
-            let e = Answer::read(&mut &head[..]).unwrap_err().to_string();
-            assert!(e.contains("no sense"), "{kind} {e}");
+            let e = Inbox::default().read(&mut &head[..]).unwrap_err();
+            assert!(e.to_string().contains("no sense"), "{kind} {e}");
+        }
+        // A state that is longer than its message, or too long.
+        for long in [4, STATE as u32 + 1, u32::MAX] {
+            let mut all = vec![];
+            open("", Some(3), 0).write(&mut all).unwrap();
+            all[14..18].copy_from_slice(&long.to_le_bytes());
+            assert!(Ask::read(&mut &all[..]).is_err(), "{long}");
         }
         // Every message, cut short anywhere or with a byte changed.
         let mut all = vec![];
         Answer::Audio(block()).write(&mut all).unwrap();
         for n in 0..all.len() {
-            assert!(Answer::read(&mut &all[..n]).is_err(), "{n}");
+            assert!(Inbox::default().read(&mut &all[..n]).is_err(), "{n}");
         }
         for message in [
-            Answer::Ready {
-                version: 1,
-                latency: 0,
-            },
+            ready(vec![knob(1)]),
             Answer::Latency(1),
             Answer::Refused("ab".into()),
+            Answer::Saved(1, Saved::Nothing),
+            Answer::Saved(1, Saved::Failed("ä".into())),
+            Answer::Moved(1, 1., 2),
+            Answer::Knobs(vec![knob(1)]),
         ] {
             let mut all = vec![];
             message.write(&mut all).unwrap();
@@ -277,22 +885,19 @@ mod tests {
                 for byte in 0..=255 {
                     let mut all = all.clone();
                     all[n] = byte;
-                    if let Ok(Answer::Ready { latency, .. } | Answer::Latency(latency)) =
-                        Answer::read(&mut &all[..])
-                    {
-                        assert!(latency <= LATEST);
+                    match Inbox::default().read(&mut &all[..]) {
+                        Ok(Answer::Latency(late)) => assert!(late <= LATEST),
+                        Ok(Answer::Moved(_, value, _)) => assert!(value.is_finite()),
+                        Ok(Answer::Ready { latency, knobs, .. }) => {
+                            assert!(latency <= LATEST && are_sound(&knobs));
+                        }
+                        Ok(Answer::Knobs(knobs)) => assert!(are_sound(&knobs)),
+                        _ => {}
                     }
                 }
             }
         }
-    }
-    #[test]
-    fn a_greeting_is_found_behind_other_words() {
-        let all = [&b"running 1 test\n\x00BTHE"[..], &GREETING, b"x"].concat();
-        let mut from = &all[..];
-        greeted(&mut from).unwrap();
-        assert_eq!(from, b"x");
-        assert!(greeted(&mut &vec![0; NOISE * 2][..]).is_err());
-        assert!(greeted(&mut &b"BTHELP"[..]).is_err());
+        assert!(greeted(&mut &GREETING[..]).is_ok());
+        assert!(greeted(&mut &b"hello world"[..]).is_err());
     }
 }

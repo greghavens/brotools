@@ -3,6 +3,8 @@ set -euo pipefail
 work=$(mktemp -d)
 trap 'echo "Kept test files in $work"' EXIT
 export XDG_STATE_HOME="$work/state"
+# Opens no plug-in of this computer.
+export BROTOOLS_CLAP_FOLDERS=
 app=target/release/brotools
 python3 - "$work" <<'PY'
 from pathlib import Path

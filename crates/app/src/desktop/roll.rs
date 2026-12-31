@@ -79,6 +79,8 @@ impl Shape {
         }
     }
 }
+/// Most parts of a pattern in one stroke. In 64ths it can go on for hours.
+const MOST_EDGES: usize = 1 << 21;
 /// The same number for the same place, so that a stroke keeps its shape
 /// while it is drawn.
 fn noise(n: u64) -> f32 {
@@ -160,10 +162,16 @@ impl Value {
         u64::try_from((n + d / 2) / d).unwrap_or(u64::MAX).max(1)
     }
     /// Where the grid divides a stroke: its first tick, every line inside and
-    /// the next one behind it, so that a part never changes as it grows.
-    pub fn edges(self, stroke: &std::ops::RangeInclusive<u64>, bars: &Bars) -> Vec<u64> {
+    /// the next one behind it, so that a part never changes as it grows. None if
+    /// there are more than anybody draws, as when the view has jumped far away.
+    pub fn edges(self, stroke: &std::ops::RangeInclusive<u64>, bars: &Bars) -> Option<Vec<u64>> {
         let mut out = vec![*stroke.start()];
         let mut bar = bars.measure(*stroke.start());
+        let (n, d) = self.size(bars.ppq(), &bar);
+        let long = u128::from(stroke.end().saturating_sub(*stroke.start()));
+        if self.part != 0 && long * d / n > MOST_EDGES as u128 {
+            return None;
+        }
         loop {
             let (n, d) = self.size(bars.ppq(), &bar);
             let along = u128::from(stroke.start().saturating_sub(bar.start));
@@ -174,28 +182,42 @@ impl Value {
                 if out.last().is_none_or(|last| line > *last) {
                     out.push(line);
                     if line > *stroke.end() {
-                        return out;
+                        return Some(out);
+                    }
+                    if out.len() > MOST_EDGES {
+                        return None;
                     }
                 }
                 if line == bar.end {
                     break;
                 }
             }
-            if bar.end == u64::MAX {
-                return out;
+            let next = bars.measure(bar.end);
+            // Bars that are too far away to be told apart do not go on.
+            if next.start <= bar.start {
+                return Some(out);
             }
-            bar = bars.measure(bar.end);
+            bar = next;
         }
     }
     /// The nearest line of the grid, which begins again with every bar.
     pub fn snap(self, tick: u64, bars: &Bars) -> u64 {
         let bar = bars.measure(tick);
         let (n, d) = self.size(bars.ppq(), &bar);
-        let along = u128::from(tick - bar.start);
+        let along = u128::from(tick.saturating_sub(bar.start));
         let count = (along * d + n / 2) / n;
-        let line = u64::try_from((count * n + d / 2) / d).unwrap_or(u64::MAX);
-        let line = bar.start.saturating_add(line).min(bar.end);
-        match bar.end - tick <= line.abs_diff(tick) {
+        let line = |count: u128| {
+            let line = u64::try_from((count * n + d / 2) / d).unwrap_or(u64::MAX);
+            bar.start.saturating_add(line).min(bar.end)
+        };
+        let line = match line(count) {
+            // There is none that late, so the one ahead of it counts.
+            late if late > Bars::LAST && tick <= Bars::LAST => line(count.saturating_sub(1)),
+            line => line,
+        };
+        // The last bar there is has none behind it.
+        let next = bar.end.checked_sub(tick).filter(|_| bar.end <= Bars::LAST);
+        match next.is_some_and(|away| away <= line.abs_diff(tick)) {
             true => bar.end,
             false => line,
         }
@@ -220,12 +242,12 @@ impl Value {
                     out.push(line);
                 }
             }
-            if bar.end == u64::MAX {
+            // Very long views skip the bars nobody could tell apart.
+            let next = bars.measure(bar.end.max(bar.start.saturating_add(least)));
+            if next.start <= bar.start {
                 break;
             }
-            // Very long views skip the bars nobody could tell apart.
-            let next = bar.end.max(bar.start.saturating_add(least));
-            bar = bars.measure(next);
+            bar = next;
         }
         out
     }
@@ -879,6 +901,16 @@ impl Hand {
     ) -> Vec<Did> {
         self.watch(pane.doc);
         let mut did = Vec::new();
+        // Beyond the last tick there is no place to edit.
+        let away = ui.input(|i| {
+            i.pointer
+                .latest_pos()
+                .is_some_and(|p| (pane.tick)(p.x) > Bars::LAST)
+        });
+        if away && press.contains_pointer() {
+            self.drag = None;
+            return did;
+        }
         let (m, began, origin, now) = ui.input(|i| {
             let p = &i.pointer;
             (
@@ -1182,12 +1214,86 @@ mod tests {
                 < 1_000
         );
     }
+    /// A bar can be shorter than a tick, and there are more bars than ticks.
+    fn short_bars() -> Session {
+        let mut doc = session(Some((1, 6)));
+        let m = doc.tracks[0].midi.as_mut().unwrap();
+        m.ppq = 1;
+        let tempo = Event {
+            tick: 0,
+            status: 0xff,
+            meta: Some(0x51),
+            data: vec![0, 0, 10],
+            was: None,
+        };
+        Arc::make_mut(&mut m.events).insert(0, tempo);
+        doc
+    }
+    #[test]
+    fn the_grid_holds_as_far_as_ticks_go() {
+        let doc = short_bars();
+        let score = Score::compile(&doc).unwrap();
+        let bars = Bars::new(&doc, &score);
+        let far = bars.tick(1_000_000_000_000_000_000);
+        assert!(far > 1 << 60 && far < u64::MAX);
+        for tick in [0, 5, 1 << 53, far, u64::MAX - 1, u64::MAX] {
+            let bar = bars.measure(tick);
+            assert!(bar.start <= tick && (tick < bar.end || bar.end == u64::MAX));
+            for part in [0, 1, 4, 64] {
+                let line = Value::new(part).snap(tick, &bars);
+                assert!(line.abs_diff(tick) <= 4, "{part} {tick} {line}");
+            }
+        }
+        // Where the last bar is cut off, nothing snaps to its end.
+        let doc = session(None);
+        let score = Score::compile(&doc).unwrap();
+        let bars = Bars::new(&doc, &score);
+        for part in [0, 1, 4, 64] {
+            for tick in [Bars::LAST, Bars::LAST - 10, Bars::LAST - 1_000] {
+                let line = Value::new(part).snap(tick, &bars);
+                assert!(line <= Bars::LAST, "{part} {tick}");
+            }
+        }
+    }
+    #[test]
+    fn a_length_counts_every_bar_that_is_shorter_than_a_tick() {
+        let doc = short_bars();
+        let score = Score::compile(&doc).unwrap();
+        let bars = Bars::new(&doc, &score);
+        // Sixteen bars to a tick, however late.
+        assert_eq!(bars.length(0, bars.frame(1_000)), "16000|0|000");
+        let from = 1_000_000_000_000_000_000;
+        assert_eq!(bars.length(from, from + bars.frame(1_000)), "16000|0|000");
+        let on = bars.on(from, [16_000, 0, 0]);
+        assert!(on.abs_diff(from + bars.frame(1_000)) <= 1, "{on}");
+    }
+    /// The view can jump far away while a stroke is drawn.
+    #[test]
+    fn a_stroke_across_the_whole_timeline_is_refused_at_once() {
+        for meter in [None, Some((3, 2)), Some((1, 7))] {
+            let doc = session(meter);
+            let score = Score::compile(&doc).unwrap();
+            let bars = Bars::new(&doc, &score);
+            for end in [1 << 40, 1 << 60, u64::MAX] {
+                assert_eq!(Value::new(16).edges(&(480..=end), &bars), None, "{end}");
+                // The line behind a place is found wherever that is.
+                let place = Value::new(16).edges(&(end..=end), &bars).unwrap();
+                assert!(place.len() <= 2 && place[0] == end);
+            }
+            assert!(
+                Value::new(16)
+                    .lines(u64::MAX - 9_000..u64::MAX, 1, &bars)
+                    .len()
+                    < 4_097
+            );
+        }
+    }
     #[test]
     fn a_stroke_is_divided_by_the_bars_it_crosses() {
         let doc = session(Some((3, 2)));
         let score = Score::compile(&doc).unwrap();
         let bars = Bars::new(&doc, &score);
-        let edges = |v: u8, stroke| Value::new(v).edges(&stroke, &bars);
+        let edges = |v: u8, stroke| Value::new(v).edges(&stroke, &bars).unwrap();
         assert_eq!(edges(0, 0..=3_000), [0, 1_440, 2_880, 4_320]);
         assert_eq!(edges(0, 100..=1_440), [100, 1_440, 2_880]);
         assert_eq!(edges(2, 1_000..=2_900), [1_000, 1_440, 2_400, 2_880, 3_840]);

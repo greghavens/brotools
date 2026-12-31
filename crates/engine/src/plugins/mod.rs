@@ -5,6 +5,7 @@ mod dynamics;
 mod eq;
 mod feed;
 mod filter;
+mod foreign;
 mod harmonic;
 mod impulse;
 mod level;
@@ -23,10 +24,11 @@ use catalog::PLAIN;
 pub use catalog::{CATALOG, Param, Role, Spec, for_identity, spec};
 pub(super) use feed::{Act, Cues, beats, cues};
 use feed::{Feed, NONE, Times};
+pub use foreign::{Foreign, State, Values};
 use moves::Lines;
 pub use moves::{BYPASS, Paths};
 pub(super) use notes::{ROOM, TOGETHER, Touch, perform};
-pub use outside::{Host, Hosted, Outside};
+pub use outside::{Absent, Host, Hosted, Hosts, Outside, Place, Use};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -87,6 +89,10 @@ pub struct Insert {
     /// Original settings, kept byte for byte in hexadecimal until understood.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_state: Option<String>,
+    /// A plug-in of somebody else. Without `outside` it stays in place and passes
+    /// audio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreign: Option<Foreign>,
     /// Plays it in place of a plug-in of the catalog. A session with one cannot
     /// be written yet, as it would come back without it.
     #[serde(
@@ -116,6 +122,13 @@ impl Insert {
     /// Whether one that was prepared as the other can be set to this by its
     /// controls alone.
     pub fn reaches(&self, other: &Self) -> bool {
+        if let (Some(own), Some(old)) = (&self.foreign, &other.foreign) {
+            let same = (&own.format, &own.id, own.instance) == (&old.format, &old.id, old.instance);
+            // Its controls go to it another way.
+            return same
+                && (own.instance != 0 || own == old)
+                && (&self.outside, &self.moves) == (&other.outside, &other.moves);
+        }
         // Effects on notes have no controls.
         let live = self.spec().filter(|s| s.role != Role::Notes);
         let Some(spec) = live.filter(|_| self.outside == other.outside) else {
@@ -151,6 +164,9 @@ impl Insert {
         spec(&self.plugin).is_some_and(|s| s.impulse)
     }
     pub fn title(&self) -> &str {
+        if let Some(foreign) = &self.foreign {
+            return &foreign.name;
+        }
         match (spec(&self.plugin), &self.compatibility) {
             (Some(s), _) => s.name,
             (None, Some(c)) => &c.name,
@@ -169,8 +185,16 @@ impl Insert {
         }
     }
     pub(super) fn validate(&self, track: &str) -> Result<()> {
+        if self.foreign.is_some() && !self.plugin.is_empty() {
+            return Err(format!("an insert on {track} has two plug-ins").into());
+        }
+        if self.foreign.as_ref().is_some_and(|f| !f.values.are_sound()) {
+            return Err(
+                format!("{} on {track} has a control without a number", self.title()).into(),
+            );
+        }
         if self.plugin.is_empty() {
-            return if self.compatibility.is_some() {
+            return if self.compatibility.is_some() || self.foreign.is_some() {
                 Ok(())
             } else {
                 Err(format!("unnamed insert on {track}").into())
@@ -260,9 +284,21 @@ pub(super) trait Process: Send {
     fn hush(&mut self) {}
     /// Take a sound file, ahead of playback.
     fn load(&mut self, _: &[Frame]) {}
+    /// Why what it returned cannot go into a file, if so.
+    fn failed(&self) -> Option<String> {
+        None
+    }
     /// Seconds of sound after the input stops. May be infinite.
     fn tail(&self) -> f64 {
         0.
+    }
+    /// Whether that is more by now than it was at the start.
+    fn rings_longer(&self) -> bool {
+        false
+    }
+    /// Whether it can be heard by now.
+    fn ready(&self) -> bool {
+        true
     }
 }
 
@@ -312,7 +348,8 @@ impl Live {
     /// controls that change latency wait until the session is prepared again.
     /// So do new points. What has none here goes by its setting at once.
     pub fn update(&self, insert: &Insert) {
-        if insert.plugin != self.spec.id {
+        let own = insert.plugin == self.spec.id;
+        if !own && (insert.foreign.is_none() || self.spec.id != outside::OUTSIDE.id) {
             return;
         }
         self.bypass.store(insert.bypass, Relaxed);
@@ -455,6 +492,8 @@ pub(super) const MAX_TAIL: f64 = 30.;
 
 struct Slot {
     process: Box<dyn Process>,
+    /// Where it comes from, if from outside.
+    own: Option<u64>,
     spec: &'static Spec,
     live: Arc<Live>,
     /// What the controls were at the start of the block.
@@ -515,6 +554,7 @@ impl Rack {
                 Some(outside) => Box::new(outside::Far {
                     own: outside.0.start(rate),
                     late: outside.0.latency(),
+                    tail: outside.0.tail(),
                 }),
                 None => (spec.make)(f64::from(rate), &values),
             };
@@ -527,8 +567,10 @@ impl Rack {
             controls.push(Some(live.clone()));
             let own = process.latency();
             debug_assert_eq!(own, insert.latency(spec, rate));
+            let from = insert.outside.as_ref();
             rack.slots.push(Slot {
                 process,
+                own: from.map(|o| Arc::as_ptr(&o.0).cast::<()>() as usize as u64),
                 spec,
                 live,
                 want: values.clone(),
@@ -607,8 +649,10 @@ impl Rack {
         let kind = |s: &Slot| {
             let fixed = s.spec.params.iter().zip(&s.current);
             let fixed = fixed.filter(|(p, _)| p.structural);
-            let fixed = fixed.map(|(_, x)| x.to_bits()).collect();
-            (s.spec.id, s.key.is_some(), fixed)
+            let fixed = fixed.map(|(_, x)| x.to_bits());
+            // Two of others are only alike if they are the same.
+            let own = s.own.iter().flat_map(|n| [*n as u32, (*n >> 32) as u32]);
+            (s.spec.id, s.key.is_some(), fixed.chain(own).collect())
         };
         self.slots.iter().map(kind).collect()
     }
@@ -704,6 +748,20 @@ impl Rack {
             slot.steer(1.);
             slot.blend = slot.target();
         }
+    }
+    /// Why this must not go into a file, if so. What is bypassed does not matter.
+    pub fn failed(&self) -> Option<String> {
+        let mut heard = self.slots.iter().filter(|s| s.sounds());
+        heard.find_map(|s| s.process.failed())
+    }
+    /// Whether all of it can be heard by now.
+    pub fn ready(&self) -> bool {
+        self.slots.iter().all(|s| s.process.ready())
+    }
+    /// Whether any rings on for longer by now than was reckoned with.
+    pub fn rings_longer(&self) -> bool {
+        let mut heard = self.slots.iter().filter(|s| s.sounds());
+        heard.any(|s| s.process.rings_longer())
     }
     pub fn moves(&self) -> bool {
         self.slots.iter().any(|s| !s.lines.is_empty())

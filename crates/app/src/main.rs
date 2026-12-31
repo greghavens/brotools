@@ -76,7 +76,7 @@ fn main() -> Result<()> {
                 from,
                 Path::new(dest),
                 range,
-                &mut Default::default(),
+                &mut desktop::pool(),
             )?;
             println!("Consolidated master inputs · {}", saved.display());
             Ok(())
@@ -137,7 +137,10 @@ fn main() -> Result<()> {
         {
             let path = Path::new(file);
             let doc = Session::load(path)?;
-            let player = doc.prepare(path)?;
+            let player = match command.as_str() {
+                "render" | "waveform" => doc.printer(path, &mut desktop::pool())?,
+                _ => doc.prepare(path)?,
+            };
             match (command.as_str(), rest) {
                 ("render", [out, start, end]) => {
                     player.bounce_range(Path::new(out), start.parse()?..end.parse()?)

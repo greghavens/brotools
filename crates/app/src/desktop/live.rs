@@ -1010,12 +1010,14 @@ impl Studio {
             pass: 1,
             written: None,
         });
+        let stamp = playback.stamp;
         self.playback = Some(playback);
         self.paused = false;
         self.aside = false;
         // It can be over before the next frame.
         self.scrolling.watch(true);
         self.prepared = self.setup();
+        self.prepared.4 = stamp;
         self.cursor = first;
         self.began = Some(began);
         self.playback_warning.clear();
@@ -1355,7 +1357,7 @@ impl Studio {
                         }
                     })
                     .and_then(|()| next.add_takes(&earlier))
-                    .and_then(|()| self.refresh(next, self.path.clone(), self.pool.clone()));
+                    .and_then(|()| self.keep_take(next));
                 match placed {
                     Ok(()) if new.is_empty() => {}
                     Ok(()) => {

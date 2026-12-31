@@ -428,17 +428,20 @@ impl Studio {
         let reserved = self.history.reserved(&self.path, &before);
         let watch = Arc::new(Watch::default());
         let seen = watch.clone();
+        let capture = self.hosts.capture(&doc);
         let worker = thread::Builder::new()
             .name("track-render".into())
             .spawn(move || {
+                // What is written sounds as what was heard last.
+                let told = |e: Box<dyn std::error::Error>| match e.is::<Cancelled>() {
+                    true => String::new(),
+                    false => e.to_string(),
+                };
+                capture.insist(&mut doc, Some(&seen)).map_err(told)?;
+                pool.watch = Some(seen.clone());
                 let before = doc.clone();
-                let made =
-                    work(&mut doc, &path, &mut pool, &reserved, &seen).map_err(|e| match e
-                        .is::<Cancelled>()
-                    {
-                        true => String::new(),
-                        false => e.to_string(),
-                    })?;
+                let made = work(&mut doc, &path, &mut pool, &reserved, &seen).map_err(told)?;
+                pool.watch = None;
                 let new = doc != before;
                 // Decode the new audio here and not in the window.
                 if new && let Err(e) = doc.audition(&path, &mut pool) {

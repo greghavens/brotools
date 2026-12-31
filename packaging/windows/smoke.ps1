@@ -17,6 +17,10 @@ function Run($file) {
 foreach ($pass in 'install', 'upgrade in place') {
     Run (Resolve-Path -LiteralPath $Setup).Path
     Check "$pass runs" ((& "$app\brotools.exe" --version) -eq "Bro Tools $Version")
+    # Alone it only says that Bro Tools has to start it, so it runs here.
+    $told = "$env:TEMP\brotools-helper.txt"
+    Start-Process -FilePath "$app\brotools-plugin-helper.exe" -NoNewWindow -Wait -RedirectStandardError $told
+    Check "$pass has the plug-in helper" ((Get-Content -Raw $told) -match 'only Bro Tools')
     Check "$pass has a Start menu entry" (Test-Path -LiteralPath $menu)
     Check "$pass opens .brotools files" ((Get-Item "$classes\.brotools").GetValue('') -eq 'BroTools.Session')
     Check "$pass offers to open .ptx files" ((Get-Item "$classes\.ptx\OpenWithProgids").GetValueNames() -contains 'BroTools.ProToolsSession')
@@ -33,6 +37,8 @@ if ($Mesa) {
         $drivers += "$app\$name"
     }
 }
+# Looks for no plug-ins on this computer. A path that is not whole names no folder.
+$env:BROTOOLS_CLAP_FOLDERS = 'none'
 Start-Process -FilePath $menu
 $window = $null
 for ($i = 0; $i -lt 120 -and -not $window; $i++) {
