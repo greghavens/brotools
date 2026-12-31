@@ -24,6 +24,9 @@ pub struct ClipProps {
     /// Multiplies the clip gain over time.
     #[serde(skip_serializing_if = "<[GainPoint]>::is_empty")]
     pub line: Arc<[GainPoint]>,
+    /// Clip gain that is kept and not heard. The clip plays at 0 dB meanwhile.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bypassed: Option<Box<Bypassed>>,
     /// The highest layer is heard alone where clips of a track overlap. Equal
     /// layers and both sides of a crossfade are summed.
     #[serde(skip_serializing_if = "bottom")]
@@ -493,6 +496,7 @@ impl Session {
                 let clip = &mut doc.tracks[t].clips[c];
                 clip.gain = 1.;
                 clip.props.line = Default::default();
+                clip.props.bypassed = None;
             }
             Ok(())
         })
@@ -648,7 +652,7 @@ fn raised(layer: i32, by: i64) -> Result<i32> {
     i32::try_from(i64::from(layer) + by).map_err(|_| "too many layers of clips".into())
 }
 /// Refuses more gain than a clip can have.
-fn loud(clip: &Clip) -> Result<()> {
+pub(super) fn loud(clip: &Clip) -> Result<()> {
     let top = clip.props.line.iter().map(|p| p.gain).fold(1f32, f32::max);
     let most = clip.gain.abs() * top;
     // Room for the rounding of 36 dB.
