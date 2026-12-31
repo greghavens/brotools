@@ -426,7 +426,7 @@ impl Studio {
         let reserved = self.history.reserved(&self.path, &before);
         let watch = Arc::new(Watch::default());
         let seen = watch.clone();
-        let capture = self.hosts.capture();
+        let capture = self.hosts.capture(&doc);
         let worker = thread::Builder::new()
             .name("track-render".into())
             .spawn(move || {
