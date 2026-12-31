@@ -344,13 +344,11 @@ fn load(
     cache: &Arc<disk::Cache>,
 ) -> Result<(Media, bool)> {
     // What is wrong with a file is told by whoever decodes it.
-    let layout = wav::layout(path).ok().flatten().filter(|l| {
-        let fits = l.spec.sample_rate == hz && matches!(l.spec.channels, 1 | 2);
-        fits && disk::size(l.frames) > left.min(most)
-    });
-    if let Some(layout) = layout {
-        let wide = layout.spec.channels == 2;
-        return Ok((disk::Recording::open(path, layout, expected, cache)?, wide));
+    let layout = wav::layout(File::open(path)?).ok().flatten();
+    if layout.is_some_and(|l| disk::size(l.frames) > left.min(most))
+        && let Some(own) = disk::Recording::open(path, hz, expected, cache)?
+    {
+        return Ok(own);
     }
     let (audio, wide) = decode(path, hz, expected)?;
     Ok((Media::held(Arc::new(audio)), wide))
