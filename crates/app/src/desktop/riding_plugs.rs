@@ -4,7 +4,7 @@
 use super::*;
 use brotools_engine::{
     GainPoint, PointEdit, edit_spots,
-    plugins::{BYPASS, Insert, Param, Paths, spec},
+    plugins::{BYPASS, Insert, Param, Paths, Role, spec},
 };
 
 /// The place of the bypass, behind all controls.
@@ -13,7 +13,8 @@ pub(in crate::desktop) const BYPASSED: u8 = u8::MAX;
 /// A control by its slot and by its place among the others.
 fn param(track: &Track, slot: u8, place: u8) -> Option<(&Insert, Option<&'static Param>)> {
     let insert = track.inserts.get(usize::from(slot))?;
-    let known = spec(&insert.plugin)?;
+    // Notes are changed before playback, where nothing can move.
+    let known = spec(&insert.plugin).filter(|s| s.role != Role::Notes)?;
     match place {
         BYPASSED => Some((insert, None)),
         n => {
@@ -222,7 +223,9 @@ impl Spots {
     }
     /// The value that goes with this one of the lead, as far off as they are.
     fn beside(&self, lead: &Self, frame: u64, at: f32) -> f32 {
-        (self.at(frame) + at - lead.at(frame)).clamp(0., 1.)
+        // The way first, so that none at all changes nothing.
+        let way = at - lead.at(frame);
+        (self.at(frame) + way).clamp(0., 1.)
     }
     /// How far the point that is here can go to that place.
     fn within(&self, from: u64, to: u64) -> u64 {
