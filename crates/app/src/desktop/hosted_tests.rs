@@ -670,7 +670,7 @@ fn copies_that_are_written_elsewhere_have_the_state_as_well() -> Result<()> {
     desk.studio.run(Action::Play)?;
     let mut doc = desk.studio.doc.clone().unwrap();
     desk.until("has learnt", |s| s.cursor > 42 * 128);
-    let capture = desk.studio.hosts.capture();
+    let capture = desk.studio.hosts.capture(&doc);
     capture.note(&mut doc, "Collected");
     let kept = doc.tracks[0].inserts[0].foreign.as_ref().unwrap();
     assert_eq!(kept.state, level(0.25));
@@ -815,12 +815,50 @@ fn a_render_that_waits_for_a_plug_in_can_be_cancelled() -> Result<()> {
     desk.studio.run(Action::Play)?;
     desk.until("plays", |s| s.cursor > 2_000);
     let mut doc = desk.studio.doc.clone().unwrap();
-    let capture = desk.studio.hosts.capture();
+    let capture = desk.studio.hosts.capture(&doc);
     let watch = brotools_engine::Watch::default();
     watch.cancel();
     let since = Instant::now();
     let told = capture.insist(&mut doc, Some(&watch)).unwrap_err();
     assert!(told.is::<brotools_engine::Cancelled>());
     assert!(since.elapsed() < Duration::from_millis(500));
+    Ok(())
+}
+
+/// Two answer a save, one of them late. The other is gone from the session by then.
+#[test]
+fn a_save_has_what_was_said_by_one_that_is_gone_since() -> Result<()> {
+    let (mut desk, plugs) = Desk::hosting(&["test/learn/40", "test/heavy/900"])?;
+    let first = desk.opened(&plugs, 0);
+    desk.opened(&plugs, 1);
+    desk.studio.run(Action::Play)?;
+    desk.until("has learnt", |s| s.cursor > 42 * 128);
+    let old = Session::load(&desk.studio.path)?;
+    assert!(old.tracks[0].inserts.is_empty());
+    let instance = desk.kept(0).instance;
+    desk.studio.run(Action::Save(false))?;
+    let mut doc = desk.studio.doc.clone().unwrap();
+    doc.tracks[0].inserts.clear();
+    let (path, pool) = (desk.studio.path.clone(), desk.studio.pool.clone());
+    desk.studio.refresh(doc, path, pool)?;
+    desk.look();
+    assert!(plugs.hosting(instance).is_none() && desk.studio.hosts.is_asking());
+    drop(first);
+    desk.until("saved", |s| !s.hosts.is_asking());
+    let told = &desk.studio.status;
+    assert!(
+        told.starts_with("Saved · ") && !told.contains("did not answer"),
+        "{told}"
+    );
+    let saved = Session::load(&desk.studio.path)?;
+    let kept = saved.tracks[0].inserts[0].foreign.as_ref().unwrap();
+    assert_eq!(kept.state, level(0.25));
+    // It is still gone from the open one, which is not saved.
+    assert!(
+        desk.studio.doc.as_ref().unwrap().tracks[0]
+            .inserts
+            .is_empty()
+    );
+    assert!(desk.studio.dirty());
     Ok(())
 }
