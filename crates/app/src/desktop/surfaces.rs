@@ -699,6 +699,7 @@ impl Studio {
     pub(super) fn button(&mut self, button: Button) {
         let playing = self.playback.is_some() && !self.paused;
         if button == Button::Stop {
+            self.sync.hand();
             self.quiet_auditions();
         }
         let action = match button {
