@@ -193,6 +193,10 @@ fn collect(
     Ok(())
 }
 
+/// How the tracks of the document begin that an export starts from. They go again, as
+/// far as others take their places. No track of a user is called like this.
+const TRACK: &str = "Blank \u{2020} ";
+
 /// Write the session into a hidden folder next to `to`, which must not exist. All that a
 /// Pro Tools session of ours cannot hold is named.
 pub fn export(
@@ -298,8 +302,12 @@ pub fn export(
     let path = home.join(name).with_added_extension("ptx");
     let project = path.with_extension("brotools");
     let raw = skeleton(depths, rate)?;
-    let out = Original::new(&path, raw, None, &project).rewrite(&now)?;
-    missing.extend(out.missing);
+    let out = Original::blank(&path, raw, &project).rewrite(&now)?;
+    let blank = |name: &str| name.starts_with(TRACK);
+    missing.extend(out.missing.into_iter().filter(|line| !blank(line)));
+    if out.reopened.tracks.iter().any(|t| blank(&t.name)) {
+        missing.push("No audio track goes along, so the new session has an empty one".into());
+    }
     publish(&path, |f| Ok(f.write_all(&out.bytes)?), || Ok(()))?;
     // Nobody gets a file that we cannot read ourselves.
     let opened = crate::open(&path, &Default::default())?;
