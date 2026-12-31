@@ -154,10 +154,10 @@ impl Toggle {
         let span = self.inside.as_ref()?.span.as_ref();
         span.map(|(span, _)| span)
     }
-    /// Its lane is gone, so it is one of the track.
-    pub fn leave_lane(&mut self) {
+    /// Its lane is this one now. Without any it is one of the track.
+    pub fn move_lane(&mut self, lane: Option<u64>) {
         if let Some((span, _)) = self.inside.as_mut().and_then(|i| i.span.as_mut()) {
-            *span = span.clone().in_lane(None);
+            *span = span.clone().in_lane(lane);
         }
     }
     /// The transport took the insertion point along, which selects nothing.
@@ -279,7 +279,7 @@ impl Studio {
             // The cursor goes there too, unless the session plays.
             if let Some(span) = span
                 && self
-                    .mark(tools::Span::over(span.tracks(), &(at..at)))
+                    .mark(tools::Span::over(span.tracks(), &(at..at)).in_lane(span.lane()))
                     .is_ok()
                 && let Some(point) = self.span.clone()
             {
