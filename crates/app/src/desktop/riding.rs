@@ -774,6 +774,11 @@ pub(super) struct Riding {
     /// Takes that were only chosen during this pass. Write mode leaves their mutes
     /// alone until one is pressed.
     picked: BTreeSet<usize>,
+    /// The Automation window.
+    pub writing: auto_window::Writing,
+    /// Tracks in write mode that had a control written until it was barred. They
+    /// go on in touch mode once the pass is over.
+    passed: BTreeSet<usize>,
     /// These are taken out of write mode, so nothing begins there.
     leaving: BTreeSet<usize>,
     /// What was written while an edit was prepared, and whether that goes on.
@@ -835,7 +840,7 @@ impl Riding {
             h.track = there.unwrap_or(h.track);
             there.is_some()
         });
-        for own in [&mut self.punched, &mut self.picked] {
+        for own in [&mut self.punched, &mut self.picked, &mut self.passed] {
             *own = own.iter().filter_map(|&i| place(i)).collect();
         }
         for stream in &mut self.streams {
@@ -875,6 +880,8 @@ impl Riding {
         (self.streams, self.holds, self.place) = Default::default();
         self.punched.clear();
         self.picked.clear();
+        self.passed.clear();
+        self.writing = Default::default();
         self.bounds.clear();
     }
     /// There are moves that the session does not have yet.
@@ -897,7 +904,39 @@ impl Riding {
     pub fn settle(&mut self) {
         self.holds.iter_mut().for_each(|h| h.stood = None);
     }
-    fn mode(&self, doc: &Session, i: usize) -> AutomationMode {
+    /// Takes the hands off all controls that may not be written any more. The
+    /// session has what was written of them.
+    pub fn let_barred_go(&mut self, doc: Option<&Session>) {
+        let Some(doc) = doc else { return };
+        for n in (0..self.holds.len()).rev() {
+            let hold = &self.holds[n];
+            if self.bar(doc, hold.track, hold.what).is_some() {
+                self.note_passed(doc, n);
+                self.holds.remove(n);
+            }
+        }
+    }
+    fn note_passed(&mut self, doc: &Session, n: usize) {
+        let hold = &self.holds[n];
+        let mode = doc.tracks[hold.track].props.automation.mode;
+        if !hold.fresh && mode == AutomationMode::Write {
+            self.passed.insert(hold.track);
+        }
+    }
+    /// The pass is over for these too. Returns whether there are any.
+    fn punch_passed(&mut self, doc: &Session) -> bool {
+        let mut all = std::mem::take(&mut self.passed);
+        all.retain(|&i| doc.tracks[i].props.automation.mode == AutomationMode::Write);
+        let any = !all.is_empty();
+        self.punched.append(&mut all);
+        any
+    }
+    /// Whether any control of this kind is being written.
+    pub fn writes_now(&self, which: impl Fn(What) -> bool) -> bool {
+        let mut open = self.holds.iter().filter(|h| h.open && !h.fresh);
+        open.any(|h| which(h.what))
+    }
+    pub fn mode(&self, doc: &Session, i: usize) -> AutomationMode {
         match self.punched.contains(&i) {
             true => AutomationMode::Touch,
             false => doc.tracks[i].props.automation.mode,
@@ -1257,7 +1296,7 @@ impl Studio {
     /// only be written.
     fn is_loose(&self, i: usize, what: What) -> bool {
         let Some(doc) = &self.doc else { return false };
-        let writes = self.rides() && self.riding.mode(doc, i).writes();
+        let writes = self.rides() && self.riding.may_write(doc, i, what);
         writes || self.riding.open(i, what).is_some() || !what.moves(&doc.tracks[i])
     }
     /// A hand is on this control, which moves its group too.
@@ -1282,7 +1321,7 @@ impl Studio {
         };
         let mut began = false;
         for n in doc.followers(i, what.attribute()) {
-            if !self.riding.mode(doc, n).writes() || !fits(&doc.tracks[n]) {
+            if !self.riding.may_write(doc, n, what) || !fits(&doc.tracks[n]) {
                 continue;
             }
             if self.riding.open(n, what).is_none() {
@@ -1458,9 +1497,11 @@ impl Studio {
         true
     }
     fn tell_kept(&mut self, i: usize, what: What) {
-        let how = match self.tape.live {
-            Some(_) => "It cannot be written during a recording",
-            None => "Write it in touch, latch or write mode while playing",
+        let Some(doc) = &self.doc else { return };
+        let how = match (&self.tape.live, self.riding.bar(doc, i, what)) {
+            (Some(_), _) => "It cannot be written during a recording",
+            (_, Some(bar)) => bar.why(),
+            _ => "Write it in touch, latch or write mode while playing",
         };
         let what = match what {
             What::Volume => "volume",
@@ -1470,10 +1511,8 @@ impl Studio {
             What::Mute => "mute",
             What::SendMute(_) => "send mute",
         };
-        if let Some(doc) = &self.doc {
-            let name = &doc.tracks[i].name;
-            self.status = format!("{name} follows its {what} automation · {how}");
-        }
+        let name = &doc.tracks[i].name;
+        self.status = format!("{name} follows its {what} automation · {how}");
     }
     /// Once in every frame of the window: go along with the transport, and let
     /// the session have what was moved.
@@ -1635,8 +1674,13 @@ impl Studio {
     }
     /// Whether the next pass writes tracks by itself.
     pub(super) fn writes_next(&self) -> bool {
-        let mut tracks = self.doc.iter().flat_map(|d| &d.tracks);
-        tracks.any(|t| t.props.automation.mode == AutomationMode::Write)
+        let Some(doc) = &self.doc else { return false };
+        let mut tracks = doc.tracks.iter().enumerate();
+        tracks.any(|(i, track)| {
+            let open = |what| self.riding.bar(doc, i, what).is_none();
+            track.props.automation.mode == AutomationMode::Write
+                && What::all(track).into_iter().any(open)
+        })
     }
     /// The session gets all that was played up to now.
     pub(super) fn follow_ride(&mut self) {
@@ -1780,7 +1824,7 @@ impl Studio {
             for what in own.into_iter().chain(sends) {
                 let was = &before.tracks[i];
                 let armed = self.riding.is_held(i, what);
-                let own = self.riding.mode(&before, i).writes() && fits(was);
+                let own = self.riding.may_write(&before, i, what) && fits(was);
                 if writes && (own || armed) {
                     held.push((i, what));
                 } else if what.moves(was) {
@@ -1911,6 +1955,9 @@ impl Studio {
             let writes = self.riding.mode(doc, i) == AutomationMode::Write;
             let writes = writes && !self.riding.leaving.contains(&i) && fits(track);
             for what in What::all(track).into_iter().filter(|_| writes) {
+                if self.riding.bar(doc, i, what).is_some() {
+                    continue;
+                }
                 // The button of a take that is not chosen is no mute, and neither is
                 // the press that chose it.
                 let closed = !chosen[i] || self.riding.picked.contains(&i);
@@ -1932,6 +1979,7 @@ impl Studio {
     fn close_all(&mut self, at: u64) -> Vec<Hold> {
         let mut held = Vec::new();
         let Some(doc) = &self.doc else { return held };
+        self.riding.punch_passed(doc);
         for hold in self.riding.holds.iter_mut().filter(|h| h.open && !h.fresh) {
             hold.note(at, near(doc));
             hold.open = false;
@@ -1962,8 +2010,8 @@ impl Studio {
         if held {
             // Nobody has heard these up to there.
             self.drop_fresh(|_| true);
-            self.close_all(at);
         }
+        self.close_all(at);
         self.end_step();
         held
     }
@@ -1971,13 +2019,32 @@ impl Studio {
     /// anything was held.
     pub(super) fn give_up(&mut self) -> bool {
         let Some(doc) = &self.doc else { return false };
-        let held = !self.riding.holds.is_empty();
+        let passed = self.riding.punch_passed(doc);
+        let held = !self.riding.holds.is_empty() || passed;
         for hold in self.riding.holds.drain(..).filter(|h| h.open && !h.fresh) {
             if doc.tracks[hold.track].props.automation.mode == AutomationMode::Write {
                 self.riding.punched.insert(hold.track);
             }
         }
         held
+    }
+    /// Ends what may not be written any more, as if it were let go here.
+    pub(super) fn hold_back(&mut self) {
+        let Some(doc) = &self.doc else { return };
+        let mut over = false;
+        for n in 0..self.riding.holds.len() {
+            let hold = &self.riding.holds[n];
+            if hold.open && self.riding.bar(doc, hold.track, hold.what).is_some() {
+                self.riding.note_passed(doc, n);
+                self.riding.holds[n].open = false;
+                over = true;
+            }
+        }
+        if over {
+            self.drop_fresh(|h| !h.open);
+            self.write_rides();
+            self.mix();
+        }
     }
     /// Ends what is being written, as an undo comes next. What is played after
     /// that belongs to another state, so no track goes on by itself.
@@ -1996,6 +2063,7 @@ impl Studio {
         }
         self.write_rides();
         self.riding.spent = true;
+        self.riding.passed.clear();
         if let Some(doc) = &self.doc {
             self.history.close(doc);
         }
@@ -2331,4 +2399,4 @@ mod pans;
 mod sends;
 #[cfg(test)]
 #[path = "riding_tests.rs"]
-mod tests;
+pub(super) mod tests;
