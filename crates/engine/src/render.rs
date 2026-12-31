@@ -455,12 +455,14 @@ impl Session {
     fn clip_spans(&self, i: usize, score: &midi::Score, whole: bool) -> Vec<Range<u64>> {
         let track = &self.tracks[i];
         let layers = clips::Layers::new(&track.clips);
-        let heard = track.clips.iter().enumerate().filter(|(_, c)| !c.muted);
+        let sounds = |c: &&Clip| !c.muted && !c.holds_notes();
+        let heard = track.clips.iter().enumerate();
+        let heard = heard.filter(|(_, c)| sounds(c));
         let mut spans = heard
             .flat_map(|(n, _)| layers.audible(n))
             .collect::<Vec<_>>();
         if whole {
-            spans.extend(track.clips.iter().filter(|c| !c.muted).map(Clip::span));
+            spans.extend(track.clips.iter().filter(sounds).map(Clip::span));
         }
         let notes = score.notes[i].iter().filter(|n| n.stop > n.start);
         let first = notes.clone().map(|n| n.start).min();
