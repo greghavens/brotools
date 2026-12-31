@@ -387,7 +387,7 @@ impl Thin {
     }
 }
 
-trait Point: Copy {
+pub(super) trait Point: Copy {
     fn frame(self) -> u64;
     fn step(self) -> bool;
     fn spot(self) -> [f32; 2];
@@ -495,7 +495,7 @@ fn tidy<P: Point>(points: &mut Vec<P>, made: &[u64]) {
     }
     *points = out;
 }
-fn part<P: Point>(points: &[P], range: &Range<u64>) -> Vec<P> {
+pub(super) fn part<P: Point>(points: &[P], range: &Range<u64>) -> Vec<P> {
     let mut out = Vec::new();
     out.extend(value(points, range.start));
     let inside = |p: &&P| range.start < p.frame() && p.frame() < range.end;
@@ -512,7 +512,7 @@ fn part<P: Point>(points: &[P], range: &Range<u64>) -> Vec<P> {
 }
 /// Put these points in place of what is in each of the ranges, which come one
 /// after the other. `rest` is the value of a lane without points.
-fn woven<P: Point>(points: &[P], pieces: &[(Range<u64>, Vec<P>)], rest: P) -> Vec<P> {
+pub(super) fn woven<P: Point>(points: &[P], pieces: &[(Range<u64>, Vec<P>)], rest: P) -> Vec<P> {
     let own = [rest.with(0, rest.spot(), false)];
     let points = if points.is_empty() { &own } else { points };
     let many = pieces.iter().map(|p| p.1.len() + 3).sum::<usize>();
@@ -556,7 +556,7 @@ fn woven<P: Point>(points: &[P], pieces: &[(Range<u64>, Vec<P>)], rest: P) -> Ve
     out
 }
 /// Take the points out. What is on either side keeps its slope.
-fn cleared<P: Point>(points: &[P], range: &Range<u64>) -> Vec<P> {
+pub(super) fn cleared<P: Point>(points: &[P], range: &Range<u64>) -> Vec<P> {
     let mut out = Vec::<P>::with_capacity(points.len() + 2);
     out.extend(points.iter().filter(|p| p.frame() < range.start));
     out.extend(value(points, range.start));
@@ -1048,8 +1048,8 @@ impl Session {
     }
 }
 /// Points one paste may make on all tracks and sends.
-const MOST: u64 = 1_000_000;
-const FULL: &str = "the range holds too many copies";
+pub(super) const MOST: u64 = 1_000_000;
+pub(super) const FULL: &str = "the range holds too many copies";
 fn still(pan: Pan) -> PanPoint {
     PanPoint {
         frame: 0,
@@ -1078,7 +1078,7 @@ fn fill<'a, P: Point + 'a, L: AsRef<[P]>>(
     }
 }
 /// Copies one after the other, the last one cut to fit.
-fn tiles<P: Point>(new: &[P], frames: u64, length: u64) -> Vec<P> {
+pub(super) fn tiles<P: Point>(new: &[P], frames: u64, length: u64) -> Vec<P> {
     let mut all = Vec::new();
     let mut at = 0;
     while at < length {
