@@ -2,28 +2,37 @@
 //! for it, on the thread of the window, so it is undone and refused as those are. A
 //! script answers no questions: what would ask one is refused.
 use super::*;
-use brotools_engine::{Location, Track};
+use brotools_engine::Location;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 use wire::{Asked, Reply, Server};
 
 pub(super) const NAME: &str = "Answer Scripts on This Computer";
-const BUSY: &str = "Bro Tools has a dialog open. Close it first.";
+const BUSY: &str = "a dialog is open or a control is held in the window";
 
-/// Something that goes on after its command.
-enum Job {
-    Save,
-    Bounce(PathBuf),
-}
 #[derive(Default)]
 pub(super) struct Scripts {
     server: Option<Server>,
-    job: Option<(Job, Asked)>,
+    /// Waits for the end of the one save, bounce or take that it has begun.
+    waits: Option<(Wait, Asked)>,
+    /// What runs now is for a script alone, so it asks no questions.
+    pub quiet: bool,
+}
+/// What ends later than its command.
+#[derive(Clone, Copy, PartialEq)]
+enum Wait {
+    Save,
+    Bounce,
+    Take,
 }
 /// How a command ends.
 enum Made {
     Now(Value),
-    Later(Job),
+    /// Whoever ends what it has begun says how that went.
+    Later(Wait),
 }
 type Line = serde_json::Map<String, Value>;
 
@@ -54,6 +63,11 @@ fn decibels(gain: f32) -> Value {
     }
 }
 
+fn path_text(path: &Path) -> Result<&str> {
+    let own = path.to_str();
+    own.ok_or_else(|| format!("the path {} is no plain text", path.display()).into())
+}
+
 /// Sends lines to the Bro Tools that runs, and prints what it answers.
 pub(crate) fn send(lines: impl Iterator<Item = Result<String>>) -> Result<()> {
     wire::talk(&wire::place()?, lines, |answer| println!("{answer}"))
@@ -78,7 +92,6 @@ impl Studio {
     }
     /// Does what scripts have asked for since the last frame.
     pub(super) fn answer_scripts(&mut self) {
-        self.end_script_job();
         while let Some(asked) = self.scripts.server.as_ref().and_then(Server::next) {
             if !asked.take() {
                 continue;
@@ -89,9 +102,9 @@ impl Studio {
             };
             let done = match made {
                 Ok(Made::Now(value)) => Ok(value),
-                Ok(Made::Later(job)) => {
+                Ok(Made::Later(what)) => {
                     let _ = asked.reply.try_send(Reply::Later);
-                    self.scripts.job = Some((job, asked));
+                    self.scripts.waits = Some((what, asked));
                     continue;
                 }
                 Err(e) => Err(e.to_string()),
@@ -99,59 +112,38 @@ impl Studio {
             let _ = asked.reply.try_send(Reply::Done(done));
         }
     }
-    fn end_script_job(&mut self) {
-        let goes_on = match &self.scripts.job {
-            None => return,
-            Some((Job::Save, _)) => self.hosts.is_asking(),
-            Some((Job::Bounce(_), _)) => self.rendering(),
-        };
-        if goes_on {
-            return;
-        }
-        let Some((job, asked)) = self.scripts.job.take() else {
-            return;
-        };
-        let failed = self.status.strip_prefix("Error · ").map(str::to_owned);
-        let done = match (failed, job) {
-            (Some(why), _) => Err(why),
-            (None, Job::Save) => match self.unwritten.take() {
-                Some(asked) => Err(asked.says()),
-                None => Ok(self.script_session()),
-            },
-            (None, Job::Bounce(file)) => match file.is_file() {
-                true => Ok(json!({"file": file})),
-                false => Err("the bounce was cancelled".into()),
-            },
-        };
-        let _ = asked.reply.try_send(Reply::Done(done));
-    }
-    /// Takes back a question that a command has opened, and refuses with it.
-    fn unasked(&mut self) -> std::result::Result<(), String> {
-        if let Some(asked) = self.unwritten.take() {
-            return Err(asked.says());
-        }
-        match self.asked() {
-            true => Err("this needs an answer in the window".into()),
-            false => Ok(()),
+    /// What a script waited for is over, with this outcome.
+    fn answer_waiting(&mut self, what: Wait, done: Result<Value>) {
+        if let Some((_, asked)) = self.scripts.waits.take_if(|w| w.0 == what) {
+            let done = done.map_err(|e| e.to_string());
+            let _ = asked.reply.try_send(Reply::Done(done));
         }
     }
-    /// Runs a command of the window that says in the status line what went wrong.
-    fn watched(&mut self, act: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
-        let asked = self.asked();
-        let old = std::mem::take(&mut self.status);
-        let done = act(self);
-        if let Err(e) = &done {
-            self.status = format!("Error · {e}");
-        }
-        let failed = self.status.strip_prefix("Error · ").map(str::to_owned);
-        if self.status.is_empty() {
-            self.status = old;
-        }
-        done?;
-        if !asked {
-            self.unasked()?;
-        }
-        failed.map_or(Ok(()), |why| Err(why.into()))
+    pub(super) fn end_script(&mut self, saved: std::result::Result<(), String>) {
+        let done = saved.map_err(Into::into).map(|()| self.script_session());
+        self.answer_waiting(Wait::Save, done);
+    }
+    pub(super) fn end_script_bounce(&mut self, made: &Result<Option<Vec<PathBuf>>>) {
+        let done = match made {
+            Err(e) => Err(e.to_string().into()),
+            Ok(None) => Err("the bounce was cancelled".into()),
+            Ok(Some(files)) => {
+                let files = files.iter().map(|f| path_text(f));
+                files
+                    .collect::<Result<Vec<_>>>()
+                    .map(|f| json!({"files": f}))
+            }
+        };
+        self.answer_waiting(Wait::Bounce, done);
+    }
+    /// A take is over. Nobody waits for one that ended by itself.
+    pub(super) fn end_script_take(&mut self, said: std::result::Result<String, String>) {
+        let done = said.map_err(Into::into).map(|said| {
+            let mut now = self.script_transport();
+            now["take"] = said.into();
+            now
+        });
+        self.answer_waiting(Wait::Take, done);
     }
     fn script(&mut self, line: &Line) -> Result<Made> {
         let command = words(line, "command")?;
@@ -167,41 +159,56 @@ impl Studio {
         if let Some(known) = known {
             return Ok(Made::Now(known));
         }
-        if command == "stop" {
-            self.watched(|s| match s.recording.is_some() {
-                true => s.finish_take(),
-                false => s.run(Action::Stop),
-            })?;
-            return Ok(Made::Now(self.script_transport()));
-        }
-        if self.rendering() || self.recording.is_some() {
+        let runs = self.playback.is_some() || self.tape.live.is_some() || self.waiting();
+        let stops = command == "stop" && (runs || self.recording.is_some());
+        if !stops && (self.rendering() || self.recording.is_some()) {
             return Err("wait for the running render or recording".into());
         }
-        if self.dialog_open() {
+        // Only what plays or records can be stopped at any time.
+        if !stops && self.occupied() {
             return Err(BUSY.into());
         }
-        if self.drag.is_some() || self.turning.is_some() {
-            return Err("the mouse is moving something in the window".into());
+        let begins = matches!(command, "save" | "bounce") || stops && self.tape.live.is_some();
+        if begins && self.scripts.waits.is_some() {
+            return Err("a script waits for a save, a bounce or a take already".into());
+        }
+        if stops && self.recording.is_some() {
+            self.finish_take()?;
+            return Ok(Made::Now(self.script_transport()));
+        }
+        if command == "stop" {
+            self.run(Action::Stop)?;
+            return Ok(match self.tape.live {
+                Some(_) => Made::Later(Wait::Take),
+                None => Made::Now(self.script_transport()),
+            });
         }
         self.opened()?;
+        // What was moved by hand until now is a step of its own.
+        self.commit_pending_mix();
         let made = match command {
             "play" => {
                 if self.playback.is_none() || self.paused {
-                    self.watched(|s| s.run(Action::Play))?;
+                    self.run(Action::Play)?;
+                    if self.stopped() && !self.waiting() {
+                        return Err("playback did not begin".into());
+                    }
                 }
                 self.script_transport()
             }
             "record" => {
-                if self.tape.live.is_some() {
+                // In a pass for punches this is what the button does there.
+                let live = self.tape.live.as_ref();
+                if live.is_some_and(|l| l.button() || !l.takes_punches()) {
                     return Err("it is recording already".into());
                 }
-                self.watched(|s| s.run(Action::Record))?;
+                self.run(Action::Record)?;
                 self.script_transport()
             }
             "locate" => {
                 let at = number(line, "at")?;
                 self.inside(at)?;
-                self.watched(|s| s.run(Action::Seek(at)))?;
+                self.run(Action::Seek(at))?;
                 self.script_transport()
             }
             "select" => {
@@ -213,26 +220,24 @@ impl Studio {
                 let kind = line.get("kind").map(|_| words(line, "kind")).transpose()?;
                 let stereo = line.get("stereo").and_then(Value::as_bool).unwrap_or(false);
                 let kind = kind.unwrap_or("audio");
-                let mut at = 0;
-                self.watched(|s| {
-                    at = s.add_track_of(name, kind, stereo)?;
-                    Ok(())
-                })?;
+                let at = self.add_track_of(name, kind, stereo)?;
                 self.script_track(at)?
             }
             "rename" => {
                 let (i, name) = (self.track_of(line)?, words(line, "name")?.to_owned());
-                self.watched(|s| {
-                    s.rework("Renamed", |d, _, _| {
-                        d.rename_tracks(&BTreeMap::from([(i, name)]))?;
-                        Ok(BTreeSet::from([i]))
-                    })
+                self.rework("Renamed", |d, _, _| {
+                    d.rename_tracks(&BTreeMap::from([(i, name)]))?;
+                    Ok(BTreeSet::from([i]))
                 })?;
                 self.script_track(i)?
             }
             "mute" => {
                 let (i, on) = (self.track_of(line)?, switch(line)?);
-                self.script_mix(i, |t| t.mute = on)?;
+                if self.riding.mute(self.opened()?, i, self.cursor) != on {
+                    let kept = self.press_mutes(on, |d| d.set_mute(i, on))?;
+                    self.commit_pending_mix();
+                    kept.map_or(Ok(()), Err)?;
+                }
                 self.script_track(i)?
             }
             "volume" => {
@@ -246,27 +251,35 @@ impl Studio {
                 if !(0.0..=4.).contains(&gain) {
                     return Err("a fader ends at +12 dB".into());
                 }
-                self.script_mix(i, |t| t.gain = gain as f32)?;
+                let gain = gain as f32;
+                if self.riding.fader(self.opened()?, i, self.cursor) != gain {
+                    let kept = self.turn_volume(i, gain)?;
+                    self.mix();
+                    self.commit_pending_mix();
+                    kept.map_or(Ok(()), Err)?;
+                }
                 self.script_track(i)?
             }
             "solo" => {
                 let (i, on) = (self.track_of(line)?, switch(line)?);
-                if self.solo.has(i) != on {
-                    self.watched(|s| {
-                        s.answer(i, tracks::Ask::Solo(solo::Press::Toggle));
-                        Ok(())
-                    })?;
+                if self.solo.has(i) != on
+                    && let Some(doc) = &self.doc
+                {
+                    self.solo.press(doc, i, solo::Press::Toggle);
+                    self.mix();
+                    if self.solo.has(i) != on {
+                        return Err("the solo of this track did not change".into());
+                    }
                 }
                 self.script_track(i)?
             }
             "arm" => {
                 let (i, on) = (self.track_of(line)?, switch(line)?);
                 if self.arm.ready(i) != on {
-                    let press = arm::Press::Record(arm::Reach::One);
-                    self.watched(|s| {
-                        s.answer(i, tracks::Ask::Arm(press));
-                        Ok(())
-                    })?;
+                    self.press_arm(i, arm::Press::Record(arm::Reach::One))?;
+                    if self.arm.ready(i) != on {
+                        return Err("this track cannot be record-enabled as it is".into());
+                    }
                 }
                 self.script_track(i)?
             }
@@ -276,7 +289,7 @@ impl Studio {
                 let files = files.ok_or("\"files\" has to be a list of audio files")?;
                 let path = |v: &Value| file(v.as_str().ok_or("a file has to be a text")?);
                 let files = files.iter().map(path).collect::<Result<Vec<_>>>()?;
-                self.watched(|s| s.run(Action::Import(files, false)))?;
+                self.run(Action::Import(files, false))?;
                 self.script_tracks()?
             }
             "save" => {
@@ -287,13 +300,19 @@ impl Studio {
                 if !has_file {
                     return Err("choose a name in the window with Save As first".into());
                 }
-                self.watched(|s| s.run(Action::Save(false)))?;
-                if self.hosts.is_asking() {
-                    return Ok(Made::Later(Job::Save));
+                self.scripts.quiet = true;
+                let done = self.run(Action::Save(false));
+                self.scripts.quiet = false;
+                done?;
+                if self.hosts.is_told() {
+                    return Ok(Made::Later(Wait::Save));
                 }
                 self.script_session()
             }
-            "bounce" => return self.script_bounce(line).map(Made::Later),
+            "bounce" => {
+                self.script_bounce(line)?;
+                return Ok(Made::Later(Wait::Bounce));
+            }
             "add_location" => {
                 self.script_location(line)?;
                 json!(self.opened()?.locations)
@@ -304,18 +323,17 @@ impl Studio {
                 let own = all.find(|l| u64::from(l.number) == n).cloned();
                 let own = own.ok_or("there is no memory location of this number")?;
                 self.inside(own.end.unwrap_or(own.start).max(own.start))?;
-                self.watched(|s| {
-                    s.recall(&own);
-                    Ok(())
-                })?;
+                self.go_to_location(&own)?;
                 self.script_transport()
             }
             "undo" | "redo" => {
-                let before = self.history.done();
-                self.watched(|s| s.run(Action::Undo(command == "redo")))?;
-                if self.history.done() == before {
+                self.note_choice();
+                self.catch_up();
+                self.landing = None;
+                if !self.step(command == "redo")? {
                     return Err(format!("there is nothing to {command}").into());
                 }
+                self.note_choice();
                 self.script_session()
             }
             _ => return Err(format!("there is no command {command:?}").into()),
@@ -347,16 +365,6 @@ impl Studio {
             (None, _) => Err(format!("there is no track {own}").into()),
         }
     }
-    /// Moves controls of a strip as the mouse does.
-    fn script_mix(&mut self, i: usize, set: impl FnOnce(&mut Track)) -> Result<()> {
-        let mut next = self.opened()?.tracks[i].clone();
-        set(&mut next);
-        self.watched(|s| {
-            s.answer(i, tracks::Ask::Mix(Box::new(next)));
-            s.commit_pending_mix();
-            Ok(())
-        })
-    }
     fn script_select(&mut self, line: &Line) -> Result<()> {
         let (start, end) = (number(line, "start")?, number(line, "end")?);
         if end < start {
@@ -375,7 +383,7 @@ impl Studio {
         self.selection = None;
         self.span = Some(tools::Span::over(*first..=*last, &(start..end)));
         if self.stopped() {
-            self.watched(|s| s.run(Action::Place(start)))?;
+            self.run(Action::Place(start))?;
         }
         Ok(())
     }
@@ -397,36 +405,34 @@ impl Studio {
             comments: String::new(),
         });
         Location::validate(&all)?;
-        self.watched(|s| s.commit_locations(all))
+        self.commit_locations(all)
     }
-    fn script_bounce(&mut self, line: &Line) -> Result<Job> {
+    fn script_bounce(&mut self, line: &Line) -> Result<()> {
         let to = file(words(line, "file")?)?;
-        let wav = to
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
-        let name = to.file_stem().and_then(|n| n.to_str()).filter(|_| wav);
-        let name = name.ok_or("\"file\" has to end in .wav")?.to_owned();
+        let name = to.file_name().and_then(|n| n.to_str());
+        let name = name.and_then(|n| n.strip_suffix(".wav"));
+        let name = name.ok_or("\"file\" has to end in .wav")?;
+        // The file gets exactly this name, or none is written.
+        if brotools_engine::file_base(name)? != name {
+            return Err("a file name cannot begin or end with a blank".into());
+        }
         if to.symlink_metadata().is_ok() {
             return Err(format!("{} exists already", to.display()).into());
         }
         let folder = to.parent().filter(|f| f.is_dir());
-        let folder = folder
-            .ok_or("the folder of this file does not exist")?
-            .to_owned();
-        let whole = to.with_file_name(format!("{name}.wav"));
-        // Its progress is on show for as long as it takes, which asks nothing.
-        self.status.clear();
-        self.bounce_to(name, folder)?;
-        Ok(Job::Bounce(whole))
+        let folder = folder.ok_or("the folder of this file does not exist")?;
+        self.bounce_to(name.to_owned(), folder.to_owned())
     }
     fn script_session(&self) -> Value {
         let doc = self.doc.as_ref();
-        let name = self.path.file_stem().unwrap_or_default();
+        // A name can hold what no text can. That is told apart from none.
+        let path = path_text(&self.path);
         json!({
             "program": concat!("Bro Tools ", env!("CARGO_PKG_VERSION")),
             "open": doc.is_some(),
-            "name": name.to_string_lossy(),
-            "path": self.path,
+            "name": self.path.file_stem().unwrap_or_default().to_str(),
+            "path": path.as_ref().ok(),
+            "path_error": path.as_ref().err().map(ToString::to_string),
             "sample_rate": doc.map(|d| d.sample_rate),
             "end": self.end,
             "tracks": doc.map(|d| d.rows().count()),
@@ -453,8 +459,13 @@ impl Studio {
         }))
     }
     fn script_transport(&self) -> Value {
+        let live = self.tape.live.as_ref();
         let state = match &self.playback {
-            _ if self.recording.is_some() || self.tape.live.is_some() => "recording",
+            _ if self.recording.is_some() || live.is_some_and(live::Live::records_now) => {
+                "recording"
+            }
+            _ if live.is_some() => "playing",
+            _ if self.waiting() => "waiting",
             Some(_) if !self.paused => "playing",
             _ if self.paused => "paused",
             _ => "stopped",
