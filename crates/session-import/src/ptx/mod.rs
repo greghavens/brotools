@@ -462,6 +462,7 @@ fn settle_paths(session: &mut Session, project: &Path) {
     let home = project.parent().unwrap_or(Path::new(""));
     let mut known = HashMap::new();
     let clips = session.tracks.iter_mut().flat_map(|t| &mut t.clips);
+    let clips = clips.chain(&mut session.loose);
     for (media, _) in clips.flat_map(|c| c.files_mut()) {
         let path = known.entry(media.clone()).or_insert_with(|| {
             let found = kept(project, &home.join(&*media));
