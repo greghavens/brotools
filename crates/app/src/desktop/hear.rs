@@ -930,7 +930,10 @@ impl Studio {
     /// fades out, a note that is tried or a preview.
     pub(super) fn sounds(&self) -> bool {
         let transport = self.playback.is_some() || self.retiring.is_some();
-        transport || !self.editors.ringing.is_empty() || self.suites.previews()
+        transport
+            || !self.editors.ringing.is_empty()
+            || self.suites.previews()
+            || self.scrub.is_some()
     }
     /// The tracks that are heard while keyboards play on them, each once, and
     /// which keyboards. That is so at any time, as nothing else plays those notes.
