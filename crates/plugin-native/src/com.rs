@@ -5,7 +5,6 @@
 //! table of functions, which begins with the three of `Unknown`. `tables!` writes these
 //! down. Nothing can prove that a plug-in keeps to them, so all this runs only in the
 //! helper, a process of its own that has nothing to lose.
-#![allow(unsafe_code)]
 use std::{
     collections::BTreeMap,
     ffi::{CStr, CString, c_char, c_void},
@@ -14,7 +13,7 @@ use std::{
     ptr::{NonNull, null, null_mut},
     sync::{
         Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
 };
 
@@ -87,6 +86,8 @@ pub struct Unknown {
 /// # Safety
 /// It is laid out as in C and begins with `Unknown`, and the id is that of an interface
 /// with just these functions.
+// SAFETY: whoever calls it passes on what a plug-in has given.
+#[allow(unsafe_code)]
 pub unsafe trait Table: 'static {
     const IID: Iid;
 }
@@ -100,6 +101,7 @@ macro_rules! tables {
             $(pub $f: unsafe extern "system" fn(This $(, $t)*) $(-> $r)?,)*
         }
         // SAFETY: see the macro, and the published headers for the order.
+        #[allow(unsafe_code)]
         unsafe impl Table for $name {
             const IID: Iid = iid([$a, $b, $c, $d]);
         }
@@ -307,6 +309,7 @@ pub struct Context {
 }
 /// All numbers and texts, for which nothing at all is sound.
 trait Zero: Copy {
+    #[allow(unsafe_code)]
     fn zero() -> Self {
         // SAFETY: only the types below have it, which are numbers through and through.
         unsafe { std::mem::zeroed() }
@@ -322,8 +325,10 @@ impl Zero for Info {}
 pub struct Ptr<T: Table>(NonNull<*const T>);
 // SAFETY: counting is safe from any thread by the rules of VST3, and which thread may call
 // what is kept by `vst3.rs`.
+#[allow(unsafe_code)]
 unsafe impl<T: Table> Send for Ptr<T> {}
 // SAFETY: the same.
+#[allow(unsafe_code)]
 unsafe impl<T: Table> Sync for Ptr<T> {}
 macro_rules! call {
     ($own:expr, $f:ident $(, $a:expr)*) => {{
@@ -331,7 +336,9 @@ macro_rules! call {
         // SAFETY: the object lives as long as its `Ptr`, and its table is of this kind,
         // as the plug-in said when it was asked for that id. What is passed is alive for
         // the call.
-        unsafe { ((**this).$f)(this.cast() $(, $a)*) }
+        #[allow(unsafe_code)]
+        let done = unsafe { ((**this).$f)(this.cast() $(, $a)*) };
+        done
     }};
 }
 impl<T: Table> Ptr<T> {
@@ -339,9 +346,12 @@ impl<T: Table> Ptr<T> {
     ///
     /// # Safety
     /// It is null or an object with this table.
+    // SAFETY: whoever calls it passes on what a plug-in has given.
+    #[allow(unsafe_code)]
     unsafe fn taken(this: This) -> Option<Self> {
         NonNull::new(this.cast()).map(Self)
     }
+    #[allow(unsafe_code)]
     fn unknown(&self) -> &Unknown {
         // SAFETY: every table begins with this one, see `Table`.
         unsafe { &*(*self.0.as_ptr()).cast::<Unknown>() }
@@ -349,6 +359,7 @@ impl<T: Table> Ptr<T> {
     pub fn this(&self) -> This {
         self.0.as_ptr().cast()
     }
+    #[allow(unsafe_code)]
     pub fn query<U: Table>(&self) -> Option<Ptr<U>> {
         let mut there = null_mut();
         // SAFETY: as in `call!`. What comes back has the table that was asked for.
@@ -359,6 +370,7 @@ impl<T: Table> Ptr<T> {
     }
 }
 impl<T: Table> Drop for Ptr<T> {
+    #[allow(unsafe_code)]
     fn drop(&mut self) {
         // SAFETY: this is the one count that it took.
         unsafe { (self.unknown().release)(self.this()) };
@@ -419,6 +431,7 @@ impl Ptr<Factory> {
             call!(own, host, host.this());
         }
     }
+    #[allow(unsafe_code)]
     pub fn make<T: Table>(&self, id: &Iid) -> Option<Ptr<T>> {
         let mut there = null_mut();
         let done = call!(self, make, id, &T::IID, &mut there);
@@ -447,8 +460,9 @@ impl Ptr<Component> {
         let mut bus = Bus::zero();
         (call!(self, bus, 0, way, n, &mut bus) == OK).then_some(bus)
     }
+    /// One that knows no other way always has it open.
     pub fn open_bus(&self, way: i32, n: i32, on: bool) -> bool {
-        call!(self, open_bus, 0, way, n, on.into()) == OK
+        matches!(call!(self, open_bus, 0, way, n, on.into()), OK | NOT_THERE)
     }
     pub fn activate(&self, on: bool) -> bool {
         matches!(call!(self, activate, on.into()), OK | NOT_THERE)
@@ -456,8 +470,9 @@ impl Ptr<Component> {
     pub fn load(&self, from: &Ours<Stream>) -> bool {
         call!(self, load, from.this()) == OK
     }
-    pub fn save(&self, to: &Ours<Stream>) -> bool {
-        call!(self, save, to.this()) == OK
+    pub fn save(&self, most: usize) -> Result<Option<Vec<u8>>, Failed> {
+        let to = Stream::of(&[], most);
+        to.said(call!(self, save, to.this()))
     }
 }
 impl Ptr<Processor> {
@@ -527,14 +542,16 @@ impl Ptr<Controller> {
     pub fn end(&self) {
         call!(self, end);
     }
-    pub fn hear(&self, from: &Ours<Stream>) {
-        call!(self, hear, from.this());
+    /// Where the component stands. Not every one wants to know.
+    pub fn hear(&self, from: &Ours<Stream>) -> bool {
+        matches!(call!(self, hear, from.this()), OK | NOT_THERE)
     }
-    pub fn load(&self, from: &Ours<Stream>) {
-        call!(self, load, from.this());
+    pub fn load(&self, from: &Ours<Stream>) -> bool {
+        call!(self, load, from.this()) == OK
     }
-    pub fn save(&self, to: &Ours<Stream>) -> bool {
-        call!(self, save, to.this()) == OK
+    pub fn save(&self, most: usize) -> Result<Option<Vec<u8>>, Failed> {
+        let to = Stream::of(&[], most);
+        to.said(call!(self, save, to.this()))
     }
     pub fn count(&self) -> i32 {
         call!(self, count)
@@ -569,6 +586,7 @@ pub struct Buses {
     table: Vec<Channels>,
 }
 // SAFETY: its pointers lead only to its own samples.
+#[allow(unsafe_code)]
 unsafe impl Send for Buses {}
 impl Buses {
     pub fn new(channels: &[usize], frames: usize) -> Self {
@@ -621,8 +639,10 @@ pub struct Object<G: Give> {
 /// One of them, which goes once nobody has it.
 pub struct Ours<G: Give>(NonNull<Object<G>>);
 // SAFETY: it is counted with atomics, and `Give` is both.
+#[allow(unsafe_code)]
 unsafe impl<G: Give> Send for Ours<G> {}
 // SAFETY: the same.
+#[allow(unsafe_code)]
 unsafe impl<G: Give> Sync for Ours<G> {}
 impl<G: Give> Ours<G> {
     pub fn new(own: G) -> Self {
@@ -636,14 +656,9 @@ impl<G: Give> Ours<G> {
     pub fn this(&self) -> This {
         self.0.as_ptr().cast()
     }
-    /// Counted for whoever gets it.
-    pub fn given(self) -> This {
-        let this = self.this();
-        std::mem::forget(self);
-        this
-    }
 }
 impl<G: Give> Clone for Ours<G> {
+    #[allow(unsafe_code)]
     fn clone(&self) -> Self {
         // SAFETY: it lives as long as anybody has it, as this does.
         unsafe { add::<G>(self.this()) };
@@ -651,6 +666,7 @@ impl<G: Give> Clone for Ours<G> {
     }
 }
 impl<G: Give> Drop for Ours<G> {
+    #[allow(unsafe_code)]
     fn drop(&mut self) {
         // SAFETY: this is the one count that it has.
         unsafe { release::<G>(self.this()) };
@@ -658,6 +674,7 @@ impl<G: Give> Drop for Ours<G> {
 }
 impl<G: Give> Deref for Ours<G> {
     type Target = G;
+    #[allow(unsafe_code)]
     fn deref(&self) -> &G {
         // SAFETY: it lives as long as anybody has it, and is never changed.
         unsafe { &self.0.as_ref().own }
@@ -674,12 +691,13 @@ pub const fn unknown<G: Give>() -> Unknown {
 ///
 /// # Safety
 /// It came from `Ours::this` of the same kind, and somebody still has it.
+#[allow(unsafe_code)]
 pub unsafe fn own<'a, G: Give>(this: This) -> &'a G {
     // SAFETY: as said above.
     unsafe { &(*this.cast::<Object<G>>()).own }
 }
-// SAFETY of all the functions below: plug-ins get them only in the table of an object of
-// ours, so `this` is one, and pointers are null or as the interface says.
+// SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn query<G: Give>(this: This, id: *const Iid, to: *mut This) -> i32 {
     unsafe {
         if id.is_null() || to.is_null() {
@@ -696,12 +714,16 @@ unsafe extern "system" fn query<G: Give>(this: This, id: *const Iid, to: *mut Th
         there.map_or(NO_INTERFACE, |_| OK)
     }
 }
+// SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn add<G: Give>(this: This) -> u32 {
     unsafe {
         let count = &(*this.cast::<Object<G>>()).count;
         count.fetch_add(1, Ordering::Relaxed) + 1
     }
 }
+// SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn release<G: Give>(this: This) -> u32 {
     unsafe {
         let own = this.cast::<Object<G>>();
@@ -716,6 +738,8 @@ fn lock<T>(own: &Mutex<T>) -> MutexGuard<'_, T> {
     own.lock().unwrap_or_else(PoisonError::into_inner)
 }
 /// Writes there, if there is a place.
+// SAFETY: whoever calls it passes on what a plug-in has given.
+#[allow(unsafe_code)]
 unsafe fn put<T>(to: *mut T, what: T) {
     if !to.is_null() {
         unsafe { to.write(what) }
@@ -735,13 +759,19 @@ impl Handler {
         std::mem::take(&mut lock(&self.moved))
     }
 }
+// SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn nothing(_: This, _: u32) -> i32 {
     OK
 }
+// SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn perform(this: This, id: u32, value: f64) -> i32 {
     lock(unsafe { &own::<Handler>(this).moved }).push((id, value));
     OK
 }
+// SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn restart(this: This, flags: i32) -> i32 {
     let again = unsafe { &own::<Handler>(this).again };
     again.fetch_or(flags as u32, Ordering::Relaxed);
@@ -760,6 +790,8 @@ impl Give for Handler {
 
 /// Bro Tools itself. It makes the messages that the two halves of a plug-in exchange.
 pub struct Host;
+// SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn host_name(_: This, to: *mut u16) -> i32 {
     if to.is_null() {
         return WRONG;
@@ -769,22 +801,32 @@ unsafe extern "system" fn host_name(_: This, to: *mut u16) -> i32 {
     }
     OK
 }
+// SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn host_make(
     _: This,
     class: *const Iid,
-    _: *const Iid,
+    id: *const Iid,
     to: *mut This,
 ) -> i32 {
     if class.is_null() || to.is_null() {
         return WRONG;
     }
-    let made = match unsafe { *class } {
-        MessageTable::IID => Ours::new(Message::default()).given(),
-        AttributesTable::IID => Ours::new(Attributes::default()).given(),
-        _ => null_mut(),
-    };
-    unsafe { to.write(made) };
-    if made.is_null() { NO_INTERFACE } else { OK }
+    unsafe {
+        to.write(null_mut());
+        // Each only as what was asked for, or not at all.
+        match *class {
+            MessageTable::IID => {
+                let made = Ours::new(Message::default());
+                query::<Message>(made.this(), id, to)
+            }
+            AttributesTable::IID => {
+                let made = Ours::new(Attributes::default());
+                query::<Attributes>(made.this(), id, to)
+            }
+            _ => NO_INTERFACE,
+        }
+    }
 }
 impl Give for Host {
     type Table = HostTable;
@@ -806,15 +848,21 @@ impl Default for Message {
         }
     }
 }
+// SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn message_id(this: This) -> *const c_char {
     // It stays until another is set, as the interface says.
     lock(unsafe { &own::<Message>(this).id }).as_ptr()
 }
+// SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn set_message_id(this: This, id: *const c_char) {
     if let Some(id) = unsafe { key(id) } {
         *lock(unsafe { &own::<Message>(this).id }) = id;
     }
 }
+// SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn message_attributes(this: This) -> This {
     unsafe { own::<Message>(this) }.all.this()
 }
@@ -835,9 +883,13 @@ enum Value {
 }
 #[derive(Default)]
 pub struct Attributes(Mutex<BTreeMap<CString, Value>>);
+// SAFETY: whoever calls it passes on what a plug-in has given.
+#[allow(unsafe_code)]
 unsafe fn key(id: *const c_char) -> Option<CString> {
     (!id.is_null()).then(|| unsafe { CStr::from_ptr(id) }.to_owned())
 }
+// SAFETY: whoever calls it passes on what a plug-in has given.
+#[allow(unsafe_code)]
 unsafe fn note(this: This, id: *const c_char, value: Value) -> i32 {
     let Some(id) = (unsafe { key(id) }) else {
         return WRONG;
@@ -845,6 +897,8 @@ unsafe fn note(this: This, id: *const c_char, value: Value) -> i32 {
     lock(unsafe { &own::<Attributes>(this).0 }).insert(id, value);
     OK
 }
+// SAFETY: whoever calls it passes on what a plug-in has given.
+#[allow(unsafe_code)]
 unsafe fn read(this: This, id: *const c_char, take: impl FnOnce(&Value) -> bool) -> i32 {
     let Some(id) = (unsafe { key(id) }) else {
         return WRONG;
@@ -855,9 +909,13 @@ unsafe fn read(this: This, id: *const c_char, take: impl FnOnce(&Value) -> bool)
         false => NO,
     }
 }
+// SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn set_int(this: This, id: *const c_char, x: i64) -> i32 {
     unsafe { note(this, id, Value::Int(x)) }
 }
+// SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn int(this: This, id: *const c_char, to: *mut i64) -> i32 {
     let take = |v: &Value| match v {
         Value::Int(x) => {
@@ -868,9 +926,13 @@ unsafe extern "system" fn int(this: This, id: *const c_char, to: *mut i64) -> i3
     };
     unsafe { read(this, id, take) }
 }
+// SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn set_float(this: This, id: *const c_char, x: f64) -> i32 {
     unsafe { note(this, id, Value::Float(x)) }
 }
+// SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn float(this: This, id: *const c_char, to: *mut f64) -> i32 {
     let take = |v: &Value| match v {
         Value::Float(x) => {
@@ -881,6 +943,8 @@ unsafe extern "system" fn float(this: This, id: *const c_char, to: *mut f64) -> 
     };
     unsafe { read(this, id, take) }
 }
+// SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn set_text(this: This, id: *const c_char, x: *const u16) -> i32 {
     if x.is_null() {
         return WRONG;
@@ -894,6 +958,8 @@ unsafe extern "system" fn set_text(this: This, id: *const c_char, x: *const u16)
         }
     }
 }
+// SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn text(this: This, id: *const c_char, to: *mut u16, bytes: u32) -> i32 {
     let room = bytes as usize / 2;
     let take = |v: &Value| match v {
@@ -909,6 +975,8 @@ unsafe extern "system" fn text(this: This, id: *const c_char, to: *mut u16, byte
     };
     unsafe { read(this, id, take) }
 }
+// SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn set_bytes(this: This, id: *const c_char, x: *const u8, long: u32) -> i32 {
     let own = match long {
         0 => &[],
@@ -917,6 +985,8 @@ unsafe extern "system" fn set_bytes(this: This, id: *const c_char, x: *const u8,
     };
     unsafe { note(this, id, Value::Bytes(own.into())) }
 }
+// SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn bytes(
     this: This,
     id: *const c_char,
@@ -955,18 +1025,34 @@ impl Give for Attributes {
 pub struct Stream {
     all: Mutex<(Vec<u8>, usize)>,
     most: usize,
+    /// Something did not fit, whatever the plug-in makes of that.
+    full: AtomicBool,
 }
 impl Stream {
     pub fn of(all: &[u8], most: usize) -> Ours<Self> {
         Ours::new(Self {
             all: Mutex::new((all.into(), 0)),
             most,
+            full: AtomicBool::new(false),
         })
     }
-    pub fn take(&self) -> Vec<u8> {
-        std::mem::take(&mut lock(&self.all).0)
+    /// Once more from the start, for whoever reads it next.
+    pub fn rewind(&self) {
+        lock(&self.all).1 = 0;
+    }
+    /// What a plug-in has written, if it answers this. None if it has nothing to say.
+    fn said(&self, answer: i32) -> Result<Option<Vec<u8>>, Failed> {
+        let all = std::mem::take(&mut lock(&self.all).0);
+        match answer {
+            _ if self.full.load(Ordering::Relaxed) => Err("its state is too large".into()),
+            OK => Ok(Some(all)),
+            NO | NOT_THERE if all.is_empty() => Ok(None),
+            _ => Err("it does not say its state".into()),
+        }
     }
 }
+// SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn stream_read(this: This, to: This, long: i32, done: *mut i32) -> i32 {
     let mut own = lock(unsafe { &own::<Stream>(this).all });
     let (all, at) = &mut *own;
@@ -979,6 +1065,8 @@ unsafe extern "system" fn stream_read(this: This, to: This, long: i32, done: *mu
     unsafe { put(done, some as i32) };
     OK
 }
+// SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn stream_write(this: This, from: This, long: i32, done: *mut i32) -> i32 {
     let stream = unsafe { own::<Stream>(this) };
     let mut own = lock(&stream.all);
@@ -986,6 +1074,7 @@ unsafe extern "system" fn stream_write(this: This, from: This, long: i32, done: 
     let long = usize::try_from(long).unwrap_or(0);
     let end = at.saturating_add(long);
     if from.is_null() || end > stream.most {
+        stream.full.store(true, Ordering::Relaxed);
         unsafe { put(done, 0) };
         return NO;
     }
@@ -998,6 +1087,8 @@ unsafe extern "system" fn stream_write(this: This, from: This, long: i32, done: 
     unsafe { put(done, long as i32) };
     OK
 }
+// SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn stream_seek(this: This, to: i64, how: i32, done: *mut i64) -> i32 {
     let mut own = lock(unsafe { &own::<Stream>(this).all });
     let (all, at) = &mut *own;
@@ -1011,6 +1102,8 @@ unsafe extern "system" fn stream_seek(this: This, to: i64, how: i32, done: *mut 
     unsafe { put(done, *at as i64) };
     OK
 }
+// SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn stream_tell(this: This, to: *mut i64) -> i32 {
     let at = lock(unsafe { &own::<Stream>(this).all }).1;
     unsafe { put(to, at as i64) };
@@ -1058,12 +1151,18 @@ fn at(own: &Changes, n: i32) -> This {
     let queue = usize::try_from(n).ok().and_then(|n| all.get(n));
     queue.map_or(null_mut(), Ours::this)
 }
+// SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn changes_count(this: This) -> i32 {
     lock(unsafe { &own::<Changes>(this).0 }).len() as i32
 }
+// SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn changes_queue(this: This, n: i32) -> This {
     at(unsafe { own::<Changes>(this) }, n)
 }
+// SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn changes_add(this: This, id: *const u32, to: *mut i32) -> This {
     if id.is_null() {
         return null_mut();
@@ -1091,12 +1190,18 @@ impl Give for Changes {
         add: changes_add,
     };
 }
+// SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn queue_id(this: This) -> u32 {
     unsafe { own::<Queue>(this) }.id
 }
+// SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn queue_count(this: This) -> i32 {
     lock(unsafe { &own::<Queue>(this).points }).len() as i32
 }
+// SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn queue_point(this: This, n: i32, at: *mut i32, to: *mut f64) -> i32 {
     let all = lock(unsafe { &own::<Queue>(this).points });
     let Some(point) = usize::try_from(n).ok().and_then(|n| all.get(n)) else {
@@ -1108,6 +1213,8 @@ unsafe extern "system" fn queue_point(this: This, n: i32, at: *mut i32, to: *mut
     }
     OK
 }
+// SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
+#[allow(unsafe_code)]
 unsafe extern "system" fn queue_add(this: This, at: i32, value: f64, to: *mut i32) -> i32 {
     let mut all = lock(unsafe { &own::<Queue>(this).points });
     let place = all.partition_point(|p| p.0 <= at);
@@ -1128,6 +1235,7 @@ impl Give for Queue {
 
 /// Opens the library of a plug-in, which runs its code at once. It is never let go of, as
 /// the helper ends soon after its plug-in. `bundle` is only of interest on a Mac.
+#[allow(unsafe_code)]
 pub fn load(library: &Path, bundle: &Path) -> Result<Ptr<Factory>, Failed> {
     let told = |e: libloading::Error| format!("{}: {e}", library.display());
     // SAFETY: the file has to be a library for this system that keeps to the VST3
@@ -1183,6 +1291,7 @@ mod mac {
         fn CFBundleCreate(_: *const c_void, url: *const c_void) -> *mut c_void;
     }
     /// The bundle, which stays for as long as the helper does.
+    #[allow(unsafe_code)]
     pub fn bundle(path: &Path) -> Result<*mut c_void, Failed> {
         let path = path.as_os_str().as_bytes();
         // SAFETY: both take a null for the usual way to find memory, and the path is as
