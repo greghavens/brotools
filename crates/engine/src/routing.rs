@@ -116,7 +116,7 @@ impl Track {
     }
 }
 /// Where a curve reaches zero for good.
-fn silent_from(points: &[GainPoint]) -> u64 {
+pub(super) fn silent_from(points: &[GainPoint]) -> u64 {
     let silent = points.iter().rev().take_while(|p| p.gain == 0.);
     silent.last().map_or(u64::MAX, |p| p.frame)
 }
@@ -144,13 +144,6 @@ impl Send {
         } else {
             0.
         }
-    }
-    /// From where on it is silent to the end of time, by its mute and its curve.
-    fn shut(&self) -> u64 {
-        if self.start() == 0. {
-            return 0;
-        }
-        silent_from(self.curve())
     }
     /// The same for an input, which has no place on the timeline, so nothing
     /// can move there.
@@ -669,7 +662,6 @@ impl Graph {
                     path: Path::from(
                         lanes.pan(&send.pan_points, send.pan.map_or(0., |p| p.center))?,
                     ),
-                    shut: send.shut(),
                     ..Edge::new(find(&send.bus)?)
                 });
                 sends += 1;
@@ -690,10 +682,7 @@ impl Graph {
                 master: t.routing.output.is_none().then(|| Pad::new(0)),
                 exit: t.routing.exit.map(&mut leave),
                 noted: t.routing.noted.map(|n| (leave(n), Pad::new(0))),
-                shut: match t.mute || t.gain == 0. {
-                    true => 0,
-                    false => silent_from(&t.gain_points),
-                },
+                shut: u64::MAX,
                 edges,
             });
         }
@@ -1120,6 +1109,20 @@ impl Graph {
         let racks = self.racks.iter_mut();
         racks.for_each(|r| r.foresee_keys(end, rate));
         self.ring(true, |rack, more| rack.foresee(end, more, rate));
+    }
+    /// Notes from which frame on each strip, and each send by its number, lets
+    /// nothing through any more. Not for the audio thread.
+    pub fn see_shut(&mut self, strip: impl Fn(usize) -> u64, is_down: impl Fn(usize) -> bool) {
+        for (i, node) in self.nodes.iter_mut().enumerate() {
+            node.shut = strip(i);
+            for edge in &mut node.edges {
+                edge.shut = match edge.send {
+                    Some(n) if is_down(n) => 0,
+                    Some(_) => edge.level.silent_from(),
+                    None => u64::MAX,
+                };
+            }
+        }
     }
     /// Seconds of sound after the last source, limited for endless settings. What
     /// only sounds in outputs beside the master counts with `beside`.

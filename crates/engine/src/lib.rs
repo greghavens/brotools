@@ -966,7 +966,6 @@ impl Player {
         if self.is_busy(&new.own) || keys.is_some_and(|k| k.is_busy(&new.keys)) {
             return false;
         }
-        self.mixer.note_turn();
         // One answer for both, as only this one knows what still sounds on.
         let heard = self.is_heard();
         for i in 0..self.curves.len() {
@@ -1128,9 +1127,17 @@ impl Player {
     }
     fn tail_of(&mut self, beside: bool) -> u64 {
         let rate = f64::from(self.rate);
-        // What stays shut is known only as long as nobody has turned anything.
-        let shut = (!beside && !self.mixer.is_turned()).then_some(self.end);
-        let graph = self.graph.as_mut().filter(|g| g.processed);
+        let shut = (!beside).then_some(self.end);
+        let mut graph = self.graph.as_mut().filter(|g| g.processed);
+        if let Some(g) = graph.as_mut().filter(|_| !beside) {
+            // A file ends by the levels and curves as they are now.
+            let (mixer, curves) = (&self.mixer, &self.curves);
+            let strip = |i: usize| match mixer.read(i)[0] == [0.; 2] {
+                true => 0,
+                false => routing::silent_from(&curves[i]),
+            };
+            g.see_shut(strip, |n| mixer.send(n)[0] == [0.; 2]);
+        }
         graph.map_or(0, |g| (g.tail(beside, shut) * rate).ceil() as u64)
     }
     /// Work out ahead of playback how long what moves in plug-ins rings on.

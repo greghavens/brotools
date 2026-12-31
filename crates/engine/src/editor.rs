@@ -1,7 +1,7 @@
 use super::*;
 use std::{
     collections::{BTreeSet, HashSet, VecDeque},
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
+    sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
 };
 
 /// One publication per stereo pair, no lock or pointer exchange.
@@ -23,8 +23,6 @@ struct Strip {
     /// The mark that is heard, and the frame and turn of the loop since when.
     /// There are two, so that one of them is whole at any time.
     taken: [[[AtomicU64; 3]; HEARD]; 2],
-    /// Somebody has set it since it was prepared, or the curves it plays by.
-    turned: AtomicBool,
     taps: Box<[Tap]>,
 }
 /// The level of a send and where it goes.
@@ -79,7 +77,6 @@ impl Mixer {
                 peaks: Default::default(),
                 mark: Default::default(),
                 taken: Default::default(),
-                turned: Default::default(),
             })
         };
         let sends = tracks.iter().enumerate();
@@ -91,15 +88,7 @@ impl Mixer {
         for (i, t) in tracks.iter().enumerate() {
             m.set(i, t);
         }
-        m.0.iter().for_each(|s| s.turned.store(false, Relaxed));
         m
-    }
-    /// Whether any strip was set since all were prepared.
-    pub(super) fn is_turned(&self) -> bool {
-        self.0.iter().any(|s| s.turned.load(Relaxed))
-    }
-    pub(super) fn note_turn(&self) {
-        self.0.iter().for_each(|s| s.turned.store(true, Relaxed));
     }
     /// Whether the strip was prepared for this. It is not when the track gained
     /// or lost a pan of its own, or a sleeping take lane is to be heard. The
@@ -151,7 +140,6 @@ impl Mixer {
             return false;
         }
         let strip = &self.0[i];
-        strip.turned.store(true, Relaxed);
         let spread = t.pan.map_or(pan::THROUGH, Pan::spread);
         for (place, pair) in strip.places.iter().zip(spread) {
             place.store(pack(pair), Relaxed);
