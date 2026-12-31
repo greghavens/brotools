@@ -65,9 +65,12 @@ impl Track {
     }
     fn same_source(&self, other: &Self, inserts: usize) -> bool {
         let notes = |t: &Self| t.midi.as_ref().map(|m| (m.events.clone(), m.ppq, m.patch));
+        // Nothing is rendered anew for what is safe.
+        let sources = |t: &Self| t.unguarded().inserts.get(..inserts).map(<[_]>::to_vec);
         self.clips == other.clips
             && notes(self) == notes(other)
-            && self.inserts.get(..inserts) == other.inserts.get(..inserts)
+            && (self.inserts.get(..inserts) == other.inserts.get(..inserts)
+                || sources(self) == sources(other))
     }
 }
 

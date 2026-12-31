@@ -100,7 +100,7 @@
 <p>Name a bus and choose <strong>+ Auxiliary</strong>. Use each strip's Output to feed the bus or Master. Use <strong>+ Send</strong> for a parallel path.</p>
 <p>Set its linear gain above zero to hear it. Pre sends bypass the source fader, balance and automation. Mute silences the output and the post sends. Pre sends go on when their track is muted or another one is soloed, so a headphone mix keeps playing.</p>
 <h3 id="send-window">The Send window</h3>
-<p>Click a send to open its window, with a fader, pan, mute and automation mode of its own. It stays open beside your mix while you work and play.</p>
+<p>Click a send to open its window, with a fader, pan, mute, automation mode and <a href="#automation-window">Automation Safe</a> of its own. It stays open beside your mix while you work and play.</p>
 <ul>
   <li>The next send you click opens in the same window. <kbd>Shift</kbd>-click a send for another window, or switch off the target at the top right to keep this one.</li>
   <li>Choose another track, send or path from the fields at the top.</li>
@@ -173,6 +173,15 @@
 </ul>
 <p>The <strong>M</strong> buttons of tracks and sends are written too. In touch, a mute goes on until the next mute that was already there, or until you stop. In latch and write, it goes on until you stop. Each press is one undo step. Before the first sound, a press only sets the button. A mute that has automation follows it, so its button only works in a mode that writes, or with automation <strong>off</strong>.</p>
 <p>A mix group is written together, a VCA master takes its tracks along, and faders and pan knobs on a control surface write too. Each pass is one step to undo, and a loop plays back what you just wrote.</p>
+<h2 id="automation-window">Choose what is written</h2>
+<p>Open <strong>Window &gt; Automation</strong>, or press <kbd>Ctrl/Cmd</kbd>+<kbd>4</kbd> on the numeric keypad. The window stays open beside your mix, and its buttons work while the session plays.</p>
+<ul>
+  <li><strong>VOL</strong>, <strong>PAN</strong>, <strong>MUTE</strong>, <strong>S VOL</strong>, <strong>S PAN</strong> and <strong>S MUTE</strong> turn the writing of one type on or off, on every track. A dark red button is on, and it turns bright red while that type is being written. Hold <kbd>Alt</kbd> to set all of them alike.</li>
+  <li><strong>SUSPEND</strong> stops the writing of everything, and leaves the other buttons as they are.</li>
+</ul>
+<p>What is not written plays as in read, whatever the mode of its track. If you turn a type off while you hold its control, what you did so far is kept and the control glides back to its earlier automation. Each session opens with all of them on.</p>
+<p><strong>Automation Safe</strong> protects one part of a track for good. For the volume, pan and mute of a track, choose it at the foot of its automation mode menu. For a send, click <strong>Safe</strong> in its window. No mode writes a safe control, on the screen or from a control surface, also when others in its group are written. It is saved with the session, and undo takes it back. A <code>.ptx</code> file has no place for it, and Save tells you so.</p>
+<p>Plug-in windows have a <strong>Safe</strong> button too, and the Automation window has <strong>PLUG IN</strong>. The modes do not write plug-in controls yet.</p>
 <h2 id="automation-lanes">See automation in lanes</h2>
 <p>Click the small triangle at the lower left of a track in the Edit window to open its automation lanes. They lie below the track, so clips and curves are in view together. Click it again to close them.</p>
 <ul>
@@ -243,6 +252,7 @@ brotools print-stems Song.brotools Selection 48000 144000</code></pre>
       <a href="#freeze-commit-and-bounce">Freeze, commit and bounce</a>
       <a href="#audiosuite">AudioSuite</a>
       <a href="#write-volume-moves">Write volume, pan and send moves</a>
+      <a href="#automation-window">Choose what is written</a>
       <a href="#automation-lanes">See automation in lanes</a>
       <a href="#copy-automation-in-lanes">Copy automation in lanes</a>
       <a href="#automation-and-loop-playback">Automation and loop playback</a>

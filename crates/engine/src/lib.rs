@@ -66,6 +66,8 @@ mod routing;
 pub use routing::{Routing, Send};
 mod restore;
 pub use restore::Performed;
+mod safe;
+pub use safe::Part;
 mod schedule;
 mod silence;
 pub use silence::{Naming, Quiet, Silence, Strip};

@@ -2,22 +2,22 @@
 use super::{hear::tests::Room, *};
 use brotools_engine::Group;
 
-pub(super) fn doc(room: &Room) -> &Session {
+pub(in crate::desktop) fn doc(room: &Room) -> &Session {
     room.studio.doc.as_ref().unwrap()
 }
-pub(super) fn mode(room: &mut Room, i: usize, mode: AutomationMode) {
+pub(in crate::desktop) fn mode(room: &mut Room, i: usize, mode: AutomationMode) {
     room.studio.answer(i, tracks::Ask::Automation(mode));
     assert_eq!(doc(room).tracks[i].props.automation.mode, mode);
 }
 /// Moves the fader as the mixer does, with the hand still on it.
-pub(super) fn pull(room: &mut Room, i: usize, gain: f32) {
+pub(in crate::desktop) fn pull(room: &mut Room, i: usize, gain: f32) {
     let at = room.studio.cursor;
     let mut next = room.studio.riding.shown(doc(room), i, at).into_owned();
     next.gain = gain;
     room.studio.answer(i, tracks::Ask::Mix(Box::new(next)));
 }
 /// The window lets go of the controls once no button is down.
-pub(super) fn release(room: &mut Room) {
+pub(in crate::desktop) fn release(room: &mut Room) {
     room.studio.rest_mix();
     room.studio.let_go(|hand, _| hand == Hand::Window);
 }
@@ -316,12 +316,12 @@ fn automation_goes_off_and_on_while_playing() -> Result<()> {
 const TOUCH: AutomationMode = AutomationMode::Touch;
 const LATCH: AutomationMode = AutomationMode::Latch;
 const WRITE: AutomationMode = AutomationMode::Write;
-pub(super) fn points(all: &[(u64, f32, bool)]) -> Points {
+pub(in crate::desktop) fn points(all: &[(u64, f32, bool)]) -> Points {
     let point =
         |&(frame, gain, step): &(u64, f32, bool)| brotools_engine::GainPoint { frame, gain, step };
     all.iter().map(point).collect()
 }
-pub(super) fn change(room: &mut Room, change: impl FnOnce(&mut Session)) -> Result<()> {
+pub(in crate::desktop) fn change(room: &mut Room, change: impl FnOnce(&mut Session)) -> Result<()> {
     let mut next = doc(room).clone();
     change(&mut next);
     let (path, pool) = (room.studio.path.clone(), room.studio.pool.clone());
