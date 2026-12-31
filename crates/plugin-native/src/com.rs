@@ -1282,6 +1282,8 @@ mod mac {
     use super::*;
     use std::os::unix::ffi::OsStrExt;
     #[link(name = "CoreFoundation", kind = "framework")]
+    // SAFETY: these are declared as in the headers of Core Foundation.
+    #[allow(unsafe_code)]
     unsafe extern "C" {
         fn CFURLCreateFromFileSystemRepresentation(
             _: *const c_void,
