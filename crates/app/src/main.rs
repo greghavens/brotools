@@ -31,7 +31,7 @@ use std::{
 };
 
 const USAGE: &str = concat!(
-    "studio [SESSION] | devices | ",
+    "studio [SESSION] | devices | script FILE | send JSON... | ",
     "inspect-wav WAV... | inspect-ptx SESSION.ptx | import-midi PROJECT SONG.mid RATE | export-midi PROJECT OUT.mid | import PROJECT WAV... | spot-bwf PROJECT WAV... | check PROJECT | ",
     "collect PROJECT NEW_DIR | relink PROJECT AUDIO_DIR NEW_DIR | ",
     "play PROJECT [DEVICE_ID] | render PROJECT OUT.wav [IN OUT] | print-stems PROJECT NEW_DIR [IN OUT] | waveform PROJECT OUT.svg"
@@ -52,6 +52,16 @@ fn main() -> Result<()> {
             Ok(())
         }
         [command] if command == "devices" => devices(),
+        [command, lines @ ..] if command == "send" && !lines.is_empty() => {
+            desktop::send_script(lines.iter().cloned().map(Ok))
+        }
+        [command, file] if command == "script" => {
+            let from: Box<dyn BufRead> = match file.as_str() {
+                "-" => Box::new(std::io::stdin().lock()),
+                file => Box::new(std::io::BufReader::new(std::fs::File::open(file)?)),
+            };
+            desktop::send_script(from.lines().map(|line| Ok(line?)))
+        }
         [command, files @ ..] if command == "inspect-wav" && !files.is_empty() => {
             let paths = files.iter().map(PathBuf::from).collect::<Vec<_>>();
             let batch = brotools_engine::WavBatch::inspect(&paths);
