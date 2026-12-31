@@ -1,0 +1,1205 @@
+//! The few interfaces of VST3 that Bro Tools needs, written by hand after the published
+//! ones, and safe functions around them. VST3 is under the MIT licence since 3.8.
+//!
+//! All unsafe code for VST3 is in here. An object of VST3 is a pointer to a pointer to a
+//! table of functions, which begins with the three of `Unknown`. `tables!` writes these
+//! down. Nothing can prove that a plug-in keeps to them, so all this runs only in the
+//! helper, a process of its own that has nothing to lose.
+#![allow(unsafe_code)]
+use std::{
+    collections::BTreeMap,
+    ffi::{CStr, CString, c_char, c_void},
+    ops::Deref,
+    path::Path,
+    ptr::{NonNull, null, null_mut},
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU32, Ordering},
+    },
+};
+
+pub type Iid = [u8; 16];
+pub type This = *mut c_void;
+type Failed = Box<dyn std::error::Error + Send + Sync>;
+
+pub const OK: i32 = 0;
+pub const NO: i32 = 1;
+const WRONG: i32 = if cfg!(windows) {
+    0x8007_0057_u32 as i32
+} else {
+    2
+};
+const NOT_THERE: i32 = if cfg!(windows) {
+    0x8000_4001_u32 as i32
+} else {
+    3
+};
+const NO_INTERFACE: i32 = if cfg!(windows) {
+    0x8000_4002_u32 as i32
+} else {
+    -1
+};
+
+/// Windows writes the first half of these the other way round.
+pub const fn iid(all: [u32; 4]) -> Iid {
+    let mut own = [0; 16];
+    let mut n = 0;
+    while n < 4 {
+        let four = all[n].to_be_bytes();
+        let mut m = 0;
+        while m < 4 {
+            own[place(n * 4 + m)] = four[m];
+            m += 1;
+        }
+        n += 1;
+    }
+    own
+}
+const fn place(n: usize) -> usize {
+    if cfg!(windows) && n < 8 {
+        [3, 2, 1, 0, 5, 4, 7, 6][n]
+    } else {
+        n
+    }
+}
+/// The same text on every system.
+pub fn id_text(id: &Iid) -> String {
+    (0..16).map(|n| format!("{:02X}", id[place(n)])).collect()
+}
+pub fn text_id(text: &str) -> Option<Iid> {
+    let mut id = [0; 16];
+    if text.len() != 32 || !text.is_ascii() {
+        return None;
+    }
+    for n in 0..16 {
+        id[place(n)] = u8::from_str_radix(&text[n * 2..n * 2 + 2], 16).ok()?;
+    }
+    Some(id)
+}
+const UNKNOWN: Iid = iid([0, 0, 0xC000_0000, 0x46]);
+
+#[repr(C)]
+pub struct Unknown {
+    pub query: unsafe extern "system" fn(This, *const Iid, *mut This) -> i32,
+    pub add: unsafe extern "system" fn(This) -> u32,
+    pub release: unsafe extern "system" fn(This) -> u32,
+}
+/// # Safety
+/// It is laid out as in C and begins with `Unknown`, and the id is that of an interface
+/// with just these functions.
+pub unsafe trait Table: 'static {
+    const IID: Iid;
+}
+macro_rules! tables {
+    ($($name:ident $a:literal $b:literal $c:literal $d:literal {
+        $($f:ident($($t:ty),*) $(-> $r:ty)?;)*
+    })*) => {$(
+        #[repr(C)]
+        pub struct $name {
+            pub unknown: Unknown,
+            $(pub $f: unsafe extern "system" fn(This $(, $t)*) $(-> $r)?,)*
+        }
+        // SAFETY: see the macro, and the published headers for the order.
+        unsafe impl Table for $name {
+            const IID: Iid = iid([$a, $b, $c, $d]);
+        }
+    )*};
+}
+tables! {
+    Factory 0x7A4D811C 0x52114A1F 0xAED9D2EE 0x0B43BF9F {
+        about(*mut FactoryInfo) -> i32;
+        count() -> i32;
+        class(i32, *mut Class) -> i32;
+        make(*const Iid, *const Iid, *mut This) -> i32;
+    }
+    Factory2 0x0007B650 0xF24B4C0B 0xA464EDB9 0xF00B2ABB {
+        about(*mut FactoryInfo) -> i32;
+        count() -> i32;
+        class(i32, *mut Class) -> i32;
+        make(*const Iid, *const Iid, *mut This) -> i32;
+        class2(i32, *mut Class2) -> i32;
+    }
+    Factory3 0x4555A2AB 0xC1234E57 0x9B122910 0x36878931 {
+        about(*mut FactoryInfo) -> i32;
+        count() -> i32;
+        class(i32, *mut Class) -> i32;
+        make(*const Iid, *const Iid, *mut This) -> i32;
+        class2(i32, *mut Class2) -> i32;
+        class_wide(i32, This) -> i32;
+        host(This) -> i32;
+    }
+    Component 0xE831FF31 0xF2D54301 0x928EBBEE 0x25697802 {
+        begin(This) -> i32;
+        end() -> i32;
+        controller(*mut Iid) -> i32;
+        io_mode(i32) -> i32;
+        buses(i32, i32) -> i32;
+        bus(i32, i32, i32, *mut Bus) -> i32;
+        routing(This, This) -> i32;
+        open_bus(i32, i32, i32, u8) -> i32;
+        activate(u8) -> i32;
+        load(This) -> i32;
+        save(This) -> i32;
+    }
+    Processor 0x42043F99 0xB7DA453C 0xA569E79D 0x9AAEC33D {
+        arrange(*mut u64, i32, *mut u64, i32) -> i32;
+        arrangement(i32, i32, *mut u64) -> i32;
+        can(i32) -> i32;
+        latency() -> u32;
+        setup(*mut Setup) -> i32;
+        processing(u8) -> i32;
+        process(*mut Data) -> i32;
+        tail() -> u32;
+    }
+    Controller 0xDCD7BBE3 0x7742448D 0xA874AACC 0x979C759E {
+        begin(This) -> i32;
+        end() -> i32;
+        hear(This) -> i32;
+        load(This) -> i32;
+        save(This) -> i32;
+        count() -> i32;
+        info(i32, *mut Info) -> i32;
+        text(u32, f64, *mut u16) -> i32;
+        parse(u32, *mut u16, *mut f64) -> i32;
+        plain(u32, f64) -> f64;
+        normal(u32, f64) -> f64;
+        value(u32) -> f64;
+        set(u32, f64) -> i32;
+        handler(This) -> i32;
+        view(*const c_char) -> This;
+    }
+    Point 0x70A4156F 0x6E6E4026 0x989148BF 0xAA60D8D1 {
+        connect(This) -> i32;
+        disconnect(This) -> i32;
+        notify(This) -> i32;
+    }
+    HandlerTable 0x93A0BEA3 0x0BD045DB 0x8E890B0C 0xC1E46AC6 {
+        begin(u32) -> i32;
+        perform(u32, f64) -> i32;
+        end(u32) -> i32;
+        restart(i32) -> i32;
+    }
+    HostTable 0x58E595CC 0xDB2D4969 0x8B6AAF8C 0x36A664E5 {
+        name(*mut u16) -> i32;
+        make(*const Iid, *const Iid, *mut This) -> i32;
+    }
+    StreamTable 0xC3BF6EA2 0x30994752 0x9B6BF990 0x1EE33E9B {
+        read(This, i32, *mut i32) -> i32;
+        write(This, i32, *mut i32) -> i32;
+        seek(i64, i32, *mut i64) -> i32;
+        tell(*mut i64) -> i32;
+    }
+    MessageTable 0x936F033B 0xC6C047DB 0xBB0882F8 0x13C1E613 {
+        id() -> *const c_char;
+        set_id(*const c_char);
+        attributes() -> This;
+    }
+    AttributesTable 0x1E5F0AEB 0xCC7F4533 0xA2544011 0x38AD5EE4 {
+        set_int(*const c_char, i64) -> i32;
+        int(*const c_char, *mut i64) -> i32;
+        set_float(*const c_char, f64) -> i32;
+        float(*const c_char, *mut f64) -> i32;
+        set_text(*const c_char, *const u16) -> i32;
+        text(*const c_char, *mut u16, u32) -> i32;
+        set_bytes(*const c_char, *const u8, u32) -> i32;
+        bytes(*const c_char, *mut *const u8, *mut u32) -> i32;
+    }
+    ChangesTable 0xA4779663 0x0BB64A56 0xB44384A8 0x466FEB9D {
+        count() -> i32;
+        queue(i32) -> This;
+        add(*const u32, *mut i32) -> This;
+    }
+    QueueTable 0x01263A18 0xED074F6F 0x98C9D356 0x4686F9BA {
+        id() -> u32;
+        count() -> i32;
+        point(i32, *mut i32, *mut f64) -> i32;
+        add(i32, f64, *mut i32) -> i32;
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FactoryInfo {
+    pub vendor: [u8; 64],
+    pub url: [u8; 256],
+    pub email: [u8; 128],
+    pub flags: i32,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Class {
+    pub id: Iid,
+    pub many: i32,
+    pub category: [u8; 32],
+    pub name: [u8; 64],
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Class2 {
+    pub class: Class,
+    pub flags: u32,
+    pub kinds: [u8; 128],
+    pub vendor: [u8; 64],
+    pub version: [u8; 64],
+    pub sdk: [u8; 64],
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Bus {
+    pub media: i32,
+    pub way: i32,
+    pub channels: i32,
+    pub name: [u16; 128],
+    pub kind: i32,
+    pub flags: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Info {
+    pub id: u32,
+    pub title: [u16; 128],
+    pub short: [u16; 128],
+    pub units: [u16; 128],
+    pub steps: i32,
+    pub start: f64,
+    pub unit: i32,
+    pub flags: i32,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Setup {
+    pub mode: i32,
+    pub sample: i32,
+    pub most: i32,
+    pub rate: f64,
+}
+#[repr(C)]
+pub struct Channels {
+    pub count: i32,
+    pub silent: u64,
+    pub all: *mut *mut f32,
+}
+#[repr(C)]
+pub struct Data {
+    pub mode: i32,
+    pub sample: i32,
+    pub frames: i32,
+    pub counts: [i32; 2],
+    pub buses: [*mut Channels; 2],
+    pub changes: [This; 2],
+    pub events: [This; 2],
+    pub context: *mut Context,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Context {
+    pub state: u32,
+    pub rate: f64,
+    pub frame: i64,
+    pub system: i64,
+    pub running: i64,
+    pub music: [f64; 4],
+    pub tempo: f64,
+    pub meter: [i32; 2],
+    pub chord: [u8; 4],
+    pub smpte: i32,
+    pub frames: [u32; 2],
+    pub clock: i32,
+}
+/// All numbers and texts, for which nothing at all is sound.
+trait Zero: Copy {
+    fn zero() -> Self {
+        // SAFETY: only the types below have it, which are numbers through and through.
+        unsafe { std::mem::zeroed() }
+    }
+}
+impl Zero for FactoryInfo {}
+impl Zero for Class {}
+impl Zero for Class2 {}
+impl Zero for Bus {}
+impl Zero for Info {}
+
+/// An object of a plug-in, let go of when this is dropped.
+pub struct Ptr<T: Table>(NonNull<*const T>);
+// SAFETY: counting is safe from any thread by the rules of VST3, and which thread may call
+// what is kept by `vst3.rs`.
+unsafe impl<T: Table> Send for Ptr<T> {}
+// SAFETY: the same.
+unsafe impl<T: Table> Sync for Ptr<T> {}
+macro_rules! call {
+    ($own:expr, $f:ident $(, $a:expr)*) => {{
+        let this = $own.0.as_ptr();
+        // SAFETY: the object lives as long as its `Ptr`, and its table is of this kind,
+        // as the plug-in said when it was asked for that id. What is passed is alive for
+        // the call.
+        unsafe { ((**this).$f)(this.cast() $(, $a)*) }
+    }};
+}
+impl<T: Table> Ptr<T> {
+    /// Takes what somebody has counted for whoever gets it.
+    ///
+    /// # Safety
+    /// It is null or an object with this table.
+    unsafe fn taken(this: This) -> Option<Self> {
+        NonNull::new(this.cast()).map(Self)
+    }
+    fn unknown(&self) -> &Unknown {
+        // SAFETY: every table begins with this one, see `Table`.
+        unsafe { &*(*self.0.as_ptr()).cast::<Unknown>() }
+    }
+    pub fn this(&self) -> This {
+        self.0.as_ptr().cast()
+    }
+    pub fn query<U: Table>(&self) -> Option<Ptr<U>> {
+        let mut there = null_mut();
+        // SAFETY: as in `call!`. What comes back has the table that was asked for.
+        unsafe {
+            let done = (self.unknown().query)(self.this(), &U::IID, &mut there);
+            Ptr::taken(there).filter(|_| done == OK)
+        }
+    }
+}
+impl<T: Table> Drop for Ptr<T> {
+    fn drop(&mut self) {
+        // SAFETY: this is the one count that it took.
+        unsafe { (self.unknown().release)(self.this()) };
+    }
+}
+/// The text up to its end, if it has one.
+fn plain(all: &[u8]) -> String {
+    let own = all.split(|b| *b == 0).next().unwrap_or_default();
+    String::from_utf8_lossy(own).into_owned()
+}
+pub fn wide(all: &[u16]) -> String {
+    let own = all.split(|b| *b == 0).next().unwrap_or_default();
+    String::from_utf16_lossy(own)
+}
+/// What a file says of one of its classes.
+pub struct About {
+    pub id: Iid,
+    pub category: String,
+    pub name: String,
+    pub vendor: String,
+    pub version: String,
+    pub kinds: String,
+}
+impl Ptr<Factory> {
+    pub fn classes(&self, most: usize) -> Vec<About> {
+        let mut maker = FactoryInfo::zero();
+        let maker = match call!(self, about, &mut maker) {
+            OK => plain(&maker.vendor),
+            _ => String::new(),
+        };
+        let more = self.query::<Factory2>();
+        let count = call!(self, count).clamp(0, most as i32);
+        let class = |n| {
+            let mut own = Class2::zero();
+            if more
+                .as_ref()
+                .is_none_or(|m| call!(m, class2, n, &mut own) != OK)
+            {
+                own = Class2::zero();
+                if call!(self, class, n, &mut own.class) != OK {
+                    return None;
+                }
+            }
+            let vendor = Some(plain(&own.vendor)).filter(|v| !v.is_empty());
+            Some(About {
+                id: own.class.id,
+                category: plain(&own.class.category),
+                name: plain(&own.class.name),
+                vendor: vendor.unwrap_or_else(|| maker.clone()),
+                version: plain(&own.version),
+                kinds: plain(&own.kinds),
+            })
+        };
+        (0..count).filter_map(class).collect()
+    }
+    pub fn greet(&self, host: &Ours<Host>) {
+        if let Some(own) = self.query::<Factory3>() {
+            call!(own, host, host.this());
+        }
+    }
+    pub fn make<T: Table>(&self, id: &Iid) -> Option<Ptr<T>> {
+        let mut there = null_mut();
+        let done = call!(self, make, id, &T::IID, &mut there);
+        // SAFETY: it has the table that was asked for.
+        unsafe { Ptr::taken(there) }.filter(|_| done == OK)
+    }
+}
+pub const INPUT: i32 = 0;
+pub const OUTPUT: i32 = 1;
+impl Ptr<Component> {
+    pub fn begin(&self, host: &Ours<Host>) -> bool {
+        call!(self, begin, host.this()) == OK
+    }
+    pub fn end(&self) {
+        call!(self, end);
+    }
+    pub fn controller(&self) -> Option<Iid> {
+        let mut id = [0; 16];
+        (call!(self, controller, &mut id) == OK && id != [0; 16]).then_some(id)
+    }
+    /// Those for audio.
+    pub fn buses(&self, way: i32) -> i32 {
+        call!(self, buses, 0, way)
+    }
+    pub fn bus(&self, way: i32, n: i32) -> Option<Bus> {
+        let mut bus = Bus::zero();
+        (call!(self, bus, 0, way, n, &mut bus) == OK).then_some(bus)
+    }
+    pub fn open_bus(&self, way: i32, n: i32, on: bool) -> bool {
+        call!(self, open_bus, 0, way, n, on.into()) == OK
+    }
+    pub fn activate(&self, on: bool) -> bool {
+        matches!(call!(self, activate, on.into()), OK | NOT_THERE)
+    }
+    pub fn load(&self, from: &Ours<Stream>) -> bool {
+        call!(self, load, from.this()) == OK
+    }
+    pub fn save(&self, to: &Ours<Stream>) -> bool {
+        call!(self, save, to.this()) == OK
+    }
+}
+impl Ptr<Processor> {
+    pub fn arrange(&self, all: &mut [Vec<u64>; 2]) -> bool {
+        let [i, o] = all;
+        let counts = [i.len() as i32, o.len() as i32];
+        call!(
+            self,
+            arrange,
+            i.as_mut_ptr(),
+            counts[0],
+            o.as_mut_ptr(),
+            counts[1]
+        ) == OK
+    }
+    pub fn arrangement(&self, way: i32, n: i32) -> Option<u64> {
+        let mut own = 0;
+        (call!(self, arrangement, way, n, &mut own) == OK).then_some(own)
+    }
+    /// For samples of 32 bits, a file never.
+    pub fn setup(&self, rate: f64, most: usize) -> bool {
+        let mut setup = Setup {
+            mode: 0,
+            sample: 0,
+            most: most as i32,
+            rate,
+        };
+        call!(self, can, 0) == OK && call!(self, setup, &mut setup) == OK
+    }
+    pub fn latency(&self) -> u32 {
+        call!(self, latency)
+    }
+    pub fn tail(&self) -> u32 {
+        call!(self, tail)
+    }
+    /// Many do not care, so what it answers does not count.
+    pub fn processing(&self, on: bool) {
+        call!(self, processing, on.into());
+    }
+    /// Zero frames only pass on the changes.
+    pub fn process(
+        &self,
+        frames: usize,
+        buses: [&mut Buses; 2],
+        changes: [&Ours<Changes>; 2],
+        context: &mut Context,
+    ) -> bool {
+        let [i, o] = buses;
+        assert!(frames <= i.frames && frames <= o.frames);
+        let mut data = Data {
+            mode: 0,
+            sample: 0,
+            frames: frames as i32,
+            counts: [i.table.len() as i32, o.table.len() as i32],
+            buses: [i.table(), o.table()],
+            changes: changes.map(Ours::this),
+            events: [null_mut(); 2],
+            context,
+        };
+        call!(self, process, &mut data) == OK
+    }
+}
+impl Ptr<Controller> {
+    pub fn begin(&self, host: &Ours<Host>) -> bool {
+        call!(self, begin, host.this()) == OK
+    }
+    pub fn end(&self) {
+        call!(self, end);
+    }
+    pub fn hear(&self, from: &Ours<Stream>) {
+        call!(self, hear, from.this());
+    }
+    pub fn load(&self, from: &Ours<Stream>) {
+        call!(self, load, from.this());
+    }
+    pub fn save(&self, to: &Ours<Stream>) -> bool {
+        call!(self, save, to.this()) == OK
+    }
+    pub fn count(&self) -> i32 {
+        call!(self, count)
+    }
+    pub fn info(&self, n: i32) -> Option<Info> {
+        let mut info = Info::zero();
+        (call!(self, info, n, &mut info) == OK).then_some(info)
+    }
+    pub fn value(&self, id: u32) -> f64 {
+        call!(self, value, id)
+    }
+    pub fn set(&self, id: u32, value: f64) {
+        call!(self, set, id, value);
+    }
+    pub fn handler(&self, own: Option<&Ours<Handler>>) {
+        call!(self, handler, own.map_or(null_mut(), Ours::this));
+    }
+}
+impl Ptr<Point> {
+    pub fn connect(&self, other: &Self) {
+        call!(self, connect, other.this());
+    }
+    pub fn disconnect(&self, other: &Self) {
+        call!(self, disconnect, other.this());
+    }
+}
+/// The samples of every bus of one side, and what a plug-in finds them by.
+pub struct Buses {
+    frames: usize,
+    pub all: Vec<Vec<Box<[f32]>>>,
+    places: Vec<Vec<*mut f32>>,
+    table: Vec<Channels>,
+}
+// SAFETY: its pointers lead only to its own samples.
+unsafe impl Send for Buses {}
+impl Buses {
+    pub fn new(channels: &[usize], frames: usize) -> Self {
+        let bus = |n: &usize| vec![vec![0.; frames].into_boxed_slice(); *n];
+        let mut own = Self {
+            frames,
+            all: channels.iter().map(bus).collect(),
+            places: channels.iter().map(|n| vec![null_mut(); *n]).collect(),
+            table: vec![],
+        };
+        own.table = channels.iter().map(|_| own.none()).collect();
+        own
+    }
+    fn none(&self) -> Channels {
+        Channels {
+            count: 0,
+            silent: 0,
+            all: null_mut(),
+        }
+    }
+    /// All of it anew, as a plug-in may write into it.
+    fn table(&mut self) -> *mut Channels {
+        let all = self.all.iter_mut().zip(&mut self.places);
+        for ((bus, places), own) in all.zip(&mut self.table) {
+            for (samples, place) in bus.iter_mut().zip(&mut *places) {
+                *place = samples.as_mut_ptr();
+            }
+            (own.count, own.silent) = (places.len() as i32, 0);
+            own.all = places.as_mut_ptr();
+        }
+        self.table.as_mut_ptr()
+    }
+}
+
+/// What Bro Tools gives to plug-ins.
+pub trait Give: Send + Sync + Sized + 'static {
+    type Table: Table;
+    const TABLE: &'static Self::Table;
+    /// Another interface of the same object, counted for whoever asks.
+    fn other(&self, _id: &Iid) -> Option<This> {
+        None
+    }
+}
+#[repr(C)]
+pub struct Object<G: Give> {
+    table: &'static G::Table,
+    count: AtomicU32,
+    own: G,
+}
+/// One of them, which goes once nobody has it.
+pub struct Ours<G: Give>(NonNull<Object<G>>);
+// SAFETY: it is counted with atomics, and `Give` is both.
+unsafe impl<G: Give> Send for Ours<G> {}
+// SAFETY: the same.
+unsafe impl<G: Give> Sync for Ours<G> {}
+impl<G: Give> Ours<G> {
+    pub fn new(own: G) -> Self {
+        let own = Box::new(Object {
+            table: G::TABLE,
+            count: AtomicU32::new(1),
+            own,
+        });
+        Self(NonNull::from(Box::leak(own)))
+    }
+    pub fn this(&self) -> This {
+        self.0.as_ptr().cast()
+    }
+    /// Counted for whoever gets it.
+    pub fn given(self) -> This {
+        let this = self.this();
+        std::mem::forget(self);
+        this
+    }
+}
+impl<G: Give> Clone for Ours<G> {
+    fn clone(&self) -> Self {
+        // SAFETY: it lives as long as anybody has it, as this does.
+        unsafe { add::<G>(self.this()) };
+        Self(self.0)
+    }
+}
+impl<G: Give> Drop for Ours<G> {
+    fn drop(&mut self) {
+        // SAFETY: this is the one count that it has.
+        unsafe { release::<G>(self.this()) };
+    }
+}
+impl<G: Give> Deref for Ours<G> {
+    type Target = G;
+    fn deref(&self) -> &G {
+        // SAFETY: it lives as long as anybody has it, and is never changed.
+        unsafe { &self.0.as_ref().own }
+    }
+}
+pub const fn unknown<G: Give>() -> Unknown {
+    Unknown {
+        query: query::<G>,
+        add: add::<G>,
+        release: release::<G>,
+    }
+}
+/// What is behind a pointer to one of ours.
+///
+/// # Safety
+/// It came from `Ours::this` of the same kind, and somebody still has it.
+pub unsafe fn own<'a, G: Give>(this: This) -> &'a G {
+    // SAFETY: as said above.
+    unsafe { &(*this.cast::<Object<G>>()).own }
+}
+// SAFETY of all the functions below: plug-ins get them only in the table of an object of
+// ours, so `this` is one, and pointers are null or as the interface says.
+unsafe extern "system" fn query<G: Give>(this: This, id: *const Iid, to: *mut This) -> i32 {
+    unsafe {
+        if id.is_null() || to.is_null() {
+            return WRONG;
+        }
+        let there = match *id {
+            id if id == UNKNOWN || id == G::Table::IID => {
+                add::<G>(this);
+                Some(this)
+            }
+            id => own::<G>(this).other(&id),
+        };
+        *to = there.unwrap_or(null_mut());
+        there.map_or(NO_INTERFACE, |_| OK)
+    }
+}
+unsafe extern "system" fn add<G: Give>(this: This) -> u32 {
+    unsafe {
+        let count = &(*this.cast::<Object<G>>()).count;
+        count.fetch_add(1, Ordering::Relaxed) + 1
+    }
+}
+unsafe extern "system" fn release<G: Give>(this: This) -> u32 {
+    unsafe {
+        let own = this.cast::<Object<G>>();
+        let left = (*own).count.fetch_sub(1, Ordering::AcqRel) - 1;
+        if left == 0 {
+            drop(Box::from_raw(own));
+        }
+        left
+    }
+}
+fn lock<T>(own: &Mutex<T>) -> MutexGuard<'_, T> {
+    own.lock().unwrap_or_else(PoisonError::into_inner)
+}
+/// Writes there, if there is a place.
+unsafe fn put<T>(to: *mut T, what: T) {
+    if !to.is_null() {
+        unsafe { to.write(what) }
+    }
+}
+
+/// What a controller tells Bro Tools.
+#[derive(Default)]
+pub struct Handler {
+    /// Controls that it has moved.
+    pub moved: Mutex<Vec<(u32, f64)>>,
+    /// What it wants to be read again, by its bits.
+    pub again: AtomicU32,
+}
+impl Handler {
+    pub fn take(&self) -> Vec<(u32, f64)> {
+        std::mem::take(&mut lock(&self.moved))
+    }
+}
+unsafe extern "system" fn nothing(_: This, _: u32) -> i32 {
+    OK
+}
+unsafe extern "system" fn perform(this: This, id: u32, value: f64) -> i32 {
+    lock(unsafe { &own::<Handler>(this).moved }).push((id, value));
+    OK
+}
+unsafe extern "system" fn restart(this: This, flags: i32) -> i32 {
+    let again = unsafe { &own::<Handler>(this).again };
+    again.fetch_or(flags as u32, Ordering::Relaxed);
+    OK
+}
+impl Give for Handler {
+    type Table = HandlerTable;
+    const TABLE: &'static HandlerTable = &HandlerTable {
+        unknown: unknown::<Self>(),
+        begin: nothing,
+        perform,
+        end: nothing,
+        restart,
+    };
+}
+
+/// Bro Tools itself. It makes the messages that the two halves of a plug-in exchange.
+pub struct Host;
+unsafe extern "system" fn host_name(_: This, to: *mut u16) -> i32 {
+    if to.is_null() {
+        return WRONG;
+    }
+    for (n, x) in "Bro Tools\0".encode_utf16().enumerate() {
+        unsafe { to.add(n).write(x) };
+    }
+    OK
+}
+unsafe extern "system" fn host_make(
+    _: This,
+    class: *const Iid,
+    _: *const Iid,
+    to: *mut This,
+) -> i32 {
+    if class.is_null() || to.is_null() {
+        return WRONG;
+    }
+    let made = match unsafe { *class } {
+        MessageTable::IID => Ours::new(Message::default()).given(),
+        AttributesTable::IID => Ours::new(Attributes::default()).given(),
+        _ => null_mut(),
+    };
+    unsafe { to.write(made) };
+    if made.is_null() { NO_INTERFACE } else { OK }
+}
+impl Give for Host {
+    type Table = HostTable;
+    const TABLE: &'static HostTable = &HostTable {
+        unknown: unknown::<Self>(),
+        name: host_name,
+        make: host_make,
+    };
+}
+pub struct Message {
+    id: Mutex<CString>,
+    all: Ours<Attributes>,
+}
+impl Default for Message {
+    fn default() -> Self {
+        Self {
+            id: Mutex::default(),
+            all: Ours::new(Attributes::default()),
+        }
+    }
+}
+unsafe extern "system" fn message_id(this: This) -> *const c_char {
+    // It stays until another is set, as the interface says.
+    lock(unsafe { &own::<Message>(this).id }).as_ptr()
+}
+unsafe extern "system" fn set_message_id(this: This, id: *const c_char) {
+    if let Some(id) = unsafe { key(id) } {
+        *lock(unsafe { &own::<Message>(this).id }) = id;
+    }
+}
+unsafe extern "system" fn message_attributes(this: This) -> This {
+    unsafe { own::<Message>(this) }.all.this()
+}
+impl Give for Message {
+    type Table = MessageTable;
+    const TABLE: &'static MessageTable = &MessageTable {
+        unknown: unknown::<Self>(),
+        id: message_id,
+        set_id: set_message_id,
+        attributes: message_attributes,
+    };
+}
+enum Value {
+    Int(i64),
+    Float(f64),
+    Text(Vec<u16>),
+    Bytes(Box<[u8]>),
+}
+#[derive(Default)]
+pub struct Attributes(Mutex<BTreeMap<CString, Value>>);
+unsafe fn key(id: *const c_char) -> Option<CString> {
+    (!id.is_null()).then(|| unsafe { CStr::from_ptr(id) }.to_owned())
+}
+unsafe fn note(this: This, id: *const c_char, value: Value) -> i32 {
+    let Some(id) = (unsafe { key(id) }) else {
+        return WRONG;
+    };
+    lock(unsafe { &own::<Attributes>(this).0 }).insert(id, value);
+    OK
+}
+unsafe fn read(this: This, id: *const c_char, take: impl FnOnce(&Value) -> bool) -> i32 {
+    let Some(id) = (unsafe { key(id) }) else {
+        return WRONG;
+    };
+    let all = lock(unsafe { &own::<Attributes>(this).0 });
+    match all.get(&id).is_some_and(take) {
+        true => OK,
+        false => NO,
+    }
+}
+unsafe extern "system" fn set_int(this: This, id: *const c_char, x: i64) -> i32 {
+    unsafe { note(this, id, Value::Int(x)) }
+}
+unsafe extern "system" fn int(this: This, id: *const c_char, to: *mut i64) -> i32 {
+    let take = |v: &Value| match v {
+        Value::Int(x) => {
+            unsafe { put(to, *x) };
+            true
+        }
+        _ => false,
+    };
+    unsafe { read(this, id, take) }
+}
+unsafe extern "system" fn set_float(this: This, id: *const c_char, x: f64) -> i32 {
+    unsafe { note(this, id, Value::Float(x)) }
+}
+unsafe extern "system" fn float(this: This, id: *const c_char, to: *mut f64) -> i32 {
+    let take = |v: &Value| match v {
+        Value::Float(x) => {
+            unsafe { put(to, *x) };
+            true
+        }
+        _ => false,
+    };
+    unsafe { read(this, id, take) }
+}
+unsafe extern "system" fn set_text(this: This, id: *const c_char, x: *const u16) -> i32 {
+    if x.is_null() {
+        return WRONG;
+    }
+    let mut all = vec![];
+    loop {
+        let next = unsafe { *x.add(all.len()) };
+        all.push(next);
+        if next == 0 {
+            return unsafe { note(this, id, Value::Text(all)) };
+        }
+    }
+}
+unsafe extern "system" fn text(this: This, id: *const c_char, to: *mut u16, bytes: u32) -> i32 {
+    let room = bytes as usize / 2;
+    let take = |v: &Value| match v {
+        Value::Text(x) if room > 0 && !to.is_null() => {
+            let long = x.len().min(room);
+            unsafe {
+                std::ptr::copy_nonoverlapping(x.as_ptr(), to, long);
+                to.add(long - 1).write(0);
+            }
+            true
+        }
+        _ => false,
+    };
+    unsafe { read(this, id, take) }
+}
+unsafe extern "system" fn set_bytes(this: This, id: *const c_char, x: *const u8, long: u32) -> i32 {
+    let own = match long {
+        0 => &[],
+        _ if x.is_null() => return WRONG,
+        n => unsafe { std::slice::from_raw_parts(x, n as usize) },
+    };
+    unsafe { note(this, id, Value::Bytes(own.into())) }
+}
+unsafe extern "system" fn bytes(
+    this: This,
+    id: *const c_char,
+    to: *mut *const u8,
+    long: *mut u32,
+) -> i32 {
+    let take = |v: &Value| match v {
+        // They stay there until another value is set.
+        Value::Bytes(x) => {
+            unsafe {
+                put(to, x.as_ptr());
+                put(long, x.len() as u32);
+            }
+            true
+        }
+        _ => false,
+    };
+    unsafe { read(this, id, take) }
+}
+impl Give for Attributes {
+    type Table = AttributesTable;
+    const TABLE: &'static AttributesTable = &AttributesTable {
+        unknown: unknown::<Self>(),
+        set_int,
+        int,
+        set_float,
+        float,
+        set_text,
+        text,
+        set_bytes,
+        bytes,
+    };
+}
+
+/// A state on its way from or to a plug-in, up to so many bytes.
+pub struct Stream {
+    all: Mutex<(Vec<u8>, usize)>,
+    most: usize,
+}
+impl Stream {
+    pub fn of(all: &[u8], most: usize) -> Ours<Self> {
+        Ours::new(Self {
+            all: Mutex::new((all.into(), 0)),
+            most,
+        })
+    }
+    pub fn take(&self) -> Vec<u8> {
+        std::mem::take(&mut lock(&self.all).0)
+    }
+}
+unsafe extern "system" fn stream_read(this: This, to: This, long: i32, done: *mut i32) -> i32 {
+    let mut own = lock(unsafe { &own::<Stream>(this).all });
+    let (all, at) = &mut *own;
+    let rest = &all[(*at).min(all.len())..];
+    let some = usize::try_from(long).unwrap_or(0).min(rest.len());
+    if some > 0 && !to.is_null() {
+        unsafe { std::ptr::copy_nonoverlapping(rest.as_ptr(), to.cast(), some) };
+    }
+    *at += some;
+    unsafe { put(done, some as i32) };
+    OK
+}
+unsafe extern "system" fn stream_write(this: This, from: This, long: i32, done: *mut i32) -> i32 {
+    let stream = unsafe { own::<Stream>(this) };
+    let mut own = lock(&stream.all);
+    let (all, at) = &mut *own;
+    let long = usize::try_from(long).unwrap_or(0);
+    let end = at.saturating_add(long);
+    if from.is_null() || end > stream.most {
+        unsafe { put(done, 0) };
+        return NO;
+    }
+    if long > 0 {
+        let part = unsafe { std::slice::from_raw_parts(from.cast::<u8>(), long) };
+        all.resize(all.len().max(end), 0);
+        all[*at..end].copy_from_slice(part);
+    }
+    *at = end;
+    unsafe { put(done, long as i32) };
+    OK
+}
+unsafe extern "system" fn stream_seek(this: This, to: i64, how: i32, done: *mut i64) -> i32 {
+    let mut own = lock(unsafe { &own::<Stream>(this).all });
+    let (all, at) = &mut *own;
+    let from = match how {
+        0 => 0,
+        1 => *at as i64,
+        2 => all.len() as i64,
+        _ => return WRONG,
+    };
+    *at = from.saturating_add(to).clamp(0, all.len() as i64) as usize;
+    unsafe { put(done, *at as i64) };
+    OK
+}
+unsafe extern "system" fn stream_tell(this: This, to: *mut i64) -> i32 {
+    let at = lock(unsafe { &own::<Stream>(this).all }).1;
+    unsafe { put(to, at as i64) };
+    OK
+}
+impl Give for Stream {
+    type Table = StreamTable;
+    const TABLE: &'static StreamTable = &StreamTable {
+        unknown: unknown::<Self>(),
+        read: stream_read,
+        write: stream_write,
+        seek: stream_seek,
+        tell: stream_tell,
+    };
+}
+
+/// Controls that are set in a block, in their order. Bro Tools sets each at its start.
+#[derive(Default)]
+pub struct Changes(Mutex<Vec<Ours<Queue>>>);
+pub struct Queue {
+    id: u32,
+    points: Mutex<Vec<(i32, f64)>>,
+}
+impl Changes {
+    pub fn set(&self, id: u32, value: f64) {
+        let mut all = lock(&self.0);
+        all.retain(|q| q.id != id);
+        all.push(Ours::new(Queue {
+            id,
+            points: Mutex::new(vec![(0, value)]),
+        }));
+    }
+    pub fn clear(&self) {
+        lock(&self.0).clear();
+    }
+    /// Where each of them ends.
+    pub fn last(&self) -> Vec<(u32, f64)> {
+        let all = lock(&self.0);
+        let last = |q: &Ours<Queue>| Some((q.id, lock(&q.points).last()?.1));
+        all.iter().filter_map(last).collect()
+    }
+}
+fn at(own: &Changes, n: i32) -> This {
+    let all = lock(&own.0);
+    let queue = usize::try_from(n).ok().and_then(|n| all.get(n));
+    queue.map_or(null_mut(), Ours::this)
+}
+unsafe extern "system" fn changes_count(this: This) -> i32 {
+    lock(unsafe { &own::<Changes>(this).0 }).len() as i32
+}
+unsafe extern "system" fn changes_queue(this: This, n: i32) -> This {
+    at(unsafe { own::<Changes>(this) }, n)
+}
+unsafe extern "system" fn changes_add(this: This, id: *const u32, to: *mut i32) -> This {
+    if id.is_null() {
+        return null_mut();
+    }
+    let (own, id) = unsafe { (own::<Changes>(this), *id) };
+    let mut all = lock(&own.0);
+    let there = all.iter().position(|q| q.id == id);
+    let place = there.unwrap_or_else(|| {
+        all.push(Ours::new(Queue {
+            id,
+            points: Mutex::default(),
+        }));
+        all.len() - 1
+    });
+    drop(all);
+    unsafe { put(to, place as i32) };
+    at(own, place as i32)
+}
+impl Give for Changes {
+    type Table = ChangesTable;
+    const TABLE: &'static ChangesTable = &ChangesTable {
+        unknown: unknown::<Self>(),
+        count: changes_count,
+        queue: changes_queue,
+        add: changes_add,
+    };
+}
+unsafe extern "system" fn queue_id(this: This) -> u32 {
+    unsafe { own::<Queue>(this) }.id
+}
+unsafe extern "system" fn queue_count(this: This) -> i32 {
+    lock(unsafe { &own::<Queue>(this).points }).len() as i32
+}
+unsafe extern "system" fn queue_point(this: This, n: i32, at: *mut i32, to: *mut f64) -> i32 {
+    let all = lock(unsafe { &own::<Queue>(this).points });
+    let Some(point) = usize::try_from(n).ok().and_then(|n| all.get(n)) else {
+        return NO;
+    };
+    unsafe {
+        put(at, point.0);
+        put(to, point.1);
+    }
+    OK
+}
+unsafe extern "system" fn queue_add(this: This, at: i32, value: f64, to: *mut i32) -> i32 {
+    let mut all = lock(unsafe { &own::<Queue>(this).points });
+    let place = all.partition_point(|p| p.0 <= at);
+    all.insert(place, (at, value));
+    unsafe { put(to, place as i32) };
+    OK
+}
+impl Give for Queue {
+    type Table = QueueTable;
+    const TABLE: &'static QueueTable = &QueueTable {
+        unknown: unknown::<Self>(),
+        id: queue_id,
+        count: queue_count,
+        point: queue_point,
+        add: queue_add,
+    };
+}
+
+/// Opens the library of a plug-in, which runs its code at once. It is never let go of, as
+/// the helper ends soon after its plug-in. `bundle` is only of interest on a Mac.
+pub fn load(library: &Path, bundle: &Path) -> Result<Ptr<Factory>, Failed> {
+    let told = |e: libloading::Error| format!("{}: {e}", library.display());
+    // SAFETY: the file has to be a library for this system that keeps to the VST3
+    // interface, and nothing can prove that. This happens only in the helper, for a file
+    // from a folder for plug-ins whose header `scan` has looked at.
+    unsafe {
+        #[cfg(unix)]
+        let library = {
+            use libloading::os::unix::{Library, RTLD_LOCAL, RTLD_NOW};
+            let own = Library::open(Some(library), RTLD_NOW | RTLD_LOCAL).map_err(told)?;
+            let handle = own.into_raw();
+            let own = Library::from_raw(handle);
+            #[cfg(target_os = "macos")]
+            let (name, handle) = (&b"bundleEntry\0"[..], mac::bundle(bundle)?);
+            #[cfg(not(target_os = "macos"))]
+            let (name, _) = (&b"ModuleEntry\0"[..], bundle);
+            let enter = own.get::<unsafe extern "C" fn(*mut c_void) -> bool>(name);
+            if !enter.map_err(told)?(handle) {
+                return Err("the plug-in does not begin".into());
+            }
+            own
+        };
+        #[cfg(windows)]
+        let library = {
+            let _ = bundle;
+            let own = libloading::Library::new(library).map_err(told)?;
+            // Not every one has it.
+            if let Ok(enter) = own.get::<unsafe extern "system" fn() -> bool>(b"InitDll\0")
+                && !enter()
+            {
+                return Err("the plug-in does not begin".into());
+            }
+            own
+        };
+        let factory = library.get::<unsafe extern "system" fn() -> This>(b"GetPluginFactory\0");
+        let factory = Ptr::taken(factory.map_err(told)?());
+        std::mem::forget(library);
+        factory.ok_or("the file has no plug-ins".into())
+    }
+}
+#[cfg(target_os = "macos")]
+mod mac {
+    use super::*;
+    use std::os::unix::ffi::OsStrExt;
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFURLCreateFromFileSystemRepresentation(
+            _: *const c_void,
+            path: *const u8,
+            long: isize,
+            folder: u8,
+        ) -> *const c_void;
+        fn CFBundleCreate(_: *const c_void, url: *const c_void) -> *mut c_void;
+    }
+    /// The bundle, which stays for as long as the helper does.
+    pub fn bundle(path: &Path) -> Result<*mut c_void, Failed> {
+        let path = path.as_os_str().as_bytes();
+        // SAFETY: both take a null for the usual way to find memory, and the path is as
+        // long as said.
+        let made = unsafe {
+            let long = path.len() as isize;
+            let url = CFURLCreateFromFileSystemRepresentation(null(), path.as_ptr(), long, 1);
+            match url.is_null() {
+                true => null_mut(),
+                false => CFBundleCreate(null(), url),
+            }
+        };
+        match made.is_null() {
+            true => Err("the system does not open the bundle".into()),
+            false => Ok(made),
+        }
+    }
+}
+#[cfg(not(target_os = "macos"))]
+const _: *const c_void = null();
