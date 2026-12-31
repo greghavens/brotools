@@ -923,6 +923,7 @@ impl Studio {
             ed.top = row as f32 - notes.height() / ed.high / 2.;
         }
         let ppq = bars.ppq() as f32;
+        let was = ed.from;
         // Follow the Edit window's view, once it moves.
         if ed.target && self.end > 0 {
             let now = (self.zoom, self.scroll);
@@ -935,6 +936,7 @@ impl Studio {
             }
             ed.seen = Some(now);
         }
+        let mut led = ed.from - was;
         let pointer = ui.input(|i| i.pointer.latest_pos());
         let over = |r: Rect| pointer.is_some_and(|p| r.contains(p)) && ui.is_enabled();
         if over(area) && ui.ctx().rect_contains_pointer(ui.layer_id(), area) {
@@ -964,17 +966,26 @@ impl Studio {
         let whole = (end as f64 + span * 0.75).max(ed.from + span).max(span);
         let playing = self.playback.is_some() && !self.paused;
         let now = bars.tick(self.cursor) as f64;
+        let was = ed.from;
+        let mut jumps = false;
         match ed.scrolling {
             Scrolling::Page if playing && !(ed.from..ed.from + span).contains(&now) => {
                 ed.from = now;
+                jumps = true;
             }
             Scrolling::Continuous if playing => ed.from = now - span / 2.,
             Scrolling::After
                 if ed.played && !playing && !(ed.from..ed.from + span).contains(&now) =>
             {
                 ed.from = now - span / 2.;
+                jumps = true;
             }
             _ => {}
+        }
+        led += ed.from - was;
+        if jumps || led.abs() > span / 2. {
+            // A stroke would go on to where the view is now, across all between.
+            ed.lanes.iter_mut().for_each(|lane| _ = lane.cancel());
         }
         ed.played = playing;
         ed.from = ed.from.max(0.);
