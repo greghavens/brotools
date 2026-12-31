@@ -80,6 +80,26 @@ enum Mode {
     Separate,
     Conform,
 }
+/// A clip as it was cut: its recording and channel, where it begins there, how
+/// long it is and where it lies.
+type Piece = (PathBuf, Option<PathBuf>, Option<u8>, [u64; 3]);
+fn pieces(track: &brotools_engine::Track, range: &Range<u64>) -> BTreeSet<Piece> {
+    let clips = track.clips.iter();
+    let inside = clips.filter(|c| c.start < range.end && range.start < c.start + c.frames);
+    inside.map(piece).collect()
+}
+fn piece(c: &Clip) -> Piece {
+    let right = c.right.as_ref().map(|r| r.media.clone());
+    let place = [c.offset, c.frames, c.start];
+    (c.media.clone(), right, c.props.channel, place)
+}
+struct Cut {
+    path: PathBuf,
+    range: Range<u64>,
+    /// Those of each track, by its mark.
+    tracks: BTreeMap<u64, BTreeSet<Piece>>,
+    beats: Triggers,
+}
 struct Found {
     source: Source,
     all: Triggers,
@@ -87,9 +107,8 @@ struct Found {
 }
 pub(super) struct Detective {
     mode: Mode,
-    /// The beats that were cut at last, with all tracks that were. They count on
-    /// each for as long as the same plays there.
-    cut: Option<(Source, Triggers)>,
+    /// The beats that were cut at last. They count for the very clips that this made.
+    cut: Option<Cut>,
     /// What Conform has to say.
     note: String,
     strength: Option<u8>,
@@ -433,15 +452,16 @@ impl Studio {
         let plain = self.passage(d, area.range.clone())?;
         let clips = area.whole()?;
         let doc = self.doc.as_ref().ok_or("open a session")?;
-        let cut = d.cut.as_ref().filter(|c| self.aims(&c.0, &area));
-        let was_cut = |t: usize| {
+        let cut = d.cut.as_ref();
+        let cut = cut.filter(|c| (&c.path, &c.range) == (&self.path, &area.range));
+        let was_cut = |&&(t, c): &&(usize, usize)| {
             let track = &doc.tracks[t];
             let own = cut.zip(track.props.mark.id());
-            let own = own.and_then(|(cut, id)| cut.0.tracks.get(&id));
-            own.is_some_and(|own| playing(track, &area.range) == *own)
+            let own = own.and_then(|(cut, id)| cut.tracks.get(&id));
+            own.is_some_and(|own| own.contains(&piece(&track.clips[c])))
         };
         let (cut_ones, others): (brotools_engine::Clips, brotools_engine::Clips) =
-            clips.iter().partition(|c| was_cut(c.0));
+            clips.iter().partition(was_cut);
         let bars = Bars::new(doc, &self.score);
         let how = brotools_engine::Conform {
             strength: d.strength.unwrap_or(100),
@@ -454,8 +474,8 @@ impl Studio {
         if !others.is_empty() {
             moves = doc.conform_moves(&others, &plain, &how, frame)?;
         }
-        if let Some((_, beats)) = cut.filter(|_| !cut_ones.is_empty()) {
-            let passage = beats.pinned(&plain)?;
+        if let Some(cut) = cut.filter(|_| !cut_ones.is_empty()) {
+            let passage = cut.beats.pinned(&plain)?;
             moves.extend(doc.conform_moves(&cut_ones, &passage, &how, frame)?);
         }
         Ok(moves)
@@ -467,18 +487,17 @@ impl Studio {
         };
         let own = |t: usize| {
             let track = &doc.tracks[t];
-            Some((track.props.mark.id()?, playing(track, &area.range)))
+            Some((track.props.mark.id()?, pieces(track, &area.range)))
         };
         let tracks = doc.linked(area.tracks).into_iter().filter_map(own);
         let tracks = tracks.collect();
         if let Some(d) = &mut self.editing.detective {
-            let source = Source {
+            d.cut = Some(Cut {
                 path: self.path.clone(),
                 range: area.range,
-                how: d.how,
                 tracks,
-            };
-            d.cut = Some((source, beats.clone()));
+                beats: beats.clone(),
+            });
         }
     }
     /// Opens the question which bar and beat a line stands for.
