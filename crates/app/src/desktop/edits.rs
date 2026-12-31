@@ -1730,7 +1730,7 @@ impl Studio {
         self.board.pick(first);
         // While the session plays the cursor belongs to the playback.
         if self.playback.is_none() || self.paused {
-            self.run(Action::Seek(span.range().start))?;
+            self.run(Action::Place(span.range().start))?;
         }
         self.span = Some(span);
         self.settle_point();
