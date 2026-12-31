@@ -16,7 +16,9 @@ path="src/main.rs"
 brotools-engine={path="../engine"}
 # Lock-free rings between the audio callback and the threads that serve a helper.
 rtrb="0.4.1"
+serde={version="1",features=["derive"]}
+serde_json="1"
+tempfile="3"
 
 [dev-dependencies]
 hound="3.5"
-tempfile="3"

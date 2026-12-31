@@ -474,6 +474,8 @@ dependencies = [
  "brotools-engine",
  "hound",
  "rtrb",
+ "serde",
+ "serde_json",
  "tempfile",
 ]
 
@@ -481,12 +483,12 @@ dependencies = [
 name = "brotools-plugin-native"
 version = "0.1.0"
 dependencies = [
+ "brotools-engine",
  "brotools-hosting",
  "clack-extensions",
  "clack-host",
  "clack-plugin",
  "rustix 1.1.7",
- "serde",
  "serde_json",
  "tempfile",
  "windows-sys 0.61.2",
