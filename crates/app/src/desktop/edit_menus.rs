@@ -3,6 +3,7 @@ use super::*;
 use brotools_engine::{Moves, Snap};
 use edits::{Command, Cut, Select};
 use egui::{Key, Modifiers};
+use gain_commands::Gain;
 use special::Special;
 
 /// A command that is listed in its place and not built yet.
@@ -96,14 +97,18 @@ impl Studio {
                 p.item(ui, any, name, keys, Do::Special(what, true));
             }
             later(ui, &["Plugin Automation"]);
-            later(ui, &["Cut Clip Gain", "Cut Clip Effects"]);
+            let cut = Do::Ask(|s| s.copy_gain(true));
+            p.item(ui, any, "Cut Clip Gain", "", cut);
+            later(ui, &["Cut Clip Effects"]);
         });
         ui.menu_button("Copy Special", |ui| {
             for (name, what) in kinds {
                 p.item(ui, any, name, "", Do::Special(what, false));
             }
             later(ui, &["Plugin Automation"]);
-            later(ui, &["Copy Clip Gain", "Copy Clip Effects"]);
+            let copy = Do::Ask(|s| s.copy_gain(false));
+            p.item(ui, any, "Copy Clip Gain", "", copy);
+            later(ui, &["Copy Clip Effects"]);
         });
         ui.menu_button("Paste Special", |ui| {
             let notes = self.clipboard.as_ref().is_some_and(|c| c.has_notes());
@@ -219,10 +224,20 @@ impl Studio {
             later(ui, &["Glide to Current", "Glide to All Enabled"]);
             later(ui, &["Glide Pan Only"]);
             ui.separator();
-            later(ui, &["Convert Clip Gain to Volume Automation"]);
-            later(ui, &["Convert Volume to Clip Gain"]);
-            later(ui, &["Coalesce Clip Gain to Volume Automation"]);
-            later(ui, &["Coalesce Volume to Clip Gain"]);
+            for (name, how) in [
+                (
+                    "Convert Clip Gain to Volume Automation",
+                    Gain::ToVolume(false),
+                ),
+                ("Convert Volume to Clip Gain", Gain::ToClips(false)),
+                (
+                    "Coalesce Clip Gain to Volume Automation",
+                    Gain::ToVolume(true),
+                ),
+                ("Coalesce Volume to Clip Gain", Gain::ToClips(true)),
+            ] {
+                p.item(ui, any, name, "", Command::Gain(how));
+            }
         });
         ui.menu_button("Fades", |ui| {
             for (name, batch, linear) in [
@@ -264,7 +279,11 @@ impl Studio {
         p.item(ui, any, "Quantize to Grid", "Ctrl+0", Command::Quantize);
         ui.menu_button("Clip Gain", |ui| {
             p.item(ui, any, "Clear Clip Gain", "", Command::ClearGain);
-            later(ui, &["Bypass Clip Gain", "Render Clip Gain"]);
+            let copy = Do::Ask(|s| s.copy_gain(false));
+            p.item(ui, any, "Copy Clip Gain", "", copy);
+            let bypass = "Bypass/Unbypass Clip Gain";
+            p.item(ui, any, bypass, "", Command::Gain(Gain::Bypass));
+            p.item(ui, any, "Render Clip Gain", "", Command::Gain(Gain::Render));
             let line = match self.clip_show.gain_line {
                 true => "Hide Clip Gain Line",
                 false => "Show Clip Gain Line",
@@ -370,9 +389,31 @@ impl Studio {
                 (start | shift, Key::P, Select::ExtendUp.into()),
                 (start | shift, Key::Semicolon, Select::ExtendDown.into()),
                 (start | shift, Key::B, Command::ClearGain.into()),
+                (start | shift, Key::X, ask(|s| s.copy_gain(true))),
+                (start | shift, Key::C, ask(|s| s.copy_gain(false))),
+                (
+                    start | shift,
+                    Key::Minus,
+                    ask(|s| s.clip_show.gain_line ^= true),
+                ),
+                (
+                    start | shift,
+                    Key::Equals,
+                    ask(|s| s.clip_show.gain_info ^= true),
+                ),
                 (start, Key::P, Select::Up.into()),
                 (start, Key::Semicolon, Select::Down.into()),
             ];
+            // The guide has Minus and Plus for the last two as well, which show and hide.
+            let gain = [
+                (Key::ArrowUp, Gain::Nudge(true)),
+                (Key::ArrowDown, Gain::Nudge(false)),
+                (Key::M, Gain::Slide(false)),
+                (Key::Comma, Gain::Slide(false)),
+                (Key::Period, Gain::Slide(true)),
+                (Key::Slash, Gain::Slide(true)),
+            ];
+            mac.extend(gain.map(|(key, how)| (start | shift, key, Command::Gain(how).into())));
             mac.append(&mut keys);
             keys = mac;
         }
