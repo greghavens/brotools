@@ -27,8 +27,10 @@ pub(super) struct Fresh {
     from: Option<PathBuf>,
     group: String,
     shelf: templates::Shelf,
-    /// The changes of the open session may go for this one.
-    discard: bool,
+    /// It was opened over a session with changes, and has to ask what becomes of them.
+    asks: bool,
+    /// They may go once, for this template and as the session was then.
+    discard: Option<(Option<PathBuf>, clip_list::Revision)>,
     error: String,
 }
 const RATES: [(u32, &str); 6] = [
@@ -168,7 +170,8 @@ impl Studio {
             from: None,
             group: shelf.keys().next().cloned().unwrap_or_default(),
             shelf,
-            discard: false,
+            asks: false,
+            discard: None,
             error: String::new(),
         }));
     }
@@ -187,7 +190,10 @@ impl Studio {
                 fresh.shelf.entry("Opened".into()).or_default().push(one);
             }
             fresh.from = Some(template);
-            fresh.discard = self.workspace.discard;
+            fresh.asks = self.workspace.discard;
+        }
+        if self.workspace.discard {
+            self.allow_template();
         }
     }
     pub(super) fn new_tracks(&mut self) {
@@ -231,6 +237,40 @@ impl Studio {
         self.selection = None;
         self.editing.made = None;
         self.span = Some(span.in_lane(lane.map(|l| l.1)));
+    }
+    fn allow_template(&mut self) {
+        let now = self.revision();
+        if let Some(Dialog::Session(fresh)) = &mut self.dialog {
+            fresh.discard = Some((fresh.from.clone(), now));
+        }
+    }
+    /// The changes may go for the template in the dialog.
+    pub(super) fn leave_for_template(&mut self) {
+        self.allow_template();
+        self.create_asked();
+    }
+    /// Creates what the dialog says, or asks first what becomes of the changes. A yes
+    /// counts for one attempt.
+    fn create_asked(&mut self) {
+        let mut fresh = match self.dialog.take() {
+            Some(Dialog::Session(fresh)) => fresh,
+            other => return self.dialog = other,
+        };
+        let now = (fresh.from.clone(), self.revision());
+        let may = fresh.discard.take().is_some_and(|yes| yes == now);
+        if fresh.asks && !may && self.dirty() {
+            let name = PathBuf::from(&fresh.name);
+            self.workspace.leaving = Some(fresh.from.clone().unwrap_or(name));
+            self.dialog = Some(Dialog::Session(fresh));
+            return;
+        }
+        self.workspace.discard = may;
+        let made = self.create(&fresh);
+        self.workspace.discard = false;
+        if let Err(e) = made {
+            fresh.error = e.to_string();
+            self.dialog = Some(Dialog::Session(fresh));
+        }
     }
     fn create(&mut self, fresh: &Fresh) -> Result<()> {
         if self.tape.live.is_some() {
@@ -529,14 +569,9 @@ impl Studio {
             return;
         }
         let result = match &mut dialog {
-            Dialog::Session(fresh) => {
-                self.workspace.discard = fresh.discard;
-                let made = self.create(fresh);
-                self.workspace.discard = false;
-                if let Err(e) = made {
-                    fresh.error = e.to_string();
-                    self.dialog = Some(dialog);
-                }
+            Dialog::Session(_) => {
+                self.dialog = Some(dialog);
+                self.create_asked();
                 Ok(())
             }
             Dialog::Template(saving) => {
@@ -711,7 +746,8 @@ mod tests {
 
     fn fresh(dir: &tempfile::TempDir, name: &str) -> Fresh {
         Fresh {
-            discard: false,
+            asks: false,
+            discard: None,
             name: name.into(),
             folder: dir.path().into(),
             rate: 96_000,
