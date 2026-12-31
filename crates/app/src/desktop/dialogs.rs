@@ -198,6 +198,12 @@ impl Studio {
         let Some(last) = doc.tracks.len().checked_sub(1) else {
             return;
         };
+        if self.lost_lane() {
+            self.status =
+                "Error · the automation lane in use is gone. Click in a track or a lane first."
+                    .into();
+            return;
+        }
         let lane = self.chosen_lane();
         let one = self.selection.map(|s| s.0).or(self.paste_target);
         let one = lane.map(|l| l.0).or(one);
@@ -255,6 +261,7 @@ impl Studio {
     pub(super) fn revert(&mut self) -> Result<()> {
         self.give_up_wait();
         self.commit_pending_mix();
+        let in_lane = self.in_lane();
         let known = if self.original.is_some() {
             self.reopen_pro_tools()?
         } else {
@@ -278,6 +285,9 @@ impl Studio {
         self.editing = Default::default();
         self.forget_searches();
         self.recovery.clean();
+        if in_lane {
+            self.lose_lane();
+        }
         self.status = "Reverted to the saved session".into();
         Ok(())
     }
@@ -319,7 +329,7 @@ impl Studio {
         next.tracks.splice(at..at, made);
         self.refresh(next, self.path.clone(), self.pool.clone())?;
         self.history.record(before);
-        self.pick(at);
+        self.choose_made(BTreeSet::from([at]));
         self.reveal = Some(at);
         self.status = match count {
             1 => "Created 1 track".into(),
