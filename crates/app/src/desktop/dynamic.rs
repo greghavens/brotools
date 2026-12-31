@@ -14,10 +14,18 @@ pub(super) struct Dynamic {
     seen: Option<Range<u64>>,
     /// A double-click on its strip.
     plays: bool,
-    /// Playback only goes on elsewhere, so nothing is counted off.
-    pub moves: bool,
+    /// The marker was moved in a pause. Playback goes on from there.
+    pub sought: bool,
 }
 impl Dynamic {
+    /// Another session, whose insertion is here.
+    pub fn reset(&mut self, at: u64) {
+        *self = Self {
+            on: self.on,
+            at,
+            ..Self::default()
+        };
+    }
     /// The strip below the main ruler. Returns where the marker is to go.
     pub fn strip(
         &mut self,
@@ -51,27 +59,48 @@ impl Dynamic {
 }
 impl Studio {
     pub(super) fn turn_dynamic(&mut self) {
-        self.dynamic.on ^= true;
-        if !self.dynamic.on {
+        if self.tape.live.is_some() {
+            self.status = format!("Error · {}", live::BUSY);
             return;
         }
-        // While it plays the insertion is where it goes back to.
-        let playing = self.playback.is_some() || self.aside;
-        let own = self.began.filter(|_| playing);
-        self.dynamic.at = own.unwrap_or(self.cursor);
-        self.dynamic.seen = self.time_range();
-        match self.loopable() {
-            Some(range) => self.cycle.recall(Some(range)),
-            // Without a selection all of the session would play again and again.
-            None => {
-                let kept = self.cycle.kept(self.end);
-                self.cycle.enabled |= kept;
+        self.dynamic.on ^= true;
+        self.dynamic.sought = false;
+        if self.dynamic.on {
+            // While it plays the insertion is where it goes back to.
+            let own = self.began.filter(|_| self.is_under_way());
+            self.dynamic.at = own.unwrap_or(self.cursor);
+            self.dynamic.seen = self.time_range();
+            match self.loopable() {
+                Some(range) => self.cycle.recall(Some(range)),
+                // Without a selection all of the session would play again and again.
+                None => {
+                    let kept = self.cycle.kept(self.end);
+                    self.cycle.enabled |= kept;
+                }
             }
+        }
+        self.take_loop();
+    }
+    /// It plays, or is in a pause.
+    fn is_under_way(&self) -> bool {
+        self.playback.is_some() || self.aside
+    }
+    /// Has what plays go on with the loop as it is now, and not end with a selection that
+    /// was played by itself.
+    fn take_loop(&mut self) {
+        let part = self.part.take();
+        if self.paused || self.aside {
+            // It is prepared anew once it goes on.
+            return self.lend_output();
+        }
+        let fits = self.prepared.0 == self.looped(self.cursor);
+        if self.playback.is_some() && (part.is_some() || !fits) && !self.prepare_again() {
+            self.part = part;
         }
     }
     /// Where the transport is, for whatever moves it from there.
     pub(super) fn whence(&self) -> u64 {
-        match self.dynamic.on && self.playback.is_none() && !self.aside {
+        match self.dynamic.on && (!self.is_under_way() || self.dynamic.sought) {
             true => self.dynamic.at,
             false => self.cursor,
         }
@@ -87,36 +116,81 @@ impl Studio {
         self.editors.mark = None;
         if !self.preferences.stays {
             self.dynamic.at = frame;
+            self.dynamic.sought = self.paused || self.aside;
         }
-        if self.playback.is_some() || self.aside {
+        if self.is_under_way() {
             self.began = Some(frame);
         } else {
             self.cursor = frame;
             self.settle_point();
         }
     }
-    /// Puts the marker there. Returns whether nothing else is left to do.
-    pub(super) fn move_marker(&mut self, frame: u64) -> Result<bool> {
-        self.dynamic.at = frame.min(self.end);
-        if self.playback.is_none() && !self.aside {
+    /// Puts the marker there while nothing plays. Returns false if something does.
+    pub(super) fn move_marker(&mut self, frame: u64) -> bool {
+        let still = self.playback.is_none() || self.paused;
+        if still {
+            self.dynamic.at = frame.min(self.end);
+            self.dynamic.sought = self.is_under_way();
+        }
+        still
+    }
+    /// Has playback go on from there. What was written up to now is settled by then.
+    /// Returns whether that is done, and else what plays can go there by itself.
+    pub(super) fn relocate(&mut self, frame: u64) -> Result<bool> {
+        let at = frame.min(self.end);
+        self.dynamic.at = at;
+        if at >= self.end {
+            self.cursor = at;
+            self.end_playback("End of session");
             return Ok(true);
         }
-        let inside = |r: &Range<u64>| r.contains(&self.dynamic.at);
-        let fits = match (&self.prepared.0, self.looped(self.dynamic.at)) {
-            (Some(own), Some(new)) => *own == new && inside(own),
-            (own, new) => *own == new,
-        };
-        if self.paused || self.aside || fits {
+        let new = self.looped(at);
+        if self.prepared.0 == new && new.is_none_or(|r| r.contains(&at)) {
             return Ok(false);
         }
-        // What plays has another loop, or none, so another one has to take its place.
-        let (at, rest) = (self.dynamic.at, self.began.take());
-        self.end_playback("Stopped");
-        (self.dynamic.at, self.cursor) = (at, rest.unwrap_or(self.cursor));
-        self.dynamic.moves = true;
-        let done = self.turn_playback();
-        self.dynamic.moves = false;
-        done.map(|()| true)
+        self.play_marker(false).map(|()| true)
+    }
+    /// Plays from the marker, in place of whatever played or was in a pause. The insertion
+    /// stays, and playback goes back to it. With `fresh` that is a new start, with all that
+    /// comes ahead of one.
+    pub(super) fn play_marker(&mut self, fresh: bool) -> Result<()> {
+        let Some(doc) = self.doc.clone().filter(|_| self.end > 0) else {
+            return Ok(());
+        };
+        let under_way = self.is_under_way();
+        let rest = self.began.filter(|_| under_way).unwrap_or(self.cursor);
+        let at = match self.dynamic.at {
+            at if at < self.end => at,
+            _ => 0,
+        };
+        self.click.records = false;
+        let mut p = self.player(&doc)?;
+        let looped = self.looped(at);
+        p.set_loop(looped.clone())?;
+        match &looped {
+            Some(range) if at < range.start => p.approach(at),
+            Some(_) => p.seek(at),
+            None => p.seek(at.saturating_sub(self.rolls.active()[0] * u64::from(fresh))),
+        }
+        self.quiet_auditions();
+        let count = match fresh {
+            true => self.count_in(&doc, p.position()),
+            false => Default::default(),
+        };
+        if fresh {
+            self.riding.start_over();
+        }
+        (self.part, self.began) = (None, None);
+        self.release("Stopped");
+        self.cursor = at;
+        if let Err(e) = self.roll(p, None, count, looped) {
+            self.cursor = rest;
+            return Err(e);
+        }
+        self.began = Some(rest);
+        // It can be over before the next frame.
+        self.scrolling.watch(true);
+        Ok(())
     }
     /// The marker and the loop go along with a new selection.
     pub(super) fn poll_dynamic(&mut self) {
@@ -134,11 +208,12 @@ impl Studio {
         let Some(range) = range else { return };
         if !self.preferences.stays {
             self.dynamic.at = range.start;
+            self.dynamic.sought = self.paused || self.aside;
         }
         if let Some(own) = self.loopable().filter(|_| self.cycle.enabled) {
             self.cycle.recall(Some(own));
             // What plays goes on, and into the new loop once it gets there.
-            self.prepare_again();
+            self.take_loop();
         }
     }
     /// The point of the keypad and then an arrow.
