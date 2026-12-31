@@ -1,6 +1,6 @@
 //! Soloed tracks on a path of their own: after the fader (AFL) or before it (PFL).
 use super::{
-    Frame, HardwareOutput, Result,
+    Frame, HardwareOutput, Mixer, Result,
     editor::Listened,
     plugins::{self, Pad},
     routing::TILE,
@@ -77,9 +77,18 @@ struct Tap {
     /// Until it is in time with all others.
     pad: Pad,
     late: usize,
-    /// Frames until that is filled.
+    /// It has begun with this source and level.
+    live: bool,
+    pre: bool,
+    level: f32,
+    /// Frames until the pad is filled.
     wait: usize,
     gain: f32,
+}
+/// What a mixer says of the path, as a block takes it on.
+struct Said {
+    now: Listened,
+    on: Vec<bool>,
 }
 /// The same path while it plays. Nothing in here allocates or waits.
 pub(super) struct Path {
@@ -88,9 +97,13 @@ pub(super) struct Path {
     taps: Vec<Tap>,
     /// What the strips have sent. Buses of live inputs stay apart from the tracks.
     sums: [[Frame; TILE]; 2],
-    now: Listened,
-    level: f32,
-    /// How much of the usual sound is gone.
+    said: Said,
+    next: Said,
+    /// A new strip is not in time yet, so the ones before it stay.
+    hold: bool,
+    /// The usual sound may go.
+    leaves: bool,
+    /// How much of it is gone.
     share: f32,
     step: f32,
     begun: bool,
@@ -103,73 +116,107 @@ impl Path {
         let tap = |late| Tap {
             pad: Pad::new(late),
             late,
+            live: false,
+            pre: false,
+            level: 1.,
             wait: 0,
             gain: 0.,
+        };
+        let said = || Said {
+            now: Listened::default(),
+            on: vec![false; late.len()],
         };
         Ok(Self {
             exit,
             taps: waits.map(tap).collect(),
             sums: [[[0.; 2]; TILE]; 2],
-            now: Listened::default(),
-            level: 1.,
+            said: said(),
+            next: said(),
+            hold: false,
+            leaves: false,
             share: 0.,
             // As long as a fader takes.
             step: 1. / (rate / 200).max(1) as f32,
             begun: false,
         })
     }
+    /// See `Player::look`.
+    pub fn look(&mut self, mixer: &Mixer) {
+        self.next.now = mixer.listened();
+        for (i, on) in self.next.on.iter_mut().enumerate() {
+            *on = mixer.is_listened(i);
+        }
+    }
+    pub fn accept(&mut self) {
+        self.said.now = self.next.now;
+        self.said.on.copy_from_slice(&self.next.on);
+    }
+    /// Playback goes on elsewhere, and nothing from before may be heard.
+    pub fn reset(&mut self) {
+        for tap in &mut self.taps {
+            tap.pad.reset();
+            (tap.live, tap.wait, tap.gain) = (false, 0, 0.);
+        }
+        self.begun = false;
+    }
     /// Ahead of all strips of a tile.
-    pub fn begin(&mut self, now: Listened, count: usize) {
+    pub fn begin(&mut self, count: usize) {
         for sum in &mut self.sums {
             sum[..count].fill([0.; 2]);
         }
-        if !self.begun {
-            // A player that begins with it has nothing to change over from.
-            self.begun = true;
-            (self.share, self.level) = (f32::from(u8::from(now.on)), now.gain);
+        let on = self.said.now.on;
+        if !std::mem::replace(&mut self.begun, true) {
+            // There is nothing to change over from.
+            self.share = f32::from(u8::from(on));
         }
-        // What fades out goes on in the way it came.
-        let pre = if now.on { now.pre } else { self.now.pre };
-        self.now = Listened { pre, ..now };
+        let (mut any, mut sounds) = (false, false);
+        self.hold = false;
+        for (tap, _) in self.taps.iter().zip(&self.said.on).filter(|t| on && *t.1) {
+            any = true;
+            sounds |= tap.gain > 0.;
+            self.hold |= tap.gain == 0. && tap.late > 0;
+        }
+        self.leaves = on && (self.share == 1. || !any || sounds);
     }
     /// Whether this strip has anything to send, and if so whether it is ahead of the
-    /// fader.
-    pub fn wants(&mut self, i: usize, on: bool) -> Option<bool> {
-        let (on, tap) = (on && self.now.on, &mut self.taps[i]);
-        if on && tap.gain == 0. && tap.wait == 0 {
-            tap.pad.reset();
-            tap.wait = tap.late + 1;
+    /// fader. A new source waits until the old one has faded.
+    pub fn wants(&mut self, i: usize) -> Option<bool> {
+        let (now, tap) = (self.said.now, &mut self.taps[i]);
+        if tap.gain == 0. {
+            if !now.on || !self.said.on[i] {
+                tap.live = false;
+                return None;
+            }
+            if !tap.live || tap.pre != now.pre {
+                tap.pad.reset();
+                (tap.live, tap.pre, tap.level) = (true, now.pre, now.gain);
+                tap.wait = tap.late;
+            }
         }
-        if !on && tap.gain == 0. {
-            tap.wait = 0;
-            return None;
-        }
-        Some(self.now.pre)
+        Some(tap.pre)
     }
-    pub fn put(&mut self, i: usize, on: bool, bus: bool, n: usize, x: Frame) {
-        let tap = &mut self.taps[i];
+    pub fn put(&mut self, i: usize, bus: bool, n: usize, x: Frame) {
+        let (now, tap) = (self.said.now, &mut self.taps[i]);
         let x = tap.pad.step(x);
         if tap.wait > 0 {
             tap.wait -= 1;
-            if tap.wait > 0 {
-                return;
-            }
+            return;
         }
-        tap.gain = toward(tap.gain, on && self.now.on, self.step);
+        let stays = now.on && tap.pre == now.pre && (self.said.on[i] || self.hold);
+        tap.gain = toward(tap.gain, stays, self.step);
+        if stays {
+            tap.level += (now.gain - tap.level) * (self.step * 4.).min(1.);
+        }
+        let gain = tap.gain * tap.level;
         let to = &mut self.sums[usize::from(bus)][n];
-        *to = [to[0] + x[0] * tap.gain, to[1] + x[1] * tap.gain];
+        *to = [to[0] + x[0] * gain, to[1] + x[1] * gain];
     }
     /// Takes the place of what is heard there otherwise.
     pub fn end(&mut self, own: &mut [Frame], buses: Option<&mut [Frame]>) {
-        if self.share == 0. && !self.now.on && self.taps.iter().all(|t| t.gain == 0.) {
-            return;
-        }
         let mut buses = buses.unwrap_or_default().iter_mut();
         for (n, x) in own.iter_mut().enumerate() {
-            self.share = toward(self.share, self.now.on, self.step);
-            self.level += (self.now.gain - self.level) * self.step.min(1.) * 4.;
-            let [own, bus] = [0, 1].map(|s| self.sums[s][n].map(|x| x * self.level));
-            let dry = 1. - self.share;
+            self.share = toward(self.share, self.leaves, self.step);
+            let ([own, bus], dry) = (self.sums.each_ref().map(|s| s[n]), 1. - self.share);
             *x = [x[0] * dry + own[0], x[1] * dry + own[1]];
             if let Some(x) = buses.next() {
                 *x = [x[0] * dry + bus[0], x[1] * dry + bus[1]];
