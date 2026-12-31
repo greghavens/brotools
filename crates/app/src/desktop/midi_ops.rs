@@ -1306,6 +1306,15 @@ impl Studio {
         let seed = now.map_or(0, |t| t.as_nanos() as u64);
         let grid = self.grid_value();
         match self.editing.midi_ops.change(page, seed, grid) {
+            // Where no notes are selected, audio clips are meant.
+            Ok(Change::Transpose(Pitch::By(by)))
+                if self.picked_notes().is_err()
+                    && self.area().is_ok_and(|a| !a.clips.is_empty()) =>
+            {
+                if let Err(e) = self.transpose_clips(by) {
+                    self.status = format!("Error · {e}");
+                }
+            }
             Ok(change) => self.action(Action::Command(Command::Notes(change))),
             Err(e) => self.status = format!("Error · {e}"),
         }
