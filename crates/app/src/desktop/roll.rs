@@ -204,11 +204,20 @@ impl Value {
     pub fn snap(self, tick: u64, bars: &Bars) -> u64 {
         let bar = bars.measure(tick);
         let (n, d) = self.size(bars.ppq(), &bar);
-        let along = u128::from(tick - bar.start);
+        let along = u128::from(tick.saturating_sub(bar.start));
         let count = (along * d + n / 2) / n;
-        let line = u64::try_from((count * n + d / 2) / d).unwrap_or(u64::MAX);
-        let line = bar.start.saturating_add(line).min(bar.end);
-        match bar.end - tick <= line.abs_diff(tick) {
+        let line = |count: u128| {
+            let line = u64::try_from((count * n + d / 2) / d).unwrap_or(u64::MAX);
+            bar.start.saturating_add(line).min(bar.end)
+        };
+        let line = match line(count) {
+            // There is none that late, so the one ahead of it counts.
+            late if late > Bars::LAST && tick <= Bars::LAST => line(count.saturating_sub(1)),
+            line => line,
+        };
+        // The last bar there is has none behind it.
+        let next = bar.end.checked_sub(tick).filter(|_| bar.end <= Bars::LAST);
+        match next.is_some_and(|away| away <= line.abs_diff(tick)) {
             true => bar.end,
             false => line,
         }
@@ -892,6 +901,16 @@ impl Hand {
     ) -> Vec<Did> {
         self.watch(pane.doc);
         let mut did = Vec::new();
+        // Beyond the last tick there is no place to edit.
+        let away = ui.input(|i| {
+            i.pointer
+                .latest_pos()
+                .is_some_and(|p| (pane.tick)(p.x) > Bars::LAST)
+        });
+        if away && press.contains_pointer() {
+            self.drag = None;
+            return did;
+        }
         let (m, began, origin, now) = ui.input(|i| {
             let p = &i.pointer;
             (
@@ -1194,6 +1213,59 @@ mod tests {
                 .len()
                 < 1_000
         );
+    }
+    /// A bar can be shorter than a tick, and there are more bars than ticks.
+    fn short_bars() -> Session {
+        let mut doc = session(Some((1, 6)));
+        let m = doc.tracks[0].midi.as_mut().unwrap();
+        m.ppq = 1;
+        let tempo = Event {
+            tick: 0,
+            status: 0xff,
+            meta: Some(0x51),
+            data: vec![0, 0, 10],
+            was: None,
+        };
+        Arc::make_mut(&mut m.events).insert(0, tempo);
+        doc
+    }
+    #[test]
+    fn the_grid_holds_as_far_as_ticks_go() {
+        let doc = short_bars();
+        let score = Score::compile(&doc).unwrap();
+        let bars = Bars::new(&doc, &score);
+        let far = bars.tick(1_000_000_000_000_000_000);
+        assert!(far > 1 << 60 && far < u64::MAX);
+        for tick in [0, 5, 1 << 53, far, u64::MAX - 1, u64::MAX] {
+            let bar = bars.measure(tick);
+            assert!(bar.start <= tick && (tick < bar.end || bar.end == u64::MAX));
+            for part in [0, 1, 4, 64] {
+                let line = Value::new(part).snap(tick, &bars);
+                assert!(line.abs_diff(tick) <= 4, "{part} {tick} {line}");
+            }
+        }
+        // Where the last bar is cut off, nothing snaps to its end.
+        let doc = session(None);
+        let score = Score::compile(&doc).unwrap();
+        let bars = Bars::new(&doc, &score);
+        for part in [0, 1, 4, 64] {
+            for tick in [Bars::LAST, Bars::LAST - 10, Bars::LAST - 1_000] {
+                let line = Value::new(part).snap(tick, &bars);
+                assert!(line <= Bars::LAST, "{part} {tick}");
+            }
+        }
+    }
+    #[test]
+    fn a_length_counts_every_bar_that_is_shorter_than_a_tick() {
+        let doc = short_bars();
+        let score = Score::compile(&doc).unwrap();
+        let bars = Bars::new(&doc, &score);
+        // Sixteen bars to a tick, however late.
+        assert_eq!(bars.length(0, bars.frame(1_000)), "16000|0|000");
+        let from = 1_000_000_000_000_000_000;
+        assert_eq!(bars.length(from, from + bars.frame(1_000)), "16000|0|000");
+        let on = bars.on(from, [16_000, 0, 0]);
+        assert!(on.abs_diff(from + bars.frame(1_000)) <= 1, "{on}");
     }
     /// The view can jump far away while a stroke is drawn.
     #[test]
