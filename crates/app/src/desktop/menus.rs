@@ -337,7 +337,15 @@ impl Studio {
                     ui.close();
                     self.floats.counter ^= true;
                 }
-                later(ui, &["Automation"]);
+                let automation = egui::Button::new("Automation").selected(self.floats.automation);
+                let keys = format!(
+                    "{}+Num 4",
+                    ui.ctx().format_modifiers(egui::Modifiers::COMMAND)
+                );
+                if ui.add(automation.shortcut_text(keys)).clicked() {
+                    ui.close();
+                    self.floats.automation ^= true;
+                }
                 let undo = egui::Button::new("Undo History").selected(self.floats.undo);
                 if ui.add(undo).clicked() {
                     ui.close();
