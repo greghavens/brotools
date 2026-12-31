@@ -707,3 +707,16 @@ fn files_that_only_the_list_uses_are_checked() -> Result<()> {
     assert!(doc.prepare(&path).is_ok());
     Ok(())
 }
+
+#[test]
+fn a_plan_for_a_track_that_is_gone_is_refused() -> Result<()> {
+    let (_dir, path, mut doc) = session()?;
+    let clip = doc.tracks[0].clips[0].clone();
+    let last = doc.tracks.len() - 1;
+    let held = [(clip.clone(), clip.is_wide(&path)?)];
+    let plan = doc.plan_drop(&held, last, 0, Default::default())?;
+    doc.try_plan(&plan)?;
+    doc.tracks.pop();
+    assert!(doc.try_plan(&plan).is_err());
+    Ok(())
+}
