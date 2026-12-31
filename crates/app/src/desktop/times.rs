@@ -467,7 +467,8 @@ impl Studio {
         {
             window.next = Some(bar + 1);
             let at = Bars::new(doc, &self.score).first(bar + 1);
-            (self.span, self.selection) = (None, None);
+            self.span = self.point_in_lane(at);
+            self.selection = None;
             // The cursor goes no further than the session does.
             let at = at.min(self.end);
             self.editing.times = Some(window);
