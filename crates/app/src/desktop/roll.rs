@@ -264,31 +264,19 @@ pub(super) struct Rows {
 }
 impl Rows {
     pub fn y(&self, key: u8) -> Option<f32> {
-        if let Some(staff) = &self.staff {
-            return Some(staff.y(key) - self.high / 2.);
-        }
         let n = self.keys.partition_point(|k| *k > key);
         let there = self.keys.get(n) == Some(&key);
         there.then_some(self.top + n as f32 * self.high)
     }
     fn row(&self, y: f32) -> usize {
-        if let Some(staff) = &self.staff {
-            return staff.row(y);
-        }
         let n = ((y - self.top) / self.high).max(0.) as usize;
         n.min(self.keys.len().saturating_sub(1))
     }
     pub fn key(&self, y: f32) -> u8 {
-        if let Some(staff) = &self.staff {
-            return staff.key(y);
-        }
         self.keys.get(self.row(y)).copied().unwrap_or(60)
     }
     /// The key this many rows further up.
     fn above(&self, key: u8, up: i64) -> Option<u8> {
-        if let Some(staff) = &self.staff {
-            return staff.above(key, up);
-        }
         let n = self.keys.iter().position(|k| *k == key)? as i64 - up;
         self.keys.get(usize::try_from(n).ok()?).copied()
     }
@@ -328,6 +316,8 @@ pub(super) struct Pane<'a> {
     pub shape: Shape,
     /// The nearest place the edit mode allows, when it asks for one.
     pub snap: Option<&'a dyn Fn(u64) -> u64>,
+    /// Where notes may begin, if not anywhere.
+    pub room: Option<Range<u64>>,
     /// The first line of the grid behind a place, whatever the mode.
     pub line: &'a dyn Fn(u64) -> u64,
     pub length: Value,
@@ -355,16 +345,48 @@ impl Pane<'_> {
     }
     fn rect(&self, key: u8, from: f32, to: f32) -> Option<Rect> {
         let y = self.rows.y(key)?;
-        if let Some(staff) = &self.rows.staff {
-            return Some(staff.around(pos2(from, y + self.rows.high / 2.)));
-        }
         let least = if self.rows.high < 4. { 1. } else { 0. };
         Some(Rect::from_min_max(
             pos2(from, y),
             pos2(to.max(from + 3.), y + (self.rows.high - 1. + least).max(1.)),
         ))
     }
-    fn ghost(&self, e: &NoteEdit) -> Option<Rect> {
+    /// The key at a height, for a note that begins at this tick.
+    pub fn key(&self, y: f32, tick: u64) -> u8 {
+        match &self.rows.staff {
+            Some(staff) => staff.key(y, tick),
+            None => self.rows.key(y),
+        }
+    }
+    /// How many rows or steps it is up from one height to another.
+    fn risen(&self, from: Pos2, to: Pos2) -> i64 {
+        if let Some(staff) = &self.rows.staff {
+            let [from, to] = [from, to].map(|p| staff.at(p.y, (self.tick)(p.x)));
+            return i64::from(to - from);
+        }
+        self.rows.row(from.y) as i64 - self.rows.row(to.y) as i64
+    }
+    fn above(&self, track: usize, note: &NoteEdit, to: u64, up: i64) -> Option<u8> {
+        match &self.rows.staff {
+            Some(staff) => staff.moved(track, (note.key, note.tick), to, up),
+            None => self.rows.above(note.key, up),
+        }
+    }
+    /// The nearest place that the edit mode allows between these two, if there is one.
+    fn between(&self, at: u64, free: bool, (first, last): (u64, u64)) -> Option<u64> {
+        let fits = |t: &u64| (first..=last).contains(t);
+        let near = self.near(at.max(first).min(last), free);
+        let back = |n: u32| match near > last {
+            true => last.checked_sub(1 << n),
+            false => first.checked_add(1 << n),
+        };
+        let more = (0..63).filter_map(back).map(|t| self.near(t, free));
+        std::iter::once(near).chain(more).find(fits)
+    }
+    fn ghost(&self, track: usize, e: &NoteEdit) -> Option<Rect> {
+        if let Some(staff) = &self.rows.staff {
+            return staff.ghost(track, e.key, e.tick, (self.x)(e.tick));
+        }
         let end = e.tick.saturating_add(e.length);
         self.rect(e.key, (self.x)(e.tick), (self.x)(end))
     }
@@ -471,12 +493,31 @@ impl Pane<'_> {
                     let at = held.tick.saturating_add_signed(raw);
                     by = self.near(at, free) as i64 - held.tick as i64;
                     by = by.max(-(first as i64));
+                    if let Some(room) = &self.room {
+                        // All of them stay in it that are there now.
+                        let there = notes.iter().map(|n| n.1.tick);
+                        let there = there.filter(|t| room.contains(t));
+                        let (low, high) =
+                            there.fold((held.tick, held.tick), |(a, b), t| (a.min(t), b.max(t)));
+                        let ends = (
+                            held.tick - low.saturating_sub(room.start).min(held.tick),
+                            held.tick
+                                .saturating_add((room.end - 1).saturating_sub(high)),
+                        );
+                        let to = self.between(at, free, ends);
+                        by = to.map_or(0, |to| to as i64 - held.tick as i64);
+                    }
                 }
+                let moved = |note: &NoteEdit| note.tick.saturating_add_signed(by);
                 let mut up = 0;
                 if upright {
-                    up = self.rows.row(drag.from.y) as i64 - self.rows.row(to.y) as i64;
+                    up = self.risen(drag.from, to);
                     // A chord stops together at the last key.
-                    while up != 0 && notes.iter().any(|n| self.rows.above(n.1.key, up).is_none()) {
+                    let ends = |up| {
+                        let mut all = notes.iter();
+                        all.any(|((t, _), n)| self.above(*t, n, moved(n), up).is_none())
+                    };
+                    while up != 0 && ends(up) {
                         up -= up.signum();
                     }
                 }
@@ -485,8 +526,10 @@ impl Pane<'_> {
                 }
                 for ((track, on), note) in notes {
                     let new = NoteEdit {
-                        tick: note.tick.saturating_add_signed(by),
-                        key: self.rows.above(note.key, up).unwrap_or(note.key),
+                        tick: moved(&note),
+                        key: self
+                            .above(track, &note, moved(&note), up)
+                            .unwrap_or(note.key),
                         ..note
                     };
                     out.push((track, ((!copy).then_some(on), Some(new))));
@@ -532,19 +575,26 @@ impl Pane<'_> {
         shown: bool,
         room: usize,
     ) -> Vec<NoteEdit> {
-        let start = self.near((self.tick)(from.x), free);
+        let start = (self.tick)(from.x);
+        let start = match &self.room {
+            Some(room) => {
+                let ends = (room.start, room.end - 1);
+                self.between(start, free, ends).unwrap_or(room.start)
+            }
+            None => self.near(start, free),
+        };
         let snapped = self.snap.is_some() && !free;
         let length = self.length.ticks(self.bars, start);
         let mut note = NoteEdit {
             channel: voice(self.doc, self.score, track),
-            key: self.rows.key(from.y),
+            key: self.key(from.y, start),
             velocity: self.velocity,
             tick: start,
             length,
         };
         let now = (self.tick)(to.x);
         if self.shape == Shape::Free {
-            note.key = self.rows.key(to.y);
+            note.key = self.key(to.y, start);
             if (to.x - from.x).abs() >= 4. {
                 let least = match snapped {
                     true => (self.line)(start) - start,
@@ -965,7 +1015,7 @@ impl Hand {
                     None => did.push(Did::Endless),
                 },
                 (Aim::Draw, _) => {
-                    let key = pane.rows.key(at.y);
+                    let key = pane.key(at.y, (pane.tick)(at.x));
                     self.rang = Some(key);
                     let first = pane.pencil.iter().take(1);
                     did.extend(first.map(|t| Did::Preview(*t, key, pane.velocity)));
@@ -1148,8 +1198,8 @@ impl Hand {
                         _ => Did::Sound(track, key, velocity),
                     });
                 }
-                for (_, (_, new)) in &edits {
-                    let Some(r) = new.as_ref().and_then(|n| pane.ghost(n)) else {
+                for (track, (_, new)) in &edits {
+                    let Some(r) = new.as_ref().and_then(|n| pane.ghost(*track, n)) else {
                         continue;
                     };
                     p.rect_filled(r, 1., C::from_white_alpha(70));
