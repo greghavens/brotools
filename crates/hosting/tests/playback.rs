@@ -124,7 +124,7 @@ fn count(all: &[Heard], what: Heard) -> usize {
     all.iter().filter(|h| **h == what).count()
 }
 /// Waits for a state, while nobody plays.
-fn until(status: &Status, done: impl Fn(&Status) -> bool) {
+fn until(status: &Status, mut done: impl FnMut(&Status) -> bool) {
     let since = Instant::now();
     while !done(status) {
         assert!(since.elapsed() < Duration::from_secs(30), "{status:?}");
@@ -371,32 +371,88 @@ fn what_cannot_be_opened_says_why() {
 }
 #[test]
 fn a_helper_ends_with_bro_tools_even_if_it_hangs() -> Result<()> {
-    use brotools_hosting::wire::{Ask, VERSION};
-    use std::process::{Command, Stdio};
-    for id in ["test/half", "test/hang/0"] {
-        let mut child = Command::new(helper().program)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()?;
-        let mut ask = child.stdin.take().unwrap();
-        let open = Ask::Open {
-            version: VERSION,
-            rate: RATE,
-            id: id.into(),
-            state: None,
-            values: vec![],
-        };
-        open.write(&mut ask)?;
-        Ask::Audio(Block::default()).write(&mut ask)?;
-        thread::sleep(Duration::from_millis(100));
-        assert!(child.try_wait()?.is_none(), "{id} ended early");
-        drop(ask);
-        let since = Instant::now();
-        while child.try_wait()?.is_none() {
-            assert!(since.elapsed() < Duration::from_secs(20), "{id} goes on");
-            thread::sleep(Duration::from_millis(5));
+    use brotools_hosting::{
+        link,
+        wire::{Ask, VERSION},
+    };
+    for net in [false, true] {
+        for id in ["test/half", "test/hang/0"] {
+            let mut helper = helper();
+            helper.net = net;
+            let (mut child, mut way) = link::begin(&helper, &[], &|| Ok(()))?;
+            let open = Ask::Open {
+                version: VERSION,
+                rate: RATE,
+                id: id.into(),
+                state: None,
+                values: vec![],
+            };
+            open.write(&mut way)?;
+            Ask::Audio(Block::default()).write(&mut way)?;
+            thread::sleep(Duration::from_millis(100));
+            assert!(child.try_wait()?.is_none(), "{id} ended early");
+            // Nothing says goodbye if Bro Tools itself is gone.
+            drop(way);
+            let since = Instant::now();
+            while child.try_wait()?.is_none() {
+                assert!(since.elapsed() < Duration::from_secs(20), "{id} goes on");
+                thread::sleep(Duration::from_millis(5));
+            }
         }
     }
+    Ok(())
+}
+#[test]
+fn it_plays_over_the_network_of_this_computer_as_well() -> Result<()> {
+    let mut room = Room::new(1);
+    let mut helper = helper();
+    helper.net = true;
+    let hosting = Hosting::open(helper, "test/learn/20", RATE)?;
+    let mut player = room.player(&hosting);
+    let mut out = vec![];
+    play(&mut player, &mut out, 24_000, 4.);
+    let late = player.latency();
+    assert!(as_loud(&out, &room.music, late, late + 8_000, 0.25) > 8_000);
+    drop(player);
+    hosting.fetch(Duration::from_secs(10))?;
+    assert_eq!(kept(&hosting).state, state(0.25));
+    Ok(())
+}
+/// A helper that reads this many bytes, and then none any more.
+fn deaf(bytes: usize) -> Helper {
+    let mut helper = helper();
+    helper.env = vec![("BROTOOLS_TEST_DEAF".into(), bytes.to_string().into())];
+    helper
+}
+#[test]
+fn one_that_does_not_read_ends_in_time() {
+    // Far more than any way holds.
+    let own = Foreign {
+        state: Some(PluginState(vec![1; 8 << 20].into())),
+        ..Foreign::default()
+    };
+    for bytes in [0, 100_000] {
+        let since = Instant::now();
+        let told = Hosting::open_kept(deaf(bytes), "test/large/8", RATE, &own);
+        let told = told.err().unwrap().to_string();
+        assert!(told.contains("in time"), "{told}");
+        assert!(since.elapsed() < Duration::from_secs(13));
+    }
+}
+#[test]
+fn one_that_stops_reading_while_it_plays_counts_as_hung() -> Result<()> {
+    let mut room = Room::new(5);
+    // It takes what opens it and a few blocks.
+    let hosting = Hosting::open(deaf(20_000), "test/half", RATE)?;
+    let mut player = room.player(&hosting);
+    let status = hosting.statuses()[0].clone();
+    let mut out = vec![];
+    play(&mut player, &mut out, 24_000, 1.);
+    // Nothing but edits, more than any way holds, with hardly a block between them.
+    for n in 0..40_000 {
+        hosting.set(LEVEL, f64::from(n % 2))?;
+    }
+    until(&status, |s| s.restarts() > 0);
     Ok(())
 }
 #[test]
@@ -544,5 +600,145 @@ fn a_plug_in_that_hangs_does_not_hold_up_who_asks() -> Result<()> {
     let since = Instant::now();
     assert!(hosting.fetch(Duration::from_millis(200)).is_err());
     assert!(since.elapsed() < Duration::from_secs(1));
+    Ok(())
+}
+#[test]
+fn a_state_is_whole_right_behind_the_end_of_playback() -> Result<()> {
+    let mut room = Room::new(2);
+    // It has learnt at block 30, and takes 300 ms to say so.
+    let hosting = Hosting::open(helper(), "test/learn/30", RATE)?;
+    let mut player = room.player(&hosting);
+    let mut out = vec![];
+    play(&mut player, &mut out, 32 * BLOCK, 2.);
+    drop(player);
+    assert!(hosting.statuses().is_empty());
+    hosting.fetch(Duration::from_secs(10))?;
+    assert_eq!(kept(&hosting).state, state(0.25));
+    // One that cannot say it is told, also once it plays no more.
+    let hosting = Hosting::open(helper(), "test/heavy/30000", RATE);
+    assert!(hosting.err().unwrap().to_string().contains("in time"));
+    let own = Foreign {
+        state: state(0.5),
+        ..Foreign::default()
+    };
+    let hosting = Hosting::open_kept(helper(), "test/heavy/30000", RATE, &own)?;
+    let mut player = room.player(&hosting);
+    play(&mut player, &mut out, 32 * BLOCK, 2.);
+    let short = Duration::from_millis(100);
+    let since = Instant::now();
+    assert!(hosting.fetch(short).is_err() && since.elapsed() < short * 4);
+    drop(player);
+    let told = hosting.fetch(Duration::from_secs(10));
+    assert!(told.unwrap_err().to_string().contains("in time"));
+    assert!(hosting.fetch(short).is_err(), "it stays unknown");
+    assert_eq!(kept(&hosting).state, state(0.5));
+    Ok(())
+}
+#[test]
+fn the_next_player_does_not_wait_for_the_state_of_the_last() -> Result<()> {
+    let mut room = Room::new(3);
+    // It says its state 700 ms later, which is far longer than audio can wait.
+    let own = Foreign {
+        state: state(0.5),
+        ..Foreign::default()
+    };
+    let hosting = Hosting::open_kept(helper(), "test/heavy/700", RATE, &own)?;
+    let mut player = room.player(&hosting);
+    let mut out = vec![];
+    play(&mut player, &mut out, 12_000, 2.);
+    calm(|slow| {
+        thread::sleep(Duration::from_millis(500));
+        let mut next = room.player(&hosting);
+        let status = hosting.statuses().pop().unwrap();
+        let (late, mut out) = (next.latency(), vec![]);
+        play(&mut next, &mut out, 40_000, slow);
+        let all = heard(&out, &room.music, late);
+        let missed = status.missed();
+        assert_eq!(missed == 0, count(&all, Heard::Made) == all.len());
+        missed
+    });
+    Ok(())
+}
+#[test]
+fn a_large_state_does_not_hold_up_the_audio() -> Result<()> {
+    let most = brotools_hosting::wire::STATE;
+    let hosting = Hosting::open(helper(), &format!("test/large/{most}"), RATE)?;
+    let mut room = Room::new(3);
+    calm(|slow| {
+        thread::sleep(Duration::from_millis(500));
+        let mut player = room.player(&hosting);
+        let status = hosting.statuses().pop().unwrap();
+        let mut out = vec![];
+        for _ in 0..4 {
+            let hosting = hosting.clone();
+            let ask = thread::spawn(move || {
+                let told = hosting.fetch(Duration::from_secs(20));
+                told.map_err(|e| e.to_string())
+            });
+            play(&mut player, &mut out, 24_000, slow);
+            ask.join().unwrap().unwrap();
+        }
+        status.missed()
+    });
+    Ok(())
+}
+#[test]
+fn one_that_cannot_go_on_is_started_again_and_then_stays_off() -> Result<()> {
+    let mut room = Room::new(2);
+    let hosting = Hosting::open(helper(), "test/fail/5", RATE)?;
+    let mut player = room.player(&hosting);
+    let status = hosting.statuses()[0].clone();
+    let mut out = vec![];
+    play(&mut player, &mut out, 40_000, 2.);
+    until(&status, |s| {
+        s.state() == State::Off || {
+            play(&mut player, &mut out, 4_000, 1.);
+            false
+        }
+    });
+    let told = status.told().unwrap();
+    assert!(told.contains("it has had enough"), "{told}");
+    Ok(())
+}
+#[test]
+fn what_it_moves_by_itself_stays_moved() -> Result<()> {
+    let mut room = Room::new(2);
+    let hosting = Hosting::open(helper(), "test/moves/20", RATE)?;
+    hosting.set(LEVEL, 0.75)?;
+    let mut player = room.player(&hosting);
+    let mut out = vec![];
+    play(&mut player, &mut out, 24_000, 4.);
+    assert_eq!(hosting.values(), [(LEVEL, 0.125)]);
+    // Its control goes only half as far by now, for hands as for sessions.
+    assert_eq!(hosting.knobs()[0].most, 0.5);
+    assert_eq!(hosting.set(LEVEL, 0.9)?, 0.5);
+    hosting.follow(&[(LEVEL, 0.8)].into());
+    assert_eq!(hosting.values(), [(LEVEL, 0.5)]);
+    Ok(())
+}
+#[test]
+fn values_of_a_session_are_held_to_the_controls() -> Result<()> {
+    let own = Foreign {
+        values: [(99, 1.), (LEVEL, 7.)].into(),
+        ..Foreign::default()
+    };
+    let hosting = Hosting::open_kept(helper(), "test/half", RATE, &own)?;
+    assert_eq!(hosting.values(), [(LEVEL, 1.)]);
+    assert!(hosting.left_out().unwrap().starts_with("1 settings"));
+    let mut room = Room::new(1);
+    let mut player = room.player(&hosting);
+    let mut out = vec![];
+    play(&mut player, &mut out, 12_000, 4.);
+    let late = player.latency();
+    assert!(as_loud(&out, &room.music, late, late, 1.) > 8_000);
+    // More than there may be is told, and nothing is started for it.
+    let many = (0..9_000).map(|n| (n, 0.)).collect();
+    let own = Foreign {
+        values: many,
+        ..Foreign::default()
+    };
+    let nobody = Helper::new("/no/such/program");
+    let told = Hosting::open_kept(nobody, "test/half", RATE, &own);
+    assert!(told.err().unwrap().to_string().contains("9000 controls"));
     Ok(())
 }
