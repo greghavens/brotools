@@ -301,7 +301,10 @@ impl Post {
         let own = |t: &Track| {
             let props = &t.props;
             let bare = props.shared.is_none() && props.within.is_none() && props.groups.is_empty();
-            kind(t) && bare && t.name.len() <= 1_000 && t.origin.is_none()
+            let clips = t.clips.iter().chain(t.frozen.iter().flat_map(|f| &f.clips));
+            let names = clips.filter_map(|c| c.props.name.as_ref());
+            let names = names.chain([&t.name]).all(|n| n.len() <= 1_000);
+            kind(t) && bare && names && t.origin.is_none()
         };
         let lane = |t: &Track| t.take.map_or((0, 0), |t| (t.lane, t.side));
         let lanes = version.tracks.iter().map(lane).collect::<BTreeSet<_>>();
@@ -701,6 +704,21 @@ impl Session {
         let mut lone = self.clone();
         lone.tracks = unit.iter().map(|&i| bare(&self.tracks[i])).collect();
         lone.loose.clear();
+        // The others have the recordings under their hashes, so each clip says what it is
+        // called here.
+        let own = lone.tracks.clone();
+        lone.name_as_listed();
+        for (t, own) in lone.tracks.iter_mut().zip(&own) {
+            let frozen = t.frozen.iter_mut().flat_map(|f| &mut f.clips);
+            let had = own.frozen.iter().flat_map(|f| &f.clips);
+            let had = own.clips.iter().chain(had);
+            for (c, had) in t.clips.iter_mut().chain(frozen).zip(had) {
+                if had.props.name.is_none() && !c.media.as_os_str().is_empty() {
+                    let name = plain(&c.listed_name(), 250);
+                    c.props.name = Some(name).filter(|n| !n.is_empty());
+                }
+            }
+        }
         let mut media = BTreeMap::<String, Media>::new();
         let mut done = BTreeMap::<PathBuf, String>::new();
         let folder = member.folder.join(MEDIA);

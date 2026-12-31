@@ -200,6 +200,21 @@ impl Session {
         }
         out
     }
+    /// Gives every clip on a track that has no name of its own the one that its row of
+    /// the Clip List shows, both sides of a pair the same.
+    pub(super) fn name_as_listed(&mut self) {
+        let list = self.clip_list().into_iter();
+        let named = list.flat_map(|(row, at)| {
+            let places = at.places().copied().collect::<Vec<_>>();
+            places.into_iter().map(move |at| (at, row.name.clone()))
+        });
+        for ((i, j), name) in named.collect::<Vec<_>>() {
+            let clip = &mut self.tracks[i].clips[j];
+            if !clip.media.as_os_str().is_empty() {
+                clip.props.name.get_or_insert(name);
+            }
+        }
+    }
     /// Clips that an edit took off their tracks stay in the list, unless they are
     /// still in it. Their marks tell what was cut, trimmed, moved or renamed and is
     /// still there as that. Where they do not, the clip is kept. `before` is the
