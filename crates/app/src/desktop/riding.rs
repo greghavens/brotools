@@ -753,6 +753,8 @@ pub(super) struct Riding {
     late: bool,
     /// The step that is open has only what was simply set so far.
     bare: bool,
+    /// A mute was heard, and the next turn of a loop has to play it from there.
+    turned: bool,
     /// The last mark that was given out.
     marks: u64,
     /// The last marks of presses that others followed before they were heard. Each
@@ -781,9 +783,12 @@ impl Riding {
         });
         if !goes_on {
             (self.place, self.first, self.spent) = (None, None, false);
-            self.picked.clear();
             self.bounds.clear();
         }
+    }
+    /// Playback starts anew, and does not go on after a pause.
+    pub fn start_over(&mut self) {
+        self.picked.clear();
     }
     /// The session has other tracks. `places` has the new place of each.
     pub fn follow(&mut self, places: &[Option<usize>]) {
@@ -1491,11 +1496,9 @@ impl Studio {
     /// the moves are written now. A mute that came too late for where it is played
     /// is pressed once more, at `now`. Returns whether one was.
     fn begin_holds(&mut self, taken: &[Heard], turn: u64, now: &Moment) -> bool {
-        // Presses that were heard with one block are steps of their own still. While
-        // an edit is prepared, all goes into what it finds.
-        while let Some(&bound) = self.riding.bounds.first()
-            && self.riding.tails.is_none()
-        {
+        // Presses that were heard with one block are steps of their own still, also
+        // while an edit is prepared, which comes after them.
+        while let Some(&bound) = self.riding.bounds.first() {
             let early = |h: &Hold| h.open && h.waits.iter().any(|w| w.0 <= bound);
             let waited = self.riding.holds.iter().any(early);
             if waited && self.begin_until(taken, turn, now, bound) {
@@ -1556,6 +1559,7 @@ impl Studio {
                     hold.back_to(at);
                 }
                 hold.hear(mark, at, near);
+                self.riding.turned |= hold.what.is_mute();
                 let Some(level) = hold.stood.take() else {
                     continue;
                 };
@@ -1654,6 +1658,7 @@ impl Studio {
         open.for_each(|h| h.note(now.at, near));
         self.riding.place = Some((now.at, now.turns));
         changed |= self.begin_writes(now.at);
+        changed |= std::mem::take(&mut self.riding.turned);
         if changed {
             self.mix();
         }
@@ -1768,7 +1773,7 @@ impl Studio {
                 }
                 // Also ahead of the first sound and in a pause, as the same pass goes
                 // on from there.
-                (false, true) if self.ridden().is_some() && !self.taken() => {
+                (false, true) if (self.ridden().is_some() || self.aside) && !self.taken() => {
                     self.riding.picked.insert(i);
                 }
                 _ => {}
