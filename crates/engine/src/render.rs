@@ -506,7 +506,8 @@ impl Session {
         }
         Ok(spans)
     }
-    /// Play one track on its own into files under `root`.
+    /// Play one track on its own into files under `root`. What an advance brought ahead
+    /// of the session comes along, and all pieces are later by the frames returned.
     pub(super) fn print_track(
         &self,
         project: &Path,
@@ -514,7 +515,7 @@ impl Session {
         job: &Job,
         root: &Path,
         progress: impl Fn(f32) -> Result<()>,
-    ) -> Result<Vec<Piece>> {
+    ) -> Result<(Vec<Piece>, u64)> {
         let own = self.hosted(pool, plugins::Use::Print);
         whole(None, || own.track_once(project, pool, job, root, &progress))
     }
@@ -525,7 +526,7 @@ impl Session {
         job: &Job,
         root: &Path,
         progress: &impl Fn(f32) -> Result<()>,
-    ) -> Result<Vec<Piece>> {
+    ) -> Result<(Vec<Piece>, u64)> {
         let doc = self.alone(job)?;
         let spans = doc.spans(job)?;
         let track = &doc.tracks[job.track];
@@ -543,7 +544,7 @@ impl Session {
             done: vec![],
         };
         if tape.spans.is_empty() && !tape.loose {
-            return Ok(vec![]);
+            return Ok((vec![], 0));
         }
         progress(0.)?;
         let mut player = doc.audition(project, pool)?;
@@ -553,11 +554,24 @@ impl Session {
             Some(range) => range.end,
             None => player.end() + player.tail(),
         };
+        let begin = job.range.as_ref().map_or(0, |r| r.start);
+        // The offset of a bus can bring back what comes ahead of the session.
+        let early = match job.exact && begin == 0 && track.routing.auxiliary {
+            true => player.latency() as u64,
+            false => 0,
+        };
+        if early > 0 {
+            tape.loose = true;
+            for span in &mut tape.spans {
+                *span = span.start + early..span.end + early;
+            }
+        }
+        let end = end.checked_add(early).ok_or("timeline overflow")?;
+        player.early = early;
         // What came before still sounds in the plug-ins, so they hear it all.
         let first = tape.spans.first().map_or(0, |s| s.start);
         let from = if player.processed() { 0 } else { first };
         let all = (end - from).max(1) as f32;
-        let begin = job.range.as_ref().map_or(0, |r| r.start);
         player.blocks_in(from..end, |start, frames| {
             progress((start - from) as f32 / all)?;
             for (at, x) in (start..).zip(frames) {
@@ -568,7 +582,16 @@ impl Session {
             Ok(())
         })?;
         tape.close()?;
-        Ok(tape.done)
+        let first = tape.done.iter().map(|p| p.start).min();
+        let lead = first.map_or(0, |first| early.saturating_sub(first));
+        for piece in &mut tape.done {
+            let place = |at: u64| at + lead - early;
+            piece.start = place(piece.start);
+            for part in &mut piece.parts {
+                *part = place(part.start)..place(part.end);
+            }
+        }
+        Ok((tape.done, lead))
     }
     /// Render tracks into new float files. None of them shows before all are
     /// done.
@@ -587,9 +610,12 @@ impl Session {
         let home = parent(project).canonicalize()?;
         let count = jobs.len() as f32;
         let mut ready = Vec::new();
+        let mut leads = Vec::new();
         for (n, job) in jobs.iter().enumerate() {
             let progress = |share: f32| watch.reach((n as f32 + share) / count);
-            for piece in self.print_track(project, pool, job, root, progress)? {
+            let (pieces, lead) = self.print_track(project, pool, job, root, progress)?;
+            leads.push(lead);
+            for piece in pieces {
                 let (start, parts) = (piece.start, piece.parts.clone());
                 let mode = match piece.wide || job.pan {
                     true => Mode::Stereo,
@@ -603,7 +629,7 @@ impl Session {
         }
         watch.reach(1.)?;
         let mut out = Rendered {
-            clips: vec![vec![]; jobs.len()],
+            clips: leads.into_iter().map(|lead| (vec![], lead)).collect(),
             files: Vec::new(),
         };
         for (n, file, sha256, start, parts) in ready {
@@ -612,7 +638,7 @@ impl Session {
                 Ok(file) => file,
                 Err(e) => return Err(discard(&out.files, e)),
             };
-            out.clips[n].extend(parts.into_iter().map(|part| Clip {
+            out.clips[n].0.extend(parts.into_iter().map(|part| Clip {
                 muted: false,
                 sha256: Some(sha256.clone()),
                 media: portable_path(&file, &home),
@@ -629,9 +655,10 @@ impl Session {
         Ok(out)
     }
 }
-/// The clips of each job and the files they play.
+/// The clips of each job, how much later they are than their sound was, and the files
+/// they play.
 pub(super) struct Rendered {
-    pub clips: Vec<Vec<Clip>>,
+    pub clips: Vec<(Vec<Clip>, u64)>,
     pub files: Vec<NewFile>,
 }
 
