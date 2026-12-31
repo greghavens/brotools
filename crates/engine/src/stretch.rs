@@ -5,6 +5,7 @@
 //! shorter. The level there changes by less than 0.001, but by more beside hard
 //! left and right, where the pan law is steep and long pieces miss it most.
 use super::*;
+use automation::{along, edges};
 use midi::Score;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -14,18 +15,23 @@ use std::{
 /// Which automation an edit is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Moves {
-    /// Volume, pan and mute, of the sends too.
+    /// Volume, pan and mute, of the sends too, and what moves in plug-ins.
     All,
     Volume,
     /// Of the sends too.
     Pan,
+    /// The controls of plug-ins.
+    Plugins,
 }
 impl Moves {
     fn volume(self) -> bool {
-        self != Self::Pan
+        matches!(self, Self::All | Self::Volume)
     }
     fn pan(self) -> bool {
-        self != Self::Volume
+        matches!(self, Self::All | Self::Pan)
+    }
+    fn plugins(self) -> bool {
+        matches!(self, Self::All | Self::Plugins)
     }
     fn mute(self) -> bool {
         self == Self::All
@@ -43,12 +49,15 @@ pub struct Automation {
     mute: Vec<MutePoint>,
     /// By the bus they go to, and which of the sends there it is.
     sends: Vec<Lanes>,
+    /// By the plug-in, which of those in the chain it is, and the control.
+    plugins: Vec<Knob>,
 }
+type Knob = (String, usize, String, Vec<GainPoint>);
 type Lanes = (String, usize, Vec<GainPoint>, Vec<PanPoint>, Vec<MutePoint>);
 impl Automation {
     pub fn is_empty(&self) -> bool {
         let own = self.volume.is_empty() && self.pan.is_empty() && self.mute.is_empty();
-        own && self.sends.is_empty()
+        own && self.sends.is_empty() && self.plugins.is_empty()
     }
 }
 
@@ -199,7 +208,11 @@ impl<'a> Fit<'a> {
             let moves = (self.points(gains)?, self.points(pans)?);
             Ok((bus.clone(), *nth, moves.0, moves.1, self.points(mutes)?))
         };
+        let knob = |(plugin, nth, id, points): &Knob| {
+            Ok((plugin.clone(), *nth, id.clone(), self.points(points)?))
+        };
         Ok(Automation {
+            plugins: old.plugins.iter().map(knob).collect::<Result<_>>()?,
             frames,
             volume: self.points(&old.volume)?,
             pan: self.points(&old.pan)?,
@@ -245,8 +258,9 @@ impl Automation {
     fn size(&self) -> u64 {
         let sends = self.sends.iter();
         let sends = sends.map(|s| s.2.len() + s.3.len() + s.4.len() + 3);
+        let plugins = self.plugins.iter().map(|k| k.3.len() + 1);
         let own = self.volume.len() + self.pan.len() + self.mute.len() + 3;
-        (own + sends.sum::<usize>()) as u64
+        (own + sends.sum::<usize>() + plugins.sum::<usize>()) as u64
     }
     fn append(&mut self, new: &Self) {
         let at = self.frames;
@@ -258,14 +272,44 @@ impl Automation {
             follow_on(&mut all.3, at, &new_lane.3, new.frames);
             follow_on(&mut all.4, at, &new_lane.4, new.frames);
         }
+        for (all, new_lane) in self.plugins.iter_mut().zip(&new.plugins) {
+            follow_on(&mut all.3, at, &new_lane.3, new.frames);
+        }
         self.frames += new.frames;
     }
-    /// Whether it is for sends too that this track does not have.
-    pub fn misses(&self, track: &Track) -> bool {
-        self.sends.iter().any(|(bus, nth, ..)| {
-            let own = track.routing.sends.iter().filter(|s| s.bus == *bus);
-            own.count() <= *nth
-        })
+    /// What of it cannot go to this track.
+    pub fn missing(&self, track: &Track) -> Missing {
+        Missing {
+            sends: self.sends.iter().any(|(bus, nth, ..)| {
+                let own = track.routing.sends.iter().filter(|s| s.bus == *bus);
+                own.count() <= *nth
+            }),
+            plugins: self.plugins.iter().any(|k| track.slot_for(k).is_none()),
+        }
+    }
+}
+/// What a track has no place for, as it does not have it or it is frozen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Missing {
+    pub sends: bool,
+    pub plugins: bool,
+}
+impl std::ops::BitOr for Missing {
+    type Output = Self;
+    fn bitor(self, other: Self) -> Self {
+        Self {
+            sends: self.sends || other.sends,
+            plugins: self.plugins || other.plugins,
+        }
+    }
+}
+impl Track {
+    /// The insert that takes these points: the same one of its kind, unless the
+    /// frozen audio has it.
+    fn slot_for(&self, (plugin, nth, id, _): &Knob) -> Option<usize> {
+        let all = self.inserts.iter().enumerate();
+        let (n, insert) = all.filter(|(_, i)| i.plugin == *plugin).nth(*nth)?;
+        (!self.holds_insert(n) && insert.resting(id).is_some()).then_some(n)
     }
 }
 /// Copies of these behind their range, as often as the notes in it are repeated,
@@ -293,8 +337,11 @@ pub(super) fn repeated(
         .map(|(i, old)| {
             let bare = |s: &Lanes| (s.0.clone(), s.1, vec![], vec![], vec![]);
             let sends = old.sends.iter().map(bare).collect();
+            let bare = |k: &Knob| (k.0.clone(), k.1, k.2.clone(), vec![]);
+            let plugins = old.plugins.iter().map(bare).collect();
             let new = Automation {
                 sends,
+                plugins,
                 ..Default::default()
             };
             (*i, new)
@@ -341,7 +388,10 @@ impl Thin {
     }
 }
 
-trait Point: Copy {
+pub(super) trait Point: Copy {
+    /// Whether 1 and -1 are the ends of a field, which are left and reached at
+    /// a frame that can be heard.
+    const FIELD: bool;
     fn frame(self) -> u64;
     fn step(self) -> bool;
     fn spot(self) -> [f32; 2];
@@ -350,6 +400,7 @@ trait Point: Copy {
     fn slack(self, share: f64) -> f64;
 }
 impl Point for GainPoint {
+    const FIELD: bool = false;
     fn frame(self) -> u64 {
         self.frame
     }
@@ -369,6 +420,7 @@ impl Point for GainPoint {
 }
 /// It always holds, so nothing lies between two of them.
 impl Point for MutePoint {
+    const FIELD: bool = false;
     fn frame(self) -> u64 {
         self.frame
     }
@@ -389,6 +441,7 @@ impl Point for MutePoint {
     }
 }
 impl Point for PanPoint {
+    const FIELD: bool = true;
     fn frame(self) -> u64 {
         self.frame
     }
@@ -423,10 +476,73 @@ fn value<P: Point>(points: &[P], frame: u64) -> Option<P> {
     if left.frame() == frame {
         return Some(left);
     }
-    let t = (frame - left.frame()) as f64 / (right.frame() - left.frame()) as f64;
+    Some(left.with(frame, on_ramp(&left, right, frame), false))
+}
+/// Between two points, rounded as playback does it.
+fn on_ramp<P: Point>(left: &P, right: &P, frame: u64) -> [f32; 2] {
+    let part = (frame - left.frame(), right.frame() - left.frame());
     let (a, b) = (left.spot(), right.spot());
-    let mix = |n: usize| ((1. - t) * f64::from(a[n]) + t * f64::from(b[n])) as f32;
-    Some(left.with(frame, [mix(0), mix(1)], false))
+    [0, 1].map(|n| along(a[n], b[n], part))
+}
+/// The points that a part of a ramp needs between its new ends, so that it
+/// leaves and reaches the ends of the field at the same frames as before. The
+/// new ends are rounded, and that alone could move these frames far. `from` and
+/// `to` may not have another point between them.
+pub(super) fn guards<P: Point>(points: &[P], from: u64, to: u64) -> Vec<P> {
+    let next = points.partition_point(|p| p.frame() <= from);
+    let ramp = next.checked_sub(1).map(|n| points[n]);
+    let ramp = ramp.filter(|p| P::FIELD && !p.step()).zip(points.get(next));
+    let Some((left, right)) = ramp.filter(|r| r.1.frame() >= to && from < to) else {
+        return vec![];
+    };
+    let at = |frame| match frame == right.frame() {
+        true => right.spot(),
+        false => on_ramp(&left, right, frame),
+    };
+    let (a, b) = (left.spot(), right.spot());
+    let turns = |n: usize| {
+        let all = edges(a[n], b[n], right.frame() - left.frame());
+        all.map(|t| t.map(|t| left.frame() + t))
+    };
+    let turns = [turns(0), turns(1)];
+    let mut frames = BTreeSet::from([from, to]);
+    loop {
+        let all = frames.iter().copied().collect::<Vec<_>>();
+        let mut lost = Vec::new();
+        for w in all.windows(2) {
+            let inside = |t: &u64| w[0] < *t && *t <= w[1];
+            let (x, y) = (at(w[0]), at(w[1]));
+            for (n, own) in turns.iter().enumerate() {
+                let old = own.map(|t| t.filter(inside));
+                let new = edges(x[n], y[n], w[1] - w[0]);
+                if new.map(|t| t.map(|t| w[0] + t)) != old {
+                    lost.extend(old.into_iter().flatten().flat_map(|t| [t - 1, t]));
+                }
+            }
+        }
+        let count = frames.len();
+        frames.extend(lost);
+        if frames.len() == count {
+            break;
+        }
+    }
+    let inner = frames.into_iter().filter(|&f| from < f && f < to);
+    inner.map(|f| left.with(f, at(f), false)).collect()
+}
+/// Adds the curve from the last point there up to this frame, with one there.
+fn lead_to<P: Point>(out: &mut Vec<P>, points: &[P], to: u64) {
+    if let Some(last) = out.last().map(|p| p.frame()) {
+        out.extend(guards(points, last, to));
+    }
+    out.extend(value(points, to));
+}
+/// Adds the curve from this frame up to the next point.
+fn lead_from<P: Point>(out: &mut Vec<P>, points: &[P], from: u64) {
+    out.extend(value(points, from));
+    let next = points.partition_point(|p| p.frame() <= from);
+    if let Some(next) = points.get(next) {
+        out.extend(guards(points, from, next.frame()));
+    }
 }
 /// Remove those of the points made at these frames that change nothing.
 fn tidy<P: Point>(points: &mut Vec<P>, made: &[u64]) {
@@ -449,24 +565,27 @@ fn tidy<P: Point>(points: &mut Vec<P>, made: &[u64]) {
     }
     *points = out;
 }
-fn part<P: Point>(points: &[P], range: &Range<u64>) -> Vec<P> {
+pub(super) fn part<P: Point>(points: &[P], range: &Range<u64>) -> Vec<P> {
+    let last = range.end - 1;
     let mut out = Vec::new();
-    out.extend(value(points, range.start));
     let inside = |p: &&P| range.start < p.frame() && p.frame() < range.end;
-    out.extend(points.iter().filter(inside));
+    let mut inner = points.iter().filter(inside).copied().peekable();
+    match inner.peek() {
+        Some(_) => lead_from(&mut out, points, range.start),
+        None => out.extend(value(points, range.start)),
+    }
+    out.extend(inner);
+    if out.last().is_some_and(|p| p.frame() < last) {
+        lead_to(&mut out, points, last);
+        tidy(&mut out, &[last]);
+    }
     out.iter_mut()
         .for_each(|p| *p = p.with(p.frame() - range.start, p.spot(), p.step()));
-    let last = range.end - 1;
-    if out.last().is_some_and(|p| p.frame() < last - range.start) {
-        let end = value(points, last);
-        out.extend(end.map(|p| p.with(last - range.start, p.spot(), p.step())));
-        tidy(&mut out, &[last - range.start]);
-    }
     out
 }
 /// Put these points in place of what is in each of the ranges, which come one
 /// after the other. `rest` is the value of a lane without points.
-fn woven<P: Point>(points: &[P], pieces: &[(Range<u64>, Vec<P>)], rest: P) -> Vec<P> {
+pub(super) fn woven<P: Point>(points: &[P], pieces: &[(Range<u64>, Vec<P>)], rest: P) -> Vec<P> {
     let own = [rest.with(0, rest.spot(), false)];
     let points = if points.is_empty() { &own } else { points };
     let many = pieces.iter().map(|p| p.1.len() + 3).sum::<usize>();
@@ -476,16 +595,20 @@ fn woven<P: Point>(points: &[P], pieces: &[(Range<u64>, Vec<P>)], rest: P) -> Ve
     let (mut at, mut past) = (0, 0);
     for (n, (range, new)) in pieces.iter().enumerate() {
         if at < range.start {
+            let next = points.partition_point(|p| p.frame() < range.start);
+            let between = points.get(past..next).unwrap_or_default();
             if n > 0 {
-                out.extend(value(points, at));
+                match between.is_empty() {
+                    true => out.extend(value(points, at)),
+                    false => lead_from(&mut out, points, at),
+                }
                 made.push(at);
             }
-            let next = points.partition_point(|p| p.frame() < range.start);
-            out.extend(points.get(past..next).unwrap_or_default());
+            out.extend(between);
             let edge = range.start - 1;
             made.push(edge);
             if out.last().is_none_or(|p| p.frame() < edge) {
-                out.extend(value(points, edge));
+                lead_to(&mut out, points, edge);
             }
         }
         let last = range.end - 1;
@@ -500,7 +623,7 @@ fn woven<P: Point>(points: &[P], pieces: &[(Range<u64>, Vec<P>)], rest: P) -> Ve
         past = points.partition_point(|p| p.frame() <= at);
     }
     if !pieces.is_empty() {
-        out.extend(value(points, at));
+        lead_from(&mut out, points, at);
         made.push(at);
     }
     out.extend(&points[past..]);
@@ -510,11 +633,11 @@ fn woven<P: Point>(points: &[P], pieces: &[(Range<u64>, Vec<P>)], rest: P) -> Ve
     out
 }
 /// Take the points out. What is on either side keeps its slope.
-fn cleared<P: Point>(points: &[P], range: &Range<u64>) -> Vec<P> {
+pub(super) fn cleared<P: Point>(points: &[P], range: &Range<u64>) -> Vec<P> {
     let mut out = Vec::<P>::with_capacity(points.len() + 2);
     out.extend(points.iter().filter(|p| p.frame() < range.start));
-    out.extend(value(points, range.start));
-    out.extend(value(points, range.end));
+    lead_to(&mut out, points, range.start);
+    lead_from(&mut out, points, range.end);
     out.extend(points.iter().filter(|p| p.frame() > range.end));
     let mut made = vec![range.start, range.end];
     made.retain(|f| points.binary_search_by_key(f, |p| p.frame()).is_err());
@@ -530,11 +653,14 @@ fn closed<P: Point>(points: &[P], range: &Range<u64>) -> Vec<P> {
     if let Some(edge) = range.start.checked_sub(1)
         && out.last().is_none_or(|p| p.frame() < edge)
     {
-        out.extend(value(points, edge));
+        lead_to(&mut out, points, edge);
         made.push(edge);
     }
-    let after = value(points, range.end).into_iter();
-    let after = after.chain(points.iter().filter(|p| p.frame() > range.end).copied());
+    let mut after = Vec::new();
+    lead_from(&mut after, points, range.end);
+    let after = after
+        .into_iter()
+        .chain(points.iter().filter(|p| p.frame() > range.end).copied());
     out.extend(after.map(|p| p.with(p.frame() - length, p.spot(), p.step())));
     tidy(&mut out, &made);
     out
@@ -552,11 +678,16 @@ fn opened<P: Point>(points: &[P], at: u64, frames: u64) -> Result<Vec<P>> {
             out.pop();
         } else {
             made.push(edge);
+            let last = out.last().map_or(0, |p| p.frame());
+            out.extend(guards(points, last, edge));
         }
         out.push(held.with(edge, held.spot(), true));
     }
-    let after = value(points, at).into_iter();
-    let after = after.chain(points.iter().filter(|p| p.frame() > at).copied());
+    let mut after = Vec::new();
+    lead_from(&mut after, points, at);
+    let after = after
+        .into_iter()
+        .chain(points.iter().filter(|p| p.frame() > at).copied());
     for p in after {
         let frame = p.frame().checked_add(frames);
         let frame = frame.ok_or("no time left to insert")?;
@@ -629,10 +760,11 @@ impl Track {
         let mut sends = self.routing.sends.iter();
         let own = !(self.gain_points.is_empty() && self.pan_points.is_empty());
         let own = own || !self.mute_points.is_empty();
-        own || sends.any(|s| {
-            let moves = !(s.gain_points.is_empty() && s.pan_points.is_empty());
-            moves || !s.mute_points.is_empty()
-        })
+        own || self.inserts.iter().any(plugins::Insert::is_ridden)
+            || sends.any(|s| {
+                let moves = !(s.gain_points.is_empty() && s.pan_points.is_empty());
+                moves || !s.mute_points.is_empty()
+            })
     }
     fn lanes(
         &mut self,
@@ -665,6 +797,14 @@ impl Track {
             }
             if moves && !pans.is_empty() {
                 *pans = pan(pans)?.into();
+            }
+        }
+        // Frozen audio already has the moves of its plug-ins.
+        let held = self.frozen.as_ref().map_or(0, |f| f.inserts);
+        let open = self.inserts.iter_mut().skip(held);
+        for insert in open.filter(|_| what.plugins()) {
+            for points in insert.moves.values_mut().filter(|p| !p.is_empty()) {
+                *points = gain(points)?.into();
             }
         }
         Ok(())
@@ -731,6 +871,17 @@ impl Session {
                 let nth = track.routing.sends[..n].iter().filter(|s| s.bus == bus);
                 out.sends
                     .push((bus.clone(), nth.count(), parts.0, parts.1, mutes));
+            }
+        }
+        for (n, insert) in track.inserts.iter().enumerate().filter(|_| what.plugins()) {
+            let same = track.inserts[..n]
+                .iter()
+                .filter(|i| i.plugin == insert.plugin);
+            let nth = same.count();
+            for (id, points) in insert.moves.iter().filter(|m| !m.1.is_empty()) {
+                let own = (insert.plugin.clone(), nth, id.clone());
+                out.plugins
+                    .push((own.0, own.1, own.2, part(points, &range)));
             }
         }
         Ok(out)
@@ -831,6 +982,24 @@ impl Session {
                     button(send.mute),
                 );
             }
+            let knobs = all.iter().flat_map(|(_, new)| &new.plugins);
+            let places = knobs.filter_map(|k| Some(((t.slot_for(k)?, k.2.clone()), k)));
+            for ((n, id), knob) in places.collect::<BTreeMap<_, _>>() {
+                let insert = &mut t.inserts[n];
+                let Some(gain) = insert.resting(&id) else {
+                    continue;
+                };
+                let lane = |new: &'_ Automation| {
+                    let mut own = new.plugins.iter();
+                    let own = own.find(|k| (&k.0, k.1, &k.2) == (&knob.0, knob.1, &knob.2));
+                    own.map(|k| k.3.clone()).unwrap_or_default()
+                };
+                let mut points = insert.moves.get(&id).cloned().unwrap_or_default();
+                fill(&mut points, all, lane, GainPoint { gain, ..unity });
+                if !points.is_empty() {
+                    insert.moves.insert(id, points);
+                }
+            }
             Ok(())
         })
     }
@@ -925,12 +1094,18 @@ impl Session {
         }
         let share = degree.slack();
         self.moved(tracks, |_, t| {
+            let before = t.inserts.clone();
             t.lanes(
                 what,
                 &mut |p| Ok(thinned(p, &range, share)),
                 &mut |p| Ok(thinned(p, &range, share)),
                 &mut |p| Ok(thinned(p, &range, share)),
-            )
+            )?;
+            // Near where a switch turns, the least difference is all there is.
+            for (own, old) in t.inserts.iter_mut().zip(&before) {
+                own.keep_switches(old);
+            }
+            Ok(())
         })
     }
     /// Edit these tracks and the other sides of their pairs, all or none.
@@ -958,8 +1133,8 @@ impl Session {
     }
 }
 /// Points one paste may make on all tracks and sends.
-const MOST: u64 = 1_000_000;
-const FULL: &str = "the range holds too many copies";
+pub(super) const MOST: u64 = 1_000_000;
+pub(super) const FULL: &str = "the range holds too many copies";
 fn still(pan: Pan) -> PanPoint {
     PanPoint {
         frame: 0,
@@ -988,7 +1163,7 @@ fn fill<'a, P: Point + 'a, L: AsRef<[P]>>(
     }
 }
 /// Copies one after the other, the last one cut to fit.
-fn tiles<P: Point>(new: &[P], frames: u64, length: u64) -> Vec<P> {
+pub(super) fn tiles<P: Point>(new: &[P], frames: u64, length: u64) -> Vec<P> {
     let mut all = Vec::new();
     let mut at = 0;
     while at < length {

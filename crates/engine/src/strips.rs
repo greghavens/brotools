@@ -3,7 +3,7 @@ use super::{
     Feed, Frame, MediaPool, Mixer, Player, Result, Session, Track,
     automation::{Levels, Trim},
     midi, plugins,
-    routing::{Link, Shape, TILE},
+    routing::{Link, Shape, Shown, TILE},
     thru,
 };
 use std::{
@@ -44,6 +44,10 @@ pub struct Strips {
     plan: Option<Plan>,
     /// Nothing gets out of these for as long as `wait` lasts.
     shut: Vec<bool>,
+    /// The gates that the last block went by, and those of the last look.
+    open: [Vec<bool>; 2],
+    /// See `share_buses`.
+    share: Vec<f32>,
     /// Frames until all that was shut is silent behind every delay, or until
     /// what is new has come through them and opens.
     wait: usize,
@@ -130,6 +134,8 @@ impl Session {
                 midi: midi.map(|m| m.bare(&track.name, keys)),
                 ..Track::auxiliary(track.name.clone())
             };
+            // Who plays by hand is told where the controls are.
+            strip.inserts.iter_mut().for_each(|i| i.moves.clear());
             strip.props.mark = track.props.mark;
             strip.routing.frozen = track.frozen.is_some();
             if !reached.contains(&i) || strip.routing.frozen {
@@ -222,6 +228,12 @@ impl Session {
         hands.iter_mut().for_each(|h| h.waves = waves.clone());
         let tracks = heard.iter().copied().filter(there).collect::<Vec<_>>();
         let shapes = player.graph.as_ref().map(|g| g.shapes(&tracks));
+        if let Some(graph) = &mut player.graph {
+            graph.shown = Some(Shown {
+                strips: vec![true; self.tracks.len()],
+                buses: [1.; TILE],
+            });
+        }
         let scales = player.score.scales(self)?;
         Ok(Strips {
             hands,
@@ -233,6 +245,8 @@ impl Session {
             names: self.tracks.iter().map(|t| t.name.clone()).collect(),
             plan: None,
             shut: vec![false; self.tracks.len()],
+            open: [true, true].map(|on| vec![on; self.tracks.len()]),
+            share: vec![1.; most],
             wait: 0,
             leaving: false,
             feed: Feed::new(&self.tracks, &fed.collect(), most),
@@ -428,10 +442,14 @@ impl Strips {
         self.accept();
     }
     pub fn look(&mut self, open: impl Fn(usize) -> bool) {
+        for &i in &self.tracks {
+            self.open[1][i] = open(i);
+        }
         self.player.look();
         let next = self.player.seen.iter_mut().flat_map(|s| &mut s.next);
         for (i, next) in next.enumerate() {
-            if self.tracks.contains(&i) && !open(i) {
+            // As it was read above. It can have turned since.
+            if self.tracks.contains(&i) && !self.open[1][i] {
                 *next = shut(*next);
             }
         }
@@ -498,6 +516,8 @@ impl Strips {
         }
     }
     pub fn accept(&mut self) {
+        let [now, next] = &mut self.open;
+        now.copy_from_slice(next);
         self.player.accept();
     }
     /// Starts with these tracks open and the others closed.
@@ -513,6 +533,13 @@ impl Strips {
             *trims = levels(mixer, seen.as_deref(), i, closed).map(Trim::fixed);
         }
         self.player.draw_sends(None);
+    }
+    /// How much of its buses is heard in each frame of the next block. It is all of
+    /// them until somebody says so. Only the peaks go by that. Safe to call while the
+    /// device plays.
+    pub fn share_buses(&mut self, share: impl Fn(usize) -> f32) {
+        let frames = self.share.iter_mut().enumerate();
+        frames.for_each(|(n, own)| *own = share(n));
     }
     /// `input` fills in one track from this frame of the block on. A track that
     /// is not open is processed too, but nothing of it gets out of its strip.
@@ -539,8 +566,15 @@ impl Strips {
         };
         graph.aim();
         for (i, trim) in trims.iter_mut().enumerate() {
-            let closed = || self.tracks.contains(&i) && !open(i);
-            let mut levels = levels(&player.mixer, player.seen.as_deref(), i, closed);
+            // One look for the levels and for what is shown of them.
+            let open = match &player.seen {
+                Some(_) => self.open[0][i],
+                None => !self.tracks.contains(&i) || open(i),
+            };
+            if let Some(shown) = &mut graph.shown {
+                shown.strips[i] = open && !self.shut[i];
+            }
+            let mut levels = levels(&player.mixer, player.seen.as_deref(), i, || !open);
             if self.shut[i] {
                 levels = shut(levels);
             }
@@ -552,6 +586,11 @@ impl Strips {
         for (n, (tile, bus)) in tiles.enumerate() {
             let count = tile.len();
             graph.clear(count);
+            if let Some(shown) = &mut graph.shown {
+                for (k, share) in shown.buses[..count].iter_mut().enumerate() {
+                    *share = self.share.get(n * TILE + k).copied().unwrap_or(1.);
+                }
+            }
             for &i in &self.tracks {
                 input(i, n * TILE, &mut graph.buffers[i][..count]);
             }

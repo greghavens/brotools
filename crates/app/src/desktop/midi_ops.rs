@@ -425,6 +425,16 @@ impl Settings {
         ui.selectable_value(&mut self.note, None, FOLLOW);
         self.note != old
     }
+    /// To this grid, for notes or audio clips.
+    #[cfg(test)]
+    pub fn only(starts: bool, audio: bool, grid: Grid) -> Change {
+        let own = Self {
+            starts,
+            audio,
+            ..Self::default()
+        };
+        Change::Quantize(own.how(1, grid).unwrap())
+    }
     fn how(&self, seed: u64, grid: Grid) -> Result<Quantizing> {
         let (note, kind) = match (self.note, grid) {
             (Some(note), _) => note,
@@ -1197,11 +1207,11 @@ impl Studio {
     }
     fn note_area(&self) -> Result<(BTreeSet<usize>, Range<u64>)> {
         let doc = self.doc.as_ref().ok_or("open a session")?;
-        let span = self.span.as_ref().filter(|s| !s.range().is_empty());
-        let span = span.ok_or("select notes on a MIDI track first")?;
+        let own = self.span.as_ref().zip(self.time_range());
+        let (span, range) = own.ok_or("select notes on a MIDI track first")?;
         let mut tracks = special::reach(doc, span.tracks());
         tracks.retain(|&i| doc.tracks[i].midi.is_some());
-        Ok((tracks, span.range()))
+        Ok((tracks, range))
     }
     /// A range that selects moved notes, and clips with them, but nothing else.
     /// The old one if it does, or an empty one if none can.

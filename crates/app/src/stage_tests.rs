@@ -662,6 +662,31 @@ fn an_input_is_heard_from_the_first_block() -> Result<()> {
     assert!(desk.ear.reaches(Inputs::Mono(7)) && !desk.ear.reaches(Inputs::Stereo(0, 8)));
     Ok(())
 }
+/// The window can turn a gate while a block is under way with the other state.
+#[test]
+fn a_peak_belongs_to_the_gate_that_its_block_went_by() -> Result<()> {
+    let mut desk = Desk::new(4, 0, 64, &[listen(Inputs::Mono(0), 1.)])?;
+    desk.constant = Some(0.25);
+    let turn = |desk: &mut Desk, on: bool| {
+        let gates = desk.gates.clone();
+        desk.stage.after = Some(Box::new(move || gates[0].store(on, Relaxed)));
+    };
+    desk.steps(20);
+    let open = [[0.25; 2]; 2];
+    desk.mixer.take_peaks(0);
+    turn(&mut desk, false);
+    desk.step();
+    assert_eq!(desk.mixer.take_peaks(0), open);
+    // From the next block on nothing of it is heard.
+    desk.steps(8);
+    assert_eq!(desk.mixer.take_peaks(0), [[0.; 2]; 2]);
+    turn(&mut desk, true);
+    desk.step();
+    assert_eq!(desk.mixer.take_peaks(0), [[0.; 2]; 2]);
+    desk.steps(8);
+    assert_eq!(desk.mixer.take_peaks(0), open);
+    Ok(())
+}
 #[test]
 fn inputs_are_heard_as_they_are_panned_on_the_picked_pair_alone() -> Result<()> {
     let pan = |left, right| {

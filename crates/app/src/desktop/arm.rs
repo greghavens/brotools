@@ -166,7 +166,7 @@ impl Arm {
             _ => i,
         };
         let tracks = match reach {
-            Reach::Every => (0..doc.tracks.len()).collect(),
+            Reach::Every => doc.rows().collect(),
             Reach::Picked => &doc.linked(picked.iter().copied()) | picked,
             // Mix groups can share these buttons.
             Reach::One => match how {
@@ -347,7 +347,6 @@ pub(super) fn buttons(
         return None;
     }
     let audio = records(track);
-    let keys = ui.input(|i| i.modifiers);
     let [safely, all, picked] = [
         egui::Modifiers::COMMAND,
         egui::Modifiers::ALT,
@@ -367,6 +366,7 @@ pub(super) fn buttons(
     };
     let lit = lamp.on || lamp.punch || lamp.now;
     let press = key(ui, record, face.lit(lit, color).enabled(takes));
+    let keys = window::click_keys(&press);
     let ink = match (takes, lamp.safe) {
         (false, _) => RED.gamma_multiply(0.15),
         // Safe tracks wear a grey button.
@@ -416,7 +416,7 @@ pub(super) fn buttons(
     };
     icons::mark(ui, input, "input-monitor", ink);
     if press.clicked() {
-        ask = Some(Press::Input(Reach::held(keys)));
+        ask = Some(Press::Input(Reach::held(window::click_keys(&press))));
     }
     ask
 }

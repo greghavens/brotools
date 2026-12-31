@@ -134,7 +134,7 @@ pub struct Score {
     pub silent: u64,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) struct Clock {
     /// The frame of the first tick.
     start: u64,
@@ -321,6 +321,10 @@ impl Grid {
 impl Score {
     pub fn has_clock(&self) -> bool {
         self.clock.is_some()
+    }
+    /// Whether every tick falls on the same frame in both.
+    pub fn same_clock(&self, other: &Self) -> bool {
+        self.clock == other.clock
     }
 
     /// Return the nearest absolute grid boundary. Round exact ties forward.
@@ -662,7 +666,7 @@ impl Session {
             return Err("tempo must fit a positive 24-bit microsecond count".into());
         }
         let mut next = self.clone();
-        if let Some(song) = &mut next.song {
+        if let Some(song) = next.song.as_mut().map(Arc::make_mut) {
             song.spread.retain(|t| *t != tick);
             let events = &mut song.events;
             events.retain(|e| !(e.tick == tick && e.meta == Some(0x51)));

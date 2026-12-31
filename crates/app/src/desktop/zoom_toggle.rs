@@ -149,6 +149,20 @@ impl Toggle {
             inside.span = None;
         }
     }
+    /// The selection that comes back.
+    pub fn span(&self) -> Option<&tools::Span> {
+        let span = self.inside.as_ref()?.span.as_ref();
+        span.map(|(span, _)| span)
+    }
+    /// Its lane is this one now. Without any it is one of the track.
+    pub fn move_lane(&mut self, lane: Option<u64>, end: u64) {
+        if let Some((span, _)) = self.inside.as_mut().and_then(|i| i.span.as_mut()) {
+            *span = match lane {
+                Some(_) => span.clone().in_lane(lane),
+                None => span.clone().leave_lane(end),
+            };
+        }
+    }
     /// The transport took the insertion point along, which selects nothing.
     pub fn carry_point(&mut self, from: &tools::Span, to: &tools::Span) {
         if let Some((_, point)) = self.inside.as_mut().and_then(|i| i.span.as_mut())
@@ -217,8 +231,7 @@ impl Studio {
     fn toggle_in(&mut self) {
         let choices = self.zooming.toggle.choices;
         let kept = self.zooming.toggle.kept;
-        let range = self.span.as_ref().map(tools::Span::range);
-        let range = range.filter(|r| !r.is_empty());
+        let range = self.time_range();
         let range = range.or_else(|| Some(self.area().ok()?.span().range()));
         let rows = self.selected_rows();
         if rows.is_empty() {
@@ -268,7 +281,7 @@ impl Studio {
             // The cursor goes there too, unless the session plays.
             if let Some(span) = span
                 && self
-                    .mark(tools::Span::over(span.tracks(), &(at..at)))
+                    .mark(tools::Span::over(span.tracks(), &(at..at)).in_lane(span.lane()))
                     .is_ok()
                 && let Some(point) = self.span.clone()
             {
@@ -302,8 +315,9 @@ impl Studio {
         }
         self.show_view(inside.view);
         self.reveal = self.selected_rows().first().copied();
-        // Only if nothing else has been selected since.
-        if let Some((span, point)) = inside.span
+        // Only if nothing else has been selected since, and its lane can be seen.
+        let span = inside.span.filter(|s| self.lane_shown(Some(&s.0)));
+        if let Some((span, point)) = span
             && self.selection.is_none()
             && self.span.as_ref() == Some(&point)
             && let Err(e) = self.mark(span)
@@ -351,6 +365,12 @@ impl Studio {
         let old = inside.rows.clone();
         let own = old.keys().next();
         let high = own.map(|t| self.heights.get(t).copied().unwrap_or(tracks::MEDIUM));
+        // A track fills the window together with its lanes.
+        let lanes = |t: Option<&usize>| t.map_or(0., |t| self.auto_lanes.high(*t));
+        let high = high.map(|high| match choices.high {
+            High::Window => (high + lanes(own) - lanes(rows.first())).max(LEAST),
+            _ => high,
+        });
         let high = high.or_else(|| self.toggled_height(&rows));
         for (&track, &high) in old.iter().filter(|r| !rows.contains(r.0)) {
             self.set_height(track, high);

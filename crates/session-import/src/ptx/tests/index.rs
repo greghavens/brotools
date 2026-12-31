@@ -17,11 +17,16 @@ pub(super) struct Song {
 }
 impl Song {
     pub fn new(raw: &[u8]) -> Self {
+        Self::new_with(raw, |_| ())
+    }
+    /// The same with more recordings.
+    pub fn new_with(raw: &[u8], more: impl FnOnce(&Path)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let files = dir.path().join("Audio Files");
         fs::create_dir(&files).unwrap();
         wav(&files.join("Mono.wav"), 1, 96_000);
         wav(&files.join("Wide.wav"), 2, 48_000);
+        more(&files);
         let path = dir.path().join("Song.ptx");
         fs::write(&path, raw).unwrap();
         Self { dir, path }

@@ -30,7 +30,7 @@ pub use groups::{ClipGroup, LoopTo, Origin, Pass, Unloop};
 mod keys;
 mod latest;
 mod loose;
-pub use loose::LATEST;
+pub use loose::{LATEST, Laying, Listed, Plan, Row, Seat};
 pub mod midi;
 pub mod midi_heard;
 pub mod midi_take;
@@ -49,6 +49,8 @@ mod phrases;
 mod picking;
 pub use phrases::{Close, Paste, Phrase};
 pub use picking::{Criteria, Pick, Split};
+mod playlists;
+pub use playlists::Playlist;
 pub mod plugins;
 mod ranges;
 pub use pan::{Pan, PanDepth};
@@ -78,8 +80,11 @@ mod beat_detective;
 pub use beat_detective::{Heard, Passage, Pulse, beat_cuts, beats_later, beats_of};
 mod song;
 pub use bars::{Reach, Realign, Shifts};
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub use song::SONGS_COMPARED;
 pub use song::{Beat, Meter, Place, Song};
-pub use stretch::{Automation, Beats, Moves, Thin};
+pub use stretch::{Automation, Beats, Missing, Moves, Thin};
 pub use strips::{Cuts, Handle, Strips};
 mod takes;
 mod thru;
@@ -109,8 +114,11 @@ pub use wav::{
     inspect as inspect_wav, open as open_audio, stamp, time_reference,
 };
 pub use writing::{
-    Automated, AutomationMode, PanRide, PanSide, Path as PanPath, Ride, Still, Volume, level_at,
-    pan_at, write, write_pan,
+    Automated, AutomationMode, MuteRide, Mutes, PanRide, PanSide, Path as PanPath, Ride, Still,
+    Volume,
+    breakpoints::pieces::{CurveOf, Piece},
+    breakpoints::{PointEdit, edit_pan, edit_volume},
+    level_at, muted_at, pan_at, write, write_mutes, write_pan,
 };
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -139,7 +147,7 @@ pub struct Session {
     pub bit_depth: Depth,
     /// The tempo map, unless it is on MIDI tracks alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub song: Option<Box<Song>>,
+    pub song: Option<Arc<Song>>,
     /// How much higher the bars are numbered than they are counted.
     #[serde(default, skip_serializing_if = "start::is_zero")]
     pub bar_offset: i64,
@@ -152,7 +160,7 @@ pub struct Session {
     /// Outputs beside the stereo master.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<HardwareOutput>,
-    /// Clips of the Clip List that were never on a track.
+    /// Clips of the Clip List that are on no track.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub loose: Vec<Clip>,
 }
@@ -553,7 +561,7 @@ impl Session {
         if let Some(graph) = graph.as_ref().filter(|g| g.processed) {
             routing::fits(end, graph.latency, self.sample_rate)?;
         }
-        Ok(Player {
+        let mut player = Player {
             graph,
             controls,
             monitor: None,
@@ -584,7 +592,9 @@ impl Session {
             turns: 0,
             ahead: false,
             until: None,
-        })
+        };
+        player.foresee();
+        Ok(player)
     }
 
     fn has_clicks(&self) -> bool {
@@ -600,7 +610,7 @@ impl Session {
     }
     /// Everything about strips and clips that shows without their files.
     fn check_strips(&self) -> Result<()> {
-        takes::validate(&self.tracks)?;
+        takes::validate_lanes(&self.tracks)?;
         for t in &self.tracks {
             if !(-1.0..=1.0).contains(&t.balance) || !t.gain.is_finite() {
                 return Err("invalid mixer settings".into());
@@ -977,9 +987,11 @@ impl Player {
         }
         self.change_pans(&mut new.own.paths, heard);
         self.change_sends(&mut new.own.sends, heard);
+        self.change_gates(&mut new.own.gates, heard);
         if let Some(keys) = &mut self.keys {
             keys.change_pans(&mut new.keys.paths, heard);
             keys.change_sends(&mut new.keys.sends, heard);
+            keys.change_gates(&mut new.keys.gates, heard);
         }
         true
     }
@@ -989,9 +1001,12 @@ impl Player {
         let mut curves = self.curves.iter().zip(&new.curves).zip(&self.fades);
         let mut paths = new.paths.iter();
         let mut sends = new.sends.iter();
+        let mut gates = new.gates.iter();
         curves.any(|((old, new), fade)| fade.was.is_some() && !Arc::ptr_eq(old, new))
             || self.graph.as_ref().is_some_and(|g| {
-                paths.any(|&(i, _)| g.pans_over(i)) || sends.any(|s| g.send_turns(s.0))
+                paths.any(|&(i, _)| g.pans_over(i))
+                    || sends.any(|s| g.send_turns(s.0))
+                    || gates.any(|&(i, _)| g.gate_turns(i))
             })
     }
     fn stop_fades(&mut self) {
@@ -1021,6 +1036,15 @@ impl Player {
             for (at, lanes) in new {
                 graph.turn_send(*at, lanes, heard, self.clock);
             }
+        }
+    }
+    /// The same for the mutes that key inputs hear.
+    fn change_gates(&mut self, new: &mut [(usize, automation::Lane)], heard: bool) {
+        let Some(graph) = &mut self.graph else { return };
+        let trims = self.monitor.as_ref().filter(|_| heard);
+        for (i, lane) in new {
+            let was = trims.and_then(|t| t.get(*i)).map(|t| t[4].at(0)[0]);
+            graph.turn_gate(*i, lane, was, self.clock);
         }
     }
     /// What `Curves::pans` and `Curves::sends` have to know of this player.
@@ -1111,8 +1135,26 @@ impl Player {
     }
     fn tail_of(&mut self, beside: bool) -> u64 {
         let rate = f64::from(self.rate);
-        let graph = self.graph.as_mut().filter(|g| g.processed);
-        graph.map_or(0, |g| (g.tail(beside) * rate).ceil() as u64)
+        let shut = (!beside).then_some(self.end);
+        let mut graph = self.graph.as_mut().filter(|g| g.processed);
+        if let Some(g) = graph.as_mut().filter(|_| !beside) {
+            // A file ends by the levels and curves as they are now.
+            let (mixer, curves) = (&self.mixer, &self.curves);
+            let strip = |i: usize| match mixer.read(i)[0] == [0.; 2] {
+                true => 0,
+                false => routing::silent_from(&curves[i]),
+            };
+            g.see_shut(strip, |n| mixer.send(n)[0] == [0.; 2]);
+        }
+        graph.map_or(0, |g| (g.tail(beside, shut) * rate).ceil() as u64)
+    }
+    /// Work out ahead of playback how long what moves in plug-ins rings on.
+    fn foresee(&mut self) {
+        let moves = |g: &&mut routing::Graph| g.moves();
+        if let Some(graph) = self.graph.as_mut().filter(moves) {
+            graph.foresee(self.end, self.rate);
+            graph.reset(self.pos);
+        }
     }
     /// Playback reached the end and every plug-in has finished sounding.
     pub fn finished(&self) -> bool {
@@ -1131,11 +1173,14 @@ impl Player {
             if self.tap.is_none() {
                 graph.aim();
             }
-            graph.reset();
+            graph.reset(self.pos);
         }
         if let Some(keys) = &mut self.keys {
             keys.follow(self.graph.as_ref(), self.monitor.as_deref());
-            keys.seek(self.pos);
+            match self.ahead {
+                true => keys.approach(self.pos),
+                false => keys.seek(self.pos),
+            }
         }
     }
     /// Read the faders and controls. A block keeps to what they are here, and a
@@ -1275,12 +1320,10 @@ impl Player {
     }
     /// The same, but a loop only begins once it is reached.
     pub fn approach(&mut self, frame: u64) {
-        self.seek(frame);
+        // The place is settled first, as plug-ins start out from there.
         self.ahead = true;
         self.pos = self.locate(frame);
-        if let Some(keys) = &mut self.keys {
-            keys.approach(frame);
-        }
+        self.silence();
     }
     /// Goes on from where another player is. One that has not reached the loop
     /// yet plays up to it.
@@ -1302,6 +1345,7 @@ impl Player {
             if let Some(keys) = &mut self.keys {
                 keys.end_at(frame);
             }
+            self.foresee();
         }
     }
     /// Only the beats go on from here, up to the end. Call before it plays.

@@ -4,10 +4,14 @@ use brotools_engine::{midi::Score, timecode::Timecode};
 
 /// Ticks in a quarter note on every counter, whatever the file uses.
 const TICKS: u64 = 960;
+/// The last tick and the last frame that anybody can type: hundreds of years, and
+/// far from where sums stop working.
+const LAST: u64 = 1 << 48;
+const LAST_FRAME: u64 = 1 << 53;
 /// Parts of a tick. The shortest beat is then whole at any resolution.
 const FINE: u128 = 128;
 
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Units {
     #[default]
     Bars,
@@ -41,10 +45,25 @@ pub(super) struct Bars<'a> {
     pub code: Timecode,
     /// The number that the first bar has. Everything else counts from 1.
     first: i64,
-    pub meters: Vec<Meter>,
+    pub meters: Arc<[Meter]>,
 }
-impl<'a> Bars<'a> {
-    pub fn new(doc: &Session, score: &'a Score) -> Self {
+/// The time signatures of a session. To find them, every event is looked at.
+pub(super) struct Meters {
+    ppq: u64,
+    all: Arc<[Meter]>,
+    /// What they were read from.
+    song: Option<Arc<brotools_engine::Song>>,
+    tracks: Vec<(u16, Arc<Vec<brotools_engine::midi::Event>>)>,
+}
+#[cfg(test)]
+thread_local! {
+    /// How often the events of a session were searched for time signatures.
+    pub(super) static SEARCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+impl Meters {
+    pub fn read(doc: &Session) -> Self {
+        #[cfg(test)]
+        SEARCHED.set(SEARCHED.get() + 1);
         let mut ppq = TICKS;
         let mut found = std::collections::BTreeMap::from([(0, (4u8, 4u32))]);
         let song = doc.song.iter().map(|s| (s.ppq, &s.events));
@@ -70,13 +89,42 @@ impl<'a> Bars<'a> {
                 unit,
             });
         }
+        let tracks = doc.tracks.iter().filter_map(|t| t.midi.as_ref());
+        Self {
+            ppq,
+            all: meters.into(),
+            song: doc.song.clone(),
+            tracks: tracks.map(|m| (m.ppq, m.events.clone())).collect(),
+        }
+    }
+    /// Whether the session still has the same events, without a look at them.
+    pub fn fits(&self, doc: &Session) -> bool {
+        let mut now = doc.tracks.iter().filter_map(|t| t.midi.as_ref());
+        let same = |(ppq, events): &(u16, Arc<Vec<_>>)| {
+            now.next()
+                .is_some_and(|m| m.ppq == *ppq && Arc::ptr_eq(&m.events, events))
+        };
+        // An edit of the tempo map makes another one, and all else shares it.
+        let song = match (&self.song, &doc.song) {
+            (Some(own), Some(now)) => Arc::ptr_eq(own, now),
+            (own, now) => own.is_none() && now.is_none(),
+        };
+        song && self.tracks.iter().all(same) && now.next().is_none()
+    }
+}
+impl<'a> Bars<'a> {
+    pub fn new(doc: &Session, score: &'a Score) -> Self {
+        Self::over(doc, score, &Meters::read(doc))
+    }
+    /// The same with time signatures that were read before.
+    pub fn over(doc: &Session, score: &'a Score, meters: &Meters) -> Self {
         Self {
             score,
             rate: doc.sample_rate,
-            ppq,
+            ppq: meters.ppq,
             code: doc.timecode,
             first: doc.first_bar(),
-            meters,
+            meters: meters.all.clone(),
         }
     }
     pub fn rate(&self) -> u32 {
@@ -253,8 +301,19 @@ impl<'a> Bars<'a> {
         let m = self.meter(bar);
         let beats = u128::from(beat) * m.beat(self.ppq);
         let rest = u128::from(rest) * u128::from(self.ppq) * FINE;
-        let at = self.edge(bar) + beats + rest / u128::from(TICKS);
-        Some(narrow(at.div_ceil(FINE)))
+        // The first tick that is written like this.
+        let at = self.edge(bar) + beats + rest.div_ceil(TICKS.into());
+        u64::try_from(at.div_ceil(FINE))
+            .ok()
+            .filter(|t| self.holds(*t))
+    }
+    /// Whether a place can be worked with at all.
+    pub fn holds(&self, tick: u64) -> bool {
+        let frame = match self.score.has_clock() {
+            true => self.score.frame_at_tick(tick).ok(),
+            false => Some(self.frame(tick)),
+        };
+        tick <= LAST && frame.is_some_and(|f| f <= LAST_FRAME)
     }
     /// Whole beats and counter ticks in a distance under one signature.
     fn beats(&self, m: &Meter, distance: u128) -> (u64, u64) {
@@ -347,21 +406,32 @@ impl<'a> Bars<'a> {
     /// Bars that fit into a length, then what is left. It has no first bar.
     pub fn length(&self, from: u64, to: u64) -> String {
         let axis = self.axis(from);
-        let (from, to) = (axis.place(from), axis.place(to.max(from)));
-        let (first, last) = (axis.bar(from), axis.bar(to));
-        let into = from.saturating_sub(axis.edge(first));
-        // The same place in a later bar, or the end of a shorter one.
-        let along = |bar: u128| (axis.edge(bar) + into).min(axis.edge(bar + 1));
-        let reached = if last > first && along(last) > to {
-            last - 1
-        } else {
-            last
-        };
-        let left = to.saturating_sub(along(reached));
-        // A shorter bar passes the rest on to the one behind it.
-        let bar = reached + u128::from(along(reached) == axis.edge(reached + 1));
-        let (beats, ticks) = self.beats(axis.meter(bar), left);
-        format!("{}|{beats}|{ticks:03}", reached.saturating_sub(first))
+        axis.length(axis.place(from), axis.place(to.max(from)))
+    }
+    /// The same between two ticks, whatever frames they fall on.
+    pub fn length_ticks(&self, from: u64, to: u64) -> String {
+        self.behind_start().length(fine(from), fine(to.max(from)))
+    }
+    /// The first tick that is this many bars, beats and ticks on, unless that is
+    /// out of all bounds.
+    pub fn on_ticks(&self, from: u64, [bars, beats, ticks]: [u64; 3]) -> Option<u64> {
+        let axis = self.behind_start();
+        let (from, bar) = (fine(from), self.bar(from));
+        let to = bar + u128::from(bars);
+        let (start, bar) = axis.along(to, from.saturating_sub(axis.edge(bar)));
+        let beats = u128::from(beats) * axis.meter(bar).beat(self.ppq);
+        let rest = u128::from(ticks) * u128::from(self.ppq) * FINE;
+        let to = (start + beats + rest.div_ceil(TICKS.into())).div_ceil(FINE);
+        u64::try_from(to).ok().filter(|t| self.holds(*t))
+    }
+    /// The bars alone, with none ahead of the first.
+    fn behind_start(&self) -> Axis<'_, 'a> {
+        Axis {
+            bars: self,
+            own: self.meters[0].length(self.ppq),
+            more: 0,
+            lead: 0,
+        }
     }
     /// The frame of a place, whatever its bar has room for.
     pub fn at(&self, [bar, beat, tick]: [u64; 3]) -> u64 {
@@ -435,13 +505,34 @@ impl Axis<'_, '_> {
     fn meter(&self, bar: u128) -> &Meter {
         self.bars.meter(bar.saturating_sub(self.more))
     }
-    fn onward(&self, bar: u128, into: u128, beats: u64, ticks: u64) -> u64 {
-        let (start, end) = (self.edge(bar) + into, self.edge(bar + 1));
+    /// Bars that fit between two places, then what is left.
+    fn length(&self, from: u128, to: u128) -> String {
+        let (first, last) = (self.bar(from), self.bar(to));
+        let into = from.saturating_sub(self.edge(first));
+        // The same place in a later bar, or the end of a shorter one.
+        let along = |bar: u128| (self.edge(bar) + into).min(self.edge(bar + 1));
+        let reached = if last > first && along(last) > to {
+            last - 1
+        } else {
+            last
+        };
+        let left = to.saturating_sub(along(reached));
         // A shorter bar passes the rest on to the one behind it.
-        let (start, bar) = match start < end {
+        let bar = reached + u128::from(along(reached) == self.edge(reached + 1));
+        let (beats, ticks) = self.bars.beats(self.meter(bar), left);
+        format!("{}|{beats}|{ticks:03}", reached.saturating_sub(first))
+    }
+    /// The place so far into a bar, and the bar it is in. A shorter bar passes
+    /// the rest on to the one behind it.
+    fn along(&self, bar: u128, into: u128) -> (u128, u128) {
+        let (start, end) = (self.edge(bar) + into, self.edge(bar + 1));
+        match start < end {
             true => (start, bar),
             false => (end, bar + 1),
-        };
+        }
+    }
+    fn onward(&self, bar: u128, into: u128, beats: u64, ticks: u64) -> u64 {
+        let (start, bar) = self.along(bar, into);
         let ppq = self.bars.ppq;
         let beat = u128::from(beats) * self.meter(bar).beat(ppq);
         let rest = u128::from(ticks) * u128::from(ppq) * FINE / u128::from(TICKS);
@@ -698,7 +789,7 @@ mod tests {
             let mut doc = session(&[(0, 4, 2), (ppq * 4, 3, 2)]);
             let track = doc.tracks[0].midi.as_ref().unwrap();
             let events = track.events.iter().filter(|e| e.meta == Some(0x58));
-            doc.song = Some(Box::new(brotools_engine::Song {
+            doc.song = Some(Arc::new(brotools_engine::Song {
                 ppq: track.ppq,
                 start,
                 events: events.cloned().collect(),

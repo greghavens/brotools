@@ -932,11 +932,10 @@ fn an_input_is_keyed_where_the_mute_of_the_music_is_open() -> Result<()> {
     room.step(12);
     room.play()?;
     assert!(every(&room.step(40), [0.3, 0.4]));
-    // What keys hear cannot change over while it plays, so this stops it.
+    // What keys hear changes over while it plays.
     room.studio.doc.as_mut().unwrap().tracks[0].mute_points = Default::default();
     room.studio.mix();
-    assert!(room.studio.playback.is_none());
-    room.play()?;
+    assert!(room.studio.playback.is_some());
     let ducked = room.step(40);
     let left = ducked.iter().step_by(2).fold(0., |a: f32, x| a.max(*x));
     assert!(left > 0. && left < 0.25, "{left}");
@@ -1424,7 +1423,7 @@ fn instrument(room: &mut Room, ppq: u16) -> Result<usize> {
         start: 0,
         spread: vec![],
     };
-    doc.song = Some(Box::new(song));
+    doc.song = Some(std::sync::Arc::new(song));
     Ok(doc.tracks.len() - 1)
 }
 #[test]
@@ -2831,5 +2830,91 @@ fn a_device_opens_again_only_for_channels_it_was_not_asked_for() -> Result<()> {
     assert_eq!(opened(&[("Phones", 2)])?, (2, String::new()));
     assert_eq!(opened(&[])?.0, 2);
     assert_eq!(opened(&[("Cans", 4)])?.0, 3);
+    Ok(())
+}
+
+#[test]
+fn a_clip_of_the_list_is_heard_while_a_tried_note_rings() -> Result<()> {
+    let mut room = Room::new()?;
+    let synth = instrument(&mut room, 480)?;
+    let doc = room.studio.doc.as_mut().unwrap();
+    // Short enough to be over soon.
+    let mut clip = doc.tracks[0].clips[0].clone();
+    clip.frames = 2_000;
+    clip.props.name = Some("Short".into());
+    let row = clip.row();
+    doc.loose = vec![clip];
+    room.studio.hear_listed(&row);
+    assert_eq!(room.studio.status, "Playing Short");
+    assert!(room.step(4).iter().any(|x| *x != 0.));
+    for _ in 0..400 {
+        room.step(1);
+        room.studio.editors.sweep();
+    }
+    assert!(room.studio.editors.ringing.is_empty());
+    // The note that rings now is not the clip.
+    room.studio.sound_note(synth, 60, 100);
+    room.step(4);
+    room.studio.status.clear();
+    room.studio.hear_listed(&row);
+    assert_eq!(room.studio.status, "Playing Short");
+    // Asked again while it plays, it ends.
+    room.studio.status.clear();
+    room.studio.hear_listed(&row);
+    assert!(room.studio.status.is_empty());
+    for _ in 0..400 {
+        room.step(1);
+        room.studio.editors.sweep();
+    }
+    assert!(room.studio.editors.ringing.is_empty());
+    Ok(())
+}
+
+/// A room with two long clips in the list, the second of a file that is not there.
+fn two_listed() -> Result<(Room, [brotools_engine::Row; 2])> {
+    let mut room = Room::new()?;
+    let mut doc = room.studio.doc.clone().unwrap();
+    let mut long = doc.tracks[0].clips[0].clone();
+    long.props.name = Some("Long".into());
+    let mut gone = long.clone();
+    gone.props.name = Some("Gone".into());
+    (gone.media, gone.sha256) = ("gone.wav".into(), None);
+    let rows = [long.row(), gone.row()];
+    doc.loose = vec![long, gone];
+    room.studio.arrange("", |d| {
+        *d = doc;
+        Ok(())
+    })?;
+    Ok((room, rows))
+}
+fn retired(room: &Room) -> bool {
+    let all = room.studio.editors.ringing.iter();
+    all.fold(true, |all, (p, _)| all && p.ctrl.retire.load(Relaxed))
+}
+#[test]
+fn a_clip_that_cannot_be_heard_leaves_the_other_playing() -> Result<()> {
+    let (mut room, [long, gone]) = two_listed()?;
+    room.studio.hear_listed(&long);
+    room.step(4);
+    room.studio.hear_listed(&gone);
+    assert!(room.studio.status.starts_with("Error"));
+    assert!(!retired(&room));
+    // It still belongs to its row, and ends there.
+    room.studio.status.clear();
+    room.studio.hear_listed(&long);
+    assert!(room.studio.status.is_empty() && retired(&room));
+    Ok(())
+}
+#[test]
+fn a_clip_of_the_list_ends_with_its_session() -> Result<()> {
+    let (mut room, [long, _]) = two_listed()?;
+    room.studio.hear_listed(&long);
+    room.step(4);
+    assert!(!retired(&room));
+    // The saved session comes back, at the same place.
+    let (doc, path) = (room.studio.doc.clone().unwrap(), room.studio.path.clone());
+    room.studio.editing.replaces = true;
+    room.studio.take_up(doc, path, MediaPool::default())?;
+    assert!(retired(&room));
     Ok(())
 }

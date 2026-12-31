@@ -115,9 +115,8 @@ impl Studio {
             self.status = "Error · open a session".into();
             return;
         };
-        let span = self.span.as_ref().map(|s| s.range());
         let clip = || Some(self.area().ok()?.range);
-        let range = span.filter(|r| !r.is_empty()).or_else(clip);
+        let range = self.time_range().or_else(clip);
         let range = range.unwrap_or(self.cursor..self.cursor);
         let ask = Ask::new(range, &Bars::new(doc, &self.score));
         self.editing.dialog = Some(edit_dialogs::Dialog::Beat(ask));

@@ -120,6 +120,25 @@ pub(super) enum Ask {
     /// The window of a send, and one beside the others.
     SendWindow(usize),
     AnotherSend(usize),
+    /// A button is down on these controls of a send in a rack, whose pan was this
+    /// just before, and what they ask for.
+    Hold {
+        touched: Vec<riding::What>,
+        origin: Option<Pan>,
+        ask: Option<Box<Ask>>,
+    },
+    /// Opens or closes the view of this send, or of all in its bank.
+    Expand {
+        slot: usize,
+        bank: bool,
+    },
+    /// Puts out the light of a send, or all lights.
+    ClearSend {
+        slot: usize,
+        every: bool,
+    },
+    /// Whether the buttons of sends have meters.
+    SendMeters(bool),
     Roll,
     Curve,
     Routes,
@@ -141,7 +160,7 @@ pub(super) struct Look<'a> {
     pub track: usize,
     pub folders: &'a board::Folders,
     pub color: C,
-    pub paths: &'a paths::Names,
+    pub rack: sends::views::Rack<'a>,
     pub level: [f32; 2],
     pub loops: bool,
 }
@@ -228,7 +247,7 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
     );
     let press = name(ui, place, track, look.picked);
     if press.clicked() {
-        ask = Some(Ask::Pick(ui.input(|i| i.modifiers)));
+        ask = Some(Ask::Pick(window::click_keys(&press)));
     } else if press.drag_started() {
         ask = Some(Ask::Drag);
     }
@@ -236,8 +255,9 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
     let sounds = !matches!(kind, Kind::Folder | Kind::Vca);
     let sizes = |ui: &mut egui::Ui, ask: &mut Option<Ask>| {
         for (name, size) in HEIGHTS {
-            if ui.selectable_label(high == size, name).clicked() {
-                *ask = Some(match ui.input(|i| i.modifiers.alt) {
+            let press = ui.selectable_label(high == size, name);
+            if press.clicked() {
+                *ask = Some(match window::click_keys(&press).alt {
                     true => Ask::Every(size),
                     false => Ask::High(size),
                 });
@@ -263,14 +283,26 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
         12.,
     );
     if audio {
-        let press = field(ui, place, "Playlists", "", false);
+        // Blue once there are several.
+        let several = look.doc.playlists(look.track).len() > 1;
+        let face = several.then_some(PICKED);
+        let press = faced(ui, place, "Playlists", "", several, face);
         icons::mark(ui, place, "dropdown-small", LABEL);
-        egui::Popup::menu(&press).show(|ui| {
+        super::window::choices(&press, |ui| {
+            if let Some(what) = playlists::menu(ui, look.doc, look.track) {
+                ask = Some(Ask::Track(what));
+            }
+            let lanes = look.doc.playlists(look.track);
+            if !lanes.is_empty() {
+                ui.separator();
+            }
             if ui.button("Duplicate as muted take").clicked() {
                 ask = Some(Ask::Take(Action::DuplicateTake));
             }
             if let Some(take) = track.take {
-                if ui.button("Play this take only").clicked() {
+                let mut others = lanes.iter().filter(|l| l.lane != look.track);
+                let several = take.lane != 0 || others.any(|l| !l.aside);
+                if several && ui.button("Play this take only").clicked() {
                     ask = Some(Ask::Take(Action::ChooseTake));
                 }
                 let copy = egui::Button::new("Copy loop to main");
@@ -345,20 +377,30 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
         let color = if level >= 1. { RED } else { NUMBER };
         ui.painter().rect_filled(bar, 0., color);
     }
+    if sounds {
+        let press = ui.interact(meter, ui.id().with("meter"), egui::Sense::click());
+        ask = sends::views::meter_menu(&press, look.rack.metered).or(ask);
+    }
     let slots = (((high - 6.) / 18.) as usize).min(5);
     let mut x = NAME;
     for (column, (on, _)) in look.show.racks().into_iter().enumerate() {
         if !on {
             continue;
         }
-        for n in 0..if sounds { slots } else { 0 } {
-            let place = at(4. + 18. * n as f32, x + 3., 17., 69.);
-            let slot = n + column % 2 * 5;
-            ask = match column {
-                0 | 1 => insert(ui, place, track, slot),
-                _ => send(ui, place, track, slot, look.paths),
+        let first = at(4., x + 3., 17., 69.);
+        let bank = column % 2 * 5;
+        if column > 1 {
+            if sounds {
+                let bottom = area.bottom() - 3.;
+                let own = look.rack.show(ui, first, bank..bank + 5, bottom, track);
+                ask = own.or(ask);
             }
-            .or(ask);
+            x += RACK;
+            continue;
+        }
+        for n in 0..if sounds { slots } else { 0 } {
+            let place = first.translate(vec2(0., 18. * n as f32));
+            ask = insert(ui, place, track, n + bank).or(ask);
         }
         x += RACK;
     }
@@ -378,7 +420,7 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
             ask = choice.map(Ask::Source).or(ask);
         }
         if slots > 1 {
-            ask = output(ui, at(22., x + 3., 17., 79.), track, look.paths).or(ask);
+            ask = output(ui, at(22., x + 3., 17., 79.), track, look.rack.paths).or(ask);
         }
         if slots > 3 {
             ask = levels(ui, at(46., x + 4., 36., 77.), track).or(ask);
@@ -408,7 +450,6 @@ pub(super) fn disclosure(ui: &mut egui::Ui, place: Rect, track: &Track, i: usize
 }
 /// What clicks, drags and the menu on a track's name ask for.
 pub(super) fn named(
-    ui: &egui::Ui,
     press: &egui::Response,
     track: &Track,
     folders: &board::Folders,
@@ -417,7 +458,7 @@ pub(super) fn named(
     if press.double_clicked() {
         ask = Some(Ask::Track(board::Do::Rename));
     } else if press.clicked() {
-        ask = Some(Ask::Pick(ui.input(|i| i.modifiers)));
+        ask = Some(Ask::Pick(window::click_keys(press)));
     } else if press.drag_started() {
         ask = Some(Ask::Drag);
     }
@@ -488,7 +529,6 @@ pub(super) fn switches(
     if record.is_positive() {
         ask = arm::buttons(ui, [record, input], track, lamp).map(Ask::Arm);
     }
-    let (alt, command) = ui.input(|i| (i.modifiers.alt, i.modifiers.command));
     let yellow = C::from_rgb(232, 196, 60);
     let safely = ui.ctx().format_modifiers(egui::Modifiers::COMMAND);
     let all = ui.ctx().format_modifiers(egui::Modifiers::ALT);
@@ -502,7 +542,8 @@ pub(super) fn switches(
     };
     label(ui, solo_at, ink, "S");
     if press.clicked() {
-        ask = Some(Ask::Solo(match (command, alt) {
+        let held = window::click_keys(&press);
+        ask = Some(Ask::Solo(match (held.command, held.alt) {
             (true, _) => solo::Press::Safe,
             (_, true) => solo::Press::Every,
             _ => solo::Press::Toggle,
@@ -511,7 +552,7 @@ pub(super) fn switches(
     let orange = C::from_rgb(226, 128, 38);
     let press = key(ui, mute, Key::new("Mute", "Mute").lit(track.mute, orange));
     label(ui, mute, if track.mute { C::BLACK } else { LABEL }, "M");
-    if press.clicked() && alt {
+    if press.clicked() && window::click_keys(&press).alt {
         ask = Some(Ask::MuteAll(!track.mute));
     } else if press.clicked() {
         let mut next = track.clone();
@@ -563,7 +604,7 @@ pub(super) fn insert(ui: &mut egui::Ui, place: Rect, track: &Track, n: usize) ->
         "{title}\nCtrl-click to bypass · Shift-click for another window"
     ));
     if press.clicked() {
-        let held = ui.input(|i| i.modifiers);
+        let held = window::click_keys(&press);
         ask = Some(if held.command {
             let mut next = track.clone();
             next.inserts[n].bypass = !now.bypass;
@@ -576,25 +617,83 @@ pub(super) fn insert(ui: &mut egui::Ui, place: Rect, track: &Track, n: usize) ->
     }
     freeze::insert_menu(&press, track, n).or(ask)
 }
+/// What the button of a send shows besides the send.
+#[derive(Default)]
+pub(super) struct Sent {
+    pub level: mix::SendMeter,
+    pub metered: bool,
+    /// Its controls stand below it.
+    pub open: bool,
+}
+/// The selector, with a menu of paths, and the button beside it.
 pub(super) fn send(
     ui: &mut egui::Ui,
     place: Rect,
     track: &Track,
     n: usize,
     paths: &paths::Names,
+    look: &Sent,
 ) -> Option<Ask> {
     let mut ask = None;
     let id = format!("Send {}", letter(n));
     let now = track.routing.sends.get(n).map(groups::resting);
     let now = now.as_ref();
-    let name = now.map_or("", |s| s.bus.as_str());
+    let (selector, button) = place.split_left_right_at_x(place.left() + 12.);
+    let blue = now.filter(|s| s.pre_fader).map(|_| BLUE);
+    let press = faced(ui, selector, &format!("{id} selector"), "", false, blue);
+    if !look.open {
+        icons::mark(ui, selector, "dropdown-small", LABEL);
+    }
+    let held = window::click_keys(&press);
+    if press.clicked() && held.command {
+        return Some(Ask::Expand {
+            slot: n,
+            bank: held.alt,
+        });
+    }
+    egui::Popup::menu(&press).show(|ui| {
+        ask = sends::path_menu(ui, track, n, now, paths);
+    });
+    let [one, all] = [
+        egui::Modifiers::COMMAND,
+        egui::Modifiers::COMMAND | egui::Modifiers::ALT,
+    ]
+    .map(|keys| ui.ctx().format_modifiers(keys));
+    press.on_hover_text(format!(
+        "{id}\n{one}-click for its controls on every track · {all}-click for all five"
+    ));
     let muted = now.is_some_and(|s| s.mute);
-    let lit = muted || now.is_some_and(|s| s.gain > 0.);
-    let press = faced(ui, place, &id, name, lit, muted.then_some(BLUE));
+    let press = faced(ui, button, &id, "", false, muted.then_some(BLUE));
     if let Some(now) = now {
+        let ink = match look.level.clipped {
+            true => RED,
+            false if muted || now.gain > 0. => C::WHITE,
+            false => LABEL,
+        };
+        let narrow = button.width() < 40.;
+        let mut room = button.shrink2(vec2(if narrow { 2. } else { 4. }, 0.));
+        if look.metered {
+            let at = pos2(button.right() - 9., button.top() + 1.5);
+            let meter = Rect::from_min_size(at, vec2(6., 14.));
+            sends::views::small_meter(ui, meter, look.level);
+            room.max.x = meter.left() - 2.;
+        }
+        match narrow {
+            // Dots would take all the room there is.
+            true => {
+                _ = ui.painter_at(room).text(
+                    room.left_center(),
+                    Align2::LEFT_CENTER,
+                    &now.bus,
+                    FontId::proportional(10.),
+                    ink,
+                )
+            }
+            false => fitted(ui, room, 10., ink, &now.bus),
+        }
+        let held = window::click_keys(&press);
         // Control-click on a Mac. Elsewhere that is the Windows key, which the
         // toolkit does not tell of.
-        let held = ui.input(|i| i.modifiers);
         if press.clicked() && held.ctrl && !held.command {
             return Some(Ask::MuteSends {
                 slots: n..usize::MAX,
@@ -625,7 +724,7 @@ pub(super) fn send(
         return ask;
     }
     egui::Popup::menu(&press).show(|ui| {
-        ask = sends::path_menu(ui, track, n, None, paths);
+        ask = sends::path_menu(ui, track, n, None, paths).or(ask.take());
     });
     ask
 }
@@ -760,7 +859,8 @@ impl Studio {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.;
-                for (i, t) in doc.tracks.iter().enumerate() {
+                for i in doc.rows() {
+                    let t = &doc.tracks[i];
                     if doc.is_folded(i) {
                         continue;
                     }
@@ -779,7 +879,8 @@ impl Studio {
                     });
                     if eye.clicked() {
                         use board::Do;
-                        asked = Some(match ui.input(|i| (i.modifiers.alt, i.modifiers.shift)) {
+                        let held = window::click_keys(&eye);
+                        asked = Some(match (held.alt, held.shift) {
                             (true, true) => (i, Ask::Track(Do::ShowOnly)),
                             (true, _) if shows => (i, Ask::Track(Do::HideAll)),
                             (true, _) => (i, Ask::Track(Do::ShowAll)),
@@ -815,12 +916,13 @@ impl Studio {
                     press.widget_info(|| {
                         egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, &t.name)
                     });
-                    if let Some(ask) = named(ui, &press, t, &folders) {
+                    if let Some(ask) = named(&press, t, &folders) {
                         asked = Some((i, ask));
                     }
                 }
             });
         self.drop_tracks(ui, view, &rows, false);
+        self.drop_on_list(ui, view);
         if let Some(what) = act {
             self.track_do(what);
         }
@@ -838,230 +940,6 @@ impl Studio {
             None => {}
         }
     }
-    /// Every recording the session uses. Click one to go to it.
-    pub(super) fn clip_list(&mut self, ui: &mut egui::Ui) {
-        let head = list_head(ui, "CLIPS");
-        let place = head.right_center() - vec2(26., 0.);
-        let place = Rect::from_center_size(place, vec2(32., 12.));
-        let on = self.board.focus == focus::Focus::Clips;
-        if field(ui, place, "Clip List Keyboard Focus", "a–z", on).clicked() {
-            self.board.press_focus(focus::Focus::Clips);
-        }
-        let Some(doc) = &self.doc else { return };
-        let (mut go, mut held) = (None, None);
-        let mut names = std::collections::BTreeMap::new();
-        for (i, t) in doc.tracks.iter().enumerate() {
-            for (j, c) in t.clips.iter().enumerate() {
-                names.entry(row_of(c)).or_insert((Some((i, j)), c));
-            }
-        }
-        for c in &doc.loose {
-            // The whole recording is what gets dragged, not a trimmed copy.
-            let row = names.entry(row_of(c)).or_insert((None, c));
-            row.1 = c;
-        }
-        let names = names.into_iter().collect::<Vec<_>>();
-        // Recordings of the same name also show their folder.
-        let label = |n: usize| {
-            let (name, media, right) = &names[n].0;
-            let twin = |m: Option<usize>| {
-                let other = m.and_then(|m| names.get(m));
-                other.is_some_and(|o| o.0.0 == *name)
-            };
-            let twin = twin(n.checked_sub(1)) || twin(Some(n + 1));
-            let files = std::iter::once(media).chain(right);
-            let folders = files.filter_map(|m| m.parent());
-            let mut folders = folders
-                .map(|f| f.display().to_string())
-                .filter(|f| !f.is_empty())
-                .collect::<Vec<_>>();
-            folders.dedup();
-            match (twin && !folders.is_empty()).then(|| folders.join(" + ")) {
-                Some(folders) => format!("{name} ({folders})"),
-                None => name.clone(),
-            }
-        };
-        let sought = self.board.sought.as_ref();
-        let is_sought = |n: usize| sought.is_some_and(|s| s.0 == names[n].0);
-        let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
-        if sought.is_some_and(|s| s.1)
-            && let Some(n) = (0..names.len()).find(|n| is_sought(*n))
-        {
-            area = area.vertical_scroll_offset(n as f32 * 16.);
-        }
-        // Which rows are seen goes by this too.
-        let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, 0.);
-        area.show_rows(ui, 16., names.len(), |ui, seen| {
-            for n in seen {
-                let (spot, clip) = names[n].1;
-                let name = &label(n);
-                let on = is_sought(n) || spot.is_some() && self.selection == spot;
-                let (r, press) = row(ui, n, on);
-                let icon = Rect::from_min_size(r.min, vec2(18., r.height()));
-                let ink = spot.map_or(LABEL, |(i, j)| clip_color(doc, i, j));
-                icons::mark(ui, icon, "track-audio", ink);
-                let place = Rect::from_min_max(r.min + vec2(20., 0.), r.max);
-                fitted(ui, place, 11., C::WHITE, name);
-                press.widget_info(|| {
-                    egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, name)
-                });
-                if press.clicked() {
-                    go = Some((spot, clip.start, row_of(clip)));
-                }
-                if press.drag_started() {
-                    held = Some(whole(doc, spot, clip));
-                }
-            }
-        });
-        ui.spacing_mut().item_spacing.y = gap;
-        if held.is_some() {
-            self.held_clip = held;
-        }
-        if let Some((_, first)) = &mut self.board.sought {
-            *first = false;
-        }
-        if let Some((None, _, row)) = &go {
-            self.picked();
-            self.selection = None;
-            self.board.sought = Some((row.clone(), false));
-            self.status = LOOSE.into();
-        }
-        if let Some((Some((i, j)), start, _)) = go {
-            if self.doc.as_ref().is_some_and(|d| board::seen(d, i)) {
-                self.picked();
-                self.pick_clip(i, j);
-                self.reveal = Some(i);
-            } else {
-                self.status = "This clip is on a hidden track".into();
-            }
-            self.action(Action::Seek(start));
-        }
-    }
-}
-impl Studio {
-    /// Shows where a clip from the Clip List lands, and puts it there when it is
-    /// let go. `rows` are the places of the tracks, and `at` is where the mouse
-    /// is, or was when it let go. `to` says that in time, also on screen, and how
-    /// wide a sample is.
-    pub(super) fn drop_clip(
-        &mut self,
-        ui: &egui::Ui,
-        lanes: Rect,
-        rows: &[(usize, Rect)],
-        at: egui::Pos2,
-        to: (f32, u64, f64),
-    ) {
-        if tools::escaped(ui.ctx()) {
-            self.held_clip = None;
-        }
-        let Some(clip) = &self.held_clip else { return };
-        let at = Some(at).filter(|p| lanes.contains(*p));
-        let row = at.and_then(|p| rows.iter().find(|(_, r)| r.y_range().contains(p.y)));
-        // `settle_drag` forgets a clip that is let go anywhere else.
-        let Some((track, row)) = row else { return };
-        let (track, shuffle) = (*track, self.mode == tools::Mode::Shuffle);
-        let lands = self.doc.as_ref();
-        let lands = lands.map_or(to.1, |d| d.landing(track, to.1, shuffle));
-        let left = to.0 + ((lands as f64 - to.1 as f64) * to.2) as f32;
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-        let width = (clip.frames as f64 * to.2) as f32;
-        let ghost = Rect::from_min_size(pos2(left, row.top()), vec2(width, row.height()));
-        let p = ui.painter().with_clip_rect(lanes);
-        let edge = Stroke::new(2_f32, C::WHITE);
-        p.rect_stroke(ghost, 0., edge, egui::StrokeKind::Inside);
-        if ui.input(|i| zooming::released(i).is_none()) {
-            return;
-        }
-        let how = (shuffle, !self.editing.apart);
-        let Some(clip) = self.held_clip.take() else {
-            return;
-        };
-        let done = format!("Placed {}", title(&clip));
-        let done = self.rework(&done, |doc, path, _| {
-            doc.lay_clip(path, &clip, track, to.1, how)?;
-            Ok([track].into())
-        });
-        if let Err(e) = done {
-            self.status = format!("Error · {e}");
-        }
-    }
-    /// A clip from the Clip List is let go wherever the button comes up, also
-    /// where no track could take it.
-    pub(super) fn settle_drag(&mut self, ctx: &egui::Context) {
-        let held = ctx.input(|i| i.pointer.primary_down() && zooming::released(i).is_none());
-        if !held || self.view != mix::View::Edit {
-            self.held_clip = None;
-        }
-    }
-    /// Says which files are out of order that only the Clip List uses.
-    pub(super) fn tell_loose(&mut self) {
-        let Some(doc) = &self.doc else { return };
-        let bad = doc.check_loose(&self.path);
-        if !bad.is_empty() {
-            self.status = format!("{} · Clip List: {}", self.status, bad.join(", "));
-        }
-    }
-}
-pub(super) const LOOSE: &str = "Drag this clip onto an audio track";
-/// What tells the rows of the Clip List apart: the name and the recordings.
-pub(super) type Row = (String, std::path::PathBuf, Option<std::path::PathBuf>);
-pub(super) fn row_of(clip: &brotools_engine::Clip) -> Row {
-    let right = clip.right.as_ref().map(|r| r.media.clone());
-    (title(clip), clip.media.clone(), right)
-}
-/// What a row of the Clip List stands for, which is on a track at `spot`. Where
-/// each side of a linked pair plays its own channel of one recording, that is
-/// both of them.
-pub(super) fn whole(
-    doc: &brotools_engine::Session,
-    spot: Option<(usize, usize)>,
-    clip: &brotools_engine::Clip,
-) -> brotools_engine::Clip {
-    let mut out = clip.clone();
-    let Some((i, _)) = spot else { return out };
-    let mut others = doc.linked([i]).into_iter().filter(|t| *t != i);
-    let twin = |c: &brotools_engine::Clip| {
-        (&c.media, c.start, c.offset, c.frames)
-            == (&clip.media, clip.start, clip.offset, clip.frames)
-            && c.props.channel.is_some()
-            && c.props.channel != clip.props.channel
-    };
-    if clip.props.channel.is_some() && others.any(|t| doc.tracks[t].clips.iter().any(twin)) {
-        out.props.channel = None;
-    }
-    out
-}
-/// A clip's own name, or that of its recording, or of both when each side has
-/// its own.
-pub(super) fn title(clip: &brotools_engine::Clip) -> String {
-    if let Some(name) = &clip.props.name {
-        return name.clone();
-    }
-    let stem = |p: &std::path::Path| {
-        let name = p.file_stem().unwrap_or_default();
-        name.to_string_lossy().into_owned()
-    };
-    let left = stem(&clip.media);
-    let Some(right) = clip.right.as_ref().map(|r| stem(&r.media)) else {
-        return left;
-    };
-    match (left.strip_suffix(".L"), right.strip_suffix(".R")) {
-        (Some(l), Some(r)) if l == r => format!("{l} (Stereo)"),
-        _ if left == right => left,
-        _ => format!("{left} + {right}"),
-    }
-}
-#[test]
-fn both_recordings_of_a_clip_name_it() {
-    let named = |left: &str, right: Option<&str>| {
-        let side = |r: &str| serde_json::json!({ "media": r });
-        let clip = serde_json::json!({"media": left, "right": right.map(side),
-            "start": 0, "offset": 0, "frames": 1, "gain": 1.});
-        title(&serde_json::from_value(clip).unwrap())
-    };
-    assert_eq!(named("a/Vox.L.wav", Some("a/Vox.R.wav")), "Vox (Stereo)");
-    assert_eq!(named("L.wav", Some("R1.wav")), "L + R1");
-    assert_eq!(named("Vox.L.wav", None), "Vox.L");
 }
 pub(super) fn list_head(ui: &mut egui::Ui, name: &str) -> Rect {
     let size = vec2(ui.available_width(), 20.);
@@ -1108,6 +986,7 @@ pub(super) fn color(doc: &Session, i: usize) -> C {
         Some("track-instrument") => C::from_rgb(168, 112, 190),
         Some("track-folder" | "track-routing-folder") => C::from_rgb(184, 156, 92),
         Some("track-vca") => C::from_rgb(196, 104, 104),
-        _ => AUDIO[i % AUDIO.len()],
+        // Playlists that are not showing change no colour of the tracks below.
+        _ => AUDIO[doc.rows().take_while(|&n| n < i).count() % AUDIO.len()],
     }
 }

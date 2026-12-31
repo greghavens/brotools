@@ -5,7 +5,10 @@ use serde_json::json;
 fn draft(follows: bool) -> Draft {
     Draft {
         follows,
+        keypad: Default::default(),
         monitor: false,
+        send_meters: true,
+        points: true,
         zoom: Choices::default(),
     }
 }
@@ -16,7 +19,8 @@ fn what_is_chosen_comes_back_and_leaves_the_rest_alone() -> Result<()> {
     let load = || {
         let mut read = (Preferences::default(), Choices::default());
         read.0.file = Some(file.clone());
-        read.0.load(&mut read.1, &mut false);
+        read.0
+            .load(&mut read.1, &mut false, &mut Default::default());
         read
     };
     assert_eq!((load().0.follows, load().1), (false, Choices::default()));
@@ -71,7 +75,7 @@ fn midi_thru_stays_as_it_was_left() -> Result<()> {
             file: file.clone(),
             ..Default::default()
         };
-        read.load(&mut Choices::default(), &mut off);
+        read.load(&mut Choices::default(), &mut off, &mut Default::default());
         off
     };
     assert!(!load(false) && load(true));
@@ -108,7 +112,7 @@ fn two_windows_keep_what_the_other_has_changed() -> Result<()> {
         file: Some(file.clone()),
         ..Default::default()
     };
-    read.load(&mut zoom, &mut false);
+    read.load(&mut zoom, &mut false, &mut Default::default());
     let mut wanted = Choices::default();
     changes.iter().for_each(|change| change(&mut wanted));
     assert_eq!(zoom, wanted);
@@ -211,7 +215,7 @@ fn what_cannot_be_read_here_is_kept_to_the_letter() -> Result<()> {
             ..Default::default()
         };
         let (mut zoom, mut thru_off) = Default::default();
-        own.load(&mut zoom, &mut thru_off);
+        own.load(&mut zoom, &mut thru_off, &mut Default::default());
         (own, thru_off)
     };
     let (own, _) = start();
@@ -246,7 +250,7 @@ fn started(file: &Path) -> (bool, bool) {
         ..Default::default()
     };
     let mut off = false;
-    read.load(&mut Choices::default(), &mut off);
+    read.load(&mut Choices::default(), &mut off, &mut Default::default());
     (read.monitor, off)
 }
 #[test]
@@ -384,4 +388,101 @@ fn the_midi_page_takes_effect_with_ok_only() -> Result<()> {
         assert!(studio.preferences.open.is_none());
     }
     Ok(())
+}
+#[test]
+fn the_keypad_is_kept_and_starts_in_transport_mode() -> Result<()> {
+    use keypad::{Choices as Keypad, Mode};
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join(FILE);
+    let read = || {
+        let mut own = Preferences {
+            file: Some(file.clone()),
+            ..Default::default()
+        };
+        let mut keypad = Keypad::default();
+        own.load(&mut Choices::default(), &mut false, &mut keypad);
+        (keypad, own.follows)
+    };
+    let first = Keypad {
+        mode: Mode::Transport,
+        apart: false,
+    };
+    assert_eq!(read(), (first, false));
+    // What a later version may know stays what it was here.
+    std::fs::write(&file, r#"{"operation":{"numeric_keypad_mode":"shuttle"}}"#)?;
+    assert_eq!(read(), (first, false));
+    let mut studio = Studio::default();
+    studio.preferences.file = Some(file.clone());
+    studio.follow_playback(true);
+    let all: Value = serde_json::from_slice(&std::fs::read(&file)?)?;
+    assert_eq!(all["operation"]["numeric_keypad_mode"], "shuttle");
+    let own = Keypad {
+        mode: Mode::Classic,
+        apart: true,
+    };
+    studio.open_preferences();
+    let (was, mut now) = studio.preferences.open.ok_or("not open")?;
+    now.keypad = own;
+    studio.take_preferences(was, now);
+    assert_eq!(studio.keypad.choices, own);
+    assert_eq!(read(), (own, true));
+    Ok(())
+}
+#[test]
+fn the_keypad_is_chosen_on_the_operation_page() {
+    let ctx = egui::Context::default();
+    let mut now = draft(false);
+    let mut page = Page::Operation;
+    let mut time = 0.;
+    let mut click = |now: &mut Draft, word: &str| {
+        let mut at = egui::Pos2::ZERO;
+        for step in 0..5 {
+            time += 0.05;
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            let events = match step {
+                2 => vec![egui::Event::PointerMoved(at)],
+                3 => vec![button(true)],
+                4 => vec![button(false)],
+                _ => vec![],
+            };
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, SIZE)),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                let panel = egui::CentralPanel::default().frame(egui::Frame::NONE);
+                panel.show(ctx, |ui| {
+                    face(ui, &mut page, now);
+                });
+            });
+            let mut found = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == word => {
+                    Some(t.pos + t.galley.size() / 2.)
+                }
+                _ => None,
+            });
+            // The heading of the page has one of the names too.
+            at = found.next_back().unwrap_or(at);
+        }
+    };
+    let keys = "Use Separate Play and Stop Keys";
+    click(&mut now, keys);
+    assert!(now.keypad.apart);
+    // There is no shuttle yet.
+    click(&mut now, "Shuttle");
+    assert!(now.keypad.mode == keypad::Mode::Transport);
+    click(&mut now, "Classic");
+    assert!(now.keypad.mode == keypad::Mode::Classic);
+    // This is for Transport mode only.
+    click(&mut now, keys);
+    assert!(now.keypad.apart);
+    click(&mut now, "Transport");
+    assert!(now.keypad.mode == keypad::Mode::Transport);
 }

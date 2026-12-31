@@ -315,7 +315,11 @@ impl AudioSuite {
             // Nothing else that lies in the same place goes in with it.
             let mut one = doc.clone();
             let key = self.insert.key.as_ref();
-            for track in one.tracks.iter_mut().filter(|t| Some(&t.name) != key) {
+            for track in one
+                .tracks
+                .iter_mut()
+                .filter(|t| !key.is_some_and(|k| t.answers_to(k)))
+            {
                 track.clips.clear();
             }
             for (n, &(track, _)) in sides.iter().enumerate() {
@@ -382,6 +386,11 @@ const NOTHING: &str = "Select the audio clips to process first.";
 /// The session with clips, clip groups and loops cut at the ends of the range,
 /// once nothing in it is frozen or locked.
 fn prepared(doc: &Session, target: &Target) -> Result<Session> {
+    // It would change what nobody sees or hears.
+    if let Some(&i) = target.tracks.iter().find(|&&i| doc.is_aside(i)) {
+        let name = &doc.tracks[i].name;
+        return Err(format!("the playlist {name} is not showing").into());
+    }
     let hit =
         |(n, c): &(usize, &Clip)| target.clip.is_none_or(|o| o == *n) && c.overlaps(&target.range);
     for t in doc.linked(target.tracks.iter().copied()) {
@@ -489,7 +498,7 @@ fn key_track(doc: &Session, name: &str) -> Result<usize> {
         .tracks
         .iter()
         .enumerate()
-        .filter(|(_, t)| t.name == name);
+        .filter(|(_, t)| t.answers_to(name));
     match (found.next(), found.next()) {
         (Some((_, t)), _) if t.routing.auxiliary || t.midi.is_some() => {
             Err(format!("The key input has to be an audio track, and {name} is not one.").into())
@@ -1065,7 +1074,7 @@ impl<'a> Work<'a> {
         let rate = self.doc.sample_rate;
         let late = Plan::new(std::slice::from_ref(&insert), "AudioSuite", rate, &mut 0)?.latency;
         let (mut rack, _) = Rack::build(&[insert], rate, &mut 0, 0);
-        rack.reset();
+        rack.reset(0);
         let mut tile = [[0.; 2]; TILE];
         let mut keys = [[[0.; 2]; TILE]];
         let last = audio.len() + late;

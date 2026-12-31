@@ -399,7 +399,7 @@ fn far_away_meters_do_no_harm() -> Result<()> {
         .unwrap()
         .clone();
     far.tick = 1 << 58;
-    song.events.push(far);
+    Arc::make_mut(song).events.push(far);
     doc.identify_beat(96_000..96_000, bar(2), bar(2))?;
     assert_eq!(quarter(&doc, 4)?, 96_000);
     Ok(())
@@ -566,11 +566,13 @@ fn a_dense_map_is_no_slower_to_name() -> Result<()> {
     let song = doc.song.as_mut().unwrap();
     let old = song.events.iter().find(|e| e.meta == Some(0x51)).unwrap();
     let old = old.clone();
-    song.events.extend((1..50_000u64).map(|n| Event {
-        tick: n * 240,
-        data: vec![7, 161, 30 + (n % 5) as u8],
-        ..old.clone()
-    }));
+    Arc::make_mut(song)
+        .events
+        .extend((1..50_000u64).map(|n| Event {
+            tick: n * 240,
+            data: vec![7, 161, 30 + (n % 5) as u8],
+            ..old.clone()
+        }));
     let near = 3_000 * 96_000;
     doc.identify_beat(near + 90..near + 90, bar(3_001), bar(3_001))?;
     assert_eq!(quarter(&doc, 12_000)?, near + 90);

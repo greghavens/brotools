@@ -147,6 +147,32 @@ impl Suite {
     }
 }
 impl Suites {
+    #[cfg(test)]
+    pub fn keys(&self) -> impl Iterator<Item = Option<String>> + '_ {
+        self.open.iter().map(|s| s.job.insert.key.clone())
+    }
+    #[cfg(test)]
+    pub fn set_key(&mut self, name: &str) {
+        self.open[0].job.insert.key = Some(name.into());
+    }
+    /// Key inputs go on listening to their tracks when those get other names.
+    pub(super) fn follow_keys(
+        &mut self,
+        before: &Session,
+        now: &Session,
+        places: &[Option<usize>],
+    ) {
+        for suite in &mut self.open {
+            let Some(key) = &mut suite.job.insert.key else {
+                continue;
+            };
+            let mut rows = before.rows().filter(|&i| before.tracks[i].name == *key);
+            let to = rows.next().and_then(|i| *places.get(i)?);
+            if let Some(track) = to.and_then(|i| now.tracks.get(i)) {
+                key.clone_from(&track.name);
+            }
+        }
+    }
     pub fn busy(&self) -> bool {
         self.work.is_some()
     }
@@ -230,11 +256,10 @@ impl Studio {
     fn audiosuite_target(&self) -> Result<Target> {
         let nothing = "Select the audio clips to process first.";
         let doc = self.doc.as_ref().ok_or("open a session")?;
-        if self.ranged() {
-            let span = self.span.as_ref().ok_or(nothing)?;
+        if let Some((span, range)) = self.span.as_ref().zip(self.time_range()) {
             return Ok(Target {
                 tracks: doc.linked(span.tracks()),
-                range: span.range(),
+                range,
                 clip: None,
             });
         }
@@ -255,6 +280,9 @@ impl Studio {
         done
     }
     fn begin_audiosuite(&mut self, own: &Suite, preview: bool) -> Result<()> {
+        if !preview && self.in_lane() {
+            return Err(lane_edit::CLIPS.into());
+        }
         self.commit_pending_mix();
         let target = self.audiosuite_target()?;
         let allow = self.allowed();
@@ -379,6 +407,20 @@ impl Studio {
         if work.thread.is_finished() {
             self.finish_audiosuite();
         }
+    }
+    /// A render that has ended, and that nobody has looked at.
+    #[cfg(test)]
+    pub(super) fn pretend_render_ends(&mut self) {
+        let thread = thread::spawn(|| Err("nothing to render".into()));
+        while !thread.is_finished() {
+            thread::yield_now();
+        }
+        self.suites.work = Some(Work {
+            thread,
+            progress: Default::default(),
+            before: self.doc.clone().unwrap(),
+            path: self.path.clone(),
+        });
     }
     fn finish_audiosuite(&mut self) {
         let Some(work) = self.suites.work.take() else {
@@ -527,6 +569,7 @@ impl Studio {
                 .show(ctx, |ui| {
                     ui.add_enabled_ui(free, |ui| self.audiosuite(ui, own));
                 });
+            keypad::claim(ctx);
             *act = ctx.input_mut(window::tape_key);
             if act.is_none() && !ctx.wants_keyboard_input() {
                 *act = ctx.input(|i| {
@@ -769,6 +812,13 @@ impl Studio {
             *asked = Some(Ask::Target);
         }
     }
+    /// The tracks that a key input can listen to.
+    pub(super) fn key_names(&self) -> Vec<String> {
+        let tracks = self.doc.iter();
+        let tracks = tracks.flat_map(|d| d.rows().map(|i| &d.tracks[i]));
+        let audio = tracks.filter(|t| t.midi.is_none() && !t.routing.auxiliary);
+        audio.map(|t| t.name.clone()).collect()
+    }
     fn audiosuite_key(&self, ui: &mut egui::Ui, o: Pos2, own: &mut Suite) {
         text(
             ui,
@@ -779,9 +829,7 @@ impl Studio {
             "KEY",
         );
         let key = &mut own.job.insert.key;
-        let tracks = self.doc.iter().flat_map(|d| &d.tracks);
-        let audio = tracks.filter(|t| t.midi.is_none() && !t.routing.auxiliary);
-        let names: Vec<String> = audio.map(|t| t.name.clone()).collect();
+        let names = self.key_names();
         if key.as_ref().is_some_and(|k| !names.contains(k)) {
             *key = None;
         }

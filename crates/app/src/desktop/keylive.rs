@@ -229,7 +229,10 @@ impl Solo {
                 let pass = u32::try_from(on / n).unwrap_or(u32::MAX - 1) + 1;
                 (start + on % n, Some((pass, pass)))
             }
-            Some(n) => (start + on.min(n + self.after), Some((1, 1))),
+            Some(n) => {
+                let on = on.min(n.saturating_add(self.after));
+                (start.saturating_add(on), Some((1, 1)))
+            }
             None => (start.saturating_add(on), None),
         }
     }
@@ -237,7 +240,9 @@ impl Solo {
     fn over(&self) -> bool {
         let clock = &self.plan.clock;
         let planned = self.plan.length.filter(|_| !self.plan.looped);
-        let whole = planned.map(|n| clock.rolls[0] + n + self.after);
+        // As it was planned for the output.
+        let whole = |n: u64| clock.rolls[0].saturating_add(n).saturating_add(self.after);
+        let whole = planned.map(whole);
         let gone = clock.left() || clock.lost();
         let Some(end) = gone.then(|| clock.span()).or(whole) else {
             return false;
@@ -249,7 +254,8 @@ impl Solo {
         self.ended.set(Some(since));
         // What a keyboard sent by then may still be on its way.
         let way = i64::from(clock.rate() / 50);
-        let end = (end - clock.rolls[0].min(end)) as i64 + way;
+        let end = i64::try_from(end.saturating_sub(clock.rolls[0])).unwrap_or(i64::MAX);
+        let end = end.saturating_add(way);
         since.elapsed() >= LATE || clock.place().is_none_or(|place| place(now()) >= end)
     }
 }
@@ -419,6 +425,13 @@ impl Studio {
         let looped = self.tape.mode == live::Mode::Loop;
         self.inputs.take.merge_button(ui, place, looped);
         self.follow_merge();
+    }
+    /// The same without the button, which is off in Loop Record.
+    pub(super) fn turn_merge(&mut self) {
+        if self.tape.mode != live::Mode::Loop {
+            self.inputs.take.merge ^= true;
+            self.follow_merge();
+        }
     }
     pub(super) fn follow_merge(&mut self) {
         if let Some(live) = &mut self.tape.live {

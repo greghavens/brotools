@@ -98,6 +98,32 @@ fn a_track_hears_the_keyboard_and_channel_it_chose() -> Result<()> {
     Ok(())
 }
 #[test]
+fn the_first_note_finds_plug_ins_as_they_are_at_the_cursor() -> Result<()> {
+    // The part plays by what is set, but its automation has it off here.
+    for (moved, heard) in [(1., true), (0., false)] {
+        let mut keys = Keys::new()?;
+        keys.room.press(keys.synth, arm::Press::Record);
+        keys.room.step(FADED);
+        let mut part = brotools_engine::plugins::Insert::new("layers");
+        let point = brotools_engine::GainPoint {
+            frame: 0,
+            gain: moved,
+            step: true,
+        };
+        part.moves.insert("a_on".into(), vec![point].into());
+        let doc = keys.room.studio.doc.as_mut().unwrap();
+        doc.tracks[keys.synth].inserts = vec![part];
+        keys.room.press(keys.synth, arm::Press::Record);
+        // It is played before the strips have sounded at all.
+        let ctx = keys.room.ctx.clone();
+        keys.room.studio.poll_playback(&ctx);
+        keys.play([0x90, 60, 100]);
+        let out = (0..8).flat_map(|_| keys.room.stall(1));
+        assert_eq!(out.into_iter().any(|x| x != 0.), heard);
+    }
+    Ok(())
+}
+#[test]
 fn whatever_happens_no_note_and_no_pedal_is_left() -> Result<()> {
     type End = fn(&mut Keys) -> Result<()>;
     let ends: [(&str, bool, End); 13] = [

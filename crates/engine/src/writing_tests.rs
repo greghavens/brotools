@@ -2200,3 +2200,339 @@ fn a_send_goes_from_a_track_with_more_than_controls_reach() {
     assert_eq!(track.routing.sends.len(), 257);
     assert_eq!(track.props.over, [(SendLevel(254), 3.), (SendLeft(0), 1.2)]);
 }
+#[test]
+fn a_group_moves_its_points_in_relation() -> Result<()> {
+    use breakpoints::PointEdit;
+    let add = |frame, at| PointEdit::Add { frame, at };
+    let near = |a: f32, b: f32| assert!(close(a, b), "{a} {b}");
+    let all = [(100, 1.), (200, 1.)];
+    let mut doc = session(vec![
+        track(1., &all),
+        track(0.5, &all),
+        track(0.5, &[]),
+        track(1., &all),
+    ]);
+    let others = BTreeSet::from([0, 1, 2]);
+    let level = |doc: &Session, i: usize, f| doc.tracks[i].level_at(f);
+    let edit = |doc: &mut Session, e| doc.edit_points(0, &others, crate::Control::Volume, &e);
+    let quiet = doc.tracks[2].clone();
+    edit(
+        &mut doc,
+        PointEdit::Move {
+            from: 200,
+            to: 180,
+            at: 0.5,
+        },
+    )?;
+    near(level(&doc, 0, 180), 0.5);
+    near(level(&doc, 1, 180), 0.25);
+    // No point there, and not in the group.
+    assert_eq!(doc.tracks[2], quiet);
+    assert_eq!(doc.tracks[3].gain_points[1].frame, 200);
+    // A new one is put on every curve.
+    edit(&mut doc, add(50, None))?;
+    edit(&mut doc, add(120, Some(0.5)))?;
+    assert!((0..3).all(|i| doc.tracks[i].gain_points.iter().any(|p| p.frame == 50)));
+    near(level(&doc, 0, 120), 0.5);
+    // One that fails changes nothing.
+    let before = doc.clone();
+    assert!(edit(&mut doc, PointEdit::Remove { frame: 7 }).is_err());
+    assert_eq!(doc, before);
+    assert!(
+        doc.edit_points(0, &others, crate::Control::SendLevel(0), &add(5, None))
+            .is_err()
+    );
+    assert!(
+        doc.edit_points(9, &others, crate::Control::Volume, &add(5, None))
+            .is_err()
+    );
+    Ok(())
+}
+#[test]
+fn a_group_edit_leaves_alone_what_it_cannot_move() -> Result<()> {
+    use breakpoints::PointEdit;
+    let add = |frame, at| PointEdit::Add { frame, at };
+    let moved = |from, to, at| PointEdit::Move { from, to, at };
+    let others = BTreeSet::from([1]);
+    let volume = crate::Control::Volume;
+    let pair = |a: Track, b: Track| session(vec![a, b]);
+    let frames = |t: &Track| t.gain_points.iter().map(|p| p.frame).collect::<Vec<_>>();
+    // Points that are together stay together, as far as both can go.
+    let lead = track(1., &[(200, 1.), (300, 1.)]);
+    let mut doc = pair(lead.clone(), track(1., &[(200, 1.), (500, 1.)]));
+    assert_eq!(
+        doc.edit_points(0, &others, volume, &moved(200, 400, 1.))?,
+        0
+    );
+    assert_eq!(frames(&doc.tracks[0]), [299, 300]);
+    assert_eq!(frames(&doc.tracks[1]), [299, 500]);
+    let mut doc = pair(track(1., &[(200, 1.)]), track(1., &[(150, 1.), (200, 1.)]));
+    doc.edit_points(0, &others, volume, &moved(200, 10, 1.))?;
+    assert_eq!(
+        (frames(&doc.tracks[0]), frames(&doc.tracks[1])),
+        (vec![151], vec![150, 151])
+    );
+    // One without such a point is told of and does not hold the others up.
+    let mut doc = pair(lead.clone(), track(1., &[(250, 1.)]));
+    let quiet = doc.tracks[1].clone();
+    assert_eq!(
+        doc.edit_points(0, &others, volume, &moved(200, 280, 0.5))?,
+        1
+    );
+    assert_eq!(
+        (frames(&doc.tracks[0]), &doc.tracks[1]),
+        (vec![280, 300], &quiet)
+    );
+    // So is one without the control.
+    let send = crate::Send {
+        bus: "Verb".into(),
+        gain: 1.,
+        ..Default::default()
+    };
+    doc.tracks[0].routing.sends = vec![send];
+    let level = crate::Control::SendLevel(0);
+    assert_eq!(doc.edit_points(0, &others, level, &add(70, None))?, 1);
+    assert_eq!(
+        (
+            doc.tracks[0].routing.sends[0].gain_points.len(),
+            &doc.tracks[1]
+        ),
+        (1, &quiet)
+    );
+    // A new point does not take the place of one that another track has.
+    let mut doc = pair(track(1., &[]), track(1., &[(100, 0.5), (200, 1.)]));
+    let before = doc.clone();
+    assert!(
+        doc.edit_points(0, &others, volume, &add(100, Some(0.5)))
+            .is_err()
+    );
+    assert_eq!(doc, before);
+    assert_eq!(doc.edit_points(0, &others, volume, &add(100, None))?, 1);
+    assert_eq!(
+        (frames(&doc.tracks[0]), &doc.tracks[1]),
+        (vec![100], &before.tracks[1])
+    );
+    // A nudge takes the selected points of all along, or of none.
+    let nudge = |by| crate::PointEdit::Nudge {
+        from: 100,
+        to: 150,
+        by,
+    };
+    let mut doc = pair(track(1., &[(100, 1.)]), track(1., &[(120, 1.), (200, 1.)]));
+    let before = doc.clone();
+    assert!(doc.edit_points(0, &others, volume, &nudge(90)).is_err());
+    assert_eq!(doc, before);
+    assert_eq!(doc.edit_points(0, &others, volume, &nudge(30))?, 0);
+    assert_eq!(
+        (frames(&doc.tracks[0]), frames(&doc.tracks[1])),
+        (vec![130], vec![150, 200])
+    );
+    let mut doc = pair(track(1., &[(100, 1.)]), track(1., &[(200, 1.)]));
+    assert_eq!(doc.edit_points(0, &others, volume, &nudge(30))?, 1);
+    // A fader that is down keeps its curve, which goes along for later.
+    let mut doc = pair(track(1., &[(100, 1.)]), track(0., &[(100, 0.5), (200, 2.)]));
+    doc.edit_points(0, &others, volume, &moved(100, 100, 0.5))?;
+    assert_eq!(doc.tracks[1], track(0., &[(100, 0.25), (200, 2.)]));
+    // Nothing is a share of nothing.
+    let mut doc = pair(track(1., &[(100, 0.)]), track(1., &[(100, 0.5)]));
+    let before = doc.clone();
+    assert!(
+        doc.edit_points(0, &others, volume, &moved(100, 100, 0.5))
+            .is_err()
+    );
+    assert_eq!(doc, before);
+    doc.edit_points(0, &others, volume, &moved(100, 130, 0.))?;
+    assert_eq!(doc.tracks[1], track(1., &[(130, 0.5)]));
+    doc.edit_points(0, &BTreeSet::new(), volume, &moved(130, 130, 0.5))?;
+    assert_eq!(doc.tracks[0], track(1., &[(130, 0.5)]));
+    // A loud one is not pulled down to where faders end.
+    let mut doc = pair(track(1., &[(100, 0.5)]), track(4., &[(100, 2.), (200, 4.)]));
+    doc.edit_points(0, &others, volume, &moved(100, 100, 0.55))?;
+    assert!(close(doc.tracks[1].level_at(100), 8.));
+    assert_eq!(doc.tracks[1].level_at(200), 16.);
+    // Without its last point one of them would be quieter, so none goes.
+    let mut doc = pair(track(1., &[(100, 1.)]), track(4., &[(100, 4.)]));
+    let before = doc.clone();
+    let gone = PointEdit::Remove { frame: 100 };
+    assert!(doc.edit_points(0, &others, volume, &gone).is_err());
+    assert_eq!(doc, before);
+    Ok(())
+}
+#[test]
+fn a_track_edited_alone_still_goes_with_its_other_side() {
+    let mut doc = session(vec![track(1., &[]); 3]);
+    let mut group = crate::Group::new(1, "Band");
+    (group.edit, group.edit_on) = (true, true);
+    doc.grouping.groups.push(group);
+    for (i, track) in doc.tracks.iter_mut().enumerate() {
+        track.props.groups.insert(1);
+        track.take = (i < 2).then_some(crate::Take {
+            group: 7,
+            lane: 0,
+            side: i as u8 + 1,
+        });
+    }
+    let with = |what, alone| doc.point_followers(0, what, alone);
+    assert_eq!(with(Attribute::Volume, false), BTreeSet::from([1, 2]));
+    assert_eq!(with(Attribute::Volume, true), BTreeSet::from([1]));
+    assert_eq!(with(Attribute::Pan, true), BTreeSet::new());
+}
+
+fn switches(all: &[(u64, bool)]) -> Arc<[MutePoint]> {
+    let point = |&(frame, mute)| MutePoint { frame, mute };
+    all.iter().map(point).collect()
+}
+#[test]
+fn a_mute_is_written_where_it_was_pressed_and_nowhere_else() {
+    // The rule itself: within the moves they count, and elsewhere what was there.
+    let olds = [
+        (false, switches(&[])),
+        (true, switches(&[])),
+        (
+            false,
+            switches(&[(0, false), (30, true), (50, false), (90, true)]),
+        ),
+        (true, switches(&[(40, true), (61, false)])),
+        (false, switches(&[(20, false), (60, true), (70, true)])),
+    ];
+    let rides: [&[(u64, bool)]; 6] = [
+        &[(40, true), (60, true)],
+        &[(40, false), (45, true), (60, false)],
+        &[(0, true), (60, true)],
+        &[(40, true), (40, false), (60, false)],
+        &[(40, true), (60, false), (60, true)],
+        &[(55, false)],
+    ];
+    for old in &olds {
+        for moves in rides {
+            let mut ride = MuteRide::new(moves[0].0, moves[0].1);
+            moves[1..].iter().for_each(|m| ride.note(m.0, m.1));
+            let new = write_mutes(old, &ride).unwrap();
+            assert!(crate::automation::valid_mutes(&new.1), "{old:?} {moves:?}");
+            let (from, last) = (moves[0].0, moves[moves.len() - 1].0);
+            for frame in 0..120 {
+                let hand = moves.iter().rev().find(|m| m.0 <= frame);
+                let want = match hand.filter(|_| (from..=last).contains(&frame)) {
+                    Some(m) => m.1,
+                    None => muted_at((old.0, &old.1), frame),
+                };
+                let is = muted_at((new.0, &new.1), frame);
+                assert_eq!(is, want, "{old:?} {moves:?} at {frame}");
+            }
+            // Points outside of the moves are somebody's and stay.
+            let kept = |p: &&MutePoint| p.frame < from || p.frame > last + 1;
+            assert!(old.1.iter().filter(kept).all(|p| new.1.contains(p)));
+        }
+    }
+}
+#[test]
+fn a_mute_that_never_changed_stays_with_its_button() {
+    for on in [false, true] {
+        let mut ride = MuteRide::new(10, on);
+        ride.note(500, on);
+        let old = (on, switches(&[]));
+        assert_eq!(write_mutes(&old, &ride).unwrap(), old);
+    }
+}
+#[test]
+fn a_mute_goes_on_from_its_last_state_and_never_back() {
+    let mut ride = MuteRide::new(100, true);
+    ride.note(50, false);
+    assert_eq!(ride, MuteRide::new(100, false));
+    ride.note(200, true);
+    ride.note(300, true);
+    ride.restart();
+    assert_eq!((ride.last(), &ride), (300, &MuteRide::new(300, true)));
+    let end = MuteRide::new(u64::MAX, true);
+    assert!(write_mutes(&(false, switches(&[])), &end).is_err());
+}
+/// Points that hardly turn a side still say at which frame it leaves the edge.
+#[test]
+fn a_side_that_leaves_the_edge_keeps_its_points() -> Result<()> {
+    use breakpoints::{PointEdit, edit_pan};
+    let step = 2f32.powi(-24);
+    for sign in [1., -1.] {
+        let point = |(frame, by): (u64, f32)| PanPoint {
+            frame,
+            left: -0.5 + frame as f32 / 1_000.,
+            right: Some(sign * (1. - by)),
+            step: false,
+        };
+        let all = [
+            (0, 0.),
+            (100, 0.),
+            (200, step),
+            (300, 3. * step),
+            (900, 0.5),
+        ];
+        let own = Pan {
+            left: 0.,
+            right: Some(0.),
+            center: 0.,
+        };
+        let path = (own, all.map(point).into());
+        let nudge = PointEdit::Nudge {
+            from: 0,
+            to: 301,
+            by: 50,
+        };
+        let done = edit_pan(&path, PanSide::Left, &nudge)?;
+        for frame in 0..900 {
+            let right = |path: &(Pan, Arc<[PanPoint]>)| {
+                let pan = pan_at(Some(path.0), &path.1, frame).unwrap();
+                pan.right.unwrap()
+            };
+            let (was, is) = (right(&path), right(&done));
+            assert_eq!(was.abs() == 1., is.abs() == 1., "{sign} {frame} {was} {is}");
+        }
+    }
+    Ok(())
+}
+/// Next to the edge as anywhere: a point that changes nothing goes away with the
+/// one on the other side, and so does not come back or stand in the way.
+#[test]
+fn a_spare_point_beside_the_edge_goes_along() -> Result<()> {
+    use breakpoints::{PointEdit, edit_pan};
+    for sign in [1., -1.] {
+        let point = |(frame, by): (u64, f32)| PanPoint {
+            frame,
+            left: 0.,
+            right: Some(sign * (1. - by)),
+            step: false,
+        };
+        let own = Pan {
+            left: 0.,
+            right: Some(0.),
+            center: 0.,
+        };
+        let path = (
+            own,
+            [(0, 0.), (48_000, 0.5), (96_000, 1.)].map(point).into(),
+        );
+        let frames =
+            |path: &(Pan, Arc<[PanPoint]>)| path.1.iter().map(|p| p.frame).collect::<Vec<_>>();
+        let gone = edit_pan(&path, PanSide::Left, &PointEdit::Remove { frame: 48_000 })?;
+        assert_eq!(frames(&gone), [0, 96_000], "{sign}");
+        let nudge = |from, by| PointEdit::Nudge {
+            from,
+            to: from + 1,
+            by,
+        };
+        let away = edit_pan(&path, PanSide::Left, &nudge(48_000, 100))?;
+        assert_eq!(frames(&away), [0, 48_100, 96_000], "{sign}");
+        let back = edit_pan(&away, PanSide::Left, &nudge(48_100, -100))?;
+        assert_eq!(frames(&back), [0, 48_000, 96_000], "{sign}");
+        let right = |path: &(Pan, Arc<[PanPoint]>), frame| {
+            let pan = pan_at(Some(path.0), &path.1, frame).unwrap();
+            pan.right.unwrap()
+        };
+        for done in [&gone, &away, &back] {
+            for frame in 0..96_100 {
+                let (was, is) = (right(&path, frame), right(done, frame));
+                assert!((was - is).abs() < 1e-6, "{sign} {frame} {was} {is}");
+                assert_eq!(was.abs() == 1., is.abs() == 1., "{sign} {frame}");
+            }
+        }
+    }
+    Ok(())
+}

@@ -43,6 +43,26 @@ pub struct ClipProps {
     /// What the last Ungroup took away, for Regroup.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ungrouped: Vec<ClipGroup>,
+    #[serde(skip)]
+    pub mark: ClipMark,
+}
+/// Tells which clip this is while the program runs, whatever an edit does to it. Like
+/// that of a track it is never saved, and all are equal, also in how they are shown.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct ClipMark(tracks::Mark);
+impl ClipMark {
+    pub(super) fn fresh() -> Self {
+        Self(tracks::Mark::fresh())
+    }
+    /// None for one that nobody has marked yet, or for a copy.
+    pub fn id(self) -> Option<u64> {
+        self.0.id()
+    }
+}
+impl std::fmt::Debug for ClipMark {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ClipMark")
+    }
 }
 impl ClipProps {
     /// Nothing has been added, so the file does not mention it.
@@ -269,8 +289,8 @@ impl Session {
             keys.extend(self.clip(at)?.outer());
         }
         if !keys.is_empty() {
-            for (t, track) in self.tracks.iter().enumerate() {
-                for (c, clip) in track.clips.iter().enumerate() {
+            for t in self.rows() {
+                for (c, clip) in self.tracks[t].clips.iter().enumerate() {
                     if clip.outer().is_some_and(|k| keys.contains(&k)) {
                         out.insert((t, c));
                     }

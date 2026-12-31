@@ -126,6 +126,10 @@ impl Default for Freezer {
     }
 }
 impl Freezer {
+    #[cfg(test)]
+    pub fn source(&mut self, source: CommitSource) {
+        self.commit.source = source;
+    }
     /// A dialog or a render holds the session.
     pub fn busy(&self) -> bool {
         self.open.is_some() || self.job.is_some()
@@ -216,7 +220,7 @@ pub(super) fn button(ui: &mut egui::Ui, place: Rect, doc: &Session, i: usize) ->
         _ => LABEL.gamma_multiply(0.45),
     };
     icons::mark(ui, place, "freeze", ink);
-    let held = ui.input(|i| i.modifiers);
+    let held = window::click_keys(&press);
     press
         .clicked()
         .then_some(Ask::Track(Do::Render(match (held.alt, held.shift) {
@@ -250,11 +254,9 @@ pub(super) fn insert_menu(press: &egui::Response, track: &Track, n: usize) -> Op
     let mut ask = None;
     egui::Popup::context_menu(press).show(|ui| {
         let commit = ui.button("Commit Up To This Insert…");
-        if commit
-            .on_hover_text("Hold Alt to commit all tracks up to this insert")
-            .clicked()
-        {
-            let all = ui.input(|i| i.modifiers.alt);
+        let commit = commit.on_hover_text("Hold Alt to commit all tracks up to this insert");
+        if commit.clicked() {
+            let all = window::click_keys(&commit).alt;
             ask = Some(Ask::Track(Do::Render(Press::CommitUpTo(n, all))));
             ui.close();
         }
@@ -542,7 +544,7 @@ impl Studio {
         }
         let commit = &mut self.freezer.commit;
         (commit.tracks, commit.up_to) = (tracks, up_to);
-        self.freezer.edit &= self.span.as_ref().is_some_and(|s| !s.range().is_empty());
+        self.freezer.edit &= self.time_range().is_some();
         self.freezer.open = Some(Dialog::Commit);
     }
     fn ask_bounce(&mut self, tracks: BTreeSet<usize>) {
@@ -642,7 +644,7 @@ impl Studio {
             .widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, GLOBAL));
         let mut want = None;
         if press.clicked() {
-            let held = ui.input(|i| i.modifiers);
+            let held = window::click_keys(&press);
             want = match (held.alt, held.shift, held.command) {
                 (true, true, _) => {
                     self.press_render(0, Press::Selected);
@@ -693,13 +695,15 @@ impl Studio {
         };
         let mut cancel = ctx.input(|i| i.key_pressed(Button::Escape));
         let mut ok = ctx.input(|i| i.key_pressed(Button::Enter));
-        let range = self.span.as_ref().map(tools::Span::range);
-        let range = range.filter(|r| !r.is_empty());
+        let range = self.time_range();
         let rate = self.doc.as_ref().map_or(0, |d| d.sample_rate);
+        let doc = self.doc.as_ref();
+        let aside = doc.is_some_and(|d| d.have_aside(&self.freezer.commit.tracks, false));
         egui::Modal::new("track render".into()).show(ctx, |ui| match dialog {
-            Dialog::Commit => self
-                .freezer
-                .commit_form(ui, range.is_some(), &mut ok, &mut cancel),
+            Dialog::Commit => {
+                self.freezer
+                    .commit_form(ui, (range.is_some(), aside), &mut ok, &mut cancel)
+            }
             Dialog::Bounce => self.freezer.bounce_form(ui, rate, &mut ok, &mut cancel),
             Dialog::Mix => self.freezer.mix_form(ui, rate, &mut ok, &mut cancel),
         });
@@ -861,7 +865,14 @@ fn finish(ui: &mut egui::Ui, name: &str, ok: &mut bool, cancel: &mut bool) {
     });
 }
 impl Freezer {
-    fn commit_form(&mut self, ui: &mut egui::Ui, ranged: bool, ok: &mut bool, cancel: &mut bool) {
+    /// `aside` is whether the tracks have playlists that are not showing.
+    fn commit_form(
+        &mut self,
+        ui: &mut egui::Ui,
+        (ranged, aside): (bool, bool),
+        ok: &mut bool,
+        cancel: &mut bool,
+    ) {
         const WHAT: [(bool, &str); 2] = [(false, "Selected Tracks"), (true, "Edit Selection")];
         let options = &mut self.commit;
         let hit = |key| ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, key));
@@ -900,6 +911,9 @@ impl Freezer {
             ui.label("Source Tracks:");
             choice(ui, "source tracks", &mut options.source, &SOURCES);
         });
+        if aside && options.source == CommitSource::Delete {
+            ui.label("The alternate playlists of the source tracks are deleted with them.");
+        }
         offline(ui);
         finish(ui, "OK", ok, cancel);
     }
