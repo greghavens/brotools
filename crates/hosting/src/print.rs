@@ -3,7 +3,8 @@
 use super::{
     Frame, Helper, Result as Done,
     keep::{Ear, Line, Ready, seconds, start},
-    settings::{Settings, lock},
+    plugs::Finder,
+    settings::{Base, lock},
     wire::{Answer, Ask, BLOCK, Block, Saved},
 };
 use brotools_engine::{
@@ -29,11 +30,11 @@ pub(crate) struct Print {
     helper: Helper,
     /// What the helper opens, or why there is nothing. Asked once, as it can take a
     /// while.
-    name: Box<dyn Fn() -> Result<String, String> + Send + Sync>,
+    name: Finder,
     /// The plug-in and its track, for whoever reads what went wrong.
     label: String,
     rate: u32,
-    settings: Settings,
+    base: Base,
     watch: Option<Arc<Watch>>,
     open: OnceLock<Result<Open, String>>,
     /// The longest tail in frames that any of its helpers has told.
@@ -41,52 +42,59 @@ pub(crate) struct Print {
 }
 struct Open {
     name: String,
+    /// The same for each place that plays into the file.
+    base: Base,
     latency: u32,
     spare: Mutex<Option<Ready>>,
 }
 impl Print {
-    pub fn hosted(
-        helper: Helper,
-        name: impl Fn() -> Result<String, String> + Send + Sync + 'static,
-        kept: &Foreign,
-        place: &Place,
-    ) -> Hosted {
+    pub fn hosted(helper: Helper, name: Finder, kept: &Foreign, place: &Place) -> Hosted {
         Hosted(Arc::new(Self {
             helper,
-            name: Box::new(name),
+            name,
             label: format!("{} on {}", kept.name, place.track),
             rate: place.rate,
-            settings: Settings::of_kept(kept),
+            base: Base {
+                state: kept.state.as_ref().map(|s| s.0.clone()),
+                values: kept.values.all().to_vec(),
+                ..Base::default()
+            },
             watch: place.watch.cloned(),
             open: OnceLock::new(),
             tail: Arc::default(),
         }))
     }
-    fn begin(&self, name: &str, first: bool) -> Result<Ready, String> {
-        let stop = || match &self.watch {
-            Some(watch) => watch.go_on().map_err(|e| e.to_string().into()),
-            None => Ok(()),
-        };
-        let ready = start(&self.helper, name, self.rate, &self.settings, first, &stop);
+    fn begin(&self, name: &str, base: &Base, first: bool) -> Result<Ready, String> {
+        let ready = start(&self.helper, name, self.rate, base.clone(), first, &|| {
+            self.go_on()
+        });
         let ready = ready.map_err(|e| self.tell(&format!("cannot be opened: {e}")))?;
         self.tail.fetch_max(ready.tail, Relaxed);
         Ok(ready)
+    }
+    fn go_on(&self) -> Done<()> {
+        match &self.watch {
+            Some(watch) => watch.go_on().map_err(|e| e.to_string().into()),
+            None => Ok(()),
+        }
     }
     fn tell(&self, why: &str) -> String {
         format!("{} {why}", self.label)
     }
     fn open(&self) -> &Result<Open, String> {
         self.open.get_or_init(|| {
-            let name = (self.name)().map_err(|why| self.tell(&why))?;
-            let mut ready = self.begin(&name, self.settings.state().0.is_none())?;
-            // Each place that plays into the file begins with the same.
+            // Also reading the file can take long, and ends as soon as anybody wants.
+            let name = (self.name)(&|| self.go_on()).map_err(|why| self.tell(&why))?;
+            let mut base = self.base.clone();
+            let mut ready = self.begin(&name, &base, base.state.is_none())?;
             match ready.saved.take() {
                 Some(Saved::Failed(why)) => return Err(self.tell(&why)),
-                Some(saved) => self.settings.begin(saved),
-                None => {}
+                Some(Saved::State(state)) => base.state = Some(state),
+                _ => {}
             }
             Ok(Open {
                 name,
+                base,
                 latency: ready.latency,
                 spare: Mutex::new(Some(ready)),
             })
@@ -97,7 +105,7 @@ impl Print {
         let spare = lock(&open.spare).take();
         let ready = match spare {
             Some(ready) => ready,
-            None => self.begin(&open.name, false)?,
+            None => self.begin(&open.name, &open.base, false)?,
         };
         if ready.latency != open.latency {
             return Err(self.tell("has another delay each time"));
