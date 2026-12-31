@@ -62,6 +62,17 @@ impl Clip {
             .joined(&bare(right))
             .filter(|c| c.right.is_none())
     }
+    /// The sides are files that are called the left and the right one of different
+    /// sounds.
+    pub(super) fn is_mixed(&self) -> bool {
+        let stem = |p: &Path| Some(p.with_extension("").to_str()?.to_owned());
+        let right = self.right.as_ref().and_then(|r| stem(&r.media));
+        let (Some(left), Some(right)) = (stem(&self.media), right) else {
+            return false;
+        };
+        let names = left.strip_suffix(".L").zip(right.strip_suffix(".R"));
+        names.is_none_or(|(l, r)| l != r)
+    }
     pub(super) fn halves(&self) -> [Self; 2] {
         let mut left = self.clone();
         let mut right = self.clone();
