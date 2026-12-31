@@ -47,6 +47,8 @@ mod phrases;
 mod picking;
 pub use phrases::{Close, Paste, Phrase};
 pub use picking::{Criteria, Pick, Split};
+mod playlists;
+pub use playlists::Playlist;
 pub mod plugins;
 mod ranges;
 pub use pan::{Pan, PanDepth};

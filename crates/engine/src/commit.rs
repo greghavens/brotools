@@ -66,6 +66,7 @@ impl Track {
         let mut track = self.clone();
         track.name = name;
         (track.origin, track.take, track.midi, track.frozen) = (None, None, None, None);
+        track.props.playlist = 0;
         track.clips = clips;
         track.inserts.drain(..inserts);
         track.routing.auxiliary = false;

@@ -20,6 +20,10 @@ pub struct Take {
 pub(super) fn validate(tracks: &[Track]) -> Result<()> {
     let mut groups = BTreeMap::<u32, BTreeMap<u32, u8>>::new();
     for track in tracks {
+        let main = track.take.is_none_or(|t| t.lane == 0);
+        if track.props.aside && (main || !track.props.groups.is_empty()) {
+            return Err("invalid playlist".into());
+        }
         let Some(take) = track.take else { continue };
         if take.group == 0 || take.side > 2 || track.routing.auxiliary || track.midi.is_some() {
             return Err("invalid audio take".into());
@@ -48,21 +52,23 @@ pub(super) fn validate(tracks: &[Track]) -> Result<()> {
 /// Without a note of the choice it is what is open, or else the main lane.
 pub(super) fn shut(tracks: &[Track]) -> Vec<bool> {
     let groups = |of: fn(&Track) -> bool| {
-        let all = tracks.iter().filter(|t| of(t)).filter_map(|t| t.take);
-        all.map(|t| t.group).collect::<HashSet<_>>()
+        let all = tracks.iter().filter(|t| !t.props.aside && of(t));
+        all.filter_map(|t| t.take.map(|t| t.group))
+            .collect::<HashSet<_>>()
     };
     let (open, noted) = (groups(|t| !t.mute), groups(|t| t.props.chosen));
     // Opened by other than a mute button or a choice, which note it.
     let stale = groups(|t| !t.mute && !t.props.chosen);
     let shut = |t: &Track| {
         let lane = t.take.filter(|_| t.mute);
-        lane.is_some_and(|l| {
-            if noted.contains(&l.group) && !stale.contains(&l.group) {
-                !t.props.chosen
-            } else {
-                l.lane != 0 || open.contains(&l.group)
-            }
-        })
+        t.props.aside
+            || lane.is_some_and(|l| {
+                if noted.contains(&l.group) && !stale.contains(&l.group) {
+                    !t.props.chosen
+                } else {
+                    l.lane != 0 || open.contains(&l.group)
+                }
+            })
     };
     tracks.iter().map(shut).collect()
 }
@@ -97,7 +103,8 @@ pub(super) fn press(tracks: &mut [Track], mutes: &[(usize, bool)], pressed: &[us
     let own = own.collect::<HashSet<_>>();
     let mut chosen = shut(tracks).into_iter().map(|s| !s).collect::<Vec<_>>();
     let open = |tracks: &[Track]| {
-        let all = tracks.iter().filter(|t| !t.mute).filter_map(|t| t.take);
+        let all = tracks.iter().filter(|t| !t.mute && !t.props.aside);
+        let all = all.filter_map(|t| t.take);
         all.map(|l| l.group).collect::<HashSet<_>>()
     };
     let before = open(tracks);
@@ -120,7 +127,7 @@ pub(super) fn press(tracks: &mut [Track], mutes: &[(usize, bool)], pressed: &[us
     }
     for (t, chosen) in tracks.iter().zip(&mut chosen) {
         let gone = t.mute && t.take.is_some_and(|l| replaced.contains(&l.group));
-        *chosen = !t.mute || *chosen && !gone;
+        *chosen = !t.props.aside && (!t.mute || *chosen && !gone);
     }
     note(tracks, &chosen);
 }
@@ -199,7 +206,7 @@ impl Branches {
                 let name = name.ok_or("track name limit")?;
                 self.names.insert(name.clone());
                 let mut props = track.props.clone();
-                (props.mark, props.chosen) = Default::default();
+                (props.mark, props.chosen, props.playlist) = Default::default();
                 let mut copy = Track {
                     name,
                     props,
@@ -235,6 +242,7 @@ impl Session {
         for track in &mut self.tracks {
             if let Some(take) = track.take
                 && take.group == chosen.group
+                && !track.props.aside
             {
                 track.mute = take.lane != chosen.lane;
                 track.props.chosen = !track.mute;

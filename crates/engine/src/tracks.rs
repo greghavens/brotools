@@ -26,6 +26,13 @@ pub struct TrackProps {
     /// if that is only the main one.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub chosen: bool,
+    /// The take lane is a playlist that is not showing. It has a name and clips, and
+    /// everything else is on the main lane.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub aside: bool,
+    /// Which playlist of the track this lane holds. Edit groups go by it.
+    #[serde(skip_serializing_if = "is_first")]
+    pub playlist: u32,
     /// Where grouped controls would be if they had no ends.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub over: Vec<(Control, f32)>,
@@ -41,6 +48,9 @@ pub struct TrackProps {
     pub automation: Automated,
     #[serde(skip)]
     pub mark: Mark,
+}
+fn is_first(playlist: &u32) -> bool {
+    *playlist == 0
 }
 /// Tells which track or send this is while the program runs, whatever its name
 /// and place. Copies of a session keep it, so undo does too. It is never saved, and
@@ -191,6 +201,7 @@ impl TrackProps {
                 listen: self.listen.clone(),
                 mark: self.mark,
                 chosen: self.chosen,
+                playlist: self.playlist,
                 automation: Automated {
                     mode: self.automation.mode,
                     still: None,
@@ -400,9 +411,12 @@ impl Session {
         track.gain_points = points;
         Ok(())
     }
-    /// Neither the track nor a folder around it was made inactive.
+    /// Neither the track nor a folder around it was made inactive. A playlist that
+    /// is not showing does not play either.
     pub fn is_active(&self, i: usize) -> bool {
-        !self.with_folders(i).any(|t| t.props.inactive)
+        !self
+            .with_folders(i)
+            .any(|t| t.props.inactive || t.props.aside)
     }
     /// Silent by its own mute, or by that of a basic folder or VCA master.
     pub fn is_muted(&self, i: usize) -> bool {
@@ -646,9 +660,11 @@ impl Session {
         }
         Ok(())
     }
-    /// Not hidden itself or by a folder. A closed folder does not count.
+    /// Not hidden itself or by a folder, and no playlist kept aside. A closed folder does not count.
     pub fn is_shown(&self, i: usize) -> bool {
-        !self.with_folders(i).any(|t| t.props.hidden)
+        !self
+            .with_folders(i)
+            .any(|t| t.props.hidden || t.props.aside)
     }
 
     /// Remove tracks, and the members of folders or only the folders. Members
@@ -961,6 +977,9 @@ impl Session {
                     t.mute = false;
                 }
                 t.props.chosen &= whole;
+                if !whole {
+                    t.props.playlist = 0;
+                }
                 let group = *takes.entry(old.group).or_insert_with(|| {
                     take = take.saturating_add(1);
                     take - 1
@@ -1082,6 +1101,7 @@ impl Session {
                 for (t, side) in made.iter_mut().zip(["L", "R"]) {
                     t.name = free_name(&format!("{name}.{side}"), &mut names);
                     t.take = None;
+                    t.props.playlist = 0;
                     t.origin = None;
                     t.props.mark = Mark::default();
                 }
