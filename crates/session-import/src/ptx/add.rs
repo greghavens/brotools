@@ -11,7 +11,7 @@ use super::{
     document::Document,
     index::{self, Copied},
     marks,
-    mixer::{Id, Kind},
+    mixer::{Id, Kind, Strip, TAG},
     names,
     numbers::{Numbers, Of},
     order::{self, unknown, whole},
@@ -59,20 +59,24 @@ impl Pieces {
         self.put(at, &u32::try_from(new)?.to_le_bytes());
         Ok(())
     }
-    /// Bytes of the old document for the new track.
-    fn renamed(&self, c: &Container, span: Range<usize>) -> Vec<u8> {
+    /// Bytes of the old document for the new track. Only what is marked as an identifier
+    /// of a track gets the new one. The same bytes anywhere else are not understood.
+    fn renamed(&self, c: &Container, span: Range<usize>) -> Result<Vec<u8>> {
         let mut out = c.data()[span].to_vec();
         let [from, to] = &self.ids;
         let mut at = 0;
         while let Some(own) = out.get(at..at + from.len()) {
             if own == from {
+                if !out[..at].ends_with(&TAG.to_le_bytes()) {
+                    return Err(unknown());
+                }
                 out[at..at + from.len()].copy_from_slice(to);
                 at += from.len();
             } else {
                 at += 1;
             }
         }
-        out
+        Ok(out)
     }
     /// Copies rows of a list behind its last one. Changes are places in the old
     /// document, with what the copy has there.
@@ -112,7 +116,7 @@ impl Pieces {
     ) -> Result<()> {
         for (n, &model) in models.iter().enumerate() {
             let span = spans.get(model).ok_or_else(unknown)?.clone();
-            let mut bytes = self.renamed(c, span.clone());
+            let mut bytes = self.renamed(c, span.clone())?;
             for (place, new) in changes.iter().filter(|c| span.contains(&c.0)) {
                 let place = place - span.start;
                 let own = bytes.get_mut(place..place + new.len());
@@ -332,7 +336,9 @@ pub(super) fn copied(raw: &[u8], doc: &Document, model: usize, seed: &str) -> Re
     let plain = sound.count() == doc.tracks.len() && desk::matches(mixer, doc);
     let single = ids.iter().filter(|i| **i == ids[model]).count() == 1;
     let kind = mixer.strips.get(model).map(|s| s.kind);
-    if !plain || !single || kind != Some(Kind::Audio) {
+    // A path with the same identifier could be meant as well.
+    let path = mixer.paths.contains_key(&ids[model]);
+    if !plain || !single || path || kind != Some(Kind::Audio) {
         return Err(unknown());
     }
     let ahead = mixer.strips[..model].iter();
@@ -508,6 +514,12 @@ pub(super) fn placed(
     now: &Session,
 ) -> Result<Vec<u8>> {
     let long = copied(raw, doc, model, seed)?;
+    let leads = |s: &Strip| {
+        let to = s.main.iter().flat_map(|m| &m.to);
+        to.map(|p| p.id).collect::<Vec<_>>()
+    };
+    let old = doc.mixer.as_ref().ok().and_then(|m| m.as_ref());
+    let output = old.and_then(|m| m.strips.get(model)).map(leads);
     let doc = Document::decode(&long)?;
     let mixer = doc.mixer.as_ref().ok().and_then(|m| m.as_ref());
     let strips = &mixer.ok_or_else(unknown)?.strips;
@@ -548,7 +560,8 @@ pub(super) fn placed(
         .channels
         .iter()
         .all(|&n| made.playlists[n].events.is_empty());
-    match own.name == name && own.inserts.is_empty() && empty {
+    let there = Some(leads(own)) == output;
+    match own.name == name && own.inserts.is_empty() && empty && there {
         true => Ok(bytes),
         false => Err(unknown()),
     }
