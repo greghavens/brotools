@@ -361,6 +361,46 @@ fn a_drawn_pattern_turns_on_the_grid() {
     assert_eq!(drawn, [(480, 0), (960, 127), (1440, 0)]);
 }
 #[test]
+fn a_stroke_that_the_view_carries_far_away_is_refused() {
+    let mut rig = Rig::new(&[note(60, 0, 3840)]);
+    let wheel = Controller::Number(1);
+    for what in [What::Values(0, wheel, 0), What::Velocity] {
+        for shape in [Shape::Square, Shape::Triangle] {
+            rig.ed.lanes = vec![Lane::new(what)];
+            rig.ed.kit = Kit::Pencil;
+            rig.ed.shape = shape;
+            rig.ed.grid = Value::new(16);
+            (rig.ed.from, rig.studio.status) = (0., String::new());
+            rig.frame(vec![]);
+            let before = rig.studio.doc.clone();
+            let button = |pos, pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let (from, to) = (
+                pos2(rig.x(480), rig.value(0.2)),
+                pos2(rig.x(960), rig.value(0.8)),
+            );
+            rig.frame(vec![Event::PointerMoved(from)]);
+            rig.frame(vec![button(from, true)]);
+            rig.frame(vec![Event::PointerMoved(to)]);
+            // The cursor goes on to a clip that is years away.
+            rig.ed.from = 1e16;
+            rig.frame(vec![Event::PointerMoved(to + vec2(1., 0.))]);
+            rig.frame(vec![button(to, false)]);
+            rig.frame(vec![]);
+            assert_eq!(rig.studio.doc, before, "{shape:?}");
+            assert!(
+                rig.studio.status.contains("too long"),
+                "{}",
+                rig.studio.status
+            );
+        }
+    }
+}
+#[test]
 fn an_impossible_edit_says_so_and_changes_nothing() {
     // One pitch cannot hold a note inside another.
     let mut rig = Rig::new(&[note(60, 0, 1920), note(62, 480, 240)]);
