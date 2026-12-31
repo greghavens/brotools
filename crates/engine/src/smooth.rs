@@ -198,7 +198,12 @@ impl Session {
                 }
                 let fits = |f: &Fades| {
                     let room = f.end.checked_sub(f.first).filter(|room| *room > 0);
-                    room.is_some_and(|room| f.fade_in.saturating_add(f.fade_out) <= room)
+                    // Ramps that are there already may lie over each other.
+                    let need = match long > 0 {
+                        true => f.fade_in.saturating_add(f.fade_out),
+                        false => f.fade_in.max(f.fade_out),
+                    };
+                    room.is_some_and(|room| need <= room)
                 };
                 if !clip.fades.as_ref().is_none_or(fits) {
                     return Err(format!("{name} is too short for its fades").into());
