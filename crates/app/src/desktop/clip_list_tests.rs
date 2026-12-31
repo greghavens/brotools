@@ -1003,7 +1003,13 @@ fn a_file_is_offline_as_soon_as_that_is_asked() -> Result<()> {
     };
     assert_eq!(offline(&w), 1);
     w.frame(vec![Event::WindowFocused(true)]);
-    assert_eq!(offline(&w), 0);
+    let since = Instant::now();
+    while offline(&w) > 0 {
+        // Sooner than without that.
+        assert!(since.elapsed() < WATCH, "nobody looked");
+        thread::sleep(Duration::from_millis(10));
+        w.frame(vec![]);
+    }
     // Either side of a stereo clip can be missing.
     w.studio.arrange("", |d| {
         d.loose[0].right = Some(Side {
@@ -1327,5 +1333,41 @@ fn files_are_looked_at_again_by_themselves() -> Result<()> {
     }
     // What was chosen stays, as it still shows.
     assert_eq!(chosen(&w).len(), 3);
+    Ok(())
+}
+
+#[test]
+fn a_missing_file_is_not_looked_for_while_drawing() -> Result<()> {
+    let mut w = listed()?;
+    w.frame(vec![]);
+    let offline = |w: &Window| {
+        let rows = w.studio.clip_list.rows.iter();
+        rows.filter(|s| s.channels.is_none()).count()
+    };
+    assert_eq!(offline(&w), 0);
+    // The thread said that this one is gone. It is there, so any look shows.
+    let bin = &mut w.studio.clip_list;
+    bin.watch = Some(thread::spawn(|| vec![("both.wav".into(), (None, None))]));
+    while !bin.watch.as_ref().is_some_and(|t| t.is_finished()) {
+        thread::sleep(Duration::from_millis(1));
+    }
+    bin.watched = Some(Instant::now() + Duration::from_secs(3_600));
+    w.frame(vec![]);
+    assert_eq!(offline(&w), 1);
+    // Nor does an edit look for it.
+    w.studio.arrange("", |d| {
+        d.loose[0].gain = 0.5;
+        Ok(())
+    })?;
+    w.frame(vec![]);
+    assert_eq!(offline(&w), 1);
+    // The thread tries it again.
+    w.studio.clip_list.hurry = true;
+    let since = Instant::now();
+    while offline(&w) > 0 {
+        assert!(since.elapsed().as_secs() < 15, "nobody looked");
+        thread::sleep(Duration::from_millis(10));
+        w.frame(vec![]);
+    }
     Ok(())
 }
