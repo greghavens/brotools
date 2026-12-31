@@ -24,11 +24,11 @@ use catalog::PLAIN;
 pub use catalog::{CATALOG, Param, Role, Spec, for_identity, spec};
 pub(super) use feed::{Act, Cues, beats, cues};
 use feed::{Feed, NONE, Times};
-pub use foreign::{Foreign, State};
+pub use foreign::{Foreign, State, Values};
 use moves::Lines;
 pub use moves::{BYPASS, Paths};
 pub(super) use notes::{ROOM, TOGETHER, Touch, perform};
-pub use outside::{Absent, Host, Hosted, Hosts, Outside, Use};
+pub use outside::{Absent, Host, Hosted, Hosts, Outside, Place, Use};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -188,6 +188,11 @@ impl Insert {
         if self.foreign.is_some() && !self.plugin.is_empty() {
             return Err(format!("an insert on {track} has two plug-ins").into());
         }
+        if self.foreign.as_ref().is_some_and(|f| !f.values.are_sound()) {
+            return Err(
+                format!("{} on {track} has a control without a number", self.title()).into(),
+            );
+        }
         if self.plugin.is_empty() {
             return if self.compatibility.is_some() || self.foreign.is_some() {
                 Ok(())
@@ -286,6 +291,10 @@ pub(super) trait Process: Send {
     /// Seconds of sound after the input stops. May be infinite.
     fn tail(&self) -> f64 {
         0.
+    }
+    /// Whether that is more by now than it was at the start.
+    fn rings_longer(&self) -> bool {
+        false
     }
 }
 
@@ -740,6 +749,11 @@ impl Rack {
     pub fn failed(&self) -> Option<String> {
         let mut heard = self.slots.iter().filter(|s| s.sounds());
         heard.find_map(|s| s.process.failed())
+    }
+    /// Whether any rings on for longer by now than was reckoned with.
+    pub fn rings_longer(&self) -> bool {
+        let mut heard = self.slots.iter().filter(|s| s.sounds());
+        heard.any(|s| s.process.rings_longer())
     }
     pub fn moves(&self) -> bool {
         self.slots.iter().any(|s| !s.lines.is_empty())
