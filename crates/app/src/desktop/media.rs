@@ -38,7 +38,7 @@ impl Studio {
             return Ok(());
         };
         let pool = (!from_disk).then(|| self.pool.clone());
-        let capture = (!from_disk).then(|| self.hosts.capture());
+        let capture = (!from_disk).then(|| self.hosts.capture(&doc));
         let job = thread::Builder::new()
             .name("media-collection".into())
             .spawn(move || {
@@ -56,7 +56,7 @@ impl Studio {
 
     fn deliver(&mut self, stems: bool, selection: bool) -> Result<()> {
         let mut doc = self.doc.clone().ok_or("open a project first")?;
-        let capture = self.hosts.capture();
+        let capture = self.hosts.capture(&doc);
         let project = self.path.clone();
         let mut pool = self.pool.clone();
         let range = if selection {
