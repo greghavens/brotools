@@ -5,7 +5,7 @@ use super::{
     clap::CLAP,
     print::Print,
     scan::{List, Placed},
-    settings::lock,
+    settings::{Request, lock},
 };
 use brotools_engine::{
     Session, Track,
@@ -416,40 +416,19 @@ impl Plugs {
             own.is_none_or(|h| h.is_quiet())
         })
     }
-    /// Asks for the states of all that play, or have just ended, and writes what is known
-    /// by then into this session or copy, also of those that nobody plays any more. Takes
-    /// this long at most, so it is not for the thread of the window. `stop` can end it
-    /// earlier. Returns those whose state may be an old one, by plug-in and track.
-    pub fn fetch(
-        &self,
-        doc: &mut Session,
-        wait: Duration,
-        stop: &dyn Fn() -> super::Result<()>,
-    ) -> Vec<String> {
-        let until = Instant::now() + wait;
-        let mut asked = vec![];
-        for (track, kept) in seen(&doc.tracks) {
-            let own = self.own(kept, doc.sample_rate);
-            if let Some(hosting) = own.filter(|h| !h.is_quiet()) {
-                let label = format!("{} on {track}", kept.name);
-                asked.push((hosting.ask(until), label));
-            }
-        }
-        let old = asked.into_iter().filter(|(request, _)| {
-            let request = request.as_ref();
-            request.is_none_or(|r| r.wait(until, stop).is_err())
+    /// The plug-ins of this session as they are now, each asked for its state. Whatever
+    /// becomes of the session later, the answers are taken from these. Does not wait.
+    pub fn pin(&self, doc: &Session) -> Pinned {
+        let all = seen(&doc.tracks).filter_map(|(track, kept)| {
+            let hosting = self.own(kept, doc.sample_rate)?;
+            Some(Pin {
+                instance: kept.instance,
+                label: format!("{} on {track}", kept.name),
+                request: hosting.ask(Instant::now()),
+                hosting,
+            })
         });
-        let old = old.map(|(_, label)| label).collect();
-        self.note(doc);
-        old
-    }
-    /// The user goes on with what is known of all these, although it may be old.
-    pub fn accept(&self, doc: &Session) {
-        for (_, kept) in seen(&doc.tracks) {
-            if let Some(hosting) = self.own(kept, doc.sample_rate) {
-                hosting.accept();
-            }
-        }
+        Pinned(all.collect())
     }
     /// Those that a player with this stamp is without, although they are open by now.
     pub fn missing(&self, doc: &Session, stamp: u64) -> Vec<String> {
@@ -545,6 +524,58 @@ impl Plugs {
             }
         }
         told
+    }
+}
+/// One plug-in of a session that was captured.
+#[derive(Clone)]
+struct Pin {
+    instance: u64,
+    label: String,
+    hosting: Arc<Hosting>,
+    /// None if that could not be asked at once.
+    request: Option<Request>,
+}
+/// See `Plugs::pin`.
+#[derive(Clone, Default)]
+pub struct Pinned(Vec<Pin>);
+impl Pinned {
+    /// Writes what they answer into a copy of the session that they were pinned for. Takes
+    /// this long at most, so it is not for the thread of the window. `stop` can end it
+    /// earlier. Returns those whose state may be an old one, by plug-in and track.
+    pub fn fetch(
+        &self,
+        doc: &mut Session,
+        wait: Duration,
+        stop: &dyn Fn() -> super::Result<()>,
+    ) -> Vec<String> {
+        let until = Instant::now() + wait;
+        let mut old = vec![];
+        let ask = |pin: &Pin| pin.request.clone().or_else(|| pin.hosting.ask(until));
+        // All of them are asked before the first one is waited for.
+        let asked = self.0.iter().map(ask).collect::<Vec<_>>();
+        for (pin, request) in self.0.iter().zip(asked) {
+            let mut all = alive(&mut doc.tracks);
+            let kept = all.find(|(_, kept)| kept.instance == pin.instance);
+            let Some((_, kept)) = kept else { continue };
+            let answer = request.as_ref().and_then(|r| r.wait(until, stop));
+            if answer.is_none_or(|a| a.wrong.is_some()) {
+                old.push(pin.label.clone());
+            }
+            match answer {
+                Some(answer) => _ = answer.note(kept),
+                // Nothing newer is known than this, if even that can be had.
+                None => {
+                    if let Some(known) = pin.hosting.answer(Instant::now()) {
+                        known.note(kept);
+                    }
+                }
+            }
+        }
+        old
+    }
+    /// The user goes on with what is known of all these, although it may be old.
+    pub fn accept(&self) {
+        self.0.iter().for_each(|p| p.hosting.accept());
     }
 }
 impl Hosts for Plugs {
