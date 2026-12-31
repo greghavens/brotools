@@ -422,6 +422,10 @@ impl Session {
         // The recordings of all sides, each once, which are stretched as one.
         let mut heard = Vec::<Heard>::new();
         for (n, clip) in sides.iter().enumerate() {
+            let two = clip.props.warp.as_ref().is_some_and(|w| w.right.is_some());
+            if two && clip.right.is_none() {
+                return Err("this clip has one side and was stretched from two".into());
+            }
             let from = match &clip.props.warp {
                 Some(warp) => warp.files().map(owned).collect::<Vec<_>>(),
                 None => clip.files().map(owned).collect(),
@@ -430,6 +434,17 @@ impl Session {
                 let path = root.join(&media).canonicalize()?;
                 if let Some(known) = heard.iter_mut().find(|h| h.path == path) {
                     known.used.push((n, side));
+                    match (&known.sha256, sha256) {
+                        (Some(own), Some(other)) if *own != other => {
+                            let shown = path.display();
+                            return Err(format!("conflicting identities for {shown}").into());
+                        }
+                        (None, Some(given)) => {
+                            known.audio = pool.resolve(path, rate, Some(&given), true)?;
+                            known.sha256 = Some(given);
+                        }
+                        _ => {}
+                    }
                     continue;
                 }
                 let audio = pool.resolve(path.clone(), rate, sha256.as_deref(), true)?;
