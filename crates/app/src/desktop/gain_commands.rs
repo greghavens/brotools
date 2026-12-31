@@ -62,9 +62,7 @@ impl Studio {
         });
         match done {
             Ok(gain) => {
-                self.gain_copy = Some(gain);
-                // What was copied last is what Paste takes.
-                self.clipboard = None;
+                self.clipboard = Some(clipboard::Audio::Gain(gain));
                 self.editors.held = None;
                 self.editing.label = true;
                 self.status = if cut {
@@ -78,7 +76,7 @@ impl Studio {
         }
     }
     pub(super) fn holds_gain(&self) -> bool {
-        self.gain_copy.is_some() && self.clipboard.is_none() && self.editors.held.is_none()
+        matches!(self.clipboard, Some(clipboard::Audio::Gain(_)))
     }
     pub(super) fn change_gain(
         &self,
@@ -87,7 +85,9 @@ impl Studio {
         how: Gain,
     ) -> Result<(String, Vec<PathBuf>)> {
         if how == Gain::Paste {
-            let gain = self.gain_copy.as_ref().ok_or("copy clip gain first")?;
+            let Some(clipboard::Audio::Gain(gain)) = &self.clipboard else {
+                return Err("copy clip gain first".into());
+            };
             let at = self.paste_place().start;
             let track = match &self.span {
                 Some(span) => Some(*span.tracks().start()),
