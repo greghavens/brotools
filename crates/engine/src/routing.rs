@@ -1201,6 +1201,7 @@ impl Graph {
             return;
         }
         self.racks.iter_mut().for_each(|r| r.reset(frame));
+        self.listen.iter_mut().for_each(|path| path.reset());
         for node in &mut self.nodes {
             node.entry.reset();
             node.level.reset();
@@ -1297,7 +1298,7 @@ impl Graph {
             }
         }
         if let Some(path) = listen {
-            path.begin(mixer.listened(), out.len());
+            path.begin(out.len());
         }
         // Buses that a player can take over leave by a way of their own.
         let apart = matches!(link, Link::Give(..));
@@ -1337,8 +1338,7 @@ impl Graph {
             // One reading for all that listen to it, on either way.
             let gated = !node.gate.is_empty();
             let ear = listen.as_mut().filter(|_| node.exit.is_none());
-            let on = ear.is_some() && mixer.is_listened(i);
-            let mut ear = ear.and_then(|path| Some((path.wants(i, on)?, path)));
+            let mut ear = ear.and_then(|path| Some((path.wants(i)?, path)));
             let bus = apart && node.auxiliary;
             let come = Entry {
                 since: moving.now.saturating_sub(node.gate.start),
@@ -1410,7 +1410,7 @@ impl Graph {
                     let spot = spot.filter(|_| !*pre);
                     for (n, x) in buffers[i][..out.len()].iter().enumerate() {
                         let x = spot.map_or(*x, |spot| place(*x, spot));
-                        path.put(i, on, bus, n, [x[0] * gain[0], x[1] * gain[1]]);
+                        path.put(i, bus, n, [x[0] * gain[0], x[1] * gain[1]]);
                     }
                 }
                 if node.master.is_some() {
@@ -1527,7 +1527,7 @@ impl Graph {
                 if let Some((pre, path)) = &mut ear {
                     let gate = open.at(at)[0];
                     let x = if *pre { src.map(|x| x * gate) } else { mixed };
-                    path.put(i, on, bus, n, x);
+                    path.put(i, bus, n, x);
                 }
                 if let Some(pad) = &mut node.master {
                     let mixed = pad.step(mixed);
