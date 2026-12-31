@@ -42,7 +42,7 @@ fn claims(sides: usize, title: &str) -> Vec<String> {
     out
 }
 /// The names of the sides of a lane with this title.
-fn sided(sides: usize, title: &str) -> Vec<String> {
+pub(super) fn sided(sides: usize, title: &str) -> Vec<String> {
     match sides {
         2 => SIDES.iter().map(|s| format!("{title}{s}")).collect(),
         _ => vec![title.to_owned()],
@@ -50,7 +50,7 @@ fn sided(sides: usize, title: &str) -> Vec<String> {
 }
 /// The first of these titles that is free with all its sides. It is taken then.
 /// Every title that is made up goes through here.
-fn free_title(
+pub(super) fn free_title(
     sides: usize,
     mut titles: impl Iterator<Item = String>,
     taken: &mut BTreeSet<String>,
@@ -61,7 +61,7 @@ fn free_title(
     free
 }
 /// What the names of two sides share, if nothing but the side differs.
-fn shared<'a>(left: &'a str, right: &str) -> Option<&'a str> {
+pub(super) fn shared<'a>(left: &'a str, right: &str) -> Option<&'a str> {
     let stem = left.strip_suffix(SIDES[0])?;
     (right.strip_suffix(SIDES[1]) == Some(stem)).then_some(stem)
 }
@@ -302,9 +302,8 @@ impl Session {
             self.tracks[n].props.playlist = Some(number);
         }
     }
-    /// Makes a track the main lane of a group, if it is none yet, and gives every
-    /// lane that has none its number.
-    pub(super) fn enroll(&mut self, i: usize) -> Result<Take> {
+    /// Makes a track the main lane of a group, if it is none yet.
+    pub(super) fn lead_takes(&mut self, i: usize) -> Result<Take> {
         let track = self.tracks.get(i).ok_or("unknown track")?;
         if track.kind() != Kind::Audio || track.props.aside {
             return Err(format!("{} is not an audio track", track.name).into());
@@ -325,12 +324,22 @@ impl Session {
                 }
             }
         };
+        self.tracks[i].take = Some(take);
+        Ok(take)
+    }
+    /// The same, and the lane gets its number.
+    pub(super) fn enroll_main(&mut self, i: usize) -> Result<Take> {
+        let take = self.lead_takes(i)?;
         if self.tracks[i].props.playlist.is_none() {
             // A track can be called "Kick.02" already.
             let first = parts(self.title(i)).1.unwrap_or(0);
-            self.tracks[i].take = Some(take);
             self.number_lane(take, first);
         }
+        Ok(take)
+    }
+    /// The same, and every other lane that has none gets its number too.
+    fn enroll(&mut self, i: usize) -> Result<Take> {
+        let take = self.enroll_main(i)?;
         let mut last = self.last_playlist(i).unwrap_or(0);
         for lane in self.playlists(i).into_iter().map(|l| l.lane) {
             let track = &self.tracks[lane];
@@ -342,7 +351,7 @@ impl Session {
         Ok(take)
     }
     /// Every title that a new playlist cannot have.
-    fn titles(&self) -> BTreeSet<String> {
+    pub(super) fn titles(&self) -> BTreeSet<String> {
         let mut out = self.names();
         out.extend((0..self.tracks.len()).map(|i| self.title(i).to_owned()));
         out
