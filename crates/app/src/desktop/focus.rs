@@ -272,10 +272,11 @@ impl Studio {
                 }
             }
         }
-        for clip in &doc.loose {
+        for (row, (spot, clip)) in tracks::listed(doc) {
             let name = tracks::title(clip).to_lowercase();
-            if name.starts_with(&word) && found.as_ref().is_none_or(|f| name < f.0) {
-                found = Some((name, Err(tracks::row_of(clip))));
+            let first = found.as_ref().is_none_or(|f| name < f.0);
+            if spot.is_none() && name.starts_with(&word) && first {
+                found = Some((name, Err(row)));
             }
         }
         if let Some((_, Err(row))) = found {

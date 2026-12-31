@@ -769,8 +769,9 @@ impl Studio {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.;
-                for (i, t) in doc.tracks.iter().enumerate() {
-                    if doc.is_folded(i) || doc.is_aside(i) {
+                for i in doc.rows() {
+                    let t = &doc.tracks[i];
+                    if doc.is_folded(i) {
                         continue;
                     }
                     let on = chosen.contains(&i);
@@ -858,18 +859,7 @@ impl Studio {
         }
         let Some(doc) = &self.doc else { return };
         let (mut go, mut held) = (None, None);
-        let mut names = std::collections::BTreeMap::new();
-        for (i, t) in doc.tracks.iter().enumerate() {
-            for (j, c) in t.clips.iter().enumerate() {
-                names.entry(row_of(c)).or_insert((Some((i, j)), c));
-            }
-        }
-        for c in &doc.loose {
-            // The whole recording is what gets dragged, not a trimmed copy.
-            let row = names.entry(row_of(c)).or_insert((None, c));
-            row.1 = c;
-        }
-        let names = names.into_iter().collect::<Vec<_>>();
+        let names = listed(doc).into_iter().collect::<Vec<_>>();
         // Recordings of the same name also show their folder.
         let label = |n: usize| {
             let (name, media, right) = &names[n].0;
@@ -946,6 +936,29 @@ impl Studio {
             self.action(Action::Seek(start));
         }
     }
+}
+/// Where a recording is on a track, if it is, and a clip of it.
+type Spot<'a> = (Option<(usize, usize)>, &'a brotools_engine::Clip);
+/// Every recording of the session. One that shows somewhere is found there. What
+/// only playlists aside use can be placed again, but has no place now.
+pub(super) fn listed(doc: &Session) -> std::collections::BTreeMap<Row, Spot<'_>> {
+    let mut names = std::collections::BTreeMap::new();
+    let (seen, hidden) = doc.rows().partition::<Vec<_>, _>(|&i| board::seen(doc, i));
+    for i in seen.into_iter().chain(hidden) {
+        for (j, c) in doc.tracks[i].clips.iter().enumerate() {
+            names.entry(row_of(c)).or_insert((Some((i, j)), c));
+        }
+    }
+    for c in &doc.loose {
+        // The whole recording is what gets dragged, not a trimmed copy.
+        names.entry(row_of(c)).or_insert((None, c)).1 = c;
+    }
+    for t in doc.tracks.iter().filter(|t| t.props.aside) {
+        for c in &t.clips {
+            names.entry(row_of(c)).or_insert((None, c));
+        }
+    }
+    names
 }
 impl Studio {
     /// Shows where a clip from the Clip List lands, and puts it there when it is

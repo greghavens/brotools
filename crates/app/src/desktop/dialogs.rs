@@ -588,8 +588,7 @@ fn template_list(ui: &mut egui::Ui, fresh: &mut Fresh) {
 /// Tracks whose names begin with what was typed, in either case.
 fn matching(doc: &Session, typed: &str) -> Vec<(usize, String)> {
     let typed = typed.to_lowercase();
-    let all = doc.tracks.iter().enumerate();
-    let all = all.filter(|(_, t)| !t.props.aside);
+    let all = doc.rows().map(|i| (i, &doc.tracks[i]));
     all.filter(|(_, t)| t.name.to_lowercase().starts_with(&typed))
         .map(|(i, t)| (i, t.name.clone()))
         .collect()

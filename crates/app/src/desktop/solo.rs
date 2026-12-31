@@ -54,10 +54,7 @@ impl Solo {
                 self.safe.extend(both.into_iter().map(|n| (n, safe)));
             }
             Press::Every if on => self.on.clear(),
-            Press::Every => {
-                let all = 0..doc.tracks.len();
-                self.on = all.filter(|&i| !doc.is_aside(i)).collect();
-            }
+            Press::Every => self.on = doc.rows().collect(),
             Press::Toggle if on => self.on.retain(|n| !all.contains(n)),
             Press::Toggle => {
                 if self.alone {

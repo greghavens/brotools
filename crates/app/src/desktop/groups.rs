@@ -402,8 +402,8 @@ impl Draft {
             twice
         };
         let split = |inside: bool| {
-            let all = 0..doc.tracks.len();
-            all.filter(|&i| self.members.contains(&i) == inside && !doc.is_aside(i))
+            doc.rows()
+                .filter(|i| self.members.contains(i) == inside)
                 .collect::<Vec<_>>()
         };
         let (free, used) = (split(false), split(true));
