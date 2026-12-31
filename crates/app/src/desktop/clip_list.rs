@@ -757,31 +757,26 @@ impl Studio {
         let list = doc.clip_list();
         let clip = &list.get(row).ok_or("this clip is gone")?.clip;
         let one = alone(doc, &self.path, clip)?;
+        let length = clip.frames as f64 / f64::from(one.sample_rate);
         drop(list);
-        let path = self.path.clone();
-        let mut pool = std::mem::take(&mut self.pool);
-        let play = self.play_alone(&one, &path, &mut pool);
-        self.pool = pool;
-        self.clip_list.heard = play?.map(|ctrl| (row.clone(), ctrl));
+        let player = one.audition(&self.path, &mut self.pool)?;
+        let play = self.play_alone(player, length)?;
+        self.clip_list.heard = play.map(|ctrl| (row.clone(), ctrl));
         Ok(())
     }
-    /// Plays a session made by `alone`, in place of all that is heard beside the
-    /// transport.
+    /// Plays what `alone` made, so many seconds, in place of all that is heard beside
+    /// the transport.
     pub(super) fn play_alone(
         &mut self,
-        one: &Session,
-        path: &Path,
-        pool: &mut MediaPool,
+        player: Player,
+        length: f64,
     ) -> Result<Option<Arc<Control>>> {
         self.may_hear()?;
-        let player = one.audition(path, pool)?;
         self.quiet_auditions();
         self.clip_list.heard = None;
         if self.deaf() {
             return Ok(None);
         }
-        let frames = one.tracks.iter().flat_map(|t| &t.clips).map(|c| c.frames);
-        let length = frames.max().unwrap_or(0) as f64 / f64::from(one.sample_rate);
         let play = self.start_audition(player)?;
         let ctrl = play.ctrl.clone();
         // It is swept away some seconds after it should be over.
@@ -1153,8 +1148,13 @@ impl Studio {
         if held.files {
             let mut one = Session {
                 loose: clips.iter().map(|c| c.0.clone()).collect(),
+                sample_rate: self.doc.as_ref().map_or(0, |d| d.sample_rate),
                 ..blank()
             };
+            // They can have changed since they were taken up.
+            if let Some(bad) = one.check_loose(&self.path).into_iter().next() {
+                return Err(bad.into());
+            }
             one.bind_media(&self.path)?;
             for (own, new) in clips.iter_mut().zip(one.loose) {
                 own.0 = new;
@@ -1179,13 +1179,7 @@ impl Studio {
             n => format!("Imported {n} files to the Clip List"),
         };
         self.arrange(&done, |doc| {
-            // One that is listed already stays the only one.
-            for (clip, _) in clips {
-                if !doc.clip_list().contains_key(&clip.row()) {
-                    doc.loose.push(clip);
-                }
-            }
-            Ok(())
+            doc.list_new(clips.into_iter().map(|c| c.0).collect())
         })
     }
     /// Put clips on this track and those below it, or on new ones after all others.
