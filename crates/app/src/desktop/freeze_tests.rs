@@ -566,7 +566,7 @@ fn a_side_on_its_own_stays_one_side() -> Result<()> {
     for (track, clip) in doc.tracks.iter_mut().zip(clips) {
         track.clips = vec![clip];
     }
-    let row = |doc: &Session| tracks::whole(doc, Some((0, 0)), &doc.tracks[0].clips[0]);
+    let row = |doc: &Session| tracks::whole(doc, Some(0), &doc.tracks[0].clips[0]);
     assert_eq!(doc.linked([0]).len(), 1);
     assert_eq!(row(&doc).props.channel, Some(0));
     // Linked sides are one sound.
