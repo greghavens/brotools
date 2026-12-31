@@ -15,6 +15,7 @@ const SENDS: &str = "show_send_assignment_level_meter";
 const KEYPAD: &str = "numeric_keypad_mode";
 const APART: &str = "separate_play_and_stop_keys";
 const MARKER: &str = "play_start_marker_follows_selection";
+const SCRIPTS: &str = "answer_scripts";
 const DISARMS: &str = "disable_input_when_disarming_track";
 const MUTES: &str = "mute_record_armed_tracks_while_stopped";
 const POINTS: &str = "double_click_selects_automation_breakpoints";
@@ -72,6 +73,8 @@ pub(super) struct Draft {
     pub disarms: bool,
     /// Mute Record-Armed Tracks While Stopped.
     pub mutes: bool,
+    /// Other programs of this user can work on the session.
+    pub scripts: bool,
     pub keypad: keypad::Choices,
     pub monitor: bool,
     pub send_meters: bool,
@@ -93,6 +96,8 @@ pub(super) struct Preferences {
     pub disarms: bool,
     /// Armed tracks are not heard while stopped, but for those in Input Only.
     pub mutes: bool,
+    /// Other programs of this user can work on the session.
+    pub scripts: bool,
     /// MIDI Input Monitoring Follows Selected Track.
     pub monitor: bool,
     /// Without Show Send Assignment Level Meter.
@@ -122,6 +127,7 @@ impl Preferences {
         let own = |name: &str, now| saved["operation"][name].as_bool().unwrap_or(now);
         self.disarms = own(DISARMS, self.disarms);
         self.mutes = own(MUTES, self.mutes);
+        self.scripts = own(SCRIPTS, self.scripts);
         let named = |m: &&(keypad::Mode, &str)| saved["operation"][KEYPAD] == m.1;
         if let Some(mode) = keypad::Mode::ALL.iter().find(named) {
             keypad.mode = mode.0;
@@ -191,6 +197,7 @@ impl Studio {
             marker: !self.preferences.stays,
             disarms: self.preferences.disarms,
             mutes: self.preferences.mutes,
+            scripts: self.preferences.scripts,
             keypad: self.keypad.choices,
             monitor: self.preferences.monitor,
             send_meters: !self.preferences.bare_sends,
@@ -209,6 +216,10 @@ impl Studio {
         if now.marker != was.marker {
             self.preferences.stays = !now.marker;
             self.keep_preference("operation", MARKER, now.marker.into());
+        }
+        if now.scripts != was.scripts {
+            self.preferences.scripts = now.scripts;
+            self.keep_preference("operation", SCRIPTS, now.scripts.into());
         }
         if now.disarms != was.disarms {
             self.preferences.disarms = now.disarms;
@@ -280,6 +291,7 @@ impl Studio {
         self.preferences.open = (open && answer.is_none()).then_some((was, now));
         if answer == Some(true) {
             self.take_preferences(was, now);
+            self.follow_scripts(ctx);
         }
         key
     }
@@ -331,6 +343,12 @@ pub(super) fn face(ui: &mut egui::Ui, page: &mut Page, draft: &mut Draft) -> Opt
             check(ui, at(208., 14., 20., 400.), &mut draft.disarms, name);
             let name = "Mute Record-Armed Tracks While Stopped";
             check(ui, at(230., 14., 20., 400.), &mut draft.mutes, name);
+            check(
+                ui,
+                at(264., 14., 20., 400.),
+                &mut draft.scripts,
+                scripts::NAME,
+            );
         }
         Page::Editing => {
             zoom_toggle::page(ui, all, &mut draft.zoom);
