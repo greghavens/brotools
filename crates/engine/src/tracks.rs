@@ -52,6 +52,10 @@ pub struct TrackProps {
     /// them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notes_end: Option<u64>,
+    /// An edit of time has moved the notes and the windows of the clips over them, so
+    /// the clips take up what is on the sheet. Only until they have.
+    #[serde(skip)]
+    pub sheet_rules: bool,
     /// The keyboard and channel that a MIDI track records.
     #[serde(skip_serializing_if = "midi_heard::Listen::is_all")]
     pub listen: midi_heard::Listen,
