@@ -4027,6 +4027,8 @@ impl Studio {
         } else if self.fetching() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.status = "Import still running · cancel it or wait".into();
+        } else if !self.drop_session_data() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         } else if let Some(live) = &mut self.tape.live {
             // The window stays until the take is safe, and then asks as usual.
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
