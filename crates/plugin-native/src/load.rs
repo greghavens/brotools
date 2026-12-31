@@ -47,6 +47,7 @@ pub(crate) fn list(file: &Path) -> Result<Vec<Found>> {
             vendor: text(d.vendor()),
             version: text(d.version()),
             instrument: d.features().any(|f| f == c"instrument"),
+            not: None,
         })
     });
     Ok(all.collect())
