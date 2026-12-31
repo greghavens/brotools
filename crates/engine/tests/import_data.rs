@@ -529,8 +529,7 @@ fn only_what_was_asked_for_reaches_a_track_that_is_here() -> Result<()> {
     assert_eq!(two.here.loose.len(), 1);
     // Automation that is off stays off, with the new values behind it.
     two.here = start.clone();
-    two.here
-        .set_automation(0, AutomationMode::Off, 0)?;
+    two.here.set_automation(0, AutomationMode::Off, 0)?;
     what.data = [TrackData::Volume].into();
     two.import(&what, false)?;
     let now = &two.here.tracks[0];
