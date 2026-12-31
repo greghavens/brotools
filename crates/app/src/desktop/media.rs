@@ -84,7 +84,7 @@ impl Studio {
         };
         self.collection = Some(thread::Builder::new().name("offline-render".into()).spawn(
             move || {
-                capture.insist(&mut doc).map_err(|e| e.to_string())?;
+                capture.insist(&mut doc, None).map_err(|e| e.to_string())?;
                 if stems {
                     doc.print_stems(&project, &dest, range, &mut pool)
                         .map_err(|e| e.to_string())
