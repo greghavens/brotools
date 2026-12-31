@@ -431,16 +431,14 @@ impl Studio {
             .name("track-render".into())
             .spawn(move || {
                 // What is written sounds as what was heard last.
-                capture.insist(&mut doc).map_err(|e| e.to_string())?;
+                let told = |e: Box<dyn std::error::Error>| match e.is::<Cancelled>() {
+                    true => String::new(),
+                    false => e.to_string(),
+                };
+                capture.insist(&mut doc, Some(&seen)).map_err(told)?;
                 pool.watch = Some(seen.clone());
                 let before = doc.clone();
-                let made =
-                    work(&mut doc, &path, &mut pool, &reserved, &seen).map_err(|e| match e
-                        .is::<Cancelled>()
-                    {
-                        true => String::new(),
-                        false => e.to_string(),
-                    })?;
+                let made = work(&mut doc, &path, &mut pool, &reserved, &seen).map_err(told)?;
                 pool.watch = None;
                 let new = doc != before;
                 // Decode the new audio here and not in the window.
