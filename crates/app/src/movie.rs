@@ -693,8 +693,10 @@ impl Movie {
     /// A picture is as large as its track says, but for what fills up its blocks, or half as
     /// high with one of two fields. Nothing is made room for before that is known.
     fn fits(&self, size: [u32; 2], each: u64) -> Result<()> {
-        let bytes = u64::from(size[0]) * u64::from(size[1]) * each;
-        if size[0].max(size[1]) > WIDE || size.contains(&0) || bytes > LARGE.into() {
+        // The sides first, as what they make together may be beyond any number.
+        let sides = !size.contains(&0) && size[0].max(size[1]) <= WIDE;
+        let small = || u64::from(size[0]) * u64::from(size[1]) * each <= LARGE.into();
+        if !sides || !small() {
             return Err("a picture is too large".into());
         }
         let [wide, high] = self.size;
