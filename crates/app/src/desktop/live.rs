@@ -863,6 +863,11 @@ impl Studio {
             return Err("a loop to record in lasts at least a tenth of a second".into());
         }
         let [before, after] = self.rolls.active();
+        // The Play Start Marker takes the place of the pre-roll.
+        let before = match self.dynamic.on && !quick && self.dynamic.at < start {
+            true => start - self.dynamic.at,
+            false => before,
+        };
         // Whoever has begun to play is not kept waiting.
         let waited = played.is_some();
         let before = if waited { 0 } else { before.min(start) };
