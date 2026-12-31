@@ -421,7 +421,9 @@ pub(in super::super) fn survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
     let out = original.rewrite(&now).unwrap();
     assert!(out.bytes != raw && counts(&out) == [0; 4]);
     now = clean;
-    now.tracks.iter_mut().for_each(|t| t.mute ^= true);
+    // Earlier versions never wrote the button of a mute that moves.
+    let resting = now.tracks.iter_mut().filter(|t| t.mute_points.is_empty());
+    resting.for_each(|t| t.mute ^= true);
     let good = original.rewrite(&now).unwrap();
     assert_eq!(counts(&good), [0; 4]);
     let old = behind(&good.bytes, raw);
