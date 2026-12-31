@@ -407,14 +407,13 @@ impl Window {
         rows.push(("Sample rate:", format!("{hz} Hz")));
         rows.push(("Tempo:", beats(from)));
         rows.push(("Tempo here:", beats(doc)));
-        egui::Grid::new("source properties").show(ui, |ui| {
-            for (name, value) in rows {
-                ui.label(name);
-                ui.add(egui::Label::new(&value).truncate())
-                    .on_hover_text(value);
-                ui.end_row();
-            }
-        });
+        for (name, value) in rows {
+            ui.horizontal(|ui| {
+                ui.add_sized([100., 15.], egui::Label::new(name).halign(egui::Align::Min));
+                let shown = egui::Label::new(&value).truncate();
+                ui.add(shown).on_hover_text(value);
+            });
+        }
     }
 
     fn list(&mut self, ui: &mut egui::Ui) {
@@ -499,19 +498,26 @@ impl Window {
         if inactive || hidden {
             text = text.color(C::GRAY);
         }
-        let on = self.unlink && self.picked.contains(&n);
-        let button = egui::Button::selectable(on, text).truncate();
-        let button = ui.add_sized([width, 17.], button);
+        let (area, press) = ui.allocate_exact_size(vec2(width, 17.), egui::Sense::click());
+        if self.unlink && self.picked.contains(&n) {
+            ui.painter().rect_filled(area, 0., skin::PICKED);
+        } else if press.hovered() {
+            ui.painter().rect_filled(area, 0., skin::FACE);
+        }
         if let Some([r, g, b]) = track.props.color {
-            let mut mark = button.rect;
-            mark.set_width(3.);
+            let mark = Rect::from_min_size(area.min, vec2(3., area.height()));
             ui.painter().rect_filled(mark, 0., C::from_rgb(r, g, b));
         }
+        let cut = Some(egui::TextWrapMode::Truncate);
+        let text = egui::WidgetText::from(text);
+        let text = text.into_galley(ui, cut, width - 12., egui::TextStyle::Body);
+        let at = area.left_center() + vec2(8., -text.size().y / 2.);
+        ui.painter().galley(at, text, skin::HEAD);
         let more = match row.lanes.len() {
             0 => String::new(),
             _ => " · with alternate playlists".into(),
         };
-        button.on_hover_text(format!("{kind}{more}")).clicked()
+        press.on_hover_text(format!("{kind}{more}")).clicked()
     }
     fn destination(&mut self, ui: &mut egui::Ui, n: usize, width: f32) {
         let row = &self.rows[n];
