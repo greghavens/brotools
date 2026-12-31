@@ -14,7 +14,7 @@
   <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" href="icon.png?v=4" type="image/png" sizes="256x256">
   <link rel="preload" href="fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="style.css?v=54bb325b">
+  <link rel="stylesheet" href="style.css?v=eb85b842">
 </head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
@@ -31,7 +31,9 @@
       <a href="recording.html">Recording</a>
       <a href="editing.html">Editing</a>
       <a href="mixing.html">Mixing</a>
+      <a href="plugins.html">Plug-ins</a>
       <a href="midi.html">MIDI</a>
+      <a href="hardware.html">Hardware</a>
       <p>Sessions</p>
       <a href="open.html">Opening sessions</a>
       <a href="projects.html">Projects and backups</a>
@@ -48,7 +50,9 @@
         <a href="recording.html">Recording</a>
         <a href="editing.html">Editing</a>
         <a href="mixing.html">Mixing</a>
+        <a href="plugins.html">Plug-ins</a>
         <a href="midi.html">MIDI</a>
+        <a href="hardware.html">Hardware</a>
         <a href="open.html">Opening sessions</a>
         <a href="projects.html">Projects and backups</a>
         <a href="collaboration.html">Working together</a>
@@ -101,6 +105,99 @@
   <li><strong>Metering</strong>: how long clip lights stay on.</li>
   <li><strong>MIDI</strong>: whether <kbd>F11</kbd> turns on <strong>Wait for Note</strong>.</li>
 </ul>
+<h2 id="quickstart">Quickstart: record a band</h2>
+<p>From an empty session to a rough mix: drums, bass, two guitars, a singer and a keyboard. It takes an audio interface with eight inputs. With fewer, record the instruments one after the other in the same way. Each step links to the pages that say more.</p>
+<h3 id="quickstart-session">1. Make a session</h3>
+<ol>
+  <li>Choose <strong>Setup → Playback Engine…</strong> and pick your interface under <strong>Input</strong> and <strong>Output</strong>. Under <strong>Requested buffer</strong> take 128 for recording. If you hear crackles, take the next higher one. Click <strong>Done</strong>.</li>
+  <li>Choose <strong>File → New…</strong> (<kbd>Ctrl+N</kbd>), type a name and click <strong>Create</strong>. 48 kHz and 24 bit are set already. Bro Tools makes a folder with that name, and your recordings go there too.</li>
+  <li>Know the tempo? Choose <strong>Event → Tempo Operations…</strong>, type it under <strong>BPM</strong> and click <strong>Apply tempo</strong>.</li>
+</ol>
+<p>More: <a href="#setup">Setup windows</a>, <a href="hardware.html#audio-interfaces">audio interfaces</a>, <a href="midi.html#tempo-changes">tempo changes</a>.</p>
+<h3 id="quickstart-tracks">2. Make the tracks</h3>
+<ol>
+  <li>Choose <strong>Track → New…</strong> (<kbd>Ctrl+Shift+N</kbd>). Click <strong>+</strong> for another row, and give each instrument a row with its name.</li>
+  <li>Microphones and basses are <strong>Mono</strong>. The two overheads are one <strong>Stereo</strong> track. The keyboard is a stereo <strong>Instrument Track</strong>. Click <strong>Create</strong>.
+<figure class="shot"><img src="img/band-tracks-1520.webp" srcset="img/band-tracks-1000.webp 1000w, img/band-tracks-1520.webp 1520w" sizes="(max-width: 860px) 92vw, 720px" width="1520" height="506" alt="The New Tracks window with a row for each instrument: kick, snare, stereo overheads, bass, two guitars, lead vocal, and keys on a stereo instrument track." loading="lazy"></figure></li>
+  <li>In the <strong>I/O</strong> column of each track click <strong>no input</strong> and choose where its cable is plugged in: <strong>In 1</strong> for the kick, <strong>In 2</strong> for the snare, <strong>In 3–4</strong> for the overheads, and so on.</li>
+</ol>
+<p>More: <a href="recording.html#record-a-take">Record a take</a>.</p>
+<h3 id="quickstart-board">3. Connect a control board</h3>
+<p>You can do all of this with the mouse. With a control board you have real faders. Two examples follow, and the <a href="hardware.html#control-surfaces">list of all boards</a> has yours. They are made from the makers' documents, and nobody has confirmed them with the real units yet.</p>
+<ul>
+  <li><p><strong>Behringer X-Touch.</strong> Switch the unit off, hold <strong>SELECT</strong> of channel 1 and switch it on. Choose the mode <strong>MC</strong> with the first knob and <strong>USB</strong> with the second one, as its quick start guide shows. Connect the USB cable.</p>
+<p>In Bro Tools choose <strong>Setup → Peripherals…</strong>, then <strong>MIDI Controllers</strong>. Pick <strong>Behringer X-Touch</strong>, choose its port under <strong>Receive from</strong> and under <strong>Send to</strong>, and click <strong>Connect</strong>. If the port is missing, click <strong>Refresh</strong>.</p>
+<figure class="shot"><img src="img/band-board-1170.webp" srcset="img/band-board-1000.webp 1000w, img/band-board-1170.webp 1170w" sizes="(max-width: 860px) 92vw, 720px" width="1170" height="570" alt="The MIDI Controllers page of Peripherals with a Behringer X-Touch connected and its ports open." loading="lazy"></figure></li>
+  <li><p><strong>Avid S1</strong>, on a Mac or on Windows. It speaks to Bro Tools through EuControl, the program by Avid that comes with it. Open the EUCON preferences and add Bro Tools to the applications there. EuControl then makes four MIDI ports, one for each eight faders.</p>
+<p>In <strong>Setup → Peripherals…</strong> pick <strong>Avid S1</strong>. Choose the first of these ports, <strong>EuMidi1</strong>, for both directions and click <strong>Connect</strong>. With two units side by side, set <strong>Units</strong> to 2 and give the second one the next port.</p></li>
+</ul>
+<p>Eight tracks are now on the board, in the order of the screen:</p>
+<ul>
+  <li>The faders move the volume, and go to their places by themselves. The knobs turn the pan. Press one for the center.</li>
+  <li><strong>REC</strong>, <strong>SOLO</strong>, <strong>MUTE</strong> and <strong>SELECT</strong> do the same as on the screen and light up with it.</li>
+  <li>The bank buttons go on by eight tracks and the channel buttons by one.</li>
+  <li><strong>Play</strong>, <strong>Stop</strong>, <strong>Record</strong>, <strong>Rewind</strong> and <strong>Fast Forward</strong> run the transport, and the wheel moves the cursor.</li>
+</ul>
+<p>The master fader of a board does nothing yet, as Bro Tools has no fader for the whole mix.</p>
+<h3 id="quickstart-headphones">4. Let everybody hear themselves</h3>
+<ol>
+  <li>Click <strong>Record Enable</strong>, the red dot, on each track. <kbd>Alt</kbd>-click one to arm them all. Play, and see that every meter moves and none of them reaches the top. Set the level at your interface, not with the fader.</li>
+  <li>You hear armed tracks through Bro Tools. If your interface plays the inputs back by itself, use only one of the two.</li>
+  <li>If the singer wants a mix of her own and your interface has more than two outputs, choose <strong>Setup → I/O…</strong>, click <strong>New Path</strong> on the <strong>Output</strong> page and give it the outputs of her headphones. Then send each track to that path.</li>
+</ol>
+<p>More: <a href="mixing.html#headphone-mixes">headphone mixes</a>, <a href="recording.html#midi-thru">Input Monitor</a>.</p>
+<h3 id="quickstart-click">5. Switch the click on</h3>
+<ol>
+  <li>Click the last track, so that the new one goes below it, and choose <strong>Track → Create Click Track</strong>.</li>
+  <li>Choose <strong>Setup → Click/Countoff…</strong> to set how many bars are counted before you start. Two are set at first. Press <kbd>8</kbd> on the numeric keypad to turn <strong>Count Off</strong> on.</li>
+</ol>
+<p>More: <a href="recording.html#click">Click</a>, <a href="recording.html#count-off">Count Off</a>.</p>
+<h3 id="quickstart-take">6. Record the band</h3>
+<ol>
+  <li>Press <kbd>Home</kbd> to go to the start.</li>
+  <li>Press <strong>Record</strong> and then <strong>Play</strong>, or <kbd>F12</kbd>. All armed tracks record at once, each into a file of its own.
+<figure class="shot"><img src="img/band-take-2000.webp" srcset="img/band-take-1000.webp 1000w, img/band-take-2000.webp 2000w" sizes="(max-width: 860px) 92vw, 720px" width="2072" height="1716" alt="The band recording: the takes of seven tracks grow in red, each from its own input, with the Record button lit." loading="lazy"></figure></li>
+  <li><kbd>Space</kbd> ends the take. If it was not the one, press <kbd>Ctrl+Z</kbd> and play it again. Save with <kbd>Ctrl+S</kbd>.</li>
+</ol>
+<p>More: <a href="recording.html#record-a-take">Record a take</a>.</p>
+<h3 id="quickstart-vocal">7. Overdub, and get the vocal right</h3>
+<ol>
+  <li>To add a part, arm only its track and record again. The others play along. To repair one place, use <a href="recording.html#quickpunch">QuickPunch</a>.</li>
+  <li>For the vocal, let a verse go round. Drag over it on the track, turn on <strong>Options → Loop Record</strong> and record. Every round is a new take. Press <kbd>Space</kbd> when the singer is happy.</li>
+  <li>The last take is on the track. The earlier ones are in muted lanes at the end of the track list. Select the best phrase in one of them and press <kbd>Alt+Shift+Up</kbd>. It goes to the vocal track.
+<figure class="shot"><img src="img/band-comp-1820.webp" srcset="img/band-comp-1000.webp 1000w, img/band-comp-1820.webp 1820w" sizes="(max-width: 860px) 92vw, 720px" width="1820" height="980" alt="The vocal track put together from phrases of three takes, with two of the takes in muted lanes below." loading="lazy"></figure></li>
+</ol>
+<p>More: <a href="recording.html#loop-record">Loop record</a>, <a href="recording.html#takes-and-comping">Takes and comping</a>, <a href="editing.html#crossfades">Crossfades</a>.</p>
+<h3 id="quickstart-keys">8. Play an instrument</h3>
+<ol>
+  <li>Choose <strong>Setup → MIDI → Input Devices…</strong> and tick your keyboard.</li>
+  <li>On the <strong>Keys</strong> track click the first empty field under <strong>INSERTS</strong> and choose an instrument: <a href="plugins.html#bro-grand">Bro Grand</a> is a piano, <a href="plugins.html#bro-organ">Bro Organ</a> an organ and <a href="plugins.html#bro-solo">Bro Solo</a> a synthesizer.</li>
+  <li>Arm the track, play, and record as before. The notes can be changed afterwards.
+<figure class="shot"><img src="img/band-keys-1700.webp" srcset="img/band-keys-1000.webp 1000w, img/band-keys-1700.webp 1700w" sizes="(max-width: 860px) 92vw, 720px" width="1700" height="900" alt="The Keys track with its notes and the window of Bro Grand." loading="lazy"></figure></li>
+  <li>No drummer? Make another instrument track with <a href="plugins.html#bro-drums">Bro Drums</a>. Its <strong>Steps</strong> page plays a pattern.</li>
+</ol>
+<p>More: <a href="recording.html#midi-keyboards">MIDI keyboards</a>, <a href="recording.html#record-midi">Record MIDI</a>, <a href="mixing.html#drum-steps">Program drums in steps</a>, <a href="midi.html">MIDI</a>.</p>
+<h3 id="quickstart-effects">9. Add plug-ins and effects</h3>
+<p>Click an empty field under <strong>INSERTS</strong> to add a plug-in, and turn its knobs while the song plays. These settings are a place to start from:</p>
+<ul>
+  <li><strong>Vocal.</strong> <a href="plugins.html#bro-eq-7">Bro EQ 7</a>: turn <strong>High pass</strong> on at 95 Hz, take 3 dB out of <strong>Low mid</strong> at 320 Hz and add 2.5 dB of <strong>High mid</strong> at 3.4 kHz. Then <a href="plugins.html#bro-76">Bro 76</a> at 4:1. Raise its <strong>Input</strong> until the loud words come down. Last, <a href="plugins.html#bro-de-esser">Bro De-Esser</a> at 6.4 kHz with a <strong>Range</strong> of −8 dB.</li>
+  <li><strong>Bass.</strong> <a href="plugins.html#bro-opto">Bro Opto</a> with <strong>Peak reduction</strong> at 45.</li>
+  <li><p><strong>Drums.</strong> Bring them together. Choose <strong>Track → New…</strong> and make three stereo <strong>Aux Inputs</strong>: Drum Bus, Reverb and Echo. In the <strong>I/O</strong> column of kick, snare and overheads click <strong>Master</strong> and choose <strong>Drum Bus</strong>. Put <a href="plugins.html#bro-comp">Bro Comp</a> on it, with a <strong>Threshold</strong> of −18 dB and a <strong>Ratio</strong> of 4:1.</p></li>
+  <li><p><strong>Reverb and echo.</strong> Put <a href="plugins.html#bro-verb">Bro Verb</a> on Reverb, with the <strong>Algorithm</strong> Plate and a <strong>Decay</strong> of 1.8 s. Put <a href="plugins.html#bro-tape-echo">Bro Tape Echo</a> on Echo, with <strong>Mix</strong> at 100%.</p>
+<p>On the vocal, click an empty field under <strong>SENDS</strong> and choose <strong>Reverb</strong>. Click the send again and raise its fader, as a new one is silent. Do the same with the echo, and give the snare and the keyboard some reverb too.</p></li>
+</ul>
+<p>More: <a href="plugins.html">Plug-ins</a>, <a href="mixing.html#route-a-mix">Route a mix</a>, <a href="mixing.html#send-window">the Send window</a>.</p>
+<h3 id="quickstart-mix">10. Mix</h3>
+<ol>
+  <li>Choose <strong>Window → Mix</strong> (<kbd>Ctrl+=</kbd>). Start with drums and bass, then bring up the vocal, and fit the rest around them. Pan the guitars to the sides.
+<figure class="shot"><img src="img/band-mix-2000.webp" srcset="img/band-mix-1000.webp 1000w, img/band-mix-2000.webp 2000w" sizes="(max-width: 860px) 92vw, 720px" width="2170" height="1650" alt="The Mix window while the song plays: a strip for each instrument, the drums going to a drum bus, and sends to reverb and echo." loading="lazy"></figure></li>
+  <li>To keep a move of a fader, choose <strong>touch</strong> under <strong>AUTO</strong> on that track, play and move the fader, on the screen or on your board. It is written for as long as you hold it. Choose <strong>read</strong> when you are done.
+<figure class="shot"><img src="img/band-ride-1820.webp" srcset="img/band-ride-1000.webp 1000w, img/band-ride-1820.webp 1820w" sizes="(max-width: 860px) 92vw, 720px" width="1820" height="390" alt="The vocal track with its automation on touch, and below it the volume curve that a fader has written." loading="lazy"></figure></li>
+</ol>
+<p>More: <a href="mixing.html#write-volume-moves">Write volume, pan and send moves</a>, <a href="mixing.html#automation-lanes">automation lanes</a>.</p>
+<h3 id="quickstart-bounce">11. Bounce it</h3>
+<p>Mute the click track. Choose <strong>File → Bounce Mix…</strong> (<kbd>Ctrl+Alt+B</kbd>) and click <strong>Bounce</strong>. Your mix is a WAV file in the folder <strong>Bounced Files</strong> of the session.</p>
+<p>More: <a href="mixing.html#deliver-mixes-and-stems">Deliver mixes and stems</a>, <a href="projects.html">Projects and backups</a>.</p>
 <h2 id="dynamic-transport">Dynamic Transport</h2>
 <p>Turn on <strong>Options → Dynamic Transport</strong> to start playback from anywhere without losing your selection. On a Mac press <kbd>Command+Control+P</kbd>. The main ruler gets a second row with the blue Play Start Marker, and a selection becomes the loop.</p>
 <figure class="shot"><img src="img/dynamic-transport-1212.webp" srcset="img/dynamic-transport-1000.webp 1000w, img/dynamic-transport-1212.webp 1212w" sizes="(max-width: 860px) 92vw, 720px" width="1212" height="410" alt="The ruler with its second row, the blue Play Start Marker and a selection that is the loop." loading="lazy"></figure>
@@ -125,6 +222,25 @@
 <p>In a text or number field the keypad types as usual. The <a href="midi.html">keypad shortcuts of Step Input</a> come first while they are on. On Windows and Linux, turn <kbd>Num Lock</kbd> on. Without it the digits are arrow keys, <kbd>Home</kbd>, <kbd>End</kbd> and the like.</p>
 <nav class="next" aria-label="More documentation"><a rel="next" href="recording.html"><span>Next</span>Recording</a></nav>
     </main>
+    <nav class="toc" aria-label="On this page">
+      <p>On this page</p>
+      <a href="#basics">Basics</a>
+      <a href="#setup">Setup windows</a>
+      <a href="#quickstart">Quickstart</a>
+      <a class="sub" href="#quickstart-session">1. Make a session</a>
+      <a class="sub" href="#quickstart-tracks">2. Make the tracks</a>
+      <a class="sub" href="#quickstart-board">3. Connect a control board</a>
+      <a class="sub" href="#quickstart-headphones">4. Let everybody hear themselves</a>
+      <a class="sub" href="#quickstart-click">5. Switch the click on</a>
+      <a class="sub" href="#quickstart-take">6. Record the band</a>
+      <a class="sub" href="#quickstart-vocal">7. Overdub, and get the vocal right</a>
+      <a class="sub" href="#quickstart-keys">8. Play an instrument</a>
+      <a class="sub" href="#quickstart-effects">9. Add plug-ins and effects</a>
+      <a class="sub" href="#quickstart-mix">10. Mix</a>
+      <a class="sub" href="#quickstart-bounce">11. Bounce it</a>
+      <a href="#dynamic-transport">Dynamic Transport</a>
+      <a href="#numeric-keypad">Numeric keypad</a>
+    </nav>
   </div>
   <footer class="foot">
     <div class="wrap">
