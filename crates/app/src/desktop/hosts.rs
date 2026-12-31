@@ -7,7 +7,7 @@ use brotools_engine::{
 };
 use brotools_hosting::{
     Helper, Pinned, Plugs,
-    clap::CLAP,
+    clap::{VST3, format},
     scan::{self, List, Outcome, Scan, Which},
 };
 use std::collections::VecDeque;
@@ -361,10 +361,10 @@ pub(super) fn explain(plugs: &Plugs, doc: &mut Session, track: usize, slot: usiz
     }
 }
 /// An insert for one that was found.
-fn fresh(found: &scan::Found) -> Insert {
+fn fresh(found: &scan::Found, file: &Path) -> Insert {
     Insert {
         foreign: Some(Foreign {
-            format: CLAP.into(),
+            format: format(file).into(),
             id: found.id.clone(),
             name: found.name.clone(),
             vendor: found.vendor.clone(),
@@ -378,33 +378,38 @@ fn fresh(found: &scan::Found) -> Insert {
 pub(super) fn menu(ui: &mut egui::Ui) -> Option<Insert> {
     let offer = ui.data(|d| d.get_temp::<Arc<Offer>>(offer_id()))?;
     let mut chosen = None;
-    let mut makers = std::collections::BTreeMap::<&str, Vec<&scan::Found>>::new();
-    for (found, _) in offer.list.found().filter(|f| !f.0.instrument) {
+    let mut makers = std::collections::BTreeMap::<&str, Vec<(&scan::Found, &Path)>>::new();
+    for (found, file) in offer.list.found().filter(|f| !f.0.instrument) {
         let maker = match found.vendor.trim() {
             "" => "Other",
             maker => maker,
         };
         let all = makers.entry(maker).or_default();
         // The same one can be in two folders.
-        if !all.iter().any(|f| f.id == found.id) {
-            all.push(found);
+        if !all.iter().any(|f| f.0.id == found.id) {
+            all.push((found, file));
         }
     }
     ui.separator();
     for (maker, mut all) in makers {
-        all.sort_by_key(|f| f.name.to_lowercase());
+        all.sort_by_key(|f| f.0.name.to_lowercase());
         ui.menu_button(maker, |ui| {
             egui::ScrollArea::vertical()
                 .max_height(420.)
                 .show(ui, |ui| {
-                    for found in all {
+                    for (found, file) in all {
                         let name = if found.name.trim().is_empty() {
                             &found.id
                         } else {
                             &found.name
                         };
-                        if ui.button(name).clicked() {
-                            chosen = Some(fresh(found));
+                        // Many are there in both formats.
+                        let press = match format(file) == VST3 {
+                            true => ui.button(format!("{name} (VST3)")),
+                            false => ui.button(name),
+                        };
+                        if press.clicked() {
+                            chosen = Some(fresh(found, file));
                             ui.close();
                         }
                     }

@@ -19,10 +19,17 @@ path="src/main.rs"
 name="gain"
 crate-type=["cdylib"]
 
+# The same for VST3.
+[[example]]
+name="dim"
+crate-type=["cdylib"]
+
 [dependencies]
 brotools-hosting={path="../hosting"}
 clack-host="0.2"
 clack-extensions={version="0.2",features=["clack-host","audio-ports","latency","log","params","state","tail","thread-check"]}
+# VST3, see src/com.rs. The wrapper of CLAP brings it as well.
+libloading="0.8"
 
 [target.'cfg(unix)'.dependencies]
 rustix={version="1",features=["stdio"]}

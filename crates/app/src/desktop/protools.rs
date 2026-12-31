@@ -287,6 +287,7 @@ impl Studio {
         next.tracks.iter_mut().for_each(|t| t.origin = None);
         self.save_native(next, path)?;
         self.original = None;
+        self.origins.clear();
         self.saved = self.doc.clone();
         self.recovery.clean();
         Ok(())
@@ -454,6 +455,7 @@ impl Studio {
         } = asked;
         let original = self.original.as_mut().ok_or("no Pro Tools file is open")?;
         let lost = out.edits;
+        let places = out.numbers.clone();
         let mut said = match lost {
             0 => "Saved".to_owned(),
             1 => "Saved without 1 edit, which is still open here".to_owned(),
@@ -476,7 +478,7 @@ impl Studio {
         for wrong in wrong(&out) {
             said += &format!(" · {wrong}");
         }
-        let (doc, mut reopened) = match to {
+        let (mut doc, mut reopened) = match to {
             None => {
                 let reopened = out.reopened.clone();
                 let backup = original.replace(out)?;
@@ -509,13 +511,18 @@ impl Studio {
         if let (Some(original), Numbers::Keep) = (&mut self.original, numbers) {
             original.keep_numbers();
         }
+        // New tracks are known by a number from now on. That is no edit.
+        for (at, origin) in places {
+            doc.tracks[at].origin = Some(origin);
+            let mark = doc.tracks[at].props.mark.id();
+            self.origins.extend(mark.map(|m| (m, origin)));
+        }
+        keep_marks(&mut reopened, &doc);
         // Read back from the file, but still the same tracks. Those of the last
         // save are the ones in the file, even if they are deleted here.
         keep_marks(&mut reopened, self.saved.as_ref().unwrap_or(&doc));
         reopened.mark_tracks();
         self.saved = Some(if lost == 0 { doc.clone() } else { reopened });
-        // Another file has other paths, and may have been read anew.
-        let mut doc = doc;
         doc.mark_clips();
         self.doc = Some(doc);
         self.edits += 1;
@@ -548,8 +555,18 @@ impl Studio {
         self.editing.replaces = true;
         self.take_up(opened.session, opened.project, MediaPool::default())?;
         self.original = opened.original;
+        // It counts its tracks anew.
+        self.origins.clear();
         self.left_out = opened.left_out;
         Ok(known)
+    }
+    /// Tracks of a step from before a save are still the ones that it wrote.
+    pub(super) fn know_origins(&mut self) {
+        let tracks = self.doc.iter_mut().flat_map(|d| &mut d.tracks);
+        for track in tracks.filter(|t| t.origin.is_none()) {
+            let mark = track.props.mark.id();
+            track.origin = mark.and_then(|m| self.origins.get(&m).copied());
+        }
     }
 
     pub(super) fn unwritten_window(&mut self, ctx: &egui::Context) {
