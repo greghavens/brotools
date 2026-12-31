@@ -342,6 +342,8 @@ impl One {
             let mut room = ParamInfoBuffer::new();
             let own = all.get_info(&plugin, n, &mut room)?;
             let is = |flag| own.flags.contains(flag);
+            let range = own.min_value..=own.max_value;
+            let now = all.get_value(&plugin, own.id);
             let knob = Knob {
                 id: own.id.get(),
                 name: text(own.name),
@@ -349,6 +351,9 @@ impl One {
                 least: own.min_value,
                 most: own.max_value,
                 start: own.default_value,
+                now: now
+                    .filter(|x| range.contains(x))
+                    .unwrap_or(own.default_value),
                 kind: Kind {
                     steps: is(ParamInfoFlags::IS_STEPPED),
                     automated: is(ParamInfoFlags::IS_AUTOMATABLE),
