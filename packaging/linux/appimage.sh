@@ -3,9 +3,11 @@
 set -euo pipefail
 version=$(scripts/version.sh)
 cargo build --release --locked -p brotools --bin brotools --features "${FEATURES:-}"
+cargo build --release --locked -p brotools-plugin-native --bin brotools-plugin-helper
 app=$(mktemp -d)/AppDir
 share=$app/usr/share
 install -Dm755 "$CARGO_TARGET_DIR/release/brotools" "$app/usr/bin/brotools"
+install -Dm755 "$CARGO_TARGET_DIR/release/brotools-plugin-helper" "$app/usr/bin/brotools-plugin-helper"
 install -Dm755 packaging/linux/AppRun "$app/AppRun"
 install -Dm644 packaging/linux/brotools.desktop "$share/applications/brotools.desktop"
 install -Dm644 packaging/linux/brotools.xml "$share/mime/packages/brotools.xml"

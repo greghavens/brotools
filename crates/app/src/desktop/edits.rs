@@ -1053,7 +1053,9 @@ impl Studio {
                 let found = doc.tracks.get(*track).and_then(|t| t.clips.get(*clip));
                 let from = found.ok_or("choose a clip")?.start;
                 let by = i128::from(*to) - i128::from(from);
-                let by = i64::try_from(by).map_err(|_| "move exceeds the timeline")?;
+                let by = i64::try_from(by).map_err(
+                    |_| "this is too far for one move, so take it half of the way first",
+                )?;
                 let one = (*track, *clip);
                 let clips = match self.selection == Some(one) && !self.ranged() {
                     true => self.work()?.whole()?.clone(),
@@ -1683,6 +1685,10 @@ impl Studio {
     }
     /// Select a range, with the insertion point and the target at its start.
     pub(super) fn mark(&mut self, span: tools::Span) -> Result<()> {
+        let latest = brotools_engine::LATEST;
+        if span.range().end > self.end.max(latest) {
+            return Err(format!("there is nothing beyond {latest} samples to select").into());
+        }
         self.selection = None;
         self.editing.trims = None;
         self.zooming.toggle.forget_span();

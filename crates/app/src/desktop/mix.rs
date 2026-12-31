@@ -264,6 +264,8 @@ pub(super) enum Wire {
     Change(usize, usize, BusSend),
     Unsend(usize, usize),
     Insert(usize, &'static str),
+    /// A plug-in of others.
+    Found(usize, Box<brotools_engine::plugins::Insert>),
 }
 
 impl Wire {
@@ -276,6 +278,7 @@ impl Wire {
             Self::Change(_, n, send) => Self::Change(i, n, send),
             Self::Unsend(_, n) => Self::Unsend(i, n),
             Self::Insert(_, id) => Self::Insert(i, id),
+            Self::Found(_, new) => Self::Found(i, new),
         }
     }
 }
@@ -733,7 +736,7 @@ impl Studio {
         let mut next = before.clone();
         // The slot that is filled, which is the next free one.
         let filled = match &wire {
-            Wire::Insert(i, _) => Some((true, next.tracks[*i].inserts.len())),
+            Wire::Insert(i, _) | Wire::Found(i, _) => Some((true, next.tracks[*i].inserts.len())),
             Wire::Send(i, _) | Wire::Bus(i) => Some((false, next.tracks[*i].routing.sends.len())),
             _ => None,
         };
@@ -741,6 +744,7 @@ impl Studio {
             Wire::Insert(i, id) => {
                 next.tracks[i].inserts.push(self.rack.shelf.fresh(id));
             }
+            Wire::Found(i, new) => next.tracks[i].inserts.push(*new),
             Wire::Output(i, bus) => next.tracks[i].routing.output = bus,
             Wire::Send(i, bus) => next.tracks[i].routing.sends.push(BusSend {
                 bus,

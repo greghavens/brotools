@@ -1,0 +1,53 @@
+//! Opens the files of CLAP plug-ins. See `private/notes/ARCHITECTURE.md` for why this
+//! takes unsafe code.
+//!
+//! None of it can be called from another crate: it is part of the helper program alone,
+//! which runs one plug-in and has nothing to lose.
+use brotools_hosting::{
+    Result,
+    clap::{Found, LONG, MOST},
+};
+use clack_host::prelude::PluginEntry;
+use std::{ffi::CStr, path::Path};
+
+pub(crate) fn load(file: &Path) -> Result<PluginEntry> {
+    // On a Mac it is a folder, and elsewhere a file.
+    let there = std::fs::metadata(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let bundle = cfg!(target_os = "macos") && there.is_dir();
+    if !there.is_file() && !bundle {
+        return Err(format!("{} is no plug-in", file.display()).into());
+    }
+    // SAFETY: the file has to be a library for this system that keeps to the CLAP
+    // interface, and nothing can prove that. Opening it already runs its code. So
+    // this happens only in the helper, a process of its own that has nothing to
+    // lose: Bro Tools goes on without it. The file was chosen by the user, or lies in
+    // a folder for CLAP plug-ins, and `scan` has looked at its header.
+    #[allow(unsafe_code)]
+    let entry = unsafe { PluginEntry::load(file) };
+    entry.map_err(|e| format!("{}: {e}", file.display()).into())
+}
+/// What a file has. Runs its code.
+pub(crate) fn list(file: &Path) -> Result<Vec<Found>> {
+    let entry = load(file)?;
+    let factory = entry.get_plugin_factory();
+    let factory = factory.ok_or("the file has no plug-ins")?;
+    let text = |s: Option<&CStr>| -> String {
+        let s = s.map(|s| s.to_string_lossy()).unwrap_or_default();
+        let plain = s.chars().map(|c| if c.is_control() { ' ' } else { c });
+        plain.take(LONG).collect()
+    };
+    let all = factory.plugin_descriptors().take(MOST);
+    let all = all.filter_map(|d| {
+        // One that cannot be named later is left out.
+        let id = d.id()?.to_str().ok()?;
+        let fits = !id.is_empty() && id.len() <= LONG && !id.contains(char::is_control);
+        fits.then(|| Found {
+            id: id.into(),
+            name: text(d.name()),
+            vendor: text(d.vendor()),
+            version: text(d.version()),
+            instrument: d.features().any(|f| f == c"instrument"),
+        })
+    });
+    Ok(all.collect())
+}

@@ -617,7 +617,7 @@ impl Studio {
             length: (u64::from(old.ppq) * 3 / 5).max(1),
         };
         small.edit_note(0, None, Some(note))?;
-        let player = small.audition(&self.path, &mut self.pool)?;
+        let player = self.sounding(|s| small.audition(&s.path, &mut s.pool))?;
         self.editors.heard += 1;
         self.quiet_auditions();
         if self.deaf() {

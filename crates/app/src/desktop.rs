@@ -32,6 +32,7 @@ mod follow;
 mod freeze;
 mod groups;
 mod hear;
+mod hosts;
 mod icons;
 mod import_data;
 mod inputs;
@@ -97,6 +98,7 @@ mod zooming;
 use super::*;
 use brotools_engine::{Depth, History, MediaPool};
 use eframe::egui::{self, Align2, Color32 as C, FontId, Rect, RichText, Stroke, pos2, vec2};
+pub(crate) use hosts::pool;
 use picker::FileDialog;
 
 const BG: C = skin::WINDOW;
@@ -144,6 +146,7 @@ pub fn launch(path: Option<PathBuf>) -> Result<()> {
             let used = |name: &str| surfaces.user(name).is_some();
             studio.inputs.load(&cc.egui_ctx, used);
             studio.rack.shelf.load();
+            studio.hosts.load();
             studio.toolbars.load();
             let zoom = &mut studio.zooming.toggle.choices;
             let keypad = &mut studio.keypad.choices;
@@ -249,6 +252,8 @@ type Prepared = (
     Option<String>,
     Option<u32>,
     Option<audio_io::Pick>,
+    // See `hosts::Hosts::stamp`.
+    u64,
 );
 #[derive(Default)]
 struct Studio {
@@ -259,6 +264,7 @@ struct Studio {
     recovery: recovery::Recovery,
     collection: Option<media::Job>,
     freezer: freeze::Freezer,
+    hosts: hosts::Hosts,
     io: audio_io::Setup,
     setup_open: bool,
     score: brotools_engine::midi::Score,
@@ -280,6 +286,8 @@ struct Studio {
     gain_editor: Option<automation::GainEditor>,
     doc: Option<Session>,
     saved: Option<Session>,
+    /// The file as it was read, if that is not `saved`. Its plug-ins got numbers since.
+    disk: Option<Session>,
     /// Opened from another format and never saved as a Bro Tools project.
     unsaved: bool,
     /// The Pro Tools file this session came from and is saved to.
@@ -493,16 +501,33 @@ fn clip_members(session: &Session, index: usize, clip: usize) -> Result<Vec<usiz
     Ok(vec![index, other])
 }
 
+/// A clip as a drag would leave it, or none where the move is refused.
+fn shifted(clip: &brotools_engine::Clip, by: i128) -> Option<brotools_engine::Clip> {
+    let by = i64::try_from(by).ok()?;
+    let start = clip.start.checked_add_signed(by)?;
+    let end = start.checked_add(clip.frames)?;
+    // One that is too late already may come back.
+    (end <= brotools_engine::LATEST || by <= 0).then(|| brotools_engine::Clip {
+        start,
+        ..clip.clone()
+    })
+}
 /// The outline of a clip as a drag would leave it, with its ramps.
 fn ghost(p: &egui::Painter, row: Rect, clip: &brotools_engine::Clip, x: impl Fn(u64) -> f32) {
-    let end = clip.start + clip.frames;
+    let end = clip.start.saturating_add(clip.frames);
     let shape = Rect::from_x_y_ranges(x(clip.start)..=x(end), row.y_range()).shrink2(vec2(0., 1.));
     let line = Stroke::new(2_f32, C::WHITE);
     p.rect_stroke(shape, 4., line, egui::StrokeKind::Inside);
     if let Some(f) = clip.fades {
         let top = |at| pos2(x(at), shape.top());
         if f.fade_in > 0 && f.first == clip.offset {
-            p.line_segment([shape.left_bottom(), top(clip.start + f.fade_in)], line);
+            p.line_segment(
+                [
+                    shape.left_bottom(),
+                    top(clip.start.saturating_add(f.fade_in)),
+                ],
+                line,
+            );
         }
         if f.fade_out > 0 && f.end == clip.offset + clip.frames {
             p.line_segment([top(end - f.fade_out), shape.right_bottom()], line);
@@ -849,8 +874,22 @@ impl Studio {
         self.status = if back { "Undone" } else { "Redone" }.into();
         Ok(())
     }
-    /// Take over an edited session, unless the edit reached a frozen track.
-    fn refresh(&mut self, mut doc: Session, path: PathBuf, pool: MediaPool) -> Result<()> {
+    /// Take over an edited session, unless the edit reached a frozen track or went
+    /// beyond the latest time.
+    fn refresh(&mut self, doc: Session, path: PathBuf, pool: MediaPool) -> Result<()> {
+        self.replace(doc, path, pool, true)
+    }
+    /// The same with what was just recorded, which is kept wherever it lies.
+    fn keep_take(&mut self, doc: Session) -> Result<()> {
+        self.replace(doc, self.path.clone(), self.pool.clone(), false)
+    }
+    fn replace(
+        &mut self,
+        mut doc: Session,
+        path: PathBuf,
+        pool: MediaPool,
+        bound: bool,
+    ) -> Result<()> {
         if let Some(old) = self.doc.as_ref().filter(|_| self.path == path) {
             if let Err(e) = old.check_frozen(&doc) {
                 self.editing.steady = Default::default();
@@ -858,9 +897,19 @@ impl Studio {
             }
             doc.keep_listed(old);
         }
-        self.take_up(doc, path, pool)
+        self.take_in(doc, path, pool, bound)
     }
-    fn take_up(&mut self, mut doc: Session, path: PathBuf, mut pool: MediaPool) -> Result<()> {
+    /// Another session, or an earlier state of this one.
+    fn take_up(&mut self, doc: Session, path: PathBuf, pool: MediaPool) -> Result<()> {
+        self.take_in(doc, path, pool, false)
+    }
+    fn take_in(
+        &mut self,
+        mut doc: Session,
+        path: PathBuf,
+        mut pool: MediaPool,
+        bound: bool,
+    ) -> Result<()> {
         if self.tape.live.is_some() {
             return Err(live::BUSY.into());
         }
@@ -868,6 +917,14 @@ impl Studio {
         let steady = std::mem::take(&mut self.editing.steady);
         let carry = std::mem::take(&mut self.editing.carry);
         let replaces = std::mem::take(&mut self.editing.replaces) || self.path != path;
+        if replaces && self.hosts.is_asking() {
+            return Err("wait until the session is saved".into());
+        }
+        let plugs = self.hosts.next(replaces);
+        hosts::Hosts::equip(plugs.as_ref(), &mut pool);
+        if let Some(plugs) = &plugs {
+            plugs.settle(&mut doc, self.doc.as_ref().filter(|_| !replaces));
+        }
         // An edit that leaves the clips alone leaves those of the last trim too.
         let alike = |old: &Session| {
             let clips = |d: &Session| d.tracks.iter().map(|t| t.clips.len()).collect::<Vec<_>>();
@@ -901,12 +958,19 @@ impl Studio {
             self.recovery.changed();
             return Ok(());
         }
-        let plan = doc.audition(&path, &mut pool)?;
-        let end = plan.end();
-        let score = plan.into_score();
-        let peaks = waves::load(&doc, &path, &pool)?;
+        let made = doc.audition(&path, &mut pool).and_then(|plan| {
+            let end = plan.end();
+            if let Some(old) = self.doc.as_ref().filter(|_| bound && self.path == path) {
+                old.check_latest(&doc, [self.end, end])?;
+            }
+            let peaks = waves::load(&doc, &path, &pool)?;
+            Ok((end, plan.into_score(), peaks))
+        });
+        // The plug-ins have followed the edited session, and now go back.
+        let (end, score, peaks) = made.inspect_err(|_| self.hosts.follow(self.doc.as_ref()))?;
         let carry = carry && !self.paused && self.playback.is_some();
         // Nothing can fail from here on.
+        self.hosts.install(plugs);
         match replaces {
             true => {
                 // What was chosen belongs to the session before, even if this one
@@ -1088,10 +1152,13 @@ impl Studio {
         let playback = playback.inspect_err(|_| self.disarm_rides())?;
         let counting = playback.ctrl.waits.load(Relaxed) > 0;
         self.riding.begin(&playback, goes_on);
+        let stamp = playback.stamp;
         self.playback = Some(playback);
         self.paused = false;
         self.aside = false;
         self.prepared = self.setup();
+        // Another plug-in can be open by now, which this one is without.
+        self.prepared.4 = stamp;
         let told = if counting { count::TOLD } else { "Playing" };
         self.transport_status = told.into();
         self.playback_warning.clear();
@@ -1271,6 +1338,20 @@ impl Studio {
             self.give_up_wait();
             return Ok(());
         }
+        let mut captured = None;
+        if matches!(a, Action::Save(_) | Action::RecoveryCopy) {
+            captured = self.hosts.captured();
+            if captured.is_none() {
+                // What is held right now belongs to it.
+                self.commit_pending_mix();
+                if let Some(doc) = &self.doc
+                    && self.hosts.ask(doc, &self.path, &a)?
+                {
+                    self.status = "Waiting for the plug-ins to save their settings".into();
+                    return Ok(());
+                }
+            }
+        }
         if matches!(a, Action::Wait) {
             self.turn_wait();
             return Ok(());
@@ -1365,6 +1446,7 @@ impl Studio {
                 let mut note = String::new();
                 let mut left_out = Vec::new();
                 let original;
+                let mut read = None;
                 if foreign {
                     let opened = open_foreign(&p)?;
                     original = opened.original;
@@ -1380,6 +1462,7 @@ impl Studio {
                     self.take_up(found.session, found.project, MediaPool::default())?;
                 } else {
                     let doc = Session::load(&p)?;
+                    read = Some(doc.clone());
                     original = None;
                     self.editing.replaces = true;
                     self.take_up(doc, p.clone(), MediaPool::default())?;
@@ -1405,6 +1488,9 @@ impl Studio {
                 self.playback_warning.clear();
                 self.transport_status.clear();
                 self.saved = if snapshot { None } else { self.doc.clone() };
+                self.disk = read
+                    .filter(|_| !snapshot)
+                    .filter(|r| self.doc.as_ref() != Some(r));
                 if !snapshot {
                     self.recovery.clean();
                 }
@@ -1487,46 +1573,14 @@ impl Studio {
                     }
                 );
             }
-            Action::Save(copy) => {
-                if self.original.is_some() {
-                    return self.save_pro_tools(copy);
-                }
-                let Some(doc) = &self.doc else { return Ok(()) };
-                if !copy
-                    && !self.unsaved
-                    && let Some(old) = &self.saved
-                {
-                    let backup = doc.save_revision(&self.path, old, &mut self.pool)?;
-                    self.status = format!("Saved · Previous version in {}", backup.display());
-                    self.tell_loose();
-                } else {
-                    let mut dialog =
-                        FileDialog::new().add_filter("Bro Tools session", &["brotools", "json"]);
-                    if self.unsaved
-                        && let (Some(folder), Some(name)) =
-                            (self.path.parent(), self.path.file_name())
-                    {
-                        dialog = dialog
-                            .set_directory(folder)
-                            .set_file_name(name.to_string_lossy());
-                    } else {
-                        dialog = dialog.set_file_name("Session.brotools");
-                    }
-                    let Some(mut path) = dialog.save_file() else {
-                        return Ok(());
-                    };
-                    if path.extension().is_none() {
-                        path.set_extension("brotools");
-                    }
-                    let next = doc.rebase(&self.path, &path)?;
-                    self.save_native(next, path)?;
-                }
-                self.saved = self.doc.clone();
-                self.unsaved = false;
-                self.recovery.clean();
-            }
+            Action::Save(copy) => self.save(copy, captured)?,
             Action::RecoveryCopy => {
-                let Some(doc) = &self.doc else { return Ok(()) };
+                let captured = captured.map(|c| c.doc).or_else(|| {
+                    let mut doc = self.doc.clone()?;
+                    self.hosts.note(&mut doc);
+                    Some(doc)
+                });
+                let Some(doc) = captured else { return Ok(()) };
                 if let Some(mut path) = FileDialog::new()
                     .set_title("Save edits without verifying or copying audio")
                     .add_filter("Bro Tools session", &["brotools"])
@@ -1892,6 +1946,7 @@ impl Studio {
             self.io.output.clone(),
             self.io.block,
             self.io.output_pick,
+            self.hosts.stamp(),
         )
     }
     /// Whether the input of a track is heard in place of its recording.
@@ -1912,10 +1967,13 @@ impl Studio {
     }
     /// The session as the solo and input buttons leave it.
     fn player(&mut self, doc: &Session) -> Result<Player> {
-        let mut player = doc.metered(&self.path, &mut self.pool)?;
+        let player = self.sounding(|own| -> Result<Player> {
+            let mut player = doc.metered(&own.path, &mut own.pool)?;
+            own.add_keys(doc, &mut player);
+            Ok(player)
+        })?;
         // Read once it is told where to begin.
         self.click.wire(doc, &player.controls());
-        self.add_keys(doc, &mut player);
         self.riding.fresh(&*doc.heard()?, player.delays());
         self.meters.clear();
         let m = player.mixer();
@@ -2497,7 +2555,7 @@ impl Studio {
             existing.tracks.append(&mut next.tracks);
             next = existing;
         }
-        self.refresh(next, project, self.pool.clone())?;
+        self.replace(next, project, self.pool.clone(), false)?;
         if let Some(previous) = before {
             self.history.record(previous);
         }
@@ -3351,12 +3409,13 @@ impl Studio {
                         p.vline(x(to), row.y_range(), Stroke::new(2_f32, C::WHITE));
                         // All that is selected with it goes along.
                         let own = edits::picked(doc, (i, clip)).unwrap_or_default();
-                        for (t, c) in own {
-                            let mut ghost = doc.tracks[t].clips[c].clone();
-                            let by = to as i64 - from as i64;
-                            ghost.start = ghost.start.saturating_add_signed(by);
-                            ghosts.push((t, ghost));
-                        }
+                        let by = i128::from(to) - i128::from(from);
+                        let moved = |(t, c): (usize, usize)| {
+                            Some((t, shifted(&doc.tracks[t].clips[c], by)?))
+                        };
+                        // What cannot be dropped has no outline.
+                        let moved = own.into_iter().map(moved).collect::<Option<Vec<_>>>();
+                        ghosts.extend(moved.unwrap_or_default());
                         if touch.drag_stopped() {
                             self.drag = None;
                             action = Some(Action::Move(i, clip, to));
@@ -3446,7 +3505,7 @@ impl Studio {
             for (t, clip) in &ghosts {
                 if let Some((_, row)) = rows.iter().find(|row| row.0 == *t) {
                     let whole = Rect::from_x_y_ranges(
-                        x(clip.start)..=x(clip.start + clip.frames),
+                        x(clip.start)..=x(clip.start.saturating_add(clip.frames)),
                         row.y_range(),
                     );
                     // Its full height, also where a part of the track is out of sight.
@@ -3619,6 +3678,90 @@ impl Studio {
 }
 impl Studio {
     /// Writes a new project and goes on in it.
+    /// Writes one revision of the session. Whatever was edited since that was captured
+    /// goes on being the open session, and stays unsaved.
+    fn save(&mut self, copy: bool, captured: Option<hosts::Captured>) -> Result<()> {
+        let Some(open) = self.doc.clone() else {
+            return Ok(());
+        };
+        let (doc, mut later) = match captured {
+            Some(own) if own.base == open => (own.doc, None),
+            Some(own) => (own.doc, Some(open)),
+            None => {
+                let mut doc = open;
+                self.hosts.note(&mut doc);
+                (doc, None)
+            }
+        };
+        if later.is_some() && self.original.is_some() {
+            // Its questions are about the session that is open.
+            return Err(
+                "the session was edited while the plug-ins said their settings, so nothing was \
+                 saved. Save it once more"
+                    .into(),
+            );
+        }
+        self.doc = Some(doc);
+        let made = self.write_session(copy, &mut later);
+        if let Some(mut later) = later {
+            self.hosts.note(&mut later);
+            self.doc = Some(later);
+            if self.dirty() {
+                self.recovery.changed();
+            }
+        }
+        made
+    }
+    /// The open session as it is. What was edited `later` follows it to another place.
+    fn write_session(&mut self, copy: bool, later: &mut Option<Session>) -> Result<()> {
+        if self.original.is_some() {
+            return self.save_pro_tools(copy);
+        }
+        let Some(doc) = &self.doc else { return Ok(()) };
+        if !copy
+            && !self.unsaved
+            && let Some(old) = &self.saved
+        {
+            let old = self.disk.as_ref().unwrap_or(old);
+            let backup = doc.save_revision(&self.path, old, &mut self.pool)?;
+            self.status = format!("Saved · Previous version in {}", backup.display());
+            self.tell_loose();
+        } else {
+            let mut dialog =
+                FileDialog::new().add_filter("Bro Tools session", &["brotools", "json"]);
+            if self.unsaved
+                && let (Some(folder), Some(name)) = (self.path.parent(), self.path.file_name())
+            {
+                dialog = dialog
+                    .set_directory(folder)
+                    .set_file_name(name.to_string_lossy());
+            } else {
+                dialog = dialog.set_file_name("Session.brotools");
+            }
+            let Some(mut path) = dialog.save_file() else {
+                return Ok(());
+            };
+            if path.extension().is_none() {
+                path.set_extension("brotools");
+            }
+            self.save_elsewhere(path, later)?;
+        }
+        self.saved = self.doc.clone();
+        self.disk = None;
+        self.unsaved = false;
+        self.recovery.clean();
+        Ok(())
+    }
+    fn save_elsewhere(&mut self, path: PathBuf, later: &mut Option<Session>) -> Result<()> {
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let next = doc.rebase(&self.path, &path)?;
+        // Both or none, as they have to be in the same place.
+        let moved = later.as_ref().map(|l| l.rebase(&self.path, &path));
+        let moved = moved.transpose()?;
+        self.save_native(next, path)?;
+        *later = moved;
+        Ok(())
+    }
     fn save_native(&mut self, next: Session, path: PathBuf) -> Result<()> {
         if !path
             .extension()
@@ -3665,6 +3808,7 @@ impl Studio {
         let mut lines = [&self.recovery.error, &self.recovery.cleanup_error]
             .into_iter()
             .flatten()
+            .chain(self.hosts.words())
             .map(|e| (true, e.to_string()))
             .collect::<Vec<_>>();
         if !warning.is_empty() {
@@ -3721,6 +3865,7 @@ impl eframe::App for Studio {
         self.poll_collection(ctx);
         self.poll_scan(ctx);
         self.poll_tabs(ctx);
+        self.poll_hosts(ctx);
         self.poll_audiosuite(ctx);
         let played = self.inputs.hear();
         let [first, played] = self.part_played(played);
@@ -4100,6 +4245,9 @@ impl Studio {
             // It can have begun in this very frame.
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.status = "Export still writing · close when it completes".into();
+        } else if self.hosts.is_asking() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.status = "The session is being saved · close when it completes".into();
         } else if self.rendering() || self.suites.busy() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.status = "Render still running · cancel it or wait".into();
@@ -4120,6 +4268,11 @@ impl Studio {
             self.confirm_close = true;
         } else if !self.confirm_close {
             self.recovery.clean();
+            if self.recovery.close_later(ctx) && !self.allow_close {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.status = "Closing once the last autosave is written".into();
+                return;
+            }
             if self.recovery.needs_cleanup() && !self.allow_close {
                 self.close_cleanup_failed = true;
                 self.confirm_close = true;
@@ -4130,6 +4283,9 @@ impl Studio {
     }
 }
 
+#[cfg(test)]
+#[path = "desktop/latest_tests.rs"]
+mod latest_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

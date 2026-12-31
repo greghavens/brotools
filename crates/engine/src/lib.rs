@@ -34,6 +34,7 @@ pub use import_data::{
     Destination, Imported, MainPlaylist, SessionData, SessionRow, TimeMap, TrackData, Width,
 };
 pub use import_media::Fetched;
+mod latest;
 mod loose;
 pub use loose::{LATEST, Laying, Listed, Plan, Row, Seat};
 pub mod midi;
@@ -424,9 +425,12 @@ impl Session {
     }
     /// As `audition`, for a player whose strips report their levels.
     pub fn metered(&self, path: &Path, pool: &mut MediaPool) -> Result<Player> {
-        let mut player = self.plan(path, pool, true)?;
+        let stamp = pool.stamp();
+        let own = self.hosted(pool, pool.how);
+        let mut player = own.plan(path, pool, true)?;
+        player.stamp = stamp;
         if player.graph.is_none() {
-            let heard = self.heard()?;
+            let heard = own.heard()?;
             let tracks = &heard.played()?.tracks;
             (player.graph, _) = routing::Graph::compile(tracks, true, self.sample_rate)?;
         }
@@ -437,6 +441,13 @@ impl Session {
         Ok(player)
     }
     fn plan(&self, path: &Path, pool: &mut MediaPool, audition: bool) -> Result<Player> {
+        // Read ahead of them. If one opens meanwhile the player is an old one already.
+        let stamp = pool.stamp();
+        if let std::borrow::Cow::Owned(doc) = self.hosted(pool, pool.how) {
+            let mut player = doc.plan(path, pool, audition)?;
+            player.stamp = stamp;
+            return Ok(player);
+        }
         if self.version != 1 || self.sample_rate == 0 {
             return Err("invalid version or rate".into());
         }
@@ -597,6 +608,8 @@ impl Session {
             turns: 0,
             ahead: false,
             until: None,
+            whole: false,
+            stamp: pool.stamp(),
         };
         player.foresee();
         Ok(player)
@@ -849,6 +862,10 @@ pub struct Player {
     ahead: bool,
     /// The end was moved here, away from that of the session.
     until: Option<u64>,
+    /// What it plays goes into a file with all that rings on.
+    whole: bool,
+    /// What the plug-ins of others were when it was made, see `plugins::Hosts::stamp`.
+    stamp: u64,
 }
 /// So many marks of a strip are remembered. Whoever sets a new one looks first,
 /// so no more than two are ever new.
@@ -1126,6 +1143,32 @@ impl Player {
     /// Frames by which plug-ins delay the output.
     pub fn latency(&self) -> usize {
         self.graph.as_ref().map_or(0, |g| g.latency)
+    }
+    /// An error once a plug-in has left something out of what goes into a file.
+    fn sound(&self) -> Result<()> {
+        match self.graph.as_ref().and_then(|g| g.failed()) {
+            Some(why) => Err(why.into()),
+            None => Ok(()),
+        }
+    }
+    /// The plug-ins of others that it was made with. Another number in the pool by now
+    /// means that it is to be made anew.
+    pub fn stamp(&self) -> u64 {
+        self.stamp
+    }
+    /// Whether all that it plays through can be heard by now. For the callback: whatever
+    /// plays goes on until then.
+    pub fn ready(&self) -> bool {
+        let own = self.graph.as_ref().is_none_or(|g| g.ready());
+        own && self.keys.as_ref().is_none_or(|k| k.player().ready())
+    }
+    /// An error if there would be more to write by now than there was at the start.
+    fn rung_out(&self) -> Result<()> {
+        let longer = |g: &routing::Graph| g.rings_longer();
+        match self.whole && self.graph.as_ref().is_some_and(longer) {
+            true => Err(render::Longer.into()),
+            false => Ok(()),
+        }
     }
     fn processed(&self) -> bool {
         self.graph.as_ref().is_some_and(|g| g.processed)
@@ -1709,6 +1752,7 @@ impl Player {
                 let from = if at < start { start } else { end };
                 let len = (from - at).min(buf.len() as u64) as usize;
                 self.step(&mut buf[..len]);
+                self.sound()?;
                 if at >= start {
                     consume(at - late, &buf[..len], &self)?;
                 } else {
@@ -1716,7 +1760,7 @@ impl Player {
                 }
                 at += len as u64;
             }
-            return Ok(());
+            return self.rung_out();
         }
         self.seek(range.start);
         self.play();
@@ -1729,10 +1773,12 @@ impl Player {
         }
         Ok(())
     }
-    /// The whole session, including delay and reverb tails after its end.
+    /// The whole session, including delay and reverb tails after its end. With plug-ins
+    /// of others use `Session::bounce_file`.
     pub fn bounce(mut self, path: &Path) -> Result<()> {
         // Settle live controls first, since they decide how long tails last.
         self.silence();
+        self.whole = true;
         let end = self.end + self.master_tail();
         self.write(path, 0..end)
     }

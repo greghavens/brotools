@@ -1494,3 +1494,116 @@ fn clicks_of_a_count_off_reach_their_output_in_time() -> Result<()> {
     assert!(heard[heard.len() - 400..].iter().all(|x| *x == 0.));
     Ok(())
 }
+
+/// A plug-in in another process that is not there yet, and makes silence once it is.
+struct Slow(Arc<AtomicBool>);
+impl brotools_engine::plugins::Host for Slow {
+    fn latency(&self) -> usize {
+        0
+    }
+    fn start(&self, _: u32) -> Box<dyn brotools_engine::plugins::Outside> {
+        Box::new(Self(self.0.clone()))
+    }
+}
+impl brotools_engine::plugins::Outside for Slow {
+    fn run(&mut self, audio: &mut [[f32; 2]]) {
+        // Nobody could take this for the music.
+        let ready = self.0.load(Relaxed);
+        audio.fill([if ready { 0. } else { 1. }; 2]);
+    }
+    fn reset(&mut self) {}
+    fn ready(&self) -> bool {
+        self.0.load(Relaxed)
+    }
+}
+fn slow(ready: &Arc<AtomicBool>) -> brotools_engine::plugins::Insert {
+    brotools_engine::plugins::Insert {
+        outside: Some(brotools_engine::plugins::Hosted(Arc::new(Slow(
+            ready.clone(),
+        )))),
+        ..brotools_engine::plugins::Insert::new("outside")
+    }
+}
+/// The same music, through this plug-in.
+fn through(desk: &Desk, ready: &Arc<AtomicBool>) -> Result<Player> {
+    let project = desk.dir.path().join("Backing.brotools");
+    let mut doc = Session::stems(&project, &[desk.dir.path().join("Backing.wav")])?;
+    doc.tracks[0].inserts = vec![slow(ready)];
+    doc.prepare(&project)
+}
+#[test]
+fn what_plays_goes_on_until_the_plug_ins_of_the_next_can_be_heard() -> Result<()> {
+    let mut desk = Desk::new(2, 0, 256, &[])?;
+    let (music, player) = backing(desk.dir.path(), 48000, 40_000)?;
+    let mut a = desk.out.play(player, None)?;
+    let mut heard = desk.steps(4);
+    let [one, two] = [(); 2].map(|()| Arc::new(AtomicBool::new(false)));
+    let player = through(&desk, &one)?;
+    let mut b = desk.out.follow(player, &mut a)?;
+    heard.extend(desk.steps(10));
+    // The next one is where the other has got to, for whoever looks.
+    let at = a.ctrl.position.load(Relaxed);
+    assert!(at.abs_diff(b.ctrl.position.load(Relaxed)) <= 256 && at > 3_000);
+    // Another comes ahead of it, which follows the one that is heard.
+    let player = through(&desk, &two)?;
+    let c = desk.out.follow(player, &mut b)?;
+    heard.extend(desk.steps(10));
+    assert!(b.ctrl.done.load(Relaxed) && !a.ctrl.retire.load(Relaxed));
+    let left = heard.as_chunks::<2>().0.iter().map(|f| f[0]);
+    for (n, (x, m)) in left.zip(&music).enumerate() {
+        assert!((x - m[0].clamp(-1., 1.)).abs() < 1e-6, "{n}");
+    }
+    // Nobody has to wait for the one that was left out.
+    two.store(true, Relaxed);
+    desk.steps(20);
+    assert!(a.ctrl.done.load(Relaxed) && !c.ctrl.done.load(Relaxed));
+    assert!(desk.steps(4).iter().all(|x| *x == 0.));
+    assert_eq!(c.ctrl.position.load(Relaxed), 48 * 256);
+    Ok(())
+}
+#[test]
+fn nothing_waits_for_a_plug_in_for_ever() -> Result<()> {
+    // Neither for one that never comes, nor if the user stops, pauses or jumps.
+    for how in 0..4 {
+        let mut desk = Desk::new(2, 0, 256, &[])?;
+        let mut a = desk.out.play(desk.silence(480_000)?, None)?;
+        desk.steps(4);
+        backing(desk.dir.path(), 48000, 480)?;
+        let never = Arc::new(AtomicBool::new(false));
+        let player = through(&desk, &never)?;
+        // It is asked for nothing once it starts, as its sound is over by then.
+        let b = desk.out.follow(player, &mut a)?;
+        desk.steps(10);
+        assert!(!a.ctrl.retire.load(Relaxed), "{how}");
+        match how {
+            0 => _ = desk.steps(3 * 48_000 / 256),
+            1 => b.ctrl.end(),
+            2 => b.ctrl.command.store(PAUSE, SeqCst),
+            _ => b.ctrl.seek(400),
+        }
+        desk.steps(2);
+        assert!(a.ctrl.retire.load(Relaxed), "{how}");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_input_is_heard_as_before_until_its_plug_in_can_be() -> Result<()> {
+    let mut desk = Desk::new(2, 0, 256, &[listen(Inputs::Mono(1), 1.)])?;
+    desk.constant = Some(0.25);
+    desk.steps(20);
+    let ready = Arc::new(AtomicBool::new(false));
+    let mut track = listen(Inputs::Mono(1), 1.).1;
+    track.inserts = vec![slow(&ready)];
+    let doc = Session {
+        tracks: vec![track],
+        ..crate::desktop::blank()
+    };
+    desk.tune(&doc)?;
+    let near = |all: Vec<f32>, x: f32| all.iter().all(|y| (x - y).abs() < 1e-6);
+    assert!(near(desk.steps(40), 0.25));
+    ready.store(true, Relaxed);
+    desk.steps(10);
+    assert!(near(desk.steps(4), 0.));
+    Ok(())
+}

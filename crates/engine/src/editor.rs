@@ -289,8 +289,17 @@ struct Cached {
 #[derive(Default, Clone)]
 pub struct MediaPool {
     files: HashMap<(PathBuf, u32), Cached>,
+    /// Where the plug-ins of others come from, and what players are made for.
+    pub hosts: Option<Arc<dyn plugins::Hosts>>,
+    pub how: plugins::Use,
+    /// Whoever waits for a file can give up on the plug-ins with this.
+    pub watch: Option<Arc<Watch>>,
 }
 impl MediaPool {
+    /// See `plugins::Hosts::stamp`.
+    pub fn stamp(&self) -> u64 {
+        self.hosts.as_ref().map_or(0, |h| h.stamp())
+    }
     /// Evict obsolete media before an import. Undoable edits keep their original
     /// cache entries so a later undo cannot silently substitute a replacement.
     pub fn retain_referenced(&mut self, project: &Path, current: &Session, history: &History) {

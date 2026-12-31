@@ -15,6 +15,7 @@ asio=["cpal/asio"]
 
 [dependencies]
 brotools-engine={path="../engine"}
+brotools-hosting={path="../hosting"}
 brotools-surface={path="../surface"}
 cpal="0.18.2"
 chrono={version="0.4.43",default-features=false,features=["clock"]}
@@ -28,9 +29,6 @@ hound="3.5"
 tempfile="3"
 serde_json={version="1",features=["raw_value"]}
 sysinfo={version="0.38.4",default-features=false,features=["system"]}
-
-[dev-dependencies]
-brotools-hosting={path="../hosting"}
 
 [target."cfg(windows)".dependencies]
 winapi-util="0.1.11"

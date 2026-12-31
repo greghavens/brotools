@@ -44,6 +44,9 @@ if [ "$signed" = yes ]; then
   identity=$(security find-identity -v -p codesigning "$keychain" |
     awk '/Developer ID Application/ { print $2; exit }')
   test -n "$identity" || { echo "The certificate is not a valid Developer ID Application." >&2; exit 1; }
+  # What is inside comes first. Only the helper may load libraries of others.
+  codesign --force --options runtime --timestamp --sign "$identity" \
+    --entitlements packaging/macos/helper.plist "$app/Contents/MacOS/brotools-plugin-helper"
   codesign --force --options runtime --timestamp --sign "$identity" \
     --entitlements packaging/macos/entitlements.plist "$app"
   codesign --verify --strict "$app"

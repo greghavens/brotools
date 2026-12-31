@@ -14,7 +14,7 @@ for target in "$@"; do
   platforms+=(--filter-platform "$target")
 done
 rule=$(printf '=%.0s' {1..72})
-used=$(cargo tree --locked -p brotools --features "${FEATURES:-}" -e normal "${trees[@]}" --prefix none -f '{p}' |
+used=$(cargo tree --locked -p brotools -p brotools-plugin-native --features "${FEATURES:-}" -e normal "${trees[@]}" --prefix none -f '{p}' |
   tr -d '\r' | awk 'NF {print $1, substr($2, 2)}' | sort -u)
 crates=$(cargo metadata --locked --format-version 1 --all-features "${platforms[@]}" |
   jq -r '.packages[] | select(.source) | [.name, .version, .license // "none declared", .manifest_path,

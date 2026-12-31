@@ -3,6 +3,8 @@
 set -euo pipefail
 work=$(mktemp -d)
 export XDG_STATE_HOME="$work/state"
+# Opens no plug-in of this computer.
+export BROTOOLS_CLAP_FOLDERS=
 trap 'echo "Kept test files in $work"' EXIT
 PYTHONPATH="tools${PYTHONPATH:+:$PYTHONPATH}" python3 -c 'from validate_midi import fixture;import sys;fixture(sys.argv[1],1)' "$work/input.mid"
 target/release/brotools import-midi "$work/notes.brotools" "$work/input.mid" 48000
