@@ -172,7 +172,6 @@ fn another_session_keeps_the_choices_and_the_usual_grid() -> Result<()> {
 fn preferences_take_effect_with_ok_only() {
     let ctx = egui::Context::default();
     let mut draft = preferences::Draft {
-        trims: Default::default(),
         follows: false,
         keypad: Default::default(),
         monitor: false,
