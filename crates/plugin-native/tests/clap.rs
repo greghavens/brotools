@@ -1,7 +1,7 @@
 //! Real plug-ins in a real helper process. Both are built from this repository.
 use brotools_hosting::{
     Helper, Hosting, Result,
-    wire::{Answer, Ask, BLOCK, Block, VERSION, greeted},
+    wire::{Answer, Ask, BLOCK, Block, Kind, Knob, VERSION, greeted},
 };
 use brotools_plugin_native::{Found, name};
 use std::{
@@ -54,6 +54,15 @@ struct Talk {
 impl Talk {
     /// Opens it. Returns its delay, or why not.
     fn open(what: &str, name: &str) -> (Self, std::result::Result<u32, String>) {
+        let (talk, ready) = Self::open_at(what, name, &[]);
+        (talk, ready.map(|r| r.0))
+    }
+    /// The same with controls at these values. Returns all controls too.
+    fn open_at(
+        what: &str,
+        name: &str,
+        values: &[(u32, f64)],
+    ) -> (Self, std::result::Result<(u32, Vec<Knob>), String>) {
         let mut child = Command::new(HELPER)
             .env(ASKED, what)
             .stdin(Stdio::piped())
@@ -70,11 +79,12 @@ impl Talk {
             version: VERSION,
             rate: 48_000,
             id: name.into(),
+            values: values.into(),
         };
         open.write(talk.to.as_mut().unwrap()).unwrap();
         greeted(&mut talk.from).unwrap();
         let ready = match Answer::read(&mut talk.from).unwrap() {
-            Answer::Ready { latency, .. } => Ok(latency),
+            Answer::Ready { latency, knobs, .. } => Ok((latency, knobs)),
             Answer::Refused(why) => Err(why),
             other => panic!("{other:?}"),
         };
@@ -167,6 +177,50 @@ fn a_plug_in_plays_as_late_as_it_says() -> Result<()> {
     Ok(())
 }
 #[test]
+fn controls_are_told_and_set() -> Result<()> {
+    let own = name(ID, plugin())?;
+    let (mut talk, ready) = Talk::open_at("", &own, &[(9, 48.), (7, 1.)]);
+    let (late, knobs) = ready?;
+    // Its delay is that of the value it begins with.
+    assert_eq!(late, 48);
+    let knob = |id, name: &str, most, start, kind| Knob {
+        id,
+        name: name.into(),
+        group: "Main/Sound".into(),
+        least: 0.,
+        most,
+        start,
+        kind,
+    };
+    let [mut auto, mut steps, mut shows] = [Kind::default(); 3];
+    (auto.automated, steps.steps, shows.shows) = (true, true, true);
+    // The one with numbers that make no sense is left out.
+    let all = [
+        knob(7, "Level", 1., 0.5, auto),
+        knob(9, "Late", 100., 0., steps),
+        knob(11, "Shows", 1., 0., shows),
+    ];
+    assert_eq!(knobs, all);
+    // Set ahead of a block, it counts from its first frame on.
+    let mut level = 1.;
+    for number in 0..20u64 {
+        if number % 5 == 4 {
+            level /= 2.;
+            Ask::Set(7, level).write(talk.to.as_mut().unwrap())?;
+            // Nobody has these, and nothing comes of it.
+            Ask::Set(12_345, 1.).write(talk.to.as_mut().unwrap())?;
+            Ask::Set(u32::MAX, 1.).write(talk.to.as_mut().unwrap())?;
+        }
+        let got = audio(talk.run(number)?);
+        for (n, x) in got.iter().enumerate().skip(48) {
+            let wanted = sample(number, n - 48).map(|x| x * level as f32);
+            assert_eq!(*x, wanted, "{number} {n}");
+        }
+    }
+    talk.end();
+    Ok(())
+}
+#[test]
 fn one_channel_gets_both_sides() -> Result<()> {
     let (mut talk, _) = Talk::gain("mono");
     let mut block = Block {
@@ -232,6 +286,10 @@ fn bro_tools_opens_it_as_any_other() -> Result<()> {
     helper.env = vec![(ASKED.into(), "late".into())];
     let hosting = Hosting::open(helper, &name(ID, plugin())?, 48_000)?;
     assert!(hosting.insert().outside.is_some());
+    assert_eq!(hosting.knobs().len(), 3);
+    assert_eq!((hosting.set(7, 9.)?, hosting.set(9, 20.4)?), (1., 20.));
+    assert!(hosting.set(11, 1.).is_err() && hosting.set(1, 1.).is_err());
+    assert_eq!(hosting.values(), [(7, 1.), (9, 20.)]);
     let e = Hosting::open(Helper::new(HELPER), "clap\nx\n/none.clap", 48_000);
     assert!(e.err().unwrap().to_string().contains("none.clap"));
     Ok(())
