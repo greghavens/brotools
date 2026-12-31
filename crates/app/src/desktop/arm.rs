@@ -577,35 +577,32 @@ impl Studio {
         chosen.find(|&i| playable(doc, i) && !self.editing.steps.enters())
     }
     pub(super) fn arm(&mut self, i: usize, how: Press) {
-        if self.arm_live(i, how) {
-            return;
+        if let Err(e) = self.press_arm(i, how) {
+            self.status = format!("Error · {e}");
+        }
+    }
+    pub(super) fn press_arm(&mut self, i: usize, how: Press) -> Result<()> {
+        if let Some(done) = self.arm_live(i, how) {
+            return done;
         }
         let (stopped, picked) = (self.stopped(), self.chosen());
         if matches!(how, Press::Record(_))
             && let Some(lanes) = self.tape.live.as_ref().and_then(live::Live::by_track)
         {
-            if let Err(e) = self.punch_tracks(i, how, &(&picked & &lanes), &lanes) {
-                self.status = format!("Error · {e}");
-            }
-            return;
+            return self.punch_tracks(i, how, &(&picked & &lanes), &lanes);
         }
-        let Some(doc) = &self.doc else { return };
+        let doc = self.doc.as_ref().ok_or("open a session")?;
         if self.tape.live.is_some() && !matches!(how, Press::Input(_)) {
-            self.status = format!("Error · {}", live::BUSY);
-            return;
+            return Err(live::BUSY.into());
         }
         self.arm.single = !self.preferences.usual.latch && self.tape.live.is_none();
         let before = self.arm.clone();
         let mut new = before.clone();
-        if let Err(e) = new.press(doc, i, &picked, how, stopped) {
-            self.status = format!("Error · {e}");
-            return;
-        }
+        new.press(doc, i, &picked, how, stopped)?;
         let late = &(&new.on | &new.punch) - &before.punchable();
         if new.single && self.waiting() && self.tape.mode == live::Mode::Track && !late.is_empty() {
             // The others stay armed for the pass.
-            self.status = format!("Error · {LATE}");
-            return;
+            return Err(LATE.into());
         }
         self.arm = new;
         if self.preferences.disarms && stopped {
@@ -620,9 +617,10 @@ impl Studio {
             if self.waiting() && !late.is_empty() {
                 self.arm.on.retain(|n| !late.contains(n));
                 self.arm.punch.retain(|n| !late.contains(n));
-                self.status = format!("Error · {LATE}");
+                return Err(LATE.into());
             }
         }
+        Ok(())
     }
     /// Record Enable during a TrackPunch pass, which records these lanes.
     fn punch_tracks(
