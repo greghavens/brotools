@@ -301,6 +301,8 @@ impl Ledger {
     }
     fn renew(&mut self, knobs: Vec<Knob>) -> usize {
         self.knobs = Arc::new(knobs);
+        // The new list says where they stand by now, and which of them only show that.
+        self.shown.clear();
         let count = self.set.all().len();
         self.set = accepted(&self.knobs, self.set.all()).into_iter().collect();
         // Some may only show something by now.
@@ -313,6 +315,16 @@ impl Ledger {
     /// This place is about to start one, or has given that up.
     pub fn tries(&mut self, place: u64) {
         self.tries.insert(place);
+    }
+    /// The same in one step with a request to the owner, if there is one, for its last word.
+    pub fn prepare(&mut self, place: u64) -> Option<Arc<Slot>> {
+        self.tries(place);
+        self.owner.is_some().then(|| self.ask())
+    }
+    /// Whether anybody is there, or on the way, who will answer. If not, whoever prepares
+    /// the next one would wait for itself.
+    pub fn is_heard(&self) -> bool {
+        self.owner.is_some() || self.coming.is_some()
     }
     pub fn rests(&mut self, place: u64) {
         self.tries.remove(&place);
@@ -688,6 +700,10 @@ impl Settings {
     /// None if it takes too long to ask.
     pub fn ask(&self, until: Instant) -> Option<Request> {
         Some(Request(lock_until(&self.ledger, until)?.ask()))
+    }
+    /// See `Ledger::prepare`.
+    pub fn prepare(&self, place: u64) -> Option<Request> {
+        self.with(|l| l.prepare(place)).map(Request)
     }
     /// The truth as it is, for whoever waits no longer. None if that takes too long.
     pub fn answer(&self, until: Instant) -> Option<Truth> {
