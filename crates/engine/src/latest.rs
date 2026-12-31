@@ -81,41 +81,32 @@ fn far(doc: &Session) -> BTreeMap<&Path, Vec<Span>> {
     all
 }
 /// Whether any of them went on, or there are more of them. Parts of what was there
-/// count as that, and a clip that is gone can be another one that came back a bit.
+/// count as that, but no two for the same part. A clip that is gone can be another
+/// one that came back a bit.
 fn later(old: &BTreeMap<&Path, Vec<Span>>, new: &BTreeMap<&Path, Vec<Span>>) -> bool {
     new.iter().any(|(media, new)| {
         let old = old.get(media).map_or(&[][..], |o| o);
-        // The furthest end of all that begin no later than each.
-        let mut most = 0;
-        let ends = old.iter().map(|o| {
-            most = o.end.max(most);
-            most
-        });
-        let ends = ends.collect::<Vec<_>>();
-        let within = |n: &&Span| {
-            let count = old.partition_point(|o| o.start <= n.start);
-            count > 0 && n.end <= ends[count - 1]
-        };
-        let (stay, moved): (Vec<_>, Vec<_>) = new.iter().partition(within);
-        // The nearest end of all that begin no earlier than each.
-        let mut least = u64::MAX;
-        let nearest = stay.iter().rev().map(|n| {
-            least = n.end.min(least);
-            least
-        });
-        let mut nearest = nearest.collect::<Vec<_>>();
-        nearest.reverse();
-        let left = old.iter().filter(|o| {
-            let count = stay.partition_point(|n| n.start < o.start);
-            nearest.get(count).is_none_or(|end| *end > o.end)
-        });
-        let sorted = |ends: &mut dyn Iterator<Item = u64>| {
-            let mut ends = ends.collect::<Vec<_>>();
+        // Those that begin by now, the nearest end first, and up to where each has
+        // its parts already.
+        let mut there = BTreeMap::<(u64, usize), u64>::new();
+        let mut next = old.iter().enumerate().peekable();
+        let mut left = vec![true; old.len()];
+        let mut moved = vec![];
+        for part in new {
+            while let Some((n, own)) = next.next_if(|(_, own)| own.start <= part.start) {
+                there.insert((own.end, n), own.start);
+            }
+            let mut fits = there.range_mut((part.end, 0)..);
+            match fits.find(|(_, taken)| **taken <= part.start) {
+                Some((&(_, n), taken)) => (*taken, left[n]) = (part.end, false),
+                None => moved.push(part.end),
+            }
+        }
+        let left = old.iter().zip(left).filter(|(_, left)| *left);
+        let mut left = left.map(|(own, _)| own.end).collect::<Vec<_>>();
+        for ends in [&mut moved, &mut left] {
             ends.sort_unstable_by(|a, b| b.cmp(a));
-            ends
-        };
-        let moved = sorted(&mut moved.iter().map(|m| m.end));
-        let left = sorted(&mut left.map(|l| l.end));
+        }
         moved.len() > left.len() || moved.iter().zip(left).any(|(now, was)| *now > was)
     })
 }
@@ -197,8 +188,28 @@ mod tests {
             (&[(0, 100), (far, 101)], false),
             (&[(0, 100), (far, 100), (far - 500, 100)], false),
             (&[(far - 500, 100), (far, 100)], false),
+            // The very same again, or parts of it that overlap.
+            (&[(0, 100), (far, 100), (far, 100)], false),
+            (&[(0, 100), (far, 100), (far + 20, 10)], false),
+            (&[(0, 100), (far, 60), (far + 40, 60)], false),
         ] {
             assert_eq!(allowed(&now, &session(clips)), fine, "{clips:?}");
+        }
+        // As many as there were, such as both sides of a pair, cut or not.
+        let pair = session(&[(far, 100), (far, 100), (far + 10, 50)]);
+        for (clips, fine) in [
+            (&[(far, 100), (far, 100), (far + 10, 50)][..], true),
+            (
+                &[(far, 40), (far, 40), (far + 40, 60), (far + 40, 60)],
+                true,
+            ),
+            (&[(far, 100), (far, 100), (far + 10, 51)], false),
+            (
+                &[(far, 100), (far, 100), (far + 10, 50), (far + 10, 50)],
+                false,
+            ),
+        ] {
+            assert_eq!(allowed(&pair, &session(clips)), fine, "{clips:?}");
         }
         let at = |start| Location {
             number: 1,
