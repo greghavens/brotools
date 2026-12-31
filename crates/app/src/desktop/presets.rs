@@ -12,7 +12,7 @@ use std::{
 };
 
 pub(super) type Params = BTreeMap<String, f32>;
-const ENDING: &str = "bropreset";
+pub(super) const ENDING: &str = "bropreset";
 const IN_ROOT: &str = "Root Settings";
 const IN_SESSION: &str = "Session Settings";
 const FOLDER: &str = "Plug-In Settings";
@@ -22,6 +22,8 @@ pub(super) const USER: &str = "<user default>";
 const OWN: &str = "<session settings>";
 /// Nothing this large is one of our files.
 const LARGEST: u64 = 1 << 20;
+/// The state of a plug-in of somebody else can hold whole sounds.
+pub(super) const LARGE: u64 = 1 << 28;
 /// Entries looked at for one plug-in, and how deep the folders go.
 const MOST: usize = 4000;
 const DEEPEST: usize = 4;
@@ -246,7 +248,7 @@ fn write(path: &Path, s: &Spec, params: &Params, locked: bool, replace: bool) ->
     Ok(())
 }
 /// A name every system accepts for a file.
-fn usable(name: &str) -> bool {
+pub(super) fn usable(name: &str) -> bool {
     let odd = |c: char| c.is_control() || r#"\/:*?"<>|"#.contains(c);
     let stem = name.split('.').next().unwrap_or_default().trim_end();
     let stem = stem.to_ascii_uppercase();
@@ -548,7 +550,8 @@ impl Shelf {
         from: &Path,
         session: Option<&Path>,
     ) -> Result<Preset> {
-        let preset = read(from, s)?;
+        let name = from.file_name().unwrap_or_default().to_string_lossy();
+        let preset = read(from, s).map_err(|e| format!("{name}: {e}"))?;
         // Other programs may have changed what is there.
         self.found.clear();
         let known = self.list(s, session).iter();
