@@ -260,10 +260,12 @@ impl Studio {
             self.recovery.clean();
         } else if let Some(doc) = &self.doc {
             let file = self.original.clone();
-            if let Err(e) =
-                self.recovery
-                    .start(doc.clone(), self.path.clone(), file, self.hosts.capture())
-            {
+            if let Err(e) = self.recovery.start(
+                doc.clone(),
+                self.path.clone(),
+                file,
+                self.hosts.capture(doc),
+            ) {
                 self.recovery.error = Some(format!("Autosave unavailable · {e}"));
                 self.recovery.due = Some(Instant::now() + Duration::from_secs(15));
             }
