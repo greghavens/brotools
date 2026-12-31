@@ -272,14 +272,17 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
             if let Some(what) = playlists::menu(ui, look.doc, look.track) {
                 ask = Some(Ask::Track(what));
             }
-            if !look.doc.playlists(look.track).is_empty() {
+            let lanes = look.doc.playlists(look.track);
+            if !lanes.is_empty() {
                 ui.separator();
             }
             if ui.button("Duplicate as muted take").clicked() {
                 ask = Some(Ask::Take(Action::DuplicateTake));
             }
             if let Some(take) = track.take {
-                if ui.button("Play this take only").clicked() {
+                let mut others = lanes.iter().filter(|l| l.lane != look.track);
+                let several = take.lane != 0 || others.any(|l| !l.aside);
+                if several && ui.button("Play this take only").clicked() {
                     ask = Some(Ask::Take(Action::ChooseTake));
                 }
                 let copy = egui::Button::new("Copy loop to main");
@@ -1130,6 +1133,7 @@ pub(super) fn color(doc: &Session, i: usize) -> C {
         Some("track-instrument") => C::from_rgb(168, 112, 190),
         Some("track-folder" | "track-routing-folder") => C::from_rgb(184, 156, 92),
         Some("track-vca") => C::from_rgb(196, 104, 104),
-        _ => AUDIO[i % AUDIO.len()],
+        // Playlists that are not showing change no colour of the tracks below.
+        _ => AUDIO[doc.rows().take_while(|&n| n < i).count() % AUDIO.len()],
     }
 }
