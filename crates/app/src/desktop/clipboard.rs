@@ -20,6 +20,8 @@ pub(super) enum Audio {
     },
     /// Automation without its clips.
     Curves(special::Curves),
+    /// The points of one automation lane.
+    Points(lane_clip::Points),
 }
 /// The automation of a track in pieces, and where each one begins.
 type Curves = Vec<(u64, Automation)>;
@@ -505,7 +507,7 @@ impl Audio {
         match self {
             Self::Range { tunes, .. } => !tunes.rows.is_empty(),
             Self::Curves(all) => all.steers(),
-            Self::Clip(..) => false,
+            Self::Clip(..) | Self::Points(_) => false,
         }
     }
     /// The track for each row of notes, from this one on.
