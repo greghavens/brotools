@@ -8,9 +8,9 @@
 //! a dialog or a render has the session to itself.
 use super::*;
 use brotools_engine::{
-    Attribute, AutomationMode, Control as Knob, Kind, MuteRide, Mutes, Pan, PanPath, PanPoint,
-    PanRide, PanSide, Points, Ride, Send as BusSend, Track, Volume, level_at, muted_at, pan_at,
-    write, write_mutes, write_pan,
+    Attribute, AutomationMode, Control as Knob, GainPoint, Kind, MuteRide, Mutes, Pan, PanPath,
+    PanPoint, PanRide, PanSide, Points, Ride, Send as BusSend, Track, Volume, level_at, muted_at,
+    pan_at, write, write_mutes, write_pan,
 };
 use std::{
     borrow::Cow,
@@ -197,7 +197,7 @@ impl What {
     }
     /// There are points that move it, here or anywhere.
     pub fn is_automated(self, track: &Track, within: Option<&Range<u64>>, sums: &Sums) -> bool {
-        self.line(track)
+        self.main(track)
             .is_some_and(|line| line.moves(&sums.of(&line), within))
     }
     pub fn is_level(self) -> bool {
@@ -226,8 +226,67 @@ impl What {
             Self::Pan(side) | Self::SendPan(_, side) => Some(side),
         }
     }
+    /// What is written of it goes over what is there, and is no part of that yet.
+    pub fn is_trimmed(self, track: &Track) -> bool {
+        let own = matches!(self, Self::Volume | Self::Send(_));
+        own && track.props.automation.trim && !track.is_automation_off()
+    }
+    /// The changes over a level, as a fader and its points.
+    fn trims(self, track: &Track) -> Option<Volume> {
+        let trims = match self.slot() {
+            None => &track.props.automation.trims,
+            Some(n) => &track.routing.sends.get(n)?.trims,
+        };
+        Some(match trims[..] {
+            [] => (1., Points::default()),
+            // One alone is where the fader stands.
+            [only] => (only.gain, Points::default()),
+            _ => (1., trims.clone()),
+        })
+    }
+    fn set_trims(self, track: &mut Track, (own, points): Volume) {
+        let point = |gain| GainPoint {
+            frame: 0,
+            gain,
+            step: true,
+        };
+        let all = match points.is_empty() {
+            true if own == 1. => Points::default(),
+            true => [point(own)].into(),
+            false if own == 1. => points,
+            false => {
+                let scaled = points.iter().map(|p| GainPoint {
+                    gain: (p.gain * own).min(4.),
+                    ..*p
+                });
+                scaled.collect()
+            }
+        };
+        match self.slot() {
+            None => track.props.automation.trims = all,
+            Some(n) => {
+                if let Some(send) = track.routing.sends.get_mut(n) {
+                    send.trims = all;
+                }
+            }
+        }
+    }
+    /// The curve of the control itself, without changes that go over it.
+    fn main(self, track: &Track) -> Option<Line> {
+        if !self.is_trimmed(track) {
+            return self.line(track);
+        }
+        let own = match self.slot() {
+            None => track.volume(),
+            Some(n) => track.routing.sends.get(n)?.volume(),
+        };
+        Some(Line::Volume(own))
+    }
     /// The control moves by itself.
     fn moves(self, track: &Track) -> bool {
+        if self.is_trimmed(track) {
+            return self.trims(track).is_some_and(|t| !t.1.is_empty());
+        }
         if self.is_plugin() {
             let line = self.plug_line(track).filter(|l| l.len() > 0);
             return line.is_some() && !track.is_automation_off();
@@ -251,6 +310,9 @@ impl What {
     }
     /// Where the control stands without its automation.
     fn rest(self, track: &Track) -> Option<At> {
+        if self.is_trimmed(track) {
+            return self.trims(track).map(|t| At::Level(t.0));
+        }
         if self.is_plugin() {
             return self.plug_rest(track).map(At::Spot);
         }
@@ -262,6 +324,9 @@ impl What {
     }
     /// Where its automation has it at this frame.
     fn at(self, track: &Track, frame: u64) -> Option<At> {
+        if self.is_trimmed(track) {
+            return self.line(track)?.at(frame);
+        }
         if self.is_plugin() {
             return match track.is_automation_off() {
                 true => self.rest(track),
@@ -275,6 +340,9 @@ impl What {
         })?
     }
     fn line(self, track: &Track) -> Option<Line> {
+        if self.is_trimmed(track) {
+            return self.trims(track).map(Line::Volume);
+        }
         if self.is_plugin() {
             return self.plug_line(track);
         }
@@ -289,6 +357,9 @@ impl What {
     }
     /// Puts the control there without its automation.
     fn set(self, track: &mut Track, to: At) {
+        if let (At::Level(level), true) = (to, self.is_trimmed(track)) {
+            return self.set_trims(track, (level, Points::default()));
+        }
         if let At::Spot(spot) = to {
             return self.plug_set(track, spot);
         }
@@ -306,6 +377,9 @@ impl What {
     }
     /// The same, and takes its automation away.
     fn stand(self, track: &mut Track, to: At) {
+        if let (At::Level(level), true) = (to, self.is_trimmed(track)) {
+            return self.set_trims(track, (level, Points::default()));
+        }
         if let At::Spot(spot) = to {
             self.plug_set(track, spot);
             return self.plug_give(track, Default::default());
@@ -320,6 +394,11 @@ impl What {
     /// Has all of this line as it is. Joining the sides of a pan again could move
     /// points, and then it would no longer be what was written.
     fn give(self, track: &mut Track, line: Line) {
+        if self.is_trimmed(track)
+            && let Line::Volume(line) = line
+        {
+            return self.set_trims(track, line);
+        }
         if let Line::Spot(line) = line {
             return self.plug_give(track, line.points);
         }
@@ -332,6 +411,11 @@ impl What {
     }
     /// Only what belongs to it. The other side of a pan stays.
     fn put(self, track: &mut Track, line: Line) {
+        if self.is_trimmed(track)
+            && let Line::Volume(line) = line
+        {
+            return self.set_trims(track, line);
+        }
         if let Line::Spot(line) = line {
             return self.plug_give(track, line.points);
         }
@@ -1066,15 +1150,23 @@ impl Riding {
         }
         Some(now)
     }
+    /// The same for a lane, which leaves changes over it out.
+    fn main(&self, doc: &Session, i: usize, what: What) -> Option<Line> {
+        let track = &doc.tracks[i];
+        match what.is_trimmed(track) {
+            true => what.main(track),
+            false => self.line(doc, i, what),
+        }
+    }
     /// Its curve for a lane, with all that was written.
     pub fn trace(&self, doc: &Session, i: usize, what: What, sums: &Sums) -> Option<Trace> {
-        let line = self.line(doc, i, what)?;
+        let line = self.main(doc, i, what)?;
         let sum = sums.of(&line);
         Some(Trace(line, sum))
     }
     /// The value that its automation has here, also while that is off.
     pub fn value(&self, doc: &Session, i: usize, what: What, at: u64) -> Option<f32> {
-        self.line(doc, i, what)?.at(at).map(|at| match at {
+        self.main(doc, i, what)?.at(at).map(|at| match at {
             At::Level(v) | At::Pan(_, v) | At::Spot(v) => v,
             At::Mute(on) => f32::from(u8::from(!on)),
         })
@@ -1114,7 +1206,16 @@ impl Riding {
     /// Where a fader stands at this moment, moved by its automation, by a hand
     /// and by the VCA masters above it.
     pub fn fader(&self, doc: &Session, i: usize, at: u64) -> f32 {
+        // In trim mode it shows the change alone.
+        if What::Volume.is_trimmed(&doc.tracks[i])
+            && let Some(At::Level(level)) = self.own(doc, i, What::Volume, at)
+        {
+            return level;
+        }
         doc.fader_with(i, |n| match self.own(doc, n, What::Volume, at) {
+            Some(At::Level(level)) if What::Volume.is_trimmed(&doc.tracks[n]) => {
+                level * doc.tracks[n].level_at(at)
+            }
             Some(At::Level(level)) => level,
             _ => doc.tracks[n].level_at(at),
         })
@@ -1155,7 +1256,13 @@ impl Riding {
                 .own(doc, i, what, at)
                 .filter(|to| *to != At::Level(send.level()))
             {
-                what.set(track.to_mut(), to);
+                // The change is shown in place of the level.
+                match to {
+                    At::Level(level) => {
+                        track.to_mut().routing.sends[usize::from(n)].set_level(level);
+                    }
+                    to => what.set(track.to_mut(), to),
+                }
             }
             let mute = self.own(doc, i, What::SendMute(n), at);
             if let Some(to) = mute.filter(|to| *to != At::Mute(send.mute)) {
@@ -1239,6 +1346,9 @@ impl Riding {
                 }
                 Some(hold) => {
                     what.stand(track, hold.level);
+                    if what.is_trimmed(track) {
+                        continue;
+                    }
                     // A send takes no more than that by its level alone.
                     if let (Some(n), At::Level(level)) = (what.slot(), hold.level)
                         && let Some(send) = track.routing.sends.get_mut(n)
@@ -1451,9 +1561,14 @@ impl Studio {
         let punched = self.riding.punched.clone();
         for hold in self.riding.holds.iter_mut().filter(|h| h.open) {
             hold.hands.retain(|&hand, &mut until| !who(hand, until));
-            let mode = match punched.contains(&hold.track) {
+            let own = &doc.tracks[hold.track].props.automation;
+            // Write with trim has all but the levels in touch.
+            let apart = own.trim
+                && own.mode == AutomationMode::Write
+                && !hold.what.is_trimmed(&doc.tracks[hold.track]);
+            let mode = match punched.contains(&hold.track) || apart {
                 true => AutomationMode::Touch,
-                false => doc.tracks[hold.track].props.automation.mode,
+                false => own.mode,
             };
             // Before anything was played, no mode has latched.
             let early = hold.fresh && !begun && mode != AutomationMode::Write;
@@ -1504,6 +1619,8 @@ impl Studio {
         for (n, track) in moved.tracks.iter_mut().enumerate() {
             if what.side().is_none() {
                 if let Some(own) = self.riding.own(doc, n, what, at) {
+                    // A change moves like a level of its own.
+                    track.props.automation.trim &= !what.is_trimmed(track);
                     what.stand(track, own);
                 }
                 continue;
@@ -1530,7 +1647,15 @@ impl Studio {
             }
         } else {
             let knob = what.knob().ok_or("a button cannot be turned")?;
-            moved.turn(i, knob, goal, false)?;
+            // The masters are no part of the change that a fader shows.
+            let above = match what == What::Volume && what.is_trimmed(&doc.tracks[i]) {
+                true => moved.fader_with(i, |n| match n == i {
+                    true => 1.,
+                    false => moved.tracks[n].level(),
+                }),
+                false => 1.,
+            };
+            moved.turn(i, knob, goal * above, false)?;
         }
         let writes = group.iter().any(|&n| self.riding.open(n, what).is_some());
         for &n in &group {
@@ -1803,6 +1928,8 @@ impl Studio {
     pub(super) fn rest_rides(&mut self) {
         self.follow_ride();
         if self.give_up() {
+            self.write_rides();
+            self.coalesce_pass();
             self.end_step();
             self.mix();
         }
@@ -2067,7 +2194,8 @@ impl Studio {
             let writes = self.riding.mode(doc, i) == AutomationMode::Write;
             let writes = writes && !self.riding.leaving.contains(&i) && fits(track);
             for what in What::all(track).into_iter().filter(|_| writes) {
-                if self.riding.bar(doc, i, what).is_some() || what.is_frozen(track) {
+                let apart = track.props.automation.trim && !what.is_trimmed(track);
+                if self.riding.bar(doc, i, what).is_some() || what.is_frozen(track) || apart {
                     continue;
                 }
                 // The button of a take that is not chosen is no mute, and neither is
@@ -2124,8 +2252,61 @@ impl Studio {
             self.drop_fresh(|_| true);
         }
         self.close_all(at);
+        self.write_rides();
+        self.coalesce_pass();
         self.end_step();
         held
+    }
+    /// The pass is over, and levels take over what it changed, if that is to be
+    /// after every pass. It is part of the same step.
+    fn coalesce_pass(&mut self) {
+        // An edit that is under way finds the changes as they were.
+        let waits = self.asked() || self.riding.tails.is_some() || !self.history.is_open();
+        let after = self.preferences.trims == preferences::Coalesce::EveryPass;
+        if waits || !after || self.riding.holds.iter().any(|h| !h.fresh) {
+            return;
+        }
+        for doc in self.doc.iter_mut().chain(&mut self.mix_before) {
+            let all = (0..doc.tracks.len()).collect();
+            let mut next = doc.clone();
+            match next.coalesce_trims(&all) {
+                Ok(()) => *doc = next,
+                Err(e) => self.status = format!("Error · {e}"),
+            }
+        }
+        self.recovery.changed();
+    }
+    /// Turns trim mode of a track and its group on or off. What was changed goes
+    /// into the levels then, unless that is only to be done by hand.
+    pub(super) fn set_trim(&mut self, i: usize, on: bool) -> Result<()> {
+        if self.tape.live.is_some() {
+            return Err(live::BUSY.into());
+        }
+        self.advance();
+        self.commit_pending_mix();
+        let before = self.doc.clone().ok_or("open a session")?;
+        let own = before.followers(i, Attribute::AutomationMode);
+        let own = own.into_iter().collect::<BTreeSet<_>>();
+        if self.riding.holds.iter().any(|h| own.contains(&h.track)) {
+            return Err("stop writing automation before you enter or leave trim mode".into());
+        }
+        let mut next = before.clone();
+        for &n in &own {
+            next.tracks[n].props.automation.trim = on;
+        }
+        if !on && self.preferences.trims != preferences::Coalesce::Manually {
+            next.coalesce_trims(&own)?;
+        }
+        if next == before {
+            return Ok(());
+        }
+        self.doc = Some(next);
+        self.recovery.changed();
+        self.mix();
+        self.ready_writes();
+        self.history.record(before);
+        self.status = format!("Trim mode · {}", if on { "on" } else { "off" });
+        Ok(())
     }
     /// Nothing more is written, and what was so far stays. Returns whether
     /// anything was held.
