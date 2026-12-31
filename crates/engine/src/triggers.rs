@@ -38,6 +38,32 @@ impl Triggers {
         all.dedup_by_key(|t| t.at);
         Self { all }
     }
+    /// Takes in those of another analysis that show. Of any this near to each other
+    /// the first stays, or with `unique` the one that was here before.
+    pub fn collect(&mut self, from: &Self, shown: &[Line], near: u64, unique: bool) {
+        let there = self.all.iter().map(|t| t.at).collect::<Vec<_>>();
+        let close = |at: u64| {
+            let n = there.partition_point(|t| *t < at);
+            let both = there[n.saturating_sub(1)..].iter().take(2);
+            both.into_iter().any(|t| t.abs_diff(at) <= near)
+        };
+        let shows = |at: u64| shown.binary_search_by_key(&at, |l| l.at).is_ok();
+        let new = from.all.iter().filter(|t| shows(t.at));
+        let new = new.filter(|t| !unique || !close(t.at));
+        self.all.extend(new.map(|t| Trigger { kept: true, ..*t }));
+        self.all.sort_by_key(|t| t.at);
+        self.all.dedup_by(|next, last| {
+            let gone = next.at - last.at <= near;
+            if gone {
+                last.set = last.set.or(next.set);
+            }
+            gone
+        });
+    }
+    /// The frames of all of them.
+    pub fn places(&self) -> impl Iterator<Item = u64> + '_ {
+        self.all.iter().map(|t| t.at)
+    }
     pub fn is_empty(&self) -> bool {
         self.all.is_empty()
     }
