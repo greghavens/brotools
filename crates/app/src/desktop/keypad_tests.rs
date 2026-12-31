@@ -704,7 +704,7 @@ fn a_key_of_the_keypad_is_no_part_of_a_name() -> Result<()> {
 fn a_new_key_beside_one_that_comes_again_answers_for_itself() {
     let ctx = egui::Context::default();
     prepare(&ctx);
-    let mut pass = |took, events| {
+    let pass = |took, events| {
         let held = Held { asked: false, took };
         ctx.data_mut(|d| d.insert_temp(held_id(), held));
         let input = egui::RawInput {
@@ -728,7 +728,7 @@ fn a_new_key_beside_one_that_comes_again_answers_for_itself() {
     assert_eq!(pass(false, vec![tab(), key('0')]), []);
     let both = [(Pad::Digit(3), true), (Pad::Digit(0), false)];
     // From one button to the next takes another pass.
-    let mut soon = |first| {
+    let soon = |first| {
         let mut all = pass(false, first);
         for _ in 0..3 {
             all.extend(pass(false, vec![]));
@@ -745,7 +745,7 @@ fn a_new_key_beside_one_that_comes_again_answers_for_itself() {
     };
     assert_eq!(soon(vec![up('3'), up('0')]), both);
     assert_eq!(pass(true, vec![tab(), key('3')]), []);
-    let mut soon = |first| {
+    let soon = |first| {
         let mut all = pass(false, first);
         for _ in 0..3 {
             all.extend(pass(false, vec![]));
@@ -759,7 +759,7 @@ fn a_new_key_beside_one_that_comes_again_answers_for_itself() {
 fn keys_that_wait_keep_their_order() {
     let ctx = egui::Context::default();
     prepare(&ctx);
-    let mut pass = |events| {
+    let pass = |events| {
         let input = egui::RawInput {
             events,
             ..Default::default()
