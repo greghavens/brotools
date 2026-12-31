@@ -93,7 +93,7 @@ impl Lanes {
         all.find(|l| (l.id, l.what) == (self.next, what))
             .map(|l| l.id)
     }
-    #[cfg(test)]
+    /// The first lane that shows this.
     pub fn id(&self, i: usize, what: What) -> Option<u64> {
         let mut all = self.shown(i).iter();
         all.find(|l| l.what == what).map(|l| l.id)
