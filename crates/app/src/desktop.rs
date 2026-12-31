@@ -888,6 +888,8 @@ impl Studio {
         self.know_origins();
         let back = self.history.done() < from;
         self.status = if back { "Undone" } else { "Redone" }.into();
+        // Only now, as the steps are counted on the way.
+        self.limit_undo();
         Ok(())
     }
     /// Take over an edited session, unless the edit reached a frozen track or went
@@ -2195,7 +2197,7 @@ impl Studio {
         if self.meters.put_out(usual.lights.time()) {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
-        self.history.limit(usual.undo.into());
+        self.limit_undo();
         // One that nobody waits for never shows.
         let delay = if usual.tips { TIPS } else { 1e6 };
         if ctx.style().interaction.tooltip_delay != delay {
