@@ -38,9 +38,8 @@ pub(super) enum Command {
     SeparateOnGrid(u32),
     /// Cut all selected tracks here, each time with the beat that follows.
     SeparateBeats(BTreeMap<u64, Option<u64>>, brotools_engine::Triggers),
-    /// Fit the bars to these beats, with the meters up to the last one and behind
-    /// it. Notes can stay where they are heard.
-    MarkBeats(Vec<(u64, Place)>, [Meter; 2], bool),
+    /// Fit the bars to these beats, in this meter. Notes can stay where they are heard.
+    MarkBeats(Vec<(u64, Place)>, Meter, bool),
     /// Take clips to the bars and beats that Beat Detective found for them.
     Conform(brotools_engine::ClipMoves),
     /// Fill the gaps between clips, and fade them over for so many frames.
@@ -1103,8 +1102,8 @@ impl Studio {
                     ..Done::from("Separated at the beat triggers")
                 }
             }
-            Command::MarkBeats(marks, meters, stay) => {
-                doc.mark_beats(marks, *meters, *stay)?;
+            Command::MarkBeats(marks, meter, stay) => {
+                doc.mark_beats(marks, *meter, *stay)?;
                 let status = format!("{} bar|beat markers made", marks.len());
                 status.as_str().into()
             }
