@@ -2,7 +2,7 @@
 //! the top to the fader and its meter at the bottom.
 use super::*;
 use brotools_engine::{
-    Control as Knob, Kind, PanSide, Send as BusSend, Track, plugins::MAX_INSERTS,
+    Control as Knob, Kind, PanSide, Part, Send as BusSend, Track, plugins::MAX_INSERTS,
 };
 use skin::*;
 use std::collections::BTreeSet;
@@ -418,6 +418,11 @@ impl Studio {
                     self.status = format!("Error · {e}");
                 }
             }
+            Ask::Safe(part, on) => {
+                if let Err(e) = self.set_safe(i, part, on) {
+                    self.status = format!("Error · {e}");
+                }
+            }
             Ask::Mix(mut next) => {
                 let rack = next.inserts != doc.tracks[i].inserts;
                 if next.gain != self.riding.fader(doc, i, self.cursor)
@@ -795,7 +800,7 @@ fn strip(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Strip) -> (Option<
         .rect_filled(at(y + 2., 3., 31., part), 2., SHADE);
     head(ui, y, "AUTO");
     if !folder {
-        ask = tracks::automated(ui, at(y + 14., 5., 17., slot), track).or(ask);
+        ask = tracks::automated(ui, at(y + 14., 5., 17., slot), track, Some(Part::Output)).or(ask);
     }
     // Without the fader, what stands below it moves up.
     let (back, foot) = match look.show.faders {
