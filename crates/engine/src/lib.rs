@@ -1159,7 +1159,10 @@ impl Player {
         }
         if let Some(keys) = &mut self.keys {
             keys.follow(self.graph.as_ref(), self.monitor.as_deref());
-            keys.seek(self.pos);
+            match self.ahead {
+                true => keys.approach(self.pos),
+                false => keys.seek(self.pos),
+            }
         }
     }
     /// Read the faders and controls. A block keeps to what they are here, and a
@@ -1299,12 +1302,10 @@ impl Player {
     }
     /// The same, but a loop only begins once it is reached.
     pub fn approach(&mut self, frame: u64) {
-        self.seek(frame);
+        // The place is settled first, as plug-ins start out from there.
         self.ahead = true;
         self.pos = self.locate(frame);
-        if let Some(keys) = &mut self.keys {
-            keys.approach(frame);
-        }
+        self.silence();
     }
     /// Goes on from where another player is. One that has not reached the loop
     /// yet plays up to it.
