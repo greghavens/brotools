@@ -293,7 +293,17 @@ const NUMBERS: [&str; 10] = [
 ];
 /// Whether this can be kept, and be given back later.
 pub fn check((key, kind, flags, bytes): &Property) -> Result<()> {
-    let names = |s: &String| !s.is_empty() && !s.contains('\0');
+    // Whole addresses: a scheme, and nothing that cannot stand in one.
+    let names = |s: &String| {
+        let scheme = |s: &str| {
+            s.starts_with(|c: char| c.is_ascii_alphabetic())
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+        };
+        let odd = |c: char| c.is_whitespace() || c.is_control() || "<>\"{}|\\^`".contains(c);
+        let parts = s.split_once(':');
+        parts.is_some_and(|(a, b)| scheme(a) && !b.is_empty()) && !s.contains(odd)
+    };
     let atom = kind.strip_prefix("http://lv2plug.in/ns/ext/atom#");
     if atom.is_some_and(|k| NUMBERS.contains(&k)) {
         return Err(format!("its state has a value of the kind {kind}, which is not kept").into());

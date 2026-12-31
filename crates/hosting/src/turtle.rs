@@ -258,11 +258,15 @@ impl<'a> Reader<'a> {
         if name == "true" || name == "false" {
             return self.text(&name, false);
         }
+        let full = self.full(&name)?;
+        Ok(Term::Name(self.facts.name(&full)?))
+    }
+    /// The address that a short name stands for.
+    fn full(&self, name: &str) -> Result<String> {
         let (short, own) = name.split_once(':').ok_or("a name makes no sense")?;
         let full = self.short.get(short);
         let full = full.ok_or_else(|| format!("nobody says what {short}: is"))?;
-        let full = format!("{full}{own}");
-        Ok(Term::Name(self.facts.name(&full)?))
+        Ok(format!("{full}{own}"))
     }
     /// A short name, with what is written behind backslashes in it.
     fn name(&mut self) -> Result<String> {
@@ -363,7 +367,10 @@ impl<'a> Reader<'a> {
             self.at += 2;
             match self.text[self.at..].starts_with('<') {
                 true => self.address()?,
-                false => self.name()?,
+                false => {
+                    let name = self.name()?;
+                    self.full(&name)?
+                }
             };
         }
         self.text(&all, foreign)
