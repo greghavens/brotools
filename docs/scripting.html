@@ -73,7 +73,7 @@ brotools script takes.jsonl</code></pre>
 <p>A script is a text file with one JSON object on each line. Empty lines and lines that begin with <code>#</code> are skipped, and <code>-</code> reads the script from standard input. Each answer is printed on a line of its own:</p>
 <pre tabindex="0"><code>{"id":1,"ok":true,"result":[…],"version":1}
 {"id":2,"ok":false,"error":"record-enable a track first","version":1}</code></pre>
-<p>A script ends with the first line that is refused. A command does what its button or menu entry does, so you can undo it, and what the window would refuse is refused with the same words. Scripts answer no questions: a command that would open one is refused, and so is every change while a dialog is open.</p>
+<p>A script ends with the first line that is refused. A command does what its button or menu entry does, so you can undo it, and what the window would refuse is refused with the same words. Scripts answer no questions: a command that would open one is refused, and so is every change while a dialog is open or a control is held.</p>
 <h2 id="script-commands">Commands</h2>
 <p>Times are in samples. A <code>track</code> is its number from 1 on, or its name.</p>
 <ul>
@@ -84,12 +84,12 @@ brotools script takes.jsonl</code></pre>
   <li><code>rename</code> takes a <code>"track"</code> and a <code>"name"</code>.</li>
   <li><code>mute</code>, <code>solo</code> and <code>arm</code> take a <code>"track"</code> and <code>"on"</code>. <code>volume</code> takes a <code>"track"</code> and <code>"db"</code>, where <code>null</code> is silence.</li>
   <li><code>import</code> takes <code>"files"</code>, a list of audio files with their whole paths.</li>
-  <li><code>save</code> writes the open session to its file. <code>bounce</code> writes the whole mix to a new WAV <code>"file"</code> and answers once it is there.</li>
+  <li><code>save</code> writes the open session to its file. <code>bounce</code> writes the whole mix to a new WAV <code>"file"</code> and answers once it is there. <code>stop</code> answers once a take is in the session. Of these one can be under way at a time.</li>
   <li><code>add_location</code> takes <code>"at"</code>, and if you like an <code>"end"</code> and a <code>"name"</code>. <code>go_to_location</code> takes a <code>"number"</code>.</li>
   <li><code>undo</code> and <code>redo</code> take a step each.</li>
 </ul>
 <h2 id="your-own-program">From a program of your own</h2>
-<p>Connect to <code>$XDG_RUNTIME_DIR/brotools/script</code> on Linux or <code>~/Library/Application Support/Brotools/Script/script</code> on a Mac, write a line and read one. On Windows the file <code>%LOCALAPPDATA%\Brotools\Script\script</code> holds a <code>port</code> on this computer and a <code>secret</code>. Send <code>{"secret": "…"}</code> as the first line there, which gets no answer.</p>
+<p>Connect to <code>$XDG_RUNTIME_DIR/brotools/script</code> on Linux or <code>~/Library/Application Support/Brotools/Script/script</code> on a Mac, write a line and read one. On Windows the file <code>%LOCALAPPDATA%\Brotools\Script\script</code> holds a <code>port</code> on this computer and a <code>secret</code>. The first line there has to be <code>{"hello": "the secret"}</code>, within three seconds. It is answered with <code>{"hello":"Bro Tools","version":1}</code>, on the other systems too, where any hello will do and none is needed.</p>
 <p>A line can have 64 KB. Four scripts can be connected at once, and each gets up to 100 lines done in a second. Add <code>"version": 1</code> to a line to have it refused should a later Bro Tools understand it differently.</p>
 <nav class="next" aria-label="More documentation"><a rel="prev" href="command-line.html"><span>Previous</span>Command line</a><a rel="next" href="build.html"><span>Next</span>Building from source</a></nav>
     </main>
