@@ -1566,6 +1566,56 @@ fn step_input_has_the_keyboard_from_its_first_frame() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_note_beside_the_switch_goes_to_one_place() -> Result<()> {
+    // The page comes, or it is there and Enable is ticked.
+    for ticked in [false, true] {
+        let mut keys = monitored()?;
+        let other = second(&mut keys, vec![]);
+        let studio = &mut keys.room.studio;
+        let (path, pool) = (studio.path.clone(), studio.pool.clone());
+        studio.refresh(studio.doc.clone().unwrap(), path, pool)?;
+        studio.preferences.monitor = true;
+        studio.choose([keys.synth].into());
+        keys.room.step(4);
+        let ctx = keys.room.ctx.clone();
+        let studio = &mut keys.room.studio;
+        studio.editing.steps.pretend_to(studio.surfaces.ids[other]);
+        if ticked {
+            studio.step_input(&ctx, None, false);
+        }
+        let notes = |s: &Studio| {
+            let midi = s.doc.as_ref().unwrap().tracks[other].midi.as_ref();
+            let on = midi.unwrap().events.iter().filter(|e| e.status >> 4 == 9);
+            on.count()
+        };
+        let message = |bytes: &[u8]| {
+            let now = Instant::now();
+            brotools_surface::keys::Message::new("Upper", now, bytes).unwrap()
+        };
+        let before = notes(studio);
+        // The selected track has sounded these, and the window looks at them only now.
+        let played = [message(&[0x90, 60, 100]), message(&[0x80, 60, 0])];
+        studio.editing.steps.hear(played.into());
+        studio.editing.steps.pretend_on(true);
+        studio.step_input(&ctx, None, false);
+        assert_eq!(notes(studio), before, "{ticked}");
+        for bytes in [[0x90, 62, 100], [0x80, 62, 0]] {
+            studio.editing.steps.hear(vec![message(&bytes)]);
+            studio.step_input(&ctx, None, false);
+        }
+        assert_eq!(notes(studio), before + 1, "{ticked}");
+        // The window goes on as usual, for longer than an idle output stays open.
+        keys.room.step(4);
+        thread::sleep(REST);
+        keys.room.step(4);
+        keys.room.studio.editing.steps.pretend_on(false);
+        keys.room.studio.step_input(&ctx, None, false);
+        keys.play([0x90, 64, 100]);
+        assert!(keys.room.stall(2).iter().any(|x| *x != 0.), "{ticked}");
+    }
+    Ok(())
+}
+#[test]
 fn a_recording_to_a_file_of_its_own_lets_go_of_the_keys() -> Result<()> {
     for press in [arm::Press::Input, arm::Press::Record] {
         let mut keys = monitored()?;

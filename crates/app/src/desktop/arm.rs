@@ -572,9 +572,14 @@ impl Studio {
     /// The track of notes whose keyboard is heard because it is selected. Step
     /// Input takes the keyboard for itself.
     pub(super) fn follows(&self) -> Option<usize> {
+        self.selected_keys()
+            .filter(|_| !self.editing.steps.enters())
+    }
+    /// The same, also while Step Input has the keyboard and is to give it back.
+    pub(super) fn selected_keys(&self) -> Option<usize> {
         let doc = self.doc.as_ref().filter(|_| self.preferences.monitor)?;
         let mut chosen = self.chosen().into_iter();
-        chosen.find(|&i| playable(doc, i) && !self.editing.steps.enters())
+        chosen.find(|&i| playable(doc, i))
     }
     pub(super) fn arm(&mut self, i: usize, how: Press) {
         if let Err(e) = self.press_arm(i, how) {

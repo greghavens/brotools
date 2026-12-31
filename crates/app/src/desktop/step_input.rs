@@ -4,12 +4,13 @@ use super::*;
 use brotools_engine::{
     Shape,
     midi::NoteEdit,
+    midi_heard::{Listen, Played},
     stepping::{Change, Entered, Step, Stepper, TUPLET},
 };
 use brotools_surface::keys::Message;
 use egui::Key;
 use midi_ops::{switched, typed, upto, velocity, whole};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const STEPS: [&str; 3] = ["Undo Step", "Next Step", "Redo Step"];
 const NOTES: [u8; 7] = [1, 2, 4, 8, 16, 32, 64];
@@ -74,6 +75,12 @@ pub(super) struct StepInput {
     /// The last of them that something later was heard of. A key from before
     /// it that comes even later is not entered.
     cut: Option<Instant>,
+    /// When it took the keyboard from tracks that had it, and what those heard. That is
+    /// not entered as well.
+    taken: Option<(Instant, Vec<Listen>)>,
+    /// The keys that are down, by keyboard, channel and key, with every press in turn
+    /// and whether that was entered.
+    down: BTreeMap<(Arc<str>, u8, u8), Vec<bool>>,
     /// When the last of what came since the last frame was played, also if the
     /// wait has kept it.
     reached: Option<Instant>,
@@ -102,6 +109,8 @@ impl Default for StepInput {
             played: vec![],
             parted: vec![],
             cut: None,
+            taken: None,
+            down: BTreeMap::new(),
             reached: None,
             seen: false,
             shown: false,
@@ -153,6 +162,10 @@ impl StepInput {
         self.on = on;
     }
     #[cfg(test)]
+    pub fn pretend_to(&mut self, track: u64) {
+        self.to = Some(track);
+    }
+    #[cfg(test)]
     pub fn pretend_shown(&mut self, shown: bool) {
         (self.on, self.shown) = (true, shown);
     }
@@ -170,7 +183,8 @@ impl StepInput {
     }
     /// The tracks are others or in another order.
     pub fn forget(&mut self) {
-        self.walk = None;
+        (self.walk, self.taken) = (None, None);
+        self.down.clear();
     }
     /// Several edits were passed over, and nobody saw what came between.
     pub fn lose(&mut self) {
@@ -225,9 +239,26 @@ impl StepInput {
     }
     /// Forgets keys that are down, for example when the page closes.
     pub fn let_go(&mut self) {
+        self.down.clear();
         if let Some(walk) = &mut self.walk {
             walk.steps.let_go();
         }
+    }
+    /// What was entered so far has nothing to do with the steps from here on.
+    fn part_keys(&mut self) {
+        self.down.values_mut().flatten().for_each(|e| *e = false);
+    }
+    /// Whether a track sounded this before the keyboard was taken from it.
+    fn was_heard(&self, message: &Message) -> bool {
+        let bytes = message.bytes();
+        let played = Played {
+            port: message.port.clone(),
+            at: message.at,
+            bytes: [bytes[0], bytes[1], 0],
+        };
+        self.taken
+            .as_ref()
+            .is_some_and(|(at, all)| message.at < *at && all.iter().any(|l| l.takes(&played)))
     }
     /// Draws the page and tells which of the buttons was pressed.
     fn rows(&mut self, ui: &mut egui::Ui, tracks: &[(u64, String)]) -> Option<Press> {
@@ -409,7 +440,9 @@ impl Studio {
         let steps = &mut self.editing.steps;
         if !std::mem::replace(&mut steps.shown, true) || steps.on != steps.had {
             steps.had = steps.on;
-            self.turn_keys();
+            let gone = self.turn_keys();
+            let steps = &mut self.editing.steps;
+            steps.taken = steps.on.then_some(gone);
         }
         // The page may have chosen another destination just now.
         self.editing.steps.settle(self.cursor);
@@ -457,9 +490,20 @@ impl Studio {
         if let (8 | 9, &[_, key, hard]) = (status, bytes)
             && (status == 8 || hard == 0)
         {
-            if self.editing.steps.holds() {
+            // It belongs to the press of its own keyboard.
+            let own = (message.port.clone(), channel, key);
+            let presses = steps.down.get_mut(&own).filter(|all| !all.is_empty());
+            let entered = presses.is_some_and(|all| all.remove(0));
+            if entered && steps.holds() {
                 self.step_said(false, |s| s.step_walk(|w, _| w.release(channel, key)));
             }
+            return;
+        }
+        let own = (message.port.clone(), channel, bytes[1]);
+        if status == 9 {
+            steps.down.entry(own.clone()).or_default().push(false);
+        }
+        if steps.was_heard(message) {
             return;
         }
         if let Some((_, waiting)) = &mut steps.learning {
@@ -477,7 +521,14 @@ impl Studio {
             return;
         }
         if let (9, &[_, key, hard]) = (status, bytes) {
-            self.step_said(wrong, |s| s.step_key(channel, key, hard));
+            self.step_said(wrong, |s| {
+                s.step_key(channel, key, hard)?;
+                let presses = s.editing.steps.down.get_mut(&own);
+                if let Some(last) = presses.and_then(|all| all.last_mut()) {
+                    *last = true;
+                }
+                Ok(())
+            });
         }
     }
     /// The page is not shown, so nothing is entered.
@@ -526,6 +577,7 @@ impl Studio {
         let same = |w: &Walk| w.track == track && w.cursor == self.cursor;
         if !self.editing.steps.walk.as_ref().is_some_and(same) {
             let tick = self.score.tick_at_frame(self.cursor)?;
+            self.editing.steps.part_keys();
             self.editing.steps.walk = Some(Walk {
                 steps: Stepper::new(ppq, tick)?,
                 track,
@@ -563,6 +615,7 @@ impl Studio {
                 walk.steps.cancel();
                 walk.steps.let_go();
             }
+            self.editing.steps.part_keys();
             return Err(e);
         }
         if after != before {
