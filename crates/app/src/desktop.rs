@@ -32,6 +32,7 @@ mod floats;
 mod focus;
 mod follow;
 mod freeze;
+mod gain_commands;
 mod groups;
 mod hear;
 mod hosts;
@@ -279,6 +280,8 @@ struct Studio {
     tool: tools::Tool,
     span: Option<tools::Span>,
     clipboard: Option<clipboard::Audio>,
+    /// Clip gain, which Paste takes if nothing was copied since.
+    gain_copy: Option<brotools_engine::CopiedGain>,
     paste_target: Option<usize>,
     editors: midi_editor::Editors,
     event_list: event_list::EventList,
@@ -1799,6 +1802,9 @@ impl Studio {
                 self.editors.held = None;
                 self.editing.label = true;
                 self.status = if cut { "Cut clip" } else { "Copied clip" }.into();
+            }
+            Action::Paste if self.holds_gain() => {
+                self.command(edits::Command::Gain(gain_commands::Gain::Paste))?;
             }
             Action::Paste if self.pastes_notes() => self.paste_notes()?,
             Action::Duplicate if self.repeats() => {
