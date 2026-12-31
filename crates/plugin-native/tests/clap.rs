@@ -166,6 +166,7 @@ fn told(file: &Path) -> Result<Told> {
     let args = ["--list".as_ref(), file.as_os_str()];
     let (mut child, mut way) = link::begin(&Helper::new(HELPER), &args, &|| Ok(()))?;
     greeted(&mut way)?;
+    std::io::Write::write_all(&mut way, &[0])?;
     let answer = Inbox::default().read(&mut way);
     child.wait()?;
     match answer? {
