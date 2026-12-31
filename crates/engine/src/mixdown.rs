@@ -307,8 +307,7 @@ impl Session {
         // Settle live controls first, since they decide how long tails last.
         player.silence();
         player.whole = range.is_none();
-        let beside = froms.iter().any(Option::is_some);
-        let whole = 0..player.end + player.tail_of(beside);
+        let whole = 0..player.end + player.tail_of(|output| froms.contains(&output), true);
         let range = range.unwrap_or(whole);
         if range.is_empty() {
             return Err("there is nothing to write".into());
