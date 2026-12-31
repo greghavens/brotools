@@ -915,7 +915,7 @@ pub fn replace_file(path: &Path, known: &[u8], next: &[u8], suffix: &str) -> Res
     let mut temp = tempfile::Builder::new()
         .prefix("brotools-backup-")
         .suffix(suffix)
-        .tempfile_in(parent(path))?;
+        .tempfile_in(std::path::absolute(parent(path))?)?;
     temp.write_all(next)?;
     #[cfg(unix)]
     {
