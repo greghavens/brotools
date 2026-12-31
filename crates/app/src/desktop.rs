@@ -3624,6 +3624,8 @@ pub(crate) fn blank() -> Session {
 impl eframe::App for Studio {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.mark_blocked();
+        // Before anything is polled, which can end what holds the session.
+        self.note_pads();
         self.poll_collection(ctx);
         self.poll_scan(ctx);
         self.poll_tabs(ctx);
@@ -3721,7 +3723,6 @@ impl eframe::App for Studio {
                 mix::View::Mix => mix::View::Edit,
             };
         }
-        self.note_pads();
         self.stop_keys(ctx);
         self.poll_playback(ctx);
         self.poll_devices(ctx);
