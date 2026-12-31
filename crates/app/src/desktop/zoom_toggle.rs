@@ -313,13 +313,8 @@ impl Studio {
         }
         self.show_view(inside.view);
         self.reveal = self.selected_rows().first().copied();
-        // Only if nothing else has been selected since. An edit may have closed its
-        // lane.
-        let span = inside.span.map(|(span, point)| {
-            let shown = self.lane_shown(Some(&span));
-            let lane = span.lane().filter(|_| shown);
-            (span.in_lane(lane), point)
-        });
+        // Only if nothing else has been selected since, and its lane can be seen.
+        let span = inside.span.filter(|s| self.lane_shown(Some(&s.0)));
         if let Some((span, point)) = span
             && self.selection.is_none()
             && self.span.as_ref() == Some(&point)
