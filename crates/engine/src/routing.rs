@@ -176,6 +176,8 @@ struct Edge {
     path: Path,
     /// Frames its audio trails the timeline behind the pad.
     due: usize,
+    /// The loudest samples of the block at hand, if strips are metered.
+    peak: Frame,
 }
 impl Edge {
     fn new(target: usize) -> Self {
@@ -194,6 +196,7 @@ impl Edge {
             level: Path::default(),
             path: Path::default(),
             due: 0,
+            peak: [0.; 2],
         }
     }
     fn moves(&self) -> bool {
@@ -1303,6 +1306,14 @@ impl Graph {
                     };
                     let spot = edge.place(0).or(spot.filter(|_| !edge.pre));
                     let drawn = edge.drawn[0].at(0)[0];
+                    if *metered && let Some(send) = edge.send {
+                        let mut peak = [0.; 2];
+                        for x in &input[..out.len()] {
+                            let x = spot.map_or(*x, |spot| place(*x, spot));
+                            louder(&mut peak, [0, 1].map(|ch| x[ch] * gain[ch] * drawn));
+                        }
+                        mixer.meter_send(send, peak);
+                    }
                     lay(input, &mut output[..out.len()], spot, gain, drawn);
                     if let Link::Give(feed, from, ..) = &mut link
                         && !node.auxiliary
@@ -1447,6 +1458,9 @@ impl Graph {
                     let share = come(&edge.level, edge.due);
                     let level = edge.level.level(gain, share);
                     let sent = signal.map(|x| x * level[0] * level[1]);
+                    if *metered {
+                        louder(&mut edge.peak, sent);
+                    }
                     to[0] += sent[0];
                     to[1] += sent[1];
                     if let Link::Give(feed, from, ..) = &mut link
@@ -1456,6 +1470,12 @@ impl Graph {
                         to[0] += sent[0];
                         to[1] += sent[1];
                     }
+                }
+            }
+            for edge in &mut node.edges {
+                let peak = std::mem::take(&mut edge.peak);
+                if *metered && let Some(send) = edge.send {
+                    mixer.meter_send(send, peak);
                 }
             }
             if *metered {
