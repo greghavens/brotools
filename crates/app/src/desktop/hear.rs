@@ -887,7 +887,7 @@ impl Studio {
         }
         self.listen(ctx);
         if let Some(doc) = &self.doc {
-            self.ears.ride(doc, self.cursor);
+            self.ears.ride(&self.riding.staged(doc), self.cursor);
         }
         let quiet = self.ears.quiet.is_none_or(|q| q.elapsed() > REST);
         let idle = self.ears.ear.is_none() && !self.sounds() && self.thru_tracks().is_empty();
