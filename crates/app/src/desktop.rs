@@ -1755,6 +1755,7 @@ impl Studio {
                 if halted || self.playback.is_some() {
                     self.inputs.thru.hush();
                 }
+                self.sync.jumped = true;
                 if let Some(p) = &self.playback {
                     p.ctrl.prepare(self.cursor);
                     // What is written there is heard from its first frame on.
@@ -4464,6 +4465,7 @@ impl eframe::App for Studio {
         keypad::claim(ctx);
         stop |= self.run_pads(ctx, free) && live;
         if stop {
+            self.sync.hand();
             if let Some(live) = &mut self.tape.live {
                 live.stop();
             } else if let Err(e) = self.finish_take() {

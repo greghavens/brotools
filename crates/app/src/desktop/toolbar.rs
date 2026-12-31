@@ -737,6 +737,7 @@ impl Studio {
         let press = key(ui, place, Key::new("Stop", "Stop · Space").enabled(open));
         icons::mark(ui, place, "stop", LABEL);
         if press.clicked() {
+            self.sync.hand();
             self.tape.ready = false;
             self.quiet_auditions();
             if self.playback.is_some() || self.aside || rolling {
