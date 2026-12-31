@@ -1,0 +1,178 @@
+//! Groove templates: the Groove Clipboard, and files in the folder of the user.
+use super::*;
+use brotools_engine::Groove;
+use std::{fs, io::Read, io::Write as _};
+
+const ENDING: &str = "brogroove";
+/// Nothing this large is one of our files.
+const LARGEST: u64 = 1 << 23;
+pub(super) const CLIPBOARD: &str = "Groove Clipboard";
+
+/// One that was chosen in a window.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Chosen {
+    pub name: String,
+    pub groove: Arc<Groove>,
+}
+/// What there is to choose from, for the menus of all windows.
+struct Offer {
+    when: Instant,
+    clipboard: Option<Arc<Groove>>,
+    files: Vec<PathBuf>,
+}
+fn offer_id() -> egui::Id {
+    egui::Id::new("groove templates")
+}
+fn name_of(path: &Path) -> String {
+    let name = path.file_stem().unwrap_or_default();
+    name.to_string_lossy().into()
+}
+fn list(folder: &Path) -> Vec<PathBuf> {
+    let all = fs::read_dir(folder).into_iter().flatten().flatten();
+    let all = all.map(|e| e.path()).take(4_000);
+    let ours = |p: &PathBuf| p.extension().is_some_and(|e| e == ENDING);
+    let mut all = all.filter(ours).collect::<Vec<_>>();
+    all.sort_by_key(|p| name_of(p).to_lowercase());
+    all
+}
+pub(super) fn read(path: &Path) -> Result<Groove> {
+    let name = name_of(path);
+    let told = |e: &dyn std::fmt::Display| format!("the groove template “{name}”: {e}");
+    let mut bytes = Vec::new();
+    let file = fs::File::open(path).map_err(|e| told(&e))?;
+    let read = file.take(LARGEST + 1).read_to_end(&mut bytes);
+    read.map_err(|e| told(&e))?;
+    let groove = serde_json::from_slice::<Groove>(&bytes);
+    let groove = groove.map_err(|_| told(&"it is damaged"))?;
+    groove.check().map_err(|e| told(&e))?;
+    Ok(groove)
+}
+fn write(folder: &Path, name: &str, groove: &Groove) -> Result<()> {
+    let name = name.trim();
+    if !presets::usable(name) {
+        return Err("this name cannot be used for a file".into());
+    }
+    if !folder.is_absolute() {
+        return Err("no folder for groove templates".into());
+    }
+    fs::create_dir_all(folder)?;
+    let mut temp = tempfile::NamedTempFile::new_in(folder)?;
+    serde_json::to_writer(temp.as_file_mut(), groove)?;
+    temp.as_file_mut().flush()?;
+    temp.as_file().sync_all()?;
+    let path = folder.join(format!("{name}.{ENDING}"));
+    match temp.persist_noclobber(path) {
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err("a groove template with this name exists already".into())
+        }
+        Err(e) => Err(e.error.into()),
+        Ok(_) => Ok(()),
+    }
+}
+/// The entries of a menu. Tells why one could not be taken.
+pub(super) fn menu(ui: &mut egui::Ui, chosen: &mut Option<Chosen>) -> Option<String> {
+    let offer = ui.data(|d| d.get_temp::<Arc<Offer>>(offer_id()))?;
+    let on = |name: &str| chosen.as_ref().is_some_and(|c| c.name == name);
+    let mut new = None;
+    if let Some(groove) = &offer.clipboard
+        && ui.selectable_label(on(CLIPBOARD), CLIPBOARD).clicked()
+    {
+        new = Some(Ok(Chosen {
+            name: CLIPBOARD.into(),
+            groove: groove.clone(),
+        }));
+    }
+    for path in &offer.files {
+        let name = name_of(path);
+        if ui.selectable_label(on(&name), &name).clicked() {
+            let groove = read(path).map(Arc::new);
+            new = Some(groove.map(|groove| Chosen { name, groove }));
+        }
+    }
+    if offer.clipboard.is_none() && offer.files.is_empty() {
+        ui.weak("No groove templates");
+    }
+    match new? {
+        Ok(new) => {
+            *chosen = Some(new);
+            None
+        }
+        Err(e) => Some(e.to_string()),
+    }
+}
+/// The question what is to become of a new template.
+#[derive(Default)]
+pub(super) struct Extract {
+    pub comment: String,
+    pub name: String,
+    pub error: String,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Keep {
+    Clipboard,
+    Disk,
+    Cancel,
+}
+impl Extract {
+    pub fn show(&mut self, ctx: &egui::Context) -> Option<Keep> {
+        let mut answer = None;
+        egui::Modal::new("extract groove template".into()).show(ctx, |ui| {
+            ui.set_width(320.);
+            ui.strong("Extract Groove Template");
+            ui.label("Comments:");
+            let comment = egui::TextEdit::multiline(&mut self.comment);
+            let comment = comment.char_limit(brotools_engine::GROOVE_COMMENT);
+            ui.add(comment.desired_rows(3).desired_width(310.));
+            ui.horizontal(|ui| {
+                let label = ui.label("Name on disk:");
+                ui.text_edit_singleline(&mut self.name)
+                    .labelled_by(label.id);
+            });
+            if !self.error.is_empty() {
+                ui.colored_label(skin::RED, &self.error);
+            }
+            ui.horizontal(|ui| {
+                for (name, keep) in [
+                    ("Save To Groove Clipboard", Keep::Clipboard),
+                    ("Save To Disk", Keep::Disk),
+                    ("Cancel", Keep::Cancel),
+                ] {
+                    if ui.button(name).clicked() {
+                        answer = Some(keep);
+                    }
+                }
+            });
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                answer = Some(Keep::Cancel);
+            }
+        });
+        answer
+    }
+}
+impl Studio {
+    /// Looks for templates now and then, for the menus.
+    pub(super) fn offer_grooves(&self, ctx: &egui::Context) {
+        let old = ctx.data(|d| d.get_temp::<Arc<Offer>>(offer_id()));
+        let clipboard = &self.editing.groove;
+        let fresh = old.is_some_and(|o| {
+            o.when.elapsed() < Duration::from_secs(1) && o.clipboard == *clipboard
+        });
+        if !fresh {
+            let offer = Offer {
+                when: Instant::now(),
+                clipboard: clipboard.clone(),
+                files: list(&self.rack.shelf.grooves),
+            };
+            ctx.data_mut(|d| d.insert_temp(offer_id(), Arc::new(offer)));
+        }
+    }
+    pub(super) fn keep_groove(&mut self, groove: Groove, name: Option<&str>) -> Result<()> {
+        match name {
+            Some(name) => write(&self.rack.shelf.grooves, name, &groove)?,
+            None => self.editing.groove = Some(Arc::new(groove)),
+        }
+        let place = name.map_or_else(|| CLIPBOARD.to_owned(), |n| n.trim().to_owned());
+        self.status = format!("Groove template saved · {place}");
+        Ok(())
+    }
+}
