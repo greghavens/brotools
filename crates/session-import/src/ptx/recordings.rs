@@ -12,7 +12,7 @@ use super::{
 use brotools_engine::{Result, broadcast, file_sha256, holds_aiff, inspect_wav, sha256};
 use hound::SampleFormat;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -70,8 +70,40 @@ pub(super) struct Shelf<'a> {
     pub held: BTreeSet<PathBuf>,
     /// What was found out about files. All attempts of a save share it.
     pub known: Known,
-    /// Whether any attempt of this save met a limit that all tracks share.
-    pub limited: std::cell::Cell<bool>,
+    pub limits: Limits,
+}
+/// What all attempts of a save share.
+pub(super) struct Limits {
+    /// Whether one of them met a limit that all tracks share.
+    pub met: Cell<bool>,
+    /// How many there can still be.
+    pub left: Cell<usize>,
+    /// All of the document is known, so that rows of tracks can go and move.
+    pub ours: bool,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            met: Cell::new(false),
+            left: Cell::new(2 * ATTEMPTS),
+            ours: false,
+        }
+    }
+}
+/// Every attempt goes through the whole session, so there is a limit for sessions
+/// in which most tracks have to be tried one by one.
+const ATTEMPTS: usize = 64;
+/// Those that are left for a later write of the same save in any case, which brings
+/// back what was saved before.
+const LEAST: usize = 16;
+impl Limits {
+    /// How many attempts the next search can take.
+    pub fn attempts(&self) -> usize {
+        self.left.get().clamp(LEAST, ATTEMPTS)
+    }
+    pub fn tried(&self) {
+        self.left.set(self.left.get().saturating_sub(1));
+    }
 }
 impl Shelf<'_> {
     fn named(&self, name: &str) -> &[PathBuf] {
@@ -377,7 +409,7 @@ pub(super) fn refusal(media: &Path, home: &Path, rate: u32) -> Result<Option<&'s
         most: 0,
         held: BTreeSet::new(),
         known: Known::default(),
-        limited: Default::default(),
+        limits: Default::default(),
     };
     let new = New {
         sha256: None,
