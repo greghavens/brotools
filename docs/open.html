@@ -78,6 +78,10 @@
 <p>If the mixer of a session cannot be read, the edits still open and the list says so.</p>
 <p>Alternate playlists open as muted tracks. Plug-in automation does not come across yet.</p>
 <p>Keep the original session, and compare against a bounce before relying on the result. Tested with sessions saved between 2022 and 2026. PTF and other older formats need one of the exports below.</p>
+<h2 id="export-pro-tools">Export a Pro Tools session</h2>
+<p><strong>File → Export → Pro Tools Session</strong> writes the open session into a new folder, as a new .ptx with its <code>Audio Files</code> beside it. Audio tracks go along with their name, clips, fades, volume, pan and mute. Your own session stays as it is.</p>
+<p>A list names everything the new session will not have, before the folder appears. All tracks play into the main output. A mono track that never had a pan gets one in the center and a fader that is about 3 dB higher, so that it sounds the same. The clip list of the new session also holds two short silent clips.</p>
+<p>Exported files have not been opened in Pro Tools itself yet.</p>
 <h2 id="import-session-data">Import session data</h2>
 <p><strong>File → Import → Session Data</strong> (Shift+Alt+I) brings tracks of another Bro Tools or Pro Tools session into the open one. The other session is only read.</p>
 <ol>
