@@ -200,15 +200,14 @@ impl Sound {
             let mut both = t.routing.sends.iter().zip(&made.routing.sends);
             let sends = both.all(|(a, b)| a.bus == b.bus);
             if !mixer.fits(i, t) || !holds && !sends {
-                // Those ahead of the fader go on with a mute, if they are the same
-                // and still leave there.
+                // It follows the fader all the same. Sends ahead of that go on with a
+                // mute, if they are the same and still leave there.
                 let (new, old) = (&t.routing.sends, &made.routing.sends);
                 let mut both = new.iter().zip(old);
                 let ahead = both.all(|(a, b)| a.pre_fader == b.pre_fader);
-                match sends && ahead && new.len() == old.len() {
-                    true => mixer.hush(i, &level),
-                    false if level.mute => mixer.mute(i),
-                    false => {}
+                match level.mute && !(sends && ahead && new.len() == old.len()) {
+                    true => mixer.mute(i),
+                    false => mixer.fade(i, &level),
                 }
                 if holds {
                     self.lose(i);

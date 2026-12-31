@@ -28,6 +28,15 @@ pub(super) enum Page {
     Bus,
 }
 
+/// A text at the left of a column that is as wide in every row.
+fn column(ui: &mut egui::Ui, wide: f32, text: RichText) -> egui::Response {
+    let layout = egui::Layout::left_to_right(egui::Align::Center);
+    let place = ui.allocate_ui_with_layout(vec2(wide, 22.), layout, |ui| {
+        ui.set_min_width(wide);
+        ui.add(egui::Label::new(text).truncate())
+    });
+    place.inner
+}
 impl Studio {
     pub(super) fn open_routes(&mut self, page: Page) {
         if let Some(doc) = &self.doc {
@@ -214,22 +223,17 @@ impl Editor {
                 let own = t.routing.auxiliary.then(|| t.name.clone());
                 let possible = || paths.all().filter(|name| own.as_ref() != Some(*name));
                 ui.horizontal(|ui| {
-                    ui.colored_label(
-                        if t.routing.auxiliary { ACCENT } else { DIM },
-                        format!(
-                            "{:02}  {}",
-                            number,
-                            if t.routing.auxiliary {
-                                "AUX"
-                            } else if t.midi.is_some() {
-                                "MIDI"
-                            } else {
-                                "AUDIO"
-                            }
-                        ),
-                    );
-                    ui.add_sized([150., 22.], egui::Label::new(&t.name).truncate())
-                        .on_hover_text(&t.name);
+                    let ink = if t.routing.auxiliary { ACCENT } else { DIM };
+                    let kind = if t.routing.auxiliary {
+                        "AUX"
+                    } else if t.midi.is_some() {
+                        "MIDI"
+                    } else {
+                        "AUDIO"
+                    };
+                    column(ui, 24., RichText::new(format!("{number:02}")).color(ink));
+                    column(ui, 44., RichText::new(kind).color(ink));
+                    column(ui, 150., RichText::new(&t.name)).on_hover_text(&t.name);
                     ui.label("Output");
                     egui::ComboBox::from_id_salt("output")
                         .width(135.)
