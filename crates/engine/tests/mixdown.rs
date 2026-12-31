@@ -769,3 +769,34 @@ fn a_plan_for_a_track_that_is_gone_is_refused() -> Result<()> {
     assert!(doc.try_plan(&plan).is_err());
     Ok(())
 }
+/// An echo that only goes on in an output that is not bounced, or behind a mute, adds
+/// no silence to files.
+#[test]
+fn files_end_with_what_plays_into_them() -> Result<()> {
+    let (dir, path, mut doc) = session()?;
+    let echo = with("moddelay", &[("l_feedback", 90.), ("l_mix", 100.)]);
+    doc.tracks[0].inserts = vec![echo];
+    doc.tracks[0].routing.output = Some("Cans".into());
+    doc.tracks[0].routing.sends = vec![send("Room", 1., false)];
+    doc.tracks.push(Track::auxiliary("Room".into()));
+    let end = 4_800;
+    for (mute, stems) in [(false, false), (false, true), (true, false), (true, true)] {
+        doc.tracks[0].routing.sends[0].mute = mute;
+        let source = if stems {
+            MixSource::Master
+        } else {
+            MixSource::Bus(2)
+        };
+        let name = format!("{mute} {stems}");
+        let options = Mixdown {
+            stems,
+            ..options(dir.path(), &name, vec![source])
+        };
+        for file in bounce(&doc, &path, &options)? {
+            let length = frames(&file).len();
+            assert_eq!(length > end + 48_000, !mute, "{name}: {length}");
+            assert!(length >= end);
+        }
+    }
+    Ok(())
+}
