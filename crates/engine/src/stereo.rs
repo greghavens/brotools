@@ -48,6 +48,20 @@ impl Clip {
         }
         Some(out)
     }
+    /// The sound of both sides of a linked pair, from what each has at one place.
+    pub(super) fn with_side(&self, right: &Self) -> Option<Self> {
+        if (self.props.channel, right.props.channel) != (Some(0), Some(1)) {
+            return self.joined(right);
+        }
+        let bare = |c: &Self| {
+            let mut c = c.clone();
+            c.props.channel = None;
+            c
+        };
+        bare(self)
+            .joined(&bare(right))
+            .filter(|c| c.right.is_none())
+    }
     pub(super) fn halves(&self) -> [Self; 2] {
         let mut left = self.clone();
         let mut right = self.clone();
