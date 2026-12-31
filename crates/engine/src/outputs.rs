@@ -37,15 +37,16 @@ impl Session {
         });
         let names = names.collect::<BTreeSet<_>>();
         let all = self.outputs.iter().enumerate();
-        let path = self.grouping.listen.output(&self.outputs);
-        all.filter(|(i, o)| names.contains(&o.name) || Some(*i) == path)
+        all.filter(|(_, o)| names.contains(&o.name))
             .map(|(i, _)| i)
             .collect()
     }
-    /// The same tracks, and behind them a strip for each output that is reached.
+    /// The same tracks, and behind them a strip for each output that is reached, or that
+    /// soloed tracks can play into.
     pub(super) fn with_outputs<'a>(doc: Cow<'a, Self>) -> Cow<'a, Self> {
         let there = doc.tracks.iter().any(|t| t.routing.exit.is_some());
-        let reached = doc.reached();
+        let mut reached = doc.reached();
+        reached.extend(doc.grouping.listen.output(&doc.outputs));
         if there || reached.is_empty() {
             return doc;
         }
