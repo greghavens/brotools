@@ -77,7 +77,8 @@ impl Warp {
 pub enum WarpEdit {
     Add(u64),
     Remove(u64),
-    /// From where to where. Without a marker there, a new one is moved.
+    /// From where to where. Without a marker there, a new one is moved. The ends of the
+    /// clip hold still.
     Move(u64, u64),
     /// The start, or the end, goes there, and all of the clip is stretched.
     Stretch(bool, u64),
@@ -119,9 +120,11 @@ impl Map {
         }
     }
     fn plain(&self) -> bool {
-        self.0
-            .windows(2)
-            .all(|m| m[1].0 - m[0].0 == m[1].1 - m[0].1)
+        self.0.windows(2).all(Self::straight)
+    }
+    /// Nothing is stretched between two markers.
+    fn straight(m: &[(i64, i64)]) -> bool {
+        m[1].0 - m[0].0 == m[1].1 - m[0].1
     }
     fn check(&self) -> Result<()> {
         for m in self.0.windows(2) {
@@ -139,28 +142,25 @@ impl Map {
     }
 }
 
-/// A clip as it will be, and from where to where its new file reaches.
+/// The clips of all sides as they will be, and what their new files have in common.
 struct Plan {
-    clip: Clip,
+    clips: Vec<Clip>,
     map: Map,
-    /// None if nothing is stretched, so that the clip plays the recording.
-    file: Option<std::ops::Range<i64>>,
+    /// How long those files are. None if the clips need no new ones.
+    length: Option<u64>,
 }
-/// `length` is that of the recording, and `more` what its file holds beside the clip.
-fn plan(clip: &Clip, edit: WarpEdit, how: Elastic, length: u64, more: u64) -> Result<Plan> {
-    clip.editable()?;
-    if !clip.props.groups.is_empty() {
-        return Err("ungroup the clip first".into());
+/// `length` is that of the shortest recording, and `more` what a file holds beside the
+/// clips. All sides have the same place and the same markers.
+fn plan(sides: &[&Clip], edit: WarpEdit, how: Elastic, length: u64, more: u64) -> Result<Plan> {
+    let clip = *sides.first().ok_or("choose an audio clip")?;
+    for side in sides {
+        side.editable()?;
+        if !side.props.groups.is_empty() {
+            return Err("ungroup the clip first".into());
+        }
     }
-    let mut warp = clip.props.warp.as_deref().cloned().unwrap_or(Warp {
-        how,
-        media: clip.media.clone(),
-        sha256: clip.sha256.clone(),
-        right: clip.right.clone(),
-        marks: vec![],
-    });
-    warp.how = how;
-    let old = Map::of(&warp.marks);
+    let marks = clip.props.warp.as_ref().map_or(&[][..], |w| &w.marks);
+    let old = Map::of(marks);
     let (first, last) = (clip.offset as i64, (clip.offset + clip.frames) as i64);
     let place = |at: u64| at as i64 - clip.start as i64 + first;
     let mut map = old.clone();
@@ -173,22 +173,20 @@ fn plan(clip: &Clip, edit: WarpEdit, how: Elastic, length: u64, more: u64) -> Re
     };
     let inside = |at: i64| match first < at && at < last {
         true => Ok(()),
-        false => Err("choose a place inside the clip"),
+        false => Err("the ends of a clip hold still. Choose a place inside it"),
     };
-    let mut new = clip.clone();
-    let (mut scale, mut bare) = (1., false);
+    let mut start = clip.start;
     match edit {
         WarpEdit::Add(at) => {
             inside(place(at))?;
             mark(&mut map, place(at));
         }
         WarpEdit::Remove(at) => {
-            map.0.retain(|m| m.1 != place(at));
-            // Without any the clip still begins with the same sound.
-            bare = map.0.is_empty();
-            if bare {
-                mark(&mut map, first);
+            inside(place(at))?;
+            for at in [first, last] {
+                mark(&mut map, at);
             }
+            map.0.retain(|m| m.1 != place(at));
         }
         WarpEdit::Move(from, to) => {
             let (from, to) = (place(from), place(to));
@@ -201,9 +199,9 @@ fn plan(clip: &Clip, edit: WarpEdit, how: Elastic, length: u64, more: u64) -> Re
             let own = map.0.iter_mut().find(|m| m.1 == from);
             own.ok_or("this warp marker is gone")?.1 = to;
         }
-        WarpEdit::Stretch(start, to) => {
+        WarpEdit::Stretch(ahead, to) => {
             let end = clip.start + clip.frames;
-            let frames = match start {
+            let frames = match ahead {
                 true => end.checked_sub(to),
                 false => to.checked_sub(clip.start),
             };
@@ -211,7 +209,7 @@ fn plan(clip: &Clip, edit: WarpEdit, how: Elastic, length: u64, more: u64) -> Re
             for at in [first, last] {
                 mark(&mut map, at);
             }
-            scale = frames as f64 / clip.frames as f64;
+            let scale = frames as f64 / clip.frames as f64;
             let by = frames as i64 - clip.frames as i64;
             for m in &mut map.0 {
                 m.1 = match m.1 {
@@ -220,120 +218,125 @@ fn plan(clip: &Clip, edit: WarpEdit, how: Elastic, length: u64, more: u64) -> Re
                     at => first + ((at - first) as f64 * scale).round() as i64,
                 };
             }
-            (new.start, new.frames) = (if start { to } else { clip.start }, frames);
+            start = if ahead { to } else { start };
         }
         WarpEdit::Clear => map.0.clear(),
         WarpEdit::How(_) => {}
     }
     map.check()?;
-    // Moments of the clip itself go along with all of it, or with what is heard.
-    let clear = edit == WarpEdit::Clear;
-    let along = |at: u64| match () {
-        () if clear => old.source(at as f64).round() as i64,
-        () if at as i64 <= first => at as i64,
-        () => first + ((at as i64 - first) as f64 * scale).round() as i64,
+    let stretched = !old.plain() || clip.props.warp.iter().any(|w| w.media != clip.media);
+    let quiet = matches!(edit, WarpEdit::Add(_)) && stretched;
+    let plain = map.plain() && !quiet;
+    // Where anything of a clip goes that is heard with a moment of the recording.
+    let along = |at: i64| match edit {
+        WarpEdit::Add(_) | WarpEdit::How(_) => at,
+        _ => map.place(old.source(at as f64)).round() as i64,
     };
-    let plain = map.plain();
-    if clear {
-        let (from, to) = (along(clip.offset), along(clip.offset + clip.frames));
-        new.frames = u64::try_from(to - from)?.max(1);
-        new.offset = from as u64;
-    }
-    // The file can begin with the first frame of the recording at the earliest.
-    let start = map.place(0.).round() as i64;
-    let end = map.place(length as f64).floor() as i64;
-    let begin = along(clip.offset);
-    if begin < start || begin >= end {
+    let (begin, end) = (along(first), along(last));
+    // A file can hold what the recordings do, and no more.
+    let reach = (
+        map.place(0.).round() as i64,
+        map.place(length as f64).round() as i64,
+    );
+    if begin < reach.0 || end > reach.1 || end <= begin {
         return Err("the recording does not reach that far".into());
     }
-    new.frames = new.frames.min((end - begin) as u64);
-    let from = match plain {
-        true => start,
-        false => {
-            let mut all = vec![begin - more as i64, map.0[0].1];
-            all.extend(clip.fades.map(|f| along(f.first)));
-            all.extend(clip.props.line.first().map(|p| along(p.frame)));
-            all.extend(clip.props.sync.map(along));
-            all.into_iter().min().unwrap_or(start).max(start)
-        }
+    let ramps = |f: &Fades| {
+        [
+            f.first,
+            f.first + f.fade_in,
+            f.end.saturating_sub(f.fade_out),
+            f.end,
+        ]
     };
-    let whole = match plain {
-        true => None,
-        false => {
-            let far = map.0.last().map_or(end, |m| m.1);
-            let reach = begin + new.frames as i64 + more as i64;
-            Some(from..far.max(reach).min(end))
-        }
+    // They all begin at one place, whatever only one of them has.
+    let mut far = (begin - more as i64, end + more as i64);
+    for at in sides.iter().flat_map(|side| {
+        let stored = side.props.bypassed.iter().flat_map(|b| b.line.iter());
+        let line = side.props.line.iter().chain(stored).map(|p| p.frame);
+        let fades = side.fades.iter().flat_map(ramps);
+        line.chain(side.props.sync).chain(fades).collect::<Vec<_>>()
+    }) {
+        far = (far.0.min(along(at as i64)), far.1.max(along(at as i64)));
+    }
+    for m in &map.0 {
+        far = (far.0.min(m.1), far.1.max(m.1));
+    }
+    let far = match (quiet, plain) {
+        (true, _) => (0, 0),
+        (_, true) => reach,
+        _ => (far.0.max(reach.0), far.1.min(reach.1)),
     };
-    let settle = |at: u64| u64::try_from(along(at) - from).unwrap_or(0);
-    new.offset = settle(clip.offset);
-    if let Some(f) = &mut new.fades {
-        let ramp = |frames: u64| ((frames as f64 * scale).round() as u64).max(1);
-        (f.first, f.end) = (settle(f.first), settle(f.end));
-        (f.fade_in, f.fade_out) = (ramp(f.fade_in), ramp(f.fade_out));
-        let most = f.end.saturating_sub(f.first);
-        (f.fade_in, f.fade_out) = (f.fade_in.min(most), f.fade_out.min(most));
-        if clip.fades.is_some_and(|f| f.fade_in == 0) {
-            f.fade_in = 0;
-        }
-        if clip.fades.is_some_and(|f| f.fade_out == 0) {
-            f.fade_out = 0;
-        }
-    }
-    new.props.sync = new.props.sync.map(settle);
-    let mut line = clip.props.line.to_vec();
-    line.iter_mut().for_each(|p| p.frame = settle(p.frame));
-    line.dedup_by_key(|p| p.frame);
-    new.props.line = line.into();
-    for m in &mut map.0 {
-        m.1 -= from;
-    }
-    let marks = map.0.iter().map(|m| {
-        Ok(WarpMark {
+    let settle = |at: u64| u64::try_from(along(at as i64) - far.0).unwrap_or(0);
+    let line = |line: &[GainPoint]| -> Arc<[GainPoint]> {
+        let mut line = line.to_vec();
+        line.iter_mut().for_each(|p| p.frame = settle(p.frame));
+        // Of several that meet the last one counts on.
+        line.dedup_by(|next, last| {
+            let meet = next.frame <= last.frame;
+            if meet {
+                *last = GainPoint {
+                    frame: last.frame,
+                    ..*next
+                };
+            }
+            meet
+        });
+        line.into()
+    };
+    let made = Map(map.0.iter().map(|m| (m.0, m.1 - far.0)).collect());
+    let length = (!plain && !quiet).then_some((far.1 - far.0) as u64);
+    let (first, last) = ((begin - far.0) as u64, (end - far.0) as u64);
+    let mut marks = Vec::new();
+    for m in &made.0 {
+        marks.push(WarpMark {
             source: u64::try_from(m.0)?,
             at: u64::try_from(m.1)?,
-        })
-    });
-    warp.marks = marks.collect::<Result<_>>()?;
-    if bare {
-        warp.marks.clear();
-    }
-    if plain {
-        (new.media, new.sha256) = (warp.media.clone(), warp.sha256.clone());
-        new.right.clone_from(&warp.right);
-    }
-    let whole = whole.map(|r| 0..r.end - r.start);
-    let same = clip.props.warp.as_ref();
-    let stretched = same.is_some_and(|w| w.media != clip.media);
-    // One more marker that nothing is moved by changes no sound.
-    let quiet = matches!(edit, WarpEdit::Add(_)) && stretched;
-    if quiet {
-        let mut own = clip.clone();
-        let mut warp = warp.clone();
-        let mut held = old.clone();
-        if let WarpEdit::Add(at) = edit {
-            mark(&mut held, place(at));
-        }
-        warp.marks = held
-            .0
-            .iter()
-            .map(|m| WarpMark {
-                source: m.0 as u64,
-                at: m.1 as u64,
-            })
-            .collect();
-        own.props.warp = Some(Box::new(warp));
-        return Ok(Plan {
-            clip: own,
-            map: held,
-            file: None,
         });
     }
-    new.props.warp = (!warp.marks.is_empty()).then(|| Box::new(warp));
+    // Ends alone say nothing where nothing is stretched.
+    if plain && marks.iter().all(|m| m.at == first || m.at == last) {
+        marks.clear();
+    }
+    let turn = |side: &&Clip| {
+        let mut new = (*side).clone();
+        let mut warp = side.props.warp.as_deref().cloned().unwrap_or(Warp {
+            how,
+            media: side.media.clone(),
+            sha256: side.sha256.clone(),
+            right: side.right.clone(),
+            marks: vec![],
+        });
+        (warp.how, warp.marks) = (how, marks.clone());
+        (new.start, new.offset, new.frames) = (start, first, last - first);
+        new.fades = side.fades.map(|f| {
+            let [from, high, low, to] = ramps(&f).map(settle);
+            let ramp = |was: u64, now: u64| if was == 0 { 0 } else { now.max(1) };
+            let to = to.min(length.unwrap_or(u64::MAX)).max(from + 1);
+            Fades {
+                first: from,
+                end: to,
+                fade_in: ramp(f.fade_in, high - from).min(to - from),
+                fade_out: ramp(f.fade_out, to - low.min(to)).min(to - from),
+                ..f
+            }
+        });
+        new.props.sync = side.props.sync.map(settle);
+        new.props.line = line(&side.props.line);
+        if let Some(stored) = &mut new.props.bypassed {
+            stored.line = line(&stored.line);
+        }
+        if plain {
+            (new.media, new.sha256) = (warp.media.clone(), warp.sha256.clone());
+            new.right.clone_from(&warp.right);
+        }
+        new.props.warp = (!marks.is_empty()).then(|| Box::new(warp));
+        new
+    };
     Ok(Plan {
-        clip: new,
-        map,
-        file: whole,
+        clips: sides.iter().map(turn).collect(),
+        map: made,
+        length,
     })
 }
 
@@ -406,72 +409,113 @@ impl Session {
     ) -> Result<()> {
         let rate = self.sample_rate;
         let root = parent(project).canonicalize()?;
-        let mut plans = Vec::new();
-        // The recordings of all sides, which are stretched as one.
-        let mut heard = Vec::new();
-        for (t, c) in self.sides_of(own)? {
-            self.tracks[t].thawed()?;
-            let clip = &self.tracks[t].clips[c];
-            let how = match edit {
-                WarpEdit::How(how) => how,
-                _ => self.tracks[t].props.elastic.unwrap_or_default(),
-            };
-            let from = clip.props.warp.as_ref();
-            let from = from.map_or_else(
-                || clip.files().map(owned).collect::<Vec<_>>(),
-                |w| w.files().map(owned).collect(),
-            );
-            let mut least = u64::MAX;
-            for (media, sha256) in from {
-                let path = root.join(&media).canonicalize()?;
-                let audio = pool.resolve(path.clone(), rate, sha256.as_deref(), true)?;
-                least = least.min(audio.len() as u64);
-                heard.push((plans.len(), pool.is_wide(path.clone(), rate)?, path, audio));
-            }
-            let plan = plan(clip, edit, how, least, u64::from(rate) * 5)?;
-            plans.push(((t, c), how, plan));
+        let places = self.sides_of(own)?;
+        for (t, _) in &places {
+            self.tracks[*t].thawed()?;
         }
-        let Some((_, how, first)) = plans.first() else {
-            return Ok(());
+        let sides = places.iter().map(|(t, c)| &self.tracks[*t].clips[*c]);
+        let sides = sides.collect::<Vec<_>>();
+        let how = match edit {
+            WarpEdit::How(how) => how,
+            _ => self.tracks[own.0].props.elastic.unwrap_or_default(),
         };
-        let mut made = Vec::new();
-        if let Some(range) = &first.file {
-            let sides = heard.iter().map(|h| h.3.as_slice()).collect::<Vec<_>>();
-            let length = usize::try_from(range.end)?;
-            made = stretch(&sides, &first.map, length, *how, rate, watch)?;
+        // The recordings of all sides, each once, which are stretched as one.
+        let mut heard = Vec::<Heard>::new();
+        for (n, clip) in sides.iter().enumerate() {
+            let from = match &clip.props.warp {
+                Some(warp) => warp.files().map(owned).collect::<Vec<_>>(),
+                None => clip.files().map(owned).collect(),
+            };
+            for (side, (media, sha256)) in from.into_iter().enumerate() {
+                let path = root.join(&media).canonicalize()?;
+                if let Some(known) = heard.iter_mut().find(|h| h.path == path) {
+                    known.used.push((n, side));
+                    continue;
+                }
+                let audio = pool.resolve(path.clone(), rate, sha256.as_deref(), true)?;
+                heard.push(Heard {
+                    used: vec![(n, side)],
+                    wide: pool.is_wide(path.clone(), rate)?,
+                    path,
+                    sha256,
+                    audio,
+                });
+            }
         }
-        for ((n, wide, path, _), audio) in heard.iter().zip(made) {
-            let folder = parent(path);
-            let temp = tempfile::NamedTempFile::new_in(folder)?;
-            let channels = if *wide { 2 } else { 1 };
-            let out = BufWriter::new(temp.as_file());
-            let mut out = hound::WavWriter::new(out, render::float(channels, rate))?;
-            for frame in &audio {
-                for x in &frame[..usize::from(channels)] {
-                    out.write_sample(*x)?;
+        let least = heard.iter().map(|h| h.audio.len() as u64).min();
+        let Plan {
+            mut clips,
+            map,
+            length,
+        } = plan(&sides, edit, how, least.unwrap_or(0), u64::from(rate) * 5)?;
+        if let Some(length) = length {
+            for h in heard.iter_mut().filter(|h| h.sha256.is_none()) {
+                // From now on only this says which recording it was.
+                let found = file_sha256(&h.path)?;
+                h.audio = pool.resolve(h.path.clone(), rate, Some(&found), true)?;
+                h.sha256 = Some(found);
+            }
+            let audio = heard.iter().map(|h| h.audio.as_slice()).collect::<Vec<_>>();
+            let made = stretch(&audio, &map, usize::try_from(length)?, how, rate, watch)?;
+            for (h, audio) in heard.iter().zip(made) {
+                let file = write(h, &audio, rate, (reserved, watch))?;
+                let media = portable_path(&file.canonicalize()?, &root);
+                let sha256 = file_sha256(&file);
+                files.push(file);
+                let sha256 = Some(sha256?);
+                for (n, side) in &h.used {
+                    let (clip, media, sha256) = (&mut clips[*n], media.clone(), sha256.clone());
+                    let warp = clip.props.warp.as_mut().ok_or("missing warp markers")?;
+                    match (side, &mut warp.right) {
+                        (0, _) => {
+                            warp.sha256.clone_from(&h.sha256);
+                            (clip.media, clip.sha256) = (media, sha256);
+                        }
+                        (_, Some(right)) => {
+                            right.sha256.clone_from(&h.sha256);
+                            clip.right = Some(Side { media, sha256 });
+                        }
+                        _ => return Err("the sides of the clip do not fit".into()),
+                    }
+                    if warp.right.is_none() {
+                        clip.right = None;
+                    }
                 }
             }
-            out.finalize()?;
-            temp.as_file().sync_all()?;
-            let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-            let name = format!("{stem} Elastic");
-            let file = render::keep(temp, folder, &name, (reserved, watch))?;
-            let media = portable_path(&file.canonicalize()?, &root);
-            let sha256 = Some(file_sha256(&file)?);
-            files.push(file);
-            let clip = &mut plans[*n].2.clip;
-            let first = heard.iter().position(|h| h.0 == *n);
-            if first.is_some_and(|f| heard[f].2 == *path) {
-                (clip.media, clip.sha256) = (media, sha256);
-            } else {
-                clip.right = Some(Side { media, sha256 });
-            }
         }
-        for ((t, c), _, plan) in plans {
-            self.tracks[t].clips[c] = plan.clip;
+        for ((t, c), clip) in places.into_iter().zip(clips) {
+            self.tracks[t].clips[c] = clip;
         }
         Ok(())
     }
+}
+/// A recording that is stretched, and which side of which clip plays it.
+struct Heard {
+    used: Vec<(usize, usize)>,
+    wide: bool,
+    path: PathBuf,
+    sha256: Option<String>,
+    audio: Arc<Vec<Frame>>,
+}
+/// The new file, beside the recording.
+fn write(
+    from: &Heard,
+    audio: &[Frame],
+    rate: u32,
+    (reserved, watch): (&Reserved, &Watch),
+) -> Result<NewFile> {
+    let folder = parent(&from.path);
+    let temp = tempfile::NamedTempFile::new_in(folder)?;
+    let channels = if from.wide { 2 } else { 1 };
+    let out = BufWriter::new(temp.as_file());
+    let mut out = hound::WavWriter::new(out, render::float(channels, rate))?;
+    for x in audio.iter().flat_map(|f| &f[..usize::from(channels)]) {
+        out.write_sample(*x)?;
+    }
+    out.finalize()?;
+    temp.as_file().sync_all()?;
+    let stem = from.path.file_stem().unwrap_or_default().to_string_lossy();
+    render::keep(temp, folder, &format!("{stem} Elastic"), (reserved, watch))
 }
 fn owned((media, sha256): (&Path, Option<&str>)) -> (PathBuf, Option<String>) {
     (media.to_owned(), sha256.map(str::to_owned))
@@ -512,56 +556,66 @@ fn stretch(
         let all = sides.iter().map(|side| get(side, at));
         all.map(|f| f[0] + f[1]).sum::<f32>()
     };
-    let half = hop as i64;
-    let mut last = None::<i64>;
-    let count = length / hop + 2;
-    for n in 0..count {
-        if n.is_multiple_of(64) {
-            watch.reach(n as f32 / count as f32)?;
-        }
-        // The middle of the grain.
-        let at = n as i64 * half;
-        let wanted = exact(map, at, half);
-        let place = match (wanted, last) {
-            (Ok(place), _) => place,
-            (Err(place), None) => place,
-            // The one near its place that goes on best from the last one.
-            (Err(place), Some(last)) => {
-                let next = last + half;
-                let fits = |by: i64, step: usize| {
-                    let (mut both, mut own) = (0f32, 1e-9f32);
-                    for i in (-half..half).step_by(step) {
-                        let (a, b) = (mono(next + i), mono(place + by + i));
-                        both += a * b;
-                        own += b * b;
-                    }
-                    both / own.sqrt()
-                };
-                let best = |all: &mut dyn Iterator<Item = i64>, step| {
-                    let all = all.map(|by| (by, fits(by, step)));
-                    all.max_by(|a, b| a.1.total_cmp(&b.1)).map_or(0, |b| b.0)
-                };
-                let rough = best(&mut (-off..=off).step_by(8), 8);
-                place + best(&mut (rough - 7..=rough + 7), 4)
+    let parts = map.0.windows(2).filter(|m| !Map::straight(m));
+    let parts = parts.map(|m| (m[0], m[1])).collect::<Vec<_>>();
+    let mut done = 0;
+    let whole = parts.iter().map(|(a, b)| b.1 - a.1).sum::<i64>().max(1);
+    for (a, b) in parts {
+        // Grains from marker to marker, one in the middle of each of them, so that
+        // every marker holds its sound however near they are.
+        let long = b.1 - a.1;
+        let count = (long as usize).div_ceil(hop) as i64;
+        let centre = |n: i64| a.1 + long * n / count;
+        let half = (long / count).max(1);
+        let mut last = (a.1, a.0);
+        for n in 1..=count {
+            if n % 64 == 1 {
+                watch.reach((done + last.0 - a.1) as f32 / whole as f32)?;
             }
-        };
-        last = Some(place);
-        for i in -half..half {
-            let Some(slot) = usize::try_from(at + i).ok().filter(|s| *s < length) else {
-                continue;
+            let at = centre(n);
+            let place = match n {
+                // An attack stays whole on both sides of its marker.
+                n if n >= count - 1 => b.0 + at - b.1,
+                1 => a.0 + at - a.1,
+                _ => {
+                    // The one near its place that goes on best from the last one.
+                    let place = map.source(at as f64).round() as i64;
+                    let next = last.1 + at - last.0;
+                    let fits = |by: i64, step: usize| {
+                        let (mut both, mut own) = (0f32, 1e-9f32);
+                        for i in (-half..half).step_by(step) {
+                            let (a, b) = (mono(next + i), mono(place + by + i));
+                            both += a * b;
+                            own += b * b;
+                        }
+                        both / own.sqrt()
+                    };
+                    let best = |all: &mut dyn Iterator<Item = i64>, step| {
+                        let all = all.map(|by| (by, fits(by, step)));
+                        all.max_by(|a, b| a.1.total_cmp(&b.1)).map_or(0, |b| b.0)
+                    };
+                    let rough = best(&mut (-off..=off).step_by(8), 8);
+                    place + best(&mut (rough - 7..=rough + 7), 4)
+                }
             };
-            let weight = 0.5 + 0.5 * (std::f64::consts::PI * i as f64 / half as f64).cos();
-            for (out, side) in out.iter_mut().zip(sides) {
-                let frame = get(side, place + i);
-                out[slot][0] += frame[0] * weight as f32;
-                out[slot][1] += frame[1] * weight as f32;
+            // From the middle of the last grain to that of this one.
+            for slot in last.0.max(0)..at.min(length as i64) {
+                let part = (slot - last.0) as f64 / (at - last.0) as f64;
+                let new = (0.5 - 0.5 * (std::f64::consts::PI * part).cos()) as f32;
+                for (out, side) in out.iter_mut().zip(sides) {
+                    let one = get(side, last.1 + slot - last.0);
+                    let two = get(side, place + slot - at);
+                    let mix = |n: usize| one[n] * (1. - new) + two[n] * new;
+                    out[slot as usize] = [mix(0), mix(1)];
+                }
             }
+            last = (at, place);
         }
+        done += long;
     }
-    // Sums of the same samples differ from them in the last bit.
+    // All else is the recording itself.
     let mut parts = vec![(0, map.0.first().map_or(0, |m| m.1))];
-    let straight = map.0.windows(2);
-    let straight = straight.filter(|m| m[1].0 - m[0].0 == m[1].1 - m[0].1);
+    let straight = map.0.windows(2).filter(|m| Map::straight(m));
     parts.extend(straight.map(|m| (m[0].1, m[1].1)));
     parts.push((map.0.last().map_or(0, |m| m.1), length as i64));
     for at in parts.into_iter().flat_map(|(from, to)| from..to) {
@@ -572,21 +626,6 @@ fn stretch(
         }
     }
     Ok(out)
-}
-/// The middle of what a grain here plays: exactly that where nothing is stretched, and
-/// around a marker, so that the attack of its sound stays whole. Or about where.
-fn exact(map: &Map, at: i64, half: i64) -> std::result::Result<i64, i64> {
-    let near = map.0.iter().min_by_key(|m| (m.1 - at).abs());
-    let about = map.source(at as f64).round() as i64;
-    if let Some(m) = near.filter(|m| (m.1 - at).abs() <= half) {
-        return Ok(m.0 + at - m.1);
-    }
-    let n = map.0.partition_point(|m| m.1 <= at);
-    let straight = match (n.checked_sub(1).map(|n| map.0[n]), map.0.get(n)) {
-        (Some(a), Some(b)) => b.0 - a.0 == b.1 - a.1,
-        _ => true,
-    };
-    if straight { Ok(about) } else { Err(about) }
 }
 /// The recording between two samples, without what is too high for this speed.
 fn between(side: &[Frame], at: f64, speed: f64) -> Frame {
