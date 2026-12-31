@@ -114,6 +114,7 @@ impl Clip {
     }
     pub fn is_wide(&self, project: &Path) -> Result<bool> {
         let channels = match (&self.right, self.props.channel) {
+            _ if self.holds_notes() => 1,
             (None, None) => wav::inspect(&parent(project).join(&self.media))?.0.channels,
             _ => 1,
         };
@@ -422,8 +423,12 @@ impl Session {
     ) -> Result<Vec<(usize, Clip)>> {
         let on = self.tracks.get(track).ok_or("choose an audio track")?;
         let name = &on.name;
-        if on.kind() != Kind::Audio {
-            return Err(format!("{name} holds no audio clips").into());
+        if clip.holds_notes() && on.shows_note_clips() {
+            on.thawed()?;
+            return Ok(vec![(track, clip.off_track())]);
+        }
+        if on.kind() != Kind::Audio || clip.holds_notes() {
+            return Err(format!("{name} does not show clips of this kind").into());
         }
         if clip.frames == 0 {
             return Err("this clip is empty".into());
