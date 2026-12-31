@@ -82,12 +82,14 @@ mod roll;
 mod rolls;
 mod routes;
 mod rulers;
+mod score_editor;
 mod scripts;
 pub(crate) use scripts::send as send_script;
 mod scrolling;
 mod scrub;
 mod sends;
 mod session_setup;
+mod signs;
 mod skin;
 mod solo;
 mod sounds;
@@ -96,6 +98,7 @@ mod start;
 mod step_input;
 mod strip;
 mod surfaces;
+mod surround;
 mod sync;
 mod tabbing;
 mod templates;
@@ -372,6 +375,7 @@ struct Studio {
     palette: palette::Palette,
     setup: session_setup::Setup,
     hardware: hardware::Hardware,
+    surround: surround::Window,
     scrolling: scrolling::Scrolling,
     usage: usage::Usage,
     workspace: workspace::Workspace,
@@ -1041,6 +1045,7 @@ impl Studio {
                 self.choices = Default::default();
                 self.auto_lanes.lost = false;
                 self.groove_clipboard(None);
+                self.surround.forget();
                 self.riding.forget();
                 self.overtake();
                 // Also if it is read from the same place again.
@@ -1129,6 +1134,7 @@ impl Studio {
             _ => {
                 self.solo.reset();
                 self.solo.update(&doc);
+                self.surround.forget();
                 self.riding.forget();
                 self.arm.reset();
                 self.tape.ready = false;
@@ -2100,8 +2106,18 @@ impl Studio {
     }
     /// The session as the solo and input buttons leave it.
     fn player(&mut self, doc: &Session) -> Result<Player> {
+        // On all of its channels or on two, by what the device has at this rate.
+        let wide = doc.outputs.iter().any(|o| o.wide.is_some());
+        let there = match wide {
+            true => Some(self.open_out(doc.sample_rate)?.channels),
+            false => None,
+        };
+        self.surround.made = there;
+        let there = there.and_then(|n| u16::try_from(n).ok());
         let player = self.sounding(|own| -> Result<Player> {
-            let mut player = doc.metered(&own.path, &mut own.pool)?;
+            let shown = doc.for_width(there);
+            let mut player = shown.metered(&own.path, &mut own.pool)?;
+            own.surround.strips = doc.channel_strips()?;
             own.add_keys(doc, &mut player);
             Ok(player)
         })?;
@@ -2267,6 +2283,7 @@ impl Studio {
         other.extend((0..strips).filter(|&i| live.is_some_and(|l| l.punched(i))));
         self.meters.listen(mixer, strips, &other);
         self.meters.listen_sends(mixer, self.doc.as_ref(), &other);
+        self.surround.listen(mixer);
         self.hear_load();
         // Once it is over or lost, the cursor read after that is where.
         let how = |p: &Playback| (p.failed(), p.ctrl.done.load(Acquire));

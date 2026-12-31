@@ -3017,6 +3017,7 @@ fn outputs_beside_the_master_take_part_in_playback() -> Result<()> {
             name: name.into(),
             first,
             stereo: true,
+            ..Default::default()
         };
         doc.outputs = vec![output("Cans", 2), output("Desk", 4)];
         doc.tracks[0].routing.output = Some("Desk".into());

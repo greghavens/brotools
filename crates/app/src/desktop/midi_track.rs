@@ -50,6 +50,7 @@ impl Strip<'_> {
             rows: &rows,
             x: &|tick| (self.x)(self.bars.frame(tick)),
             tick: &|x| self.bars.tick((self.frame)(x)),
+            room: None,
             tracks: &[self.track],
             pencil: &[self.track],
             kit: match self.tool {
@@ -142,6 +143,7 @@ fn fit(keys: impl Iterator<Item = u8> + Clone, lane: Rect) -> Rows {
     Rows {
         high: (lane.height() - 2.) / keys.len() as f32,
         top: lane.top() + 1.,
+        staff: None,
         keys,
     }
 }

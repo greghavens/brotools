@@ -353,7 +353,20 @@ impl Studio {
                     ui.close();
                     self.turn_event_list();
                 }
-                later(ui, &["Score Editor"]);
+                let shown = self.editors.open.iter().any(|e| e.score);
+                let score = egui::Button::new("Score Editor").selected(shown);
+                if ui.add_enabled(midi.is_some(), score).clicked() {
+                    ui.close();
+                    midi.into_iter().for_each(|t| self.open_score_editor(t));
+                }
+                let shown = egui::Button::new("Surround").selected(self.surround.open);
+                if ui.add_enabled(open, shown).clicked() {
+                    ui.close();
+                    match self.surround.open {
+                        true => self.surround.open = false,
+                        false => self.open_surround(),
+                    }
+                }
                 let transport = egui::Button::new("Transport");
                 if ui.add(transport.selected(self.floats.transport)).clicked() {
                     ui.close();

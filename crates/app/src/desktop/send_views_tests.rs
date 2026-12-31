@@ -1332,6 +1332,7 @@ fn a_bus_with_an_output_of_its_own_is_metered_during_a_preview() -> Result<()> {
                 name: "Phones".into(),
                 first: 0,
                 stereo: true,
+                ..Default::default()
             }];
             let mut group = Track::auxiliary("Group".into());
             group.routing.output = out.then(|| "Phones".into());

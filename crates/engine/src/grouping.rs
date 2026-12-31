@@ -210,6 +210,9 @@ pub struct Grouping {
     /// Others work on this session too, by way of a folder.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shared: Option<shared::Member>,
+    /// What the pages of the score say, and how large they are.
+    #[serde(skip_serializing_if = "notation::ScoreSetup::is_plain")]
+    pub score: notation::ScoreSetup,
 }
 fn is_unused(listen: &Listen) -> bool {
     *listen == Listen::default()
@@ -225,6 +228,7 @@ impl Default for Grouping {
             listen: Listen::default(),
             uncompensated: false,
             shared: None,
+            score: Default::default(),
         }
     }
 }

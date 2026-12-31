@@ -164,6 +164,8 @@ impl Session {
         let mut doc = self.clone();
         // Where each one plays, the master for none, and the files it becomes.
         let mut jobs = Vec::new();
+        // Those of a wide output: the first one, and what the files are called.
+        let mut wides = Vec::new();
         for (n, source) in options.sources.iter().enumerate() {
             if options.sources[..n].contains(source) {
                 return Err("a source is chosen twice".into());
@@ -171,6 +173,13 @@ impl Session {
             // Of the session itself, before anything is added to it.
             let own = known.iter().find(|k| k.0 == *source);
             let (_, title) = own.ok_or("nothing plays into one of the sources any more")?;
+            let wide = match *source {
+                MixSource::Output(i) => self.outputs[i].wide.map(|w| (i, w)),
+                _ => None,
+            };
+            if options.stems && wide.is_some() {
+                return Err("stems of a surround output are not made yet".into());
+            }
             if options.stems {
                 let mono = matches!(*source, MixSource::Output(i) if !self.outputs[i].stereo);
                 for (from, track) in doc.part_out(self, source, MOST_OUTPUTS + jobs.len())? {
@@ -193,22 +202,117 @@ impl Session {
                 1 => base.to_owned(),
                 _ => render::labeled(base, [&render::safe(title), ""], n + 1)?,
             };
-            let [whole, left, right] = render::claim(&options.folder, &name, reserved)?;
-            jobs.push((from, mono, [whole, left, right]));
+            let paths = render::claim(&options.folder, &name, reserved)?;
+            if let Some((i, layout)) = wide {
+                if adm::split(options.format)? {
+                    for s in layout.speakers() {
+                        render::claim(&options.folder, &format!("{name}.{}", s.name), reserved)?;
+                    }
+                }
+                wides.push((jobs.len(), layout, name));
+                let pairs = 1..=layout.speakers().len() / 2;
+                let pairs = pairs.map(|k| Some(i + k * surround::PAIRS));
+                jobs.extend(pairs.map(|from| (from, false, paths.clone())));
+                continue;
+            }
+            jobs.push((from, mono, paths));
         }
         if jobs.is_empty() {
             return Err("no track plays into these sources".into());
         }
         let count = jobs.len();
-        std::fs::create_dir_all(&options.folder)?;
-        let mut player = doc.compile(project, pool)?;
+        let froms = jobs.iter().map(|j| j.0).collect::<Vec<_>>();
+        let range = (options.range.clone(), &*options.folder);
+        let (mut reels, range) = doc.reels(project, pool, &froms, range, watch)?;
+        let mut ready = Vec::new();
+        for (first, layout, name) in wides.into_iter().rev() {
+            // Those behind it are done, or have no such reels.
+            let own = first..first + layout.speakers().len() / 2;
+            jobs.drain(own.clone());
+            let own = reels.drain(own).collect::<Vec<_>>();
+            let shape = |mask| adm::Shape {
+                rate: self.sample_rate,
+                depth: options.depth,
+                mask,
+                chunks: vec![],
+            };
+            let all = layout.speakers().iter().enumerate();
+            let files = match adm::split(options.format)? {
+                true => all
+                    .map(|(n, s)| (format!("{name}.{}", s.name), vec![(n / 2, n % 2)], None))
+                    .collect::<Vec<_>>(),
+                false => {
+                    let (order, mask) = adm::wave_order(layout);
+                    let picks = order.into_iter().map(|n| (n / 2, n % 2));
+                    vec![(name, picks.collect(), Some(mask))]
+                }
+            };
+            for (name, picks, mask) in files {
+                let [path, ..] = render::claim(&options.folder, &name, reserved)?;
+                let file = adm::combine(&options.folder, &own, &picks, &shape(mask), watch)?;
+                ready.push((file.into_temp_path(), path, false));
+            }
+        }
+        for (n, (reel, (_, mono, paths))) in reels.into_iter().zip(jobs).enumerate() {
+            watch.reach(0.5 + n as f32 / count as f32 / 2.)?;
+            let piece = Piece {
+                file: tempfile::NamedTempFile::from_parts(File::open(&reel)?, reel),
+                start: range.start,
+                parts: vec![],
+                wide: true,
+            };
+            let [whole, left, right] = paths;
+            let wanted = match options.format {
+                _ if mono => vec![(Mode::Mean, whole)],
+                Format::Interleaved => vec![(Mode::Stereo, whole)],
+                Format::Mono => vec![(Mode::Sum, whole)],
+                Format::MultipleMono => vec![(Mode::Left, left), (Mode::Right, right)],
+            };
+            let sides = wanted.len();
+            for (n, (mode, path)) in wanted.into_iter().enumerate() {
+                let halved = sides == 2 && n == 0;
+                let (rate, depth) = (self.sample_rate, options.depth);
+                let file = piece.copy(&options.folder, rate, mode, depth, watch)?;
+                file.as_file().sync_all()?;
+                ready.push((file.into_temp_path(), path, halved));
+            }
+        }
+        watch.reach(1.)?;
+        render::publish_all(ready, watch)
+    }
+    /// A strip whose sound is noted under this number, and its name.
+    pub(super) fn aside(&mut self, number: usize) -> String {
+        let name = self.unused("Object");
+        let mut plain = Track::auxiliary(name.clone());
+        plain.routing.noted = Some(number);
+        self.tracks.push(plain);
+        name
+    }
+    /// What the master and these other exits play, each in a file of two channels in
+    /// float, and from when to when.
+    pub(super) fn reels(
+        &self,
+        project: &Path,
+        pool: &mut MediaPool,
+        froms: &[Option<usize>],
+        (range, folder): (Option<Range<u64>>, &Path),
+        watch: &Watch,
+    ) -> Result<(Vec<tempfile::TempPath>, Range<u64>)> {
+        if range.as_ref().is_some_and(Range::is_empty) {
+            return Err("select a range first".into());
+        }
+        std::fs::create_dir_all(folder)?;
+        let mut player = self.compile(project, pool)?;
         player.open_outputs(BLOCK);
         // Settle live controls first, since they decide how long tails last.
         player.silence();
-        player.whole = options.range.is_none();
-        let beside = jobs.iter().any(|(from, ..)| from.is_some());
+        player.whole = range.is_none();
+        let beside = froms.iter().any(Option::is_some);
         let whole = 0..player.end + player.tail_of(beside);
-        let range = options.range.clone().unwrap_or(whole);
+        let range = range.unwrap_or(whole);
+        if range.is_empty() {
+            return Err("there is nothing to write".into());
+        }
         let frames = range.end - range.start;
         if frames > LONGEST {
             return Err("the mix is too long for one WAV file".into());
@@ -216,12 +320,12 @@ impl Session {
         // Nothing shows in the folder before all of it is there.
         let reel = |_| -> Result<Reel> {
             // All of them are open at once, each only here.
-            let (open, file) = tempfile::NamedTempFile::new_in(&options.folder)?.into_parts();
+            let (open, file) = tempfile::NamedTempFile::new_in(folder)?.into_parts();
             let spec = float(2, self.sample_rate);
             let writer = hound::WavWriter::new(BufWriter::new(open), spec)?;
             Ok(Reel { file, writer })
         };
-        let mut reels = jobs.iter().map(reel).collect::<Result<Vec<_>>>()?;
+        let mut reels = froms.iter().map(reel).collect::<Result<Vec<_>>>()?;
         // Echoes depend on all that comes before the range, and go on past the end.
         let processed = player.processed();
         let first = if processed { 0 } else { range.start };
@@ -237,7 +341,7 @@ impl Session {
         let rest = range.end - sounding.end.max(range.start);
         let write = |at: u64, master: &[Frame], player: &Player| {
             reach(at)?;
-            for (reel, (from, ..)) in reels.iter_mut().zip(&jobs) {
+            for (reel, from) in reels.iter_mut().zip(froms) {
                 let beside = |i: usize| player.outputs(master.len()).find(|o| o.0 == i);
                 let audio = match from {
                     None => Some(master),
@@ -267,34 +371,11 @@ impl Session {
                 reel.writer.write_sample(0f32)?;
             }
         }
-        let mut ready = Vec::new();
-        for (n, (reel, (_, mono, paths))) in reels.into_iter().zip(jobs).enumerate() {
-            watch.reach(0.5 + n as f32 / count as f32 / 2.)?;
+        let done = reels.into_iter().map(|reel| {
             reel.writer.finalize()?;
-            let piece = Piece {
-                file: tempfile::NamedTempFile::from_parts(File::open(&reel.file)?, reel.file),
-                start: range.start,
-                parts: vec![],
-                wide: true,
-            };
-            let [whole, left, right] = paths;
-            let wanted = match options.format {
-                _ if mono => vec![(Mode::Mean, whole)],
-                Format::Interleaved => vec![(Mode::Stereo, whole)],
-                Format::Mono => vec![(Mode::Sum, whole)],
-                Format::MultipleMono => vec![(Mode::Left, left), (Mode::Right, right)],
-            };
-            let sides = wanted.len();
-            for (n, (mode, path)) in wanted.into_iter().enumerate() {
-                let halved = sides == 2 && n == 0;
-                let (rate, depth) = (self.sample_rate, options.depth);
-                let file = piece.copy(&options.folder, rate, mode, depth, watch)?;
-                file.as_file().sync_all()?;
-                ready.push((file.into_temp_path(), path, halved));
-            }
-        }
-        watch.reach(1.)?;
-        render::publish_all(ready, watch)
+            Ok(reel.file)
+        });
+        Ok((done.collect::<Result<_>>()?, range))
     }
 }
 /// Frames at a time, at least as many as the player ever hands over.

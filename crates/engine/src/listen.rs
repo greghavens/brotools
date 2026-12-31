@@ -94,6 +94,10 @@ struct Said {
 pub(super) struct Path {
     /// The exit that it plays into, or the master.
     pub exit: Option<usize>,
+    /// The other channels of that output, which carry nothing meanwhile.
+    pub rest: Vec<usize>,
+    /// How much of the usual sound is left, by the frames of the tile.
+    pub dry: [f32; TILE],
     taps: Vec<Tap>,
     /// What the strips have sent. Buses of live inputs stay apart from the tracks.
     sums: [[Frame; TILE]; 2],
@@ -129,6 +133,8 @@ impl Path {
         };
         Ok(Self {
             exit,
+            rest: vec![],
+            dry: [1.; TILE],
             taps: waits.iter().copied().map(tap).collect(),
             sums: [[[0.; 2]; TILE]; 2],
             said: said(),
@@ -235,6 +241,9 @@ impl Path {
         for (n, x) in own.iter_mut().enumerate() {
             self.share = toward(self.share, n >= self.leaves, self.step);
             let ([own, bus], dry) = (self.sums.each_ref().map(|s| s[n]), 1. - self.share);
+            if let Some(left) = self.dry.get_mut(n) {
+                *left = dry;
+            }
             *x = [x[0] * dry + own[0], x[1] * dry + own[1]];
             if let Some(x) = buses.next() {
                 *x = [x[0] * dry + bus[0], x[1] * dry + bus[1]];
