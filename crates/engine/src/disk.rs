@@ -332,8 +332,8 @@ struct Filled {
     owners: Vec<(Weak<Recording>, usize)>,
     /// Where to look for the next slot that is free.
     next: usize,
-    /// Recordings that could not be read, and when that may be tried again.
-    failed: HashMap<u32, Instant>,
+    /// Pages that could not be read, and when that may be tried again.
+    failed: HashMap<u64, Instant>,
 }
 #[derive(Default)]
 struct Heads {
@@ -456,11 +456,11 @@ impl Cache {
     fn waits(&self, page: &Page) -> bool {
         page.1.pages[page.2].load(Relaxed) == 0
     }
-    /// Reads a page that is not there yet, in place of any but those to be kept. One of
-    /// a recording that failed is only tried `again` after a while.
+    /// Reads a page that is not there yet, in place of any but those to be kept. One
+    /// that failed is only tried `again` after a while.
     fn bring(&self, wanted: &Page, kept: &HashSet<u64>, again: bool) {
         let (_, of, page) = wanted;
-        let failed = lock(&self.filled).failed.get(&of.id).copied();
+        let failed = lock(&self.filled).failed.get(&of.key(*page)).copied();
         let ready = failed.is_none_or(|until| again && until <= Instant::now());
         if !self.waits(wanted) || !ready {
             return;
@@ -471,10 +471,10 @@ impl Cache {
         let mut filled = lock(&self.filled);
         let Ok(frames) = read else {
             let pause = Duration::from_secs(1).max(began.elapsed() * 8);
-            filled.failed.insert(of.id, Instant::now() + pause);
+            filled.failed.insert(of.key(*page), Instant::now() + pause);
             return;
         };
-        filled.failed.remove(&of.id);
+        filled.failed.remove(&of.key(*page));
         if !self.waits(wanted) {
             return;
         }
@@ -511,8 +511,8 @@ impl Cache {
         of.pages[*page].store(place as u32 + 1, Release);
         filled.owners[place] = (Arc::downgrade(of), *page);
     }
-    /// Goes through these once. What failed before comes last, and only one of it, so
-    /// that it holds up nothing else.
+    /// Goes through these once. What failed before comes last, and only the page of it
+    /// that waits longest, so that each has its turn and holds up nothing else.
     fn pass(&self, wanted: &[Page]) {
         let kept = keys(wanted);
         for page in wanted {
@@ -520,14 +520,13 @@ impl Cache {
         }
         let now = Instant::now();
         let due = {
-            let filled = lock(&self.filled);
-            let due = |p: &&Page| {
-                filled
-                    .failed
-                    .get(&p.1.id)
-                    .is_some_and(|until| *until <= now)
-            };
-            wanted.iter().filter(|p| self.waits(p)).find(due)
+            let mut filled = lock(&self.filled);
+            filled.failed.retain(|page, _| kept.contains(page));
+            let until = |p: &Page| filled.failed.get(&p.1.key(p.2)).copied();
+            let all = wanted.iter().filter(|p| self.waits(p));
+            let all = all.filter_map(|p| Some((until(p)?, p)));
+            let first = all.min_by_key(|(until, _)| *until);
+            first.filter(|(until, _)| *until <= now).map(|(_, p)| p)
         };
         if let Some(page) = due {
             self.bring(page, &kept, true);
