@@ -9,6 +9,7 @@ mod far;
 pub mod helper;
 mod keep;
 pub mod link;
+mod plist;
 mod plugs;
 mod print;
 pub mod scan;
