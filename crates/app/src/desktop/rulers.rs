@@ -59,7 +59,8 @@ impl<'a> Bars<'a> {
         for (tick, (beats, unit)) in found {
             let bar = meters.last().map_or(1, |m| {
                 // A signature inside a bar cuts that bar short.
-                m.bar + narrow((fine(tick) - fine(m.tick)).div_ceil(m.length(ppq)))
+                let more = (fine(tick) - fine(m.tick)).div_ceil(m.length(ppq));
+                m.bar.saturating_add(narrow(more))
             });
             meters.push(Meter {
                 tick,
@@ -175,6 +176,10 @@ impl<'a> Bars<'a> {
     }
     pub fn tick(&self, frame: u64) -> u64 {
         self.score.tick_at_frame(frame).unwrap_or_else(|_| {
+            if self.score.has_clock() {
+                // Later than any tick.
+                return u64::MAX;
+            }
             let second = u128::from(self.rate.max(1));
             let ticks = u128::from(frame) * u128::from(self.ppq) * 2;
             u64::try_from((ticks + second / 2) / second).unwrap_or(u64::MAX)
@@ -182,6 +187,9 @@ impl<'a> Bars<'a> {
     }
     pub fn frame(&self, tick: u64) -> u64 {
         self.score.frame_at_tick(tick).unwrap_or_else(|_| {
+            if self.score.has_clock() {
+                return u64::MAX;
+            }
             let frames = u128::from(tick) * u128::from(self.rate) / (2 * u128::from(self.ppq));
             u64::try_from(frames).unwrap_or(u64::MAX)
         })
@@ -202,7 +210,8 @@ impl<'a> Bars<'a> {
     pub fn near(&self, frame: u64) -> u64 {
         let bar = self.place(frame).0;
         let back = frame.saturating_sub(self.first(bar));
-        bar + u64::from(self.first(bar + 1).saturating_sub(frame) <= back)
+        let next = bar.saturating_add(1);
+        bar.saturating_add(u64::from(self.first(next).saturating_sub(frame) <= back))
     }
     pub fn first(&self, bar: u64) -> u64 {
         self.frame(narrow(self.edge(bar).div_ceil(FINE)))
@@ -210,19 +219,21 @@ impl<'a> Bars<'a> {
     /// The bar at a tick.
     fn bar(&self, tick: u64) -> u64 {
         let m = &self.meters[self.meters.partition_point(|m| m.tick <= tick).max(1) - 1];
-        m.bar + narrow((fine(tick) - fine(m.tick)) / m.length(self.ppq))
+        let more = (fine(tick) - fine(m.tick)) / m.length(self.ppq);
+        m.bar.saturating_add(narrow(more))
     }
     /// The bar around a tick, from its first tick to the next bar's.
     pub fn measure(&self, tick: u64) -> std::ops::Range<u64> {
         let bar = self.bar(tick);
         let first = |bar| narrow(self.edge(bar).div_ceil(FINE));
-        first(bar)..first(bar + 1).max(first(bar) + 1)
+        let start = first(bar);
+        start..first(bar.saturating_add(1)).max(start.saturating_add(1))
     }
     /// Bars, beats and ticks of a place that is given in ticks.
     pub fn written_tick(&self, tick: u64) -> String {
         let bar = self.bar(tick);
-        let (beat, rest) = self.beats(self.meter(bar), fine(tick) - self.edge(bar));
-        format!("{bar}|{}|{rest:03}", beat + 1)
+        let (beat, rest) = self.beats(self.meter(bar), fine(tick).saturating_sub(self.edge(bar)));
+        format!("{bar}|{}|{rest:03}", beat.saturating_add(1))
     }
     /// The tick of a place written as bars, beats and ticks. Missing parts
     /// are the first beat and no ticks.
@@ -246,8 +257,8 @@ impl<'a> Bars<'a> {
     pub fn place(&self, frame: u64) -> (u64, u64, u64) {
         let tick = self.tick(frame);
         let bar = self.bar(tick);
-        let (beat, rest) = self.beats(self.meter(bar), fine(tick) - self.edge(bar));
-        (bar, beat + 1, rest)
+        let (beat, rest) = self.beats(self.meter(bar), fine(tick).saturating_sub(self.edge(bar)));
+        (bar, beat.saturating_add(1), rest)
     }
     /// The same place one bar on or back, or the end of a shorter bar.
     pub fn turned(&self, frame: u64, forward: bool) -> u64 {
@@ -256,9 +267,15 @@ impl<'a> Bars<'a> {
         if !forward && bar <= 1 {
             return 0;
         }
-        let to = if forward { bar + 1 } else { bar - 1 };
-        let place = self.edge(to) + (fine(tick) - self.edge(bar));
-        self.frame(narrow(place.min(self.edge(to + 1)).div_ceil(FINE)))
+        let to = if forward {
+            bar.saturating_add(1)
+        } else {
+            bar - 1
+        };
+        let place = self.edge(to) + (fine(tick).saturating_sub(self.edge(bar)));
+        self.frame(narrow(
+            place.min(self.edge(to.saturating_add(1))).div_ceil(FINE),
+        ))
     }
     /// Whether tempo and meter stay the same between two frames. Tempos that
     /// were rounded to fit bars count as the same.
@@ -330,9 +347,9 @@ impl<'a> Bars<'a> {
         let axis = self.axis(from);
         let (from, to) = (axis.place(from), axis.place(to.max(from)));
         let (first, last) = (axis.bar(from), axis.bar(to));
-        let into = from - axis.edge(first);
+        let into = from.saturating_sub(axis.edge(first));
         // The same place in a later bar, or the end of a shorter one.
-        let along = |bar| (axis.edge(bar) + into).min(axis.edge(bar + 1));
+        let along = |bar: u64| (axis.edge(bar) + into).min(axis.edge(bar.saturating_add(1)));
         let reached = if last > first && along(last) > to {
             last - 1
         } else {
@@ -340,9 +357,11 @@ impl<'a> Bars<'a> {
         };
         let left = to.saturating_sub(along(reached));
         // A shorter bar passes the rest on to the one behind it.
-        let bar = reached + u64::from(along(reached) == axis.edge(reached + 1));
+        let bar = reached.saturating_add(u64::from(
+            along(reached) == axis.edge(reached.saturating_add(1)),
+        ));
         let (beats, ticks) = self.beats(axis.meter(bar), left);
-        format!("{}|{beats}|{ticks:03}", reached - first)
+        format!("{}|{beats}|{ticks:03}", reached.saturating_sub(first))
     }
     /// The frame of a place, whatever its bar has room for.
     pub fn at(&self, [bar, beat, tick]: [u64; 3]) -> u64 {
@@ -356,7 +375,7 @@ impl<'a> Bars<'a> {
         let bar = axis.bar(from);
         axis.onward(
             bar.saturating_add(bars),
-            from - axis.edge(bar),
+            from.saturating_sub(axis.edge(bar)),
             beats,
             ticks,
         )
@@ -375,12 +394,12 @@ impl<'a> Bars<'a> {
     /// Bars in view, thinned so their numbers never touch.
     pub fn lines(&self, view: std::ops::Range<u64>, most: usize) -> Vec<(u64, u64)> {
         let (first, last) = (self.place(view.start).0, self.place(view.end).0);
-        let count = last - first + 1;
+        let count = last.saturating_sub(first).saturating_add(1);
         let mut step = 1;
         while count / step > most.max(1) as u64 {
             step *= 2;
         }
-        let from = (first - 1) / step * step + 1;
+        let from = first.saturating_sub(1) / step * step + 1;
         (from..=last)
             .step_by(step as usize)
             .map(|bar| (bar, self.first(bar)))
@@ -397,7 +416,7 @@ struct Axis<'b, 'a> {
 }
 impl Axis<'_, '_> {
     fn place(&self, frame: u64) -> u128 {
-        self.lead + fine(self.bars.tick(frame)) - fine(self.bars.ahead(frame))
+        (self.lead + fine(self.bars.tick(frame))).saturating_sub(fine(self.bars.ahead(frame)))
     }
     fn edge(&self, bar: u64) -> u128 {
         match bar.checked_sub(self.more) {
@@ -407,8 +426,8 @@ impl Axis<'_, '_> {
     }
     fn bar(&self, place: u128) -> u64 {
         match place.checked_sub(self.lead) {
-            Some(place) => self.more + self.bars.bar(narrow(place / FINE)),
-            None => narrow(place / self.own) + 1,
+            Some(place) => (self.more).saturating_add(self.bars.bar(narrow(place / FINE))),
+            None => narrow(place / self.own).saturating_add(1),
         }
     }
     fn meter(&self, bar: u64) -> &Meter {
@@ -470,7 +489,7 @@ pub(super) fn show_length(units: Units, from: u64, to: u64, bars: &Bars) -> Stri
             let at = |sample| bars.code.at(sample, bars.rate);
             bars.code.rate.show(at(to) - at(from))
         }
-        other => show(other, to - from, bars),
+        other => show(other, to.saturating_sub(from), bars),
     }
 }
 /// The frame of a place that is written like this. A length starts at zero.
@@ -835,6 +854,52 @@ mod tests {
         assert_eq!(length(1, 4), "0|3|000");
         assert_eq!(length(5, 5), "0|0|000");
     }
+    /// Such times are in sessions from before there was a latest one.
+    #[test]
+    fn the_rulers_stay_in_order_as_far_as_time_goes() {
+        let far = 1_000_000_000_000_000_000;
+        // The clock, the length of a quarter, and the meter.
+        for (ppq, micros, meter) in [
+            (960u16, 1_000u32, (4, 2)),
+            (1, 10, (1, 6)),
+            (480, 1, (7, 3)),
+        ] {
+            let mut doc = session(&[(0, meter.0, meter.1)]);
+            let m = doc.tracks[0].midi.as_mut().unwrap();
+            m.ppq = ppq;
+            let tempo = Event {
+                tick: 0,
+                status: 0xff,
+                meta: Some(0x51),
+                data: micros.to_be_bytes()[1..].to_vec(),
+                was: None,
+            };
+            std::sync::Arc::make_mut(&mut m.events).insert(0, tempo);
+            let score = Score::compile(&doc).unwrap();
+            let bars = Bars::new(&doc, &score);
+            let ends = [0, 1 << 53, far / 8 * 7, far, u64::MAX];
+            let ticks = ends.map(|at| bars.tick(at));
+            assert!(ticks.is_sorted(), "{ppq} {ticks:?}");
+            // As far as ticks go, they keep to the tempo.
+            let pace = u128::from(ppq) * 1_000_000;
+            let wanted = |at: u64| u128::from(at) * pace / (48_000 * u128::from(micros));
+            for (at, tick) in ends.into_iter().zip(ticks) {
+                let wanted = u64::try_from(wanted(at)).unwrap_or(u64::MAX);
+                assert!(tick.abs_diff(wanted) <= 1, "{at} {tick} {wanted}");
+            }
+            for pair in ends.windows(2) {
+                assert!(bars.lines(pair[0]..pair[1], 20).len() <= 21);
+                for units in [Units::Bars, Units::Minutes, Units::Timecode, Units::Samples] {
+                    show(units, pair[1], &bars);
+                    show_length(units, pair[0], pair[1], &bars);
+                }
+                bars.near(pair[1]);
+                bars.turned(pair[1], true);
+                bars.turned(pair[1], false);
+                bars.on(pair[1], [1, 1, 1]);
+            }
+        }
+    }
     #[test]
     fn odd_resolutions_do_not_drift() {
         let mut doc = session(&[(0, 6, 3)]);
@@ -878,15 +943,16 @@ mod tests {
         }
     }
     #[test]
-    fn a_clip_moved_far_away_leaves_a_window_that_draws() -> Result<()> {
+    fn a_clip_far_away_leaves_a_window_that_draws() -> Result<()> {
         let mut w = tools::tests::Window::new()?;
         for ruler in [&mut w.studio.show.samples, &mut w.studio.show.timecode] {
             *ruler = true;
         }
-        w.studio.selection = Some((0, 0));
-        let mut clip = w.studio.doc.as_ref().unwrap().tracks[0].clips[0].clone();
-        clip.start = 1_000_000_000_000_000_000;
-        w.studio.run(Action::Edit(clip))?;
+        // No edit takes it there, but an older session can have it.
+        let mut doc = w.studio.doc.clone().unwrap();
+        doc.tracks[0].clips[0].start = 1_000_000_000_000_000_000;
+        w.studio
+            .take_up(doc, w.studio.path.clone(), w.studio.pool.clone())?;
         assert!(w.clips(0)[0].0 > 1 << 59, "{}", w.studio.status);
         w.frame(vec![]);
         Ok(())
