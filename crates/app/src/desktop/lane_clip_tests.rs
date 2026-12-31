@@ -725,6 +725,23 @@ fn a_basic_folder_gets_no_automation() -> Result<()> {
         assert_eq!(doc(&w).tracks[folder], bare.0, "{what}");
         assert_eq!(doc(&w).tracks[inside], bare.1, "{what}");
     }
+    // One curve that is meant for all of the group.
+    let band = |w: &mut Window, on| {
+        w.studio.doc.as_mut().unwrap().grouping.groups[0].edit_on = on;
+    };
+    band(&mut w, false);
+    w.studio.doc.as_mut().unwrap().tracks[lead].mute_points = points.into();
+    choose(&mut w, lead, What::Mute, 0..5_000);
+    act(&mut w, Action::Copy(false));
+    band(&mut w, true);
+    for a in [Action::Paste, fill().into(), current().into()] {
+        choose(&mut w, lead, What::Mute, 10_000..15_000);
+        act(&mut w, a);
+        fine(&w, "Pasted automation");
+        assert!(w.studio.status.contains("1 track of the group"));
+        assert_eq!(doc(&w).tracks[folder], bare.0);
+        assert!(!doc(&w).is_muted(inside));
+    }
     // Nor with the mouse, in a lane of the volume.
     w.studio.do_lanes(lead, auto_lanes::Do::Only(What::Volume));
     assert!(
