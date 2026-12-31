@@ -5,7 +5,9 @@ use super::{
     original::{Original, publish},
     recordings, tree,
 };
-use brotools_engine::{Clip, Kind, MediaPool, Pan, Result, Session, file_sha256, inspect_wav};
+use brotools_engine::{
+    Clip, Kind, MediaPool, Pan, Result, Session, file_sha256, inspect_wav, publish_folder,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -51,17 +53,10 @@ impl Export {
     /// Gives it its name. What is there stays. Returns the session file.
     pub fn finish(self) -> Result<PathBuf> {
         let name = self.to.file_name().ok_or("choose a name")?;
-        // Only one that did not exist is made, and nothing else is ever in it.
-        fs::create_dir(&self.to).map_err(|e| match e.kind() {
-            std::io::ErrorKind::AlreadyExists => taken(&self.to),
-            _ => format!("{}: {e}", self.to.display()).into(),
-        })?;
         let file = Path::new(name).with_added_extension("ptx");
-        let from = self.stage.path().join("Session");
-        for part in [Path::new("Audio Files"), &file] {
-            fs::rename(from.join(part), self.to.join(part))
-                .map_err(|e| format!("{} is not complete: {e}", self.to.display()))?;
-        }
+        // In one step, and never in place of anything.
+        publish_folder(&self.stage.path().join("Session"), &self.to)
+            .map_err(|e| format!("{}: {e}", self.to.display()))?;
         Ok(self.to.join(file))
     }
 }
@@ -153,6 +148,8 @@ fn collect(
     let mut names = blanks(7).into_iter().map(|b| b.0.to_lowercase());
     let mut names = names.by_ref().collect::<BTreeSet<_>>();
     let mut done = BTreeMap::<PathBuf, PathBuf>::new();
+    // Equal files are collected once, but each one is a recording of its own.
+    let mut staged = BTreeMap::<PathBuf, PathBuf>::new();
     let copies = made
         .tracks
         .iter()
@@ -161,11 +158,11 @@ fn collect(
     let clips = session.tracks.iter_mut().flat_map(|t| &mut t.clips);
     for ((media, sha256), (copy, hash)) in clips.flat_map(|c| c.files_mut()).zip(copies) {
         *sha256 = hash.map(Into::into);
-        if let Some(to) = done.get(copy) {
+        let from = home.join(&*media).canonicalize()?;
+        if let Some(to) = done.get(&from) {
             media.clone_from(to);
             continue;
         }
-        let from = home.join(&*media);
         let stem = from.file_stem().unwrap_or_default().to_string_lossy();
         let ending = from.extension().unwrap_or_default().to_string_lossy();
         let mut all = (1..).map(|n| match n {
@@ -174,7 +171,11 @@ fn collect(
         });
         let name = all.find(|n| names.insert(n.to_lowercase()));
         let name = name.ok_or("no free file name")?;
-        fs::rename(folder.join(copy), audio.join(&name))?;
+        match staged.get(copy) {
+            Some(first) => drop(fs::copy(first, audio.join(&name))?),
+            None => fs::rename(folder.join(copy), audio.join(&name))?,
+        }
+        staged.insert(copy.to_owned(), audio.join(&name));
         // The document holds the date of the recording.
         let changed = fs::metadata(&from)?.modified()?;
         fs::File::options()
@@ -182,7 +183,7 @@ fn collect(
             .open(audio.join(&name))?
             .set_modified(changed)?;
         let to = Path::new("Audio Files").join(name);
-        done.insert(copy.to_owned(), to.clone());
+        done.insert(from, to.clone());
         *media = to;
     }
     Ok(())
