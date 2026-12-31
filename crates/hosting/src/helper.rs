@@ -15,16 +15,20 @@ pub fn run(
     to: impl Write,
     gone: impl FnOnce() + Send + 'static,
 ) -> Result<()> {
-    serve(from, to, gone, |id, _| units::open(id))
+    serve(from, to, gone, |id, _, values| {
+        let mut unit = units::open(id)?;
+        values.iter().for_each(|&(id, value)| unit.set(id, value));
+        Ok(unit)
+    })
 }
 /// Serves one plug-in until `from` ends. That is noticed even while the plug-in
 /// hangs, and `gone` is called then. `open` makes the plug-in of a name, for this
-/// rate.
+/// rate and with its controls at these values.
 pub fn serve(
     mut from: impl Read + Send + 'static,
     mut to: impl Write,
     gone: impl FnOnce() + Send + 'static,
-    open: impl FnOnce(&str, u32) -> Result<Box<dyn Unit>>,
+    open: impl FnOnce(&str, u32, &[(u32, f64)]) -> Result<Box<dyn Unit>>,
 ) -> Result<()> {
     to.write_all(&GREETING)?;
     to.flush()?;
@@ -40,7 +44,13 @@ pub fn serve(
         }
         gone();
     })?;
-    let Ask::Open { version, rate, id } = asked.recv()?? else {
+    let Ask::Open {
+        version,
+        rate,
+        id,
+        values,
+    } = asked.recv()??
+    else {
         return Err("audio came before a plug-in was opened".into());
     };
     let refuse = |to: &mut _, why: String| {
@@ -54,16 +64,26 @@ pub fn serve(
     if rate == 0 {
         return refuse(&mut to, "there is no rate of zero".into());
     }
-    let mut unit = match open(&id, rate) {
+    let mut unit = match open(&id, rate, &values) {
         Ok(unit) => unit,
         Err(e) => return refuse(&mut to, e.to_string()),
     };
     let latency = unit.latency();
-    Answer::Ready { version, latency }.write(&mut to)?;
+    Answer::Ready {
+        version,
+        latency,
+        knobs: unit.knobs(),
+    }
+    .write(&mut to)?;
     let mut last = None;
     while let Ok(next) = asked.recv() {
-        let Ask::Audio(mut block) = next? else {
-            return Err("a second plug-in was asked for".into());
+        let mut block = match next? {
+            Ask::Audio(block) => block,
+            Ask::Set(id, value) => {
+                unit.set(id, value);
+                continue;
+            }
+            Ask::Open { .. } => return Err("a second plug-in was asked for".into()),
         };
         // Behind a jump or a gap nothing from before may come out.
         let follows = |(turn, number)| turn == block.turn && block.number == number;
@@ -97,6 +117,7 @@ mod tests {
             version: VERSION,
             rate: 48_000,
             id: id.into(),
+            values: vec![],
         };
         open.write(&mut asks).unwrap();
         for (number, turn) in blocks {
