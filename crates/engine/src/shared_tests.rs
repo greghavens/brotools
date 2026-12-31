@@ -1,0 +1,104 @@
+//! Two people and one folder.
+use super::*;
+
+fn begin(dir: &Path, who: &str, shared: &Path) -> Result<(PathBuf, Session)> {
+    let home = dir.join(who);
+    fs::create_dir(&home)?;
+    let file = home.join(format!("{who}.wav"));
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 48_000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut wav = hound::WavWriter::create(&file, spec)?;
+    (0..4_800).try_for_each(|n| wav.write_sample((n % 99) as i16 + who.len() as i16))?;
+    wav.finalize()?;
+    let path = home.join("Song.brotools");
+    let mut doc = Session::stems(&path, &[file])?;
+    doc.set_member(Some(Member::new(shared.into(), who)?));
+    doc.save_new(&path)?;
+    Ok((path, doc))
+}
+#[test]
+fn two_sessions_share_tracks_through_a_folder() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let shared = dir.path().join("Song Shared");
+    create(&shared, "Song", 48_000)?;
+    let (ann_path, mut ann) = begin(dir.path(), "Ann", &shared)?;
+    let (ben_path, mut ben) = begin(dir.path(), "Benjamin", &shared)?;
+    let (mut hers, mut his) = (Reader::default(), Reader::default());
+    // Ann posts a track with its recording, and Ben loads it beside his own.
+    let post = |doc: &mut Session, path: &Path, reader: &mut Reader| -> Result<PostId> {
+        let unit = doc.shared_unit(0);
+        let base = doc.stake(&unit).and_then(|s| s.base.clone());
+        let then = doc.clone();
+        let (track, id) = doc.post_track(path, &unit, base, reader)?;
+        doc.note_posted(&then, &unit, &track, &id)?;
+        Ok(id)
+    };
+    let first = post(&mut ann, &ann_path, &mut hers)?;
+    assert!(!ann.is_unposted(&[0]));
+    let board = his.read(&shared)?;
+    let track = board.tracks.keys().next().unwrap().clone();
+    let load = |doc: &mut Session, path: &Path, board: &Board, id: &PostId, apart| {
+        let version = board.version(id).ok_or("no such post")?;
+        let new = doc.fetch_track(path, version)?;
+        doc.put_track(id, version, new, apart)
+    };
+    load(&mut ben, &ben_path, &board, &first, false)?;
+    let mine = ben.shared_tracks()[&track][0];
+    assert_eq!(ben.tracks[mine].name, "Ann");
+    let hash = |path: &Path, doc: &Session, i: usize| {
+        file_sha256(&parent(path).join(&doc.tracks[i].clips[0].media))
+    };
+    assert_eq!(hash(&ben_path, &ben, mine)?, hash(&ann_path, &ann, 0)?);
+    ben.prepare(&ben_path)?;
+    // What is not posted stays, whatever comes from others.
+    ann.tracks[0].gain = 0.5;
+    let second = post(&mut ann, &ann_path, &mut hers)?;
+    ben.tracks[mine].gain = 0.25;
+    let board = his.read(&shared)?;
+    let before = ben.clone();
+    assert!(load(&mut ben, &ben_path, &board, &second, false).is_err());
+    assert_eq!(ben, before);
+    load(&mut ben, &ben_path, &board, &second, true)?;
+    assert_eq!(ben.tracks.last().unwrap().gain, 0.5);
+    ben.tracks.pop();
+    // Both take the track at once, each before the post of the other has arrived.
+    let away = dir.path().join("away");
+    let take = |doc: &Session, reader: &mut Reader| {
+        let what = What::Take {
+            track: track.clone(),
+            seize: false,
+        };
+        doc.member().unwrap().send(reader, what)
+    };
+    let one = take(&ann, &mut hers)?;
+    fs::rename(shared.join(POSTS).join(one.file()), &away)?;
+    let two = take(&ben, &mut his)?;
+    fs::rename(&away, shared.join(POSTS).join(one.file()))?;
+    let [a, b] = [hers.read(&shared)?, his.read(&shared)?];
+    assert_eq!(a, b);
+    let (won, lost) = if one < two { (one, two) } else { (two, one) };
+    assert_eq!(a.tracks[&track].owner.as_ref(), Some(&won.author));
+    assert_eq!(a.refused, [(lost, track.clone())]);
+    // Ben posts over what Ann has posted since he loaded, which comes to nothing and
+    // is told.
+    let unit = ben.shared_unit(mine);
+    let (_, late) = ben.post_track(&ben_path, &unit, Some(first), &mut his)?;
+    let board = his.read(&shared)?;
+    assert_eq!(board.tracks[&track].latest, Some(second));
+    assert!(board.tracks[&track].lost.iter().eq([&late]));
+    // Half a file is waited for and named, and nothing leads out of the folder.
+    let file = shared.join(POSTS).join(late.file());
+    let whole = fs::read(&file)?;
+    fs::write(&file, &whole[..whole.len() / 2])?;
+    let half = Reader::default().read(&shared)?;
+    assert!(half.waits[0].starts_with(&late.file()) && half.tracks[&track].lost.is_empty());
+    fs::write(&file, whole)?;
+    let mut version = board.version(&late).unwrap().clone();
+    version.tracks[0].clips[0].media = "../../secret.wav".into();
+    assert!(ben.fetch_track(&ben_path, &version).is_err());
+    Ok(())
+}
