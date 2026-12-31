@@ -46,6 +46,9 @@ pub struct ClipProps {
     /// What the last Ungroup took away, for Regroup.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ungrouped: Vec<ClipGroup>,
+    /// It is a clip of notes and has no recording.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notes: Option<Box<NoteClip>>,
     #[serde(skip)]
     pub mark: ClipMark,
 }
@@ -653,6 +656,9 @@ fn raised(layer: i32, by: i64) -> Result<i32> {
 }
 /// Refuses more gain than a clip can have.
 pub(super) fn loud(clip: &Clip) -> Result<()> {
+    if clip.holds_notes() {
+        return Err("clips of notes have no clip gain".into());
+    }
     let top = clip.props.line.iter().map(|p| p.gain).fold(1f32, f32::max);
     let most = clip.gain.abs() * top;
     // Room for the rounding of 36 dB.
