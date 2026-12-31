@@ -756,14 +756,8 @@ impl Studio {
     /// Whether other tracks are in Input Only than in the file. One of Pro Tools does
     /// not take that.
     fn monitors_anew(&self) -> bool {
-        let Some((doc, saved)) = self.doc.as_ref().zip(self.saved.as_ref()) else {
-            return false;
-        };
-        let mut all = doc.tracks.iter().zip(&saved.tracks);
-        let other = |(a, b): (&brotools_engine::Track, &brotools_engine::Track)| {
-            a.props.input_only.0 != b.props.input_only.0
-        };
-        self.original.is_none() && all.any(other)
+        let both = self.doc.as_ref().zip(self.saved.as_ref());
+        self.original.is_none() && both.is_some_and(|(doc, saved)| !arm::alike(doc, saved))
     }
     /// Choose the track that commands and pasted audio go to.
     fn pick(&mut self, track: usize) {
@@ -1422,6 +1416,10 @@ impl Studio {
         }
         let mut captured = None;
         if matches!(a, Action::Save(_) | Action::RecoveryCopy) {
+            // One that was captured before keeps what it had then.
+            if let Some(doc) = &mut self.doc {
+                self.arm.keep(doc);
+            }
             captured = self.hosts.captured();
             if captured.is_none() {
                 // What is held right now belongs to it.
@@ -3854,7 +3852,12 @@ impl Studio {
             return Ok(());
         };
         let (doc, mut later) = match captured {
-            Some(own) if own.base == open => (own.doc, None),
+            Some(own)
+                if own.base == open
+                    && (self.original.is_some() || arm::alike(&own.base, &open)) =>
+            {
+                (own.doc, None)
+            }
             Some(own) => (own.doc, Some(open)),
             None => {
                 let mut doc = open;
@@ -3885,9 +3888,6 @@ impl Studio {
     fn write_session(&mut self, copy: bool, later: &mut Option<Session>) -> Result<()> {
         if self.original.is_some() {
             return self.save_pro_tools(copy);
-        }
-        for doc in self.doc.iter_mut().chain(later.as_mut()) {
-            self.arm.keep(doc);
         }
         let Some(doc) = &self.doc else { return Ok(()) };
         if !copy
