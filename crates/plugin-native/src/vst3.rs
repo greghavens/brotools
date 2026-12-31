@@ -117,6 +117,8 @@ struct Shape {
 struct Stage {
     active: bool,
     processing: bool,
+    /// The buses that are open, in the order in which they were opened.
+    open: Vec<(i32, i32)>,
 }
 /// A plug-in with both its halves, which have begun by then. It ends with this, on the main
 /// thread, and is let go of in the order in which this is written.
@@ -295,11 +297,16 @@ impl Core {
             for n in 0..side.channels.len() {
                 // Nobody can ask how a bus stands, so all has to be as it was wanted.
                 if !self.component.open_bus(way, n as i32, n == side.main) {
+                    self.stop();
                     return Err("it does not open and close its buses".into());
+                }
+                if n == side.main {
+                    self.stage().open.push((way, n as i32));
                 }
             }
         }
         if !self.component.activate(true) {
+            self.stop();
             return Err("it does not start".into());
         }
         self.stage().active = true;
@@ -324,6 +331,9 @@ impl Core {
         }
         if was.active {
             self.component.activate(false);
+        }
+        for (way, n) in was.open.into_iter().rev() {
+            self.component.open_bus(way, n, false);
         }
     }
 }
