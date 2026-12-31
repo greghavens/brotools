@@ -408,7 +408,10 @@ impl Studio {
         self.commit_locations(all)
     }
     fn script_bounce(&mut self, line: &Line) -> Result<()> {
-        let to = file(words(line, "file")?)?;
+        // As it was sent, with every blank.
+        let text = line.get("file").and_then(Value::as_str);
+        let text = text.filter(|t| t.ends_with(".wav"));
+        let to = file(text.ok_or("\"file\" has to end in .wav")?)?;
         let name = to.file_name().and_then(|n| n.to_str());
         let name = name.and_then(|n| n.strip_suffix(".wav"));
         let name = name.ok_or("\"file\" has to end in .wav")?;
