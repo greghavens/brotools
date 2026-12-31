@@ -10,7 +10,7 @@ mod keep;
 mod units;
 pub mod wire;
 pub use keep::{Helper, Hosting, LEAD, State, Status};
-pub use units::Unit;
+pub use units::{LEVEL, Unit};
 /// The left and the right sample.
 pub type Frame = [f32; 2];
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
