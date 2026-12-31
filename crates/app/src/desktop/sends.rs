@@ -159,9 +159,14 @@ impl Sends {
         }
         !self.main.spent
     }
-    /// Escape came while a send was held there, whether or not it had moved.
+    /// Escape came while a button was down there. A send that was only just taken
+    /// hold of is not held after that either.
     pub fn overtake_main(&mut self) {
-        self.main.spent |= self.main.held;
+        self.main.spent = true;
+    }
+    /// What the main window held is gone, though the button is still down.
+    pub fn gone(&self) -> bool {
+        self.main.held && self.main.spent
     }
     /// The main window holds nothing any more.
     pub fn loosen(&mut self) {
@@ -555,7 +560,8 @@ impl Studio {
             down = !tools::let_go(ui.ctx());
             escapes = tools::gives_up(ui.ctx());
             (alt, released) = ui.input(|i| (i.modifiers.alt, i.pointer.any_released()));
-            if spent {
+            // Another drag may begin in the frame in which that one ends.
+            if spent && down {
                 ui.ctx().stop_dragging();
             }
             (area, _) = ui.allocate_exact_size(SIZE, egui::Sense::hover());
@@ -592,7 +598,8 @@ impl Studio {
                 false => self.sends.close(view.id),
             }
         }
-        if !(stays && down && free) {
+        // After Escape or an undo no hand is on it, though the button is still down.
+        if !(stays && down && free) || self.sends.spent {
             self.let_go(|h, _| h == hand);
         }
         if !stays && alt {
