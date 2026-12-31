@@ -1126,6 +1126,7 @@ mod tests {
             container: Default::default(),
             outputs: vec![],
             loose: vec![],
+            video: None,
         };
         // One by itself, the other through its folder.
         doc.set_active(&BTreeSet::from([1]), false)?;

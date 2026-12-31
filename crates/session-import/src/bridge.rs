@@ -355,6 +355,7 @@ pub(super) fn import(
         container: Default::default(),
         outputs: vec![],
         loose: vec![],
+        video: None,
         version: 1,
         sample_rate: rate,
         locations: vec![],

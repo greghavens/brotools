@@ -998,6 +998,7 @@ pub(super) mod tests {
                 container: Default::default(),
                 outputs: vec![],
                 loose: vec![],
+                video: None,
                 version: 1,
                 locations: vec![],
                 minimum_frames: None,

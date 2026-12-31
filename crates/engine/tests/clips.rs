@@ -84,6 +84,7 @@ fn bench(rate: u32, spans: &[(u64, u64, u64)]) -> Result<Bench> {
         container: Default::default(),
         outputs: vec![],
         loose: vec![],
+        video: None,
         version: 1,
         locations: vec![],
         minimum_frames: Some(2 * LONG),

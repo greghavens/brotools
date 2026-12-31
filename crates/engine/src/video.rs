@@ -1,0 +1,225 @@
+//! The video track: which movies show when. The files stay where they are, and nothing of
+//! them is copied or changed.
+use crate::{Result, Session, timecode::Rate};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// Pictures in so many seconds, as a fraction.
+pub type Pace = [u32; 2];
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Video {
+    pub name: String,
+    /// The later one covers those before it.
+    pub clips: Vec<Shot>,
+    /// It is not shown and not read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub offline: bool,
+    /// It shows pictures on the timeline, and not only blocks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pictures: bool,
+}
+/// A part of a movie.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Shot {
+    pub media: PathBuf,
+    /// In samples of the session.
+    pub start: u64,
+    /// The first picture, how many there are, and how many the movie has.
+    pub first: u64,
+    pub count: u64,
+    pub whole: u64,
+    pub pace: Pace,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub muted: bool,
+}
+impl Shot {
+    /// The first sample of a picture, counted from the first one of all.
+    fn sample(&self, picture: u64, hz: u32) -> u64 {
+        let [up, down] = self.pace.map(u128::from);
+        let own = (u128::from(picture) * u128::from(hz) * down).div_ceil(up.max(1));
+        u64::try_from(own).unwrap_or(u64::MAX)
+    }
+    /// The picture at a sample, counted in the same way.
+    fn picture(&self, sample: u64, hz: u32) -> u64 {
+        let [up, down] = self.pace.map(u128::from);
+        let own = u128::from(sample) * up / (u128::from(hz) * down).max(1);
+        u64::try_from(own).unwrap_or(u64::MAX)
+    }
+    pub fn length(&self, hz: u32) -> u64 {
+        self.sample(self.count, hz)
+    }
+    pub fn end(&self, hz: u32) -> u64 {
+        self.start.saturating_add(self.length(hz))
+    }
+    /// Which picture of the movie shows here, and since which sample. None beside it.
+    pub fn at(&self, sample: u64, hz: u32) -> Option<(u64, u64)> {
+        let inside = sample.checked_sub(self.start)?;
+        let own = self.picture(inside, hz);
+        (own < self.count).then(|| (self.first + own, self.start + self.sample(own, hz)))
+    }
+    fn is_sound(&self) -> bool {
+        let last = self.first.checked_add(self.count);
+        let [up, down] = self.pace;
+        // No movie has more than a thousand pictures in a second.
+        let paced = down > 0 && up > 0 && up / down <= 1_000 && down / up <= 1_000;
+        paced && self.count > 0 && last.is_some_and(|l| l <= self.whole) && self.start < 1 << 60
+    }
+}
+/// What the video track is asked to do.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Cut {
+    Add(Shot),
+    /// The clip with this number begins here.
+    Move(usize, u64),
+    /// Its first or its last picture is moved to here.
+    Trim(usize, bool, u64),
+    /// The clip there becomes two.
+    Separate(u64),
+    Mute(usize),
+    Clear(usize),
+    Offline,
+    Pictures,
+    Remove,
+}
+impl Video {
+    pub fn validate(&self) -> Result<()> {
+        match self.clips.iter().find(|c| !c.is_sound()) {
+            Some(bad) => Err(format!("{}: invalid video clip", bad.media.display()).into()),
+            None => Ok(()),
+        }
+    }
+    pub fn end(&self, hz: u32) -> u64 {
+        self.clips.iter().map(|c| c.end(hz)).max().unwrap_or(0)
+    }
+    /// The clip that shows at a sample, the picture of its movie, and since when.
+    pub fn at(&self, sample: u64, hz: u32) -> Option<(usize, u64, u64)> {
+        let mut all = self.clips.iter().enumerate().rev();
+        let (n, own) = all.find_map(|(n, c)| Some((n, c.at(sample, hz)?)))?;
+        (!self.clips[n].muted).then_some((n, own.0, own.1))
+    }
+}
+impl Session {
+    pub fn cut_video(&mut self, cut: &Cut) -> Result<&'static str> {
+        let hz = self.sample_rate;
+        if let Cut::Remove = cut {
+            self.video = None;
+            return Ok("Video track removed");
+        }
+        if let Cut::Add(shot) = cut {
+            let video = self.video.get_or_insert_with(|| {
+                Box::new(Video {
+                    name: "Video 1".into(),
+                    ..Video::default()
+                })
+            });
+            video.clips.push(shot.clone());
+            video.validate()?;
+            return Ok("Video imported");
+        }
+        let video = self.video.as_mut().ok_or("there is no video track")?;
+        let none = "no such video clip";
+        let said = match *cut {
+            Cut::Move(n, start) => {
+                video.clips.get_mut(n).ok_or(none)?.start = start;
+                "Moved the video clip"
+            }
+            Cut::Trim(n, end, to) => {
+                let own = video.clips.get_mut(n).ok_or(none)?;
+                if end {
+                    let most = own.whole - own.first;
+                    let count = own.picture(to.saturating_sub(own.start), hz);
+                    own.count = count.clamp(1, most);
+                } else {
+                    // In whole pictures, so that those that stay keep their place.
+                    let (by, back) = match to.checked_sub(own.start) {
+                        Some(on) => (own.picture(on, hz).min(own.count - 1), false),
+                        None => {
+                            let back = own.picture(own.start - to, hz);
+                            (back.min(own.first), true)
+                        }
+                    };
+                    let room = own.sample(by, hz);
+                    if back {
+                        let by = if room > own.start { 0 } else { by };
+                        let room = own.sample(by, hz);
+                        (own.first, own.count) = (own.first - by, own.count + by);
+                        own.start -= room;
+                    } else {
+                        (own.first, own.count) = (own.first + by, own.count - by);
+                        own.start += room;
+                    }
+                }
+                "Trimmed the video clip"
+            }
+            Cut::Separate(at) => {
+                let found = video.clips.iter().rposition(|c| c.at(at, hz).is_some());
+                let n = found.ok_or("there is no video clip at the insertion")?;
+                let (picture, since) = video.clips[n].at(at, hz).ok_or("no such video clip")?;
+                let own = &mut video.clips[n];
+                let first = picture - own.first;
+                if first == 0 {
+                    return Err("the video clip begins there already".into());
+                }
+                let second = Shot {
+                    start: since,
+                    first: picture,
+                    count: own.count - first,
+                    ..own.clone()
+                };
+                own.count = first;
+                video.clips.insert(n + 1, second);
+                "Separated the video clip"
+            }
+            Cut::Mute(n) => {
+                let own = video.clips.get_mut(n).ok_or(none)?;
+                own.muted ^= true;
+                "Muted or unmuted the video clip"
+            }
+            Cut::Clear(n) if n < video.clips.len() => {
+                video.clips.remove(n);
+                "Cleared the video clip"
+            }
+            Cut::Clear(_) => return Err(none.into()),
+            Cut::Offline => {
+                video.offline ^= true;
+                "Video track online or offline"
+            }
+            Cut::Pictures => {
+                video.pictures ^= true;
+                "Changed the view of the video track"
+            }
+            Cut::Add(_) | Cut::Remove => unreachable!("done above"),
+        };
+        video.validate()?;
+        Ok(said)
+    }
+    /// The first video clip that runs at another pace than the timecode counts.
+    pub fn uneven_video(&self) -> Option<&Shot> {
+        let own = self.timecode.rate.pace();
+        let video = self.video.as_ref()?;
+        let same =
+            |p: Pace| u64::from(p[0]) * u64::from(own[1]) == u64::from(own[0]) * u64::from(p[1]);
+        video.clips.iter().find(|c| !same(c.pace))
+    }
+}
+/// Where the movie of a clip is: where it was, or beside the session.
+pub fn movie_file(media: &Path, session: &Path) -> PathBuf {
+    let beside = || Some(session.parent()?.join(media.file_name()?));
+    match media.is_file() {
+        true => media.into(),
+        false => beside().filter(|p| p.is_file()).unwrap_or(media.into()),
+    }
+}
+impl Rate {
+    /// Its frames in so many seconds.
+    pub fn pace(self) -> Pace {
+        let hour = self.sample_of(3_600 * u64::from(self.count()), 1_000);
+        match hour > 3_600_000 {
+            true => [self.count() * 1_000, 1_001],
+            false => [self.count(), 1],
+        }
+    }
+}

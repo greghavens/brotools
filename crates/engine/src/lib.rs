@@ -125,6 +125,8 @@ mod triggers;
 pub use triggers::{Line, Triggers};
 mod trim;
 pub use trim::{Edge, Trim};
+pub mod video;
+pub use video::{Cut, Shot, Video};
 mod wav;
 pub use editor::{History, MediaPool, Mixer, Reserved, Step, replace_file};
 use serde::{Deserialize, Serialize};
@@ -190,6 +192,9 @@ pub struct Session {
     /// Clips of the Clip List that are on no track.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub loose: Vec<Clip>,
+    /// The one video track there can be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<Box<Video>>,
 }
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
@@ -401,6 +406,7 @@ impl Session {
             container: Default::default(),
             outputs: vec![],
             loose: vec![],
+            video: None,
         })
     }
     pub fn load(path: &Path) -> Result<Self> {
@@ -475,6 +481,9 @@ impl Session {
             return Err("invalid version or rate".into());
         }
         self.check_tracks()?;
+        if let Some(video) = &self.video {
+            video.validate()?;
+        }
         // An inactive clip may be the one that knows the identity of a file.
         let files = assets::listed(self)?;
         // What is inactive still takes its time.

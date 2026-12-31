@@ -92,6 +92,7 @@ fn bench() -> Result<Bench> {
         container: Default::default(),
         outputs: vec![],
         loose: vec![],
+        video: None,
     };
     Ok(Bench {
         path: dir.path().join("song.brotools"),

@@ -49,6 +49,7 @@ fn band() -> Session {
         bar_offset: 0,
         outputs: vec![],
         loose: vec![],
+        video: None,
     }
 }
 fn with(plugin: &str, values: &[(&str, f32)]) -> Insert {

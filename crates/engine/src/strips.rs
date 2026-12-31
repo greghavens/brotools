@@ -167,6 +167,7 @@ impl Session {
             container: Default::default(),
             outputs: self.outputs.clone(),
             loose: vec![],
+            video: None,
             tracks: all.tracks.iter().enumerate().map(strip).collect(),
         };
         (bare, reached)

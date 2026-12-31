@@ -1682,6 +1682,7 @@ mod tests {
             container: Default::default(),
             outputs: vec![],
             loose: vec![],
+            video: None,
             version: 1,
             sample_rate: 48_000,
             locations: vec![],
@@ -1743,6 +1744,7 @@ mod tests {
                 container: Default::default(),
                 outputs: vec![],
                 loose: vec![],
+                video: None,
             };
             let path = dir.path().join("Song").join("Song.brotools");
             studio.refresh(doc, path, MediaPool::default())?;
