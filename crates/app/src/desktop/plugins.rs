@@ -162,6 +162,8 @@ pub(super) enum Question {
         typed: String,
         error: String,
     },
+    /// Whether to go on without the answer of a plug-in.
+    Stale(Box<host_presets::Stale>),
     /// The file as it was when the question came up.
     Delete {
         preset: Preset,
@@ -796,7 +798,7 @@ impl Studio {
                     Some(Question::Name { error, .. } | Question::Delete { error, .. }) => {
                         *error = e.to_string();
                     }
-                    None => self.status = format!("Error · {e}"),
+                    Some(Question::Stale(_)) | None => self.status = format!("Error · {e}"),
                 },
             }
         }
@@ -1391,7 +1393,12 @@ impl Look<'_> {
         let shown = egui::Modal::new(id).show(ui.ctx(), |ui| {
             ui.set_width(300.);
             ui.spacing_mut().item_spacing.y = 6.;
+            let mut none = String::new();
             let (name, error) = match asked {
+                Question::Stale(stale) => {
+                    ui.label(stale.asks());
+                    ("Go On", &mut none)
+                }
                 Question::Name { typed, error } => {
                     ui.label("Name of the settings:");
                     let edit = egui::TextEdit::singleline(typed).desired_width(290.);
@@ -1411,14 +1418,17 @@ impl Look<'_> {
                 ui.colored_label(RED, &**error);
             }
             dialogs::buttons(ui, name, &mut ok, &mut done);
-            matches!(asked, Question::Name { .. })
+            match asked {
+                Question::Name { .. } => Wish::SaveAs,
+                Question::Stale(_) => Wish::Hosted(host_presets::Ask::GoOn),
+                Question::Delete { .. } => Wish::Delete,
+            }
         });
         if done {
             self.rack.question = None;
             return None;
         }
-        let naming = shown.inner;
-        ok.then_some(if naming { Wish::SaveAs } else { Wish::Delete })
+        ok.then_some(shown.inner)
     }
     /// Settings keys go to the plug-in in the window that has the keyboard.
     fn keys(&self, ui: &egui::Ui) -> Option<Wish> {
