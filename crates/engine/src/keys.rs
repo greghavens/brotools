@@ -79,8 +79,9 @@ impl Session {
         if sources.iter().any(|&i| i >= self.tracks.len()) {
             return Err("unknown key track".into());
         }
-        let files = assets::listed(self)?;
-        let mut doc = self.heard()?.played()?.into_owned();
+        let own = self.hosted(pool, pool.how);
+        let files = assets::listed(&own)?;
+        let mut doc = own.heard()?.played()?.into_owned();
         // Lanes that nobody hears have no plug-ins in the player either.
         let asleep = takes::asleep(&doc.tracks);
         for (t, asleep) in std::iter::zip(&mut doc.tracks, asleep) {
