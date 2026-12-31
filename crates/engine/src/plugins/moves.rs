@@ -9,7 +9,7 @@ use crate::{
     Track,
     automation::{Curve, Points, valid},
 };
-use std::{borrow::Cow, ops::RangeInclusive};
+use std::{borrow::Cow, collections::BTreeSet, ops::RangeInclusive};
 
 /// Moves the bypass like a control. All above the middle is bypassed.
 pub const BYPASS: &str = "bypass";
@@ -190,6 +190,23 @@ impl Lines {
         let inside = line.points.iter().filter(|p| span.contains(&p.frame));
         let all = inside.map(|p| p.gain).chain(ends);
         Some(all.fold([1., 0.], |[a, b], x| [f32::min(a, x), f32::max(b, x)]))
+    }
+    /// The frames at which to look at them, in order, to miss nothing that they do
+    /// in this span: at and right ahead of every point, on the way between two, and
+    /// from this frame on.
+    pub fn moments(&self, span: RangeInclusive<u64>, from: u64) -> Vec<u64> {
+        const PARTS: u64 = 16;
+        let mut all = BTreeSet::from([*span.start(), from, *span.end()]);
+        for line in &self.0 {
+            let frames = line.points.iter().map(|p| p.frame);
+            let frames = frames.filter(|f| span.contains(f)).collect::<Vec<_>>();
+            all.extend(frames.iter().flat_map(|&f| [f.saturating_sub(1), f]));
+            let starts = [*span.start()].into_iter().chain(frames.iter().copied());
+            for (a, b) in starts.zip(frames.iter().copied().chain([*span.end()])) {
+                all.extend((1..PARTS).map(|n| a + (b - a) / PARTS * n));
+            }
+        }
+        all.into_iter().filter(|f| span.contains(f)).collect()
     }
     /// Where all of them are at this frame.
     pub fn read(&self, frame: u64, params: &[Param], want: &mut [f32], on: &mut bool) {
