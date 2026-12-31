@@ -3,7 +3,7 @@
 //! with Bro Tools, which waits for the main one wherever both may not go on at once.
 use super::{
     host::{ENDED, Word},
-    lv2c::{Instance, Memory, Property, find},
+    lv2c::{Instance, Memory, Property, check, find},
     vst3::there,
 };
 use brotools_hosting::{
@@ -14,6 +14,7 @@ use brotools_hosting::{
     wire::{self, BLOCK, KNOBS, Knob, LATEST, STATE, Saved, accepted},
 };
 use std::{
+    collections::BTreeSet,
     path::Path,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -21,8 +22,9 @@ use std::{
     },
 };
 
-/// Ahead of a state, which is that of the controls and then that of the plug-in.
-const HEAD: &[u8; 4] = b"LV2\n";
+/// Ahead of a state, with its version. Then come the length of the rest and its number,
+/// how many controls and values there are, and these.
+const HEAD: &[u8; 4] = b"LV2\x01";
 /// How long one is heard that rings on without telling for how long.
 const RINGS: u32 = 10;
 
@@ -59,8 +61,8 @@ fn take<'a>(from: &mut &'a [u8]) -> Option<&'a [u8]> {
 /// The controls by their symbols, and what the plug-in has said.
 type State = (Vec<(String, f32)>, Vec<Property>);
 fn write((controls, own): &State) -> Vec<u8> {
-    let mut all = HEAD.to_vec();
-    put(&mut all, &(controls.len() as u32).to_le_bytes());
+    let counts = [controls.len(), own.len()].map(|n| (n as u32).to_le_bytes());
+    let mut all = counts.concat();
     for (symbol, value) in controls {
         put(&mut all, symbol.as_bytes());
         put(&mut all, &value.to_le_bytes());
@@ -71,25 +73,45 @@ fn write((controls, own): &State) -> Vec<u8> {
         put(&mut all, &flags.to_le_bytes());
         put(&mut all, bytes);
     }
-    all
+    let long = (all.len() as u32).to_le_bytes();
+    let mark = lv2::number(&all).to_le_bytes();
+    [&HEAD[..], &long, &mark, &all].concat()
 }
+/// None unless all of it is there and makes sense.
 fn read(all: &[u8]) -> Option<State> {
+    let next = |all: &mut &[u8]| {
+        let (own, rest) = all.split_first_chunk::<4>()?;
+        *all = rest;
+        Some(u32::from_le_bytes(*own))
+    };
     let mut all = all.strip_prefix(HEAD)?;
+    let (long, mark) = (next(&mut all)?, next(&mut all)?);
+    if (long as usize, mark) != (all.len(), lv2::number(all)) {
+        return None;
+    }
+    let (controls, own) = (next(&mut all)?, next(&mut all)?);
     let text = |all: &mut &[u8]| String::from_utf8(take(all)?.into()).ok();
     let four = |all: &mut &[u8]| take(all)?.try_into().ok();
-    let count = u32::from_le_bytes(four(&mut all)?);
     let mut state = State::default();
-    for _ in 0..count {
-        let value = |all: &mut &[u8]| Some(f32::from_le_bytes(four(all)?));
-        state.0.push((text(&mut all)?, value(&mut all)?));
+    let mut seen = BTreeSet::new();
+    for _ in 0..controls {
+        let one = (text(&mut all)?, f32::from_le_bytes(four(&mut all)?));
+        if !one.1.is_finite() || !seen.insert(one.0.clone()) {
+            return None;
+        }
+        state.0.push(one);
     }
-    while !all.is_empty() {
+    seen.clear();
+    for _ in 0..own {
         let names = (text(&mut all)?, text(&mut all)?);
         let flags = u32::from_le_bytes(four(&mut all)?);
-        let own = take(&mut all)?.into();
-        state.1.push((names.0, names.1, flags, own));
+        let one = (names.0, names.1, flags, take(&mut all)?.into());
+        if check(&one).is_err() || !seen.insert(one.0.clone()) {
+            return None;
+        }
+        state.1.push(one);
     }
-    Some(state)
+    all.is_empty().then_some(state)
 }
 
 /// A plug-in that was made. Each step is taken back once, and only if it was taken, on
@@ -141,13 +163,13 @@ struct Audio {
 }
 /// The controls that a hand can move, and how many make no sense.
 fn knobs(plugin: &Plugin, rate: u32) -> (Vec<Knob>, u32) {
-    let all = plugin.ports.iter().enumerate();
-    let own = all.filter(|(_, p)| p.kind == Kind::Control && p.input);
+    let all = plugin.ports.iter();
+    let own = all.filter(|p| p.kind == Kind::Control && p.input);
     let count = own.clone().count();
-    let own = own.map(|(n, port)| {
+    let own = own.map(|port| {
         let rate = if port.rated { f64::from(rate) } else { 1. };
         let mut knob = Knob {
-            id: n as u32,
+            id: port.id,
             name: port.name.clone(),
             group: String::new(),
             least: port.least * rate,
@@ -177,7 +199,7 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
     let (id, file) = (id.to_owned(), file.to_owned());
     let state = match how.state {
         None => State::default(),
-        Some(state) => read(state).ok_or("its state is not one of LV2")?,
+        Some(state) => read(state).ok_or("its state is damaged or not one of LV2")?,
     };
     let (rate, (controls, own)) = (how.rate, state);
     let made = there(&main, move || -> Result<_> {
@@ -200,19 +222,15 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
     })?;
     let (core, plugin) = made?;
     let (all, omitted) = knobs(&plugin, rate);
-    let room = |kind| match kind {
-        Kind::Audio | Kind::Voltage => BLOCK * 4,
-        Kind::Control => 8,
-        Kind::Events(room) => room.max(16),
+    let memory = |port: &lv2::Port| match port.kind {
+        Kind::Audio | Kind::Voltage => Memory::new(BLOCK * 4),
+        Kind::Control => Memory::new(8),
+        Kind::Events(room) => Memory::events(room, port.input),
     };
     let mut unit = Audio {
         core: Some(core),
         main,
-        ports: plugin
-            .ports
-            .iter()
-            .map(|p| Memory::new(room(p.kind)))
-            .collect(),
+        ports: plugin.ports.iter().map(memory).collect(),
         ways: [plugin.main(true), plugin.main(false)],
         latency: 0,
         tail: if plugin.rings { rate * RINGS } else { 0 },
@@ -226,6 +244,11 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
     Ok(Box::new(unit))
 }
 impl Audio {
+    /// Where a control is by now.
+    fn port(&self, id: u32) -> Option<usize> {
+        let mut all = self.plugin.ports.iter();
+        all.position(|p| p.id == id && p.input && p.kind == Kind::Control)
+    }
     fn core(&self) -> Arc<Core> {
         self.core.clone().expect("it has not ended")
     }
@@ -238,8 +261,8 @@ impl Audio {
         }
         let own = self.knobs.iter().map(|k| (k.id, k.now)).collect::<Vec<_>>();
         let kept = controls.iter().filter_map(|(symbol, value)| {
-            let place = self.plugin.ports.iter().position(|p| p.symbol == *symbol);
-            Some((place? as u32, f64::from(*value)))
+            let port = self.plugin.ports.iter().find(|p| p.symbol == *symbol);
+            Some((port?.id, f64::from(*value)))
         });
         let kept = kept.collect::<Vec<_>>();
         for &(id, value) in own.iter().chain(&kept).chain(values) {
@@ -247,19 +270,16 @@ impl Audio {
         }
         let core = self.core();
         for (n, (port, memory)) in self.plugin.ports.iter().zip(&mut self.ports).enumerate() {
-            let there = !(port.optional && matches!(port.kind, Kind::Events(_)));
+            let there = port.kind != Kind::Events(0);
             core.instance.connect(n as u32, there.then_some(memory));
         }
         self.start()?;
-        // It says how late it is once it has run, which it may do for no time at all.
+        // It says how late it is once it has run, which it always does for a whole block.
         if self.plugin.ports.iter().any(|p| p.latency && !p.input) {
             self.quiet();
-            let frames = if self.plugin.fixed { BLOCK } else { 0 };
-            self.core().instance.run(frames);
+            self.core().instance.run(BLOCK);
             self.latency = self.late()?;
-            if self.plugin.fixed {
-                self.start()?;
-            }
+            self.start()?;
         }
         Ok(())
     }
@@ -284,7 +304,7 @@ impl Audio {
         for (port, memory) in self.plugin.ports.iter().zip(&mut self.ports) {
             match port.kind {
                 Kind::Audio | Kind::Voltage => memory.floats().fill(0.),
-                Kind::Events(_) => memory.no_events(port.input),
+                Kind::Events(_) => memory.no_events(),
                 Kind::Control => {}
             }
         }
@@ -307,7 +327,9 @@ impl Unit for Audio {
         for (id, value) in accepted(&self.knobs, &[(id, value)]) {
             let knob = self.knobs.iter_mut().find(|k| k.id == id);
             knob.into_iter().for_each(|k| k.now = value);
-            self.ports[id as usize].floats()[0] = value as f32;
+            if let Some(n) = self.port(id) {
+                self.ports[n].floats()[0] = value as f32;
+            }
         }
     }
     fn run(&mut self, audio: &mut [Frame; BLOCK]) -> Result<()> {
@@ -346,9 +368,9 @@ impl Unit for Audio {
     fn save(&mut self) {
         let (answer, answered) = sync_channel(1);
         let core = self.core();
-        let own = self.knobs.iter().map(|k| {
-            let symbol = self.plugin.ports[k.id as usize].symbol.clone();
-            (symbol, k.now as f32)
+        let own = self.knobs.iter().filter_map(|k| {
+            let port = self.port(k.id)?;
+            Some((self.plugin.ports[port].symbol.clone(), k.now as f32))
         });
         let own = own.collect::<Vec<_>>();
         // It may say its state while it runs.
