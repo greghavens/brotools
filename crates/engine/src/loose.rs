@@ -512,9 +512,16 @@ impl Session {
         Ok(Plan { seats, how })
     }
     /// The session with these tracks alone, and nothing on the side.
-    fn only(&self, tracks: &BTreeSet<usize>) -> Self {
-        Self {
-            tracks: tracks.iter().map(|&i| self.tracks[i].clone()).collect(),
+    fn only(&self, tracks: &BTreeSet<usize>) -> Result<Self> {
+        let track = |&i: &usize| {
+            Ok(self
+                .tracks
+                .get(i)
+                .ok_or("a track of the drop is gone")?
+                .clone())
+        };
+        Ok(Self {
+            tracks: tracks.iter().map(track).collect::<Result<_>>()?,
             locations: vec![],
             loose: vec![],
             minimum_frames: self.minimum_frames,
@@ -529,7 +536,7 @@ impl Session {
             split_stereo: self.split_stereo,
             container: self.container,
             outputs: self.outputs.clone(),
-        }
+        })
     }
     /// Whether a plan can be done, tried on a copy of the tracks that it touches.
     pub fn try_plan(&self, plan: &Plan) -> Result<()> {
@@ -538,7 +545,7 @@ impl Session {
         for (track, _) in own.seats.iter_mut().flat_map(|s| &mut s.parts) {
             *track = tracks.range(..*track).count();
         }
-        self.only(&tracks).lay(&own)
+        self.only(&tracks)?.lay(&own)
     }
     /// Does what was planned for this very session, all of it or nothing.
     pub fn lay(&mut self, plan: &Plan) -> Result<()> {
