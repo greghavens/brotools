@@ -33,11 +33,11 @@
 //!   `heard` nobody owns the insert, and the truth is what it was.
 //! - **spare**: a helper that waits has a base too. It is only used if that is still the
 //!   truth (`fits`). Otherwise another is prepared.
-//! - **heard**: the helper is ready. If its base is still the truth it owns the insert, its
-//!   list of controls becomes that of the insert, and the truth is what is heard: every
-//!   trouble is over and every open request is answered. If the truth has changed
-//!   meanwhile it is `Stale`, and is prepared again. One that was replaced meanwhile
-//!   plays, and owns nothing.
+//! - **heard**: the helper is ready. If the truth has changed since its base, in state or
+//!   edits, it is `Stale`: it is not heard, however often that has happened, and is
+//!   prepared again. Otherwise it owns the insert, and its list of controls becomes that of
+//!   the insert. It has not said anything yet, so no trouble is over and no request is
+//!   answered. One that was replaced meanwhile plays, and owns nothing.
 //! - **retire** (`closing`, `gone`): nobody plays it any more. It owns the insert until its
 //!   last answer, or until a later one is reserved. Without a last answer that is named
 //!   as the trouble.
@@ -46,10 +46,11 @@
 //!   with the trouble.
 //! - **late reply**: whatever comes from a generation that does not own the insert changes
 //!   nothing: no state, no control, no list, no trouble, no request.
-//! - **request** (`ask`): is answered once the owner's state was taken over for it, once the
-//!   owner has failed to say it, by name, or once a successor is heard with the truth. If
-//!   nobody plays it, the truth and its trouble are the answer. Results stay until
-//!   whoever asked has let go of them.
+//! - **request** (`ask`): is answered once the owner's state was taken over for it, or once
+//!   the owner has failed to say it, by name. Between two owners it waits, and goes to the
+//!   successor. If none comes, that is the trouble, and the answer. If nobody plays it,
+//!   the truth and its trouble are the answer at once. An answer holds the truth of that
+//!   moment, and whoever asked has it without asking the ledger again.
 //! - **edit**: is added to the log that every helper is fed from. A session that differs
 //!   (`follow`) is replayed from the first control that differs, in its order, as one
 //!   control can move others.
@@ -62,8 +63,10 @@
 //!   last in the order then, as a control that was set before could move it back.
 //!   If nothing was set, the state alone says it.
 //!
-//! What was in trouble stays so until a successor is heard, until the owner says its state
-//! after all, or until the user goes on knowingly (`accept`).
+//! What only shows something, as a meter, is no setting. It is neither replayed nor written.
+//!
+//! What was in trouble stays so until the state of an owner was taken over, whether it is
+//! the same one or a successor, or until the user goes on knowingly (`accept`).
 use super::{
     Result,
     wire::{Knob, Saved, accepted},
@@ -72,7 +75,7 @@ use brotools_engine::plugins::{Foreign, State, Values};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
     time::{Duration, Instant},
@@ -113,7 +116,7 @@ pub(crate) enum Heard {
     Owner,
     /// Another was reserved meanwhile. It plays, and nothing more.
     Beside,
-    /// Not with this base.
+    /// Not with this base. See `Ledger::again`.
     Stale,
 }
 /// How a generation has ended.
@@ -132,6 +135,65 @@ struct Move {
     /// Where it stood in sessions that have heard of it before, by their bits.
     given: HashSet<u64>,
 }
+/// The truth at one moment, and what was wrong with it.
+#[derive(Debug)]
+pub(crate) struct Truth {
+    state: Option<Arc<[u8]>>,
+    set: Values,
+    moves: Vec<(u32, Move)>,
+    pub wrong: Option<String>,
+}
+impl Truth {
+    /// Writes it into a session or a copy of one. Returns whether that is news.
+    pub fn note(&self, kept: &mut Foreign) -> bool {
+        put(kept, &self.moves, &self.set, self.state.as_ref())
+    }
+}
+/// Where the answer to a request is put. Reading it takes no lock, and whoever lets go
+/// of this has let go of the request.
+#[derive(Debug)]
+pub(crate) struct Slot {
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub number: u64,
+    answer: OnceLock<Arc<Truth>>,
+}
+impl Slot {
+    pub fn answer(&self) -> Option<&Arc<Truth>> {
+        self.answer.get()
+    }
+}
+/// See `Ledger::note`.
+fn put(kept: &mut Foreign, moves: &[(u32, Move)], set: &Values, state: Option<&Arc<[u8]>>) -> bool {
+    let mut new = kept.values.clone();
+    for (id, own) in moves {
+        let there = new.get(*id);
+        let given = there.is_some_and(|v| own.given.contains(&v.to_bits()));
+        // One that somebody has set elsewhere since then, or before, stays there.
+        if there == own.from || there == Some(own.to) || given {
+            new.insert(*id, own.to);
+        }
+    }
+    // With the same in it, it also has the same order.
+    let sorted = |v: &Values| {
+        let all = v.all().iter().map(|v| (v.0, v.1.to_bits()));
+        let mut all = all.collect::<Vec<_>>();
+        all.sort_unstable();
+        all
+    };
+    if !moves.is_empty() && sorted(&new) == sorted(set) {
+        new.clone_from(set);
+    }
+    let mut any = new != kept.values;
+    kept.values = new;
+    if let Some(state) = state {
+        let old = kept.state.as_ref().map(|s| &s.0);
+        if !old.is_some_and(|old| Arc::ptr_eq(old, state)) {
+            kept.state = Some(State(state.clone()));
+            any = true;
+        }
+    }
+    any
+}
 #[derive(Debug, Default)]
 pub(crate) struct Ledger {
     state: Option<Arc<[u8]>>,
@@ -143,26 +205,33 @@ pub(crate) struct Ledger {
     first: u64,
     /// Where they stood before anybody set them.
     before: BTreeMap<u32, f64>,
+    /// Where those stand that only show something.
+    shown: BTreeMap<u32, f64>,
     /// The last at the end.
     moves: Vec<(u32, Move)>,
     knobs: Arc<Vec<Knob>>,
     /// Why the truth may be an old one.
     trouble: Option<String>,
-    /// Trouble that ended with a successor, which has only what was known.
+    /// Trouble with which a successor went on, which has only what was known.
     regrets: Vec<String>,
+    /// The last of them, which is told once.
+    regretted: Option<String>,
+    /// Somebody who played was replaced or has crashed, and no successor is heard yet.
+    /// Nobody could say what has changed since then.
+    handing: bool,
     /// The last generation that was reserved.
     top: u64,
     owner: Option<u64>,
     coming: Option<u64>,
     /// All that play, also beside the owner.
     plays: BTreeSet<u64>,
-    /// The last request that the owner was sent.
+    /// The last request that this owner was sent.
     sent: u64,
     /// Places that are about to start one.
     tries: BTreeSet<u64>,
     asked: u64,
-    /// Until whoever asked lets go of them, with what was wrong.
-    requests: BTreeMap<u64, Option<Option<String>>>,
+    /// Those without an answer.
+    requests: BTreeMap<u64, Weak<Slot>>,
 }
 impl Ledger {
     pub fn new(values: &[(u32, f64)], state: Option<Arc<[u8]>>) -> Self {
@@ -172,10 +241,32 @@ impl Ledger {
             ..Self::default()
         }
     }
-    /// What there is to say to every open request.
-    fn answer(&mut self, upto: u64, wrong: &Option<String>) {
-        for (_, open) in self.requests.range_mut(..=upto) {
-            open.get_or_insert_with(|| wrong.clone());
+    /// The truth as it is now, with what is wrong with it.
+    pub fn answer(&mut self) -> Truth {
+        self.give();
+        Truth {
+            state: self.state.clone(),
+            set: self.set.clone(),
+            moves: self.moves.clone(),
+            wrong: self.trouble.clone(),
+        }
+    }
+    /// Somebody hears now of all that the plug-in has moved.
+    fn give(&mut self) {
+        for (_, own) in &mut self.moves {
+            own.given.insert(own.to.to_bits());
+        }
+    }
+    /// Says that to every open request up to this one.
+    fn say(&mut self, upto: u64) {
+        let open = self.requests.range(..=upto);
+        let open = open.filter_map(|r| r.1.upgrade()).collect::<Vec<_>>();
+        self.requests.retain(|n, _| *n > upto);
+        if !open.is_empty() {
+            let answer = Arc::new(self.answer());
+            for slot in open {
+                let _ = slot.answer.set(answer.clone());
+            }
         }
     }
     /// Nobody plays it, and nobody is about to.
@@ -185,7 +276,11 @@ impl Ledger {
     /// If nobody will answer any more, the truth is the answer.
     fn settle(&mut self) {
         if self.is_idle() {
-            self.answer(u64::MAX, &self.trouble.clone());
+            if std::mem::take(&mut self.handing) && self.trouble.is_none() {
+                let why = "the plug-in was not started again, so nobody knows its last settings";
+                self.trouble = Some(why.into());
+            }
+            self.say(u64::MAX);
         }
     }
 
@@ -205,6 +300,8 @@ impl Ledger {
         self.knobs = Arc::new(knobs);
         let count = self.set.all().len();
         self.set = accepted(&self.knobs, self.set.all()).into_iter().collect();
+        // Some may only show something by now.
+        self.moves.retain(|m| self.set.get(m.0).is_some());
         count - self.set.all().len()
     }
 
@@ -237,6 +334,7 @@ impl Ledger {
     /// The next generation, with the truth as it is. Whoever owned the insert does not
     /// any more. `silent` says why it was not heard to its end.
     pub fn reserve(&mut self, silent: Option<String>) -> Base {
+        self.handing |= !self.plays.is_empty();
         if self.owner.take().is_some() && silent.is_some() {
             self.trouble = silent;
         }
@@ -247,22 +345,35 @@ impl Ledger {
             ..self.base()
         }
     }
-    /// It is ready, with these controls. `anyhow` if it was prepared often enough: what
-    /// was edited since then reaches it as any edit.
-    pub fn heard(&mut self, base: &Base, knobs: Vec<Knob>, anyhow: bool) -> Heard {
-        let own = base.generation;
-        if self.coming != Some(own) {
-            self.plays.insert(own);
-            return Heard::Beside;
+    /// It is `Stale`, and is prepared again with the truth as it is. Whoever was replaced
+    /// meanwhile replaces nobody with that.
+    pub fn again(&mut self, own: u64) -> Base {
+        match self.coming == Some(own) {
+            true => self.reserve(None),
+            false => Base {
+                generation: own,
+                ..self.base()
+            },
         }
-        if base.version != self.version || !anyhow && !self.fits(base) {
+    }
+    /// It is ready, with these controls.
+    pub fn heard(&mut self, base: &Base, knobs: Vec<Knob>) -> Heard {
+        let own = base.generation;
+        if !self.fits(base) {
             return Heard::Stale;
         }
-        (self.owner, self.coming, self.sent) = (Some(own), None, self.asked);
         self.plays.insert(own);
+        if self.coming != Some(own) {
+            return Heard::Beside;
+        }
+        // It is asked all that is still open, whoever was asked before.
+        (self.owner, self.coming, self.sent) = (Some(own), None, 0);
+        self.handing = false;
         self.renew(knobs);
-        self.regrets.extend(self.trouble.take());
-        self.answer(u64::MAX, &None);
+        if self.trouble.is_some() && self.trouble != self.regretted {
+            self.regretted.clone_from(&self.trouble);
+            self.regrets.extend(self.trouble.clone());
+        }
         Heard::Owner
     }
     /// It was reserved, and never plays.
@@ -286,6 +397,7 @@ impl Ledger {
             && let Last::Silent(why) = last
         {
             self.trouble = Some(why);
+            self.handing = true;
         }
     }
     /// Whether this one, which was replaced, is the last that plays, so that nobody could
@@ -295,7 +407,7 @@ impl Ledger {
     }
     /// The user knows, and goes on with what there is.
     pub fn accept(&mut self) {
-        self.trouble = None;
+        (self.trouble, self.regretted) = (None, None);
     }
     #[cfg(test)]
     pub fn trouble(&self) -> Option<&String> {
@@ -326,8 +438,11 @@ impl Ledger {
             Saved::Nothing => None,
             Saved::Failed(why) => Some(why),
         };
+        if self.trouble.is_none() {
+            self.regretted = None;
+        }
         // It was asked for nothing beyond that.
-        self.answer(number.min(self.sent), &self.trouble.clone());
+        self.say(number.min(self.sent));
         (true, old)
     }
     pub fn rescanned(&mut self, own: u64, knobs: Vec<Knob>) {
@@ -338,7 +453,11 @@ impl Ledger {
     /// The plug-in has moved a control. It had all edits up to `seen` by then, and those
     /// behind that are still on their way to it.
     pub fn moved(&mut self, own: u64, id: u32, value: f64, seen: u64) {
-        if self.owner != Some(own) || !self.knobs.iter().any(|k| k.id == id) {
+        let Some(knob) = self.knob(id).filter(|_| self.owner == Some(own)) else {
+            return;
+        };
+        if knob.kind.shows {
+            self.shown.insert(id, value);
             return;
         }
         let from = self.set.get(id);
@@ -370,36 +489,37 @@ impl Ledger {
         };
         own.to = value;
         self.moves.push((id, own));
+        // Whoever was prepared before that does not have it.
+        self.version += 1;
     }
 
     // Requests.
 
-    pub fn ask(&mut self) -> u64 {
+    pub fn ask(&mut self) -> Arc<Slot> {
         self.asked += 1;
-        self.requests.insert(self.asked, None);
-        // Between two owners the truth is what the next one begins with.
-        if self.is_idle() || self.owner.is_none() && self.trouble.is_none() {
-            self.answer(self.asked, &self.trouble.clone());
+        let slot = Arc::new(Slot {
+            number: self.asked,
+            answer: OnceLock::new(),
+        });
+        // Nobody waits for those any more.
+        self.requests.retain(|_, r| r.strong_count() > 0);
+        self.requests.insert(self.asked, Arc::downgrade(&slot));
+        if self.is_idle() {
+            self.say(self.asked);
         }
-        self.asked
+        slot
     }
     /// What the owner is to be asked next, once.
     pub fn next_for(&mut self, own: u64) -> Option<u64> {
         if self.owner != Some(own) {
             return None;
         }
-        let open = self.requests.iter().rev().find(|r| r.1.is_none());
-        let number = *open?.0;
+        let mut open = self.requests.iter().rev();
+        let number = *open.find(|r| r.1.strong_count() > 0)?.0;
         (number > self.sent).then(|| {
             self.sent = number;
             number
         })
-    }
-    pub fn outcome(&self, number: u64) -> Option<&Option<String>> {
-        self.requests.get(&number)?.as_ref()
-    }
-    pub fn release(&mut self, number: u64) {
-        self.requests.remove(&number);
     }
 
     // Controls.
@@ -423,6 +543,7 @@ impl Ledger {
     pub fn value(&self, id: u32) -> Option<f64> {
         self.set
             .get(id)
+            .or_else(|| self.shown.get(&id).copied())
             .or_else(|| self.before.get(&id).copied())
             .or_else(|| self.knob(id).map(|k| k.now))
     }
@@ -497,49 +618,16 @@ impl Ledger {
 
     /// Writes the truth into a session or a copy of one. Returns whether that is news.
     pub fn note(&mut self, kept: &mut Foreign) -> bool {
-        let mut any = false;
-        let mut new = kept.values.clone();
-        for (id, own) in &mut self.moves {
-            let there = new.get(*id);
-            let given = there.is_some_and(|v| own.given.contains(&v.to_bits()));
-            // One that somebody has set elsewhere since then, or before, stays there.
-            if there == own.from || there == Some(own.to) || given {
-                new.insert(*id, own.to);
-                own.given.insert(own.to.to_bits());
-            }
-        }
-        // With the same in it, it also has the same order.
-        let sorted = |v: &Values| {
-            let mut all = v
-                .all()
-                .iter()
-                .map(|v| (v.0, v.1.to_bits()))
-                .collect::<Vec<_>>();
-            all.sort_unstable();
-            all
-        };
-        if !self.moves.is_empty() && sorted(&new) == sorted(&self.set) {
-            new.clone_from(&self.set);
-        }
-        any |= new != kept.values;
-        kept.values = new;
-        let Some(state) = &self.state else {
-            return any;
-        };
-        let old = kept.state.as_ref().map(|s| &s.0);
-        let same = old.is_some_and(|old| Arc::ptr_eq(old, state));
-        if !same {
-            kept.state = Some(State(state.clone()));
-        }
-        any || !same
+        let any = put(kept, &self.moves, &self.set, self.state.as_ref());
+        self.give();
+        any
     }
 }
 
-/// The ledger for several threads, and the way to wait for it.
+/// The ledger for several threads.
 #[derive(Default)]
 pub(crate) struct Settings {
     ledger: Mutex<Ledger>,
-    said: Condvar,
     /// How many edits there were, for a look without the lock.
     edits: AtomicU64,
     /// Nobody plays it and nothing is wrong, for the same.
@@ -558,15 +646,13 @@ impl Settings {
     pub fn of_kept(kept: &Foreign) -> Self {
         Self::of(kept.values.all(), kept.state.as_ref().map(|s| s.0.clone()))
     }
-    /// Reads or writes, and wakes whoever waits for that.
+    /// Reads or writes.
     pub fn with<T>(&self, work: impl FnOnce(&mut Ledger) -> T) -> T {
         let mut ledger = lock(&self.ledger);
         let made = work(&mut ledger);
         self.edits.store(ledger.last_edit(), Relaxed);
         let quiet = ledger.is_idle() && ledger.trouble.is_none();
         self.quiet.store(quiet, Relaxed);
-        drop(ledger);
-        self.said.notify_all();
         made
     }
     pub fn edits(&self) -> u64 {
@@ -589,52 +675,34 @@ impl Settings {
         let old = self.with(|l| l.saved(own, number, saved));
         drop(old);
     }
-    /// A request that is let go of when this is dropped. None if that takes too long.
-    pub fn ask(self: &Arc<Self>, until: Instant) -> Option<Request> {
-        let mut ledger = lock_until(&self.ledger, until)?;
-        let number = ledger.ask();
-        drop(ledger);
-        Some(Request {
-            settings: self.clone(),
-            number,
-        })
+    /// None if it takes too long to ask.
+    pub fn ask(&self, until: Instant) -> Option<Request> {
+        Some(Request(lock_until(&self.ledger, until)?.ask()))
+    }
+    /// The truth as it is, for whoever waits no longer. None if that takes too long.
+    pub fn answer(&self, until: Instant) -> Option<Truth> {
+        Some(lock_until(&self.ledger, until)?.answer())
     }
 }
-/// Somebody waits for the state of the owner.
-pub(crate) struct Request {
-    settings: Arc<Settings>,
-    number: u64,
-}
-impl Drop for Request {
-    fn drop(&mut self) {
-        lock(&self.settings.ledger).release(self.number);
-    }
-}
+/// Somebody waits for the state of the owner. Neither that nor its end takes the lock.
+#[derive(Clone, Debug)]
+pub(crate) struct Request(Arc<Slot>);
 impl Request {
-    pub fn outcome(&self) -> Option<Option<String>> {
-        lock(&self.settings.ledger).outcome(self.number).cloned()
+    pub fn answer(&self) -> Option<&Arc<Truth>> {
+        self.0.answer()
     }
-    /// Waits for the answer, until then at most. `stop` can end that earlier.
-    pub fn wait(&self, until: Instant, stop: &dyn Fn() -> Result<()>) -> Result<()> {
-        let late = || "the plug-in does not say its state in time".into();
+    /// Waits for the answer, until then at most. `stop` can end that earlier. None if
+    /// there is none by then.
+    pub fn wait(&self, until: Instant, stop: &dyn Fn() -> Result<()>) -> Option<&Arc<Truth>> {
         loop {
-            stop()?;
-            let mut ledger = lock_until(&self.settings.ledger, until).ok_or_else(late)?;
-            if let Some(outcome) = ledger.outcome(self.number) {
-                return match outcome {
-                    None => Ok(()),
-                    Some(why) => Err(why.clone().into()),
-                };
+            if stop().is_err() {
+                return None;
             }
             let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(late());
+            if self.answer().is_some() || left.is_zero() {
+                return self.answer();
             }
-            // Not for all of it, as nobody wakes this if it is to stop.
-            let some = left.min(Duration::from_millis(20));
-            let woken = self.settings.said.wait_timeout(ledger, some);
-            ledger = woken.unwrap_or_else(PoisonError::into_inner).0;
-            drop(ledger);
+            std::thread::sleep(left.min(Duration::from_millis(2)));
         }
     }
 }
