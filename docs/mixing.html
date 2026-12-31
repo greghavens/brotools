@@ -69,7 +69,7 @@
 <p class="lead">Plug-ins, buses, automation and delivery.</p>
 <h2 id="plug-ins">Plug-ins</h2>
 <p>Click <strong>Plug-ins</strong> on a track, then <strong>+ Plug-in</strong>. Audio runs through the chain from top to bottom, ahead of the fader and every send. Each track holds up to ten.</p>
-<figure class="shot"><img src="img/plugins-1402.webp" srcset="img/plugins-700.webp 700w, img/plugins-1402.webp 1402w" sizes="(max-width: 860px) 92vw, 720px" width="1402" height="928" alt="The plug-in chain on a lead vocal: Bro EQ 7, Bro 76, Bro De-Esser and Bro Opto, with the Bro 76 controls showing." loading="lazy"></figure>
+<figure class="shot"><img src="img/plugins-1402.webp" srcset="img/plugins-700.webp 700w, img/plugins-1402.webp 1402w" sizes="(max-width: 860px) 92vw, 720px" width="2560" height="1362" alt="The plug-in chain on a lead vocal in the Edit window: Bro EQ 7, Bro 76, Bro De-Esser and Bro Opto, with the curve and the controls of Bro EQ 7 open." loading="lazy"></figure>
 <ul>
   <li><strong>Bro Strip.</strong> Expander, compressor, filters and EQ in one insert.</li>
   <li><strong>Bro EQ 7</strong> and <strong>Bro EQ 1.</strong> Full parametric EQ, or a single band.</li>
@@ -101,9 +101,10 @@
 <p>On a Mac, Audio Units are found in <code>Library/Audio/Plug-Ins/Components</code>, together with those that Apple has on every Mac. They have <strong>(AU)</strong> behind their names. Audio Units of version 3 that come inside an app are not listed.</p>
 <h2 id="fit-more-strips">Fit more strips on the screen</h2>
 <p>Choose <strong>View → Narrow Mix</strong> or press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>M</kbd> for slim strips. <strong>View → Mix Window Views</strong> shows or hides inserts, sends, I/O, and the meters and faders.</p>
+<figure class="shot"><img src="img/mixer-2000.webp" srcset="img/mixer-1000.webp 1000w, img/mixer-2000.webp 2000w" sizes="(max-width: 860px) 92vw, 720px" width="2944" height="1632" alt="The Mix window during playback: a strip for each track of a song with its inserts, sends, output, pan, fader and meter, and strips for the drum bus, reverb and echo." loading="lazy"></figure>
 <h2 id="route-a-mix">Route a mix</h2>
 <p>Open a project and press <kbd>R</kbd>, or choose <strong>Setup → I/O</strong> and its <strong>Bus</strong> page.</p>
-<figure class="shot"><img src="img/routing-1800.webp" srcset="img/routing-900.webp 900w, img/routing-1800.webp 1800w" sizes="(max-width: 860px) 92vw, 720px" width="1942" height="1574" alt="The routing window with vocal sends to reverb and echo, and the drums feeding a drum bus." loading="lazy"></figure>
+<figure class="shot"><img src="img/routing-1800.webp" srcset="img/routing-900.webp 900w, img/routing-1800.webp 1800w" sizes="(max-width: 860px) 92vw, 720px" width="1940" height="1412" alt="The Bus page of I/O Setup with vocal sends to reverb and echo, and the drums feeding a drum bus." loading="lazy"></figure>
 <p>Name a bus and choose <strong>+ Auxiliary</strong>. Use each strip's Output to feed the bus or Master. Use <strong>+ Send</strong> for a parallel path.</p>
 <p>Set its linear gain above zero to hear it. Pre sends bypass the source fader, balance and automation. Mute silences the output and the post sends. Pre sends go on when their track is muted or another one is soloed, so a headphone mix keeps playing.</p>
 <h3 id="send-window">The Send window</h3>
@@ -254,7 +255,7 @@
 <p>To raise a point while its fader is all the way down, raise the fader first. The curve is kept until then. You can edit while the session plays, but not during a recording, on a frozen track, or while a fader writes the same automation.</p>
 <h2 id="automation-and-loop-playback">Automation and loop playback</h2>
 <p>To draw a curve, choose <strong>Volume automation</strong> from the view selector of a track in the Edit window. Click the graph to add or select points, set the sample position and linear multiplier, and use <strong>Hold to next</strong> for a step. <strong>Apply curve</strong> records one undoable change.</p>
-<figure class="shot"><img src="img/automation-1800.webp" srcset="img/automation-900.webp 900w, img/automation-1800.webp 1800w" sizes="(max-width: 860px) 92vw, 720px" width="1942" height="692" alt="The automation window with a volume curve drawn over a lead vocal." loading="lazy"></figure>
+<figure class="shot"><img src="img/automation-1800.webp" srcset="img/automation-900.webp 900w, img/automation-1800.webp 1800w" sizes="(max-width: 860px) 92vw, 720px" width="2614" height="944" alt="The Edit window with a volume curve drawn in a lane under a lead vocal." loading="lazy"></figure>
 <p>The first and last values extend to the edges. Clearing all points restores unity. Audio clips and MIDI voices follow the same automation during playback and bounce.</p>
 <p>With playback stopped or paused, open <strong>Loop</strong>. Set the in and exclusive out positions in samples or from the cursor, enable repeat and press <kbd>Space</kbd>.</p>
 <p>The ruler highlights the range. A seek outside this range restarts at its beginning. The temporary loop defines selection exports, comp edits and explicit pass recording.</p>
