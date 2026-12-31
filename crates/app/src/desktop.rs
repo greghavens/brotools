@@ -3992,6 +3992,7 @@ impl eframe::App for Studio {
             return;
         }
         self.heed_escape(ctx);
+        self.settle_offset(ctx);
         // Taken in every state, or the key would enlarge the whole interface.
         let switch = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Equals);
         if ctx.input_mut(|i| i.consume_shortcut(&switch)) {
