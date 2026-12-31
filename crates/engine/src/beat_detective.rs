@@ -128,6 +128,34 @@ impl Passage {
         let exact = last.map_or(exact, |l| exact.max(l + 1.));
         next.map_or(exact, |n| exact.min(n - 1.))
     }
+    /// The place in ticks that a clip at this frame is meant for, and how far it is
+    /// from there, as a part of half the way to the next one. Of these notes every
+    /// other one swings, by so many percent of a triplet.
+    pub(super) fn target(&self, at: u64, swing: Option<(u8, u8)>) -> (f64, f64) {
+        let own = self.exact(at);
+        let bar = (own / self.bar).floor() * self.bar;
+        let shift = |line: f64| match swing {
+            Some((note, percent)) => {
+                let unit = TICKS * 4. / f64::from(note.max(1));
+                let n = (line / unit).round();
+                let odd = n % 2. == 1. && (line - n * unit).abs() < 0.5;
+                f64::from(u8::from(odd)) * unit / 3. * f64::from(percent) / 100.
+            }
+            None => 0.,
+        };
+        // It may have swung before, so the lines are compared where they will be.
+        let first = ((own - bar) / self.step).floor() - 1.;
+        let lines = (0..4).map(|n| (first + f64::from(n)) * self.step);
+        let lines = lines.filter(|l| (0.0..self.bar).contains(l));
+        let lines = lines
+            .chain([self.bar])
+            .map(|l| bar + l + if l < self.bar { shift(l) } else { 0. });
+        let far = |line: &f64| (line - own).abs();
+        let line = lines
+            .min_by(|a, b| far(a).total_cmp(&far(b)))
+            .unwrap_or(own);
+        (line, far(&line) / (self.step / 2.))
+    }
     /// The line that a frame falls on, in ticks, what it is, and how far off.
     pub(super) fn line(&self, at: u64) -> (f64, Pulse, f64) {
         let place = self.exact(at);
