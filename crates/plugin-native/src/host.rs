@@ -202,6 +202,8 @@ pub(super) enum Word {
     /// Stop it here, start it again and give it back.
     Again(Stopped, SyncSender<Result<Ready>>),
     Close(Stopped),
+    /// For the other formats, which keep their plug-in themselves.
+    Call(Box<dyn FnOnce() + Send>),
 }
 /// Where the audio thread asks for plug-ins.
 #[derive(Clone)]
@@ -252,6 +254,7 @@ impl Main {
                         one.ready()
                     }));
                 }
+                Ok(Word::Call(call)) => call(),
                 Ok(Word::Save(answer)) => {
                     let saved = own.as_mut().map_or(Saved::Nothing, One::save);
                     let _ = answer.send(saved);
