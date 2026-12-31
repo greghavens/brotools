@@ -84,6 +84,7 @@ mod safe;
 pub use safe::Part;
 mod schedule;
 mod scrub;
+pub mod shared;
 mod silence;
 pub use silence::{Naming, Quiet, Silence, Strip};
 mod smooth;
