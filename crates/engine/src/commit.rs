@@ -279,6 +279,7 @@ impl Session {
                 range: range.clone(),
                 whole: true,
                 from_start: range.is_none(),
+                exact: false,
                 ..Job::new(i, track.inserts.len())
             };
             jobs.push((job, paths));
