@@ -35,6 +35,9 @@ pub struct Routing {
     /// All of its delay is made up for, as it goes into a file that has to be in time.
     #[serde(skip)]
     pub(super) exact: bool,
+    /// Frames of its frozen audio from ahead of the session.
+    #[serde(skip)]
+    pub(super) lead: usize,
     /// It is no track but this output of the session. Only set for playback.
     #[serde(skip)]
     pub(super) exit: Option<usize>,
@@ -240,6 +243,8 @@ struct Node {
     arrive: usize,
     /// Seconds it can sound beyond what the others wait for.
     over: f64,
+    /// Seconds it is put later behind its fader.
+    offset: f64,
     /// Holds local audio until the slowest input of the strip arrives.
     entry: Pad,
     /// Automation travels with the audio it belongs to, through loops too.
@@ -383,6 +388,7 @@ pub(super) struct Graph {
     pub latency: usize,
     /// Frames each strip trails the timeline after its inserts.
     pub late: Vec<usize>,
+    rate: u32,
     /// Frames each strip waits from there to be in time with the master.
     pub waits: Vec<usize>,
     /// Frames each strip was put later by hand.
@@ -637,7 +643,8 @@ impl Graph {
         let lag = |(t, p): (&Track, &Plan)| Lag::of(t, p.latency, rate, off);
         let lags = tracks.iter().zip(&plans).map(lag).collect::<Vec<_>>();
         let moved = |l: &Lag| l.offset != 0 || l.printed > 0;
-        let processed = plans.iter().any(|p| p.active) || lags.iter().any(moved);
+        let led = tracks.iter().any(|t| t.routing.lead > 0);
+        let processed = plans.iter().any(|p| p.active) || lags.iter().any(moved) || led;
         let build = |arrive: &[usize]| {
             let mut keys = 0;
             let built = tracks
@@ -728,6 +735,7 @@ impl Graph {
                 wide: t.pan.is_some_and(|p| p.right.is_some()),
                 arrive: 0,
                 over: 0.,
+                offset: 0.,
                 entry: Pad::new(0),
                 level: Pad::new(0),
                 path: Path::from(lanes.pan(&t.pan_points, t.pan.map_or(0., |p| p.center))?),
@@ -830,7 +838,7 @@ impl Graph {
         let mut frames = 0f64;
         for (i, node) in nodes.iter().enumerate() {
             if !node.auxiliary {
-                frames += (arrive[i] + lags[i].printed) as f64;
+                frames += (arrive[i] + lags[i].printed - tracks[i].routing.lead) as f64;
             }
             if !tracks[i].gain_points.is_empty() {
                 frames += late[i] as f64;
@@ -872,8 +880,9 @@ impl Graph {
         for (i, (node, &late)) in nodes.iter_mut().zip(&late).enumerate() {
             node.arrive = arrive[i];
             node.over = lags[i].over as f64 / f64::from(rate);
+            node.offset = lags[i].offset as f64 / f64::from(rate);
             if !node.auxiliary {
-                node.entry = Pad::new(arrive[i] + lags[i].printed);
+                node.entry = Pad::new(arrive[i] + lags[i].printed - tracks[i].routing.lead);
             }
             if !tracks[i].gain_points.is_empty() {
                 node.level = Pad::new(late);
@@ -908,6 +917,7 @@ impl Graph {
                 roomy: false,
                 latency,
                 late,
+                rate,
                 waits,
                 offsets: lags.iter().map(|l| l.offset).collect(),
                 nodes,
@@ -1222,13 +1232,19 @@ impl Graph {
     fn ring(&mut self, beside: bool, mut through: impl FnMut(&mut Rack, f64) -> f64) -> f64 {
         self.reach.fill(0.);
         let mut longest = 0f64;
+        // What came through before a fader closed still plays out behind it.
+        let (end, rate) = (self.end, f64::from(self.rate));
+        let admitted = |here: f64, shut: u64| match end.filter(|&end| shut <= end) {
+            Some(end) => here.min(-((end - shut) as f64) / rate),
+            None => here,
+        };
         for &i in &self.order {
             let here = through(&mut self.racks[i], self.reach[i]).min(MAX_TAIL);
             let node = &self.nodes[i];
             let here = here + node.over;
-            let closed = self.end.is_some_and(|end| node.shut <= end);
-            if node.master.is_some() && (beside || node.exit.is_none()) && !closed {
-                longest = longest.max(here);
+            let out = admitted(here, node.shut);
+            if node.master.is_some() && (beside || node.exit.is_none()) {
+                longest = longest.max(out + node.offset);
             }
             // Its own way can end here, where all it plays into is frozen.
             if beside && node.noted.is_some() {
@@ -1240,11 +1256,13 @@ impl Graph {
                     continue;
                 }
                 // What goes ahead of the fader goes on beside it.
-                let passes = edge.pre || edge.key.is_some() || !closed;
-                if !passes || self.end.is_some_and(|end| edge.shut <= end) {
-                    continue;
-                }
-                self.reach[edge.target] = self.reach[edge.target].max(here);
+                let sent = if edge.pre || edge.key.is_some() {
+                    here
+                } else {
+                    out
+                };
+                let sent = admitted(sent, edge.shut) + node.offset;
+                self.reach[edge.target] = self.reach[edge.target].max(sent);
             }
         }
         longest
@@ -1558,7 +1576,7 @@ impl Graph {
                 let bare = curves[i].is_empty() && past.is_none();
                 let [level, old] = match bare {
                     true => level,
-                    false => node.level.step(level),
+                    false => node.level.hold(level),
                 };
                 let at = offset + n + 1;
                 // How much of the new curve has come through.
