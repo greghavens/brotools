@@ -400,6 +400,94 @@ fn a_stroke_that_the_view_carries_far_away_is_refused() {
         }
     }
 }
+fn button(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }
+}
+/// The view goes to the cursor, an hour away, while a stroke is drawn.
+#[test]
+fn a_stroke_ends_when_playback_jumps_the_view() -> Result<()> {
+    let wheel = Controller::Number(1);
+    let hour = 48_000 * 3_600;
+    for (how, scrolling, plays) in [
+        ("page", Scrolling::Page, true),
+        ("continuous", Scrolling::Continuous, true),
+        ("after", Scrolling::After, false),
+    ] {
+        let mut rig = Rig::new(&[note(60, 0, 3840)]);
+        rig.ed.lanes = vec![Lane::new(What::Values(0, wheel, 0))];
+        (rig.ed.kit, rig.ed.shape) = (Kit::Pencil, Shape::Square);
+        (rig.ed.grid, rig.ed.scrolling) = (Value::new(16), scrolling);
+        rig.frame(vec![]);
+        let before = rig.studio.doc.clone();
+        let from = pos2(rig.x(480), rig.value(0.2));
+        let to = pos2(rig.x(960), rig.value(0.8));
+        rig.frame(vec![Event::PointerMoved(from)]);
+        rig.frame(vec![button(from, true)]);
+        rig.frame(vec![Event::PointerMoved(to)]);
+        // Playback begins, or has just ended, where the cursor is.
+        let doc = rig.studio.doc.clone().unwrap();
+        let (mut out, _stage) = stage::Out::prepare("one".into(), 2, 0);
+        let player = doc.metered(&rig.studio.path, &mut Default::default())?;
+        rig.studio.playback = plays.then(|| out.play(player, None)).transpose()?;
+        (rig.studio.cursor, rig.ed.played) = (hour, !plays);
+        rig.frame(vec![Event::PointerMoved(to + vec2(1., 0.))]);
+        assert!(rig.ed.from > 1e6, "{how} {}", rig.ed.from);
+        rig.frame(vec![Event::PointerMoved(to + vec2(20., 0.))]);
+        rig.frame(vec![button(to, false)]);
+        rig.frame(vec![]);
+        assert_eq!(rig.studio.doc, before, "{how}");
+        // The next one is drawn where the view is now, also while it moves on.
+        rig.frame(vec![Event::PointerMoved(from)]);
+        rig.frame(vec![button(from, true)]);
+        for n in 1..=4 {
+            rig.studio.cursor += 800;
+            rig.frame(vec![Event::PointerMoved(from.lerp(to, n as f32 / 4.))]);
+        }
+        rig.frame(vec![button(to, false)]);
+        rig.frame(vec![]);
+        let drawn = rig.values(wheel);
+        assert!(!drawn.is_empty() && drawn[0].0 > 1_000_000, "{drawn:?}");
+        rig.studio.playback = None;
+    }
+    Ok(())
+}
+/// An older session can reach further than ticks do.
+#[test]
+fn nothing_is_put_beyond_the_last_tick() {
+    let mut rig = Rig::new(&[note(60, 0, 3840)]);
+    rig.ed.lanes = vec![
+        Lane::new(What::Values(0, Controller::Number(1), 0)),
+        Lane::new(What::Velocity),
+    ];
+    rig.frame(vec![]);
+    let spots = [
+        rig.at(960, 60),
+        pos2(rig.x(960), rig.value(0.5)),
+        pos2(rig.x(960), rig.value(0.5) - rig.ed.lanes[1].high),
+    ];
+    let before = rig.studio.doc.clone();
+    for mode in [Mode::Slip, Mode::Grid] {
+        rig.ed.mode = mode;
+        for kit in [Kit::Pencil, Kit::Smart, Kit::Grab, Kit::Select, Kit::Trim] {
+            rig.ed.kit = kit;
+            for at in spots {
+                rig.ed.from = u64::MAX as f64;
+                rig.click(at);
+                rig.ed.from = u64::MAX as f64;
+                rig.drag(at, at + vec2(60., 10.));
+                assert!(rig.ed.from > 1e19);
+                assert_eq!(rig.studio.doc, before, "{kit:?}");
+                let told = &rig.studio.status;
+                assert!(!told.starts_with("Error"), "{kit:?} {told}");
+            }
+        }
+    }
+}
 #[test]
 fn an_impossible_edit_says_so_and_changes_nothing() {
     // One pitch cannot hold a note inside another.
