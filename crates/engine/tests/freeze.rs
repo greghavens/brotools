@@ -1856,3 +1856,19 @@ fn takes_that_follow_a_mix_group_keep_their_choice() -> Result<()> {
     }
     Ok(())
 }
+/// The end lies inside the bypass once the delay is frozen.
+#[test]
+fn a_bypass_that_opens_later_is_heard_behind_a_part_that_is_frozen() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 1)])?;
+    let echo = [
+        ("l_delay", 500.),
+        ("l_mix", 100.),
+        ("r_delay", 500.),
+        ("r_mix", 100.),
+    ];
+    let mut hall = with("verb", &[("decay", 8.)]);
+    let shut = stepped("verb", "bypass", &[(0, 0.), (50_400, 1.), (96_000, 0.)]);
+    hall.moves = shut.moves;
+    b.doc.tracks[0].inserts = vec![with("moddelay", &echo), hall];
+    b.stays_the_same(&[(0, Some(0))], 8.)
+}
