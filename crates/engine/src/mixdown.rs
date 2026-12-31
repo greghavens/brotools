@@ -298,6 +298,9 @@ impl Session {
         (range, folder): (Option<Range<u64>>, &Path),
         watch: &Watch,
     ) -> Result<(Vec<tempfile::TempPath>, Range<u64>)> {
+        if range.as_ref().is_some_and(Range::is_empty) {
+            return Err("select a range first".into());
+        }
         std::fs::create_dir_all(folder)?;
         let mut player = self.compile(project, pool)?;
         player.open_outputs(BLOCK);
