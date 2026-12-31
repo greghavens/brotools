@@ -359,7 +359,7 @@ pub(super) struct Settings {
     pub strength: (bool, u8),
     random: (bool, u8),
     /// In place of all grids.
-    groove: Option<grooves::Chosen>,
+    pub groove: Option<grooves::Chosen>,
     timing: (bool, u16),
     duration: (bool, u16),
     velocity: (bool, u16),
