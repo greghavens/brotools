@@ -88,6 +88,8 @@ struct Sound {
     /// The set before, and what went on from there.
     kept: (u64, BTreeSet<usize>),
     stale: bool,
+    /// The plug-ins that they were made with, see `hosts::Hosts::stamp`.
+    stamp: u64,
     /// What is still right while they are stale and others have to wait.
     right: BTreeSet<usize>,
 }
@@ -113,8 +115,15 @@ impl Sound {
         &self,
         (made, reached): (&Session, &BTreeSet<usize>),
         (way, routes): (u64, &[Channels]),
+        stamp: u64,
     ) -> BTreeSet<usize> {
         let mut same = self.made.same_strips(made);
+        if self.stamp != stamp {
+            // Another one may play there by now, or the first.
+            let foreign =
+                |t: &brotools_engine::Track| t.inserts.iter().any(|i| i.foreign.is_some());
+            same.retain(|&i| !foreign(&made.tracks[i]));
+        }
         let of = |routes: &[Channels], i| routes.iter().find(|r| r.0 == i).map(|r| r.1);
         same.retain(|i| {
             let (old, new) = (of(&self.routes, *i), of(routes, *i));
@@ -544,6 +553,7 @@ impl Studio {
         }
         let (way, ready, routes) = request;
         let mut made = None;
+        let stamp = self.hosts.stamp();
         if let Some(old) = &mut self.ears.sound
             && (old.way, &old.tracks, &old.routes) == (way, &ready, &routes)
         {
@@ -552,6 +562,7 @@ impl Studio {
                 // Tracks that changed places can look the same.
                 let mut both = new.0.tracks.iter().zip(&old.made.tracks);
                 old.stale = new.0 != old.made || !both.all(|(a, b)| a.is(b));
+                old.stale |= old.stamp != stamp;
                 made = Some(new);
             }
             if !old.stale {
@@ -569,7 +580,7 @@ impl Studio {
         // until then nobody has to let go of what stays the same.
         if !out.keeps_up()[1] {
             if let Some(old) = self.ears.sound.as_mut().filter(|s| s.stale) {
-                old.right = old.same((&made, &reached), (way, &routes));
+                old.right = old.same((&made, &reached), (way, &routes), stamp);
                 old.open(&routes, on);
                 self.ears.level(&self.riding.staged(doc), &self.solo);
                 self.ears.rewire(doc, self.cursor);
@@ -584,7 +595,7 @@ impl Studio {
             Err(e) => {
                 // Those in use go on for as much as they are still right for.
                 if let Some(old) = &mut self.ears.sound {
-                    old.right = old.same((&made, &reached), (way, &routes));
+                    old.right = old.same((&made, &reached), (way, &routes), stamp);
                     old.open(&routes, on);
                 }
                 self.ears.level(&self.riding.staged(doc), &self.solo);
@@ -602,7 +613,7 @@ impl Studio {
         let gates = routes.iter().map(gate).collect::<Gates>();
         let mut kept = Default::default();
         if let Some(old) = &self.ears.sound {
-            let same = old.same((&made, &reached), (way, &routes));
+            let same = old.same((&made, &reached), (way, &routes), stamp);
             kept = (old.set, strips.keep(&same, &old.live, old.set));
         }
         let sound = Sound {
@@ -611,6 +622,7 @@ impl Studio {
             routes: routes.clone(),
             gates: gates.clone(),
             way,
+            stamp,
             set: 0,
             made,
             live: strips.handle(),
