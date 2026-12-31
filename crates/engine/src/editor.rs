@@ -1,7 +1,11 @@
 use super::*;
 use std::{
     collections::{BTreeSet, HashSet, VecDeque},
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
+    sync::atomic::{
+        AtomicBool, AtomicU32, AtomicU64,
+        Ordering::{Acquire, Relaxed, Release},
+        fence,
+    },
 };
 
 /// One publication per stereo pair, no lock or pointer exchange.
@@ -10,6 +14,8 @@ pub struct Mixer(Arc<[Arc<Strip>]>, Arc<[(usize, usize)]>, Arc<Ears>);
 /// Which strips play into the AFL/PFL path.
 #[derive(Default)]
 struct Ears {
+    /// Counts the beginning and the end of each change, so it is odd during one.
+    changes: AtomicU64,
     /// Whether any does, and whether ahead of the fader. Then the level.
     how: AtomicU64,
     on: Box<[AtomicBool]>,
@@ -102,6 +108,7 @@ impl Mixer {
             tracks.iter().zip(asleep).map(strip).collect(),
             sends.collect(),
             Arc::new(Ears {
+                changes: Default::default(),
                 how: Default::default(),
                 on: tracks.iter().map(|_| AtomicBool::new(false)).collect(),
             }),
@@ -150,12 +157,23 @@ impl Mixer {
     pub fn listen(&self, how: &crate::Listen, active: bool, on: impl Fn(usize) -> bool) {
         use crate::SoloMode::{Pfl, Sip};
         let active = active && how.mode() != Sip;
+        self.2.changes.fetch_add(1, Relaxed);
+        fence(Release);
         for (i, own) in self.2.on.iter().enumerate() {
             own.store(active && on(i), Relaxed);
         }
         let bits = u64::from(active) | u64::from(how.mode() == Pfl) << 1;
         let gain = u64::from(how.gain().to_bits()) << 32;
         self.2.how.store(gain | bits, Relaxed);
+        self.2.changes.fetch_add(1, Release);
+    }
+    /// Whether all that this reads of `listened` and `is_listened` belongs together. It
+    /// does not if a change ran into it.
+    pub(super) fn listened_whole(&self, read: impl FnOnce()) -> bool {
+        let before = self.2.changes.load(Acquire);
+        read();
+        fence(Acquire);
+        before.is_multiple_of(2) && self.2.changes.load(Relaxed) == before
     }
     pub(super) fn listened(&self) -> Listened {
         let how = self.2.how.load(Relaxed);
