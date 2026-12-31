@@ -102,8 +102,8 @@ fn keys(name: &str, ppq: u16, on: u64, off: u64) -> Track {
     track.midi = Some(sheet);
     track
 }
-fn song(ppq: u16, start: u64, micros: u32) -> Option<Box<Song>> {
-    Some(Box::new(Song {
+fn song(ppq: u16, start: u64, micros: u32) -> Option<Arc<Song>> {
+    Some(Arc::new(Song {
         start,
         ppq,
         events: vec![
