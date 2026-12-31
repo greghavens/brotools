@@ -287,6 +287,7 @@ impl Studio {
         next.tracks.iter_mut().for_each(|t| t.origin = None);
         self.save_native(next, path)?;
         self.original = None;
+        self.origins.clear();
         self.saved = self.doc.clone();
         self.recovery.clean();
         Ok(())
@@ -513,6 +514,8 @@ impl Studio {
         // New tracks are known by a number from now on. That is no edit.
         for (at, origin) in places {
             doc.tracks[at].origin = Some(origin);
+            let mark = doc.tracks[at].props.mark.id();
+            self.origins.extend(mark.map(|m| (m, origin)));
         }
         keep_marks(&mut reopened, &doc);
         // Read back from the file, but still the same tracks. Those of the last
@@ -552,8 +555,18 @@ impl Studio {
         self.editing.replaces = true;
         self.take_up(opened.session, opened.project, MediaPool::default())?;
         self.original = opened.original;
+        // It counts its tracks anew.
+        self.origins.clear();
         self.left_out = opened.left_out;
         Ok(known)
+    }
+    /// Tracks of a step from before a save are still the ones that it wrote.
+    pub(super) fn know_origins(&mut self) {
+        let tracks = self.doc.iter_mut().flat_map(|d| &mut d.tracks);
+        for track in tracks.filter(|t| t.origin.is_none()) {
+            let mark = track.props.mark.id();
+            track.origin = mark.and_then(|m| self.origins.get(&m).copied());
+        }
     }
 
     pub(super) fn unwritten_window(&mut self, ctx: &egui::Context) {
