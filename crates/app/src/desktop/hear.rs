@@ -170,6 +170,7 @@ impl Sound {
     fn level(&mut self, doc: &Session, heard: &Session, solo: &solo::Solo, used: bool) -> bool {
         let mixer = self.live.mixer.clone();
         let mut fit = true;
+        let mut ear = BTreeSet::new();
         for i in self.reached.clone() {
             let Some(made) = self.made.tracks.get(i) else {
                 continue;
@@ -186,6 +187,9 @@ impl Sound {
             if n >= doc.tracks.len() {
                 // An output has no fader.
                 continue;
+            }
+            if solo.is_listened(n) {
+                ear.insert(i);
             }
             // An input does not follow automation, nor what that did to its controls.
             let live = doc.live(n, t);
@@ -224,6 +228,7 @@ impl Sound {
                 *made = send.unmoved();
             }
         }
+        mixer.listen(&doc.grouping.listen, |i| ear.contains(&i));
         fit
     }
     /// Lets out the tracks in `on` that still come by these routes.
