@@ -721,8 +721,13 @@ impl Renderer {
             }
             self.fed = false;
         }
-        self.carries = goes_on && self.wait == 0 && self.player.takes_live();
+        self.carries = goes_on && self.wait == 0 && self.takes_live();
         cut
+    }
+    /// Whether the buses of the live inputs are in it too. What is only tried has
+    /// others, which know nothing of the inputs or of their key tracks.
+    fn takes_live(&self) -> bool {
+        !self.aside && self.player.takes_live()
     }
     /// At most this many frames before it changes from waiting to playing.
     fn run(&self) -> usize {
@@ -766,7 +771,7 @@ impl Renderer {
             self.wait = self.wait.saturating_sub(count);
             self.ctrl.waits.store(self.wait, Relaxed);
             // The next chunk is the first of the player.
-            self.carries = self.wait == 0 && self.player.takes_live();
+            self.carries = self.wait == 0 && self.takes_live();
             return;
         }
         let live = if self.carries { live } else { &[] };
