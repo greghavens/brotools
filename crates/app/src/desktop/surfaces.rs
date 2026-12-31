@@ -477,7 +477,7 @@ impl Studio {
         stop
     }
     /// Moves the cursor for as long as a winding button is down.
-    fn wind(&mut self, ctx: &egui::Context, free: bool) {
+    pub(super) fn wind(&mut self, ctx: &egui::Context, free: bool) {
         let Some((_, button, since)) = &mut self.surfaces.winding else {
             return;
         };
@@ -492,8 +492,18 @@ impl Studio {
         let back = *button == Button::Rewind;
         ctx.request_repaint_after(Duration::from_millis(16));
         if free {
+            self.catch_up();
+            let rate = self.doc.as_ref().map_or(0., |d| f64::from(d.sample_rate));
             // Ten times the normal speed, like the buttons on the screen.
-            self.nudge(passed.as_secs_f64() * if back { -10. } else { 10. });
+            let step = (passed.as_secs_f64() * 10. * rate) as u64;
+            let at = self.whence();
+            let to = match back {
+                true => at.saturating_sub(step),
+                false => at + step,
+            };
+            if !self.wind_to(at, to, !back) {
+                self.surfaces.winding = None;
+            }
         }
     }
     fn nudge(&mut self, seconds: f64) {
@@ -542,8 +552,11 @@ impl Studio {
                     self.surfaces.winding = Some((desk, button, Instant::now() + HOLD));
                     // A tap can be over before the next look at the clock.
                     if free {
-                        let to = self.nudged(self.whence(), button == Button::Forward);
-                        self.action(Action::Seek(to));
+                        let at = self.whence();
+                        let forward = button == Button::Forward;
+                        if !self.wind_to(at, self.nudged(at, forward), forward) {
+                            self.surfaces.winding = None;
+                        }
                     }
                 } else if self
                     .surfaces
