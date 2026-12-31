@@ -830,6 +830,48 @@ mod tests {
     }
 
     #[test]
+    fn a_deleted_clip_does_not_hold_up_a_save() -> Result<()> {
+        let Song {
+            dir,
+            path,
+            mut studio,
+            ..
+        } = song()?;
+        let before = studio.doc.clone().unwrap();
+        let clips = before.tracks[0].clips.len();
+        for _ in 0..clips {
+            studio.selection = Some((0, 0));
+            studio.run(Action::Delete)?;
+        }
+        let kept = studio.doc.as_ref().unwrap().loose.clone();
+        assert!(!kept.is_empty());
+        // The file lists the clip already.
+        studio.run(Action::Save(false))?;
+        assert!(
+            studio.unwritten.is_none() && !studio.dirty(),
+            "{}",
+            studio.status
+        );
+        assert_eq!(studio.doc.as_ref().unwrap().loose, kept);
+        // A name that it does not know there is told before anything is lost.
+        let row = kept[0].row();
+        studio.rename_listed(vec![(row, "Elsewhere".into())])?;
+        let saved = std::fs::read(&path)?;
+        studio.run(Action::Save(false))?;
+        let asked = studio.unwritten.as_ref().ok_or("no question")?;
+        assert_eq!(asked.rows(), ["Clips without a track"]);
+        assert!(std::fs::read(&path)? == saved);
+        studio.unwritten = None;
+        // Placed again, it is written like any other.
+        let clip = studio.doc.as_ref().unwrap().loose[0].clone();
+        studio.run(Action::Undo(false))?;
+        studio.put_listed(&[clip], Some(vec![0]), 4_000)?;
+        assert_eq!(at(&studio), 4_000);
+        drop(dir);
+        Ok(())
+    }
+
+    #[test]
     fn a_reverted_file_has_the_tracks_that_were_saved() -> Result<()> {
         let Song {
             dir: _dir,
