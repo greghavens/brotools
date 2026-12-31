@@ -15,6 +15,11 @@ pub trait Outside: Send {
     fn failed(&self) -> Option<String> {
         None
     }
+    /// Whether what it makes can be heard by now. If not, whatever was heard before should
+    /// go on for a moment.
+    fn ready(&self) -> bool {
+        true
+    }
     /// Whether it rings on for longer by now than `Host::tail` said as it began.
     fn rings_longer(&self) -> bool {
         false
@@ -54,6 +59,10 @@ pub trait Hosts: Send + Sync {
     /// The one that plays this on this track. Does not wait. One that is not there
     /// is `Absent`.
     fn host(&self, kept: &Foreign, place: &Place) -> Hosted;
+    /// Changes with everything that a player would have to be made anew for.
+    fn stamp(&self) -> u64 {
+        0
+    }
 }
 /// Stands for a plug-in that cannot play. Audio passes, but into no file.
 pub struct Absent(pub String);
@@ -197,5 +206,8 @@ impl Process for Far {
     }
     fn rings_longer(&self) -> bool {
         self.own.rings_longer()
+    }
+    fn ready(&self) -> bool {
+        self.own.ready()
     }
 }
