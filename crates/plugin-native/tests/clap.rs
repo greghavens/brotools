@@ -249,10 +249,10 @@ fn controls_are_told_and_set() -> Result<()> {
     for number in 0..20u64 {
         if number % 5 == 4 {
             level /= 2.;
-            talk.ask(&Ask::Set(7, level));
+            talk.ask(&Ask::Set(7, level, 1));
             // Nobody has these, and nothing comes of it.
-            talk.ask(&Ask::Set(12_345, 1.));
-            talk.ask(&Ask::Set(u32::MAX, 1.));
+            talk.ask(&Ask::Set(12_345, 1., 1));
+            talk.ask(&Ask::Set(u32::MAX, 1., 1));
         }
         let got = audio(talk.run(number)?);
         for (n, x) in got.iter().enumerate().skip(48) {
@@ -272,9 +272,9 @@ fn one_control_that_sets_another_counts_in_its_order() -> Result<()> {
         ready?;
         assert_eq!(audio(talk.run(0)?)[9], sample(0, 9).map(|x| x * part));
         // The same with edits ahead of one block, also of one control twice.
-        talk.ask(&Ask::Set(7, 1.));
+        talk.ask(&Ask::Set(7, 1., 1));
         for (id, value) in values {
-            talk.ask(&Ask::Set(id, value));
+            talk.ask(&Ask::Set(id, value, 1));
         }
         assert_eq!(audio(talk.run(1)?)[9], sample(1, 9).map(|x| x * part));
         talk.end();
@@ -289,7 +289,7 @@ fn what_it_moves_and_renews_by_itself_is_told() -> Result<()> {
         said.extend(talk.play(number)?.1);
         std::thread::sleep(Duration::from_millis(1));
     }
-    assert!(said.contains(&Answer::Moved(7, 0.125)), "{said:?}");
+    assert!(said.contains(&Answer::Moved(7, 0.125, 0)), "{said:?}");
     assert!(said.contains(&Answer::Tail(4_800)), "{said:?}");
     // It did not say that its state is another one, but it is.
     let state = state(8_192, 0);
@@ -304,7 +304,7 @@ fn what_it_moves_and_renews_by_itself_is_told() -> Result<()> {
         said.extend(talk.play(number)?.1);
         std::thread::sleep(Duration::from_micros(200));
     }
-    assert!(said.contains(&Answer::Moved(7, 0.25)), "{said:?}");
+    assert!(said.contains(&Answer::Moved(7, 0.25, 0)), "{said:?}");
     let knobs = said.iter().find_map(|a| match a {
         Answer::Knobs(knobs) => Some(knobs),
         _ => None,
@@ -312,7 +312,7 @@ fn what_it_moves_and_renews_by_itself_is_told() -> Result<()> {
     let knobs = knobs.expect("no new list");
     assert_eq!((knobs[0].most, knobs[0].now), (0.5, 0.25));
     // From here on the new list is the rule.
-    talk.ask(&Ask::Set(7, 1.));
+    talk.ask(&Ask::Set(7, 1., 1));
     let got = audio(talk.play(200)?.0);
     assert_eq!(got[9], sample(200, 9).map(|x| x / 2.));
     talk.end();
@@ -382,10 +382,10 @@ fn a_block_that_fails_is_no_audio_and_a_crash_ends_the_talk() -> Result<()> {
     for number in 0..100 {
         if number == 59 {
             // It has this with the block that fails, and not once more with the next.
-            talk.ask(&Ask::Set(20, 16.));
+            talk.ask(&Ask::Set(20, 16., 1));
         }
         if number == 60 {
-            talk.ask(&Ask::Set(7, 0.25));
+            talk.ask(&Ask::Set(7, 0.25, 1));
         }
         let got = audio(talk.run(number)?);
         let failed = got.iter().flatten().all(|x| x.is_nan());
@@ -461,7 +461,7 @@ fn a_state_goes_to_another_helper_as_it_was() -> Result<()> {
     let own = name(ID, plugin())?;
     let (mut talk, _) = Talk::gain("");
     assert_eq!(talk.save(1)?, Saved::State(state(32_768, 0).into()));
-    talk.ask(&Ask::Set(7, 0.25));
+    talk.ask(&Ask::Set(7, 0.25, 1));
     talk.run(0)?;
     let saved = Saved::State(state(16_384, 0).into());
     assert_eq!(talk.save(2)?, saved);
@@ -513,7 +513,7 @@ fn what_it_learns_is_said_by_itself_and_at_the_end() -> Result<()> {
     // It is called on the main thread, changes there, and says so.
     let told = Answer::Saved(0, Saved::State(state(32_768, 3).into()));
     assert_eq!(talk.read()?, told);
-    talk.ask(&Ask::Set(7, 1.));
+    talk.ask(&Ask::Set(7, 1., 1));
     talk.run(1)?;
     talk.ask(&Ask::End);
     let last = Answer::Saved(0, Saved::State(state(65_536, 3).into()));
@@ -584,7 +584,7 @@ fn a_scan_outlives_what_it_finds() -> Result<()> {
         ..Foreign::default()
     };
     let place = list.place(&kept).unwrap();
-    let place = place.name()?;
+    let place = place.name(&|| Ok(()))?;
     assert_eq!(place, name(ID, &folder.join("a.clap"))?);
     let hosting = Hosting::open_kept(helper.clone(), &place, 48_000, &kept)?;
     let before = kept.clone();
