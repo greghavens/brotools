@@ -93,6 +93,7 @@ fn options(dir: &Path, name: &str, sources: Vec<MixSource>) -> Mixdown {
         folder: dir.join("out"),
         format: Format::Interleaved,
         depth: Depth::Float,
+        stems: false,
     }
 }
 fn bounce(doc: &Session, path: &Path, options: &Mixdown) -> Result<Vec<Vec<f32>>> {
@@ -146,6 +147,53 @@ fn files_hold_what_the_master_and_the_outputs_play() -> Result<()> {
         names.collect::<Vec<_>>(),
         ["Master", "Desk", "Cans", "Room"]
     );
+    Ok(())
+}
+#[test]
+fn stems_of_any_path_add_up_to_it() -> Result<()> {
+    let (dir, path, mut doc) = mix()?;
+    // The bus delays what it passes on, and the first track also plays into it.
+    doc.tracks[2].inserts = vec![with("gate", &[("look_ahead", 1.), ("threshold", -80.)])];
+    doc.tracks[2].routing.sends = vec![send("Cans", 0.5, false)];
+    let sources = vec![
+        MixSource::Master,
+        MixSource::Output(1),
+        MixSource::Bus(2),
+        MixSource::Output(0),
+    ];
+    let whole = bounce(&doc, &path, &options(dir.path(), "Mix", sources.clone()))?;
+    let mut stems = options(dir.path(), "Stem", sources);
+    stems.stems = true;
+    let parts = bounce(&doc, &path, &stems)?;
+    let names = [
+        "Master_T2_1",
+        "Master_Room_2",
+        "Cans_T2_3",
+        "Cans_Room_4",
+        "Room_T1_5",
+        "Room_T2_6",
+        "Desk_T1_7",
+    ];
+    assert_eq!(parts.len(), names.len());
+    for name in names {
+        let file = dir.path().join(format!("out/Stem_{name}.wav"));
+        assert!(file.is_file(), "{name}");
+    }
+    for (whole, own) in whole.iter().zip([0..2, 2..4, 4..6, 6..7]) {
+        assert!(whole.iter().any(|x| x.abs() > 0.01));
+        let mut sum = vec![[0f32; 2]; 4_800];
+        for part in &parts[own] {
+            assert!(part.iter().any(|x| x.abs() > 0.01));
+            for (all, x) in sum.iter_mut().zip(frames(part)) {
+                *all = [all[0] + x[0], all[1] + x[1]];
+            }
+        }
+        near(&sum, &frames(whole)[..4_800]);
+    }
+    // None of them is written over.
+    let (reserved, watch) = (Reserved::default(), Watch::default());
+    let again = doc.bounce_mix(&path, &mut MediaPool::default(), &stems, &reserved, &watch);
+    assert!(again.unwrap_err().to_string().contains("already exists"));
     Ok(())
 }
 #[test]

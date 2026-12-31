@@ -15,7 +15,10 @@ const SENDS: &str = "show_send_assignment_level_meter";
 const KEYPAD: &str = "numeric_keypad_mode";
 const APART: &str = "separate_play_and_stop_keys";
 const MARKER: &str = "play_start_marker_follows_selection";
+const DISARMS: &str = "disable_input_when_disarming_track";
+const MUTES: &str = "mute_record_armed_tracks_while_stopped";
 const POINTS: &str = "double_click_selects_automation_breakpoints";
+const DELAY_MODE: &str = "delay_compensation_time_mode";
 const MONITOR: &str = "input_monitoring_follows_selected_track";
 
 /// An object with its values as they are written, which may be more than can be
@@ -65,11 +68,17 @@ pub(super) struct Draft {
     pub follows: bool,
     /// The Play Start Marker goes along with the selection.
     pub marker: bool,
+    /// Disable "Input" When Disarming Track.
+    pub disarms: bool,
+    /// Mute Record-Armed Tracks While Stopped.
+    pub mutes: bool,
     pub keypad: keypad::Choices,
     pub monitor: bool,
     pub send_meters: bool,
     /// Double-Click Selects Automation Breakpoints.
     pub points: bool,
+    /// Delays are shown in milliseconds, not samples.
+    pub delay_ms: bool,
     pub zoom: Choices,
     pub usual: Usual,
 }
@@ -80,12 +89,18 @@ pub(super) struct Preferences {
     pub follows: bool,
     /// The Play Start Marker does not go along with the selection.
     pub stays: bool,
+    /// Taking a track out of record enable while stopped ends its Input Only.
+    pub disarms: bool,
+    /// Armed tracks are not heard while stopped, but for those in Input Only.
+    pub mutes: bool,
     /// MIDI Input Monitoring Follows Selected Track.
     pub monitor: bool,
     /// Without Show Send Assignment Level Meter.
     pub bare_sends: bool,
     /// A double-click in a lane selects a clip, and not between two points.
     pub whole_clips: bool,
+    /// Delays are shown in milliseconds, not samples.
+    pub delay_ms: bool,
     pub usual: Usual,
     pub page: Page,
     /// What the window opened with, and what it shows now.
@@ -104,6 +119,9 @@ impl Preferences {
         self.follows = follows.as_bool().unwrap_or(self.follows);
         let marker = &saved["operation"][MARKER];
         self.stays = !marker.as_bool().unwrap_or(!self.stays);
+        let own = |name: &str, now| saved["operation"][name].as_bool().unwrap_or(now);
+        self.disarms = own(DISARMS, self.disarms);
+        self.mutes = own(MUTES, self.mutes);
         let named = |m: &&(keypad::Mode, &str)| saved["operation"][KEYPAD] == m.1;
         if let Some(mode) = keypad::Mode::ALL.iter().find(named) {
             keypad.mode = mode.0;
@@ -117,6 +135,11 @@ impl Preferences {
         *thru_off = !saved["midi"]["thru"].as_bool().unwrap_or(!*thru_off);
         let points = &saved["editing"][POINTS];
         self.whole_clips = !points.as_bool().unwrap_or(!self.whole_clips);
+        match saved["mixing"][DELAY_MODE].as_str() {
+            Some("milliseconds") => self.delay_ms = true,
+            Some("samples") => self.delay_ms = false,
+            _ => {}
+        }
         self.usual.read(&saved);
         zoom.read(&saved["editing"]["zoom_toggle"]);
     }
@@ -166,10 +189,13 @@ impl Studio {
         let now = Draft {
             follows: self.preferences.follows,
             marker: !self.preferences.stays,
+            disarms: self.preferences.disarms,
+            mutes: self.preferences.mutes,
             keypad: self.keypad.choices,
             monitor: self.preferences.monitor,
             send_meters: !self.preferences.bare_sends,
             points: !self.preferences.whole_clips,
+            delay_ms: self.preferences.delay_ms,
             zoom: self.zooming.toggle.choices,
             usual: self.preferences.usual,
         };
@@ -183,6 +209,14 @@ impl Studio {
         if now.marker != was.marker {
             self.preferences.stays = !now.marker;
             self.keep_preference("operation", MARKER, now.marker.into());
+        }
+        if now.disarms != was.disarms {
+            self.preferences.disarms = now.disarms;
+            self.keep_preference("operation", DISARMS, now.disarms.into());
+        }
+        if now.mutes != was.mutes {
+            self.preferences.mutes = now.mutes;
+            self.keep_preference("operation", MUTES, now.mutes.into());
         }
         if now.keypad.mode != was.keypad.mode {
             self.keypad.choices.mode = now.keypad.mode;
@@ -202,6 +236,14 @@ impl Studio {
         if now.points != was.points {
             self.preferences.whole_clips = !now.points;
             self.keep_preference("editing", POINTS, now.points.into());
+        }
+        if now.delay_ms != was.delay_ms {
+            self.preferences.delay_ms = now.delay_ms;
+            let unit = match now.delay_ms {
+                true => "milliseconds",
+                false => "samples",
+            };
+            self.keep_preference("mixing", DELAY_MODE, unit.into());
         }
         for ((page, name, new), old) in now.usual.written().into_iter().zip(was.usual.written()) {
             if new != old.2 {
@@ -283,6 +325,12 @@ pub(super) fn face(ui: &mut egui::Ui, page: &mut Page, draft: &mut Draft) -> Opt
             keypad::page(ui, all, &mut draft.keypad);
             let place = at(152., 14., 20., 400.);
             check(ui, place, &mut draft.marker, dynamic::FOLLOWS);
+            let head = at(186., 14., 16., 200.).left_center();
+            text(ui, head, Align2::LEFT_CENTER, 11., HEAD, "Record");
+            let name = "Disable \"Input\" When Disarming Track (In \"Stop\")";
+            check(ui, at(208., 14., 20., 400.), &mut draft.disarms, name);
+            let name = "Mute Record-Armed Tracks While Stopped";
+            check(ui, at(230., 14., 20., 400.), &mut draft.mutes, name);
         }
         Page::Editing => {
             zoom_toggle::page(ui, all, &mut draft.zoom);
@@ -303,6 +351,19 @@ pub(super) fn face(ui: &mut egui::Ui, page: &mut Page, draft: &mut Draft) -> Opt
             for (n, (name, on)) in all.into_iter().enumerate() {
                 let place = at(64. + 22. * n as f32, 14., 20., 300.);
                 ui.add_enabled_ui(on, |ui| ui.put(place, egui::RadioButton::new(on, name)));
+            }
+            let head = at(150., 14., 16., 300.).left_center();
+            let name = "Delay Compensation Time Mode";
+            text(ui, head, Align2::LEFT_CENTER, 11., HEAD, name);
+            for (n, (name, ms)) in [("Milliseconds", true), ("Samples", false)]
+                .into_iter()
+                .enumerate()
+            {
+                let place = at(174. + 22. * n as f32, 14., 20., 300.);
+                let on = egui::RadioButton::new(draft.delay_ms == ms, name);
+                if ui.put(place, on).clicked() {
+                    draft.delay_ms = ms;
+                }
             }
         }
         Page::Metering => {

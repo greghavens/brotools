@@ -137,6 +137,7 @@ impl Session {
             // Who plays by hand is told where the controls are.
             strip.inserts.iter_mut().for_each(|i| i.moves.clear());
             strip.props.mark = track.props.mark;
+            strip.props.delay = track.props.delay;
             strip.routing.frozen = track.frozen.is_some();
             if !reached.contains(&i) || strip.routing.frozen {
                 strip.inserts.clear();
@@ -154,6 +155,7 @@ impl Session {
             locations: vec![],
             grouping: Box::new(super::Grouping {
                 listen: self.grouping.listen.clone(),
+                uncompensated: self.grouping.uncompensated,
                 ..Default::default()
             }),
             timecode: Default::default(),
@@ -173,7 +175,8 @@ impl Session {
     /// way in both of what `stripped` returned. What controls reach may differ,
     /// such as levels, pans and most of what plug-ins are set to.
     pub fn same_strips(&self, other: &Self) -> BTreeSet<usize> {
-        if (self.sample_rate, self.tracks.len()) != (other.sample_rate, other.tracks.len()) {
+        let whole = |d: &Self| (d.sample_rate, d.tracks.len(), d.is_compensated());
+        if whole(self) != whole(other) {
             return BTreeSet::new();
         }
         let pan = |p: Option<super::Pan>| p.map(|p| (p.center, p.right.is_some()));
@@ -188,6 +191,7 @@ impl Session {
                 && a.inserts.len() == b.inserts.len()
                 && a.inserts.iter().zip(&b.inserts).all(|(a, b)| a.reaches(b))
                 && a.midi.as_ref().map(|m| m.patch) == b.midi.as_ref().map(|m| m.patch)
+                && a.props.delay == b.props.delay
                 && pan(a.pan) == pan(b.pan)
                 && (a.routing.auxiliary, a.routing.frozen)
                     == (b.routing.auxiliary, b.routing.frozen)

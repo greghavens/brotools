@@ -25,6 +25,10 @@ pub(super) enum Command {
     /// How the session counts frames, and whether clips keep their timecode.
     Clock(Timecode, bool),
     Depth(PanDepth),
+    /// Delay Compensation, on or off.
+    Compensate(bool),
+    /// What a track does about its delay.
+    Delay(usize, brotools_engine::DelayProps),
     /// What new recordings are written in.
     Bits(Depth),
     /// Whether they hold both sides of a stereo track in one file.
@@ -125,6 +129,8 @@ impl Command {
             Self::Color(..)
             | Self::Clock(..)
             | Self::Depth(_)
+            | Self::Compensate(_)
+            | Self::Delay(..)
             | Self::Special(_)
             | Self::Notes(_) => true,
             Self::Move(..) | Self::Snap(_) | Self::Quantize => true,
@@ -986,6 +992,17 @@ impl Studio {
                     clip: None,
                     files: vec![],
                 }
+            }
+            &Command::Compensate(on) => {
+                doc.compensate(on);
+                let on = if on { "on" } else { "off" };
+                format!("Delay Compensation is {on}").as_str().into()
+            }
+            &Command::Delay(track, to) => {
+                doc.set_delay(track, to)?;
+                format!("Delay of {} changed", doc.tracks[track].name)
+                    .as_str()
+                    .into()
             }
             &Command::Bits(to) => {
                 doc.bit_depth = to;

@@ -116,6 +116,10 @@ pub(super) enum Ask {
     Solo(solo::Press),
     Arm(arm::Press),
     Source(arm::Choice),
+    /// What the track does about its delay.
+    Delay(brotools_engine::DelayProps),
+    /// Its offset as it is dragged or typed in this field.
+    Offset(f64, egui::Id),
     MuteAll(bool),
     Wire(mix::Wire),
     Rack(usize),

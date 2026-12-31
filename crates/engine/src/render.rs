@@ -105,6 +105,8 @@ pub(super) struct Job {
     pub from_start: bool,
     /// Let only the sound tell where pieces begin.
     pub detect: bool,
+    /// In time, as its delay and offset come back where the file plays.
+    pub exact: bool,
 }
 impl Job {
     pub fn new(track: usize, inserts: usize) -> Self {
@@ -120,6 +122,7 @@ impl Job {
             whole: false,
             from_start: false,
             detect: false,
+            exact: true,
         }
     }
 }
@@ -368,10 +371,14 @@ impl Session {
         track.mute = line.mute;
         (track.gain, track.gain_points) = (line.gain, line.gain_points);
         // Folders, groups and masters have done their part.
-        *doc.grouping = Grouping::default();
+        *doc.grouping = Grouping {
+            uncompensated: self.grouping.uncompensated,
+            ..Grouping::default()
+        };
         for (i, t) in doc.tracks.iter_mut().enumerate() {
             *t.props = TrackProps {
                 inactive: !self.is_active(i),
+                delay: t.props.delay,
                 ..TrackProps::default()
             };
             if self.is_aside(i) {
@@ -389,6 +396,7 @@ impl Session {
         // The rendered lane is awake, the others sleep as they do in playback.
         doc.tracks[job.track].take = None;
         doc.tracks[job.track].routing.shut = false;
+        doc.tracks[job.track].routing.exact = job.exact;
         let asleep = takes::asleep(&doc.tracks);
         for (t, _) in doc.tracks.iter_mut().zip(asleep).filter(|(_, a)| *a) {
             t.inserts.clear();
@@ -498,7 +506,8 @@ impl Session {
         }
         Ok(spans)
     }
-    /// Play one track on its own into files under `root`.
+    /// Play one track on its own into files under `root`. What an advance brought ahead
+    /// of the session comes along, and all pieces are later by the frames returned.
     pub(super) fn print_track(
         &self,
         project: &Path,
@@ -506,7 +515,7 @@ impl Session {
         job: &Job,
         root: &Path,
         progress: impl Fn(f32) -> Result<()>,
-    ) -> Result<Vec<Piece>> {
+    ) -> Result<(Vec<Piece>, u64)> {
         let own = self.hosted(pool, plugins::Use::Print);
         whole(None, || own.track_once(project, pool, job, root, &progress))
     }
@@ -517,7 +526,7 @@ impl Session {
         job: &Job,
         root: &Path,
         progress: &impl Fn(f32) -> Result<()>,
-    ) -> Result<Vec<Piece>> {
+    ) -> Result<(Vec<Piece>, u64)> {
         let doc = self.alone(job)?;
         let spans = doc.spans(job)?;
         let track = &doc.tracks[job.track];
@@ -535,7 +544,7 @@ impl Session {
             done: vec![],
         };
         if tape.spans.is_empty() && !tape.loose {
-            return Ok(vec![]);
+            return Ok((vec![], 0));
         }
         progress(0.)?;
         let mut player = doc.audition(project, pool)?;
@@ -545,11 +554,24 @@ impl Session {
             Some(range) => range.end,
             None => player.end() + player.tail(),
         };
+        let begin = job.range.as_ref().map_or(0, |r| r.start);
+        // The offset of a bus can bring back what comes ahead of the session.
+        let early = match job.exact && begin == 0 && track.routing.auxiliary {
+            true => player.latency() as u64,
+            false => 0,
+        };
+        if early > 0 {
+            tape.loose = true;
+            for span in &mut tape.spans {
+                *span = span.start + early..span.end + early;
+            }
+        }
+        let end = end.checked_add(early).ok_or("timeline overflow")?;
+        player.early = early;
         // What came before still sounds in the plug-ins, so they hear it all.
         let first = tape.spans.first().map_or(0, |s| s.start);
         let from = if player.processed() { 0 } else { first };
         let all = (end - from).max(1) as f32;
-        let begin = job.range.as_ref().map_or(0, |r| r.start);
         player.blocks_in(from..end, |start, frames| {
             progress((start - from) as f32 / all)?;
             for (at, x) in (start..).zip(frames) {
@@ -560,7 +582,16 @@ impl Session {
             Ok(())
         })?;
         tape.close()?;
-        Ok(tape.done)
+        let first = tape.done.iter().map(|p| p.start).min();
+        let lead = first.map_or(0, |first| early.saturating_sub(first));
+        for piece in &mut tape.done {
+            let place = |at: u64| at + lead - early;
+            piece.start = place(piece.start);
+            for part in &mut piece.parts {
+                *part = place(part.start)..place(part.end);
+            }
+        }
+        Ok((tape.done, lead))
     }
     /// Render tracks into new float files. None of them shows before all are
     /// done.
@@ -579,9 +610,12 @@ impl Session {
         let home = parent(project).canonicalize()?;
         let count = jobs.len() as f32;
         let mut ready = Vec::new();
+        let mut leads = Vec::new();
         for (n, job) in jobs.iter().enumerate() {
             let progress = |share: f32| watch.reach((n as f32 + share) / count);
-            for piece in self.print_track(project, pool, job, root, progress)? {
+            let (pieces, lead) = self.print_track(project, pool, job, root, progress)?;
+            leads.push(lead);
+            for piece in pieces {
                 let (start, parts) = (piece.start, piece.parts.clone());
                 let mode = match piece.wide || job.pan {
                     true => Mode::Stereo,
@@ -595,7 +629,7 @@ impl Session {
         }
         watch.reach(1.)?;
         let mut out = Rendered {
-            clips: vec![vec![]; jobs.len()],
+            clips: leads.into_iter().map(|lead| (vec![], lead)).collect(),
             files: Vec::new(),
         };
         for (n, file, sha256, start, parts) in ready {
@@ -604,7 +638,7 @@ impl Session {
                 Ok(file) => file,
                 Err(e) => return Err(discard(&out.files, e)),
             };
-            out.clips[n].extend(parts.into_iter().map(|part| Clip {
+            out.clips[n].0.extend(parts.into_iter().map(|part| Clip {
                 muted: false,
                 sha256: Some(sha256.clone()),
                 media: portable_path(&file, &home),
@@ -621,9 +655,10 @@ impl Session {
         Ok(out)
     }
 }
-/// The clips of each job and the files they play.
+/// The clips of each job, how much later they are than their sound was, and the files
+/// they play.
 pub(super) struct Rendered {
-    pub clips: Vec<Vec<Clip>>,
+    pub clips: Vec<(Vec<Clip>, u64)>,
     pub files: Vec<NewFile>,
 }
 
@@ -752,18 +787,48 @@ pub(super) fn base(name: &str) -> Result<&str> {
     if base.is_empty() || base.starts_with('.') || base.contains(odd) {
         return Err("this name cannot be used for a file".into());
     }
+    if base.len() > LONGEST_NAME {
+        return Err(LONG.into());
+    }
     Ok(base)
 }
-/// Put finished files in their places, all of them or none. Each one tells
+const LONG: &str = "this name is too long for a file";
+/// Bytes of a file name, with room for the longest ending.
+const LONGEST_NAME: usize = 255 - ".L.wav".len();
+/// The chosen name with what the file is of and its number. What it is of is cut
+/// short where the whole would be too long.
+pub(super) fn labeled(base: &str, labels: [&str; 2], number: usize) -> Result<String> {
+    let cut = |text: &str, most: usize| {
+        let ends = text.char_indices().map(|(at, c)| at + c.len_utf8());
+        let end = ends.take_while(|end| *end <= most).last();
+        text[..end.unwrap_or(0)].trim_end().to_owned()
+    };
+    let number = format!("_{number}");
+    let [first, second] = labels;
+    // Each label that there is has a separator, and keeps its first character.
+    let least = |l: &str| l.chars().next().map_or(0, char::len_utf8);
+    let lines = labels.iter().filter(|l| !l.is_empty()).count();
+    let room = LONGEST_NAME.checked_sub(base.len() + lines + number.len());
+    let room = room.filter(|r| *r >= least(first) + least(second));
+    let room = room.ok_or(LONG)?;
+    let most = room.saturating_sub(second.len()).max(room / 2);
+    let first = cut(first, most.clamp(least(first), room - least(second)));
+    let second = cut(second, room - first.len());
+    let labels = [first, second].into_iter().filter(|l| !l.is_empty());
+    let labels = labels.map(|l| format!("_{l}")).collect::<String>();
+    Ok(format!("{base}{labels}{number}"))
+}
+/// Put finished files in their places, all of them or none. They can be many, so
+/// none is open meanwhile. Each one tells
 /// whether the next is the right side of the same sound.
 pub(super) fn publish_all(
-    ready: Vec<(tempfile::NamedTempFile, PathBuf, bool)>,
+    ready: Vec<(tempfile::TempPath, PathBuf, bool)>,
     watch: &Watch,
 ) -> Result<Vec<NewFile>> {
     let mut files = Vec::new();
     for (file, path, halved) in ready {
         let made = watch.go_on().and_then(|()| {
-            let made = NewFile::publish(file, path.clone());
+            let made = NewFile::publish_closed(file, path.clone());
             Ok(made.map_err(|e| format!("{}: {}", path.display(), e.error))?)
         });
         match made {
@@ -795,28 +860,65 @@ pub struct NewFile {
     /// The next file made with it is the right side of the same sound.
     pub(super) halved: bool,
 }
-/// Kept open, so that no other file can get the same identity.
+/// Kept open where it can be, so that no other file can get the same identity.
 #[derive(Debug)]
 struct Id {
-    handle: same_file::Handle,
+    handle: Option<same_file::Handle>,
+    mark: Mark,
     length: u64,
     changed: SystemTime,
 }
+/// What tells a file from others while nobody has it open: when it was made, and
+/// where the disk has it, if the system says so.
+type Mark = (Option<SystemTime>, Option<(u64, u64)>);
+fn mark(now: &std::fs::Metadata, path: &Path) -> Mark {
+    #[cfg(unix)]
+    let place = Some({
+        use std::os::unix::fs::MetadataExt;
+        (now.dev(), now.ino())
+    });
+    #[cfg(windows)]
+    let place = File::open(path)
+        .and_then(winapi_util::file::information)
+        .ok()
+        .map(|i| (i.volume_serial_number(), i.file_index()));
+    #[cfg(not(windows))]
+    let _ = path;
+    (now.created().ok(), place)
+}
 impl Id {
-    fn of(file: File) -> Result<Self> {
-        let now = file.metadata()?;
+    fn closed(now: &std::fs::Metadata, path: &Path) -> Result<Self> {
         Ok(Self {
-            handle: same_file::Handle::from_file(file)?,
+            handle: None,
+            mark: mark(now, path),
             length: now.len(),
             changed: now.modified()?,
+        })
+    }
+    fn of(file: File, path: &Path) -> Result<Self> {
+        let now = file.metadata()?;
+        let own = Self::closed(&now, path)?;
+        Ok(Self {
+            handle: Some(same_file::Handle::from_file(file)?),
+            ..own
         })
     }
     /// The same file, and nobody has written to it.
     fn is(&self, path: &Path) -> Result<bool> {
         let now = path.symlink_metadata()?;
-        Ok(now.is_file()
+        if !now.is_file() {
+            return Ok(false);
+        }
+        let own = mark(&now, path);
+        // Without a place on the disk it could be any other.
+        let same = own.1.is_some()
             && (now.len(), now.modified()?) == (self.length, self.changed)
-            && same_file::Handle::from_path(path)? == self.handle)
+            && own == self.mark;
+        Ok(same
+            && match &self.handle {
+                Some(own) => same_file::Handle::from_path(path)? == *own,
+                None => true,
+            })
     }
 }
 impl std::ops::Deref for NewFile {
@@ -838,7 +940,7 @@ impl PartialEq<PathBuf> for NewFile {
 impl NewFile {
     /// A file that was just made there, still open.
     pub fn made(path: PathBuf, file: Option<File>) -> Self {
-        let id = file.and_then(|f| Id::of(f).ok()).map(Arc::new);
+        let id = file.and_then(|f| Id::of(f, &path).ok()).map(Arc::new);
         Self {
             path,
             id,
@@ -851,7 +953,23 @@ impl NewFile {
         path: PathBuf,
     ) -> std::result::Result<Self, tempfile::PersistError> {
         let file = file.persist_noclobber(&path)?;
-        let id = Id::of(file).ok().map(Arc::new);
+        let id = Id::of(file, &path).ok().map(Arc::new);
+        Ok(Self {
+            path,
+            id,
+            halved: false,
+        })
+    }
+    /// The same with one that is closed, and stays so.
+    fn publish_closed(
+        file: tempfile::TempPath,
+        path: PathBuf,
+    ) -> std::result::Result<Self, tempfile::PathPersistError> {
+        // Moving changes none of it.
+        let now = file.metadata().ok();
+        let id = now.and_then(|now| Id::closed(&now, &file).ok());
+        let id = id.map(Arc::new);
+        file.persist_noclobber(&path)?;
         Ok(Self {
             path,
             id,

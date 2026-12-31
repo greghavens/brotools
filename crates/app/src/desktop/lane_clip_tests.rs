@@ -278,6 +278,7 @@ fn a_group_is_edited_together() -> Result<()> {
     // One that is frozen stays as it is.
     let ice = brotools_engine::Frozen {
         made: 1,
+        lead: 0,
         inserts: 0,
         clips: first.tracks[1].clips.clone(),
     };
@@ -487,6 +488,7 @@ fn what_cannot_be_edited_is_refused() -> Result<()> {
     choose(&mut w, 0, What::Volume, 5_000..15_000);
     let ice = brotools_engine::Frozen {
         made: 1,
+        lead: 0,
         inserts: 0,
         clips: vec![],
     };

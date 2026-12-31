@@ -43,13 +43,32 @@ pub struct TrackProps {
     pub color: Option<[u8; 3]>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub comments: String,
+    #[serde(skip_serializing_if = "delays::DelayProps::is_plain")]
+    pub delay: delays::DelayProps,
     /// The keyboard and channel that a MIDI track records.
     #[serde(skip_serializing_if = "midi_heard::Listen::is_all")]
     pub listen: midi_heard::Listen,
     #[serde(skip_serializing_if = "Automated::is_plain")]
     pub automation: Automated,
+    #[serde(skip_serializing_if = "InputOnly::is_off")]
+    pub input_only: InputOnly,
     #[serde(skip)]
     pub mark: Mark,
+}
+/// The track hears its input and never its recording. It is saved, but no edit and
+/// no step of undo, so all are equal here.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default)]
+#[serde(transparent)]
+pub struct InputOnly(pub bool);
+impl InputOnly {
+    fn is_off(&self) -> bool {
+        !self.0
+    }
+}
+impl PartialEq for InputOnly {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 /// Tells which track or send this is while the program runs, whatever its name
 /// and place. Copies of a session keep it, so undo does too. It is never saved, and
@@ -189,7 +208,7 @@ impl Track {
 }
 impl TrackProps {
     pub fn is_plain(&self) -> bool {
-        *self == Self::default()
+        *self == Self::default() && self.input_only.is_off()
     }
     /// Nothing here has to do with the sound.
     fn is_silent(&self) -> bool {
@@ -197,8 +216,10 @@ impl TrackProps {
             == Self {
                 color: self.color,
                 comments: self.comments.clone(),
+                delay: self.delay,
                 listen: self.listen.clone(),
                 mark: self.mark,
+                input_only: self.input_only,
                 chosen: self.chosen,
                 playlist: self.playlist,
                 automation: Automated {

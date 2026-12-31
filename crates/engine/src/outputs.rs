@@ -134,7 +134,7 @@ impl Graph {
         let output = how.output(all);
         let exit = self.exits.iter().position(|e| Some(e.output) == output);
         if exit.is_some() || how.path.as_deref() == Some(Listen::MASTER) {
-            let path = listen::Path::new(exit, &self.late, self.latency, rate)?;
+            let path = listen::Path::new(exit, &self.waits, rate)?;
             self.listen = Some(Box::new(path));
         }
         Ok(())

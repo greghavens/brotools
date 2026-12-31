@@ -483,7 +483,7 @@ impl Lane {
     pub fn sample(&mut self) -> Option<Spot> {
         let now = self.now()?;
         Some(match &mut self.late {
-            Some([a, b]) => [a.step(now[0]), b.step(now[1])],
+            Some([a, b]) => [a.hold(now[0]), b.hold(now[1])],
             None => now,
         })
     }

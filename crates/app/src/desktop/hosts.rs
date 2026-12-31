@@ -290,7 +290,7 @@ impl Hosts {
                 (Action::RecoveryCopy, Action::RecoveryCopy) => true,
                 _ => false,
             };
-            what && a.base == *doc
+            what && a.base == *doc && arm::alike(&a.base, doc)
         };
         if self.asking.back().is_some_and(same) {
             return Ok(true);

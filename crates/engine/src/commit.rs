@@ -99,6 +99,45 @@ impl Track {
         }
         track
     }
+    /// Its clips are this much later than their sound was. That part of the offset is
+    /// in their places now, and what no offset brings into the session goes.
+    fn take_lead(&mut self, lead: u64, on: bool, led: bool) -> Result<()> {
+        if lead == 0 {
+            return Ok(());
+        }
+        let delay = &mut self.props.delay;
+        let offset = match on && !delay.offset_off {
+            true => u64::try_from(delay.offset).unwrap_or(0),
+            false => 0,
+        };
+        let kept = lead.min(offset);
+        delay.offset -= kept as i64;
+        let gone = lead - kept;
+        for clip in &mut self.clips {
+            let cut = gone.saturating_sub(clip.start).min(clip.frames);
+            clip.start = (clip.start + cut).saturating_sub(gone);
+            clip.offset += cut;
+            clip.frames -= cut;
+        }
+        self.clips.retain(|c| c.frames > 0);
+        let moves = |s: &Send| {
+            !(s.gain_points.is_empty() && s.mute_points.is_empty() && s.pan_points.is_empty())
+        };
+        let still = !led
+            && self.gain_points.is_empty()
+            && self.mute_points.is_empty()
+            && self.pan_points.is_empty()
+            && !self.has_moving_plugins()
+            && !self.routing.sends.iter().any(moves);
+        match kept == 0 || still {
+            true => Ok(()),
+            false => Err(format!(
+                "{} has sound from ahead of the session, which its automation cannot follow. Set its user offset to 0 first.",
+                self.name
+            )
+            .into()),
+        }
+    }
 }
 
 impl Session {
@@ -134,7 +173,7 @@ impl Session {
         }
         let last = *options.tracks.last().ok_or("select a track first")?;
         // Refuse before rendering what could not be put in place.
-        let silent = vec![vec![]; jobs.len()];
+        let silent = vec![(vec![], 0); jobs.len()];
         self.placed(options, &jobs, silent, last)?;
         let root = parent(project).canonicalize()?;
         let made = self.render(project, pool, &jobs, &root, "cm", (reserved, watch))?;
@@ -165,7 +204,7 @@ impl Session {
         &self,
         options: &Commit,
         jobs: &[Job],
-        clips: Vec<Vec<Clip>>,
+        clips: Vec<(Vec<Clip>, u64)>,
         last: usize,
     ) -> Result<(Self, BTreeSet<usize>)> {
         let mut doc = self.clone();
@@ -174,7 +213,7 @@ impl Session {
         let mut lanes = automation::Products::default();
         let shut = takes::shut(&self.tracks);
         let mut anchors = Vec::new();
-        for (job, clips) in jobs.iter().zip(clips) {
+        for (job, (clips, lead)) in jobs.iter().zip(clips) {
             let i = job.track;
             let source = &self.tracks[i];
             let mut tries = (1..).map(|n| match n {
@@ -206,6 +245,11 @@ impl Session {
             if options.volume || options.pan || !options.groups {
                 new.props.over.clear();
             }
+            // Masters that it keeps move it as well, and so do mutes of its folders.
+            let ridden = self.masters(i).iter().any(|&m| self.tracks[m].is_ridden());
+            let switched = self.switchers(i).iter().any(|&n| n != i);
+            let led = options.groups && ridden || switched;
+            new.take_lead(lead, self.is_compensated(), led)?;
             doc.tracks.push(new);
             let near = if options.after_last { last } else { i };
             anchors.push(self.sides(near).last().copied().unwrap_or(near));
@@ -279,6 +323,7 @@ impl Session {
                 range: range.clone(),
                 whole: true,
                 from_start: range.is_none(),
+                exact: false,
                 ..Job::new(i, track.inserts.len())
             };
             jobs.push((job, paths));
@@ -292,7 +337,9 @@ impl Session {
         let count = jobs.len() as f32;
         for (n, (job, paths)) in jobs.iter().enumerate() {
             let progress = |share: f32| watch.reach((n as f32 + share) / count);
-            let made = self.print_track(project, pool, job, &options.folder, progress)?;
+            let made = self
+                .print_track(project, pool, job, &options.folder, progress)?
+                .0;
             let Some(piece) = made.into_iter().next() else {
                 let name = &self.tracks[job.track].name;
                 return Err(format!("there is no audio on {name}").into());
@@ -312,7 +359,7 @@ impl Session {
                 let (rate, depth) = (self.sample_rate, options.depth);
                 let file = piece.copy(&options.folder, rate, mode, depth, watch)?;
                 file.as_file().sync_all()?;
-                ready.push((file, path.clone(), halved));
+                ready.push((file.into_temp_path(), path.clone(), halved));
             }
         }
         watch.reach(1.)?;

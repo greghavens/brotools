@@ -1,4 +1,5 @@
-//! Bounce Mix: what the master, outputs and buses carry, written to files in one pass.
+//! Bounce Mix: what the master, outputs and buses carry, or each track that plays
+//! into them, written to files in one pass.
 use super::{
     commit::Format,
     render::{self, LONGEST, Mode, Piece, float},
@@ -8,6 +9,8 @@ use std::ops::Range;
 
 /// Most of them in one bounce.
 pub const MOST_SOURCES: usize = 16;
+/// Most stems in one bounce, as all of their files are open at once.
+const MOST_STEMS: usize = 200;
 
 /// What a file is made of.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -27,9 +30,11 @@ pub struct Mixdown {
     pub folder: PathBuf,
     pub format: Format,
     pub depth: Depth,
+    /// A file for each track that plays into a source, in place of one for all.
+    pub stems: bool,
 }
 struct Reel {
-    file: tempfile::NamedTempFile,
+    file: tempfile::TempPath,
     writer: hound::WavWriter<BufWriter<File>>,
 }
 
@@ -80,7 +85,52 @@ impl Session {
         self.tracks.push(plain);
     }
 
-    /// Write each source to files of its own. Existing files are never touched.
+    /// Have each track that plays or sends into a source go through a strip of its
+    /// own on the way there, and note what arrives, under numbers from this one on.
+    /// Returns the numbers with the names of the tracks. `base` is this session
+    /// before anything was added to it.
+    fn part_out(
+        &mut self,
+        base: &Self,
+        source: &MixSource,
+        first: usize,
+    ) -> Result<Vec<(usize, String)>> {
+        let bus = match *source {
+            MixSource::Master => None,
+            MixSource::Output(i) => Some(&base.outputs[i].name),
+            MixSource::Bus(i) => Some(&base.tracks[i].name),
+        };
+        let mut out = Vec::new();
+        for (i, track) in base.tracks.iter().enumerate() {
+            let plays = track.routing.output.as_ref() == bus;
+            let mut sends = track.routing.sends.iter();
+            let into = plays || sends.any(|s| Some(&s.bus) == bus);
+            if !into || track.is_control() || !base.is_active(i) {
+                continue;
+            }
+            if first + out.len() >= MOST_OUTPUTS + MOST_STEMS {
+                return Err(format!("choose sources with up to {MOST_STEMS} stems in all").into());
+            }
+            // The name of a track need not be one for a strip.
+            let own = self.unused("Stem");
+            let routing = &mut self.tracks[i].routing;
+            if plays {
+                routing.output = Some(own.clone());
+            }
+            for send in routing.sends.iter_mut().filter(|s| Some(&s.bus) == bus) {
+                send.bus.clone_from(&own);
+            }
+            let mut plain = Track::auxiliary(own);
+            plain.routing.output = bus.cloned();
+            plain.routing.noted = Some(first + out.len());
+            plain.routing.stand_in = true;
+            self.tracks.push(plain);
+            out.push((first + out.len(), track.name.clone()));
+        }
+        Ok(out)
+    }
+
+    /// Write each source to files of its own, or each track that plays into it. Existing files are never touched.
     pub fn bounce_mix(
         &self,
         project: &Path,
@@ -121,6 +171,16 @@ impl Session {
             // Of the session itself, before anything is added to it.
             let own = known.iter().find(|k| k.0 == *source);
             let (_, title) = own.ok_or("nothing plays into one of the sources any more")?;
+            if options.stems {
+                let mono = matches!(*source, MixSource::Output(i) if !self.outputs[i].stereo);
+                for (from, track) in doc.part_out(self, source, MOST_OUTPUTS + jobs.len())? {
+                    let (path, track) = (render::safe(title), render::safe(&track));
+                    let name = render::labeled(base, [&path, &track], jobs.len() + 1)?;
+                    let paths = render::claim(&options.folder, &name, reserved)?;
+                    jobs.push((Some(from), mono, paths));
+                }
+                continue;
+            }
             let (from, mono) = match *source {
                 MixSource::Master => (None, false),
                 MixSource::Output(i) => (Some(i), !self.outputs[i].stereo),
@@ -131,11 +191,15 @@ impl Session {
             };
             let name = match count {
                 1 => base.to_owned(),
-                _ => format!("{base}_{}_{}", render::safe(title), n + 1),
+                _ => render::labeled(base, [&render::safe(title), ""], n + 1)?,
             };
             let [whole, left, right] = render::claim(&options.folder, &name, reserved)?;
             jobs.push((from, mono, [whole, left, right]));
         }
+        if jobs.is_empty() {
+            return Err("no track plays into these sources".into());
+        }
+        let count = jobs.len();
         std::fs::create_dir_all(&options.folder)?;
         let mut player = doc.compile(project, pool)?;
         player.open_outputs(BLOCK);
@@ -151,9 +215,10 @@ impl Session {
         }
         // Nothing shows in the folder before all of it is there.
         let reel = |_| -> Result<Reel> {
-            let file = tempfile::NamedTempFile::new_in(&options.folder)?;
+            // All of them are open at once, each only here.
+            let (open, file) = tempfile::NamedTempFile::new_in(&options.folder)?.into_parts();
             let spec = float(2, self.sample_rate);
-            let writer = hound::WavWriter::new(BufWriter::new(file.reopen()?), spec)?;
+            let writer = hound::WavWriter::new(BufWriter::new(open), spec)?;
             Ok(Reel { file, writer })
         };
         let mut reels = jobs.iter().map(reel).collect::<Result<Vec<_>>>()?;
@@ -207,7 +272,7 @@ impl Session {
             watch.reach(0.5 + n as f32 / count as f32 / 2.)?;
             reel.writer.finalize()?;
             let piece = Piece {
-                file: reel.file,
+                file: tempfile::NamedTempFile::from_parts(File::open(&reel.file)?, reel.file),
                 start: range.start,
                 parts: vec![],
                 wide: true,
@@ -225,7 +290,7 @@ impl Session {
                 let (rate, depth) = (self.sample_rate, options.depth);
                 let file = piece.copy(&options.folder, rate, mode, depth, watch)?;
                 file.as_file().sync_all()?;
-                ready.push((file, path, halved));
+                ready.push((file.into_temp_path(), path, halved));
             }
         }
         watch.reach(1.)?;

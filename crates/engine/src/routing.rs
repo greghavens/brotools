@@ -1,7 +1,8 @@
 //! Feed-forward stereo graph. All storage and scheduling are prepared before playback.
 use super::{
-    Frame, GainPoint, Mixer, MutePoint, Pan, PanPoint, Result, Still, Track,
+    Frame, GainPoint, Mixer, MutePoint, Pan, PanPoint, Result, Session, Still, Track,
     automation::{Curve, Drawn, Lane, Lanes, MAX_GAIN, Moving, Path, Tail, Trim, Trims},
+    delays::{Lag, Timing, Waits, later, wait},
     keys,
     pan::place,
     plugins::{self, Controls, Cues, MAX_TAIL, Pad, Plan, Rack},
@@ -28,6 +29,15 @@ pub struct Routing {
     /// comes after it moves with the clock, so it must not hear it sooner.
     #[serde(skip)]
     pub(super) printed: usize,
+    /// Frames that the inserts took which are in its frozen audio.
+    #[serde(skip)]
+    pub(super) spent: usize,
+    /// All of its delay is made up for, as it goes into a file that has to be in time.
+    #[serde(skip)]
+    pub(super) exact: bool,
+    /// Frames of its frozen audio from ahead of the session.
+    #[serde(skip)]
+    pub(super) lead: usize,
     /// It is no track but this output of the session. Only set for playback.
     #[serde(skip)]
     pub(super) exit: Option<usize>,
@@ -231,6 +241,10 @@ struct Node {
     wide: bool,
     /// Frames its input trails the timeline.
     arrive: usize,
+    /// Seconds it can sound beyond what the others wait for.
+    over: f64,
+    /// Seconds it is put later behind its fader.
+    offset: f64,
     /// Holds local audio until the slowest input of the strip arrives.
     entry: Pad,
     /// Automation travels with the audio it belongs to, through loops too.
@@ -374,6 +388,11 @@ pub(super) struct Graph {
     pub latency: usize,
     /// Frames each strip trails the timeline after its inserts.
     pub late: Vec<usize>,
+    rate: u32,
+    /// Frames each strip waits from there to be in time with the master.
+    pub waits: Vec<usize>,
+    /// Frames each strip was put later by hand.
+    pub offsets: Vec<i64>,
     nodes: Vec<Node>,
     order: Vec<usize>,
     racks: Vec<Rack>,
@@ -534,7 +553,7 @@ pub fn fits(end: u64, latency: usize, rate: u32) -> Result<()> {
 }
 
 /// How late the sound reaches each of these tracks, ahead of its inserts.
-pub fn arrivals(tracks: &[Track], rate: u32) -> Result<Vec<usize>> {
+pub fn arrivals(tracks: &[Track], rate: u32, off: bool) -> Result<Vec<usize>> {
     let mut keys = 0;
     let plan = |(t, asleep): (&Track, bool)| match asleep {
         true => Ok(Plan::default()),
@@ -542,6 +561,8 @@ pub fn arrivals(tracks: &[Track], rate: u32) -> Result<Vec<usize>> {
     };
     let plans = tracks.iter().zip(crate::takes::asleep(tracks)).map(plan);
     let plans = plans.collect::<Result<Vec<_>>>()?;
+    let lag = |(t, p): (&Track, &Plan)| Lag::of(t, p.latency, rate, off);
+    let lags = tracks.iter().zip(&plans).map(lag).collect::<Vec<_>>();
     let mut edges = Vec::new();
     for (i, t) in tracks.iter().enumerate() {
         let buses = t.routing.sends.iter().map(|s| &s.bus);
@@ -560,7 +581,8 @@ pub fn arrivals(tracks: &[Track], rate: u32) -> Result<Vec<usize>> {
     for _ in 0..=tracks.len() {
         let mut settled = true;
         for &(from, to) in &edges {
-            let late = arrive[from] + plans[from].latency;
+            let leaves = lags[from].leaves(arrive[from] + lags[from].told);
+            let late = later(arrive[to], leaves);
             if arrive[to] < late {
                 (arrive[to], settled) = (late, false);
             }
@@ -576,20 +598,35 @@ pub fn latency(inserts: &[plugins::Insert], name: &str, rate: u32) -> Result<usi
     Ok(Plan::new(inserts, name, rate, &mut 0)?.latency)
 }
 
+impl Session {
+    pub(super) fn graph_timing(&self) -> Result<Timing> {
+        let mut timing = Timing::default();
+        let how = (self.sample_rate, self.grouping.uncompensated);
+        Graph::assemble(&self.tracks, false, how, Some(0), &mut timing)?;
+        Ok(timing)
+    }
+}
 impl Graph {
-    pub fn compile(tracks: &[Track], capture: bool, rate: u32) -> Result<(Option<Self>, Controls)> {
-        let made = Self::assemble(tracks, capture, rate, None)?;
+    pub fn compile(
+        tracks: &[Track],
+        capture: bool,
+        rate: u32,
+        off: bool,
+    ) -> Result<(Option<Self>, Controls)> {
+        let made = Self::assemble(tracks, capture, (rate, off), None, &mut Timing::default())?;
         Ok(made.ok_or("missing routing graph")?)
     }
     /// Whether these tracks can play up to this end, without the memory for it.
-    pub fn check(tracks: &[Track], rate: u32, end: u64) -> Result<()> {
-        Self::assemble(tracks, false, rate, Some(end)).map(|_| ())
+    pub fn check(tracks: &[Track], rate: u32, end: u64, off: bool) -> Result<()> {
+        let told = &mut Timing::default();
+        Self::assemble(tracks, false, (rate, off), Some(end), told).map(|_| ())
     }
     fn assemble(
         tracks: &[Track],
         capture: bool,
-        rate: u32,
+        (rate, off): (u32, bool),
         dry: Option<u64>,
+        timing: &mut Timing,
     ) -> Result<Option<(Option<Self>, Controls)>> {
         let mut key_count = 0;
         let asleep = crate::takes::asleep(tracks);
@@ -603,7 +640,11 @@ impl Graph {
         };
         let plans = tracks.iter().zip(&asleep).map(plan);
         let plans = plans.collect::<Result<Vec<_>>>()?;
-        let processed = plans.iter().any(|p| p.active);
+        let lag = |(t, p): (&Track, &Plan)| Lag::of(t, p.latency, rate, off);
+        let lags = tracks.iter().zip(&plans).map(lag).collect::<Vec<_>>();
+        let moved = |l: &Lag| l.offset != 0 || l.printed > 0;
+        let led = tracks.iter().any(|t| t.routing.lead > 0);
+        let processed = plans.iter().any(|p| p.active) || lags.iter().any(moved) || led;
         let build = |arrive: &[usize]| {
             let mut keys = 0;
             let built = tracks
@@ -693,6 +734,8 @@ impl Graph {
                 placed: t.pan.is_some(),
                 wide: t.pan.is_some_and(|p| p.right.is_some()),
                 arrive: 0,
+                over: 0.,
+                offset: 0.,
                 entry: Pad::new(0),
                 level: Pad::new(0),
                 path: Path::from(lanes.pan(&t.pan_points, t.pan.map_or(0., |p| p.center))?),
@@ -761,14 +804,16 @@ impl Graph {
         }
         let mut late = vec![0usize; tracks.len()];
         for &i in &order {
-            late[i] = arrive[i] + plans[i].latency;
+            late[i] = arrive[i] + lags[i].told;
             for edge in &nodes[i].edges {
-                arrive[edge.target] = arrive[edge.target].max(late[i]);
+                arrive[edge.target] = later(arrive[edge.target], lags[i].leaves(late[i]));
             }
         }
+        let leaves = lags.iter().zip(&late).map(|(l, &late)| l.leaves(late));
+        let leaves = leaves.collect::<Vec<_>>();
         let latency = (0..nodes.len())
             .filter(|&i| nodes[i].master.is_some())
-            .map(|i| late[i])
+            .map(|i| later(0, leaves[i]))
             .chain(
                 (0..nodes.len())
                     .filter(|&i| nodes[i].noted.is_some())
@@ -776,17 +821,30 @@ impl Graph {
             )
             .max()
             .unwrap_or(0);
+        let waits = leaves.iter().map(|&l| wait(latency, l));
+        let waits = waits.collect::<Vec<_>>();
+        timing.system = latency;
+        let held = |(i, n): (usize, &Node)| match n.edges.iter().find(|e| e.key.is_none()) {
+            Some(e) if n.master.is_none() => wait(arrive[e.target], leaves[i]),
+            _ if n.master.is_none() => 0,
+            _ => waits[i],
+        };
+        let held = nodes.iter().enumerate().map(held);
+        let held = held.map(|held| Waits { own: 0, held });
+        timing.tracks = held.collect();
+        // Automation of a send counts from the audio that it comes with.
+        let due = |i: usize, e: &Edge| late[i] + wait(arrive[e.target], leaves[i]);
         // Add up every delay line before allocating the first one.
         let mut frames = 0f64;
         for (i, node) in nodes.iter().enumerate() {
             if !node.auxiliary {
-                frames += arrive[i] as f64;
+                frames += (arrive[i] + lags[i].printed - tracks[i].routing.lead) as f64;
             }
             if !tracks[i].gain_points.is_empty() {
                 frames += late[i] as f64;
             }
             if node.master.is_some() {
-                frames += (latency - late[i]) as f64;
+                frames += waits[i] as f64;
             }
             if node.noted.is_some() {
                 frames += (latency - arrive[i]) as f64;
@@ -801,12 +859,12 @@ impl Graph {
                 .filter(|l| !l.is_empty());
             frames += (lanes.count() * 2 * late[i]) as f64;
             let levels = node.edges.iter().filter(|e| !e.level.is_empty());
-            frames += levels.map(|e| 2 * arrive[e.target]).sum::<usize>() as f64;
+            frames += levels.map(|e| 2 * due(i, e)).sum::<usize>() as f64;
             for edge in &node.edges {
                 let extra = edge.key.map_or(0, |k| ahead[k]);
                 // A key has a second line, for what is played into it.
                 let lines = 1 + usize::from(edge.key.is_some());
-                frames += (lines * (arrive[edge.target] + extra - late[i])) as f64;
+                frames += (lines * (wait(arrive[edge.target], leaves[i]) + extra)) as f64;
             }
         }
         let lines = plans.iter().map(|p| p.bytes).sum::<f64>();
@@ -821,14 +879,16 @@ impl Graph {
         let (racks, controls) = build(&arrive);
         for (i, (node, &late)) in nodes.iter_mut().zip(&late).enumerate() {
             node.arrive = arrive[i];
+            node.over = lags[i].over as f64 / f64::from(rate);
+            node.offset = lags[i].offset as f64 / f64::from(rate);
             if !node.auxiliary {
-                node.entry = Pad::new(arrive[i]);
+                node.entry = Pad::new(arrive[i] + lags[i].printed - tracks[i].routing.lead);
             }
             if !tracks[i].gain_points.is_empty() {
                 node.level = Pad::new(late);
             }
             if let Some(pad) = &mut node.master {
-                *pad = Pad::new(latency - late);
+                *pad = Pad::new(waits[i]);
             }
             if let Some((_, pad)) = &mut node.noted {
                 *pad = Pad::new(latency - arrive[i]);
@@ -836,13 +896,14 @@ impl Graph {
             node.path.delay(late);
             node.gate.delay(late);
             for edge in &mut node.edges {
-                edge.due = arrive[edge.target];
+                let wait = wait(arrive[edge.target], leaves[i]);
+                edge.due = late + wait;
                 edge.level.delay(edge.due);
                 edge.path.delay(late);
                 let extra = edge.key.map_or(0, |k| ahead[k]);
-                edge.pad = Pad::new(arrive[edge.target] + extra - late);
+                edge.pad = Pad::new(wait + extra);
                 if edge.key.is_some() {
-                    edge.played = Pad::new(arrive[edge.target] + extra - late);
+                    edge.played = Pad::new(wait + extra);
                 }
             }
         }
@@ -856,6 +917,9 @@ impl Graph {
                 roomy: false,
                 latency,
                 late,
+                rate,
+                waits,
+                offsets: lags.iter().map(|l| l.offset).collect(),
                 nodes,
                 order,
                 racks,
@@ -1168,12 +1232,19 @@ impl Graph {
     fn ring(&mut self, beside: bool, mut through: impl FnMut(&mut Rack, f64) -> f64) -> f64 {
         self.reach.fill(0.);
         let mut longest = 0f64;
+        // What came through before a fader closed still plays out behind it.
+        let (end, rate) = (self.end, f64::from(self.rate));
+        let admitted = |here: f64, shut: u64| match end.filter(|&end| shut <= end) {
+            Some(end) => here.min(-((end - shut) as f64) / rate),
+            None => here,
+        };
         for &i in &self.order {
             let here = through(&mut self.racks[i], self.reach[i]).min(MAX_TAIL);
             let node = &self.nodes[i];
-            let closed = self.end.is_some_and(|end| node.shut <= end);
-            if node.master.is_some() && (beside || node.exit.is_none()) && !closed {
-                longest = longest.max(here);
+            let here = here + node.over;
+            let out = admitted(here, node.shut);
+            if node.master.is_some() && (beside || node.exit.is_none()) {
+                longest = longest.max(out + node.offset);
             }
             // Its own way can end here, where all it plays into is frozen.
             if beside && node.noted.is_some() {
@@ -1185,11 +1256,13 @@ impl Graph {
                     continue;
                 }
                 // What goes ahead of the fader goes on beside it.
-                let passes = edge.pre || edge.key.is_some() || !closed;
-                if !passes || self.end.is_some_and(|end| edge.shut <= end) {
-                    continue;
-                }
-                self.reach[edge.target] = self.reach[edge.target].max(here);
+                let sent = if edge.pre || edge.key.is_some() {
+                    here
+                } else {
+                    out
+                };
+                let sent = admitted(sent, edge.shut) + node.offset;
+                self.reach[edge.target] = self.reach[edge.target].max(sent);
             }
         }
         longest
@@ -1503,7 +1576,7 @@ impl Graph {
                 let bare = curves[i].is_empty() && past.is_none();
                 let [level, old] = match bare {
                     true => level,
-                    false => node.level.step(level),
+                    false => node.level.hold(level),
                 };
                 let at = offset + n + 1;
                 // How much of the new curve has come through.

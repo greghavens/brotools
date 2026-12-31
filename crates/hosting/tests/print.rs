@@ -92,6 +92,7 @@ impl Room {
             folder: out.clone(),
             format: Format::Interleaved,
             depth: Depth::Float,
+            stems: false,
         };
         let bounce = Bounce {
             tracks: [0].into(),

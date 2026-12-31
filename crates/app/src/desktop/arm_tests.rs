@@ -646,6 +646,7 @@ fn a_frozen_track_records_nothing() -> Result<()> {
     let mut next = w.studio.doc.clone().unwrap();
     next.tracks[1].frozen = Some(Box::new(brotools_engine::Frozen {
         made: 1,
+        lead: 0,
         inserts: 0,
         clips: vec![],
     }));

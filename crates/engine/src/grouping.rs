@@ -204,6 +204,9 @@ pub struct Grouping {
     /// What Solo buttons do, and the AFL/PFL path.
     #[serde(skip_serializing_if = "is_unused")]
     pub listen: Listen,
+    /// Delay Compensation is off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub uncompensated: bool,
 }
 fn is_unused(listen: &Listen) -> bool {
     *listen == Listen::default()
@@ -217,6 +220,7 @@ impl Default for Grouping {
             suspended: false,
             led_follow: false,
             listen: Listen::default(),
+            uncompensated: false,
         }
     }
 }

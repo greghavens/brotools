@@ -1,5 +1,5 @@
 //! Which tracks take the next recording and which play their input. Neither is
-//! saved or undone. The choice of input belongs to the track.
+//! undone, and only Input Only is saved. The choice of input belongs to the track.
 use super::*;
 use audio_io::Pick;
 use brotools_engine::{Attribute, Input, Kind, Track, midi_heard::Listen};
@@ -75,6 +75,14 @@ pub(super) struct Lamp {
 
 pub(super) fn records(track: &Track) -> bool {
     track.kind() == Kind::Audio
+}
+/// Whether the same tracks are in Input Only, which comparing sessions leaves out.
+pub(super) fn alike(a: &Session, b: &Session) -> bool {
+    let only = |doc: &Session| {
+        let tracks = doc.tracks.iter();
+        tracks.map(|t| t.props.input_only.0).collect::<Vec<_>>()
+    };
+    only(a) == only(b)
 }
 /// Whether the track can take a recording as things are, and with it the other
 /// side of its pair.
@@ -304,6 +312,20 @@ impl Arm {
     /// it is the one that was open.
     pub fn end_monitor(&mut self) {
         self.monitor.clear();
+    }
+    /// The session is read from its file, with the tracks that were in Input Only.
+    pub fn open(&mut self, doc: &Session) {
+        let only = |i: &usize| doc.tracks[*i].props.input_only.0 && able(doc, *i);
+        self.input = (0..doc.tracks.len()).filter(only).collect();
+    }
+    /// The session keeps these for its file. Returns whether that is new to it.
+    pub fn keep(&self, doc: &mut Session) -> bool {
+        let mut new = false;
+        for (i, track) in doc.tracks.iter_mut().enumerate() {
+            let on = self.input.contains(&i);
+            new |= std::mem::replace(&mut track.props.input_only.0, on) != on;
+        }
+        new
     }
     /// Another session starts afresh.
     pub fn reset(&mut self) {
@@ -586,6 +608,10 @@ impl Studio {
             return;
         }
         self.arm = new;
+        if self.preferences.disarms && stopped {
+            let gone = &before.on - &self.arm.on;
+            self.arm.input.retain(|i| !gone.contains(i));
+        }
         if self.tape.mode == live::Mode::Track {
             let new = &self.arm.on - &before.on;
             self.arm.punch.extend(new);
@@ -620,6 +646,20 @@ impl Studio {
             self.arm = before;
         }
         done
+    }
+    /// Inputs that are heard as soon as a session opens are not to come as a surprise.
+    pub(super) fn tell_inputs(&mut self) {
+        let Some(doc) = &self.doc else { return };
+        let names = self.arm.only().iter();
+        let names = names.map(|&i| doc.tracks[i].name.as_str());
+        let names = names.collect::<Vec<_>>();
+        if !names.is_empty() {
+            self.status = format!(
+                "{} · Input Monitor is on: {}",
+                self.status,
+                names.join(", ")
+            );
+        }
     }
     pub(super) fn choose_source(&mut self, i: usize, choice: Choice) {
         match choice {
