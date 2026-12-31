@@ -16,9 +16,22 @@ impl Session {
             return Err("choose a new stem directory".into());
         }
         let own = self.hosted(pool, plugins::Use::Print);
-        let mut player = own.compile(project, pool)?;
+        let watch = pool.watch.clone();
+        render::whole(watch.as_deref(), || {
+            own.stems_once(project, destination, range.clone(), pool)
+        })
+    }
+    fn stems_once(
+        &self,
+        project: &Path,
+        destination: &Path,
+        range: Option<Range<u64>>,
+        pool: &mut MediaPool,
+    ) -> Result<PathBuf> {
+        let mut player = self.compile(project, pool)?;
+        player.whole = range.is_none();
         // What plays, not what the document says.
-        let heard = own.heard()?;
+        let heard = self.heard()?;
         let doc = heard.played()?;
         // Whole sessions include plug-in tails. A chosen range stays exact.
         let limit = player.end()
@@ -135,6 +148,7 @@ impl Session {
             }
             first += count as u64;
         }
+        player.rung_out()?;
         for writer in writers {
             writer.finalize()?;
         }
