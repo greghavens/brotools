@@ -53,7 +53,7 @@ pub(super) struct Tabbing {
     pub on: bool,
     /// While this keeps the place of a recording, no other can get it.
     known: HashMap<Recording, (Alive, Arc<Vec<Transient>>)>,
-    work: Option<thread::JoinHandle<Found>>,
+    work: Option<thread::JoinHandle<std::result::Result<Found, String>>>,
     /// Keys that came before the transients were known, each with whether the
     /// button was on.
     waiting: Vec<(Step, bool)>,
@@ -247,10 +247,14 @@ impl Studio {
     /// else is under way.
     pub(super) fn poll_tabs(&mut self, ctx: &egui::Context) {
         if let Some(work) = self.tabbing.work.take_if(|w| w.is_finished()) {
-            let Ok(found) = work.join() else {
-                self.forget_searches();
-                self.status = "Error · the search for transients failed".into();
-                return;
+            let failed = |_| Err("the search for transients failed".into());
+            let found = match work.join().unwrap_or_else(failed) {
+                Ok(found) => found,
+                Err(e) => {
+                    self.forget_searches();
+                    self.status = format!("Error · {e}");
+                    return;
+                }
             };
             let known = &mut self.tabbing.known;
             known.retain(|_, (audio, _)| audio.strong_count() > 0);
@@ -277,8 +281,8 @@ impl Studio {
             let rate = self.doc.as_ref().ok_or("open a session")?.sample_rate;
             let look = move || {
                 let found = all.into_iter().map(|r| {
-                    let at = Arc::new(r.transients(rate));
-                    (r, at)
+                    let at = r.transients(rate).map_err(|e| e.to_string())?;
+                    Ok((r, Arc::new(at)))
                 });
                 found.collect()
             };
