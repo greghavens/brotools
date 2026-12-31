@@ -106,11 +106,11 @@ impl Studio {
             _ => Err(lane_edit::CLIPS.into()),
         }
     }
-    /// The lane that is selected and the range in it.
+    /// The lane that is selected and the range in it, which can be empty.
     fn chosen_points(&self) -> Result<(usize, What, Range<u64>)> {
         let span = self.span.as_ref();
         let own = self.chosen_lane().zip(span.map(tools::Span::range));
-        let ((track, _, what), range) = own.ok_or("select a range in an automation lane first")?;
+        let ((track, _, what), range) = own.ok_or("click in an automation lane first")?;
         Ok((track, what, range))
     }
     /// The tracks of these that can be edited, and how many are frozen. Fails if
