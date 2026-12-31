@@ -1,7 +1,10 @@
 //! Plays the recordings of one or two tracks under a hand, forwards and backwards and as
 //! fast as it moves. They go through their strips as they do in playback.
 use super::*;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::{
+    collections::BTreeSet,
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
+};
 
 /// The fastest that a shuttle plays.
 pub const MOST: f64 = 8.;
@@ -46,8 +49,13 @@ pub(super) struct Reader {
     speed: f64,
     /// Of the next frames, with how loud they are.
     places: [(f64, f32); routing::TILE],
+    frames: [u64; routing::TILE],
 }
 impl Reader {
+    /// Where the last frames came from, for all that moves by itself.
+    pub fn frames(&self, count: usize) -> &[u64] {
+        &self.frames[..count]
+    }
     pub fn at(&self) -> u64 {
         self.at as u64
     }
@@ -57,7 +65,7 @@ impl Reader {
         let place = f64::from_bits(self.aim.place.load(Relaxed));
         // It comes to a rest softly, and never jumps.
         let (near, soft) = (0.04 * f64::from(rate), 1. / (0.005 * f64::from(rate)));
-        for own in &mut self.places[..count] {
+        for (own, frame) in self.places[..count].iter_mut().zip(&mut self.frames) {
             let wanted = match speed.is_nan() {
                 true => ((place - self.at) / near).clamp(-1., 1.),
                 false => speed,
@@ -69,6 +77,7 @@ impl Reader {
                 self.speed = 0.;
             }
             // What stands still is silent.
+            *frame = self.at as u64;
             *own = (self.at, (self.speed.abs() * 50.).min(1.) as f32);
         }
         self.aim.heard.store(self.at.to_bits(), Relaxed);
@@ -92,6 +101,8 @@ impl Reader {
             };
             let right = right.as_ref().unwrap_or(left);
             let sides = r.channel.map_or([0, 1], |ch| [ch; 2]);
+            // What was cut away beside it is not heard.
+            let own = r.offset as usize..(r.offset + (r.stop - r.start)) as usize;
             for (out, &(place, level)) in buffers[r.track].iter_mut().zip(places) {
                 let whole = place as u64;
                 if !(r.start..r.stop).contains(&whole) {
@@ -105,13 +116,19 @@ impl Reader {
                 };
                 let part = place.fract() as f32;
                 for (n, audio) in [left, right].into_iter().enumerate() {
-                    out[n] += level * between(audio, sides[n], from as usize, part);
+                    out[n] += level
+                        * between(
+                            &audio[own.clone()],
+                            sides[n],
+                            from as usize - own.start,
+                            part,
+                        );
                 }
             }
         }
     }
 }
-/// A smooth line through the four frames around this place.
+/// A smooth line through the four frames around this place, as far as there are any.
 fn between(audio: &[Frame], side: usize, from: usize, part: f32) -> f32 {
     let last = audio.len().saturating_sub(1);
     let one = |n: usize| audio.get(n.min(last)).map_or(0., |f| f[side]);
@@ -122,6 +139,24 @@ fn between(audio: &[Frame], side: usize, from: usize, part: f32) -> f32 {
 }
 
 impl Session {
+    /// These tracks and all that their sound goes through.
+    fn fed(&self, tracks: impl IntoIterator<Item = usize>) -> BTreeSet<usize> {
+        let mut all = tracks.into_iter().collect::<BTreeSet<_>>();
+        let mut left = all.iter().copied().collect::<Vec<_>>();
+        while let Some(i) = left.pop() {
+            let own = &self.tracks[i].routing;
+            let ways = own.sends.iter().map(|s| &s.bus).chain(&own.output);
+            for name in ways {
+                let bus = |t: &Track| t.routing.auxiliary && t.name == *name;
+                if let Some(to) = self.tracks.iter().position(bus)
+                    && all.insert(to)
+                {
+                    left.push(to);
+                }
+            }
+        }
+        all
+    }
     /// A player for these tracks alone, which goes where `aim` says until it is ended.
     pub fn scrub(
         &self,
@@ -135,16 +170,20 @@ impl Session {
         let mut doc = self.clone();
         // It never comes to the end of this one.
         doc.minimum_frames = Some(end + u64::from(self.sample_rate));
+        let fed = self.fed(own.iter().copied());
         for (i, track) in doc.tracks.iter_mut().enumerate() {
-            let beats = Some(plugins::Role::Beats);
-            track.inserts.retain(|i| i.role() != beats);
             if !own.contains(&i) {
-                // Those that the sound goes through stay as they are.
                 track.clips.clear();
                 track.frozen = None;
-                if track.kind() == Kind::Audio || track.midi.is_some() {
-                    track.inserts.clear();
-                }
+            }
+            if !fed.contains(&i) {
+                track.inserts.clear();
+            }
+            // Clicks would count on. They keep their places among the others.
+            let beats = Some(plugins::Role::Beats);
+            for click in track.inserts.iter_mut().filter(|i| i.role() == beats) {
+                click.bypass = true;
+                click.moves.clear();
             }
         }
         let mut player = doc.metered(path, pool)?;
@@ -155,6 +194,7 @@ impl Session {
             at: at.min(end) as f64,
             speed: 0.,
             places: [(0., 0.); routing::TILE],
+            frames: [at; routing::TILE],
         }));
         player.reach = end;
         Ok(player)
