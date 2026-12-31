@@ -6,6 +6,7 @@ fn draft(follows: bool) -> Draft {
     Draft {
         follows,
         monitor: false,
+        send_meters: true,
         zoom: Choices::default(),
     }
 }
