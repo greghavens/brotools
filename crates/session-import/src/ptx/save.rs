@@ -405,15 +405,20 @@ pub(super) fn rewrite(
             written,
         })
     };
+    // The document without any of these edits, which needs no attempt.
+    let plain = || Round {
+        tree: tree.clone(),
+        files: vec![],
+        written: Written::default(),
+    };
     // A recording has no place in the list if its track cannot be written. Only
     // the last round counts, as one that goes can make way for another of the
     // same name.
     let mut left = shelf.limits.most();
     let last = loop {
         if !shelf.limits.take() {
-            // The document without any of these edits needs no search.
             shelf.limits.met.set(true);
-            break attempt(&[], &BTreeMap::new())?;
+            break plain();
         }
         left -= 1;
         if left == 0 {
@@ -423,7 +428,7 @@ pub(super) fn rewrite(
         }
         let round = attempt(&units, &new)?;
         if round.written.short {
-            break fit(units, &shelf.limits, |units| {
+            break fit(units, plain(), &shelf.limits, |units| {
                 attempt(units, &changes.recordings(units, before))
             })?;
         }
@@ -475,11 +480,11 @@ struct Round {
 /// reached within the limit. The comparison afterwards names them all.
 fn fit(
     units: Vec<Unit>,
+    mut best: Round,
     limits: &Limits,
     attempt: impl Fn(&[Unit]) -> Result<Round>,
 ) -> Result<Round> {
     let mut taken = Vec::new();
-    let mut best = attempt(&taken)?;
     let mut files = Vec::new();
     let mut groups = vec![units];
     for _ in 1..limits.most() {
