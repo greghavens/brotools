@@ -283,6 +283,34 @@ fn a_pro_tools_file_takes_an_import_and_names_what_it_cannot_hold() -> Result<()
 }
 
 #[test]
+fn the_shortcut_opens_the_dialog_and_leaves_input_monitoring_alone() -> Result<()> {
+    let mut b = Bench::new()?;
+    let path = native(&b.at("From"), |_| {})?;
+    b.studio.pick(0);
+    let strike = |b: &mut Bench, modifiers| {
+        let event = egui::Event::Key {
+            key: Key::I,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let input = egui::RawInput {
+            events: vec![event],
+            modifiers,
+            ..Default::default()
+        };
+        let _ = b.ctx.run(input, |ctx| b.studio.shortcuts(ctx));
+    };
+    picker::FOLDER.set(Some(Some(path)));
+    strike(&mut b, Modifiers::SHIFT);
+    assert!(b.studio.session_data.is_none());
+    strike(&mut b, Modifiers::SHIFT | Modifiers::ALT);
+    assert!(b.studio.session_data.is_some(), "{}", b.studio.status);
+    Ok(())
+}
+
+#[test]
 fn keys_and_names_find_destinations() -> Result<()> {
     let mut b = Bench::new()?;
     let path = native(&b.at("From"), |doc| {
