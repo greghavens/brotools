@@ -110,6 +110,7 @@ impl Studio {
                     ui.checkbox(&mut show.sends, "Sends A-E");
                     ui.checkbox(&mut show.more_sends, "Sends F-J");
                     ui.checkbox(&mut show.io, "I/O");
+                    ui.checkbox(&mut show.delays, "Delay Compensation");
                     ui.checkbox(&mut show.faders, "Meters and Faders");
                 });
                 ui.menu_button("Expanded Sends", |ui| self.expanded_menu(ui));
@@ -270,7 +271,11 @@ impl Studio {
                     }
                     later(ui, &["Center Playhead"]);
                 });
-                later(ui, &["Delay Compensation"]);
+                let mut on = self.doc.as_ref().is_none_or(Session::is_compensated);
+                let tick = egui::Checkbox::new(&mut on, "Delay Compensation");
+                if ui.add_enabled(open, tick).changed() {
+                    self.action(edits::Command::Compensate(on).into());
+                }
             });
             ui.menu_button("Setup", |ui| {
                 later(ui, &["Hardware…"]);
