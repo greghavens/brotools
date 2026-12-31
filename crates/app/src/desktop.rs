@@ -3723,12 +3723,14 @@ impl Studio {
                         continue;
                     }
                     free.clear();
+                    let sides = self.peaks[i][j].len();
+                    let has_labels = look.has_labels(whole, sides);
                     clip_view::cover(&mut covered, whole.x_range(), |part| {
-                        if whole.width() > 14. {
+                        if has_labels {
                             free.push(part);
                         }
                     });
-                    look.labels(&p, &shown[j], whole, self.peaks[i][j].len(), &free);
+                    look.labels(&p, &shown[j], whole, sides, &free);
                 }
                 clip_view::groups(&p, shown, self.clip_show.name, lane, x);
                 if self.auto_lanes.view(i).is_some() {

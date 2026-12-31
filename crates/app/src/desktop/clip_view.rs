@@ -218,6 +218,13 @@ impl Look<'_> {
             Rect::from_x_y_ranges(rect.x_range(), top..=top + tall)
         })
     }
+    /// Whether a part of a clip has room for them.
+    fn has_room(part: Rect) -> bool {
+        part.width() > 14. && part.height() > 20.
+    }
+    pub fn has_labels(&self, rect: Rect, sides: usize) -> bool {
+        self.parts(rect, sides).any(Self::has_room)
+    }
     /// Name, times, gain and locks, where the clip is free.
     pub fn labels(
         &self,
@@ -228,7 +235,7 @@ impl Look<'_> {
         free: &[egui::Rangef],
     ) {
         for part in self.parts(rect, sides) {
-            if part.width() <= 14. || part.height() <= 20. || free.is_empty() {
+            if !Self::has_room(part) || free.is_empty() {
                 continue;
             }
             let shapes = self.label(p, clip, part);
