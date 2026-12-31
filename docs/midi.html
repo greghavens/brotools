@@ -81,6 +81,15 @@ brotools export-midi Song.brotools Revised.mid</code></pre>
 <p>Right-click the name of a MIDI track and choose <strong>Show MIDI Clips</strong>. The notes of the track then lie in clips that begin and end on bars. Select, move, copy, paste, repeat, trim, separate, heal, mute, rename, lock and group them with the same commands and keys as audio clips. They are in the Clip List too, and can be dragged from there onto a MIDI track that shows its clips.</p>
 <p>Trimming hides notes and keeps them: draw the clip out again and they are back. A note belongs to the clip it begins in and keeps its length. Choose <strong>Show Notes</strong> to edit the notes themselves. The MIDI Editor works on them in either view, and notes you write outside of any clip get a new one.</p>
 <p>Fades, clip gain, Consolidate and Strip Silence are for audio clips only. A Pro Tools file gets the notes of the track, and not where its clips begin and end.</p>
+<h2 id="score-editor">Notes as a score</h2>
+<p>Choose <strong>Window → Score Editor</strong>, or right-click a track name and choose <strong>Open in Score Editor</strong>, to see MIDI and instrument tracks in notation. The list on the left shows and hides tracks. Meters and key signatures are those of the session.</p>
+<ul>
+  <li>The tools and keys are those of the MIDI Editor. Drag a note head with the <strong>Grabber</strong> to move it in time or from step to step, draw with the <strong>Pencil</strong>, lengthen with <strong>Trim</strong>, and drag around notes to select them.</li>
+  <li><strong>Track Settings…</strong> sets the clef, a transposition for instruments that sound elsewhere than written, and the shortest value shown. The notes themselves stay as they are.</li>
+  <li><strong>Score Setup…</strong> takes the title, the composer and the size of the pages. <strong>Double Bar</strong> ends the score behind the last note.</li>
+  <li>A red line shows the place during playback, and the pages follow it.</li>
+  <li><strong>Export MusicXML…</strong> writes the score for notation programs, which can print it.</li>
+</ul>
 <h2 id="midi-event-list">Notes as a list</h2>
 <p>Choose <strong>Window → MIDI Event List</strong>, press <kbd>Alt</kbd>+<kbd>=</kbd>, or right-click the name of a MIDI or instrument track and choose <strong>Open in MIDI Event List</strong>. The window lists every event of one track with its start, its values and its length, on the time scale of the main counter. Choose another track at the top left.</p>
 <ul>
@@ -134,6 +143,7 @@ brotools export-midi Song.brotools Revised.mid</code></pre>
     <nav class="toc" aria-label="On this page">
       <p>On this page</p>
       <a href="#midi-sequence-editing">MIDI sequence editing</a>
+      <a href="#score-editor">Notes as a score</a>
       <a href="#midi-event-list">Notes as a list</a>
       <a href="#midi-operations">Changing many notes</a>
       <a href="#step-input">Entering notes step by step</a>
