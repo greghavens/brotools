@@ -505,11 +505,71 @@ fn a_key_that_comes_with_the_answer_to_a_dialog_records_nothing() -> Result<()> 
     }
     Ok(())
 }
+/// The dialog is over before the keys are heard.
+#[test]
+fn a_key_that_comes_as_a_render_ends_records_nothing() -> Result<()> {
+    for name in ['3', '0'] {
+        let mut desk = Desk::new()?;
+        let studio = &mut desk.room.studio;
+        studio.arm(2, arm::Press::Record(arm::Reach::One));
+        studio.tape.ready = name == '0';
+        studio.pretend_render_ends();
+        desk.frame(vec![key(name)]);
+        let studio = &desk.room.studio;
+        assert!(!studio.suites.busy());
+        assert!(studio.tape.live.is_none() && studio.playback.is_none());
+        assert_eq!(studio.status, format!("Error · {}", live::DIALOG));
+    }
+    Ok(())
+}
+/// A number that can be dragged becomes a field with the focus, and a button
+/// stays one.
+#[test]
+fn a_digit_that_comes_with_a_new_focus_goes_where_it_belongs() {
+    for field in [false, true] {
+        let ctx = egui::Context::default();
+        prepare(&ctx);
+        let mut number = 5.;
+        let mut pass = |events| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    match field {
+                        true => ui.add(egui::DragValue::new(&mut number)),
+                        false => ui.button("Play"),
+                    };
+                });
+                claim(ctx);
+            });
+            let all = ctx.data_mut(|d| d.remove_temp::<Vec<Pad>>(pressed_id()));
+            all.unwrap_or_default()
+        };
+        let three = vec![Pad::Digit(3)];
+        assert_eq!(pass(vec![]), []);
+        assert_eq!(
+            pass(vec![event(Key::Tab, Key::Tab, false), key('3')]),
+            [],
+            "nobody knows yet"
+        );
+        // It goes up, or the next one would count as held.
+        let mut up = key('3');
+        if let egui::Event::Key { pressed, .. } = &mut up {
+            *pressed = false;
+        }
+        let next = pass(vec![up]);
+        assert_eq!(next == three, !field, "{next:?}");
+        assert_eq!(pass(vec![key('3')]) == three, !field);
+    }
+}
 /// Of the main window, or one of its own.
 pub(in crate::desktop) fn has_focus(ctx: &egui::Context, window: egui::ViewportId) -> bool {
     let id = egui::Id::new("focus as the pass began").with(window);
-    ctx.data(|d| d.get_temp::<Focus>(id))
-        .is_some_and(|f| f.on.is_some())
+    ctx.data(|d| d.get_temp::<Option<egui::Id>>(id))
+        .flatten()
+        .is_some()
 }
 #[test]
 fn a_button_with_the_focus_keeps_only_enter() -> Result<()> {
@@ -525,11 +585,7 @@ fn a_button_with_the_focus_keeps_only_enter() -> Result<()> {
     desk.press("0");
     assert!(!desk.plays() && desk.locations() == 0);
     let asked = |ctx: &egui::Context| {
-        let on = ctx.memory(|m| m.focused());
-        let before = Focus { on, field: false };
-        // One that got it just now may be a field, which has not been drawn.
-        assert!(!focus(ctx, before).field);
-        assert!(focus(ctx, Focus::default()).field);
+        assert!(!is_typed_in(ctx));
         claim(ctx);
         ctx.data(|d| d.get_temp::<Vec<Pad>>(pressed_id())).is_none()
     };
