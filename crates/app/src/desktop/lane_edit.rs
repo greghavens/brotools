@@ -18,6 +18,7 @@ const NEAR: f32 = 6.;
 const FINE: f32 = 0.1;
 /// Mutes are written with their buttons.
 pub(super) const MUTES: &str = "Press Mute in touch, latch or write mode to change this automation";
+pub(super) const FROZEN: &str = "Unfreeze the track to edit its automation";
 pub(super) const TAKEN: &str = "This automation is being written";
 const THERE: &str = "There is an automation point here already";
 const THERE_TOO: &str = "Another track of the group has a point here already";
@@ -197,12 +198,7 @@ impl Hand {
     }
     /// The tracks that go along, and how many of the group are frozen.
     fn others(&self, doc: &Session) -> (BTreeSet<usize>, usize) {
-        let all = doc.point_followers(self.track, self.what.attribute(), self.alone);
-        let count = all.len();
-        let free = all.into_iter().filter(|&i| doc.tracks[i].frozen.is_none());
-        let free = free.collect::<BTreeSet<_>>();
-        let frozen = count - free.len();
-        (free, frozen)
+        others(doc, self.track, self.what, self.alone)
     }
     /// A new point that is given a value would move one that another track of
     /// the group has at the same place.
@@ -230,6 +226,28 @@ impl Hand {
             apart = next.edit_points(self.track, &others, knob, edit)?;
         }
         Ok((next, apart + frozen))
+    }
+}
+/// The tracks whose curve is edited with this one, and how many more are frozen.
+pub(super) fn others(
+    doc: &Session,
+    track: usize,
+    what: What,
+    alone: bool,
+) -> (BTreeSet<usize>, usize) {
+    let all = doc.point_followers(track, what.attribute(), alone);
+    let count = all.len();
+    let free = all.into_iter().filter(|&i| doc.tracks[i].frozen.is_none());
+    let free = free.collect::<BTreeSet<_>>();
+    let frozen = count - free.len();
+    (free, frozen)
+}
+/// Tells of tracks that had no part in an edit of their group.
+pub(super) fn apart(count: usize) -> String {
+    match count {
+        0 => String::new(),
+        1 => " · 1 track of the group stays as it was".into(),
+        n => format!(" · {n} tracks of the group stay as they were"),
     }
 }
 /// What the mouse does in the part of a lane that shows the curve.
@@ -401,14 +419,24 @@ fn refused(
     i: usize,
     what: What,
 ) -> Option<&'static str> {
+    if what.knob().is_none() && !records {
+        return Some(MUTES);
+    }
+    held_by(doc, riding, records, i, what)
+}
+/// Why nothing can change this curve now.
+pub(super) fn held_by(
+    doc: &Session,
+    riding: &riding::Riding,
+    records: bool,
+    i: usize,
+    what: What,
+) -> Option<&'static str> {
     if records {
         return Some(live::BUSY);
     }
-    if what.knob().is_none() {
-        return Some(MUTES);
-    }
     if doc.tracks[i].frozen.is_some() {
-        return Some("Unfreeze the track to edit its automation");
+        return Some(FROZEN);
     }
     is_taken(doc, riding, i, what).then_some(TAKEN)
 }
@@ -443,7 +471,8 @@ impl Studio {
         span.is_some_and(|s| s.lane().is_some())
     }
     /// Whether this would change or copy the clips or notes that are selected.
-    /// Every action and command is named, so that a new one has to decide.
+    /// Every action and command is named, so that a new one has to decide. Those
+    /// that `is_for_points` tells of are done with the points instead.
     pub(super) fn is_for_clips(&self, a: &Action) -> bool {
         use edits::{Command, Paint};
         use special::Special;
@@ -454,7 +483,9 @@ impl Studio {
         match a {
             Action::Edit(_) | Action::Split | Action::Crossfade { .. } => true,
             Action::Delete | Action::ClearRange | Action::SeparateRange => true,
-            Action::ToggleClipMute | Action::Copy(_) | Action::Paste => true,
+            Action::ToggleClipMute | Action::Copy(_) => true,
+            // Automation that was copied without its clips goes to the track.
+            Action::Paste => !self.holds_curves(),
             Action::Duplicate | Action::Extend | Action::CompTake(_) => true,
             Action::AudioSuite(_) => true,
             Action::Pick(..) => !in_editor(),
@@ -486,7 +517,7 @@ impl Studio {
                 }
                 Command::Special(Special::Merge) => true,
                 Command::Special(Special::Paste { .. }) => !self.holds_curves(),
-                Command::Special(Special::Clear(_) | Special::Thin) => false,
+                Command::Special(Special::Clear(_) | Special::Thin | Special::ToCurrent) => false,
                 Command::Color(Paint::Tracks, _) | Command::Move(..) => false,
                 Command::Clock(..) | Command::Depth(_) | Command::Bits(_) => false,
                 Command::Interleaved(_) | Command::Container(_) => false,
@@ -554,10 +585,25 @@ impl Studio {
             return Err(TAKEN.into());
         }
         let (next, apart) = hand.applied(&before)?;
-        if next == before {
+        if !self.put_curves(next)? {
             return Ok(());
         }
-        // Playback goes on, and what is chosen stays.
+        let name = self.doc.as_ref().and_then(|d| d.tracks.get(hand.track));
+        let name = name.map_or_else(String::new, |t| hand.what.name(t));
+        self.status = match hand.edits[..] {
+            [PointEdit::Remove { .. }] => format!("Automation point removed · {name}"),
+            _ => format!("Automation · {name} · {}", hand.reads),
+        };
+        self.status += &self::apart(apart);
+        Ok(())
+    }
+    /// Takes over an edit of points in one step, unless it changes nothing.
+    /// Playback goes on, and what is chosen stays.
+    pub(super) fn put_curves(&mut self, next: Session) -> Result<bool> {
+        let before = self.doc.clone().ok_or("open a session")?;
+        if next == before {
+            return Ok(false);
+        }
         let choice = (self.selection, self.span.clone(), self.paste_target);
         self.editing.carry = true;
         let done = self.refresh(next, self.path.clone(), self.pool.clone());
@@ -568,18 +614,7 @@ impl Studio {
             self.board.pick(track);
         }
         self.history.record(before);
-        let name = self.doc.as_ref().and_then(|d| d.tracks.get(hand.track));
-        let name = name.map_or_else(String::new, |t| hand.what.name(t));
-        self.status = match hand.edits[..] {
-            [PointEdit::Remove { .. }] => format!("Automation point removed · {name}"),
-            _ => format!("Automation · {name} · {}", hand.reads),
-        };
-        match apart {
-            0 => {}
-            1 => self.status += " · 1 track of the group stays as it was",
-            n => self.status += &format!(" · {n} tracks of the group stay as they were"),
-        }
-        Ok(())
+        Ok(true)
     }
 }
 
