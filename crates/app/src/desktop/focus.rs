@@ -258,6 +258,8 @@ impl Studio {
         }
         *last = now;
         let word = word.clone();
+        // Only what the list shows can be found in it.
+        self.sync_list();
         let Some(doc) = &self.doc else { return };
         let mut found: Option<(String, Listed)> = None;
         for (t, track) in doc.tracks.iter().enumerate() {
@@ -271,8 +273,10 @@ impl Studio {
         }
         for clip in &doc.loose {
             let name = clip_list::title(clip).to_lowercase();
-            if name.starts_with(&word) && found.as_ref().is_none_or(|f| name < f.0) {
-                found = Some((name, Err(clip.row())));
+            let row = clip.row();
+            let first = found.as_ref().is_none_or(|f| name < f.0);
+            if name.starts_with(&word) && first && self.clip_list.sees(&row) {
+                found = Some((name, Err(row)));
             }
         }
         if let Some((_, Err(row))) = found {
