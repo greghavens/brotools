@@ -160,9 +160,11 @@ impl Object {
         // A block that is too short to be written goes into the one ahead of it.
         let mut push = |to: u64, at: Position| {
             let from = out.last().map_or(range.start, |b| b.0);
+            let begins = out.len() == 1;
             match out.last_mut() {
                 Some(last) if ticks(to - range.start, rate) == ticks(from - range.start, rate) => {
-                    last.1 = at;
+                    // Where it begins is told by the first one alone.
+                    last.1 = if begins { last.1 } else { at };
                 }
                 _ => out.push((to, at)),
             }
@@ -432,6 +434,9 @@ impl Session {
         let range = options.range.clone();
         let (reels, range) = doc.reels(project, pool, &froms, (range, &options.folder), watch)?;
         let rate = self.sample_rate;
+        if ticks(range.end - range.start, rate) == 0 {
+            return Err("the selection is too short for the times of an ADM file".into());
+        }
         let (mut text, table) = model(base, layout, &objects, &range, rate)?;
         // Some readers stumble over the padding of an odd length.
         if !text.len().is_multiple_of(2) {
