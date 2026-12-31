@@ -176,7 +176,7 @@ impl Hand {
                 }
                 let old = sight.riding.value(sight.doc, self.track, self.what, frame);
                 let Some(at) = level.or(old) else { return };
-                self.reads = self.what.reads(at);
+                self.reads = self.what.reads(&sight.doc.tracks[self.track], at);
                 let from = frame;
                 self.edits.push(PointEdit::Move { from, to, at });
             }
@@ -191,7 +191,7 @@ impl Hand {
                 self.reads = match is_level {
                     true if now <= 0. => "-∞ dB".into(),
                     true => format!("{:+.1} dB", 20. * by.log10()),
-                    false => self.what.reads(now),
+                    false => self.what.reads(&sight.doc.tracks[self.track], now),
                 };
                 self.edits.push(PointEdit::Trim {
                     range: range.clone(),
@@ -218,10 +218,13 @@ impl Hand {
         let Some(&PointEdit::Add { frame, .. }) = self.edits.first() else {
             return false;
         };
+        let mut others = self.others(doc).0.into_iter();
+        if self.what.is_plugin() {
+            return others.any(|i| self.what.has_plug_point(&doc.tracks[i], frame));
+        }
         let Some(knob) = self.what.knob() else {
             return false;
         };
-        let mut others = self.others(doc).0.into_iter();
         others.any(|i| doc.has_point(i, knob, frame))
     }
     /// The session with what it does so far, and how many tracks of the group
@@ -233,6 +236,12 @@ impl Hand {
         let mut next = doc.clone();
         let (others, frozen) = self.others(doc);
         let mut apart = 0;
+        if self.what.is_plugin() {
+            for edit in &self.edits {
+                apart = self.what.edit_plugs(&mut next, self.track, &others, edit)?;
+            }
+            return Ok((next, apart + frozen));
+        }
         let knob = self.what.knob().ok_or(MUTES)?;
         for edit in &self.edits {
             apart = next.edit_points(self.track, &others, knob, edit)?;
@@ -357,7 +366,8 @@ pub(super) fn show(
             // The grid can be where a point is that the mouse is not near to.
             let frame = (sight.snap)(frame, held);
             let knob = what.knob();
-            if knob.is_some_and(|knob| sight.doc.has_point(i, knob, frame)) {
+            let plug = what.has_plug_point(&sight.doc.tracks[i], frame);
+            if plug || knob.is_some_and(|knob| sight.doc.has_point(i, knob, frame)) {
                 return say(THERE);
             }
             let part = beside.map_or_else(|| trace.at(frame), |f| trace.at(f));
@@ -437,7 +447,7 @@ fn refused(
     i: usize,
     what: What,
 ) -> Option<&'static str> {
-    if what.knob().is_none() && !records {
+    if what.knob().is_none() && !what.is_plugin() && !records {
         return Some(MUTES);
     }
     held_by(doc, riding, records, i, what)

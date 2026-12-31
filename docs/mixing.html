@@ -189,7 +189,9 @@
 </ul>
 <p>What is not written plays as in read, whatever the mode of its track. If you turn a type off while you hold its control, what you did so far is kept and the control glides back to its earlier automation. Each session opens with all of them on.</p>
 <p><strong>Automation Safe</strong> protects one part of a track for good. For the volume, pan and mute of a track, choose it at the foot of its automation mode menu. For a send, click <strong>Safe</strong> in its window. No mode writes a safe control, on the screen or from a control surface, also when others in its group are written. It is saved with the session, and undo takes it back. A <code>.ptx</code> file has no place for it, and Save tells you so.</p>
-<p>Plug-in windows have a <strong>Safe</strong> button too, and the Automation window has <strong>PLUG IN</strong>. The modes do not write plug-in controls yet.</p>
+<p>Plug-in windows have a <strong>Safe</strong> button too, and the Automation window has <strong>PLUG IN</strong> for all plug-in controls.</p>
+<h2 id="plug-in-automation">Write plug-in controls</h2>
+<p>Click <strong>Auto</strong> in the window of a plug-in and choose the controls to automate, or <strong>Enable All</strong>. Then choose touch, latch or write for the track, press Play and turn them. Each enabled control has an automation lane of its own, where you can add, move, trim and nudge its points. Disabling a control removes its automation, and undo brings it back. This works with the plug-ins of Bro Tools.</p>
 <h2 id="automation-lanes">See automation in lanes</h2>
 <p>Click the small triangle at the lower left of a track in the Edit window to open its automation lanes. They lie below the track, so clips and curves are in view together. Click it again to close them.</p>
 <ul>
@@ -261,6 +263,7 @@ brotools print-stems Song.brotools Selection 48000 144000</code></pre>
       <a href="#audiosuite">AudioSuite</a>
       <a href="#write-volume-moves">Write volume, pan and send moves</a>
       <a href="#automation-window">Choose what is written</a>
+      <a href="#plug-in-automation">Write plug-in controls</a>
       <a href="#automation-lanes">See automation in lanes</a>
       <a href="#copy-automation-in-lanes">Copy automation in lanes</a>
       <a href="#automation-and-loop-playback">Automation and loop playback</a>

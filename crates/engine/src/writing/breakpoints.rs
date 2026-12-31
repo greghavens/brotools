@@ -308,6 +308,29 @@ fn turn_volume((own, old): &Volume, place: &Place, turn: Turn) -> Result<Volume>
     };
     Ok((own * share, out.iter().map(point).collect()))
 }
+/// Changes the points of a control of a plug-in, which stands at `rest` without any.
+/// Each value lies between zero and one, and a trim moves it. A new point of a
+/// `switch` holds until the next one.
+pub fn edit_spots(old: &[GainPoint], rest: f32, switch: bool, edit: &PointEdit) -> Result<Points> {
+    let (place, turn) = edit.parts();
+    let line = |p: &GainPoint| ((p.frame, [p.gain; 2]), p.step);
+    let line = old.iter().map(line).collect::<Vec<_>>();
+    let new = |at: f32| match turn {
+        Turn::Same => at,
+        Turn::To(goal) => goal.clamp(0., 1.),
+        Turn::By(by) => (at + by).clamp(0., 1.),
+    };
+    let out = edited(&line, rest, &place, &new, false)?;
+    let point = |&((frame, [gain, _]), step): &Held| {
+        let known = find(&line, frame).is_ok();
+        GainPoint {
+            frame,
+            gain,
+            step: step || switch && !known && matches!(place, Place::Add(_)),
+        }
+    };
+    Ok(out.iter().map(point).collect())
+}
 /// While its automation is `off` the button is what counts, also once the points
 /// are gone.
 fn turn_mutes((button, old): &Mutes, off: bool, place: &Place) -> Result<Mutes> {

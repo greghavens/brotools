@@ -295,6 +295,8 @@ struct Studio {
     original: Option<brotools_session_import::Original>,
     /// Edits that file cannot take, waiting for an answer.
     unwritten: Option<protools::Unwritten>,
+    /// What saves call new tracks, by their marks, for every step of the history.
+    origins: std::collections::BTreeMap<u64, u64>,
     left_out: Vec<String>,
     left_out_open: bool,
     path: PathBuf,
@@ -871,6 +873,7 @@ impl Studio {
         let count = self.doc.as_ref().map_or(0, |d| d.tracks.len());
         self.surfaces.follow(&places, count);
         self.recall_choice(choice);
+        self.know_origins();
         let back = self.history.done() < from;
         self.status = if back { "Undone" } else { "Redone" }.into();
         Ok(())
@@ -987,7 +990,13 @@ impl Studio {
                 self.held_clips.clear();
                 self.board.sought = None;
             }
-            false => self.carry_rides(&mut doc, carry),
+            false => {
+                if let Some(old) = self.doc.as_ref().filter(|_| self.path == path) {
+                    let places = solo::Solo::places(old, &doc);
+                    self.rack.foresee(&places, old, &doc);
+                }
+                self.carry_rides(&mut doc, carry)
+            }
         }
         let names = |d: &Session| d.tracks.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
         let same = self.path == path && self.doc.as_ref().map(names) == Some(names(&doc));
@@ -1005,7 +1014,8 @@ impl Studio {
                 let place = |(i, high)| Some((places.get(i).copied().flatten()?, high));
                 let heights = std::mem::take(&mut self.heights).into_iter();
                 self.heights = heights.filter_map(place).collect();
-                self.auto_lanes.follow(old, &doc, &places);
+                let trail = self.rack.plan.as_ref();
+                self.auto_lanes.follow(old, &doc, &places, trail);
                 self.zooming.toggle.move_rows(&places);
                 stays = (!replaces).then(|| self.in_use(&doc, &places));
             }
@@ -1039,7 +1049,8 @@ impl Studio {
                 let places = solo::Solo::places(old, &doc);
                 self.arm.follow(&places, &doc);
                 self.surfaces.follow(&places, doc.tracks.len());
-                self.riding.check_sends(old, &doc, &places);
+                let trail = self.rack.plan.as_ref();
+                self.riding.check_sends(old, &doc, &places, trail);
                 self.riding.note_choices(old, &doc, &places);
                 self.riding.follow(&places);
                 self.counted.follow(&self.rack.follow(&places, old, &doc));

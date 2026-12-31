@@ -496,3 +496,183 @@ pub(super) fn shorten(
     all.extend(out);
     Ok(all)
 }
+
+/// A row that is put behind the others of its list, made from one of them.
+pub(super) struct Copied {
+    /// Where the row is that it was made from.
+    pub from: Range<u32>,
+    /// Where the new one starts in the new document.
+    pub to: u32,
+    /// Its number in the list, from 1.
+    pub row: u32,
+    /// Where that list starts in the old document. None for the first set of tracks,
+    /// which no row number counts.
+    pub list: Option<u32>,
+}
+impl Copied {
+    fn has(&self, old: u32) -> bool {
+        self.from.contains(&old)
+    }
+    fn place(&self, old: u32) -> u32 {
+        self.to + (old - self.from.start)
+    }
+}
+
+/// The parts of one entry in a new table.
+fn put_entry(
+    out: &mut Vec<u8>,
+    levels: &[(u16, u32, Option<u32>)],
+    items: &[Vec<u32>],
+) -> Result<()> {
+    out.extend(u32::try_from(levels.len())?.to_le_bytes());
+    for (kind, around, row) in levels {
+        out.extend(kind.to_le_bytes());
+        out.extend(around.to_le_bytes());
+        out.push(u8::from(row.is_some()));
+        out.extend(row.unwrap_or(0).to_le_bytes());
+    }
+    out.extend(u32::try_from(items.len())?.to_le_bytes());
+    for own in items {
+        let number = u16::try_from(own.len())?;
+        out.push(1);
+        out.extend(number.checked_mul(4).ok_or_else(unknown)?.to_le_bytes());
+        out.extend(number.to_le_bytes());
+        own.iter().for_each(|start| out.extend(start.to_le_bytes()));
+        out.extend([0; 6]);
+    }
+    Ok(())
+}
+
+/// The whole table for a document with new rows, which are in the order of their
+/// places. `place` says where a block of the old one is now, and `rows` how many
+/// rows a list had and has.
+pub(super) fn lengthen(
+    data: &[u8],
+    table: &Block,
+    copies: &[Copied],
+    place: impl Fn(u32) -> Result<u32>,
+    rows: impl Fn(u32) -> Option<(u32, u32)>,
+) -> Result<Vec<u8>> {
+    let entries = entries(data, table)?;
+    // Entries of the new rows, by the entry that they go behind.
+    let mut more = BTreeMap::<usize, Vec<(u32, Vec<u8>)>>::new();
+    // The last entry of a row in each table.
+    let mut ends = BTreeMap::<u16, usize>::new();
+    let inner = |entry: &Entry, n: usize| -> Option<u32> {
+        let next = entry.levels.get(n + 2).and_then(|l| l.around);
+        next.or(entry.blocks.last().copied()).map(|s| s.old)
+    };
+    for (at, entry) in entries.iter().enumerate() {
+        let picks = |n: usize| entry.levels[n].row.is_some() && n + 1 < entry.levels.len();
+        if (0..entry.levels.len()).any(picks) {
+            ends.insert(entry.levels[0].kind, at);
+        }
+    }
+    let mut own = Vec::new();
+    for entry in &entries {
+        let around = |c: &Copied| {
+            let mut all = entry.levels.iter().filter_map(|l| l.around);
+            // An entry can lead to the row itself, by its number.
+            let itself = |n: usize| {
+                let list = entry.levels.get(n + 1).and_then(|l| l.around);
+                let own = list.is_some_and(|s| Some(s.old) == c.list);
+                own && entry.levels[n].row.is_some() && inner(entry, n) == Some(c.from.start)
+            };
+            all.any(|s| c.has(s.old)) || (0..entry.levels.len()).any(itself)
+        };
+        for copy in copies.iter().filter(|c| around(c)) {
+            if entry.list || !entry.blocks.iter().all(|s| copy.has(s.old)) {
+                return Err(unknown());
+            }
+            let mut numbered = false;
+            let mut levels = Vec::new();
+            for (n, level) in entry.levels.iter().enumerate() {
+                let start = match level.around {
+                    None => NOWHERE,
+                    Some(s) if copy.has(s.old) => copy.place(s.old),
+                    Some(s) => place(s.old)?,
+                };
+                let is = inner(entry, n) == Some(copy.from.start);
+                let row = match level.row {
+                    Some(_) if is => Some(copy.row),
+                    row => row,
+                };
+                numbered |= level.row.is_some() && is;
+                levels.push((level.kind, start, row));
+            }
+            // A row without a number has no known place among the others.
+            let end = ends.get(&entry.levels[0].kind).filter(|_| numbered);
+            let end = *end.ok_or_else(unknown)?;
+            let mut blocks = entry.blocks.iter().map(|s| copy.place(s.old));
+            let items = entry.items.iter();
+            let items = items.map(|n| blocks.by_ref().take(*n).collect::<Vec<_>>());
+            let mut bytes = Vec::new();
+            put_entry(&mut bytes, &levels, &items.collect::<Vec<_>>())?;
+            more.entry(end).or_default().push((copy.row, bytes));
+        }
+
+        let mut levels = Vec::new();
+        for (n, level) in entry.levels.iter().enumerate() {
+            let start = level.around.map_or(Ok(NOWHERE), |s| place(s.old))?;
+            // Blocks behind the rows can have the number of the last one.
+            let list = entry.levels.get(n + 1).and_then(|l| l.around);
+            let list = list.map(|s| s.old);
+            let last = inner(entry, n).map(&place).transpose()?;
+            let mut own = copies.iter().filter(|c| c.list.is_some() && c.list == list);
+            let behind = own.any(|c| last > Some(c.to));
+            let row = match (level.row, list.and_then(&rows)) {
+                (Some(row), Some((old, new))) if row == old && behind => Some(new),
+                (row, _) => row,
+            };
+            levels.push((level.kind, start, row));
+        }
+        let mut items = Vec::new();
+        let mut left = &entry.blocks[..];
+        for size in &entry.items {
+            let (blocks, rest) = left.split_at(*size);
+            left = rest;
+            let starts = blocks.iter().map(|s| place(s.old));
+            items.push(starts.collect::<Result<Vec<_>>>()?);
+        }
+        // Rows that are blocks of this entry themselves.
+        let outside = |c: &&Copied| !around(c);
+        for copy in copies.iter().filter(outside) {
+            let of = entry.blocks.iter().filter(|s| copy.has(s.old));
+            let news = of.map(|s| copy.place(s.old)).collect::<Vec<_>>();
+            if news.is_empty() {
+                continue;
+            }
+            match &mut items[..] {
+                // They have one item each, or share one.
+                all if entry.items.iter().all(|n| *n == 1) => {
+                    let mut all = all.to_vec();
+                    all.extend(news.into_iter().map(|n| vec![n]));
+                    items = all;
+                }
+                [one] => one.extend(news),
+                _ => return Err(unknown()),
+            }
+        }
+        // Starts are in their order, but a list has itself first anyway.
+        items.iter_mut().for_each(|i| i.sort_unstable());
+        items.sort_unstable();
+        own.push((levels, items));
+    }
+
+    let mut out = Vec::new();
+    let mut count = 0usize;
+    for (at, (levels, items)) in own.iter().enumerate() {
+        put_entry(&mut out, levels, items)?;
+        count += 1;
+        let mut news = more.remove(&at).unwrap_or_default();
+        news.sort_by_key(|n| n.0);
+        count += news.len();
+        news.into_iter().for_each(|n| out.extend(n.1));
+    }
+    let mut all = data[start(table)..table.body.start].to_vec();
+    let size = u32::try_from(out.len() + 4 + 2)?;
+    all[3..7].copy_from_slice(&size.to_le_bytes());
+    all.extend(u32::try_from(count)?.to_le_bytes());
+    all.extend(out);
+    Ok(all)
+}
