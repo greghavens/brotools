@@ -532,8 +532,7 @@ impl Studio {
         let hz = self.doc.as_ref().map_or(1, |d| d.sample_rate);
         let playing = self.playback.as_ref().filter(|_| !self.paused);
         let heard = playing.and_then(|p| {
-            let at = p.ctrl.heard_at(Instant::now(), hz)?;
-            let turns = p.ctrl.moment().map_or(0, |m| m.turns);
+            let (at, turns) = p.ctrl.heard_in(Instant::now(), hz)?;
             // What follows timecode plays without the loop.
             let last = self.prepared.0.clone().filter(|_| !self.sync.leads());
             let own = |turn| self.riding.loop_of(turn, &last);
@@ -665,7 +664,7 @@ impl Studio {
         let ready = ready.filter(|p| p.0.0 == which.0 && p.0.1 <= picture && p.0.1 >= shot.first);
         let ready = ready.max_by_key(|p| p.0.1).cloned();
         drop(board);
-        let fits = |s: &Shown| s.which == which || s.turn == turn;
+        let fits = |s: &Shown| s.which == which || s.turn == turn && s.which.1 <= picture;
         if trouble.is_some() || !videos.shown.as_ref().is_some_and(fits) {
             videos.shown = None;
         }
