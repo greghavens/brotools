@@ -230,11 +230,10 @@ impl Studio {
     fn audiosuite_target(&self) -> Result<Target> {
         let nothing = "Select the audio clips to process first.";
         let doc = self.doc.as_ref().ok_or("open a session")?;
-        if self.ranged() {
-            let span = self.span.as_ref().ok_or(nothing)?;
+        if let Some((span, range)) = self.span.as_ref().zip(self.time_range()) {
             return Ok(Target {
                 tracks: doc.linked(span.tracks()),
-                range: span.range(),
+                range,
                 clip: None,
             });
         }
