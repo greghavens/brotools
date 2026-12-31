@@ -503,6 +503,7 @@ impl Studio {
         on: bool,
     ) -> Result<()> {
         self.press_mutes(on, |d| d.mute_sends(tracks, slots.clone(), on))
+            .map(drop)
     }
     /// Nothing came of a command that chose its track first.
     pub(super) fn choose_again(&mut self) {

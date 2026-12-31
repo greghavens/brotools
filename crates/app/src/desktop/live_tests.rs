@@ -744,9 +744,10 @@ fn takes_that_go_to_recovery_are_told_as_fully() -> Result<()> {
     let takes = takes.into_iter().map(|t| (t, Err("unreadable".into())));
     let told = desk
         .studio
-        .place_live((takes.collect(), vec![]), None, None);
+        .place_live((takes.collect(), vec![]), None, None)
+        .unwrap_err();
     let wanted = format!(
-        "Error · Recorded 0 tracks · {name} cut short, 00:00:00.500 kept: the playback device failed · 1 device change(s) · "
+        "Recorded 0 tracks · {name} cut short, 00:00:00.500 kept: the playback device failed · 1 device change(s) · "
     );
     assert!(told.starts_with(&wanted), "{told}");
     Ok(())
@@ -818,9 +819,9 @@ fn half_of_a_pair_clears_nothing_and_can_be_recovered() -> Result<()> {
         (take, made)
     });
     let written = (takes.collect(), vec![]);
-    let told = desk.studio.place_live(written, None, None);
+    let told = desk.studio.place_live(written, None, None).unwrap_err();
     assert!(
-        told.starts_with("Error · Recorded 1 track · ") && told.contains("unreadable"),
+        told.starts_with("Recorded 1 track · ") && told.contains("unreadable"),
         "{told}"
     );
     assert_eq!([1, 2].map(|i| desk.clips(i).to_vec()), old);
@@ -5670,6 +5671,7 @@ fn a_take_goes_on_with_outputs_beside_the_master() -> Result<()> {
         name: "Cans".into(),
         first: 2,
         stereo: true,
+        ..Default::default()
     }];
     for i in [0, 1] {
         doc.tracks[i].routing.sends = vec![brotools_engine::Send {

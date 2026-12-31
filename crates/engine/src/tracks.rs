@@ -43,6 +43,9 @@ pub struct TrackProps {
     pub color: Option<[u8; 3]>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub comments: String,
+    /// How its notes are shown in the Score Editor.
+    #[serde(skip_serializing_if = "notation::Look::is_plain")]
+    pub notation: notation::Look,
     #[serde(skip_serializing_if = "delays::DelayProps::is_plain")]
     pub delay: delays::DelayProps,
     /// A MIDI track shows its clips, which take the edits, and not its notes.
@@ -66,6 +69,9 @@ pub struct TrackProps {
     /// It has Elastic Audio, of this kind.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub elastic: Option<elastic::Elastic>,
+    /// Where it stands in an output that is wider than stereo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub surround: Option<Box<surround::Surround>>,
     #[serde(skip)]
     pub mark: Mark,
 }
@@ -385,6 +391,11 @@ impl Session {
             Cow::Borrowed(doc) => doc.heard_tracks()?,
             Cow::Owned(doc) => Cow::Owned(doc.heard_tracks()?.into_owned()),
         };
+        // Ways are laid out for the outputs, so they have to be sound before.
+        let odd = |t: &&Track| t.props.surround.as_ref().is_some_and(|s| !s.valid());
+        if let Some(track) = doc.tracks.iter().find(odd) {
+            return Err(format!("invalid surround position on {}", track.name).into());
+        }
         Ok(Self::with_outputs(doc))
     }
     fn heard_tracks(&self) -> Result<Cow<'_, Self>> {

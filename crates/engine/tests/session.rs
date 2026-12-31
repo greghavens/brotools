@@ -1867,6 +1867,7 @@ fn sends_report_what_leaves_through_them() -> Result<()> {
         name: "Phones".into(),
         first: 2,
         stereo: true,
+        ..Default::default()
     }];
     let send = |bus: &str, pre_fader| Send {
         bus: bus.into(),

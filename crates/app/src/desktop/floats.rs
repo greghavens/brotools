@@ -135,6 +135,7 @@ impl Studio {
         (keys[6], clock) = self.setup_window(ctx, free);
         keys[7] = self.preferences_window(ctx);
         keys[11] = self.hardware_window(ctx, free);
+        keys[12] = self.surround_window(ctx, free);
         let beats;
         (keys[8], beats) = self.detective_window(ctx, free);
         keys[9] = self.send_windows(ctx, mixes);

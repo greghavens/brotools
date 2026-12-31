@@ -1,4 +1,5 @@
 //! Control-side document preparation and deterministic stereo rendering.
+mod adm;
 mod aiff;
 pub use aiff::{AiffFormat, name_copy as name_audio_copy, taken as aiff_take};
 mod arrange;
@@ -50,6 +51,7 @@ pub use loose::{LATEST, Laying, Listed, Plan, Row, Seat};
 pub mod midi;
 pub mod midi_heard;
 pub mod midi_take;
+pub mod notation;
 mod note_clips;
 mod notes;
 pub use note_clips::NoteClip;
@@ -75,7 +77,7 @@ pub mod plugins;
 mod ranges;
 pub use pan::{Pan, PanDepth};
 mod render;
-pub use render::{Cancelled, Depth, NewFile, Watch, discard};
+pub use render::{Cancelled, Depth, NewFile, Watch, base as file_base, discard};
 mod routing;
 pub use routing::{Routing, Send};
 mod restore;
@@ -95,6 +97,8 @@ mod stems;
 pub mod stepping;
 mod steps;
 mod stereo;
+mod surround;
+pub use surround::{Layout, Position, Speaker, Surround, SurroundPoint};
 mod stretch;
 mod strips;
 pub use routing::Feed;
@@ -694,6 +698,9 @@ impl Session {
         for t in &self.tracks {
             if !(-1.0..=1.0).contains(&t.balance) || !t.gain.is_finite() {
                 return Err("invalid mixer settings".into());
+            }
+            if t.props.surround.as_ref().is_some_and(|s| !s.valid()) {
+                return Err(format!("invalid surround position on {}", t.name).into());
             }
             // A strip that places each side has no balance as well.
             let sends = t.routing.sends.iter().filter_map(|s| s.pan);

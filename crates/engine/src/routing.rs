@@ -1712,6 +1712,12 @@ impl Graph {
                 let exit = exits.get_mut(n);
                 let to = exit.and_then(|e| e.audio.get_mut(first..first + out.len()));
                 path.end(to.unwrap_or_default(), None);
+                for n in &path.rest {
+                    let to = exits.get_mut(*n).and_then(|e| e.audio.get_mut(first..));
+                    let to = to.unwrap_or_default().iter_mut().take(out.len());
+                    to.zip(&path.dry)
+                        .for_each(|(x, dry)| *x = x.map(|x| x * dry));
+                }
             } else {
                 let buses = match link {
                     Link::Give(_, _, buses, _) => Some(buses),

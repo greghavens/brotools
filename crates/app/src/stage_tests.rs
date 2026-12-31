@@ -1313,6 +1313,7 @@ fn output(name: &str, first: u16, stereo: bool) -> brotools_engine::HardwareOutp
         name,
         first,
         stereo,
+        ..Default::default()
     }
 }
 /// A full level on one track that sends to these outputs, each at its gain.

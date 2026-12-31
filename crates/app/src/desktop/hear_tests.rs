@@ -2827,6 +2827,7 @@ fn output_at(name: &str, first: u16) -> brotools_engine::HardwareOutput {
         name,
         first,
         stereo: true,
+        ..Default::default()
     }
 }
 #[test]

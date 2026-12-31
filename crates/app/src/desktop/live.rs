@@ -243,6 +243,10 @@ impl Live {
         [on && records, on]
     }
     /// The Record button is down, whether or not a track records.
+    /// Record begins or ends a punch in it.
+    pub fn takes_punches(&self) -> bool {
+        self.button.is_some()
+    }
     pub fn button(&self) -> bool {
         self.button == Some(true)
     }
@@ -1301,14 +1305,15 @@ impl Studio {
                 let lanes = l.lanes.iter();
                 lanes.map(|l| (l.track, l.punches.taken())).collect()
             });
+            let mut said = Ok(String::new());
             if let Some((live, written)) = live.zip(written) {
                 self.end = live.end;
-                self.status = match written.map(|w| w.0) {
+                said = match written.map(|w| w.0) {
                     Ok((_, left)) if cancelled.is_some() => match left.is_empty() {
-                        true => "Recording canceled".into(),
+                        true => Ok("Recording canceled".to_owned()),
                         false => {
                             let left = left.into_iter().map(|e| e.1).collect::<Vec<_>>();
-                            format!("Error · recording canceled · {}", left.join(" · "))
+                            Err(format!("recording canceled · {}", left.join(" · ")))
                         }
                     },
                     Ok((_, left)) if unused => {
@@ -1316,15 +1321,19 @@ impl Studio {
                         let ended = ended.filter(|e| !e.is_empty());
                         let all = ended.into_iter().chain(left).collect::<Vec<_>>();
                         match all.is_empty() {
-                            true if early => "Stopped before the take began".into(),
-                            true => "Stopped · nothing was punched in".into(),
-                            false => format!("Error · {}", all.join(" · ")),
+                            true if early => Ok("Stopped before the take began".into()),
+                            true => Ok("Stopped · nothing was punched in".into()),
+                            false => Err(all.join(" · ")),
                         }
                     }
                     Ok(written) => self.place_live(written, punches, Some(&live)),
                     Err(_) => {
-                        "Error · the take could not be finished. Its audio is in Audio Files".into()
+                        Err("the take could not be finished. Its audio is in Audio Files".into())
                     }
+                };
+                self.status = match &said {
+                    Ok(said) => said.clone(),
+                    Err(e) => format!("Error · {e}"),
                 };
             }
             // Whatever became of it, nothing more is kept of what is played.
@@ -1336,6 +1345,7 @@ impl Studio {
                 self.go_to_zero();
             }
             self.settle_point();
+            self.end_script_take(said);
         }
     }
     /// Says what became of the take. No audio is given up here.
@@ -1344,7 +1354,7 @@ impl Studio {
         (takes, errors): Written,
         punches: Option<Cuts>,
         live: Option<&Live>,
-    ) -> String {
+    ) -> std::result::Result<String, String> {
         let mut trouble = errors.into_iter().map(|e| e.1).collect::<Vec<_>>();
         let mut recorded = false;
         // Told of every take, wherever it ends up.
@@ -1481,8 +1491,8 @@ impl Studio {
         let lines = lines.iter().filter(|l| !l.is_empty());
         let told = lines.fold(what, |all, line| format!("{all} · {line}"));
         match trouble.is_empty() {
-            true => told,
-            false => format!("Error · {told}"),
+            true => Ok(told),
+            false => Err(told),
         }
     }
 }

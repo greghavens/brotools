@@ -148,6 +148,7 @@ pub(super) enum Ask {
     /// Whether the buttons of sends have meters.
     SendMeters(bool),
     Roll,
+    Score,
     Curve,
     /// The kind of Elastic Audio of the track, and whether warp markers show.
     Elastic(Option<brotools_engine::Elastic>),
@@ -290,6 +291,9 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
         ui.menu_button("Track Height", |ui| sizes(ui, &mut ask));
         if track.midi.is_some() && ui.button("Open in MIDI Editor").clicked() {
             ask = Some(Ask::Roll);
+        }
+        if track.midi.is_some() && ui.button("Open in Score Editor").clicked() {
+            ask = Some(Ask::Score);
         }
     });
     let audio = kind == Kind::Audio;

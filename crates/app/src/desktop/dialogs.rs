@@ -65,6 +65,27 @@ impl Kind {
         (long, short)
     }
 }
+/// What scripts call the kinds.
+const WORDS: [(&str, Kind); 6] = [
+    ("audio", Kind::Audio),
+    ("aux", Kind::Aux),
+    ("instrument", Kind::Instrument),
+    ("vca", Kind::Vca),
+    ("routing_folder", Kind::Routing),
+    ("folder", Kind::Folder),
+];
+pub(super) fn kind_word(track: &Track) -> &'static str {
+    use brotools_engine::Kind as Own;
+    let kind = match track.kind() {
+        Own::Audio => Kind::Audio,
+        Own::Auxiliary => Kind::Aux,
+        Own::Instrument => Kind::Instrument,
+        Own::Vca => Kind::Vca,
+        Own::RoutingFolder => Kind::Routing,
+        Own::Folder => Kind::Folder,
+    };
+    WORDS.iter().find(|w| w.1 == kind).map_or("", |w| w.0)
+}
 /// One line of the New Tracks dialog.
 #[derive(Clone, PartialEq, Debug)]
 pub(super) struct Row {
@@ -357,6 +378,23 @@ impl Studio {
         Ok(())
     }
     /// New tracks follow the picked one, or come last.
+    /// The same for one track, whose kind is a word of `kind_word`.
+    pub(super) fn add_track_of(
+        &mut self,
+        name: Option<&str>,
+        kind: &str,
+        stereo: bool,
+    ) -> Result<usize> {
+        let kind = WORDS.iter().find(|w| w.0 == kind);
+        let row = Row {
+            stereo,
+            kind: kind.ok_or("this is no kind of track")?.1,
+            name: name.map(str::to_owned),
+            ..Row::default()
+        };
+        let made = tracks(self.doc.as_ref().ok_or("open a session")?, &[row]);
+        self.place_tracks(made)
+    }
     fn add_tracks(&mut self, rows: &[Row]) -> Result<()> {
         let made = tracks(self.doc.as_ref().ok_or("open a session")?, rows);
         self.place_tracks(made).map(|_| ())

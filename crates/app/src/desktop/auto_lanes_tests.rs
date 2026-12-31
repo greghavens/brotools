@@ -456,6 +456,7 @@ fn lanes_are_drawn_beside_outputs_that_tracks_play_into() -> Result<()> {
             name: name.into(),
             first,
             stereo: true,
+            ..Default::default()
         };
         d.outputs = vec![output("Cans", 2), output("Desk", 4)];
         d.tracks[0].routing.sends = vec![Send {

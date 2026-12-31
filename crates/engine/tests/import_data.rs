@@ -507,6 +507,7 @@ fn buses_and_outputs_that_are_not_here_are_named() -> Result<()> {
         name: "Phones".into(),
         first: 2,
         stereo: true,
+        ..Default::default()
     };
     two.there = session(there);
     two.there.outputs = vec![phones.clone()];

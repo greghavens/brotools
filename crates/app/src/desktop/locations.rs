@@ -75,6 +75,11 @@ impl Studio {
             self.status = "Location is beyond the available session length".into();
             return;
         }
+        if let Err(e) = self.go_to_location(location) {
+            self.status = format!("Error · {e}");
+        }
+    }
+    pub(super) fn go_to_location(&mut self, location: &Location) -> Result<()> {
         self.picked();
         if location.end.is_some()
             || self
@@ -88,15 +93,16 @@ impl Studio {
                 .recall(location.end.map(|end| location.start..end));
         }
         if self.dynamic.on {
-            self.action(Action::Place(location.start));
+            self.run(Action::Place(location.start))?;
         }
-        self.action(Action::Seek(location.start));
+        self.run(Action::Seek(location.start))?;
         if self.zoom > 1. {
             let visible = self.end as f64 / self.zoom as f64;
             self.scroll = ((location.start as f64 - visible / 2.)
                 / (self.end as f64 - visible).max(1.))
             .clamp(0., 1.);
         }
+        Ok(())
     }
     pub(super) fn location_editor(&mut self, ctx: &egui::Context) {
         let Some(mut editor) = self.locations.take() else {
