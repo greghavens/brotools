@@ -583,6 +583,7 @@ impl Studio {
                     self.status = why;
                 }
             }
+            Ask::Look(lane) => self.look_in_lane(i, lane),
             // The window does these, as on a track.
             Ask::Seek(..) | Ask::Zoom(..) => {}
         }
@@ -618,7 +619,7 @@ impl Studio {
         // Once its lane is closed the range is one of the track, for good. So is
         // the one that Zoom Toggle brings back.
         if !self.lane_shown(self.span.as_ref()) {
-            self.span = self.span.take().map(|s| s.in_lane(None));
+            self.span = self.span.take().map(|s| s.leave_lane(self.end));
         }
         // The point that Zoom Toggle left is still the same one.
         if let Some((was, now)) = was.as_ref().zip(self.span.as_ref()) {
@@ -633,7 +634,7 @@ impl Studio {
                 }
                 _ => None,
             };
-            self.zooming.toggle.move_lane(turned);
+            self.zooming.toggle.move_lane(turned, self.end);
         }
     }
     /// Whether the lane that this was made in can be seen, if it was made in one.
