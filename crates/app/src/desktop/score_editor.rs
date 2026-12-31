@@ -37,6 +37,8 @@ struct Bar {
     meter: (u8, u32),
     time: Time,
     sharps: i32,
+    /// It is cut to a length that no notes have, so it shows as the nearest one.
+    rounded: bool,
     /// The room for its signs, and for its notes.
     lead: f32,
     wide: f32,
@@ -236,7 +238,8 @@ impl Pages {
         let mut all = Vec::<Bar>::new();
         // Rounded notes can go on into the bars behind the last one.
         let (mut tick, mut at, mut more) = (0, 0, 2 + EMPTY);
-        while all.len() < MOST_BARS {
+        // One bar more tells whether they go beyond the last that is shown.
+        while all.len() <= MOST_BARS {
             if tick >= end && !all.is_empty() {
                 if more == 0 {
                     break;
@@ -255,6 +258,8 @@ impl Pages {
                 meter,
                 time,
                 sharps,
+                rounded: !(u128::from(ticks.end - ticks.start) * 64)
+                    .is_multiple_of(u128::from(whole)),
                 lead: 0.,
                 wide: 0.,
                 ticks: ticks.clone(),
@@ -262,7 +267,6 @@ impl Pages {
             at += i64::from(time.long);
             tick = ticks.end;
         }
-        let cut = tick < end;
         let mut staves = Vec::new();
         for (&track, (look, name)) in seen.shown.iter().zip(&seen.looks) {
             let events = roll::events(doc, track);
@@ -322,7 +326,9 @@ impl Pages {
         }
         let last = staves.iter().filter_map(|s| s.edges.last()).max();
         let last = last.map_or(1, |end| all.partition_point(|b| b.at < *end).max(1));
-        all.truncate(if seen.ended { last } else { last + EMPTY });
+        let cut = tick < end || last > MOST_BARS;
+        let count = if seen.ended { last } else { last + EMPTY };
+        all.truncate(count.min(MOST_BARS));
         let mut pages = Self {
             events,
             song: doc.song.clone(),
@@ -336,6 +342,17 @@ impl Pages {
         };
         pages.lay();
         pages
+    }
+    /// Names the bars that are not shown exactly.
+    fn rounded(&self) -> Option<String> {
+        let all = self.bars.iter().enumerate().filter(|b| b.1.rounded);
+        let all = all.map(|b| (b.0 + 1).to_string()).collect::<Vec<_>>();
+        let (first, more) = (all.iter().take(8), all.len().saturating_sub(8));
+        let mut told = first.cloned().collect::<Vec<_>>().join(", ");
+        if more > 0 {
+            told += &format!(" and {more} more");
+        }
+        (!all.is_empty()).then(|| format!("rounded to 64th notes: bar {told}"))
     }
     /// Clef and signature at the beginning of a system.
     fn begins(&self, bar: usize) -> f32 {
@@ -703,16 +720,20 @@ impl View<'_> {
                 let own = pen.to(self.spot(x, place(step)));
                 own.line((-0.35, 0.), (HEAD_WIDE + 0.35, 0.), 0.12);
             }
-            let mut aside = false;
+            // Heads that would meet stand beside each other, from the stem on.
+            let mut taken = [-100; 6];
+            let columns = piece.heads.iter().map(|head| {
+                let free = taken.iter().position(|s| head.step - *s > 1);
+                let column = free.unwrap_or(0);
+                taken[column] = head.step;
+                column as f32 * HEAD_WIDE * SPACE
+            });
+            let columns = columns.collect::<Vec<_>>();
+            let far = columns.iter().copied().fold(0., f32::max);
+            let (before, behind) = if up { (0., far) } else { (far, 0.) };
             let mut signs = [-100; 4];
-            for (n, head) in piece.heads.iter().enumerate() {
-                // Of two neighbours one goes to the other side of the stem.
-                aside = !aside && n > 0 && head.step - piece.heads[n - 1].step == 1;
-                let shift = match (aside, up) {
-                    (false, _) => 0.,
-                    (true, true) => HEAD_WIDE * SPACE,
-                    (true, false) => -HEAD_WIDE * SPACE,
-                };
+            for (head, column) in piece.heads.iter().zip(columns) {
+                let shift = if up { column } else { -column };
                 let twins = stave.twins.get(&head.id).into_iter().flatten();
                 let ids = twins.chain([&head.id]).map(|id| (stave.track, *id));
                 let on = ids.clone().any(|id| chosen.contains(&id));
@@ -727,13 +748,13 @@ impl View<'_> {
                     let free = signs.iter().position(|s| head.step - *s >= 6);
                     let column = free.unwrap_or(0);
                     signs[column] = head.step;
-                    let x = x - (1.25 + 1.05 * column as f32) * SPACE;
+                    let x = x - before - (1.25 + 1.05 * column as f32) * SPACE;
                     own.to(self.spot(x, place(head.step))).sign(alter);
                 }
                 if piece.dotted {
                     let on_line = (head.step - lowest) % 2 == 0;
                     let y = if on_line { 0.5 } else { 0. };
-                    own.to(self.spot(x, place(head.step)))
+                    own.to(self.spot(x + behind, place(head.step)))
                         .dot((HEAD_WIDE + 0.5, y), 0.18);
                 }
                 if head.tie {
@@ -946,6 +967,10 @@ impl Studio {
             }
             let words = format!("{:.0}% · {} page(s)", ed.scale() * 100., sheet.pages.count);
             ui.label(RichText::new(words).size(11.).color(LABEL));
+            if let Some(told) = sheet.pages.rounded() {
+                let told = RichText::new(told).size(11.).color(RED);
+                ui.add(egui::Label::new(told).truncate());
+            }
         });
     }
     fn score_pages(
@@ -1214,7 +1239,10 @@ impl Studio {
         let own = |part: usize, bar: usize| pages.engraved(&pages.staves[part], bar);
         let xml = notation::music_xml(&pages.seen.setup, &parts, &bars, own);
         self.status = match std::fs::write(&path, xml) {
-            Ok(()) => format!("Exported {}", path.display()),
+            Ok(()) => match pages.rounded() {
+                Some(told) => format!("Exported {} · {told}", path.display()),
+                None => format!("Exported {}", path.display()),
+            },
             Err(e) => format!("Error · {}: {e}", path.display()),
         };
     }
