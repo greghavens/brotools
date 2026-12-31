@@ -347,7 +347,7 @@ pub(super) fn buttons(
         return None;
     }
     let audio = records(track);
-    let keys = ui.input(|i| i.modifiers);
+    let keys = window::click_keys(ui);
     let [safely, all, picked] = [
         egui::Modifiers::COMMAND,
         egui::Modifiers::ALT,
