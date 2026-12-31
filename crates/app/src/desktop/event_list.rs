@@ -5,8 +5,9 @@ use brotools_engine::{
     Past, Release,
     midi::{Event, NoteEdit},
 };
-use event_rows::{Field, Filter, KINDS, Kind, NOTE, Row, Table, Way};
-use rulers::{Bars, Units};
+use event_rows::{Field, Filter, How, KINDS, Kind, NOTE, Row, Table, Way};
+use event_typing::{Press, Typed, ordered, press_of, type_into, typed_field};
+use rulers::{Bars, Meters, Units};
 use skin::*;
 use std::collections::BTreeSet;
 
@@ -16,8 +17,6 @@ const ROW: f32 = 16.;
 const GUTTER: f32 = 18.;
 const EVENT: f32 = 119.;
 const NAME: &str = "MIDI Event List";
-/// The longest way to look for a value that is written in another way.
-const FAR: i64 = 4_096;
 
 /// What is selected in the Edit window.
 #[derive(Clone, Default, PartialEq)]
@@ -35,13 +34,27 @@ enum Goto {
     Show,
     Top,
 }
+/// Lines that are selected and are no notes, for Undo and Redo.
+#[derive(Clone)]
+pub(super) struct Picked {
+    track: Option<u64>,
+    /// The events they are places in.
+    seen: Arc<Vec<Event>>,
+    others: BTreeSet<usize>,
+    anchor: Option<usize>,
+    head: Option<usize>,
+}
+/// Tells two states of them apart.
+pub(super) type Turn = (u64, Option<usize>, Option<usize>);
+
 /// A value with the keyboard.
 struct Typing {
+    /// The number of the track it was opened on.
+    track: Option<u64>,
     at: usize,
     field: Field,
-    /// What it showed at first, and what is there now.
-    was: String,
-    text: String,
+    how: How,
+    typed: Typed,
     /// The track as it was, since the event is known by its place.
     seen: Arc<Vec<Event>>,
     /// Everything in it is still to be selected.
@@ -50,17 +63,33 @@ struct Typing {
 }
 /// A note that is being entered.
 struct Entry {
+    /// The number of the track it was opened on.
+    track: Option<u64>,
+    how: How,
     /// In the order of `NOTE`.
-    text: [String; 5],
-    /// The start as it was shown, and the exact tick behind it.
-    from: (String, u64),
+    typed: [Typed; 5],
     focus: usize,
     fresh: bool,
     wrong: Option<usize>,
 }
 enum Dialog {
-    Go(Units, String, String),
+    Go(Go),
     Filter(Filter),
+}
+struct Go {
+    units: Units,
+    typed: Typed,
+    error: String,
+    fresh: bool,
+}
+fn value_id() -> egui::Id {
+    egui::Id::new("event list value")
+}
+fn entry_id(n: usize) -> egui::Id {
+    egui::Id::new(("event list entry", n))
+}
+fn place_id() -> egui::Id {
+    egui::Id::new("event list go to")
 }
 pub(super) struct EventList {
     pub open: bool,
@@ -80,6 +109,15 @@ pub(super) struct EventList {
     /// The events that a range begins at, and that was reached last.
     anchor: Option<usize>,
     head: Option<usize>,
+    /// The events that all three are places in, and how often they changed.
+    held: Option<Arc<Vec<Event>>>,
+    turns: u64,
+    /// What was selected when Undo or Redo brought them back.
+    kept: Option<Seen>,
+    /// The time signatures, read once for each state of the session.
+    meters: Option<Meters>,
+    /// Input that waits for what came before it to be drawn.
+    later: Vec<egui::Event>,
     dragging: bool,
     seen: Seen,
     /// The track that was clicked, and the insertion point.
@@ -96,8 +134,9 @@ pub(super) struct EventList {
     /// Where the value that is typed was drawn.
     place: Rect,
     entry: Option<Entry>,
-    /// The note that was entered last, and its release velocity.
-    last: Option<(NoteEdit, u8)>,
+    /// The note that was entered last, its release velocity, and how many ticks
+    /// a quarter had there.
+    last: Option<(NoteEdit, u8, u64)>,
     dialog: Option<Dialog>,
 }
 impl Default for EventList {
@@ -115,6 +154,11 @@ impl Default for EventList {
             others: BTreeSet::new(),
             anchor: None,
             head: None,
+            held: None,
+            turns: 0,
+            kept: None,
+            meters: None,
+            later: vec![],
             dragging: false,
             seen: Seen::default(),
             target_seen: None,
@@ -132,86 +176,57 @@ impl Default for EventList {
     }
 }
 impl EventList {
-    fn turn_to(&mut self, track: Option<u64>) {
-        if self.track != track {
-            self.track = track;
-            (self.table, self.typing) = (None, None);
-            self.forget();
+    /// Show another track. What is being entered belongs to the one it was
+    /// begun on, so it ends here. Returns whether anything was.
+    fn turn_to(&mut self, track: Option<u64>) -> bool {
+        if self.track == track {
+            return false;
         }
+        let typed = self.typing.is_some() || self.entry.is_some();
+        (self.track, self.table) = (track, None);
+        (self.typing, self.entry, self.dialog) = (None, None, None);
+        self.later.clear();
+        self.forget();
+        typed
     }
-    /// The events went to other places.
+    /// The lines are not selected any more, or went to other places.
     fn forget(&mut self) {
         self.others.clear();
         (self.anchor, self.head, self.played) = (None, None, None);
         self.dragging = false;
+        self.turns += 1;
     }
     fn close(&mut self) {
-        (self.open, self.table) = (false, None);
+        (self.open, self.table, self.meters) = (false, None, None);
         (self.typing, self.entry, self.dialog) = (None, None, None);
+        (self.held, self.kept) = (None, None);
+        self.later.clear();
         self.forget();
+    }
+    /// Something in it waits for the keyboard.
+    fn busy(&self) -> bool {
+        self.typing.is_some() || self.entry.is_some() || self.dialog.is_some()
+    }
+    /// The field that has the keyboard.
+    fn field(&self) -> Option<egui::Id> {
+        let entry = self.entry.as_ref().map(|e| entry_id(e.focus));
+        entry.or(self.typing.as_ref().map(|_| value_id()))
+    }
+    pub fn turn(&self) -> Turn {
+        (self.turns, self.anchor, self.head)
+    }
+    pub fn picked(&self) -> Option<Arc<Picked>> {
+        let seen = self.held.clone().filter(|_| self.open)?;
+        Some(Arc::new(Picked {
+            track: self.track,
+            seen,
+            others: self.others.clone(),
+            anchor: self.anchor,
+            head: self.head,
+        }))
     }
 }
 
-/// What a key asks for.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Press {
-    /// So many lines on, and whether the others stay selected.
-    Step(i64, bool),
-    Side(bool),
-    Nudge(i64),
-    Done,
-    Edit,
-    Leave,
-    Delete,
-    All,
-    Insert(bool),
-    Go,
-    Filter,
-    Close,
-}
-/// Takes the keys of the window out of the input. `typing` is whether a value
-/// has the keyboard, and `entry` whether it is one of a new note.
-fn presses(i: &mut egui::InputState, typing: bool, entry: bool) -> Vec<Press> {
-    use egui::{Event as E, Key as K};
-    let mut all = Vec::new();
-    i.events.retain(|event| {
-        let E::Key {
-            key,
-            pressed: true,
-            modifiers: m,
-            ..
-        } = event
-        else {
-            return true;
-        };
-        let press = match key {
-            K::Equals if m.alt && !m.command && !m.ctrl => Press::Close,
-            K::Escape if typing => Press::Leave,
-            K::Enter if typing => Press::Done,
-            K::Enter if m.command => Press::Edit,
-            K::Tab if entry => Press::Side(!(m.shift || m.alt || m.command)),
-            K::Tab if m.alt || m.command || m.ctrl => Press::Step(-1, m.shift),
-            K::Tab => Press::Step(1, m.shift),
-            K::ArrowUp if entry || m.alt && typing => Press::Nudge(1),
-            K::ArrowDown if entry || m.alt && typing => Press::Nudge(-1),
-            K::ArrowUp if !m.command && !m.alt => Press::Step(-1, m.shift),
-            K::ArrowDown if !m.command && !m.alt => Press::Step(1, m.shift),
-            K::ArrowLeft if typing && m.is_none() => Press::Side(false),
-            K::ArrowRight if typing && m.is_none() => Press::Side(true),
-            _ if typing => return true,
-            K::Delete | K::Backspace if !m.command => Press::Delete,
-            K::A if m.command => Press::All,
-            K::N if m.command && !m.shift => Press::Insert(false),
-            K::M if m.command && !m.shift && !m.alt => Press::Insert(true),
-            K::G if m.command && !m.shift => Press::Go,
-            K::F if m.command && !m.shift && !m.alt => Press::Filter,
-            _ => return true,
-        };
-        all.push(press);
-        false
-    });
-    all
-}
 /// What the mouse did in the lines.
 enum Did {
     Press(usize, egui::Modifiers),
@@ -279,8 +294,76 @@ impl Studio {
             return;
         };
         let id = self.surfaces.ids.get(track).copied();
-        self.event_list.turn_to(id);
+        self.turn_events(id);
         (self.event_list.open, self.event_list.fresh) = (true, true);
+    }
+    fn turn_events(&mut self, track: Option<u64>) {
+        if self.event_list.turn_to(track) {
+            self.status = "Error · The track changed, so nothing was entered.".into();
+        }
+    }
+    /// Why nothing can be changed now, if so.
+    fn events_free(&self) -> Result<()> {
+        if self.tape.live.is_some() || self.recording.is_some() {
+            return Err(live::BUSY.into());
+        }
+        match self.asked() {
+            true => Err("close the dialog first".into()),
+            false => Ok(()),
+        }
+    }
+    /// Whether this happened. If not, the status line says why.
+    fn told<T>(&mut self, done: Result<T>) -> Option<T> {
+        done.map_err(|e| self.status = format!("Error · {e}")).ok()
+    }
+    /// The time scales of the session. Its events are searched for signatures
+    /// only after they changed.
+    fn event_bars<'a>(&'a self, doc: &Session) -> Bars<'a> {
+        match self.event_list.meters.as_ref().filter(|m| m.fits(doc)) {
+            Some(meters) => Bars::over(doc, &self.score, meters),
+            None => Bars::new(doc, &self.score),
+        }
+    }
+    /// The insertion point as a tick. There is none ahead of the first bar.
+    fn event_insertion(&self, bars: &Bars) -> Option<u64> {
+        let marked = self.editors.mark.is_some_and(|m| m.1 == self.cursor);
+        let there = marked || self.cursor >= bars.frame(0);
+        there.then(|| self.editors.insertion(self.cursor, bars))
+    }
+    /// The line at the insertion point.
+    fn event_near(&self, table: &Table) -> Option<usize> {
+        let bars = self.event_bars(self.doc.as_ref()?);
+        table.near(self.event_insertion(&bars).unwrap_or(0))
+    }
+    /// Undo and Redo bring back the lines that are no notes, if the list shows
+    /// their track and that has the same events again.
+    pub(super) fn recall_events(&mut self, was: Option<&Picked>) {
+        let Some(was) = was.filter(|_| self.event_list.open) else {
+            return;
+        };
+        let ids = &self.surfaces.ids;
+        let at = ids.iter().position(|id| Some(*id) == was.track);
+        let track = at.and_then(|t| self.doc.as_ref()?.tracks.get(t));
+        let Some(midi) = track.and_then(|t| t.midi.as_ref()) else {
+            return;
+        };
+        let now = midi.events.clone();
+        if !Arc::ptr_eq(&now, &was.seen) && now != was.seen {
+            return;
+        }
+        if self.event_list.track != was.track {
+            let list = &self.event_list;
+            if !list.target || list.busy() || was.others.is_empty() {
+                return;
+            }
+            self.turn_events(was.track);
+        }
+        let list = &mut self.event_list;
+        list.forget();
+        list.others.clone_from(&was.others);
+        (list.anchor, list.head) = (was.anchor, was.head);
+        list.held = Some(now);
+        self.event_list.kept = Some(self.event_seen());
     }
     /// `free` is false while a dialog or a recording holds the session. Returns
     /// whether a key that stops a recording was pressed then.
@@ -321,7 +404,7 @@ impl Studio {
         let at = at.and_then(|id| ids.iter().position(|i| *i == id));
         let at = at.filter(own).or_else(|| self.midi_track());
         let id = at.and_then(|t| ids.get(t).copied());
-        self.event_list.turn_to(id);
+        self.turn_events(id);
         at
     }
     /// Its lines as they are now. A value that was being typed goes with the
@@ -331,15 +414,23 @@ impl Studio {
         let events = &doc.tracks.get(track)?.midi.as_ref()?.events;
         let notes = self.score.notes.get(track)?;
         let list = &mut self.event_list;
+        if !list.meters.as_ref().is_some_and(|m| m.fits(doc)) {
+            list.meters = Some(Meters::read(doc));
+        }
         let same = |t: &&Arc<Table>| Arc::ptr_eq(&t.events, events);
         let old = list.table.as_ref().filter(same);
         if let Some(table) = old.filter(|t| t.filter == list.filter) {
             return Some(table.clone());
         }
         if old.is_none() {
-            list.forget();
+            // Undo can have brought back what was selected among these.
+            if !list.held.as_ref().is_some_and(|h| Arc::ptr_eq(h, events)) {
+                list.forget();
+            }
+            list.held = Some(events.clone());
             self.editors.edit.watch(doc);
-            if list.typing.take().is_some() {
+            let own = |t: &mut Typing| !Arc::ptr_eq(&t.seen, events);
+            if list.typing.take_if(own).is_some() {
                 self.status = "Error · The track changed, so the value was not entered.".into();
             }
         }
@@ -352,12 +443,12 @@ impl Studio {
         &'a self,
         track: usize,
         table: &'a Table,
+        bars: &'a Bars<'a>,
     ) -> Option<impl Fn(&Row) -> bool + 'a> {
         let doc = self.doc.as_ref()?;
         let reached = |s: &&tools::Span| special::reach(doc, s.tracks()).contains(&track);
         let span = self.span.as_ref().filter(|_| self.ranged());
         let frames = span.filter(reached).map(tools::Span::range);
-        let bars = Bars::new(doc, &self.score);
         let hand = &self.editors.edit;
         let ticks = hand.time_on(track);
         Some(move |row: &Row| {
@@ -374,10 +465,18 @@ impl Studio {
         })
     }
     fn marked_events(&self, track: usize, table: &Table) -> Vec<Row> {
-        let marks = self.event_marks(track, table);
+        let Some(doc) = &self.doc else { return vec![] };
+        let bars = self.event_bars(doc);
+        let marks = self.event_marks(track, table, &bars);
         marks.map_or(vec![], |m| {
             table.rows.iter().filter(|r| m(r)).copied().collect()
         })
+    }
+    /// The first selected line.
+    fn first_event(&self, track: usize, table: &Table) -> Option<usize> {
+        let bars = self.event_bars(self.doc.as_ref()?);
+        let marks = self.event_marks(track, table, &bars)?;
+        table.rows.iter().position(marks)
     }
     fn event_seen(&self) -> Seen {
         Seen {
@@ -402,14 +501,17 @@ impl Studio {
         let chose = seen != self.event_list.seen;
         let target = self.paste_target.filter(|t| Some(*t) != target);
         let moved = self.event_list.cursor.filter(|c| Some(*c) != cursor);
+        let kept = self.event_list.kept.take() == Some(self.event_list.seen.clone());
         if chose {
-            self.event_list.others.clear();
-            (self.event_list.anchor, self.event_list.head) = (None, None);
+            if !kept {
+                self.event_list.forget();
+            }
             if let Some(doc) = &self.doc {
                 self.editors.edit.watch(doc);
             }
         }
-        if !fresh && !self.event_list.target {
+        // Nobody is taken away from what is being entered.
+        if !fresh && (!self.event_list.target || self.event_list.busy()) {
             return;
         }
         let mut to = track;
@@ -417,7 +519,7 @@ impl Studio {
             to = self.event_choice(target).unwrap_or(track);
             if to != track {
                 let id = self.surfaces.ids.get(to).copied();
-                self.event_list.turn_to(id);
+                self.turn_events(id);
             }
         }
         if fresh || to != track || self.event_list.follow && (chose || moved.is_some()) {
@@ -446,17 +548,13 @@ impl Studio {
         let Some(table) = self.event_table(track) else {
             return;
         };
-        let first = self
-            .event_marks(track, &table)
-            .and_then(|m| table.rows.iter().position(m));
-        let near = || {
-            let doc = self.doc.as_ref()?;
-            table.near(self.cursor, &Bars::new(doc, &self.score))
-        };
-        self.event_list.goto = first.or_else(near).map(|r| (r, Goto::Show));
+        let first = self.first_event(track, &table);
+        let to = first.or_else(|| self.event_near(&table));
+        self.event_list.goto = to.map(|r| (r, Goto::Show));
     }
     /// Select these lines in the Edit window too. `keep` leaves notes of other
     /// tracks selected. The insertion point goes to a tick, unless it plays.
+    /// Where a step or a range begins is up to whoever chose them.
     fn choose_events(&mut self, track: usize, rows: &[Row], keep: bool, go: Option<u64>) {
         let Some(doc) = &self.doc else { return };
         let hand = &mut self.editors.edit;
@@ -469,6 +567,7 @@ impl Studio {
         hand.time(None);
         hand.choose(doc, notes);
         let others = rows.iter().filter(|r| r.note.is_none());
+        self.event_list.forget();
         self.event_list.others = others.map(|r| r.at).collect();
         (self.selection, self.span) = (None, None);
         self.paste_target = Some(track);
@@ -477,10 +576,15 @@ impl Studio {
         }
         self.heed_events();
     }
+    /// Select this one line, which the next step or range begins at.
+    fn choose_event(&mut self, track: usize, row: Row, go: Option<u64>) {
+        self.choose_events(track, &[row], false, go);
+        (self.event_list.head, self.event_list.anchor) = (Some(row.at), Some(row.at));
+    }
     /// Move the insertion point to an exact tick.
     fn insert_at(&mut self, tick: u64) {
         let Some(doc) = &self.doc else { return };
-        let frame = Bars::new(doc, &self.score).frame(tick);
+        let frame = self.event_bars(doc).frame(tick);
         self.action(Action::Seek(frame));
         if self.tape.live.is_none() {
             self.editors.mark = Some((tick, self.cursor));
@@ -490,24 +594,21 @@ impl Studio {
     fn step_events(&mut self, track: usize, by: i64, more: bool) -> Option<usize> {
         let table = self.event_table(track)?;
         let last = table.rows.len().checked_sub(1)?;
-        let marked = self.marked_events(track, &table);
         let from = self.event_list.head.and_then(|at| table.find(at));
-        let from = from.or_else(|| table.find(marked.first()?.at));
+        let from = from.or_else(|| self.first_event(track, &table));
         let to = match from {
             Some(from) => (from as i64 + by).clamp(0, last as i64) as usize,
-            None => {
-                let doc = self.doc.as_ref()?;
-                table.near(self.cursor, &Bars::new(doc, &self.score))?
-            }
+            None => self.event_near(&table)?,
         };
         let row = table.rows[to];
-        let mut rows = if more { marked } else { vec![] };
-        rows.push(row);
-        let go = table.tick(to).filter(|_| !more);
-        self.choose_events(track, &rows, more, go);
-        self.event_list.head = Some(row.at);
-        if !more {
-            self.event_list.anchor = Some(row.at);
+        if more {
+            let anchor = self.event_list.anchor;
+            let mut rows = self.marked_events(track, &table);
+            rows.push(row);
+            self.choose_events(track, &rows, true, None);
+            (self.event_list.head, self.event_list.anchor) = (Some(row.at), anchor);
+        } else {
+            self.choose_event(track, row, table.tick(to));
         }
         self.event_list.goto = Some((to, Goto::Near));
         Some(to)
@@ -522,17 +623,17 @@ impl Studio {
         };
         let from = self.event_list.anchor.and_then(|at| table.find(at));
         let from = from.unwrap_or(to);
-        self.event_list.anchor = Some(table.rows[from].at);
         let rows = &table.rows[from.min(to)..=from.max(to)];
         self.choose_events(track, rows, false, None);
+        self.event_list.anchor = Some(table.rows[from].at);
         self.event_list.head = Some(row.at);
         self.event_list.goto = Some((to, Goto::Near));
     }
 
     /// Begin to type a value of an event.
     fn type_event(&mut self, track: usize, row: usize, field: Field) {
-        if self.tape.live.is_some() {
-            self.status = format!("Error · {}", live::BUSY);
+        let free = self.events_free();
+        if self.told(free).is_none() {
             return;
         }
         let Some(table) = self.event_table(track) else {
@@ -542,27 +643,47 @@ impl Studio {
             return;
         };
         let note = own.note.and_then(|n| self.score.notes[track].get(n));
-        let all = event_rows::fields(&table.events[own.at], note);
+        let all = event_rows::fields(&table.events, own.at, note);
         if !all.contains(&field) {
-            self.status = "Error · This event can only be looked at.".into();
+            self.status = match all.is_empty() {
+                true => "Error · This event can only be looked at.",
+                false => "Error · This note has no length. Type one first.",
+            }
+            .into();
             return;
         }
         let Some(doc) = &self.doc else { return };
-        let bars = Bars::new(doc, &self.score);
-        let Some(text) = self.event_text((track, &table), own, field, &bars) else {
+        let bars = self.event_bars(doc);
+        let how = self.event_how();
+        let Some(text) = self.event_text((track, &table), own, field, how, &bars) else {
             return;
         };
+        let read = || Some(roll::read(doc, &self.score, (track, own.at))?.length);
+        let exact = match field {
+            Field::Start => Some(table.events[own.at].tick),
+            Field::Long => read(),
+            _ => None,
+        };
         self.event_list.entry = None;
+        self.event_list.place = Rect::NOTHING;
         self.event_list.typing = Some(Typing {
+            track: self.event_list.track,
             at: own.at,
             field,
-            was: text.clone(),
-            text,
+            how,
+            typed: Typed::new(text, exact),
             seen: table.events.clone(),
             fresh: true,
             wrong: false,
         });
         self.event_list.goto = Some((row, Goto::Near));
+    }
+    /// The scale and the form that values are shown in now.
+    fn event_how(&self) -> How {
+        How {
+            units: self.units,
+            ends: self.event_list.ends,
+        }
     }
     /// A value as the list shows it.
     fn event_text(
@@ -570,12 +691,13 @@ impl Studio {
         (track, table): (usize, &Table),
         row: Row,
         field: Field,
+        how: How,
         bars: &Bars,
     ) -> Option<String> {
         let doc = self.doc.as_ref()?;
         let event = &table.events[row.at];
         if field == Field::Start {
-            return Some(event_rows::show_place(self.units, event.tick, bars));
+            return Some(event_rows::show_place(how.units, event.tick, bars));
         }
         if let Some((kind, _, value)) = event_rows::controller(event) {
             return Some(event_rows::show_value(kind, value));
@@ -590,7 +712,6 @@ impl Studio {
         }
         let note = roll::read(doc, &self.score, (track, row.at))?;
         let release = table.events[own.off?].data[1];
-        let how = (self.units, self.event_list.ends);
         Some(event_rows::show_note(field, &note, release, how, bars))
     }
     /// Write what was typed, if anything. Returns whether the value is done
@@ -600,8 +721,9 @@ impl Studio {
             return true;
         };
         self.event_list.head = Some(typing.at);
-        // The counter rounds, so an untouched value stays exactly as it is.
-        if typing.text.trim() == typing.was {
+        // The counter rounds, so a value stays exactly as it is until it is
+        // typed or stepped.
+        if typing.typed.untouched() && self.same_value(track, &typing) {
             return true;
         }
         match self.write_value(track, &typing) {
@@ -609,8 +731,7 @@ impl Studio {
                 if let Some(table) = self.event_table(track)
                     && let Some(row) = table.find(at)
                 {
-                    self.choose_events(track, &[table.rows[row]], false, None);
-                    (self.event_list.head, self.event_list.anchor) = (Some(at), Some(at));
+                    self.choose_event(track, table.rows[row], None);
                     self.event_list.goto = Some((row, Goto::Near));
                 }
                 true
@@ -623,39 +744,48 @@ impl Studio {
             }
         }
     }
+    /// Whether the exact ticks of a value are still those of its event.
+    fn same_value(&self, track: usize, typing: &Typing) -> bool {
+        let Some(exact) = typing.typed.exact() else {
+            return true;
+        };
+        let doc = self.doc.as_ref();
+        let note = || roll::read(doc?, &self.score, (track, typing.at));
+        match typing.field {
+            Field::Long => note().is_some_and(|n| n.length == exact),
+            _ => typing.seen[typing.at].tick == exact,
+        }
+    }
     /// Returns the place of the event afterwards.
     fn write_value(&mut self, track: usize, typing: &Typing) -> Result<usize> {
-        let (at, text) = (typing.at, typing.text.as_str());
+        self.events_free()?;
+        let (at, how, typed) = (typing.at, typing.how, &typing.typed);
+        let text = typed.text.as_str();
         let doc = self.doc.as_ref().ok_or("open a session")?;
+        let own = self.surfaces.ids.get(track).copied() == typing.track;
         let midi = doc.tracks.get(track).and_then(|t| t.midi.as_ref());
-        let midi = midi.filter(|m| Arc::ptr_eq(&m.events, &typing.seen));
+        let midi = midi.filter(|m| own && Arc::ptr_eq(&m.events, &typing.seen));
         let midi = midi.ok_or("the track changed")?;
         let event = midi.events.get(at).ok_or("this event is gone")?;
-        let bars = Bars::new(doc, &self.score);
-        let units = self.units;
-        if let Some((kind, channel, value)) = event_rows::controller(event) {
-            let old = event.tick;
-            let (tick, value) = match typing.field {
-                Field::Start => (event_rows::read_place(units, text, &bars)?, value),
-                _ => (old, event_rows::read_value(kind, text)?),
+        let bars = self.event_bars(doc);
+        if let Some((kind, _, value)) = event_rows::controller(event) {
+            let to = match typing.field {
+                Field::Start => (typed.place(how, &bars)?, value),
+                _ => (event.tick, event_rows::read_value(kind, text)?),
             };
+            self.note_choice();
+            let mut moved = None;
             self.edit_midi(|doc| {
-                doc.change_point(track, at, Some((tick, value)))?;
+                moved = doc.change_point(track, at, Some(to))?;
                 Ok(BTreeSet::new())
             })?;
-            let doc = self.doc.as_ref().ok_or("open a session")?;
-            let midi = doc.tracks[track].midi.as_ref().ok_or("unknown track")?;
-            // It went behind the others of its moment.
-            let points = midi.points(kind, channel);
-            let moved = points.iter().rev().find(|p| (p.1, p.2) == (tick, value));
-            let moved = moved.filter(|_| tick != old).map(|p| p.0);
-            return Ok(moved.unwrap_or(at));
+            return Ok(moved.ok_or("nothing was written")?);
         }
         let note = roll::read(doc, &self.score, (track, at));
         let mut new = note.ok_or("this event can only be looked at")?;
         let mut ends = None;
         match typing.field {
-            Field::Start => new.tick = event_rows::read_place(units, text, &bars)?,
+            Field::Start => new.tick = typed.place(how, &bars)?,
             Field::Key => new.key = event_rows::read_key(text)?,
             Field::Attack | Field::Value => new.velocity = event_rows::read_velocity(text, 1)?,
             Field::Release => {
@@ -665,16 +795,12 @@ impl Studio {
                     velocity,
                 });
             }
-            Field::Long => {
-                let shows = self.event_list.ends;
-                new.length = event_rows::read_long(units, shows, text, new.tick, &bars)?;
-            }
+            Field::Long => new.length = typed.long(how, new.tick, &bars)?,
         }
         if Some(new) == note && ends.is_none() {
             return Ok(at);
         }
-        let on = self.write_event_note(track, Some(at), new, ends)?;
-        Ok(on)
+        self.write_event_note(track, Some(at), new, ends)
     }
     /// The same command that the note editor uses. Returns the new place.
     fn write_event_note(
@@ -684,6 +810,9 @@ impl Studio {
         new: NoteEdit,
         ends: Option<Release>,
     ) -> Result<usize> {
+        self.events_free()?;
+        // Undo comes back to what is selected right now.
+        self.note_choice();
         let written = self.edit_midi(|doc| {
             let on = doc.write_notes(track, &[((old, Some(new)), ends, Past::Own)])?;
             Ok(on.into_iter().map(|on| (track, on)).collect())
@@ -697,6 +826,7 @@ impl Studio {
         }
     }
     fn try_delete_events(&mut self, track: usize, only: Option<usize>) -> Result<()> {
+        self.events_free()?;
         let table = self.event_table(track).ok_or("choose a MIDI track first")?;
         let rows = match only {
             Some(row) => vec![*table.rows.get(row).ok_or("this event is gone")?],
@@ -717,6 +847,7 @@ impl Studio {
                 _ => Err("these events can only be looked at".into()),
             };
         }
+        self.note_choice();
         self.edit_midi(|doc| {
             if !others.is_empty() {
                 doc.remove_events(track, &others)?;
@@ -744,13 +875,14 @@ impl Studio {
     /// Open the fields for a new note, at the insertion point. `again` takes the
     /// values of the last one.
     fn enter_note(&mut self, again: bool) {
-        if self.tape.live.is_some() {
-            self.status = format!("Error · {}", live::BUSY);
+        let free = self.events_free();
+        if self.told(free).is_none() {
             return;
         }
         let Some(doc) = &self.doc else { return };
-        let bars = Bars::new(doc, &self.score);
-        let tick = self.editors.insertion(self.cursor, &bars);
+        let bars = self.event_bars(doc);
+        let at = self.event_insertion(&bars);
+        let tick = at.unwrap_or(0);
         let usual = || {
             let entry = &self.editors.entry;
             let length = entry.length(midi_track::note_value(self.grid));
@@ -761,19 +893,33 @@ impl Studio {
                 tick,
                 length: length.ticks(&bars, tick),
             };
-            (note, 0)
+            (note, 0, bars.ppq())
         };
-        let last = self.event_list.last.filter(|_| again);
-        let (note, release) = last.unwrap_or_else(usual);
+        // Ticks of another session can last longer or shorter.
+        let last = self.event_list.last.filter(|l| again && l.2 == bars.ppq());
+        let (note, release, _) = last.unwrap_or_else(usual);
         let note = NoteEdit { tick, ..note };
-        let how = (self.units, self.event_list.ends);
-        let text = NOTE.map(|f| event_rows::show_note(f, &note, release, how, &bars));
+        let how = self.event_how();
+        let mut typed = NOTE.map(|f| {
+            let text = event_rows::show_note(f, &note, release, how, &bars);
+            let exact = match f {
+                Field::Start => Some(tick),
+                Field::Long => Some(note.length),
+                _ => None,
+            };
+            Typed::new(text, exact)
+        });
+        if at.is_none() {
+            typed[0] = Typed::default();
+            self.status = "Error · The cursor is ahead of the first bar. Type a start.".into();
+        }
         self.event_list.entry = Some(Entry {
-            from: (text[0].clone(), tick),
-            text,
+            track: self.event_list.track,
+            how,
+            typed,
             focus: 0,
             fresh: true,
-            wrong: None,
+            wrong: at.is_none().then_some(0),
         });
     }
     /// Write the note that was entered. A value that cannot be read is marked.
@@ -782,25 +928,26 @@ impl Studio {
             return;
         };
         match self.read_entry(track, &entry) {
-            Ok((note, velocity)) => {
+            Ok((note, velocity, ppq)) => {
                 let ends = Some(Release {
                     off: true,
                     velocity,
                 });
-                match self.write_event_note(track, None, note, ends) {
-                    Ok(on) => {
-                        self.event_list.last = Some((note, velocity));
-                        self.event_list.filter.admit_notes();
-                        if let Some(table) = self.event_table(track)
-                            && let Some(row) = table.find(on)
-                        {
-                            self.choose_events(track, &[table.rows[row]], false, None);
-                            (self.event_list.head, self.event_list.anchor) = (Some(on), Some(on));
-                            self.event_list.goto = Some((row, Goto::Show));
-                        }
-                        return;
+                let own = self.surfaces.ids.get(track).copied() == entry.track;
+                let written = match own {
+                    true => self.write_event_note(track, None, note, ends),
+                    false => Err("the track changed".into()),
+                };
+                if let Some(on) = self.told(written) {
+                    self.event_list.last = Some((note, velocity, ppq));
+                    self.event_list.filter.admit_notes();
+                    if let Some(table) = self.event_table(track)
+                        && let Some(row) = table.find(on)
+                    {
+                        self.choose_event(track, table.rows[row], None);
+                        self.event_list.goto = Some((row, Goto::Show));
                     }
-                    Err(e) => self.status = format!("Error · {e}"),
+                    return;
                 }
             }
             Err((n, e)) => {
@@ -810,112 +957,115 @@ impl Studio {
         }
         self.event_list.entry = Some(entry);
     }
+    /// The note, its release velocity, and the ticks of a quarter.
     fn read_entry(
         &self,
         track: usize,
         entry: &Entry,
-    ) -> std::result::Result<(NoteEdit, u8), (usize, String)> {
+    ) -> std::result::Result<(NoteEdit, u8, u64), (usize, String)> {
         let empty = blank();
         let doc = self.doc.as_ref().unwrap_or(&empty);
-        let bars = Bars::new(doc, &self.score);
-        let [start, key, attack, release, long] = &entry.text;
+        let bars = self.event_bars(doc);
+        let [start, key, attack, release, long] = &entry.typed;
         fn told<T>(n: usize, read: Result<T>) -> std::result::Result<T, (usize, String)> {
             read.map_err(|e| (n, e.to_string()))
         }
-        let tick = match start.trim() == entry.from.0 {
-            true => entry.from.1,
-            false => told(0, event_rows::read_place(self.units, start, &bars))?,
-        };
-        let ends = self.event_list.ends;
+        let tick = told(0, start.place(entry.how, &bars))?;
         let note = NoteEdit {
             channel: roll::voice(doc, &self.score, track),
-            key: told(1, event_rows::read_key(key))?,
-            velocity: told(2, event_rows::read_velocity(attack, 1))?,
+            key: told(1, event_rows::read_key(&key.text))?,
+            velocity: told(2, event_rows::read_velocity(&attack.text, 1))?,
             tick,
             length: 1,
         };
-        let release = told(3, event_rows::read_velocity(release, 0))?;
-        let length = event_rows::read_long(self.units, ends, long, tick, &bars);
-        let length = told(4, length)?;
-        Ok((NoteEdit { length, ..note }, release))
+        let release = told(3, event_rows::read_velocity(&release.text, 0))?;
+        let length = told(4, long.long(entry.how, tick, &bars))?;
+        Ok((NoteEdit { length, ..note }, release, bars.ppq()))
     }
-    /// A value one step higher or lower. Counters go to the next tick that is
-    /// written in another way.
-    fn stepped(&self, field: Field, text: &str, by: i64, event: &Event) -> Option<String> {
+    /// A value one step higher or lower.
+    fn stepped(
+        &self,
+        (field, how): (Field, How),
+        typed: &Typed,
+        by: i64,
+        event: &Event,
+    ) -> Option<Typed> {
         let doc = self.doc.as_ref()?;
-        let bars = Bars::new(doc, &self.score);
-        let (units, ends) = (self.units, self.event_list.ends);
+        let bars = self.event_bars(doc);
+        let text = typed.text.as_str();
         let small = |v: u8, least: u8| {
             let v = i64::from(v) + by;
             v.clamp(least.into(), 127) as u8
         };
-        let steps = || (1..=FAR).map(|n| n * by);
-        match field {
-            Field::Start => {
-                let tick = event_rows::read_place(units, text, &bars).ok()?;
-                steps().find_map(|by| {
-                    let to = event_rows::show_place(units, tick.checked_add_signed(by)?, &bars);
-                    (to != text).then_some(to)
-                })
+        let next = match field {
+            Field::Start | Field::Long => {
+                return typed.step(field, how, event.tick, by, &bars);
             }
-            Field::Long => {
-                let tick = event.tick;
-                let long = event_rows::read_long(units, ends, text, tick, &bars).ok()?;
-                steps().find_map(|by| {
-                    let long = long.checked_add_signed(by).filter(|l| *l > 0)?;
-                    let to = event_rows::show_long(units, ends, (tick, long), &bars);
-                    (to != text).then_some(to)
-                })
-            }
-            Field::Key => {
-                let key = small(event_rows::read_key(text).ok()?, 0);
-                Some(midi_ops::key_name(key))
-            }
+            Field::Key => midi_ops::key_name(small(event_rows::read_key(text).ok()?, 0)),
             Field::Attack => {
                 let v = event_rows::read_velocity(text, 1).ok()?;
-                Some(small(v, 1).to_string())
+                small(v, 1).to_string()
             }
             Field::Release => {
                 let v = event_rows::read_velocity(text, 0).ok()?;
-                Some(small(v, 0).to_string())
+                small(v, 0).to_string()
             }
             Field::Value => {
                 let (kind, ..) = event_rows::controller(event)?;
                 let v = event_rows::read_value(kind, text).ok()?;
                 let most = i64::from(kind.most()).max(127);
                 let v = (i64::from(v) + by).clamp(0, most) as u16;
-                Some(event_rows::show_value(kind, v))
+                event_rows::show_value(kind, v)
             }
-        }
+        };
+        let mut new = typed.clone();
+        new.text = next;
+        Some(new)
     }
     fn nudge_event(&mut self, by: i64) {
         if let Some(mut entry) = self.event_list.entry.take() {
-            let (n, start) = (entry.focus, self.entry_start(&entry));
+            let n = entry.focus;
             let event = Event {
-                tick: start,
+                tick: self.entry_start(&entry).unwrap_or(0),
                 status: 0x90,
                 meta: None,
                 data: vec![0, 1],
                 was: None,
             };
-            if let Some(text) = self.stepped(NOTE[n], &entry.text[n], by, &event) {
-                (entry.text[n], entry.fresh) = (text, true);
+            if let Some(typed) = self.stepped((NOTE[n], entry.how), &entry.typed[n], by, &event) {
+                (entry.typed[n], entry.fresh) = (typed, true);
+                entry.wrong = entry.wrong.filter(|w| *w != n);
             }
             self.event_list.entry = Some(entry);
+            self.settle_entry();
         } else if let Some(mut typing) = self.event_list.typing.take() {
             let event = typing.seen[typing.at].clone();
-            if let Some(text) = self.stepped(typing.field, &typing.text, by, &event) {
-                (typing.text, typing.fresh) = (text, true);
+            let what = (typing.field, typing.how);
+            if let Some(typed) = self.stepped(what, &typing.typed, by, &event) {
+                (typing.typed, typing.fresh, typing.wrong) = (typed, true, false);
             }
             self.event_list.typing = Some(typing);
         }
     }
-    fn entry_start(&self, entry: &Entry) -> u64 {
-        let read = |doc: &Session| {
-            let bars = Bars::new(doc, &self.score);
-            event_rows::read_place(self.units, &entry.text[0], &bars).ok()
+    fn entry_start(&self, entry: &Entry) -> Option<u64> {
+        let bars = self.event_bars(self.doc.as_ref()?);
+        entry.typed[0].place(entry.how, &bars).ok()
+    }
+    /// A length that nobody typed is kept wherever the note goes, so how it is
+    /// written follows the start.
+    fn settle_entry(&mut self) {
+        let Some(mut entry) = self.event_list.entry.take() else {
+            return;
         };
-        self.doc.as_ref().and_then(read).unwrap_or(entry.from.1)
+        let start = self.entry_start(&entry);
+        if let (Some(tick), Some(length), Some(doc)) = (start, entry.typed[4].exact(), &self.doc) {
+            let text = event_rows::show_long(entry.how, (tick, length), &self.event_bars(doc));
+            if text != entry.typed[4].text {
+                entry.typed[4] = Typed::new(text, Some(length));
+                entry.fresh |= entry.focus == 4;
+            }
+        }
+        self.event_list.entry = Some(entry);
     }
 
     fn press_event(&mut self, track: usize, press: Press) {
@@ -937,12 +1087,13 @@ impl Studio {
                 let Some(field) = typing.filter(|_| self.finish_value(track)) else {
                     return;
                 };
-                let row = self.event_table(track).zip(self.event_list.head);
+                let head = self.event_list.head;
+                let row = self.event_table(track).zip(head);
                 let Some((table, at)) = row else { return };
                 let Some(row) = table.find(at) else { return };
                 let note = table.rows[row].note;
                 let note = note.and_then(|n| self.score.notes[track].get(n));
-                let all = event_rows::fields(&table.events[at], note);
+                let all = event_rows::fields(&table.events, at, note);
                 let now = all.iter().position(|f| *f == field).unwrap_or(0) as i64;
                 let to = now + if later { 1 } else { -1 };
                 let to = to.clamp(0, all.len() as i64 - 1).max(0) as usize;
@@ -955,7 +1106,9 @@ impl Studio {
                     return;
                 }
                 let row = self.step_events(track, by, more);
-                if let (Some(field), Some(row)) = (typing, row) {
+                if let (Some(field), Some(row)) = (typing, row)
+                    && self.can_type(track, row)
+                {
                     self.type_near(track, row, field);
                 }
             }
@@ -963,12 +1116,9 @@ impl Studio {
                 let Some(table) = self.event_table(track) else {
                     return;
                 };
-                let head = self.event_list.head.or_else(|| {
-                    let marked = self.marked_events(track, &table);
-                    marked.first().map(|r| r.at)
-                });
-                if let Some(row) = head.and_then(|at| table.find(at)) {
-                    self.type_event(track, row, Field::Start);
+                let head = self.event_list.head.and_then(|at| table.find(at));
+                if let Some(row) = head.or_else(|| self.first_event(track, &table)) {
+                    self.type_near(track, row, Field::Start);
                 }
             }
             Press::Delete => self.delete_events(track, None),
@@ -985,6 +1135,14 @@ impl Studio {
             }
         }
     }
+    /// Whether anything of an event can be typed.
+    fn can_type(&mut self, track: usize, row: usize) -> bool {
+        self.event_table(track).is_some_and(|table| {
+            let own = table.rows[row];
+            let note = own.note.and_then(|n| self.score.notes[track].get(n));
+            !event_rows::fields(&table.events, own.at, note).is_empty()
+        })
+    }
     /// The same value of another event, or its start if it has no such value.
     fn type_near(&mut self, track: usize, row: usize, field: Field) {
         let Some(table) = self.event_table(track) else {
@@ -992,36 +1150,41 @@ impl Studio {
         };
         let own = table.rows[row];
         let note = own.note.and_then(|n| self.score.notes[track].get(n));
-        let all = event_rows::fields(&table.events[own.at], note);
+        let all = event_rows::fields(&table.events, own.at, note);
         let same = all.iter().find(|f| **f == field).or(all.first());
-        if let Some(&field) = same {
-            self.type_event(track, row, field);
-        }
+        self.type_event(track, row, same.copied().unwrap_or(field));
     }
     fn ask_event_place(&mut self) {
         let Some(doc) = &self.doc else { return };
-        let bars = Bars::new(doc, &self.score);
-        let text = rulers::show(self.units, self.cursor, &bars);
-        self.event_list.dialog = Some(Dialog::Go(self.units, text, String::new()));
+        let bars = self.event_bars(doc);
+        let typed = match self.event_insertion(&bars) {
+            Some(tick) => {
+                let text = event_rows::show_place(self.units, tick, &bars);
+                Typed::new(text, Some(tick))
+            }
+            None => Typed::default(),
+        };
+        self.event_list.dialog = Some(Dialog::Go(Go {
+            units: self.units,
+            typed,
+            error: String::new(),
+            fresh: true,
+        }));
     }
     /// Move the insertion point and the list to a place.
-    fn go_to_event(&mut self, track: usize, units: Units, text: &str) -> Result<()> {
-        if self.tape.live.is_some() {
-            return Err(live::BUSY.into());
-        }
+    fn go_to_event(&mut self, track: usize, go: &Go) -> Result<()> {
+        self.events_free()?;
         let doc = self.doc.as_ref().ok_or("open a session")?;
-        let bars = Bars::new(doc, &self.score);
-        let tick = event_rows::read_place(units, text, &bars)?;
+        let how = How {
+            units: go.units,
+            ends: false,
+        };
+        let tick = go.typed.place(how, &self.event_bars(doc))?;
         self.choose_events(track, &[], false, None);
         self.insert_at(tick);
         self.heed_events();
         if let Some(table) = self.event_table(track) {
-            // The end of the session can be ahead of it.
-            let row = table
-                .rows
-                .partition_point(|r| table.events[r.at].tick < tick);
-            let row = row.min(table.rows.len().saturating_sub(1));
-            self.event_list.goto = Some((row, Goto::Top));
+            self.event_list.goto = table.near(tick).map(|row| (row, Goto::Top));
         }
         Ok(())
     }
@@ -1035,6 +1198,8 @@ impl Studio {
             text(ui, all.center(), Align2::CENTER_CENTER, 11., LABEL, words);
             return;
         };
+        // The lines that somebody saw as the mouse went down.
+        let before = self.event_list.table.clone();
         self.event_table(track);
         self.follow_events(track);
         track = self.event_track().unwrap_or(track);
@@ -1044,29 +1209,21 @@ impl Studio {
             // Arrows and Tab go through the events, not through the buttons.
             let none = egui::FocusDirection::None;
             ui.ctx().memory_mut(|m| m.move_focus(none));
-            swallow = self.leave_value(ui, track);
-            let entry = self.event_list.entry.is_some();
-            let typing = entry || self.event_list.typing.is_some();
-            if keys || typing {
-                let all = ui.input_mut(|i| presses(i, typing, entry));
-                if !all.is_empty() {
-                    // The Edit window was drawn already.
-                    ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
-                }
-                for press in all {
-                    self.press_event(track, press);
-                }
-            }
+            swallow = self.hear_events(ui, keys);
+            self.settle_entry();
+        } else if !ui.is_enabled() {
+            self.event_list.later.clear();
         }
         track = self.event_track().unwrap_or(track);
         let Some(table) = self.event_table(track) else {
             return;
         };
+        swallow |= !before.is_some_and(|b| Arc::ptr_eq(&b, &table));
         let bar = all.with_max_y(all.top() + HEAD_HIGH);
         if let Some(to) = self.event_head(ui, bar, track, &table) {
             // Shown from here on.
             let id = self.surfaces.ids.get(to).copied();
-            self.event_list.turn_to(id);
+            self.turn_events(id);
             self.scroll_to_events(to);
             ui.ctx().request_repaint();
             return;
@@ -1101,24 +1258,112 @@ impl Studio {
                 self.event_did(track, did);
             }
         }
-        self.event_dialog(ui.ctx(), track);
+        self.event_dialog(ui.ctx(), track, ui.is_enabled());
     }
-    /// A press beside the value that is typed enters it. Returns whether that is
-    /// all the press does, as the lines have moved or the value was refused.
-    fn leave_value(&mut self, ui: &egui::Ui, track: usize) -> bool {
-        let press = ui.input(|i| {
-            let p = &i.pointer;
-            p.primary_pressed().then(|| p.interact_pos()).flatten()
-        });
-        let beside = press.is_some_and(|at| !self.event_list.place.contains(at));
-        if self.event_list.typing.is_none() || !beside {
-            return false;
+    /// The keys, what they write and the presses of one frame, in their order.
+    /// A press beside the value that is typed enters it. Returns whether that
+    /// was refused, so that the press does nothing else.
+    fn hear_events(&mut self, ui: &egui::Ui, keys: bool) -> bool {
+        use egui::Event as E;
+        let ctx = ui.ctx().clone();
+        let drawn = self.event_list.field();
+        let mut all = std::mem::take(&mut self.event_list.later);
+        all.extend(ctx.input_mut(|i| std::mem::take(&mut i.events)));
+        // What is left for others, and what the field has yet to be told.
+        let (mut rest, mut told) = (vec![], vec![]);
+        let (mut acted, mut refused) = (false, false);
+        let mut all = all.into_iter();
+        while let Some(event) = all.next() {
+            let entry = self.event_list.entry.is_some();
+            let typing = entry || self.event_list.typing.is_some();
+            let key = match &event {
+                E::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if keys || typing => Some((*key, *modifiers)),
+                _ => None,
+            };
+            let press = key.and_then(|(key, held)| press_of(key, held, typing, entry));
+            let track = self.event_track();
+            if let (Some(press), Some(track)) = (press, track) {
+                self.tell_field(&ctx, &mut told);
+                self.press_event(track, press);
+                acted = true;
+                if self.event_list.dialog.is_none() && self.event_list.open {
+                    continue;
+                }
+            } else if let E::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                ..
+            } = &event
+            {
+                self.tell_field(&ctx, &mut told);
+                let beside = !self.event_list.place.contains(*pos);
+                if self.event_list.typing.is_some()
+                    && beside
+                    && let Some(track) = track
+                {
+                    refused = !self.finish_value(track);
+                }
+                rest.push(event);
+            } else if key.is_some() && (!typing || event_typing::of_the_shell(&event)) {
+                self.tell_field(&ctx, &mut told);
+                rest.push(event);
+            } else {
+                match typing && ordered(&event) {
+                    true => told.push(event),
+                    false => rest.push(event),
+                }
+                continue;
+            }
+            // Others act on this one, and what follows counts after that.
+            let (later, now) = all.by_ref().partition(ordered);
+            self.event_list.later = later;
+            rest.extend::<Vec<_>>(now);
         }
-        let before = self.event_list.table.clone();
-        let done = self.finish_value(track);
-        let after = self.event_table(track);
-        let same = before.zip(after).is_some_and(|(a, b)| Arc::ptr_eq(&a, &b));
-        !done || !same
+        // The field takes the rest by itself, if it was there to be seen.
+        let field = self.event_list.field();
+        let hidden = self.event_list.typing.is_some() && self.event_list.place == Rect::NOTHING;
+        if acted || hidden || field != drawn {
+            self.tell_field(&ctx, &mut told);
+        }
+        rest.append(&mut told);
+        ctx.input_mut(|i| i.events = rest);
+        if let Some(old) = drawn.filter(|_| field.is_none()) {
+            // Or the next key would still count as typed.
+            ctx.memory_mut(|m| m.surrender_focus(old));
+        }
+        if acted || !self.event_list.later.is_empty() {
+            // The Edit window was drawn already.
+            ctx.request_repaint();
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+        refused
+    }
+    /// Writes what was typed into the field that has the keyboard.
+    fn tell_field(&mut self, ctx: &egui::Context, told: &mut Vec<egui::Event>) {
+        let events = std::mem::take(told);
+        let Some(id) = self.event_list.field() else {
+            return;
+        };
+        if let Some(entry) = &mut self.event_list.entry {
+            let n = entry.focus;
+            let text = &mut entry.typed[n].text;
+            let before = text.clone();
+            type_into(ctx, id, text, &mut entry.fresh, events);
+            if *text != before {
+                entry.wrong = entry.wrong.filter(|w| *w != n);
+            }
+            self.settle_entry();
+        } else if let Some(typing) = &mut self.event_list.typing {
+            let before = typing.typed.text.clone();
+            type_into(ctx, id, &mut typing.typed.text, &mut typing.fresh, events);
+            typing.wrong &= typing.typed.text == before;
+        }
     }
     fn event_did(&mut self, track: usize, did: Did) {
         let Some(table) = self.event_table(track) else {
@@ -1128,14 +1373,16 @@ impl Studio {
             Did::Press(row, held) => {
                 let own = table.rows[row];
                 let tick = table.events[own.at].tick;
-                if let (Some(entry), Some(doc)) = (&mut self.event_list.entry, &self.doc)
-                    && entry.focus == 0
-                {
+                if let Some(mut entry) = self.event_list.entry.take_if(|e| e.focus == 0) {
                     // Its place is the one for the new note.
-                    let bars = Bars::new(doc, &self.score);
-                    let text = event_rows::show_place(self.units, tick, &bars);
-                    entry.from = (text.clone(), tick);
-                    (entry.text[0], entry.fresh) = (text, true);
+                    if let Some(doc) = &self.doc {
+                        let bars = self.event_bars(doc);
+                        let text = event_rows::show_place(entry.how.units, tick, &bars);
+                        entry.typed[0] = Typed::new(text, Some(tick));
+                    }
+                    (entry.fresh, entry.wrong) = (true, entry.wrong.filter(|w| *w != 0));
+                    self.event_list.entry = Some(entry);
+                    self.settle_entry();
                 } else if held.alt {
                     self.delete_events(track, Some(row));
                 } else if held.command {
@@ -1150,12 +1397,14 @@ impl Studio {
                     self.reach_events(track, row);
                     self.event_list.dragging = true;
                 } else {
-                    self.choose_events(track, &[own], false, Some(tick));
-                    (self.event_list.head, self.event_list.anchor) = (Some(own.at), Some(own.at));
+                    self.choose_event(track, own, Some(tick));
                     self.event_list.dragging = true;
                 }
             }
-            Did::Reach(row) => self.reach_events(track, row),
+            Did::Reach(row) => {
+                self.reach_events(track, row);
+                self.event_list.dragging = true;
+            }
             Did::Open(row, field) => {
                 if self.event_list.entry.is_none() && self.finish_value(track) {
                     self.type_event(track, row, field);
@@ -1181,7 +1430,12 @@ impl Studio {
         let name = &doc.tracks[track].name;
         let inner = place.shrink2(vec2(4., 0.));
         let press = midi_editor::popup(ui, inner, "Track", "The track that is shown", name);
-        window::choices(&press, |ui| {
+        // A menu is no part of the window, so it has to be told of a dialog.
+        let free = ui.is_enabled();
+        let choices = |press: &egui::Response, add: &mut dyn FnMut(&mut egui::Ui)| {
+            window::choices(press, |ui| ui.add_enabled_ui(free, |ui| add(ui)).inner);
+        };
+        choices(&press, &mut |ui| {
             for (i, t) in doc.tracks.iter().enumerate() {
                 let indent = "    ".repeat(doc.depth(i));
                 let folder = t.props.folder.is_some();
@@ -1223,7 +1477,7 @@ impl Studio {
         );
         icons::mark(ui, place, "menu-round", LABEL);
         let mut asked = None;
-        window::choices(&press, |ui| asked = self.event_menu(ui));
+        choices(&press, &mut |ui| asked = self.event_menu(ui));
         if let Some(asked) = asked {
             self.press_event(track, asked);
         }
@@ -1254,13 +1508,12 @@ impl Studio {
         ui.checkbox(&mut list.page, "Page Scroll During Playback");
         ui.checkbox(&mut list.follow, "Scroll During Edit Selection");
         ui.separator();
-        // What is being entered is written the other way.
-        let mut ends = list.ends;
-        ui.radio_value(&mut ends, false, "Show Note Length");
-        ui.radio_value(&mut ends, true, "Show Note End Time");
-        if ends != list.ends {
-            (list.typing, list.entry, list.ends) = (None, None, ends);
-        }
+        // What is being entered is written this way until it is done.
+        let free = list.typing.is_none() && list.entry.is_none();
+        ui.add_enabled_ui(free, |ui| {
+            ui.radio_value(&mut list.ends, false, "Show Note Length");
+            ui.radio_value(&mut list.ends, true, "Show Note End Time");
+        });
         ui.separator();
         ui.menu_button("Insert", |ui| {
             item(ui, "Note", "Ctrl+N", Press::Insert(false));
@@ -1326,9 +1579,9 @@ impl Studio {
                 true => RED,
                 false => NUMBER,
             };
-            let id = ui.id().with(("entry", n));
+            let id = entry_id(n);
             let fresh = own && std::mem::take(&mut entry.fresh);
-            let field = typed_field(ui, id, place, &mut entry.text[n], ink, own, fresh);
+            let field = typed_field(ui, id, place, &mut entry.typed[n].text, ink, own, fresh);
             if field.changed() {
                 entry.wrong = entry.wrong.filter(|w| *w != n);
             }
@@ -1350,7 +1603,8 @@ impl Studio {
         let armed = self.arm.any()[0];
         let empty = blank();
         let doc = self.doc.as_ref().unwrap_or(&empty);
-        let bars = Bars::new(doc, &self.score);
+        let bars = self.event_bars(doc);
+        let how = self.event_how();
         let playing = self.playback.is_some() && !self.paused;
         let now = table.reached(self.cursor, &bars);
         let high = body.height();
@@ -1367,7 +1621,9 @@ impl Studio {
         {
             goto = Some((row, Goto::Top));
         }
-        let to = goto.and_then(|(row, how)| {
+        // The lines stay where they are under the mouse as it goes down.
+        let pressed = ui.input(|i| i.pointer.primary_pressed());
+        let to = goto.filter(|_| !pressed).and_then(|(row, how)| {
             let y = row.min(count.saturating_sub(1)) as f32 * ROW;
             match how {
                 Goto::Top => Some(y),
@@ -1379,7 +1635,7 @@ impl Studio {
         });
         let mut did = Vec::new();
         let mut place = Rect::NOTHING;
-        let marks = self.event_marks(track, table);
+        let marks = self.event_marks(track, table, &bars);
         let marked = |row: &Row| marks.as_ref().is_some_and(|m| m(row));
         let list = &self.event_list;
         let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(body));
@@ -1412,12 +1668,9 @@ impl Studio {
                 let row = range.start as f32 + ((y - top.y) / ROW).floor();
                 (row >= 0. && row < count as f32).then_some(row as usize)
             };
-            let (pressed, held, at) = ui.input(|i| {
-                let p = &i.pointer;
-                (p.primary_pressed(), i.modifiers, p.interact_pos())
-            });
+            let (held, at) = ui.input(|i| (i.modifiers, i.pointer.interact_pos()));
             if let Some(at) = at {
-                if pressed && touch.is_pointer_button_down_on() {
+                if pressed && (touch.is_pointer_button_down_on() || touch.clicked()) {
                     did.extend(row_at(at.y).map(|row| Did::Press(row, held)));
                 } else if list.dragging && touch.is_pointer_button_down_on() {
                     // Beyond an edge it goes on line by line.
@@ -1489,7 +1742,7 @@ impl Studio {
                     let icon = Rect::from_min_size(columns.event.min, vec2(16., ROW));
                     icons::mark(ui, icon, "note-quarter", ink);
                     for field in NOTE.into_iter().skip(1).filter(|f| open != Some(*f)) {
-                        let words = self.event_text((track, table), own, field, &bars);
+                        let words = self.event_text((track, table), own, field, how, &bars);
                         let words = words.unwrap_or_else(|| "–".into());
                         write(ui, columns.field(field), ink, &words);
                     }
@@ -1509,9 +1762,9 @@ impl Studio {
                 if let Some(t) = typing.as_mut().filter(|t| t.at == own.at) {
                     place = columns.field(t.field);
                     let ink = if t.wrong { RED } else { NUMBER };
-                    let id = ui.id().with("value");
                     let fresh = std::mem::take(&mut t.fresh);
-                    let field = typed_field(ui, id, place, &mut t.text, ink, true, fresh);
+                    let text = &mut t.typed.text;
+                    let field = typed_field(ui, value_id(), place, text, ink, true, fresh);
                     t.wrong &= !field.changed();
                 }
             }
@@ -1519,46 +1772,98 @@ impl Studio {
         drop(marks);
         let list = &mut self.event_list;
         list.offset = out.state.offset.y;
-        (list.typing, list.place, list.goto) = (typing, place, None);
+        (list.typing, list.place) = (typing, place);
+        list.goto = list.goto.filter(|_| pressed);
         list.played = now.filter(|_| playing);
         if !ui.input(|i| i.pointer.primary_down()) {
             list.dragging = false;
         }
         did
     }
-    fn event_dialog(&mut self, ctx: &egui::Context, track: usize) {
+    /// `free` is false while another dialog or a recording holds the session.
+    fn event_dialog(&mut self, ctx: &egui::Context, track: usize, free: bool) {
+        use egui::{Event as E, Key as K};
         let Some(mut dialog) = self.event_list.dialog.take() else {
             return;
         };
-        let mut done = ctx.input(|i| i.key_pressed(egui::Key::Enter));
-        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let (mut done, mut close) = (false, false);
+        if free {
+            let mut later = std::mem::take(&mut self.event_list.later);
+            ctx.input_mut(|i| {
+                i.events.splice(0..0, later.drain(..));
+                let ends = |e: &E| {
+                    matches!(e, E::Key { key, pressed: true, .. }
+                        if matches!(key, K::Enter | K::Escape))
+                };
+                if let Some(at) = i.events.iter().position(ends) {
+                    // What follows is not for the dialog any more.
+                    let (after, others): (Vec<_>, Vec<_>) =
+                        i.events.drain(at + 1..).partition(ordered);
+                    later = after;
+                    i.events.extend(others);
+                }
+            });
+            if !later.is_empty() {
+                ctx.request_repaint();
+            }
+            self.event_list.later = later;
+            done = ctx.input(|i| i.key_pressed(K::Enter));
+            close = ctx.input(|i| i.key_pressed(K::Escape));
+            if let Dialog::Go(go) = &mut dialog
+                && (go.fresh || ctx.memory(|m| m.focused().is_none()))
+            {
+                // Its field has no keyboard yet, so it is told of this frame.
+                if go.fresh {
+                    event_typing::select_all(ctx, place_id(), &go.typed.text);
+                }
+                let own = |e: &mut E| {
+                    ordered(e)
+                        && !matches!(
+                            e,
+                            E::Key {
+                                key: K::Enter | K::Escape,
+                                ..
+                            }
+                        )
+                };
+                let told = ctx.input_mut(|i| i.events.extract_if(.., own).collect());
+                type_into(ctx, place_id(), &mut go.typed.text, &mut go.fresh, told);
+                go.fresh = false;
+                ctx.memory_mut(|m| m.request_focus(place_id()));
+            }
+        }
         egui::Modal::new("event list dialog".into()).show(ctx, |ui| {
+            if !free {
+                ui.disable();
+            }
             match &mut dialog {
-                Dialog::Go(units, words, error) => {
+                Dialog::Go(go) => {
                     ui.set_width(230.);
                     ui.heading("Go To");
-                    let before = *units;
+                    let before = go.units;
                     let now = Units::ALL.iter().find(|u| u.0 == before);
                     egui::ComboBox::from_label("Time Scale")
                         .selected_text(now.map_or("", |u| u.1))
                         .show_ui(ui, |ui| {
                             for (value, name) in Units::ALL {
-                                ui.selectable_value(units, value, name);
+                                ui.selectable_value(&mut go.units, value, name);
                             }
                         });
-                    if before != *units {
-                        *words = self.place_again(words, before, *units);
+                    if before != go.units {
+                        self.go_by(before, go);
                     }
                     ui.horizontal(|ui| {
                         ui.label("Location");
-                        let field = egui::TextEdit::singleline(words).desired_width(120.);
+                        let field = egui::TextEdit::singleline(&mut go.typed.text)
+                            .id(place_id())
+                            .desired_width(120.);
                         let field = ui.add(field);
-                        if ui.memory(|m| m.focused().is_none()) && !done {
+                        if free && ui.memory(|m| m.focused().is_none()) && !done {
                             field.request_focus();
                         }
                     });
-                    if !error.is_empty() {
-                        ui.colored_label(RED, error.as_str());
+                    if !go.error.is_empty() {
+                        ui.colored_label(RED, go.error.as_str());
                     }
                 }
                 Dialog::Filter(filter) => {
@@ -1578,9 +1883,9 @@ impl Studio {
         }
         if done {
             match &mut dialog {
-                Dialog::Go(units, words, error) => match self.go_to_event(track, *units, words) {
+                Dialog::Go(go) => match self.go_to_event(track, go) {
                     Ok(()) => return,
-                    Err(e) => *error = e.to_string(),
+                    Err(e) => go.error = e.to_string(),
                 },
                 Dialog::Filter(filter) => {
                     self.event_list.filter = filter.clone();
@@ -1590,45 +1895,21 @@ impl Studio {
         }
         self.event_list.dialog = Some(dialog);
     }
-    /// The same place on another time scale, or the insertion point.
-    fn place_again(&self, words: &str, from: Units, to: Units) -> String {
+    /// Writes the same place on another time scale. One that cannot be read
+    /// stays to be corrected.
+    fn go_by(&self, from: Units, go: &mut Go) {
         let empty = blank();
         let doc = self.doc.as_ref().unwrap_or(&empty);
-        let bars = Bars::new(doc, &self.score);
-        let frame = rulers::read(from, words, &bars).unwrap_or(self.cursor);
-        rulers::show(to, frame, &bars)
+        let bars = self.event_bars(doc);
+        let how = How {
+            units: from,
+            ends: false,
+        };
+        if let Ok(tick) = go.typed.place(how, &bars) {
+            let text = event_rows::show_place(go.units, tick, &bars);
+            (go.typed, go.fresh) = (Typed::new(text, Some(tick)), true);
+        }
     }
-}
-/// A field over the list. All of a fresh one is selected.
-fn typed_field(
-    ui: &mut egui::Ui,
-    id: egui::Id,
-    place: Rect,
-    words: &mut String,
-    ink: C,
-    own: bool,
-    fresh: bool,
-) -> egui::Response {
-    use egui::text::{CCursor, CCursorRange};
-    if fresh {
-        let mut state = egui::text_edit::TextEditState::default();
-        let end = CCursor::new(words.chars().count());
-        let all = CCursorRange::two(CCursor::new(0), end);
-        state.cursor.set_char_range(Some(all));
-        state.store(ui.ctx(), id);
-    }
-    ui.painter().rect_filled(place, 0., WELL);
-    let edit = egui::TextEdit::singleline(words)
-        .id(id)
-        .frame(false)
-        .margin(egui::Margin::symmetric(4, 0))
-        .font(FontId::proportional(11.))
-        .text_color(ink);
-    let edit = ui.put(place, edit);
-    if own && !edit.has_focus() {
-        edit.request_focus();
-    }
-    edit
 }
 fn filter_choices(ui: &mut egui::Ui, filter: &mut Filter) {
     ui.radio_value(&mut filter.way, Way::All, "All");
