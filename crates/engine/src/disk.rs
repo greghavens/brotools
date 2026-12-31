@@ -59,6 +59,8 @@ pub(super) struct Lost {
     pub gap: bool,
     /// The same for the frames before.
     pub lacked: bool,
+    /// The player for keys lacks something in this block.
+    pub keys: bool,
     /// Why something cannot be read that goes into a file.
     pub fault: Option<String>,
 }
@@ -92,15 +94,11 @@ impl Media {
             Kind::Disk(own) => Ok(Arc::new(own.read(0..own.frames)?)),
         }
     }
-    /// A part of it, silent where it can no longer be read.
-    pub fn part(&self, range: Range<usize>) -> Cow<'_, [Frame]> {
-        match &self.kind {
+    pub fn part(&self, range: Range<usize>) -> Result<Cow<'_, [Frame]>> {
+        Ok(match &self.kind {
             Kind::Held(audio) => Cow::Borrowed(&audio[range]),
-            Kind::Disk(own) => {
-                let count = range.len();
-                Cow::Owned(own.read(range).unwrap_or_else(|_| vec![[0.; 2]; count]))
-            }
-        }
+            Kind::Disk(own) => Cow::Owned(own.read(range)?),
+        })
     }
     /// Whether both have the same samples.
     pub fn sounds_like(&self, other: &Self) -> Result<bool> {
@@ -166,24 +164,31 @@ pub(super) struct Recording {
     cache: Arc<Cache>,
 }
 impl Recording {
+    /// Also whether it has two channels. None if it has to be decoded as a whole.
     /// `expected` is its identity.
     pub fn open(
         path: &Path,
-        layout: wav::Layout,
+        hz: u32,
         expected: Option<&str>,
         cache: &Arc<Cache>,
-    ) -> Result<Media> {
+    ) -> Result<Option<(Media, bool)>> {
         static NEXT: AtomicU32 = AtomicU32::new(1);
         let (hash, verified) = assets::Verified::new(File::open(path)?, path, &|| false)?;
         if expected.is_some_and(|e| *e != hash) {
             return Err(super::mismatch(path).into());
         }
+        let blocks = verified.blocks();
+        // Of the very bytes that were hashed.
+        let fits = |l: &wav::Layout| l.spec.sample_rate == hz && matches!(l.spec.channels, 1 | 2);
+        let Some(layout) = wav::layout(verified)?.filter(fits) else {
+            return Ok(None);
+        };
         let mut own = Self {
             path: path.into(),
             at: layout.at,
             spec: layout.spec,
             frames: layout.frames,
-            blocks: verified.into_blocks(),
+            blocks,
             last: Mutex::default(),
             sound: [0; 32],
             summary: Arc::new(sound::Summary::new(&[])),
@@ -204,10 +209,11 @@ impl Recording {
             summary.add(&frames);
         }
         (own.sound, own.summary) = (sound.finalize().into(), Arc::new(summary.finish()));
-        Ok(Media {
+        let media = Media {
             mark: Default::default(),
             kind: Kind::Disk(Arc::new(own)),
-        })
+        };
+        Ok(Some((media, layout.spec.channels == 2)))
     }
     fn align(&self) -> usize {
         usize::from(self.spec.channels) * usize::from(self.spec.bits_per_sample / 8)
@@ -324,8 +330,10 @@ pub(super) struct Cache {
 struct Filled {
     /// Whose page each slot has, as far as they are in use.
     owners: Vec<(Weak<Recording>, usize)>,
-    /// What could not be read, and when that was tried.
-    failed: HashMap<u64, Instant>,
+    /// Where to look for the next slot that is free.
+    next: usize,
+    /// Recordings that could not be read, and when that may be tried again.
+    failed: HashMap<u32, Instant>,
 }
 #[derive(Default)]
 struct Heads {
@@ -345,8 +353,10 @@ impl Default for Cache {
 /// Where a player is, and what it plays from the disk.
 pub(super) struct Head {
     pub at: AtomicU64,
-    /// Another place it may go to, as the start of its loop.
+    /// Where it is about to jump.
     pub next: AtomicU64,
+    /// Where its loop starts.
+    start: u64,
     rate: u32,
     parts: Vec<Part>,
 }
@@ -362,7 +372,7 @@ impl Head {
     /// None if it plays nothing from the disk.
     pub fn new<'a>(
         rate: u32,
-        (at, next): (u64, u64),
+        (at, start): (u64, u64),
         parts: impl Iterator<Item = (Range<u64>, u64, &'a Media)>,
     ) -> Option<Arc<Self>> {
         let parts = parts.filter_map(|(range, from, media)| match &media.kind {
@@ -377,7 +387,8 @@ impl Head {
         (!parts.is_empty()).then(|| {
             Arc::new(Self {
                 at: at.into(),
-                next: next.into(),
+                next: at.into(),
+                start,
                 rate,
                 parts,
             })
@@ -408,12 +419,16 @@ impl Head {
         let others = lock(&cache.heads).all.clone();
         let others = others.iter().filter_map(Weak::upgrade);
         others.for_each(|h| h.wants(AHEAD[0], &mut kept));
-        let (own, kept) = (sorted(own), sorted(kept));
-        while cache.fill(&own, &kept) {}
+        let kept = keys(&sorted(kept));
+        // Each once, whatever becomes of it.
+        for page in sorted(own) {
+            cache.bring(&page, &kept, true);
+        }
     }
     fn wants(&self, seconds: f64, all: &mut Vec<Page>) {
         let ahead = (f64::from(self.rate) * seconds) as u64;
-        for at in [&self.at, &self.next].map(|at| at.load(Relaxed)) {
+        let places = [&self.at, &self.next].map(|at| at.load(Relaxed));
+        for at in places.into_iter().chain([self.start]) {
             let end = at.saturating_add(ahead);
             for part in &self.parts {
                 let (from, to) = (part.range.start.max(at), part.range.end.min(end));
@@ -438,64 +453,89 @@ fn sorted(mut all: Vec<Page>) -> Vec<Page> {
     all
 }
 impl Cache {
-    /// Reads a few of these pages that are not there yet, in place of any but those to
-    /// be kept. Returns whether there are more.
-    fn fill(&self, wanted: &[Page], kept: &[Page]) -> bool {
-        const ONCE: usize = 8;
-        let mut filled = lock(&self.filled);
-        let failed = &mut filled.failed;
-        failed.retain(|_, at| at.elapsed() < Duration::from_secs(1));
-        let missing = wanted.iter().filter(|(_, of, page)| {
-            of.pages[*page].load(Relaxed) == 0 && !failed.contains_key(&of.key(*page))
-        });
-        let missing = missing.take(ONCE + 1).collect::<Vec<_>>();
-        if missing.is_empty() {
-            return false;
-        }
-        let keys = kept.iter().map(|(_, of, page)| of.key(*page));
-        let keys = keys.collect::<HashSet<_>>();
-        let mut old = 0;
-        for (_, of, page) in missing.iter().take(ONCE) {
-            let range = page * PAGE..((page + 1) * PAGE).min(of.frames);
-            let Ok(frames) = of.read(range) else {
-                filled.failed.insert(of.key(*page), Instant::now());
-                continue;
-            };
-            let place = if filled.owners.len() < PAGES {
-                filled.owners.push((Weak::new(), 0));
-                filled.owners.len() - 1
-            } else {
-                let mut rest = filled.owners.iter().enumerate().skip(old);
-                let free = rest.find(|(_, (of, page))| {
-                    of.upgrade().is_none_or(|of| !keys.contains(&of.key(*page)))
-                });
-                let Some((place, _)) = free else {
-                    return false;
-                };
-                old = place + 1;
-                place
-            };
-            let (last, had) = &filled.owners[place];
-            if let Some(last) = last.upgrade() {
-                last.pages[*had].store(0, Relaxed);
-            }
-            let slot = &self.slots[place];
-            slot.key.store(0, Relaxed);
-            fence(Release);
-            let room = slot.room.get_or_init(|| {
-                let room = std::iter::repeat_with(AtomicU64::default);
-                room.take(PAGE).collect()
-            });
-            for (room, frame) in room.iter().zip(&frames) {
-                let [left, right] = frame.map(|x| u64::from(x.to_bits()));
-                room.store(left | right << 32, Relaxed);
-            }
-            slot.key.store(of.key(*page), Release);
-            of.pages[*page].store(place as u32 + 1, Release);
-            filled.owners[place] = (Arc::downgrade(of), *page);
-        }
-        missing.len() > ONCE
+    fn waits(&self, page: &Page) -> bool {
+        page.1.pages[page.2].load(Relaxed) == 0
     }
+    /// Reads a page that is not there yet, in place of any but those to be kept. One of
+    /// a recording that failed is only tried `again` after a while.
+    fn bring(&self, wanted: &Page, kept: &HashSet<u64>, again: bool) {
+        let (_, of, page) = wanted;
+        let failed = lock(&self.filled).failed.get(&of.id).copied();
+        let ready = failed.is_none_or(|until| again && until <= Instant::now());
+        if !self.waits(wanted) || !ready {
+            return;
+        }
+        // Nobody else waits for this.
+        let began = Instant::now();
+        let read = of.read(page * PAGE..((page + 1) * PAGE).min(of.frames));
+        let mut filled = lock(&self.filled);
+        let Ok(frames) = read else {
+            let pause = Duration::from_secs(1).max(began.elapsed() * 8);
+            filled.failed.insert(of.id, Instant::now() + pause);
+            return;
+        };
+        filled.failed.remove(&of.id);
+        if !self.waits(wanted) {
+            return;
+        }
+        let place = if filled.owners.len() < PAGES {
+            filled.owners.push((Weak::new(), 0));
+            filled.owners.len() - 1
+        } else {
+            let from = filled.next;
+            let mut all = (from..PAGES).chain(0..from);
+            let free = all.find(|n| {
+                let (of, page) = &filled.owners[*n];
+                of.upgrade().is_none_or(|of| !kept.contains(&of.key(*page)))
+            });
+            let Some(place) = free else { return };
+            filled.next = (place + 1) % PAGES;
+            place
+        };
+        let (last, had) = &filled.owners[place];
+        if let Some(last) = last.upgrade() {
+            last.pages[*had].store(0, Relaxed);
+        }
+        let slot = &self.slots[place];
+        slot.key.store(0, Relaxed);
+        fence(Release);
+        let room = slot.room.get_or_init(|| {
+            let room = std::iter::repeat_with(AtomicU64::default);
+            room.take(PAGE).collect()
+        });
+        for (room, frame) in room.iter().zip(&frames) {
+            let [left, right] = frame.map(|x| u64::from(x.to_bits()));
+            room.store(left | right << 32, Relaxed);
+        }
+        slot.key.store(of.key(*page), Release);
+        of.pages[*page].store(place as u32 + 1, Release);
+        filled.owners[place] = (Arc::downgrade(of), *page);
+    }
+    /// Goes through these once. What failed before comes last, and only one of it, so
+    /// that it holds up nothing else.
+    fn pass(&self, wanted: &[Page]) {
+        let kept = keys(wanted);
+        for page in wanted {
+            self.bring(page, &kept, false);
+        }
+        let now = Instant::now();
+        let due = {
+            let filled = lock(&self.filled);
+            let due = |p: &&Page| {
+                filled
+                    .failed
+                    .get(&p.1.id)
+                    .is_some_and(|until| *until <= now)
+            };
+            wanted.iter().filter(|p| self.waits(p)).find(due)
+        };
+        if let Some(page) = due {
+            self.bring(page, &kept, true);
+        }
+    }
+}
+fn keys(all: &[Page]) -> HashSet<u64> {
+    all.iter().map(|(_, of, page)| of.key(*page)).collect()
 }
 /// Keeps ahead of all players for as long as there are any.
 fn run(cache: &Weak<Cache>) {
@@ -512,12 +552,9 @@ fn run(cache: &Weak<Cache>) {
         let mut wanted = Vec::new();
         all.iter().for_each(|h| h.wants(AHEAD[0], &mut wanted));
         drop(all);
-        let wanted = sorted(wanted);
-        let more = cache.fill(&wanted, &wanted);
+        cache.pass(&sorted(wanted));
         drop(cache);
-        if !more {
-            thread::sleep(Duration::from_millis(10));
-        }
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
