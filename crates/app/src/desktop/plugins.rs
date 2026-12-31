@@ -339,6 +339,7 @@ enum Wish {
     Slot(usize),
     Chain(Change),
     Target,
+    Safe(bool),
     Compare,
     Take(Preset),
     /// The next one while listening through the list by itself.
@@ -723,6 +724,10 @@ impl Studio {
                 *target = (*target != Some(rack.id)).then_some(rack.id);
                 return Ok(true);
             }
+            Wish::Safe(on) => {
+                self.set_safe(at, brotools_engine::Part::Insert(slot), on)?;
+                return Ok(true);
+            }
             Wish::Chain(change) => {
                 let removed = matches!(change, Change::Remove(_));
                 let replaced = matches!(change, Change::Replace(..));
@@ -1043,23 +1048,14 @@ impl Look<'_> {
         if let Some(asked) = self.settings(ui, all, insert) {
             wish = Some(asked);
         }
-        // The engine has no automation of plug-in controls yet.
-        for (top, name, word, help) in [
-            (
-                20.,
-                "Automation",
-                "Auto",
-                "Plug-in controls cannot be automated yet",
-            ),
-            (
-                38.,
-                "Automation Safe",
-                "Safe",
-                "Plug-in controls cannot be automated yet",
-            ),
-        ] {
-            let face = Key::new(name, help).enabled(false);
-            plate(ui, at(top, 262., 17., 32.), face, word);
+        // Their automation plays, and nothing writes it yet.
+        let help = "Choosing plug-in controls for automation is not available yet";
+        let face = Key::new("Automation", help).enabled(false);
+        plate(ui, at(20., 262., 17., 32.), face, "Auto");
+        let help = "Automation Safe: no mode writes the controls of this plug-in";
+        let face = Key::new("Automation Safe", help).lit(insert.safe, RED);
+        if plate(ui, at(38., 262., 17., 32.), face, "Safe").clicked() {
+            wish = Some(Wish::Safe(!insert.safe));
         }
         let face = Key::new("Effect Bypass", "Effect Bypass").lit(insert.bypass, ORANGE);
         if plate(ui, at(20., 305., 17., 50.), face, "Bypass").clicked() {
@@ -1860,6 +1856,26 @@ mod tests {
         let (path, pool) = (app.path.clone(), app.pool.clone());
         app.refresh(next, path, pool)?;
         assert_eq!(app.rack.open[0].track, 1);
+        Ok(())
+    }
+    #[test]
+    fn a_plug_in_is_made_safe_in_its_window() -> Result<()> {
+        let mut desk = Desk::new(&["comp", "comp"])?;
+        let safe = |desk: &Desk| {
+            let own = desk.studio.doc.as_ref().unwrap().tracks[0].inserts.iter();
+            own.map(|i| i.safe).collect::<Vec<_>>()
+        };
+        desk.click("Safe");
+        assert_eq!(safe(&desk), [true, false]);
+        // Other changes leave it, and it goes where its plug-in goes.
+        desk.click("Bypass");
+        assert_eq!(safe(&desk), [true, false]);
+        desk.studio.change_chain(0, Change::Swap(0, 1))?;
+        assert_eq!(safe(&desk), [false, true]);
+        for _ in 0..3 {
+            desk.studio.run(Action::Undo(false))?;
+        }
+        assert_eq!(safe(&desk), [false, false]);
         Ok(())
     }
     #[test]
