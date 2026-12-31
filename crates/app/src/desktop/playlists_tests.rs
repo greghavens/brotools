@@ -460,7 +460,7 @@ fn playlists_aside_have_no_strip_no_block_and_no_clip_to_go_to() -> Result<()> {
     let two = track(&w.studio, "two");
     let spots = |s: &Studio| {
         let all = tracks::listed(doc(s)).into_values();
-        all.map(|r| r.0).collect::<Vec<_>>()
+        all.map(|r| r.spot).collect::<Vec<_>>()
     };
     assert_eq!(spots(&w.studio), [Some((two, 0))]);
     fresh(&mut w.studio, "two");
@@ -509,5 +509,68 @@ fn whatever_deletes_playlists_says_so_first() -> Result<()> {
         let said = texts(&mut w.studio, |s, ctx| s.freezer_window(ctx));
         assert_eq!(said.contains(&commit), says, "{name} {source:?}");
     }
+    Ok(())
+}
+
+#[test]
+fn a_recording_of_a_pair_aside_keeps_both_sides() -> Result<()> {
+    let mut w = Window::new()?;
+    // Both tracks are pairs, and only the first plays: a side of one file each.
+    let next = w.studio.doc.as_mut().unwrap();
+    let mut clip = next.tracks[0].clips[0].clone();
+    let blank = next.tracks[1].clone();
+    next.tracks.clear();
+    for (group, name) in [(1, "Room"), (2, "Hall")] {
+        for (side, end) in [(1, "L"), (2, "R")] {
+            let mut track = blank.clone();
+            track.name = format!("{name} · {end}");
+            track.props.mark = Default::default();
+            clip.props.channel = Some(side - 1);
+            track.clips = if group == 1 {
+                vec![clip.clone()]
+            } else {
+                vec![]
+            };
+            track.take = Some(brotools_engine::Take {
+                group,
+                lane: 0,
+                side,
+            });
+            next.tracks.push(track);
+        }
+    }
+    next.mark_tracks();
+    fresh(&mut w.studio, "Room · L");
+    let own = doc(&w.studio);
+    let rows = tracks::listed(own).into_values().collect::<Vec<_>>();
+    assert!(rows.len() == 1 && rows[0].spot.is_none());
+    let held = tracks::whole(own, rows[0].lane, rows[0].clip);
+    assert_eq!(held.props.channel, None);
+    let hall = track(&w.studio, "Hall · L");
+    let mut next = own.clone();
+    let path = w.studio.path.clone();
+    next.lay_clip(&path, &held, hall, 0, (false, false))?;
+    let sides = next.linked([hall]).into_iter();
+    let sides = sides.map(|i| next.tracks[i].clips[0].props.channel);
+    assert_eq!(sides.collect::<Vec<_>>(), [Some(0), Some(1)]);
+    Ok(())
+}
+
+#[test]
+fn an_audiosuite_key_stays_on_its_track() -> Result<()> {
+    let mut w = Window::new()?;
+    let gate = brotools_engine::plugins::spec("gate").unwrap();
+    w.studio.open_audiosuite(gate);
+    let key = |s: &Studio| s.suites.keys().next().unwrap();
+    w.studio.suites.set_key("one");
+    fresh(&mut w.studio, "one");
+    assert_eq!(key(&w.studio).as_deref(), Some("one.01"));
+    // The playlist that is aside is not offered, and not taken for a key.
+    let offered = w.studio.key_names();
+    assert_eq!(offered, ["one.01", "two"]);
+    show(&mut w.studio, 0, "one");
+    assert_eq!(key(&w.studio).as_deref(), Some("one"));
+    w.studio.action(Action::Undo(false));
+    assert_eq!(key(&w.studio).as_deref(), Some("one.01"));
     Ok(())
 }

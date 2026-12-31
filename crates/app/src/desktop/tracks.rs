@@ -895,7 +895,7 @@ impl Studio {
         let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, 0.);
         area.show_rows(ui, 16., names.len(), |ui, seen| {
             for n in seen {
-                let (spot, clip) = names[n].1;
+                let Listing { spot, clip, lane } = names[n].1;
                 let name = &label(n);
                 let on = is_sought(n) || spot.is_some() && self.selection == spot;
                 let (r, press) = row(ui, n, on);
@@ -911,7 +911,7 @@ impl Studio {
                     go = Some((spot, clip.start, row_of(clip)));
                 }
                 if press.drag_started() {
-                    held = Some(whole(doc, spot, clip));
+                    held = Some(whole(doc, lane, clip));
                 }
             }
         });
@@ -940,25 +940,41 @@ impl Studio {
         }
     }
 }
-/// Where a recording is on a track, if it is, and a clip of it.
-type Spot<'a> = (Option<(usize, usize)>, &'a brotools_engine::Clip);
+/// A row of the Clip List.
+pub(super) struct Listing<'a> {
+    /// Where the recording shows on a track, if it does.
+    pub spot: Option<(usize, usize)>,
+    pub clip: &'a brotools_engine::Clip,
+    /// The lane that the clip is on, which can be aside.
+    pub lane: Option<usize>,
+}
 /// Every recording of the session. One that shows somewhere is found there. What
 /// only playlists aside use can be placed again, but has no place now.
-pub(super) fn listed(doc: &Session) -> std::collections::BTreeMap<Row, Spot<'_>> {
+pub(super) fn listed(doc: &Session) -> std::collections::BTreeMap<Row, Listing<'_>> {
     let mut names = std::collections::BTreeMap::new();
     let (seen, hidden) = doc.rows().partition::<Vec<_>, _>(|&i| board::seen(doc, i));
     for i in seen.into_iter().chain(hidden) {
-        for (j, c) in doc.tracks[i].clips.iter().enumerate() {
-            names.entry(row_of(c)).or_insert((Some((i, j)), c));
+        for (j, clip) in doc.tracks[i].clips.iter().enumerate() {
+            names.entry(row_of(clip)).or_insert(Listing {
+                spot: Some((i, j)),
+                clip,
+                lane: Some(i),
+            });
         }
     }
-    for c in &doc.loose {
+    for clip in &doc.loose {
         // The whole recording is what gets dragged, not a trimmed copy.
-        names.entry(row_of(c)).or_insert((None, c)).1 = c;
+        let spot = names.get(&row_of(clip)).and_then(|row| row.spot);
+        let lane = None;
+        names.insert(row_of(clip), Listing { spot, clip, lane });
     }
-    for t in doc.tracks.iter().filter(|t| t.props.aside) {
-        for c in &t.clips {
-            names.entry(row_of(c)).or_insert((None, c));
+    for i in (0..doc.tracks.len()).filter(|&i| doc.is_aside(i)) {
+        for clip in &doc.tracks[i].clips {
+            names.entry(row_of(clip)).or_insert(Listing {
+                spot: None,
+                clip,
+                lane: Some(i),
+            });
         }
     }
     names
@@ -1034,17 +1050,18 @@ pub(super) fn row_of(clip: &brotools_engine::Clip) -> Row {
     let right = clip.right.as_ref().map(|r| r.media.clone());
     (title(clip), clip.media.clone(), right)
 }
-/// What a row of the Clip List stands for, which is on a track at `spot`. Where
+/// What a row of the Clip List stands for, whose clip is on this lane. Where
 /// each side of a linked pair plays its own channel of one recording, that is
 /// both of them.
 pub(super) fn whole(
     doc: &brotools_engine::Session,
-    spot: Option<(usize, usize)>,
+    lane: Option<usize>,
     clip: &brotools_engine::Clip,
 ) -> brotools_engine::Clip {
     let mut out = clip.clone();
-    let Some((i, _)) = spot else { return out };
-    let mut others = doc.linked([i]).into_iter().filter(|t| *t != i);
+    let Some(i) = lane else { return out };
+    // Also of a pair that is aside.
+    let mut others = doc.sides(i).into_iter().filter(|t| *t != i);
     let twin = |c: &brotools_engine::Clip| {
         (&c.media, c.start, c.offset, c.frames)
             == (&clip.media, clip.start, clip.offset, clip.frames)
