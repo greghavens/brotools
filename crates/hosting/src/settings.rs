@@ -377,7 +377,7 @@ impl Ledger {
         let Some(mut parted) = self.parted.take_if(|p| p.closing) else {
             return;
         };
-        self.owner = Some(parted.own).filter(|_| !parted.ended);
+        self.owner = (!parted.ended).then_some(parted.own);
         (self.closing, self.handing) = (true, false);
         let kept = &mut *parted.kept;
         std::mem::swap(&mut self.state, &mut kept.state);
