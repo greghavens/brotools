@@ -980,7 +980,7 @@ fn strip(
                 ui,
                 at(y + 215., 3., 246., cap),
                 &mut gain,
-                riding::What::Volume.is_trimmed(track),
+                track.props.automation.trim,
             );
             ask = held.then_some(Ask::Touch(riding::What::Volume)).or(ask);
         }

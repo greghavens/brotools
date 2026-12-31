@@ -465,7 +465,7 @@ impl Controls<'_> {
                 ui,
                 places.fader,
                 &mut next.gain,
-                riding::What::Send(0).is_trimmed(self.track),
+                self.track.props.automation.trim,
             );
             if (held || typed)
                 && let Ok(slot) = u8::try_from(slot)
