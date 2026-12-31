@@ -56,7 +56,8 @@ pub(super) enum Ask {
     /// Puts the insertion point into this lane here.
     Seek(u64, u64),
     Zoom(u64, f32),
-    Say(String),
+    /// A press in this lane that edits nothing, and why if that has a reason.
+    Touch(u64, Option<String>),
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Zone {
@@ -197,7 +198,14 @@ impl Hand {
             }
         }
     }
-    /// The tracks that go along, and how many of the group are frozen.
+    /// The range that it trims.
+    pub fn trims(&self) -> Option<&Range<u64>> {
+        match &self.kind {
+            Kind::Trim { range, .. } => Some(range),
+            Kind::Point { .. } => None,
+        }
+    }
+    /// The tracks that go along, and how many of the group stay as they are.
     fn others(&self, doc: &Session) -> (BTreeSet<usize>, usize) {
         others(doc, self.track, self.what, self.alone)
     }
@@ -229,7 +237,8 @@ impl Hand {
         Ok((next, apart + frozen))
     }
 }
-/// The tracks whose curve is edited with this one, and how many more are frozen.
+/// The tracks whose curve is edited with this one. The others of the group stay
+/// as they are, for they are frozen or have no such lane, and are counted.
 pub(super) fn others(
     doc: &Session,
     track: usize,
@@ -238,10 +247,13 @@ pub(super) fn others(
 ) -> (BTreeSet<usize>, usize) {
     let all = doc.point_followers(track, what.attribute(), alone);
     let count = all.len();
-    let free = all.into_iter().filter(|&i| doc.tracks[i].frozen.is_none());
-    let free = free.collect::<BTreeSet<_>>();
-    let frozen = count - free.len();
-    (free, frozen)
+    let free = |&i: &usize| {
+        let track = &doc.tracks[i];
+        track.frozen.is_none() && what.has_lane(track)
+    };
+    let free = all.into_iter().filter(free).collect::<BTreeSet<_>>();
+    let left = count - free.len();
+    (free, left)
 }
 /// Tells of tracks that had no part in an edit of their group.
 pub(super) fn apart(count: usize) -> String {
@@ -293,7 +305,8 @@ pub(super) fn show(
         Zone::Zoom if clicked => {
             return Some(Ask::Zoom(frame, if held.alt { 0.5 } else { 2. }));
         }
-        Zone::Zoom | Zone::Nothing => return None,
+        Zone::Zoom => return None,
+        Zone::Nothing => return Some(Ask::Touch(id, None)),
         Zone::Select if touch.double_clicked() => {
             return Some(match between(sight, i, trace, frame) {
                 Some((from, to)) => Ask::Between(id, from, to),
@@ -302,11 +315,12 @@ pub(super) fn show(
         }
         Zone::Select if clicked => return Some(Ask::Seek(id, (sight.snap)(frame, held))),
         Zone::Select => return Some(Ask::Select(id, (sight.snap)(frame, held))),
-        Zone::Trim if clicked => return None,
+        Zone::Trim if clicked => return Some(Ask::Touch(id, None)),
         _ => {}
     }
+    let say = |why: &str| Some(Ask::Touch(id, Some(why.into())));
     if let Some(why) = refusal(sight, i, what) {
-        return Some(Ask::Say(why.into()));
+        return say(why);
     }
     let start = |kind| Hand::new(sight, own, at, kind);
     let hold = |hand| pulled(ui, lane, sight, hand);
@@ -320,7 +334,7 @@ pub(super) fn show(
                     hand.edits = vec![PointEdit::Remove { frame }];
                     Some(Ask::Done(hand))
                 }
-                true => None,
+                true => Some(Ask::Touch(id, None)),
                 false => hold(hand),
             }
         }
@@ -330,7 +344,7 @@ pub(super) fn show(
             let beside = match (smart, held.alt, held.shift, held.command) {
                 (false, true, true, false) => Some(n),
                 (false, true, false, true) => Some(n.wrapping_sub(1)),
-                (_, true, ..) => return None,
+                (_, true, ..) => return Some(Ask::Touch(id, None)),
                 _ => None,
             };
             let last = trace.before(u64::MAX);
@@ -341,7 +355,7 @@ pub(super) fn show(
             let frame = (sight.snap)(frame, held);
             let knob = what.knob();
             if knob.is_some_and(|knob| sight.doc.has_point(i, knob, frame)) {
-                return Some(Ask::Say(THERE.into()));
+                return say(THERE);
             }
             let part = beside.map_or_else(|| trace.at(frame), |f| trace.at(f));
             let mut hand = start(Kind::Point { frame, part });
@@ -350,7 +364,7 @@ pub(super) fn show(
             hand.from.x = (sight.x)(frame);
             hand.edits = vec![PointEdit::Add { frame, at: level }];
             if (!clicked || level.is_some()) && hand.meets(sight.doc) {
-                return Some(Ask::Say(THERE_TOO.into()));
+                return say(THERE_TOO);
             }
             match clicked {
                 true => Some(Ask::Done(hand)),
@@ -363,11 +377,11 @@ pub(super) fn show(
             let clips = sight.doc.tracks[i].clips.iter().map(|c| c.span());
             let clip = || clips.rev().find(|s| s.contains(&frame));
             let Some(range) = chosen.or_else(clip) else {
-                return Some(Ask::Say("Select a range to trim its automation".into()));
+                return say("Select a range to trim its automation");
             };
             let part = trace.at(frame);
             if what.is_level() && what.value_at(part) <= 0. {
-                return Some(Ask::Say("The automation is all the way down here".into()));
+                return say("The automation is all the way down here");
             }
             hold(start(Kind::Trim { range, part }))
         }
@@ -465,7 +479,39 @@ impl Studio {
     pub(super) fn chosen_lane(&self) -> Option<(usize, u64, What)> {
         let span = self.span.as_ref().filter(|_| self.selection.is_none())?;
         let (track, lane) = (*span.tracks().start(), span.lane()?);
-        Some((track, lane, self.auto_lanes.what(track, lane)?))
+        let what = self.lane_at(self.doc.as_ref()?, track, lane)?;
+        Some((track, lane, what))
+    }
+    /// What this lane shows, if it can be seen: it is open, and its track is
+    /// neither hidden nor in a closed folder. No other lane is ever in use.
+    pub(super) fn lane_at(&self, doc: &Session, track: usize, lane: u64) -> Option<What> {
+        let own = doc.tracks.get(track).filter(|_| board::seen(doc, track))?;
+        let what = self.auto_lanes.what(track, lane)?;
+        what.is_there(own).then_some(what)
+    }
+    /// Decides what is in use, after everything that can change it and ahead of
+    /// every command: a clip that is picked, or a range or a point, which can be
+    /// one in a lane. A lane that cannot be seen is lost.
+    pub(super) fn settle_use(&mut self) {
+        let in_lane = self.span.as_ref().is_some_and(|s| s.lane().is_some());
+        if in_lane && self.selection.is_some() {
+            self.span = None;
+        } else if in_lane && self.chosen_lane().is_none() {
+            self.lose_lane();
+        }
+        self.auto_lanes.lost = self.lost_lane();
+    }
+    /// A press in this lane, whatever it does there. The insertion point stays
+    /// where the cursor is. `trims` is a range that goes on to be the selection.
+    pub(super) fn work_in_lane(&mut self, i: usize, lane: u64, trims: Option<&Range<u64>>) {
+        if self.chosen_lane().is_some_and(|l| (l.0, l.1) == (i, lane)) {
+            return;
+        }
+        let range = self.span.as_ref().map(tools::Span::range);
+        let range = range.filter(|r| trims == Some(r));
+        let range = range.unwrap_or(self.cursor..self.cursor);
+        self.choose_lane(i);
+        self.span = Some(tools::Span::over(i..=i, &range).in_lane(Some(lane)));
     }
     /// Whether the selection or the insertion point is in a lane, so that no clip
     /// is meant.
