@@ -167,11 +167,11 @@ pub(super) fn listed(doc: &Session) -> Result<BTreeMap<PathBuf, Option<String>>>
 /// Every media reference of a session with its identity.
 pub(super) fn sources(doc: &Session) -> impl Iterator<Item = (&Path, Option<&str>)> {
     let tracks = doc.tracks.iter().flat_map(|t| {
-        let clips = t.recordings().flat_map(|c| c.files());
+        let clips = t.recordings().flat_map(|c| c.sources());
         let sounds = t.inserts.iter().filter_map(|i| i.impulse.as_ref());
         clips.chain(sounds.map(|i| (i.media.as_path(), i.sha256.as_deref())))
     });
-    tracks.chain(doc.loose.iter().flat_map(|c| c.files()))
+    tracks.chain(doc.loose.iter().flat_map(|c| c.sources()))
 }
 /// The same, to change them.
 pub(super) fn references(
@@ -180,11 +180,11 @@ pub(super) fn references(
     let tracks = doc.tracks.iter_mut().flat_map(|t| {
         let frozen = t.frozen.iter_mut().flat_map(|f| &mut f.clips);
         let clips = t.clips.iter_mut().chain(frozen);
-        let clips = clips.flat_map(|c| c.files_mut());
+        let clips = clips.flat_map(|c| c.sources_mut());
         let sounds = t.inserts.iter_mut().filter_map(|i| i.impulse.as_mut());
         clips.chain(sounds.map(|i| (&mut i.media, &mut i.sha256)))
     });
-    tracks.chain(doc.loose.iter_mut().flat_map(|c| c.files_mut()))
+    tracks.chain(doc.loose.iter_mut().flat_map(|c| c.sources_mut()))
 }
 impl super::plugins::Impulse {
     /// Refer to a sound file from this project, and to what it holds now.
