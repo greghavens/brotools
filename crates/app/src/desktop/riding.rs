@@ -1609,9 +1609,10 @@ impl Studio {
         let trimmed = trimmed.filter(|&n| self.riding.trims(doc, n, what));
         let trimmed = trimmed.collect::<BTreeSet<_>>();
         for &n in &trimmed {
+            // Others of the group take no part in it.
             let hold = self.riding.open(n, what);
+            let hold = hold.filter(|_| !self.riding.leaves(doc, n, what));
             let below = hold.and_then(|h| self.riding.below(doc, h));
-            let below = below.or_else(|| self.riding.line(doc, n, what));
             if let (Some(Line::Volume(line)), Some(At::Level(by))) =
                 (below, what.rest(&moved.tracks[n]))
                 && peak(&line) * by > MOST * MOST
@@ -1948,11 +1949,22 @@ impl Studio {
                 let (trims, hands): (Vec<_>, _) = hands
                     .into_iter()
                     .partition(|h| matches!(h.level, At::Trim(_)));
-                if trims.iter().any(|h| h.waits.is_empty()) {
+                // A move that nobody has heard yet begins another change there, unless
+                // that is too loud over what was just written.
+                let (goes_on, over): (Vec<_>, _) = trims.into_iter().partition(|h| {
+                    let doc = self.doc.as_ref();
+                    let line = doc.and_then(|d| self.riding.line(d, h.track, h.what));
+                    let Some(Line::Volume(line)) = line else {
+                        return false;
+                    };
+                    let mut all = h.waits.iter().map(|w| w.1).chain([h.level]);
+                    let fits = |at| matches!(at, At::Trim(by) if peak(&line) * by <= MOST * MOST);
+                    !h.waits.is_empty() && all.all(fits)
+                });
+                if !over.is_empty() {
                     self.overtake();
                 }
-                // A move that nobody has heard yet begins another change there.
-                for held in trims.into_iter().filter(|h| !h.waits.is_empty()) {
+                for held in goes_on {
                     let still = new(held.track, held.what, At::Trim(1.), range.start);
                     self.riding.holds.push(Hold {
                         level: held.level,
