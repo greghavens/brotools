@@ -22,6 +22,20 @@ impl Clip {
         std::iter::once((self.media.as_path(), self.sha256.as_deref()))
             .chain(right.map(|r| (r.media.as_path(), r.sha256.as_deref())))
     }
+    /// Those, and what a stretched clip was made from.
+    pub(super) fn sources(&self) -> impl Iterator<Item = (&Path, Option<&str>)> {
+        self.files()
+            .chain(self.props.warp.iter().flat_map(|w| w.files()))
+    }
+    pub(super) fn sources_mut(
+        &mut self,
+    ) -> impl Iterator<Item = (&mut PathBuf, &mut Option<String>)> {
+        let warp = self.props.warp.iter_mut().flat_map(|w| w.files_mut());
+        let right = self.right.iter_mut();
+        std::iter::once((&mut self.media, &mut self.sha256))
+            .chain(right.map(|r| (&mut r.media, &mut r.sha256)))
+            .chain(warp)
+    }
     pub fn files_mut(&mut self) -> impl Iterator<Item = (&mut PathBuf, &mut Option<String>)> {
         let right = self.right.iter_mut();
         std::iter::once((&mut self.media, &mut self.sha256))
