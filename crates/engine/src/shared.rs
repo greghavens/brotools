@@ -848,14 +848,25 @@ impl Session {
     fn whose_fault(&self, one: &Arrived, why: &str) -> Refused {
         let mut lone = blank(self.sample_rate);
         let alone = lone.place_unit(&[], one).and_then(|()| {
-            let mut names = BTreeSet::new();
+            let missing = |lone: &Self, names: BTreeSet<String>| {
+                let known = |n: &String| lone.tracks.iter().any(|t| t.answers_to(n));
+                names.into_iter().filter(|n| !known(n)).collect::<Vec<_>>()
+            };
+            let mut buses = BTreeSet::new();
+            let mut keys = BTreeSet::new();
             for t in &lone.tracks {
-                names.extend(t.routing.output.clone());
-                names.extend(t.routing.sends.iter().map(|s| s.bus.clone()));
-                names.extend(t.inserts.iter().filter_map(|i| i.key.clone()));
+                buses.extend(t.routing.output.clone());
+                buses.extend(t.routing.sends.iter().map(|s| s.bus.clone()));
+                keys.extend(t.inserts.iter().filter_map(|i| i.key.clone()));
             }
-            names.retain(|n| lone.tracks.iter().all(|t| !t.answers_to(n)));
-            lone.tracks.extend(names.into_iter().map(Track::auxiliary));
+            let buses = missing(&lone, buses);
+            lone.tracks.extend(buses.into_iter().map(Track::auxiliary));
+            // A key can come from any track, also from one whose name no bus may have.
+            for name in missing(&lone, keys) {
+                let mut track = Track::auxiliary(name);
+                track.routing.auxiliary = false;
+                lone.tracks.push(track);
+            }
             lone.check_mix()
         });
         match alone {
