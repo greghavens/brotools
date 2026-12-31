@@ -862,3 +862,112 @@ fn a_save_has_what_was_said_by_one_that_is_gone_since() -> Result<()> {
     assert!(desk.studio.dirty());
     Ok(())
 }
+/// Settings of a plug-in go through files, and the steps of the drum machine play.
+#[test]
+fn settings_have_files_and_drums_have_steps() -> Result<()> {
+    use brotools_engine::{
+        Track, midi,
+        plugins::{CHOICE, Sequence},
+    };
+    use host_presets::Ask;
+    let (mut desk, plugs) = Desk::hosting(&["test/learn/1000000"])?;
+    let dir = tempfile::tempdir()?;
+    desk.studio.rack.shelf = presets::Shelf::at(dir.path());
+    let steps = desk.studio.history.done();
+    let turn = |desk: &mut Desk, to: f64| {
+        let mut insert = desk.studio.doc.as_ref().unwrap().tracks[0].inserts[0].clone();
+        insert.foreign.as_mut().unwrap().values.insert(LEVEL, to);
+        desk.studio.edit_insert(0, 0, insert);
+        desk.studio.rest_mix();
+    };
+    desk.opened(&plugs, 0);
+    turn(&mut desk, 0.75);
+    let mut rack = plugins::Rack::default();
+    let named = |typed: &str| plugins::Question::Name {
+        typed: typed.into(),
+        error: String::new(),
+    };
+    rack.question = Some(named("Loud"));
+    desk.studio.answer_hosted(&mut rack, Ask::SaveAs)?;
+    // A file that is there is never replaced unasked.
+    rack.question = Some(named("Loud"));
+    assert!(desk.studio.answer_hosted(&mut rack, Ask::SaveAs).is_err());
+    turn(&mut desk, 0.25);
+    desk.studio.answer_hosted(&mut rack, Ask::Compare)?;
+    desk.opened(&plugs, 0);
+    assert_eq!(desk.kept(0).values.get(LEVEL), Some(0.75));
+    desk.studio.answer_hosted(&mut rack, Ask::Compare)?;
+    assert_eq!(desk.kept(0).values.get(LEVEL), Some(0.25));
+    desk.studio.answer_hosted(&mut rack, Ask::Step(1))?;
+    assert_eq!(desk.kept(0).values, Default::default());
+    desk.studio.answer_hosted(&mut rack, Ask::Step(1))?;
+    assert_eq!(desk.kept(0).values.get(LEVEL), Some(0.75));
+    assert!(desk.kept(0).state.is_some());
+    while desk.studio.history.done() > steps {
+        desk.studio.run(Action::Undo(false))?;
+    }
+    let back = desk.kept(0).values.get(LEVEL);
+    assert!(back.is_none_or(|v| v == 0.5), "{back:?}");
+    // A damaged one is refused by its name.
+    let folder = dir.path().join("Settings/Hosted/test-test_learn_1000000");
+    std::fs::write(folder.join("Broken.bropreset"), "{\"version\": 1, \"format")?;
+    let broken = Ask::Take(Some(folder.join("Broken.bropreset")));
+    let told = desk.studio.answer_hosted(&mut rack, broken).unwrap_err();
+    assert_eq!(told.to_string(), "the settings file “Broken” is damaged");
+
+    let mut drums = Track::auxiliary("Drums".into());
+    drums.routing.auxiliary = false;
+    drums.inserts = vec![Insert::new("drums")];
+    let mut own = Sequence {
+        on: true,
+        ..Sequence::default()
+    };
+    // The second pattern has its kick on every other beat.
+    own.set(1, 0, 0, 127);
+    own.set(1, 0, 8, 60);
+    drums.inserts[0].sequence = Some(Box::new(own));
+    let event = |tick, status, data: &[u8]| midi::Event {
+        tick,
+        status,
+        meta: None,
+        data: data.to_vec(),
+        was: None,
+    };
+    let end = midi::Event {
+        meta: Some(0x2f),
+        ..event(1_920, 0xff, &[])
+    };
+    drums.midi = Some(midi::MidiTrack {
+        patch: Default::default(),
+        format: 1,
+        ppq: 480,
+        events: vec![
+            event(0, 0x90, &[CHOICE + 1, 100]),
+            event(1_920, 0x80, &[CHOICE + 1, 0]),
+            end,
+        ]
+        .into(),
+    });
+    let mut doc = desk.studio.doc.clone().unwrap();
+    doc.tracks = vec![drums];
+    let text = serde_json::to_string(&doc)?;
+    assert_eq!(serde_json::from_str::<Session>(&text)?, doc);
+    let out = dir.path().join("Beat.wav");
+    doc.prepare(&desk.studio.path)?.bounce(&out)?;
+    let all = hound::WavReader::open(out)?.into_samples::<f32>();
+    let all = all.collect::<std::result::Result<Vec<_>, _>>()?;
+    let all = all.as_chunks::<2>().0;
+    // At 120 beats a minute, a beat is half a second.
+    let loud = |second: f32| {
+        let from = (second * RATE as f32) as usize;
+        let all = all[from..from + 2_000].iter();
+        all.map(|f| f[0].abs()).fold(0., f32::max)
+    };
+    let (first, soft) = (loud(0.), loud(1.));
+    assert!(
+        first > 0.1 && soft > 0.01 && soft < first / 2.,
+        "{first} {soft}"
+    );
+    assert!(loud(0.5) < first / 5. && loud(1.6) < soft);
+    Ok(())
+}
