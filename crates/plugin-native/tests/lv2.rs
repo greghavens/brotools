@@ -86,7 +86,7 @@ fn an_lv2_effect_is_found_and_heard_with_its_settings() -> Result<()> {
         format: "lv2".into(),
         id: soft.id.clone(),
         name: "Soft".into(),
-        values: [(2, 0.5)].into(),
+        values: [(brotools_hosting::lv2::number(b"level"), 0.5)].into(),
         ..Foreign::default()
     };
     let place = list.place(&kept).ok_or("it is nowhere")?;
