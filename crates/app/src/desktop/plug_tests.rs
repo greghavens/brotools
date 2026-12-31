@@ -20,11 +20,7 @@ fn turn(room: &mut Room, db: f32) {
         .insert_shown(doc_of(studio), 0, 0, studio.cursor)
         .unwrap();
     next.set(&spec("trim").unwrap().params[0], db);
-    let rest = studio.turn_plugs(0, 0, &next);
-    if rest != doc_of(studio).tracks[0].inserts[0] {
-        studio.doc.as_mut().unwrap().tracks[0].inserts[0] = rest;
-        studio.update_inserts();
-    }
+    studio.turn_plugs(0, 0, &next);
 }
 fn doc_of(studio: &Studio) -> &Session {
     studio.doc.as_ref().unwrap()
