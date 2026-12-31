@@ -155,6 +155,7 @@ pub fn serve(
     Answer::Ready {
         version,
         latency,
+        tail: unit.tail(),
         knobs: unit.knobs(),
     }
     .write(&mut to)?;
