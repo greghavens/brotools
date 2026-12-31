@@ -1146,6 +1146,7 @@ impl Studio {
         self.selection = None;
         self.board.drag = None;
         self.use_again(stays.unwrap_or_default());
+        self.hush_scrub();
         self.drag = None;
         self.inspector = None;
         self.mix_before = None;
@@ -1586,7 +1587,6 @@ impl Studio {
                 self.history = History::default();
                 self.cursor = 0;
                 self.dynamic.reset(0);
-                self.hush_scrub();
                 self.zoom = 1.;
                 self.scroll = 0.;
                 self.forget_zoom();
@@ -2336,9 +2336,7 @@ impl Studio {
                 return;
             }
             // Digits set the speed of a shuttle while there is one.
-            if self.shuttle_keys(ctx) {
-                return;
-            }
+            self.shuttle_keys(ctx);
             // A 1 of the keypad is no 1 for what follows.
             keypad::claim(ctx);
             if self.dynamic_keys(ctx)
@@ -2809,7 +2807,7 @@ impl Studio {
         let snap = |sample| snap_with(sample, now);
         let pointer_frame = |at| snap(frame(at));
         let mut action = None;
-        let (mut gives_up, mut scrub_from) = (false, None);
+        let mut scrub_from = None;
         if let Some(detective) = &mut self.editing.detective {
             detective.missed(ui.ctx());
         }
@@ -2825,7 +2823,6 @@ impl Studio {
                     self.rolls.amounts = was;
                     self.drag = None;
                 }
-                Some(tools::Drag::Scrub) => gives_up = true,
                 _ => {}
             }
         }
@@ -3775,17 +3772,8 @@ impl Studio {
                 Err(e) => self.status = format!("Error · {e}"),
             }
         }
-        if matches!(self.drag, Some(tools::Drag::Scrub)) {
-            if let Some(at) = pointer {
-                self.move_scrub(at.x, 1. / scale, now);
-            }
-            if gives_up {
-                self.drag = None;
-                self.hush_scrub();
-            } else if !ui.input(|i| i.pointer.primary_down()) {
-                self.drag = None;
-                self.end_scrub(now.shift);
-            }
+        if let Some(at) = pointer {
+            self.move_scrub(at.x, 1. / scale, now);
         }
         if let Some(own) = &self.scrub {
             let at = x(own.heard()).round() + 0.5;
