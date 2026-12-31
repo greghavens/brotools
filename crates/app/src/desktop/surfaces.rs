@@ -501,7 +501,7 @@ impl Studio {
                 true => at.saturating_sub(step),
                 false => at + step,
             };
-            if !self.wind_to(at, to) {
+            if !self.wind_to(at, to, !back) {
                 self.surfaces.winding = None;
             }
         }
@@ -553,7 +553,8 @@ impl Studio {
                     // A tap can be over before the next look at the clock.
                     if free {
                         let at = self.whence();
-                        if !self.wind_to(at, self.nudged(at, button == Button::Forward)) {
+                        let forward = button == Button::Forward;
+                        if !self.wind_to(at, self.nudged(at, forward), forward) {
                             self.surfaces.winding = None;
                         }
                     }
