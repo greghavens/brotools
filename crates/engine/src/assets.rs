@@ -77,11 +77,24 @@ pub(super) struct Verified {
     block: Option<usize>,
     at: u64,
 }
+/// Passes everything on until it is told to `stop`.
+struct Until<'a, W>(W, &'a dyn Fn() -> bool);
+impl<W: Write> Write for Until<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match self.1() {
+            true => Err(io::Error::other("no longer wanted")),
+            false => self.0.write(bytes),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
 impl Verified {
     /// The identity of the file, and its contents.
-    pub fn new(file: File, path: &Path) -> Result<(String, Self)> {
+    pub fn new(file: File, path: &Path, stop: &dyn Fn() -> bool) -> Result<(String, Self)> {
         let mut blocks = Blocks::default();
-        let hash = drain(&file, path, &mut blocks)?;
+        let hash = drain(&file, path, Until(&mut blocks, stop))?;
         blocks.flush()?;
         let verified = Self {
             // As many bytes as were hashed, whatever the file grew to since.
