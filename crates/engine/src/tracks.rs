@@ -194,6 +194,7 @@ impl TrackProps {
                 automation: Automated {
                     mode: self.automation.mode,
                     still: None,
+                    safe: self.automation.safe,
                 },
                 ..Self::default()
             }
