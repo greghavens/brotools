@@ -81,7 +81,8 @@ impl Session {
         if self.tracks.iter().all(|t| t.frozen.is_none()) {
             return Ok(Cow::Borrowed(self));
         }
-        let arrive = routing::arrivals(&self.tracks, self.sample_rate)?;
+        let arrive =
+            routing::arrivals(&self.tracks, self.sample_rate, self.grouping.uncompensated)?;
         // A lane nobody hears holds nothing up.
         let asleep = takes::asleep(&self.tracks);
         let mut doc = self.clone();
@@ -99,7 +100,9 @@ impl Session {
             // An unavailable plug-in keeps its slot and passes the audio on.
             slots.fill(plugins::Insert::standing_in(Default::default()));
             track.clips = frozen.clips;
-            (track.routing.frozen, track.routing.printed) = (true, arrive + late);
+            (track.routing.frozen, track.routing.spent) = (true, late);
+            let lag = delays::Lag::of(track, 0, self.sample_rate, self.grouping.uncompensated);
+            track.routing.printed = arrive + late - lag.printed;
             if let Some(midi) = &mut track.midi {
                 // The tempo stays, the notes are in the audio.
                 midi.hush();
