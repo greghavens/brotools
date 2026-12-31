@@ -5,6 +5,7 @@ mod dynamics;
 mod eq;
 mod feed;
 mod filter;
+mod foreign;
 mod harmonic;
 mod impulse;
 mod level;
@@ -23,6 +24,7 @@ use catalog::PLAIN;
 pub use catalog::{CATALOG, Param, Role, Spec, for_identity, spec};
 pub(super) use feed::{Act, Cues, beats, cues};
 use feed::{Feed, NONE, Times};
+pub use foreign::{Foreign, State};
 use moves::Lines;
 pub use moves::{BYPASS, Paths};
 pub(super) use notes::{ROOM, TOGETHER, Touch, perform};
@@ -87,6 +89,10 @@ pub struct Insert {
     /// Original settings, kept byte for byte in hexadecimal until understood.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_state: Option<String>,
+    /// A plug-in of somebody else. Without `outside` it stays in place and passes
+    /// audio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreign: Option<Foreign>,
     /// Plays it in place of a plug-in of the catalog. A session with one cannot
     /// be written yet, as it would come back without it.
     #[serde(
@@ -151,6 +157,9 @@ impl Insert {
         spec(&self.plugin).is_some_and(|s| s.impulse)
     }
     pub fn title(&self) -> &str {
+        if let Some(foreign) = &self.foreign {
+            return &foreign.name;
+        }
         match (spec(&self.plugin), &self.compatibility) {
             (Some(s), _) => s.name,
             (None, Some(c)) => &c.name,
@@ -169,8 +178,11 @@ impl Insert {
         }
     }
     pub(super) fn validate(&self, track: &str) -> Result<()> {
+        if self.foreign.is_some() && !self.plugin.is_empty() {
+            return Err(format!("an insert on {track} has two plug-ins").into());
+        }
         if self.plugin.is_empty() {
-            return if self.compatibility.is_some() {
+            return if self.compatibility.is_some() || self.foreign.is_some() {
                 Ok(())
             } else {
                 Err(format!("unnamed insert on {track}").into())
