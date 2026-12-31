@@ -115,6 +115,11 @@ impl Track {
         }
     }
 }
+/// Where a curve reaches zero for good.
+fn silent_from(points: &[GainPoint]) -> u64 {
+    let silent = points.iter().rev().take_while(|p| p.gain == 0.);
+    silent.last().map_or(u64::MAX, |p| p.frame)
+}
 impl Send {
     /// A single point holds everywhere, so it is part of the level.
     pub(super) fn curve(&self) -> &[GainPoint] {
@@ -145,8 +150,7 @@ impl Send {
         if self.start() == 0. {
             return 0;
         }
-        let silent = self.curve().iter().rev().take_while(|p| p.gain == 0.);
-        silent.last().map_or(u64::MAX, |p| p.frame)
+        silent_from(self.curve())
     }
     /// The same for an input, which has no place on the timeline, so nothing
     /// can move there.
@@ -241,6 +245,8 @@ struct Node {
     exit: Option<usize>,
     /// What arrives goes into this one of the exits too, in time with the master.
     noted: Option<(usize, Pad)>,
+    /// From this frame on its fader lets nothing through, by what is written.
+    shut: u64,
     edges: Vec<Edge>,
 }
 /// Where an edge goes, whether to a key input, and how long it waits.
@@ -374,8 +380,8 @@ pub(super) struct Graph {
     addresses: Vec<Address>,
     /// Scratch for the longest tail reaching each strip, in seconds.
     reach: Vec<f64>,
-    /// Where the session ends, for what rings on behind it.
-    end: u64,
+    /// What is silent from here on adds nothing to that.
+    end: Option<u64>,
 }
 /// What live inputs send to the buses and key inputs of a session, so that a
 /// player of it can process each bus once, with both.
@@ -684,6 +690,10 @@ impl Graph {
                 master: t.routing.output.is_none().then(|| Pad::new(0)),
                 exit: t.routing.exit.map(&mut leave),
                 noted: t.routing.noted.map(|n| (leave(n), Pad::new(0))),
+                shut: match t.mute || t.gain == 0. {
+                    true => 0,
+                    false => silent_from(&t.gain_points),
+                },
                 edges,
             });
         }
@@ -850,7 +860,7 @@ impl Graph {
                     .map(|(i, t)| t.routing.exit.map_or(Address::Track(i), Address::Output))
                     .collect(),
                 reach: vec![0.; tracks.len()],
-                end: 0,
+                end: None,
             }),
             controls,
         )))
@@ -1113,8 +1123,9 @@ impl Graph {
     }
     /// Seconds of sound after the last source, limited for endless settings. What
     /// only sounds in outputs beside the master counts with `beside`.
-    pub fn tail(&mut self, beside: bool, end: u64) -> f64 {
-        self.end = end;
+    /// With `shut` it leaves out what is silent from that frame on.
+    pub fn tail(&mut self, beside: bool, shut: Option<u64>) -> f64 {
+        self.end = shut;
         self.ring(beside, |rack, more| more + rack.tail())
     }
     /// The longest way out, given what a rack makes of the seconds for which it
@@ -1125,7 +1136,8 @@ impl Graph {
         for &i in &self.order {
             let here = through(&mut self.racks[i], self.reach[i]).min(MAX_TAIL);
             let node = &self.nodes[i];
-            if node.master.is_some() && (beside || node.exit.is_none()) {
+            let closed = self.end.is_some_and(|end| node.shut <= end);
+            if node.master.is_some() && (beside || node.exit.is_none()) && !closed {
                 longest = longest.max(here);
             }
             // Its own way can end here, where all it plays into is frozen.
@@ -1137,9 +1149,9 @@ impl Graph {
                 if edge.key.is_some_and(|k| !self.racks[edge.target].hears(k)) {
                     continue;
                 }
-                // A file has nothing of what stays shut behind the end. A player
-                // can be told to open it.
-                if !beside && edge.shut <= self.end {
+                // What goes ahead of the fader goes on beside it.
+                let passes = edge.pre || edge.key.is_some() || !closed;
+                if !passes || self.end.is_some_and(|end| edge.shut <= end) {
                     continue;
                 }
                 self.reach[edge.target] = self.reach[edge.target].max(here);
