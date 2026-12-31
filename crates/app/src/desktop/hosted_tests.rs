@@ -796,7 +796,7 @@ fn a_player_keeps_the_stamp_of_what_it_was_made_with() -> Result<()> {
         assert!(since.elapsed() < LIMIT);
         thread::sleep(Duration::from_millis(5));
     }
-    desk.studio.roll(player, None, Default::default())?;
+    desk.studio.roll(player, None, Default::default(), None)?;
     let playing = desk.studio.playback.as_ref().unwrap();
     assert_eq!((playing.stamp, desk.studio.prepared.4), (made, made));
     let hosting = plugs.hosting(desk.kept(0).instance).unwrap();
