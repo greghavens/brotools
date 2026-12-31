@@ -2,12 +2,12 @@
 use super::{
     Result,
     far::{Back, Far, ROOM},
-    wire::{Answer, Ask, BLOCK, Block, VERSION, greeted},
+    wire::{Answer, Ask, BLOCK, Block, Knob, VERSION, greeted},
 };
 use brotools_engine::plugins::{Host, Hosted, Insert, Outside};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     ffi::OsString,
     path::PathBuf,
     process::{Child, ChildStdin, Command, Stdio},
@@ -112,6 +112,34 @@ impl Status {
     }
 }
 
+/// Where the controls of a plug-in stand that were set. Every helper gets them
+/// all, so one that is started again goes on as it was.
+#[derive(Default)]
+struct Settings {
+    /// Each with the change that it came with.
+    values: Mutex<BTreeMap<u32, (f64, u64)>>,
+    /// Counts the changes.
+    changes: AtomicU64,
+}
+impl Settings {
+    fn all(&self) -> MutexGuard<'_, BTreeMap<u32, (f64, u64)>> {
+        self.values.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    fn set(&self, id: u32, value: f64) {
+        let mut all = self.all();
+        let change = self.changes.load(Relaxed) + 1;
+        all.insert(id, (value, change));
+        self.changes.store(change, Relaxed);
+    }
+    /// What was set behind this change, and the last change by now.
+    fn since(&self, change: u64) -> (Vec<(u32, f64)>, u64) {
+        let all = self.all();
+        let new = all.iter().filter(|(_, v)| v.1 > change);
+        let new = new.map(|(&id, v)| (id, v.0)).collect();
+        (new, self.changes.load(Relaxed))
+    }
+}
+
 /// The threads' ends of the rings.
 struct Ends {
     to: Consumer<Block>,
@@ -172,6 +200,9 @@ struct Ready {
     child: Child,
     ask: Option<ChildStdin>,
     latency: u32,
+    knobs: Vec<Knob>,
+    /// The last change of the settings that it has.
+    change: u64,
     /// Lets the reader go on to the audio.
     play: SyncSender<(Producer<Back>, Arc<Owed>, Arc<AtomicBool>)>,
     reader: Option<Reader>,
@@ -191,7 +222,8 @@ impl Drop for Ready {
         let _ = self.child.wait();
     }
 }
-fn start(helper: &Helper, id: &str, rate: u32) -> Result<Ready> {
+fn start(helper: &Helper, id: &str, rate: u32, settings: &Settings) -> Result<Ready> {
+    let (values, change) = settings.since(0);
     let mut command = Command::new(&helper.program);
     command.args(&helper.args).envs(helper.env.iter().cloned());
     command.stdin(Stdio::piped()).stdout(Stdio::piped());
@@ -212,6 +244,8 @@ fn start(helper: &Helper, id: &str, rate: u32) -> Result<Ready> {
         child,
         ask,
         latency: 0,
+        knobs: vec![],
+        change,
         play,
         reader: None,
     };
@@ -228,13 +262,18 @@ fn start(helper: &Helper, id: &str, rate: u32) -> Result<Ready> {
         version: VERSION,
         rate,
         id: id.into(),
+        values,
     };
     // One that has ended already says why, if it could.
     let asked = open.write(started.ask.as_mut().ok_or("no pipe to the helper")?);
     match ready.recv_timeout(READY) {
-        Ok(Ok(Answer::Ready { version, latency })) if version == VERSION => {
+        Ok(Ok(Answer::Ready {
+            version,
+            latency,
+            knobs,
+        })) if version == VERSION => {
             asked?;
-            started.latency = latency;
+            (started.latency, started.knobs) = (latency, knobs);
             Ok(started)
         }
         Ok(Ok(Answer::Ready { version, .. })) => {
@@ -280,16 +319,27 @@ fn hear(
         }
     }
 }
-/// Passes on what the callback has, until told to stop.
+/// Passes on what the callback has, and controls that are set behind this change,
+/// until told to stop.
 fn say(
     mut ask: ChildStdin,
     mut to: Consumer<Block>,
     owed: &Owed,
     stop: &AtomicBool,
+    settings: &Settings,
+    mut change: u64,
 ) -> Consumer<Block> {
     // The first without a gap, and the one that would go on from there.
     let mut run = None;
     while !stop.load(Relaxed) {
+        if settings.changes.load(Relaxed) != change {
+            let (new, last) = settings.since(change);
+            let mut new = new.into_iter().map(|(id, value)| Ask::Set(id, value));
+            if new.any(|a| a.write(&mut ask).is_err()) {
+                break;
+            }
+            change = last;
+        }
         let Ok(block) = to.pop() else {
             thread::sleep(LOOK);
             continue;
@@ -329,7 +379,12 @@ fn join<T>(thread: JoinHandle<T>) -> Option<T> {
 }
 /// Serves one helper until it fails or is no longer wanted. The rings come back
 /// unless a thread is stuck with them.
-fn serve(mut ready: Ready, ends: Ends, status: &Status) -> (State, Option<Ends>) {
+fn serve(
+    mut ready: Ready,
+    ends: Ends,
+    status: &Status,
+    settings: &Arc<Settings>,
+) -> (State, Option<Ends>) {
     let owed = Arc::<Owed>::default();
     let (stop, changed) = (Arc::<AtomicBool>::default(), Arc::<AtomicBool>::default());
     let (Some(ask), Some(reader)) = (ready.ask.take(), ready.reader.take()) else {
@@ -346,7 +401,8 @@ fn serve(mut ready: Ready, ends: Ends, status: &Status) -> (State, Option<Ends>)
     let writer = {
         let (owed, stop) = (owed.clone(), stop.clone());
         let writer = thread::Builder::new().name("plug-in asks".into());
-        writer.spawn(move || say(ask, to, &owed, &stop))
+        let (settings, change) = (settings.clone(), ready.change);
+        writer.spawn(move || say(ask, to, &owed, &stop, &settings, change))
     };
     let Ok(writer) = writer else {
         return (State::Off, None);
@@ -384,6 +440,7 @@ struct Keeper {
     id: String,
     rate: u32,
     latency: u32,
+    settings: Arc<Settings>,
     status: Arc<Status>,
 }
 impl Keeper {
@@ -394,7 +451,7 @@ impl Keeper {
         loop {
             let next = match ready.take() {
                 Some(ready) => Ok(ready),
-                None => start(&self.helper, &self.id, self.rate),
+                None => start(&self.helper, &self.id, self.rate, &self.settings),
             };
             if let Ok(next) = next {
                 if next.latency != self.latency {
@@ -402,7 +459,7 @@ impl Keeper {
                 }
                 ends.catch_up(status.now.load(Relaxed));
                 status.set(State::Running);
-                let (end, back) = serve(next, ends, status);
+                let (end, back) = serve(next, ends, status, &self.settings);
                 let Some(back) = back else {
                     return status.set(State::Off);
                 };
@@ -460,18 +517,34 @@ pub struct Hosting {
     id: String,
     rate: u32,
     latency: u32,
+    knobs: Vec<Knob>,
+    settings: Arc<Settings>,
     spare: Arc<Mutex<Spare<Ready>>>,
     all: Mutex<Vec<Arc<Status>>>,
 }
 impl Hosting {
     /// Takes as long as the plug-in takes to open, but not forever.
     pub fn open(helper: Helper, id: &str, rate: u32) -> Result<Arc<Self>> {
-        let ready = start(&helper, id, rate)?;
+        Self::open_at(helper, id, rate, &[])
+    }
+    /// The same with controls that stand at these values.
+    pub fn open_at(
+        helper: Helper,
+        id: &str,
+        rate: u32,
+        values: &[(u32, f64)],
+    ) -> Result<Arc<Self>> {
+        let settings = Arc::<Settings>::default();
+        let sound = values.iter().filter(|v| v.1.is_finite());
+        sound.for_each(|&(id, value)| settings.set(id, value));
+        let mut ready = start(&helper, id, rate, &settings)?;
         Ok(Arc::new(Self {
             helper,
             id: id.into(),
             rate,
             latency: ready.latency,
+            knobs: std::mem::take(&mut ready.knobs),
+            settings,
             spare: Arc::new(Mutex::new(Spare {
                 ready: Some(ready),
                 coming: false,
@@ -486,6 +559,26 @@ impl Hosting {
             ..Insert::new("outside")
         }
     }
+    /// All its controls, as it told of them when it was opened.
+    pub fn knobs(&self) -> &[Knob] {
+        &self.knobs
+    }
+    /// Sets one, wherever it plays, and returns the value that it can have. What
+    /// it changes is heard within a few blocks.
+    pub fn set(&self, id: u32, value: f64) -> Result<f64> {
+        let knob = self.knobs.iter().find(|k| k.id == id);
+        let knob = knob.ok_or("the plug-in has no such control")?;
+        if knob.kind.shows {
+            return Err(format!("{} only shows something", knob.name).into());
+        }
+        let value = knob.fits(value);
+        self.settings.set(id, value);
+        Ok(value)
+    }
+    /// All that were set, by their numbers. The others stand where they start.
+    pub fn values(&self) -> Vec<(u32, f64)> {
+        self.settings.since(0).0
+    }
     /// One for each place where it plays now, the oldest first.
     pub fn statuses(&self) -> Vec<Arc<Status>> {
         let mut all = self.all.lock().unwrap_or_else(PoisonError::into_inner);
@@ -497,10 +590,11 @@ impl Hosting {
     /// Starts the next one that waits. Without it the next to play starts late.
     fn refill(&self) {
         let (helper, id, rate) = (self.helper.clone(), self.id.clone(), self.rate);
+        let settings = self.settings.clone();
         let spare = Arc::downgrade(&self.spare);
         let thread = thread::Builder::new().name("plug-in spare".into());
         let begun = thread.spawn(move || {
-            let ready = start(&helper, &id, rate).ok();
+            let ready = start(&helper, &id, rate, &settings).ok();
             if let Some(spare) = spare.upgrade() {
                 came(&spare, ready);
             }
@@ -538,6 +632,7 @@ impl Host for Hosting {
             id: self.id.clone(),
             rate,
             latency: self.latency,
+            settings: self.settings.clone(),
             status: status.clone(),
         };
         let ends = Ends {
