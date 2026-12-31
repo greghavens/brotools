@@ -328,8 +328,8 @@ impl Voice {
 /// What has arrived of all channels, how many there are, and by which way.
 type Heard<'a> = Option<(&'a [f32], usize, u64)>;
 
-/// Volume curves for the player with this control.
-type Turning = (Arc<Control>, brotools_engine::Curves);
+/// Volume curves for the player with this control, and their number.
+type Turning = (Arc<Control>, brotools_engine::Curves, u64);
 fn owns(curves: &Turning, ctrl: &Arc<Control>) -> bool {
     Arc::ptr_eq(&curves.0, ctrl)
 }
@@ -472,10 +472,11 @@ impl Stage {
                 let own = all.find(|t| t.as_ref().is_some_and(|t| owns(t, &p.ctrl)));
                 let mut done = true;
                 if let Some(place) = own
-                    && let Some((_, curves)) = place
+                    && let Some((_, curves, _)) = place
                 {
                     done = p.player.turn_over(curves);
                     if let Some(old) = place.take_if(|_| done) {
+                        p.ctrl.turned.store(old.2, Release);
                         self.curves.give_back(old);
                     }
                 }
@@ -528,6 +529,7 @@ impl Stage {
                     let curves = place.as_mut().map(|t| &mut t.1);
                     let used = p.begin_if(count, time, now, settled, curves);
                     if let Some(old) = place.take_if(|_| used) {
+                        p.ctrl.turned.store(old.2, Release);
                         self.curves.give_back(old);
                     }
                 }
@@ -657,6 +659,8 @@ pub struct Out {
     line: Arc<Line>,
     programs: Feed<Box<Renderer>>,
     curves: Feed<Turning>,
+    /// How many of them were sent.
+    numbers: u64,
     inputs: Feed<MonitorOut>,
     voices: Feed<Box<Voice>>,
     /// How many strips were sent. The last ones go by this number.
@@ -739,6 +743,7 @@ impl Out {
             line,
             programs,
             curves,
+            numbers: 0,
             inputs,
             voices,
             set: 0,
@@ -770,9 +775,14 @@ impl Out {
     pub fn turns(&self) -> usize {
         self.curves.fresh.slots()
     }
-    /// Volume curves for this player, in one change with its faders.
-    pub fn turn(&mut self, play: &Playback, curves: brotools_engine::Curves) -> Result<()> {
-        self.curves.send((play.ctrl.clone(), curves))
+    /// Volume curves for this player, in one change with its faders. Others that
+    /// come before it took these replace them. Returns their number, which the
+    /// control tells once it has.
+    pub fn turn(&mut self, play: &Playback, curves: brotools_engine::Curves) -> Result<u64> {
+        let number = self.numbers + 1;
+        self.curves.send((play.ctrl.clone(), curves, number))?;
+        self.numbers = number;
+        Ok(number)
     }
     /// The same, from exactly where the last one is by then. That one plays
     /// until the new one starts, even if it is dropped before.
