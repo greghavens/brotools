@@ -236,8 +236,9 @@ struct Control {
     /// What it goes on from, and whether it has done so.
     prior: Option<std::sync::Weak<Self>>,
     begun: AtomicBool,
-    /// When its last block began, by `nanos`, the frame that is heard this much later.
-    beat: [AtomicU64; 3],
+    /// When its last block began, by `nanos`, the frame that is heard this much later, and
+    /// how often the loop had come round by then.
+    beat: [AtomicU64; 4],
     /// How often that was written, twice each time, so that nobody takes half of it.
     beats: AtomicU64,
     /// The turns that it goes on counting from.
@@ -262,7 +263,7 @@ fn nanos(at: Instant) -> u64 {
     at.saturating_duration_since(*first).as_nanos() as u64 + 1
 }
 impl Control {
-    fn beats(&self, own: [u64; 3]) {
+    fn beats(&self, own: [u64; 4]) {
         let count = self.beats.load(Relaxed);
         self.beats.store(count + 1, Relaxed);
         std::sync::atomic::fence(Release);
@@ -274,7 +275,12 @@ impl Control {
     /// The frame that is heard at this moment, below zero ahead of the first. None before
     /// the first block, in a pause and behind the end.
     fn heard_at(&self, at: Instant, rate: u32) -> Option<f64> {
-        let [began, frame, late] = (0..100).find_map(|_| {
+        self.heard_in(at, rate).map(|h| h.0)
+    }
+    /// The same as if there was no loop, with the rounds of it that were over as the block
+    /// began.
+    fn heard_in(&self, at: Instant, rate: u32) -> Option<(f64, u64)> {
+        let [began, frame, late, turns] = (0..100).find_map(|_| {
             let count = self.beats.load(Acquire);
             let own = self.beat.each_ref().map(|n| n.load(Relaxed));
             std::sync::atomic::fence(Acquire);
@@ -282,7 +288,7 @@ impl Control {
             whole.then_some(own)
         })?;
         let since = nanos(at) as f64 - began as f64 - late as f64;
-        (began > 0).then(|| frame as i64 as f64 + since / 1e9 * f64::from(rate))
+        (began > 0).then(|| (frame as i64 as f64 + since / 1e9 * f64::from(rate), turns))
     }
     /// Has everything there that sounds after a jump to this frame. Call it ahead of
     /// that, and never in the callback.
@@ -790,8 +796,9 @@ impl Renderer {
         // What rings on behind the end, or a pause, has no place of its own.
         let runs = self.playing && !self.retiring && self.player.position() < self.player.end();
         let began = if runs { nanos(now) } else { 0 };
+        let turns = self.now().turns;
         self.ctrl
-            .beats([began, frame as u64, late.as_nanos() as u64]);
+            .beats([began, frame as u64, late.as_nanos() as u64, turns]);
         self.start = (self.player.position(), self.player.turns());
         if self.wait > 0 && (self.retiring || !self.playing) {
             self.wait = 0;
