@@ -37,7 +37,7 @@ env -u WAYLAND_DISPLAY LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 1300x80
  sleep 1
  # Volume automation of the same track: two points, then Apply.
  xdotool mousemove 200 426 sleep .3 click 1 sleep 1
- xdotool mousemove 208 473 sleep .3 click 1 sleep 1
+ xdotool mousemove 208 563 sleep .3 click 1 sleep 1
  xdotool mousemove 300 477 sleep .3 click 1 sleep 1
  xdotool mousemove 800 403 sleep .3 click 1 sleep 1
  xdotool mousemove 209 551 sleep .3 click 1 sleep 1
