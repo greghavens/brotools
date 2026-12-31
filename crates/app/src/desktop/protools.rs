@@ -1048,6 +1048,7 @@ mod tests {
 
     #[test]
     fn a_playlist_aside_is_not_taken_for_a_bus_of_its_name() {
+        use brotools_engine::Track;
         let mut known = blank();
         known.tracks = vec![Track::auxiliary("Band".into()); 2];
         known.tracks[1].routing.auxiliary = false;
