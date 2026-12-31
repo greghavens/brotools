@@ -1,12 +1,16 @@
 //! Plug-ins of others in the open session: what opens them, the list of all that
 //! were found, and the state they are asked for before the session is written.
 use super::*;
-use brotools_engine::plugins::{Foreign, Insert, Use};
+use brotools_engine::{
+    Watch,
+    plugins::{Foreign, Insert, Use},
+};
 use brotools_hosting::{
     Helper, Plugs,
     clap::CLAP,
     scan::{self, List, Outcome, Scan, Which},
 };
+use std::collections::VecDeque;
 use std::sync::{
     Mutex, MutexGuard, PoisonError,
     atomic::{AtomicBool, AtomicU8, AtomicUsize},
@@ -32,18 +36,22 @@ struct Search {
     /// The program ends.
     stop: Arc<AtomicBool>,
 }
-/// Saves that wait for the plug-ins. Each is done once, in the order in which it was
-/// asked for.
+/// A save that waits for the plug-ins. It writes the session as it was when it was asked
+/// for, and whatever is edited later stays unsaved.
 struct Asking {
-    worker: thread::JoinHandle<Vec<String>>,
-    /// The session as it was then, with what the plug-ins had said so far.
-    doc: Session,
-    then: Vec<Action>,
-    /// How often they were asked, as the session can change meanwhile.
-    tries: u32,
+    /// Returns the session with all that the plug-ins have said, and who did not.
+    worker: thread::JoinHandle<(Session, Vec<String>)>,
+    base: Session,
+    path: PathBuf,
+    then: Action,
 }
-/// How often a save asks again, if somebody goes on editing. Then what is known counts.
-const TRIES: u32 = 3;
+/// The one revision that a save writes.
+pub(super) struct Captured {
+    /// The session when the save was asked for.
+    pub base: Session,
+    /// The same with what the plug-ins had to say.
+    pub doc: Session,
+}
 /// How long the user may take to do something again that has failed.
 const AGAIN: Duration = Duration::from_secs(120);
 /// How long something is told that is over.
@@ -65,24 +73,37 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 impl Capture {
-    fn fetch(&self, doc: &mut Session) -> Vec<String> {
-        let plugs = self.plugs.as_ref().filter(|p| p.may_say_more(doc));
-        plugs.map_or(vec![], |p| p.fetch(doc, WAIT))
+    /// What was said last is in it even if nobody plays any more.
+    fn fetch(&self, doc: &mut Session, stop: &dyn Fn() -> Result<()>) -> Vec<String> {
+        let plugs = self.plugs.as_ref();
+        plugs.map_or(vec![], |p| {
+            p.fetch(doc, WAIT, &|| stop().map_err(|e| e.to_string().into()))
+        })
     }
     /// For a document. One that does not answer is in it with its last known state,
     /// and the window says so.
     pub fn note(&self, doc: &mut Session, what: &str) {
-        let silent = self.fetch(doc);
+        let silent = self.fetch(doc, &|| Ok(()));
         if let Some(words) = silent_words(&silent) {
             lock(&self.notes).push(format!("{what} · {words}"));
         }
     }
     /// For audio, which would sound as it did before. The user has to want that.
-    pub fn insist(&self, doc: &mut Session) -> Result<()> {
-        let silent = self.fetch(doc);
+    /// `watch` can end the wait.
+    pub fn insist(&self, doc: &mut Session, watch: Option<&Watch>) -> Result<()> {
+        let stop = || watch.map_or(Ok(()), Watch::go_on);
+        let silent = self.fetch(doc, &stop);
+        stop()?;
         let mut known = lock(&self.known);
         let old = known.take();
-        if silent.is_empty() || old.is_some_and(|(all, t)| all == silent && t.elapsed() < AGAIN) {
+        if silent.is_empty() {
+            return Ok(());
+        }
+        if old.is_some_and(|(all, t)| all == silent && t.elapsed() < AGAIN) {
+            // The user knows, and goes on.
+            if let Some(plugs) = &self.plugs {
+                plugs.accept(doc);
+            }
             return Ok(());
         }
         let all = silent.join(", ");
@@ -106,13 +127,15 @@ pub(super) struct Hosts {
     store: PathBuf,
     search: Option<Search>,
     offer: Arc<Offer>,
-    /// A save that waits for the plug-ins.
-    asking: Option<Asking>,
-    /// They were asked, and it goes on now.
-    asked: bool,
-    /// Which could not be opened, and which do not play right now.
+    /// Saves that wait for the plug-ins, in the order in which they are done.
+    asking: VecDeque<Asking>,
+    /// What the save that goes on now writes.
+    captured: Option<Captured>,
+    /// Why nobody looks for plug-ins, and which are not heard as they should be.
     failed: Vec<String>,
     now: Vec<String>,
+    /// What playback was prepared again for, successfully or not.
+    tried: Option<u64>,
 }
 impl Drop for Hosts {
     fn drop(&mut self) {
@@ -246,41 +269,49 @@ impl Hosts {
     }
     /// A save waits for the plug-ins, and the window has to stay for it.
     pub fn is_asking(&self) -> bool {
-        self.asking.is_some()
+        !self.asking.is_empty()
     }
     /// Asks the plug-ins for their states before this is done. Returns whether it has
     /// to wait for that.
-    pub fn ask(&mut self, doc: &Session, then: &Action) -> Result<bool> {
-        if self.asked {
+    pub fn ask(&mut self, doc: &Session, path: &Path, then: &Action) -> Result<bool> {
+        let quiet = self.plugs.as_ref().is_none_or(|p| p.is_quiet(doc));
+        if quiet && self.asking.is_empty() {
             return Ok(false);
         }
-        if let Some(asking) = &mut self.asking {
-            // The same once more would only write the same.
-            let same = |a: &Action| match (a, then) {
+        // The same once more would only write the same.
+        let same = |a: &Asking| {
+            let what = match (&a.then, then) {
                 (Action::Save(a), Action::Save(b)) => a == b,
                 (Action::RecoveryCopy, Action::RecoveryCopy) => true,
                 _ => false,
             };
-            if !asking.then.iter().any(same) {
-                asking.then.push(then.clone());
-            }
+            what && a.base == *doc
+        };
+        if self.asking.back().is_some_and(same) {
             return Ok(true);
-        }
-        self.send(doc, vec![then.clone()], 1)
-    }
-    fn send(&mut self, doc: &Session, then: Vec<Action>, tries: u32) -> Result<bool> {
-        if !self.plugs.as_ref().is_some_and(|p| p.may_say_more(doc)) {
-            return Ok(false);
         }
         let (capture, mut copy) = (self.capture.clone(), doc.clone());
         let worker = thread::Builder::new().name("plug-in states".into());
-        self.asking = Some(Asking {
-            worker: worker.spawn(move || capture.fetch(&mut copy))?,
-            doc: doc.clone(),
-            then,
-            tries,
+        self.asking.push_back(Asking {
+            worker: worker.spawn(move || {
+                let silent = capture.fetch(&mut copy, &|| Ok(()));
+                (copy, silent)
+            })?,
+            base: doc.clone(),
+            path: path.to_owned(),
+            then: then.clone(),
         });
         Ok(true)
+    }
+    /// What the save that is done now writes, if it has waited.
+    pub fn captured(&mut self) -> Option<Captured> {
+        self.captured.take()
+    }
+    /// Writes what the plug-ins have said into this. Does not wait.
+    pub fn note(&self, doc: &mut Session) {
+        if let Some(plugs) = &self.plugs {
+            plugs.note(doc);
+        }
     }
 }
 /// What the user is told if some did not say their state.
@@ -470,45 +501,52 @@ impl Studio {
     pub(super) fn poll_hosts(&mut self, ctx: &egui::Context) {
         self.poll_search(ctx);
         self.poll_asking(ctx);
-        // Nothing may change the session under these.
-        let busy = self.tape.live.is_some()
-            || self.recording.is_some()
-            || self.rendering()
-            || self.collection.is_some()
-            || self.suites.busy();
-        let Some(plugs) = self.hosts.plugs.clone().filter(|_| !busy) else {
-            return;
-        };
-        let Some(doc) = &mut self.doc else { return };
-        let told = plugs.poll(doc);
-        for note in std::mem::take(&mut *lock(&self.hosts.capture.notes)) {
+        let notes = std::mem::take(&mut *lock(&self.hosts.capture.notes));
+        for note in notes {
             self.hosts.notes.push((note, Instant::now()));
         }
         self.hosts.notes.retain(|n| n.1.elapsed() < TELLS);
-        // A step to undo that is open compares the session with how it was.
-        if self.mix_before.is_none() && plugs.note(doc) {
-            self.recovery.changed_by_itself();
-        }
-        if told.anew {
-            self.hosts.failed = told.words;
+        let Some(plugs) = self.hosts.plugs.clone() else {
+            return;
+        };
+        let waits = self.rendering() || self.collection.is_some() || self.suites.busy();
+        let Some(doc) = &mut self.doc else { return };
+        // Whatever goes on, they are looked after and what is wrong is told.
+        let mut told = plugs.poll(doc);
+        let takes = self.tape.live.is_some() || self.recording.is_some();
+        if takes && let Some(play) = &self.playback {
+            // A take keeps to what it was prepared with.
+            let missing = plugs.missing(doc, play.stamp).into_iter();
+            let why = "The plug-in was not open when the take began, and is not heard in it";
+            told.now
+                .extend(missing.map(|label| format!("{label}: {why}")));
         }
         self.hosts.now = told.now;
+        // Nothing may change the session under these.
+        let busy = takes || waits || self.mix_before.is_some();
+        // A step to undo that is open compares the session with how it was.
+        if !busy && plugs.note(doc) {
+            self.recovery.changed_by_itself();
+        }
+        let foreign = |t: &brotools_engine::Track| t.inserts.iter().any(|i| i.foreign.is_some());
+        let any = doc.tracks.iter().any(foreign);
         if told.anew {
+            self.ears.stale();
+            ctx.request_repaint();
+        }
+        let stamp = self.hosts.stamp();
+        let old = self.playback.as_ref().is_some_and(|p| p.stamp != stamp);
+        if any && old && !takes && !waits && self.hosts.tried != Some(stamp) {
+            self.hosts.tried = Some(stamp);
             self.prepare_again();
             ctx.request_repaint();
         }
-        let foreign = |t: &brotools_engine::Track| t.inserts.iter().any(|i| i.foreign.is_some());
-        if self
-            .doc
-            .as_ref()
-            .is_some_and(|d| d.tracks.iter().any(foreign))
-        {
+        if any {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
     }
     /// What plays goes on with the plug-ins that are there now.
     fn prepare_again(&mut self) {
-        self.ears.stale();
         let rolling = |p: &Playback| !p.failed() && !p.ctrl.done.load(Acquire);
         if self.paused || !self.playback.as_ref().is_some_and(rolling) {
             return;
@@ -572,7 +610,7 @@ impl Studio {
         }
     }
     fn poll_asking(&mut self, ctx: &egui::Context) {
-        let Some(asking) = &self.hosts.asking else {
+        let Some(asking) = self.hosts.asking.front() else {
             return;
         };
         if !asking.worker.is_finished() {
@@ -584,31 +622,31 @@ impl Studio {
             ctx.request_repaint_after(Duration::from_millis(100));
             return;
         }
-        let Some(mut asking) = self.hosts.asking.take() else {
+        let Some(asking) = self.hosts.asking.pop_front() else {
             return;
         };
-        let all = asking.worker.join().unwrap_or_default();
-        if let (Some(plugs), Some(doc)) = (&self.hosts.plugs, &mut self.doc) {
-            plugs.note(doc);
-            plugs.note(&mut asking.doc);
-            // Whatever was edited meanwhile is saved as well, so what the plug-ins have
-            // said has to be from after that.
-            if *doc != asking.doc && asking.tries < TRIES {
-                let doc = doc.clone();
-                let sent = self.hosts.send(&doc, asking.then.clone(), asking.tries + 1);
-                if sent.unwrap_or(false) {
-                    ctx.request_repaint();
-                    return;
-                }
-            }
+        ctx.request_repaint();
+        let Ok((doc, silent)) = asking.worker.join() else {
+            self.status = "Error · The session was not saved, as the plug-ins could not be \
+                           asked"
+                .into();
+            return;
+        };
+        if asking.path != self.path {
+            self.status = "Error · The session was saved elsewhere meanwhile. Save it once more \
+                           if you want this too"
+                .into();
+            return;
         }
         self.status.clear();
-        for then in asking.then {
-            self.hosts.asked = true;
-            self.action(then);
-            self.hosts.asked = false;
-        }
-        if let Some(words) = silent_words(&all) {
+        self.hosts.captured = Some(Captured {
+            base: asking.base,
+            doc,
+        });
+        self.action(asking.then);
+        self.hosts.captured = None;
+        let done = !self.status.is_empty() && !self.status.starts_with("Error");
+        if let Some(words) = silent_words(&silent).filter(|_| done) {
             self.status = format!("{} · {words}", self.status);
         }
     }
