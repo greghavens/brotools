@@ -474,8 +474,10 @@ dependencies = [
  "brotools-engine",
  "hound",
  "rtrb",
+ "rustix 1.1.7",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
 ]
 
@@ -492,7 +494,6 @@ dependencies = [
  "rustix 1.1.7",
  "serde_json",
  "tempfile",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
