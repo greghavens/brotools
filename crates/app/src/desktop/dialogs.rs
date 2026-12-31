@@ -208,12 +208,13 @@ impl Studio {
         let one = self.selection.map(|s| s.0).or(self.paste_target);
         let one = lane.map(|l| l.0).or(one);
         let (from, to) = one.filter(|&t| t <= last).map_or((0, last), |t| (t, t));
+        // In a lane it is all of its points, and those of its group.
+        let end = lane.map_or(self.end, |(i, _, what)| self.points_end(doc, i, what));
         let mut span = tools::Span::new(from, 0);
-        span.extend(to, self.end);
+        span.extend(to, end);
         self.picked();
         self.selection = None;
         self.editing.made = None;
-        // In a lane it is all of its points.
         self.span = Some(span.in_lane(lane.map(|l| l.1)));
     }
     fn create(&mut self, fresh: &Fresh) -> Result<()> {
@@ -261,7 +262,7 @@ impl Studio {
     pub(super) fn revert(&mut self) -> Result<()> {
         self.give_up_wait();
         self.commit_pending_mix();
-        let in_lane = self.in_lane();
+        let in_lane = self.in_lane() || self.lost_lane();
         let known = if self.original.is_some() {
             self.reopen_pro_tools()?
         } else {
