@@ -250,12 +250,13 @@
 <ul>
   <li><strong>Mix Source</strong> is what the file is made of: Master, an output such as a headphone mix, or a bus. Click <strong>+</strong> to bounce up to 16 of them at once, each to files of its own.</li>
   <li>A bus is written as it arrives, ahead of the plug-ins and the fader of its auxiliary track.</li>
+  <li>With <strong>Stems: One File per Track</strong> on, each track that plays or sends into a source gets a file of its own instead, for the master, an output or a bus. The names say the path and the track. Together the files of a path sound like the path itself. Up to 200 are written at once.</li>
   <li><strong>File Format</strong> is one stereo file, a file for each side, or both sides summed to mono. An output with one channel always gives one mono file.</li>
   <li>With a time range selected, exactly that range is bounced. Otherwise it is the whole session, until its last echo has faded.</li>
   <li>With <strong>Import After Bounce</strong> on, the finished files also appear in the Clip List. Drag one from there onto an audio track. <a href="#freeze-commit-and-bounce">Track Bounce</a> has the same option.</li>
 </ul>
 <p>The files go to <strong>Bounced Files</strong> beside your session unless you choose another place. A file that is already there is never replaced.</p>
-<p>Use <strong>Media → Print master stems</strong> to write a stereo float WAV per direct input to Master, including auxiliary returns. The new folder contains Audio, Stems.json with original sample bounds and source track indices, and Stems.brotools with the printed tracks aligned at frame zero.</p>
+<p>To get a session with the stems of the master in it, use <strong>Media → Print master stems</strong>. It writes a stereo float WAV per direct input to Master, including auxiliary returns. The new folder contains Audio, Stems.json with original sample bounds and source track indices, and Stems.brotools with the printed tracks aligned at frame zero.</p>
 <p>Upstream tracks are heard through their buses. Mute, automation, pan and gain are printed. Monitor solo is excluded. Keep the editable source session.</p>
 <p>Enable Loop to use <strong>Print stems in loop</strong> or <strong>Bounce WAV in loop</strong>. CLI ranges use zero-based sample frames and an exclusive end.</p>
 <pre tabindex="0"><code>brotools render Song.brotools excerpt.wav 48000 144000
