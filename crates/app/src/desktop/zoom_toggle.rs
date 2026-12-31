@@ -155,9 +155,12 @@ impl Toggle {
         span.map(|(span, _)| span)
     }
     /// Its lane is this one now. Without any it is one of the track.
-    pub fn move_lane(&mut self, lane: Option<u64>) {
+    pub fn move_lane(&mut self, lane: Option<u64>, end: u64) {
         if let Some((span, _)) = self.inside.as_mut().and_then(|i| i.span.as_mut()) {
-            *span = span.clone().in_lane(lane);
+            *span = match lane {
+                Some(_) => span.clone().in_lane(lane),
+                None => span.clone().leave_lane(end),
+            };
         }
     }
     /// The transport took the insertion point along, which selects nothing.
@@ -228,8 +231,7 @@ impl Studio {
     fn toggle_in(&mut self) {
         let choices = self.zooming.toggle.choices;
         let kept = self.zooming.toggle.kept;
-        let range = self.span.as_ref().map(tools::Span::range);
-        let range = range.filter(|r| !r.is_empty());
+        let range = self.time_range();
         let range = range.or_else(|| Some(self.area().ok()?.span().range()));
         let rows = self.selected_rows();
         if rows.is_empty() {
