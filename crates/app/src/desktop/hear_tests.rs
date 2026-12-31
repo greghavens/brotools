@@ -492,6 +492,54 @@ fn a_mute_that_comes_with_other_changes_is_as_fast_as_ever() -> Result<()> {
     }
     Ok(())
 }
+/// The strip of a bus does not fit any more, as it has fewer sends or another kind of
+/// pan, and a new one cannot be made. It follows the fader all the same.
+#[test]
+fn a_fader_that_comes_with_other_changes_is_as_fast_as_ever() -> Result<()> {
+    use brotools_engine::{Pan, plugins::Insert};
+    let run = |how: usize| -> Result<usize> {
+        let mut room = Room::new()?;
+        let doc = room.studio.doc.as_mut().unwrap();
+        doc.tracks[1].routing.output = Some("Group".into());
+        let mut group = Track::auxiliary("Group".into());
+        group.routing.sends = vec![brotools_engine::Send {
+            bus: "Hall".into(),
+            gain: 1.,
+            ..Default::default()
+        }];
+        doc.tracks.push(group);
+        doc.tracks.push(Track::auxiliary("Hall".into()));
+        room.press(1, arm::Press::Record);
+        assert!(every(&room.step(12), [0.2; 2]));
+        let group = &mut room.studio.doc.as_mut().unwrap().tracks[3];
+        match how {
+            1 => group.routing.sends.clear(),
+            2 => {
+                group.pan = Some(Pan {
+                    left: -1.,
+                    right: Some(1.),
+                    center: 0.,
+                });
+            }
+            _ => {}
+        }
+        if how > 0 {
+            group.inserts = vec![Insert::new("gone")];
+            room.studio.ears.stale();
+            assert!(every(&room.step(12), [0.2; 2]));
+            assert!(room.studio.ears.unmade.is_some());
+        }
+        room.studio.doc.as_mut().unwrap().tracks[3].gain = 0.;
+        room.studio.mix();
+        let sounds = |r: &mut Room| r.step(1).iter().any(|x| *x != 0.);
+        Ok((0..60).take_while(|_| sounds(&mut room)).count())
+    };
+    let alone = run(0)?;
+    for how in 1..3 {
+        assert_eq!(run(how)?, alone, "{how}");
+    }
+    Ok(())
+}
 /// The strip of a bus does not fit any more and a new one cannot be made, so the
 /// old one has to do.
 #[test]

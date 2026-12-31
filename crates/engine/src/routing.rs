@@ -1250,7 +1250,7 @@ impl Graph {
     pub fn foresee(&mut self, end: u64, rate: u32) {
         let racks = self.racks.iter_mut();
         racks.for_each(|r| r.foresee_keys(end, rate));
-        self.ring(true, |rack, more| rack.foresee(end, more, rate));
+        self.ring(|_| true, |rack, more| rack.foresee(end, more, rate));
     }
     /// Notes from which frame on each strip, and each send by its number, lets
     /// nothing through any more. Not for the audio thread.
@@ -1266,16 +1266,20 @@ impl Graph {
             }
         }
     }
-    /// Seconds of sound after the last source, limited for endless settings. What
-    /// only sounds in outputs beside the master counts with `beside`.
+    /// Seconds of sound after the last source, limited for endless settings, in
+    /// the outputs that count, by their numbers, and none for the master.
     /// With `shut` it leaves out what is silent from that frame on.
-    pub fn tail(&mut self, beside: bool, shut: Option<u64>) -> f64 {
+    pub fn tail(&mut self, counts: impl Fn(Option<usize>) -> bool, shut: Option<u64>) -> f64 {
         self.end = shut;
-        self.ring(beside, |rack, more| more + rack.tail())
+        self.ring(counts, |rack, more| more + rack.tail())
     }
     /// The longest way out, given what a rack makes of the seconds for which it
     /// still gets input. All racks are asked, also those that do not count.
-    fn ring(&mut self, beside: bool, mut through: impl FnMut(&mut Rack, f64) -> f64) -> f64 {
+    fn ring(
+        &mut self,
+        counts: impl Fn(Option<usize>) -> bool,
+        mut through: impl FnMut(&mut Rack, f64) -> f64,
+    ) -> f64 {
         self.reach.fill(0.);
         let mut longest = 0f64;
         // What came through before a fader closed still plays out behind it.
@@ -1289,11 +1293,11 @@ impl Graph {
             let node = &self.nodes[i];
             let here = here + node.over;
             let out = admitted(here, node.shut);
-            if node.master.is_some() && (beside || node.exit.is_none()) {
+            if node.master.is_some() && counts(node.exit.map(|n| self.exits[n].output)) {
                 longest = longest.max(out + node.offset);
             }
             // Its own way can end here, where all it plays into is frozen.
-            if beside && node.noted.is_some() {
+            if (node.noted.as_ref()).is_some_and(|n| counts(Some(self.exits[n.0].output))) {
                 longest = longest.max(self.reach[i]);
             }
             for edge in &self.nodes[i].edges {

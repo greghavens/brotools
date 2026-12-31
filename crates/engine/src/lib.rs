@@ -1305,17 +1305,19 @@ impl Player {
     }
     /// Frames after the end in which delays and reverbs still sound.
     pub fn tail(&mut self) -> u64 {
-        self.tail_of(true)
+        self.tail_of(|_| true, false)
     }
     /// The same of the stereo master alone, for files.
     fn master_tail(&mut self) -> u64 {
-        self.tail_of(false)
+        self.tail_of(|output| output.is_none(), true)
     }
-    fn tail_of(&mut self, beside: bool) -> u64 {
+    /// Of the outputs that count, by their numbers, and none for the master. A `file`
+    /// leaves out what is shut, while playback can still have that opened.
+    fn tail_of(&mut self, counts: impl Fn(Option<usize>) -> bool, file: bool) -> u64 {
         let rate = f64::from(self.rate);
-        let shut = (!beside).then_some(self.end);
+        let shut = file.then_some(self.end);
         let mut graph = self.graph.as_mut().filter(|g| g.processed);
-        if let Some(g) = graph.as_mut().filter(|_| !beside) {
+        if let Some(g) = graph.as_mut().filter(|_| file) {
             // A file ends by the levels and curves as they are now.
             let (mixer, curves) = (&self.mixer, &self.curves);
             let strip = |i: usize| match mixer.read(i)[0] == [0.; 2] {
@@ -1324,7 +1326,7 @@ impl Player {
             };
             g.see_shut(strip, |n| mixer.send(n)[0] == [0.; 2]);
         }
-        graph.map_or(0, |g| (g.tail(beside, shut) * rate).ceil() as u64)
+        graph.map_or(0, |g| (g.tail(counts, shut) * rate).ceil() as u64)
     }
     /// Work out ahead of playback how long what moves in plug-ins rings on.
     fn foresee(&mut self) {

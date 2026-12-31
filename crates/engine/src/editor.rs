@@ -208,15 +208,7 @@ impl Mixer {
         for (place, pair) in strip.places.iter().zip(spread) {
             place.store(pack(pair), Relaxed);
         }
-        let fine = t.gain.is_finite() && t.gain >= 0. && (-1.0..=1.0).contains(&t.balance);
-        let level = if t.routing.shut || strip.asleep || !fine {
-            MUTED
-        } else if t.mute {
-            pack([QUIET, 0.])
-        } else {
-            pack([t.gain, t.balance])
-        };
-        strip.level.store(level, Relaxed);
+        self.fade(i, t);
         for (tap, send) in strip.taps.iter().zip(&t.routing.sends) {
             tap.set(send);
         }
@@ -229,17 +221,19 @@ impl Mixer {
             strip.level.store(MUTED, Relaxed);
         }
     }
-    /// Silences a strip that does not fit this track any more as far as the track is
-    /// silent. With no more than a mute, its sends ahead of the fader go on.
-    pub fn hush(&self, i: usize, t: &Track) {
-        let strip = self.0.get(i).filter(|s| t.mute && !s.asleep);
-        if let Some(strip) = strip {
-            let level = match t.routing.shut {
-                true => MUTED,
-                false => pack([QUIET, 0.]),
-            };
-            strip.level.store(level, Relaxed);
-        }
+    /// Sets fader, balance and mute alone, also of a strip that does not fit this track any
+    /// more. Its pan and the levels of its sends stay as they are.
+    pub fn fade(&self, i: usize, t: &Track) {
+        let Some(strip) = self.0.get(i) else { return };
+        let fine = t.gain.is_finite() && t.gain >= 0. && (-1.0..=1.0).contains(&t.balance);
+        let level = if t.routing.shut || strip.asleep || !fine {
+            MUTED
+        } else if t.mute {
+            pack([QUIET, 0.])
+        } else {
+            pack([t.gain, t.balance])
+        };
+        strip.level.store(level, Relaxed);
     }
     /// Set this with a strip to learn from `taken` when that is heard.
     pub fn mark(&self, i: usize, mark: u64) {
