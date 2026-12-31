@@ -85,8 +85,11 @@ mod beat_detective;
 pub use beat_detective::{Heard, Passage, Pulse, beat_cuts, beats_later, beats_of};
 mod song;
 pub use bars::{Reach, Realign, Shifts};
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub use song::SONGS_COMPARED;
 pub use song::{Beat, Meter, Place, Song};
-pub use stretch::{Automation, Beats, Moves, Thin};
+pub use stretch::{Automation, Beats, Missing, Moves, Thin};
 pub use strips::{Cuts, Handle, Strips};
 mod takes;
 mod thru;
@@ -118,6 +121,7 @@ pub use wav::{
 pub use writing::{
     Automated, AutomationMode, MuteRide, Mutes, PanRide, PanSide, Path as PanPath, Ride, Still,
     Volume,
+    breakpoints::pieces::{CurveOf, Piece},
     breakpoints::{PointEdit, edit_pan, edit_volume},
     level_at, muted_at, pan_at, write, write_mutes, write_pan,
 };
@@ -148,7 +152,7 @@ pub struct Session {
     pub bit_depth: Depth,
     /// The tempo map, unless it is on MIDI tracks alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub song: Option<Box<Song>>,
+    pub song: Option<Arc<Song>>,
     /// How much higher the bars are numbered than they are counted.
     #[serde(default, skip_serializing_if = "start::is_zero")]
     pub bar_offset: i64,
@@ -562,7 +566,7 @@ impl Session {
         if let Some(graph) = graph.as_ref().filter(|g| g.processed) {
             routing::fits(end, graph.latency, self.sample_rate)?;
         }
-        Ok(Player {
+        let mut player = Player {
             graph,
             controls,
             monitor: None,
@@ -593,7 +597,9 @@ impl Session {
             turns: 0,
             ahead: false,
             until: None,
-        })
+        };
+        player.foresee();
+        Ok(player)
     }
 
     fn has_clicks(&self) -> bool {
@@ -1134,8 +1140,26 @@ impl Player {
     }
     fn tail_of(&mut self, beside: bool) -> u64 {
         let rate = f64::from(self.rate);
-        let graph = self.graph.as_mut().filter(|g| g.processed);
-        graph.map_or(0, |g| (g.tail(beside) * rate).ceil() as u64)
+        let shut = (!beside).then_some(self.end);
+        let mut graph = self.graph.as_mut().filter(|g| g.processed);
+        if let Some(g) = graph.as_mut().filter(|_| !beside) {
+            // A file ends by the levels and curves as they are now.
+            let (mixer, curves) = (&self.mixer, &self.curves);
+            let strip = |i: usize| match mixer.read(i)[0] == [0.; 2] {
+                true => 0,
+                false => routing::silent_from(&curves[i]),
+            };
+            g.see_shut(strip, |n| mixer.send(n)[0] == [0.; 2]);
+        }
+        graph.map_or(0, |g| (g.tail(beside, shut) * rate).ceil() as u64)
+    }
+    /// Work out ahead of playback how long what moves in plug-ins rings on.
+    fn foresee(&mut self) {
+        let moves = |g: &&mut routing::Graph| g.moves();
+        if let Some(graph) = self.graph.as_mut().filter(moves) {
+            graph.foresee(self.end, self.rate);
+            graph.reset(self.pos);
+        }
     }
     /// Playback reached the end and every plug-in has finished sounding.
     pub fn finished(&self) -> bool {
@@ -1154,11 +1178,14 @@ impl Player {
             if self.tap.is_none() {
                 graph.aim();
             }
-            graph.reset();
+            graph.reset(self.pos);
         }
         if let Some(keys) = &mut self.keys {
             keys.follow(self.graph.as_ref(), self.monitor.as_deref());
-            keys.seek(self.pos);
+            match self.ahead {
+                true => keys.approach(self.pos),
+                false => keys.seek(self.pos),
+            }
         }
     }
     /// Read the faders and controls. A block keeps to what they are here, and a
@@ -1298,12 +1325,10 @@ impl Player {
     }
     /// The same, but a loop only begins once it is reached.
     pub fn approach(&mut self, frame: u64) {
-        self.seek(frame);
+        // The place is settled first, as plug-ins start out from there.
         self.ahead = true;
         self.pos = self.locate(frame);
-        if let Some(keys) = &mut self.keys {
-            keys.approach(frame);
-        }
+        self.silence();
     }
     /// Goes on from where another player is. One that has not reached the loop
     /// yet plays up to it.
@@ -1325,6 +1350,7 @@ impl Player {
             if let Some(keys) = &mut self.keys {
                 keys.end_at(frame);
             }
+            self.foresee();
         }
     }
     /// Only the beats go on from here, up to the end. Call before it plays.

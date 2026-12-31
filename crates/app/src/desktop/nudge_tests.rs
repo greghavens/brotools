@@ -311,7 +311,7 @@ fn notes_keep_their_length_at_any_resolution() -> Result<()> {
         events: vec![tempo(0, 500_000), tempo(24, 1_000_000)],
         spread: vec![],
     };
-    doc.song = Some(Box::new(song(0)));
+    doc.song = Some(std::sync::Arc::new(song(0)));
     score = brotools_engine::midi::Score::compile(&doc)?;
     bars = Bars::new(&doc, &score);
     assert_eq!(short.from(0, true, &bars), Some(1_500));
@@ -319,7 +319,7 @@ fn notes_keep_their_length_at_any_resolution() -> Result<()> {
     assert_eq!(quarter.from(12_000, true, &bars), Some(48_000));
     assert_eq!(quarter.from(48_000, false, &bars), Some(12_000));
     // Ahead of the first bar the first tempo goes on.
-    doc.song = Some(Box::new(song(96_000)));
+    doc.song = Some(std::sync::Arc::new(song(96_000)));
     score = brotools_engine::midi::Score::compile(&doc)?;
     bars = Bars::new(&doc, &score);
     assert_eq!(quarter.from(72_000, false, &bars), Some(48_000));
@@ -338,7 +338,7 @@ fn notes_keep_their_length_at_any_resolution() -> Result<()> {
             was: None,
         },
     ];
-    doc.song = Some(Box::new(own));
+    doc.song = Some(std::sync::Arc::new(own));
     score = brotools_engine::midi::Score::compile(&doc)?;
     bars = Bars::new(&doc, &score);
     assert_eq!(Value::Bars(2).from(48_000, true, &bars), Some(240_000));
@@ -346,7 +346,7 @@ fn notes_keep_their_length_at_any_resolution() -> Result<()> {
     // A tempo that begins between two samples.
     let mut own = song(0);
     own.events = vec![tempo(0, 500_000), tempo(1, 2_000_000)];
-    doc.song = Some(Box::new(own));
+    doc.song = Some(std::sync::Arc::new(own));
     doc.sample_rate = 44_100;
     score = brotools_engine::midi::Score::compile(&doc)?;
     bars = Bars::new(&doc, &score);
@@ -354,7 +354,7 @@ fn notes_keep_their_length_at_any_resolution() -> Result<()> {
     // One that ends half a sample on is rounded like the notes are.
     let mut own = song(0);
     own.events = vec![tempo(0, 500_000), tempo(10, 800_000)];
-    doc.song = Some(Box::new(own));
+    doc.song = Some(std::sync::Arc::new(own));
     score = brotools_engine::midi::Score::compile(&doc)?;
     bars = Bars::new(&doc, &score);
     assert_eq!(quarter.from(0, true, &bars), Some(29_768));
@@ -362,7 +362,7 @@ fn notes_keep_their_length_at_any_resolution() -> Result<()> {
     // As far as places are kept exactly.
     let mut own = song(0);
     (own.ppq, own.events) = (32_767, vec![tempo(0, 16_000_000)]);
-    doc.song = Some(Box::new(own));
+    doc.song = Some(std::sync::Arc::new(own));
     doc.sample_rate = 384_000;
     score = brotools_engine::midi::Score::compile(&doc)?;
     bars = Bars::new(&doc, &score);

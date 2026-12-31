@@ -110,10 +110,13 @@ impl Studio {
             let merge = Command::Special(Special::Merge);
             p.item(ui, open && notes, "Merge MIDI", "", merge);
             later(ui, &["Merge Markers"]);
-            let on = any && self.holds_curves() || ranged && self.holds_tune();
+            let on = any && self.holds_curves();
+            let on = on || ranged && (self.holds_tune() || self.holds_points());
             let fill = Command::Special(Special::Paste { fill: true });
             p.item(ui, on, "Repeat to Fill Selection", "", fill);
-            later(ui, &["To Current Automation Type"]);
+            let on = self.holds_points() && self.chosen_lane().is_some();
+            let current = Command::Special(Special::ToCurrent);
+            p.item(ui, on, "To Current Automation Type", "", current);
         });
         ui.menu_button("Clear Special", |ui| {
             for (name, what) in kinds {

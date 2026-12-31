@@ -564,6 +564,14 @@ impl Stage {
             let [held, fading] = taken;
             held.fill(0.);
             fading.fill(0.);
+            if let Some(p) = &mut self.now {
+                p.take(held);
+            }
+            if let Some(p) = &mut self.leaving {
+                p.take(fading);
+            }
+            // What the players leave to the buses of the inputs.
+            let own = |n: usize| (1. - held[n] - fading[n]).clamp(0., 1.);
             let (live, buses) = (&mut live[..count], &mut buses[..count]);
             live.fill([0.; 2]);
             buses.fill([0.; 2]);
@@ -580,6 +588,9 @@ impl Stage {
             for ((voice, into), feed) in voices.into_iter().zip(&mut feeds) {
                 if let Some(voice) = voice {
                     let spare = [&mut one[..count], &mut two[..count]];
+                    voice
+                        .strips
+                        .share_buses(|n| if n < count { own(n) } else { 1. });
                     voice.add([live, buses], spare, heard, keys, cue, into);
                     *feed = Some(&voice.strips.feed);
                 }
@@ -590,12 +601,12 @@ impl Stage {
                 _ => &[],
             };
             match &mut self.now {
-                Some(p) => p.fill(frames, feeds, held),
+                Some(p) => p.fill(frames, feeds),
                 None => frames.fill([0.; 2]),
             }
             if let Some(p) = &mut self.leaving {
                 let old = &mut other[..count];
-                p.fill(old, &[], fading);
+                p.fill(old, &[]);
                 for (x, old) in frames.iter_mut().flatten().zip(old.iter().flatten()) {
                     *x += old;
                 }

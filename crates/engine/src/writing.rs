@@ -461,6 +461,7 @@ impl Track {
         (self.gain, self.pan) = (still.gain, still.pan);
         (self.gain_points, self.pan_points) = Default::default();
         self.mute_points = Default::default();
+        self.inserts.iter_mut().for_each(|i| i.moves.clear());
         for send in &mut self.routing.sends {
             (send.gain_points, send.pan_points) = Default::default();
             send.mute_points = Default::default();
@@ -494,6 +495,10 @@ impl Track {
                     pan: pan_at(send.pan, &send.pan_points, frame),
                 });
             }
+            // Frozen audio has what its plug-ins did, and guards them.
+            let held = self.frozen.as_ref().map_or(0, |f| f.inserts);
+            let open = self.inserts.iter_mut().skip(held);
+            open.for_each(|i| i.settle(frame));
             self.props.automation.still = Some(Still { gain, pan });
             return;
         }

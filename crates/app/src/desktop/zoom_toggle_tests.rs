@@ -173,7 +173,9 @@ fn preferences_take_effect_with_ok_only() {
     let ctx = egui::Context::default();
     let mut draft = preferences::Draft {
         follows: false,
+        keypad: Default::default(),
         monitor: false,
+        send_meters: true,
         points: true,
         zoom: Choices::default(),
     };

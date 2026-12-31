@@ -120,6 +120,25 @@ pub(super) enum Ask {
     /// The window of a send, and one beside the others.
     SendWindow(usize),
     AnotherSend(usize),
+    /// A button is down on these controls of a send in a rack, whose pan was this
+    /// just before, and what they ask for.
+    Hold {
+        touched: Vec<riding::What>,
+        origin: Option<Pan>,
+        ask: Option<Box<Ask>>,
+    },
+    /// Opens or closes the view of this send, or of all in its bank.
+    Expand {
+        slot: usize,
+        bank: bool,
+    },
+    /// Puts out the light of a send, or all lights.
+    ClearSend {
+        slot: usize,
+        every: bool,
+    },
+    /// Whether the buttons of sends have meters.
+    SendMeters(bool),
     Roll,
     Curve,
     Routes,
@@ -141,7 +160,7 @@ pub(super) struct Look<'a> {
     pub track: usize,
     pub folders: &'a board::Folders,
     pub color: C,
-    pub paths: &'a paths::Names,
+    pub rack: sends::views::Rack<'a>,
     pub level: [f32; 2],
     pub loops: bool,
 }
@@ -228,7 +247,7 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
     );
     let press = name(ui, place, track, look.picked);
     if press.clicked() {
-        ask = Some(Ask::Pick(ui.input(|i| i.modifiers)));
+        ask = Some(Ask::Pick(window::click_keys(&press)));
     } else if press.drag_started() {
         ask = Some(Ask::Drag);
     }
@@ -236,8 +255,9 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
     let sounds = !matches!(kind, Kind::Folder | Kind::Vca);
     let sizes = |ui: &mut egui::Ui, ask: &mut Option<Ask>| {
         for (name, size) in HEIGHTS {
-            if ui.selectable_label(high == size, name).clicked() {
-                *ask = Some(match ui.input(|i| i.modifiers.alt) {
+            let press = ui.selectable_label(high == size, name);
+            if press.clicked() {
+                *ask = Some(match window::click_keys(&press).alt {
                     true => Ask::Every(size),
                     false => Ask::High(size),
                 });
@@ -357,20 +377,30 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
         let color = if level >= 1. { RED } else { NUMBER };
         ui.painter().rect_filled(bar, 0., color);
     }
+    if sounds {
+        let press = ui.interact(meter, ui.id().with("meter"), egui::Sense::click());
+        ask = sends::views::meter_menu(&press, look.rack.metered).or(ask);
+    }
     let slots = (((high - 6.) / 18.) as usize).min(5);
     let mut x = NAME;
     for (column, (on, _)) in look.show.racks().into_iter().enumerate() {
         if !on {
             continue;
         }
-        for n in 0..if sounds { slots } else { 0 } {
-            let place = at(4. + 18. * n as f32, x + 3., 17., 69.);
-            let slot = n + column % 2 * 5;
-            ask = match column {
-                0 | 1 => insert(ui, place, track, slot),
-                _ => send(ui, place, track, slot, look.paths),
+        let first = at(4., x + 3., 17., 69.);
+        let bank = column % 2 * 5;
+        if column > 1 {
+            if sounds {
+                let bottom = area.bottom() - 3.;
+                let own = look.rack.show(ui, first, bank..bank + 5, bottom, track);
+                ask = own.or(ask);
             }
-            .or(ask);
+            x += RACK;
+            continue;
+        }
+        for n in 0..if sounds { slots } else { 0 } {
+            let place = first.translate(vec2(0., 18. * n as f32));
+            ask = insert(ui, place, track, n + bank).or(ask);
         }
         x += RACK;
     }
@@ -390,7 +420,7 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
             ask = choice.map(Ask::Source).or(ask);
         }
         if slots > 1 {
-            ask = output(ui, at(22., x + 3., 17., 79.), track, look.paths).or(ask);
+            ask = output(ui, at(22., x + 3., 17., 79.), track, look.rack.paths).or(ask);
         }
         if slots > 3 {
             ask = levels(ui, at(46., x + 4., 36., 77.), track).or(ask);
@@ -420,7 +450,6 @@ pub(super) fn disclosure(ui: &mut egui::Ui, place: Rect, track: &Track, i: usize
 }
 /// What clicks, drags and the menu on a track's name ask for.
 pub(super) fn named(
-    ui: &egui::Ui,
     press: &egui::Response,
     track: &Track,
     folders: &board::Folders,
@@ -429,7 +458,7 @@ pub(super) fn named(
     if press.double_clicked() {
         ask = Some(Ask::Track(board::Do::Rename));
     } else if press.clicked() {
-        ask = Some(Ask::Pick(ui.input(|i| i.modifiers)));
+        ask = Some(Ask::Pick(window::click_keys(press)));
     } else if press.drag_started() {
         ask = Some(Ask::Drag);
     }
@@ -500,7 +529,6 @@ pub(super) fn switches(
     if record.is_positive() {
         ask = arm::buttons(ui, [record, input], track, lamp).map(Ask::Arm);
     }
-    let (alt, command) = ui.input(|i| (i.modifiers.alt, i.modifiers.command));
     let yellow = C::from_rgb(232, 196, 60);
     let safely = ui.ctx().format_modifiers(egui::Modifiers::COMMAND);
     let all = ui.ctx().format_modifiers(egui::Modifiers::ALT);
@@ -514,7 +542,8 @@ pub(super) fn switches(
     };
     label(ui, solo_at, ink, "S");
     if press.clicked() {
-        ask = Some(Ask::Solo(match (command, alt) {
+        let held = window::click_keys(&press);
+        ask = Some(Ask::Solo(match (held.command, held.alt) {
             (true, _) => solo::Press::Safe,
             (_, true) => solo::Press::Every,
             _ => solo::Press::Toggle,
@@ -523,7 +552,7 @@ pub(super) fn switches(
     let orange = C::from_rgb(226, 128, 38);
     let press = key(ui, mute, Key::new("Mute", "Mute").lit(track.mute, orange));
     label(ui, mute, if track.mute { C::BLACK } else { LABEL }, "M");
-    if press.clicked() && alt {
+    if press.clicked() && window::click_keys(&press).alt {
         ask = Some(Ask::MuteAll(!track.mute));
     } else if press.clicked() {
         let mut next = track.clone();
@@ -575,7 +604,7 @@ pub(super) fn insert(ui: &mut egui::Ui, place: Rect, track: &Track, n: usize) ->
         "{title}\nCtrl-click to bypass · Shift-click for another window"
     ));
     if press.clicked() {
-        let held = ui.input(|i| i.modifiers);
+        let held = window::click_keys(&press);
         ask = Some(if held.command {
             let mut next = track.clone();
             next.inserts[n].bypass = !now.bypass;
@@ -588,25 +617,83 @@ pub(super) fn insert(ui: &mut egui::Ui, place: Rect, track: &Track, n: usize) ->
     }
     freeze::insert_menu(&press, track, n).or(ask)
 }
+/// What the button of a send shows besides the send.
+#[derive(Default)]
+pub(super) struct Sent {
+    pub level: mix::SendMeter,
+    pub metered: bool,
+    /// Its controls stand below it.
+    pub open: bool,
+}
+/// The selector, with a menu of paths, and the button beside it.
 pub(super) fn send(
     ui: &mut egui::Ui,
     place: Rect,
     track: &Track,
     n: usize,
     paths: &paths::Names,
+    look: &Sent,
 ) -> Option<Ask> {
     let mut ask = None;
     let id = format!("Send {}", letter(n));
     let now = track.routing.sends.get(n).map(groups::resting);
     let now = now.as_ref();
-    let name = now.map_or("", |s| s.bus.as_str());
+    let (selector, button) = place.split_left_right_at_x(place.left() + 12.);
+    let blue = now.filter(|s| s.pre_fader).map(|_| BLUE);
+    let press = faced(ui, selector, &format!("{id} selector"), "", false, blue);
+    if !look.open {
+        icons::mark(ui, selector, "dropdown-small", LABEL);
+    }
+    let held = window::click_keys(&press);
+    if press.clicked() && held.command {
+        return Some(Ask::Expand {
+            slot: n,
+            bank: held.alt,
+        });
+    }
+    egui::Popup::menu(&press).show(|ui| {
+        ask = sends::path_menu(ui, track, n, now, paths);
+    });
+    let [one, all] = [
+        egui::Modifiers::COMMAND,
+        egui::Modifiers::COMMAND | egui::Modifiers::ALT,
+    ]
+    .map(|keys| ui.ctx().format_modifiers(keys));
+    press.on_hover_text(format!(
+        "{id}\n{one}-click for its controls on every track · {all}-click for all five"
+    ));
     let muted = now.is_some_and(|s| s.mute);
-    let lit = muted || now.is_some_and(|s| s.gain > 0.);
-    let press = faced(ui, place, &id, name, lit, muted.then_some(BLUE));
+    let press = faced(ui, button, &id, "", false, muted.then_some(BLUE));
     if let Some(now) = now {
+        let ink = match look.level.clipped {
+            true => RED,
+            false if muted || now.gain > 0. => C::WHITE,
+            false => LABEL,
+        };
+        let narrow = button.width() < 40.;
+        let mut room = button.shrink2(vec2(if narrow { 2. } else { 4. }, 0.));
+        if look.metered {
+            let at = pos2(button.right() - 9., button.top() + 1.5);
+            let meter = Rect::from_min_size(at, vec2(6., 14.));
+            sends::views::small_meter(ui, meter, look.level);
+            room.max.x = meter.left() - 2.;
+        }
+        match narrow {
+            // Dots would take all the room there is.
+            true => {
+                _ = ui.painter_at(room).text(
+                    room.left_center(),
+                    Align2::LEFT_CENTER,
+                    &now.bus,
+                    FontId::proportional(10.),
+                    ink,
+                )
+            }
+            false => fitted(ui, room, 10., ink, &now.bus),
+        }
+        let held = window::click_keys(&press);
         // Control-click on a Mac. Elsewhere that is the Windows key, which the
         // toolkit does not tell of.
-        let held = ui.input(|i| i.modifiers);
         if press.clicked() && held.ctrl && !held.command {
             return Some(Ask::MuteSends {
                 slots: n..usize::MAX,
@@ -637,7 +724,7 @@ pub(super) fn send(
         return ask;
     }
     egui::Popup::menu(&press).show(|ui| {
-        ask = sends::path_menu(ui, track, n, None, paths);
+        ask = sends::path_menu(ui, track, n, None, paths).or(ask.take());
     });
     ask
 }
@@ -792,7 +879,8 @@ impl Studio {
                     });
                     if eye.clicked() {
                         use board::Do;
-                        asked = Some(match ui.input(|i| (i.modifiers.alt, i.modifiers.shift)) {
+                        let held = window::click_keys(&eye);
+                        asked = Some(match (held.alt, held.shift) {
                             (true, true) => (i, Ask::Track(Do::ShowOnly)),
                             (true, _) if shows => (i, Ask::Track(Do::HideAll)),
                             (true, _) => (i, Ask::Track(Do::ShowAll)),
@@ -828,7 +916,7 @@ impl Studio {
                     press.widget_info(|| {
                         egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, &t.name)
                     });
-                    if let Some(ask) = named(ui, &press, t, &folders) {
+                    if let Some(ask) = named(&press, t, &folders) {
                         asked = Some((i, ask));
                     }
                 }

@@ -38,23 +38,26 @@ pub(super) fn show(
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(LIST))
             .show(ctx, |ui| add(ui));
-        // Letters typed into a field are not commands.
+        keypad::claim(ctx);
         let typing = ctx.wants_keyboard_input();
         ctx.input_mut(|i| {
-            let key = tape_key(i);
-            let key = if key.is_some() {
-                key
-            } else if typing {
-                None
-            } else if live::play_key(i) {
-                Some(Action::Play)
-            } else {
-                let undo = struck(i, egui::Key::Z).filter(|m| m.command);
-                undo.map(|held| Action::Undo(held.shift))
-            };
+            let key = session_key(i, typing);
             (!i.viewport().close_requested(), key)
         })
     })
+}
+/// The keys that every such window has for the session. Letters typed into a
+/// field are not commands.
+pub(super) fn session_key(i: &mut egui::InputState, typing: bool) -> Option<Action> {
+    let key = tape_key(i);
+    if key.is_some() || typing {
+        key
+    } else if live::play_key(i) {
+        Some(Action::Play)
+    } else {
+        let undo = struck(i, egui::Key::Z).filter(|m| m.command);
+        undo.map(|held| Action::Undo(held.shift))
+    }
 }
 /// The keys for recording, which every window of its own hears, also while
 /// something is typed.
@@ -187,6 +190,28 @@ pub(super) fn struck(i: &egui::InputState, key: egui::Key) -> Option<egui::Modif
             ..
         } if *this == key => Some(*modifiers),
         _ => None,
+    })
+}
+/// What was held as this was clicked. The mouse goes by its own button, as the keys
+/// can be up again by the time the frame is drawn. A click by the keyboard goes by
+/// the frame, whatever the mouse did elsewhere.
+pub(super) fn click_keys(press: &egui::Response) -> egui::Modifiers {
+    let clicked = press.clicked_by(egui::PointerButton::Primary);
+    let own = |event: &egui::Event| match event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers,
+        } => Some((*pos, *modifiers)),
+        _ => None,
+    };
+    press.ctx.input(|i| {
+        let mut ups = i.events.iter().rev().filter_map(own);
+        let last = ups.clone().next();
+        let here = ups.find(|up| press.interact_rect.contains(up.0));
+        let up = here.or(last).filter(|_| clicked);
+        up.map_or(i.modifiers, |up| up.1)
     })
 }
 /// The choices of a pop-up, which scroll where the window is low.

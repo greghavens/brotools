@@ -143,6 +143,19 @@ impl What {
             }
         }
     }
+    /// Whether an automation lane of this track can show it.
+    pub fn has_lane(self, track: &Track) -> bool {
+        Self::lanes(track).contains(&self)
+    }
+    /// Whether some lane of this track is of the same kind, for any of its sends.
+    pub fn has_kind(self, track: &Track) -> bool {
+        let same = |other: &Self| match (self, *other) {
+            (Self::Send(_), Self::Send(_)) | (Self::SendMute(_), Self::SendMute(_)) => true,
+            (Self::SendPan(_, a), Self::SendPan(_, b)) => a == b,
+            (a, b) => a == b,
+        };
+        Self::lanes(track).iter().any(same)
+    }
     pub fn is_there(self, track: &Track) -> bool {
         self.line(track).is_some()
     }
@@ -2252,15 +2265,16 @@ impl Studio {
             let sends = &t.routing.sends;
             let own = [t.gain_points.is_empty(), t.pan_points.is_empty()];
             let own = own.contains(&false) || !t.mute_points.is_empty();
-            own || sends.iter().any(|s| {
-                let still = s.gain_points.is_empty() && s.pan_points.is_empty();
-                !still || !s.mute_points.is_empty()
-            })
+            own || t.inserts.iter().any(|i| i.is_ridden())
+                || sends.iter().any(|s| {
+                    let still = s.gain_points.is_empty() && s.pan_points.is_empty();
+                    !still || !s.mute_points.is_empty()
+                })
         };
         let mut pairs = before.tracks.iter().zip(&next.tracks);
         let heard = pairs.any(|(a, b)| a.is_automation_off() != b.is_automation_off() && moves(a));
         if heard {
-            let choice = (self.selection, self.span.clone(), self.paste_target);
+            let choice = self.choice();
             self.editing.carry = true;
             self.riding.leaving = own;
             let done = self.refresh(next, self.path.clone(), self.pool.clone());
@@ -2270,10 +2284,7 @@ impl Studio {
                 self.riding = kept;
                 return Err(e);
             }
-            (self.selection, self.span, self.paste_target) = choice;
-            if let Some(track) = self.selection.map(|s| s.0).or(self.paste_target) {
-                self.board.pick(track);
-            }
+            self.choose_back(choice);
         } else {
             self.doc = Some(next);
             self.recovery.changed();
@@ -2306,6 +2317,9 @@ fn new(track: usize, what: What, level: At, at: u64) -> Hold {
     }
 }
 
+#[cfg(test)]
+#[path = "moving_tests.rs"]
+mod moving;
 #[cfg(test)]
 #[path = "mute_tests.rs"]
 mod mutes;

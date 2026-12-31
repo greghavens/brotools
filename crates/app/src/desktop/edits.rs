@@ -583,17 +583,17 @@ impl Studio {
     /// The selected range, or the selected clip with all that belongs to it.
     pub(super) fn area(&self) -> Result<Area> {
         let doc = self.doc.as_ref().ok_or("open a session")?;
-        if let Some(span) = self.span.as_ref().filter(|s| !s.range().is_empty()) {
+        if let Some((span, range)) = self.span.as_ref().zip(self.time_range()) {
             let tracks = board::reach(doc, span.tracks());
             if tracks.is_empty() {
                 return Err("select a range on audio tracks".into());
             }
             let own = span.tracks().into_inner();
-            let clips = doc.clips_in(&tracks, &span.range());
+            let clips = doc.clips_in(&tracks, &range);
             return Ok(Area {
                 tracks,
                 own,
-                range: span.range(),
+                range,
                 hidden: hidden(doc, &clips)?,
                 clips,
             });
@@ -721,6 +721,13 @@ impl Studio {
         // A copy can be the same as what it takes the place of.
         let same = next == before;
         if same && !matches!(command, Command::Repeat(_)) {
+            // All of it can be automation that there is no place for.
+            if let Command::Special(special::Special::Paste { .. }) = command
+                && let Some((_, why)) = done.status.split_once(follow::APART)
+            {
+                self.status = format!("Nothing pasted{}{why}", follow::APART);
+                return Ok(());
+            }
             self.status = match command {
                 Command::Strip(..) => "No silence to strip in the selection",
                 Command::Front(_) => "The clip overlaps no other",
@@ -1378,7 +1385,7 @@ impl Studio {
                 }
                 "Copied the selection to the main playlist".into()
             }
-            Command::Special(how) => self.special(doc, *how)?.into(),
+            Command::Special(how) => self.special(doc, *how)?.as_str().into(),
             Command::Strip(found, how, naming) => {
                 doc.strip_silence(found, *how, naming.as_ref())?;
                 self.kept(match how {
@@ -1659,8 +1666,11 @@ impl Studio {
         };
         let mut span = tools::Span::new(first, range.start);
         span.extend(last, range.end);
-        if span.tracks() == now.tracks() {
+        if now.lane().is_some() {
             span = span.in_lane(now.lane());
+            if span.tracks() != now.tracks() {
+                span = span.leave_lane(self.end);
+            }
         }
         self.reveal = Some(if how == Select::ExtendDown {
             last
@@ -1686,6 +1696,14 @@ impl Studio {
         self.span = Some(span);
         self.settle_point();
         Ok(())
+    }
+    /// Where a paste goes: the range that is selected, or else the cursor, as it
+    /// is drawn. While the session plays that moves on from where it was put.
+    pub(super) fn paste_place(&self) -> Range<u64> {
+        let still = self.playback.is_none() || self.paused;
+        let range = self.span.as_ref().map(tools::Span::range);
+        let range = range.filter(|r| still || !r.is_empty());
+        range.unwrap_or(self.cursor..self.cursor)
     }
     /// An empty selection is the insertion point, which is where the cursor
     /// is. While the session plays the cursor belongs to the playback.

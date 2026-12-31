@@ -97,6 +97,20 @@
   <li>Double-click the fader for 0 dB. Hold <kbd>Ctrl</kbd> or <kbd>Cmd</kbd> while dragging for fine moves, and press <kbd>Esc</kbd> to give up a move.</li>
   <li>Right-click a send to choose another path or remove it.</li>
 </ul>
+<h3 id="expanded-sends">Expanded sends</h3>
+<p>Choose <strong>View → Expanded Sends → Send A</strong> to see the fader, meter, pan, mute and pre button of that send on every track at once, in the Mix and Edit windows. Open as many from A to J as you like, or choose <strong>All</strong> or <strong>None</strong>.</p>
+<ul>
+  <li><kbd>Ctrl</kbd>-click (<kbd>Cmd</kbd>-click on a Mac) the arrow at the left of a send to open or close it on every track. Add <kbd>Alt</kbd> (<kbd>Option</kbd>) for all five of its group.</li>
+  <li>The controls work as in the Send window. <kbd>Alt</kbd>-click the fader for 0 dB or a pan knob for the center.</li>
+  <li>In the Edit window, make a track taller to see more open sends on it.</li>
+  <li>Click the arrow alone to choose a path. It is blue for a pre-fader send.</li>
+</ul>
+<h3 id="send-meters">Send meters</h3>
+<p>The button of each send has a small meter that shows what leaves behind its fader. The name turns red once the send has clipped.</p>
+<ul>
+  <li>Right-click the meter of a track and choose <strong>Show Send Assignment Level Meter</strong> to hide or show them, or open the <strong>Metering</strong> page of <strong>Setup → Preferences…</strong></li>
+  <li>Click the red light of an open send to put it out. <kbd>Alt</kbd>-click it, or press <kbd>Alt</kbd>+<kbd>C</kbd>, to put out all lights of the session.</li>
+</ul>
 <h3 id="mute-sends">Mute sends</h3>
 <p>Click a send and press <strong>M</strong> in its window to mute it. It keeps its level, and its button turns blue.</p>
 <ul>
@@ -164,13 +178,22 @@
   <li><kbd>Alt</kbd>+<kbd>Shift</kbd>-click the line to give a new point the value of the next one, or <kbd>Ctrl</kbd>+<kbd>Alt</kbd>-click it (<kbd>Command</kbd>+<kbd>Option</kbd> on a Mac) for the value of the one before.</li>
   <li>Select a range and drag in it with the <strong>Trim</strong> tool to raise or lower all of its automation. Points at both ends keep the rest as it was. Hold <kbd>Alt</kbd> to leave them out. Without a selection it trims the clip under the mouse.</li>
   <li>Select a range in a lane and press <kbd>+</kbd> or <kbd>-</kbd> on the number pad to move its points later or earlier by the <a href="editing.html#nudge">Nudge</a> value. Points at both ends of the selection go along, and a slope that the selection cuts keeps its shape inside it. When another point is in the way, nothing moves: we chose that a nudge never replaces a point you did not select. Nor does anything move past the end of the session. The clips stay where they are; to nudge those, make the selection on the track itself.</li>
-  <li>Cut, Copy, Paste, Clear, Duplicate and the other commands for clips are not available in lanes yet. While a range is selected in a lane, they change nothing and say so. Select on the track itself to use them on its clips.</li>
+  <li>Select a range in a lane to cut, copy, paste or delete its automation with the <a href="editing.html#clipboard">usual keys</a>. The clips stay as they are. See <a href="#copy-automation-in-lanes">Copy automation in lanes</a>.</li>
   <li>Double-click in a lane with the <strong>Selector</strong>, or below the top quarter with the <strong>Smart Tool</strong>, to select from one point to the next. To select the clip there instead, turn off <strong>Double-Click Selects Automation Breakpoints</strong> in <strong>Setup &gt; Preferences</strong> on the <strong>Editing</strong> page. Bro Tools remembers it.</li>
-  <li>Mutes are shown but not edited here. Press <strong>M</strong> in touch, latch or write mode while playing to change them.</li>
+  <li>Mutes have no points to drag here. Press <strong>M</strong> in touch, latch or write mode while playing to change them.</li>
   <li>The <strong>Smart Tool</strong> trims in the top quarter of a lane, selects below that, and moves a point when you are near one. Hold <kbd>Ctrl</kbd> (<kbd>Command</kbd> on a Mac) and click the line to add a point.</li>
 </ul>
 <p>In Grid mode points move to the grid, unless you hold <kbd>Shift</kbd>. A new point never replaces one that is there already. <kbd>Esc</kbd> gives up what you are dragging.</p>
 <p>The other tracks of an edit group follow: a level by the same share, a pan by the same distance. For a send, the send in the same slot of the other tracks follows, wherever it leads. Tracks that are frozen or have no send in that slot stay as they are, and so do those without a point at the same place when you move or remove one. On a Mac, hold <kbd>Control</kbd> to edit one track alone.</p>
+<h2 id="copy-automation-in-lanes">Copy automation in lanes</h2>
+<ul>
+  <li><strong>Cut</strong> takes the points of the selected range away and puts new ones at both ends, so the automation on either side keeps its values. <strong>Delete</strong> adds none: the automation then runs straight from the last point ahead of the range to the first one behind it. A point right at the end of the range goes too. To delete all of it, click in the lane with the <strong>Selector</strong>, choose <strong>Edit &gt; Select All</strong> and press <kbd>Delete</kbd>. That includes points behind the end of the session.</li>
+  <li><strong>Copy</strong> works wherever the lane has at least one point, also when there is none in the range itself.</li>
+  <li><strong>Paste</strong> replaces the automation from the start of the selection or the cursor on, for as long as what you copied. It goes to the same control it came from: volume to volume, the left side of a pan to the left side, a send to the one with the same bus. The level is the one you saw, whatever the fader of the track is.</li>
+  <li><strong>Edit &gt; Paste Special &gt; To Current Automation Type</strong> pastes into the lane you selected instead, for example from the left to the right side of a pan or from a volume to a send. On a Mac press <kbd>Command</kbd>+<kbd>Control</kbd>+<kbd>V</kbd>. Mutes go to other mutes only.</li>
+  <li><strong>Duplicate</strong> and <strong>Repeat</strong> put copies right behind the selection, and <strong>Paste Special &gt; Repeat to Fill Selection</strong> fills a range with them.</li>
+</ul>
+<p>The other tracks of an edit group go along, each with its own automation. What you copied from a single track goes to every track of a group you paste on. Tracks of the group that have no such control or are frozen stay as they are, and the status line says how many. If a track you selected cannot take what you copied, nothing changes. A click in a lane, also on one of its points or with the Zoom tool, keeps that lane in use until you click or select somewhere else, press <kbd>Esc</kbd> or close the lane. Edits elsewhere, such as adding a plug-in or a send, leave it in use. If one takes the lane or its track away, <strong>Select All</strong> asks you to click in a track or a lane first. Until then the remaining commands for clips change nothing and say so. Click or select on the track itself to use them on its clips.</p>
 <p>To raise a point while its fader is all the way down, raise the fader first. The curve is kept until then. You can edit while the session plays, but not during a recording, on a frozen track, or while a fader writes the same automation.</p>
 <h2 id="automation-and-loop-playback">Automation and loop playback</h2>
 <p>To draw a curve, choose <strong>Volume automation</strong> from the view selector of a track in the Edit window. Click the graph to add or select points, set the sample position and linear multiplier, and use <strong>Hold to next</strong> for a step. <strong>Apply curve</strong> records one undoable change.</p>
@@ -209,6 +232,7 @@ brotools print-stems Song.brotools Selection 48000 144000</code></pre>
       <a href="#audiosuite">AudioSuite</a>
       <a href="#write-volume-moves">Write volume, pan and send moves</a>
       <a href="#automation-lanes">See automation in lanes</a>
+      <a href="#copy-automation-in-lanes">Copy automation in lanes</a>
       <a href="#automation-and-loop-playback">Automation and loop playback</a>
       <a href="#deliver-mixes-and-stems">Deliver mixes and stems</a>
     </nav>

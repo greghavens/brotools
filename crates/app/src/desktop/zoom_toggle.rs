@@ -154,10 +154,13 @@ impl Toggle {
         let span = self.inside.as_ref()?.span.as_ref();
         span.map(|(span, _)| span)
     }
-    /// Its lane is gone, so it is one of the track.
-    pub fn leave_lane(&mut self) {
+    /// Its lane is this one now. Without any it is one of the track.
+    pub fn move_lane(&mut self, lane: Option<u64>, end: u64) {
         if let Some((span, _)) = self.inside.as_mut().and_then(|i| i.span.as_mut()) {
-            *span = span.clone().in_lane(None);
+            *span = match lane {
+                Some(_) => span.clone().in_lane(lane),
+                None => span.clone().leave_lane(end),
+            };
         }
     }
     /// The transport took the insertion point along, which selects nothing.
@@ -228,8 +231,7 @@ impl Studio {
     fn toggle_in(&mut self) {
         let choices = self.zooming.toggle.choices;
         let kept = self.zooming.toggle.kept;
-        let range = self.span.as_ref().map(tools::Span::range);
-        let range = range.filter(|r| !r.is_empty());
+        let range = self.time_range();
         let range = range.or_else(|| Some(self.area().ok()?.span().range()));
         let rows = self.selected_rows();
         if rows.is_empty() {
@@ -279,7 +281,7 @@ impl Studio {
             // The cursor goes there too, unless the session plays.
             if let Some(span) = span
                 && self
-                    .mark(tools::Span::over(span.tracks(), &(at..at)))
+                    .mark(tools::Span::over(span.tracks(), &(at..at)).in_lane(span.lane()))
                     .is_ok()
                 && let Some(point) = self.span.clone()
             {
@@ -313,13 +315,8 @@ impl Studio {
         }
         self.show_view(inside.view);
         self.reveal = self.selected_rows().first().copied();
-        // Only if nothing else has been selected since. An edit may have closed its
-        // lane.
-        let span = inside.span.map(|(span, point)| {
-            let shown = self.lane_shown(Some(&span));
-            let lane = span.lane().filter(|_| shown);
-            (span.in_lane(lane), point)
-        });
+        // Only if nothing else has been selected since, and its lane can be seen.
+        let span = inside.span.filter(|s| self.lane_shown(Some(&s.0)));
         if let Some((span, point)) = span
             && self.selection.is_none()
             && self.span.as_ref() == Some(&point)

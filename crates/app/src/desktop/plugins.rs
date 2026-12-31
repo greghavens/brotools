@@ -189,6 +189,14 @@ impl Racks {
             error: String::new(),
         });
     }
+    #[cfg(test)]
+    pub fn pretend_deletion(&mut self) {
+        self.show(0, 0);
+        self.open[0].question = Some(Question::Delete {
+            preset: Preset::pretend(),
+            error: String::new(),
+        });
+    }
     /// Whether one of the windows asks for a name or an answer.
     pub fn asks(&self) -> bool {
         self.open.iter().any(|r| r.question.is_some())
@@ -366,6 +374,7 @@ impl Studio {
             let all = &play.inserts;
             for (i, (track, live)) in doc.tracks.iter().zip(all.iter()).enumerate() {
                 for (insert, live) in track.inserts.iter().zip(live) {
+                    let insert = &*track.insert_heard(insert);
                     match (live, take) {
                         (Some(live), Some(take)) => {
                             live.update(&self.click.heard(&take.heard(i, insert)));
@@ -379,7 +388,7 @@ impl Studio {
         if let Some((_, count)) = self.playback.as_ref().and_then(|p| p.count.as_ref()) {
             self.counted.wire(doc, &self.click, count);
         }
-        self.ears.rewire(doc);
+        self.ears.rewire(doc, self.cursor);
         self.ears.retry();
     }
     /// Change the chain as one operation. Returns whether there was a change.

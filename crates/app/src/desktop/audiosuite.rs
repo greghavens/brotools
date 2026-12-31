@@ -256,11 +256,10 @@ impl Studio {
     fn audiosuite_target(&self) -> Result<Target> {
         let nothing = "Select the audio clips to process first.";
         let doc = self.doc.as_ref().ok_or("open a session")?;
-        if self.ranged() {
-            let span = self.span.as_ref().ok_or(nothing)?;
+        if let Some((span, range)) = self.span.as_ref().zip(self.time_range()) {
             return Ok(Target {
                 tracks: doc.linked(span.tracks()),
-                range: span.range(),
+                range,
                 clip: None,
             });
         }
@@ -409,6 +408,20 @@ impl Studio {
             self.finish_audiosuite();
         }
     }
+    /// A render that has ended, and that nobody has looked at.
+    #[cfg(test)]
+    pub(super) fn pretend_render_ends(&mut self) {
+        let thread = thread::spawn(|| Err("nothing to render".into()));
+        while !thread.is_finished() {
+            thread::yield_now();
+        }
+        self.suites.work = Some(Work {
+            thread,
+            progress: Default::default(),
+            before: self.doc.clone().unwrap(),
+            path: self.path.clone(),
+        });
+    }
     fn finish_audiosuite(&mut self) {
         let Some(work) = self.suites.work.take() else {
             return;
@@ -556,6 +569,7 @@ impl Studio {
                 .show(ctx, |ui| {
                     ui.add_enabled_ui(free, |ui| self.audiosuite(ui, own));
                 });
+            keypad::claim(ctx);
             *act = ctx.input_mut(window::tape_key);
             if act.is_none() && !ctx.wants_keyboard_input() {
                 *act = ctx.input(|i| {

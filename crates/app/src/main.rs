@@ -750,14 +750,23 @@ impl Renderer {
         };
         (keys, self.cue.as_ref())
     }
-    /// Notes in `taken` how much of the live inputs each frame holds, so that
-    /// their own buses can make up for the rest.
-    fn fill(
-        &mut self,
-        frames: &mut [[f32; 2]],
-        live: &[&brotools_engine::Feed],
-        taken: &mut [f32],
-    ) {
+    /// Notes in `taken` how much of the live inputs each frame of the next chunk
+    /// holds, so that their own buses can make up for the rest. Call it once ahead
+    /// of `fill`.
+    fn take(&mut self, taken: &mut [f32]) {
+        if self.wait > 0 {
+            return;
+        }
+        // Plug-ins may hold them back for a while after a seek.
+        let level = self.player.live_level();
+        for (n, taken) in taken.iter_mut().enumerate() {
+            let level = if self.carries { level(n) } else { 0. };
+            let old = self.transition.left(n);
+            self.share[0] = self.share[1] * old + level * (1. - old);
+            *taken += self.share[0];
+        }
+    }
+    fn fill(&mut self, frames: &mut [[f32; 2]], live: &[&brotools_engine::Feed]) {
         if self.wait > 0 {
             let count = frames.len() as u64;
             frames.fill([0.; 2]);
@@ -776,17 +785,9 @@ impl Renderer {
         }
         let live = if self.carries { live } else { &[] };
         self.fed |= !live.is_empty();
-        // Plug-ins may hold them back for a while after a seek.
-        let level = self.player.live_level();
         self.player.render_with(frames, live);
         if let Some(cue) = self.cue.as_mut().filter(|_| self.playing) {
             cue.gone += frames.len() as u64;
-        }
-        for (n, taken) in taken.iter_mut().enumerate() {
-            let level = if self.carries { level(n) } else { 0. };
-            let old = self.transition.left(n);
-            self.share[0] = self.share[1] * old + level * (1. - old);
-            *taken += self.share[0];
         }
         self.transition.apply(frames);
         self.beside.apply(&mut self.player);

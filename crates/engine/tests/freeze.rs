@@ -1,7 +1,8 @@
 //! Freezing, committing and bouncing tracks through the public session API.
 use brotools_engine::{
-    Bounce, Cancelled, Commit, CommitSource, Depth, Duplicate, FadeShape, Format, GainPoint, Group,
-    History, MediaPool, NewFile, Pan, Reserved, Result, Send, Session, Take, Track, Watch,
+    AutomationMode, Bounce, Cancelled, Commit, CommitSource, Depth, Duplicate, FadeShape, Format,
+    GainPoint, Group, History, MediaPool, Moves, NewFile, Pan, Reserved, Result, Send, Session,
+    Take, Track, Watch,
     midi::{Event, MidiTrack},
     plugins::{Insert, spec},
 };
@@ -250,6 +251,109 @@ fn a_frozen_track_keeps_the_inserts_behind_the_chosen_one() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn plug_ins_that_move_freeze_with_their_moves() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 1), ("B", 2)])?;
+    let ridden = |plugin: &str, id: &str, points: &[(u64, f32)]| {
+        let mut insert = Insert::new(plugin);
+        insert.moves.insert(id.into(), line(points));
+        insert
+    };
+    let chain = vec![
+        ridden("trim", "gain", &[(0, 0.4), (30_000, 0.7), (47_000, 0.6)]),
+        ridden("verb", "decay", &[(0, 0.1), (40_000, 0.6)]),
+        ridden("trim", "bypass", &[(0, 1.), (20_000, 0.)]),
+    ];
+    for t in &mut b.doc.tracks {
+        t.inserts.clone_from(&chain);
+        t.inserts[2].params.insert("gain".into(), -9.);
+    }
+    let live = b.doc.clone();
+    b.stays_the_same(&[(0, None), (1, Some(0))], 5.)?;
+    // Frozen audio keeps its moves, whatever becomes of the automation.
+    assert!(
+        b.doc
+            .clear_automation(&[0, 1].into(), 10_000..60_000, Moves::All)?
+    );
+    assert_eq!(b.doc.tracks[0].inserts, live.tracks[0].inserts);
+    assert_eq!(b.doc.tracks[1].inserts[0], live.tracks[1].inserts[0]);
+    assert_ne!(b.doc.tracks[1].inserts[1], live.tracks[1].inserts[1]);
+    Ok(())
+}
+/// One whose control has these points, each held until the next.
+fn stepped(plugin: &str, id: &str, points: &[(u64, f32)]) -> Insert {
+    let mut insert = Insert::new(plugin);
+    let points = points.iter();
+    let points = points.map(|&(frame, gain)| GainPoint {
+        frame,
+        gain,
+        step: true,
+    });
+    insert.moves.insert(id.into(), points.collect());
+    insert
+}
+#[test]
+fn a_part_that_is_frozen_moves_the_end_for_nobody() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 1), ("B", 1)])?;
+    // Behind the end of the session, but not of what rings on.
+    let mute = stepped("trim", "mute", &[(0, 0.), (72_000, 1.)]);
+    b.doc.tracks[0].inserts = vec![with("verb", &[]), mute.clone()];
+    b.doc.tracks[1].inserts = vec![with("verb", &[]), mute];
+    b.stays_the_same(&[(0, Some(0))], 5.)
+}
+#[test]
+fn a_frozen_copy_without_automation_keeps_what_is_in_its_audio() -> Result<()> {
+    let ride = |b: &mut Bench| {
+        let own = || stepped("trim", "gain", &[(0, 0.4), (20_000, 0.7)]);
+        b.doc.tracks[0].inserts = vec![own(), own()];
+    };
+    let what = Duplicate {
+        automation: false,
+        ..Default::default()
+    };
+    for (off, up_to) in [(false, None), (false, Some(0)), (true, None)] {
+        let mut b = Bench::new(48_000, &[("A", 1)])?;
+        ride(&mut b);
+        if off {
+            b.doc.set_automation(0, AutomationMode::Off, 0)?;
+        }
+        b.freeze(&[(0, up_to)])?;
+        let new = b.doc.duplicate_tracks(&[0].into(), &what)?;
+        let new = *new.first().unwrap();
+        b.doc.tracks[if new == 0 { 1 } else { 0 }].mute = true;
+        let frozen = b.play(1.)?;
+        assert!(b.doc.unfreeze_tracks(&[new].into()));
+        alike(&frozen, &b.play(1.)?);
+        let kept = b.doc.tracks[new].inserts.iter().filter(|i| i.is_ridden());
+        let wanted = match (off, up_to) {
+            (true, _) => 0,
+            (_, None) => 2,
+            _ => 1,
+        };
+        assert_eq!(kept.count(), wanted);
+    }
+    Ok(())
+}
+#[test]
+fn a_paste_tells_of_plug_ins_it_leaves_out() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 1), ("B", 1), ("C", 1)])?;
+    let own = || stepped("trim", "gain", &[(0, 0.4), (20_000, 0.7)]);
+    b.doc.tracks[0].inserts = vec![own(), own()];
+    b.doc.tracks[1].inserts = vec![with("trim", &[]), with("trim", &[])];
+    let new = b.doc.copy_automation(0, 0..30_000, Moves::Plugins)?;
+    let left = |b: &Bench, i: usize| {
+        let own = new.missing(&b.doc.tracks[i]);
+        assert!(!own.sends);
+        own.plugins
+    };
+    assert!(!left(&b, 1) && left(&b, 2));
+    b.freeze(&[(1, Some(0))])?;
+    assert!(left(&b, 1));
+    assert!(b.doc.paste_automation(&[(1, &new)], 0..30_000)?);
+    let ridden = b.doc.tracks[1].inserts.iter().map(|i| i.is_ridden());
+    assert_eq!(ridden.collect::<Vec<_>>(), [false, true]);
+    Ok(())
+}
 #[test]
 fn instruments_freeze_with_their_notes_and_tempo() -> Result<()> {
     for plugin in [None, Some("layers")] {
@@ -1751,4 +1855,20 @@ fn takes_that_follow_a_mix_group_keep_their_choice() -> Result<()> {
         assert_eq!(doc.chosen()[member], all);
     }
     Ok(())
+}
+/// The end lies inside the bypass once the delay is frozen.
+#[test]
+fn a_bypass_that_opens_later_is_heard_behind_a_part_that_is_frozen() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("A", 1)])?;
+    let echo = [
+        ("l_delay", 500.),
+        ("l_mix", 100.),
+        ("r_delay", 500.),
+        ("r_mix", 100.),
+    ];
+    let mut hall = with("verb", &[("decay", 8.)]);
+    let shut = stepped("verb", "bypass", &[(0, 0.), (50_400, 1.), (96_000, 0.)]);
+    hall.moves = shut.moves;
+    b.doc.tracks[0].inserts = vec![with("moddelay", &echo), hall];
+    b.stays_the_same(&[(0, Some(0))], 8.)
 }

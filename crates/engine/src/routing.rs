@@ -115,6 +115,11 @@ impl Track {
         }
     }
 }
+/// Where a curve reaches zero for good.
+pub(super) fn silent_from(points: &[GainPoint]) -> u64 {
+    let silent = points.iter().rev().take_while(|p| p.gain == 0.);
+    silent.last().map_or(u64::MAX, |p| p.frame)
+}
 impl Send {
     /// A single point holds everywhere, so it is part of the level.
     pub(super) fn curve(&self) -> &[GainPoint] {
@@ -176,6 +181,10 @@ struct Edge {
     path: Path,
     /// Frames its audio trails the timeline behind the pad.
     due: usize,
+    /// The loudest samples of the block at hand, if strips are metered.
+    peak: Frame,
+    /// From this frame on nothing goes through any more, by what is written.
+    shut: u64,
 }
 impl Edge {
     fn new(target: usize) -> Self {
@@ -194,6 +203,8 @@ impl Edge {
             level: Path::default(),
             path: Path::default(),
             due: 0,
+            peak: [0.; 2],
+            shut: u64::MAX,
         }
     }
     fn moves(&self) -> bool {
@@ -230,6 +241,8 @@ struct Node {
     exit: Option<usize>,
     /// What arrives goes into this one of the exits too, in time with the master.
     noted: Option<(usize, Pad)>,
+    /// From this frame on its fader lets nothing through, by what is written.
+    shut: u64,
     edges: Vec<Edge>,
 }
 /// Where an edge goes, whether to a key input, and how long it waits.
@@ -335,12 +348,22 @@ impl Node {
         }
     }
 }
+/// What is heard of a graph for live inputs, for its peaks.
+pub(super) struct Shown {
+    /// Strips that are open.
+    pub strips: Vec<bool>,
+    /// How much of the buses in each frame of a tile. A player has the rest on its
+    /// own.
+    pub buses: [f32; TILE],
+}
 pub(super) struct Graph {
     pub direct_capture: bool,
     /// Plug-ins are present, so output depends on earlier audio.
     pub processed: bool,
     /// Strips report their peaks to the mixer.
     pub metered: bool,
+    /// If not all of what it renders is heard, how much of it is.
+    pub shown: Option<Shown>,
     /// Bytes of all delay lines.
     pub storage: f64,
     /// There is room in that for other pans.
@@ -363,6 +386,8 @@ pub(super) struct Graph {
     addresses: Vec<Address>,
     /// Scratch for the longest tail reaching each strip, in seconds.
     reach: Vec<f64>,
+    /// What is silent from here on adds nothing to that.
+    end: Option<u64>,
 }
 /// What live inputs send to the buses and key inputs of a session, so that a
 /// player of it can process each bus once, with both.
@@ -670,6 +695,7 @@ impl Graph {
                 master: t.routing.output.is_none().then(|| Pad::new(0)),
                 exit: t.routing.exit.map(&mut leave),
                 noted: t.routing.noted.map(|n| (leave(n), Pad::new(0))),
+                shut: u64::MAX,
                 edges,
             });
         }
@@ -820,6 +846,7 @@ impl Graph {
                 direct_capture: capture && direct,
                 processed,
                 metered: false,
+                shown: None,
                 storage,
                 roomy: false,
                 latency,
@@ -836,6 +863,7 @@ impl Graph {
                     .map(|(i, t)| t.routing.exit.map_or(Address::Track(i), Address::Output))
                     .collect(),
                 reach: vec![0.; tracks.len()],
+                end: None,
             }),
             controls,
         )))
@@ -1085,15 +1113,48 @@ impl Graph {
     pub fn load(&mut self, strip: usize, files: impl Iterator<Item = Option<Arc<Vec<Frame>>>>) {
         self.racks[strip].load(files);
     }
+    /// Whether anything moves by itself in a plug-in.
+    pub fn moves(&self) -> bool {
+        self.racks.iter().any(Rack::moves)
+    }
+    /// Work out how long what moves by itself rings on behind this end, for a
+    /// graph that has not played yet.
+    pub fn foresee(&mut self, end: u64, rate: u32) {
+        let racks = self.racks.iter_mut();
+        racks.for_each(|r| r.foresee_keys(end, rate));
+        self.ring(true, |rack, more| rack.foresee(end, more, rate));
+    }
+    /// Notes from which frame on each strip, and each send by its number, lets
+    /// nothing through any more. Not for the audio thread.
+    pub fn see_shut(&mut self, strip: impl Fn(usize) -> u64, is_down: impl Fn(usize) -> bool) {
+        for (i, node) in self.nodes.iter_mut().enumerate() {
+            node.shut = strip(i);
+            for edge in &mut node.edges {
+                edge.shut = match edge.send {
+                    Some(n) if is_down(n) => 0,
+                    Some(_) => edge.level.silent_from(),
+                    None => u64::MAX,
+                };
+            }
+        }
+    }
     /// Seconds of sound after the last source, limited for endless settings. What
     /// only sounds in outputs beside the master counts with `beside`.
-    pub fn tail(&mut self, beside: bool) -> f64 {
+    /// With `shut` it leaves out what is silent from that frame on.
+    pub fn tail(&mut self, beside: bool, shut: Option<u64>) -> f64 {
+        self.end = shut;
+        self.ring(beside, |rack, more| more + rack.tail())
+    }
+    /// The longest way out, given what a rack makes of the seconds for which it
+    /// still gets input. All racks are asked, also those that do not count.
+    fn ring(&mut self, beside: bool, mut through: impl FnMut(&mut Rack, f64) -> f64) -> f64 {
         self.reach.fill(0.);
         let mut longest = 0f64;
         for &i in &self.order {
-            let here = (self.reach[i] + self.racks[i].tail()).min(MAX_TAIL);
+            let here = through(&mut self.racks[i], self.reach[i]).min(MAX_TAIL);
             let node = &self.nodes[i];
-            if node.master.is_some() && (beside || node.exit.is_none()) {
+            let closed = self.end.is_some_and(|end| node.shut <= end);
+            if node.master.is_some() && (beside || node.exit.is_none()) && !closed {
                 longest = longest.max(here);
             }
             // Its own way can end here, where all it plays into is frozen.
@@ -1105,17 +1166,23 @@ impl Graph {
                 if edge.key.is_some_and(|k| !self.racks[edge.target].hears(k)) {
                     continue;
                 }
+                // What goes ahead of the fader goes on beside it.
+                let passes = edge.pre || edge.key.is_some() || !closed;
+                if !passes || self.end.is_some_and(|end| edge.shut <= end) {
+                    continue;
+                }
                 self.reach[edge.target] = self.reach[edge.target].max(here);
             }
         }
         longest
     }
     /// Silence every delay and envelope. The cost does not depend on delay length.
-    pub fn reset(&mut self) {
+    /// What moves by itself starts out from this frame.
+    pub fn reset(&mut self, frame: u64) {
         if !self.processed {
             return;
         }
-        self.racks.iter_mut().for_each(Rack::reset);
+        self.racks.iter_mut().for_each(|r| r.reset(frame));
         for node in &mut self.nodes {
             node.entry.reset();
             node.level.reset();
@@ -1186,6 +1253,7 @@ impl Graph {
             own: heard,
             buffers,
             metered,
+            shown,
             late,
             gates,
             ..
@@ -1227,9 +1295,16 @@ impl Graph {
             racks[i].run(&mut buffers[i][..out.len()], detectors, own, timeline.start);
             let node = &mut nodes[i];
             let [mut before, mut after] = [[0.; 2]; 2];
+            // Peaks tell only of what is heard.
+            let (shown, auxiliary) = (shown.as_ref(), node.auxiliary);
+            let told = |n: usize| match shown {
+                None => 1.,
+                Some(shown) if auxiliary => shown.buses[n],
+                Some(shown) => f32::from(u8::from(shown.strips[i])),
+            };
             if *metered {
-                let strip = &buffers[i][..out.len()];
-                strip.iter().for_each(|x| louder(&mut before, *x));
+                let strip = buffers[i][..out.len()].iter().enumerate();
+                strip.for_each(|(n, x)| louder(&mut before, x.map(|x| x * told(n))));
             }
             // `open` holds the gate of sends ahead of the fader, and the fader
             // without the balance. Keys have a gate of their own.
@@ -1295,9 +1370,10 @@ impl Graph {
                 let spot = node.placed.then(|| [left.at(0), right.at(0)]);
                 if *metered {
                     let gain = post.at(0);
-                    for x in &buffers[i][..out.len()] {
+                    for (n, x) in buffers[i][..out.len()].iter().enumerate() {
                         let x = spot.map_or(*x, |spot| place(*x, spot));
-                        louder(&mut after, [x[0] * gain[0], x[1] * gain[1]]);
+                        let shown = told(n);
+                        louder(&mut after, [0, 1].map(|ch| x[ch] * gain[ch] * shown));
                     }
                     mixer.meter(i, [before, after]);
                 }
@@ -1330,6 +1406,16 @@ impl Graph {
                     };
                     let spot = edge.place(0).or(spot.filter(|_| !edge.pre));
                     let drawn = edge.drawn[0].at(0)[0];
+                    if *metered && let Some(send) = edge.send {
+                        let mut peak = [0.; 2];
+                        for (n, x) in input[..out.len()].iter().enumerate() {
+                            let x = spot.map_or(*x, |spot| place(*x, spot));
+                            let shown = told(n);
+                            let sent = [0, 1].map(|ch| x[ch] * gain[ch] * drawn * shown);
+                            louder(&mut peak, sent);
+                        }
+                        mixer.meter_send(send, peak);
+                    }
                     lay(input, &mut output[..out.len()], spot, gain, drawn);
                     if let Link::Give(feed, from, ..) = &mut link
                         && !node.auxiliary
@@ -1400,7 +1486,8 @@ impl Graph {
                 };
                 let whole = past.map_or([gain, [0., open.at(at)[1]]], |p| p.1);
                 let mixed = [0, 1].map(|ch| set[ch] * over(gain[ch], whole[0][ch]));
-                louder(&mut after, mixed);
+                let shown = told(n);
+                louder(&mut after, mixed.map(|x| x * shown));
                 if let Some(pad) = &mut node.master {
                     let mixed = pad.step(mixed);
                     let dst = match &mut link {
@@ -1474,6 +1561,9 @@ impl Graph {
                     let share = come(&edge.level, edge.due);
                     let level = edge.level.level(gain, share);
                     let sent = signal.map(|x| x * level[0] * level[1]);
+                    if *metered {
+                        louder(&mut edge.peak, sent.map(|x| x * shown));
+                    }
                     to[0] += sent[0];
                     to[1] += sent[1];
                     if let Link::Give(feed, from, ..) = &mut link
@@ -1483,6 +1573,12 @@ impl Graph {
                         to[0] += sent[0];
                         to[1] += sent[1];
                     }
+                }
+            }
+            for edge in &mut node.edges {
+                let peak = std::mem::take(&mut edge.peak);
+                if *metered && let Some(send) = edge.send {
+                    mixer.meter_send(send, peak);
                 }
             }
             if *metered {
