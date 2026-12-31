@@ -207,6 +207,9 @@ pub struct Grouping {
     /// Delay Compensation is off.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub uncompensated: bool,
+    /// What the pages of the score say, and how large they are.
+    #[serde(skip_serializing_if = "notation::ScoreSetup::is_plain")]
+    pub score: notation::ScoreSetup,
 }
 fn is_unused(listen: &Listen) -> bool {
     *listen == Listen::default()
@@ -221,6 +224,7 @@ impl Default for Grouping {
             led_follow: false,
             listen: Listen::default(),
             uncompensated: false,
+            score: Default::default(),
         }
     }
 }
