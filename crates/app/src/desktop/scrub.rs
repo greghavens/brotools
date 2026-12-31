@@ -177,21 +177,17 @@ impl Studio {
         ctx.request_repaint();
     }
     /// Shuttle Lock: the Start key with a digit of the keypad, then more digits, plus
-    /// and minus. The space bar and Escape end it. Takes them in the order in which they
-    /// came, ahead of all else.
+    /// and minus. The space bar and Escape end it.
     pub(super) fn shuttle_keys(&mut self, ctx: &egui::Context) {
         use keypad::Stroke;
-        let mut from = 0;
-        loop {
-            let lock = self.locked();
-            let Some(key) = keypad::stroke(ctx, &mut from, lock.is_some()) else {
-                return;
-            };
-            match (key, lock) {
-                (Stroke::Digit(n), _) => self.shuttle(speed(n)),
+        for key in keypad::strokes(ctx) {
+            match (key, self.locked()) {
+                (Stroke::Digit(n, true), _) | (Stroke::Digit(n, _), Some(_)) => {
+                    self.shuttle(speed(n));
+                }
                 (Stroke::Forward, Some(now)) => self.shuttle(now.abs()),
                 (Stroke::Back, Some(now)) => self.shuttle(-now.abs()),
-                (Stroke::End, _) => self.end_scrub(false),
+                (Stroke::End, Some(_)) => self.end_scrub(false),
                 _ => {}
             }
         }
@@ -199,14 +195,6 @@ impl Studio {
     /// The speed of the lock, if there is one.
     pub(super) fn locked(&self) -> Option<f64> {
         self.scrub.as_ref()?.lock
-    }
-    /// A digit that came from another window, if there is a lock.
-    pub(super) fn shuttle_digit(&mut self, digit: u8) -> bool {
-        let locked = self.locked().is_some();
-        if locked {
-            self.shuttle(speed(digit));
-        }
-        locked
     }
     fn shuttle(&mut self, speed: f64) {
         if self.locked().is_none() {
