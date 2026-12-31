@@ -158,6 +158,7 @@ fn a_bad_file_is_opened_once_until_it_changes_or_somebody_asks() -> Result<()> {
     assert_eq!(all.len(), 5);
     fs::rename(&away, &files[0])?;
     assert_eq!(room.scan(Which::New), (first, vec![]));
+    assert_eq!(room.scan(Which::Bad).1.len(), 5);
     // Somebody asks for one, and only that one is opened.
     assert_eq!(room.scan(Which::Again(&files[1])).1, ["exit.clap"]);
     room.put("crash.clap", "org.crash");
