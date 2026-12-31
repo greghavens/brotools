@@ -6,14 +6,14 @@
 //! is written afterwards like any other edit.
 use super::{
     clips::random,
-    container::{Block, Container, unmask},
+    container::{Block, Container, Cursor, unmask},
     desk,
     document::Document,
     index::{self, Copied},
     marks,
     mixer::{Id, Kind, Strip, TAG},
     names,
-    numbers::{Numbers, Of},
+    numbers::{self, Numbers, Of},
     order::{self, unknown, whole},
     remove,
     save::{Home, Tracks},
@@ -45,10 +45,20 @@ struct Pieces {
     /// How many rows lists had, by where they start. All get one or two more.
     lists: BTreeMap<u32, (u32, u32)>,
     ids: [Id; 2],
+    /// Where the old document has the identifier of the track as such.
+    own: Vec<usize>,
 }
 impl Pieces {
     fn put(&mut self, at: usize, bytes: &[u8]) {
         self.data[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+    /// The identifier of the track is next, in a block that ends here.
+    fn identified(&mut self, r: &mut Cursor, end: usize) -> Result<()> {
+        if r.u32()? != TAG || r.take(8)? != self.ids[0] {
+            return Err(unknown());
+        }
+        self.own.push(end - r.rest().len() - self.ids[0].len());
+        Ok(())
     }
     /// Takes the number of rows up, if it is what is there.
     fn count(&mut self, at: usize, old: usize, new: usize) -> Result<()> {
@@ -59,15 +69,17 @@ impl Pieces {
         self.put(at, &u32::try_from(new)?.to_le_bytes());
         Ok(())
     }
-    /// Bytes of the old document for the new track. Only what is marked as an identifier
-    /// of a track gets the new one. The same bytes anywhere else are not understood.
+    /// Bytes of the old document for the new track. Only the fields that
+    /// name the track get the new identifier. Those of paths have the same mark, so the
+    /// same bytes anywhere else are not understood.
     fn renamed(&self, c: &Container, span: Range<usize>) -> Result<Vec<u8>> {
+        let start = span.start;
         let mut out = c.data()[span].to_vec();
         let [from, to] = &self.ids;
         let mut at = 0;
         while let Some(own) = out.get(at..at + from.len()) {
             if own == from {
-                if !out[..at].ends_with(&TAG.to_le_bytes()) {
+                if !self.own.contains(&(start + at)) {
                     return Err(unknown());
                 }
                 out[at..at + from.len()].copy_from_slice(to);
@@ -174,9 +186,12 @@ fn track_list(c: &Container, ids: &[Id], model: usize, out: &mut Pieces) -> Resu
     if shown[model] == 0 {
         return Err(unknown());
     }
+    // Each has the identifier right ahead of the number.
+    out.own.push(short[model].at - ids[model].len());
     let mut changes = vec![(short[model].at, u16::try_from(own)?.to_le_bytes().to_vec())];
     for half in [model, model + all] {
         let at = order::number_in(c, rows[half], &ids[model], shown[model])?;
+        out.own.push(at - ids[model].len());
         changes.push((at, own.to_le_bytes().to_vec()));
     }
     let (first, second) = rows.split_at(all);
@@ -220,7 +235,12 @@ fn audio(c: &Container, doc: &Document, own: usize, out: &mut Pieces) -> Result<
         }
     }
     // The identifier with its mark, and the width.
-    r.skip(4 + 4 + 8 + 7)?;
+    r.skip(4)?;
+    if r.u32()? != TAG {
+        return Err(unknown());
+    }
+    out.own.push(row.body.end - r.rest().len());
+    r.skip(8 + 7)?;
     let again = row.body.end - r.rest().len();
     let twice = !r.rest().is_empty();
     let mut changes = Vec::new();
@@ -348,6 +368,7 @@ pub(super) fn copied(raw: &[u8], doc: &Document, model: usize, seed: &str) -> Re
         all: vec![],
         lists: BTreeMap::new(),
         ids: [ids[model], identifier(seed)],
+        own: vec![],
     };
     let new = out.ids[1];
     if c.data().windows(new.len()).any(|w| w == new) {
@@ -355,6 +376,11 @@ pub(super) fn copied(raw: &[u8], doc: &Document, model: usize, seed: &str) -> Re
     }
     track_list(c, &ids, model, &mut out)?;
     if let Some((list, rows)) = order::all_tracks(c, &ids)? {
+        let mut r = c.read(rows[model]);
+        r.skip(4)?;
+        r.text()?;
+        r.skip(4)?;
+        out.identified(&mut r, rows[model].body.end)?;
         out.rows(c, list, &rows, &[model], &[])?;
     }
     let strips = c.top(0x2624)?.ok_or_else(unknown)?;
@@ -366,6 +392,12 @@ pub(super) fn copied(raw: &[u8], doc: &Document, model: usize, seed: &str) -> Re
     if order::has_port(c, rows[model], &ports) || !order::held_in(c, own_strip)?.is_empty() {
         return Err(unknown());
     }
+    let title = rows[model].only(0x261b)?.only(0x102d)?.only(0x2619)?;
+    let mut r = c.read(title);
+    r.text()?;
+    r.skip(7)?;
+    out.identified(&mut r, title.body.end)?;
+    out.own.extend(numbers::listed(c, rows[model])?);
     let numbers = Numbers::read(c, doc)?;
     if numbers.several.contains(&model) {
         return Err(unknown());
