@@ -133,7 +133,7 @@ fn only_what_is_new_is_opened_again() -> Result<()> {
 fn a_bad_file_is_opened_once_until_it_changes_or_somebody_asks() -> Result<()> {
     let mut room = Room::new();
     room.limit = Duration::from_secs(3);
-    let bad = ["crash", "exit", "flood", "hang", "silent"];
+    let bad = ["crash", "exit", "hang", "silent"];
     let files = bad.map(|what| room.put(&format!("{what}.clap"), what));
     room.put("z.clap", "org.z");
     let since = Instant::now();
@@ -142,23 +142,22 @@ fn a_bad_file_is_opened_once_until_it_changes_or_somebody_asks() -> Result<()> {
     let wanted = [
         ("crash.clap", "crashed"),
         ("exit.clap", "crashed"),
-        ("flood.clap", "crashed"),
         ("hang.clap", "hung"),
         ("silent.clap", "crashed"),
         ("z.clap", "org.z"),
     ];
     assert_eq!(ids(&first), wanted);
-    assert_eq!(opened.len(), 6);
+    assert_eq!(opened.len(), 5);
     let (again, opened) = room.scan(Which::New);
     assert_eq!((&again, opened), (&first, vec![]));
     // Gone for a while it is still remembered, but not offered.
     let away = room.dir.path().join("away");
     fs::rename(&files[0], &away)?;
     let (all, _) = room.scan(Which::New);
-    assert_eq!(all.len(), 5);
+    assert_eq!(all.len(), 4);
     fs::rename(&away, &files[0])?;
     assert_eq!(room.scan(Which::New), (first, vec![]));
-    assert_eq!(room.scan(Which::Bad).1.len(), 5);
+    assert_eq!(room.scan(Which::Bad).1.len(), 4);
     // Somebody asks for one, and only that one is opened.
     assert_eq!(room.scan(Which::Again(&files[1])).1, ["exit.clap"]);
     room.put("crash.clap", "org.crash");
@@ -206,12 +205,33 @@ fn a_helper_that_does_not_start_blames_no_file() -> Result<()> {
     assert_eq!(List::load(&room.store()), List::default());
     room.helper = good;
     assert_eq!(room.scan(Which::New).0.len(), 1);
-    // A list that is damaged is made anew.
-    for damaged in ["", "{", r#"{"version":9,"entries":[],"cut":false}"#] {
+    // Neither does one that starts and fails before it turns to the file.
+    let before = List::load(&room.store());
+    room.helper
+        .env
+        .push(("BROTOOLS_TEST_UNBORN".into(), "1".into()));
+    let e = room.try_scan(Which::All, |_, _, _| true).unwrap_err();
+    assert!(e.to_string().contains("does not start"), "{e}");
+    assert_eq!(List::load(&room.store()), before);
+    room.helper.env.pop();
+    // A list that is damaged is made anew, and put aside.
+    for damaged in ["", "{", r#"{"version":1,"entries":7}"#] {
         fs::write(room.store(), damaged)?;
         assert_eq!(List::load(&room.store()), List::default());
         assert_eq!(room.scan(Which::New).1, ["a.clap"]);
+        let aside = room.dir.path().join("list.json.damaged");
+        assert_eq!(fs::read_to_string(aside)?, damaged);
     }
+    // One of a newer Bro Tools, or that cannot be read, stays as it is.
+    let newer = r#"{"version":99,"what":"nobody knows"}"#;
+    fs::write(room.store(), newer)?;
+    let e = room.try_scan(Which::New, |_, _, _| true).unwrap_err();
+    assert!(e.to_string().contains("newer"));
+    assert_eq!(fs::read_to_string(room.store())?, newer);
+    fs::remove_file(room.store())?;
+    fs::create_dir(room.store())?;
+    assert!(room.try_scan(Which::New, |_, _, _| true).is_err());
+    assert!(room.store().is_dir());
     Ok(())
 }
 #[test]
@@ -224,7 +244,11 @@ fn a_session_finds_its_plug_in_wherever_it_is() -> Result<()> {
         id: "org.a".into(),
         ..Foreign::default()
     };
-    assert_eq!(list.place(&kept), Some(name("org.a", &a)?));
+    let place = list.place(&kept).unwrap();
+    assert_eq!(place.name()?, name("org.a", &a)?);
+    // Another file in its place is not opened under its name.
+    room.put("a.clap", "crash");
+    assert!(place.name().unwrap_err().to_string().contains("changed"));
     kept.format = "vst3".into();
     assert_eq!(list.place(&kept), None);
     (kept.format, kept.id) = ("clap".into(), "org.b".into());
@@ -249,5 +273,128 @@ fn links_and_pipes_do_not_hold_it_up() -> Result<()> {
     let (all, opened) = room.scan(Which::New);
     assert_eq!(ids(&all), [("in/a.clap", "org.a")]);
     assert_eq!(opened, ["a.clap"]);
+    // One that crashed is known by whatever link leads there.
+    room.put("in/a.clap", "crash");
+    room.scan(Which::New);
+    fs::rename(folder.join("in"), folder.join("out"))?;
+    symlink(folder.join("out/a.clap"), folder.join("b.clap"))?;
+    let (all, opened) = room.scan(Which::New);
+    assert_eq!(ids(&all), [("b.clap", "crashed")]);
+    assert_eq!(opened, Vec::<String>::new());
+    Ok(())
+}
+#[test]
+fn the_first_folder_comes_first() -> Result<()> {
+    let mut room = Room::new();
+    let (z, a) = (
+        room.put("z/one.clap", "org.a"),
+        room.put("a/two.clap", "org.a\n"),
+    );
+    fs::write(&a, [&fs::read(&a)?[..], b"org.a"].concat())?;
+    let own = room.folders[0].clone();
+    room.folders = vec![own.join("z"), own.join("a")];
+    let list = room.try_scan(Which::New, |_, _, _| true)?;
+    let kept = Foreign {
+        format: "clap".into(),
+        id: "org.a".into(),
+        ..Foreign::default()
+    };
+    for list in [list, List::load(&room.store())] {
+        let files = list.found().map(|f| f.1.to_path_buf()).collect::<Vec<_>>();
+        assert_eq!(files, [z.clone(), a.clone()]);
+        assert_eq!(list.place(&kept).unwrap().name()?, name("org.a", &z)?);
+    }
+    Ok(())
+}
+#[test]
+fn a_scan_that_stops_early_forgets_nothing_and_vouches_for_nothing() -> Result<()> {
+    let room = Room::new();
+    let b = room.put("b.clap", "org.b");
+    room.put("a.clap", "org.a");
+    room.scan(Which::New);
+    // Another file by now, and the scan never gets there.
+    room.put("b.clap", "crash");
+    let list = room.try_scan(Which::New, |_, n, _| n < 1)?;
+    assert!(list.cut && list.entries.len() == 2);
+    let kept = Foreign {
+        format: "clap".into(),
+        id: "org.b".into(),
+        ..Foreign::default()
+    };
+    assert!(list.place(&kept).unwrap().name().is_err());
+    // One that cannot be read keeps what was known, and is not offered.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        room.put("b.clap", "org.b");
+        room.scan(Which::New);
+        fs::set_permissions(&b, fs::Permissions::from_mode(0o000))?;
+        if fs::File::open(&b).is_err() {
+            for which in [Which::New, Which::All] {
+                let list = room.try_scan(which, |_, _, _| true)?;
+                assert_eq!(list.entries.len(), 2);
+                assert!(!list.entries[1].here && list.place(&kept).is_none());
+                assert!(matches!(&list.entries[1].outcome, Outcome::Found(_)));
+            }
+        }
+        fs::set_permissions(&b, fs::Permissions::from_mode(0o644))?;
+        assert_eq!(room.scan(Which::New).1, Vec::<String>::new());
+    }
+    let _ = b;
+    Ok(())
+}
+#[test]
+fn a_crash_belongs_to_the_file_that_crashed() -> Result<()> {
+    let room = Room::new();
+    room.put("a.clap", "swap");
+    let (all, opened) = room.scan(Which::New);
+    // It was another one when it crashed, so that says nothing of either.
+    assert_eq!((ids(&all)[0], opened.len()), (("a.clap", "refused"), 1));
+    let (all, _) = room.scan(Which::New);
+    assert_eq!(ids(&all)[0], ("a.clap", "crashed"));
+    Ok(())
+}
+#[test]
+fn the_lock_empties_nothing() -> Result<()> {
+    let room = Room::new();
+    room.put("a.clap", "org.a");
+    let store = room.dir.path().join("list.lock");
+    let beside = room.dir.path().join("list.lock.lock");
+    fs::write(&beside, "of somebody else")?;
+    let scan = Scan {
+        helper: &room.helper,
+        folders: &room.folders,
+        store: &store,
+        limit: room.limit,
+    };
+    let list = scan.run(Which::New, |_, _, _| true)?;
+    scan.run(Which::New, |_, _, _| {
+        assert!(scan.run(Which::New, |_, _, _| true).is_err());
+        assert_eq!(List::load(&store), list);
+        true
+    })?;
+    assert_eq!(List::load(&store), list);
+    assert_eq!(fs::read_to_string(&beside)?, "of somebody else");
+    Ok(())
+}
+#[test]
+fn nobody_else_can_hold_a_scan_up() -> Result<()> {
+    let room = Room::new();
+    for n in 0..5 {
+        room.put(&format!("{n}.clap"), "holds");
+    }
+    room.put("many.clap", "many");
+    let threads = || fs::read_dir("/proc/self/task").map_or(0, |all| all.count());
+    let (before, since) = (threads(), Instant::now());
+    let (all, _) = room.scan(Which::New);
+    assert!(since.elapsed() < Duration::from_secs(10));
+    assert!(ids(&all)[..5].iter().all(|f| f.1 == "org.holds"), "{all:?}");
+    assert_eq!(ids(&all)[5].1, "refused");
+    // Whoever read there has ended, although the other end is still held.
+    let since = Instant::now();
+    while threads() > before + 3 {
+        assert!(since.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(20));
+    }
     Ok(())
 }
