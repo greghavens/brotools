@@ -13,7 +13,7 @@ use std::{
 };
 
 /// Both sides have to speak the same.
-pub const VERSION: u16 = 5;
+pub const VERSION: u16 = 6;
 /// Frames in each block of audio.
 pub const BLOCK: usize = 128;
 /// The helper says this first, once it is up and before it touches a plug-in.
@@ -29,6 +29,8 @@ pub const KNOBS: usize = 8192;
 pub const NAME: usize = 256;
 /// A control that is set: its number and its value.
 const SET: usize = 12;
+/// The same with the number of an edit.
+const EDIT: usize = SET + 8;
 /// The most that all controls take, with their names.
 const LIST: usize = KNOBS * (37 + 2 * (2 + NAME));
 /// The most that a plug-in may want to be given back, in bytes.
@@ -165,8 +167,8 @@ pub enum Ask {
         values: Vec<(u32, f64)>,
     },
     Audio(Block),
-    /// Counts from the next block on.
-    Set(u32, f64),
+    /// Counts from the next block on. The number of the edit comes last.
+    Set(u32, f64, u64),
     /// What the plug-in wants to be given back is asked for, with this number.
     Save(u64),
     /// Nobody plays it any more. It says its state once more, and ends.
@@ -199,8 +201,8 @@ pub enum Answer {
     /// The plug-in wants another delay, which takes a new start. No audio follows.
     Latency(u32),
     Tail(u32),
-    /// The plug-in has moved a control by itself.
-    Moved(u32, f64),
+    /// The plug-in has moved a control by itself, once it had all up to this edit.
+    Moved(u32, f64, u64),
     /// Answers `Save` with its number, and all with a lower one. It is zero if the
     /// plug-in changed by itself.
     Saved(u64, Saved),
@@ -395,7 +397,10 @@ impl Ask {
                 })
             }
             Self::Audio(block) => send(to, 2, |all| put_audio(all, block)),
-            Self::Set(id, value) => send(to, 3, |all| put_value(all, (*id, *value))),
+            Self::Set(id, value, edit) => send(to, 3, |all| {
+                put_value(all, (*id, *value));
+                all.extend(edit.to_le_bytes());
+            }),
             Self::Save(number) => send(to, 4, |all| all.extend(number.to_le_bytes())),
             Self::End => send(to, 5, |_| {}),
         }
@@ -404,7 +409,7 @@ impl Ask {
         let fits = |kind, length| match kind {
             1 => (9..=13 + TEXT + STATE + KNOBS * SET).contains(&length),
             2 => length == AUDIO,
-            3 => length == SET,
+            3 => length == EDIT,
             4 => length == 8,
             5 => length == 0,
             _ => false,
@@ -432,7 +437,7 @@ impl Ask {
             5 => Self::End,
             _ => {
                 let (id, value) = body.value(0)?;
-                Self::Set(id, value)
+                Self::Set(id, value, u64::from_le_bytes(body.part(SET)?))
             }
         })
     }
@@ -518,7 +523,10 @@ impl Answer {
             Self::Audio(block) => send(to, 3, |all| put_audio(all, block)),
             Self::Latency(late) => send(to, 4, |all| all.extend(late.to_le_bytes())),
             Self::Tail(tail) => send(to, 6, |all| all.extend(tail.to_le_bytes())),
-            Self::Moved(id, value) => send(to, 7, |all| put_value(all, (*id, *value))),
+            Self::Moved(id, value, edit) => send(to, 7, |all| {
+                put_value(all, (*id, *value));
+                all.extend(edit.to_le_bytes());
+            }),
             _ => send(to, 8, |_| {}),
         }
     }
@@ -535,7 +543,7 @@ impl Inbox {
                 3 => length == AUDIO,
                 4 | 6 => length == 4,
                 5 => (HEAD..=HEAD + PART).contains(&length),
-                7 => length == SET,
+                7 => length == EDIT,
                 8 => length == 0,
                 _ => false,
             };
@@ -554,7 +562,7 @@ impl Inbox {
                 6 => Answer::Tail(u32::from_le_bytes(body.part(0)?)),
                 7 => {
                     let (id, value) = body.value(0)?;
-                    Answer::Moved(id, value)
+                    Answer::Moved(id, value, u64::from_le_bytes(body.part(SET)?))
                 }
                 8 => Answer::Done,
                 _ => match self.take(&body)? {
@@ -712,7 +720,7 @@ mod tests {
             // As much as there may be of everything.
             open(&"x".repeat(TEXT), Some(STATE), KNOBS),
             Ask::Audio(block()),
-            Ask::Set(3, 0.5),
+            Ask::Set(3, 0.5, 9),
             Ask::Save(u64::MAX),
             Ask::End,
         ];
@@ -729,7 +737,7 @@ mod tests {
             Answer::Audio(block()),
             Answer::Latency(3),
             Answer::Tail(9),
-            Answer::Moved(4, -1.5),
+            Answer::Moved(4, -1.5, 7),
             Answer::Saved(0, Saved::Nothing),
             Answer::Saved(1, Saved::State([].into())),
             Answer::Saved(2, Saved::State(vec![1; PART].into())),
@@ -868,7 +876,7 @@ mod tests {
             Answer::Refused("ab".into()),
             Answer::Saved(1, Saved::Nothing),
             Answer::Saved(1, Saved::Failed("ä".into())),
-            Answer::Moved(1, 1.),
+            Answer::Moved(1, 1., 2),
             Answer::Knobs(vec![knob(1)]),
         ] {
             let mut all = vec![];
@@ -879,7 +887,7 @@ mod tests {
                     all[n] = byte;
                     match Inbox::default().read(&mut &all[..]) {
                         Ok(Answer::Latency(late)) => assert!(late <= LATEST),
-                        Ok(Answer::Moved(_, value)) => assert!(value.is_finite()),
+                        Ok(Answer::Moved(_, value, _)) => assert!(value.is_finite()),
                         Ok(Answer::Ready { latency, knobs, .. }) => {
                             assert!(latency <= LATEST && are_sound(&knobs));
                         }
