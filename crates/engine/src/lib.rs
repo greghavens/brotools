@@ -596,6 +596,8 @@ impl Session {
                 end = end.max(last.saturating_sub(t.routing.lead as u64));
                 for part in layers.audible(n) {
                     let shift = t.routing.shift;
+                    let last = part.end.checked_add(shift.max(0) as u64);
+                    last.ok_or("timeline overflow")?;
                     let at = |frame: u64| frame.saturating_add_signed(shift);
                     // What would play ahead of the session is left out.
                     let cut = shift.saturating_add_unsigned(part.start).min(0);
