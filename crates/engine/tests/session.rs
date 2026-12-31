@@ -1857,6 +1857,91 @@ fn strips_report_their_levels_on_both_sides_of_the_fader() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn sends_report_what_leaves_through_them() -> Result<()> {
+    use brotools_engine::{GainPoint, Pan, Send, Track};
+    let (_dir, path, mut doc) = fixture()?;
+    doc.tracks.push(Track::auxiliary("Verb".into()));
+    doc.outputs = vec![brotools_engine::HardwareOutput {
+        name: "Phones".into(),
+        first: 2,
+        stereo: true,
+    }];
+    let send = |bus: &str, pre_fader| Send {
+        bus: bus.into(),
+        gain: 0.5,
+        pre_fader,
+        ..Default::default()
+    };
+    let both = Some(Pan {
+        left: -1.,
+        right: Some(1.),
+        center: 0.,
+    });
+    let one = |left| {
+        Some(Pan {
+            left,
+            right: None,
+            center: 0.,
+        })
+    };
+    doc.tracks[0].gain = 0.5;
+    doc.tracks[0].routing.sends = vec![
+        send("Verb", false),
+        send("Verb", true),
+        Send {
+            mute: true,
+            ..send("Verb", true)
+        },
+        Send {
+            pan: both,
+            ..send("Phones", true)
+        },
+        Send {
+            pan: one(1.),
+            ..send("Phones", true)
+        },
+    ];
+    // A muted track goes on ahead of its fader.
+    doc.tracks[1].mute = true;
+    doc.tracks[1].routing.sends = vec![send("Verb", false), send("Phones", true)];
+    let mut pool = brotools_engine::MediaPool::default();
+    let peaks = |doc: &Session, pool: &mut _| -> Result<_> {
+        let (mut plain, mut p) = (doc.audition(&path, pool)?, doc.metered(&path, pool)?);
+        let (mut a, mut b) = ([[0.; 2]; 4], [[0.; 2]; 4]);
+        for (player, out) in [(&mut plain, &mut a), (&mut p, &mut b)] {
+            player.enable_monitoring();
+            player.open_outputs(4);
+            player.play();
+            player.render(out);
+        }
+        assert_eq!(a, b, "metering leaves the sound alone");
+        let all = |i| p.mixer().take_send_peaks(i).collect::<Vec<_>>();
+        let found = [all(0), all(1), all(2), all(9)];
+        assert!(all(0).iter().all(|p| *p == [0.; 2]), "a look starts afresh");
+        assert!(plain.mixer().take_send_peaks(0).all(|p| p == [0.; 2]));
+        Ok(found)
+    };
+    let still = peaks(&doc, &mut pool)?;
+    let [first, second, ..] = &still;
+    assert_eq!(first[..4], [[0.125; 2], [0.25; 2], [0.; 2], [0.25; 2]]);
+    assert!(first[4][0] < 1e-6 && first[4][1] > 0.24, "{first:?}");
+    assert_eq!(second[..], [[0.; 2], [0.25; 2]]);
+    assert!(still[2].is_empty() && still[3].is_empty());
+    // One send that moves takes the other way through the mixer.
+    doc.tracks[0].routing.sends[0].gain_points = [0, 100]
+        .map(|frame| GainPoint {
+            frame,
+            gain: 0.5,
+            step: false,
+        })
+        .into();
+    let moved = peaks(&doc, &mut pool)?;
+    assert_eq!(moved[0][0], [0.0625; 2]);
+    assert_eq!((&moved[0][1..], &moved[1]), (&still[0][1..], &still[1]));
+    Ok(())
+}
+
 /// A linked pair feeding its own bus, the way older documents hold stereo.
 fn linked() -> Result<(tempfile::TempDir, PathBuf, Session)> {
     let (dir, path, _) = fixture()?;
