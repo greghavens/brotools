@@ -1085,6 +1085,10 @@ impl Graph {
     pub fn load(&mut self, strip: usize, files: impl Iterator<Item = Option<Arc<Vec<Frame>>>>) {
         self.racks[strip].load(files);
     }
+    /// Why this must not go into a file, if so.
+    pub fn failed(&self) -> Option<String> {
+        self.racks.iter().find_map(Rack::failed)
+    }
     /// Whether anything moves by itself in a plug-in.
     pub fn moves(&self) -> bool {
         self.racks.iter().any(Rack::moves)
