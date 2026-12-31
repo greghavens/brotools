@@ -51,6 +51,8 @@ impl Strip<'_> {
             tracks: &[self.track],
             pencil: &[self.track],
             kit: match self.tool {
+                // There is nothing to scrub here, so it only looks.
+                tools::Tool::Scrub => Kit::Zoom,
                 tools::Tool::Smart => Kit::Smart,
                 tools::Tool::Zoom => Kit::Zoom,
                 tools::Tool::Trim => Kit::Trim,
