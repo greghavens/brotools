@@ -468,10 +468,9 @@ fn playlists_aside_have_no_strip_no_block_and_no_clip_to_go_to() -> Result<()> {
     assert_eq!(spots(&w.studio), [None]);
     w.studio.open_routes(routes::Page::Bus);
     let said = texts(&mut w.studio, |s, ctx| s.routing_window(ctx));
-    let strips = said.iter().filter(|t| t.ends_with("  AUDIO")).cloned();
-    let mut strips = strips.collect::<Vec<_>>();
-    strips.sort();
-    assert_eq!(strips, ["01  AUDIO", "02  AUDIO", "03  AUDIO"]);
+    let count = |word: &str| said.iter().filter(|t| *t == word).count();
+    assert_eq!(count("AUDIO"), 3);
+    assert_eq!(["01", "02", "03", "04"].map(count), [1, 1, 1, 0]);
     assert!(!said.contains(&"one".into()) && said.contains(&"one.01".into()));
     Ok(())
 }
