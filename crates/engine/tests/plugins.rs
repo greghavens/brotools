@@ -2349,3 +2349,34 @@ fn a_plug_in_that_is_missing_here_keeps_all_it_had() -> Result<()> {
     assert!(!serde_json::to_string(&plain)?.contains("foreign"));
     Ok(())
 }
+#[test]
+fn a_control_without_a_number_never_reaches_a_file() -> Result<()> {
+    use brotools_engine::{MediaPool, plugins::Foreign};
+    let dir = tempfile::tempdir()?;
+    let (path, mut doc) = session(dir.path(), vec![("A", sine(100., 0.5).collect())])?;
+    let path = path.with_extension("brotools");
+    doc.tracks[0].inserts = vec![Insert {
+        foreign: Some(Foreign {
+            format: "clap".into(),
+            id: "a".into(),
+            name: "Echo".into(),
+            values: [(1, 0.5)].into(),
+            ..Foreign::default()
+        }),
+        ..Insert::default()
+    }];
+    doc.save_new(&path)?;
+    let bytes = std::fs::read(&path)?;
+    let mut bad = doc.clone();
+    let own = bad.tracks[0].inserts[0].foreign.as_mut().unwrap();
+    own.values.insert(2, f64::NAN);
+    let (new, copy) = (dir.path().join("B.brotools"), dir.path().join("C.brotools"));
+    let told = bad.save_new(&new).unwrap_err().to_string();
+    assert!(told.contains("Echo on A"), "{told}");
+    assert!(bad.save_recovery_copy(&path, &copy).is_err());
+    let mut pool = MediaPool::default();
+    assert!(bad.save_revision(&path, &doc, &mut pool).is_err());
+    assert!(!new.exists() && !copy.exists());
+    assert_eq!(std::fs::read(&path)?, bytes);
+    Ok(())
+}
