@@ -103,6 +103,10 @@ impl Passage {
             false => Err("choose a place between those of the beats around it".into()),
         }
     }
+    /// Ticks of a bar, of a beat, and of the smallest part of it.
+    pub(super) fn grid(&self) -> [f64; 3] {
+        [self.bar, self.beat, self.step]
+    }
     pub fn range(&self) -> &Range<u64> {
         &self.range
     }

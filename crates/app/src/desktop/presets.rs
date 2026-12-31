@@ -167,6 +167,8 @@ pub(super) struct Shelf {
     /// Where choices are remembered. None until the application starts.
     file: Option<PathBuf>,
     root: PathBuf,
+    /// Where groove templates are.
+    pub grooves: PathBuf,
     pub in_session: bool,
     /// For each plug-in, whether new ones use the settings kept here.
     defaults: BTreeMap<String, (bool, Params)>,
@@ -304,6 +306,7 @@ impl Shelf {
         let documents = home.join("Documents");
         let base = if documents.is_dir() { documents } else { home };
         self.root = base.join("Bro Tools").join(FOLDER);
+        self.grooves = base.join("Bro Tools").join("Grooves");
         let file = recovery::root().map(|r| r.with_file_name("plug-ins.json"));
         self.file = file.ok();
         self.recall();
@@ -570,6 +573,7 @@ impl Shelf {
         Self {
             file: Some(dir.join("plug-ins.json")),
             root: dir.join("Settings"),
+            grooves: dir.join("Grooves"),
             ..Self::default()
         }
     }
