@@ -931,6 +931,7 @@ impl Studio {
                 let bus = doc.tracks.get(i).is_some_and(|t| t.routing.auxiliary);
                 if on.contains(&i) || bus {
                     self.meters.feed(i, levels);
+                    self.meters.feed_sends(i, mixer.take_send_peaks(i));
                 }
             }
         }
