@@ -50,7 +50,8 @@ impl Room {
     }
     /// A file that does this when it is opened, or else has a plug-in of this id.
     fn put(&self, file: &str, what: &str) -> PathBuf {
-        let path = self.folders[0].join(file);
+        // As the system writes it.
+        let path = self.folders[0].join(file.split('/').collect::<PathBuf>());
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, [&head()[..], b"\n", what.as_bytes()].concat()).unwrap();
         path
